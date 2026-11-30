@@ -1521,8 +1521,12 @@ function renderMonitoringView(container: HTMLElement, ctx: PageContext): void {
     fpsNote,
   ]);
 
+  // The strip stays in the left column's track but outside the metrics
+  // column itself, so the Log to file rail starts at the Stability Lab row
+  // instead of at the top of the strip (see .monitoring-workspace grid rows).
   const workspace = el('div', { class: 'monitoring-workspace' }, [
-    el('main', { class: 'monitoring-metrics-column' }, [monitoringSummary, renderStabilityLabPanel(s, ctx), readout]),
+    monitoringSummary,
+    el('main', { class: 'monitoring-metrics-column' }, [renderStabilityLabPanel(s, ctx), readout]),
     renderTrackingPanel(s),
   ]);
   container.append(workspace);

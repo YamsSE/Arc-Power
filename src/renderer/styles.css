@@ -5739,7 +5739,16 @@ html[data-density="compact"] .settings-group { gap: 10px; }
 .profile-grid .profile-row { min-height: 160px; }
 .monitoring-page-shell { width: 100%; max-width: none; }
 .monitoring-page-shell .arc-page-toolbar { margin: 0; }
-.monitoring-workspace { gap: 12px; }
+.monitoring-workspace { gap: 12px; row-gap: 10px; }
+/* Monitoring: the summary strip is a grid item in the left track, so the
+   left cards and the Log to file rail share the row below it. This keeps
+   their top edges aligned without a hard-coded offset, at every width
+   where the two columns are side by side. */
+@media (min-width: 721px) {
+  .monitoring-workspace > .monitoring-summary-strip { grid-column: 1; grid-row: 1; }
+  .monitoring-workspace > .monitoring-metrics-column { grid-column: 1; grid-row: 2; }
+  .monitoring-workspace > .telemetry-tracking-card { grid-column: 2; grid-row: 2; }
+}
 .monitoring-metrics-column { gap: 10px; }
 .telemetry-metrics-card,
 .telemetry-tracking-card,
