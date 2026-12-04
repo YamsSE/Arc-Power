@@ -6,12 +6,13 @@ use serde_json::Value;
 use std::{fs::{self, OpenOptions}, io::Write, path::{Component, PathBuf}, sync::Mutex};
 
 #[derive(Clone, Copy)]
-pub enum Sidecar { Games, Recording, OverlayLayouts, Stability, FanResume, WindowState, ArcSyncRanges }
+pub enum Sidecar { Games, Recording, OverlayLayouts, Stability, FanResume, WindowState, ArcSyncRanges, GameSessions, AutoOc }
 impl Sidecar {
     fn filename(self) -> &'static str { match self {
         Self::Games=>"game-profiles.json", Self::Recording=>"recording.json",
         Self::OverlayLayouts=>"overlay-layouts.json", Self::Stability=>"stability.json", Self::FanResume=>"FanResume.json",
-        Self::WindowState=>"window-state.json", Self::ArcSyncRanges=>"arc-sync-ranges.json",
+        Self::WindowState=>"window-state.json", Self::ArcSyncRanges=>"arc-sync-ranges.json", Self::GameSessions=>"game-sessions.json",
+        Self::AutoOc=>"auto-oc-journal.json",
     } }
 }
 
@@ -60,6 +61,18 @@ impl SidecarFile {
         if result.is_err() { let _ = fs::remove_file(&temporary); }
         result
     }
+    /// Remove the sidecar (a completed Auto-OC journal). Missing is success.
+    pub fn remove(&self) -> Result<(),String> {
+        let _lock = self.lock.lock().map_err(|_|"Sidecar lock was poisoned")?;
+        let path = self.root.join(self.file.filename());
+        reject_reparse_components(&path)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind()==std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("Cannot remove {}: {error}", self.file.filename())),
+        }
+    }
+
     pub fn transaction<T>(&self, operation: impl FnOnce(Option<Value>)->Result<(Value,T),String>) -> Result<T,String> {
         self.transaction_optional(|previous|operation(previous).map(|(updated,result)|(Some(updated),result)))
     }

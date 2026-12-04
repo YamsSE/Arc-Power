@@ -23,14 +23,15 @@ import { temperatureSeverity, type ThermalSeverity } from '../pure/thermal.ts';
 import type { AppState, Page, PageContext } from '../router.ts';
 import { consumeOverlayViewRequest } from '../router.ts';
 import { api } from '../ipc.ts';
-import type { DeviceInfo, FpsSample, StabilityThreshold, TelemetrySample } from '../types.ts';
+import type { DeviceInfo, FpsSample, GameSession, StabilityRunStatus, StabilityThreshold, TelemetrySample } from '../types.ts';
+import { formatSessionSummary, newestSession } from '../pure/game-session.ts';
 import { getMonitorLogMetrics, getMonitorLogToFile, setLatestFpsSample, setMonitorLogMetrics, setMonitorLogToFile } from '../log-state.ts';
 import { ghzFreq } from '../pure/sysinfo.ts';
 import { formatGpuMemoryGb, gpuMemoryLabel } from '../pure/gpu-memory.ts';
 import { chipLabelGpu } from '../pure/chip-label.ts';
 import { deviceHardwareKey, stripVramSuffix } from '../pure/device.ts';
 import { dashboardGpuOrder, gpuSectionLabel } from '../pure/dashboard.ts';
-import { renderOverlaySettings } from './overlay-settings.ts';
+import { clearOverlayHeroStatus, renderOverlaySettings } from './overlay-settings.ts';
 import {
   upsertSeriesPoint,
   trimSeriesWindow,
@@ -109,6 +110,7 @@ interface FpsBinding {
 
 let mon: MonState | null = null;
 let fpsTimer: number | null = null;
+let lastSessionTimer: number | null = null;
 let graphRedrawFrame: number | null = null;
 let monitoringResizeObserver: ResizeObserver | null = null;
 const miniCanvasLayouts = new WeakMap<HTMLCanvasElement, { width: number; height: number; dpr: number }>();
@@ -728,6 +730,9 @@ export const monitoringPage: Page = {
         ? 'The in-game HUD - enable it, pick the stats, colors, size, position and hotkey.'
         : `Live values and ${TELEMETRY_HISTORY_WINDOW_LABEL} rolling graphs from the GPU.`,
     });
+    // UI package 2: the Overlay sub-view no longer renders a second hero;
+    // its live HUD status pill mounts into this hero-side slot instead.
+    const overlayStatusHost = el('div', { class: 'overlay-status-host' });
     const pageShell = el('div', { class: 'arc-page-shell monitoring-page-shell' }, [
       el('header', { class: 'arc-page-hero monitoring-page-hero' }, [
         el('div', { class: 'arc-page-hero-copy' }, [
@@ -738,6 +743,7 @@ export const monitoringPage: Page = {
         el('div', { class: 'arc-page-hero-side' }, [
           heroLabel,
           heroValue,
+          overlayStatusHost,
         ]),
       ]),
       el('div', { class: 'arc-page-toolbar' }, [viewToggle]),
@@ -753,9 +759,10 @@ export const monitoringPage: Page = {
       if (!viewContainer) return;
       if (monView === 'overlay') {
         clearMonitoringGraphBindings();
-        renderOverlaySettings(viewContainer, ctx);
+        renderOverlaySettings(viewContainer, ctx, overlayStatusHost);
         return;
       }
+      clearOverlayHeroStatus();
       renderMonitoringView(viewContainer, ctx);
     };
     const setMonView = (v: 'monitoring' | 'overlay'): void => {
@@ -787,7 +794,12 @@ export const monitoringPage: Page = {
       window.clearInterval(fpsTimer);
       fpsTimer = null;
     }
+    if (lastSessionTimer !== null) {
+      window.clearInterval(lastSessionTimer);
+      lastSessionTimer = null;
+    }
     clearMonitoringGraphBindings();
+    clearOverlayHeroStatus();
     viewContainer = null;
     mon = null;
   },
@@ -1034,6 +1046,44 @@ function stressMetricText(value: number | null | undefined): string {
   return Number.isFinite(value) ? Math.round(Number(value)).toLocaleString('en-US') : '—';
 }
 
+/**
+ * NEW WHEA records during this run. The status carries the monitor's lifetime
+ * total; only the delta since the run started is evidence.
+ */
+function stabilityWheaDelta(run: StabilityRunStatus | null | undefined): number {
+  const total = Number(run?.whea?.errorCount ?? 0);
+  const baseline = Number(run?.whea?.baselineErrorCount ?? 0);
+  if (!Number.isFinite(total)) return 0;
+  if (!Number.isFinite(baseline)) return total;
+  return Math.max(0, total - baseline);
+}
+
+/**
+ * The verdict for an aborted Stability run. A bare "Aborted" hid which safety
+ * check fired, so every native abort reason gets explicit text.
+ */
+function stabilityAbortVerdict(run: StabilityRunStatus | null | undefined): string {
+  const reason = run?.abortReason ?? null;
+  if (reason === 'gpu-temperature') return `Aborted — GPU ${stressMetricText(run?.abortDetails?.temperatureC)} °C`;
+  if (reason === 'whea') {
+    // The run delta, never the monitor's lifetime total.
+    const delta = Number(run?.abortDetails?.wheaDelta ?? stabilityWheaDelta(run));
+    return `Aborted — WHEA error (${stressMetricText(Number.isFinite(delta) ? delta : stabilityWheaDelta(run))} during the run)`;
+  }
+  if (reason === 'tdr') {
+    const count = Number(run?.tdrCount ?? 0);
+    return `Aborted — GPU hang/TDR (${count > 0 ? `${count} event${count === 1 ? '' : 's'}` : 'device removed'})`;
+  }
+  if (reason === 'artifact-error') {
+    const errors = Number(run?.artifactErrorCount ?? 0);
+    const checks = Number(run?.artifactChecks ?? 0);
+    const mismatch = `${errors} mismatch${errors === 1 ? '' : 'es'}`;
+    return `Aborted — Artifact readback ${mismatch}${checks > 0 ? ` of ${checks} check${checks === 1 ? '' : 's'}` : ''}`;
+  }
+  if (reason === 'workload-error') return 'Aborted — Stress workload error';
+  return 'Aborted';
+}
+
 function stressVramText(bytes: number | null | undefined): string {
   return Number.isFinite(bytes) ? (Number(bytes) / 1e9).toFixed(1) : '—';
 }
@@ -1217,7 +1267,9 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
   const elapsed = run && Number.isFinite(startMs) ? Math.max(0, Math.floor((endMs - startMs) / 1000)) : 0;
   const remaining = Math.max(0, duration - elapsed);
   const whea = run?.whea;
-  const wheaCount = Number(whea?.errorCount ?? 0);
+  // NEW records during this run: the monitor total alone would fail every
+  // test on a machine with a pre-existing WHEA record.
+  const wheaCount = stabilityWheaDelta(run);
   const outcome = run?.outcome;
   const mappedOutcome = run
     ? stabilityDialogOutcome(outcome, run.sampleCount, run.thresholdBreaches ?? 0)
@@ -1241,11 +1293,7 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
   if (verdictNode) verdictNode.textContent = displayOutcome === 'ready' ? 'Ready'
     : displayOutcome === 'running' ? 'Running'
       : displayOutcome === 'passed' ? 'Passed'
-      : displayOutcome === 'aborted' ? (run?.abortReason === 'gpu-temperature'
-        ? `Aborted — GPU ${stressMetricText(run.abortDetails?.temperatureC)} °C`
-        : run?.abortReason === 'whea'
-          ? `Aborted — WHEA error (${stressMetricText(run.abortDetails?.wheaDelta ?? run.abortDetails?.wheaErrorCount)})`
-          : 'Aborted')
+      : displayOutcome === 'aborted' ? stabilityAbortVerdict(run)
       : displayOutcome === 'failed' ? 'Failed'
             : displayOutcome === 'cancelled' ? 'Cancelled by user'
               : displayOutcome === 'no-workload' ? 'No workload detected'
@@ -1253,9 +1301,15 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
   if (detailNode) {
     const detail = displayOutcome === 'ready' ? 'WHEA: not started'
       : displayOutcome === 'running' ? 'WHEA: monitoring'
-        : displayOutcome === 'failed' ? `WHEA reported ${wheaCount} error${wheaCount === 1 ? '' : 's'}`
+        : displayOutcome === 'failed' ? `WHEA reported ${wheaCount} new error${wheaCount === 1 ? '' : 's'} during the run`
           : displayOutcome === 'aborted' || displayOutcome === 'cancelled' ? ''
-            : displayOutcome === 'passed' ? (whea?.available ? 'WHEA: no errors found' : `WHEA: ${whea?.error ?? 'check unavailable'}`)
+            : displayOutcome === 'passed' ? (whea?.available
+              // Producers count WHEA since the run started; only a reported
+              // baseline may label a count "pre-existing".
+              ? (Number(whea?.baselineErrorCount ?? 0) > 0
+                ? `WHEA: no new errors (${Number(whea?.errorCount ?? 0)} pre-existing)`
+                : 'WHEA: no errors during the run')
+              : `WHEA: ${whea?.error ?? 'check unavailable'}`)
               : displayOutcome === 'warning' ? run?.reason ?? 'Stability checks reported an issue'
                 : run?.reason ?? (displayOutcome === 'no-workload' ? 'No GPU workload was detected' : 'Stability test unavailable');
     const thresholdDetail = stabilityThresholdText(run?.thresholds);
@@ -1462,9 +1516,91 @@ function renderStabilityLabPanel(state: AppState, ctx: PageContext): HTMLElement
   return root;
 }
 
+function sessionGameName(catalogPath: string): string {
+  const trimmed = typeof catalogPath === 'string' ? catalogPath.replace(/[\\/]+$/, '') : '';
+  const name = trimmed.split(/[\\/]/).pop();
+  return name && name.length > 0 ? name : 'Unknown game';
+}
+
+function renderLastSessionBody(session: GameSession | null): HTMLElement {
+  if (!session) {
+    return el('p', { class: 'card-note last-session-empty', text: 'No completed sessions yet. Play a catalogued game while telemetry is running.' });
+  }
+  const summary = formatSessionSummary(session);
+  const row = (label: string, value: string): HTMLElement => el('div', { class: 'last-session-row' }, [
+    el('span', { class: 'last-session-label', text: label }),
+    el('strong', { class: 'last-session-value', text: value }),
+  ]);
+  return el('div', { class: 'last-session-content' }, [
+    el('div', { class: 'last-session-head' }, [
+      el('strong', { class: 'last-session-game', text: sessionGameName(session.catalogPath) }),
+    ]),
+    el('div', { class: 'last-session-grid' }, [
+      row('Duration', summary.duration),
+      row('Frame rate', summary.fps),
+      ...(summary.low ? [row('1% low', summary.low)] : []),
+      row('GPU temp', summary.temperature),
+      row('Power', summary.power),
+      row('VRAM', summary.vram),
+    ]),
+    ...(session.catalogPath ? [el('a', { class: 'last-session-link', href: '#/profiles', text: 'View game' })] : []),
+  ]);
+}
+
+function renderLastSessionCard(): HTMLElement {
+  const body = el('div', { class: 'last-session-body' }, [
+    el('p', { class: 'card-note last-session-empty', text: 'Loading last session…' }),
+  ]);
+  const refresh = el('button', { class: 'btn btn-ghost btn-sm last-session-refresh', text: 'Refresh' });
+  const card = el('section', { class: 'card arc-surface-card last-session-card', dataset: { lastSession: 'true' } }, [
+    el('div', { class: 'telemetry-section-heading' }, [
+      el('div', {}, [
+        el('h2', { class: 'card-title', text: 'Last session' }),
+        el('p', { class: 'card-note', text: 'Your most recent completed game session.' }),
+      ]),
+      refresh,
+    ]),
+    body,
+  ]);
+  const load = async (): Promise<void> => {
+    refresh.disabled = true;
+    let sessions: GameSession[] = [];
+    let failed = false;
+    try {
+      const result = await api.gameSessionList();
+      sessions = Array.isArray(result) ? result : [];
+    } catch {
+      failed = true;
+    }
+    if (!card.isConnected) return;
+    refresh.disabled = false;
+    body.replaceChildren(failed
+      ? el('p', { class: 'card-note last-session-empty', text: 'Session history is unavailable on this host.' })
+      : renderLastSessionBody(newestSession(sessions)));
+  };
+  refresh.addEventListener('click', () => void load());
+  void load();
+  if (lastSessionTimer !== null) window.clearInterval(lastSessionTimer);
+  lastSessionTimer = window.setInterval(() => {
+    if (!card.isConnected) {
+      if (lastSessionTimer !== null) {
+        window.clearInterval(lastSessionTimer);
+        lastSessionTimer = null;
+      }
+      return;
+    }
+    void load();
+  }, 30_000);
+  return card;
+}
+
 function renderMonitoringView(container: HTMLElement, ctx: PageContext): void {
   const m = mon;
   if (!m) return;
+  if (lastSessionTimer !== null) {
+    window.clearInterval(lastSessionTimer);
+    lastSessionTimer = null;
+  }
   clearMonitoringGraphBindings();
   clear(container);
   const s = ctx.store.get();
@@ -1526,7 +1662,7 @@ function renderMonitoringView(container: HTMLElement, ctx: PageContext): void {
   // instead of at the top of the strip (see .monitoring-workspace grid rows).
   const workspace = el('div', { class: 'monitoring-workspace' }, [
     monitoringSummary,
-    el('main', { class: 'monitoring-metrics-column' }, [renderStabilityLabPanel(s, ctx), readout]),
+    el('main', { class: 'monitoring-metrics-column' }, [renderStabilityLabPanel(s, ctx), renderLastSessionCard(), readout]),
     renderTrackingPanel(s),
   ]);
   container.append(workspace);
