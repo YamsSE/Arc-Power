@@ -30,19 +30,54 @@ export function createIntelDriverCheckLoader(
 ): () => Promise<IntelDriverUpdateCheck | null> {
   let request: Promise<IntelDriverUpdateCheck | null> | null = null;
   let expiresAt = 0;
+  let pending = false;
   return () => {
     const currentTime = now();
-    if (request && currentTime < expiresAt) return request;
+    if (request && (pending || currentTime < expiresAt)) return request;
     const next = Promise.resolve().then(check).catch(() => null);
     request = next;
+    pending = true;
     expiresAt = currentTime + retryMs;
     void next.then((result) => {
       if (request !== next) return;
+      pending = false;
       const complete = result?.arc !== null && result?.arc !== undefined
         && result?.pro !== null && result?.pro !== undefined;
       expiresAt = now() + (complete ? cacheMs : retryMs);
     });
     return next;
+  };
+}
+
+/** Retry an unavailable notice a limited number of times while its owner is current. */
+export function watchIntelDriverCheck(
+  load: () => Promise<IntelDriverUpdateCheck | null>,
+  kind: IntelDriverKind,
+  isCurrent: () => boolean,
+  onResult: (check: IntelDriverUpdateCheck) => void,
+  { schedule = (fn: () => void, delay: number) => window.setTimeout(fn, delay),
+    cancel = (id: number) => window.clearTimeout(id) } = {},
+): () => void {
+  let stopped = false;
+  let timer: number | null = null;
+  let attempts = 0;
+  const run = async () => {
+    if (stopped || !isCurrent()) return;
+    attempts++;
+    const check = await Promise.resolve().then(() => stopped || !isCurrent() ? null : load()).catch(() => null);
+    if (stopped || !isCurrent()) return;
+    if (check?.[kind]) {
+      onResult(check);
+    } else if (attempts < 3) {
+      timer = schedule(() => { timer = null; void run(); }, DRIVER_CHECK_RETRY_MS);
+    }
+  };
+  // The card is attached later in the same render call.
+  void Promise.resolve().then(run);
+  return () => {
+    stopped = true;
+    if (timer !== null) cancel(timer);
+    timer = null;
   };
 }
 
