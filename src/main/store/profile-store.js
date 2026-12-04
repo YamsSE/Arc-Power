@@ -7,8 +7,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import { migrateStoreData, SCHEMA_VERSION } from './migrations.js';
 import { TELEMETRY_POLL_MS_DEFAULT } from '../telemetry/constants.js';
+import { isValidProfileId } from './profile-identity.js';
 
 // 1.0.1 Themes: the canonical theme ids - the persisted-truth owner of the
 // list. The renderer mirror lives in src/renderer/pure/theme.ts and the
@@ -224,7 +226,7 @@ function normalizeActiveProfileIds(v) {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
   const out = {};
   for (const [deviceKey, profileId] of Object.entries(v)) {
-    if (normalizeProfileGpuKey(deviceKey) && typeof profileId === 'string' && profileId.length > 0 && profileId.length <= 256) {
+    if (normalizeProfileGpuKey(deviceKey) && isValidProfileId(profileId)) {
       out[deviceKey] = profileId;
     }
   }
@@ -269,7 +271,7 @@ export function activeProfileEntries(settings, profiles) {
     seenKeys.add(effectiveKey);
     out.push({ profileId, deviceKey: effectiveKey, profile });
   }
-  const legacyId = typeof settings?.activeProfileId === 'string' ? settings.activeProfileId : null;
+  const legacyId = isValidProfileId(settings?.activeProfileId) ? settings.activeProfileId : null;
   const legacy = legacyId ? byId.get(legacyId) : null;
   if (legacy && !seen.has(legacy.id)) {
     const profileKey = normalizeProfileGpuKey(legacy.deviceKey);
@@ -455,6 +457,50 @@ export class ProfileStore {
     if (idx >= 0) profiles[idx] = normalized;
     else profiles.push(normalized);
     await this.saveProfiles(profiles);
+  }
+
+  /**
+   * Update only a profile's tuning settings when the complete row opened by
+   * the editor is still current. This synchronous read/compare/write is one
+   * event-loop turn, so callers cannot race a delete or upsert between the
+   * stale check and the atomic file replacement.
+   */
+  async updateProfileSettingsIfUnchanged({ id, deviceKey, expectedProfile, settings }) {
+    const data = this._readMigrated(this.profilesPath, 'profiles');
+    const profiles = data === null ? [] : data.profiles;
+    if (!Array.isArray(profiles)) throw new Error('profiles.json is missing the "profiles" array');
+    const matches = profiles
+      .map((profile, index) => ({ profile, index }))
+      .filter(({ profile }) => profile?.id === id);
+    if (matches.length === 0) return { status: 'conflict', reason: 'not-found' };
+    if (matches.length !== 1) return { status: 'conflict', reason: 'ambiguous' };
+    const { profile: current, index } = matches[0];
+    if (current?.deviceKey !== deviceKey || expectedProfile?.deviceKey !== deviceKey) {
+      return { status: 'conflict', reason: 'owner-mismatch' };
+    }
+    if (!isDeepStrictEqual(current, expectedProfile)) return { status: 'conflict', reason: 'stale' };
+    if (current.settings !== undefined && current.settings !== null
+      && (typeof current.settings !== 'object' || Array.isArray(current.settings))) {
+      throw new Error('Saved profile settings are not an object and cannot be edited safely.');
+    }
+
+    const editableKeys = [
+      'powerLimitW', 'gpuVoltOffsetV', 'gpuFreqOffsetMhz', 'tempLimitC',
+      'vramFreqOffsetGts', 'vramVoltOffsetV', 'gpuLock', 'fanMode', 'fanCurve', 'fixedFanPct',
+    ];
+    const mergedSettings = current.settings && typeof current.settings === 'object' && !Array.isArray(current.settings)
+      ? { ...current.settings }
+      : {};
+    for (const key of editableKeys) delete mergedSettings[key];
+    for (const [key, value] of Object.entries(settings)) {
+      if (editableKeys.includes(key)) mergedSettings[key] = value;
+    }
+    if (isDeepStrictEqual(current.settings ?? {}, mergedSettings)) return { status: 'updated' };
+
+    const updatedProfiles = profiles.slice();
+    updatedProfiles[index] = { ...current, settings: mergedSettings };
+    this._writeAtomic(this.profilesPath, { schemaVersion: SCHEMA_VERSION, profiles: updatedProfiles });
+    return { status: 'updated' };
   }
 
   /**

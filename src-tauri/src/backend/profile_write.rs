@@ -8,13 +8,13 @@
 use super::{
     native_store::NativeStore,
     platform_context,
-    profile_store::{is_js_whitespace, js_trim},
+    profile_store::{is_js_whitespace, is_valid_profile_id, normalize_profile_name},
     services::native_json,
     wire::WireValue,
 };
 use serde_json::{json, Map, Value};
 
-const CONTROLS: [&str; 15] = [
+const CONTROLS: [&str; 16] = [
     "powerLimitW",
     "gpuVoltOffsetV",
     "gpuFreqOffsetMhz",
@@ -27,6 +27,7 @@ const CONTROLS: [&str; 15] = [
     "vfCurveProfileStock",
     "vfCurveBaseline",
     "vfCurveStockReference",
+    "vfCurveAutoTuned",
     "fanMode",
     "fanCurve",
     "fixedFanPct",
@@ -149,9 +150,9 @@ pub fn sanitize_settings(payload: &WireValue) -> Result<Value, String> {
                 return Err("vfCurveResetToDefault must be true".into());
             }
             out.insert(key.clone(), json!(true));
-        } else if key == "vfCurveProfileStock" {
+        } else if key == "vfCurveProfileStock" || key == "vfCurveAutoTuned" {
             if value != &WireValue::Bool(true) {
-                return Err("vfCurveProfileStock must be true".into());
+                return Err(format!("{key} must be true"));
             }
             out.insert(key.clone(), json!(true));
         } else if key == "vfCurve"
@@ -267,13 +268,14 @@ pub fn save_profile(
     if id.chars().any(is_js_whitespace) {
         return Err("profiles-save: id must not contain whitespace".into());
     }
+    if !is_valid_profile_id(id) {
+        return Err("profiles-save: id must not exceed 256 UTF-16 code units".into());
+    }
     let Some(WireValue::String(name)) = field(entries, "name") else {
         return Err("profiles-save: name must be a non-empty string".into());
     };
-    let name = js_trim(name);
-    if name.is_empty() {
-        return Err("profiles-save: name must be a non-empty string".into());
-    }
+    let name = normalize_profile_name(&json!(name))
+        .ok_or_else(|| "profiles-save: name must be a non-empty string".to_owned())?;
     let Some(WireValue::Bool(oc_on_boot)) = field(entries, "ocOnBoot") else {
         return Err("profiles-save: ocOnBoot must be a boolean".into());
     };
@@ -314,6 +316,112 @@ pub fn save_profile(
     let profiles = native_json(store, "load-profiles", json!([]))?;
     let settings = native_json(store, "load-settings", json!([]))?;
     Ok(json!({"profiles": profiles, "settings": settings}))
+}
+
+fn validate_profile_update_fan_tuple(settings: &Value, previous: Option<&Value>) -> Result<(), String> {
+    // The subsequent store mutation verifies the complete expected snapshot.
+    // Only an exactly unchanged fan group may retain an incompatible shape.
+    if previous.is_some_and(|old| old.is_object() &&
+        ["fanMode", "fanCurve", "fixedFanPct"].iter().all(|key| old.get(key) == settings.get(key))) {
+        return Ok(());
+    }
+    let has_curve = settings.get("fanCurve").is_some();
+    let has_fixed_speed = settings.get("fixedFanPct").is_some();
+    match settings.get("fanMode").and_then(Value::as_str) {
+        Some("auto") if has_curve || has_fixed_speed => {
+            Err("Auto fan mode cannot include a custom fan curve/table or fixed fan speed.".into())
+        }
+        Some("curve") if !has_curve => {
+            Err("Curve fan mode requires a custom fan curve/table.".into())
+        }
+        Some("curve") if has_fixed_speed => {
+            Err("Curve fan mode cannot include a fixed fan speed.".into())
+        }
+        Some("fixed") if !has_fixed_speed => {
+            Err("Fixed fan mode requires a fixed fan speed.".into())
+        }
+        Some("fixed") if has_curve => {
+            Err("Fixed fan mode cannot include a custom fan curve/table.".into())
+        }
+        None if has_curve && has_fixed_speed => {
+            Err("A fan curve/table and fixed fan speed cannot be combined without a matching mode.".into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Snapshot-checked, update-only profile settings mutation for the direct
+/// editor. Unlike `profiles-save`, this operation can never create a row.
+pub fn update_profile_settings(
+    store: &NativeStore,
+    args: &WireValue,
+) -> Result<Value, String> {
+    let WireValue::Array(items) = args else {
+        return Err("Expected argument array".into());
+    };
+    let request = items.first().unwrap_or(&WireValue::Undefined);
+    let WireValue::Object(entries) = request else {
+        return Err("profiles-update-settings: request must be an object".into());
+    };
+    let Some(WireValue::String(id)) = field(entries, "id") else {
+        return Err("profiles-update-settings: id must be a valid non-empty string".into());
+    };
+    if id.is_empty() || id.chars().any(is_js_whitespace) || !is_valid_profile_id(id) {
+        return Err("profiles-update-settings: id must be a valid non-empty string".into());
+    }
+    let Some(WireValue::String(device_key)) = field(entries, "deviceKey") else {
+        return Err("profiles-update-settings: deviceKey must be a non-empty string".into());
+    };
+    if device_key.trim().is_empty() {
+        return Err("profiles-update-settings: deviceKey must be a non-empty string".into());
+    }
+    let expected_wire = field(entries, "expectedProfile")
+        .ok_or("profiles-update-settings: expectedProfile must be the opened profile snapshot")?;
+    let expected = expected_wire.clone().into_json()
+        .map_err(|_| "profiles-update-settings: expectedProfile must be JSON")?;
+    if !expected.is_object() {
+        return Err("profiles-update-settings: expectedProfile must be the opened profile snapshot".into());
+    }
+    if expected.get("id").and_then(Value::as_str) != Some(id)
+        || expected.get("deviceKey").and_then(Value::as_str) != Some(device_key)
+    {
+        return Ok(json!({"status":"conflict","reason":"owner-mismatch"}));
+    }
+    // The profile editor cannot edit VF data. Ignore client-supplied VF keys;
+    // the store retains the actual row's exact data after snapshot comparison.
+    let vf_keys = ["vfCurve", "vfCurveResetToDefault", "vfCurveProfileStock", "vfCurveBaseline", "vfCurveStockReference"];
+    let settings_entries = match field(entries, "settings") {
+        Some(WireValue::Object(values)) => values,
+        _ => return Err("profiles-update-settings: settings must be an object".into()),
+    };
+    let filtered = WireValue::Object(settings_entries.iter()
+        .filter(|(key, _)| !vf_keys.contains(&key.as_str())).cloned().collect());
+    let settings = sanitize_settings(&filtered)?;
+    let previous = expected.get("settings");
+    let offsets = ["gpuVoltOffsetV", "gpuFreqOffsetMhz"];
+    let offsets_unchanged = offsets.iter().all(|key| settings.get(key) == previous.and_then(|p| p.get(key)));
+    if previous.and_then(|p| p.get("vfCurveProfileStock")).and_then(Value::as_bool) == Some(true)
+        && !offsets_unchanged
+        && offsets.iter().any(|key| settings.get(key).and_then(Value::as_f64).is_some_and(|n| n != 0.0))
+    {
+        return Err("vfCurveProfileStock cannot be combined with nonzero core offsets".into());
+    }
+    validate_profile_update_fan_tuple(&settings, previous)?;
+    let status = native_json(
+        store,
+        "update-profile-settings-if-unchanged",
+        json!([id, device_key, expected, settings]),
+    )?;
+    let status = status.as_str().ok_or("Invalid profile update status")?;
+    if status != "updated" {
+        if !["not-found", "stale", "owner-mismatch", "ambiguous"].contains(&status) {
+            return Err("Invalid profile update status".into());
+        }
+        return Ok(json!({"status":"conflict","reason":status}));
+    }
+    let profiles = native_json(store, "load-profiles", json!([]))?;
+    let settings = native_json(store, "load-settings", json!([]))?;
+    Ok(json!({"status":"updated","profiles":profiles,"settings":settings}))
 }
 
 fn active_map_without(settings: &Value, id: &str) -> Option<Value> {
@@ -545,6 +653,141 @@ mod tests {
                     case["name"].as_str().unwrap(),
                 ),
             }
+        }
+    }
+
+    #[test]
+    fn profile_save_uses_the_shared_utf16_id_limit_and_js_name_trim() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let id = "😀".repeat(128);
+        let saved = save_profile(&store, &fixture_args(&json!([{
+            "id":id,"name":"\u{0085}","settings":{},"ocOnBoot":false
+        }])), Some("2026-01-01T00:00:00.000Z")).unwrap();
+        assert_eq!(saved["profiles"][0]["name"], "\u{0085}");
+        assert!(save_profile(&store, &fixture_args(&json!([{
+            "id":"😀".repeat(129),"name":"Too long","settings":{},"ocOnBoot":false
+        }])), Some("2026-01-01T00:00:00.000Z")).is_err());
+    }
+
+    #[test]
+    fn profile_update_retains_hidden_vf_data_and_rejects_conflicting_offsets() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let original = json!({"id":"vf-hidden","name":"Hidden","deviceKey":"gpu-a","settings":{
+            "powerLimitW":180,"vfCurve":[{"voltageV":0.8,"freqMhz":1000,"metadata":{"keep":true}}],
+            "vfCurveBaseline":[{"legacy":true}],"vfCurveProfileStock":true
+        }});
+        call(&store, "save-profiles", json!([[original]])).unwrap();
+        let original = call(&store, "load-profiles", json!([])).unwrap()[0].clone();
+        let request = |expected: &Value, settings: Value| fixture_args(&json!([{
+            "id":"vf-hidden","deviceKey":"gpu-a","expectedProfile":expected,"settings":settings
+        }]));
+        let edited = json!({"powerLimitW":200,"vfCurve":[{"voltageV":1,"freqMhz":2000}]});
+        let result = update_profile_settings(&store, &request(&original, edited.clone())).unwrap();
+        assert_eq!(result["status"], "updated");
+        let updated = &result["profiles"][0];
+        assert_eq!(updated["settings"]["vfCurve"], original["settings"]["vfCurve"]);
+        assert_eq!(updated["settings"]["vfCurveBaseline"], original["settings"]["vfCurveBaseline"]);
+        assert_eq!(updated["settings"]["vfCurveProfileStock"], true);
+        assert_eq!(update_profile_settings(&store, &request(&original, edited)).unwrap()["reason"], "stale");
+        assert!(update_profile_settings(&store, &request(updated, json!({"powerLimitW":200,"gpuFreqOffsetMhz":10}))).is_err());
+    }
+
+    #[test]
+    fn profile_update_preserves_only_unchanged_legacy_incompatible_fan_groups() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let curve = json!([{"t":30,"speedPct":25},{"t":60,"speedPct":55}]);
+        let groups = [json!({"fanCurve":curve,"fixedFanPct":45}),
+            json!({"fanMode":"auto","fanCurve":curve}),
+            json!({"fanMode":"curve","fanCurve":curve,"fixedFanPct":45}),
+            json!({"fanMode":"fixed","fanCurve":curve,"fixedFanPct":45}),
+            json!({"fanMode":"curve"})];
+        let request = |expected: &Value, settings: &Value| fixture_args(&json!([{
+            "id":"legacy-fan","deviceKey":"gpu-a","expectedProfile":expected,"settings":settings
+        }]));
+        for group in groups {
+            let mut saved_settings = group.clone();
+            saved_settings["powerLimitW"] = json!(180);
+            saved_settings["hiddenExtension"] = json!({"keep":true});
+            let original = json!({"id":"legacy-fan","name":"Legacy","deviceKey":"gpu-a","settings":saved_settings});
+            call(&store, "save-profiles", json!([[original]])).unwrap();
+            let original = call(&store, "load-profiles", json!([])).unwrap()[0].clone();
+            let mut settings = group.clone();
+            settings["powerLimitW"] = json!(190);
+            let result = update_profile_settings(&store, &request(&original, &settings)).unwrap();
+            assert_eq!(result["status"], "updated", "{group}");
+            assert_eq!(result["profiles"][0]["settings"]["hiddenExtension"], json!({"keep":true}));
+            let mut modified = settings.clone();
+            modified["fixedFanPct"] = json!(46);
+            assert!(update_profile_settings(&store, &request(&result["profiles"][0], &modified)).is_err());
+            assert_eq!(update_profile_settings(&store, &request(&original, &settings)).unwrap()["status"], "conflict");
+            assert_eq!(call(&store, "load-profiles", json!([])).unwrap(), result["profiles"]);
+        }
+    }
+
+    #[test]
+    fn profile_update_rejects_mode_incompatible_fan_tuples_before_persisting() {
+        let temp = Temp::new();
+        let store = temp.store();
+        call(&store, "save-profile", json!([{
+            "id": "fan-profile",
+            "name": "Fan profile",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "deviceKey": "gpu-a",
+            "settings": {"powerLimitW": 180},
+        }])).unwrap();
+        let curve = json!([{"t":30,"speedPct":25},{"t":60,"speedPct":55}]);
+        let invalid_tuples = [
+            (json!({"fanMode":"auto","fanCurve":curve}), "Auto fan mode cannot include a custom fan curve/table or fixed fan speed."),
+            (json!({"fanMode":"auto","fixedFanPct":45}), "Auto fan mode cannot include a custom fan curve/table or fixed fan speed."),
+            (json!({"fanMode":"curve"}), "Curve fan mode requires a custom fan curve/table."),
+            (json!({"fanMode":"curve","fanCurve":curve,"fixedFanPct":45}), "Curve fan mode cannot include a fixed fan speed."),
+            (json!({"fanMode":"fixed"}), "Fixed fan mode requires a fixed fan speed."),
+            (json!({"fanMode":"fixed","fixedFanPct":45,"fanCurve":curve}), "Fixed fan mode cannot include a custom fan curve/table."),
+            (json!({"fanCurve":curve,"fixedFanPct":45}), "A fan curve/table and fixed fan speed cannot be combined without a matching mode."),
+        ];
+
+        for (settings, expected_error) in invalid_tuples {
+            let before = call(&store, "load-profiles", json!([])).unwrap();
+            let expected_profile = before[0].clone();
+            let args = fixture_args(&json!([{
+                "id": "fan-profile",
+                "deviceKey": "gpu-a",
+                "expectedProfile": expected_profile,
+                "settings": settings,
+            }]));
+            assert_eq!(
+                update_profile_settings(&store, &args).unwrap_err(),
+                expected_error,
+                "request settings: {settings}"
+            );
+            assert_eq!(
+                call(&store, "load-profiles", json!([])).unwrap(),
+                before,
+                "invalid fan tuple must not modify the stored profile"
+            );
+        }
+
+        let valid_tuples = [
+            json!({"fanMode":"auto"}),
+            json!({"fanMode":"curve","fanCurve":curve}),
+            json!({"fanMode":"fixed","fixedFanPct":45}),
+            json!({"fanCurve":curve}),
+            json!({"fixedFanPct":45}),
+        ];
+        for settings in valid_tuples {
+            let profiles = call(&store, "load-profiles", json!([])).unwrap();
+            let expected_profile = profiles[0].clone();
+            let args = fixture_args(&json!([{
+                "id": "fan-profile",
+                "deviceKey": "gpu-a",
+                "expectedProfile": expected_profile,
+                "settings": settings,
+            }]));
+            let result = update_profile_settings(&store, &args).unwrap();
+            assert_eq!(result["profiles"][0]["settings"], settings);
         }
     }
 

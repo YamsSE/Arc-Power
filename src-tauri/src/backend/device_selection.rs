@@ -263,6 +263,29 @@ fn ambiguous_indices(rows: &[Value]) -> HashSet<usize> {
     ambiguous_ref_indices(&refs)
 }
 
+/// The applied adapter must still be uniquely identified by its own canonical
+/// key, not merely by an alias or a colliding identity token.
+pub fn exact_canonical_target(rows: &[Value], id: u64, key: &str) -> bool {
+    if key.trim().is_empty() { return false; }
+    let matches: Vec<_> = rows.iter().enumerate().filter(|(_, row)| row.get("id").and_then(Value::as_u64) == Some(id)).collect();
+    if matches.len() != 1 { return false; }
+    let (index, row) = matches[0];
+    row.get("deviceKey").and_then(Value::as_str) == Some(key)
+        && !ambiguous_indices(rows).contains(&index)
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_activation_target_requires_unique_canonical_identity() {
+    let row = json!({"id":1,"deviceKey":"gpu-a","deviceKeys":["gpu-a","alias-a"]});
+    assert!(exact_canonical_target(&[row.clone()], 1, "gpu-a"));
+    assert!(!exact_canonical_target(&[row.clone()], 1, "alias-a"));
+    assert!(!exact_canonical_target(&[row.clone()], 2, "gpu-a"));
+    assert!(!exact_canonical_target(&[row.clone(), json!({"id":2,"deviceKey":"gpu-b","deviceKeys":["alias-a"]})], 1, "gpu-a"));
+    assert!(!exact_canonical_target(&[row.clone(), row], 1, "gpu-a"));
+    assert!(!exact_canonical_target(&[json!({"id":1,"deviceKey":"gpu-a","identityAmbiguous":true})], 1, "gpu-a"));
+}
+
 fn is_integrated_focus_device(device: &Value) -> bool {
     if device.get("integrated").and_then(Value::as_bool) == Some(true) { return true; }
     if device.get("synthetic").and_then(Value::as_bool) != Some(true)

@@ -447,23 +447,113 @@ export function isScalarDirtyVsApplied(control: string, value: number, state: De
   return driver === null || driver === undefined ? true : value !== driver;
 }
 
+export type ProfileVfActivationVerdict = 'exact' | 'normalized-small' | 'normalized-divergent' | 'refused-upward';
+
+export interface ProfileApplyVfEvidence {
+  verdict?: ProfileVfActivationVerdict | string | null;
+  deltas?: number[] | null;
+  effectiveFreqs?: number[] | null;
+}
+
+export interface ProfileApplyOutcome {
+  markActive: boolean;
+  toast: string | null;
+  tone: 'success' | 'warn' | 'error';
+}
+
+/** Effective curve/Δ plus the origin-specific revalidation instruction. */
+export function vfDivergenceMessage(
+  effectiveFreqs?: number[] | null,
+  deltas?: number[] | null,
+): string {
+  const parts: string[] = [];
+  if (deltas && deltas.length > 0) {
+    parts.push('Δ: ' + deltas.map((delta, index) => `#${index + 1} ${delta >= 0 ? '+' : ''}${delta} MHz`).join(', '));
+  }
+  if (effectiveFreqs && effectiveFreqs.length > 0) {
+    parts.push('Effective: ' + effectiveFreqs.join(' / ') + ' MHz');
+  }
+  parts.push('Re-run Auto Tuning at this voltage origin to validate the curve here.');
+  return parts.join('. ');
+}
+
+/** True when every supported tuning control already reads its stock default. */
+export function tuningStateIsStock(
+  state: unknown,
+  caps: { ranges?: Record<string, { default?: number | null }> } | null | undefined,
+): boolean {
+  if (!state || typeof state !== 'object') return false;
+  const record = state as Record<string, unknown>;
+  for (const [key, range] of Object.entries(caps?.ranges ?? {})) {
+    const live = record[key];
+    if (live === null || live === undefined || !range) continue;
+    if (typeof range.default !== 'number' || !Number.isFinite(range.default)) continue;
+    if (typeof live !== 'number' || !Number.isFinite(live)) return false;
+    if (Math.abs(live - range.default) > 1e-6) return false;
+  }
+  const lock = record.gpuLock as { voltageV?: number; freqMhz?: number } | null | undefined;
+  if (lock && (Math.abs(Number(lock.voltageV ?? 0)) > 1e-9 || Math.abs(Number(lock.freqMhz ?? 0)) > 1e-9)) return false;
+  const stock = record.vfCurveDefault as Array<{ freqMhz?: number }> | null | undefined;
+  const liveCurve = record.vfCurve as Array<{ freqMhz?: number }> | null | undefined;
+  if (Array.isArray(stock) && Array.isArray(liveCurve)) {
+    if (stock.length !== liveCurve.length) return false;
+    for (let index = 0; index < stock.length; index += 1) {
+      if (Number(stock[index]?.freqMhz) !== Number(liveCurve[index]?.freqMhz)) return false;
+    }
+  }
+  return true;
+}
+
 /**
- * Post-apply profile-load outcome (M2b step-5 NIT 2): the active-profile
- * mark and the "applied to the GPU" wording are gated on `result.ok` - a
- * partially-failed load (some controls errored, `ok === false`) must NOT
- * mark the profile active nor claim the GPU state; the per-control error
- * toasts already covered it. Returns no toast when nothing should be shown.
+ * Post-apply profile-load outcome. A divergent normalized VF curve or an
+ * upward point must not mark the profile active; the warning carries the
+ * per-point Δ and the re-run action. A small (≤ one step) normalization
+ * still commits with the existing normalized label.
  */
 export function profileApplyOutcome(
   result: { ok: boolean },
   name: string,
   changed: number,
-): { markActive: boolean; toast: string | null } {
-  if (result.ok !== true) return { markActive: false, toast: null };
+  driverNormalized = false,
+  vf?: ProfileApplyVfEvidence | null,
+): ProfileApplyOutcome {
+  const verdict = vf?.verdict ?? null;
+  if (verdict === 'normalized-divergent') {
+    return {
+      markActive: false,
+      tone: 'warn',
+      toast: vfDivergenceMessage(vf?.effectiveFreqs, vf?.deltas),
+    };
+  }
+  if (verdict === 'refused-upward') {
+    return {
+      markActive: false,
+      tone: 'error',
+      toast: 'The driver returned a point above the saved curve; the profile was not activated. Restore or re-run Auto Tuning.',
+    };
+  }
+  // An Auto Tuning curve that activated under the ±50 MHz adoption allowance
+  // is a valid activation; the drift is reported by the activation toast.
+  if (verdict === 'adopted-upward') {
+    return { markActive: true, tone: 'success', toast: null };
+  }
+  // O5 fail closed: any other verdict (including an unknown string) is NOT an
+  // activation verdict.
+  if (verdict !== null && verdict !== undefined && verdict !== 'exact' && verdict !== 'normalized-small') {
+    return {
+      markActive: false,
+      tone: 'error',
+      toast: 'The driver VF verdict "' + verdict + '" is not an activation verdict; the profile was not activated.',
+    };
+  }
+  if (result.ok !== true) return { markActive: false, tone: 'error', toast: null };
   return {
     markActive: true,
+    tone: 'success',
     toast: changed > 0
-      ? `"${name}" applied to the GPU.`
+      ? (driverNormalized
+        ? `"${name}" applied to the GPU (driver-normalized curve).`
+        : `"${name}" applied to the GPU.`)
       : `"${name}" matches the current GPU state - nothing changed.`,
   };
 }

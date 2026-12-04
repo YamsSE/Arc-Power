@@ -26,7 +26,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import fs from 'node:fs';
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { promisify, isDeepStrictEqual } from 'node:util';
 import { TelemetryService } from './telemetry/telemetry-service.js';
 import { lhmGpuUtilizationTargetIsUnique } from './telemetry/lhm-provider.js';
 import { collectHealth } from './health.js';
@@ -48,7 +48,7 @@ import { createMockSysinfo } from './sysinfo.js';
 import { createMockSysStats } from './sys-stats.js';
 import { amdComputeUnitsOf } from '../shared/amd-static-info.ts';
 import { normalizeArcSleepSettings } from './arc-sleep-policy.js';
-import { executeApply, withCapabilityFlags, createNullOldIgcl, ocModeRefusal, refusalPerControl, extendedUnavailableRefusal, extendedUnavailablePerControl, extendedRangesFor, tempCapabilityRefusal, tempCapabilityPerControl, isSysmanPrimaryPowerRequest, wcUnitControls, EXTENDED_UNAVAILABLE_MSG, OC_MODES, OC_MODE_ADVANCED, ALCHEMIST_NEGATIVE_VOLT_OFFSET_MIN_V } from './apply-routing.js';
+import { executeApply, withCapabilityFlags, createNullOldIgcl, ocModeRefusal, refusalPerControl, extendedUnavailableRefusal, extendedUnavailablePerControl, extendedRangesFor, tempCapabilityRefusal, tempCapabilityPerControl, isSysmanPrimaryPowerRequest, wcUnitControls, EXTENDED_UNAVAILABLE_MSG, OC_MODES, OC_MODE_ADVANCED, ALCHEMIST_NEGATIVE_VOLT_OFFSET_MIN_V, applyStateMayHaveChanged } from './apply-routing.js';
 import { isElevated as detectElevated } from './elevation.js';
 import { THEMES, OVERLAY_POSITIONS, OVERLAY_STAT_IDS, OVERLAY_STATS_DEFAULT, OVERLAY_POLL_MS_DEFAULT, OVERLAY_RENDERERS, normalizeMonitorLogMetrics, activeProfileEntries } from './store/profile-store.js';
 // M17c: the vendor-telemetry lane (non-Intel GPU readouts - NVML/ADL via
@@ -63,6 +63,7 @@ import { validateSafeGameCandidate } from './game-candidate.js';
 import { collisionSafeRecordingPath, normalizeRecordingSettings, recordingAbsolutePath, RECORDING_AUDIO_SOURCE_MODES, RECORDING_CAPTURE_COLOR_MODES, RECORDING_CAPTURE_TARGET_TYPES, RECORDING_FPS_MAX, RECORDING_FPS_MIN, RECORDING_MODES, RECORDING_RESOLUTIONS, safeVideoExtension, validateRecordingProcessNames } from './recording-pure.js';
 import { closeSafeRecordingFile, isOpaqueClipId, mediaClipUrl, mediaThumbnailUrl, openSafeRecordingFile, resolveSafeRecordingPath, unlinkSafeRecordingFile } from './recording-media.js';
 import { createProfileTransferEnvelope, planProfileTransferImport } from './profile-transfer.js';
+import { isValidProfileId, normalizeProfileName, MAX_PROFILE_ID_LENGTH } from './store/profile-identity.js';
 import { persistReplayClipMetadata, recordingSessionIdOf } from './recording-lifecycle.js';
 import { createStabilityLabService } from './stability-lab.js';
 import { StabilityStore } from './store/stability-store.js';
@@ -775,6 +776,31 @@ export function sanitizeSettings(payload) {
   return out;
 }
 
+function validateProfileUpdateFanTuple(settings, previous) {
+  // An editor may preserve an incompatible legacy group, but may not create
+  // or alter one. The store still compares the complete snapshot atomically.
+  if (previous && typeof previous === 'object' && !Array.isArray(previous)
+    && ['fanMode', 'fanCurve', 'fixedFanPct'].every((key) =>
+      Object.hasOwn(settings, key) === Object.hasOwn(previous, key)
+      && isDeepStrictEqual(settings[key], previous[key]))) return;
+  const hasCurve = Object.hasOwn(settings, 'fanCurve');
+  const hasFixedSpeed = Object.hasOwn(settings, 'fixedFanPct');
+  if (settings.fanMode === 'auto' && (hasCurve || hasFixedSpeed)) {
+    throw new Error('Auto fan mode cannot include a custom fan curve/table or fixed fan speed.');
+  }
+  if (settings.fanMode === 'curve') {
+    if (!hasCurve) throw new Error('Curve fan mode requires a custom fan curve/table.');
+    if (hasFixedSpeed) throw new Error('Curve fan mode cannot include a fixed fan speed.');
+  }
+  if (settings.fanMode === 'fixed') {
+    if (!hasFixedSpeed) throw new Error('Fixed fan mode requires a fixed fan speed.');
+    if (hasCurve) throw new Error('Fixed fan mode cannot include a custom fan curve/table.');
+  }
+  if (settings.fanMode === undefined && hasCurve && hasFixedSpeed) {
+    throw new Error('A fan curve/table and fixed fan speed cannot be combined without a matching mode.');
+  }
+}
+
 /**
  * Re-clamp scalar settings against the device capability ranges (snap to
  * the capability step). Non-scalar controls pass through - the backend
@@ -1040,6 +1066,70 @@ export async function seedOcMode(backend, store, { waitForIdentity, resolvePnpAl
 export function assertNoPayload(args, channel) {
   if (args.length > 0) {
     throw new Error(`${channel} takes no payload`);
+  }
+}
+
+function finiteSessionNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function finiteSessionCount(value) {
+  const number = finiteSessionNumber(value);
+  return number === null || number < 0 ? 0 : Math.floor(number);
+}
+
+function normalizeSessionMetric(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { count: 0, min: null, mean: null, max: null };
+  }
+  const count = finiteSessionCount(value.count);
+  if (count === 0) return { count: 0, min: null, mean: null, max: null };
+  return {
+    count,
+    min: finiteSessionNumber(value.min),
+    mean: finiteSessionNumber(value.mean),
+    max: finiteSessionNumber(value.max),
+  };
+}
+
+function normalizeSessionRow(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (typeof value.id !== 'string' || value.id.length === 0 || value.id.length > 128) return null;
+  if (typeof value.catalogPath !== 'string' || value.catalogPath.length === 0) return null;
+  const endMs = finiteSessionNumber(value.endMs);
+  const durationMs = finiteSessionNumber(value.durationMs);
+  if (endMs === null || endMs < 0 || durationMs === null || durationMs <= 0) return null;
+  return {
+    id: value.id,
+    catalogPath: value.catalogPath,
+    endMs,
+    durationMs,
+    fpsSampleCount: finiteSessionCount(value.fpsSampleCount),
+    sampledMeanFps: finiteSessionNumber(value.sampledMeanFps),
+    deviceKey: typeof value.deviceKey === 'string' ? value.deviceKey : null,
+    sampledMinFps: finiteSessionNumber(value.sampledMinFps),
+    sampledMaxFps: finiteSessionNumber(value.sampledMaxFps),
+    sampledLow1Pct: finiteSessionNumber(value.sampledLow1Pct),
+    gpuTempC: normalizeSessionMetric(value.gpuTempC),
+    powerW: normalizeSessionMetric(value.powerW),
+    gpuUtilPct: normalizeSessionMetric(value.gpuUtilPct),
+    vramPeakBytes: finiteSessionNumber(value.vramPeakBytes),
+    vramTotalBytes: finiteSessionNumber(value.vramTotalBytes),
+  };
+}
+
+// Read-only view of the native per-game session sidecar. A missing file,
+// corrupt JSON or an unexpected schema is an honest empty result; the
+// Electron fallback never writes this file.
+async function readGameSessions(dir) {
+  if (typeof dir !== 'string' || dir.length === 0) return [];
+  try {
+    const text = await fs.promises.readFile(path.join(dir, 'game-sessions.json'), 'utf8');
+    const document = JSON.parse(text.replace(/^\uFEFF/, ''));
+    if (!document || typeof document !== 'object' || document.schemaVersion !== 1 || !Array.isArray(document.sessions)) return [];
+    return document.sessions.map(normalizeSessionRow).filter(Boolean);
+  } catch {
+    return [];
   }
 }
 
@@ -2773,7 +2863,7 @@ export function createIpcHandlers({
       return normalized;
     };
     const first = await attempt(caps.waiverAccepted === true);
-    if (!hasWaiverNotSet(first.result)) {
+    if (!hasWaiverNotSet(first.result) || applyStateMayHaveChanged(first.result)) {
       return normalizeApply({ result: first.result, state: first.state, ...(first.extendedUnavailable === true ? { extendedUnavailable: true } : {}), ...(first.extendedUnavailablePartial === true ? { extendedUnavailablePartial: true } : {}) });
     }
     let persistedAccepted = false;
@@ -5224,7 +5314,7 @@ export function createIpcHandlers({
       // { profiles, settings } so the renderer can re-render from one
       // response. `settings` mirrors ProfileStore.loadSettings() (the
       // persisted ocOnBoot / activeProfileId - the startup-registration truth lives in
-      // startup-get). Payloads are validated before touching the store.
+          // startup-get). Payloads are validated before touching the store.
       'profiles-list': async (...args) => {
         assertNoPayload(args, 'profiles-list');
         return { profiles: await store.loadProfiles(), settings: await store.loadSettings() };
@@ -5242,6 +5332,7 @@ export function createIpcHandlers({
       },
 
       'profiles-import': async (payload) => {
+        return serializeGameProfileMutation(async () => {
         const existing = await store.loadProfiles();
         const currentSettings = await store.loadSettings();
         const devices = await backend.listDevices();
@@ -5249,14 +5340,22 @@ export function createIpcHandlers({
         const recordingSettings = recordingStore?.settings ? await recordingStore.settings() : null;
         try {
           await store.saveProfiles(plan.profiles);
-          await store.saveSettings({ ...plan.settings, deviceId: currentSettings.deviceId, deviceKey: currentSettings.deviceKey });
+          await store.saveSettings(
+            { ...plan.settings, deviceId: currentSettings.deviceId, deviceKey: currentSettings.deviceKey },
+            [currentSettings.activeProfileIds ?? {}, currentSettings.activeProfileId ?? null],
+          );
           if (recordingStore?.saveSettings && Object.keys(plan.envelope.recording).length > 0) await recordingStore.saveSettings({ ...recordingSettings, ...plan.envelope.recording });
         } catch (error) {
           // Profile/settings/recording are separate sidecars. Roll back every
           // write if a later sidecar rejects so a failed import is atomic from
           // the renderer's perspective.
           try { await store.saveProfiles(existing); } catch { /* best effort */ }
-          try { await store.saveSettings(currentSettings); } catch { /* best effort */ }
+          try {
+            // Use the import's intended map and scalar as the rollback
+            // baseline. A newer tray activation must remain a foreign change,
+            // not be mistaken for part of the import we are compensating.
+            await store.saveSettings(currentSettings, [plan.settings.activeProfileIds ?? {}, plan.settings.activeProfileId ?? null]);
+          } catch { /* best effort */ }
           if (recordingStore?.saveSettings && recordingSettings) {
             try { await recordingStore.saveSettings(recordingSettings); } catch { /* best effort */ }
           }
@@ -5271,6 +5370,7 @@ export function createIpcHandlers({
           identityWarnings: plan.identityWarnings,
           imported: plan.applied.length,
         };
+        });
       },
 
       'driver-monitor-status': async (...args) => {
@@ -5305,6 +5405,23 @@ export function createIpcHandlers({
         assertNoPayload(args, 'game-catalog-list');
         try { return await gameProfiles.loadCatalog(); }
         catch (err) { throw new Error(`game-catalog-list: ${err instanceof Error ? err.message : String(err)}`); }
+      },
+
+      'game-session-list': async (...args) => {
+        assertNoPayload(args, 'game-session-list');
+        const sessions = await readGameSessions(store?.dir);
+        return sessions.sort((left, right) => right.endMs - left.endMs
+          || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+      },
+
+      'game-session-latest': async (...args) => {
+        assertNoPayload(args, 'game-session-latest');
+        const latest = {};
+        for (const session of await readGameSessions(store?.dir)) {
+          const previous = latest[session.catalogPath];
+          if (!previous || session.endMs >= previous.endMs) latest[session.catalogPath] = session;
+        }
+        return latest;
       },
 
       'game-catalog-add': async (...args) => {
@@ -5768,6 +5885,7 @@ export function createIpcHandlers({
       },
 
       'profiles-save': async (profile) => {
+        return serializeGameProfileMutation(async () => {
         if (typeof profile !== 'object' || profile === null || Array.isArray(profile)) {
           throw new Error('profiles-save: profile must be an object');
         }
@@ -5776,10 +5894,14 @@ export function createIpcHandlers({
         }
         // M2b review F6: profile ids still share the startup-set intent -
         // whitespace would silently break the startup-get round trip.
-        if (!/^\S+$/.test(profile.id)) {
+        if (!/^\S+$/u.test(profile.id)) {
           throw new Error('profiles-save: id must not contain whitespace');
         }
-        if (typeof profile.name !== 'string' || profile.name.trim().length === 0) {
+        if (profile.id.length > MAX_PROFILE_ID_LENGTH || !isValidProfileId(profile.id)) {
+          throw new Error(`profiles-save: id must not exceed ${MAX_PROFILE_ID_LENGTH} UTF-16 code units`);
+        }
+        const name = normalizeProfileName(profile.name);
+        if (name === null) {
           throw new Error('profiles-save: name must be a non-empty string');
         }
         if (typeof profile.ocOnBoot !== 'boolean') {
@@ -5789,7 +5911,7 @@ export function createIpcHandlers({
         const existing = (await store.loadProfiles()).find((p) => p.id === profile.id);
         await store.saveProfile({
           id: profile.id,
-          name: profile.name.trim(),
+          name,
           createdAt: existing?.createdAt ?? (typeof profile.createdAt === 'string' ? profile.createdAt : new Date().toISOString()),
           settings,
           ocOnBoot: profile.ocOnBoot,
@@ -5797,7 +5919,59 @@ export function createIpcHandlers({
           ...(profile.deviceName !== undefined ? { deviceName: profile.deviceName } : {}),
         });
         return { profiles: await store.loadProfiles(), settings: await store.loadSettings() };
+        });
       },
+
+      // Update-only, snapshot-checked mutation for the direct tuning editor.
+      // The store performs the compare and update in one critical operation;
+      // this handler never loads/applies hardware settings or changes mappings.
+      'profiles-update-settings': async (request) => serializeGameProfileMutation(async () => {
+        if (typeof request !== 'object' || request === null || Array.isArray(request)) {
+          throw new Error('profiles-update-settings: request must be an object');
+        }
+        if (typeof request.id !== 'string' || request.id.length === 0 || !isValidProfileId(request.id)) {
+          throw new Error('profiles-update-settings: id must be a valid non-empty string');
+        }
+        if (typeof request.deviceKey !== 'string' || request.deviceKey.trim().length === 0) {
+          throw new Error('profiles-update-settings: deviceKey must be a non-empty string');
+        }
+        if (typeof request.expectedProfile !== 'object' || request.expectedProfile === null || Array.isArray(request.expectedProfile)) {
+          throw new Error('profiles-update-settings: expectedProfile must be the opened profile snapshot');
+        }
+        if (request.expectedProfile.id !== request.id
+          || request.expectedProfile.deviceKey !== request.deviceKey) {
+          return { status: 'conflict', reason: 'owner-mismatch' };
+        }
+        // VF data is hidden in this editor. Never accept it from the client:
+        // the store retains the current row's exact values after its stale check.
+        const vfKeys = ['vfCurve', 'vfCurveResetToDefault', 'vfCurveProfileStock', 'vfCurveBaseline', 'vfCurveStockReference'];
+        const rawSettings = request.settings;
+        if (!rawSettings || typeof rawSettings !== 'object' || Array.isArray(rawSettings)) {
+          throw new Error('apply-settings payload must be a plain object');
+        }
+        const settings = sanitizeSettings(Object.fromEntries(Object.entries(rawSettings).filter(([key]) => !vfKeys.includes(key))));
+        const previous = request.expectedProfile.settings ?? {};
+        const stockKeys = ['gpuVoltOffsetV', 'gpuFreqOffsetMhz'];
+        const offsetsUnchanged = stockKeys.every((key) => Object.hasOwn(settings, key) === Object.hasOwn(previous, key)
+          && isDeepStrictEqual(settings[key], previous[key]));
+        if (previous.vfCurveProfileStock === true && !offsetsUnchanged
+          && stockKeys.some((key) => typeof settings[key] === 'number' && settings[key] !== 0)) {
+          throw new Error('vfCurveProfileStock cannot be combined with nonzero core offsets');
+        }
+        validateProfileUpdateFanTuple(settings, previous);
+        const updated = await store.updateProfileSettingsIfUnchanged({
+          id: request.id,
+          deviceKey: request.deviceKey,
+          expectedProfile: request.expectedProfile,
+          settings,
+        });
+        if (updated.status !== 'updated') return updated;
+        return {
+          status: 'updated',
+          profiles: await store.loadProfiles(),
+          settings: await store.loadSettings(),
+        };
+      }),
 
       'profiles-delete': async (id) => {
         if (typeof id !== 'string' || id.length === 0) {
@@ -5814,7 +5988,7 @@ export function createIpcHandlers({
               ...settings,
               activeProfileIds: activeMap ?? {},
               activeProfileId: settings.activeProfileId === id ? null : settings.activeProfileId,
-            });
+            }, [settings.activeProfileIds ?? {}, settings.activeProfileId ?? null]);
           }
           const remaining = await store.loadProfiles();
           // The optional sidecar is best-effort cleanup.  A corrupt/future
@@ -5825,6 +5999,7 @@ export function createIpcHandlers({
       },
 
       'profiles-rename': async (id, name) => {
+        return serializeGameProfileMutation(async () => {
         if (typeof id !== 'string' || id.length === 0) {
           throw new Error('profiles-rename: id must be a non-empty string');
         }
@@ -5836,6 +6011,7 @@ export function createIpcHandlers({
         if (!profile) throw new Error(`profiles-rename: profile '${id}' not found`);
         await store.saveProfile({ ...profile, name: name.trim() });
         return { profiles: await store.loadProfiles(), settings: await store.loadSettings() };
+        });
       },
 
       // Persisted-settings patch (activeProfileId / ocOnBoot + M4-D the
@@ -6131,9 +6307,11 @@ export function createIpcHandlers({
           // reach their runtime reactions even if task registration fails.
         }
         if (patch.arcSleep !== undefined && typeof store.saveSettingsWithArcSleep === 'function') {
-          await store.saveSettingsWithArcSleep(next, next.arcSleep);
+          await store.saveSettingsWithArcSleep(next, next.arcSleep, [
+            cur.activeProfileIds ?? {}, cur.activeProfileId ?? null,
+          ]);
         } else {
-          await store.saveSettings(next);
+          await store.saveSettings(next, [cur.activeProfileIds ?? {}, cur.activeProfileId ?? null]);
         }
         if (patch.postprocessScaleHotkey !== undefined
           && next.postprocessScaleHotkey !== cur.postprocessScaleHotkey) {
