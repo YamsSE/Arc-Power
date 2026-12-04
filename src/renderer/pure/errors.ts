@@ -3,6 +3,14 @@
 
 import type { OcErrorCode } from '../types.ts';
 
+/** Only retry a waiver refusal when no control reports an uncertain write. */
+export function shouldRetryWaiverApply(result: import('../types.ts').ApplyResult, retryCount: number): boolean {
+  const controls = Object.values(result.perControl);
+  return !result.ok && retryCount === 0 && result.stateMayHaveChanged !== true
+    && !controls.some((control) => control?.stateMayHaveChanged === true)
+    && controls.some((control) => control?.errorCode === 'waiver-not-set');
+}
+
 export const CONTROL_LABELS: Record<string, string> = {
   powerLimitW: 'Power limit',
   gpuVoltOffsetV: 'Voltage offset',
@@ -81,4 +89,18 @@ export function errorMessage(errorCode: OcErrorCode | undefined, control?: strin
 export function applyFailureText(per: import('../types.ts').PerControlResult | null | undefined, control?: string): string {
   if (typeof per?.message === 'string' && per.message.length > 0) return per.message;
   return errorMessage(per?.errorCode, control);
+}
+
+/** Prefer a possibly changed voltage state over a simultaneous clock refusal. */
+export function offsetResetFailureText(
+  frequency: import('../types.ts').PerControlResult | undefined,
+  voltage: import('../types.ts').PerControlResult | undefined,
+): string {
+  const voltageUncertain = voltage?.ok === false && voltage.stateMayHaveChanged === true;
+  const failing = voltageUncertain ? voltage : frequency?.ok === false ? frequency : voltage?.ok === false
+    ? voltage : { ok: false, errorCode: 'locked-mode' as const };
+  const control = voltageUncertain || failing === voltage ? 'gpuVoltOffsetV' : 'gpuFreqOffsetMhz';
+  const message = applyFailureText(failing, control);
+  return failing.stateMayHaveChanged === true && !/state may have changed.*refresh/i.test(message)
+    ? `${message} Driver state may have changed; refresh before another apply.` : message;
 }
