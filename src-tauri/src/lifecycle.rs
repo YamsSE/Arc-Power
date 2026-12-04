@@ -28,6 +28,13 @@ pub fn validate_launch_args(args: &[String]) -> Result<(), String> {
 
 /// Explicit mock-only instrumentation. Elevated WebView2 ignores the usual
 /// diagnostic environment variables, so pass this bounded option via its API.
+/// Debug-build-only WebView2 debug port for developer hardware runs. The
+/// shipped product never reads it; release builds ignore the variable.
+pub fn debug_port() -> Option<u16> {
+    if !cfg!(debug_assertions) { return None; }
+    std::env::var("ARC_POWER_DEBUG_PORT").ok()?.parse::<u16>().ok().filter(|port| *port >= 1024)
+}
+
 pub fn ui_test_port(args: &[String]) -> Result<Option<u16>, String> {
     let values: Vec<_> = args.iter().filter_map(|arg| arg.strip_prefix("--ui-test-port=")).collect();
     if values.is_empty() { return Ok(None); }

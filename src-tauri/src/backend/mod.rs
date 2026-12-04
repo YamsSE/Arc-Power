@@ -2,9 +2,13 @@ pub mod services;
 pub mod advanced_overlay;
 pub mod apply_lock;
 pub mod apply_transaction;
+pub mod session_provenance;
+pub mod serial_apply;
+pub mod stability_sysman;
 pub mod clipboard;
 pub mod capture_targets;
 pub mod diagnostics;
+pub mod boot_diagnostics;
 pub mod dialogs;
 pub mod credentials;
 pub mod gpu_devices;
@@ -83,12 +87,20 @@ pub mod recording_contract;
 pub mod gpu_units;
 pub mod game_candidate;
 pub mod game_scan;
+pub(crate) mod game_session_tracker;
+pub mod game_session_store;
+pub mod game_session_hub;
 pub mod game_profile_apply;
 pub mod game_profile_capabilities;
 pub mod game_settings;
 pub mod collation;
 pub mod overlay_layout;
 pub mod overlay_layout_channels;
+// Auto-OC planning layer: pure and fixture-tested; the live sweep is
+// hard-gated off until the hardware approval run in docs/auto-oc-b-series.md.
+#[allow(dead_code)]
+pub mod auto_oc;
+pub mod auto_oc_journal;
 pub mod recording_wire;
 pub mod recording_paths;
 pub mod recording_playback;

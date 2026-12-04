@@ -230,6 +230,19 @@ export function buildNativePortable(options, { runBuilder = spawnSync } = {}) {
     { cwd: projectRoot, stdio: 'inherit', windowsHide: true });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`Tauri wrapper archive failed with exit ${result.status}`);
+  // One index for the dist root so a newer build is never confused with a
+  // stale sibling folder.
+  const packageVersion = JSON.parse(readFileSync(path.join(projectRoot, 'package.json'), 'utf8')).version;
+  const latest = {
+    version: packageVersion,
+    builtAt: new Date().toISOString(),
+    folder: path.basename(output),
+    portable: { file: 'Arc-Power_Portable.exe', sha256: provenance.portableSha256 },
+    installer: withInstaller ? { file: 'Arc-Power_Installer.exe', sha256: provenance.installerSha256 } : null,
+    archive: existsSync(archive) ? 'Arc-Power_Tauri.zip' : null,
+    note: 'Supersedes every other folder in this directory. Build a new version here instead of guessing.',
+  };
+  writeFileSync(path.join(path.dirname(output), 'latest.json'), JSON.stringify(latest, null, 2) + '\n');
   return portable;
 }
 
@@ -350,7 +363,7 @@ function newestMtimeMs(root) {
 /// sources. The 1.3.4 settings fix was once absent from the staged bundle
 /// even though the version string was correct; this gate makes that loud.
 export function assertFrontendFresh() {
-  const bundle = path.join(projectRoot, 'tauri-dist/renderer/out/tauri-main.js');
+  const bundle = path.join(projectRoot, 'tauri-dist/frontend/renderer/out/tauri-main.js');
   if (!existsSync(bundle)) throw new Error('Renderer bundle is missing; run node scripts/build-tauri-frontend.mjs');
   const source = Math.max(
     newestMtimeMs(path.join(projectRoot, 'src/renderer')),

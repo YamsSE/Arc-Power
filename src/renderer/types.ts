@@ -44,6 +44,12 @@ export interface Settings {
    *  runtime control routing. */
   vfCurveProfileStock?: boolean;
   vfCurveBaseline?: Array<{ voltageV: number; freqMhz: number }>;
+  /** Direct-apply only: the SEARCH admission (accept a shape-valid upward
+   *  re-solve within the adoption allowance). Never valid on a saved profile. */
+  vfCurveSearchAdmission?: boolean;
+  /** Marks a curve produced by Auto Tuning so apply/activation use the
+   *  same ±50 MHz adoption allowance as the tuner writes. */
+  vfCurveAutoTuned?: boolean;
   vfCurveStockReference?: Array<{ voltageV: number; freqMhz: number }>;
   fanMode?: FanMode;
   fanCurve?: Array<{ t: number; speedPct: number }>;
@@ -177,6 +183,8 @@ export interface Capabilities {
 export interface PerControlResult {
   ok: boolean;
   errorCode?: OcErrorCode;
+  /** A setter may have changed driver state; do not automatically repeat the apply. */
+  stateMayHaveChanged?: boolean;
   /** Composed failure text (F3 instant apply: refusals get the actionable
    *  message here; hard errors are mapped via pure/errors.ts errorMessage). */
   message?: string;
@@ -191,6 +199,12 @@ export interface PerControlResult {
   alreadyActive?: boolean;
   /** The authoritative live VF points reported after a verified apply. */
   readBackCurve?: Array<{ voltageV: number; freqMhz: number }>;
+  /** Native VF profile activation verdict for this apply. */
+  activationVerdict?: 'exact' | 'normalized-small' | 'adopted-upward' | 'normalized-divergent' | 'refused-upward';
+  /** Per-point read-back minus requested frequency (MHz). */
+  frequencyDeltas?: number[];
+  /** Largest absolute frequency divergence from the requested curve (MHz). */
+  maxFrequencyDeltaMhz?: number;
   /** F3: the driver returned SUCCESS but the read-back did not change (silent no-op - must NOT be reported as applied). */
   silentNoop?: boolean;
   /** The driver saved the requested GPU scaler preference while the active
@@ -214,6 +228,7 @@ export interface PerControlResult {
 export interface ApplyResult {
   ok: boolean;
   perControl: Record<string, PerControlResult>;
+  stateMayHaveChanged?: boolean;
   /** M17g: the PL2 note - the apply's burst-domain verdict riding the
    *  envelope next to perControl. Emitted (non-null) on EVERY W-unit
    *  powerLimitW apply in BOTH modes:
@@ -617,7 +632,7 @@ export interface TelemetrySample {
 }
 
 export type StabilityOutcome = 'completed' | 'passed' | 'warning' | 'no-workload' | 'unavailable' | 'cancelled' | 'aborted' | 'failed';
-export type StabilityRunState = 'running' | 'completed';
+export type StabilityRunState = 'running' | 'completed' | 'aborted';
 export interface StabilityThreshold {
   metric: string;
   value: number;
@@ -647,9 +662,18 @@ export interface StabilityWheaStatus {
   available: boolean;
   checked: boolean;
   errorCount: number;
+  /** The monitor's lifetime total when the run started; a delta of zero means
+   *  every recorded WHEA event predates this run. */
+  baselineErrorCount?: number | null;
   error: string | null;
   lastCheckedAt: number | null;
 }
+export interface StabilityRenderFault {
+  kind: string;
+  at: number | null;
+  runId: string | null;
+}
+
 export interface StabilityRunStatus {
   runId: string;
   state: StabilityRunState;
@@ -671,6 +695,21 @@ export interface StabilityRunStatus {
   workloadError?: string | null;
   workloadThreadFinished?: boolean;
   workloadAdapterLuid?: string | null;
+  tdrCount?: number;
+  artifactErrorCount?: number;
+  artifactChecks?: number;
+  /** Read-only fault lanes; an unavailable lane is "not verified", never a pass. */
+  sysman?: {
+    available?: boolean | null;
+    checked?: boolean | null;
+    bdf?: string | null;
+    reset?: number | null;
+    repaired?: boolean | null;
+    requiresReset?: boolean | null;
+    error?: string | null;
+  } | null;
+  driverFaultCount?: number | null;
+  displayFaults?: Array<{ id: number; recordId: number; time: string; message: string }> | null;
   telemetryStatus?: 'starting' | 'running' | 'unavailable';
   telemetryReason?: string | null;
   vramTargetBytes?: number | null;
@@ -681,7 +720,15 @@ export interface StabilityRunStatus {
     temperatureC?: number | null;
     wheaErrorCount?: number;
     wheaDelta?: number;
+    /** WebView2 process-failure evidence attached by the host. */
+    source?: string | null;
+    kind?: string | null;
+    at?: number | null;
+    runId?: string | null;
+    renderFaults?: StabilityRenderFault[] | null;
   } | null;
+  /** WebView2 process failures recorded while this run was active. */
+  renderFaults?: StabilityRenderFault[] | null;
   thresholdBreaches?: number;
   thresholds?: StabilityThreshold[];
   thresholdLimits?: { powerW?: number; currentTempC?: number };
@@ -718,15 +765,49 @@ export interface StabilityReport {
   thresholdFallbacks?: string[];
   driverErrorCount?: number;
   wheaErrorCount?: number;
+  /** NEW WHEA records during the run (wheaErrorCount minus any baseline). */
+  wheaDelta?: number;
+  /** The run's abort reason ('gpu-temperature' | 'whea' | 'tdr' |
+   *  'artifact-error' | 'workload-error'), when it aborted. */
+  abortReason?: string | null;
+  tdrCount?: number;
+  artifactErrorCount?: number;
+  artifactChecks?: number;
+  /** WebView2 process failures recorded while this run was active. */
+  renderFaults?: StabilityRenderFault[] | null;
+  /** Effective probe coverage for the session (completed readbacks only). */
+  probeCoverage?: { checks?: number; checksPerSec?: number; windowSec?: number } | null;
+  workloadThreadFinished?: boolean;
 }
 
+export interface AutoOcGate {
+  enabled: boolean;
+  build: 'dev' | 'release' | 'mock';
+  elevated: boolean;
+  reason: string;
+  /** The staged sweep scope: power limit + scalar voltage + core offset + VF curve. */
+  scope: 'staged-pl-voltage-core+vf-curve';
+  /** Preview-only package: the card and no-write preview are visible. */
+  preview: boolean;
+}
+export interface OverlayLayoutRow {
+  id: string;
+  stats: string[];
+  align: 'left' | 'center' | 'right';
+  gap: number;
+  offset: { x: number; y: number };
+}
 export interface OverlayLayout {
   id: string;
   name: string;
+  /** 2 = row-based layout; older files are migrated on load. */
+  layoutVersion: number;
   position: OverlayPosition;
   scale: number;
   theme: 'classic' | 'arc';
+  /** The flat mirror of rows[].stats (kept for RTSS/advanced/size). */
   stats: string[];
+  rows: OverlayLayoutRow[];
   deviceKeys: string[] | null;
   background: { enabled: boolean; color: string; opacity: number };
   advancedPosition: 'left' | 'right';
@@ -748,7 +829,22 @@ export interface Profile {
   deviceKey?: string | null;
   /** Human-readable adapter label captured when the profile was saved. */
   deviceName?: string | null;
+  /** Forward-compatible profile metadata remains opaque to the editor. */
+  [extension: string]: unknown;
 }
+
+export interface ProfileSettingsUpdateRequest {
+  id: string;
+  deviceKey: string;
+  /** Exact profile row returned when the editor opened; all fields participate in conflict detection. */
+  expectedProfile: Profile;
+  /** Complete set of supported tuning controls; omitted controls are explicitly unset. */
+  settings: Settings;
+}
+
+export type ProfileSettingsUpdateResult =
+  | { status: 'updated'; profiles: Profile[]; settings: ProfileSettingsState }
+  | { status: 'conflict'; reason: 'not-found' | 'stale' | 'owner-mismatch' | 'ambiguous' };
 
 /** M5: the 4 overlay corners (mirrors profile-store.js + pure/overlay.ts). */
 export type OverlayPosition = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
@@ -1247,6 +1343,9 @@ export interface GameAssociation {
 
 export interface GameProfilesEnvelope { associations: GameAssociation[]; }
 export interface GameCatalogEnvelope { catalog: GameCatalogEntry[]; settings: GameSettingsRecord[]; }
+
+/** Phase 3B: per-game completed-session summaries (native sidecar rows). */
+export type { GameSession, GameSessionMetric } from './pure/game-session.ts';
 
 /** A capability/value pair used for Display rows that may be exposed by one
  * driver family but not another. `controllable` is never inferred from a
