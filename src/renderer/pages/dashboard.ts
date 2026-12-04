@@ -21,7 +21,7 @@ import { dashboardGpuOrder, gpuSectionLabel } from '../pure/dashboard.ts';
 import { amdComputeUnitsForDashboardDevice } from '../pure/dashboard-vendor-info.ts';
 import { dashboardGpuDisplayName, dashboardRetailAssetPath } from '../pure/dashboard-retail-assets.ts';
 import { gpuDisplayName } from '../pure/gpu-display-name.ts';
-import { createIntelDriverCheckLoader, intelDriverKind, newerIntelRelease, type IntelDriverKind, type IntelDriverUpdateCheck } from '../pure/intel-driver-updates.ts';
+import { createIntelDriverCheckLoader, watchIntelDriverCheck, intelDriverKind, newerIntelRelease, type IntelDriverKind, type IntelDriverUpdateCheck } from '../pure/intel-driver-updates.ts';
 import { confirmIntelDriverInstall, showIntelDriverUpdateDialog } from '../components/intel-driver-update-dialog.ts';
 import { aibOf, aibOfPnpDeviceId } from '../pure/aib.ts';
 import { api } from '../ipc.ts';
@@ -61,6 +61,14 @@ function noIntelClocksText(sample: TelemetrySample | null): string {
   return `${coreText} MHz Core / ${memText} MHz Memory`;
 }
 
+function dashboardIntelClocksText(sample: TelemetrySample | null): string {
+  const core = sample?.gpuClockMhz;
+  const memory = sample?.memClockMhz;
+  const coreText = typeof core === 'number' && Number.isFinite(core) ? core : '--';
+  const memoryText = typeof memory === 'number' && Number.isFinite(memory) ? memory : '--';
+  return `${coreText} MHz Core / ${memoryText} MHz Memory`;
+}
+
 function statValue(v: number | null | undefined, decimals = 0): string {
   return v === undefined || v === null || !Number.isFinite(v) ? '-' : decimals > 0 ? v.toFixed(decimals) : String(Math.round(v));
 }
@@ -76,6 +84,11 @@ const DASHBOARD_PULSE: Array<{ id: DashboardPulseId; label: string; unit: string
 
 const DASHBOARD_HISTORY_LIMIT = TELEMETRY_HISTORY_POINTS;
 const intelDriverNoticeNodes = new Map<string, { row: HTMLElement; content: HTMLElement; kind: IntelDriverKind; installed: string; release?: import('../pure/intel-driver-updates.ts').IntelDriverRelease; downloaded: boolean; confirming: boolean; installing: boolean }>();
+const intelDriverNoticeStops: Array<() => void> = [];
+function clearIntelDriverNotices(): void {
+  for (const stop of intelDriverNoticeStops.splice(0)) stop();
+  intelDriverNoticeNodes.clear();
+}
 const loadIntelDriverCheck = createIntelDriverCheckLoader(() => api.intelDriverUpdateCheck());
 type IntelDownloadStatus = { downloaded: boolean; sizeBytes: number | null };
 type IntelDashboardApi = {
@@ -596,10 +609,9 @@ function dashboardGpuCard(device: AppState['devices'][number], index: number, to
     || /\b(?:amd|radeon)\b/i.test(device.name);
   const amdUnits = amdComputeUnitsForDashboardDevice(device, state.deviceId, state.vendorInfo);
   const amdCompute = amdUnits !== null ? `${amdUnits} Compute Units` : null;
-  const core = Number.isFinite(device.graphicsClockMHz) ? device.graphicsClockMHz : null;
-  const memory = typeof sample?.memClockMhz === 'number' && Number.isFinite(sample.memClockMhz)
-    ? sample.memClockMhz
-    : null;
+  const osOnly = device.synthetic === true && device.backendKind === 'os';
+  const osCore = Number.isFinite(device.graphicsClockMHz) ? device.graphicsClockMHz : null;
+  const osMemory = typeof sample?.memClockMhz === 'number' && Number.isFinite(sample.memClockMhz) ? sample.memClockMhz : null;
   const intelKind = intelDriverKind(device.gpuVendor, device.name, device.pciVendorId);
   const installedDriver = decodeDriverVersion(device.osController?.driverVersion ?? device.driverVersion);
   const driverRow = intelKind
@@ -624,9 +636,11 @@ function dashboardGpuCard(device: AppState['devices'][number], index: number, to
       installing: false,
     };
     intelDriverNoticeNodes.set(key, entry);
-    void loadIntelDriverCheck().then((check) => {
-      if (check && intelDriverNoticeNodes.get(key) === entry) renderIntelDriverNotice(key, check);
-    });
+    intelDriverNoticeStops.push(watchIntelDriverCheck(
+      loadIntelDriverCheck, intelKind,
+      () => intelDriverNoticeNodes.get(key) === entry && entry.row.isConnected,
+      (check) => renderIntelDriverNotice(key, check),
+    ));
   }
   return el('section', { class: 'card device-card', hidden: !visible, dataset: { deviceKey: dashboardDeviceKey(device), deviceId: String(device.id) } }, [
     el('div', { class: 'device-card-head' }, [
@@ -652,7 +666,7 @@ function dashboardGpuCard(device: AppState['devices'][number], index: number, to
       })]),
       el('div', { class: 'kv', 'data-label': 'Clocks' }, [el('span', {
         class: 'kv-clocks',
-        text: `${core ?? '--'} MHz Core / ${memory ?? '--'} MHz Memory`,
+        text: osOnly ? `${osCore ?? '--'} MHz Core / ${osMemory ?? '--'} MHz Memory` : dashboardIntelClocksText(sample),
       })]),
       el('div', { class: 'kv', 'data-label': 'VRAM' }, [el('span', { class: 'dashboard-vram-value' }, [
         el('span', { text: vramRowValue(device.vramBytes, device.memType) }),
@@ -765,21 +779,33 @@ export const dashboardPage: Page = {
     const deviceSelect = buildDeviceSelect(ctx.store, (id) => void ctx.selectDevice?.(id));
 
     clear(container);
-    intelDriverNoticeNodes.clear();
+    clearIntelDriverNotices();
     container.append(
-      el('header', { class: 'dashboard-hud-header' }, [
-        el('div', { class: 'dashboard-hud-header-copy' }, [
-          el('h1', { class: 'dashboard-hud-title', text: 'Dashboard' }),
+      // UI package 2: Dashboard uses the same hero grammar as the other
+      // pages. The existing dashboard-hud-* hooks stay as additive classes
+      // so current selectors and ui-verify pins keep working.
+      el('header', { class: 'arc-page-hero dashboard-hud-header' }, [
+        el('div', { class: 'arc-page-hero-copy dashboard-hud-header-copy' }, [
+          el('span', { class: 'arc-section-kicker', text: 'SYSTEM OVERVIEW' }),
+          el('h1', { class: 'page-title dashboard-hud-title', text: 'Dashboard' }),
+          el('p', {
+            class: 'page-subtitle',
+            text: 'Hardware inventory and live telemetry for every installed graphics adapter.',
+          }),
         ]),
-        el('div', { class: 'dashboard-hud-header-controls' }, [
+        el('div', { class: 'arc-page-hero-side dashboard-hud-header-controls arc-gpu-focus' }, [
           ...(deviceSelect ? [
             el('div', { class: 'dashboard-hud-selector' }, [
-              el('span', { class: 'dashboard-hud-selector-label', text: 'ACTIVE GPU' }),
+              el('span', { class: 'dashboard-hud-selector-label arc-gpu-focus-label', text: 'ACTIVE GPU' }),
               deviceSelect,
             ]),
           ] : []),
         ]),
       ]),
+
+      // Reserved page-level toolbar slot (same grammar as the other pages).
+      // It stays empty and collapses until Dashboard gains a page control.
+      el('div', { class: 'arc-page-toolbar dashboard-page-toolbar' }),
 
       dashboardPulse(ctx),
 
@@ -898,6 +924,10 @@ export const dashboardPage: Page = {
     );
   },
 
+  leave() {
+    clearIntelDriverNotices();
+  },
+
   onUpdate(container: HTMLElement, ctx: PageContext) {
     // Full re-render only when a status slot changed (boot probe, boot
     // errors) - NOT on telemetry ticks. A tick refreshes the live cards and
@@ -927,9 +957,7 @@ export const dashboardPage: Page = {
         const memText = typeof sample?.memClockMhz === 'number' && Number.isFinite(sample.memClockMhz) ? sample.memClockMhz : '-';
         clocksValue.textContent = `${coreText} MHz Core / ${memText} MHz Memory`;
       } else {
-        const core = liveDevice?.graphicsClockMHz;
-        const mem = sample?.memClockMhz;
-        clocksValue.textContent = `${core !== undefined ? core : '--'} MHz Core / ${mem !== undefined ? mem : '--'} MHz Memory`;
+        clocksValue.textContent = dashboardIntelClocksText(sample);
       }
     });
     // A no-device system card has no physical key. Keep its existing

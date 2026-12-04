@@ -1,0 +1,252 @@
+{
+  "clean": {
+    "viewport": {
+      "w": 1280,
+      "h": 900
+    },
+    "rootFont": "15px",
+    "bodyFont": "16px",
+    "bar": {
+      "top": 0,
+      "bottom": 0,
+      "left": 0,
+      "right": 0,
+      "width": 0,
+      "height": 0,
+      "display": "none",
+      "position": "static",
+      "hidden": false
+    },
+    "hibernation": {
+      "top": 788,
+      "bottom": 869,
+      "left": 227,
+      "right": 1235,
+      "width": 1008,
+      "height": 81,
+      "display": "grid",
+      "position": "static",
+      "hidden": false
+    },
+    "fanCard": {
+      "top": 775,
+      "bottom": 1393,
+      "left": 212,
+      "right": 1250,
+      "width": 1038,
+      "height": 619,
+      "display": "block",
+      "position": "static",
+      "hidden": false
+    },
+    "titleFont": "15px",
+    "modal": null,
+    "modalTitle": null,
+    "modalScope": null,
+    "bad": []
+  },
+  "pending1280": {
+    "viewport": {
+      "w": 1280,
+      "h": 900
+    },
+    "rootFont": "15px",
+    "bodyFont": "16px",
+    "bar": {
+      "top": 476,
+      "bottom": 515,
+      "left": 920,
+      "right": 1248,
+      "width": 329,
+      "height": 39,
+      "display": "flex",
+      "position": "static",
+      "hidden": false
+    },
+    "hibernation": {
+      "top": 541,
+      "bottom": 622,
+      "left": 227,
+      "right": 1235,
+      "width": 1008,
+      "height": 81,
+      "display": "grid",
+      "position": "static",
+      "hidden": false
+    },
+    "fanCard": {
+      "top": 528,
+      "bottom": 1146,
+      "left": 212,
+      "right": 1250,
+      "width": 1038,
+      "height": 619,
+      "display": "block",
+      "position": "static",
+      "hidden": false
+    },
+    "titleFont": "15px",
+    "modal": null,
+    "modalTitle": null,
+    "modalScope": null,
+    "bad": []
+  },
+  "modal1280": {
+    "viewport": {
+      "w": 1280,
+      "h": 900
+    },
+    "rootFont": "15px",
+    "bodyFont": "16px",
+    "bar": {
+      "top": 476,
+      "bottom": 515,
+      "left": 920,
+      "right": 1248,
+      "width": 329,
+      "height": 39,
+      "display": "flex",
+      "position": "static",
+      "hidden": false
+    },
+    "hibernation": {
+      "top": 541,
+      "bottom": 622,
+      "left": 227,
+      "right": 1235,
+      "width": 1008,
+      "height": 81,
+      "display": "grid",
+      "position": "static",
+      "hidden": false
+    },
+    "fanCard": {
+      "top": 528,
+      "bottom": 1146,
+      "left": 212,
+      "right": 1250,
+      "width": 1038,
+      "height": 619,
+      "display": "block",
+      "position": "static",
+      "hidden": false
+    },
+    "titleFont": "15px",
+    "modal": {
+      "top": 151,
+      "bottom": 749,
+      "left": 200,
+      "right": 1080,
+      "width": 880,
+      "height": 598,
+      "display": "grid",
+      "position": "static",
+      "hidden": false
+    },
+    "modalTitle": "18px",
+    "modalScope": null,
+    "bad": []
+  },
+  "pending640": {
+    "viewport": {
+      "w": 640,
+      "h": 900
+    },
+    "rootFont": "15px",
+    "bodyFont": "16px",
+    "bar": {
+      "top": 1086,
+      "bottom": 1125,
+      "left": 206,
+      "right": 616,
+      "width": 410,
+      "height": 39,
+      "display": "flex",
+      "position": "static",
+      "hidden": false
+    },
+    "hibernation": {
+      "top": 1151,
+      "bottom": 1266,
+      "left": 219,
+      "right": 603,
+      "width": 384,
+      "height": 114,
+      "display": "grid",
+      "position": "static",
+      "hidden": false
+    },
+    "fanCard": {
+      "top": 1138,
+      "bottom": 1811,
+      "left": 204,
+      "right": 618,
+      "width": 414,
+      "height": 673,
+      "display": "block",
+      "position": "static",
+      "hidden": false
+    },
+    "titleFont": "15px",
+    "modal": null,
+    "modalTitle": null,
+    "modalScope": null,
+    "bad": []
+  },
+  "modal640": {
+    "viewport": {
+      "w": 640,
+      "h": 900
+    },
+    "rootFont": "15px",
+    "bodyFont": "16px",
+    "bar": {
+      "top": 1086,
+      "bottom": 1125,
+      "left": 206,
+      "right": 616,
+      "width": 410,
+      "height": 39,
+      "display": "flex",
+      "position": "static",
+      "hidden": false
+    },
+    "hibernation": {
+      "top": 1151,
+      "bottom": 1266,
+      "left": 219,
+      "right": 603,
+      "width": 384,
+      "height": 114,
+      "display": "grid",
+      "position": "static",
+      "hidden": false
+    },
+    "fanCard": {
+      "top": 1138,
+      "bottom": 1811,
+      "left": 204,
+      "right": 618,
+      "width": 414,
+      "height": 673,
+      "display": "block",
+      "position": "static",
+      "hidden": false
+    },
+    "titleFont": "15px",
+    "modal": {
+      "top": 86,
+      "bottom": 814,
+      "left": 24,
+      "right": 616,
+      "width": 592,
+      "height": 729,
+      "display": "grid",
+      "position": "static",
+      "hidden": false
+    },
+    "modalTitle": "18px",
+    "modalScope": null,
+    "bad": []
+  }
+}

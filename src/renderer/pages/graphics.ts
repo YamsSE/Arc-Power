@@ -726,8 +726,8 @@ export const graphicsPage: Page = {
         el('h1', { class: 'page-title', text: graphicsView === 'display' ? 'Display' : 'Graphics' }),
         el('p', { class: 'page-subtitle', text: graphicsSubtitle }),
       ]),
-      el('div', { class: 'arc-page-hero-side' }, [
-        el('span', { class: 'arc-hero-label', text: 'ACTIVE GPU' }),
+      el('div', { class: 'arc-page-hero-side arc-gpu-focus' }, [
+        el('span', { class: 'arc-hero-label arc-gpu-focus-label', text: 'ACTIVE GPU' }),
         ...(deviceSelect ? [deviceSelect] : [el('span', { class: 'arc-hero-value', text: activeDeviceLabel(s.devices) })]),
       ]),
     ]);
