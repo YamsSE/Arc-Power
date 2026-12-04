@@ -34,7 +34,7 @@
 // and the number - a stat off hides them together.
 
 import { api } from './ipc.ts';
-import { overlayLines, apiLabelOf, normalizeOverlayStats, deriveFrameTimeMs, formatFrametime, clampOverlayScale, isValidOverlayColor, clampOverlayBgOpacity, clampOverlayPollMs, OVERLAY_BG_COLOR_DEFAULT, isValidOverlayTheme, OVERLAY_THEME_DEFAULT, isValidOverlayRenderer, isValidOverlayTemperatureUnit, formatOverlayTemperature } from './pure/overlay.ts';
+import { overlayLines, apiLabelOf, normalizeOverlayStats, deriveFrameTimeMs, formatFrametime, clampOverlayScale, isValidOverlayColor, clampOverlayBgOpacity, clampOverlayPollMs, OVERLAY_BG_COLOR_DEFAULT, isValidOverlayTheme, OVERLAY_THEME_DEFAULT, isValidOverlayRenderer, isValidOverlayTemperatureUnit, formatOverlayTemperature, overlayRowPlan, OVERLAY_ROW_CATEGORIES, type OverlayRowCategory } from './pure/overlay.ts';
 // M17b (2c): the chip-name cut-down rules (pure; the boot names fetch
 // derives the row labels from the sysinfo fixture/real names).
 import { chipLabelGpu, chipLabelCpu, humanCpuName, humanGpuName } from './pure/chip-label.ts';
@@ -373,6 +373,10 @@ let telemetryTicks = 0;
 // pushed color). The dataset.themeStroke flag exposes the stroke kind for
 // the ui-verify pin.
 let theme: 'classic' | 'arc' = OVERLAY_THEME_DEFAULT;
+// Layout v2: the last pushed rows. A flat/v1 payload leaves this null and the
+// HUD keeps its untouched six-line stack (render-time fallback: an invalid
+// payload is treated as absent, never as an error).
+let overlayRows: unknown = null;
 let overlayRenderer: OverlayRenderer = 'rtss';
 let softwareRenderer = false;
 let overlayEnabled = false;
@@ -545,6 +549,9 @@ api.onOverlaySettings((settings) => {
   // the user's 11 ON / the others OFF - the M6 full-set default FLIPS;
   // overlayLines normalizes).
   stats = s.stats;
+  // Layout v2: the pushed rows reorder/reposition the six fixed lines. The
+  // plan is CSS-only and a v1 payload restores the canonical stack.
+  overlayRows = (s as { rows?: unknown }).rows;
   // M17b (2c): the chip-name row labels flag - on -> the boot-derived
   // labels replace the stock 'CPU '/'GPU ' prefixes (null labels degrade
   // to the stock prefixes inside overlayLines).
@@ -566,10 +573,56 @@ api.onOverlaySettings((settings) => {
   // re-arms its interval when the pushed value changes (the FPS line then
   // updates at the user's chosen rate, not the stock 1000 ms).
   applyFpsPollMs(pollMs);
+  applyOverlayRowLayout();
   if (previousRenderer !== overlayRenderer || previousEnabled !== overlayEnabled) armFpsLoop();
   sizeCanvas();
   render();
 });
+
+/**
+ * Apply the v2 row plan to the fixed HUD lines. Ordering/alignment/offset are
+ * CSS-only (flex order + text-align + translate), so the line elements keep
+ * their identities and the per-frame render path is untouched. A v1 payload
+ * (or a malformed one) restores the canonical stack.
+ */
+function applyOverlayRowLayout(): void {
+  const plan = overlayRowPlan(overlayRows);
+  const elements: Record<OverlayRowCategory, HTMLElement> = {
+    fps: fpsEl, cpu: cpuEl, ram: memoryEl, gpu: gpuEl, vram: vramEl, api: apiEl,
+  };
+  // The hook-free CapFrameX document has its own grid layout; never switch it
+  // to the row flex stack.
+  const rowsActive = plan.active && overlayRenderer !== 'capframex';
+  rootEl.classList.toggle('overlay-rows', rowsActive);
+  for (const category of OVERLAY_ROW_CATEGORIES) {
+    const element = elements[category];
+    if (!element) continue;
+    const placement = plan.placements[category];
+    element.style.order = rowsActive ? String(placement.order) : '';
+    element.style.textAlign = rowsActive && placement.align !== 'left' ? placement.align : '';
+    element.style.marginTop = rowsActive && placement.gap > 0 ? `${placement.gap}px` : '';
+    element.style.transform = rowsActive && (placement.offset.x !== 0 || placement.offset.y !== 0)
+      ? `translate(${placement.offset.x}px, ${placement.offset.y}px)`
+      : '';
+  }
+  // The frametime strip and its value line belong to the FPS row.
+  const fpsPlacement = plan.placements.fps;
+  for (const element of [canvas, valueEl]) {
+    element.style.order = rowsActive ? String(fpsPlacement.order) : '';
+    element.style.textAlign = rowsActive && fpsPlacement.align !== 'left' ? fpsPlacement.align : '';
+    element.style.transform = rowsActive && (fpsPlacement.offset.x !== 0 || fpsPlacement.offset.y !== 0)
+      ? `translate(${fpsPlacement.offset.x}px, ${fpsPlacement.offset.y}px)`
+      : '';
+  }
+  // Multi-GPU secondary rows (the fixed gpu2/vram2 lines and the extra-row
+  // container) follow the VRAM row instead of taking flex order 0.
+  for (const element of [gpu2El, vram2El]) {
+    element.style.order = rowsActive ? String(plan.placements.vram.order) : '';
+  }
+  if (extraRowsEl) extraRowsEl.style.order = rowsActive ? '90' : '';
+  // The divider assumes the canonical stack; a custom plan hides it.
+  if (dividerEl) dividerEl.style.display = plan.active && plan.custom ? 'none' : '';
+}
 
 function sizeCanvas(): void {
   // Match the canvas bitmap to its scaled CSS size (the polyline spans the

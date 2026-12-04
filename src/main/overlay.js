@@ -173,6 +173,10 @@ function normalizeSettings(raw = {}) {
   const deviceKeys = Array.isArray(raw.deviceKeys)
     ? [...new Set(raw.deviceKeys.filter((key) => typeof key === 'string' && key.length > 0 && key.length <= 256))]
     : null;
+  // Layout v2: the selected layout's rows ride the same push. This is the
+  // final gate - the renderer's row plan tolerates garbage, but the payload
+  // should carry only normalized rows (ids/stats/align/gap/offset).
+  const rows = Array.isArray(raw.rows) ? normalizeRows(raw.rows) : null;
   return {
     enabled: raw.enabled === true,
     renderer,
@@ -210,7 +214,30 @@ function normalizeSettings(raw = {}) {
     // carries the theme so the renderer applies it from the push (the
     // single-source-of-truth rule).
     theme: OVERLAY_THEMES.includes(raw.theme) ? raw.theme : OVERLAY_THEME_DEFAULT,
+    rows,
   };
+}
+
+/** Normalize the v2 rows pushed with the settings (the HUD keeps the flat
+ *  stack when this returns null). */
+function normalizeRows(value) {
+  const rows = [];
+  for (const item of value.slice(0, 12)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const stats = Array.isArray(item.stats)
+      ? [...new Set(item.stats.filter((id) => typeof id === 'string' && OVERLAY_STAT_IDS.includes(id)))].slice(0, 32)
+      : [];
+    const offset = item.offset && typeof item.offset === 'object' && !Array.isArray(item.offset) ? item.offset : null;
+    const clamp = (n, min, max) => (typeof n === 'number' && Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : 0);
+    rows.push({
+      id: typeof item.id === 'string' && item.id ? item.id : 'row' + (rows.length + 1),
+      stats,
+      align: item.align === 'center' || item.align === 'right' ? item.align : 'left',
+      gap: clamp(item.gap, 0, 64),
+      offset: { x: clamp(offset?.x, -2048, 2048), y: clamp(offset?.y, -2048, 2048) },
+    });
+  }
+  return rows;
 }
 
 /**
@@ -420,6 +447,8 @@ export function createOverlayWindow({ getOverlaySettings, deferBuild = false, cr
     // main.js applyOverlaySettings MUST forward it; the normalize is the
     // final gate).
     theme: applied.theme,
+    // Layout v2: the selected layout's row plan (null keeps the flat stack).
+    rows: applied.rows,
   });
 
   return {

@@ -26,6 +26,18 @@ body {
   padding: 0.25rem 0.4rem;
 }
 
+/* Layout v2: rows drive flex order/alignment/offset on the fixed lines. The
+   class is only present for a v2 plan; a v1/flat payload keeps the block
+   stack (the default). The backdrop/divider are absolute, so flex ignores
+   them. */
+#overlay-root.overlay-rows {
+  display: flex;
+  flex-direction: column;
+}
+#overlay-root.overlay-rows .overlay-line {
+  display: block;
+}
+
 /* -------------------------------------------------------------------------
    Independent hook-free renderer. The layout borrows the useful visual
    language of modern performance HUDs (grouped labels, right-aligned values,
@@ -268,7 +280,7 @@ html[data-overlay-bg="disabled"] .capframex-panel::after {
    the column); with font-size: 1rem the whole left calc scales with the
    rows. The top/bottom are set via CSSOM by overlay.ts from the row
    offsets. NO text-shadow - deliberate (the glyphs keep the dark RTSS
-   outline, the 1px line does not). */
+   outline, the 2px line does not). */
 #overlay-divider {
   position: absolute;
   width: 2px;
