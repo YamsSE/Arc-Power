@@ -192,6 +192,21 @@ fn capture_fan_settings(state: &Value, caps: &Value) -> Result<Value, String> {
     fan_resume_store::fan_only_settings(&settings)
 }
 
+fn fan_apply_failed(settings: &Value, envelope: &Value) -> bool {
+    let requested: Vec<&str> = ["fanMode", "fanCurve", "fixedFanPct"].iter()
+        .copied()
+        .filter(|name| settings.get(*name).is_some_and(|value| !value.is_null()))
+        .collect();
+    if requested.is_empty() { return true; }
+    let per_control = envelope.get("result")
+        .and_then(|result| result.get("perControl"))
+        .and_then(Value::as_object);
+    requested.iter().any(|name| per_control
+        .and_then(|controls| controls.get(*name))
+        .and_then(|control| control.get("ok"))
+        .and_then(Value::as_bool) != Some(true))
+}
+
 impl FanResumeHub {
     pub fn new(store: Arc<NativeStore>, notify: Box<dyn Fn() + Send + Sync>) -> Arc<Self> {
         let hub = Arc::new(Self {
@@ -391,7 +406,7 @@ impl FanResumeHub {
         });
     }
 
-    fn note_apply(&self, expected: &super::gpu_apply_identity::ApplyIdentity, settings: &Value, result: &Value) {
+    fn note_apply(&self, expected: &super::gpu_apply_identity::ApplyIdentity, settings: &Value, envelope: &Value) {
         let has_fan = ["fanMode", "fanCurve", "fixedFanPct"].iter().any(|key| settings.get(*key).is_some_and(|value| !value.is_null()));
         if !has_fan { return; }
         let devices = gpu_devices::list_devices_merged().as_array().cloned().unwrap_or_default();
@@ -409,17 +424,13 @@ impl FanResumeHub {
             aliases.contains(key) || proof_matches(device, record.get("physicalTarget").unwrap_or(&Value::Null))
         }) else { return; };
         let key = record.get("deviceKey").and_then(Value::as_str).unwrap_or("").to_owned();
-        let per = result.get("perControl").and_then(Value::as_object);
-        let failed = per.is_some_and(|controls| ["fanMode", "fanCurve", "fixedFanPct"].iter().any(|name| {
-            controls.get(*name).is_some_and(|value| value.get("ok").and_then(Value::as_bool) != Some(true))
-        }));
-        if failed || result.get("ok").and_then(Value::as_bool) != Some(true) {
+        if fan_apply_failed(settings, envelope) {
             if let Ok(mut invalid) = self.invalid.lock() { invalid.insert(key.clone()); }
             let _ = store_json(&self.store, "fan-resume-remove", json!([key]));
             self.set_status("armed-no-target", Some("A fan apply failed; select and apply a valid fan mode again.".into()));
             return;
         }
-        let Some(state) = result.get("state").filter(|state| state.is_object()) else { return; };
+        let Some(state) = envelope.get("state").filter(|state| state.is_object()) else { return; };
         let caps = fan_capabilities_for_identity(&self.store, expected).unwrap_or(Value::Null);
         if let Ok(settings) = capture_fan_settings(state, &caps) {
             let updated = json!({"deviceKey":key,"physicalTarget":proof_of(device),"settings":settings});
@@ -467,5 +478,34 @@ mod tests {
         assert_eq!(capture_fan_settings(&json!({"fanMode":"auto"}), &caps).unwrap(), json!({"fanMode":"auto"}));
         assert_eq!(capture_fan_settings(&json!({"fanMode":"fixed","fixedFanPct":42}), &caps).unwrap(), json!({"fanMode":"fixed","fixedFanPct":42}));
         assert!(capture_fan_settings(&json!({"fanMode":"curve","fanCurve":[{"t":40,"speedPct":20}]}), &caps).is_err());
+    }
+
+    #[test]
+    fn wrapped_apply_result_checks_requested_fan_controls_only() {
+        let settings = json!({"fanMode":"auto"});
+        let unrelated_failure = json!({
+            "result": {
+                "ok": false,
+                "perControl": {
+                    "fanMode": {"ok": true},
+                    "powerLimitW": {"ok": false}
+                }
+            },
+            "state": {"fanMode":"auto"}
+        });
+        assert!(!fan_apply_failed(&settings, &unrelated_failure));
+
+        let failed_fan = json!({
+            "result": {"ok": false, "perControl": {"fanMode": {"ok": false}}},
+            "state": {"fanMode":"auto"}
+        });
+        assert!(fan_apply_failed(&settings, &failed_fan));
+
+        let missing_fan = json!({
+            "result": {"ok": true, "perControl": {"powerLimitW": {"ok": true}}},
+            "state": {"fanMode":"auto"}
+        });
+        assert!(fan_apply_failed(&settings, &missing_fan));
+        assert!(fan_apply_failed(&settings, &json!({"state":{"fanMode":"auto"}})));
     }
 }

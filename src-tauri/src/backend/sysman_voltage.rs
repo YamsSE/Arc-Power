@@ -117,6 +117,11 @@ fn ze_failure(code: u32) -> Value {
     fail(name, format!("{name} (0x{code:08x})"))
 }
 
+fn voltage_set_failure(stage: &str, code: u32) -> Value {
+    let name = describe_ze_result(code);
+    partial_failure(fail(name, format!("{stage} failed: {name} (0x{code:08x})")))
+}
+
 fn voltage_from_native(value: f64) -> Option<f64> {
     if !value.is_finite() { return None; }
     Some(if value.abs() > 10.0 { value / 1000.0 } else { value })
@@ -215,14 +220,14 @@ pub fn apply_voltage_offset(backend: &mut dyn SysmanVoltage, request: VoltageReq
     // working IGCL waiver.
     let _ = backend.apply_waiver();
     let mode = backend.set_mode(2);
-    if mode != 0 { return partial_failure(ze_failure(mode)); }
+    if mode != 0 { return voltage_set_failure("zesFrequencyOcSetMode", mode); }
     let frequency = backend.set_frequency_target(frequency_target_mhz);
-    if frequency != 0 { return partial_failure(ze_failure(frequency)); }
+    if frequency != 0 { return voltage_set_failure("zesFrequencyOcSetFrequencyTarget", frequency); }
     let voltage = backend.set_voltage_target(
         voltage_to_native(target_v, scale),
         voltage_to_native(offset_v, scale),
     );
-    if voltage != 0 { return partial_failure(ze_failure(voltage)); }
+    if voltage != 0 { return voltage_set_failure("zesFrequencyOcSetVoltageTarget", voltage); }
     let after = match backend.read_voltage() {
         Ok(reading) => reading,
         Err(code) => return partial_failure(ze_failure(code)),
@@ -399,12 +404,23 @@ mod tests {
         let failed = apply_voltage_offset(&mut mode, request(-0.1));
         assert_eq!(failed["errorCode"], "ERROR_OVERCLOCK_WAIVER_NOT_SET");
         assert_eq!(failed["stateMayHaveChanged"], true);
+        assert!(failed["message"].as_str().unwrap().contains("zesFrequencyOcSetMode"));
+        assert!(failed["message"].as_str().unwrap().contains("0x78000026"));
+        assert_eq!(mode.calls, vec!["waiver", "mode:2"]);
         let mut frequency = Mock { frequency_error: 0x7800_0030, ..Mock::default() };
         let failed = apply_voltage_offset(&mut frequency, request(-0.1));
         assert_eq!(failed["errorCode"], "ERROR_INVALID_OVERCLOCK_VOLTAGE");
         assert_eq!(failed["stateMayHaveChanged"], true);
+        assert!(failed["message"].as_str().unwrap().contains("zesFrequencyOcSetFrequencyTarget"));
+        assert!(failed["message"].as_str().unwrap().contains("0x78000030"));
+        assert_eq!(frequency.calls, vec!["waiver", "mode:2", "freq:2400"]);
         let mut voltage = Mock { voltage_error: 0x7800_0032, ..Mock::default() };
-        assert_eq!(apply_voltage_offset(&mut voltage, request(-0.1))["errorCode"], "ERROR_OVERCLOCK_FAILURE");
+        let failed = apply_voltage_offset(&mut voltage, request(-0.1));
+        assert_eq!(failed["errorCode"], "ERROR_OVERCLOCK_FAILURE");
+        assert_eq!(failed["stateMayHaveChanged"], true);
+        assert!(failed["message"].as_str().unwrap().contains("zesFrequencyOcSetVoltageTarget"));
+        assert!(failed["message"].as_str().unwrap().contains("0x78000032"));
+        assert_eq!(voltage.calls, vec!["waiver", "mode:2", "freq:2400", "volt:883:-100"]);
     }
 
     #[test]
