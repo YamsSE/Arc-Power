@@ -8,6 +8,10 @@ pub const FAN_MODE_AUTO: &str = "auto";
 pub const FAN_MODE_CURVE: &str = "curve";
 pub const FAN_MODE_FIXED: &str = "fixed";
 pub const FAN_UNITS_PERCENT: i32 = 1;
+/// The IGCL fan table is a fixed `[ctl_fan_temp_speed_t; 32]`. The driver's
+/// reported `maxCurvePoints` is not bounded by that array, so every apply path
+/// clamps to this and refuses a longer curve instead of indexing past the end.
+pub const FAN_TABLE_MAX_POINTS: usize = 32;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FanConfig {
@@ -192,13 +196,23 @@ fn verify_auto_with_reassert(
     verify_with_settle(backend, FAN_MODE_AUTO, None, None, None, max_rpm, &mut *wait)
 }
 
-fn curve_points(settings: &Value, max_points: f64) -> Option<Vec<FanPoint>> {
+/// The driver's reported point limit, clamped to the fixed IGCL table. A
+/// driver is free to report more points than the ABI array can hold.
+fn fan_point_limit(fan: &Value) -> usize {
+    fan.get("maxCurvePoints").and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .map(|value| (value.trunc() as usize).min(FAN_TABLE_MAX_POINTS))
+        .unwrap_or(FAN_TABLE_MAX_POINTS)
+}
+
+fn curve_points(settings: &Value, max_points: usize) -> Option<Vec<FanPoint>> {
     let points = settings.get("fanCurve")?.as_array()?;
     let parsed: Vec<FanPoint> = points.iter().filter_map(|point| Some(FanPoint {
         t: point.get("t")?.as_f64()?,
         speed_pct: point.get("speedPct")?.as_f64()?,
     })).collect();
-    (parsed.len() == points.len()).then(|| normalize_fan_curve(&parsed, max_points))
+    (parsed.len() == points.len() && parsed.len() <= FAN_TABLE_MAX_POINTS)
+        .then(|| normalize_fan_curve(&parsed, max_points as f64))
 }
 
 pub fn apply_fan(settings: &Value, caps: &Value, backend: &mut dyn FanBackend) -> Value {
@@ -235,8 +249,20 @@ pub fn apply_fan(settings: &Value, caps: &Value, backend: &mut dyn FanBackend) -
         return json!({"ok": ok, "perControl": per});
     }
     let max_rpm = fan.get("maxRpm").and_then(Value::as_i64).unwrap_or(-1) as i32;
-    let max_points = fan.get("maxCurvePoints").and_then(Value::as_f64).unwrap_or(32.0);
+    let max_points = fan_point_limit(&fan);
     let mut curve_ok = false;
+    let raw_point_count = settings.get("fanCurve").and_then(Value::as_array).map(|points| points.len());
+    if raw_point_count.is_some_and(|count| count > FAN_TABLE_MAX_POINTS) {
+        // The curve cannot be represented in the fixed IGCL table. Refusing is
+        // safer than silently dropping the hottest points or indexing past the
+        // array (a panic in the FFI table builder).
+        fail(&mut per, &mut ok, "fanCurve", "out-of-range", format!(
+            "fanCurve has {} points; this IGCL fan table can send at most {FAN_TABLE_MAX_POINTS}",
+            raw_point_count.unwrap_or(0)));
+        eprintln!("[fan_apply] refused a {}-point curve: the driver table holds at most {FAN_TABLE_MAX_POINTS} points",
+            raw_point_count.unwrap_or(0));
+        return json!({"ok": ok, "perControl": per});
+    }
     let expected_curve = curve_points(settings, max_points);
     if settings.get("fanCurve").is_some_and(|value| !value.is_null()) {
         let Some(expected) = expected_curve.as_ref() else {
@@ -591,6 +617,38 @@ mod tests {
         assert_eq!(mismatch.0.writes.last().unwrap().1, vec![(30, 20), (53, 45), (80, 70)]);
         assert_eq!(result["perControl"]["fanCurve"]["message"], "fan curve point 1 read-back 53C/40% != requested 53C/45%");
         assert_eq!(result["perControl"]["fanMode"], result["perControl"]["fanCurve"]);
+    }
+
+    #[test]
+    fn a_curve_longer_than_the_driver_array_is_refused_before_the_write() {
+        // A driver that reports room for 64 points must not make a 40-point
+        // curve index past the fixed 32-slot table.
+        let mut caps = caps();
+        caps["fan"]["maxCurvePoints"] = json!(64);
+        let curve: Vec<Value> = (0..40)
+            .map(|index| json!({"t": 20 + index * 2, "speedPct": 20 + index}))
+            .collect();
+        let mut backend = Mock::default();
+        let result = apply_fan(&json!({"fanMode": "curve", "fanCurve": curve}), &caps, &mut backend);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["perControl"]["fanCurve"]["errorCode"], "out-of-range");
+        assert!(result["perControl"]["fanCurve"]["message"].as_str()
+            .is_some_and(|message| message.contains("at most 32")));
+        assert!(backend.writes.is_empty(), "a curve the array cannot hold must not be sent");
+    }
+
+    #[test]
+    fn a_driver_reporting_more_than_32_points_still_applies_a_short_curve() {
+        let mut caps = caps();
+        caps["fan"]["maxCurvePoints"] = json!(64);
+        let curve: Vec<Value> = (0..10)
+            .map(|index| json!({"t": 20 + index * 4, "speedPct": 20 + index}))
+            .collect();
+        let mut backend = Mock::default();
+        let result = apply_fan(&json!({"fanMode": "curve", "fanCurve": curve}), &caps, &mut backend);
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(backend.writes.len(), 1);
+        assert!(backend.writes[0].1.len() <= FAN_TABLE_MAX_POINTS);
     }
 
     #[test]

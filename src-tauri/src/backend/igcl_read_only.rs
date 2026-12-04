@@ -5,7 +5,7 @@
 //! Local parity: src/main/backend/igcl-bindings.js and igcl-backend.js.
 //! Enumeration symbols are mandatory; control/fan/VF/display getters bind
 //! optionally.
-use super::fan_apply::{FanBackend, FanConfig};
+use super::fan_apply::{FanBackend, FanConfig, FAN_TABLE_MAX_POINTS};
 use super::gpu_apply::{ScalarBackend, ScalarControl, ScalarUnits};
 use super::gpu_units::igcl_to_canonical;
 use super::lock_apply::LockBackend;
@@ -744,8 +744,16 @@ fn fan_speed(percent: i32) -> ctl_fan_speed_t {    ctl_fan_speed_t {
 fn fan_table(points: &[(u32, i32)]) -> ctl_fan_speed_table_t {
     let mut table: ctl_fan_speed_table_t = unsafe { std::mem::zeroed() };
     table.Size = std::mem::size_of::<ctl_fan_speed_table_t>() as u32;
-    table.numPoints = points.len() as i32;
-    for (index, (temperature, percent)) in points.iter().enumerate() {
+    // The ABI table has exactly FAN_TABLE_MAX_POINTS slots and the driver's
+    // reported maxCurvePoints is not bounded by it. Never index past the end:
+    // the apply core refuses an over-long curve, and any other caller is
+    // clamped here with the reason logged rather than panicking.
+    let count = points.len().min(FAN_TABLE_MAX_POINTS);
+    if points.len() > count {
+        eprintln!("[igcl] fan table truncated: {} points supplied, {} slots available", points.len(), count);
+    }
+    table.numPoints = count as i32;
+    for (index, (temperature, percent)) in points.iter().take(count).enumerate() {
         table.table[index] = ctl_fan_temp_speed_t {
             Size: std::mem::size_of::<ctl_fan_temp_speed_t>() as u32,
             Version: 0,
@@ -3375,6 +3383,17 @@ mod tests {
             session.display_color_capabilities(2 as Handle).unwrap_err(),
             "Pixel transformation returned an invalid block size for block 0",
         );
+    }
+
+    #[test]
+    fn fan_table_never_indexes_past_its_fixed_array() {
+        // The driver's reported maxCurvePoints is not bounded by the ABI's
+        // fixed 32-slot table, so a longer curve must be clamped here too.
+        let points: Vec<(u32, i32)> = (0..40).map(|index| (20 + index, 30)).collect();
+        let table = fan_table(&points);
+        assert_eq!(table.numPoints, 32);
+        assert_eq!(table.table[31].temperature, 20 + 31);
+        assert_eq!(table.table[0].speed.speed, 30);
     }
 
     #[test]

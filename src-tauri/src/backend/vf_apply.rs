@@ -391,9 +391,16 @@ pub fn apply_vf_curve_with_offsets(
         }});
     }
     if !scalar_controls_ok(&restore) {
-        return json!({"ok": false, "perControl": {
-            "vfCurve": {"ok": false, "errorCode": "dependency-failed",
-                "message": "The legacy VF curve was written but the stored core offsets did not read back. The profile was not committed."},
+        // The curve write succeeded and was verified; only the offset restore
+        // is unproven. Name that residual state instead of a bare dependency
+        // error, and never report the profile as committed.
+        return json!({"ok": false, "stateMayHaveChanged": true, "perControl": {
+            "vfCurve": {
+                "ok": false, "errorCode": "cleanup-pending",
+                "stateMayHaveChanged": true, "silentNoop": false,
+                "residualState": {"vfCurve": "applied", "coreOffsets": "unverified"},
+                "message": "The legacy VF curve was written and verified, but the stored core offsets did not read back. The curve stays applied and the core offsets are unverified; re-apply the offsets or reset the GPU before another write.",
+            },
             "gpuFreqOffsetMhz": restore["perControl"]["gpuFreqOffsetMhz"].clone(),
             "gpuVoltOffsetV": restore["perControl"]["gpuVoltOffsetV"].clone(),
         }});
@@ -422,6 +429,62 @@ fn curve_json(points: &[VfCurvePoint]) -> Value {
     Value::Array(points.iter().map(|point| json!({
         "voltageV": point.voltage_v, "freqMhz": point.freq_mhz,
     })).collect())
+}
+
+/// A post-write verification failure must not leave the requested (or
+/// driver-normalized, possibly higher) curve applied. Write the captured LIVE
+/// curve once, re-verify it, and report either the original cause with a
+/// verified rollback or `cleanup-pending` naming the curve the driver reports.
+fn restore_previous_curve(
+    backend: &mut dyn VfBackend,
+    before_native: &[(u32, u32)],
+    before: &[VfCurvePoint],
+    rejected: Option<&[VfCurvePoint]>,
+    options: &VfVerifyOptions,
+    cause_code: &str,
+    cause: String,
+) -> Value {
+    let set_result = backend.write_curve(before_native);
+    let read_back = stable_live_with_retry(backend, options).ok().map(|stable| stable.points);
+    let restored = read_back.as_deref().is_some_and(|points| {
+        same_vf_curve(Some(before), Some(points), 0.0, 0.0)
+            || (same_frequency_shape(before, points)
+                && uniform_relative_voltage_shift_mv(points, before)
+                    .is_some_and(|shift| shift.abs() <= 1))
+    });
+    let read_back_json = read_back.as_deref().map(curve_json).unwrap_or(Value::Null);
+    let rollback_message = if restored {
+        "the captured LIVE curve was restored and verified"
+    } else {
+        "the restore write could not be verified; the GPU may still be running the rejected curve"
+    };
+    let mut entry = json!({
+        "ok": false,
+        "errorCode": if restored { cause_code } else { "cleanup-pending" },
+        "readBackEqual": false,
+        "silentNoop": false,
+        "restored": restored,
+        "rollback": {
+            "attempted": true,
+            "ok": restored,
+            "setResult": set_result,
+            "readBackCurve": read_back_json.clone(),
+            "message": rollback_message,
+        },
+        "message": if restored {
+            format!("{cause}; the previously applied LIVE curve was restored and verified, so no profile settings were committed")
+        } else {
+            format!("{cause}; the previous LIVE curve could NOT be restored or verified. The GPU may still be running the rejected curve; refresh the tuning page or apply a known-good curve before the next write")
+        },
+    });
+    if let Some(rejected) = rejected { entry["rejectedCurve"] = curve_json(rejected); }
+    if !restored {
+        // The rejected curve can still be live, so any retry must be gated.
+        entry["stateMayHaveChanged"] = json!(true);
+        entry["cleanupPending"] = json!(true);
+        entry["residualCurve"] = read_back_json;
+    }
+    json!({"ok": false, "perControl": {"vfCurve": entry}})
 }
 
 /// Apply one custom VF curve. Returns `{ok, perControl:{vfCurve:...}}`.
@@ -531,36 +594,35 @@ pub fn apply_vf_curve(settings: &Value, caps: &Value, backend: &mut dyn VfBacken
     }
     let stable = match stable_live_with_retry(backend, options) {
         Ok(value) => value,
-        Err(error) => return json!({"ok": false, "perControl": {"vfCurve": {
-            "ok": false,
-            "errorCode": error.code.and_then(igcl_error_code).unwrap_or("readback-unstable"),
-            "message": format!("the curve write succeeded but the LIVE read-back did not stabilize after a retry: {}", error.detail),
-            "readBackEqual": false, "silentNoop": false,
-        }}}),
+        Err(error) => {
+            // The applied curve is unknown, so the captured LIVE curve is the
+            // only safe state to leave behind.
+            let code = error.code.and_then(igcl_error_code).unwrap_or("readback-unstable");
+            return restore_previous_curve(
+                backend, &live, &live_canonical, None, options, code,
+                format!("the curve write succeeded but the LIVE read-back did not stabilize after a retry: {}", error.detail),
+            );
+        }
     };
     let origin_drift_mv = stable.origin_drift_mv;
     let after = stable.points;
     if after.len() != prepared.len() {
-        return json!({"ok": false, "perControl": {"vfCurve": {
-            "ok": false, "errorCode": "driver-invalid-readback",
-            "message": format!("the driver returned {}-point LIVE output for a {}-point request", after.len(), prepared.len()),
-            "readBackEqual": false, "silentNoop": false, "readBackCurve": curve_json(&after),
-        }}});
+        return restore_previous_curve(
+            backend, &live, &live_canonical, Some(&after), options, "driver-invalid-readback",
+            format!("the driver returned {}-point LIVE output for a {}-point request", after.len(), prepared.len()),
+        );
     }
     if !is_valid_native_vf_curve(Some(&after), &range) {
-        return json!({"ok": false, "perControl": {"vfCurve": {
-            "ok": false, "errorCode": "driver-invalid-readback",
-            "message": "the driver returned an invalid ordered LIVE curve",
-            "readBackEqual": false, "silentNoop": false, "readBackCurve": curve_json(&after),
-        }}});
+        return restore_previous_curve(
+            backend, &live, &live_canonical, Some(&after), options, "driver-invalid-readback",
+            "the driver returned an invalid ordered LIVE curve".to_owned(),
+        );
     }
     if voltage_only_shift && shape_key(&after) != shape_key(&prepared) {
-        return json!({"ok": false, "perControl": {"vfCurve": {
-            "ok": false, "errorCode": "driver-invalid-readback",
-            "message": "A voltage-only shift returned a read-back with different frequencies or a different relative curve shape; the curve was not accepted.",
-            "readBackEqual": false, "normalized": false, "silentNoop": false,
-            "readBackCurve": curve_json(&after),
-        }}});
+        return restore_previous_curve(
+            backend, &live, &live_canonical, Some(&after), options, "driver-invalid-readback",
+            "A voltage-only shift returned a read-back with different frequencies or a different relative curve shape; the curve was not accepted.".to_owned(),
+        );
     }
     let exact = same_vf_curve(Some(&prepared), Some(&after), 0.0, 0.0);
     if exact {
@@ -601,16 +663,16 @@ pub fn apply_vf_curve(settings: &Value, caps: &Value, backend: &mut dyn VfBacken
             let effective_top = after.iter().map(|point| point.freq_mhz).fold(f64::NEG_INFINITY, f64::max);
             let top_delta = (effective_top - requested_top).round() as i64;
             if top_delta > VF_SEARCH_ADOPTION_MHZ {
-                return json!({"ok": false, "perControl": {"vfCurve": {
-                    "ok": false, "errorCode": "readback-upward",
-                    "message": "The driver's resolved top is above the requested top by more than the 50 MHz adoption allowance; the write was not accepted.",
-                    "readBackEqual": false, "normalized": true, "driverAdjusted": true, "silentNoop": false,
-                    "activationVerdict": VF_VERDICT_UPWARD,
-                    "frequencyDeltas": frequency.deltas,
-                    "maxFrequencyDeltaMhz": frequency.max_abs_mhz,
-                    "topDeltaMhz": top_delta,
-                    "readBackCurve": curve_json(&after),
-                }}});
+                let mut result = restore_previous_curve(
+                    backend, &live, &live_canonical, Some(&after), options, "readback-upward",
+                    "The driver's resolved top is above the requested top by more than the 50 MHz adoption allowance; the write was not accepted.".to_owned(),
+                );
+                let entry = &mut result["perControl"]["vfCurve"];
+                entry["activationVerdict"] = json!(VF_VERDICT_UPWARD);
+                entry["frequencyDeltas"] = json!(frequency.deltas);
+                entry["maxFrequencyDeltaMhz"] = json!(frequency.max_abs_mhz);
+                entry["topDeltaMhz"] = json!(top_delta);
+                return result;
             }
             let large_deviations: Vec<serde_json::Value> = frequency.deltas.iter().enumerate()
                 .filter(|(_, delta)| delta.abs() > VF_SEARCH_ADOPTION_MHZ)
@@ -642,15 +704,15 @@ pub fn apply_vf_curve(settings: &Value, caps: &Value, backend: &mut dyn VfBacken
             }}});
         }
         if frequency.verdict == VF_VERDICT_UPWARD {
-            return json!({"ok": false, "perControl": {"vfCurve": {
-                "ok": false, "errorCode": "readback-upward",
-                "message": "The driver returned a point above the requested curve; the profile was not activated. Restore or re-run Auto Tuning.",
-                "readBackEqual": false, "normalized": true, "driverAdjusted": true, "silentNoop": false,
-                "activationVerdict": VF_VERDICT_UPWARD,
-                "frequencyDeltas": frequency.deltas,
-                "maxFrequencyDeltaMhz": frequency.max_abs_mhz,
-                "readBackCurve": curve_json(&after),
-            }}});
+            let mut result = restore_previous_curve(
+                backend, &live, &live_canonical, Some(&after), options, "readback-upward",
+                "The driver returned a point above the requested curve; the profile was not activated.".to_owned(),
+            );
+            let entry = &mut result["perControl"]["vfCurve"];
+            entry["activationVerdict"] = json!(VF_VERDICT_UPWARD);
+            entry["frequencyDeltas"] = json!(frequency.deltas);
+            entry["maxFrequencyDeltaMhz"] = json!(frequency.max_abs_mhz);
+            return result;
         }
         let divergent = frequency.verdict == VF_VERDICT_DIVERGENT;
         let shift = uniform_voltage_shift_mv(&after, &prepared);
@@ -681,11 +743,20 @@ pub fn apply_vf_curve(settings: &Value, caps: &Value, backend: &mut dyn VfBacken
         }));
         return json!({"ok": true, "perControl": {"vfCurve": Value::Object(entry)}});
     }
-    json!({"ok": false, "perControl": {"vfCurve": {
-        "ok": false, "errorCode": "io-failed",
-        "message": "read-back VF curve did not match the requested curve",
-        "readBackEqual": false, "silentNoop": true, "readBackCurve": curve_json(&after),
-    }}})
+    // Non-authoritative devices: a read-back that still shows the captured LIVE
+    // curve is a genuine silent no-op (nothing to compensate). A different curve
+    // was accepted by the driver, so it must be rolled back.
+    if same_vf_curve(Some(&live_canonical), Some(&after), 0.0, 0.0) {
+        return json!({"ok": false, "perControl": {"vfCurve": {
+            "ok": false, "errorCode": "io-failed",
+            "message": "read-back VF curve did not match the requested curve",
+            "readBackEqual": false, "silentNoop": true, "readBackCurve": curve_json(&after),
+        }}});
+    }
+    restore_previous_curve(
+        backend, &live, &live_canonical, Some(&after), options, "io-failed",
+        "read-back VF curve did not match the requested curve".to_owned(),
+    )
 }
 
 #[cfg(test)]
@@ -757,11 +828,13 @@ mod tests {
                 shifted_freq(0, 10), shifted_freq(50, 20), shifted_freq(30, 30),
                 shifted_freq(0, 10), shifted_freq(50, 20), shifted_freq(30, 30),
             ],
+            restore_after: Some(native()),
             ..Mock::default()
         };
         let result = apply_vf_curve(&json!({"vfCurve": points_plus(10)}), &caps(), &mut backend, &opts(true));
         assert_eq!(result["ok"], false);
         assert_eq!(result["perControl"]["vfCurve"]["errorCode"], json!("readback-unstable"));
+        assert_eq!(result["perControl"]["vfCurve"]["rollback"]["ok"], true);
         assert!(result["perControl"]["vfCurve"]["message"].as_str()
             .is_some_and(|message| message.contains("frequencies varied")));
     }
@@ -841,39 +914,48 @@ mod tests {
 
     #[test]
     fn search_admission_refuses_a_resolved_top_above_the_allowance() {
+        let prior = vec![(800, 1990), (1000, 2490), (1200, 2990)];
         let mut backend = Mock {
-            live: vec![(800, 1990), (1000, 2490), (1200, 2990)],
+            live: prior.clone(),
             after: Some(vec![(810, 2010), (1050, 2560), (1210, 3060)]),
+            restore_after: Some(prior),
             ..Mock::default()
         };
         let result = apply_vf_curve(&json!({"vfCurve": points()}), &caps(), &mut backend, &search_opts());
         assert_eq!(result["ok"], false);
         assert_eq!(result["perControl"]["vfCurve"]["errorCode"], json!("readback-upward"));
         assert_eq!(result["perControl"]["vfCurve"]["topDeltaMhz"], json!(60));
+        assert_eq!(result["perControl"]["vfCurve"]["rollback"]["ok"], true);
     }
 
     #[test]
     fn search_admission_refuses_a_non_monotone_resolve() {
+        let prior = vec![(800, 1990), (1000, 2490), (1200, 2990)];
         let mut backend = Mock {
-            live: vec![(800, 1990), (1000, 2490), (1200, 2990)],
+            live: prior.clone(),
             after: Some(vec![(810, 2010), (1050, 2500), (1210, 2400)]),
+            restore_after: Some(prior),
             ..Mock::default()
         };
         let result = apply_vf_curve(&json!({"vfCurve": points()}), &caps(), &mut backend, &search_opts());
         assert_eq!(result["ok"], false);
         assert_eq!(result["perControl"]["vfCurve"]["errorCode"], json!("driver-invalid-readback"));
+        assert_eq!(result["perControl"]["vfCurve"]["rollback"]["ok"], true);
     }
 
     #[test]
     fn search_admission_refuses_an_upward_resolve_beyond_the_allowance() {
+        let prior = vec![(800, 1990), (1000, 2490), (1200, 2990)];
         let mut backend = Mock {
-            live: vec![(800, 1990), (1000, 2490), (1200, 2990)],
+            live: prior.clone(),
             after: Some(vec![(800, 2060), (1000, 2600), (1200, 3070)]),
+            restore_after: Some(prior),
             ..Mock::default()
         };
         let result = apply_vf_curve(&json!({"vfCurve": points()}), &caps(), &mut backend, &search_opts());
         assert_eq!(result["ok"], false);
         assert_eq!(result["perControl"]["vfCurve"]["errorCode"], "readback-upward");
+        assert_eq!(result["perControl"]["vfCurve"]["rollback"]["ok"], true);
         assert!(result["perControl"]["vfCurve"]["message"].as_str()
             .is_some_and(|message| message.contains("adoption allowance")));
     }
@@ -957,29 +1039,38 @@ mod tests {
         after_reads: Vec<Vec<(u32, u32)>>,
         offsets: (f64, f64),
         set_result: u32,
+        second_write_result: u32,
+        restore_after: Option<Vec<(u32, u32)>>,
         writes: Vec<Vec<(u32, u32)>>,
         written: bool,
     }
 
     impl Default for Mock {
         fn default() -> Self {
-            Self { stock: native(), live: native(), after: None, after_reads: Vec::new(), offsets: (0.0, 0.0), set_result: 0, writes: Vec::new(), written: false }
+            Self { stock: native(), live: native(), after: None, after_reads: Vec::new(), offsets: (0.0, 0.0),
+                set_result: 0, second_write_result: 0, restore_after: None, writes: Vec::new(), written: false }
         }
     }
 
     impl VfBackend for Mock {
         fn read_stock(&mut self) -> Result<Vec<(u32, u32)>, u32> { Ok(self.stock.clone()) }
         fn read_live(&mut self) -> Result<Vec<(u32, u32)>, u32> {
+            // The second write is the compensation write; when a test models a
+            // driver that actually accepts it, every later read sees it.
+            if self.writes.len() >= 2 {
+                if let Some(points) = &self.restore_after { return Ok(points.clone()); }
+            }
             if self.written && !self.after_reads.is_empty() {
                 return Ok(self.after_reads.remove(0));
             }
             Ok(if self.written { self.after.clone().unwrap_or_else(|| self.live.clone()) } else { self.live.clone() })
         }
         fn write_curve(&mut self, points: &[(u32, u32)]) -> u32 {
+            let result = if self.writes.is_empty() { self.set_result } else { self.second_write_result };
             self.written = true;
             self.writes.push(points.to_vec());
-            if self.set_result == 0 && self.after.is_none() { self.after = Some(points.to_vec()); }
-            self.set_result
+            if result == 0 && self.after.is_none() { self.after = Some(points.to_vec()); }
+            result
         }
         fn read_offsets(&mut self) -> Result<(f64, f64), u32> { Ok(self.offsets) }
     }
@@ -1050,6 +1141,12 @@ mod tests {
             &settings, &caps(), &mut backend, &mut apply_offsets, &opts(false),
         );
         assert_eq!(result["ok"], false);
+        let entry = &result["perControl"]["vfCurve"];
+        assert_eq!(entry["ok"], false);
+        assert_eq!(entry["errorCode"], "cleanup-pending");
+        assert_eq!(entry["stateMayHaveChanged"], true);
+        assert_eq!(entry["residualState"]["vfCurve"], "applied");
+        assert_eq!(entry["residualState"]["coreOffsets"], "unverified");
         assert_eq!(backend.writes.len(), 1, "the curve write is reported, but the profile is not committed");
     }
 
@@ -1134,15 +1231,18 @@ mod tests {
 
     #[test]
     fn an_upward_normalization_is_refused() {
+        let prior = vec![(800, 1990), (1000, 2490), (1200, 2990)];
         let mut backend = Mock {
-            live: vec![(800, 1990), (1000, 2490), (1200, 2990)],
+            live: prior.clone(),
             after: Some(vec![(800, 2010), (1000, 2500), (1200, 3000)]),
+            restore_after: Some(prior),
             ..Mock::default()
         };
         let result = apply_vf_curve(&json!({"vfCurve": points()}), &caps(), &mut backend, &opts(true));
         assert_eq!(result["ok"], false);
         assert_eq!(result["perControl"]["vfCurve"]["errorCode"], "readback-upward");
         assert_eq!(result["perControl"]["vfCurve"]["activationVerdict"], "refused-upward");
+        assert_eq!(result["perControl"]["vfCurve"]["rollback"]["ok"], true);
         assert_eq!(result["perControl"]["vfCurve"]["frequencyDeltas"][0], json!(10));
     }
 
@@ -1200,15 +1300,18 @@ mod tests {
             "vfCurve": super::curve_json(&shifted),
             "vfCurveBaseline": super::curve_json(&reference),
         });
+        let prior = vec![(800, 2000), (1000, 2500), (1200, 3000)];
         let mut backend = Mock {
-            live: vec![(800, 2000), (1000, 2500), (1200, 3000)],
+            live: prior.clone(),
             after: Some(vec![(830, 2000), (1030, 2400), (1230, 2900)]),
+            restore_after: Some(prior),
             ..Mock::default()
         };
         let result = apply_vf_curve(&settings, &caps(), &mut backend, &opts(true));
         assert_eq!(result["ok"], false);
         assert_eq!(result["perControl"]["vfCurve"]["errorCode"], "driver-invalid-readback");
-        assert_eq!(backend.writes.len(), 1, "the write happened once; the bad read-back was not accepted");
+        assert_eq!(result["perControl"]["vfCurve"]["rollback"]["ok"], true);
+        assert_eq!(backend.writes.len(), 2, "the bad read-back was not accepted and the previous curve was restored");
     }
 
     #[test]
@@ -1249,16 +1352,119 @@ mod tests {
     }
 
     #[test]
-    fn readback_mismatch_is_a_silent_noop() {
+    fn readback_mismatch_restores_the_previous_curve() {
+        let prior = vec![(750, 1900), (950, 2400), (1150, 2900)];
         let mut backend = Mock {
-            live: vec![(750, 1900), (950, 2400), (1150, 2900)],
+            live: prior.clone(),
             after: Some(vec![(800, 2000), (1000, 2400), (1200, 3000)]),
+            restore_after: Some(prior),
             ..Mock::default()
         };
         let result = apply_vf_curve(&json!({"vfCurve": points()}), &caps(), &mut backend, &opts(false));
         assert_eq!(result["ok"], false);
-        assert_eq!(result["perControl"]["vfCurve"]["silentNoop"], true);
         assert_eq!(result["perControl"]["vfCurve"]["errorCode"], "io-failed");
+        assert_eq!(result["perControl"]["vfCurve"]["silentNoop"], false);
+        assert_eq!(result["perControl"]["vfCurve"]["rollback"]["ok"], true);
+        assert_eq!(backend.writes.len(), 2);
+    }
+
+    /// A driver-normalized upward curve must not be left applied: the captured
+    /// LIVE curve is written back once and re-verified.
+    #[test]
+    fn an_upward_read_back_restores_the_previous_live_curve() {
+        let prior = vec![(800, 1990), (1000, 2490), (1200, 2990)];
+        let rejected = vec![(800, 2010), (1000, 2500), (1200, 3000)];
+        let mut backend = Mock {
+            live: prior.clone(),
+            after: Some(rejected.clone()),
+            restore_after: Some(prior.clone()),
+            ..Mock::default()
+        };
+        let result = apply_vf_curve(&json!({"vfCurve": points()}), &caps(), &mut backend, &opts(true));
+        let entry = &result["perControl"]["vfCurve"];
+        assert_eq!(result["ok"], false);
+        assert_eq!(entry["ok"], false);
+        assert_eq!(entry["errorCode"], "readback-upward");
+        assert_eq!(entry["rollback"]["attempted"], true);
+        assert_eq!(entry["rollback"]["ok"], true);
+        assert_eq!(entry["stateMayHaveChanged"], Value::Null, "a verified restore leaves the state unchanged");
+        assert_eq!(entry["rejectedCurve"], curve_json(&canonical(&rejected)));
+        assert_eq!(backend.writes, vec![native(), prior], "the prior LIVE curve is written back once");
+    }
+
+    #[test]
+    fn an_unverifiable_restore_reports_cleanup_pending_with_the_residual_curve() {
+        let prior = vec![(800, 1990), (1000, 2490), (1200, 2990)];
+        let rejected = vec![(800, 2010), (1000, 2500), (1200, 3000)];
+        let mut backend = Mock {
+            live: prior.clone(),
+            after: Some(rejected.clone()),
+            ..Mock::default()
+        };
+        let result = apply_vf_curve(&json!({"vfCurve": points()}), &caps(), &mut backend, &opts(true));
+        let entry = &result["perControl"]["vfCurve"];
+        assert_eq!(result["ok"], false);
+        assert_eq!(entry["errorCode"], "cleanup-pending");
+        assert_eq!(entry["cleanupPending"], true);
+        assert_eq!(entry["stateMayHaveChanged"], true, "an unverified restore can leave the rejected curve applied");
+        assert_eq!(entry["rollback"]["attempted"], true);
+        assert_eq!(entry["rollback"]["ok"], false);
+        assert_eq!(entry["residualCurve"], curve_json(&canonical(&rejected)));
+        assert!(entry["message"].as_str().is_some_and(|message| message.contains("could NOT be restored")));
+        assert_eq!(backend.writes, vec![native(), prior]);
+    }
+
+    #[test]
+    fn an_unstable_read_back_restores_the_previous_live_curve() {
+        let prior = vec![(800, 1990), (1000, 2490), (1200, 2990)];
+        let rejected = vec![(800, 2000), (1000, 2500), (1200, 3000)];
+        let mut backend = Mock {
+            live: prior.clone(),
+            after: Some(rejected),
+            after_reads: vec![
+                shifted_freq(0, 10), shifted_freq(50, 20), shifted_freq(30, 30),
+                shifted_freq(0, 10), shifted_freq(50, 20), shifted_freq(30, 30),
+            ],
+            restore_after: Some(prior.clone()),
+            ..Mock::default()
+        };
+        let result = apply_vf_curve(&json!({"vfCurve": points()}), &caps(), &mut backend, &opts(true));
+        let entry = &result["perControl"]["vfCurve"];
+        assert_eq!(entry["errorCode"], "readback-unstable");
+        assert_eq!(entry["rollback"]["ok"], true);
+        assert_eq!(backend.writes, vec![native(), prior]);
+    }
+
+    #[test]
+    fn an_invalid_read_back_restores_the_previous_live_curve() {
+        let prior = vec![(800, 1990), (1000, 2490), (1200, 2990)];
+        let mut backend = Mock {
+            live: prior.clone(),
+            after: Some(vec![(800, 2010), (1000, 2500)]),
+            restore_after: Some(prior.clone()),
+            ..Mock::default()
+        };
+        let result = apply_vf_curve(&json!({"vfCurve": points()}), &caps(), &mut backend, &opts(true));
+        let entry = &result["perControl"]["vfCurve"];
+        assert_eq!(entry["errorCode"], "driver-invalid-readback");
+        assert_eq!(entry["rollback"]["ok"], true);
+        assert_eq!(backend.writes, vec![native(), prior]);
+    }
+
+    #[test]
+    fn a_read_back_that_kept_the_previous_curve_needs_no_restore_write() {
+        let prior = vec![(800, 1990), (1000, 2490), (1200, 2990)];
+        let mut backend = Mock {
+            live: prior.clone(),
+            after: Some(prior.clone()),
+            ..Mock::default()
+        };
+        let result = apply_vf_curve(&json!({"vfCurve": points()}), &caps(), &mut backend, &opts(false));
+        let entry = &result["perControl"]["vfCurve"];
+        assert_eq!(entry["errorCode"], "io-failed");
+        assert_eq!(entry["silentNoop"], true);
+        assert!(entry.get("rollback").is_none(), "an unchanged curve needs no compensation write");
+        assert_eq!(backend.writes.len(), 1);
     }
 
     #[test]
