@@ -249,6 +249,19 @@ fn install_panic_hook() {
     }));
 }
 struct Writer { stdin: transport::PipeStream, next_id: u64 }
+
+/// Every broker IPC lock is recovered, never unwrapped, matching the crate-wide
+/// `PoisonError::into_inner` convention. A panic while a broker lock is held
+/// would otherwise poison it for the life of the process, and `fail()` runs on
+/// the pipe-reader thread: a panic there kills the reader and takes response
+/// delivery for every in-flight request with it. Each of these locks only
+/// guards a flag (`writer`), an owned pipe handle (`child`) or one entry at a
+/// time in a request map (`pending`), so using the poisoned value is safe:
+/// no multi-step transaction is left half-applied by a single guard.
+fn recovered_lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 struct Broker {
     session: String,
     writer: Mutex<Option<Writer>>,
@@ -1164,7 +1177,7 @@ fn push_settings_cache(broker: &Broker) {
     // In packaged native-only runs there is no Electron NativeProfileStore
     // cache to update; cloning and forwarding a whole settings snapshot on
     // every save is pure waste. Dev/mock runs still need it for parity.
-    if broker.writer.lock().unwrap().is_none() { return; }
+    if recovered_lock(&broker.writer).is_none() { return; }
     let settings = broker.native_store.settings_store().load_settings_sync().ok().flatten();
     if let Some(payload) = settings_cache_payload(settings) {
         broker.host_event("settings-cache", payload);
@@ -1911,7 +1924,7 @@ impl Broker {
             // Packaged native-only runs consume host events locally (tray,
             // pill, telemetry, native toasts); there is no broker pipe to
             // forward them to. Forwarding here would fail startup.
-            if broker.writer.lock().unwrap().is_none() { continue; }
+            if recovered_lock(&broker.writer).is_none() { continue; }
             if let Err(error) = broker.send(json!({"kind":"host-event","target":target,"event":event,"payload":payload})) {
                 broker.fail(&error);
                 break;
@@ -1948,7 +1961,7 @@ impl Broker {
             if !reading.closing.load(std::sync::atomic::Ordering::SeqCst) {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let status = loop {
-                    let status = reading.child.lock().unwrap().as_mut()
+                    let status = recovered_lock(&reading.child).as_mut()
                         .and_then(|child| child.try_wait().ok().flatten());
                     if status.is_some() || Instant::now() >= deadline { break status; }
                     std::thread::sleep(Duration::from_millis(25));
@@ -1975,7 +1988,7 @@ impl Broker {
         self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
         self.apply_transactions.close_unknown();
         self.ready.fail(message);
-        for (_, sender) in self.pending.lock().unwrap().drain() { let _ = sender.send(Err(message.into())); }
+        for (_, sender) in recovered_lock(&self.pending).drain() { let _ = sender.send(Err(message.into())); }
     }
 
     fn wait_channel_ready(&self, channel: &str) -> Result<(), String> {
@@ -1989,14 +2002,14 @@ impl Broker {
         bytes.extend(serde_json::to_vec(&message).map_err(|e| e.to_string())?);
         if bytes.len() > protocol::MAX_FRAME { return Err("Broker request exceeds size limit".into()); }
         bytes.push(b'\n');
-        let mut guard = self.writer.lock().unwrap();
+        let mut guard = recovered_lock(&self.writer);
         let writer = guard.as_mut().ok_or("Compatibility service is unavailable in native-only builds")?;
         writer.stdin.write_all(&bytes).and_then(|_| writer.stdin.flush()).map_err(|e| e.to_string())
     }
 
     fn request(&self, mut message: Value) -> Reply {
         let failed_channel = message["channel"].as_str().unwrap_or("unknown").to_owned();
-        if self.writer.lock().unwrap().is_none() {
+        if recovered_lock(&self.writer).is_none() {
             eprintln!("[native-only] unexpected broker request: {failed_channel}");
         }
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -2004,7 +2017,7 @@ impl Broker {
         {
             // Allocate IDs and write under one lock: the broker rejects replay
             // and out-of-order request IDs across invoke and media requests.
-            let mut guard = self.writer.lock().unwrap();
+            let mut guard = recovered_lock(&self.writer);
             let writer = guard.as_mut().ok_or_else(|| {
                 format!("Compatibility service is unavailable in native-only builds (channel: {failed_channel})")
             })?;
@@ -2016,17 +2029,17 @@ impl Broker {
             if bytes.len() > protocol::MAX_FRAME { return Err("Broker request exceeds size limit".into()); }
             bytes.push(b'\n');
             {
-                let mut pending = self.pending.lock().unwrap();
+                let mut pending = recovered_lock(&self.pending);
                 if pending.len() >= 128 { return Err("Too many pending broker requests".into()); }
                 pending.insert(id, sender);
             }
             if let Err(error) = writer.stdin.write_all(&bytes).and_then(|_| writer.stdin.flush()) {
-                self.pending.lock().unwrap().remove(&id);
+                recovered_lock(&self.pending).remove(&id);
                 return Err(error.to_string());
             }
         }
         let result = receiver.recv_timeout(Duration::from_secs(180)).map_err(|_| "Broker request timed out; operation was not retried".to_owned());
-        self.pending.lock().unwrap().remove(&id);
+        recovered_lock(&self.pending).remove(&id);
         result?
     }
 
@@ -2255,7 +2268,7 @@ impl Broker {
             }
             Some("response") => {
                 let id = frame["id"].as_u64().ok_or("Invalid broker response id")?;
-                if let Some(sender) = self.pending.lock().unwrap().remove(&id) {
+                if let Some(sender) = recovered_lock(&self.pending).remove(&id) {
                     let result = if frame["ok"] == true { Ok(frame["value"].clone()) }
                         else { Err(frame["error"]["message"].as_str().or_else(|| frame["error"].as_str()).map(str::to_owned).unwrap_or_else(|| frame["error"].to_string())) };
                     let _ = sender.send(result);
@@ -2322,7 +2335,7 @@ impl Broker {
         arc_power_tauri::backend::postprocess_sharpening::shutdown_shared();
         self.recording.shutdown();
         let _ = self.send(json!({"kind":"shutdown"}));
-        let mut guard = self.child.lock().unwrap();
+        let mut guard = recovered_lock(&self.child);
         let Some(child) = guard.as_mut() else { return; };
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
@@ -2850,7 +2863,7 @@ fn ordinary_apply_fallback(broker: &Broker, target: &str, args: &Value) -> Reply
 }
 
 fn compatibility_service_available(broker: &Broker) -> bool {
-    broker.writer.lock().unwrap().is_some()
+    recovered_lock(&broker.writer).is_some()
 }
 
 /// The lease finish contract accepts only a single-control temperature result
@@ -4588,7 +4601,7 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         }).await.map_err(|error| error.to_string())?;
     }
     if role == "main" && channel == "boot-apply-outcome" {
-        let compatibility_writer_present = broker.writer.lock().unwrap().is_some();
+        let compatibility_writer_present = recovered_lock(&broker.writer).is_some();
         match boot_apply_outcome_route(
             broker.native_boot_apply_owner,
             broker.mock_mode,
@@ -4904,7 +4917,7 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
                     // A native-only build has no compatibility handler to take
                     // the declined shape. Say no GPU settings were written
                     // instead of leaking the transport error.
-                    if broker.writer.lock().unwrap().is_none() {
+                    if recovered_lock(&broker.writer).is_none() {
                         return Err("This control is not supported by this build; no GPU settings were written.".into());
                     }
                     // Native preflight declined before a setter. Release the
@@ -5079,7 +5092,7 @@ async fn renderer_ready(window: tauri::WebviewWindow, state: tauri::State<'_, Ar
             // even when the persisted master switch is enabled; only the
             // explicit overlay:toggle action may reveal it for this session.
             refresh_native_overlay(&app, &broker, false, false);
-            if broker.writer.lock().unwrap().is_none() {
+            if recovered_lock(&broker.writer).is_none() {
                 if let Some(window) = app.get_webview_window("main") {
                     emit_native_window_event(&app, "main", "window:maximized-changed",
                         json!({"maximized": window.is_maximized().unwrap_or(false)}));
@@ -6126,7 +6139,7 @@ fn main() {
                     let position = window.outer_position().ok().map(|p| p.to_logical::<f64>(scale));
                     let size = window.inner_size().ok().map(|s| s.to_logical::<f64>(scale));
                     state.host_event_to(target, "maximized-changed", json!({"maximized":window.is_maximized().unwrap_or(false)}));
-                    if target == "main" && state.writer.lock().unwrap().is_none() {
+                    if target == "main" && recovered_lock(&state.writer).is_none() {
                         emit_native_window_event(window.app_handle(), "main", "window:maximized-changed",
                             json!({"maximized": window.is_maximized().unwrap_or(false)}));
                     }
@@ -6750,6 +6763,43 @@ mod tests {
     }
 
     #[test]
+    fn broker_lock_recovery_returns_the_guard_instead_of_panicking() {
+        // The defect: a panic on any thread while a broker lock is held used to
+        // poison it, and the next `.unwrap()` — on the pipe-reader thread in
+        // `fail()` — killed response delivery for every in-flight request.
+        let lock = std::sync::Mutex::new(Some(41u32));
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = lock.lock().unwrap();
+            panic!("poisoned while the broker lock was held");
+        }));
+        assert!(poisoned.is_err(), "the fixture must raise the panic that poisons");
+        assert!(lock.lock().is_err(), "the fixture must actually poison the lock");
+        assert_eq!(*recovered_lock(&lock), Some(41),
+            "a poisoned broker lock recovers the last written state instead of panicking");
+    }
+
+    #[test]
+    fn broker_source_never_unwraps_a_writer_child_or_pending_lock() {
+        const MAIN: &str = include_str!("main.rs");
+        let source = production_source(MAIN);
+        for field in ["writer", "pending", "child"] {
+            let unwrapped = format!(".{field}.lock().unwrap()");
+            assert!(!source.contains(&unwrapped),
+                "broker `{field}` must go through recovered_lock(&..), never {unwrapped}");
+        }
+        // `writer` and `child` have no bare lock left. The only bare `pending`
+        // locks are the two maintenance drains, which already fail closed with an
+        // explicit error because a poisoned request queue cannot be proven empty.
+        for (field, expected) in [("writer", 0), ("child", 0), ("pending", 2)] {
+            let bare = source.split(format!(".{field}.lock()").as_str()).count() - 1;
+            assert_eq!(bare, expected,
+                "unexpected bare `{field}` lock sites; recover it or document the explicit failure");
+        }
+        assert!(source.contains("\"Broker request queue is unavailable during maintenance\""),
+            "the maintenance drain must keep failing closed on a poisoned request queue");
+    }
+
+    #[test]
     fn diagnostics_append_and_create_the_file() {
         let dir = std::env::temp_dir().join(format!("arc-diagnostics-{:032x}", rand::random::<u128>()));
         append_diagnostic_at(&dir, "exit.log", "1 pid=2 reason=tray-quit code=0");
@@ -6933,6 +6983,25 @@ mod tests {
         assert!(validate_native_temperature_finish("completed", None, &json!({
             "ok": true, "perControl": {"tempLimitC": {"ok": false, "errorCode": "out-of-range"}}
         })).is_err(), "driver refusal requires attempted value");
+    }
+
+    #[test]
+    fn native_temperature_finish_accepts_an_unverified_sentinel_as_completed() {
+        // The bundled Alchemist getter reports its stock 90 C sentinel after an
+        // accepted extended write. The host must release that lease as
+        // completed (the setter ran) without treating it as a driver refusal
+        // and without poisoning the temperature refusal cache.
+        let unverified = json!({
+            "ok": false,
+            "perControl": {"tempLimitC": {
+                "ok": false, "errorCode": "readback-unverified", "readBackEqual": false,
+                "readBackUnavailable": true, "verification": "unverified",
+                "readBackSentinel": 90.0, "stateMayHaveChanged": true,
+            }}
+        });
+        assert_eq!(validate_native_temperature_finish("completed", Some(110.0), &unverified).unwrap(), false);
+        assert!(validate_native_temperature_finish("completed", None, &unverified).is_ok(),
+            "an unverified write still releases the lease; only out-of-range refusals need a ceiling");
     }
 
     #[test]
