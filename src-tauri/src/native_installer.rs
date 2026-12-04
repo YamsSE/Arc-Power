@@ -15,6 +15,27 @@ use std::{
 
 use crate::lifecycle::InstallerMode;
 
+#[path = "native_uninstall_handoff.rs"]
+mod native_uninstall_handoff;
+// The exact-file core has no Windows adapter and must not bypass the guard.
+#[allow(dead_code)]
+#[path = "native_owned_removal.rs"]
+mod native_owned_removal;
+// Protected worker orchestration has no Windows adapter and cannot authorize
+// removal. The fail-closed legacy guard remains authoritative.
+#[allow(dead_code)]
+#[path = "native_worker_stage.rs"]
+mod native_worker_stage;
+// This file-open primitive is not an ACL check or a staging/launch adapter.
+#[allow(dead_code)]
+#[path = "native_worker_windows.rs"]
+mod native_worker_windows;
+
+#[allow(dead_code)]
+fn draft_native_payload_manifest(entries: &[(&str, native_owned_removal::PackageKind)]) -> Result<native_owned_removal::DraftManifest, String> {
+    native_owned_removal::draft_manifest(entries, crate::runtime::NATIVE_PAYLOAD_FILES)
+}
+
 const PRODUCT: &str = "Arc Power";
 const INSTALLED_EXE: &str = "Arc Power.exe";
 const INSTALL_REGISTRY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Arc Power";
@@ -582,6 +603,7 @@ mod windows {
     /// Option-driven uninstall used by the WebView uninstaller. The cleanup
     /// helper still waits for this process to exit before deleting the folder.
     pub fn uninstall_selected() -> Result<(), String> {
+        super::native_uninstall_handoff::ensure_safe_uninstall()?;
         let executable = std::env::current_exe().map_err(|error| error.to_string())?;
         no_reparse_components(&executable)?;
         let install_path = executable.parent().ok_or("Cannot locate installed Arc Power")?;
@@ -603,19 +625,61 @@ mod windows {
         file.sync_all().map_err(|error| format!("Cannot flush uninstall helper: {error}"))?;
         let recovery = format!("\"{}\" -NoLogo -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{}\" -Retry", powershell_path().display(), helper.display());
         if let Err(error) = set_recovery_registration(&install_dir, &recovery) {
-            let _ = fs::remove_file(&helper);
+            // A partial registry write may already reference this script.
             return Err(error);
         }
+        start_cleanup_helper(&temp, &helper)
+    }
+
+    fn start_cleanup_helper(temp: &Path, helper: &Path) -> Result<(), String> {
         let mut child = Command::new(powershell_path());
         child.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(&helper).current_dir(&temp).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            .arg(helper).current_dir(temp).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         use std::os::windows::process::CommandExt;
         child.creation_flags(0x00000008 | 0x00000200);
-        if let Err(error) = child.spawn() {
-            let _ = fs::remove_file(&helper);
-            let _ = set_recovery_registration(&install_dir, &format!("\"{}\" --uninstall", executable.display()));
-            return Err(format!("Could not start Arc Power removal: {error}"));
+        let log = |message: &str| {
+            use std::io::Write;
+            if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(format!("{}.log", helper.display())) {
+                let _ = writeln!(file, "{message}");
+            }
+        };
+        let marker = PathBuf::from(format!("{}.started", helper.display()));
+        let handoff = super::native_uninstall_handoff::start_and_wait(|| {
+            child.spawn().map_err(|error| format!("Could not start Arc Power removal: {error}"))
+        }, |child| {
+            if child.try_wait().map_err(|error| format!("Cannot check removal helper: {error}"))?.is_some() {
+                return Ok((false, false));
+            }
+            let acknowledged = fs::read_to_string(&marker).map(|value| value.trim() == child.id().to_string()).unwrap_or(false);
+            // Do not accept a marker from a helper that has already exited.
+            let alive = child.try_wait().map_err(|error| format!("Cannot check removal helper: {error}"))?.is_none();
+            Ok((alive, acknowledged))
+        }, || std::thread::sleep(Duration::from_millis(40)), |child| {
+            if child.kill().is_ok() { let _ = child.wait(); }
+        }, 200);
+        let handoff = handoff.and_then(|mut child| {
+            use std::io::Write;
+            let result = fs::OpenOptions::new().write(true).create_new(true)
+                .open(format!("{}.go", helper.display()))
+                .and_then(|mut commit| commit.write_all(child.id().to_string().as_bytes()).and_then(|_| commit.sync_all()))
+                .map_err(|error| format!("Cannot authorize removal helper: {error}"))
+                .and_then(|()| match child.try_wait() {
+                    Ok(None) => Ok(()),
+                    Ok(Some(_)) => Err("The Arc Power removal helper exited during handoff".into()),
+                    Err(error) => Err(format!("Cannot check removal helper: {error}")),
+                });
+            if result.is_err() && child.kill().is_ok() { let _ = child.wait(); }
+            result
+        });
+        if let Err(error) = handoff {
+            log(&error);
+            // Without a valid go file, a worker that could not be stopped must
+            // still fail closed after the parent exits.
+            let _ = fs::remove_file(&marker);
+            let _ = fs::remove_file(format!("{}.go", helper.display()));
+            return Err(format!("{error}. The recovery entry and diagnostic script were kept in Windows Settings."));
         }
+        let _ = fs::remove_file(&marker);
         Ok(())
     }
 
@@ -660,6 +724,7 @@ mod windows {
     }
 
     fn uninstall() -> Result<i32, String> {
+        super::native_uninstall_handoff::ensure_safe_uninstall()?;
         let executable = std::env::current_exe().map_err(|error| error.to_string())?;
         no_reparse_components(&executable)?;
         let install_path = executable.parent().ok_or("Cannot locate installed Arc Power")?;
@@ -686,35 +751,40 @@ mod windows {
         file.sync_all().map_err(|error| format!("Cannot flush uninstall helper: {error}"))?;
         let recovery = format!("\"{}\" -NoLogo -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{}\" -Retry", powershell_path().display(), helper.display());
         if let Err(error) = set_recovery_registration(&install_dir, &recovery) {
-            let _ = fs::remove_file(&helper);
+            // A partial registry write may already reference this script.
             return Err(error);
         }
-        let mut child = Command::new(powershell_path());
-        child.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(&helper).current_dir(&temp).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        use std::os::windows::process::CommandExt;
-        child.creation_flags(0x00000008 | 0x00000200);
-        if let Err(error) = child.spawn() {
-            let _ = fs::remove_file(&helper);
-            let _ = set_recovery_registration(&install_dir, &format!("\"{}\" --uninstall", executable.display()));
-            return Err(format!("Could not start Arc Power removal: {error}"));
-        }
+        start_cleanup_helper(&temp, &helper)?;
         Ok(0)
     }
 
     fn validate_registered_install(install_dir: &Path) -> Result<(), String> {
-        // The uninstaller runs from the installed executable. A stale or
-        // malformed registration from a prior release must not make the
-        // uninstaller a no-op; the cleanup script removes the fixed key and
-        // the folder this executable actually lives in.
-        let executable = install_dir.join(INSTALLED_EXE).canonicalize()
+        // This is only one preflight gate. A path match does not establish a
+        // trusted worker, safe ACLs or a dedicated installation directory.
+        let registered = registered_install_dir()?.ok_or("Arc Power installation registration is missing or invalid")?;
+        no_reparse_components(&registered)?;
+        let registered = registered.canonicalize().map_err(|_| "Cannot resolve the registered Arc Power installation")?;
+        // Refuse system directories, their ancestors, and the Windows tree.
+        // Canonicalization and reparse checks are preflight only; a concurrent
+        // filesystem writer can still race a later recursive removal.
+        let protected = ["WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "PUBLIC"]
+            .iter().map(|name| {
+                let path = required_env(name)?;
+                no_reparse_components(&path)?;
+                path.canonicalize().map_err(|error| format!("Cannot resolve protected location {name}: {error}"))
+            }).collect::<Result<Vec<_>, String>>()?;
+        let roots: Vec<&Path> = protected.iter().map(PathBuf::as_path).collect();
+        super::native_uninstall_handoff::validate_removal_target(install_dir, &roots)?;
+        let executable_path = install_dir.join(INSTALLED_EXE);
+        no_reparse_components(&executable_path)?;
+        let executable = executable_path.canonicalize()
             .map_err(|_| "Installed Arc Power executable is unavailable")?;
         let current = std::env::current_exe().map_err(|error| error.to_string())?.canonicalize()
             .map_err(|_| "Cannot resolve the running Arc Power executable")?;
-        if !same_path(&executable, &current) {
-            return Err("Arc Power uninstall must run from the installed executable".into());
-        }
-        Ok(())
+        let directory = install_dir.to_str().ok_or("Cannot compare the Arc Power installation path")?;
+        let running = current.to_str().ok_or("Cannot compare the running Arc Power executable")?;
+        let expected = executable.to_str().ok_or("Cannot compare the installed Arc Power executable")?;
+        super::native_uninstall_handoff::verify_install_identity(registered.to_str(), directory, running, expected)
     }
 
     fn set_recovery_registration(install_dir: &Path, uninstall: &str) -> Result<(), String> {
@@ -871,9 +941,18 @@ function Test-TuningQuarantine {{
   }} catch {{ Write-Diagnostic ("could not verify GPU tuning safety data: {{0}}" -f $_.Exception.Message); return $false }}
 }}
 if (-not $Retry) {{
+  # The parent accepts only this child's PID at its unpredictable marker path.
+  # Do not acknowledge until PowerShell has parsed and entered this script.
+  try {{ [IO.File]::WriteAllText(($scriptPath+'.started'), [string]$PID) }}
+  catch {{ Write-Diagnostic ("could not acknowledge helper startup: {{0}}" -f $_.Exception.Message); exit 1 }}
   $deadline=[DateTime]::UtcNow.AddSeconds(60)
   while ((Get-Process -Id $parentPid -ErrorAction SilentlyContinue) -and [DateTime]::UtcNow -lt $deadline) {{ Start-Sleep -Milliseconds 150 }}
   if (Get-Process -Id $parentPid -ErrorAction SilentlyContinue) {{ Write-Diagnostic 'Arc Power did not close before the uninstall timeout'; exit 1 }}
+  try {{
+    $goPath=$scriptPath+'.go'
+    if ([IO.File]::ReadAllText($goPath).Trim() -ne [string]$PID) {{ throw 'Invalid removal authorization' }}
+    Remove-Item -LiteralPath $goPath -Force -ErrorAction Stop
+  }} catch {{ Write-Diagnostic ("Removal handoff was not authorized: {{0}}" -f $_.Exception.Message); exit 1 }}
 }}
 $deadline=[DateTime]::UtcNow.AddSeconds(60)
 do {{
@@ -890,7 +969,7 @@ do {{
   $left=Get-OwnedProcesses
   if (($pathsAbsent -notcontains $false) -and $logsOk -and ($runValuesAbsent -notcontains $false) -and ($tasksAbsent -notcontains $false) -and $left.Count -eq 0 -and -not $script:processQueryFailed) {{
     try {{ Remove-Item -LiteralPath $uninstallKey -Recurse -Force -ErrorAction Stop }} catch {{ Write-Diagnostic $_.Exception.Message }}
-    if (-not (Test-Path -LiteralPath $uninstallKey -ErrorAction SilentlyContinue) -and ($pathsAbsent -notcontains $false) -and $logsOk -and ($runValuesAbsent -notcontains $false) -and ($tasksAbsent -notcontains $false) -and $left.Count -eq 0 -and -not $script:processQueryFailed) {{
+    if ((Test-PathAbsent $uninstallKey) -and ($pathsAbsent -notcontains $false) -and $logsOk -and ($runValuesAbsent -notcontains $false) -and ($tasksAbsent -notcontains $false) -and $left.Count -eq 0 -and -not $script:processQueryFailed) {{
       try {{ Remove-Item -LiteralPath ($scriptPath+'.log') -Force -ErrorAction SilentlyContinue }} catch {{}}
       try {{ Remove-Item -LiteralPath $scriptPath -Force -ErrorAction SilentlyContinue }} catch {{}}
       exit 0
