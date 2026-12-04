@@ -50,6 +50,7 @@ impl RecordingHub {
         }));
         let emit_meta = meta.clone();
         let emit_app = app.clone();
+        let settings_app = app.clone();
         let emit_events = host_events.clone();
         let native_pill_owner = enabled;
         let hub_slot: Arc<Mutex<Option<Weak<RecordingHub>>>> = Arc::new(Mutex::new(None));
@@ -64,6 +65,13 @@ impl RecordingHub {
                     let _ = hub.engine.start(&hub.store, &settings, "replay");
                 }
             });
+        }), Box::new(move |payload| {
+            // Encoder demotion rewrites recording.json outside the settings
+            // save command. The page keeps its own copy, so push the new
+            // document through the same channel a normal save uses.
+            if let Some(settings) = payload.get("settings") {
+                emit_recording_settings(&settings_app, settings);
+            }
         })));
         let (action_sender, action_receiver) = mpsc::channel::<String>();
         let hotkeys = RecordingHotkeys::start(action_sender);
@@ -299,7 +307,7 @@ impl RecordingHub {
         if memory_saving {
             let _ = self.engine.shutdown_if_idle(&self.store, true);
         }
-        let _ = self.emit_channel("recording:settings", json!([settings.clone()]));
+        emit_recording_settings(&self.app, &settings);
         self.emit_current_state();
         Ok(json!({"settings":settings,"hotkeys":hotkeys}))
     }
@@ -755,6 +763,14 @@ fn emit_state(meta: &Arc<Mutex<Meta>>, app: &AppHandle, host_events: &mpsc::Sync
         }
     }
     let _ = host_events.try_send(("main".to_owned(), HOST_EVENT_STATE.to_owned(), state));
+}
+
+/// The one settings push used both by `recording-settings-save` and by an
+/// engine-side rewrite (encoder demotion), so the renderer cannot keep showing
+/// a value that no longer exists on disk.
+fn emit_recording_settings(app: &AppHandle, settings: &Value) {
+    let Ok(args) = encode_json(&json!([settings])) else { return; };
+    let _ = app.emit("arc-power:broker-event", json!({"channel":"recording:settings","args":args}));
 }
 
 fn direct_action_intent(channel: &str, args: &Value) -> Option<(&'static str, Option<String>)> {

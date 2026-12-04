@@ -57,6 +57,12 @@ const REPLAY_CAPTURE_RETRY_DELAY_MS: u64 = 500;
 const REPLAY_CAPTURE_RETRY_MS: u64 = 30_000;
 const REPLAY_CAPTURE_LEAD_MS: i64 = 750;
 const REPLAY_CAPTURE_START_SETTLE_MS: u64 = 300;
+/// A STOP acknowledgement has this long before the recorder is treated as
+/// hung. Tests pass a shorter value through `stop_with_timeout`.
+const ASCENT_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Child stderr is unbounded input; keep the unterminated remainder inside
+/// this many bytes so one enormous line cannot grow the buffer without limit.
+const STDERR_MAX_REMAINDER_BYTES: usize = 64 * 1024;
 
 fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|value| value.as_millis() as i64).unwrap_or(0)
@@ -66,7 +72,15 @@ fn now_ms() -> i64 {
 /// The log is best-effort and never changes the recording outcome. Tests keep
 /// their own assertions and must not append to the user's production log.
 #[cfg(test)]
-fn diagnostic(_message: &str) {}
+mod diagnostic_log {
+    use std::cell::RefCell;
+    thread_local!(static MESSAGES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
+    pub(super) fn push(message: &str) { MESSAGES.with(|log| log.borrow_mut().push(message.to_owned())); }
+    pub(super) fn take() -> Vec<String> { MESSAGES.with(|log| std::mem::take(&mut *log.borrow_mut())) }
+}
+
+#[cfg(test)]
+fn diagnostic(message: &str) { diagnostic_log::push(message); }
 
 #[cfg(not(test))]
 fn diagnostic(message: &str) {
@@ -218,6 +232,10 @@ struct EngineInner {
     demand: AtomicUsize,
     emit: Box<dyn Fn(Value) + Send + Sync>,
     crash: Box<dyn Fn(Value) + Send + Sync>,
+    /// Persisted recording settings changed outside the settings-save command
+    /// (encoder demotion). The UI keeps its own settings copy, so the changed
+    /// document has to be pushed through the same channel as a normal save.
+    settings_changed: Box<dyn Fn(Value) + Send + Sync>,
     apm: ApmSampler,
 }
 
@@ -226,7 +244,8 @@ pub struct RecordingEngine {
 }
 
 impl RecordingEngine {
-    pub fn new(emit: Box<dyn Fn(Value) + Send + Sync>, crash: Box<dyn Fn(Value) + Send + Sync>) -> Self {
+    pub fn new(emit: Box<dyn Fn(Value) + Send + Sync>, crash: Box<dyn Fn(Value) + Send + Sync>,
+        settings_changed: Box<dyn Fn(Value) + Send + Sync>) -> Self {
         Self {
             inner: Arc::new(EngineInner {
                 core: Mutex::new(Core {
@@ -252,6 +271,7 @@ impl RecordingEngine {
                 demand: AtomicUsize::new(0),
                 emit,
                 crash,
+                settings_changed,
                 apm: ApmSampler::new(),
             }),
         }
@@ -418,15 +438,12 @@ impl EngineInner {
 
     fn read_stderr(self: Arc<Self>, mut stderr: impl Read) {
         let mut buffer = [0u8; 4096];
-        let mut text = String::new();
+        let mut lines = StderrBuffer::default();
         loop {
             match stderr.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
                 Ok(count) => {
-                    text.push_str(&String::from_utf8_lossy(&buffer[..count]));
-                    let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
-                    text = lines.pop().unwrap_or_default();
-                    let diagnostic = filter_recording_stderr(&lines.join("\n"));
+                    let diagnostic = filter_recording_stderr(&lines.push(&String::from_utf8_lossy(&buffer[..count])).join("\n"));
                     if !diagnostic.is_empty() {
                         let diagnostic: String = diagnostic.chars().take(512).collect();
                         let mut core = self.core.lock().unwrap();
@@ -437,7 +454,7 @@ impl EngineInner {
                 }
             }
         }
-        let diagnostic = filter_recording_stderr(&text);
+        let diagnostic = filter_recording_stderr(&lines.finish());
         if !diagnostic.is_empty() {
             let diagnostic: String = diagnostic.chars().take(512).collect();
             let mut core = self.core.lock().unwrap();
@@ -822,7 +839,11 @@ impl EngineInner {
         }
         let recorder_type = if mode == "replay" { RECORDER_REPLAY } else { RECORDER_VIDEO };
         let output_path = settings.get("outputPath").and_then(Value::as_str).map(str::to_owned);
-        let display_active = display_ownership.map(DisplayOwnership::label).unwrap_or("unknown");
+        if display_ownership.is_none() {
+            diagnostic(&unresolved_ownership_diagnostic(&encoder_id,
+                settings.get("encoderId").and_then(Value::as_str).unwrap_or("automatic")));
+        }
+        let display_active = display_ownership.map(DisplayOwnership::label).unwrap_or("unresolved");
         let variant = if runtime_encoder != encoder_id { "soft" } else { "texture" };
         diagnostic(&format!("start mode={mode} requested={} encoder={encoder_id} runtime={runtime_encoder} target={adapter_target:?} displayActive={display_active} variant={variant} output={output_path:?}",
             settings.get("encoderId").and_then(Value::as_str).unwrap_or("automatic")));
@@ -900,27 +921,58 @@ impl EngineInner {
                     && matches!(error.code, Some(-6 | -8 | -14));
                 if error.is_encoder_rejection() || plugin_start_failure {
                     let failed_target = selection.as_ref().and_then(|value| value.target.clone()).or(adapter_target);
-                    let mut core = self.core.lock().unwrap();
-                    core.demoted.insert(encoder_demotion_key(&encoder_id, failed_target.as_ref()));
-                    for encoder in core.state.encoders.iter_mut() {
-                        if encoder["type"].as_str() == Some(encoder_id.as_str()) && encoder_target_matches(encoder, failed_target.as_ref()) {
-                            encoder["startTested"] = json!(true);
-                            encoder["startSupported"] = json!(false);
-                            encoder["probeValid"] = json!(false);
-                            encoder["code"] = json!(error.code);
-                            encoder["status"] = json!("start rejected");
-                        }
-                    }
-                    drop(core);
-                    let _ = store.invoke("recording-demote-encoder", &wire::encode_json(&json!([
-                        settings.get("encoderId").cloned().unwrap_or_else(|| json!(encoder_id)),
-                        failed_target.clone().unwrap_or(Value::Null),
-                    ])).unwrap_or_else(|_| json!({"t":"array","v":[]})));
-                    self.publish();
+                    let requested = settings.get("encoderId").cloned().unwrap_or_else(|| json!(encoder_id));
+                    self.record_encoder_demotion(store, &requested, &encoder_id, failed_target.as_ref(), error.code);
                 }
                 Err(error)
             }
         }
+    }
+
+    /// Latch the rejected encoder, persist `automatic` and tell the rest of
+    /// the app. The persisted rewrite is needed so the automatic path falls
+    /// back to the built-in QSV encoder on the next attempt; pushing the new
+    /// settings is needed because the renderer keeps its own copy and the
+    /// engine snapshot alone cannot show that the user's choice is gone.
+    fn record_encoder_demotion(self: &Arc<Self>, store: &NativeStore, requested: &Value,
+        encoder_id: &str, failed_target: Option<&Value>, code: Option<i64>) {
+        {
+            let mut core = self.core.lock().unwrap();
+            core.demoted.insert(encoder_demotion_key(encoder_id, failed_target));
+            for encoder in core.state.encoders.iter_mut() {
+                if encoder["type"].as_str() == Some(encoder_id) && encoder_target_matches(encoder, failed_target) {
+                    encoder["startTested"] = json!(true);
+                    encoder["startSupported"] = json!(false);
+                    encoder["probeValid"] = json!(false);
+                    encoder["code"] = json!(code);
+                    encoder["status"] = json!("start rejected");
+                }
+            }
+        }
+        let encoded = wire::encode_json(&json!([
+            requested.clone(),
+            failed_target.cloned().unwrap_or(Value::Null),
+        ])).unwrap_or_else(|_| json!({"t":"array","v":[]}));
+        let persisted = match store.invoke("recording-demote-encoder", &encoded) {
+            Ok(_) => true,
+            Err(error) => {
+                diagnostic(&format!("encoder-demotion-persist-failed encoder={encoder_id} code={code:?} error={error}"));
+                false
+            }
+        };
+        if !persisted { return; }
+        let message = encoder_demotion_message(encoder_id, code);
+        diagnostic(&encoder_demotion_diagnostic(encoder_id, requested, code));
+        {
+            let mut core = self.core.lock().unwrap();
+            core.state.error = Some(message);
+        }
+        self.publish();
+        let Some(settings) = super::services::recording_settings(store).ok() else { return };
+        // `demote_encoder` is a no-op when the user already changed the
+        // selection while the start was in flight; only push a real rewrite.
+        if settings.get("encoderId").and_then(Value::as_str) != Some("automatic") { return; }
+        (self.settings_changed)(json!({ "settings": settings }));
     }
 
     fn prepare_fresh_child(self: &Arc<Self>) {
@@ -940,6 +992,12 @@ impl EngineInner {
     }
 
     fn stop_internal(self: &Arc<Self>, requested_mode: Option<&str>) -> EngineResult<Value> {
+        self.stop_with_timeout(requested_mode, ASCENT_STOP_TIMEOUT)
+    }
+
+    /// `timeout` is a parameter so the escalation path stays testable without
+    /// a ten-second wait; production always passes `ASCENT_STOP_TIMEOUT`.
+    fn stop_with_timeout(self: &Arc<Self>, requested_mode: Option<&str>, timeout: Duration) -> EngineResult<Value> {
         if self.child.lock().map(|child| child.is_none()).unwrap_or(true) { return Ok(self.snapshot()); }
         let modes: Vec<String> = match requested_mode {
             Some("video" | "replay") => vec![requested_mode.unwrap().to_owned()],
@@ -951,7 +1009,7 @@ impl EngineInner {
         };
         let Some(mut recorder) = recorder else { return Ok(self.snapshot()); };
         if recorder.stop_in_flight { return Ok(self.snapshot()); }
-            let was_active = self.core.lock().unwrap().active.get(&recorder.mode).is_some_and(|active| active.identifier == recorder.identifier);
+        let was_active = self.core.lock().unwrap().active.get(&recorder.mode).is_some_and(|active| active.identifier == recorder.identifier);
         if !was_active {
             let mut core = self.core.lock().unwrap();
             if let Some(starting) = core.starting.get_mut(&recorder.mode) {
@@ -965,8 +1023,13 @@ impl EngineInner {
             if let Some(starting) = core.starting.get_mut(&recorder.mode) { starting.stop_in_flight = true; }
         }
         let stop_event = if recorder.recorder_type == RECORDER_REPLAY { EVENT_REPLAY_STOPPED } else { EVENT_RECORDING_STOPPED };
-        let result = self.request(ASCENT_STOP, recorder.recorder_type, json!({}), &[stop_event], Duration::from_secs(10), Some(recorder.identifier), false);
-        if result.is_err() { return result.map(|_| self.snapshot()); }
+        match self.request(ASCENT_STOP, recorder.recorder_type, json!({}), &[stop_event], timeout, Some(recorder.identifier), false) {
+            Ok(_) => {}
+            Err(error) => {
+                self.reconcile_stop_failure(&recorder, &error, timeout);
+                return Err(error);
+            }
+        }
         {
             let mut core = self.core.lock().unwrap();
             if was_active { core.active.remove(&recorder.mode); }
@@ -981,7 +1044,54 @@ impl EngineInner {
         } else {
             self.publish();
         }
-        result.map(|_| self.snapshot())
+        Ok(self.snapshot())
+    }
+
+    /// A STOP that fails must not leave the recorder in `active` with
+    /// `stop_in_flight` set: every later stop would short-circuit there and
+    /// report a false success. Drop the recorder, clear the flag, and terminate
+    /// a hung child so the next request starts a fresh runtime.
+    fn reconcile_stop_failure(self: &Arc<Self>, recorder: &Recorder, error: &EngineError, timeout: Duration) {
+        let escalated = error.timeout;
+        let message = if escalated {
+            format!("Recording stop timed out after {} s; the capture runtime did not acknowledge it and was terminated ({}).",
+                timeout.as_secs_f32(), error.message)
+        } else {
+            format!("Recording stop failed; the recorder was removed from the active session ({}).", error.message)
+        };
+        diagnostic(&format!("stop-error mode={} id={} recorderType={} timeout={} code={:?} escalated={escalated} message={}",
+            recorder.mode, recorder.identifier, recorder.recorder_type, error.timeout, error.code, error.message));
+        self.apm.stop(&recorder.session_id);
+        {
+            let mut core = self.core.lock().unwrap();
+            if core.active.get(&recorder.mode).is_some_and(|active| active.identifier == recorder.identifier) {
+                core.active.remove(&recorder.mode);
+            }
+            if core.starting.get(&recorder.mode).is_some_and(|starting| starting.identifier == recorder.identifier) {
+                core.starting.remove(&recorder.mode);
+            }
+            if let Some(active) = core.active.get_mut(&recorder.mode) { active.stop_in_flight = false; }
+            if let Some(starting) = core.starting.get_mut(&recorder.mode) { starting.stop_in_flight = false; }
+            core.state.error = Some(message.clone());
+            Self::refresh_capture(&mut core);
+        }
+        if escalated {
+            self.kill_child();
+            let mut core = self.core.lock().unwrap();
+            // The shared child is gone, so no other recorder can still be live.
+            // handle_exit() cannot do this cleanup: kill_child() already took
+            // the handle, and its reader threads return early when it is None.
+            core.active.clear();
+            core.starting.clear();
+            core.replay_capture = None;
+            core.replay_capture_ready_at = 0;
+            core.machine_info_ready = false;
+            core.fresh_child_required = false;
+            core.state.available = false;
+            core.state.error = Some(message);
+            Self::refresh_capture(&mut core);
+        }
+        self.publish();
     }
 
     fn stop_replay_clip(self: &Arc<Self>, identifier: u64) -> EngineResult<Value> {
@@ -1278,6 +1388,52 @@ impl EngineInner {
 
 // Restart keeps the caller's store so encoder demotion and settings remain
 // bound to the same fixed native root.
+
+/// Line splitter for child stderr. The unterminated remainder is capped so a
+/// single enormous diagnostic line cannot grow the buffer without limit; bytes
+/// past the cap are dropped until the line's newline arrives, so later lines
+/// still parse. Normal lines are split exactly as before.
+#[derive(Default)]
+struct StderrBuffer {
+    /// Unterminated text; never larger than `STDERR_MAX_REMAINDER_BYTES` after
+    /// a push.
+    text: String,
+    /// The remainder overflowed and the rest of that line is being dropped.
+    truncated: bool,
+}
+
+impl StderrBuffer {
+    fn push(&mut self, chunk: &str) -> Vec<String> {
+        let mut output = Vec::new();
+        let mut chunk = chunk;
+        if self.truncated {
+            let Some(newline) = chunk.find('\n') else { return output };
+            self.truncated = false;
+            if !self.text.is_empty() { output.push(std::mem::take(&mut self.text)); }
+            chunk = &chunk[newline + 1..];
+        }
+        self.text.push_str(chunk);
+        let Some(newline) = self.text.rfind('\n') else {
+            self.cap();
+            return output;
+        };
+        let complete: String = self.text.drain(..=newline).collect();
+        self.cap();
+        output.extend(complete[..complete.len() - 1].split('\n').map(str::to_owned));
+        output
+    }
+
+    fn finish(&mut self) -> String { std::mem::take(&mut self.text) }
+
+    /// Keep the head of a runaway line and remember to discard its tail.
+    fn cap(&mut self) {
+        if self.text.len() <= STDERR_MAX_REMAINDER_BYTES { return; }
+        let mut cut = STDERR_MAX_REMAINDER_BYTES;
+        while cut > 0 && !self.text.is_char_boundary(cut) { cut -= 1; }
+        self.text.truncate(cut);
+        self.truncated = true;
+    }
+}
 
 #[derive(Default)]
 struct Utf8Stream { pending: Vec<u8> }
@@ -1607,6 +1763,16 @@ fn encoder_demotion_key(codec: &str, target: Option<&Value>) -> String {
     format!("{codec}|{}", target.map(|value| value.to_string()).unwrap_or_else(|| "legacy".into()))
 }
 
+fn encoder_demotion_message(encoder_id: &str, code: Option<i64>) -> String {
+    let code = code.map(|value| value.to_string()).unwrap_or_else(|| "unknown".into());
+    format!("Encoder '{encoder_id}' start was rejected (code {code}). Recording settings were reset to Automatic - press record again to start.")
+}
+
+fn encoder_demotion_diagnostic(encoder_id: &str, requested: &Value, code: Option<i64>) -> String {
+    format!("encoder-demoted encoder={encoder_id} requested={} code={code:?}",
+        requested.as_str().unwrap_or("automatic"))
+}
+
 fn encoder_target_matches(encoder: &Value, target: Option<&Value>) -> bool {
     let runtime = encoder_adapter_target(encoder);
     match runtime {
@@ -1707,15 +1873,35 @@ fn resolve_encoder(requested: &str, encoders: &[Value], selection: Option<&Encod
 ///
 /// The merged GPU inventory does not reliably carry `displayActive` (IGCL rows
 /// omit it and OS-only rows set null), so ownership is derived from the active
-/// display LUID set instead. `Unknown` keeps the conservative texture encoder
-/// whenever the query is unavailable, empty or cannot be tied to a LUID.
+/// display LUID set instead. `Unknown` (query unavailable or no LUID match) and
+/// `Headless` (query succeeded with no active path) both keep the conservative
+/// texture encoder; the distinct labels only make the state diagnosable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DisplayOwnership { Active, Inactive, Unknown }
+enum DisplayOwnership { Active, Inactive, Headless, Unknown }
 
 impl DisplayOwnership {
     fn label(self) -> &'static str {
-        match self { Self::Active => "true", Self::Inactive => "false", Self::Unknown => "unknown" }
+        match self {
+            Self::Active => "true",
+            Self::Inactive => "false",
+            // A successful query with no active path (RDP/headless) is kept
+            // conservative like an unavailable query, but stays diagnosable.
+            Self::Headless => "headless",
+            Self::Unknown => "unknown",
+        }
     }
+}
+
+/// Automatic picks and legacy plain ids carry no adapter target, so there is
+/// no LUID to test against the active display set. Keep the choice unchanged
+/// and record why ownership is unresolved.
+fn unresolved_ownership_diagnostic(encoder: &str, requested: &str) -> String {
+    let reason = if requested == "automatic" { "automatic-selection" } else { "selection-without-adapter-target" };
+    format!("display-ownership unresolved encoder={encoder} requested={requested} reason={reason} displayActive=unknown")
+}
+
+fn headless_ownership_diagnostic(encoder: &str) -> String {
+    format!("display-ownership headless encoder={encoder} activeLuidSet=empty action=keep-texture")
 }
 
 /// The stable adapter identity that was searched in the inventory.
@@ -1773,9 +1959,10 @@ impl EncoderTargetFailure {
 }
 
 fn display_ownership(device: &Value, active_luids: Option<&HashSet<String>>) -> DisplayOwnership {
-    // An empty set means the query produced no active path, which is
-    // indistinguishable from a failed/ambiguous probe: stay conservative.
-    let Some(active) = active_luids.filter(|luids| !luids.is_empty()) else { return DisplayOwnership::Unknown };
+    // A successful query with no active path (headless/RDP) cannot be told
+    // apart from a failed probe, so it keeps the conservative texture encoder.
+    let Some(active) = active_luids else { return DisplayOwnership::Unknown };
+    if active.is_empty() { return DisplayOwnership::Headless; }
     let Some(luid) = device_luid(device) else { return DisplayOwnership::Unknown };
     // `display_active_luids` formats lowercase; `normalize_dxgi_luid` uppercases.
     if active.contains(&luid.to_ascii_lowercase()) { DisplayOwnership::Active } else { DisplayOwnership::Inactive }
@@ -1823,6 +2010,9 @@ fn resolve_encoder_target(target: &Value, encoder: &str) -> Result<EncoderTarget
     let devices = super::gpu_devices::list_devices_merged();
     let rows = devices.as_array().cloned().unwrap_or_default();
     let active_luids = super::device_selection::display_active_luids();
+    if active_luids.as_ref().is_some_and(|luids| luids.is_empty()) {
+        diagnostic(&headless_ownership_diagnostic(encoder));
+    }
     let outcome = resolve_encoder_target_from(&rows, target, encoder, active_luids.as_ref());
     if let Err(failure) = &outcome {
         diagnostic(&failure.diagnostic(encoder));
@@ -2002,6 +2192,42 @@ mod tests {
     }
 
     #[test]
+    fn oversized_stderr_line_is_capped_and_later_lines_still_parse() {
+        let mut buffer = StderrBuffer::default();
+        assert!(buffer.push(&"E".repeat(STDERR_MAX_REMAINDER_BYTES * 3)).is_empty());
+        assert!(buffer.text.len() <= STDERR_MAX_REMAINDER_BYTES, "the remainder must stay bounded");
+        let lines = buffer.push("\nEncoder failed: real problem\n");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0].len(), STDERR_MAX_REMAINDER_BYTES);
+        assert!(lines[0].chars().all(|character| character == 'E'));
+        assert_eq!(lines[1], "Encoder failed: real problem");
+        assert!(buffer.text.is_empty());
+    }
+
+    #[test]
+    fn read_stderr_survives_a_runaway_line_with_a_bounded_diagnostic() {
+        struct Chunks { chunks: Vec<Vec<u8>>, index: usize }
+        impl Read for Chunks {
+            fn read(&mut self, target: &mut [u8]) -> std::io::Result<usize> {
+                if self.index >= self.chunks.len() { return Ok(0); }
+                let chunk = &self.chunks[self.index];
+                let count = chunk.len().min(target.len());
+                target[..count].copy_from_slice(&chunk[..count]);
+                if count == chunk.len() { self.index += 1; } else { self.chunks[self.index] = chunk[count..].to_vec(); }
+                Ok(count)
+            }
+        }
+        let engine = RecordingEngine::new(Box::new(|_| {}), Box::new(|_| {}), Box::new(|_| {}));
+        engine.inner.clone().read_stderr(Chunks {
+            chunks: vec![vec![b'E'; STDERR_MAX_REMAINDER_BYTES * 2], b"\nEncoder failed\n".to_vec()],
+            index: 0,
+        });
+        let error = engine.snapshot()["error"].as_str().unwrap_or_default().to_owned();
+        assert!(!error.is_empty());
+        assert!(error.chars().count() <= 512, "the diagnostic stays bounded: {} chars", error.chars().count());
+    }
+
+    #[test]
     fn replay_transient_messages_are_classified() {
         assert!(replay_capture_already_active("capture is already active"));
         assert!(replay_capture_not_ready("Replay buffer is not active"));
@@ -2056,12 +2282,35 @@ mod tests {
     fn unavailable_display_lookup_preserves_the_texture_encoder() {
         let devices = recording_inventory();
         let target = json!({"luid":"0x00000000:0x0000a310"});
-        for active in [None, Some(active_luids(&[]))] {
-            let resolution = resolve_encoder_target_from(&devices, &target, "obs_qsv11_hevc", active.as_ref()).unwrap();
-            assert_eq!(resolution.ownership, DisplayOwnership::Unknown);
-            assert_eq!(resolution.ownership.label(), "unknown");
-            assert_eq!(resolution.runtime, None);
-        }
+        let resolution = resolve_encoder_target_from(&devices, &target, "obs_qsv11_hevc", None).unwrap();
+        assert_eq!(resolution.ownership, DisplayOwnership::Unknown);
+        assert_eq!(resolution.ownership.label(), "unknown");
+        assert_eq!(resolution.runtime, None);
+    }
+
+    #[test]
+    fn headless_display_lookup_keeps_the_texture_encoder() {
+        // A successful QueryDisplayConfig that reports no active path (RDP or a
+        // headless session) stays conservative: the texture encoder is kept and
+        // the state is labelled "headless" instead of guessing ownership.
+        let devices = recording_inventory();
+        let target = json!({"luid":"0x00000000:0x0000a310"});
+        let empty = active_luids(&[]);
+        let resolution = resolve_encoder_target_from(&devices, &target, "obs_qsv11_hevc", Some(&empty)).unwrap();
+        assert_eq!(resolution.ownership, DisplayOwnership::Headless);
+        assert_eq!(resolution.ownership.label(), "headless");
+        assert_eq!(resolution.runtime, None);
+        assert!(headless_ownership_diagnostic("obs_qsv11_hevc").contains("headless"));
+    }
+
+    #[test]
+    fn automatic_encoder_ownership_stays_unresolved() {
+        let automatic = unresolved_ownership_diagnostic("obs_qsv11_av1", "automatic");
+        assert!(automatic.contains("unresolved"), "{automatic}");
+        assert!(automatic.contains("reason=automatic-selection"), "{automatic}");
+        let legacy = unresolved_ownership_diagnostic("obs_qsv11_av1", "obs_qsv11_av1");
+        assert!(legacy.contains("reason=selection-without-adapter-target"), "{legacy}");
+        assert_eq!(DisplayOwnership::label(DisplayOwnership::Headless), "headless");
     }
 
     #[test]
@@ -2113,7 +2362,7 @@ mod tests {
     fn early_stop_sets_one_error_and_a_later_stop_does_not_repeat_it() {
         let emissions: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = emissions.clone();
-        let engine = RecordingEngine::new(Box::new(move |state| sink.lock().unwrap().push(state)), Box::new(|_| {}));
+        let engine = RecordingEngine::new(Box::new(move |state| sink.lock().unwrap().push(state)), Box::new(|_| {}), Box::new(|_| {}));
         {
             let mut core = engine.inner.core.lock().unwrap();
             core.active.insert("video".into(), Recorder {
@@ -2137,11 +2386,83 @@ mod tests {
     }
 
     #[test]
+    fn stop_timeout_clears_the_latch_removes_the_recorder_and_kills_a_hung_child() {
+        let engine = RecordingEngine::new(Box::new(|_| {}), Box::new(|_| {}), Box::new(|_| {}));
+        // A child that never speaks the protocol and ignores the STOP command.
+        let mut child = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 60"])
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().expect("hung child fixture");
+        let stdin = child.stdin.take().expect("hung child stdin");
+        *engine.inner.stdin.lock().unwrap() = Some(stdin);
+        *engine.inner.child.lock().unwrap() = Some(child);
+        let recorder = Recorder {
+            identifier: 42, recorder_type: RECORDER_VIDEO, mode: "video".into(), ready: true,
+            session_id: "video:42".into(), started_at: now_ms(), output_path: None,
+            settings: json!({}), cancel_requested: false, stop_in_flight: false, started_after_cancel: false,
+        };
+        {
+            let mut core = engine.inner.core.lock().unwrap();
+            core.active.insert("video".into(), recorder.clone());
+            EngineInner::refresh_capture(&mut core);
+        }
+        assert_eq!(engine.snapshot()["running"], true);
+        let error = engine.inner.stop_with_timeout(Some("video"), Duration::from_millis(150)).unwrap_err();
+        assert!(error.timeout, "{error}");
+        let state = engine.snapshot();
+        assert_eq!(state["running"], false, "a timed-out stop must not leave the recorder active: {state}");
+        assert_eq!(state["activeModes"]["video"], false);
+        assert!(state["error"].as_str().unwrap_or_default().contains("timed out"), "{state}");
+        assert!(engine.inner.core.lock().unwrap().active.is_empty());
+        assert!(engine.inner.core.lock().unwrap().starting.is_empty());
+        assert!(engine.inner.child.lock().unwrap().is_none(), "the hung child must be terminated");
+        assert!(engine.inner.stdin.lock().unwrap().is_none());
+        // A second stop must not report success for a recorder that is still active.
+        let second = engine.inner.stop_with_timeout(Some("video"), Duration::from_millis(150)).unwrap();
+        assert_eq!(second["running"], false);
+        assert_eq!(second["activeModes"]["video"], false);
+        engine.inner.kill_child();
+    }
+
+    #[test]
+    fn encoder_demotion_persists_automatic_and_pushes_the_changed_settings() {
+        let root = std::env::temp_dir().join(format!("arc-recording-demotion-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = NativeStore::new(root.clone(), "advanced").unwrap();
+        store.invoke("recording-save-settings",
+            &wire::encode_json(&json!([{"encoderId":"obs_qsv11_vpl_hevc"}])).unwrap()).unwrap();
+        assert_eq!(super::super::services::recording_settings(&store).unwrap()["encoderId"], "obs_qsv11_vpl_hevc");
+        let pushes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = pushes.clone();
+        let engine = RecordingEngine::new(Box::new(|_| {}), Box::new(|_| {}),
+            Box::new(move |payload| sink.lock().unwrap().push(payload)));
+        let _ = diagnostic_log::take();
+        engine.inner.record_encoder_demotion(&store, &json!("obs_qsv11_vpl_hevc"),
+            "obs_qsv11_vpl_hevc", None, Some(-8));
+        let settings = super::super::services::recording_settings(&store).unwrap();
+        assert_eq!(settings["encoderId"], "automatic", "the persisted rewrite must stay");
+        let pushed = pushes.lock().unwrap().clone();
+        assert_eq!(pushed.len(), 1, "the changed settings must be pushed: {pushed:?}");
+        assert_eq!(pushed[0]["settings"]["encoderId"], "automatic");
+        assert!(pushed[0].get("demotedEncoder").is_none(), "the push carries only the settings document: {pushed:?}");
+        assert!(engine.inner.core.lock().unwrap().demoted
+            .contains(&encoder_demotion_key("obs_qsv11_vpl_hevc", None)));
+        let state = engine.snapshot();
+        let error = state["error"].as_str().unwrap_or_default();
+        assert!(error.contains("code -8"), "{state}");
+        assert!(error.contains("press record again"), "the demotion message must say the user has to start again: {state}");
+        assert!(!error.contains("switched to Automatic"), "nothing starts automatically after a demotion: {state}");
+        let log = diagnostic_log::take();
+        assert!(log.iter().any(|line| line.contains("encoder-demoted") && line.contains("-8")), "{log:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     #[ignore = "live read-only ascent-obs machine-info probe"]
     fn live_ascent_probe_reports_encoders_and_audio() {
         let root = std::env::var_os("APPDATA").map(PathBuf::from).unwrap().join("ArcPower");
         let store = NativeStore::new(root, "advanced").unwrap();
-        let engine = RecordingEngine::new(Box::new(|_| {}), Box::new(|_| {}));
+        let engine = RecordingEngine::new(Box::new(|_| {}), Box::new(|_| {}), Box::new(|_| {}));
         let state = engine.probe(&store).unwrap();
         assert_eq!(state["available"], true);
         assert_eq!(state["probeComplete"], true);
@@ -2154,7 +2475,7 @@ mod tests {
     fn live_replay_start_and_stop() {
         let root = std::env::var_os("APPDATA").map(PathBuf::from).unwrap().join("ArcPower");
         let store = NativeStore::new(root, "advanced").unwrap();
-        let engine = RecordingEngine::new(Box::new(|_| {}), Box::new(|_| {}));
+        let engine = RecordingEngine::new(Box::new(|_| {}), Box::new(|_| {}), Box::new(|_| {}));
         let mut settings = super::super::services::recording_settings(&store).unwrap();
         settings["encoderId"] = json!("automatic");
         settings["replayLengthSec"] = json!(5);
