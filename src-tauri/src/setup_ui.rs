@@ -4,11 +4,24 @@
 use crate::lifecycle::InstallerMode;
 use crate::runtime::native_installer::{self, InstallSelection};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use tauri::Manager;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 struct SetupMode(&'static str);
+struct SetupBusy(Arc<AtomicBool>);
+
+struct BusyGuard(Arc<AtomicBool>);
+impl BusyGuard {
+    fn acquire(busy: &SetupBusy) -> Result<Self, String> {
+        busy.0.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| "A setup operation is already running".to_string())?;
+        Ok(Self(busy.0.clone()))
+    }
+}
+impl Drop for BusyGuard {
+    fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); }
+}
 
 fn rtss_installed() -> bool {
     let roots = [std::env::var_os("ProgramFiles(x86)"), std::env::var_os("ProgramFiles"), std::env::var_os("LOCALAPPDATA")];
@@ -61,7 +74,8 @@ async fn setup_pick_folder(current: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn setup_install(path: String, desktop: bool, launch: bool, rtss: bool) -> Result<Value, String> {
+async fn setup_install(path: String, desktop: bool, launch: bool, rtss: bool, busy: tauri::State<'_, SetupBusy>) -> Result<Value, String> {
+    let _guard = BusyGuard::acquire(&busy)?;
     let path = PathBuf::from(path.trim());
     if !path.is_absolute() { return Err("Choose an absolute install folder".into()); }
     let plan = native_installer::setup_plan()?;
@@ -83,15 +97,23 @@ async fn setup_install(path: String, desktop: bool, launch: bool, rtss: bool) ->
 }
 
 #[tauri::command]
-async fn setup_uninstall() -> Result<Value, String> {
+async fn setup_uninstall(busy: tauri::State<'_, SetupBusy>) -> Result<Value, String> {
+    let _guard = BusyGuard::acquire(&busy)?;
     tauri::async_runtime::spawn_blocking(native_installer::uninstall_selected)
         .await.map_err(|error| error.to_string())??;
     Ok(json!({"ok": true}))
 }
 
 #[tauri::command]
-fn setup_close(app: tauri::AppHandle) {
+fn setup_close(app: tauri::AppHandle, busy: tauri::State<'_, SetupBusy>) -> Result<(), String> {
+    if busy.0.load(Ordering::SeqCst) { return Err("A setup operation is running".into()); }
     app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+fn setup_start_dragging(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.start_dragging().map_err(|error| error.to_string())
 }
 
 pub fn run(mode: InstallerMode) -> Result<i32, String> {
@@ -101,10 +123,13 @@ pub fn run(mode: InstallerMode) -> Result<i32, String> {
         InstallerMode::Update => return Err("Updates are handled by the native update worker".into()),
     };
     let title = if label == "install" { "Arc Power Setup" } else { "Remove Arc Power" };
+    let busy = Arc::new(AtomicBool::new(false));
+    let window_busy = busy.clone();
     let app = tauri::Builder::default()
         .manage(SetupMode(label))
+        .manage(SetupBusy(busy))
         .invoke_handler(tauri::generate_handler![
-            setup_state, setup_pick_folder, setup_install, setup_uninstall, setup_close
+            setup_state, setup_pick_folder, setup_install, setup_uninstall, setup_close, setup_start_dragging
         ])
         .setup(move |app| {
             let cache = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
@@ -112,13 +137,18 @@ pub fn run(mode: InstallerMode) -> Result<i32, String> {
             let window = tauri::WebviewWindowBuilder::new(app, "setup",
                 tauri::WebviewUrl::App("renderer/setup.html".into()))
                 .title(title)
-                .inner_size(660.0, 430.0)
-                .min_inner_size(660.0, 430.0)
+                .inner_size(860.0, 570.0)
+                .decorations(false)
                 .resizable(false)
                 .center()
                 .data_directory(cache)
                 .initialization_script(&format!("window.__arcSetupMode = '{label}';"))
                 .build()?;
+            window.on_window_event(move |event| {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    if window_busy.load(Ordering::SeqCst) { api.prevent_close(); }
+                }
+            });
             if let Ok(hwnd) = window.hwnd() {
                 arc_power_tauri::backend::dialogs::set_owner(hwnd.0 as isize);
             }
