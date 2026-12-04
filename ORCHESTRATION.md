@@ -7,7 +7,7 @@ then update this file.
 
 Use this workflow for Arc Power tasks unless the user specifies otherwise.
 
-- Planning and orchestration roles use OpenCode Go DeepSeek V4.1 Flash at Max reasoning: `lead`, `scoper`, `researcher`, and `specifier`.
+- Planning and orchestration roles use OpenCode Go DeepSeek V4.1 Flash at High reasoning: `lead`, `scoper`, `researcher`, and `specifier`.
 - Implementation and fixing roles use OpenCode Go DeepSeek V4.1 Flash at High reasoning: `developer`, `designer`, `debugger`, `evaluator`, and `evolver`.
 - Review roles use OpenCode Go DeepSeek V4.1 Flash at Max reasoning: `reviewer`, `review_api`, `review_coordinator`, `review_quality`, `review_security`, and `review_tests`. Use OpenCode Go DeepSeek V4 Pro at High reasoning only when a review needs the stronger model.
 - Always use OpenCode Go subscription models. Never use free-tier models.

@@ -1,9 +1,216 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Stability Lab driver-fault lanes (code-complete, hardware-unverified).**
+  One event-log query now returns WHEA records attributed to this run's GPU
+  (`VEN_&DEV_` from `PrimaryDeviceName` — unrelated root-port records no longer
+  abort a GPU run) plus Display driver-fault events (4101/4097/4113/4115/4109)
+  newer than a run-start `EventRecordID` baseline; 4106/4107 are recovery
+  notices and never fault a run. A new read-only Sysman lane polls
+  `zesDeviceGetState` / `zesMemoryGetState` at 1 s; reset bit 0/1 or
+  `repaired` aborts with `sysman-reset-required` (BDF named), a Display fault
+  with `driver-fault`. A lane that cannot read reports `available:false` and
+  the window is **not verified** (never passed, never failed). **No live GPU
+  verification of these lanes has been performed**: the Level Zero
+  structure-type constants and the Display event ids are code-complete but
+  hardware-unverified, and the read-only Sysman probe is deferred with all
+  live-GPU work.
+- **Report diagnostics.** `finishCleanupMs`, `deviceLostDuringApply`,
+  `exitReason`, `driverFaultCount`, `driverFaults[]` and `sysman{}` now
+  survive the report whitelist.
+- **Probe coverage.** Passing rows report `(N checks, X/s)`; the session that
+  hosts the VRAM steps probes on **every submission** (interval 1, standalone
+  windows keep 8), and a window-end probe checks the last-drawn band before the
+  report. The persisted report carries `probeCoverage` (`checks`,
+  `checksPerSec`, `windowSec`). The probe is a rotating 64-row band of its own
+  stress target; a full 3072-row readback was rejected because it would
+  perturb the memory-bound load. Copy states that visually observed corruption
+  and video/decode surfaces are outside its coverage.
+- **WebView2 process faults are run evidence.** While a Stability run is
+  active, a `gpu-process-exited` or `render-process-unresponsive` event is
+  recorded as `renderFaults: [{ kind, at, runId }]`, the run is aborted as
+  `driver-fault` even with clean workload counters, and the Auto-OC runner
+  fails that row (or the previous row when the timestamp predates the window),
+  steps the axis back and retests for 60 s. With no run active it stays a host
+  notice.
+
+### Changed
+
+- **Auto Tuning reconciliation.** One-step-back + 60 s retest is now
+  Auto-Tuning-wide (core ramp, VF points, UV candidates and VRAM); the VF OC
+  cap is **3350 MHz** with the +30 mV lift expressed **per point in the curve**;
+  **no point is ever skipped** — plateau rungs lift together toward 3350 and are
+  measured; a lift that cannot be represented runs clamped and says so.
+  **`workload-hung` is soft** — one-step revert, 60 s retest, then continue —
+  while **TDR/device-removed/driver-fault stay fatal**. UV holds the **stock
+  clock**, applies a whole-curve voltage reduction as a **−20 → −100 mV ladder**
+  and then runs VRAM OC; core PL and voltage each get their **own short window**;
+  both OC paths take the **driver-accepted PL maximum** first. Restore verifies
+  the **curve, offsets, PL, VRAM and OC mode**, naming any field that fails.
+  Profile apply now **resets to stock and verifies** before writing the profile
+  (Profiles page, tray and boot). Profile names stay **`Auto OC`**,
+  **`Auto OC VFCurve`** and **`Auto UV VFCurve`**.
+- **Global Apply is back on Tuning.** The bar sits on the right, directly
+  above the **Arc Hibernation Fix** card, with one primary **Apply** that sends
+  only the dirty scalar controls (plus the active VF curve) in one
+  `applySettings` transaction. It is hidden when clean and in Lock mode, shows
+  `N pending changes`, keeps fan / GPU Lock / Auto Tuning out of its payload,
+  and emits one honest aggregate toast for multi-control batches
+  (`3 of 5 applied` on a partial). Per-card Apply remains the precise path.
+- **Auto Tuning dial and card rework.** The modal now uses a header band with
+  the mode chip and one-line spec, a 200x200 dial with bezel/tip/window rings,
+  four telemetry tiles, a footer tally/elapsed/estimate tray, a single rAF
+  spring, and a collapsed preflight summary with the full check list behind a
+  disclosure.
+- **Type-scale revert.** The +1 px typography pass was reverted in full:
+  body text is 15px, the rem reference is 14px, every px role/`font:` size
+  token/clamp bound is back to the 2026-12-02 frozen mapping, and the Auto
+  Tuning modal, overlay HUD, RTSS base and adapter error screen are back to
+  their pre-pass sizes. Typography-only container enlargements were reverted;
+  the Apply bar stays relocated above Arc Hibernation Fix and the smaller VRAM
+  driver text no longer needs the widened column.
+- **Auto Tuning consumer overhaul.** Target Mode is **Overclock | Undervolt**
+  only (the experimental Search mode, plan, runner and tests are removed).
+  Undervolt walks `k*`, `k*−1`, … (max 4/rung floor); every passing candidate
+  replaces the previous one, so the **deepest passing candidate wins** (not the
+  shallowest), a deeper failure stops the walk and keeps the deepest passing
+  candidate, and an all-pass walk is labelled **deepest tested**. The winner
+  runs one 60 s validation and one confirmation and is saved/activated as
+  **Auto UV VFCurve**.
+  Core ramp is **+200 MHz** in 25 MHz steps. Every mode has **Restore Default
+  Settings** (works while preflight is failing). Result copy is the exact
+  `Tuning Finished: Following Settings found as Stable: …` line plus one
+  ceiling line. Profile names are **Auto OC**, **Auto OC VFCurve** and
+  **Auto UV VFCurve**, reusing the existing row on a re-run.
+- **One combined validation.** The Auto Tuning VRAM path ends in a single 60 s
+  validation of the full tuple, with **14 plan rows** and a **245 s (4:05)**
+  estimate; per-candidate VRAM confirmations are removed from the model, dial
+  and UI.
+- **Stability hardening.** The run adds a workload-band integrity probe and
+  gates on WHEA, telemetry freshness and VRAM evidence, plus a hung-device
+  watchdog for a stalled window.
+
+### Known limits
+
+- **VF profiles are curve-only with a ±50 MHz adoption allowance.** The scalar
+  `gpuVoltOffsetV` is no longer written in VF Overclock/Undervolt; +30 mV is a
+  monotone curve lift derived from the STOCK mapping. Every Auto Tuning curve
+  write adopts the driver's own re-solve when count/order/range are valid and
+  the resolved top stays within ±50 MHz, recording the deltas. Auto Tuning
+  profiles carry `vfCurveAutoTuned: true`, so apply and activation use the same
+  allowance and report `adopted-upward` with the drift; manual profiles keep
+  the strict upward rule and a >50 MHz drift still refuses. Old curve+offset
+  profiles load through the native bracket (zero offsets → curve → re-apply
+  offsets). The mock host reports profile activation as unsupported, so the
+  mock probe proves the apply path and toast but not activation.
+- **Partial Apply is unit-tested only.** The mock host has no per-control
+  refusal fixture, so the `N of M applied` aggregate and draft-retention path
+  are covered by the pure outcome tests; the per-control failure path is the
+  existing apply machinery.
+- **Two ASR tests fail pre-existing.** `asr-game-overrides.test.js` has two
+  known failures unrelated to this release; the rest of the suite is green.
+- **Live GPU runs remain deferred by the user.** The driver-fault/WHEA lanes
+  are code-complete but hardware-unverified; no live Auto Tuning or Stability
+  sweep was run for this package.
+
+### Added
+
+- **Auto Tuning overhaul (consumer).** Three modes: Core offset (**Auto OC**),
+  VF Overclock (**Auto OC VFCurve**) and VF Undervolt (**Auto UV VFCurve**).
+  VF profiles are curve-only plus PL/VRAM/fan, express the +30 mV intent as a
+  frequency lift, and report measured or derived voltage deltas. Undervolt
+  walks four bounded candidates, keeps the **deepest passing** candidate and
+  saves/activates its validated tuple. The exact result line is
+  `Tuning Finished: Following Settings found as Stable: …` with one ceiling
+  line. Toasts are 1 px smaller; all other typography stays at the reverted
+  scale.
+- **Auto Tuning in Tuning.** A development-gated **Auto Tuning** button opens
+  a compact floating dialog with the preflight chips, the staged plan, live
+  soak progress and the saved **Auto Tuning** profile. Stages: power limit to
+  the device maximum, voltage +30 mV when the range allows positive offsets
+  (a negative-only range keeps a bounded -10 mV sweep), and core offset in
+  25 MHz steps to **+200 MHz**. Core steps use 20 s windows and the final
+  validation runs 60 s. The live run is enabled in a host compiled with
+  `ARC_POWER_AUTO_OC_LIVE=1` (or run with the variable set) when elevated; a
+  mock host offers a clearly labelled, no-write preview. Release builds hide
+  the button while the gate is off.
+- **Per-game session summaries.** While a catalogued game is in the foreground,
+  the native host now records one completed session: duration, sampled average
+  and min/max FPS, sampled 1% low, GPU temperature, power, utilization and VRAM
+  peak. Monitoring gains a "Last session" card, and each Game Profile shows its
+  game's most recent session. The sidecar keeps 30 days or 1000 sessions and
+  stores no process identifiers.
+- **Overlay layouts.** Overlay Settings gains named layouts built from rows:
+  reorder the six HUD lines, group stats into rows, set per-row alignment, gap
+  and an 8 px-snapped offset, and drag rows in a live preview that uses the same
+  formatter and markup as the HUD. Layouts saved before this release open as the
+  existing six-line stack and migrate when saved; an invalid layout always falls
+  back to that stack at render time.
+- **Driver rollback from the Driver Library.** When Arc Power has observed a
+  previous driver version on the selected GPU, the Driver Library offers a
+  one-click rollback that resolves that older official Intel release, downloads
+  and verifies it, then hands off to the normal interactive installer. When no
+  previous version was observed, an explicit "Choose a previous version" picker
+  lists older catalogue versions. This is a normal installer downgrade, not a
+  Windows Device Manager rollback; compatibility is not guaranteed and Intel
+  must still list the version.
+
+### Fixed
+
+- **A soft session end inside a VRAM/core window now steps back and
+  validates.** An `artifact-error` (or WHEA) that ends the shared Stability
+  session is classified from the abort reason even when the terminal counter
+  snapshot is still zero, so it is a **step-local** failure: the runner
+  reverts to the last passing value, runs the combined 60 s validation, and
+  saves the profile. The row now reads `Artifact spotted at 2500 MHz — going
+  back to 2475 MHz and retesting for 60 s.` TDR/device-removed,
+  driver-fault, a refused session start and a failed restore stay **fatal**
+  and restore the tuple.
+- **Auto Tuning curve writes and activation adopt the driver's own re-solve.**
+  The ±50 MHz top allowance (same count, ordered grid, integer frequencies)
+  now covers the VF lift, per-point steps, UV candidates and post-step
+  re-applies, and the saved `vfCurveAutoTuned` profile activates with the same
+  allowance and reports `adopted-upward` plus the drift. Manual profiles keep
+  the strict upward/one-step refusal; a drift beyond ±50 MHz or a changed
+  count/order still refuses with a re-run prompt.
+- **Overlay settings could stay on "Loading settings…".** The Overlay view waited
+  without a bound for two optional monitor channels; a host that does not answer
+  them (the mock compatibility broker) left the whole view blank. The optional
+  lookup now falls back after 1.5 seconds and the view renders with every other
+  control intact.
+- **Saved-profile tuning controls.** The editor now matches Tuning's scalar,
+  VF-curve and fan-curve controls without applying changes to the GPU. Copying
+  a Tuning VF curve is explicit and uses only cached state; rounded scalar
+  fields no longer fail browser step validation before profile validation.
+
+### Known issues
+
+- **Global Apply partial results are unit-tested only.** The multi-control
+  batch's partial path has fixtures, not a live hardware run.
+- **Two ASR tests are pre-existing failures**
+  (`per-game ASR On works with global Off…`, `an ASR override cannot make an
+  unknown desktop executable eligible`), and `mock-featureset-degrade` depends
+  on the workspace's ignored mock fixtures (it fails here because
+  `mock/featuresets` contains variants the distribution does not ship).
+- **The new fault lanes have no live GPU evidence** (Sysman constants, Display
+  event ids); see the Added section above.
+- **Live GPU runs remain deferred by the user.** No live Auto Tuning,
+  VF-overclock or Stability sweep was run for this package; the VF adoption
+  allowance and the soft-session-end step-back are fixture/unit-proven only.
+  The driver-fault/WHEA lanes remain hardware-unverified.
+
 ## 1.4.0 — 2026-11-27
 
 ### Added
 
+- **Direct tuning-profile editing.** Saved tuning profiles can be edited on
+  their uniquely identified owning GPU without reading or changing live driver
+  settings. Saves update only stored values and reject profiles changed or
+  deleted while the editor was open; active mappings and profile metadata stay
+  intact.
 - **Copy diagnostics on every error toast.** Each error toast now offers a
   one-click copy of the app version, Windows build, GPU and driver rows,
   startup registration state and the tails of the operational logs, with the
@@ -12,6 +219,12 @@
   Scale (90/100/110/125%) control for the whole window. Stored per PC.
 - **Consistent temperature colours.** CPU, GPU and VRAM temperatures share one
   advisory scale (warm/hot/critical) on the monitoring page.
+- **Tray quick actions.** The native tray lists every unique saved OC profile
+  as an activation action and marks persisted active profiles with a check,
+  alongside recording, Instant Replay and overlay toggles. A selected profile
+  is applied to its resolved physical GPU, with broker fallback when the
+  native host cannot safely own the apply; native-only runs fail closed when
+  no compatibility broker is available.
 
 ### Changed
 

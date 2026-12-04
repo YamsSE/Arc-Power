@@ -66,8 +66,27 @@ privileged Rust service remains future work.
 
 Native setup installs the staged host and compatibility service under the
 current user's Local AppData, writes the uninstall registration, and creates
-Start Menu plus optional Desktop shortcuts. The installed host handles
-`--uninstall` natively and defers removal until its process exits. The native
+Start Menu plus optional Desktop shortcuts. Native `--uninstall` currently
+refuses removal before changing files or registration: its legacy elevated
+temporary-script worker cannot safely support partial-removal recovery. A
+trusted native recovery worker is required before removal can be re-enabled.
+The setup window and classic fallback explain that this attempt retains the
+remaining files, registration, profiles and recordings; they advise against
+old recovery scripts or deleting folders and direct the user to support.
+`native_owned_removal.rs` is a fake-tested exact-file core only: it has no
+production Windows adapter or authenticated installation-time manifest, and
+must not be treated as evidence that a legacy installation is owned. Its
+deterministic package-inventory draft requires all fixed payload files and
+rejects unsafe paths, duplicate names, reparse points and unsupported entries, but a draft is not
+proof of ownership and is not provisioned or used by the live installer.
+`native_worker_stage.rs` contains a fake-tested, uncommitted worker staging
+sequence and conservative ACL policy. It has no Windows security-descriptor
+adapter, worker launcher or authenticated commit, and cannot enable removal.
+`native_worker_windows.rs` only opens a regular non-reparse leaf for read with
+write/delete sharing denied; it does not validate ancestors, hard links or ACLs
+and is not used to stage or launch a worker.
+Existing registrations that already point directly to a legacy recovery script
+are not changed by this safeguard. The native
 installed-update path also runs before WebView startup. Compatibility services
 remain required for channels that have not migrated.
 
@@ -94,7 +113,7 @@ through a fresh portable extraction. It cannot be enabled without `--mock`.
 `scripts/build-tauri-frontend.mjs` compiles the actual `src/preload.cjs` with an
 esbuild alias from `electron` to
 `src/renderer/platform/tauri-electron-adapter.ts`. It does not reimplement public
-methods or substitute mock return values. The source preload's 153 invokes, 20
+methods or substitute mock return values. The source preload's 159 invokes, 20
 subscriptions, defaults, argument ordering and unsubscribe behavior remain
 unchanged. A generated native allowlist is derived from that same source and
 checked against expected counts during the build.
@@ -217,11 +236,43 @@ most 315 W, and >315 W uses the native Sysman sustained/burst pair. Negative
 Alchemist voltage uses the BDF-matched Sysman frequency target sequence with the
 -200 mV write floor, waiver gating and read-back verification; positive/zero
 voltage clears a stale Sysman offset before the IGCL write. Renderer profile
-applies and tray "Apply active profile" are native in elevated, non-mock runs;
-boot applies stay Electron-owned because they run in a short-lived process
-before the native host and its broker initialize. Unelevated hosts and any
-profile the native host cannot prove still use the Electron broker. Electron and
-native applies share the `Local\ArcPower-GPU-Apply-v1` named mutex, including
+applies and selected tray profile activations are native in elevated, non-mock
+runs; successful tray activation persists the resolved GPU mapping and rebuilds
+the menu, while a refused or delegated apply leaves active state unchanged.
+
+The compatibility helper reports `stateMayHaveChanged` and a refresh warning
+for failed Sysman setter attempts or a lost voltage-write response; its apply
+route retains the warning, including when an earlier IGCL clear succeeded.
+The flag does not prove a write landed, and a lost response cannot establish
+whether the helper attempted one. This does not resolve voltage-unit ambiguity.
+Compatibility profile and boot applies do not retry, reconcile as successful,
+or restore defaults after an uncertain apply; they retain the per-control result
+and notify the user to refresh. Interactive waiver recovery, including the
+Tuning and Profiles renderer flows, likewise does not repeat an uncertain apply;
+delayed scalar read-back does not turn an uncertain failure into success.
+An uncertain IGCL voltage clear is retained through the compatibility apply
+result; a zero-offset request skips the subsequent Sysman clear in that case.
+
+After a successful renderer profile load, elevated non-mock native-only Tauri may activate
+the profile only if the applied target still has a unique canonical inventory
+key and the complete saved profile snapshot is unique and unchanged. The
+snapshot check and settings merge share the native profile-mutation lock; the
+settings cache is pushed after a committed save, including a registration
+failure. Alias, unbound, ambiguous, mock, unelevated, compatibility and
+conflicting cases leave activation unchanged and report this to the user. Runs
+with a compatibility writer also refuse because apply replies do not identify
+whether execution delegated. No
+profile binding is rewritten. These locks serialize participating writers in
+the host, not other processes, and GPU apply itself is not atomic with profile
+changes. This path is fixture-tested; live desktop verification remains open.
+Normal elevated, non-mock Tauri boot applies use the native coordinator and
+honor `ocOnBoot`. Its all-or-none preflight is fail-closed: a blocked batch
+applies nothing, publishes the `preflight-blocked` boot diagnostic, and does not
+fall back to the compatibility broker. Mock/unelevated hosts, the legacy
+short-lived `--boot-apply` process, and other already-delegated modes remain
+broker-owned; renderer/tray requests retain their existing per-channel routing.
+The compatibility broker and native applies share the
+`Local\ArcPower-GPU-Apply-v1` named mutex, including
 abandoned-owner recovery. Electron's direct, boot, reset-to-defaults and
 delegated profile/tray broker transactions also run through one in-process FIFO
 gate: an apply holds it from capability preflight through publication of any
@@ -267,8 +318,10 @@ if the native path declines before a setter, the lease is finished as
 Every other temperature-containing shape — mixed controls, profile-shaped
 or multi-key payloads — still delegates the whole payload to Electron after
 target proof validation and before any native setter. Host-originated profile
-and tray applies run the same shared preflight planner; boot applies remain
-broker-owned. Other supported direct apply controls remain native.
+and tray applies run the same shared preflight planner. Elevated, non-mock boot
+applies use the native batch coordinator; mock, unelevated and other
+already-delegated modes remain broker-owned. Other supported direct apply
+controls remain native.
 
 The Rust `profile_apply_preflight.rs` module owns the shared refusal-cache
 consumer. A snapshot must carry schema version 1, a monotonic transaction
@@ -308,7 +361,10 @@ checks it across its capability, IGCL, legacy and Sysman sessions; duplicate
 physical matches fail closed. Direct Tauri applies without sufficient proof are
 rejected; a proven request may delegate before mutation when the fan-probe cache
 is missing. Renderer profile applies and native tray applies use that same proof.
-Boot applies remain broker-owned and still need their own cross-host identity
+The elevated, non-mock boot coordinator is also native-owned; if batch preflight
+cannot prove an entry, it reports `preflight-blocked` and performs no setter or
+broker fallback. Mock/unelevated and legacy short-lived `--boot-apply` modes
+remain broker-owned. The boot identity route still needs its own cross-host
 audit.
 Legacy runtime capability discovery checks exported setter availability only;
 it does not set a waiver or prove that the target driver will accept a write.
@@ -722,6 +778,16 @@ with passwords in the native DPAPI credential store.
 Native recording owns the Ascent child-process protocol, runtime probe,
 settings, video and Instant Replay start/stop, replay save with verified
 duration bounding, APM sampling, markers, editor jobs, and recording hotkeys.
+Encoder target resolution derives display ownership from the active display
+LUIDs (`QueryDisplayConfig` through
+`device_selection::display_active_luids`), not the merged inventory's
+`displayActive`: an adapter absent from the active set selects the
+cross-adapter soft QSV variant, while an unavailable, empty or ambiguous lookup
+keeps the conservative texture encoder. The chosen `displayActive`/`variant`
+and any 0-or-many target match are logged to
+`%APPDATA%\ArcPower\recording.log`, and an engine stop within five seconds
+that carries an error code or description becomes a bounded `state.error`
+instead of a silent flicker.
 `recording_hub.rs` routes the renderer channels, persists clip metadata through
 the native recording store, emits `recording:state`/`recording:settings`
 directly to WebView windows, and relays state/action events to Electron for the
@@ -744,7 +810,12 @@ Native `startup-get`/`startup-set` own startup registration. Dev builds use the
 HKCU Run value; packaged builds verify, create, or remove the elevated
 `ArcPowerStartup` logon task and clean legacy Run/task entries. The public
 `startWithWindows`/`applyOnBoot` state is composed from the verified
-registration and the persisted native settings.
+registration and the persisted native settings. The Settings launch checkbox
+instead displays the independent persisted `startWithWindows` intent; the
+derived state is used to report registration verification or a mismatch.
+Changing launch saves only that intent, so profile boot apply can continue to
+own the shared registration. A failed task registration may still persist the
+intent; the renderer reloads it and reports the verification failure.
 
 Native fan-resume (`fan_resume.rs`) owns `fan-resume:get`/`fan-resume:set`,
 power suspend/resume handling, saved physical-GPU proof matching, and the
@@ -758,6 +829,12 @@ rows, the embedded frametime graph, RTSS percentile rows, overlay
 visibility/toggle, and the `overlay:get-state`/`overlay:toggle` channels when
 the RTSS renderer is selected. Electron's publisher is created with
 `sharedMemory:false` in normal Tauri runs so it cannot clear the native slot.
+When a hide, disable, or renderer switch encounters the RTSS busy lock, the
+native publisher retains its slot and retries asynchronously while the host is
+running; it checks the mapping and owner before clearing. Shutdown does not
+wait indefinitely for RTSS: a still-busy slot is logged and may remain visible
+until RTSS exits or the slot is reclaimed. This behavior is fake-memory tested;
+it has not been verified against a running RTSS instance.
 
 Native RTSS startup registration (`rtss_startup.rs`) owns the independent
 `ArcPowerRTSS` HKCU Run value and the persisted `rtssOnBoot` intent. Native RTSS
@@ -779,6 +856,23 @@ never executes or launches a discovered path. `game-catalog-sync`,
 catalog/association store. A live read-only comparison on this host returned
 the same three apps and executable paths as the Electron scanner;
 artwork/banner cache parity still needs a desktop visual pass.
+Native per-game session stats (game_session_tracker.rs, game_session_store.rs,
+game_session_hub.rs) own game-session-list and game-session-latest. A 1 s host
+tick resolves the foreground process identity once, matches it against the
+native game catalog, verifies the RTSS FPS row's pid before sampling, and
+appends one summary when the session ends. The sidecar keeps 30 days or 1000
+rows, stores no pid or creation token, and is read-only from the Electron/mock
+broker. The tracker, store and hub are fake-seam tested; a live foreground
+session on a real game is still a desktop gate.
+
+The overlay layout document is now version 2 per layout: layoutVersion 2 plus
+rows[] (id, stats, align, gap, offset). Both normalizers keep the flat stats
+mirror as the union of the rows so RTSS, the advanced panel and the HUD size
+calculators are unchanged. Layouts saved before version 2 migrate to the
+historical six-line stack on load. The selected layout's rows ride the HUD
+settings push; the renderer applies them as flex order, alignment, gap and a
+translate offset, and falls back to the six-line stack for any malformed
+payload.
 
 `game-profile-capabilities` is native too: it reads
 `ctlGetSupported3DCapabilities` through the same installed IGCL package, applies
@@ -826,13 +920,39 @@ restore/save; mock runs skip window-state restoration and persistence under
 the existing startup guard.
 
 Native profile management (`profile_write.rs` / `profile_transfer.rs`) owns
-`profiles-save`, `profiles-delete`, `profiles-export` and `profiles-import` in
-normal Tauri runs: the 15-control settings sanitizer, profile/id/name identity
-validation, the versioned path-free transfer envelope, import planning
-(per-device scoping, case-insensitive name-collision suffixes, schema-version
-skips, warnings), and the profiles→settings→recording commit with best-effort
-compensating rollback that rethrows the original error. Mock sessions delegate
-all four channels to Electron.
+`profiles-save`, `profiles-update-settings`, `profiles-rename`,
+`profiles-delete`, `profiles-export` and `profiles-import` in normal Tauri runs:
+the 15-control settings sanitizer, profile/id/name identity validation, the versioned
+path-free transfer envelope, import planning (per-device scoping,
+case-insensitive name-collision suffixes, schema-version skips, warnings), and
+the profiles→settings→recording commit with best-effort compensating rollback
+that rethrows the original error. Mock sessions delegate these channels to
+Electron; its Tauri compatibility store uses the same native update-only store
+operation.
+
+The direct Profiles-page editor sends `profiles-update-settings` with the exact
+profile row opened and its explicit `deviceKey`. The native profile transaction
+updates only settings if that row still exists exactly once, still belongs to
+the same GPU, and still matches the complete opened snapshot; deleted, changed,
+or ambiguously duplicated rows return a typed conflict (`not-found`, `stale`,
+`owner-mismatch`, or `ambiguous`) and are never upserted. Profile identity,
+boot intent, unknown metadata/settings fields, and active-profile mappings are
+preserved. The editor uses only the selected GPU's already-loaded capabilities
+and never reads live tuning state or applies hardware changes; its edits take
+effect only after a later explicit Load or enabled boot apply.
+
+Native profile save, editor update, rename, delete and import (including
+compensating rollback) share one operation-level save queue. Tray profile
+device-key canonicalization and active-profile persistence use that same queue
+as one compound operation, preventing an import's full-list commit from losing
+either change. Both Electron and native
+`profiles-update-settings` boundaries reject mode-incompatible fan tuples:
+Auto carries no curve/table or fixed speed, Curve requires a curve and no fixed
+speed, and Fixed requires a fixed speed and no curve; when mode is omitted, a
+curve and fixed speed cannot be combined. This tuple check is context-free and
+does not replace the editor's loaded-capability validation. Legacy
+`profiles-save` sanitization remains unchanged. Profile capture omits inactive
+Auto/fixed tables; derived flat-table fixed remains a Curve-mode table payload.
 
 `profiles-settings-save` is native for Phase 2 (`settings_patch.rs`): 12 of the
 35 patch keys are native and the other 23 delegate. Native keys are
@@ -1015,12 +1135,36 @@ Electron.
 The native host now owns the tray icon/menu (including the recording/replay/
 saving/error badge and tooltip), suspend/resume notifications, the overlay,
 advanced-overlay and postprocess-scale global shortcuts, and the recording
-toggle/save/screenshot hotkeys. The tray toggle, quit and "Apply active profile"
-are native; shortcut effects are relayed to the compatibility service. A tray
-apply plans every active physical-GPU profile before any setter: if any entry
-cannot be proved natively, the whole action is relayed to the broker so no GPU
-is applied twice. Temperatures at boot still require the Electron broker, which
-is already running by then.
+toggle/save/screenshot hotkeys. The tray lists every unique eligible saved OC
+profile as `Activate Profile: <name>`, marks persisted active profiles with a
+check, and also offers recording, Instant Replay and overlay toggles. Duplicate
+IDs consistently resolve to the last saved row across menu, native apply and
+compatibility apply; an invalid earlier duplicate cannot hide a later eligible
+row. Saved IDs use a 256 UTF-16-unit limit and reject ECMAScript whitespace;
+names use JavaScript `trim()` semantics without a length cap. A selected profile
+is planned before any setter and applied to its resolved physical GPU; only
+full success updates the active-profile settings and rebuilds the tray.
+Activation merges the per-GPU map under the shared native settings-store lock.
+Compatibility broker snapshots carry their read-time map as a baseline and
+merge only changed GPU entries, so a stale save cannot erase another GPU's
+activation. Full-snapshot saves that do not intentionally edit this map use the
+snapshot's own map as their baseline, never the mutable compatibility cache;
+intentional map edits pass the exact read-time baseline explicitly.
+Physical-key canonicalization updates only `deviceKey` on the current canonical
+row in an update-only transaction, so a concurrent delete
+cannot resurrect a profile or a stale row cannot overwrite its edits. Mock
+Tauri profile save/rename/delete requests still rebuild the native tray menu.
+Successful compatibility/mock applies persist through the authenticated
+host-operation path too. For renderer/direct/tray requests, if native ownership
+cannot be proved before a setter, the operation is relayed to the compatibility
+broker when present; a native-only host fails closed instead. Native boot batch
+preflight is the separate fail-closed path described above and never relays a
+blocked batch.
+After native batch preflight, temperature-containing Tauri profile executions
+enter the native host's private temperature lease, whose channels are handled
+locally rather than relayed through the compatibility broker. A safe pre-setter
+decline is distinct from batch preflight: a `preflight-blocked` batch never
+reaches the lease and does not fall back to the broker.
 The native host shell registers overlay shortcuts from the persisted settings
 and refreshes them on a two-second cadence; recording hotkeys reload
 immediately after a recording-settings save and report registration conflicts.

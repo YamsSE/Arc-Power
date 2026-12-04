@@ -8,11 +8,54 @@ compatibility service for differential fixtures; packaged runs do not.
 ## What was done
 
 ### Phase 1 — Native boot apply
-`host_boot_apply` shares the tray's `host_profile_apply_all` coordinator:
-every active GPU profile is planned before any setter, one unproven entry keeps
-the whole action broker-owned, and `ocOnBoot` gates the run. The broker is
-launched with `ARC_POWER_NATIVE_BOOT_APPLY=1` in dev/mock runs; packaged runs
-never launch it.
+`host_boot_apply` shares the tray's `host_profile_apply` coordinator:
+every active GPU profile is planned before any setter, one unproven entry
+prevents the entire native batch from writing, and `ocOnBoot` gates the run.
+In an elevated, non-mock native-owned boot run, a blocked batch applies nothing,
+publishes the `preflight-blocked` diagnostic, and does not fall back to a
+compatibility broker. This holds for Tauri dev and packaged native-only runs.
+Mock/unelevated and other already-delegated boot modes remain broker-owned when
+the compatibility service is available; mock behavior is unchanged. The broker
+is launched with `ARC_POWER_NATIVE_BOOT_APPLY=1` for elevated, non-mock Tauri dev
+runs; packaged runs never launch it.
+
+Before capability preflight, native boot retries GPU inventory and exact target
+resolution for all active entries up to five times, one second apart. Missing,
+ambiguous, and read-only targets are never accepted; exhaustion reports the
+actual blocker. Capability failures are not retried: the native-only capability path
+can perform a reversible fan probe and its errors do not establish a safe,
+transient pre-write failure. Tray applies remain one-shot.
+After readiness, boot reloads settings and profiles before capability reads;
+changed settings or active entries (including complete selected profile
+documents), or a reload error, abort the attempt without broker fallback or
+automatic reapply. Comparing all settings is deliberately conservative, so an
+unrelated settings edit can also skip this boot apply. The two reloads are not
+atomic with one another or with independent later writers: edits after their
+respective reads can still race preflight and execution, including ABA changes.
+Shutdown cooperatively cancels the retry and checks again before capability
+reads and each profile execution; the terminal report records cancellation.
+An operation already in flight cannot be interrupted or assumed unwritten.
+Suspend is a separate power event and does not cancel boot apply.
+
+Native-only `boot-apply-outcome` retains the legacy `{ ok, detail, at }` fields
+and adds diagnostic status plus per-profile preflight/execution outcomes. Mixed
+plans with refused controls report `partial` and `ok: false`, while identifying
+the refused control names and noting that routed controls may have applied.
+A boot-enabled run with no active profiles also surfaces a focused warning;
+intentional `ocOnBoot` disablement does not. The report slot is initialized
+before the broker state is exposed to renderer commands. The preflight report
+identifies the first blocker and marks later active profiles not attempted; it
+includes no profile settings, capability snapshot or GPU state. The renderer
+query waits off the async runtime thread for a terminal
+report, selected by native boot ownership rather than writer presence; when
+native boot did not run, it retains Electron's legacy query path (or returns
+null if a native-only host has no report source). This avoids losing the
+result to the detached executor race.
+Target-resolution blockers distinguish an absent key, an ambiguous inventory
+match, and a read-only or identity-ambiguous row without echoing the persisted
+GPU key.
+Blocked/partial/failed native boot applies surface a focused warning. This
+report is diagnostic only and does not change apply policy.
 
 ### Phase 2 — Delegated settings keys
 All 35 `profiles-settings-save` keys are native. The remaining 17 overlay keys

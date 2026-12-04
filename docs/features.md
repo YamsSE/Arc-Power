@@ -19,6 +19,35 @@ Alchemist also supports a driver-backed negative voltage offset for
 undervolting. Arc Power bounds that control to **-200 mV** and verifies the
 driver read-back after every apply.
 
+### Applying changes
+
+Each dirty control keeps its own per-card **Apply** (the precise single-control
+path). The Tuning footer also has one global **Apply**: it sends only the
+controls whose chip state is dirty, plus the active VF curve, in one
+`applySettings` transaction. Fan, GPU Lock and Auto Tuning are not part of
+that payload - they keep their own controls. The footer summary reads
+`N pending changes` (or `No pending changes`), the button is hidden when clean
+and in Lock mode, and a multi-control result is one aggregate toast. A partial
+batch reads `N of M applied` and names the refused controls; the refused
+control keeps its draft and its own error toast.
+
+## Tuning profiles
+
+Saved tuning profiles can be edited directly from their profile cards. The
+editor opens from the stored profile values (not the live driver state), is
+available only on the profile's uniquely identified owning GPU, and validates
+against that GPU's already-loaded capabilities. Saving changes the saved
+profile only; it does not apply settings or change which profile is active.
+The edited values take effect on a later explicit Load or enabled boot apply.
+Legacy profiles without a saved physical-GPU owner remain non-editable. The
+editor reuses Tuning's supported scalar sliders, fan graph, fan modes, curve
+presets and point editing. VF curves remain available in Tuning but are not
+viewable or editable in the profile editor. Existing saved VF curves and their
+metadata remain unchanged when other profile controls are saved. Unsupported
+controls stay hidden and their saved values are preserved unchanged. Scalar ranges still use capability-aware step validation;
+rounded number-field display does not let browser form validation reject a
+valid value before the editor's validator runs.
+
 ## Extended range
 
 On Alchemist (A770-class), power limits up to **375 W** and temperature
@@ -119,3 +148,56 @@ Quick access and apply-on-startup controls without opening the window.
   fill no longer crosses the dark-blue thumb.
 
 - **Alchemist fan Fixed mode** - on the Alchemist line (the dedicated fixed-speed API refuses with ERROR_UNSUPPORTED_FEATURE on the current driver), Fixed mode works through the flat-table mechanism: the fan-capability probe falls back to a flat 2-point speed table, the Fixed apply writes the flat table and verifies by read-back, and the editor's Fixed chip enables with the fixed % slider (a flat table reads back as the honest 'fixed' mode while the Curve chip still shows the table points).
+
+## Game session summaries
+
+When a catalogued game has focus, Arc Power records one summary when the
+session ends: duration, sampled average, minimum and maximum FPS, the sampled
+1% low, GPU temperature, board power, GPU utilization and the VRAM peak.
+Monitoring shows the most recent session, and each Game Profile shows its own
+game's last session. The store keeps at most 1000 sessions for 30 days, and no
+process id or other process identifier is written to disk. "Sampled" means the
+value comes from the telemetry poll cadence, not from a per-frame capture.
+
+## Overlay layouts
+
+Overlay Settings can keep several named layouts. A layout is a list of rows;
+each row groups HUD stats, and carries an alignment, a gap and a pixel offset.
+The preview renders the same formatter output and the same markup as the HUD,
+and rows drag on an 8 px grid inside a safe-margin guide. Layouts saved before
+rows existed open as the historical six-line stack and migrate on save. The
+renderer validates every payload and falls back to the six-line stack rather
+than showing a malformed HUD.
+
+## Auto Tuning
+
+The Tuning Controls header has an **Auto Tuning** button that opens a compact
+floating dialog. It stages three controls: the **power limit to the device
+maximum**, the **voltage offset to +30 mV** (when the range allows positive
+offsets; a negative-only range keeps a bounded -10 mV sweep), and the **core
+offset in 25 MHz steps to 150 MHz**. PL and voltage are applied together and
+share **one 5 s window**; each core step runs a **20 s** window and the last
+passing step a **60 s** final validation; VRAM then walks **25 MHz steps to
+2500 MHz** with an **8 s** window and a **60 s** confirmation. Every window
+requires fresh samples and a positive artifact-check delta and checks WHEA,
+TDR, artifact readbacks, thresholds and temperature. The dialog shows
+a collapsed preflight summary (the full check list expands in place), the dial with
+live progress per step and the saved profile
+(named **Auto Tuning**). A pass means no crash, TDR, artifact or WHEA in the
+soak window - a starting point, not a guarantee. The live run is gated to a build or process that requests
+`ARC_POWER_AUTO_OC_LIVE=1` (at runtime or embedded at build time) and is
+elevated; a mock host offers a labelled no-write preview, a normal release
+build hides the button, and a release package built with the flag can run it
+when elevated.
+
+The dialog also has a **VF curve** mode. It applies the power limit to the
+driver's reported maximum (a driver clamp is reported as the actual max),
+captures an 8 s STOCK clock baseline, then raises up to four VF points in at
+most four steps each. Every step records the observed clock and delta versus
+the stock baseline; the clock is informational and never fails a point. A step
+passes on an accepted read-back with no new TDR/artifact/WHEA/threshold and
+<=85 °C. Driver-remapped step-backs are adopted when they are a proven
+step-back, the final 60 s validation requires sample and artifact-check
+evidence, and the final restore is an origin-independent reset to STOCK. The
+saved **Auto Tuning** profile carries the VF curve, its STOCK reference, the
+raw power-limit value, fan Auto and `ocOnBoot:false`.
