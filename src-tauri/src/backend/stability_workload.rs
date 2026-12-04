@@ -8,8 +8,27 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+/// How long `stop()` waits for the submit thread before detaching it. A wedged
+/// driver must not turn a run finish (or an app close) into an unbounded wait.
+const WORKLOAD_STOP_DEADLINE: Duration = Duration::from_secs(2);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum JoinOutcome { Finished, Panicked, Detached }
+
+/// Bounded join: poll `is_finished` against a deadline, then detach. The
+/// detached thread keeps its shared counters alive; the caller reports what it
+/// actually observed instead of trusting a join that may never return.
+pub(crate) fn join_with_deadline(handle: JoinHandle<()>, deadline: Duration) -> JoinOutcome {
+    let until = Instant::now() + deadline;
+    while !handle.is_finished() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if !handle.is_finished() { return JoinOutcome::Detached; }
+    if handle.join().is_err() { JoinOutcome::Panicked } else { JoinOutcome::Finished }
+}
 
 const TEXTURE_WIDTH: u32 = 3072;
 const TEXTURE_HEIGHT: u32 = 3072;
@@ -79,6 +98,54 @@ const BUSY_RETRY_MS: u64 = 1;
 /// milliseconds of GPU work, so this never idles a loaded adapter; it only stops
 /// an unexpectedly fast batch from spinning the submit thread.
 const MIN_SUBMIT_INTERVAL_MS: u64 = 25;
+/// Render-integrity probe. A 64x64 RGBA target is 16 KiB: drawing it, copying it
+/// to a staging texture and mapping it back costs a fraction of one 3072x3072
+/// submission while still being large enough that corrupted output changes
+/// hundreds of pixels.
+const ARTIFACT_SIZE: u32 = 64;
+/// Submissions between probe readbacks. A submission carries hundreds of
+/// milliseconds of GPU work, so one readback every eighth submission lands
+/// roughly every 1-2 s and never dominates the load.
+const ARTIFACT_CHECK_INTERVAL: u64 = 8;
+
+/// The per-run probe cadence: submissions between render-integrity checks.
+/// A VRAM step asks for 1 (every submission); a long validation keeps the
+/// default 8. The probe itself is a rotating 64-row band of the poured target,
+/// never a full 3072-row readback: a full 36 MiB map/compare every submission
+/// would perturb the memory-bound load it is meant to measure.
+fn probe_interval_from(target: &Value) -> u64 {
+    let raw = target.get("probeInterval");
+    raw.and_then(Value::as_u64)
+        .or_else(|| raw.and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && *value >= 1.0)
+            .map(|value| value.round() as u64))
+        .unwrap_or(ARTIFACT_CHECK_INTERVAL)
+        .clamp(1, 64)
+}
+/// DXGI device-loss HRESULTs. `GetDeviceRemovedReason` returns one of these
+/// after a TDR, and a failed `GetData`/`Map` can surface the same codes, so
+/// both paths classify through this list instead of guessing at a message.
+const DXGI_ERROR_DEVICE_REMOVED_CODE: u32 = 0x887a_0005;
+const DXGI_ERROR_DEVICE_HUNG_CODE: u32 = 0x887a_0006;
+const DXGI_ERROR_DEVICE_RESET_CODE: u32 = 0x887a_0007;
+const DXGI_ERROR_DRIVER_INTERNAL_ERROR_CODE: u32 = 0x887a_0020;
+
+/// True when an HRESULT is a DXGI device-loss code: a TDR, a hung device, a
+/// reset, or a driver-internal failure that removed the device.
+fn is_device_removed_code(code: u32) -> bool {
+    matches!(code, DXGI_ERROR_DEVICE_REMOVED_CODE | DXGI_ERROR_DEVICE_HUNG_CODE
+        | DXGI_ERROR_DEVICE_RESET_CODE | DXGI_ERROR_DRIVER_INTERNAL_ERROR_CODE)
+}
+
+fn device_removed_description(code: u32) -> &'static str {
+    match code {
+        DXGI_ERROR_DEVICE_REMOVED_CODE => "device removed",
+        DXGI_ERROR_DEVICE_HUNG_CODE => "device hung (TDR)",
+        DXGI_ERROR_DEVICE_RESET_CODE => "device reset",
+        DXGI_ERROR_DRIVER_INTERNAL_ERROR_CODE => "driver internal error",
+        _ => "device lost",
+    }
+}
 
 /// The work one submission issues: blended sampled passes for the load, copies
 /// for a token memory touch, clears for the target rotation. Pure, so the
@@ -159,6 +226,150 @@ impl AllocationSummary {
             "reason":self.reason,
         })
     }
+}
+
+/// Health counters shared by the submit thread and the controller. They are the
+/// fake seam for the stress checks: a test (or the runtime's fake workload) can
+/// inject a device-removed event or an artifact mismatch through `record_*`
+/// without a GPU, and the controller status carries the totals.
+#[derive(Debug, Default)]
+pub struct WorkloadHealth {
+    tdr_count: AtomicU64,
+    artifact_error_count: AtomicU64,
+    artifact_checks: AtomicU64,
+    /// Times the device stopped retiring work (event query never completed).
+    hang_count: AtomicU64,
+}
+
+impl WorkloadHealth {
+    pub fn new() -> Self { Self::default() }
+
+    /// Records one device-removed/TDR observation and returns the new total.
+    pub fn record_tdr(&self) -> u64 { self.tdr_count.fetch_add(1, Ordering::SeqCst) + 1 }
+    /// The query deadline expired with the device still present: the GPU
+    /// stopped retiring work without being removed.
+    pub fn record_hang(&self) -> u64 { self.hang_count.fetch_add(1, Ordering::SeqCst) + 1 }
+    pub fn hang_count(&self) -> u64 { self.hang_count.load(Ordering::SeqCst) }
+
+    /// Records one render-integrity mismatch and returns the new total.
+    pub fn record_artifact_mismatch(&self) -> u64 {
+        self.artifact_error_count.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Records one completed probe readback, whether it matched or not.
+    pub fn record_artifact_check(&self) -> u64 {
+        self.artifact_checks.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn tdr_count(&self) -> u64 { self.tdr_count.load(Ordering::SeqCst) }
+    pub fn artifact_error_count(&self) -> u64 { self.artifact_error_count.load(Ordering::SeqCst) }
+    pub fn artifact_checks(&self) -> u64 { self.artifact_checks.load(Ordering::SeqCst) }
+}
+
+/// The expected RGBA8 bytes of the render-integrity probe. The HLSL writes the
+/// same integer formula from `SV_Position`, so the expected image is a pure
+/// function that tests can prove instead of a GPU-only constant.
+fn artifact_expected_pattern() -> Vec<u8> {
+    let size = ARTIFACT_SIZE as usize;
+    let mut bytes = Vec::with_capacity(size * size * 4);
+    for y in 0..size {
+        for x in 0..size {
+            bytes.push(x as u8);
+            bytes.push(y as u8);
+            bytes.push(((x * 7 + y * 13) % 256) as u8);
+            bytes.push(255);
+        }
+    }
+    bytes
+}
+
+/// Bytes in a readback that differ from the expected pattern. A short row (the
+/// driver returned less than the map claimed) counts as mismatched, so a broken
+/// readback can never look clean.
+/// The rotating row band the stress pass writes with an EXACT pattern.
+const ARTIFACT_BAND_HEIGHT: u32 = ARTIFACT_SIZE;
+
+/// The rotating band start for a submission (multiple of the band height).
+fn artifact_band_start(tick: u64) -> u32 {
+    let span = (TEXTURE_HEIGHT - ARTIFACT_BAND_HEIGHT) as u64;
+    if span == 0 { 0 } else { ((tick * ARTIFACT_BAND_HEIGHT as u64) % span) as u32 }
+}
+
+/// The stressed target probed for a submission: the one drawn last.
+fn artifact_probe_target(tick: u64, count: usize) -> usize {
+    if count == 0 { 0 } else { ((tick as usize).wrapping_sub(1)) % count }
+}
+
+/// The fixed expectation of one band row: R=x%64, G=row%64,
+/// B=(x*7+row*13)%256, A=255. The pass shader writes the same formula in the
+/// band with alpha 1, so the blend stores it byte-exactly.
+fn artifact_band_expected() -> Vec<u8> {
+    let width = TEXTURE_WIDTH as usize;
+    let height = ARTIFACT_BAND_HEIGHT as usize;
+    let mut out = vec![0u8; width * height * 4];
+    for row in 0..height {
+        for x in 0..width {
+            let i = (row * width + x) * 4;
+            out[i] = (x % ARTIFACT_SIZE as usize) as u8;
+            out[i + 1] = (row % ARTIFACT_SIZE as usize) as u8;
+            out[i + 2] = ((x * 7 + row * 13) % 256) as u8;
+            out[i + 3] = 255;
+        }
+    }
+    out
+}
+
+/// Debug-only fault injection: flip one expected byte so the whole chain
+/// (workload -> counter -> status -> abort -> runner) can be proven. The env
+/// read is compiled out of release builds.
+fn fault_injection_enabled() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        return std::env::var("ARC_STABILITY_FAULT_INJECT").as_deref() == Ok("1");
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+fn band_mismatched_bytes(
+    expected: &[u8], width: u32, height: u32, row_pitch: u32, data: &[u8], inject: bool,
+) -> u64 {
+    let mut mismatched = 0u64;
+    for row in 0..height as usize {
+        let row_start = row * row_pitch as usize;
+        for x in 0..width as usize {
+            let got = row_start + x * 4;
+            let want = (row * width as usize + x) * 4;
+            if got + 4 > data.len() || want + 4 > expected.len() {
+                mismatched += 1;
+                continue;
+            }
+            for channel in 0..4 {
+                let mut want_byte = expected[want + channel];
+                if inject && row == 0 && x == 0 && channel == 0 { want_byte ^= 0xff; }
+                if data[got + channel] != want_byte { mismatched += 1; }
+            }
+        }
+    }
+    mismatched
+}
+
+fn artifact_mismatched_bytes(expected: &[u8], size: u32, row_pitch: u32, data: &[u8]) -> u64 {
+    let row_bytes = size as usize * 4;
+    let mut mismatched = 0u64;
+    for y in 0..size as usize {
+        let Some(expected_row) = expected.get(y * row_bytes..(y + 1) * row_bytes) else {
+            return mismatched + row_bytes as u64;
+        };
+        let start = y.saturating_mul(row_pitch as usize);
+        let Some(row) = data.get(start..start.saturating_add(row_bytes)) else {
+            return mismatched + (size as usize - y) as u64 * row_bytes as u64;
+        };
+        mismatched += expected_row.iter().zip(row).filter(|(expected, actual)| expected != actual).count() as u64;
+    }
+    mismatched
 }
 
 pub trait WorkloadController: Send + Sync {
@@ -273,6 +484,7 @@ struct ActiveWorkload {
     errors: Arc<AtomicU64>,
     draws: Arc<AtomicU64>,
     copies: Arc<AtomicU64>,
+    health: Arc<WorkloadHealth>,
     last_error: Arc<Mutex<Option<String>>>,
     allocation: Value,
 }
@@ -293,6 +505,7 @@ impl Default for D3d11Workload { fn default() -> Self { Self::new() } }
 fn empty_workload_status() -> Value {
     json!({"active":false,"tick":0,"workloadSubmits":0,"workloadErrors":0,
         "workloadDraws":0,"workloadCopies":0,
+        "tdrCount":0,"artifactErrorCount":0,"artifactChecks":0,
         "workloadError":null,"workloadThreadFinished":false})
 }
 
@@ -306,6 +519,12 @@ fn active_workload_status(active: &ActiveWorkload) -> Value {
         "workloadErrors":active.errors.load(Ordering::SeqCst),
         "workloadDraws":active.draws.load(Ordering::SeqCst),
         "workloadCopies":active.copies.load(Ordering::SeqCst),
+        // Stress-check evidence: a non-zero tdrCount or artifactErrorCount is a
+        // run failure, not a diagnostic. artifactChecks proves the probe ran.
+        "tdrCount":active.health.tdr_count(),
+        "artifactErrorCount":active.health.artifact_error_count(),
+        "artifactChecks":active.health.artifact_checks(),
+        "workloadHangs":active.health.hang_count(),
         "workloadError":error,
         "workloadThreadFinished":active.handle.as_ref().is_some_and(JoinHandle::is_finished),
         "allocation":active.allocation,
@@ -329,16 +548,32 @@ impl WorkloadController for D3d11Workload {
         let active = self.active.lock().map_err(|_| "stability workload lock failed")?.take();
         let Some(mut active) = active else { return Ok(()); };
         active.stop.store(true, Ordering::Release);
-        let join_failed = active.handle.take().is_some_and(|handle| handle.join().is_err());
-        if join_failed {
-            active.errors.fetch_add(1, Ordering::SeqCst);
-            if let Ok(mut error) = active.last_error.lock() {
-                *error = Some("stability workload thread panicked".into());
+        let mut detached = false;
+        if let Some(handle) = active.handle.take() {
+            match join_with_deadline(handle, WORKLOAD_STOP_DEADLINE) {
+                JoinOutcome::Finished => {}
+                JoinOutcome::Panicked => {
+                    active.errors.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(mut error) = active.last_error.lock() {
+                        *error = Some("stability workload thread panicked".into());
+                    }
+                }
+                JoinOutcome::Detached => {
+                    detached = true;
+                    active.errors.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(mut error) = active.last_error.lock() {
+                        *error = Some("stability workload did not stop within 2 s; the thread was detached".into());
+                    }
+                }
             }
         }
         let mut last = active_workload_status(&active);
         last["active"] = json!(false);
-        last["workloadThreadFinished"] = json!(true);
+        if detached {
+            last["workloadThreadDetached"] = json!(true);
+        } else {
+            last["workloadThreadFinished"] = json!(true);
+        }
         if let Ok(mut saved) = self.last.lock() { *saved = last; }
         Ok(())
     }
@@ -353,7 +588,8 @@ impl WorkloadController for D3d11Workload {
 
 #[cfg(windows)]
 fn native_start(workload: &D3d11Workload, target: &Value) -> Value {
-    match d3d::build_and_spawn(target) {
+    let health = Arc::new(WorkloadHealth::new());
+    match d3d::build_and_spawn(target, health.clone()) {
         Ok((resources, adapter_luid, device_key)) => {
             let allocation = resources.allocation.to_json();
             let stop = Arc::new(AtomicBool::new(false));
@@ -368,9 +604,18 @@ fn native_start(workload: &D3d11Workload, target: &Value) -> Value {
             let thread_draws = draws.clone();
             let thread_copies = copies.clone();
             let thread_last_error = last_error.clone();
+            let thread_health = health.clone();
             let spawned = thread::Builder::new().name("arc-stability-workload".into())
                 .spawn(move || {
                     let mut resources = resources;
+                    // A device that stops retiring work without being removed
+                    // never signals the event query. Bound the wait and record
+                    // its own reason, so the run cannot finish "passed".
+                    const HANG_DEADLINE_MS: u64 = 5000;
+                    let mut busy_since: Option<std::time::Instant> = None;
+                    // Set when the loop leaves on an error; the window-end probe
+                    // only runs on a clean stop so it cannot double-count.
+                    let mut failed = false;
                     while !thread_stop.load(Ordering::Acquire) {
                         let submitted_at = std::time::Instant::now();
                         // Counts before this submission: a submit that gets past
@@ -381,6 +626,7 @@ fn native_start(workload: &D3d11Workload, target: &Value) -> Value {
                         let (retired_draws, retired_copies) = resources.issued();
                         match resources.submit() {
                             d3d::Submit::Submitted => {
+                                busy_since = None;
                                 thread_tick.fetch_add(1, Ordering::SeqCst);
                                 thread_draws.store(retired_draws, Ordering::SeqCst);
                                 thread_copies.store(retired_copies, Ordering::SeqCst);
@@ -389,12 +635,48 @@ fn native_start(workload: &D3d11Workload, target: &Value) -> Value {
                             // Re-check immediately after each submit; only a
                             // pending query sleeps, avoiding an artificial
                             // idle gap without busy-spinning.
-                            d3d::Submit::Busy => thread::sleep(Duration::from_millis(BUSY_RETRY_MS)),
+                            d3d::Submit::Busy => {
+                                let since = *busy_since.get_or_insert_with(std::time::Instant::now);
+                                if since.elapsed() >= Duration::from_millis(HANG_DEADLINE_MS) {
+                                    thread_health.record_hang();
+                                    if let Ok(mut last_error) = thread_last_error.lock() {
+                                        *last_error = Some(format!(
+                                            "the stability workload stopped retiring work for {HANG_DEADLINE_MS} ms without a device-removed event"
+                                        ));
+                                    }
+                                    failed = true;
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(BUSY_RETRY_MS));
+                            }
+                            d3d::Submit::DeviceRemoved(code) => {
+                                // The counter was raised by `Submit::submit` through
+                                // the shared health seam; the runtime sees it on its
+                                // next status poll and aborts the run.
+                                thread_errors.fetch_add(1, Ordering::SeqCst);
+                                if let Ok(mut last_error) = thread_last_error.lock() {
+                                    *last_error = Some(format!(
+                                        "D3D11 {} (0x{code:08x}) during the stability workload",
+                                        device_removed_description(code)));
+                                }
+                                failed = true;
+                                break;
+                            }
+                            d3d::Submit::ArtifactMismatch => {
+                                // The health counter is the signal; the workload
+                                // must not keep rendering after a mismatched probe.
+                                if let Ok(mut last_error) = thread_last_error.lock() {
+                                    *last_error = Some("stability workload render-integrity check failed".into());
+                                }
+                                failed = true;
+                                break;
+                            }
                             d3d::Submit::Failed(error) => {
                                 thread_errors.fetch_add(1, Ordering::SeqCst);
                                 if let Ok(mut last_error) = thread_last_error.lock() {
                                     *last_error = Some(error);
                                 }
+                                failed = true;
                                 break;
                             }
                         }
@@ -404,6 +686,34 @@ fn native_start(workload: &D3d11Workload, target: &Value) -> Value {
                             thread::sleep(idle);
                         }
                     }
+                    if !failed {
+                        // Window-end probe: the window is ending, so the
+                        // last-drawn band is checked before the report is built.
+                        match resources.probe_now() {
+                            d3d::ArtifactCheck::Clean => {}
+                            d3d::ArtifactCheck::Mismatch => {
+                                thread_health.record_artifact_mismatch();
+                                if let Ok(mut last_error) = thread_last_error.lock() {
+                                    *last_error = Some("stability workload final band probe failed".into());
+                                }
+                            }
+                            d3d::ArtifactCheck::DeviceRemoved(code) => {
+                                thread_health.record_tdr();
+                                thread_errors.fetch_add(1, Ordering::SeqCst);
+                                if let Ok(mut last_error) = thread_last_error.lock() {
+                                    *last_error = Some(format!(
+                                        "D3D11 {} during the final band probe",
+                                        device_removed_description(code)));
+                                }
+                            }
+                            d3d::ArtifactCheck::Failed(error) => {
+                                thread_errors.fetch_add(1, Ordering::SeqCst);
+                                if let Ok(mut last_error) = thread_last_error.lock() {
+                                    *last_error = Some(error);
+                                }
+                            }
+                        }
+                    }
                 });
             let handle = match spawned {
                 Ok(handle) => handle,
@@ -411,7 +721,7 @@ fn native_start(workload: &D3d11Workload, target: &Value) -> Value {
             };
             let active = ActiveWorkload {
                 stop, handle: Some(handle), adapter_luid: adapter_luid.clone(),
-                tick, errors, draws, copies, last_error, allocation: allocation.clone(),
+                tick, errors, draws, copies, health, last_error, allocation: allocation.clone(),
             };
             match workload.active.lock() {
                 Ok(mut slot) => *slot = Some(active),
@@ -442,14 +752,16 @@ mod d3d {
         ID3DBlob, ID3DInclude, D3D_DRIVER_TYPE_UNKNOWN, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
     };
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, ID3D11BlendState, ID3D11ClassLinkage, ID3D11DepthStencilView,
+        D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11ClassLinkage, ID3D11DepthStencilView,
         ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11Query,
         ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
-        D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+        D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
+        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_BUFFER_DESC,
         D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
         D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ZERO, D3D11_COLOR_WRITE_ENABLE_ALL,
-        D3D11_CREATE_DEVICE_FLAG, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_SDK_VERSION,
-        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
+        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_FLAG, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+        D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::{
@@ -469,8 +781,21 @@ VSOut main(uint vertexId : SV_VertexID) {
     pub(super) fn pixel_shader_source() -> String {
         format!(r#"
 Texture2D<float4> g_input : register(t0);
+cbuffer Band : register(b0) {{ uint g_band; }};
 struct VSOut {{ float4 position : SV_Position; float2 uv : TEXCOORD0; }};
 float4 main(VSOut input) : SV_Target {{
+  // The rotating band is written with an EXACT pattern and alpha 1, so the
+  // SRC_ALPHA/INV_SRC_ALPHA blend stores it byte-exactly. That is what makes
+  // the probe validate data produced by the stress passes on the real targets.
+  uint2 px = uint2(input.position.xy);
+  if (px.y >= g_band && px.y < g_band + {band}u) {{
+    uint row = px.y - g_band;
+    return float4(
+      float(px.x % {size}u) / 255.0,
+      float(row % {size}u) / 255.0,
+      float((px.x * 7u + row * 13u) % 256u) / 255.0,
+      1.0);
+  }}
   float4 tex = g_input.Load(int3(int2(input.uv * float2({width}.0, {height}.0)), 0));
   float3 seed = tex.rgb * 0.37 + float3(input.uv, 0.37);
   // Four independent accumulators: with a light loop this keeps the ALU busy
@@ -488,10 +813,39 @@ float4 main(VSOut input) : SV_Target {{
   // Alpha 0.25 into a SRC_ALPHA/INV_SRC_ALPHA blend: the ROP folds the pass into
   // the target, so the surface is read as well as written.
   return float4((a + b + c + d) * 0.25, 0.25);
-}}"#, width = TEXTURE_WIDTH, height = TEXTURE_HEIGHT, iterations = SHADER_ITERATIONS)
+}}"#, width = TEXTURE_WIDTH, height = TEXTURE_HEIGHT, iterations = SHADER_ITERATIONS,
+            band = ARTIFACT_BAND_HEIGHT, size = ARTIFACT_SIZE)
     }
 
-    pub enum Submit { Submitted, Busy, Failed(String) }
+    /// The render-integrity probe shader. It writes the same integer formula as
+    /// `artifact_expected_pattern`, so the readback has a byte-exact expectation
+    /// instead of a tolerance. `SV_Position` carries the pixel centre
+    /// (x + 0.5), and the `uint2` cast truncates back to the integer pixel.
+    pub(super) fn artifact_shader_source() -> String {
+        format!(r#"
+struct VSOut {{ float4 position : SV_Position; float2 uv : TEXCOORD0; }};
+float4 main(VSOut input) : SV_Target {{
+  uint2 pixel = uint2(input.position.xy);
+  return float4(
+    float(pixel.x % {size}u) / 255.0,
+    float(pixel.y % {size}u) / 255.0,
+    float((pixel.x * 7u + pixel.y * 13u) % 256u) / 255.0,
+    1.0);
+}}"#, size = ARTIFACT_SIZE)
+    }
+
+    pub enum Submit {
+        Submitted,
+        Busy,
+        Failed(String),
+        /// The device returned a device-loss HRESULT; the health counter has
+        /// already been raised.
+        DeviceRemoved(u32),
+        /// The render-integrity probe did not match; the counter is raised.
+        ArtifactMismatch,
+    }
+
+    pub(super) enum ArtifactCheck { Clean, Mismatch, DeviceRemoved(u32), Failed(String) }
 
     pub struct BuildError {
         pub reason: String,
@@ -507,12 +861,23 @@ float4 main(VSOut input) : SV_Target {{
     }
 
     pub struct Resources {
-        _device: ID3D11Device,
+        device: ID3D11Device,
         context: ID3D11DeviceContext,
         query: ID3D11Query,
         vertex: ID3D11VertexShader,
         pixel: ID3D11PixelShader,
         blend: ID3D11BlendState,
+        /// STAGING copy of one 3072 x 64 band of a stressed target.
+        band_staging: ID3D11Texture2D,
+        /// 16-byte constant buffer carrying the rotating band start.
+        band_buffer: ID3D11Buffer,
+        band_expected: Vec<u8>,
+        band: u32,
+        /// Submissions left before the next probe readback.
+        probe_countdown: u64,
+        /// Submissions between probe readbacks for this run.
+        probe_interval: u64,
+        health: Arc<WorkloadHealth>,
         textures: Vec<ID3D11Texture2D>,
         views: Vec<ID3D11RenderTargetView>,
         srvs: Vec<ID3D11ShaderResourceView>,
@@ -532,7 +897,82 @@ float4 main(VSOut input) : SV_Target {{
         /// being queued behind copies forever.
         pub fn issued(&self) -> (u64, u64) { (self.issued_draws, self.issued_copies) }
 
+        /// `GetDeviceRemovedReason`. Any failure here is a device-loss
+        /// observation: the DXGI call returns S_OK while the device is alive, and
+        /// a non-zero reason after a TDR. This is the authoritative signal behind
+        /// `tdrCount`; a failed `GetData`/`Map` classified through
+        /// `is_device_removed_code` is the closest fallback when the device
+        /// cannot even report a reason.
+        fn device_removed_code(&self) -> Option<u32> {
+            match unsafe { self.device.GetDeviceRemovedReason() } {
+                Ok(()) => None,
+                Err(error) => Some(error.code().0 as u32),
+            }
+        }
+
+        /// Reads back the rotating 64-row band of a STRESSED target: the pass
+        /// shader writes that band with an exact pattern (alpha 1), so the copy
+        /// proves the surface the stress passes render into, not a private
+        /// canary texture. Runs every `ARTIFACT_CHECK_INTERVAL` submissions,
+        /// before the heavy batch, so the blocking map waits for 768 KiB.
+        /// One probe of the most recently drawn target/band. Runs when a window
+        /// ends, so the final state of the window is checked even if the
+        /// periodic probe never landed on that band.
+        pub(super) fn probe_now(&mut self) -> ArtifactCheck {
+            self.check_band(self.tick as u64)
+        }
+
+        fn check_band(&mut self, tick: u64) -> ArtifactCheck {
+            // Submission 0 has not rendered the band yet.
+            if tick == 0 { return ArtifactCheck::Clean; }
+            let count = self.textures.len();
+            if count == 0 { return ArtifactCheck::Failed("D3D11 workload has no render targets".into()); }
+            let index = artifact_probe_target(tick, count);
+            let band = artifact_band_start(tick - 1);
+            let source = self.textures[index].clone();
+            let region = D3D11_BOX {
+                left: 0, top: band, front: 0,
+                right: TEXTURE_WIDTH, bottom: band + ARTIFACT_BAND_HEIGHT, back: 1,
+            };
+            unsafe {
+                self.context.CopySubresourceRegion(&self.band_staging, 0, 0, 0, 0, &source, 0, Some(&region));
+                self.context.Flush();
+            }
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            if let Err(error) = unsafe {
+                self.context.Map(&self.band_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            } {
+                let code = error.code().0 as u32;
+                return if is_device_removed_code(code) {
+                    ArtifactCheck::DeviceRemoved(code)
+                } else {
+                    ArtifactCheck::Failed(format!("D3D11 artifact readback map failed (0x{code:08x})"))
+                };
+            }
+            let bytes = (mapped.RowPitch as usize).saturating_mul(ARTIFACT_BAND_HEIGHT as usize);
+            let result = if mapped.pData.is_null() || bytes == 0 {
+                ArtifactCheck::Failed("D3D11 artifact readback returned no data".into())
+            } else {
+                let data = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, bytes) };
+                let mismatched = band_mismatched_bytes(
+                    &self.band_expected, TEXTURE_WIDTH, ARTIFACT_BAND_HEIGHT, mapped.RowPitch, data,
+                    fault_injection_enabled(),
+                );
+                if mismatched == 0 { ArtifactCheck::Clean } else { ArtifactCheck::Mismatch }
+            };
+            unsafe { self.context.Unmap(&self.band_staging, 0); }
+            self.health.record_artifact_check();
+            result
+        }
+
         pub fn submit(&mut self) -> Submit {
+            // Before the event-query gate: a hung device may never signal the
+            // query, so a `Busy` return here could otherwise spin forever
+            // without ever observing the removal.
+            if let Some(code) = self.device_removed_code() {
+                self.health.record_tdr();
+                return Submit::DeviceRemoved(code);
+            }
             if self.query_pending {
                 let mut complete = 0u32;
                 let result = unsafe {
@@ -540,11 +980,34 @@ float4 main(VSOut input) : SV_Target {{
                         4, D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32)
                 };
                 if let Err(error) = result {
-                    return Submit::Failed(format!("D3D11 event query GetData failed (0x{:08x})", error.code().0 as u32));
+                    let code = error.code().0 as u32;
+                    // A removed device commonly surfaces here first; count it as
+                    // a TDR rather than a generic workload error.
+                    if is_device_removed_code(code) {
+                        self.health.record_tdr();
+                        return Submit::DeviceRemoved(code);
+                    }
+                    return Submit::Failed(format!("D3D11 event query GetData failed (0x{code:08x})"));
                 }
                 if complete == 0 { return Submit::Busy; }
                 self.query_pending = false;
             }
+            if self.probe_countdown == 0 {
+                self.probe_countdown = self.probe_interval;
+                match self.check_band(self.tick as u64) {
+                    ArtifactCheck::Clean => {}
+                    ArtifactCheck::Mismatch => {
+                        self.health.record_artifact_mismatch();
+                        return Submit::ArtifactMismatch;
+                    }
+                    ArtifactCheck::DeviceRemoved(code) => {
+                        self.health.record_tdr();
+                        return Submit::DeviceRemoved(code);
+                    }
+                    ArtifactCheck::Failed(error) => return Submit::Failed(error),
+                }
+            }
+            self.probe_countdown -= 1;
             let count = self.textures.len();
             if count == 0 { return Submit::Failed("D3D11 workload has no render targets".into()); }
             let work = self.work;
@@ -553,9 +1016,21 @@ float4 main(VSOut input) : SV_Target {{
                 let destination = &self.textures[(pass + self.tick + 1) % count];
                 unsafe { self.context.CopyResource(destination, source); }
             }
+            // The rotating exact-pattern band the probe reads back next time.
+            let band = artifact_band_start(self.tick as u64);
+            if band != self.band {
+                self.band = band;
+                unsafe {
+                    self.context.UpdateSubresource(
+                        &self.band_buffer, 0, None,
+                        &band as *const u32 as *const c_void, 0, 0,
+                    );
+                }
+            }
             unsafe {
                 self.context.VSSetShader(&self.vertex, None);
                 self.context.PSSetShader(&self.pixel, None);
+                self.context.PSSetConstantBuffers(0, Some(&[Some(self.band_buffer.clone())]));
                 self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 self.context.RSSetViewports(Some(&[self.viewport]));
                 // The blend is what makes each pass a read-modify-write of the
@@ -592,11 +1067,18 @@ float4 main(VSOut input) : SV_Target {{
             self.tick += 1;
             self.issued_draws += work.draws as u64;
             self.issued_copies += work.copies as u64;
+            // A TDR can also complete during this batch: the next submit would
+            // catch it, but reporting it now shortens the run's exposure by one
+            // period and keeps the health counter close to the event.
+            if let Some(code) = self.device_removed_code() {
+                self.health.record_tdr();
+                return Submit::DeviceRemoved(code);
+            }
             Submit::Submitted
         }
     }
 
-    fn compile(source: &str, entry: &str, entry_pc: PCSTR, target: PCSTR) -> Result<Vec<u8>, String> {
+    pub(super) fn compile(source: &str, entry: &str, entry_pc: PCSTR, target: PCSTR) -> Result<Vec<u8>, String> {
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
         let result = unsafe {
@@ -647,7 +1129,7 @@ float4 main(VSOut input) : SV_Target {{
         Ok(adapters)
     }
 
-    pub fn build_and_spawn(target: &Value) -> Result<(Resources, String, Option<String>), BuildError> {
+    pub fn build_and_spawn(target: &Value, health: Arc<WorkloadHealth>) -> Result<(Resources, String, Option<String>), BuildError> {
         let adapters = enumerate()?;
         let rows: Vec<AdapterRow> = adapters.iter().map(|(row, _)| row.clone()).collect();
         let selected = choose_adapter(&rows, target)?;
@@ -768,15 +1250,58 @@ float4 main(VSOut input) : SV_Target {{
         if !allocation.complete {
             if let Some(reason) = allocation_error { allocation.reason = Some(reason); }
         }
+
+        // Render-integrity probe: a STAGING copy of one rotating 64-row band of
+        // the real 3072 x 3072 stress targets, plus the constant buffer that
+        // tells the pass shader where to write the exact pattern. Required, not
+        // optional: a run that cannot read its own output must not claim render
+        // integrity, so a failure here fails the workload start.
+        let band_description = D3D11_TEXTURE2D_DESC {
+            Width: TEXTURE_WIDTH,
+            Height: ARTIFACT_BAND_HEIGHT,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut band_staging = None;
+        unsafe { device.CreateTexture2D(&band_description, None, Some(&mut band_staging)) }
+            .map_err(|error| format!("D3D11 artifact staging texture creation failed (0x{:08x})", error.code().0 as u32))?;
+        let band_staging = band_staging.ok_or("D3D11 artifact staging texture creation returned no texture")?;
+        let buffer_description = D3D11_BUFFER_DESC {
+            ByteWidth: 16,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        let mut band_buffer = None;
+        unsafe { device.CreateBuffer(&buffer_description, None, Some(&mut band_buffer)) }
+            .map_err(|error| format!("D3D11 band constant buffer creation failed (0x{:08x})", error.code().0 as u32))?;
+        let band_buffer = band_buffer.ok_or("D3D11 band constant buffer creation returned no buffer")?;
+        let band_expected = artifact_band_expected();
+
         let work = TickWork::plan(textures.len());
 
         let resources = Resources {
-            _device: device,
+            device,
             context,
             query,
             vertex,
             pixel,
             blend,
+            band_staging,
+            band_buffer,
+            band_expected,
+            band: 0,
+            probe_countdown: 0,
+            probe_interval: probe_interval_from(target),
+            health,
             textures,
             views,
             srvs,
@@ -810,6 +1335,39 @@ mod tests {
             AdapterRow { luid: Some("30:40".into()), vendor_id: 0x10de, device_id: 0x2684 },
             AdapterRow { luid: Some("50:60".into()), vendor_id: 0x10de, device_id: 0x2684 },
         ]
+    }
+
+    #[test]
+    fn the_probe_interval_is_per_run_and_clamped() {
+        assert_eq!(super::probe_interval_from(&json!({})), 8, "default stays cheap");
+        assert_eq!(super::probe_interval_from(&json!({"probeInterval":2})), 2, "VRAM cadence");
+        assert_eq!(super::probe_interval_from(&json!({"probeInterval":2.0})), 2);
+        assert_eq!(super::probe_interval_from(&json!({"probeInterval":1})), 1);
+        assert_eq!(super::probe_interval_from(&json!({"probeInterval":0})), 1, "clamped up");
+        assert_eq!(super::probe_interval_from(&json!({"probeInterval":999})), 64, "clamped down");
+        assert_eq!(super::probe_interval_from(&json!({"probeInterval":"2"})), 8, "non-numeric ignored");
+        assert_eq!(super::probe_interval_from(&json!({"probeInterval":-3})), 8);
+    }
+
+    #[test]
+    fn a_finished_thread_is_joined_normally() {
+        let handle = thread::spawn(|| thread::sleep(Duration::from_millis(20)));
+        assert_eq!(join_with_deadline(handle, Duration::from_secs(2)), JoinOutcome::Finished);
+    }
+
+    #[test]
+    fn a_wedged_thread_is_detached_at_the_deadline_instead_of_hanging() {
+        let handle = thread::spawn(|| thread::sleep(Duration::from_secs(30)));
+        let started = Instant::now();
+        assert_eq!(join_with_deadline(handle, Duration::from_millis(80)), JoinOutcome::Detached);
+        assert!(started.elapsed() < Duration::from_secs(2),
+            "the bounded join must return at the deadline, not when the thread ends");
+    }
+
+    #[test]
+    fn a_panicking_thread_is_reported_as_panicked() {
+        let handle = thread::spawn(|| panic!("workload boom"));
+        assert_eq!(join_with_deadline(handle, Duration::from_secs(2)), JoinOutcome::Panicked);
     }
 
     #[test]
@@ -854,9 +1412,71 @@ mod tests {
         assert_eq!(workload.status(), json!({
             "active":false,"tick":0,"workloadSubmits":0,"workloadErrors":0,
             "workloadDraws":0,"workloadCopies":0,
+            "tdrCount":0,"artifactErrorCount":0,"artifactChecks":0,
             "workloadError":null,"workloadThreadFinished":false
         }));
         assert!(workload.stop().is_ok());
+    }
+
+    #[test]
+    fn injected_health_counters_are_published_on_the_workload_status() {
+        let health = Arc::new(WorkloadHealth::new());
+        assert_eq!(health.record_tdr(), 1);
+        assert_eq!(health.record_artifact_mismatch(), 1);
+        assert_eq!(health.record_artifact_check(), 1);
+        let active = ActiveWorkload {
+            stop: Arc::new(AtomicBool::new(false)), handle: None, adapter_luid: "0:1".into(),
+            tick: Arc::new(AtomicU64::new(3)), errors: Arc::new(AtomicU64::new(0)),
+            draws: Arc::new(AtomicU64::new(6)), copies: Arc::new(AtomicU64::new(2)),
+            health: health.clone(), last_error: Arc::new(Mutex::new(None)), allocation: json!({}),
+        };
+        let status = active_workload_status(&active);
+        // The fake seam is the same counter path the GPU submit thread uses, so
+        // injecting here proves status/report plumbing without a device.
+        assert_eq!(status["tdrCount"], json!(1));
+        assert_eq!(status["artifactErrorCount"], json!(1));
+        assert_eq!(status["artifactChecks"], json!(1));
+        assert_eq!(status["workloadSubmits"], json!(3));
+        assert_eq!(health.tdr_count(), 1);
+        assert_eq!(health.artifact_error_count(), 1);
+    }
+
+    #[test]
+    fn the_artifact_pattern_and_readback_compare_are_deterministic() {
+        let expected = artifact_expected_pattern();
+        let row_bytes = ARTIFACT_SIZE as usize * 4;
+        assert_eq!(expected.len(), row_bytes * ARTIFACT_SIZE as usize);
+        // Pixel (0,0) is (0,0,0,255): x, y, (7x+13y) mod 256, opaque.
+        assert_eq!(&expected[0..4], &[0, 0, 0, 255]);
+        assert_eq!(artifact_mismatched_bytes(&expected, ARTIFACT_SIZE, row_bytes as u32, &expected), 0);
+
+        let mut corrupted = expected.clone();
+        corrupted[5] ^= 0xff;
+        assert_eq!(artifact_mismatched_bytes(&expected, ARTIFACT_SIZE, row_bytes as u32, &corrupted), 1);
+
+        // A padded row pitch is normal for a staging readback; padding must not
+        // read as a mismatch.
+        let pitch = row_bytes + 12;
+        let mut padded = vec![0u8; pitch * ARTIFACT_SIZE as usize];
+        for y in 0..ARTIFACT_SIZE as usize {
+            padded[y * pitch..y * pitch + row_bytes]
+                .copy_from_slice(&expected[y * row_bytes..(y + 1) * row_bytes]);
+        }
+        assert_eq!(artifact_mismatched_bytes(&expected, ARTIFACT_SIZE, pitch as u32, &padded), 0);
+
+        // A short readback is a failed check, never a clean one.
+        assert!(artifact_mismatched_bytes(&expected, ARTIFACT_SIZE, pitch as u32, &padded[..16]) > 0);
+    }
+
+    #[test]
+    fn device_loss_hresults_are_classified_and_described() {
+        for code in [0x887a_0005, 0x887a_0006, 0x887a_0007, 0x887a_0020] {
+            assert!(is_device_removed_code(code), "0x{code:08x} is a device-loss code");
+        }
+        assert!(!is_device_removed_code(0), "S_OK is not a removal");
+        assert!(!is_device_removed_code(0x8000_4005), "access denied is not a removal");
+        assert_eq!(device_removed_description(0x887a_0005), "device removed");
+        assert_eq!(device_removed_description(0x887a_0006), "device hung (TDR)");
     }
 
     #[test]
@@ -913,6 +1533,65 @@ mod tests {
         for name in ["float3 a", "float3 b", "float3 c", "float3 d"] {
             assert!(source.contains(name), "missing independent chain {name}");
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_artifact_band_rotates_and_probes_every_target() {
+        for tick in 0..100u64 {
+            let band = artifact_band_start(tick);
+            assert_eq!(band % ARTIFACT_BAND_HEIGHT, 0, "band must stay aligned");
+            assert!(band + ARTIFACT_BAND_HEIGHT <= TEXTURE_HEIGHT);
+        }
+        // The rotating probe covers every target over a run.
+        let count = 3;
+        let mut seen = [false; 3];
+        for tick in 1..=9u64 { seen[artifact_probe_target(tick, count)] = true; }
+        assert!(seen.iter().all(|seen| *seen), "every stress target must be probed: {seen:?}");
+    }
+
+    #[test]
+    fn the_band_expectation_matches_the_shader_formula_and_catches_corruption() {
+        let expected = artifact_band_expected();
+        let width = TEXTURE_WIDTH as usize;
+        for x in [0usize, 1, 63, 64, 3071] {
+            let i = x * 4;
+            assert_eq!(expected[i], (x % 64) as u8);
+            assert_eq!(expected[i + 1], 0);
+            assert_eq!(expected[i + 2], ((x * 7) % 256) as u8);
+            assert_eq!(expected[i + 3], 255);
+        }
+        let pitch = (width * 4) as u32;
+        assert_eq!(band_mismatched_bytes(&expected, TEXTURE_WIDTH, ARTIFACT_BAND_HEIGHT, pitch, &expected, false), 0);
+        let mut corrupted = expected.clone();
+        corrupted[4 * 10 + 2] ^= 0x01;
+        assert_eq!(band_mismatched_bytes(&expected, TEXTURE_WIDTH, ARTIFACT_BAND_HEIGHT, pitch, &corrupted, false), 1);
+        // The debug-only injector flips one expected byte and is caught too.
+        assert!(band_mismatched_bytes(&expected, TEXTURE_WIDTH, ARTIFACT_BAND_HEIGHT, pitch, &expected, true) >= 1);
+    }
+
+    #[test]
+    fn the_artifact_probe_shader_matches_the_cpu_pattern_formula() {
+        let source = d3d::artifact_shader_source();
+        assert!(source.contains("uint2 pixel = uint2(input.position.xy);"),
+            "the pixel index must come from SV_Position, not uv");
+        assert!(source.contains("pixel.x % 64u"), "x channel must be the pixel x");
+        assert!(source.contains("pixel.y % 64u"), "y channel must be the pixel y");
+        assert!(source.contains("pixel.x * 7u + pixel.y * 13u"),
+            "the blue channel must use the same 7x+13y formula as artifact_expected_pattern");
+        // The CPU pattern is the oracle; keep the two literals in one place.
+        assert_eq!(ARTIFACT_SIZE, 64);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_artifact_probe_shader_compiles_offline() {
+        // D3DCompile is CPU-side, so this proves the probe HLSL is valid without
+        // creating a device or touching the GPU.
+        let source = d3d::artifact_shader_source();
+        let code = d3d::compile(&source, "main", windows::core::s!("main"), windows::core::s!("ps_5_0"))
+            .expect("artifact probe shader must compile");
+        assert!(!code.is_empty(), "the probe shader must produce bytecode");
     }
 
     #[test]

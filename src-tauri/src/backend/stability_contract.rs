@@ -64,7 +64,18 @@ pub fn normalize_stability_request(payload:&Value)->Result<Value,String> {
     let key=normalize_stable_device_key(&payload["deviceKey"]).ok_or("stability request requires a stable device key")?;
     let cadence=clamp_cadence_ms(payload.get("cadenceMs"));let duration=clamp_duration_sec(payload.get("durationSec"));
     let (Some(cadence),Some(duration))=(cadence,duration)else{return Err("stability cadence or duration is invalid".into());};
-    Ok(json!({"deviceKey":key,"cadenceMs":cadence,"durationSec":duration}))
+    // How many workload submissions run between render-integrity probes. A
+    // VRAM step asks for a tight cadence; a long validation keeps the cheap one.
+    // Only echo the probe cadence when the caller set one: the normalized
+    // request shape stays byte-identical for existing payloads, and the runtime
+    // defaults to 8 when the field is absent.
+    let probe=payload.get("probeInterval").and_then(Value::as_u64)
+        .or_else(||payload.get("probeInterval").and_then(Value::as_f64)
+            .filter(|value|value.is_finite()&&*value>=1.0).map(|value|value.round() as u64))
+        .map(|value|value.clamp(1,64));
+    let mut normalized=json!({"deviceKey":key,"cadenceMs":cadence,"durationSec":duration});
+    if let Some(probe)=probe { normalized["probeInterval"]=json!(probe); }
+    Ok(normalized)
 }
 pub fn normalize_timestamp_ms(value:Option<&Value>,fallback:Option<&Value>,clock:&impl StabilityClock)->f64 {
     let Some(n)=finite(value)else{return finite(fallback).unwrap_or_else(||clock.now_ms());};
@@ -108,6 +119,20 @@ pub fn classify_stability_run(input:&Value)->Value {
         else if input.get("aborted")==Some(&Value::Bool(true))||hint==Some("aborted"){"aborted"}
         else if input.get("unavailable")==Some(&Value::Bool(true))||hint==Some("unavailable")||count==0.0{"unavailable"}
         else if !evidence{"no-workload"}
+        // A WHEA monitor that could not be read is NOT a clean zero: the run
+        // has no hardware-error evidence, so it can never be "passed".
+        else if input.get("wheaAvailable")==Some(&Value::Bool(false))||input.get("wheaError").is_some_and(|v|!v.is_null()){"unavailable"}
+        // A lane that ran but could not read is "not verified", never passed.
+        else if input.get("sysmanAvailable")==Some(&Value::Bool(false)){"unavailable"}
+        // A Sysman reset request or a Display driver fault invalidates the run
+        // even when no TDR fired (the black-screen-without-removal case).
+        else if input.get("sysmanResetRequired")==Some(&Value::Bool(true))
+            ||input.get("driverFaultCount").is_some_and(|value|numeric_or_zero(Some(value))>0.0){"aborted"}
+        // Zero artifact checks means the integrity probe never ran; that is
+        // "not measured", never a pass.
+        // A MISSING key is a legacy caller (absence = unknown, not zero); the
+        // live runtime always sends the explicit counter.
+        else if input.get("artifactChecks").is_some_and(|value|numeric_or_zero(Some(value))<=0.0){"warning"}
         else if fresh/count<0.8||missing>0.0||numeric_or_zero(input.get("driverErrorCount"))>0.0||numeric_or_zero(input.get("thresholdBreaches"))>0.0||numeric_or_zero(input.get("wheaErrorCount"))>0.0||input.get("allocationComplete")==Some(&Value::Bool(false)){"warning"}
         else{"passed"};
     let mut seen=HashSet::new();let missing_metrics:Vec<String>=input["missingMetrics"].as_array().into_iter().flatten().map(js_string).filter(|s|seen.insert(s.clone())).take(32).collect();
@@ -150,6 +175,18 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
     if let Some(bytes)=finite(report.get("vramAllocatedBytes")) { normalized["vramAllocatedBytes"]=json!(bytes.max(0.0)); }
     if let Some(complete)=report.get("vramAllocationComplete").and_then(Value::as_bool) {
         normalized["vramAllocationComplete"]=json!(complete);
+    }
+    // Diagnostics for a run that died with the host: how long cleanup took, how
+    // many native writes hit a lost device, and the exit attribution if the
+    // process was already unwinding. Absent when the runtime did not record one.
+    if let Some(value)=finite(report.get("finishCleanupMs")).filter(|value|*value>=0.0) {
+        normalized["finishCleanupMs"]=json!(js_round(value));
+    }
+    if let Some(value)=finite(report.get("deviceLostDuringApply")).filter(|value|*value>=0.0) {
+        normalized["deviceLostDuringApply"]=json!(js_round(value));
+    }
+    if let Some(reason)=report.get("exitReason").and_then(Value::as_str).filter(|reason|!reason.is_empty()) {
+        normalized["exitReason"]=json!(slice(reason,80)?);
     }
     if let Some(rows)=report.get("thresholds").and_then(Value::as_array) {
         let mut seen=HashSet::new();
@@ -256,6 +293,87 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
             normalized[key]=json!(js_round(value));
         }
     }
+    // Device-removed, render-integrity and probe-readback counters are workload
+    // health evidence. Present only when the producer reported one, so reports
+    // written before the stress checks existed keep their exact shape.
+    for key in ["tdrCount","artifactErrorCount","artifactChecks"] {
+        if let Some(value)=finite(report.get(key)).filter(|value|*value>=0.0) {
+            normalized[key]=json!(js_round(value));
+        }
+    }
+    if let Some(finished)=report.get("workloadThreadFinished").and_then(Value::as_bool) {
+        normalized["workloadThreadFinished"]=json!(finished);
+    }
+    // The run WHEA delta is the verdict basis; the lifetime total stays in
+    // `wheaErrorCount`. Present only when the producer measured one.
+    if let Some(value)=finite(report.get("wheaDelta")).filter(|value|*value>=0.0) {
+        normalized["wheaDelta"]=json!(js_round(value));
+    }
+    if let Some(value)=report.get("wheaAvailable").and_then(Value::as_bool) {
+        normalized["wheaAvailable"]=json!(value);
+    }
+    // Driver-fault evidence: the Display record ids, their time and the raw
+    // message, capped like the other evidence arrays.
+    if let Some(value)=finite(report.get("driverFaultCount")).filter(|value|*value>=0.0) {
+        normalized["driverFaultCount"]=json!(js_round(value));
+    }
+    if let Some(rows)=report.get("driverFaults").and_then(Value::as_array) {
+        let mut clean=Vec::new();
+        for row in rows.iter().take(8) {
+            let Some(id)=finite(row.get("id")) else { continue; };
+            clean.push(json!({
+                "id":js_round(id),
+                "recordId":js_round(finite(row.get("recordId")).unwrap_or(0.0)),
+                "time":row.get("time").and_then(Value::as_str).map(|text|slice(text,40)).transpose()?.unwrap_or_default(),
+                "message":row.get("message").and_then(Value::as_str).map(|text|slice(text,240)).transpose()?.unwrap_or_default(),
+            }));
+        }
+        if !clean.is_empty() { normalized["driverFaults"]=Value::Array(clean); }
+    }
+    // WebView2 process-failure evidence: kind + timestamp + the run id that
+    // was active when the event landed. Bounded like the other evidence rows.
+    if let Some(rows)=report.get("renderFaults").and_then(Value::as_array) {
+        let mut clean=Vec::new();
+        for row in rows.iter().take(8) {
+            let Some(kind)=row.get("kind").and_then(Value::as_str).filter(|kind|!kind.is_empty()) else { continue; };
+            let Some(at)=finite(row.get("at")).filter(|value|*value>=0.0) else { continue; };
+            clean.push(json!({
+                "kind":slice(kind,64)?,
+                "at":js_round(at),
+                "runId":row.get("runId").and_then(Value::as_str).map(|id|slice(id,128)).transpose()?.unwrap_or_default(),
+            }));
+        }
+        if !clean.is_empty() { normalized["renderFaults"]=Value::Array(clean); }
+    }
+    // Effective probe coverage. `checks` is completed readbacks, not a claim
+    // that the user's screen was clean; the copy says so explicitly.
+    if let Some(coverage)=report.get("probeCoverage").filter(|value|is_object(value)) {
+        let mut clean=serde_json::Map::new();
+        if let Some(value)=finite(coverage.get("checks")).filter(|value|*value>=0.0) { clean.insert("checks".into(),json!(js_round(value))); }
+        if let Some(value)=finite(coverage.get("checksPerSec")).filter(|value|*value>=0.0) { clean.insert("checksPerSec".into(),json!(value)); }
+        if let Some(value)=finite(coverage.get("windowSec")).filter(|value|*value>=0.0) { clean.insert("windowSec".into(),json!(js_round(value))); }
+        if !clean.is_empty() { normalized["probeCoverage"]=Value::Object(clean); }
+    }
+    // Sysman health: read-only evidence, bounded to the fields the verdict and
+    // the UI use.
+    if let Some(sysman)=report.get("sysman").filter(|value|is_object(value)) {
+        let mut clean=serde_json::Map::new();
+        for key in ["available","checked","repaired","requiresReset"] {
+            if let Some(value)=sysman.get(key).and_then(Value::as_bool) { clean.insert(key.into(),json!(value)); }
+        }
+        if let Some(value)=finite(sysman.get("reset")).filter(|value|*value>=0.0) { clean.insert("reset".into(),json!(js_round(value))); }
+        if let Some(text)=sysman.get("bdf").and_then(Value::as_str) { clean.insert("bdf".into(),json!(slice(text,32)?)); }
+        if let Some(text)=sysman.get("error").and_then(Value::as_str).filter(|text|!text.is_empty()) {
+            clean.insert("error".into(),json!(slice(text,240)?));
+        }
+        if let Some(memory)=sysman.get("memory").filter(|value|is_object(value)) {
+            let mut clean_memory=serde_json::Map::new();
+            if let Some(value)=finite(memory.get("health")).filter(|value|*value>=0.0) { clean_memory.insert("health".into(),json!(js_round(value))); }
+            if let Some(text)=memory.get("label").and_then(Value::as_str) { clean_memory.insert("label".into(),json!(slice(text,16)?)); }
+            if !clean_memory.is_empty() { clean.insert("memory".into(),Value::Object(clean_memory)); }
+        }
+        if !clean.is_empty() { normalized["sysman"]=Value::Object(clean); }
+    }
     Ok(Some(normalized))
 }
 
@@ -297,6 +415,131 @@ mod tests {
         assert_eq!(classify_stability_run(&json!({"sampleCount":10,"workloadActive":true,"utilEvidenceCount":0}))["outcome"],json!("no-workload"));
         assert_eq!(classify_stability_run(&json!({"sampleCount":10,"workloadActive":true,"utilEvidenceCount":1,"missingSampleCount":1}))["outcome"],json!("warning"));
         assert_eq!(classify_stability_run(&json!({"sampleCount":10,"workloadEvidence":true,"cancelled":true,"unavailable":true}))["outcome"],json!("cancelled"));
+    }
+
+    #[test]
+    fn zero_artifact_checks_can_never_pass_and_whea_unavailable_cannot_pass() {
+        // A completed, evidence-backed run with zero integrity checks did not
+        // measure render integrity: "not measured" is never a pass.
+        assert_eq!(classify_stability_run(&json!({
+            "sampleCount":10,"workloadEvidence":true,"artifactChecks":0,
+            "wheaAvailable":true,"wheaError":null}))["outcome"],json!("warning"));
+        assert_eq!(classify_stability_run(&json!({
+            "sampleCount":10,"workloadEvidence":true,"artifactChecks":12,
+            "wheaAvailable":true,"wheaError":null}))["outcome"],json!("passed"));
+        // An unreadable WHEA monitor is missing evidence, not a clean zero.
+        assert_eq!(classify_stability_run(&json!({
+            "sampleCount":10,"workloadEvidence":true,"artifactChecks":12,
+            "wheaAvailable":false,"wheaError":"access denied"}))["outcome"],json!("unavailable"));
+        // Explicit healthy WHEA keeps the normal path.
+        assert_eq!(classify_stability_run(&json!({
+            "sampleCount":10,"workloadEvidence":true,"artifactChecks":12,
+            "wheaAvailable":true,"wheaError":null,"wheaErrorCount":0}))["outcome"],json!("passed"));
+    }
+
+    #[test]
+    fn driver_faults_sysman_resets_and_unreadable_fault_lanes_are_classified() {
+        let base = json!({"sampleCount":10,"workloadEvidence":true,"artifactChecks":12,
+            "wheaAvailable":true,"wheaError":null});
+        // A Display driver fault fails the window.
+        let mut fault = base.clone(); fault["driverFaultCount"]=json!(1);
+        assert_eq!(classify_stability_run(&fault)["outcome"],json!("aborted"));
+        // Clean recovery notices leave the run passed.
+        let mut clean = base.clone(); clean["driverFaultCount"]=json!(0); clean["sysmanResetRequired"]=json!(false);
+        assert_eq!(classify_stability_run(&clean)["outcome"],json!("passed"));
+        // A Sysman reset requirement fails the window even with no TDR.
+        let mut reset = base.clone(); reset["sysmanResetRequired"]=json!(true);
+        assert_eq!(classify_stability_run(&reset)["outcome"],json!("aborted"));
+        // A lane that ran but could not read is "not verified", never passed.
+        let mut unreadable = base.clone(); unreadable["sysmanAvailable"]=json!(false);
+        assert_eq!(classify_stability_run(&unreadable)["outcome"],json!("unavailable"));
+        // An absent Sysman lane is not a failure.
+        let mut absent = base.clone(); absent["sysmanAvailable"]=json!(true);
+        assert_eq!(classify_stability_run(&absent)["outcome"],json!("passed"));
+    }
+
+    #[test]
+    fn report_keeps_host_diagnostics_when_recorded_and_omits_them_otherwise() {
+        let clock=Clock{ms:1000.25,iso:"fixed".into()};
+        let recorded=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"aborted","finishCleanupMs":42,"deviceLostDuringApply":1,
+            "exitReason":"close-failed"}),&clock).unwrap().unwrap();
+        assert_eq!(recorded["finishCleanupMs"],json!(42.0));
+        assert_eq!(recorded["deviceLostDuringApply"],json!(1.0));
+        assert_eq!(recorded["exitReason"],json!("close-failed"));
+
+        // Absent and invalid values are omitted, never zero-filled or guessed.
+        let absent=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed"}),&clock).unwrap().unwrap();
+        for key in ["finishCleanupMs","deviceLostDuringApply","exitReason"] {
+            assert!(absent.get(key).is_none(),"absent {key} must not serialize: {absent}");
+        }
+        let invalid=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","finishCleanupMs":-5,"deviceLostDuringApply":"1","exitReason":""}),&clock).unwrap().unwrap();
+        for key in ["finishCleanupMs","deviceLostDuringApply","exitReason"] {
+            assert!(invalid.get(key).is_none(),"invalid {key} must not serialize: {invalid}");
+        }
+
+        // Driver-fault and Sysman evidence round-trip through the whitelist.
+        let fault=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"aborted","driverFaultCount":1,
+            "driverFaults":[{"id":4101,"recordId":900,"time":"t","message":"m"}],
+            "sysman":{"available":true,"checked":true,"bdf":"0000:03:00.0","reset":1,
+                "repaired":false,"requiresReset":true,"memory":{"health":1,"label":"ok"}}}),&clock).unwrap().unwrap();
+        assert_eq!(fault["driverFaultCount"],json!(1.0));
+        assert_eq!(fault["driverFaults"][0]["id"],json!(4101.0));
+        assert_eq!(fault["driverFaults"][0]["recordId"],json!(900.0));
+        assert_eq!(fault["sysman"]["requiresReset"],json!(true));
+        assert_eq!(fault["sysman"]["bdf"],json!("0000:03:00.0"));
+        assert_eq!(fault["sysman"]["memory"]["label"],json!("ok"));
+    }
+
+    #[test]
+    fn report_serializes_stress_counters_only_when_valid() {
+        let clock=Clock{ms:1000.25,iso:"fixed".into()};
+        let target=json!({"target":{"deviceKey":"gpu-a"},"outcome":"aborted",
+            "tdrCount":1,"artifactErrorCount":2,"artifactChecks":5,"workloadThreadFinished":true});
+        let report=normalize_stability_report(&target,&clock).unwrap().unwrap();
+        assert_eq!(report["outcome"],json!("aborted"));
+        assert_eq!(report["tdrCount"],json!(1.0));
+        assert_eq!(report["artifactErrorCount"],json!(2.0));
+        assert_eq!(report["artifactChecks"],json!(5.0));
+        assert_eq!(report["workloadThreadFinished"],json!(true));
+
+        // A clean run keeps all three explicit zeros and a false thread flag.
+        let clean=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},"outcome":"passed",
+            "tdrCount":0,"artifactErrorCount":0,"artifactChecks":0,"workloadThreadFinished":false}),&clock).unwrap().unwrap();
+        assert_eq!(clean["tdrCount"],json!(0.0));
+        assert_eq!(clean["artifactErrorCount"],json!(0.0));
+        assert_eq!(clean["artifactChecks"],json!(0.0));
+        assert_eq!(clean["workloadThreadFinished"],json!(false));
+
+        // The WHEA verdict basis is the delta; the lifetime total is kept too.
+        let whea=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","wheaErrorCount":4,"wheaDelta":0}),&clock).unwrap().unwrap();
+        assert_eq!(whea["wheaErrorCount"],json!(4.0));
+        assert_eq!(whea["wheaDelta"],json!(0.0));
+        for invalid in [json!(-1),json!("0"),Value::Null] {
+            let report=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+                "wheaDelta":invalid}),&clock).unwrap().unwrap();
+            assert!(report.get("wheaDelta").is_none(),"invalid wheaDelta must not serialize: {report}");
+        }
+
+        // Negative, non-numeric and absent values are rejected: the fields are
+        // evidence counts, not free-form numbers to clamp.
+        for (tdr,artifacts,checks,finished) in [
+            (json!(-1),json!(false),json!(-3),json!("true")),
+            (json!("1"),json!("2"),json!("3"),json!(1)),
+            (Value::Null,Value::Null,Value::Null,Value::Null),
+        ] {
+            let report=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+                "tdrCount":tdr,"artifactErrorCount":artifacts,"artifactChecks":checks,
+                "workloadThreadFinished":finished}),&clock).unwrap().unwrap();
+            assert!(report.get("tdrCount").is_none(),"invalid tdrCount must not serialize: {report}");
+            assert!(report.get("artifactErrorCount").is_none(),"invalid artifactErrorCount must not serialize: {report}");
+            assert!(report.get("artifactChecks").is_none(),"invalid artifactChecks must not serialize: {report}");
+            assert!(report.get("workloadThreadFinished").is_none(),"invalid workloadThreadFinished must not serialize: {report}");
+        }
     }
 
     #[test]

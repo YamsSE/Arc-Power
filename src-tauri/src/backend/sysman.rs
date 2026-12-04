@@ -25,6 +25,9 @@ type FreqOcSetVoltageFn = unsafe extern "system" fn(Handle, f64, f64) -> ZeResul
 type FreqOcSetModeFn = unsafe extern "system" fn(Handle, u32) -> ZeResult;
 type FreqOcSetFreqFn = unsafe extern "system" fn(Handle, f64) -> ZeResult;
 type DeviceWaiverFn = unsafe extern "system" fn(Handle) -> ZeResult;
+type DeviceStateFn = unsafe extern "system" fn(Handle, *mut DeviceStateRaw) -> ZeResult;
+type EnumMemoryFn = unsafe extern "system" fn(Handle, *mut u32, *mut Handle) -> ZeResult;
+type MemoryGetFn = unsafe extern "system" fn(Handle, *mut MemoryStateRaw) -> ZeResult;
 
 const SUCCESS: ZeResult = 0;
 const ERROR_NOT_AVAILABLE: ZeResult = 0x7800_0009;
@@ -49,6 +52,16 @@ struct PciSpeed { gen: i32, width: i32, max_bandwidth: i64 }
 struct PciProperties {
     stype: u32, next: *mut c_void, address: PciAddress, max_speed: PciSpeed,
     have_bandwidth_counters: u8, have_packet_counters: u8, have_replay_counters: u8,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DeviceStateRaw {
+    stype: u32, next: *mut c_void, reset: u32, repaired: u8,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MemoryStateRaw {
+    stype: u32, next: *mut c_void, health: u32, free: usize, size: usize,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -104,6 +117,7 @@ struct Functions {
     freq_caps: Option<FreqCapsFn>, oc_get_voltage: Option<FreqOcGetVoltageFn>,
     oc_set_voltage: Option<FreqOcSetVoltageFn>, oc_set_mode: Option<FreqOcSetModeFn>,
     oc_set_freq: Option<FreqOcSetFreqFn>, device_waiver: Option<DeviceWaiverFn>,
+    device_state: Option<DeviceStateFn>, enum_memory: Option<EnumMemoryFn>, memory_get: Option<MemoryGetFn>,
 }
 struct Device {
     handle: Handle,
@@ -150,6 +164,9 @@ impl SysmanSession {
             oc_set_mode: library.symbol("zesFrequencyOcSetMode"),
             oc_set_freq: library.symbol("zesFrequencyOcSetFrequencyTarget"),
             device_waiver: library.symbol("zesDeviceSetOverclockWaiver"),
+            device_state: library.symbol("zesDeviceGetState"),
+            enum_memory: library.symbol("zesDeviceEnumMemoryModules"),
+            memory_get: library.symbol("zesMemoryGetState"),
         } };
         if unsafe { (functions.init)(0) } != SUCCESS { return Err("zesInit failed".into()); }
         let mut driver_count = 0u32;
@@ -234,9 +251,103 @@ fn gpu_frequency_domain(functions: &Functions, handle: Handle) -> (Option<Handle
     (None, 0.0)
 }
 
+/// `zes_device_state_t`: the driver's own "this device needs a reset" report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceHealth {
+    /// ZES_RESET_REQUIRED_* bitmask: bit 0 cold, bit 1 warm ("repair").
+    pub reset: u32,
+    pub repaired: bool,
+}
+
+impl DeviceHealth {
+    /// A wedged device (bit 0) or a device the driver had to repair (bit 1) has
+    /// already invalidated every measurement taken after it.
+    pub fn requires_reset(&self) -> bool { self.reset & 0b11 != 0 }
+}
+
+/// The `zes_structure_type_t` values this module relies on.
+pub const ZES_STRUCTURE_TYPE_DEVICE_STATE: u32 = 5;
+pub const ZES_STRUCTURE_TYPE_MEM_STATE: u32 = 0x18;
+
+/// Reject a struct the driver did not fill. A lenient driver returning SUCCESS
+/// with a zeroed or foreign struct must never read as a clean device.
+pub fn validated_device_state(stype: u32, reset: u32, repaired: u8) -> Result<DeviceHealth, String> {
+    if stype != ZES_STRUCTURE_TYPE_DEVICE_STATE {
+        return Err(format!("zesDeviceGetState did not echo the device-state structure (stype=0x{stype:08x})"));
+    }
+    if reset & !0b11 != 0 {
+        return Err(format!("zesDeviceGetState returned unknown reset bits (0x{reset:08x})"));
+    }
+    if repaired > 1 {
+        return Err(format!("zesDeviceGetState returned an invalid repaired flag ({repaired})"));
+    }
+    Ok(DeviceHealth { reset, repaired: repaired != 0 })
+}
+
+/// The memory equivalent of `validated_device_state`.
+pub fn validated_memory_state(stype: u32, health: u32, free: usize, size: usize) -> Result<MemoryHealth, String> {
+    if stype != ZES_STRUCTURE_TYPE_MEM_STATE {
+        return Err(format!("zesMemoryGetState did not echo the memory-state structure (stype=0x{stype:08x})"));
+    }
+    if health > 3 {
+        return Err(format!("zesMemoryGetState returned an unknown health value ({health})"));
+    }
+    if size != 0 && free as u128 > size as u128 {
+        return Err("zesMemoryGetState returned free bytes above the module size".into());
+    }
+    Ok(MemoryHealth { health, free_bytes: free as u64, size_bytes: size as u64 })
+}
+
+/// `zes_mem_state_t`, informational on this SKU.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryHealth {
+    /// ZES_MEM_HEALTH_*: 0 unknown, 1 ok, 2 degraded, 3 critical.
+    pub health: u32,
+    pub free_bytes: u64,
+    pub size_bytes: u64,
+}
+
+impl MemoryHealth {
+    pub fn label(&self) -> &'static str {
+        match self.health { 1 => "ok", 2 => "degraded", 3 => "critical", _ => "unknown" }
+    }
+}
+
 pub struct SysmanDevice<'a> { session: &'a mut SysmanSession, index: usize }
 
 impl SysmanDevice<'_> {
+    /// Read-only `zesDeviceGetState`. This module never calls a reset API.
+    pub fn health(&mut self) -> Result<DeviceHealth, String> {
+        let device = &self.session.devices[self.index];
+        let function = self.session.functions.device_state
+            .ok_or_else(|| "zesDeviceGetState is unavailable".to_owned())?;
+        let mut raw = DeviceStateRaw { stype: ZES_STRUCTURE_TYPE_DEVICE_STATE, ..Default::default() };
+        let status = unsafe { function(device.handle, &mut raw) };
+        if status != SUCCESS { return Err(format!("zesDeviceGetState failed (0x{status:08x})")); }
+        validated_device_state(raw.stype, raw.reset, raw.repaired)
+    }
+
+    /// Read-only `zesMemoryGetState` on the first memory module. `Ok(None)`
+    /// when the SKU exposes none; an error is reported, never zeroed.
+    pub fn memory_health(&mut self) -> Result<Option<MemoryHealth>, String> {
+        let device = &self.session.devices[self.index];
+        let (Some(enumerate), Some(read)) = (self.session.functions.enum_memory, self.session.functions.memory_get) else {
+            return Err("zesDeviceEnumMemoryModules/zesMemoryGetState are unavailable".into());
+        };
+        let mut count = 0u32;
+        let status = unsafe { enumerate(device.handle, &mut count, ptr::null_mut()) };
+        if status != SUCCESS { return Err(format!("zesDeviceEnumMemoryModules failed (0x{status:08x})")); }
+        if count == 0 { return Ok(None); }
+        let mut handles = vec![ptr::null_mut(); count as usize];
+        let status = unsafe { enumerate(device.handle, &mut count, handles.as_mut_ptr()) };
+        if status != SUCCESS { return Err(format!("zesDeviceEnumMemoryModules failed (0x{status:08x})")); }
+        let Some(handle) = handles.into_iter().find(|handle| !handle.is_null()) else { return Ok(None) };
+        let mut raw = MemoryStateRaw { stype: ZES_STRUCTURE_TYPE_MEM_STATE, ..Default::default() };
+        let status = unsafe { read(handle, &mut raw) };
+        if status != SUCCESS { return Err(format!("zesMemoryGetState failed (0x{status:08x})")); }
+        validated_memory_state(raw.stype, raw.health, raw.free, raw.size).map(Some)
+    }
+
     fn read_frequency_state(&self) -> Option<FrequencyState> {
         let device = &self.session.devices[self.index];
         let function = self.session.functions.freq_state?;
@@ -347,6 +458,32 @@ mod tests {
     use super::*;
     fn device(bdf: Option<Bdf>) -> Device {
         Device { handle: std::ptr::null_mut(), bdf, power: None, freq: None, freq_max: 0.0 }
+    }
+
+    #[test]
+    fn a_zeroed_or_foreign_device_state_stype_is_rejected_not_clean() {
+        // A lenient driver returning SUCCESS without filling the struct is the
+        // dangerous case: stype 0 must never read as "no reset required".
+        assert!(validated_device_state(0, 0, 0).is_err());
+        assert!(validated_device_state(6, 0, 0).is_err(), "foreign struct type");
+        assert_eq!(validated_device_state(ZES_STRUCTURE_TYPE_DEVICE_STATE, 0, 0),
+            Ok(DeviceHealth { reset: 0, repaired: false }));
+        assert!(validated_device_state(ZES_STRUCTURE_TYPE_DEVICE_STATE, 4, 0).is_err(),
+            "unknown reset bits are not a clean zero");
+        assert!(validated_device_state(ZES_STRUCTURE_TYPE_DEVICE_STATE, 0, 2).is_err(),
+            "a repaired flag must be 0 or 1");
+        assert_eq!(validated_device_state(ZES_STRUCTURE_TYPE_DEVICE_STATE, 1, 0),
+            Ok(DeviceHealth { reset: 1, repaired: false }));
+    }
+
+    #[test]
+    fn a_zeroed_or_foreign_memory_state_stype_is_rejected_not_clean() {
+        assert!(validated_memory_state(0, 0, 0, 0).is_err());
+        assert!(validated_memory_state(ZES_STRUCTURE_TYPE_MEM_STATE, 4, 0, 0).is_err(),
+            "unknown memory health");
+        assert_eq!(validated_memory_state(ZES_STRUCTURE_TYPE_MEM_STATE, 1, 10, 100).unwrap().label(), "ok");
+        assert!(validated_memory_state(ZES_STRUCTURE_TYPE_MEM_STATE, 1, 200, 100).is_err(),
+            "free above size is not a reading");
     }
 
     #[test]

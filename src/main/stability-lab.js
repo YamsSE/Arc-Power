@@ -70,6 +70,9 @@ export function createStabilityLabService({
     workloadActive: run.workloadActive,
     workloadStatus: run.workloadStatus,
     workloadReason: run.workloadReason ?? null,
+    // The Electron workload does not run the native stress checks, so these
+    // fields are omitted rather than written as zeros that would read as
+    // "measured clean". Only the native runtime emits them.
     metrics: { ...run.metrics },
     limits: { ...run.limits },
     whea: { ...run.whea },

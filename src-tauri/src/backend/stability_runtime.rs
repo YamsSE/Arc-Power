@@ -9,6 +9,7 @@ use super::{
         STABILITY_CADENCE_DEFAULT_MS,
     },
     stability_store::StabilityStore,
+    stability_sysman::SysmanLane,
     stability_whea::WheaLane,
     stability_workload::WorkloadController,
     wire::{self, WireValue},
@@ -16,10 +17,40 @@ use super::{
 use serde_json::{json, Map, Value};
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+/// Device-lost/DXGI-removed errors observed while a native GPU write was in
+/// flight. Reported with every stability run so a black screen inside the sweep
+/// is attributable instead of anonymous.
+static DEVICE_LOST_DURING_APPLY: AtomicU64 = AtomicU64::new(0);
+
+pub fn note_device_lost_during_apply() {
+    DEVICE_LOST_DURING_APPLY.fetch_add(1, Ordering::SeqCst);
+}
+
+pub fn device_lost_during_apply() -> u64 { DEVICE_LOST_DURING_APPLY.load(Ordering::SeqCst) }
+
+/// The last exit attribution the process recorded. A run finished while the
+/// host is unwinding carries it, so a report is never mistaken for a voluntary
+/// stop.
+static EXIT_REASON: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_exit_reason(reason: &str) {
+    if let Ok(mut slot) = EXIT_REASON.lock() { *slot = Some(reason.to_owned()); }
+}
+
+fn exit_reason() -> Value {
+    EXIT_REASON.lock().ok()
+        .and_then(|reason| reason.clone())
+        .map(Value::String)
+        .unwrap_or(Value::Null)
+}
 
 const ALREADY_ACTIVE: &str = "A Stability Lab run is already active";
 const DEVICE_CHANGED: &str = "selected device changed or is no longer available";
@@ -86,6 +117,8 @@ pub struct StabilityRuntimeDeps {
     pub ensure_telemetry: Box<dyn Fn(&Value) -> Result<(), String> + Send + Sync>,
     pub workload: Option<Box<dyn WorkloadController>>,
     pub whea: Option<Box<dyn WheaLane>>,
+    /// Read-only Sysman device-health lane (wedged/repaired without a TDR).
+    pub sysman: Option<Box<dyn SysmanLane>>,
     pub reports: Box<dyn ReportSink>,
     pub emit: Box<dyn Fn(&Value) + Send + Sync>,
     pub clock: Box<dyn RunClock>,
@@ -101,6 +134,7 @@ struct RuntimeInner {
     ensure_telemetry: Box<dyn Fn(&Value) -> Result<(), String> + Send + Sync>,
     workload: Option<Box<dyn WorkloadController>>,
     whea: Option<Box<dyn WheaLane>>,
+    sysman: Option<Box<dyn SysmanLane>>,
     reports: Box<dyn ReportSink>,
     emit: Box<dyn Fn(&Value) + Send + Sync>,
     clock: Box<dyn RunClock>,
@@ -141,6 +175,8 @@ struct RunState {
     limits: Value,
     whea: Value,
     whea_baseline_count: f64,
+    /// The read-only Sysman health snapshot for this run.
+    sysman: Value,
     workload_active: bool,
     workload_status: &'static str,
     workload_reason: Option<String>,
@@ -149,6 +185,23 @@ struct RunState {
     workload_error: Option<String>,
     workload_thread_finished: Option<bool>,
     workload_adapter_luid: Option<String>,
+    /// Device-removed/TDR events reported by the workload. Non-zero is a run
+    /// failure, not a diagnostic.
+    tdr_count: u64,
+    /// Render-integrity mismatches reported by the workload probe.
+    artifact_error_count: u64,
+    /// Completed probe readbacks. Zero means "not measured", not "clean".
+    artifact_checks: u64,
+    /// WebView2 process-failure evidence recorded while THIS run was active
+    /// (kind, timestamp, run id). A GPU-process exit can corrupt what the user
+    /// sees without moving any workload counter, so it is evidence of its own.
+    render_faults: Vec<Value>,
+    /// Consecutive samples with no new probe readback. A workload that stops
+    /// producing integrity evidence must abort with its own reason.
+    samples_without_artifact_progress: u64,
+    /// Workload error count when the workload started. Growth after that is a
+    /// run failure, not a pre-existing condition.
+    workload_errors_baseline: u64,
     /// Highest per-engine and per-node utilization seen during the run. A
     /// single instantaneous sample can land in a gap, so the summary reports
     /// peaks: `nodes=3d:0,copy:97` means the copy engine peaked at 97 % while
@@ -407,6 +460,7 @@ impl StabilityRuntime {
             ensure_telemetry: deps.ensure_telemetry,
             workload: deps.workload,
             whea: deps.whea,
+            sysman: deps.sysman,
             reports: deps.reports,
             emit: deps.emit,
             clock: deps.clock,
@@ -495,6 +549,7 @@ impl StabilityRuntime {
                     limits,
                     whea: initial_whea(self.inner.whea.is_some()),
                     whea_baseline_count: 0.0,
+                    sysman: json!({}),
                     workload_active: false,
                     workload_status: if self.inner.workload.is_some() { "starting" } else { "monitor-only" },
                     workload_reason: None,
@@ -503,6 +558,12 @@ impl StabilityRuntime {
                     workload_error: None,
                     workload_thread_finished: None,
                     workload_adapter_luid: None,
+                    tdr_count: 0,
+                    artifact_error_count: 0,
+                    artifact_checks: 0,
+                    render_faults: Vec::new(),
+            samples_without_artifact_progress: 0,
+                    workload_errors_baseline: 0,
                     engine_peaks: std::collections::BTreeMap::new(),
                     node_peaks: std::collections::BTreeMap::new(),
                     metric_stats: [MetricAggregate::default(); AGGREGATE_METRICS.len()],
@@ -536,7 +597,10 @@ impl StabilityRuntime {
         if run.state.lock().map(|state| state.finished).unwrap_or(true) {
             return Ok(self.inner.status_of(&run));
         }
-        let target = self.inner.target_of(&run);
+        let mut target = self.inner.target_of(&run);
+        // Per-run probe cadence: the VRAM stage asks for a tight interval, long
+        // validations keep the cheap one. The workload clamps it again.
+        target["probeInterval"] = request.get("probeInterval").cloned().unwrap_or(json!(8));
         let settings = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || (self.inner.settings_snapshot)(&target))).unwrap_or(Value::Null);
         let settings = if settings.is_object() { settings } else { json!({}) };
@@ -573,7 +637,7 @@ impl StabilityRuntime {
         let started_ms = run.state.lock().map(|state| state.started_ms).unwrap_or(0.0);
         let mut setup_abort = None;
         if let Some(whea) = self.inner.whea.as_ref() {
-            let update = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| whea.start(started_ms))) {
+            let update = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| whea.start(started_ms, &target))) {
                 Ok(Ok(value)) => value,
                 Ok(Err(error)) => json!({"available":false,"checked":true,"error":error_limit(&error)}),
                 Err(_) => json!({"available":false,"checked":true,"error":"WHEA monitor failed"}),
@@ -588,6 +652,27 @@ impl StabilityRuntime {
                     state.abort_reason = Some("whea".into());
                     state.abort_details = json!({"wheaErrorCount":count,"wheaDelta":count-state.whea_baseline_count,
                         "whea":state.whea.clone()});
+                }
+            }
+        }
+
+        if let Some(sysman) = self.inner.sysman.as_ref() {
+            let update = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sysman.start(&target))) {
+                Ok(Ok(value)) => value,
+                Ok(Err(error)) => json!({"available":false,"checked":true,"error":error_limit(&error)}),
+                Err(_) => json!({"available":false,"checked":true,"error":"Sysman monitor failed"}),
+            };
+            if let Ok(mut state) = run.state.lock() {
+                state.sysman = merge_objects(&state.sysman, &update);
+                if state.sysman.get("requiresReset") == Some(&Value::Bool(true)) {
+                    setup_abort = Some("sysman-reset-required");
+                    state.abort_reason = Some("sysman-reset-required".into());
+                    state.abort_details = json!({
+                        "bdf": state.sysman.get("bdf").cloned().unwrap_or(Value::Null),
+                        "reset": state.sysman.get("reset").cloned().unwrap_or(Value::Null),
+                        "repaired": state.sysman.get("repaired").cloned().unwrap_or(Value::Null),
+                        "sysman": state.sysman.clone(),
+                    });
                 }
             }
         }
@@ -639,6 +724,11 @@ impl StabilityRuntime {
                             state.workload_error = Some(reason);
                         }
                     }
+                    // Baseline after the workload has started: a pre-existing
+                    // error count is the start state, not a new failure.
+                    let baseline_status = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| workload.status())).unwrap_or(Value::Null);
+                    state.workload_errors_baseline = workload_count(&baseline_status, "workloadErrors");
                 }
             }
         }
@@ -668,6 +758,41 @@ impl StabilityRuntime {
         let Some(run) = self.inner.active.lock().ok().and_then(|slot| slot.clone()) else { return Value::Null; };
         if run_id.is_some_and(|id| !id.is_empty() && id != run.id) { return self.inner.status_of(&run); }
         self.inner.finish(&run, "cancelled", Some("cancelled by user".into()))
+    }
+
+    /// Record a WebView2 process failure against the ACTIVE run and fail that
+    /// window with reason `driver-fault`.
+    ///
+    /// A GPU-process exit is recoverable for the app but not for the evidence:
+    /// the user can be watching corrupted output while every workload counter
+    /// is clean. The fault is recorded as run evidence (`kind`, timestamp,
+    /// active run id) and finishes the run as an abort, so the runner's next
+    /// poll fails the row and applies its normal step-back. With no run active
+    /// this returns false and the host shows its ordinary process notice.
+    pub fn note_render_fault(&self, kind: &str) -> bool {
+        let Some(run) = self.inner.active.lock().ok().and_then(|slot| slot.clone()) else {
+            return false;
+        };
+        let Ok(tick) = run.tick.lock() else { return false; };
+        let at = self.inner.clock.now_ms();
+        {
+            let Ok(mut state) = run.state.lock() else { return false; };
+            if state.finished { return false; }
+            let evidence = json!({"kind": kind, "at": at, "runId": run.id});
+            state.render_faults.push(evidence.clone());
+            state.abort_reason = Some("driver-fault".into());
+            state.abort_details = json!({
+                "source": "webview2",
+                "kind": kind,
+                "at": at,
+                "runId": run.id,
+                "renderFaults": state.render_faults.clone(),
+            });
+        }
+        self.inner.publish(&run);
+        drop(tick);
+        let _ = self.inner.finish(&run, "aborted", Some("driver-fault".into()));
+        true
     }
 
     pub fn shutdown(&self) {
@@ -705,15 +830,21 @@ impl RuntimeInner {
         }).unwrap_or(Value::Null);
         let Ok(state) = run.state.lock() else { return Value::Null; };
         let evidence = workload_evidence_of(&state.counters());
-        let workload_submits = workload.get("workloadSubmits").and_then(Value::as_u64)
+        let workload_submits = workload_count_opt(&workload, "workloadSubmits")
             .unwrap_or(state.workload_submits).max(state.workload_submits);
-        let workload_errors = workload.get("workloadErrors").and_then(Value::as_u64)
+        let workload_errors = workload_count_opt(&workload, "workloadErrors")
             .unwrap_or(state.workload_errors).max(state.workload_errors);
         let workload_error = workload.get("workloadError").and_then(Value::as_str)
             .filter(|error| !error.is_empty()).map(str::to_owned).or_else(|| state.workload_error.clone());
         let workload_thread_finished = workload.get("workloadThreadFinished").and_then(Value::as_bool)
             .or(state.workload_thread_finished);
-        json!({
+        // Workload health is monotonic: the fake seam (and the real submit
+        // thread) only ever adds, so the status reports the larger of the
+        // controller value and the last value the run observed.
+        let tdr_count = workload_count(&workload, "tdrCount").max(state.tdr_count);
+        let artifact_error_count = workload_count(&workload, "artifactErrorCount").max(state.artifact_error_count);
+        let artifact_checks = workload_count(&workload, "artifactChecks").max(state.artifact_checks);
+        let mut status = json!({
             "runId":run.id,
             "state":state.state,
             "target":state.target.clone(),
@@ -754,7 +885,22 @@ impl RuntimeInner {
             "reason":state.reason.clone(),
             "startedAt":state.started_at.clone(),
             "endedAt":state.ended_at.clone(),
-        })
+        });
+        // Appended outside the literal: two more keys inside it exceed the
+        // crate's `json!` macro recursion budget.
+        status["tdrCount"] = json!(tdr_count);
+        status["artifactErrorCount"] = json!(artifact_error_count);
+        status["artifactChecks"] = json!(artifact_checks);
+        // Read-only fault lanes are part of the live status so every runner can
+        // gate on them (an unavailable lane is "not verified", never a pass).
+        status["sysman"] = state.sysman.clone();
+        status["driverFaultCount"] = json!(state.whea.get("displayFaultCount")
+            .and_then(Value::as_f64).unwrap_or(0.0));
+        status["displayFaults"] = state.whea.get("displayFaults").cloned().unwrap_or(Value::Null);
+        // Render-process evidence is part of the live status so the Auto-OC
+        // runner can fail the row even when the workload counters stayed clean.
+        status["renderFaults"] = Value::Array(state.render_faults.clone());
+        status
     }
 
     fn publish(&self, run: &Arc<Run>) {
@@ -766,15 +912,108 @@ impl RuntimeInner {
 
     fn tick_body(&self, run: &Arc<Run>) -> TickOutcome {
         let _tick = match run.tick.lock() { Ok(guard) => guard, Err(_) => return TickOutcome::Stop };
-        let (finished, started_ms, duration_sec, cadence_ms, device_key) = {
+        let (finished, started_ms, duration_sec, cadence_ms, device_key, workload_active, workload_errors_baseline) = {
             let Ok(state) = run.state.lock() else { return TickOutcome::Stop; };
             if state.finished { return TickOutcome::Stop; }
+            // A WebView2 process fault recorded by the host is authoritative:
+            // the next tick must finish with `driver-fault`, never race the
+            // duration check into a clean completion.
+            if !state.render_faults.is_empty() {
+                return TickOutcome::Finish("aborted", Some("driver-fault".into()));
+            }
             let Some(device_key) = state.target.get("deviceKey").and_then(Value::as_str).map(str::to_owned) else {
                 return TickOutcome::Finish("unavailable", Some(IMMEDIATE_UNAVAILABLE.into()));
             };
-            (state.finished, state.started_ms, state.duration_sec, state.cadence_ms, device_key)
+            (state.finished, state.started_ms, state.duration_sec, state.cadence_ms, device_key,
+                state.workload_active, state.workload_errors_baseline)
         };
         if finished { return TickOutcome::Stop; }
+        // Workload health comes before duration sampling: a removed device or a
+        // corrupted probe is a failure even if the clock says the run is done.
+        // The counters live on the workload status, which is the seam a fake
+        // workload uses to inject a TDR or an artifact mismatch.
+        let health = self.workload.as_ref().map(|workload| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workload.status()))
+        }).and_then(Result::ok).unwrap_or(Value::Null);
+        let observed_tdr = workload_count(&health, "tdrCount");
+        let observed_artifacts = workload_count(&health, "artifactErrorCount");
+        let observed_checks = workload_count(&health, "artifactChecks");
+        let observed_errors = workload_count(&health, "workloadErrors");
+        let observed_hangs = workload_count(&health, "workloadHangs");
+        let observed_thread_finished = health.get("workloadThreadFinished")
+            .and_then(Value::as_bool).unwrap_or(false);
+        // A device that stops retiring work is NOT a TDR: it gets its own
+        // reason so the UI can say the GPU stopped retiring work.
+        if observed_hangs > 0 {
+            if let Ok(mut state) = run.state.lock() {
+                state.abort_reason = Some("workload-hung".into());
+                state.workload_status = "unavailable";
+                state.workload_active = false;
+                state.workload_reason = Some("the stability workload stopped retiring work".into());
+                state.artifact_checks = state.artifact_checks.max(observed_checks);
+            }
+            self.publish(run);
+            return TickOutcome::Finish("aborted", Some("workload-hung".into()));
+        }
+        // No artifact progress for K samples: the probe stopped proving render
+        // integrity (a wedged workload), so the run cannot be claimed clean.
+        // Only a run WITH a workload can stall its probe; a monitor-only run
+        // has no workload by design. K samples (~12 s at the default cadence)
+        // is longer than a slow probe interval but far shorter than a run.
+        let artifact_progress_stalled = if workload_active {
+            if let Ok(mut state) = run.state.lock() {
+                if observed_checks > state.artifact_checks {
+                    state.artifact_checks = observed_checks;
+                    state.samples_without_artifact_progress = 0;
+                    false
+                } else {
+                    state.samples_without_artifact_progress += 1;
+                    state.samples_without_artifact_progress > 20
+                }
+            } else { false }
+        } else { false };
+        if artifact_progress_stalled {
+            if let Ok(mut state) = run.state.lock() {
+                state.abort_reason = Some("artifact-progress".into());
+                state.workload_status = "unavailable";
+                state.workload_active = false;
+            }
+            self.publish(run);
+            return TickOutcome::Finish("aborted", Some("artifact-progress".into()));
+        }
+        if let Some(reason) = workload_abort_reason(
+            observed_tdr, observed_artifacts, workload_active,
+            observed_thread_finished, observed_errors > workload_errors_baseline)
+        {
+            let workload_error = health.get("workloadError").and_then(Value::as_str)
+                .filter(|error| !error.is_empty()).map(str::to_owned);
+            if let Ok(mut state) = run.state.lock() {
+                state.tdr_count = state.tdr_count.max(observed_tdr);
+                state.artifact_error_count = state.artifact_error_count.max(observed_artifacts);
+                state.artifact_checks = state.artifact_checks.max(observed_checks);
+                state.workload_errors = state.workload_errors.max(observed_errors);
+                if let Some(error) = workload_error.clone() {
+                    state.workload_error = Some(error);
+                }
+                if observed_thread_finished { state.workload_thread_finished = Some(true); }
+                // The submit thread has stopped (or this abort is about to stop
+                // it); never advertise it as active.
+                state.workload_active = false;
+                state.workload_status = "unavailable";
+                if state.workload_reason.is_none() {
+                    state.workload_reason = Some(workload_error.unwrap_or_else(|| match reason {
+                        "tdr" => "the stability workload stopped on a device-removed event".into(),
+                        "artifact-error" => "the stability workload stopped on a render-integrity mismatch".into(),
+                        _ => "the stability workload stopped before the run finished".into(),
+                    }));
+                }
+                // abortDetails stays untouched: the counters are top-level
+                // fields and the status type does not describe duplicated keys.
+                state.abort_reason = Some(reason.into());
+            }
+            self.publish(run);
+            return TickOutcome::Finish("aborted", Some(reason.into()));
+        }
         let now = self.clock.now_ms();
         if now - started_ms >= duration_sec as f64 * 1000.0 {
             let whea = self.whea.as_ref().map(|whea| whea.snapshot()).unwrap_or_else(|| json!({}));
@@ -873,6 +1112,40 @@ impl RuntimeInner {
                     _ => Value::Null,
                 };
             }
+            if abort_reason.is_none() {
+                let sysman = self.sysman.as_ref().map(|lane| lane.snapshot()).unwrap_or_else(|| json!({}));
+                state.sysman = merge_objects(&state.sysman, &sysman);
+                // A DXGI TDR is the primary device-loss reason; a Display
+                // driver-fault or Sysman reset is only used when no TDR exists.
+                let workload_tdr = self.workload.as_ref()
+                    .and_then(|workload| std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| workload.status())).ok())
+                    .map(|status| workload_count(&status, "tdrCount"))
+                    .unwrap_or(0);
+                state.tdr_count = state.tdr_count.max(workload_tdr as u64);
+                if state.tdr_count == 0 {
+                    let requires_reset = state.sysman.get("requiresReset") == Some(&Value::Bool(true));
+                    let display_faults = state.whea.get("displayFaultCount")
+                        .and_then(Value::as_f64).unwrap_or(0.0);
+                    if requires_reset {
+                        abort_reason = Some("sysman-reset-required");
+                        state.abort_reason = Some("sysman-reset-required".into());
+                        state.abort_details = json!({
+                            "bdf": state.sysman.get("bdf").cloned().unwrap_or(Value::Null),
+                            "reset": state.sysman.get("reset").cloned().unwrap_or(Value::Null),
+                            "repaired": state.sysman.get("repaired").cloned().unwrap_or(Value::Null),
+                            "sysman": state.sysman.clone(),
+                        });
+                    } else if display_faults > 0.0 {
+                        abort_reason = Some("driver-fault");
+                        state.abort_reason = Some("driver-fault".into());
+                        state.abort_details = json!({
+                            "displayFaultCount": display_faults,
+                            "displayFaults": state.whea.get("displayFaults").cloned().unwrap_or(Value::Null),
+                        });
+                    }
+                }
+            }
         }
         self.publish(run);
         if let Some(reason) = abort_reason {
@@ -885,22 +1158,24 @@ impl RuntimeInner {
 
     fn finish(&self, run: &Arc<Run>, outcome: &'static str, reason: Option<String>) -> Value {
         let _tick = match run.tick.lock() { Ok(guard) => guard, Err(_) => return Value::Null };
-        let latest_whea = self.whea.as_ref().map(|whea| whea.snapshot()).unwrap_or_else(|| json!({}));
-        {
-            let Ok(mut state) = run.state.lock() else { return Value::Null; };
+        // A second finish (cancel after the loop already finished) must return
+        // the stored report without stopping the workload again.
+        if let Ok(state) = run.state.lock() {
             if state.finished { return state.report.clone().unwrap_or(Value::Null); }
-            state.whea = merge_objects(&state.whea, &latest_whea);
-            state.finished = true;
-            state.state = if outcome == "aborted" { "aborted" } else { "completed" };
-            state.outcome = Some(outcome);
-            state.reason = reason;
-            if outcome == "aborted" && state.abort_reason.is_none() {
-                state.abort_reason = state.reason.clone();
-            }
-            state.ended_at = Some(self.clock.now_iso());
         }
-
-        let _whea_stop = match self.whea.as_ref() {
+        let latest_whea = self.whea.as_ref().map(|whea| whea.snapshot()).unwrap_or_else(|| json!({}));
+        let (workload_active, errors_baseline) = run.state.lock()
+            .map(|state| (state.workload_active, state.workload_errors_baseline))
+            .unwrap_or((false, 0));
+        // Pre-stop health is the only place "finished early" is distinguishable
+        // from the stop this function is about to perform.
+        let pre_stop = self.workload.as_ref()
+            .map(|workload| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workload.status())))
+            .and_then(Result::ok).unwrap_or(Value::Null);
+        let pre_stop_thread_finished = pre_stop.get("workloadThreadFinished")
+            .and_then(Value::as_bool).unwrap_or(false);
+        let pre_stop_errors = workload_count(&pre_stop, "workloadErrors");
+        let whea_stop = match self.whea.as_ref() {
             Some(whea) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| whea.stop())) {
                 Ok(Ok(value)) => value,
                 Ok(Err(error)) => json!({"available":false,"checked":true,"error":error_limit(&error)}),
@@ -908,17 +1183,124 @@ impl RuntimeInner {
             },
             None => json!({}),
         };
+        // Stop the workload before the report: the post-stop snapshot is the
+        // authoritative counter state, including anything raised while stopping
+        // (pinned by `the_report_uses_the_post_stop_workload_snapshot`).
+        //
+        // `stop()` joins the submit thread through `join_with_deadline` (2 s),
+        // then detaches a wedged thread instead of blocking the report. The
+        // post-stop snapshot is read after that bounded wait, so the
+        // late-counter contract above still holds; a detached thread is
+        // reported as `workloadThreadDetached` and never as finished.
+        let cleanup_started = Instant::now();
+        let mut cleanup_error = None;
+        // Stop the read-only fault lanes before the report: their stop-time
+        // snapshots are the last observation and must reach the verdict.
+        let sysman_stop = match self.sysman.as_ref() {
+            Some(lane) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lane.stop())) {
+                Ok(Ok(value)) => value,
+                Ok(Err(error)) => json!({"available":false,"checked":true,"error":error_limit(&error)}),
+                Err(_) => json!({"available":false,"checked":true,"error":"Sysman monitor failed"}),
+            },
+            None => json!({}),
+        };
+        if let Some(workload) = self.workload.as_ref() {
+            if let Err(error) = std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(|| workload.stop()))
+                .unwrap_or_else(|_| Err("stability workload failed".into()))
+            {
+                cleanup_error = Some(error);
+            }
+        }
+        let finish_cleanup_ms = cleanup_started.elapsed().as_millis() as u64;
+        let workload_snapshot = self.workload.as_ref()
+            .map(|workload| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workload.status())))
+            .and_then(Result::ok).unwrap_or(Value::Null);
+        let observed_tdr = workload_count(&workload_snapshot, "tdrCount");
+        let observed_artifacts = workload_count(&workload_snapshot, "artifactErrorCount");
+        let observed_checks = workload_count(&workload_snapshot, "artifactChecks");
+        let observed_errors = workload_count(&workload_snapshot, "workloadErrors");
+        let workload_error = workload_snapshot.get("workloadError").and_then(Value::as_str)
+            .filter(|error| !error.is_empty()).map(str::to_owned);
+        // A stress counter or an early workload stop observed only at finish
+        // still fails a "completed" run; an explicit cancel/unavailable keeps
+        // its own outcome.
+        let early_finish = workload_active
+            && (pre_stop_thread_finished || pre_stop_errors > errors_baseline);
+        let observed_reason = if observed_tdr > 0 { Some("tdr") }
+            else if observed_artifacts > 0 { Some("artifact-error") }
+            else if workload_count(&workload_snapshot, "workloadHangs") > 0 { Some("workload-hung") }
+            else if early_finish { Some("workload-error") }
+            else { None };
+        // A completed window is failed by evidence found only at the end-of-window
+        // probe. A window the runner cancelled keeps its "cancelled" outcome (an
+        // explicit cancel is pinned), but the late artifact/TDR counters are
+        // merged first, so the runner can still fail the row.
+        let outcome = if outcome == "completed" && observed_reason.is_some() { "aborted" } else { outcome };
+        let reason = if outcome == "aborted" && reason.is_none() {
+            observed_reason.map(str::to_owned).or(reason)
+        } else {
+            reason
+        };
+        let workload_failed = observed_reason.is_some() || cleanup_error.is_some();
+        {
+            let Ok(mut state) = run.state.lock() else { return Value::Null; };
+            if state.finished { return state.report.clone().unwrap_or(Value::Null); }
+            state.whea = merge_objects(&state.whea, &latest_whea);
+            if !sysman_stop.as_object().is_some_and(|object| object.is_empty()) {
+                state.sysman = merge_objects(&state.sysman, &sysman_stop);
+            }
+            // The stop-time refresh is the LAST observation: a WHEA record
+            // raised while the workload stopped must reach the verdict.
+            state.whea = merge_objects(&state.whea, &whea_stop);
+            state.finished = true;
+            state.state = if outcome == "aborted" { "aborted" } else { "completed" };
+            state.outcome = Some(outcome);
+            state.reason = reason;
+            state.tdr_count = state.tdr_count.max(observed_tdr);
+            state.artifact_error_count = state.artifact_error_count.max(observed_artifacts);
+            state.artifact_checks = state.artifact_checks.max(observed_checks);
+            state.workload_errors = state.workload_errors.max(observed_errors);
+            state.workload_submits = state.workload_submits.max(workload_count(&workload_snapshot, "workloadSubmits"));
+            if let Some(finished) = workload_snapshot.get("workloadThreadFinished").and_then(Value::as_bool) {
+                state.workload_thread_finished = Some(finished);
+            }
+            if let Some(error) = &workload_error { state.workload_error = Some(error.clone()); }
+            if workload_failed {
+                // A stopped or failed submit thread is never advertised active.
+                state.workload_active = false;
+                state.workload_status = "unavailable";
+                if state.workload_reason.is_none() {
+                    state.workload_reason = Some(match observed_reason {
+                        Some("tdr") => "the stability workload stopped on a device-removed event".into(),
+                        Some("artifact-error") => "the stability workload stopped on a render-integrity mismatch".into(),
+                        _ => "the stability workload stopped before the run finished".into(),
+                    });
+                }
+            }
+            if outcome == "aborted" && state.abort_reason.is_none() {
+                state.abort_reason = state.reason.clone();
+            }
+            state.ended_at = Some(self.clock.now_iso());
+        }
+
         let report = {
             let Ok(mut state) = run.state.lock() else { return Value::Null; };
             let whea_count = whea_error_count(&state.whea);
             let whea_delta = (whea_count - state.whea_baseline_count).max(0.0);
-            // Read (not stop) the workload counters before the report is built:
-            // the cleanup stop happens after persistence by design, and these
-            // counters are the offline proof that the 3-D path really executed.
-            let workload_snapshot = self.workload.as_ref()
-                .map(|workload| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workload.status())))
-                .and_then(Result::ok).unwrap_or(Value::Null);
-            if outcome != "aborted" {
+            let display_faults = state.whea.get("displayFaultCount").and_then(Value::as_f64).unwrap_or(0.0);
+            // A fault found only in the stop-time snapshots still names its
+            // reason, unless a stronger reason was already recorded.
+            if state.reason.is_none() {
+                if state.sysman.get("requiresReset") == Some(&Value::Bool(true)) {
+                    state.reason = Some("sysman-reset-required".into());
+                } else if display_faults > 0.0 {
+                    state.reason = Some("driver-fault".into());
+                }
+            }
+            // A cancelled run keeps the user's reason; the stop-time WHEA
+            // record still lands in the counters and the verdict fields.
+            if outcome != "aborted" && outcome != "cancelled" {
                 state.reason = append_whea_reason(state.reason.clone(), whea_delta);
             }
             let verdict = classify_stability_run(&json!({
@@ -932,14 +1314,28 @@ impl RuntimeInner {
                 "driverErrorCount":state.driver_error_count,
                 "thresholdBreaches":state.threshold_breaches,
                 "thresholds":state.thresholds.clone(),
-                "wheaErrorCount":whea_count,
+                // The verdict uses the run's WHEA DELTA. A pre-existing error
+                // record (baseline == lifetime total) must not turn a clean run
+                // into a warning; only new entries during this run can.
+                "wheaErrorCount":whea_delta,
+                // Availability is part of the verdict: an unreadable WHEA
+                // monitor cannot be reported as a clean zero.
+                "wheaAvailable":state.whea.get("available")!=Some(&Value::Bool(false)),
+                "wheaError":state.whea.get("error").cloned().unwrap_or(Value::Null),
+                // The Sysman lane is absent in some hosts; absence is not a
+                // failure. A lane that ran but could not read is "not verified".
+                "sysmanAvailable":state.sysman.as_object().is_none_or(|object| object.is_empty())
+                    || state.sysman.get("available")!=Some(&Value::Bool(false)),
+                "sysmanResetRequired":state.sysman.get("requiresReset")==Some(&Value::Bool(true)),
+                "driverFaultCount":state.whea.get("displayFaultCount").and_then(Value::as_f64).unwrap_or(0.0),
+                "artifactChecks":state.artifact_checks,
                 "allocationComplete":state.vram_allocation_complete,
                 "outcomeHint":outcome,
                 "cancelled":outcome=="cancelled",
                 "aborted":outcome=="aborted",
                 "unavailable":outcome=="unavailable",
             }));
-            let report_input = json!({
+            let mut report_input = json!({
                 "runId":run.id,
                 "target":state.target.clone(),
                 "settingsSnapshot":state.settings_snapshot.clone(),
@@ -962,7 +1358,18 @@ impl RuntimeInner {
                 "thresholdFallback":!state.threshold_fallbacks.is_empty(),
                 "thresholdFallbacks":state.threshold_fallbacks.clone(),
                 "driverErrorCount":state.driver_error_count,
+                // Lifetime total stays as evidence; wheaDelta is the verdict
+                // basis above (the renderer reads baselineErrorCount).
                 "wheaErrorCount":whea_count,
+                "wheaDelta":whea_delta,
+                // Stress-check evidence: these counters are what makes a
+                // "passed" run defensible and a TDR/artifact run fail.
+                "tdrCount":state.tdr_count,
+                "artifactErrorCount":state.artifact_error_count,
+                // Proof the probe actually ran. Zero means "not measured", so the
+                // Auto-OC classifier must require > 0 before claiming "verified".
+                "artifactChecks":state.artifact_checks,
+                "workloadThreadFinished":state.workload_thread_finished.unwrap_or(false),
                 "vramTargetBytes":state.vram_target_bytes,
                 "vramAllocatedBytes":state.vram_allocated_bytes,
                 "vramAllocationComplete":state.vram_allocation_complete,
@@ -977,10 +1384,38 @@ impl RuntimeInner {
                 "utilSamples":Value::Array(state.util_samples.clone()),
                 // Workload counters were log-only; the report has to stand on
                 // its own or the next review needs the console again.
-                "workloadSubmits":workload_snapshot.get("workloadSubmits").and_then(Value::as_u64).unwrap_or(0),
-                "workloadDraws":workload_snapshot.get("workloadDraws").and_then(Value::as_u64).unwrap_or(0),
-                "workloadCopies":workload_snapshot.get("workloadCopies").and_then(Value::as_u64).unwrap_or(0),
+                "workloadSubmits":workload_count(&workload_snapshot, "workloadSubmits"),
+                "workloadDraws":workload_count(&workload_snapshot, "workloadDraws"),
+                "workloadCopies":workload_count(&workload_snapshot, "workloadCopies"),
             });
+            // Diagnostics for a run that died with the host: how long the
+            // stop/cleanup took, how many writes hit a lost device, and the exit
+            // attribution if the process was already unwinding.
+            if let Some(map) = report_input.as_object_mut() {
+                map.insert("wheaAvailable".into(), json!(state.whea.get("available")!=Some(&Value::Bool(false))));
+                map.insert("wheaRecords".into(), state.whea.get("records").cloned().unwrap_or(Value::Null));
+                map.insert("driverFaultCount".into(), json!(display_faults));
+                map.insert("driverFaults".into(), state.whea.get("displayFaults").cloned().unwrap_or(Value::Null));
+                // WebView2 process-failure evidence survives the run: the kind,
+                // the timestamp and the run id that was active at the time.
+                map.insert("renderFaults".into(), Value::Array(state.render_faults.clone()));
+                // Effective probe coverage for the session, so a report reader
+                // does not have to derive it from checks/duration. The checks
+                // are completed readbacks, not proof that the user's screen was
+                // clean (see the probe-coverage copy).
+                let checks = state.artifact_checks;
+                let seconds = state.duration_sec as f64;
+                let rate = if seconds > 0.0 { checks as f64 / seconds } else { 0.0 };
+                map.insert("probeCoverage".into(), json!({
+                    "checks": checks,
+                    "checksPerSec": (rate * 10.0).round() / 10.0,
+                    "windowSec": state.duration_sec,
+                }));
+                map.insert("sysman".into(), state.sysman.clone());
+                map.insert("finishCleanupMs".into(), json!(finish_cleanup_ms));
+                map.insert("deviceLostDuringApply".into(), json!(device_lost_during_apply()));
+                map.insert("exitReason".into(), exit_reason());
+            }
             let clock = ContractClock { ms:self.clock.now_ms(), iso:self.clock.now_iso() };
             let report = normalize_stability_report(&report_input, &clock).ok().flatten().unwrap_or(Value::Null);
             state.report = Some(report.clone());
@@ -999,31 +1434,13 @@ impl RuntimeInner {
             }
         }
 
-        let mut cleanup_error = None;
-        let mut workload_draws = 0u64;
-        let mut workload_copies = 0u64;
-        if let Some(workload) = self.workload.as_ref() {
-            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workload.stop()))
-                .unwrap_or_else(|_| Err("stability workload failed".into()));
-            if let Err(error) = stopped { cleanup_error = Some(error); }
-            let diagnostics = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workload.status()))
-                .unwrap_or(Value::Null);
-            workload_draws = diagnostics.get("workloadDraws").and_then(Value::as_u64).unwrap_or(0);
-            workload_copies = diagnostics.get("workloadCopies").and_then(Value::as_u64).unwrap_or(0);
+        let workload_draws = workload_count(&workload_snapshot, "workloadDraws");
+        let workload_copies = workload_count(&workload_snapshot, "workloadCopies");
+        if let Some(error) = &cleanup_error {
             if let Ok(mut state) = run.state.lock() {
-                state.workload_submits = state.workload_submits.max(
-                    diagnostics.get("workloadSubmits").and_then(Value::as_u64).unwrap_or(0));
-                state.workload_errors = state.workload_errors.max(
-                    diagnostics.get("workloadErrors").and_then(Value::as_u64).unwrap_or(0));
-                state.workload_error = diagnostics.get("workloadError").and_then(Value::as_str)
-                    .filter(|error| !error.is_empty()).map(str::to_owned).or_else(|| state.workload_error.clone());
-                state.workload_thread_finished = diagnostics.get("workloadThreadFinished").and_then(Value::as_bool)
-                    .or(state.workload_thread_finished);
-                if let Some(error) = &cleanup_error {
-                    state.workload_errors += 1;
-                    state.workload_error = Some(format!("GPU workload cleanup failed: {error}"));
-                    state.workload_reason = append_reason(state.workload_reason.clone(), &format!("GPU workload cleanup failed: {error}"));
-                }
+                state.workload_errors += 1;
+                state.workload_error = Some(format!("GPU workload cleanup failed: {error}"));
+                state.workload_reason = append_reason(state.workload_reason.clone(), &format!("GPU workload cleanup failed: {error}"));
             }
         }
         let (workload_submits, workload_errors, workload_thread_finished, workload_error, engine_summary, node_summary) =
@@ -1200,6 +1617,30 @@ fn append_whea_reason(reason: Option<String>, whea_count: f64) -> Option<String>
 
 fn whea_error_count(whea: &Value) -> f64 {
     whea.get("errorCount").and_then(Value::as_f64).filter(|value| value.is_finite()).unwrap_or(0.0).max(0.0)
+}
+
+/// Reads an integer-ish workload counter. Accepts a JSON float (a fake seam can
+/// inject `1.0`) so a real health counter is never silently read as zero, and
+/// rejects negatives/non-numbers.
+fn workload_count_opt(status: &Value, key: &str) -> Option<u64> {
+    status.get(key).and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| value.trunc().min(u64::MAX as f64) as u64)
+}
+
+fn workload_count(status: &Value, key: &str) -> u64 {
+    workload_count_opt(status, key).unwrap_or(0)
+}
+
+/// The stress-check abort policy. Device-removed and render-integrity evidence
+/// outranks a generic workload stop, and a workload that only ever ran
+/// monitor-only (never active) is not a failure.
+fn workload_abort_reason(tdr_count: u64, artifact_error_count: u64, workload_active: bool,
+    thread_finished: bool, workload_errors_grew: bool) -> Option<&'static str> {
+    if tdr_count > 0 { Some("tdr") }
+    else if artifact_error_count > 0 { Some("artifact-error") }
+    else if workload_active && (workload_errors_grew || thread_finished) { Some("workload-error") }
+    else { None }
 }
 
 fn error_limit(error: &str) -> String {
@@ -1406,24 +1847,60 @@ mod tests {
         starts: AtomicUsize,
         stops: AtomicUsize,
         status: Mutex<Value>,
+        /// A status the fake installs when it is stopped, so tests can prove
+        /// the report reads the post-stop snapshot.
+        stop_status: Mutex<Option<Value>>,
+        /// The target the runtime asked the workload to start with, so the
+        /// per-run probe interval is observable at this seam.
+        start_target: Mutex<Option<Value>>,
     }
     impl FakeWorkload {
         fn new(log: Arc<Mutex<Vec<&'static str>>>, result: Value) -> Arc<Self> {
-            Arc::new(Self { log, result, starts: AtomicUsize::new(0), stops: AtomicUsize::new(0), status: Mutex::new(json!({"active":false})) })
+            Arc::new(Self { log, result, starts: AtomicUsize::new(0), stops: AtomicUsize::new(0),
+                status: Mutex::new(json!({"active":false})), stop_status: Mutex::new(None),
+                start_target: Mutex::new(None) })
         }
     }
     impl WorkloadController for FakeWorkload {
         fn start(&self, _target: &Value) -> Result<Value, String> {
             self.starts.fetch_add(1, Ordering::SeqCst);
+            *self.start_target.lock().unwrap() = Some(_target.clone());
             self.log.lock().unwrap().push("workload.start");
+            // A real workload's status() reports the live counters; the fake
+            // seeds them from its start result so the probe counters are
+            // observable through the same seam.
+            let counter = |key: &str| self.result.get(key).cloned().unwrap_or(json!(0));
+            let mut status = self.status.lock().unwrap();
+            // Never overwrite a status a test injected BEFORE start.
+            let untouched = status.as_object().is_some_and(|map| {
+                map.len() == 1 && map.get("active") == Some(&Value::Bool(false))
+            });
+            if untouched {
+                *status = json!({
+                    "active":true,
+                    "tdrCount":counter("tdrCount"),
+                    "artifactErrorCount":counter("artifactErrorCount"),
+                    "artifactChecks":counter("artifactChecks"),
+                });
+            }
             Ok(self.result.clone())
         }
         fn stop(&self) -> Result<(), String> {
             self.stops.fetch_add(1, Ordering::SeqCst);
             self.log.lock().unwrap().push("workload.stop");
+            if let Some(status) = self.stop_status.lock().unwrap().clone() {
+                *self.status.lock().unwrap() = status;
+            }
             Ok(())
         }
         fn status(&self) -> Value { self.status.lock().unwrap().clone() }
+    }
+
+    struct FakeSysman { state: Arc<Mutex<Value>> }
+    impl SysmanLane for FakeSysman {
+        fn start(&self, _target: &Value) -> Result<Value, String> { Ok(self.state.lock().unwrap().clone()) }
+        fn snapshot(&self) -> Value { self.state.lock().unwrap().clone() }
+        fn stop(&self) -> Result<Value, String> { Ok(self.snapshot()) }
     }
 
     struct FakeWhea { log: Arc<Mutex<Vec<&'static str>>>, state: Mutex<Value>, stop_state: Value }
@@ -1433,7 +1910,7 @@ mod tests {
         }
     }
     impl WheaLane for FakeWhea {
-        fn start(&self, _started_at_ms: f64) -> Result<Value, String> {
+        fn start(&self, _started_at_ms: f64, _target: &Value) -> Result<Value, String> {
             self.log.lock().unwrap().push("whea.start");
             let mut state = self.state.lock().unwrap();
             let baseline = state["errorCount"].as_f64().unwrap_or(0.0);
@@ -1501,12 +1978,12 @@ mod tests {
 
     fn harness(target_value: Option<Value>, sample: impl Fn(&Value) -> Value + Send + Sync + 'static,
         settings: Value, workload_result: Option<Value>, whea_stop: Value, fail_append: Option<String>) -> Harness {
-        harness_with_engine_detail(target_value, sample, settings, workload_result, whea_stop, fail_append, Value::Null)
+        harness_with_engine_detail(target_value, sample, settings, workload_result, whea_stop, fail_append, Value::Null, None)
     }
 
     fn harness_with_engine_detail(target_value: Option<Value>, sample: impl Fn(&Value) -> Value + Send + Sync + 'static,
         settings: Value, workload_result: Option<Value>, whea_stop: Value, fail_append: Option<String>,
-        engine_detail: Value) -> Harness {
+        engine_detail: Value, sysman: Option<Box<dyn SysmanLane>>) -> Harness {
         let clock = TestClock::new(1_800_000_000_000.0);
         let spawner = Arc::new(ManualSpawner::default());
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -1529,6 +2006,7 @@ mod tests {
             }),
             workload: workload.clone().map(|workload| Box::new(FakeWorkloadRef(workload)) as Box<dyn WorkloadController>),
             whea: Some(Box::new(FakeWheaRef(whea.clone()))),
+            sysman,
             reports: Box::new(RecordingSinkRef(reports.clone())),
             emit: emitter(log.clone(), statuses.clone()),
             clock: Box::new(TestClockRef(clock.clone())),
@@ -1548,7 +2026,7 @@ mod tests {
     }
     struct FakeWheaRef(Arc<FakeWhea>);
     impl WheaLane for FakeWheaRef {
-        fn start(&self, started_at_ms: f64) -> Result<Value, String> { self.0.start(started_at_ms) }
+        fn start(&self, started_at_ms: f64, target: &Value) -> Result<Value, String> { self.0.start(started_at_ms, target) }
         fn snapshot(&self) -> Value { self.0.snapshot() }
         fn stop(&self) -> Result<Value, String> { self.0.stop() }
     }
@@ -1568,7 +2046,14 @@ mod tests {
 
     fn default_harness() -> Harness {
         harness(Some(target("gpu-a")), |_| good_sample(), json!({}),
-            Some(json!({"started":true,"adapterLuid":"0:1"})), json!({"available":true,"checked":true,"errorCount":0,"error":null}), None)
+            Some(json!({"started":true,"adapterLuid":"0:1","artifactChecks":4})), json!({"available":true,"checked":true,"errorCount":0,"error":null}), None)
+    }
+
+    fn default_harness_with_sysman(state: Value) -> Harness {
+        harness_with_engine_detail(Some(target("gpu-a")), |_| good_sample(), json!({}),
+            Some(json!({"started":true,"adapterLuid":"0:1","artifactChecks":4})),
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}), None, Value::Null,
+            Some(Box::new(FakeSysman { state: Arc::new(Mutex::new(state)) })))
     }
 
     fn start_payload(cadence: u64, duration: u64) -> Value {
@@ -1576,11 +2061,20 @@ mod tests {
     }
 
     #[test]
-    fn abort_policy_has_only_the_temperature_and_whea_thresholds() {
+    fn abort_policy_covers_temperature_whea_and_workload_health() {
         assert_eq!(abort_reason_for(Some(89.9), 0.0), None);
         assert_eq!(abort_reason_for(Some(90.0), 0.0), Some("gpu-temperature"));
         assert_eq!(abort_reason_for(Some(70.0), 1.0), Some("whea"));
         assert_eq!(abort_reason_for(None, 0.0), None);
+        // Stress-check failures have distinct reasons, and the device-removed
+        // signal outranks an artifact mismatch.
+        assert_eq!(workload_abort_reason(1, 1, true, true, true), Some("tdr"));
+        assert_eq!(workload_abort_reason(0, 1, true, true, true), Some("artifact-error"));
+        assert_eq!(workload_abort_reason(0, 0, true, true, false), Some("workload-error"));
+        assert_eq!(workload_abort_reason(0, 0, true, false, true), Some("workload-error"));
+        // A monitor-only run never becomes a workload failure.
+        assert_eq!(workload_abort_reason(0, 0, false, true, true), None);
+        assert_eq!(workload_abort_reason(0, 0, true, false, false), None);
     }
 
     #[test]
@@ -1595,13 +2089,14 @@ mod tests {
         assert_eq!(report["reason"], json!("whea"));
         assert_eq!(report["abortReason"], json!("whea"));
         assert_eq!(report["wheaErrorCount"], json!(1.0));
+        assert_eq!(report["wheaDelta"], json!(1.0));
         assert_eq!(report["sampleCount"], json!(1.0));
         assert_eq!(h.runtime.status(None), None);
         let status = h.statuses.lock().unwrap();
         let aborted: Vec<_> = status.iter().filter(|status| status["state"] == json!("aborted")).collect();
         assert_eq!(aborted.len(), 1);
         assert_eq!(aborted[0]["metrics"]["gpuUtilPct"], json!(95.0));
-        assert_eq!(aborted[0]["whea"]["errorCount"], json!(1));
+        assert_eq!(aborted[0]["whea"]["errorCount"], json!(1.0));
         assert_eq!(aborted[0]["abortDetails"]["wheaDelta"], json!(1.0));
     }
 
@@ -1614,9 +2109,46 @@ mod tests {
         assert_eq!(status["whea"]["baselineErrorCount"], json!(4.0));
         h.spawner.run_all();
         let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
-        assert_eq!(report["outcome"], json!("warning"));
+        // The verdict is the run delta (0), not the lifetime total (4): a
+        // pre-existing WHEA record does not fail an otherwise clean run.
+        assert_eq!(report["outcome"], json!("passed"));
         assert_eq!(report["wheaErrorCount"], json!(4.0));
+        assert_eq!(report["wheaDelta"], json!(0.0));
         assert!(report["reason"].is_null());
+    }
+
+    #[test]
+    fn a_new_whea_entry_over_a_preexisting_baseline_fails_the_run() {
+        let h = default_harness();
+        h.whea.state.lock().unwrap()["errorCount"] = json!(4);
+        let status = h.runtime.start(&start_payload(1000, 10)).unwrap();
+        assert_eq!(status["whea"]["baselineErrorCount"], json!(4.0));
+        // One new entry after the baseline is a real run failure.
+        h.whea.state.lock().unwrap()["errorCount"] = json!(5);
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["reason"], json!("whea"));
+        assert_eq!(report["abortReason"], json!("whea"));
+        assert_eq!(report["wheaErrorCount"], json!(5.0));
+        assert_eq!(report["wheaDelta"], json!(1.0));
+    }
+
+    #[test]
+    fn a_whea_record_raised_only_at_stop_time_reaches_the_verdict() {
+        // The live monitor stays clean for the whole run; the only record is
+        // returned by the stop-time refresh. It must still fail the verdict.
+        let h = harness(Some(target("gpu-a")), |_| good_sample(), json!({}),
+            Some(json!({"started":true,"adapterLuid":"0:1","artifactChecks":4})),
+            json!({"available":true,"checked":true,"errorCount":1,"error":null}), None);
+        let status = h.runtime.start(&start_payload(1000, 10)).unwrap();
+        assert_eq!(status["whea"]["errorCount"], json!(0));
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["wheaDelta"], json!(1.0));
+        assert_eq!(report["outcome"], json!("warning"));
+        assert!(report["reason"].as_str().is_some_and(|reason| reason.contains("WHEA")));
+        assert_eq!(h.whea.stop_state["available"], json!(true));
     }
 
     #[test]
@@ -1629,7 +2161,10 @@ mod tests {
         assert_eq!(report["outcome"], json!("cancelled"));
         assert_eq!(report["reason"], json!("cancelled by user"));
         assert!(report["abortReason"].is_null());
-        assert_eq!(report["wheaErrorCount"], json!(0.0));
+        // The stop-time refresh is merged: a record raised while the workload
+        // stopped is still evidence, even though the user's reason stands.
+        assert_eq!(report["wheaErrorCount"], json!(1.0));
+        assert_eq!(report["wheaDelta"], json!(1.0));
         assert_eq!(h.statuses.lock().unwrap().last().unwrap()["state"], json!("completed"));
         h.spawner.run_all();
     }
@@ -1660,13 +2195,38 @@ mod tests {
         }, json!({"stabilityThresholdInputs":{
             "powerW":{"value":217,"source":"test-device"},
             "currentTempC":{"value":100,"source":"test-device"}
-        }}), Some(json!({"started":true})),
+        }}), Some(json!({"started":true,"artifactChecks":4})),
             json!({"available":true,"checked":true,"errorCount":0}), None);
         below_limit.runtime.start(&start_payload(1000, 10)).unwrap();
         below_limit.spawner.run_all();
         let completed = below_limit.reports.reports.lock().unwrap().last().cloned().unwrap();
         assert_eq!(completed["outcome"], json!("passed"));
         assert!(completed["abortReason"].is_null());
+    }
+
+    #[test]
+    fn a_webview_process_fault_fails_an_active_run_with_driver_fault_evidence() {
+        let h = default_harness();
+        let started = h.runtime.start(&start_payload(500, 30)).unwrap();
+        let run_id = started["runId"].clone();
+        assert_eq!(started["state"], json!("running"));
+
+        // The event carries the active run id and a timestamp; it must fail the
+        // run even though the workload counters are clean.
+        assert!(h.runtime.note_render_fault("gpu-process-exited"));
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["reason"], json!("driver-fault"));
+        assert_eq!(report["abortReason"], json!("driver-fault"));
+        assert_eq!(report["renderFaults"][0]["kind"], json!("gpu-process-exited"));
+        assert_eq!(report["renderFaults"][0]["runId"], run_id);
+        assert!(report["renderFaults"][0]["at"].as_f64().is_some());
+        assert_eq!(report["probeCoverage"]["windowSec"], json!(30.0));
+
+        // No run is active now: an idle process failure is a host notice only.
+        assert!(!h.runtime.note_render_fault("gpu-process-exited"));
+        h.spawner.run_all();
+        assert_eq!(h.reports.reports.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -1735,6 +2295,8 @@ mod tests {
             "foregroundCount", "presentEvidenceCount", "utilEvidenceCount", "workloadActive",
             "workloadStatus", "workloadReason", "workloadSubmits", "workloadErrors",
             "workloadError", "workloadThreadFinished", "workloadAdapterLuid",
+            "tdrCount", "artifactErrorCount", "artifactChecks",
+            "sysman", "driverFaultCount", "displayFaults", "renderFaults",
             "thresholdBreaches", "thresholds", "thresholdLimits", "thresholdSources",
             "thresholdFallback", "thresholdFallbacks", "telemetryStatus", "telemetryReason",
             "vramTargetBytes", "vramAllocatedBytes", "vramAllocationComplete",
@@ -1863,7 +2425,7 @@ mod tests {
         assert_eq!(report["effectiveDurationSec"], json!(10));
         assert_eq!(report["outcome"], json!("passed"));
         assert_eq!(report["workloadEvidence"], json!(true));
-        assert_eq!(*h.log.lock().unwrap(), vec!["whea.stop", "append", "workload.stop", "publish"]);
+        assert_eq!(*h.log.lock().unwrap(), vec!["whea.stop", "workload.stop", "append", "publish"]);
         assert_eq!(h.workload.as_ref().unwrap().stops.load(Ordering::SeqCst), 1);
         assert_eq!(h.whea.stop_state["available"], json!(true));
         assert!(h.runtime.status(None).is_none());
@@ -1888,6 +2450,7 @@ mod tests {
             ensure_telemetry: Box::new(|_| Ok(())),
             workload: None,
             whea: Some(Box::new(FakeWheaRef(whea))),
+            sysman: None,
             reports: Box::new(RecordingSinkRef(reports.clone())),
             emit: emitter(log.clone(), statuses),
             clock: Box::new(TestClockRef(clock.clone())),
@@ -2070,6 +2633,341 @@ mod tests {
     }
 
     #[test]
+    fn a_device_removed_event_fails_the_run_and_is_reported() {
+        let h = default_harness();
+        *h.workload.as_ref().unwrap().status.lock().unwrap() = json!({
+            "active":true,"tdrCount":1,"artifactErrorCount":0,
+            "workloadError":"D3D11 device hung (TDR) (0x887a0006) during the stability workload"
+        });
+        let started = h.runtime.start(&start_payload(1000, 10)).unwrap();
+        assert_eq!(started["tdrCount"], json!(1));
+        assert_eq!(started["artifactErrorCount"], json!(0));
+
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["reason"], json!("tdr"));
+        assert_eq!(report["abortReason"], json!("tdr"));
+        assert_eq!(report["tdrCount"], json!(1.0));
+        assert_eq!(report["artifactErrorCount"], json!(0.0));
+        // The run must not keep sampling after a removed device: the fake
+        // workload is stopped exactly once and the report has no samples.
+        assert_eq!(report["sampleCount"], json!(0.0));
+        assert_eq!(h.workload.as_ref().unwrap().stops.load(Ordering::SeqCst), 1);
+        let published = h.statuses.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(published["state"], json!("aborted"));
+        assert_eq!(published["tdrCount"], json!(1));
+        assert_eq!(published["artifactChecks"], json!(0));
+        // The failed submit thread is never advertised as active, and the
+        // duplicated abortDetails keys are gone (counters are top-level).
+        assert_eq!(published["workloadActive"], json!(false));
+        assert_eq!(published["workloadStatus"], json!("unavailable"));
+        assert!(published["abortDetails"].is_null());
+        assert!(h.runtime.status(None).is_none());
+    }
+
+    #[test]
+    fn an_artifact_mismatch_fails_the_run_and_is_reported() {
+        let h = default_harness();
+        *h.workload.as_ref().unwrap().status.lock().unwrap() = json!({
+            "active":true,"tdrCount":0,"artifactErrorCount":1,
+            "workloadError":"stability workload render-integrity check failed"
+        });
+        let started = h.runtime.start(&start_payload(1000, 10)).unwrap();
+        assert_eq!(started["artifactErrorCount"], json!(1));
+        assert_eq!(started["tdrCount"], json!(0));
+
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["reason"], json!("artifact-error"));
+        assert_eq!(report["abortReason"], json!("artifact-error"));
+        assert_eq!(report["tdrCount"], json!(0.0));
+        assert_eq!(report["artifactErrorCount"], json!(1.0));
+        assert_eq!(h.workload.as_ref().unwrap().stops.load(Ordering::SeqCst), 1);
+        let published = h.statuses.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(published["state"], json!("aborted"));
+        assert_eq!(published["artifactErrorCount"], json!(1));
+        assert_eq!(published["workloadActive"], json!(false));
+        assert!(published["abortDetails"].is_null());
+    }
+
+    #[test]
+    fn a_run_with_zero_artifact_checks_is_never_passed() {
+        // The workload reports no integrity readback at all: "not measured"
+        // can never be a pass, whatever the other counters say.
+        let h = harness(Some(target("gpu-a")), |_| good_sample(), json!({}),
+            Some(json!({"started":true,"adapterLuid":"0:1"})),
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}), None);
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("warning"));
+        assert_eq!(report["tdrCount"], json!(0.0));
+        assert_eq!(report["artifactErrorCount"], json!(0.0));
+        assert_eq!(report["artifactChecks"], json!(0.0));
+        assert_eq!(report["workloadThreadFinished"], json!(false));
+        let published = h.statuses.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(published["tdrCount"], json!(0));
+        assert_eq!(published["artifactErrorCount"], json!(0));
+        assert_eq!(published["artifactChecks"], json!(0));
+    }
+
+    #[test]
+    fn a_non_retiring_device_aborts_with_its_own_reason() {
+        let h = default_harness();
+        *h.workload.as_ref().unwrap().status.lock().unwrap() = json!({
+            "active":true,"artifactChecks":4,"workloadHangs":1,
+            "workloadError":"the stability workload stopped retiring work"
+        });
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["abortReason"], json!("workload-hung"));
+        assert_eq!(report["reason"], json!("workload-hung"));
+    }
+
+    #[test]
+    fn a_stalled_artifact_probe_aborts_the_run() {
+        let h = default_harness();
+        // The workload keeps sampling but the probe counter never advances.
+        *h.workload.as_ref().unwrap().status.lock().unwrap() =
+            json!({"active":true,"artifactChecks":0,"tdrCount":0,"artifactErrorCount":0});
+        h.runtime.start(&start_payload(1000, 60)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["abortReason"], json!("artifact-progress"));
+    }
+
+    #[test]
+    fn an_early_finished_workload_thread_fails_the_run_and_publishes_the_proof() {
+        let h = default_harness();
+        *h.workload.as_ref().unwrap().status.lock().unwrap() = json!({
+            "active":true,"workloadThreadFinished":true,
+            "tdrCount":0,"artifactErrorCount":0,"artifactChecks":7
+        });
+        let started = h.runtime.start(&start_payload(1000, 10)).unwrap();
+        assert_eq!(started["artifactChecks"], json!(7));
+        assert_eq!(started["workloadThreadFinished"], json!(true));
+        assert_eq!(started["workloadActive"], json!(true));
+
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        // A dead submit thread with good samples is not a passed run.
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["reason"], json!("workload-error"));
+        assert_eq!(report["abortReason"], json!("workload-error"));
+        assert_eq!(report["tdrCount"], json!(0.0));
+        assert_eq!(report["artifactErrorCount"], json!(0.0));
+        assert_eq!(report["artifactChecks"], json!(7.0));
+        assert_eq!(report["workloadThreadFinished"], json!(true));
+        assert_eq!(h.workload.as_ref().unwrap().stops.load(Ordering::SeqCst), 1);
+        let published = h.statuses.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(published["state"], json!("aborted"));
+        assert_eq!(published["workloadActive"], json!(false));
+        assert_eq!(published["workloadStatus"], json!("unavailable"));
+        assert_eq!(published["artifactChecks"], json!(7));
+    }
+
+    #[test]
+    fn workload_errors_that_grow_during_the_run_fail_it() {
+        let h = default_harness();
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        // The workload starts clean (baseline 0) and then reports two errors
+        // without a TDR or artifact count.
+        *h.workload.as_ref().unwrap().status.lock().unwrap() = json!({
+            "active":true,"workloadErrors":2,"tdrCount":0,"artifactErrorCount":0
+        });
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["reason"], json!("workload-error"));
+        assert_eq!(report["tdrCount"], json!(0.0));
+        let published = h.statuses.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(published["workloadActive"], json!(false));
+        assert_eq!(published["workloadErrors"], json!(2));
+        assert_eq!(h.workload.as_ref().unwrap().stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_report_uses_the_post_stop_workload_snapshot() {
+        let h = default_harness();
+        // The workload looks healthy while it runs; the counters appear only
+        // when it is stopped. Stopping before the report is what keeps them.
+        *h.workload.as_ref().unwrap().stop_status.lock().unwrap() = Some(json!({
+            "active":false,"workloadThreadFinished":true,
+            "tdrCount":1,"artifactErrorCount":0,"artifactChecks":4,
+            "workloadSubmits":5,"workloadDraws":7,"workloadCopies":9
+        }));
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        // A counter observed only at stop still fails the completed run.
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["reason"], json!("tdr"));
+        assert_eq!(report["tdrCount"], json!(1.0));
+        assert_eq!(report["artifactChecks"], json!(4.0));
+        assert_eq!(report["workloadSubmits"], json!(5.0));
+        assert_eq!(report["workloadDraws"], json!(7.0));
+        assert_eq!(report["workloadCopies"], json!(9.0));
+        assert_eq!(report["workloadThreadFinished"], json!(true));
+    }
+
+    #[test]
+    fn a_display_driver_fault_aborts_with_driver_fault_and_evidence() {
+        let h = default_harness();
+        *h.whea.state.lock().unwrap() = json!({
+            "available":true,"checked":true,"errorCount":0,
+            "displayFaultCount":1,
+            "displayFaults":[{"id":4101,"recordId":900,"time":"2026-12-02T21:46:16.000Z",
+                "message":"Display driver stopped responding and has recovered"}],
+            "error":null
+        });
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["reason"], json!("driver-fault"));
+        assert_eq!(report["driverFaultCount"], json!(1.0));
+        assert_eq!(report["driverFaults"][0]["id"], json!(4101.0));
+        assert_eq!(report["driverFaults"][0]["recordId"], json!(900.0));
+    }
+
+    #[test]
+    fn a_display_recovery_notice_does_not_fault_a_run() {
+        let h = default_harness();
+        *h.whea.state.lock().unwrap() = json!({
+            "available":true,"checked":true,"errorCount":0,
+            "displayFaultCount":0,"displayFaults":[],"error":null
+        });
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("passed"));
+        assert_eq!(report["driverFaultCount"], json!(0.0));
+    }
+
+    #[test]
+    fn a_sysman_reset_requirement_aborts_with_the_bdf() {
+        let h = default_harness_with_sysman(json!({
+            "available":true,"checked":true,"bdf":"0000:03:00.0",
+            "reset":1,"repaired":false,"requiresReset":true,
+            "memory":{"health":1,"label":"ok","freeBytes":0,"sizeBytes":0},
+            "error":null
+        }));
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["reason"], json!("sysman-reset-required"));
+        assert_eq!(report["abortReason"], json!("sysman-reset-required"));
+        assert_eq!(report["sysman"]["bdf"], json!("0000:03:00.0"));
+        assert_eq!(report["sysman"]["requiresReset"], json!(true));
+        assert_eq!(report["sysman"]["reset"], json!(1.0));
+    }
+
+    #[test]
+    fn a_sysman_lane_that_cannot_read_is_not_verified() {
+        let h = default_harness_with_sysman(json!({
+            "available":false,"checked":true,"bdf":"0000:03:00.0",
+            "error":"zesDeviceGetState failed (0x78000009)"
+        }));
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("unavailable"), "a lane that cannot read cannot pass");
+        assert_eq!(report["sysman"]["available"], json!(false));
+    }
+
+    #[test]
+    fn a_window_end_probe_mismatch_fails_an_otherwise_clean_window() {
+        let h = default_harness();
+        // The periodic probes were clean; only the probe that runs while the
+        // workload stops (the end of the window) finds the mismatch.
+        *h.workload.as_ref().unwrap().stop_status.lock().unwrap() = Some(json!({
+            "active":false,"workloadThreadFinished":true,
+            "tdrCount":0,"artifactErrorCount":1,"artifactChecks":41
+        }));
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["reason"], json!("artifact-error"));
+        assert_eq!(report["artifactErrorCount"], json!(1.0));
+        assert_eq!(report["artifactChecks"], json!(41.0));
+    }
+
+    #[test]
+    fn a_clean_window_end_probe_keeps_the_window_passed() {
+        let h = default_harness();
+        *h.workload.as_ref().unwrap().stop_status.lock().unwrap() = Some(json!({
+            "active":false,"workloadThreadFinished":true,
+            "tdrCount":0,"artifactErrorCount":0,"artifactChecks":40
+        }));
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("passed"));
+        assert_eq!(report["artifactErrorCount"], json!(0.0));
+        assert_eq!(report["artifactChecks"], json!(40.0));
+    }
+
+    #[test]
+    fn the_probe_interval_is_forwarded_per_run_and_defaults_to_eight() {
+        let h = default_harness();
+        let mut payload = start_payload(1000, 10);
+        payload["probeInterval"] = json!(2);
+        h.runtime.start(&payload).unwrap();
+        assert_eq!(
+            h.workload.as_ref().unwrap().start_target.lock().unwrap().as_ref().unwrap()["probeInterval"],
+            json!(2), "a VRAM window asks for the tight cadence");
+        h.spawner.run_all();
+        let h2 = default_harness();
+        h2.runtime.start(&start_payload(1000, 10)).unwrap();
+        assert_eq!(
+            h2.workload.as_ref().unwrap().start_target.lock().unwrap().as_ref().unwrap()["probeInterval"],
+            json!(8), "a validation window keeps the cheap default");
+        h2.spawner.run_all();
+    }
+
+    #[test]
+    fn float_health_counters_from_a_fake_seam_are_read_as_counts() {
+        let h = default_harness();
+        *h.workload.as_ref().unwrap().status.lock().unwrap() = json!({
+            "active":true,"tdrCount":1.0,"artifactErrorCount":0.0,"artifactChecks":3.0
+        });
+        let started = h.runtime.start(&start_payload(1000, 10)).unwrap();
+        assert_eq!(started["tdrCount"], json!(1));
+        assert_eq!(started["artifactChecks"], json!(3));
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["tdrCount"], json!(1.0));
+        assert_eq!(report["artifactChecks"], json!(3.0));
+        assert_eq!(report["outcome"], json!("aborted"));
+    }
+
+    #[test]
+    fn finish_merges_a_late_stress_counter_without_overriding_an_explicit_cancel() {
+        let h = default_harness();
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        // The workload reports the TDR after start but before any tick. A user
+        // cancel keeps its own outcome, while the counter is still persisted so
+        // the report cannot hide the event.
+        *h.workload.as_ref().unwrap().status.lock().unwrap() = json!({
+            "active":true,"tdrCount":1,"artifactErrorCount":0
+        });
+        let report = h.runtime.cancel(None);
+        assert_eq!(report["outcome"], json!("cancelled"));
+        assert_eq!(report["reason"], json!("cancelled by user"));
+        assert!(report["abortReason"].is_null());
+        assert_eq!(report["tdrCount"], json!(1.0));
+        assert_eq!(h.workload.as_ref().unwrap().stops.load(Ordering::SeqCst), 1);
+        h.spawner.run_all();
+    }
+
+    #[test]
     fn the_report_keeps_the_utilization_series_and_the_deltas_behind_it() {
         let h = harness(Some(target("gpu-a")), |_| json!({
             "sample":{"gpuClockMhz":2400,"memClockMhz":9500,"gpuUtilPct":93.2,"utilPct":93.2,
@@ -2100,10 +2998,10 @@ mod tests {
     #[test]
     fn the_persisted_report_carries_metric_aggregates_and_engine_peaks() {
         let h = harness_with_engine_detail(Some(target("gpu-a")), |_| good_sample(), json!({}),
-            Some(json!({"started":true,"adapterLuid":"0:1"})),
+            Some(json!({"started":true,"adapterLuid":"0:1","artifactChecks":4})),
             json!({"available":true,"checked":true,"errorCount":0,"error":null}), None,
             json!({"engines":[{"name":"3d","utilPct":99.0},{"name":"copy","utilPct":97.0}],
-                "nodes":[{"node":0,"utilPct":83.0},{"node":7,"utilPct":6.0}]}));
+                "nodes":[{"node":0,"utilPct":83.0},{"node":7,"utilPct":6.0}]}), None);
         h.runtime.start(&start_payload(600, 2)).unwrap();
         h.spawner.run_all();
         let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
@@ -2134,7 +3032,7 @@ mod tests {
         h.log.lock().unwrap().clear();
         let report = h.runtime.cancel(None);
         assert_eq!(report["outcome"], json!("cancelled"));
-        assert_eq!(*h.log.lock().unwrap(), vec!["whea.stop", "append", "workload.stop", "publish"]);
+        assert_eq!(*h.log.lock().unwrap(), vec!["whea.stop", "workload.stop", "append", "publish"]);
         let published = h.statuses.lock().unwrap().last().cloned().unwrap();
         assert_eq!(published["reason"], json!("cancelled by user; report persistence failed: disk full"));
         assert!(h.runtime.status(None).is_none());
