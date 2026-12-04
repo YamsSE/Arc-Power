@@ -132,6 +132,7 @@ import { trustedCpuRamSnapshotOf } from './backend/shared-memory-override.js';
 import { applyProfile, runApplyOnStartup, applyProfileBoot, retryBootAfterIdentity, resolveApplyDeviceId } from './apply-on-boot.js';
 import { waitForWritableGpuIdentity } from './wait-gpu-identity.js';
 import { runBootApplyMode } from './boot-apply-mode.js';
+import { readAutoOcJournal } from './auto-oc-journal.js';
 import { shouldUseInstanceLock, acquireInstanceLock, focusExistingWindow } from './single-instance.js';
 import { createBootSetup, taskActionMatches } from './setup-boot.js';
 import { deriveBuildKind, resolvePortableStartupPath, resolvePortableWrapperPath } from './build-kind.js';
@@ -2634,7 +2635,7 @@ async function main() {
         activeProfileId: seedOn ? 'boot-apply-probe' : null,
         activeProfileIds: {},
         waiverAccepted: seedOn ? true : cur.waiverAccepted,
-      });
+      }, cur.activeProfileIds ?? {});
       if (seedOn) {
         await store.saveProfile({
           id: 'boot-apply-probe',
@@ -3268,17 +3269,42 @@ async function main() {
     trayProbe.applyHandler = apply && typeof apply.click === 'function' ? apply.click : null;
     return trayProbe.probe;
   };
+  let recordingActionHandler = async () => {};
+  let trayReplayActionHandler = async () => {};
+  let trayOverlayActionHandler = async () => {};
   // M4J (G/S2): setupTray runs BEFORE createWindow - the tray exists from
   // the FIRST moment (a start-hidden (tray) session is never stranded without
   // it); getWindow: () => win resolves lazily. --ui-verify injects the
   // counting probe. In the Tauri host the native tray owns this surface.
   if (tauriService) {
     tauriService.setTrayActionHandler?.((payload) => {
-      if (payload?.action !== 'apply-profile') return;
-      void trayApplyActiveProfile({
-        backend, store, oldIgcl, applyRunner, sysmanPowerLimits,
-        getWindow: () => win, getTray: () => null,
-      });
+      switch (payload?.action) {
+        case 'apply-profile':
+        case 'apply-profile-id':
+          void trayApplyActiveProfile({
+            backend,
+            store,
+            profileId: payload.action === 'apply-profile-id' && typeof payload.profileId === 'string'
+              ? payload.profileId : null,
+            oldIgcl, applyRunner, sysmanPowerLimits,
+            onProfileActivated: ({ profileId, deviceKey }) => tauriService.hostOperation(
+              'tray-profile-activated', { profileId, deviceKey },
+            ),
+            getWindow: () => win, getTray: () => null,
+          });
+          break;
+        case 'record-toggle':
+          void recordingActionHandler('toggle').catch((error) => console.error(`[tray] recording toggle failed: ${error?.message ?? error}`));
+          break;
+        case 'replay-toggle':
+          void trayReplayActionHandler().catch((error) => console.error(`[tray] Instant Replay toggle failed: ${error?.message ?? error}`));
+          break;
+        case 'overlay-toggle':
+          void trayOverlayActionHandler().catch((error) => console.error(`[tray] overlay toggle failed: ${error?.message ?? error}`));
+          break;
+        default:
+          break;
+      }
     });
   } else {
     await setupTray({
@@ -3353,8 +3379,25 @@ async function main() {
     // In an elevated Tauri run the native host owns this apply (it sets the
     // flag on the broker process). Skipping here prevents a second, racing
     // apply; mock/unelevated runs keep this broker path.
-    if (process.env.ARC_POWER_NATIVE_BOOT_APPLY !== '1'
-      && bootSettings.ocOnBoot === true && activeEntries.length > 0) {
+    //
+    // M1: a pending Auto-OC sweep journal must block THIS compatibility boot
+    // apply too (the native gate only covers the elevated native owner). Fail
+    // closed on an unreadable journal and never delete it - the native
+    // recovery owns the file.
+    const bootApplyByCompatibility = process.env.ARC_POWER_NATIVE_BOOT_APPLY !== '1'
+      && bootSettings.ocOnBoot === true && activeEntries.length > 0;
+    const bootAutoOcJournal = bootApplyByCompatibility ? readAutoOcJournal(store.dir) : null;
+    if (bootApplyByCompatibility && bootAutoOcJournal
+      && (bootAutoOcJournal.state === 'pending' || bootAutoOcJournal.state === 'invalid')) {
+      console.log(`[boot] Auto-OC journal ${bootAutoOcJournal.state === 'pending'
+        ? 'is pending'
+        : `could not be read (${bootAutoOcJournal.error ?? 'unknown error'})`} - skipping the boot profile apply`);
+      bootApplyOutcome = {
+        ok: false,
+        at: Date.now(),
+        detail: 'Boot apply blocked: an Auto-OC sweep journal is pending.',
+      };
+    } else if (bootApplyByCompatibility) {
       // M152: apply every active profile to its own physical adapter. The
       // legacy scalar is only one fallback entry for pre-M152 stores.
       const outcomes = [];
@@ -3397,7 +3440,8 @@ async function main() {
       }
       // M4N (A.1): retain one compact aggregate outcome for the renderer's
       // boot fetch while the mock log records each physical adapter.
-      const failed = outcomes.find(({ out }) => out.applied !== true);
+      const failed = outcomes.find(({ out }) => out.applied !== true && out.stateMayHaveChanged === true)
+        ?? outcomes.find(({ out }) => out.applied !== true);
       const names = outcomes.map(({ entry }) => entry.profile?.name ?? entry.profileId);
       bootApplyOutcome = {
         ok: !failed,
@@ -3417,7 +3461,7 @@ async function main() {
       if (notifyBootApplyFailure && trayRef && !trayRef.isDestroyed()) {
         for (const { entry, out } of outcomes) {
           if (out.applied) continue;
-          const content = isElevated()
+          const content = isElevated() || out.stateMayHaveChanged === true
             ? trayBalloonForOutcome(out, entry.profile?.name ?? entry.profileId)
             : 'Profile apply needs administrator approval - the elevated logon apply is not set up.';
           if (content) trayRef.displayBalloon({ title: 'Arc Power', content });
@@ -3640,6 +3684,13 @@ async function main() {
     rtssOverlayVisible = !rtssOverlayVisible;
     rtssOverlay.setVisible(rtssOverlayVisible);
   };
+  trayOverlayActionHandler = async () => {
+    if (currentOverlayRenderer() === 'capframex') {
+      if (overlayHandle) await overlayHandle.toggle();
+    } else {
+      await toggleRtssOverlay();
+    }
+  };
   const overlayAcceleratorOf = (value, fallback) => {
     if (value === 'None') return 'None';
     try { return validateOverlayHotkeyLetter(value); } catch { return validateOverlayHotkeyLetter(fallback); }
@@ -3771,8 +3822,27 @@ async function main() {
     // master toggle; the pill is a separate desktop-level overlay surface.
     applyRecordingStatusPillSettings();
   };
+  // Layout v2: the selected layout's rows for the software-HUD push. The
+  // Tauri-native push owns this in normal runs; the Electron/sync store is
+  // the standalone/mock owner. A promise-returning store (the native
+  // adapter) leaves it null so the HUD keeps its flat stack.
+  let activeOverlayRows = null;
+  const readActiveOverlayRows = () => {
+    try {
+      const doc = overlayLayoutStore?.load?.();
+      if (!doc || typeof doc.then === 'function') return null;
+      const layout = Array.isArray(doc.layouts)
+        ? doc.layouts.find((item) => item.id === doc.activeId) ?? doc.layouts[0]
+        : null;
+      return Array.isArray(layout?.rows) ? layout.rows : null;
+    } catch {
+      return null;
+    }
+  };
   const applyOverlaySettings = ({ preserveVisibility = false } = {}) => {
     if (!overlayHandle) return;
+    // The first call can precede the explicit boot read below.
+    if (activeOverlayRows === null) activeOverlayRows = readActiveOverlayRows();
     let settings = {};
     try {
       settings = store.loadSettingsSync() ?? {};
@@ -3834,6 +3904,8 @@ async function main() {
         && Number.isFinite(settings.overlayPollMs)
         ? Math.min(2000, Math.max(100, Math.round(settings.overlayPollMs)))
         : TELEMETRY_POLL_MS_DEFAULT,
+      // Layout v2: the selected layout's rows (null keeps the flat stack).
+      rows: activeOverlayRows,
       // M24: the overlay THEME - forwarded like the rest (the payload
       // shortens to 'theme'; the renderer applies it from the push -
       // dataset.overlayTheme + the arc canvas gradient). Garbage degrades
@@ -3865,6 +3937,7 @@ async function main() {
     });
     // M23: the harness must not flash the HUD overlay on the user's screen.
     if (uiVerify) stealthVerifyWindow(overlayHandle.getWindow?.() ?? null);
+    activeOverlayRows = readActiveOverlayRows();
     applyOverlaySettings();
     // Boot the hotkey with the persisted letter (default 'O').
     let bootLetter = 'O';
@@ -4147,7 +4220,6 @@ async function main() {
   // M99: the Recording shortcuts are owned by main and are reconciled after
   // every settings save. They never compete silently with the two existing
   // Control+letter overlay shortcuts.
-  let recordingActionHandler = async () => {};
   let postprocessScaleHotkeyAccelerator = null;
   let postprocessScaleHotkeyRegistered = false;
   let postprocessScaleHotkeyReason = null;
@@ -4592,6 +4664,39 @@ async function main() {
       });
     }
   };
+  trayReplayActionHandler = async () => {
+    const before = recordingEngine.getState?.() ?? null;
+    const activeModes = before?.activeModes;
+    const replayActive = typeof activeModes?.replay === 'boolean'
+      ? activeModes.replay
+      : before?.running === true && before?.mode === 'replay';
+    const action = replayActive ? 'stop' : 'start';
+    let error = null;
+    try {
+      if (replayActive) {
+        await recordingEngine.stop('replay');
+        await shutdownRecordingRuntimeIfIdle();
+      } else {
+        const settings = await recordingStore.settings();
+        const location = recordingAbsolutePath(settings.location, 'location');
+        fs.mkdirSync(location, { recursive: true });
+        await recordingEngine.startReplay({ ...settings });
+      }
+    } catch (failure) {
+      error = failure instanceof Error ? failure.message : String(failure);
+      await Promise.resolve(shutdownRecordingRuntimeIfIdle()).catch(() => {});
+    }
+    const result = {
+      action,
+      requestedMode: 'replay',
+      preActionMode: before?.mode ?? null,
+      ok: error === null,
+      error,
+      state: recordingEngine.getState?.() ?? null,
+    };
+    pushRecordingActionResult({ getWindow: () => win, result });
+    void showRecordingActionToast(result).catch(() => {});
+  };
   const showRecordingStateToast = async (state, previous) => {
     if (nativeRecordingToast) return;
     // The tray icon is a second, desktop-wide status surface. Update it from
@@ -4793,6 +4898,7 @@ async function main() {
     overlayLayoutStore,
     obsStream,
     applyOverlayLayout: async (layout, { alreadyPersisted = false } = {}) => {
+      activeOverlayRows = Array.isArray(layout?.rows) ? layout.rows : null;
       if (!alreadyPersisted && typeof store.applyOverlayLayout === 'function') {
         await store.applyOverlayLayout(layout);
       } else if (!alreadyPersisted) {
