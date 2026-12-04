@@ -15,9 +15,11 @@ Capability-gated and hidden when the GPU does not expose them:
 
 These controls only appear on hardware that reports support for them.
 
-Alchemist also supports a driver-backed negative voltage offset for
-undervolting. Arc Power bounds that control to **-200 mV** and verifies the
-driver read-back after every apply.
+Alchemist (A-series) also supports a driver-backed negative voltage offset
+for undervolting. Arc Power bounds that control to **-200 mV in both Stock
+and Advanced** - A-series cards are unstable beyond that, so the UI never
+offers more. Battlemage (B-series) exposes the documented **-500 mV Stock /
+-800 mV Advanced** floors. Every apply verifies the driver read-back.
 
 ### Applying changes
 

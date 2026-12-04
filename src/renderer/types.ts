@@ -19,7 +19,10 @@ export type OcErrorCode =
   | 'io-failed'
   | 'driver-adjusted'
   | 'readback-unverified'
+  | 'readback-unstable'
+  | 'readback-upward'
   | 'driver-invalid-readback'
+  | 'cleanup-pending'
   | 'dependency-failed';
 
 export type FanMode = 'auto' | 'curve' | 'fixed';

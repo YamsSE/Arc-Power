@@ -259,6 +259,9 @@
   pair. Negative Alchemist voltage is wired through the BDF-matched Sysman
   frequency target sequence (mode -> frequency -> voltage, -200 mV write floor,
   waiver required, read-back verified); it is mock-tested but not live-verified.
+  The exposed voltage floors follow the family split: Alchemist (A-series)
+  -200 mV in both Stock and Advanced (unstable beyond that; main clamps the
+  same value), Battlemage (B-series) -500 mV Stock / -800 mV Advanced.
   Positive/zero Alchemist voltage clears a stale Sysman offset before the IGCL
   write. Renderer profile applies and selected tray profile activations are
   native in elevated non-mock runs (host_apply.rs + main.rs); a successful
@@ -282,6 +285,27 @@
 - Fan apply is mock-tested and uses the same table/fixed/default setters already
   exercised by the approved reversible fan probe. VF is live-verified, including
   driver-normalized read-back and restore.
+- GPU write safety (Tier A batch 2, fake/mock tested only): a VF write whose
+  post-write read-back is unstable, invalid, divergent or upward now writes the
+  captured LIVE curve back once and re-verifies it; when the compensation cannot
+  be proven the result is `cleanup-pending`, carries the curve the driver
+  reports (`residualCurve`) and marks `stateMayHaveChanged` so retry and fallback
+  paths stay gated, never a bare error. The legacy curve+offsets
+  bracket reports `cleanup-pending` naming the applied curve and unverified
+  offsets instead of a bare dependency error. Sysman voltage writes derive the
+  setter scale from the just-read target when frequency capabilities are absent
+  and refuse the write when neither signal establishes mV vs V, and any
+  mid-sequence setter/read-back failure now disables the OC mode it enabled
+  (`set_mode(0)`, verified by a clear offset read; `cleanup-pending` otherwise).
+  The IGCL fan table clamps to the ABI's 32 slots and the apply refuses a curve
+  that cannot fit instead of indexing past the array. The bundled 2023
+  temperature getter's 90/0/unavailable sentinel now returns
+  `ok:false, errorCode:"readback-unverified", verification:"unverified"` with
+  the actual sentinel in `readBackSentinel` (the requested value is never
+  echoed); the Tuning card renders it as "Unverified" with a warn toast. The
+  compensation writes themselves stay hardware-unverified, and the Electron
+  dev-path `old-igcl.js` still reports its legacy "accepted-write" shape until
+  mock parity is ported.
 - Do not run live Alchemist voltage writes without explicit approval and a
   verified restore to the original offset.
 - Native capability reads consume Electron's successful fan-probe cache and

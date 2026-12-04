@@ -118,8 +118,11 @@ export function snapToRange(value: number, range: RangeInfo): number {
   if (!Number.isFinite(value)) return min;
   if (step <= 0) return Math.min(max, Math.max(min, value));
   let snapped = min + Math.round((value - min) / step) * step;
-  // Float-drift guard (0.005 steps accumulate 0.0050000..1).
-  snapped = Math.round(snapped / step) * step;
+  // Float-drift guard (0.005 steps accumulate 0.0050000..1). Re-anchor the
+  // guard at min too: the grid is min + k*step, never an absolute-0 grid, or
+  // a min that is not an integer step multiple (1.5 with step 0.2) pulls
+  // every value off-grid (1.5 used to snap to 1.6).
+  snapped = min + Math.round((snapped - min) / step) * step;
   return Math.min(max, Math.max(min, snapped));
 }
 

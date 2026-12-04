@@ -27,6 +27,7 @@ import { applyUiPreferences, readUiPreferences, UI_SCALES, uiScaleLabel, writeUi
 import { HIDEABLE_TABS, HIDDEN_TABS_EVENT, readHiddenTabs, writeHiddenTabs } from '../pure/hidden-tabs.ts';
 import type { StartupGetState } from '../types.ts';
 import { launchPreferenceCheckbox, launchPreferenceState, saveLaunchPreference } from '../pure/startup-preferences.ts';
+import { pageVisitIsAlive } from '../pure/page-visit.ts';
 
 function showMaintenanceConfirm(title: string, message: string): Promise<boolean> {
   return new Promise((resolve) => {
@@ -62,18 +63,33 @@ const THEME_LABELS: Record<Theme, string> = {
   yellow: 'Yellow',
 };
 
+// Each visit gets a generation. leave() (called by the router before every
+// navigation, including a same-page re-render) and a newer render invalidate
+// it, so mount()'s async continuations and the toggle handlers never write
+// into a detached #settings-root or toast onto the next page (the arc-sleep
+// pattern).
+let settingsVisit = 0;
+
 export const settingsPage: Page = {
   id: 'settings',
 
   render(container: HTMLElement, ctx: PageContext) {
     clear(container);
+    const visit = ++settingsVisit;
     container.append(el('div', { id: 'settings-root', class: 'settings-root' }, [el('p', { class: 'page-subtitle', text: 'Loading settings…' })]));
-    void mount(ctx, container);
+    void mount(ctx, container, visit);
+  },
+
+  leave() {
+    // Invalidate every in-flight continuation from this visit.
+    ++settingsVisit;
   },
 };
 
-async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
-  const root = container.querySelector('#settings-root') as HTMLElement;
+async function mount(ctx: PageContext, container: HTMLElement, visit: number): Promise<void> {
+  const alive = (): boolean => pageVisitIsAlive(visit, settingsVisit, container.isConnected);
+  const root = container.querySelector<HTMLElement>('#settings-root');
+  if (!root) return;
   const s = ctx.store.get();
   const versionDisplay = s.appVersion && s.appVersion !== '0.0.0' ? displayVersionLine(s.appVersion) : '-';
 
@@ -101,6 +117,7 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
     // The persisted Settings-tab fields ride in the profiles envelope
     // (settings.json via ProfileStore - the same read the Profiles page uses).
     const envelope = await api.profilesList();
+    if (!alive()) return;
     persisted = {
       startWithWindows: envelope.settings.startWithWindows === true,
       startMinimized: envelope.settings.startMinimized === true,
@@ -117,6 +134,7 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
     hotkeys.advanced = envelope.settings.advancedOverlayHotkeyLetter ?? 'None';
     hotkeys.scale = envelope.settings.postprocessScaleHotkey ?? 'None';
   } catch (err) {
+    if (!alive()) return;
     clear(root);
     root.append(el('p', { class: 'text-error', text: `Could not load settings: ${err instanceof Error ? err.message : String(err)}` }));
     return;
@@ -124,18 +142,21 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
   try {
     bootState = await api.startupGet();
   } catch { /* the cards below degrade to the persisted state */ }
+  if (!alive()) return;
   try {
     const recording = await api.recordingSettingsGet();
     for (const key of ['toggle', 'saveClip', 'screenshot', 'marker']) {
       hotkeys[key] = recording.hotkeys?.[key as keyof typeof recording.hotkeys] ?? '';
     }
   } catch { /* recording shortcuts stay blank when the service is unavailable */ }
+  if (!alive()) return;
 
   // Re-read both independently: a failed registration operation may still
   // persist the intent. Never pretend a stale intent or registration is fresh.
   const readStartupState = async (): Promise<void> => {
     try {
       const envelope = await api.profilesList();
+      if (!alive()) return;
       persisted.startWithWindows = envelope.settings.startWithWindows === true;
       persisted.ocOnBoot = envelope.settings.ocOnBoot === true;
       startupIntentKnown = true;
@@ -145,15 +166,17 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
   };
 
   const refresh = async (): Promise<void> => {
-    if (startupCheckPending) return;
+    if (!alive() || startupCheckPending) return;
     startupCheckPending = true;
     render();
     await readStartupState();
+    if (!alive()) return;
     startupCheckPending = false;
     render();
   };
 
   const render = (): void => {
+    if (!alive() || !root.isConnected) return;
     const launch = launchPreferenceState(persisted.startWithWindows, bootState, persisted.ocOnBoot);
     const startupCheckbox = launchPreferenceCheckbox(launch.checked, startupIntentKnown, startupCheckPending,
       (checked) => void onStartWithWindowsToggle(checked));
@@ -413,9 +436,11 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
       try {
         await row.save(value);
         hotkeys[row.key] = value;
+        if (!alive()) return;
         toast('success', `${row.label} hotkey`, value ? `Set to ${value}.` : 'Shortcut turned off.');
         render();
       } catch (err) {
+        if (!alive()) return;
         toast('error', `${row.label} hotkey could not be changed`, err instanceof Error ? err.message : String(err));
       }
     };
@@ -450,7 +475,7 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
                 for (const id of next) hiddenTabs.add(id);
                 status.textContent = checked ? 'Visible' : 'Hidden';
                 window.dispatchEvent(new Event(HIDDEN_TABS_EVENT));
-                toast('success', 'Sidebar tabs', checked ? `${tab.label} shown.` : `${tab.label} hidden.`);
+                if (alive()) toast('success', 'Sidebar tabs', checked ? `${tab.label} shown.` : `${tab.label} hidden.`);
               },
             }),
             el('span', { text: 'Show tab' }),
@@ -569,28 +594,34 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
   };
 
   const onStartWithWindowsToggle = async (checked: boolean): Promise<void> => {
-    if (startupCheckPending) return;
+    if (!alive() || startupCheckPending) return;
     startupCheckPending = true;
     render();
     try {
       await saveLaunchPreference((patch) => api.profilesSettingsSave(patch), checked);
+      if (!alive()) return;
       toast(checked ? 'success' : 'info', checked ? 'Start with Windows enabled' : 'Start with Windows disabled', '');
     } catch (err) {
       // A task-registration error can be returned after the intent was saved.
+      if (!alive()) return;
       toast('error', 'Start with Windows could not be fully changed', err instanceof Error ? err.message : String(err));
     }
     await readStartupState();
+    if (!alive()) return;
     startupCheckPending = false;
     render();
   };
 
   const onStartMinimizedToggle = async (checked: boolean): Promise<void> => {
+    if (!alive()) return;
     const box = root.querySelector<HTMLInputElement>('.settings-checkbox[data-setting="startMinimized"]');
     try {
       await api.profilesSettingsSave({ startMinimized: checked });
+      if (!alive()) return;
       persisted.startMinimized = checked;
       toast(checked ? 'success' : 'info', checked ? 'Start minimized enabled' : 'Start minimized disabled', '');
     } catch (err) {
+      if (!alive()) return;
       toast('error', 'Start minimized could not be changed', err instanceof Error ? err.message : String(err));
       if (box) box.checked = !checked;
       return;
@@ -599,12 +630,15 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
   };
 
   const onCloseToTrayToggle = async (checked: boolean): Promise<void> => {
+    if (!alive()) return;
     const box = root.querySelector<HTMLInputElement>('.settings-checkbox[data-setting="closeToTray"]');
     try {
       await api.profilesSettingsSave({ closeToTray: checked });
+      if (!alive()) return;
       persisted.closeToTray = checked;
       toast(checked ? 'success' : 'info', checked ? 'Close to tray enabled' : 'Close to tray disabled', '');
     } catch (err) {
+      if (!alive()) return;
       toast('error', 'Close to tray could not be changed', err instanceof Error ? err.message : String(err));
       if (box) box.checked = !checked;
       return;
@@ -613,17 +647,20 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
   };
 
   const onMemorySavingToggle = async (checked: boolean): Promise<void> => {
+    if (!alive()) return;
     const previous = persisted.memorySavingMode;
     const box = root.querySelector<HTMLInputElement>('.settings-checkbox[data-setting="memorySavingMode"]');
     persisted.memorySavingMode = checked;
     render();
     try {
       const result = await api.profilesSettingsSave({ memorySavingMode: checked });
+      if (!alive()) return;
       persisted.memorySavingMode = result.memorySavingMode === true;
       toast(checked ? 'success' : 'info', checked ? 'Memory Saving Mode enabled' : 'Memory Saving Mode disabled', checked
         ? 'The capture runtime will unload when idle.'
         : 'The capture runtime will stay ready for faster starts.');
     } catch (err) {
+      if (!alive()) return;
       persisted.memorySavingMode = previous;
       if (box) box.checked = previous;
       toast('error', 'Memory Saving Mode could not be changed', err instanceof Error ? err.message : String(err));
@@ -632,12 +669,13 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
   };
 
   const onMaintenanceAction = async (action: 'clear-cache' | 'reset' | 'reset-with-drivers'): Promise<void> => {
-    if (maintenancePending) return;
+    if (!alive() || maintenancePending) return;
     if (action !== 'clear-cache') {
       const message = action === 'reset'
         ? 'Stock Reset clears the cache and deletes settings and presets. Downloaded drivers and your clip library, recording folder, and recorded files will be kept. Continue?'
         : 'Full Reset clears the cache and deletes settings, presets, and downloaded drivers. Your clip library, recording folder, and recorded files will be kept. Continue?';
       if (!await showMaintenanceConfirm(action === 'reset' ? 'Stock Reset' : 'Full Reset', message)) return;
+      if (!alive()) return;
     }
     maintenancePending = true;
     const buttons = root.querySelectorAll<HTMLButtonElement>('.maintenance-action');
@@ -649,13 +687,13 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
         throw new Error('Arc Power maintenance could not be completed');
       }
       keepPendingForRestart = result.restarting;
-      toast('success', action === 'clear-cache' ? 'Cache cleared' : 'Arc Power reset', result.restarting ? 'Arc Power is restarting.' : 'Restart request completed.');
+      if (alive()) toast('success', action === 'clear-cache' ? 'Cache cleared' : 'Arc Power reset', result.restarting ? 'Arc Power is restarting.' : 'Restart request completed.');
     } catch (err) {
-      toast('error', 'Arc Power maintenance failed', err instanceof Error ? err.message : String(err));
+      if (alive()) toast('error', 'Arc Power maintenance failed', err instanceof Error ? err.message : String(err));
     } finally {
       if (!keepPendingForRestart) {
         maintenancePending = false;
-        buttons.forEach((button) => { if (button.isConnected) button.disabled = false; });
+        if (alive()) buttons.forEach((button) => { if (button.isConnected) button.disabled = false; });
       }
     }
   };
@@ -665,7 +703,7 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
   // is still the newest live selection; a newer queued selection always wins.
 
   const onThemeSelect = async (theme: string): Promise<void> => {
-    if (!isValidTheme(theme) || theme === persisted.theme) return;
+    if (!alive() || !isValidTheme(theme) || theme === persisted.theme) return;
     const requestGeneration = ++themeSelectionGeneration;
     const syncSwatches = (active: Theme): void => {
       root.querySelectorAll<HTMLElement>('.theme-option').forEach((b) => {
@@ -683,6 +721,7 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
     themeSaveQueue = save.catch(() => undefined);
     try {
       await save;
+      if (!alive()) return;
       committedTheme = reconcileThemeSave(
         persisted.theme,
         committedTheme,
@@ -704,11 +743,13 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
         themeSelectionGeneration,
       );
       if (result.theme !== persisted.theme) {
+        // The rollback is a global theme decision, not a page write; keep it
+        // even after unmount. Only the detached swatch updates + toast stop.
         applyTheme(result.theme);
         persisted.theme = result.theme;
-        syncSwatches(result.theme);
+        if (alive()) syncSwatches(result.theme);
       }
-      toast('error', 'Theme could not be changed', err instanceof Error ? err.message : String(err));
+      if (alive()) toast('error', 'Theme could not be changed', err instanceof Error ? err.message : String(err));
     }
   };
 

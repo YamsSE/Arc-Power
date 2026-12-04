@@ -65,6 +65,7 @@ import {
   buildGraphicsSettings,
   isGraphicsControlSupported,
   isGraphicsControlDirtyVsApplied,
+  shouldRenderSettingsCardsFromPush,
 } from '../pure/graphics.ts';
 import {
   DISPLAY_BPC_OPTIONS,
@@ -321,7 +322,12 @@ api.onGraphicsStateUpdated((payload) => {
     if (key in applied) continue;
     if (key in pushedDraft) (draft as Record<string, unknown>)[key] = (pushedDraft as Record<string, unknown>)[key];
   }
-  if (viewContainer && viewContainer.isConnected) {
+  // Only the Graphics (settings) sub-view owns the card list this push
+  // refreshes. A push arriving while the Display sub-view is active must not
+  // fall through to renderCards: that would clear the Display content while
+  // the toggle still reads "Display". The Display view does not consume the
+  // graphics-state push; its own apply/read-back paths re-render it.
+  if (viewContainer && shouldRenderSettingsCardsFromPush(graphicsView, viewContainer.isConnected)) {
     renderCards(viewContainer, currentCtx);
   }
 });
@@ -353,6 +359,9 @@ function resetPageState() {
   applyScreenSharpening = null;
   globalSharpeningCard = null;
   displayApplyPending = false;
+  // A queued apply belongs to the previous visit/render generation; firing it
+  // against a later render would apply a stale intent.
+  queuedDisplayApply = null;
   applyBtn = null;
   displayApplyBtn = null;
   displayResetBtn = null;

@@ -81,6 +81,19 @@ export const A310_PCI_DEVICE_ID = '0x000056a6';
 /** The Arc A580 PCI device id (DG2 mid-range Alchemist). */
 export const A580_PCI_DEVICE_ID = '0x000056a2';
 
+/**
+ * The Alchemist (DG2/A-series) negative voltage floor: -200 mV in BOTH the
+ * Stock and Advanced shapes. A-series cards are UNSTABLE beyond -200 mV -
+ * the product owner's verdict is that they most likely insta-crash - so the
+ * UI and the apply path must never offer more. Main enforces the same value
+ * independently via ALCHEMIST_NEGATIVE_VOLT_OFFSET_MIN_V in
+ * src/main/apply-routing.js (and the Sysman setter in
+ * src/main/sysman/power-limits.js); the two must NEVER diverge silently -
+ * test/alchemist-voltage-floor-parity.test.ts pins the equality. Battlemage
+ * (B-series) keeps its documented -0.500 stock / -0.800 advanced floors.
+ */
+export const ALCHEMIST_VOLT_FLOOR_V = -0.200;
+
 /** A per-control override - the exposed max (+ optionally the step). A row
  *  may carry only a subset of the controls; `max` is present on the
  *  clamping overrides only. */
@@ -115,6 +128,12 @@ export interface DeviceLimits {
 // ---------------------------------------------------------------------------
 // The listed rows (documented entries only; sources in the comments)
 // ---------------------------------------------------------------------------
+//
+// Alchemist voltage rows (A770/A750/A380/A310/A580) all use
+// ALCHEMIST_VOLT_FLOOR_V (-200 mV) in BOTH shapes: A-series hardware is
+// unstable beyond -200 mV, and main clamps the same floor independently. Do
+// not copy the Battlemage -0.500/-0.800 floors onto these rows - the UI must
+// not offer a value the card cannot survive.
 
 /** The Arc A770 (pciDeviceId 0x56A0 - the dev-box card) STOCK shape:
  *  - gpuVoltOffsetV max 0.234: the M15 live probe (2026-08-11,
@@ -126,7 +145,7 @@ export interface DeviceLimits {
  *  - TL 90: oc-corner / SkatterBencher (the documented 90 C TL max). */
 const A770_ROW_STOCK: DeviceLimits = {
   listed: true,
-  gpuVoltOffsetV: { min: -0.500, max: 0.234, step: 0.001 }, // M26 stock Alchemist floor + M15 live probe
+  gpuVoltOffsetV: { min: ALCHEMIST_VOLT_FLOOR_V, max: 0.234, step: 0.001 }, // A-series -200 mV floor (both shapes) + M15 live probe
   tempLimitC: { max: 90 }, // oc-corner / SkatterBencher
 };
 
@@ -141,7 +160,7 @@ const A770_ROW_STOCK: DeviceLimits = {
  *  the stock at 90). The volt pin rides both shapes (mode-independent). */
 const A770_ROW_ADVANCED: DeviceLimits = {
   listed: true,
-  gpuVoltOffsetV: { min: -0.800, max: 0.234, step: 0.001 }, // M26 advanced Alchemist floor + M15 live probe
+  gpuVoltOffsetV: { min: ALCHEMIST_VOLT_FLOOR_V, max: 0.234, step: 0.001 }, // A-series -200 mV floor (both shapes) + M15 live probe
   powerLimitW: { max: 375 }, // M21: the sysman-primary ceiling (live-verified 2026-08-15); the M3-C-D 315 probe (2026-08-06) pinned the V1 WRITE range
   tempLimitC: { max: 115 }, // docs/igcl-integration.md 8c (125->115 KMD clamp)
 };
@@ -177,7 +196,7 @@ const A750_ROW_STOCK: DeviceLimits = {
   // stays the pass-through (the unclamp flag stays a DOCUMENTATION
   // MARKER, no consumer - the pass-through works by the ABSENCE of a
   // volt max).
-  gpuVoltOffsetV: { min: -0.500, unclamp: true, step: 0.001 },
+  gpuVoltOffsetV: { min: ALCHEMIST_VOLT_FLOOR_V, unclamp: true, step: 0.001 }, // A-series -200 mV floor
   tempLimitC: { max: 90 }, // oc-corner
 };
 
@@ -194,7 +213,7 @@ const A750_ROW_ADVANCED: DeviceLimits = {
   listed: true,
   // M17g (the global 0.001 V step): the ADVANCED row rides the same step
   // pin as the STOCK row - the mode never changes the voltage grid.
-  gpuVoltOffsetV: { min: -0.800, unclamp: true, step: 0.001 }, // A750: the driver's 0.288 passes through (the 2026-08-12 probe) - the unclamp flag is a DOCUMENTATION MARKER, no consumer (see ControlLimit)
+  gpuVoltOffsetV: { min: ALCHEMIST_VOLT_FLOOR_V, unclamp: true, step: 0.001 }, // A-series -200 mV floor; the driver's 0.288 passes through (the 2026-08-12 probe) - the unclamp flag is a DOCUMENTATION MARKER, no consumer (see ControlLimit)
   powerLimitW: { max: 270 }, // the 2026-08-12 app-path probe (Acer A750): 270 W applied, 280+ refused
   tempLimitC: { max: 115 }, // the 2026-08-12 app-path probe: 100 AND 115 C applied (the A770's 115-class KMD ceiling)
 };
@@ -241,7 +260,7 @@ function a770PlMaxOf(input: DeviceLimitsInput): number | undefined {
  *  - TL 90: shared Alchemist TL ceiling (oc-corner). */
 const A380_ROW_STOCK: DeviceLimits = {
   listed: true,
-  gpuVoltOffsetV: { min: -0.500, step: 0.001 },
+  gpuVoltOffsetV: { min: ALCHEMIST_VOLT_FLOOR_V, step: 0.001 }, // A-series -200 mV floor (both shapes)
   powerLimitW: { max: 66 },
   tempLimitC: { max: 90 },
 };
@@ -251,7 +270,7 @@ const A380_ROW_STOCK: DeviceLimits = {
  *  of a higher KMD ceiling on the A380). */
 const A380_ROW_ADVANCED: DeviceLimits = {
   listed: true,
-  gpuVoltOffsetV: { min: -0.800, step: 0.001 },
+  gpuVoltOffsetV: { min: ALCHEMIST_VOLT_FLOOR_V, step: 0.001 }, // A-series -200 mV floor (both shapes)
   powerLimitW: { max: 225 },
   tempLimitC: { max: 90 },
 };
@@ -261,7 +280,7 @@ const A380_ROW_ADVANCED: DeviceLimits = {
  *  - TL 90: shared Alchemist TL ceiling. */
 const A310_ROW: DeviceLimits = {
   listed: true,
-  gpuVoltOffsetV: { min: -0.500, step: 0.001 },
+  gpuVoltOffsetV: { min: ALCHEMIST_VOLT_FLOOR_V, step: 0.001 }, // A-series -200 mV floor (both shapes)
   powerLimitW: { max: 75 },
   tempLimitC: { max: 90 },
 };
@@ -272,14 +291,14 @@ const A310_ROW: DeviceLimits = {
  * power-only and preserves the existing negative-voltage route. */
 const A580_ROW_STOCK: DeviceLimits = {
   listed: true,
-  gpuVoltOffsetV: { min: -0.500, step: 0.001 },
+  gpuVoltOffsetV: { min: ALCHEMIST_VOLT_FLOOR_V, step: 0.001 }, // A-series -200 mV floor (both shapes)
   powerLimitW: { max: 180 },
   tempLimitC: { max: 90 },
 };
 
 const A580_ROW_ADVANCED: DeviceLimits = {
   listed: true,
-  gpuVoltOffsetV: { min: -0.500, step: 0.001 },
+  gpuVoltOffsetV: { min: ALCHEMIST_VOLT_FLOOR_V, step: 0.001 }, // A-series -200 mV floor (both shapes)
   powerLimitW: { max: 300 },
   tempLimitC: { max: 90 },
 };
@@ -324,6 +343,16 @@ const LISTED_ROWS: Record<string, (input: DeviceLimitsInput, advanced: boolean) 
   [A580_PCI_DEVICE_ID]: (_input, advanced) => advanced ? A580_ROW_ADVANCED : A580_ROW_STOCK,
 };
 
+/** DG2/Alchemist device ids are 0x56xx (the A-series); Battlemage is
+ *  0xe2xx. Used to keep the -200 mV Alchemist floor on unlisted DG2 rows
+ *  (mobile/Pro parts) while leaving the default row to Battlemage. */
+function isAlchemistDeviceId(pciDeviceId: string | null | undefined): boolean {
+  if (typeof pciDeviceId !== 'string') return false;
+  const text = pciDeviceId.trim().replace(/^0x/i, '').toLowerCase();
+  if (!/^[0-9a-f]{1,8}$/.test(text)) return false;
+  return /^56[0-9a-f]{2}$/.test(text.slice(-4).padStart(4, '0'));
+}
+
 /**
  * M17c: the per-device limits row. Keys on pciDeviceId FIRST (the listed
  * rows), then the AIB fields for the per-AIB PL ceilings. THE NO-MATCH PATH
@@ -331,10 +360,13 @@ const LISTED_ROWS: Record<string, (input: DeviceLimitsInput, advanced: boolean) 
  * behavior exactly (252 W / 90 C - the stock shape; the extended 315 / 115
  * shape comes from defaultLimitsOf(true)) - never null for a usable device
  * identity, so no stock-mode gap opens between the slider and the apply
- * gates. Null ONLY for a garbage input (no identity at all) - the defensive
- * degrade. The row's `listed` flag distinguishes the two (the advanced-
- * ceiling gate: a listed card's advanced ceiling comes from the LISTED
- * row, never the default 315/115 - round-2 S8).
+ * gates. BATCH-3 CORRECTION: an unlisted DG2 id (0x56xx) is still an
+ * Alchemist card and takes the -200 mV voltage floor in both shapes; only
+ * non-DG2/unlisted cards use the default -0.500/-0.800 voltage row. Null
+ * ONLY for a garbage input (no identity at all) - the defensive degrade.
+ * The row's `listed` flag distinguishes the two (the advanced-ceiling gate:
+ * a listed card's advanced ceiling comes from the LISTED row, never the
+ * default 315/115 - round-2 S8).
  * M17d: `options.advanced` selects the ADVANCED shape (the per-card KMD
  * ceilings); the default/falsy selects the STOCK shape (the per-AIB maxes)
  * - the round-3-N3 rule FLIPS to "a listed row's advanced ceiling = the
@@ -351,7 +383,19 @@ export function deviceLimitsOf(input: DeviceLimitsInput | null | undefined, opti
   const advanced = options?.advanced === true;
   const pciId = typeof input.pciDeviceId === 'string' ? input.pciDeviceId.toLowerCase() : '';
   const rowFactory = pciId.length > 0 ? LISTED_ROWS[pciId] : undefined;
-  if (!rowFactory) return defaultLimitsOf(advanced);
+  if (!rowFactory) {
+    // Any DG2/A-series card, including an unlisted mobile/Pro row, keeps the
+    // Alchemist -200 mV floor in BOTH shapes. The default row (Battlemage
+    // -0.500/-0.800) is only for non-DG2/unlisted cards.
+    if (isAlchemistDeviceId(input.pciDeviceId)) {
+      const base = defaultLimitsOf(advanced);
+      return {
+        ...base,
+        gpuVoltOffsetV: { ...base.gpuVoltOffsetV, min: ALCHEMIST_VOLT_FLOOR_V },
+      };
+    }
+    return defaultLimitsOf(advanced);
+  }
   return rowFactory(input, advanced);
 }
 

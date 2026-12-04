@@ -56,7 +56,7 @@ import { api } from '../ipc.ts';
 import { snapToRange, normalizedPosition, formatControlValue, formatControlDriverValue, controlDisplay, controlDisplayRange, controlValueFromDisplay, controlValueToDisplay, isOffGrid } from '../pure/slider.ts';
 import { chipState } from '../pure/chip.ts';
 import { FLOATING_APPLY_TEXT, FLOATING_APPLY_BUSY_TEXT, buildFloatingApplySettings, floatingApplyKeys, floatingApplyOutcome, floatingApplySummary } from '../pure/floating-apply.ts';
-import { applyFailureText, CONTROL_LABELS, shouldRetryWaiverApply, offsetResetFailureText } from '../pure/errors.ts';
+import { applyFailureText, CONTROL_LABELS, shouldRetryWaiverApply, offsetResetFailureText, unverifiedApplyText } from '../pure/errors.ts';
 import { buildScalarSettings, validateSettingsPayload, isNoopApply, isControlDirtyVsApplied, isScalarDirtyVsApplied, driverSyncState, ocStateChanged, ocCapsChanged, cardSliderRange, parseGpuLockInput, formatLockPair, gpuLockToastPair, clampGpuLock, formatLockRange, fanStateSignature, GPU_LOCK_VOLT_MAX_V, GPU_LOCK_FREQ_MAX_MHZ } from '../pure/settings.ts';
 import { formatPlReadout } from '../pure/pl-readout.ts';
 import { ensureWaiver } from '../components/waiver-dialog.ts';
@@ -2453,7 +2453,9 @@ export const tuningPage: Page = {
             .map(([k]) => CONTROL_LABELS[k] ?? k);
           const failed = Object.entries(result.perControl)
             .filter(([, per]) => !per.ok)
-            .map(([k, per]) => `${CONTROL_LABELS[k] ?? k}: ${per.message ?? per.errorCode ?? 'failed'}`)
+            .map(([k, per]) => `${CONTROL_LABELS[k] ?? k}: ${per.verification === 'unverified'
+              ? 'accepted by the driver but unverified'
+              : per.message ?? per.errorCode ?? 'failed'}`)
             .join('; ');
           ctx.store.set({
             lastApply: {
@@ -2488,17 +2490,30 @@ export const tuningPage: Page = {
                 if (kept.size === 1) keptNotice = `Intel kept ${[...kept][0]} MHz`;
               }
             }
-            if (!driverKeptCurve) toast(
-              driverAdjustedCurve ? 'warn' : 'error',
-              driverAdjustedCurve ? 'Driver adjusted VF curve' : `${CONTROL_LABELS[key] ?? key} failed`,
-              applyFailureText(per, key),
-            );
+            // 'unverified' means the driver accepted the write but exposes no
+            // authoritative read-back for it (the bundled Alchemist thermal
+            // getter reports its stock sentinel). That is not a refusal and a
+            // retry cannot confirm it, so it renders as a warning with the one
+            // useful action (refresh once the driver settles) - never as a
+            // hard failure the user cannot act on.
+            const unverified = per.verification === 'unverified';
+            if (unverified) {
+              toast('warn', `${CONTROL_LABELS[key] ?? key} unverified`, unverifiedApplyText(per));
+            } else if (!driverKeptCurve) {
+              toast(
+                driverAdjustedCurve ? 'warn' : 'error',
+                driverAdjustedCurve ? 'Driver adjusted VF curve' : `${CONTROL_LABELS[key] ?? key} failed`,
+                applyFailureText(per, key),
+              );
+            }
             setCardResult(
               key === 'vfCurve' ? 'gpuFreqOffsetMhz' : key,
               false,
-              driverKeptCurve ? keptNotice : driverAdjustedCurve ? 'Draft kept; LIVE differs' : 'Not applied',
-              driverKeptCurve ? 'neutral' : driverAdjustedCurve,
-              driverKeptCurve ? 'Intel’s driver kept the current LIVE curve. Your requested draft is still editable; it has not been confirmed as applied.' : undefined,
+              unverified ? 'Unverified' : driverKeptCurve ? keptNotice : driverAdjustedCurve ? 'Draft kept; LIVE differs' : 'Not applied',
+              unverified ? 'neutral' : driverKeptCurve ? 'neutral' : driverAdjustedCurve,
+              unverified
+                ? 'The driver accepted the write but its read-back could not confirm it. The value may or may not be applied; refresh after the driver settles and re-check this card.'
+                : driverKeptCurve ? 'Intel’s driver kept the current LIVE curve. Your requested draft is still editable; it has not been confirmed as applied.' : undefined,
             );
           } else {
             // B5(a): a control that applied becomes the APPLIED reference -

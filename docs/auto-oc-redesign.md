@@ -221,7 +221,10 @@ live status and the persisted report, and a dead workload thread or grown
    feature. If `controls.gpuVoltOffset` and `range.max > 0`, the target is
    **+30 mV** capped by `range.max` - applied with the PL step, then the same **5 s** window. A negative-only
    range keeps the bounded **-10 mV** sweep from the live value to
-   `max(range.min, -200 mV)`. A failure steps back to the last good value and
+   `max(range.min, -200 mV)`. This -200 mV is Auto Tuning's sweep bound for
+   every family, not the slider floor: the exposed floor is Alchemist
+   (A-series) **-200 mV in both modes**, Battlemage (B-series) **-500 mV
+   Stock / -800 mV Advanced**. A failure steps back to the last good value and
    continues to core.
 3. **Core stage** (chosen PL/voltage): raise `gpuFreqOffsetMhz` in **+25 MHz**
    steps to `min(200, range.max)`. The whole ramp runs inside **one continuous

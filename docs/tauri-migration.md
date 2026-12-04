@@ -235,7 +235,11 @@ DriverStore ceiling route through the bundled 2023 runtime when the value is at
 most 315 W, and >315 W uses the native Sysman sustained/burst pair. Negative
 Alchemist voltage uses the BDF-matched Sysman frequency target sequence with the
 -200 mV write floor, waiver gating and read-back verification; positive/zero
-voltage clears a stale Sysman offset before the IGCL write. Renderer profile
+voltage clears a stale Sysman offset before the IGCL write. The exposed
+voltage floors follow the family split: Alchemist (A-series) **-200 mV in
+both Stock and Advanced** (A-series cards are unstable beyond that, and main
+clamps the same value), Battlemage (B-series) **-500 mV Stock / -800 mV
+Advanced**. Renderer profile
 applies and selected tray profile activations are native in elevated, non-mock
 runs; successful tray activation persists the resolved GPU mapping and rebuilds
 the menu, while a refused or delegated apply leaves active state unchanged.

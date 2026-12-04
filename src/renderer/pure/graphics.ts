@@ -353,3 +353,17 @@ export function buildGraphicsSettings(draft: GraphicsSettings, state: GraphicsSt
   }
   return out;
 }
+
+/**
+ * True when an external graphics-state push may re-render the Graphics
+ * (settings) cards: only while that sub-view is active and mounted. The
+ * Display sub-view owns its own render path, so a push must never clear it
+ * as a fallthrough (the Settings cards would replace the Display content
+ * while the toggle still reads "Display").
+ */
+export function shouldRenderSettingsCardsFromPush(
+  view: 'settings' | 'display',
+  viewConnected: boolean,
+): boolean {
+  return view === 'settings' && viewConnected;
+}

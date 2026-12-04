@@ -8,7 +8,8 @@
 
 import type { Capabilities, DeviceState, FanMode, LockRange, RangeInfo, Settings } from '../types.ts';
 import { MAX_CURVE_POINTS } from './curve.ts';
-import { A770_PCI_DEVICE_ID, deviceLimitsOf } from './device-limits.ts';
+import { ALCHEMIST_VOLT_FLOOR_V, A770_PCI_DEVICE_ID, defaultLimitsOf, deviceLimitsOf } from './device-limits.ts';
+import { isAlchemistGpuName } from './hardware-icons.ts';
 
 // F3 PT clamp (M2C-A): the driver setter refuses temp limits above 90 C
 // (0x44000005). The exposed max is pinned here on top of the backend clamp
@@ -53,11 +54,35 @@ export const STD_TL_MAX_C = 90;
 // ceiling.
 export const VOLT_OFFSET_MAX_V = 0.234;
 export const VOLT_OFFSET_STEP_V = 0.001;
-// M26: the working legacy Sysman Alchemist path is exposed only for negative
-// offsets and is capped at -200 mV. Battlemage percent-unit ranges bypass
-// this V-unit presentation pin entirely.
-export const VOLT_OFFSET_MIN_V = -0.200;
+// M26 (batch 3 + correction): the V-unit slider floor is NOT a second
+// hardcoded pin. It comes from the per-device device-limits row: Alchemist
+// (A-series/DG2) is -0.200 in BOTH modes (the hardware is unstable beyond
+// -200 mV; main clamps the same floor), Battlemage (B-series) is -0.500
+// stock / -0.800 advanced, and per-card rows win where present. The default
+// row is the documented fallback when the limits are unavailable. Keeping
+// the floor in one authority means the UI can never offer a value the table
+// does not allow.
 
+
+/**
+ * Normalize a caps pciDeviceId to the canonical 8-digit lowercase form the
+ * device-limits/lock-ranges tables key on, so an uppercase or short-form id
+ * ('0x56A0') resolves to the same row as '0x000056a0' instead of silently
+ * skipping the A770 pin. Null for anything that is not 1-8 hex digits.
+ */
+export function normalizePciDeviceId(value: string | number | null | undefined): string | null {
+  let text: string;
+  if (typeof value === 'number') {
+    if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) return null;
+    text = value.toString(16).toLowerCase();
+  } else if (typeof value === 'string') {
+    text = value.trim().replace(/^0x/i, '').toLowerCase();
+  } else {
+    return null;
+  }
+  if (!/^[0-9a-f]{1,8}$/.test(text)) return null;
+  return `0x${text.slice(-4).padStart(8, '0')}`;
+}
 
 /**
  * Clamp the exposed range for tempLimitC to TEMP_LIMIT_MAX_C (F3). Other
@@ -69,8 +94,10 @@ export const VOLT_OFFSET_MIN_V = -0.200;
  * featuresets (Battlemage mock: volt/PL/TL as %) are not DriverStore W/C
  * limits and must pass through untouched.
  * M15/M26: gpuVoltOffsetV gains the same treatment as a CEILING PIN and a
- * bounded negative floor. V-unit ranges expose VOLT_OFFSET_MIN_V through
- * VOLT_OFFSET_MAX_V; percent-unit ranges (Battlemage) pass through untouched.
+ * bounded negative floor. V-unit ranges expose the per-device documented
+ * floor (Alchemist -0.200 in both modes; Battlemage -0.500 stock / -0.800
+ * advanced) through VOLT_OFFSET_MAX_V; percent-unit ranges (Battlemage)
+ * pass through untouched.
  * M15 (F4-fix): the STEP is pinned to VOLT_OFFSET_STEP_V (0.001) with the
  * max - the driver's 0.005 step puts 0.234 OFF-GRID, so the slider would
  * max at 0.230; the finer step makes the real ceiling reachable + readable.
@@ -113,31 +140,55 @@ export function clampExposedRange(range: RangeInfo | undefined, key: string, cap
     return { ...range, max: TEMP_LIMIT_MAX_C, default: Math.min(range.default, TEMP_LIMIT_MAX_C) };
   }
   if (key === 'gpuVoltOffsetV' && range.units === 'V') {
-    const deviceId = caps?.pciDeviceId;
+    const deviceId = normalizePciDeviceId(caps?.pciDeviceId);
+    // The documented floor comes from the SAME per-device limits table the
+    // main-side gates use: Alchemist -0.200 in both modes (never more - the
+    // hardware is unstable beyond -200 mV and main clamps the same value),
+    // Battlemage -0.500 stock / -0.800 advanced, per-card rows winning where
+    // present. The default row is the documented fallback when the
+    // identity/limits are unavailable. The min only moves toward the table's
+    // floor; max/step pins below are untouched.
+    const limits = deviceLimitsOf({
+      pciDeviceId: deviceId,
+      aibVendor: caps?.aibVendor ?? null,
+      aibModel: caps?.aibModel ?? null,
+    }, { advanced: advancedDisplay });
+    // A-series safety net: an A-series NAME with a missing/unknown id still
+    // takes the -200 mV Alchemist floor instead of the Battlemage default -
+    // never offer more than the hardware survives. The family check is
+    // conservative (name or DG2 pci id); Battlemage names/ids stay default.
+    const alchemist = isAlchemistGpuName(caps?.deviceName, caps);
+    const documentedMin = alchemist && limits?.listed !== true
+      ? ALCHEMIST_VOLT_FLOOR_V
+      : limits?.gpuVoltOffsetV?.min
+        ?? defaultLimitsOf(advancedDisplay).gpuVoltOffsetV?.min
+        ?? range.min;
     if (deviceId === A770_PCI_DEVICE_ID) {
       // M17c: the A770-scoped pin - max = min(degraded ceiling, 0.234),
       // NEVER a raise (a session-store degrade below 0.234 is preserved);
       // the step is pinned to 0.001 so the 0.234 ceiling is reachable.
-      if (range.max > VOLT_OFFSET_MAX_V || range.step !== VOLT_OFFSET_STEP_V || range.min !== VOLT_OFFSET_MIN_V) {
+      if (range.max > VOLT_OFFSET_MAX_V || range.step !== VOLT_OFFSET_STEP_V || range.min !== documentedMin) {
         return {
           ...range,
           max: Math.min(range.max, VOLT_OFFSET_MAX_V),
           step: VOLT_OFFSET_STEP_V,
-          min: VOLT_OFFSET_MIN_V,
+          min: documentedMin,
         };
       }
       return range; // already legal - the pass-through identity pins stay green
     }
-    if (deviceId === undefined || deviceId === null) {
+    if (deviceId === null) {
       // Legacy M15 (no caps key / an old payload without pciDeviceId): retain
-      // the positive ceiling/step pin while retaining the -200 mV floor used
-      // by the legacy Alchemist voltage-offset path.
-      if (range.max !== VOLT_OFFSET_MAX_V || range.step !== VOLT_OFFSET_STEP_V || range.min !== VOLT_OFFSET_MIN_V) {
+      // the positive ceiling/step pin. The floor is the documented default
+      // row floor for a non-A-series identity (stock -0.500; advanced -0.800),
+      // or the Alchemist -0.200 floor when the device name identifies an
+      // A-series card.
+      if (range.max !== VOLT_OFFSET_MAX_V || range.step !== VOLT_OFFSET_STEP_V || range.min !== documentedMin) {
         return {
           ...range,
           max: VOLT_OFFSET_MAX_V,
           step: VOLT_OFFSET_STEP_V,
-          min: VOLT_OFFSET_MIN_V,
+          min: documentedMin,
         };
       }
       return range;
@@ -150,8 +201,8 @@ export function clampExposedRange(range: RangeInfo | undefined, key: string, cap
     // props max (the same hazard the A770 pin fixed). The 0.234 MAX stays
     // A770-scoped (the M15 probe evidence). A step already 0.001 passes
     // through untouched (the pass-through identity pins stay green).
-    if (range.step !== VOLT_OFFSET_STEP_V || range.min !== VOLT_OFFSET_MIN_V) {
-      return { ...range, step: VOLT_OFFSET_STEP_V, min: VOLT_OFFSET_MIN_V };
+    if (range.step !== VOLT_OFFSET_STEP_V || range.min !== documentedMin) {
+      return { ...range, step: VOLT_OFFSET_STEP_V, min: documentedMin };
     }
     return range;
   }

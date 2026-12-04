@@ -83,6 +83,8 @@ interface PerControlOutcome {
   ok?: boolean;
   message?: string;
   errorCode?: string;
+  /** The write reached the driver, but no authoritative read-back confirmed it. */
+  verification?: 'readback-unavailable' | 'native-active' | 'native-preference' | 'unverified';
 }
 
 /**
@@ -106,11 +108,18 @@ export function floatingApplyOutcome(
       message: `${applied.length} controls applied`,
     };
   }
+  // 'unverified' is not a refusal: the driver accepted the write but exposes no
+  // authoritative read-back (the Alchemist extended-temperature sentinel). A
+  // retry cannot fix it, so an all-unverified batch is a warning, not an error.
+  const unverified = (key: string) => perControl[key]?.verification === 'unverified';
   const detail = failed.map((key) => {
     const per = perControl[key];
-    const reason = per?.message ?? per?.errorCode;
+    const reason = unverified(key) ? 'accepted by the driver but unverified' : per?.message ?? per?.errorCode;
     return reason ? `${labelFor(key)}: ${reason}` : labelFor(key);
   }).join('; ');
+  if (applied.length === 0 && failed.every((key) => unverified(key))) {
+    return { kind: 'warn', title: 'Changes unverified', message: detail };
+  }
   return {
     kind: applied.length === 0 ? 'error' : 'warn',
     title: `${applied.length} of ${requested.length} applied`,
