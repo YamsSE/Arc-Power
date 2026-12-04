@@ -63,7 +63,12 @@ fn now_ms() -> i64 {
 }
 
 /// Diagnostics for start/stop failures that the UI only sees as a flicker.
-/// The log is best-effort and never changes the recording outcome.
+/// The log is best-effort and never changes the recording outcome. Tests keep
+/// their own assertions and must not append to the user's production log.
+#[cfg(test)]
+fn diagnostic(_message: &str) {}
+
+#[cfg(not(test))]
 fn diagnostic(message: &str) {
     let Some(appdata) = std::env::var_os("APPDATA") else { return; };
     let directory = PathBuf::from(appdata).join("ArcPower");
@@ -651,6 +656,14 @@ impl EngineInner {
                         }
                     }
                     Self::refresh_capture(&mut core);
+                    let elapsed_ms = now_ms() - recorder.started_at;
+                    if let Some(error) = early_stop_error(
+                        elapsed_ms,
+                        message.get("code").and_then(Value::as_i64),
+                        message.get("desc").and_then(Value::as_str),
+                    ) {
+                        core.state.error = Some(error);
+                    }
                     publish = true;
                 }
             }
@@ -779,12 +792,18 @@ impl EngineInner {
         let encoder_id = resolve_encoder(settings.get("encoderId").and_then(Value::as_str).unwrap_or("automatic"), &encoders, selection.as_ref())?;
         let mut adapter_target = selection.as_ref().and_then(|value| value.target.clone());
         let mut runtime_encoder = encoder_id.clone();
+        let mut display_ownership: Option<DisplayOwnership> = None;
         if let Some(target) = adapter_target.clone() {
-            if let Some((resolved, runtime)) = resolve_encoder_target(&target, &encoder_id) {
-                adapter_target = Some(resolved);
-                if let Some(runtime) = runtime { runtime_encoder = runtime; }
-            } else {
-                return Err(EngineError::message(format!("Encoder selection '{}' does not match a concrete adapter target reported by the recording runtime.", settings.get("encoderId").and_then(Value::as_str).unwrap_or("automatic"))));
+            match resolve_encoder_target(&target, &encoder_id) {
+                Ok(resolution) => {
+                    adapter_target = Some(resolution.target);
+                    display_ownership = Some(resolution.ownership);
+                    if let Some(runtime) = resolution.runtime { runtime_encoder = runtime; }
+                }
+                Err(failure) => {
+                    return Err(EngineError::message(failure.message(
+                        settings.get("encoderId").and_then(Value::as_str).unwrap_or("automatic"))));
+                }
             }
         }
         let demoted = self.core.lock().unwrap().demoted.clone();
@@ -803,7 +822,9 @@ impl EngineInner {
         }
         let recorder_type = if mode == "replay" { RECORDER_REPLAY } else { RECORDER_VIDEO };
         let output_path = settings.get("outputPath").and_then(Value::as_str).map(str::to_owned);
-        diagnostic(&format!("start mode={mode} requested={} encoder={encoder_id} runtime={runtime_encoder} target={adapter_target:?} output={output_path:?}",
+        let display_active = display_ownership.map(DisplayOwnership::label).unwrap_or("unknown");
+        let variant = if runtime_encoder != encoder_id { "soft" } else { "texture" };
+        diagnostic(&format!("start mode={mode} requested={} encoder={encoder_id} runtime={runtime_encoder} target={adapter_target:?} displayActive={display_active} variant={variant} output={output_path:?}",
             settings.get("encoderId").and_then(Value::as_str).unwrap_or("automatic")));
         let payload = build_start_payload(&effective, output_path.as_deref().unwrap_or(""), recorder_type);
         let fields = payload.as_object().cloned().unwrap_or_default();
@@ -1615,6 +1636,33 @@ fn is_usable(encoder: &Value) -> bool {
     encoder["enumerated"].as_bool() == Some(true) && encoder["probeValid"].as_bool() == Some(true) && encoder["startSupported"].as_bool() == Some(true)
 }
 
+/// A stop within this window is treated as an engine-side failure when the
+/// event carries an error code or description. This is what the user otherwise
+/// perceives as a recording that "just flickers".
+const EARLY_STOP_GRACE_MS: i64 = 5_000;
+const EARLY_STOP_MAX_CHARS: usize = 480;
+
+fn early_stop_error(elapsed_ms: i64, code: Option<i64>, desc: Option<&str>) -> Option<String> {
+    if !(0..=EARLY_STOP_GRACE_MS).contains(&elapsed_ms) { return None; }
+    // An explicit success code means a deliberate stop; do not turn a short
+    // manual recording into an error merely because a desc is attached.
+    let error_code = code.filter(|value| *value != 0);
+    if error_code.is_none() && code.is_some() { return None; }
+    let desc: Option<String> = desc.map(str::trim).filter(|value| !value.is_empty())
+        .map(|value| value.chars().filter(|character| !character.is_control()).collect());
+    let detail = match (&desc, error_code) {
+        (Some(desc), Some(code)) => format!("{desc} (code {code})"),
+        (Some(desc), None) => desc.clone(),
+        (None, Some(code)) => format!("code {code}"),
+        (None, None) => return None,
+    };
+    let mut message = format!("Recording stopped by the engine after {elapsed_ms} ms: {detail}");
+    if message.chars().count() > EARLY_STOP_MAX_CHARS {
+        message = message.chars().take(EARLY_STOP_MAX_CHARS - 1).collect::<String>() + "…";
+    }
+    Some(message)
+}
+
 fn unsupported_encoder_error(requested: &str, encoders: &[Value]) -> EngineError {
     let available: Vec<&str> = encoders.iter().filter(|encoder| is_usable(encoder)).filter_map(|encoder| encoder["type"].as_str()).collect();
     let suffix = if available.is_empty() { " The runtime did not report a usable Intel QSV encoder.".to_owned() } else { format!(" Usable encoders: {}.", available.join(", ")) };
@@ -1655,29 +1703,131 @@ fn resolve_encoder(requested: &str, encoders: &[Value], selection: Option<&Encod
     Ok(mapped.to_owned())
 }
 
-fn resolve_encoder_target(target: &Value, encoder: &str) -> Option<(Value, Option<String>)> {
-    let devices = super::gpu_devices::list_devices_merged();
-    let devices = devices.as_array()?;
-    let wanted_key = target.get("deviceKey").and_then(Value::as_str);
-    let wanted_bdf = target.get("bdf").and_then(bdf_text);
-    let wanted_luid = target.get("luid").and_then(|value| contract::normalize_dxgi_luid(Some(value)));
+/// Display ownership of the adapter that will back the QSV encoder.
+///
+/// The merged GPU inventory does not reliably carry `displayActive` (IGCL rows
+/// omit it and OS-only rows set null), so ownership is derived from the active
+/// display LUID set instead. `Unknown` keeps the conservative texture encoder
+/// whenever the query is unavailable, empty or cannot be tied to a LUID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisplayOwnership { Active, Inactive, Unknown }
+
+impl DisplayOwnership {
+    fn label(self) -> &'static str {
+        match self { Self::Active => "true", Self::Inactive => "false", Self::Unknown => "unknown" }
+    }
+}
+
+/// The stable adapter identity that was searched in the inventory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TargetProbe { device_key: Option<String>, bdf: Option<String>, luid: Option<String> }
+
+impl TargetProbe {
+    fn from_target(target: &Value) -> Self {
+        Self {
+            device_key: target.get("deviceKey").and_then(Value::as_str).map(str::to_owned),
+            bdf: target.get("bdf").and_then(bdf_text),
+            luid: target.get("luid").and_then(|value| contract::normalize_dxgi_luid(Some(value))),
+        }
+    }
+    fn describe(&self) -> String {
+        let field = |value: &Option<String>| value.clone().unwrap_or_else(|| "<none>".into());
+        format!("deviceKey={} bdf={} luid={}", field(&self.device_key), field(&self.bdf), field(&self.luid))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct EncoderTargetResolution {
+    target: Value,
+    /// The cross-adapter runtime id, only present when it differs from the
+    /// canonical encoder id (i.e. the soft/non-display variant was selected).
+    runtime: Option<String>,
+    ownership: DisplayOwnership,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum EncoderTargetFailure {
+    NoMatch { searched: TargetProbe },
+    Ambiguous { matches: usize, searched: TargetProbe },
+}
+
+impl EncoderTargetFailure {
+    fn diagnostic(&self, encoder: &str) -> String {
+        match self {
+            Self::NoMatch { searched } =>
+                format!("target-resolution no-match encoder={encoder} matches=0 searched {}", searched.describe()),
+            Self::Ambiguous { matches, searched } =>
+                format!("target-resolution ambiguous encoder={encoder} matches={matches} searched {}", searched.describe()),
+        }
+    }
+    fn message(&self, requested: &str) -> String {
+        match self {
+            Self::NoMatch { searched } => format!(
+                "Encoder selection '{requested}' did not match any adapter in the recording runtime inventory ({}).",
+                searched.describe()),
+            Self::Ambiguous { matches, searched } => format!(
+                "Encoder selection '{requested}' matched {matches} adapters in the recording runtime inventory; the physical identity is ambiguous ({}).",
+                searched.describe()),
+        }
+    }
+}
+
+fn display_ownership(device: &Value, active_luids: Option<&HashSet<String>>) -> DisplayOwnership {
+    // An empty set means the query produced no active path, which is
+    // indistinguishable from a failed/ambiguous probe: stay conservative.
+    let Some(active) = active_luids.filter(|luids| !luids.is_empty()) else { return DisplayOwnership::Unknown };
+    let Some(luid) = device_luid(device) else { return DisplayOwnership::Unknown };
+    // `display_active_luids` formats lowercase; `normalize_dxgi_luid` uppercases.
+    if active.contains(&luid.to_ascii_lowercase()) { DisplayOwnership::Active } else { DisplayOwnership::Inactive }
+}
+
+/// Pure, injectable target resolution: inventory rows and the active display
+/// LUID set go in; the concrete target and QSV variant come out. Keeping this
+/// free of GPU/IGCL/display calls is what makes the routing testable.
+fn resolve_encoder_target_from(
+    devices: &[Value],
+    target: &Value,
+    encoder: &str,
+    active_luids: Option<&HashSet<String>>,
+) -> Result<EncoderTargetResolution, EncoderTargetFailure> {
+    let probe = TargetProbe::from_target(target);
+    let wanted_key = probe.device_key.as_deref();
+    let wanted_bdf = probe.bdf.as_deref();
+    let wanted_luid = probe.luid.as_deref();
     let matches: Vec<&Value> = devices.iter().filter(|device| {
         let key_match = wanted_key.is_some() && device.get("deviceKey").and_then(Value::as_str) == wanted_key;
-        let bdf_match = wanted_bdf.is_some() && device.get("bdf").and_then(bdf_text) == wanted_bdf;
-        let luid_match = wanted_luid.is_some() && device_luid(device) == wanted_luid;
+        let bdf_match = wanted_bdf.is_some() && device.get("bdf").and_then(bdf_text).as_deref() == wanted_bdf;
+        let luid_match = wanted_luid.is_some() && device_luid(device).as_deref() == wanted_luid;
         key_match || bdf_match || luid_match
     }).collect();
-    if matches.len() != 1 { return None; }
+    if matches.is_empty() { return Err(EncoderTargetFailure::NoMatch { searched: probe }); }
+    if matches.len() > 1 { return Err(EncoderTargetFailure::Ambiguous { matches: matches.len(), searched: probe }); }
     let device = matches[0];
-    let display_active = device.get("displayActive").and_then(Value::as_bool).unwrap_or(true);
+    let ownership = display_ownership(device, active_luids);
+    let display_active = ownership != DisplayOwnership::Inactive;
     let runtime = contract::recording_runtime_encoder_id_for_target(&json!(encoder), Some(&json!(display_active)));
     let luid = device_luid(device);
     let mut resolved = Map::new();
     if let Some(key) = device.get("deviceKey").and_then(Value::as_str) { resolved.insert("deviceKey".into(), json!(key)); }
     if let Some(bdf) = device.get("bdf").filter(|value| !value.is_null()) { resolved.insert("bdf".into(), bdf.clone()); }
     if let Some(luid) = luid { resolved.insert("luid".into(), json!(luid)); }
-    if resolved.is_empty() { return None; }
-    Some((Value::Object(resolved), runtime.as_str().filter(|value| *value != encoder).map(str::to_owned)))
+    if resolved.is_empty() { return Err(EncoderTargetFailure::NoMatch { searched: probe }); }
+    Ok(EncoderTargetResolution {
+        target: Value::Object(resolved),
+        runtime: runtime.as_str().filter(|value| *value != encoder).map(str::to_owned),
+        ownership,
+    })
+}
+
+fn resolve_encoder_target(target: &Value, encoder: &str) -> Result<EncoderTargetResolution, EncoderTargetFailure> {
+    let devices = super::gpu_devices::list_devices_merged();
+    let rows = devices.as_array().cloned().unwrap_or_default();
+    let active_luids = super::device_selection::display_active_luids();
+    let outcome = resolve_encoder_target_from(&rows, target, encoder, active_luids.as_ref());
+    if let Err(failure) = &outcome {
+        diagnostic(&failure.diagnostic(encoder));
+    }
+    outcome
 }
 
 fn bdf_text(value: &Value) -> Option<String> {
@@ -1864,6 +2014,126 @@ mod tests {
         assert_eq!(json_u64(&json!(42.0)), Some(42));
         assert_eq!(json_u64(&json!(42)), Some(42));
         assert_eq!(json_u64(&json!(-1.0)), None);
+    }
+
+    fn recording_inventory() -> Vec<Value> {
+        vec![
+            // The A310: IGCL rows do not populate displayActive at all.
+            json!({"deviceKey":"pci:0x8086:0x56a0@3:0.0","name":"Arc A310","bdf":{"bus":3,"device":0,"function":0},"luid":"0x00000000:0x0000a310"}),
+            // The B580 owns the display; its row happens to carry a stale bool.
+            json!({"deviceKey":"pci:0x8086:0xe20b@4:0.0","name":"Arc B580","bdf":{"bus":4,"device":0,"function":0},"luid":"0x00000000:0x0000b580","displayActive":true}),
+        ]
+    }
+
+    fn active_luids(values: &[&str]) -> HashSet<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn non_display_adapter_selects_the_soft_cross_adapter_encoder() {
+        let devices = recording_inventory();
+        let active = active_luids(&["0x00000000:0x0000b580"]);
+        let target = json!({"luid":"0x00000000:0x0000a310"});
+        let resolution = resolve_encoder_target_from(&devices, &target, "obs_qsv11_av1", Some(&active)).unwrap();
+        assert_eq!(resolution.ownership, DisplayOwnership::Inactive);
+        assert_eq!(resolution.ownership.label(), "false");
+        assert_eq!(resolution.runtime.as_deref(), Some("obs_qsv11_av1_soft"));
+        assert_eq!(resolution.target["luid"], "0x00000000:0x0000A310");
+    }
+
+    #[test]
+    fn display_owning_adapter_keeps_the_texture_encoder() {
+        let devices = recording_inventory();
+        let active = active_luids(&["0x00000000:0x0000a310", "0x00000000:0x0000b580"]);
+        let target = json!({"deviceKey":"pci:0x8086:0x56a0@3:0.0"});
+        let resolution = resolve_encoder_target_from(&devices, &target, "obs_qsv11_av1", Some(&active)).unwrap();
+        assert_eq!(resolution.ownership, DisplayOwnership::Active);
+        assert_eq!(resolution.ownership.label(), "true");
+        assert_eq!(resolution.runtime, None);
+    }
+
+    #[test]
+    fn unavailable_display_lookup_preserves_the_texture_encoder() {
+        let devices = recording_inventory();
+        let target = json!({"luid":"0x00000000:0x0000a310"});
+        for active in [None, Some(active_luids(&[]))] {
+            let resolution = resolve_encoder_target_from(&devices, &target, "obs_qsv11_hevc", active.as_ref()).unwrap();
+            assert_eq!(resolution.ownership, DisplayOwnership::Unknown);
+            assert_eq!(resolution.ownership.label(), "unknown");
+            assert_eq!(resolution.runtime, None);
+        }
+    }
+
+    #[test]
+    fn target_with_no_inventory_match_fails_with_the_searched_identity() {
+        let devices = recording_inventory();
+        let target = json!({"deviceKey":"pci:0x8086:0xffff@9:0.0","luid":"0x00000000:0x0000c999"});
+        let failure = resolve_encoder_target_from(&devices, &target, "obs_qsv11_v2", None).unwrap_err();
+        assert_eq!(failure, EncoderTargetFailure::NoMatch { searched: TargetProbe {
+            device_key: Some("pci:0x8086:0xffff@9:0.0".into()),
+            bdf: None,
+            luid: Some("0x00000000:0x0000C999".into()),
+        }});
+        let diagnostic = failure.diagnostic("obs_qsv11_v2");
+        assert!(diagnostic.contains("no-match"), "{diagnostic}");
+        assert!(diagnostic.contains("matches=0"), "{diagnostic}");
+        assert!(diagnostic.contains("deviceKey=pci:0x8086:0xffff@9:0.0"), "{diagnostic}");
+        assert!(diagnostic.contains("luid=0x00000000:0x0000C999"), "{diagnostic}");
+        assert!(failure.message("auto").contains("did not match any adapter"));
+    }
+
+    #[test]
+    fn ambiguous_target_match_fails_with_the_match_count() {
+        let devices = vec![
+            json!({"deviceKey":"pci:0x8086:0x56a0@3:0.0","bdf":{"bus":3,"device":0,"function":0},"luid":"0x00000000:0x0000a310"}),
+            json!({"deviceKey":"pci:0x8086:0x56a0@3:0.0","bdf":{"bus":5,"device":0,"function":0},"luid":"0x00000000:0x0000a311"}),
+        ];
+        let target = json!({"deviceKey":"pci:0x8086:0x56a0@3:0.0"});
+        let failure = resolve_encoder_target_from(&devices, &target, "obs_qsv11_av1", None).unwrap_err();
+        assert!(matches!(failure, EncoderTargetFailure::Ambiguous { matches: 2, .. }), "{failure:?}");
+        let diagnostic = failure.diagnostic("obs_qsv11_av1");
+        assert!(diagnostic.contains("ambiguous"), "{diagnostic}");
+        assert!(diagnostic.contains("matches=2"), "{diagnostic}");
+        assert!(failure.message("auto").contains("matched 2 adapters"));
+    }
+
+    #[test]
+    fn early_stop_message_is_bounded_and_requires_a_failure_signal() {
+        assert!(early_stop_error(6_000, Some(-8), Some("boom")).is_none());
+        assert!(early_stop_error(1_000, Some(0), Some("stopped")).is_none());
+        assert!(early_stop_error(1_000, None, None).is_none());
+        let message = early_stop_error(1_200, Some(-8), Some("encoder failed")).unwrap();
+        assert!(message.contains("after 1200 ms"), "{message}");
+        assert!(message.contains("encoder failed (code -8)"), "{message}");
+        let long = "x".repeat(2_000);
+        assert!(early_stop_error(1_000, None, Some(&long)).unwrap().chars().count() <= EARLY_STOP_MAX_CHARS);
+    }
+
+    #[test]
+    fn early_stop_sets_one_error_and_a_later_stop_does_not_repeat_it() {
+        let emissions: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = emissions.clone();
+        let engine = RecordingEngine::new(Box::new(move |state| sink.lock().unwrap().push(state)), Box::new(|_| {}));
+        {
+            let mut core = engine.inner.core.lock().unwrap();
+            core.active.insert("video".into(), Recorder {
+                identifier: 7, recorder_type: RECORDER_VIDEO, mode: "video".into(), ready: true,
+                session_id: "video:7".into(), started_at: now_ms() - 1_200, output_path: None,
+                settings: json!({}), cancel_requested: false, stop_in_flight: false, started_after_cancel: false,
+            });
+            EngineInner::refresh_capture(&mut core);
+        }
+        assert_eq!(engine.snapshot()["running"], true);
+        engine.inner.handle_message(json!({"event":EVENT_RECORDING_STOPPED,"identifier":7,"code":-8,"desc":"encoder failed"}));
+        let state = engine.snapshot();
+        assert_eq!(state["running"], false);
+        let error = state["error"].as_str().expect("early stop must explain itself").to_owned();
+        assert!(error.contains("Recording stopped by the engine after"), "{error}");
+        assert!(error.contains("encoder failed (code -8)"), "{error}");
+        assert_eq!(error.matches("Recording stopped by the engine").count(), 1);
+        // A second STOPPED event has no recorder to reconcile and must not rewrite the error.
+        engine.inner.handle_message(json!({"event":EVENT_RECORDING_STOPPED,"identifier":7,"code":-8,"desc":"second stop"}));
+        assert_eq!(engine.snapshot()["error"].as_str(), Some(error.as_str()));
     }
 
     #[test]
