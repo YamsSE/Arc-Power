@@ -192,11 +192,147 @@ fn parse_address(value: Option<&Value>) -> Option<u64> {
     }
 }
 
+/// A functioning Resizable BAR maps the card's VRAM into one PCI memory BAR.
+/// A legacy (non-resizable) BAR tops out at 256 MiB, while every shipping
+/// ReBAR-capable part (8/12/16 GiB) exposes a multi-GiB window, so 2 GiB
+/// separates the two with a wide margin. A fixed threshold is used instead of
+/// `VRAM / 2` because the VRAM Windows reports is routinely wrong (AdapterRAM
+/// is 32-bit and saturates, the registry value can be missing), and a wrong
+/// VRAM must never move the line under a real ReBAR window.
+const REBAR_LARGE_BAR_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// The legacy (non-resizable) BAR ceiling, used as the WMI plausibility floor.
+///
+/// WMI's fallback joins two CIM classes by string identity. A live B580 with
+/// ReBAR genuinely on reported `20971520` (20 MiB) while ConfigMgr reported
+/// the real 16 GiB window, so a joined range below 256 MiB is far more likely
+/// a legacy subrange or a mis-join than a real window. Such a value is treated
+/// as *no observation at all*, never as a small-BAR sighting.
+const REBAR_WMI_IMPLAUSIBLE_BAR_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RebarSource { ConfigManager, Wmi, D3d12, Driver }
+
+impl RebarSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ConfigManager => "configmgr",
+            Self::Wmi => "wmi",
+            Self::D3d12 => "d3d12",
+            Self::Driver => "igcl",
+        }
+    }
+}
+
+/// Every BAR observation the caller managed to make for one exact adapter.
+/// `None` means "not observed"; it never means "observed as zero". The WMI
+/// value is the raw joined range; `resolve_rebar` applies the plausibility
+/// floor, so callers must not pre-filter it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RebarObservations {
+    config_manager_bar_bytes: Option<u64>,
+    wmi_bar_bytes: Option<u64>,
+    d3d12_positive: bool,
+    driver_enabled: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RebarDecision {
+    active: Option<bool>,
+    source: Option<RebarSource>,
+}
+
+/// Resolve the three-state verdict.
+///
+/// "on" needs one positive observation: a trustworthy multi-GiB BAR, or the
+/// D3D12 full-VRAM probe.
+///
+/// "off" needs strong agreement, because a false "off" on a working card is
+/// the worst outcome. ConfigMgr's allocated log config *is* the OS resource
+/// map, so a completed read whose largest range is small proves the large
+/// window is absent. WMI is only a string join, so a plausible small WMI range
+/// becomes "off" only when the driver independently reports supported=1,
+/// enabled=0 and the D3D12 probe did not see full VRAM. WMI small alone, an
+/// implausible WMI range, or a range the driver says is enabled, is a
+/// conflict, and a conflict stays unknown.
+///
+/// The IGCL flag is corroboration only: a `true` is positive evidence when
+/// nothing contradicts it, and a `false` is never proof of off on its own.
+fn resolve_rebar(observations: RebarObservations) -> RebarDecision {
+    let config_manager = observations.config_manager_bar_bytes.filter(|bytes| *bytes > 0);
+    // Below the legacy BAR ceiling the joined range is not a BAR observation.
+    let wmi = observations.wmi_bar_bytes
+        .filter(|bytes| *bytes >= REBAR_WMI_IMPLAUSIBLE_BAR_BYTES);
+
+    let mut largest: Option<(RebarSource, u64)> = None;
+    for (source, bytes) in [
+        (RebarSource::ConfigManager, config_manager),
+        (RebarSource::Wmi, wmi),
+    ] {
+        let Some(bytes) = bytes.filter(|bytes| *bytes >= REBAR_LARGE_BAR_THRESHOLD_BYTES) else {
+            continue;
+        };
+        if largest.map_or(true, |(_, best)| bytes > best) { largest = Some((source, bytes)); }
+    }
+    if let Some((source, _)) = largest {
+        return RebarDecision { active: Some(true), source: Some(source) };
+    }
+    // DirectX's CPU-visible full VRAM is positive-only evidence: it cannot
+    // explain a small assigned BAR, and it outranks the driver flag.
+    if observations.d3d12_positive {
+        return RebarDecision { active: Some(true), source: Some(RebarSource::D3d12) };
+    }
+    if config_manager.is_some_and(|bytes| bytes < REBAR_LARGE_BAR_THRESHOLD_BYTES) {
+        return RebarDecision { active: Some(false), source: Some(RebarSource::ConfigManager) };
+    }
+    if wmi.is_some_and(|bytes| bytes < REBAR_LARGE_BAR_THRESHOLD_BYTES) {
+        return if observations.driver_enabled == Some(false) {
+            RebarDecision { active: Some(false), source: Some(RebarSource::Wmi) }
+        } else {
+            // WMI alone must never say "off", and a driver that reports
+            // enabled (or cannot be read) disagrees with the weak range.
+            RebarDecision { active: None, source: None }
+        };
+    }
+    if observations.driver_enabled == Some(true) {
+        return RebarDecision { active: Some(true), source: Some(RebarSource::Driver) };
+    }
+    RebarDecision { active: None, source: None }
+}
+
+/// An integrated GPU has no dedicated ReBAR aperture (it renders from system
+/// memory), so a small assigned memory range there is not evidence of "off".
+/// Keep it unknown unless something positive was observed.
+fn integrated_bar_caveat(integrated: bool, decision: RebarDecision) -> RebarDecision {
+    if integrated && decision.active == Some(false) {
+        RebarDecision { active: None, source: None }
+    } else {
+        decision
+    }
+}
+
+/// The largest BAR the caller should believe: implausible WMI joins are
+/// excluded, exactly like the verdict. The raw WMI value still reaches the
+/// diagnostic line through `AdapterBarEvidence::wmi`.
+fn observed_bar_bytes(observations: RebarObservations) -> Option<u64> {
+    observations.config_manager_bar_bytes.filter(|bytes| *bytes > 0)
+        .into_iter()
+        .chain(observations.wmi_bar_bytes.filter(|bytes| *bytes >= REBAR_WMI_IMPLAUSIBLE_BAR_BYTES))
+        .max()
+}
+
+/// A duplicated or empty PNP identity cannot be attributed to one physical
+/// adapter, so its BAR must stay unknown instead of borrowing a neighbour's.
+fn may_read_bar_evidence(pnp: &str, duplicate_identity: bool) -> bool {
+    !duplicate_identity && !pnp.trim().is_empty()
+}
+
 /// Match Electron's exact CIM association fallback: resolve an allocation to
 /// one Win32_VideoController (or PnPEntity) by its full identity, then join
-/// that allocation's memory-address range. A large range is positive proof;
-/// missing or small ranges remain unknown.
-fn rebar_from_wmi(snapshot: &Value, pnp_device_id: &str) -> Option<bool> {
+/// that allocation's memory-address range. The largest joined range is
+/// returned; an absent, duplicated, or unjoined identity returns `None`
+/// (unknown) rather than another adapter's size.
+fn wmi_max_bar_bytes(snapshot: &Value, pnp_device_id: &str) -> Option<u64> {
     let controllers = snapshot.get("controllers")?.as_array()?;
     let mut matching_controllers = controllers.iter().filter(|controller| {
         text_eq_ci(controller.get("PNPDeviceID").and_then(Value::as_str), pnp_device_id)
@@ -232,7 +368,120 @@ fn rebar_from_wmi(snapshot: &Value, pnp_device_id: &str) -> Option<bool> {
         max_bytes = max_bytes.max(size);
     }
 
-    (max_bytes >= 1024 * 1024 * 1024).then_some(true)
+    (max_bytes > 0).then_some(max_bytes)
+}
+
+/// `MEM_DES` and `MEM_LARGE_DES` from cfgmgr32.h share one 32-byte header:
+/// Count, Type (range record size), allocation base/end, flags, reserved.
+/// ConfigMgr returns this header from `CM_Get_Res_Des_Data` for a memory
+/// resource descriptor; the allocated range is already resolved there, so the
+/// walker never reconstructs BAR syntax from the range list.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AllocatedMemoryHeader {
+    count: u32,
+    _range_size: u32,
+    base: u64,
+    end: u64,
+    _flags: u32,
+    _reserved: u32,
+}
+const ALLOCATED_MEMORY_HEADER_BYTES: usize = 32;
+const _: () = assert!(std::mem::size_of::<AllocatedMemoryHeader>() == ALLOCATED_MEMORY_HEADER_BYTES);
+
+impl AllocatedMemoryHeader {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < ALLOCATED_MEMORY_HEADER_BYTES { return None; }
+        // CM_Get_Res_Des_Data fills a byte buffer; the header is not aligned
+        // by contract, so read it unaligned.
+        let header = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<Self>()) };
+        (header.count <= 64 && header.base > 0 && header.end >= header.base).then_some(header)
+    }
+
+    fn range_bytes(self) -> Option<u64> {
+        self.end.checked_sub(self.base)?.checked_add(1)
+    }
+}
+
+/// The largest allocated memory range assigned to this exact device instance.
+///
+/// ConfigMgr's allocated log config is the OS resource map itself, available
+/// unelevated, and needs no child process. It is the primary BAR source; WMI
+/// is only the fallback when the device node or its log config cannot be
+/// opened.
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))] // test builds never reach a live CM probe
+fn config_manager_max_bar_bytes(instance_id: &str) -> Option<u64> {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_Free_Log_Conf_Handle, CM_Free_Res_Des_Handle, CM_Get_First_Log_Conf,
+        CM_Get_Next_Res_Des, CM_Get_Res_Des_Data, CM_Get_Res_Des_Data_Size,
+        CM_Locate_DevNodeW, ALLOC_LOG_CONF, CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS,
+        ResType_All, ResType_Mem, ResType_MemLarge,
+    };
+
+    const MAX_DESCRIPTORS: usize = 64;
+    let instance_id: Vec<u16> = instance_id.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut devinst = 0u32;
+    if unsafe { CM_Locate_DevNodeW(&mut devinst, instance_id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) } != CR_SUCCESS {
+        return None;
+    }
+    let mut log_conf = 0usize;
+    if unsafe { CM_Get_First_Log_Conf(&mut log_conf, devinst, ALLOC_LOG_CONF) } != CR_SUCCESS {
+        return None;
+    }
+    let mut max_bytes = 0u64;
+    let mut descriptors: Vec<usize> = Vec::new();
+    let mut previous = log_conf;
+    for _ in 0..MAX_DESCRIPTORS {
+        let mut descriptor = 0usize;
+        let mut resource_id = ResType_All;
+        let status = unsafe {
+            CM_Get_Next_Res_Des(&mut descriptor, previous, ResType_All, &mut resource_id, 0)
+        };
+        if status != CR_SUCCESS || descriptor == 0 { break; }
+        descriptors.push(descriptor);
+        previous = descriptor;
+        if resource_id != ResType_Mem && resource_id != ResType_MemLarge { continue; }
+        let mut size = 0u32;
+        if unsafe { CM_Get_Res_Des_Data_Size(&mut size, descriptor, 0) } != CR_SUCCESS
+            || size < ALLOCATED_MEMORY_HEADER_BYTES as u32 || size > 4096 { continue; }
+        let mut buffer = vec![0u8; size as usize];
+        if unsafe { CM_Get_Res_Des_Data(descriptor, buffer.as_mut_ptr().cast(), size, 0) } != CR_SUCCESS {
+            continue;
+        }
+        if let Some(bytes) = AllocatedMemoryHeader::decode(&buffer)
+            .and_then(AllocatedMemoryHeader::range_bytes)
+        {
+            max_bytes = max_bytes.max(bytes);
+        }
+    }
+    for descriptor in descriptors { unsafe { CM_Free_Res_Des_Handle(descriptor); } }
+    unsafe { CM_Free_Log_Conf_Handle(log_conf); }
+    (max_bytes > 0).then_some(max_bytes)
+}
+
+#[cfg(not(windows))]
+fn config_manager_max_bar_bytes(_instance_id: &str) -> Option<u64> { None }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AdapterBarEvidence {
+    config_manager: Option<u64>,
+    wmi: Option<u64>,
+}
+
+fn adapter_bar_evidence(pnp: &str, duplicate_identity: bool, wmi: Option<&Value>) -> AdapterBarEvidence {
+    if !may_read_bar_evidence(pnp, duplicate_identity) {
+        return AdapterBarEvidence::default();
+    }
+    AdapterBarEvidence {
+        // Tests must never reach a live ConfigMgr/sysinfo probe; the pure
+        // readers above are exercised instead.
+        #[cfg(not(test))]
+        config_manager: config_manager_max_bar_bytes(pnp),
+        #[cfg(test)]
+        config_manager: None,
+        wmi: wmi.and_then(|value| wmi_max_bar_bytes(value, pnp)),
+    }
 }
 
 fn parse_hex_id(value: Option<&Value>) -> Option<u16> {
@@ -509,6 +758,11 @@ fn baseboard(wmi: Option<&Value>) -> Value {
 fn video_controllers(wmi: Option<&Value>, store: Option<&NativeStore>) -> Value {
     let rows = gpu_devices::list_devices_merged().as_array().cloned().unwrap_or_default();
     let adapters = os_gpu_inventory::enumerate();
+    // Duplicate PNP identities cannot be attributed to one physical adapter.
+    let mut pnp_counts: HashMap<String, usize> = HashMap::new();
+    for adapter in &adapters {
+        *pnp_counts.entry(adapter.pnp.to_ascii_uppercase()).or_default() += 1;
+    }
     #[cfg(not(test))]
     if store.is_some() { start_d3d12_evidence(&rows); }
     let mut d3d12_target_counts: HashMap<String, usize> = HashMap::new();
@@ -536,42 +790,83 @@ fn video_controllers(wmi: Option<&Value>, store: Option<&NativeStore>) -> Value 
             same_pci && location_matches
         }).collect();
         let row = (matching_rows.len() == 1).then(|| matching_rows[0]);
-        // The driver's own ctlPciGetProperties verdict is primary; WMI BAR
-        // rows are only a fallback for drivers that do not export it.
-        let driver_rebar = store.and_then(|native_store| {
-            row.and_then(|row| row["deviceKey"].as_str())
-                .and_then(|key| super::graphics::rebar_enabled(native_store, Some(key)))
-        });
-        // The OS fallback resolves allocation associations by exact PNP and
-        // controller identity, matching Electron's per-controller join.
-        let wmi_rebar = wmi.and_then(|value| rebar_from_wmi(value, &adapter.pnp));
-        // Electron's bounded D3D12 helper provides positive evidence only and
-        // intentionally overrides a disabled IGCL report. Keep the same
-        // exact BDF/PCI identity and unique-row requirement here.
+        let duplicate_pnp = pnp_counts.get(&adapter.pnp.to_ascii_uppercase()).copied() != Some(1);
+        // The OS-assigned BAR is the physical fact and the primary source.
+        // ConfigMgr is authoritative; WMI is the hardened fallback for hosts
+        // whose device node/log config cannot be opened. Neither depends on
+        // the IGCL device-row join, so a missing/mismatched SetupAPI BDF can
+        // no longer erase a real large-BAR assignment.
+        let bar = adapter_bar_evidence(&adapter.pnp, duplicate_pnp, wmi);
+        // The driver flag is corroboration only. Keep its raw response for
+        // the diagnostic log; it is never allowed to produce "off" alone.
+        // An ambiguous adapter identity suppresses it entirely: a duplicated
+        // PNP row must not borrow this row's driver verdict either.
+        let driver = if !may_read_bar_evidence(&adapter.pnp, duplicate_pnp) {
+            super::graphics::RebarDriverEvidence::unavailable("ambiguous-adapter-identity")
+        } else {
+            match store {
+                Some(native_store) => match row.and_then(|row| row["deviceKey"].as_str()) {
+                    Some(key) => super::graphics::rebar_driver_evidence(native_store, Some(key)),
+                    None => super::graphics::RebarDriverEvidence::unavailable("no-unique-device-row"),
+                },
+                None => super::graphics::RebarDriverEvidence::unavailable("driver-store-unavailable"),
+            }
+        };
+        // Electron's bounded D3D12 helper provides positive evidence only.
+        // Keep the same exact BDF/PCI identity and unique-row requirement.
         let d3d12_target = d3d12_target_for_os_adapter(&adapter);
-        let d3d12_rebar = d3d12_target.as_ref().is_some_and(|target| {
-            d3d12_target_counts.get(&target.key()) == Some(&1) && d3d12_is_positive(target)
-        });
-        let rebar = if d3d12_rebar { Some(true) } else { driver_rebar.or(wmi_rebar) };
-        let rebar_source = if d3d12_rebar { Some("d3d12") }
-            else if driver_rebar.is_some() { Some("igcl") }
-            else if wmi_rebar.is_some() { Some("wmi") } else { None };
-        let driver = row.and_then(|value| value["driverVersion"].as_str()).map(str::to_owned);
+        let d3d12_rebar = may_read_bar_evidence(&adapter.pnp, duplicate_pnp)
+            && d3d12_target.as_ref().is_some_and(|target| {
+                d3d12_target_counts.get(&target.key()) == Some(&1) && d3d12_is_positive(target)
+            });
+        let observations = RebarObservations {
+            config_manager_bar_bytes: bar.config_manager,
+            wmi_bar_bytes: bar.wmi,
+            d3d12_positive: d3d12_rebar,
+            driver_enabled: driver.verdict,
+        };
+        let decision = integrated_bar_caveat(adapter.integrated, resolve_rebar(observations));
+        let max_bar_bytes = observed_bar_bytes(observations);
+        // One line per adapter: the chosen source, the largest observed BAR,
+        // and the driver's raw answer are everything a field report needs.
+        #[cfg(not(test))]
+        super::graphics::log_rebar_diagnostic(&format!(
+            "adapter={:?} pnp={} verdict={} source={} largestBarBytes={} configManagerBarBytes={:?} wmiBarBytes={:?} driver={} d3d12={}",
+            adapter.name,
+            adapter.pnp,
+            match decision.active { Some(true) => "on", Some(false) => "off", None => "unknown" },
+            decision.source.map(RebarSource::as_str).unwrap_or("none"),
+            max_bar_bytes.map_or_else(|| "none".to_owned(), |bytes| bytes.to_string()),
+            bar.config_manager,
+            bar.wmi,
+            driver.detail,
+            if d3d12_rebar { "positive" } else { "none" },
+        ));
+        let driver_version = row.and_then(|value| value["driverVersion"].as_str()).map(str::to_owned);
         let vram = adapter.vram_bytes
             .or_else(|| row.and_then(|value| value["vramBytes"].as_u64()));
         json!({
             "name": adapter.name,
             "vramBytes": vram,
             "pnpDeviceId": adapter.pnp,
-            "driverVersion": driver,
+            "driverVersion": driver_version,
             "displayActive": active_names.iter().any(|name| name == &adapter.name),
             "locationInfo": adapter.bdf.map(|(bus, device, function)| {
                 format!("PCI bus {bus}, device {device}, function {function}")
             }),
-            // A large WMI memory range proves ReBAR; otherwise stay honest.
-            "rebarActive": rebar.map(Value::Bool).unwrap_or(Value::Null),
-            // Diagnostic only: which source produced the verdict on this host.
-            "rebarSource": rebar_source,
+            // On = a large assigned BAR (or full-VRAM D3D12 evidence);
+            // Off = ConfigMgr read a small range, or a plausible small WMI
+            // range plus the driver's explicit supported-but-disabled answer;
+            // null = nothing usable was read, the identity was ambiguous, or
+            // the observations conflict (a small WMI range alone is never
+            // "off").
+            "rebarActive": decision.active.map(Value::Bool).unwrap_or(Value::Null),
+            // Diagnostic only: which source produced this verdict.
+            "rebarSource": decision.source.map(RebarSource::as_str),
+            // Diagnostic only: the largest assigned BAR and the driver's raw
+            // ctlPciGetProperties answer, for a one-line field report.
+            "rebarBarBytes": max_bar_bytes,
+            "rebarDriver": driver.detail,
         })
     }).collect();
     json!(controllers)
@@ -648,6 +943,9 @@ fn logical_processors() -> Option<u64> { None }
 mod tests {
     use super::*;
 
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
     #[test]
     fn native_sysinfo_always_has_the_full_envelope() {
         let value = collect(None);
@@ -656,5 +954,276 @@ mod tests {
         }
         assert!(value["ram"]["totalBytes"].is_number());
         assert!(value["videoControllers"].is_array());
+    }
+
+    fn decision(config_manager: Option<u64>, wmi: Option<u64>, d3d12: bool, driver: Option<bool>) -> RebarDecision {
+        resolve_rebar(RebarObservations {
+            config_manager_bar_bytes: config_manager,
+            wmi_bar_bytes: wmi,
+            d3d12_positive: d3d12,
+            driver_enabled: driver,
+        })
+    }
+
+    #[test]
+    fn a_large_assigned_bar_outranks_a_disabled_driver_flag() {
+        // The false-negative field bug: driver Some(false) used to short-circuit
+        // the fallbacks even though the OS had assigned the large window.
+        assert_eq!(
+            decision(Some(16 * GIB), None, false, Some(false)),
+            RebarDecision { active: Some(true), source: Some(RebarSource::ConfigManager) },
+        );
+        assert_eq!(
+            decision(None, Some(8 * GIB), false, Some(false)),
+            RebarDecision { active: Some(true), source: Some(RebarSource::Wmi) },
+        );
+    }
+
+    #[test]
+    fn a_small_config_manager_bar_is_off_even_when_the_driver_claims_on() {
+        // ConfigMgr's allocated log config is the OS resource map itself, so
+        // its small read is the physical fact; the driver flag can be a stale
+        // capability/state claim and is unpopulated on many drivers.
+        assert_eq!(
+            decision(Some(256 * MIB), None, false, Some(true)),
+            RebarDecision { active: Some(false), source: Some(RebarSource::ConfigManager) },
+        );
+    }
+
+    #[test]
+    fn a_small_wmi_bar_needs_the_driver_to_report_supported_but_disabled() {
+        // WMI is a string join, so a plausible small range is corroboration,
+        // not proof on its own.
+        assert_eq!(
+            decision(None, Some(256 * MIB), false, Some(false)),
+            RebarDecision { active: Some(false), source: Some(RebarSource::Wmi) },
+        );
+        // A driver that says enabled contradicts the weak range.
+        assert_eq!(decision(None, Some(256 * MIB), false, Some(true)),
+            RebarDecision { active: None, source: None });
+        // So does a driver we could not read.
+        assert_eq!(decision(None, Some(256 * MIB), false, None),
+            RebarDecision { active: None, source: None });
+        // And the D3D12 full-VRAM probe outranks the weak range.
+        assert_eq!(
+            decision(None, Some(256 * MIB), true, Some(false)),
+            RebarDecision { active: Some(true), source: Some(RebarSource::D3d12) },
+        );
+    }
+
+    #[test]
+    fn the_off_rule_truth_table() {
+        // 1. Live B580 shape: WMI 20 MiB, driver supported=1/enabled=1, and
+        //    the D3D12 probe positive -> on (never off).
+        assert_eq!(
+            decision(None, Some(20 * MIB), true, Some(true)),
+            RebarDecision { active: Some(true), source: Some(RebarSource::D3d12) },
+        );
+        // 2. Same implausible WMI join, driver unreadable, no D3D12 proof ->
+        //    unknown, not off.
+        assert_eq!(decision(None, Some(20 * MIB), false, None),
+            RebarDecision { active: None, source: None });
+        // 3. ConfigMgr read a small range and the driver reports disabled ->
+        //    off (the authoritative resource map agrees).
+        assert_eq!(
+            decision(Some(256 * MIB), None, false, Some(false)),
+            RebarDecision { active: Some(false), source: Some(RebarSource::ConfigManager) },
+        );
+        // 4. A large ConfigMgr BAR with every other signal negative -> on.
+        assert_eq!(
+            decision(Some(16 * GIB), None, false, None),
+            RebarDecision { active: Some(true), source: Some(RebarSource::ConfigManager) },
+        );
+    }
+
+    #[test]
+    fn an_implausible_wmi_range_is_no_evidence_at_all() {
+        // Live B580 with ReBAR on: ConfigMgr 16 GiB, WMI 20 MiB.
+        assert_eq!(
+            decision(None, Some(20 * MIB), false, Some(true)),
+            RebarDecision { active: Some(true), source: Some(RebarSource::Driver) },
+        );
+        // The same join failure must not turn into "off" when the driver is
+        // unreadable either.
+        assert_eq!(decision(None, Some(20 * MIB), false, None),
+            RebarDecision { active: None, source: None });
+        assert_eq!(decision(None, Some(20 * MIB), false, Some(false)),
+            RebarDecision { active: None, source: None });
+        // Even a sub-256 MiB value below the threshold is dropped, while a
+        // plausible 256 MiB range is still joined evidence.
+        assert_eq!(observed_bar_bytes(RebarObservations {
+            wmi_bar_bytes: Some(20 * MIB), ..RebarObservations::default()
+        }), None);
+        assert_eq!(observed_bar_bytes(RebarObservations {
+            wmi_bar_bytes: Some(256 * MIB), ..RebarObservations::default()
+        }), Some(256 * MIB));
+    }
+
+    #[test]
+    fn an_unreadable_bar_stays_unknown_and_never_off() {
+        assert_eq!(decision(None, None, false, None), RebarDecision { active: None, source: None });
+        assert_eq!(decision(None, None, false, Some(false)), RebarDecision { active: None, source: None });
+    }
+
+    #[test]
+    fn an_unpopulated_driver_flag_still_uses_authoritative_bar_evidence() {
+        assert_eq!(
+            decision(Some(16 * GIB), None, false, None),
+            RebarDecision { active: Some(true), source: Some(RebarSource::ConfigManager) },
+        );
+        assert_eq!(
+            decision(Some(256 * MIB), None, false, None),
+            RebarDecision { active: Some(false), source: Some(RebarSource::ConfigManager) },
+        );
+        // WMI alone is not enough for "off".
+        assert_eq!(decision(None, Some(256 * MIB), false, None),
+            RebarDecision { active: None, source: None });
+    }
+
+    #[test]
+    fn a_positive_driver_flag_is_used_only_when_no_bar_was_observed() {
+        assert_eq!(
+            decision(None, None, false, Some(true)),
+            RebarDecision { active: Some(true), source: Some(RebarSource::Driver) },
+        );
+        assert_eq!(
+            decision(Some(256 * MIB), None, false, Some(true)),
+            RebarDecision { active: Some(false), source: Some(RebarSource::ConfigManager) },
+        );
+    }
+
+    #[test]
+    fn an_integrated_gpu_small_aperture_is_unknown_not_off() {
+        let off = RebarDecision { active: Some(false), source: Some(RebarSource::ConfigManager) };
+        assert_eq!(integrated_bar_caveat(true, off), RebarDecision { active: None, source: None });
+        assert_eq!(integrated_bar_caveat(false, off), off);
+        let on = RebarDecision { active: Some(true), source: Some(RebarSource::ConfigManager) };
+        assert_eq!(integrated_bar_caveat(true, on), on);
+    }
+
+    #[test]
+    fn full_vram_evidence_is_positive_and_outranks_a_small_bar() {
+        assert_eq!(
+            decision(Some(256 * MIB), None, true, Some(false)),
+            RebarDecision { active: Some(true), source: Some(RebarSource::D3d12) },
+        );
+    }
+
+    #[test]
+    fn the_large_bar_threshold_is_two_gib_across_rebar_card_sizes() {
+        assert_eq!(REBAR_LARGE_BAR_THRESHOLD_BYTES, 2 * GIB);
+        for (bytes, expected) in [
+            (256 * MIB, false),
+            (REBAR_LARGE_BAR_THRESHOLD_BYTES - 1, false),
+            (REBAR_LARGE_BAR_THRESHOLD_BYTES, true),
+            (16 * GIB, true),
+        ] {
+            assert_eq!(
+                decision(Some(bytes), None, false, None),
+                RebarDecision { active: Some(expected), source: Some(RebarSource::ConfigManager) },
+                "largest BAR {bytes} bytes",
+            );
+        }
+        // The fixed threshold must decide an 8 GB and a 12 GB part, whose
+        // full-VRAM windows are 8 and 12 GiB.
+        for part_gib in [8_u64, 12_u64] {
+            assert_eq!(
+                decision(Some(REBAR_LARGE_BAR_THRESHOLD_BYTES - 1), None, false, None),
+                RebarDecision { active: Some(false), source: Some(RebarSource::ConfigManager) },
+                "{part_gib} GB part just under",
+            );
+            assert_eq!(
+                decision(Some(REBAR_LARGE_BAR_THRESHOLD_BYTES), None, false, None),
+                RebarDecision { active: Some(true), source: Some(RebarSource::ConfigManager) },
+                "{part_gib} GB part at threshold",
+            );
+            assert_eq!(
+                decision(Some(part_gib * GIB), None, false, None),
+                RebarDecision { active: Some(true), source: Some(RebarSource::ConfigManager) },
+                "{part_gib} GB part full window",
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_missing_adapter_identity_is_never_read() {
+        assert!(!may_read_bar_evidence("PCI\\VEN_8086&DEV_56A0", true));
+        assert!(!may_read_bar_evidence("   ", false));
+        assert!(may_read_bar_evidence("PCI\\VEN_8086&DEV_56A0", false));
+        // The largest of the two OS sources is what the diagnostic reports.
+        let observations = RebarObservations {
+            config_manager_bar_bytes: Some(8 * GIB),
+            wmi_bar_bytes: Some(12 * GIB),
+            ..RebarObservations::default()
+        };
+        assert_eq!(observed_bar_bytes(observations), Some(12 * GIB));
+    }
+
+    fn wmi_snapshot(pnp: &str, allocations: &[(String, u64)], ranges: &[(u64, u64)]) -> Value {
+        json!({
+            "controllers": [{ "DeviceID": "VideoController1", "PNPDeviceID": pnp }],
+            "allocations": allocations.iter().map(|(dependent, start)| json!({
+                "dependent": dependent,
+                "antecedent": format!("Win32_DeviceMemoryAddress (StartingAddress = {start})"),
+            })).collect::<Vec<_>>(),
+            "ranges": ranges.iter().map(|(start, end)| json!({
+                "S": start.to_string(),
+                "E": end.to_string(),
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    #[test]
+    fn wmi_returns_the_largest_joined_range_for_the_exact_identity() {
+        let pnp = "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000";
+        let snapshot = wmi_snapshot(
+            pnp,
+            &[
+                ("Win32_VideoController (DeviceID = \"VideoController1\")".to_owned(), 1048576),
+                (format!("Win32_PnPEntity (DeviceID = \"{pnp}\")"), 4294967296),
+            ],
+            &[(1048576, 1048576 + 256 * MIB - 1), (4294967296, 4294967296 + 8 * GIB - 1)],
+        );
+        assert_eq!(wmi_max_bar_bytes(&snapshot, pnp), Some(8 * GIB));
+    }
+
+    #[test]
+    fn wmi_duplicate_or_unjoined_identity_stays_unknown() {
+        let pnp = "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000";
+        let mut duplicate = wmi_snapshot(pnp, &[], &[]);
+        duplicate["controllers"].as_array_mut().unwrap().push(json!({
+            "DeviceID": "VideoController2", "PNPDeviceID": pnp,
+        }));
+        assert_eq!(wmi_max_bar_bytes(&duplicate, pnp), None);
+
+        let unjoined = wmi_snapshot(
+            pnp,
+            &[("Win32_VideoController (DeviceID = \"VideoController2\")".to_owned(), 1048576)],
+            &[(1048576, 268435455)],
+        );
+        assert_eq!(wmi_max_bar_bytes(&unjoined, pnp), None);
+
+        let empty = wmi_snapshot(pnp, &[], &[]);
+        assert_eq!(wmi_max_bar_bytes(&empty, pnp), None);
+    }
+
+    fn header(base: u64, end: u64) -> Vec<u8> {
+        let mut bytes = vec![0u8; 32];
+        bytes[0..4].copy_from_slice(&1u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&40u32.to_le_bytes());
+        bytes[8..16].copy_from_slice(&base.to_le_bytes());
+        bytes[16..24].copy_from_slice(&end.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn config_manager_memory_header_decodes_the_allocated_range() {
+        let decoded = AllocatedMemoryHeader::decode(&header(0x1_0000_0000, 0x4_FFFF_FFFF))
+            .and_then(AllocatedMemoryHeader::range_bytes);
+        assert_eq!(decoded, Some(16 * GIB));
+        // A reversed or truncated header is a read failure, not a BAR.
+        assert_eq!(AllocatedMemoryHeader::decode(&header(0x2000, 0x1000)), None);
+        assert_eq!(AllocatedMemoryHeader::decode(&header(0, 0)), None);
+        assert_eq!(AllocatedMemoryHeader::decode(&[0u8; 8]), None);
     }
 }

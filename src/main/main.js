@@ -1669,12 +1669,13 @@ async function main() {
     // query RESULT here, so the handler threw and the renderer degraded to
     // null (empty card; the mock adapter masked it in tests/ui-verify). Wrap
     // the cached result in the SAME adapter shape the mock uses.
-    // M4-D2 (ReBAR): the driver's BAR state (ctlPciGetProperties -
-    // resizable_bar_enabled) is the PRIMARY ReBAR source - the same driver
-    // state IGS + GPU-Z report (live-verified: this A770's driver reports
-    // resizable_bar_enabled=1 while the OS resource map shows no large BAR
-    // window on this Z97 platform). The OS-resource check stays as the
-    // fallback when the driver cannot report (unbound symbol / ctl error).
+    // M4-D2 (ReBAR): the OS-assigned BAR is the PRIMARY source (ConfigMgr in
+    // the native path, the exact-PNP WMI allocation join here). The driver's
+    // ctlPciGetProperties flag is corroboration only: it is unpopulated on
+    // many drivers, so a positive value is merged and it never turns an
+    // observed large BAR off. A small WMI range is never authoritative "off":
+    // it needs the driver's supported=1/enabled=0 answer, and an implausibly
+    // small join is no evidence at all.
     // The driver query runs ONCE, LAZILY at the first sysinfo:get (the
     // renderer asks after boot - the backend exists by then; no boot
     // latency added).
@@ -1815,9 +1816,10 @@ async function main() {
             result = applyDriverReBar(result, verdict, resolvedReader?.target ?? reader.target ?? target);
           }
           // Per the user's display policy, full discrete VRAM CPU access is
-          // a positive fallback and wins over a disabled driver report.
+          // direct positive evidence: it wins over a disabled driver report
+          // and over an observed small BAR (which WMI may have truncated).
           if (fullVramEvidence.get(rebarD3dTarget(target)) === true) {
-            result = applyDriverReBar(result, true, target, { requireBdf: true });
+            result = applyDriverReBar(result, true, target, { requireBdf: true, force: true });
           }
         }
         return result;
