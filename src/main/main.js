@@ -2990,6 +2990,9 @@ async function main() {
   const monitorLog = createMonitorLog({
     getDocumentsDir: () => app.getPath('documents'),
   });
+  // The writer buffers at most one flush interval of samples; quit must land
+  // them before the process exits.
+  app.on('will-quit', () => { try { monitorLog.close(); } catch { /* best effort */ } });
 
   let teardown = null;
   let maintenanceQuiesced = false;
