@@ -193,6 +193,19 @@ async function waitFor(win, expr, timeoutMs = 10000) {
 }
 
 /**
+ * Mirror of displayVersion in src/renderer/components/header.ts (the main
+ * process cannot import the TS renderer module). The version assertions below
+ * use the RUNTIME version (app.getVersion()) through this display form, so a
+ * release bump never leaves a hardcoded pin behind.
+ */
+function displayVersionText(version) {
+  const raw = version && version.length > 0 ? version : '0.0.0';
+  const beta = /^(.*?)-beta\.\d+$/i.exec(raw);
+  if (beta) return `Arc Power Ver. ${beta[1]} Beta`;
+  return `Arc Power Ver. ${raw.replace(/-[^-]*$/, '')}`;
+}
+
+/**
  * M4-D2 (§1): the close-to-tray REAL close-interception probe - a SHARED
  * final step invoked after EVERY ui-verify variant entry point (plan-review
  * M6: it covers all 11 variants, not just the default). Drives the REAL
@@ -802,9 +815,11 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   // 'Arc Power Ver. 1.0.0'. M17e (round-2 N1): the 1.0.1 bump - the pinned
   // text is EXACTLY 'Arc Power Ver. 1.0.1 Beta' - the 1.0.1-beta.1 bump;
   // the suffix logic keeps the Beta line only for -beta.x versions).
-  // The 1.3.0 release pins the titlebar version surface.
-  if (!(await waitFor(win, `(document.querySelector('#titlebar-version')?.textContent ?? '').trim() === '1.3.0'`))) {
-    fail(`header version line is '${await js(`document.querySelector('#titlebar-version')?.textContent ?? ''`)}' (expected '1.3.0')`);
+  // The version surface moved from the old #titlebar-version element to the
+  // sidebar footer; the sidebar strips the 'Arc Power Ver. ' prefix.
+  const expectedSidebarVersion = displayVersionText(app.getVersion()).replace(/^Arc Power Ver\.\s*/, '');
+  if (!(await waitFor(win, `(document.querySelector('.sidebar-app-version')?.textContent ?? '').trim() === ${JSON.stringify(expectedSidebarVersion)}`))) {
+    fail(`sidebar version line is '${await js(`document.querySelector('.sidebar-app-version')?.textContent ?? ''`)}' (expected '${expectedSidebarVersion}' - app ${app.getVersion()})`);
   }
   // B6: the page favicon points at the generated blue-AP asset.
   const favicon = await js(`document.querySelector('link[rel="icon"]')?.getAttribute('href') ?? ''`);
@@ -5254,14 +5269,12 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   }
   await js(`location.hash = '#/settings'`);
   await sleep(250);
-  // Version row (app:version via the header line's display format). M9: the
-  // 1.1.1 base bump ('Arc Power Ver. 1.1.1 Alpha'); M10a: the 1.2.0 bump;
-// M11: the 1.0 Release - no suffix (the "Alpha" scheme is gone). M17e
-// (round-2 N1): the 1.0.1 bump joins the flips; M21: the 1.0.1-beta.1 bump
-// - the Settings row is the exact 'Arc Power Ver. 1.0.1 Beta' text (the
-// The 1.3.0 release - Settings displays 'Arc Power Ver. 1.3.0'.
-if (!(await waitFor(win, `(document.querySelector('.settings-version')?.textContent ?? '').trim() === 'Arc Power Ver. 1.3.0'`))) {
-fail(`M4-D: the Settings version row is '${await js(`document.querySelector('.settings-version')?.textContent ?? ''`)}' (expected 'Arc Power Ver. 1.3.0')`);
+  // Version row: the app:version IPC (bare semver) through the renderer's
+  // display format. Compare against the RUNTIME version, never a pinned
+  // release string, so a bump cannot leave a stale expectation behind.
+  const expectedSettingsVersion = displayVersionText(app.getVersion());
+  if (!(await waitFor(win, `(document.querySelector('.settings-version')?.textContent ?? '').trim() === ${JSON.stringify(expectedSettingsVersion)}`))) {
+    fail(`M4-D: the Settings version row is '${await js(`document.querySelector('.settings-version')?.textContent ?? ''`)}' (expected '${expectedSettingsVersion}' - app ${app.getVersion()})`);
   }
   const startWithBox = `document.querySelector('.settings-checkbox[data-setting="startWithWindows"]')`;
   const startMinBox = `document.querySelector('.settings-checkbox[data-setting="startMinimized"]')`;
@@ -5309,7 +5322,7 @@ fail(`M4-D: the Settings version row is '${await js(`document.querySelector('.se
       fail('M4-D: Start minimized did not persist startMinimized=false');
     }
   }
-step('m4d-settings-roundtrips', 'Settings: Close to tray / Start minimized round trips persisted true/false via profiles-settings-save; Log to file is intentionally absent here; version row 1.3.0');
+step('m4d-settings-roundtrips', `Settings: Close to tray / Start minimized round trips persisted true/false via profiles-settings-save; Log to file is intentionally absent here; version row '${expectedSettingsVersion}'`);
   // Start with Windows round trip + the honest shared-registration state. The
   // Settings checkbox shows ON whenever the registration exists - the profile's
   // start-at-boot (ocOnBoot) can own it (F6: never a false mismatch).

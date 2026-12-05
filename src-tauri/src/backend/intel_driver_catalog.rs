@@ -65,7 +65,12 @@ const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const DOWNLOAD_FILE_NAME: &str = "gfx_win_101.exe";
 
 /// An explicit, stable desktop-Chrome User-Agent for Intel's public pages.
-pub const INTEL_FETCH_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 ArcPower/1.3.0";
+/// The product token follows the crate version so the release recorded in the
+/// binary and the value sent over the network cannot drift apart.
+pub const INTEL_FETCH_USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 ArcPower/",
+    env!("CARGO_PKG_VERSION"),
+);
 
 #[derive(Clone, Copy)]
 pub struct IntelPages {
@@ -1070,6 +1075,11 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn fetch_user_agent_tracks_the_crate_version_instead_of_a_pinned_release() {
+        assert!(INTEL_FETCH_USER_AGENT.ends_with(concat!("ArcPower/", env!("CARGO_PKG_VERSION"))));
+    }
 
     fn page(version: &str, date: &str) -> String {
         format!("<main>Intel Graphics Driver {version}. {date}</main>")

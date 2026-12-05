@@ -500,6 +500,11 @@ npx tsc --noEmit
 node --test test/auto-oc-progress.test.ts
 ```
 
+`scripts/` is git-ignored, so `run-tauri.ps1` and the other helpers used
+here are local-only and absent in a fresh clone. Without them, build from
+`src-tauri` with `cargo build`; the probe itself then needs a local copy of
+`scripts/dial-verify.mjs`.
+
 Evidence to keep with the change:
 
 - The probe's JSON report (`opened: true`, every `checks.*` truthy, `states` showing
