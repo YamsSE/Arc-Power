@@ -639,7 +639,9 @@ export interface TelemetrySample {
 }
 
 export type StabilityOutcome = 'completed' | 'passed' | 'warning' | 'no-workload' | 'unavailable' | 'cancelled' | 'aborted' | 'failed';
-export type StabilityRunState = 'running' | 'completed' | 'aborted';
+/** `unknown` is the host's explicit answer for a run id it does not track:
+ *  a stale id, never "no data" (which is the null reply without an id). */
+export type StabilityRunState = 'running' | 'completed' | 'aborted' | 'unknown';
 export interface StabilityThreshold {
   metric: string;
   value: number;
@@ -684,6 +686,8 @@ export interface StabilityRenderFault {
 export interface StabilityRunStatus {
   runId: string;
   state: StabilityRunState;
+  /** False on the explicit `unknown` reply; absent on a real run status. */
+  known?: boolean;
   target: { id: number | null; deviceKey: string; name: string | null } | null;
   effectiveCadenceMs: number;
   effectiveDurationSec: number;
@@ -747,7 +751,8 @@ export interface StabilityRunStatus {
   whea?: StabilityWheaStatus;
   outcome: StabilityOutcome | null;
   reason: string | null;
-  startedAt: string;
+  /** Null only on the explicit `unknown` reply (there is no run behind it). */
+  startedAt: string | null;
   endedAt: string | null;
 }
 export interface StabilityReport {

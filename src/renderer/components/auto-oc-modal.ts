@@ -657,10 +657,14 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
         // the proof away.
         if (cached && cached.state !== 'running') return cached;
         const polled = await api.stabilityRunStatus(runId).catch(() => null);
+        // An id the host no longer tracks answers `state: 'unknown'`, never
+        // null. Treat it as "no data" (the cached/pushed proof still wins)
+        // instead of mapping it to 'running' and stalling the step forever.
+        const livePoll = polled && polled.state !== 'unknown' ? polled : null;
         const terminalPush = pushed
           .filter((entry) => entry.runId === runId && (entry.state === 'completed' || entry.state === 'aborted'))
           .pop() ?? null;
-        const latest = terminalPush ?? polled ?? cached;
+        const latest = terminalPush ?? livePoll ?? cached;
         if (!latest) return null;
         const state: 'running' | 'completed' | 'aborted' = latest.state === 'aborted'
           ? 'aborted'
@@ -951,7 +955,8 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     if (cached) return cached;
     let latest: StabilityRunStatus | null = null;
     try { latest = await api.stabilityRunStatus(runId); } catch { latest = null; }
-    if (!latest) return null;
+    // `state: 'unknown'` is the host saying "no such run", not a live sample.
+    if (!latest || latest.state === 'unknown') return null;
     const telemetry = device ? await api.telemetryLatest(device.id).catch(() => null) : null;
     const sample = vfSampleFromStatus(latest, telemetry);
     if (sample.state !== 'running') terminals.set(runId, sample);
@@ -1761,7 +1766,8 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
           api.stabilityRunStatus(id).catch(() => null),
           device ? api.telemetryLatest(device.id).catch(() => null) : Promise.resolve(null),
         ]);
-        if (!latest) return null;
+        // `state: 'unknown'` is the host saying "no such run", not a live sample.
+        if (!latest || latest.state === 'unknown') return null;
         const total = Number(latest.whea?.errorCount ?? 0);
         const base = Number(latest.whea?.baselineErrorCount ?? 0);
         return {

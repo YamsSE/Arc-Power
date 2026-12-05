@@ -253,8 +253,11 @@ Electron broker. The probe needs the same elevation as the Electron backend.
 
 The Monitoring log-to-file append is native and preserves Electron's exact
 22-column header/line format, local timestamps, decimal-GB columns, header
-recreation and `{ ok:false, error }` failure shape. Advanced-mode acceptance is
-read/written natively, and read-only `waiver-get` follows the same capability
+recreation and `{ ok:false, error }` failure shape. Both the native and the
+Electron compatibility writers keep one open handle per day-file, flush queued
+lines on a one-second interval and at shutdown, and retain 14 days: only older
+`monitor-YYYYMMDD.txt` files in the log directory are deleted. Advanced-mode
+acceptance is read/written natively, and read-only `waiver-get` follows the same capability
 eligibility. OC mode selection is native for the scalar and per-GPU map, with
 the same expected-key/expected-mode checks; native capability reads re-derive
 ranges from the persisted mode. Native `get-capabilities` also merges the
@@ -1141,7 +1144,10 @@ telemetry session has been run.
 Native Stability Lab runs (`stability_runtime.rs`, `stability_workload.rs`,
 `stability_whea.rs`) own `stability-run-start`, `stability-run-status`,
 `stability-run-cancel` and the main-window-only `stability:status` push in normal
-Tauri runs. A run is bound to exactly one durable device key, re-resolved each
+Tauri runs. `stability-run-status` answers live progress for the active run and
+keeps the finished run's terminal status answerable by its id (the push event
+fires once; a 1 s poller must not race it), and an id the host does not track
+answers `state: "unknown"`/`known: false` rather than null. A run is bound to exactly one durable device key, re-resolved each
 tick, and samples the native telemetry lane plus RTSS foreground FPS/API data.
 It normalizes samples through the shared stability contract, tracks freshness,
 threshold/driver/WHEA counters plus the latest observed value and limit for each
