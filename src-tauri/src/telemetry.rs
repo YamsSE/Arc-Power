@@ -5,7 +5,10 @@
 use arc_power_tauri::backend::{
     cpu_frequency::CpuFrequency,
     d3dkmt_util::D3dkmtGpuUtil,
+    driver_package,
     gpu_devices,
+    gpu_telemetry::VramTempResolver,
+    igcl_runtime::{IgclRuntime, VramTempReading, VramTempStatus},
     lhm_bridge::{self, LhmTelemetry},
     memory,
     native_store::NativeStore,
@@ -30,6 +33,13 @@ use tauri::{AppHandle, Emitter};
 const DEFAULT_POLL_MS: u64 = TELEMETRY_POLL_MS_DEFAULT;
 const MIN_POLL_MS: u64 = 100;
 const MAX_POLL_MS: u64 = 2000;
+
+/// Mock runs must not initialize IGCL (a live hardware read) just because a
+/// fixture names an Intel adapter. The host sets this once at startup.
+static IGCL_TELEMETRY_ENABLED: AtomicBool = AtomicBool::new(true);
+pub fn set_igcl_telemetry_enabled(enabled: bool) {
+    IGCL_TELEMETRY_ENABLED.store(enabled, Ordering::Release);
+}
 
 #[derive(Clone, Copy)]
 enum VendorChoice { Disabled, Auto, Nvidia, Amd }
@@ -255,6 +265,164 @@ impl TelemetryHub {
     fn next_generation(&self) -> u64 { self.generation.fetch_add(1, Ordering::SeqCst) + 1 }
 }
 
+/// One shared IGCL worker for the whole process. IGCL initialization is
+/// process-global, so the main and overlay lanes sample the same adapter
+/// through one runtime instead of racing a second `ctlInit`.
+#[derive(Default)]
+struct IgclVramState {
+    key: Option<String>,
+    source: Option<(IgclRuntime, usize)>,
+    last_attempt_ms: u128,
+    last_used_ms: u128,
+    last_error: Option<String>,
+}
+static IGCL_VRAM: std::sync::OnceLock<Mutex<IgclVramState>> = std::sync::OnceLock::new();
+const IGCL_RETRY_MS: u128 = 30_000;
+/// A second lane for a different Intel adapter must not tear down the active
+/// process-global IGCL runtime every poll. After this idle window a genuine
+/// device switch can take it over.
+const IGCL_OTHER_ADAPTER_MS: u128 = 5_000;
+
+fn igcl_vram_state() -> &'static Mutex<IgclVramState> {
+    IGCL_VRAM.get_or_init(|| Mutex::new(IgclVramState::default()))
+}
+
+fn is_intel_target(target: &Value) -> bool {
+    target.get("pciVendorId").and_then(Value::as_str)
+        .map(|value| value.trim().trim_start_matches("0x"))
+        .and_then(|value| u32::from_str_radix(value, 16).ok())
+        == Some(0x8086)
+}
+
+fn target_bdf(target: &Value) -> Option<(u8, u8, u8)> {
+    let bdf = target.get("bdf")?;
+    Some((bdf.get("bus")?.as_u64()?.try_into().ok()?,
+        bdf.get("device")?.as_u64()?.try_into().ok()?,
+        bdf.get("function").and_then(Value::as_u64).unwrap_or(0).try_into().ok()?))
+}
+
+/// Rebuild IGCL's raw LUID hex from the renderer spelling
+/// `0x{high:08x}:0x{low:08x}` (see gpu_devices::luid_parts).
+fn luid_native_hex(text: &str) -> Option<String> {
+    let (high, low) = text.split_once(':')?;
+    let high = u32::from_str_radix(high.trim().trim_start_matches("0x"), 16).ok()? as u64;
+    let low = u32::from_str_radix(low.trim().trim_start_matches("0x"), 16).ok()? as u64;
+    let value = (high << 32) | low;
+    Some(value.to_le_bytes().iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn adapter_index(runtime: &IgclRuntime, target: &Value) -> Option<usize> {
+    let adapters = &runtime.info().adapters;
+    if let Some((bus, device, function)) = target_bdf(target) {
+        if let Some(adapter) = adapters.iter().find(|adapter|
+            adapter.bus == bus && adapter.device == device && adapter.function == function) {
+            return Some(adapter.index);
+        }
+    }
+    if let Some(luid) = target.get("luid").and_then(Value::as_str).and_then(luid_native_hex) {
+        if let Some(adapter) = adapters.iter().find(|adapter| adapter.luid.as_deref() == Some(luid.as_str())) {
+            return Some(adapter.index);
+        }
+    }
+    // Only a single-adapter package is unambiguous without a physical match.
+    (adapters.len() == 1).then(|| adapters[0].index)
+}
+
+fn start_igcl_source(target: &Value) -> Result<(IgclRuntime, usize), String> {
+    let discovery = driver_package::discover_active_intel_display_packages()
+        .map_err(|error| error.to_string())?;
+    if discovery.packages.is_empty() {
+        return Err(format!("no active Intel display package ({:?})", discovery.status));
+    }
+    let mut errors = Vec::new();
+    for package in discovery.packages {
+        match IgclRuntime::start(&package.instance_id) {
+            Ok(runtime) => match adapter_index(&runtime, target) {
+                Some(index) => return Ok((runtime, index)),
+                None => errors.push(format!("{}: adapter not present in the package", package.instance_id)),
+            },
+            Err(error) => errors.push(format!("{}: {error}", package.instance_id)),
+        }
+    }
+    Err(errors.join("; "))
+}
+
+fn now_ms_u128() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_millis()).unwrap_or(0)
+}
+
+/// Sample the shared IGCL VRAM-temperature read. A start/sample failure is a
+/// classified read failure, never a silent null; it is retried after a bounded
+/// backoff so a transient driver conflict does not hide the lane forever.
+fn igcl_vram_reading(target: &Value) -> VramTempReading {
+    let key = target.get("deviceKey").and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| Some(format!("{}:{}", target.get("pciVendorId").and_then(Value::as_str).unwrap_or(""),
+            target.get("pciDeviceId").and_then(Value::as_str).unwrap_or(""))))
+        .unwrap_or_default();
+    let Ok(mut state) = igcl_vram_state().lock() else {
+        return VramTempReading::read_failed("igcl", 0, 0, "IGCL telemetry lock failed");
+    };
+    let now = now_ms_u128();
+    if state.key.as_deref() != Some(key.as_str()) {
+        if state.source.is_some() && now.saturating_sub(state.last_used_ms) < IGCL_OTHER_ADAPTER_MS {
+            return VramTempReading::read_failed("igcl", 0, 0,
+                "IGCL telemetry is already active for another adapter; this lane uses the LHM fallback");
+        }
+        state.source = None;
+        state.last_error = None;
+        state.last_attempt_ms = 0;
+        state.last_used_ms = 0;
+        state.key = Some(key);
+    }
+    if let Some((runtime, index)) = state.source.as_ref() {
+        let reading = match runtime.sample(*index) {
+            Ok(raw) => raw.vram_temp,
+            Err(error) => {
+                state.source = None;
+                state.last_attempt_ms = now;
+                state.last_error = Some(error.to_string());
+                return VramTempReading::read_failed("igcl", 0, 0, error.to_string());
+            }
+        };
+        if reading.status != VramTempStatus::ReadFailed { state.last_used_ms = now; }
+        return reading;
+    }
+    if let Some(error) = state.last_error.as_ref() {
+        if now.saturating_sub(state.last_attempt_ms) < IGCL_RETRY_MS {
+            return VramTempReading::read_failed("igcl", 0, 0, error.clone());
+        }
+    }
+    state.last_attempt_ms = now;
+    match start_igcl_source(target) {
+        Ok((runtime, index)) => {
+            state.last_error = None;
+            let reading = runtime.sample(index).map(|raw| raw.vram_temp)
+                .unwrap_or_else(|error| {
+                    state.last_error = Some(error.to_string());
+                    VramTempReading::read_failed("igcl", 0, 0, error.to_string())
+                });
+            if reading.status == VramTempStatus::ReadFailed {
+                state.source = None;
+            } else {
+                state.source = Some((runtime, index));
+                state.last_used_ms = now;
+            }
+            reading
+        }
+        Err(error) => {
+            state.last_error = Some(error.clone());
+            VramTempReading::read_failed("igcl", 0, 0, error)
+        }
+    }
+}
+
+fn vram_diagnostic(reading: &VramTempReading, lhm: Option<f64>) -> String {
+    format!("igcl status={} api={} size={} version={} supported={} type={:?} raw={:?} detail={:?} lhm={lhm:?}",
+        reading.status.as_str(), reading.api, reading.struct_size, reading.struct_version,
+        reading.raw_supported, reading.raw_type, reading.raw_value, reading.detail)
+}
+
 fn spawn_lane(
     app: AppHandle,
     lhm: Arc<Mutex<LhmTelemetry>>,
@@ -283,15 +451,54 @@ fn spawn_lane(
         // One estimator per lane: each PDH read then spans this lane's own poll
         // interval instead of racing another lane's collect.
         let mut cpu_frequency = CpuFrequency::new();
+        // Per-lane source stickiness: the shared IGCL worker is process-wide,
+        // but each lane keeps its own resolved VRAM source.
+        let mut vram_resolver = VramTempResolver::default();
+        let mut vram_note: Option<String> = None;
         while !thread_stop.load(Ordering::Acquire) {
             let mut sample = compose_sample(&lhm, &mut cpu_frequency, target.as_ref(), device_id, device_key.as_deref(), generation);
             if let Some(vendor) = vendor.as_ref() { merge_vendor(&mut sample, &vendor.sample()); }
             apply_gpu_utilization(&mut sample, target.as_ref(), &d3dkmt, &pdh);
-            if let Ok(mut slot) = thread_latest.lock() { *slot = Some(sample.clone()); }
-            if let Ok(args) = wire::encode_json(&json!([sample.clone()])) {
+            // IGCL is the primary VRAM source; the LHM mapper already ran and
+            // only contributes its adapter-matched memory-junction sensor when
+            // the IGCL item is absent. The resolved value is written back so
+            // the Monitoring tile, overlay and monitor log all see it.
+            if IGCL_TELEMETRY_ENABLED.load(Ordering::Acquire) {
+                if let Some(target) = target.as_ref().filter(|target| is_intel_target(target)) {
+                    let igcl = igcl_vram_reading(target);
+                    let lhm_vram = sample.get("vramTempC").and_then(Value::as_f64)
+                        .filter(|value| value.is_finite());
+                    let resolved = vram_resolver.resolve(Some(&igcl), lhm_vram);
+                    if let Some(object) = sample.as_object_mut() {
+                        object.insert("vramTempC".into(), resolved.value.map_or(Value::Null, |value| json!(value)));
+                        object.insert("vramTempSource".into(), resolved.source.map_or(Value::Null, |source| json!(source)));
+                        object.insert("vramTempStatus".into(), json!(resolved.status.as_str()));
+                        object.insert("vramTempDetail".into(), resolved.value.is_none()
+                            .then(|| resolved.detail.clone().unwrap_or_else(|| "no IGCL or LHM VRAM temperature".into()))
+                            .map_or(Value::Null, Value::String));
+                    }
+                    let note = match (resolved.value, resolved.source) {
+                        (Some(_), Some(source)) => format!("source={source}"),
+                        _ => format!("unresolved: {}", vram_diagnostic(&igcl, lhm_vram)),
+                    };
+                    if vram_note.as_deref() != Some(note.as_str()) {
+                        eprintln!("[telemetry] VRAM temperature {note} (device={})",
+                            target.get("name").and_then(Value::as_str).unwrap_or("Intel GPU"));
+                        vram_note = Some(note);
+                    }
+                }
+            }
+            // Compose once, then publish the same sample to three sinks. The
+            // wire form is built from a borrow (no temporary [sample] clone);
+            // the host event queue owns a plain Value, so it takes the single
+            // remaining clone, and the composed sample moves into the latest
+            // slot afterwards.
+            let wire_args = wire::encode_args_with_one(&sample).ok();
+            if let Some(args) = wire_args {
                 let _ = app.emit("arc-power:broker-event", json!({"channel":"telemetry:sample","args":args}));
             }
-            let _ = host_events.try_send(("main".to_owned(), "telemetry-sample".to_owned(), sample));
+            let _ = host_events.try_send(("main".to_owned(), "telemetry-sample".to_owned(), sample.clone()));
+            if let Ok(mut slot) = thread_latest.lock() { *slot = Some(sample); }
             let mut remaining = poll_ms;
             while remaining > 0 && !thread_stop.load(Ordering::Acquire) {
                 let step = remaining.min(50);
@@ -441,6 +648,20 @@ fn undefined() -> Value { json!({"t":"undefined"}) }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intel_target_and_luid_conversion_match_the_renderer_contract() {
+        assert!(is_intel_target(&json!({"pciVendorId":"0x00008086"})));
+        assert!(is_intel_target(&json!({"pciVendorId":"0x8086"})));
+        assert!(!is_intel_target(&json!({"pciVendorId":"0x000010de"})));
+        assert!(!is_intel_target(&json!({})));
+        // gpu_devices::luid_parts formats value = (high << 32) | low and then
+        // writes its little-endian bytes, so this is the inverse spelling.
+        assert_eq!(luid_native_hex("0x00000001:0x00000002").as_deref(), Some("0200000001000000"));
+        assert_eq!(luid_native_hex("0x0:0x0").as_deref(), Some("0000000000000000"));
+        assert_eq!(target_bdf(&json!({"bdf":{"bus":3,"device":0,"function":0}})), Some((3, 0, 0)));
+        assert_eq!(target_bdf(&json!({"bdf":null})), None);
+    }
 
     #[test]
     fn poll_cadence_is_bounded() {

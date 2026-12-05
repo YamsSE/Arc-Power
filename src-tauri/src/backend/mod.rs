@@ -15,6 +15,7 @@ pub mod gpu_devices;
 pub mod device_selection;
 pub mod gpu_capabilities;
 pub mod monitor_log;
+pub mod session_inputs;
 pub mod wire;
 pub mod migrations;
 pub mod device_limits;
@@ -134,6 +135,7 @@ pub mod obs_stream;
 pub mod domain_store;
 pub mod igcl_raw;
 pub mod igcl_runtime;
+pub mod gpu_telemetry;
 pub mod fan_resume_store;
 pub mod fan_resume;
 

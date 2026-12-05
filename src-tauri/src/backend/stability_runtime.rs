@@ -11,7 +11,7 @@ use super::{
     stability_store::StabilityStore,
     stability_sysman::SysmanLane,
     stability_whea::WheaLane,
-    stability_workload::WorkloadController,
+    stability_workload::{WorkloadController, WORKLOAD_DRAM_PEAK_BYTES_PER_SEC},
     wire::{self, WireValue},
 };
 use serde_json::{json, Map, Value};
@@ -58,6 +58,11 @@ const IMMEDIATE_UNAVAILABLE: &str = "selected device is unavailable or changed";
 const WHEA_UNAVAILABLE: &str = "WHEA check unavailable";
 const FALLBACK_POWER_THRESHOLD_W: f64 = 200.0;
 const FALLBACK_TEMPERATURE_THRESHOLD_C: f64 = 85.0;
+/// A cold-start inventory can enrich the same adapter from a `pci:` key to a
+/// `pnp:` key shortly after launch. Start retries the resolution for this
+/// bounded window before reporting the device unavailable.
+const DEVICE_KEY_ENRICHMENT_ATTEMPTS: usize = 10;
+const DEVICE_KEY_ENRICHMENT_POLL_MS: u64 = 100;
 
 pub trait RunClock: Send + Sync {
     fn now_ms(&self) -> f64;
@@ -141,6 +146,12 @@ struct RuntimeInner {
     sleeper: Box<dyn RunSleeper>,
     spawner: Box<dyn RunSpawner>,
     active: Mutex<Option<Arc<Run>>>,
+    /// The last finished run's terminal status, keyed by run id, so a poller
+    /// that asks by id still gets `completed`/`aborted` with the run's
+    /// summary after the run leaves the active slot. Dropping it with the
+    /// active slot answered `null` instead, which was indistinguishable from
+    /// "wrong id" and left every id-based poller racing the push event.
+    finished: Mutex<Option<(String, Value)>>,
 }
 
 struct Run {
@@ -166,10 +177,13 @@ struct RunState {
     missing_metrics: Vec<String>,
     threshold_breaches: u64,
     thresholds: Vec<Value>,
-    threshold_power_w: f64,
+    threshold_power_w: Option<f64>,
     threshold_temperature_c: f64,
     threshold_sources: Value,
     threshold_fallbacks: Vec<String>,
+    /// Unit-explicit power gate (active vs skipped) and each gate's units.
+    threshold_power_gate: Value,
+    threshold_units: Value,
     driver_error_count: u64,
     metrics: Value,
     limits: Value,
@@ -177,6 +191,9 @@ struct RunState {
     whea_baseline_count: f64,
     /// The read-only Sysman health snapshot for this run.
     sysman: Value,
+    /// The last established VRAM-temperature source ("igcl"/"lhm"). Reported
+    /// even when the final sample was null so the run's value is attributable.
+    vram_temp_source: Option<String>,
     workload_active: bool,
     workload_status: &'static str,
     workload_reason: Option<String>,
@@ -249,7 +266,13 @@ pub struct StabilityRuntime { inner: Arc<RuntimeInner> }
 /// card was loaded at some point; min/mean/max prove it stayed loaded; count
 /// proves how many samples carried the metric at all. Aggregates only, so a
 /// report stays small enough to keep the whole history on disk.
-const AGGREGATE_METRICS: [&str; 5] = ["powerW", "currentTempC", "coreClockMhz", "vramClockMhz", "gpuUtilPct"];
+///
+/// VRAM temperature belongs here for the same reason as the core temperature: a
+/// saved report keeps the per-sample value and its source, so without an
+/// aggregate the only way to see VRAM thermal behaviour offline is to reparse
+/// the samples. Samples with no VRAM reading are skipped by
+/// `MetricAggregate::observe`, so a null can never drag min/mean/max to zero.
+const AGGREGATE_METRICS: [&str; 6] = ["powerW", "currentTempC", "coreClockMhz", "vramClockMhz", "gpuUtilPct", "vramTempC"];
 
 /// Upper bound on the persisted per-sample diagnostics. A 30 s run at 600 ms is
 /// ~50 samples; the cap only protects a pathologically short cadence.
@@ -343,10 +366,21 @@ fn node_peaks_json(peaks: &std::collections::BTreeMap<u32, f64>) -> Value {
 
 #[derive(Clone, Debug)]
 struct ResolvedThresholds {
-    power_w: f64,
+    /// `None` skips the power gate: no watt value could be derived, so a
+    /// measurement in watts must never be compared against a percent limit.
+    power_w: Option<f64>,
     temperature_c: f64,
     sources: Value,
     fallbacks: Vec<String>,
+    /// Unit-explicit power-gate record carried into the status and report so a
+    /// skipped gate or a percent-derived threshold is visible, not inferred.
+    power_gate: Value,
+    /// The units of each threshold's limit and of the measurement it gates.
+    units: Value,
+}
+
+fn finite_number(value: Option<&Value>) -> Option<f64> {
+    value.and_then(Value::as_f64).filter(|value| value.is_finite())
 }
 
 fn resolve_thresholds(inputs: &Value) -> ResolvedThresholds {
@@ -357,23 +391,91 @@ fn resolve_thresholds(inputs: &Value) -> ResolvedThresholds {
             .filter(|source| !source.is_empty()).unwrap_or("device-limit").to_owned();
         Some((value, source))
     };
-    let power = read("powerW");
-    let temperature = read("currentTempC");
     let mut fallbacks = Vec::new();
-    let (power_w, power_source) = power.unwrap_or_else(|| {
-        fallbacks.push("powerW".to_owned());
-        (FALLBACK_POWER_THRESHOLD_W, "fallback-default".to_owned())
-    });
+    // Power first so a fallback keeps its historical `["powerW","currentTempC"]`
+    // order.
+    let (power_w, power_source, power_gate, power_limit_unit) = resolve_power_gate(inputs, &mut fallbacks);
+    let temperature = read("currentTempC");
     let (temperature_c, temperature_source) = temperature.unwrap_or_else(|| {
         fallbacks.push("currentTempC".to_owned());
         (FALLBACK_TEMPERATURE_THRESHOLD_C, "fallback-default".to_owned())
     });
+    let mut sources = json!({"currentTempC":temperature_source});
+    if let Some(source) = power_source { sources["powerW"] = json!(source); }
     ResolvedThresholds {
         power_w,
         temperature_c,
-        sources: json!({"powerW":power_source,"currentTempC":temperature_source}),
+        sources,
         fallbacks,
+        power_gate,
+        units: json!({
+            "powerLimit":power_limit_unit,
+            "powerThreshold":"W",
+            "powerMeasurement":"W",
+            "temperatureLimit":"C",
+            "temperatureMeasurement":"C",
+        }),
     }
+}
+
+/// Resolve the power threshold without ever comparing a percent to a watt.
+///
+/// A structured `power` record from
+/// [`device_threshold_inputs_with_control`] carries an already-derived
+/// `thresholdWatts`, or `null` when no watt threshold could be derived and
+/// the gate must be skipped. Legacy inputs that only carry `powerW` keep
+/// their existing watts/fallback contract.
+fn resolve_power_gate(inputs: &Value, fallbacks: &mut Vec<String>)
+    -> (Option<f64>, Option<String>, Value, String) {
+    if let Some(power) = inputs.get("power").filter(|value| value.is_object()) {
+        let threshold = finite_positive(power.get("thresholdWatts"));
+        let raw_unit = power.get("rawUnit").and_then(Value::as_str)
+            .filter(|unit| !unit.is_empty()).map(str::to_owned);
+        let source = power.get("source").and_then(Value::as_str)
+            .filter(|source| !source.is_empty()).map(str::to_owned);
+        let mut gate = power.clone();
+        gate["measurementUnit"] = json!("W");
+        if let Some(watts) = threshold {
+            gate["gate"] = json!("active");
+            gate["unit"] = json!("W");
+            gate["thresholdWatts"] = json!(watts);
+            (Some(watts), Some(source.unwrap_or_else(|| "device-limit".into())), gate,
+                raw_unit.unwrap_or_else(|| "W".into()))
+        } else {
+            gate["gate"] = json!("skipped");
+            gate["thresholdWatts"] = Value::Null;
+            gate["unit"] = json!("W");
+            if gate.get("reason").is_none_or(Value::is_null) {
+                gate["reason"] = json!("no watt threshold could be derived from the configured power limit");
+            }
+            (None, None, gate, raw_unit.unwrap_or_else(|| "W".into()))
+        }
+    } else {
+        let power = read_legacy_power(inputs);
+        let (watts, source) = match power {
+            Some((value, source)) => (Some(value), Some(source)),
+            None => {
+                fallbacks.push("powerW".to_owned());
+                (Some(FALLBACK_POWER_THRESHOLD_W), Some("fallback-default".to_owned()))
+            }
+        };
+        let gate = json!({
+            "gate":if watts.is_some() { "active" } else { "skipped" },
+            "unit":"W","measurementUnit":"W","derived":false,
+            "source":source.clone(),
+            "rawValue":Value::Null,"rawUnit":Value::Null,
+            "boardPowerDefaultW":Value::Null,"reason":Value::Null,
+        });
+        (watts, source, gate, "W".into())
+    }
+}
+
+fn read_legacy_power(inputs: &Value) -> Option<(f64, String)> {
+    let row = inputs.get("powerW")?;
+    let value = finite_positive(row.get("value"))?;
+    let source = row.get("source").and_then(Value::as_str)
+        .filter(|source| !source.is_empty()).unwrap_or("device-limit").to_owned();
+    Some((value, source))
 }
 
 fn battlemage_power_reference_w(name: &str) -> Option<f64> {
@@ -383,6 +485,45 @@ fn battlemage_power_reference_w(name: &str) -> Option<f64> {
     else if name.contains("b50") { Some(70.0) }
     else if name.contains("battlemage") { Some(217.0) }
     else { None }
+}
+
+/// A Battlemage power-limit control reports percent-scale values (default
+/// 100, percent-shaped range). Some driver builds still label that control
+/// `W`; when the value's own range or the Sysman read-back proves it is a
+/// percentage, the raw number must not be treated as watts.
+fn looks_like_percent_power_limit(
+    raw: f64,
+    range: Option<&Value>,
+    board_power: Option<f64>,
+    sysman_sustained: Option<f64>,
+) -> bool {
+    // A percent control defaults to 100 inside a percent-shaped range. Require
+    // a board-power figure so a genuine 100 W card with no derivation source is
+    // never reclassified (its derived and raw values would coincide anyway).
+    let derived = board_power.map(|board| raw * board / 100.0);
+    let sysman_agrees = match (derived, sysman_sustained) {
+        (Some(derived), Some(sysman)) => (derived - sysman).abs() <= (sysman * 0.05).max(5.0),
+        _ => true,
+    };
+    let range_shaped = board_power.is_some() && range.is_some_and(|range| {
+        finite_number(range.get("default")).is_some_and(|default| (default - 100.0).abs() <= 1.0)
+            && finite_number(range.get("max")).is_some_and(|max| max > 0.0 && max <= 200.0)
+    });
+    // When the device also reports actual watts, the percent-scaled value must
+    // land on that read-back. This keeps a genuine watt control whose range
+    // merely resembles a percent shape from being rescaled.
+    if range_shaped && sysman_agrees { return true; }
+    // Corroborate without range metadata: a percent value scaled by the board
+    // power lands on the measured sustained watts, while the raw number does
+    // not.
+    match (derived, sysman_sustained) {
+        (Some(derived), Some(sysman)) => {
+            raw <= 200.0
+                && (raw - sysman).abs() > 5.0
+                && (derived - sysman).abs() <= (sysman * 0.05).max(5.0)
+        }
+        _ => false,
+    }
 }
 
 /// Resolve raw driver state into the same watts/Celsius shown by Tuning.
@@ -396,23 +537,90 @@ pub fn device_threshold_inputs(
     temperature_units: Option<&str>,
     power_limits: &Value,
 ) -> Value {
+    device_threshold_inputs_with_control(
+        target_name, settings, power_units, temperature_units, power_limits, &Value::Null)
+}
+
+/// Unit-aware threshold inputs. `control_info` is the capability control-value
+/// map (`powerLimitRange` with min/max/default/step/units) so a mislabeled
+/// percent control can still be recognised instead of being read as watts.
+pub fn device_threshold_inputs_with_control(
+    target_name: &str,
+    settings: &Value,
+    power_units: Option<&str>,
+    temperature_units: Option<&str>,
+    power_limits: &Value,
+    control_info: &Value,
+) -> Value {
     let battlemage_reference = battlemage_power_reference_w(target_name);
     let current_power = finite_positive(settings.get("powerLimitW"));
-    let tuning_power = match (current_power, power_units) {
-        (Some(value), Some("W")) => Some((value, "current-settings.powerLimitW")),
-        (Some(value), Some("%")) if battlemage_reference.is_some() => Some((
-            value * battlemage_reference.unwrap_or(217.0) / 100.0,
-            "tuning-display.powerLimitW",
-        )),
-        _ => None,
+    let power_unit = power_units.filter(|unit| !unit.is_empty());
+    let sysman_power = finite_positive(power_limits.get("sustainedW"));
+    // Prefer the published board-power class the tuning display already uses;
+    // otherwise use the device's own Sysman peak/sustained read-back.
+    let board_power = battlemage_reference
+        .or_else(|| finite_positive(power_limits.get("peakW")))
+        .or_else(|| finite_positive(power_limits.get("sustainedW")));
+    let range = control_info.get("powerLimitRange").filter(|value| value.is_object());
+    let percent_scale = match power_unit {
+        Some("%") => current_power.is_some(),
+        Some("W") => current_power.is_some_and(|raw| {
+            looks_like_percent_power_limit(raw, range, board_power, sysman_power)
+        }),
+        _ => false,
     };
-    let sysman_power = finite_positive(power_limits.get("sustainedW"))
-        .map(|value| (value, "power-limits:read.sustainedW"));
-    let selected_power = if battlemage_reference.is_some() {
-        tuning_power.or(sysman_power)
-    } else {
-        sysman_power.or(tuning_power)
-    };
+
+    let mut selected_power: Option<(f64, &'static str)> = None;
+    let mut power_gate = Value::Null;
+    if percent_scale {
+        match (current_power, board_power) {
+            (Some(raw), Some(board)) => {
+                let watts = raw * board / 100.0;
+                selected_power = Some((watts, "tuning-display.powerLimitW"));
+                power_gate = json!({
+                    "gate":"active","unit":"W","measurementUnit":"W",
+                    "rawValue":raw,"rawUnit":power_unit.unwrap_or("%"),"percentScale":true,
+                    "derived":true,"derivedFrom":"percent-of-board-power",
+                    "boardPowerDefaultW":board,"thresholdWatts":watts,
+                    "source":"tuning-display.powerLimitW","reason":Value::Null,
+                });
+            }
+            (Some(raw), None) => {
+                // Never compare a percent limit to a watt measurement. Skip the
+                // gate and say why; a false breach is worse than an absent one.
+                power_gate = json!({
+                    "gate":"skipped","unit":"W","measurementUnit":"W",
+                    "rawValue":raw,"rawUnit":power_unit.unwrap_or("%"),"percentScale":true,
+                    "derived":false,"derivedFrom":Value::Null,
+                    "boardPowerDefaultW":Value::Null,"thresholdWatts":Value::Null,
+                    "source":Value::Null,
+                    "reason":"configured power limit is percent-scale but no board-power default is available; the power gate was skipped instead of comparing watts to a percent",
+                });
+            }
+            _ => {}
+        }
+    } else if current_power.is_some() {
+        let tuning_power = match (current_power, power_unit) {
+            (Some(value), Some("W")) => Some((value, "current-settings.powerLimitW")),
+            _ => None,
+        };
+        let sysman_power_pair = sysman_power.map(|value| (value, "power-limits:read.sustainedW"));
+        let selected = if battlemage_reference.is_some() {
+            tuning_power.or(sysman_power_pair)
+        } else {
+            sysman_power_pair.or(tuning_power)
+        };
+        if let Some((watts, source)) = selected {
+            selected_power = Some((watts, source));
+            power_gate = json!({
+                "gate":"active","unit":"W","measurementUnit":"W",
+                "rawValue":current_power,"rawUnit":power_unit,"percentScale":false,
+                "derived":false,"derivedFrom":Value::Null,
+                "boardPowerDefaultW":board_power,"thresholdWatts":watts,
+                "source":source,"reason":Value::Null,
+            });
+        }
+    }
     let current_temperature = finite_positive(settings.get("tempLimitC"));
     let temperature = match (current_temperature, temperature_units) {
         (Some(value), Some("C")) => Some((value, "current-settings.tempLimitC")),
@@ -421,6 +629,7 @@ pub fn device_threshold_inputs(
     };
     json!({
         "powerW":selected_power.map(|(value, source)| json!({"value":value,"source":source})),
+        "power":power_gate,
         "currentTempC":temperature.map(|(value, source)| json!({"value":value,"source":source})),
     })
 }
@@ -467,6 +676,7 @@ impl StabilityRuntime {
             sleeper: deps.sleeper,
             spawner: deps.spawner,
             active: Mutex::new(None),
+            finished: Mutex::new(None),
         }) }
     }
 
@@ -499,8 +709,11 @@ impl StabilityRuntime {
         let (run, immediate_unavailable) = {
             let mut slot = self.inner.active.lock().map_err(|_| "Stability Lab lock failed")?;
             if slot.is_some() { return Err(ALREADY_ACTIVE.into()); }
-            let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || (self.inner.resolve_target)(&device_key))).ok().flatten();
+            // A cold-start inventory can enrich the same adapter's key shortly
+            // after launch. Wait briefly for a match instead of rejecting the
+            // Start Test click on a race; the wait is bounded and injectable.
+            let resolved = resolve_with_bounded_wait(
+                self.inner.resolve_target.as_ref(), &device_key, self.inner.sleeper.as_ref());
             let missing_target = resolved.is_none();
             let (target_snapshot, immediate_unavailable) = match resolved {
                 Some(target) => {
@@ -508,7 +721,20 @@ impl StabilityRuntime {
                     let mut snapshot = if target.is_object() { target.clone() } else { json!({}) };
                     if !snapshot.is_object() { snapshot = json!({}); }
                     snapshot["id"] = target.get("id").and_then(Value::as_i64).map(|id| json!(id)).unwrap_or(Value::Null);
-                    snapshot["deviceKey"] = json!(resolved_key.clone().unwrap_or_else(|| device_key.clone()));
+                    // Keep the durable key the caller started with as the target
+                    // id (the run is keyed by it); carry every known form,
+                    // including the resolved canonical key, in `deviceKeys` so
+                    // telemetry identity checks accept the enriched row.
+                    snapshot["deviceKey"] = json!(device_key);
+                    let mut keys: Vec<Value> = snapshot.get("deviceKeys").and_then(Value::as_array)
+                        .map(|keys| keys.clone()).unwrap_or_default();
+                    keys.push(json!(device_key));
+                    if let Some(resolved_key) = resolved_key {
+                        keys.push(json!(resolved_key));
+                    }
+                    let mut seen = std::collections::HashSet::new();
+                    keys.retain(|key| key.as_str().is_some_and(|text| seen.insert(text.to_owned())));
+                    snapshot["deviceKeys"] = json!(keys);
                     snapshot["name"] = target.get("name").filter(|value| !value.is_null()).cloned().unwrap_or(Value::Null);
                     let unavailable = !target_has_key(&target, &device_key);
                     (snapshot, unavailable)
@@ -544,12 +770,15 @@ impl StabilityRuntime {
                     threshold_temperature_c: thresholds.temperature_c,
                     threshold_sources: thresholds.sources,
                     threshold_fallbacks: thresholds.fallbacks,
+                    threshold_power_gate: thresholds.power_gate,
+                    threshold_units: thresholds.units,
                     driver_error_count: 0,
                     metrics: empty_metrics(),
                     limits,
                     whea: initial_whea(self.inner.whea.is_some()),
                     whea_baseline_count: 0.0,
                     sysman: json!({}),
+                    vram_temp_source: None,
                     workload_active: false,
                     workload_status: if self.inner.workload.is_some() { "starting" } else { "monitor-only" },
                     workload_reason: None,
@@ -616,6 +845,8 @@ impl StabilityRuntime {
             state.threshold_temperature_c = thresholds.temperature_c;
             state.threshold_sources = thresholds.sources;
             state.threshold_fallbacks = thresholds.fallbacks;
+            state.threshold_power_gate = thresholds.power_gate;
+            state.threshold_units = thresholds.units;
             state.limits = limits;
         }
 
@@ -664,13 +895,14 @@ impl StabilityRuntime {
             };
             if let Ok(mut state) = run.state.lock() {
                 state.sysman = merge_objects(&state.sysman, &update);
-                if state.sysman.get("requiresReset") == Some(&Value::Bool(true)) {
-                    setup_abort = Some("sysman-reset-required");
-                    state.abort_reason = Some("sysman-reset-required".into());
+                if let Some(reason) = sysman_fault_reason(&state.sysman) {
+                    setup_abort = Some(reason);
+                    state.abort_reason = Some(reason.into());
                     state.abort_details = json!({
                         "bdf": state.sysman.get("bdf").cloned().unwrap_or(Value::Null),
                         "reset": state.sysman.get("reset").cloned().unwrap_or(Value::Null),
                         "repaired": state.sysman.get("repaired").cloned().unwrap_or(Value::Null),
+                        "memory": state.sysman.get("memory").cloned().unwrap_or(Value::Null),
                         "sysman": state.sysman.clone(),
                     });
                 }
@@ -748,10 +980,27 @@ impl StabilityRuntime {
         Ok(self.inner.status_of(&run))
     }
 
+    /// The status surface. Total for a run id:
+    ///
+    /// * the active run (or an empty/absent id while one is active) answers
+    ///   with its live status;
+    /// * the run that just finished still answers with its terminal status
+    ///   (`state` completed/aborted plus outcome and reason) after it leaves
+    ///   the active slot, so a 1 s poller never has to race the push event;
+    /// * an id that names no run in this process answers with an explicit
+    ///   `state: "unknown"` record instead of `null`, so the renderer can tell
+    ///   "wrong id" from "no data".
+    ///
+    /// `None` still means "no run id and no active run" (no data).
     pub fn status(&self, run_id: Option<&str>) -> Option<Value> {
-        let run = self.inner.active.lock().ok().and_then(|slot| slot.clone())?;
-        if run_id.is_some_and(|id| !id.is_empty() && id != run.id) { return None; }
-        Some(self.inner.status_of(&run))
+        // An empty id means "the current run", exactly like an absent one.
+        let requested = run_id.filter(|id| !id.is_empty());
+        let active = self.inner.active.lock().ok().and_then(|slot| slot.clone());
+        if let Some(run) = active.as_ref() {
+            if requested.is_none_or(|id| id == run.id) { return Some(self.inner.status_of(run)); }
+        }
+        let requested = requested?;
+        Some(self.inner.finished_status(requested).unwrap_or_else(|| unknown_run_status(requested)))
     }
 
     pub fn cancel(&self, run_id: Option<&str>) -> Value {
@@ -803,14 +1052,25 @@ impl StabilityRuntime {
 }
 
 fn target_has_key(target: &Value, device_key: &str) -> bool {
-    target.get("deviceKey").and_then(Value::as_str) == Some(device_key)
+    if target.get("deviceKey").and_then(Value::as_str) == Some(device_key)
         || target.get("deviceKeys").and_then(Value::as_array)
-            .is_some_and(|keys| keys.iter().any(|key| key.as_str() == Some(device_key)))
+            .is_some_and(|keys| keys.iter().any(|key| key.as_str() == Some(device_key))) {
+        return true;
+    }
+    // The same adapter may be stored under the other key form (`pci:` vs
+    // `pnp:`) after inventory enrichment. Accept a unique physical-identity
+    // match so a resolved row is not failed as "device changed" on the next
+    // tick.
+    let requested = identity_from_key(device_key);
+    requested.has_identity() && identities_match(&requested, &device_key_identities(target))
 }
 
-fn record_threshold(state: &mut RunState, metric: &str, value: f64, limit: f64) {
+fn record_threshold(state: &mut RunState, metric: &str, value: f64, limit: f64, unit: &str) {
     if !value.is_finite() || !limit.is_finite() { return; }
-    let observation = json!({"metric":metric,"value":value,"limit":limit});
+    // Keep the unit explicit in the breach record: a watts-vs-percent
+    // comparison regressed once and must be visible on the evidence itself.
+    let observation = json!({"metric":metric,"value":value,"limit":limit,
+        "unit":unit,"limitUnit":unit,"measuredUnit":unit});
     if let Some(existing) = state.thresholds.iter_mut()
         .find(|existing| existing.get("metric").and_then(Value::as_str) == Some(metric)) {
         *existing = observation;
@@ -844,6 +1104,25 @@ impl RuntimeInner {
         let tdr_count = workload_count(&workload, "tdrCount").max(state.tdr_count);
         let artifact_error_count = workload_count(&workload, "artifactErrorCount").max(state.artifact_error_count);
         let artifact_checks = workload_count(&workload, "artifactChecks").max(state.artifact_checks);
+        // These three live counters were computed by the workload but never
+        // copied through the bridge-visible status, so a live run could not
+        // see frames in flight, sweep passes or measured bandwidth.
+        let workload_frames_in_flight = workload_count(&workload, "workloadFramesInFlight");
+        let workload_sweep_passes = workload_count(&workload, "workloadSweepPasses");
+        let workload_bandwidth_bytes_per_sec = workload_count(&workload, "workloadBandwidthBytesPerSec");
+        // The legacy counter accumulates issued traffic, not DRAM throughput:
+        // publish its basis and the DRAM-comparable unique figure next to it. A
+        // workload seam that predates the fields still gets the honest default.
+        let workload_bandwidth_basis = workload.get("workloadBandwidthBasis")
+            .and_then(Value::as_str).filter(|basis| !basis.is_empty())
+            .unwrap_or("issued").to_owned();
+        let workload_unique_bytes = workload_count(&workload, "workloadUniqueBytes");
+        let workload_unique_bytes_per_sec = workload_count(&workload, "workloadUniqueBytesPerSec");
+        let workload_peak_bytes_per_sec = workload_count_opt(&workload, "workloadPeakBytesPerSec")
+            .unwrap_or(WORKLOAD_DRAM_PEAK_BYTES_PER_SEC);
+        let workload_unique_bytes_exceeds_peak = workload.get("workloadUniqueBytesExceedsPeak")
+            .and_then(Value::as_bool)
+            .unwrap_or(workload_unique_bytes_per_sec > workload_peak_bytes_per_sec);
         let mut status = json!({
             "runId":run.id,
             "state":state.state,
@@ -891,6 +1170,16 @@ impl RuntimeInner {
         status["tdrCount"] = json!(tdr_count);
         status["artifactErrorCount"] = json!(artifact_error_count);
         status["artifactChecks"] = json!(artifact_checks);
+        status["workloadFramesInFlight"] = json!(workload_frames_in_flight);
+        status["workloadSweepPasses"] = json!(workload_sweep_passes);
+        status["workloadBandwidthBytesPerSec"] = json!(workload_bandwidth_bytes_per_sec);
+        status["workloadBandwidthBasis"] = json!(workload_bandwidth_basis);
+        status["workloadUniqueBytes"] = json!(workload_unique_bytes);
+        status["workloadUniqueBytesPerSec"] = json!(workload_unique_bytes_per_sec);
+        status["workloadUniqueBytesBasis"] = json!("unique");
+        status["workloadUniqueBytesExceedsPeak"] = json!(workload_unique_bytes_exceeds_peak);
+        status["workloadPeakBytesPerSec"] = json!(workload_peak_bytes_per_sec);
+        status["vramTempSource"] = state.vram_temp_source.as_deref().map_or(Value::Null, |source| json!(source));
         // Read-only fault lanes are part of the live status so every runner can
         // gate on them (an unavailable lane is "not verified", never a pass).
         status["sysman"] = state.sysman.clone();
@@ -900,6 +1189,10 @@ impl RuntimeInner {
         // Render-process evidence is part of the live status so the Auto-OC
         // runner can fail the row even when the workload counters stayed clean.
         status["renderFaults"] = Value::Array(state.render_faults.clone());
+        // Unit-explicit threshold evidence: the power gate says whether it was
+        // compared in watts or skipped, and every gate names its units.
+        status["thresholdUnits"] = state.threshold_units.clone();
+        status["powerThreshold"] = state.threshold_power_gate.clone();
         status
     }
 
@@ -908,6 +1201,23 @@ impl RuntimeInner {
         if status.is_null() { return; }
         let emit = &self.emit;
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| emit(&status)));
+    }
+
+    /// The terminal status of the run that finished most recently, if the id
+    /// names it. Read while the active slot may be empty or hold a newer run.
+    fn finished_status(&self, run_id: &str) -> Option<Value> {
+        self.finished.lock().ok().and_then(|slot| slot.clone())
+            .filter(|(finished_id, _)| finished_id == run_id)
+            .map(|(_, status)| status)
+    }
+
+    /// Retain the terminal status BEFORE the active slot is cleared. The push
+    /// event carries it once; the request surface must keep answering the same
+    /// id afterwards. A status that could not be built is never retained.
+    fn retain_finished(&self, run: &Arc<Run>) {
+        let status = self.status_of(run);
+        if status.is_null() { return; }
+        if let Ok(mut slot) = self.finished.lock() { *slot = Some((run.id.clone(), status)); }
     }
 
     fn tick_body(&self, run: &Arc<Run>) -> TickOutcome {
@@ -1064,6 +1374,9 @@ impl RuntimeInner {
         if let Ok(mut state) = run.state.lock() {
             let source = normalized.get("sample").cloned().unwrap_or_else(|| json!({}));
             let metrics = metrics_of(&source, &normalized);
+            if let Some(source) = metrics.get("vramTempSource").and_then(Value::as_str) {
+                state.vram_temp_source = Some(source.to_owned());
+            }
             state.metrics = metrics.clone();
             {
                 // One `deref_mut` for both maps: two field borrows through the
@@ -1091,14 +1404,22 @@ impl RuntimeInner {
             let temperature = normalized.get("temperatureC").and_then(Value::as_f64);
             let power = normalized.get("powerW").and_then(Value::as_f64);
             let thermal_limit = state.threshold_temperature_c;
+            // `None` means the power gate was deliberately skipped because no
+            // watt threshold could be derived. Absence is not a breach.
             let power_limit = state.threshold_power_w;
             if thermal_limit.is_finite() && temperature.is_some_and(|value| value > thermal_limit) {
                 state.threshold_breaches += 1;
-                if let Some(value) = temperature { record_threshold(&mut state, "tempC", value, thermal_limit); }
+                if let Some(value) = temperature {
+                    record_threshold(&mut state, "tempC", value, thermal_limit, "C");
+                }
             }
-            if power_limit.is_finite() && power.is_some_and(|value| value > power_limit) {
-                state.threshold_breaches += 1;
-                if let Some(value) = power { record_threshold(&mut state, "powerW", value, power_limit); }
+            if let Some(power_limit) = power_limit {
+                if power.is_some_and(|value| value > power_limit) {
+                    state.threshold_breaches += 1;
+                    if let Some(value) = power {
+                        record_threshold(&mut state, "powerW", value, power_limit, "W");
+                    }
+                }
             }
             let whea_count = whea_error_count(&state.whea);
             let whea_delta = (whea_count - state.whea_baseline_count).max(0.0);
@@ -1124,16 +1445,17 @@ impl RuntimeInner {
                     .unwrap_or(0);
                 state.tdr_count = state.tdr_count.max(workload_tdr as u64);
                 if state.tdr_count == 0 {
-                    let requires_reset = state.sysman.get("requiresReset") == Some(&Value::Bool(true));
+                    let sysman_fault = sysman_fault_reason(&state.sysman);
                     let display_faults = state.whea.get("displayFaultCount")
                         .and_then(Value::as_f64).unwrap_or(0.0);
-                    if requires_reset {
-                        abort_reason = Some("sysman-reset-required");
-                        state.abort_reason = Some("sysman-reset-required".into());
+                    if let Some(reason) = sysman_fault {
+                        abort_reason = Some(reason);
+                        state.abort_reason = Some(reason.into());
                         state.abort_details = json!({
                             "bdf": state.sysman.get("bdf").cloned().unwrap_or(Value::Null),
                             "reset": state.sysman.get("reset").cloned().unwrap_or(Value::Null),
                             "repaired": state.sysman.get("repaired").cloned().unwrap_or(Value::Null),
+                            "memory": state.sysman.get("memory").cloned().unwrap_or(Value::Null),
                             "sysman": state.sysman.clone(),
                         });
                     } else if display_faults > 0.0 {
@@ -1292,8 +1614,8 @@ impl RuntimeInner {
             // A fault found only in the stop-time snapshots still names its
             // reason, unless a stronger reason was already recorded.
             if state.reason.is_none() {
-                if state.sysman.get("requiresReset") == Some(&Value::Bool(true)) {
-                    state.reason = Some("sysman-reset-required".into());
+                if let Some(reason) = sysman_fault_reason(&state.sysman) {
+                    state.reason = Some(reason.into());
                 } else if display_faults > 0.0 {
                     state.reason = Some("driver-fault".into());
                 }
@@ -1324,9 +1646,14 @@ impl RuntimeInner {
                 "wheaError":state.whea.get("error").cloned().unwrap_or(Value::Null),
                 // The Sysman lane is absent in some hosts; absence is not a
                 // failure. A lane that ran but could not read is "not verified".
+                // An interface the driver does not implement is explicitly
+                // supported=false at the lane level, and must not fail the run.
                 "sysmanAvailable":state.sysman.as_object().is_none_or(|object| object.is_empty())
-                    || state.sysman.get("available")!=Some(&Value::Bool(false)),
+                    || state.sysman.get("available")!=Some(&Value::Bool(false))
+                    || state.sysman.get("status")==Some(&json!("unsupported")),
+                "sysmanUnsupported":state.sysman.get("status")==Some(&json!("unsupported")),
                 "sysmanResetRequired":state.sysman.get("requiresReset")==Some(&Value::Bool(true)),
+                "sysmanMemoryDegraded":state.sysman.get("memoryDegraded")==Some(&Value::Bool(true)),
                 "driverFaultCount":state.whea.get("displayFaultCount").and_then(Value::as_f64).unwrap_or(0.0),
                 "artifactChecks":state.artifact_checks,
                 "allocationComplete":state.vram_allocation_complete,
@@ -1335,6 +1662,19 @@ impl RuntimeInner {
                 "aborted":outcome=="aborted",
                 "unavailable":outcome=="unavailable",
             }));
+            // Bandwidth provenance, read from the post-stop snapshot once so the
+            // status and the report cannot disagree. The legacy counter is
+            // issued traffic, not DRAM throughput, and the unique figure is the
+            // DRAM-comparable one; the flag says whether it is itself plausible.
+            let workload_bandwidth_basis = workload_snapshot.get("workloadBandwidthBasis")
+                .and_then(Value::as_str).filter(|basis| !basis.is_empty()).unwrap_or("issued");
+            let workload_unique_bytes = workload_count(&workload_snapshot, "workloadUniqueBytes");
+            let workload_unique_bytes_per_sec = workload_count(&workload_snapshot, "workloadUniqueBytesPerSec");
+            let workload_peak_bytes_per_sec = workload_count_opt(&workload_snapshot, "workloadPeakBytesPerSec")
+                .unwrap_or(WORKLOAD_DRAM_PEAK_BYTES_PER_SEC);
+            let workload_unique_bytes_exceeds_peak = workload_snapshot.get("workloadUniqueBytesExceedsPeak")
+                .and_then(Value::as_bool)
+                .unwrap_or(workload_unique_bytes_per_sec > workload_peak_bytes_per_sec);
             let mut report_input = json!({
                 "runId":run.id,
                 "target":state.target.clone(),
@@ -1392,6 +1732,10 @@ impl RuntimeInner {
             // stop/cleanup took, how many writes hit a lost device, and the exit
             // attribution if the process was already unwinding.
             if let Some(map) = report_input.as_object_mut() {
+                // The persisted report must say whether the power gate ran in
+                // watts or was skipped, and which unit each limit used.
+                map.insert("thresholdUnits".into(), state.threshold_units.clone());
+                map.insert("powerThreshold".into(), state.threshold_power_gate.clone());
                 map.insert("wheaAvailable".into(), json!(state.whea.get("available")!=Some(&Value::Bool(false))));
                 map.insert("wheaRecords".into(), state.whea.get("records").cloned().unwrap_or(Value::Null));
                 map.insert("driverFaultCount".into(), json!(display_faults));
@@ -1399,6 +1743,18 @@ impl RuntimeInner {
                 // WebView2 process-failure evidence survives the run: the kind,
                 // the timestamp and the run id that was active at the time.
                 map.insert("renderFaults".into(), Value::Array(state.render_faults.clone()));
+                // Live workload observability: these three counters existed in
+                // the workload status but were never copied to the report.
+                map.insert("workloadFramesInFlight".into(), json!(workload_count(&workload_snapshot, "workloadFramesInFlight")));
+                map.insert("workloadSweepPasses".into(), json!(workload_count(&workload_snapshot, "workloadSweepPasses")));
+                map.insert("workloadBandwidthBytesPerSec".into(), json!(workload_count(&workload_snapshot, "workloadBandwidthBytesPerSec")));
+                map.insert("workloadBandwidthBasis".into(), json!(workload_bandwidth_basis));
+                map.insert("workloadUniqueBytes".into(), json!(workload_unique_bytes));
+                map.insert("workloadUniqueBytesPerSec".into(), json!(workload_unique_bytes_per_sec));
+                map.insert("workloadUniqueBytesBasis".into(), json!("unique"));
+                map.insert("workloadUniqueBytesExceedsPeak".into(), json!(workload_unique_bytes_exceeds_peak));
+                map.insert("workloadPeakBytesPerSec".into(), json!(workload_peak_bytes_per_sec));
+                map.insert("vramTempSource".into(), state.vram_temp_source.as_deref().map_or(Value::Null, |source| json!(source)));
                 // Effective probe coverage for the session, so a report reader
                 // does not have to derive it from checks/duration. The checks
                 // are completed readbacks, not proof that the user's screen was
@@ -1462,6 +1818,7 @@ impl RuntimeInner {
             engine_suffix, node_suffix, error_suffix);
 
         self.publish(run);
+        self.retain_finished(run);
         if let Ok(mut slot) = self.active.lock() {
             if slot.as_ref().is_some_and(|active| Arc::ptr_eq(active, run)) { *slot = None; }
         }
@@ -1524,13 +1881,224 @@ fn run_id_arg(channel: &str, args: &Value) -> Result<Option<String>, String> {
     }
 }
 
+/// Retry a missing durable-key resolution for a short, bounded window. A
+/// cold-start inventory enriches the same adapter to another key form shortly
+/// after launch, so rejecting the Start Test click immediately is a false
+/// rejection. The window is finite: a genuinely unknown device still fails,
+/// and an injected sleeper keeps the wait testable without real delays.
+fn resolve_with_bounded_wait(
+    resolve: &(dyn Fn(&str) -> Option<Value> + Send + Sync),
+    device_key: &str,
+    sleeper: &dyn RunSleeper,
+) -> Option<Value> {
+    for attempt in 0..DEVICE_KEY_ENRICHMENT_ATTEMPTS {
+        let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| resolve(device_key)))
+            .ok().flatten();
+        if resolved.is_some() { return resolved; }
+        if attempt + 1 < DEVICE_KEY_ENRICHMENT_ATTEMPTS {
+            sleeper.sleep(Duration::from_millis(DEVICE_KEY_ENRICHMENT_POLL_MS));
+        }
+    }
+    None
+}
+
+/// A physical adapter identity parsed from either key form or an inventory
+/// row. LUID and exact PNP ids are strongest; vendor/device plus BDF identify
+/// the `pci:` and `pnp:` forms of one adapter.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct DeviceIdentity {
+    pnp: Option<String>,
+    luid: Option<String>,
+    vendor: Option<u32>,
+    device: Option<u32>,
+    bdf: Option<(u32, u32, u32)>,
+}
+
+impl DeviceIdentity {
+    fn has_identity(&self) -> bool {
+        self.luid.is_some() || self.pnp.is_some()
+            || (self.vendor.is_some() && self.device.is_some()) || self.bdf.is_some()
+    }
+
+    fn merge(&mut self, other: DeviceIdentity) {
+        if self.pnp.is_none() { self.pnp = other.pnp; }
+        if self.luid.is_none() { self.luid = other.luid; }
+        if self.vendor.is_none() { self.vendor = other.vendor; }
+        if self.device.is_none() { self.device = other.device; }
+        if self.bdf.is_none() { self.bdf = other.bdf; }
+    }
+}
+
+fn parse_hex_u32(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let text = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
+    u32::from_str_radix(text, 16).ok()
+}
+
+fn normalize_pnp(text: &str) -> String { text.trim().to_ascii_uppercase() }
+
+/// Extract the PCI vendor/device ids embedded in a Windows PNP id
+/// (`PCI\VEN_8086&DEV_E20B&SUBSYS_...`).
+fn pnp_vendor_device(pnp: &str) -> (Option<u32>, Option<u32>) {
+    let upper = pnp.to_ascii_uppercase();
+    let field = |prefix: &str| -> Option<u32> {
+        let start = upper.find(prefix)? + prefix.len();
+        let digits: String = upper[start..].chars()
+            .take_while(|character| character.is_ascii_hexdigit()).collect();
+        if digits.len() < 4 { return None; }
+        u32::from_str_radix(&digits[..4], 16).ok()
+    };
+    (field("VEN_"), field("DEV_"))
+}
+
+/// Parse both BDF spellings in use: `bus:device.function` (decimal, as
+/// `deviceKey` writes it) and `domain:bus:device.function` (hex, as the
+/// legacy alias writes it).
+fn parse_bdf(text: &str) -> Option<(u32, u32, u32)> {
+    let text = text.trim();
+    if text.is_empty() { return None; }
+    let parts: Vec<&str> = text.split(':').collect();
+    let number = |value: &str| value.trim().parse::<u32>().ok();
+    let hex = |value: &str| u32::from_str_radix(value.trim(), 16).ok();
+    match parts.as_slice() {
+        [bus, device_function] => {
+            let (device, function) = device_function.split_once('.')?;
+            Some((number(bus)?, number(device)?, number(function)?))
+        }
+        [_domain, bus, device_function] => {
+            let (device, function) = device_function.split_once('.')?;
+            Some((hex(bus)?, hex(device)?, hex(function)?))
+        }
+        _ => None,
+    }
+}
+
+fn identity_from_key(key: &str) -> DeviceIdentity {
+    if let Some(pnp) = key.strip_prefix("pnp:") {
+        let (vendor, device) = pnp_vendor_device(pnp);
+        return DeviceIdentity { pnp: Some(normalize_pnp(pnp)), vendor, device, ..DeviceIdentity::default() };
+    }
+    if let Some(rest) = key.strip_prefix("pci:") {
+        let (ids, bdf_text) = rest.split_once('@').unwrap_or((rest, ""));
+        let mut ids = ids.split(':');
+        let vendor = ids.next().and_then(parse_hex_u32);
+        let device = ids.next().and_then(parse_hex_u32);
+        return DeviceIdentity { vendor, device, bdf: parse_bdf(bdf_text), ..DeviceIdentity::default() };
+    }
+    if let Some(luid) = key.strip_prefix("luid:") {
+        return DeviceIdentity { luid: Some(luid.trim().to_ascii_lowercase()), ..DeviceIdentity::default() };
+    }
+    DeviceIdentity::default()
+}
+
+fn device_key_identities(device: &Value) -> DeviceIdentity {
+    let mut identity = DeviceIdentity::default();
+    if let Some(pnp) = device.get("pnpDeviceId").and_then(Value::as_str).filter(|value| !value.is_empty()) {
+        let (vendor, device_id) = pnp_vendor_device(pnp);
+        identity.merge(DeviceIdentity {
+            pnp: Some(normalize_pnp(pnp)), vendor, device: device_id, ..DeviceIdentity::default()
+        });
+    }
+    if let Some(luid) = device.get("luid").and_then(Value::as_str).filter(|value| !value.is_empty()) {
+        identity.merge(DeviceIdentity { luid: Some(luid.trim().to_ascii_lowercase()), ..DeviceIdentity::default() });
+    }
+    identity.merge(DeviceIdentity {
+        vendor: device.get("pciVendorId").and_then(Value::as_str).and_then(parse_hex_u32),
+        device: device.get("pciDeviceId").and_then(Value::as_str).and_then(parse_hex_u32),
+        ..DeviceIdentity::default()
+    });
+    if let Some(bdf) = device.get("bdf").filter(|value| value.is_object()) {
+        if let (Some(bus), Some(device_id), Some(function)) = (
+            bdf.get("bus").and_then(Value::as_u64),
+            bdf.get("device").and_then(Value::as_u64),
+            bdf.get("function").and_then(Value::as_u64),
+        ) {
+            if bus != 0 || device_id != 0 || function != 0 {
+                identity.merge(DeviceIdentity {
+                    bdf: Some((bus as u32, device_id as u32, function as u32)),
+                    ..DeviceIdentity::default()
+                });
+            }
+        }
+    }
+    if let Some(keys) = device.get("deviceKeys").and_then(Value::as_array) {
+        for key in keys.iter().filter_map(Value::as_str) {
+            identity.merge(identity_from_key(key));
+        }
+    }
+    if let Some(key) = device.get("deviceKey").and_then(Value::as_str) {
+        identity.merge(identity_from_key(key));
+    }
+    identity
+}
+
+fn identities_match(left: &DeviceIdentity, right: &DeviceIdentity) -> bool {
+    if let (Some(left), Some(right)) = (&left.luid, &right.luid) {
+        if left == right { return true; }
+    }
+    if let (Some(left), Some(right)) = (&left.pnp, &right.pnp) {
+        if left == right { return true; }
+    }
+    let same_pci_ids = match (left.vendor, left.device, right.vendor, right.device) {
+        (Some(left_vendor), Some(left_device), Some(right_vendor), Some(right_device)) =>
+            left_vendor == right_vendor && left_device == right_device,
+        _ => false,
+    };
+    if !same_pci_ids { return false; }
+    // When both sides know the BDF it must agree. When one side does not, the
+    // caller's uniqueness check decides; two identical adapters stay ambiguous.
+    match (left.bdf, right.bdf) {
+        (Some(left), Some(right)) => left == right,
+        _ => true,
+    }
+}
+
+/// Resolve a durable key exactly first, then by physical identity so the
+/// `pci:` and `pnp:` forms of one adapter both work. Ambiguous matches (a
+/// shared alias or two same-model adapters that identity cannot separate)
+/// fail closed instead of guessing.
 pub fn match_device_by_key(devices: &[Value], device_key: &str) -> Option<Value> {
-    let matches: Vec<&Value> = devices.iter().filter(|device| {
+    let exact: Vec<usize> = devices.iter().enumerate().filter(|(_, device)| {
         device.get("deviceKey").and_then(Value::as_str) == Some(device_key)
             || device.get("deviceKeys").and_then(Value::as_array)
                 .is_some_and(|keys| keys.iter().any(|key| key.as_str() == Some(device_key)))
-    }).collect();
-    (matches.len() == 1).then(|| matches[0].clone())
+    }).map(|(index, _)| index).collect();
+    if exact.len() == 1 { return Some(devices[exact[0]].clone()); }
+    if exact.len() > 1 { return None; }
+    let requested = identity_from_key(device_key);
+    if !requested.has_identity() { return None; }
+    let matches: Vec<usize> = devices.iter().enumerate().filter(|(_, device)| {
+        identities_match(&requested, &device_key_identities(device))
+    }).map(|(index, _)| index).collect();
+    (matches.len() == 1).then(|| devices[matches[0]].clone())
+}
+
+/// The reply for an id that names no run in this process: an explicit record,
+/// never `null`, so a renderer can distinguish a stale id from "no data".
+fn unknown_run_status(run_id: &str) -> Value {
+    // Status-shaped, so every reader can keep using the same fields it reads
+    // on a live run (only `known`/`state` say there is no data behind them).
+    json!({
+        "runId": run_id,
+        "state": "unknown",
+        "known": false,
+        "target": Value::Null,
+        "effectiveCadenceMs": 0,
+        "effectiveDurationSec": 0,
+        "sampleCount": 0,
+        "freshSampleCount": 0,
+        "missingMetrics": [],
+        "workloadEvidence": false,
+        "workloadActive": false,
+        "workloadStatus": "unavailable",
+        "metrics": {},
+        "limits": {},
+        "whea": {},
+        "outcome": Value::Null,
+        "reason": "unknown-run",
+        "startedAt": Value::Null,
+        "endedAt": Value::Null,
+    })
 }
 
 fn new_run_id() -> String {
@@ -1568,7 +2136,8 @@ fn abort_reason_for(temperature_c: Option<f64>, whea_error_count: f64) -> Option
 fn empty_metrics() -> Value {
     json!({
         "gpuClockMhz":Value::Null,"vramClockMhz":Value::Null,"powerW":Value::Null,"fanRpm":Value::Null,
-        "currentTempC":Value::Null,"vramTempC":Value::Null,"gpuUtilPct":Value::Null,"vramUsedBytes":Value::Null,
+        "currentTempC":Value::Null,"vramTempC":Value::Null,"vramTempSource":Value::Null,
+        "gpuUtilPct":Value::Null,"vramUsedBytes":Value::Null,
     })
 }
 
@@ -1643,6 +2212,15 @@ fn workload_abort_reason(tdr_count: u64, artifact_error_count: u64, workload_act
     else { None }
 }
 
+/// Only genuine Sysman faults fail a run. An unsupported interface is a lane
+/// status, and an unreadable lane is "not verified" (unavailable), neither of
+/// which is hardware evidence captured here.
+fn sysman_fault_reason(sysman: &Value) -> Option<&'static str> {
+    if sysman.get("requiresReset") == Some(&Value::Bool(true)) { Some("sysman-reset-required") }
+    else if sysman.get("memoryDegraded") == Some(&Value::Bool(true)) { Some("sysman-memory-degraded") }
+    else { None }
+}
+
 fn error_limit(error: &str) -> String {
     String::from_utf16(&error.encode_utf16().take(240).collect::<Vec<_>>()).unwrap_or_default()
 }
@@ -1709,6 +2287,8 @@ fn metrics_of(source: &Value, normalized: &Value) -> Value {
         "fanRpm":fan_rpm.map(|value| json!(value)).unwrap_or(Value::Null),
         "currentTempC":normalized.get("temperatureC").filter(|value| !value.is_null()).cloned().unwrap_or(Value::Null),
         "vramTempC":vram_temp.map(|value| json!(value)).unwrap_or(Value::Null),
+        "vramTempSource":source.get("vramTempSource").and_then(Value::as_str)
+            .filter(|source| ["igcl","lhm"].contains(source)).map(|source| json!(source)).unwrap_or(Value::Null),
         "gpuUtilPct":gpu_util.map(|value| json!(value)).unwrap_or(Value::Null),
         "vramUsedBytes":finite_metric(source, "gpuMemUsedBytes"),
     })
@@ -1784,6 +2364,53 @@ mod tests {
         empty[0].observe(None);
         assert_eq!(metric_stats_json(&empty)["powerW"]["count"], json!(0));
         assert!(metric_stats_json(&empty)["powerW"]["mean"].is_null());
+    }
+
+    #[test]
+    fn vram_temperature_aggregates_skip_nulls_and_report_nothing_when_never_measured() {
+        // All present: the same count/min/mean/max shape as the core temperature.
+        let mut present = [MetricAggregate::default(); AGGREGATE_METRICS.len()];
+        for value in [55.0, 61.0, 58.0] {
+            record_metric_aggregates(&mut present, &json!({"vramTempC": value}));
+        }
+        assert_eq!(metric_stats_json(&present)["vramTempC"],
+            json!({"count":3,"min":55.0,"mean":58.0,"max":61.0}));
+
+        // Mixed: nulls, absent keys and non-numbers are skipped, not counted as
+        // 0 °C, so one missing reading cannot drag the aggregate down.
+        let mut mixed = [MetricAggregate::default(); AGGREGATE_METRICS.len()];
+        for sample in [
+            json!({"vramTempC": Value::Null}),
+            json!({"vramTempC": 70.0}),
+            json!({}),
+            json!({"vramTempC": "71"}),
+            json!({"vramTempC": 66.0}),
+        ] { record_metric_aggregates(&mut mixed, &sample); }
+        let mixed_stats = metric_stats_json(&mixed);
+        assert_eq!(mixed_stats["vramTempC"]["count"], json!(2));
+        assert_eq!(mixed_stats["vramTempC"]["min"], json!(66.0));
+        assert_eq!(mixed_stats["vramTempC"]["mean"], json!(68.0));
+        assert_eq!(mixed_stats["vramTempC"]["max"], json!(70.0));
+
+        // All null: count 0 with null values here. The normaliser then omits the
+        // key entirely, exactly like every other aggregate - never a fake 0 °C.
+        let mut absent = [MetricAggregate::default(); AGGREGATE_METRICS.len()];
+        record_metric_aggregates(&mut absent, &json!({"vramTempC": Value::Null}));
+        assert_eq!(metric_stats_json(&absent)["vramTempC"],
+            json!({"count":0,"min":Value::Null,"mean":Value::Null,"max":Value::Null}));
+    }
+
+    #[test]
+    fn the_vram_aggregate_reads_the_sampler_field_and_its_lhm_fallback() {
+        // IGCL reports vramTempC; an LHM-only sample carries memTempC. Both feed
+        // the same aggregate, as they already do the per-sample metric.
+        let mut stats = [MetricAggregate::default(); AGGREGATE_METRICS.len()];
+        record_metric_aggregates(&mut stats, &metrics_of(
+            &json!({"vramTempC": 64.0}), &json!({})));
+        record_metric_aggregates(&mut stats, &metrics_of(
+            &json!({"memTempC": 68.0}), &json!({})));
+        assert_eq!(metric_stats_json(&stats)["vramTempC"],
+            json!({"count":2,"min":64.0,"mean":66.0,"max":68.0}));
     }
 
     #[test]
@@ -1881,6 +2508,18 @@ mod tests {
                     "tdrCount":counter("tdrCount"),
                     "artifactErrorCount":counter("artifactErrorCount"),
                     "artifactChecks":counter("artifactChecks"),
+                    "workloadFramesInFlight":counter("workloadFramesInFlight"),
+                    "workloadSweepPasses":counter("workloadSweepPasses"),
+                    "workloadBandwidthBytesPerSec":counter("workloadBandwidthBytesPerSec"),
+                    // Basis and the DRAM-comparable unique figure travel with
+                    // the legacy counter, exactly as the real workload emits them.
+                    "workloadBandwidthBasis":"issued",
+                    "workloadUniqueBytes":counter("workloadUniqueBytes"),
+                    "workloadUniqueBytesPerSec":counter("workloadUniqueBytesPerSec"),
+                    "workloadUniqueBytesBasis":"unique",
+                    "workloadUniqueBytesExceedsPeak":false,
+                    "workloadPeakBytesPerSec":self.result.get("workloadPeakBytesPerSec")
+                        .cloned().unwrap_or(json!(WORKLOAD_DRAM_PEAK_BYTES_PER_SEC)),
                 });
             }
             Ok(self.result.clone())
@@ -2296,16 +2935,20 @@ mod tests {
             "workloadStatus", "workloadReason", "workloadSubmits", "workloadErrors",
             "workloadError", "workloadThreadFinished", "workloadAdapterLuid",
             "tdrCount", "artifactErrorCount", "artifactChecks",
-            "sysman", "driverFaultCount", "displayFaults", "renderFaults",
+            "workloadFramesInFlight", "workloadSweepPasses", "workloadBandwidthBytesPerSec",
+            "workloadBandwidthBasis", "workloadUniqueBytes", "workloadUniqueBytesPerSec",
+            "workloadUniqueBytesBasis", "workloadUniqueBytesExceedsPeak", "workloadPeakBytesPerSec",
+            "vramTempSource", "sysman", "driverFaultCount", "displayFaults", "renderFaults",
             "thresholdBreaches", "thresholds", "thresholdLimits", "thresholdSources",
-            "thresholdFallback", "thresholdFallbacks", "telemetryStatus", "telemetryReason",
+            "thresholdFallback", "thresholdFallbacks", "thresholdUnits", "powerThreshold",
+            "telemetryStatus", "telemetryReason",
             "vramTargetBytes", "vramAllocatedBytes", "vramAllocationComplete",
             "abortReason", "abortDetails", "metrics", "limits", "whea", "outcome",
             "reason", "startedAt", "endedAt",
         ].into_iter().collect();
         assert_eq!(keys, expected);
         assert_eq!(status["target"]["deviceKey"], json!("gpu-a"));
-        assert_eq!(status["metrics"].as_object().unwrap().len(), 8);
+        assert_eq!(status["metrics"].as_object().unwrap().len(), 9);
         assert_eq!(status["limits"].as_object().unwrap().len(), 8);
         assert_eq!(status["workloadReason"], Value::Null);
         assert_eq!(status["outcome"], Value::Null);
@@ -2361,7 +3004,62 @@ mod tests {
     }
 
     #[test]
-    fn status_and_cancel_follow_the_empty_and_mismatched_run_id_rules() {
+    fn status_answers_live_progress_then_the_terminal_state_for_the_run_id() {
+        let h = default_harness();
+        let run = h.runtime.start(&start_payload(1000, 10)).unwrap();
+        let run_id = run["runId"].as_str().unwrap().to_owned();
+        // While the run is live its own id answers with the run, never null.
+        let live = h.runtime.status(Some(&run_id)).unwrap();
+        assert_eq!(live["runId"], json!(run_id));
+        assert_eq!(live["state"], json!("running"));
+        assert_eq!(live["sampleCount"], json!(0));
+
+        h.spawner.run_all();
+        // The terminal state outlives the active slot: the same id must answer
+        // the status the push event carried instead of null.
+        let terminal_push = h.statuses.lock().unwrap().last().cloned().unwrap();
+        let terminal = h.runtime.status(Some(&run_id)).unwrap();
+        assert_eq!(terminal["runId"], json!(run_id));
+        // The status carries the run's raw outcome ("completed"); the report
+        // owns the verdict ("passed") and the renderer maps between them.
+        assert_eq!(terminal["state"], json!("completed"));
+        assert_eq!(terminal["outcome"], json!("completed"));
+        assert_eq!(terminal["sampleCount"], json!(10));
+        assert!(terminal["endedAt"].is_string());
+        assert_eq!(terminal, terminal_push,
+            "the request surface must answer the same terminal status the push event carried");
+        assert!(h.runtime.status(None).is_none(), "no run is active any more");
+    }
+
+    #[test]
+    fn an_unknown_run_id_is_an_explicit_result_never_null() {
+        let h = default_harness();
+        let idle = h.runtime.handle("stability-run-status", &wire::encode_json(&json!(["missing-run"])).unwrap()).unwrap();
+        assert_eq!(idle["runId"], json!("missing-run"));
+        assert_eq!(idle["state"], json!("unknown"));
+        assert_eq!(idle["known"], json!(false));
+        assert_eq!(idle["reason"], json!("unknown-run"));
+
+        let run = h.runtime.start(&start_payload(1000, 10)).unwrap();
+        let run_id = run["runId"].as_str().unwrap().to_owned();
+        // A stale id while another run is active is "no such run", not null
+        // and not the active run's status.
+        let stale = h.runtime.status(Some("missing-run")).unwrap();
+        assert_eq!(stale["state"], json!("unknown"));
+        assert_eq!(stale["known"], json!(false));
+        h.spawner.run_all();
+
+        // A later run does not take the finished run's answer away.
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        assert_eq!(h.runtime.status(Some(&run_id)).unwrap()["state"], json!("completed"));
+        assert_eq!(h.runtime.status(None).unwrap()["state"], json!("running"));
+        assert_eq!(h.runtime.status(Some("missing-run")).unwrap()["state"], json!("unknown"));
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+
+    #[test]
+    fn status_and_cancel_keep_the_run_id_rules_for_cancel() {
         let h = default_harness();
         assert!(h.runtime.status(None).is_none());
         assert!(h.runtime.cancel(None).is_null());
@@ -2370,7 +3068,6 @@ mod tests {
         let run_id = run["runId"].as_str().unwrap().to_owned();
         assert_eq!(h.runtime.status(None).unwrap()["runId"], json!(run_id));
         assert_eq!(h.runtime.status(Some("")).unwrap()["runId"], json!(run_id));
-        assert!(h.runtime.status(Some("another-run")).is_none());
 
         let mismatch = h.runtime.cancel(Some("another-run"));
         assert_eq!(mismatch["runId"], json!(run_id));
@@ -2382,6 +3079,7 @@ mod tests {
         assert_eq!(report["reason"], json!("cancelled by user"));
         assert!(report["abortReason"].is_null());
         assert!(h.runtime.status(None).is_none());
+        assert_eq!(h.runtime.status(Some(&run_id)).unwrap()["outcome"], json!("cancelled"));
         assert!(h.runtime.cancel(Some(&run_id)).is_null());
         h.spawner.run_all();
     }
@@ -2400,8 +3098,10 @@ mod tests {
 
         assert_eq!(h.runtime.handle("stability-run-status", &wire::encode_json(&json!([])).unwrap()).unwrap()["runId"],
             json!(run_id));
-        assert_eq!(h.runtime.handle("stability-run-status", &wire::encode_json(&json!(["another"])).unwrap()).unwrap(),
-            Value::Null);
+        let unknown = h.runtime.handle("stability-run-status", &wire::encode_json(&json!(["another"])).unwrap()).unwrap();
+        assert_eq!(unknown["state"], json!("unknown"));
+        assert_eq!(unknown["known"], json!(false));
+        assert_eq!(unknown["runId"], json!("another"));
         assert_eq!(h.runtime.handle("stability-run-status", &wire::encode_json(&json!([7])).unwrap()).unwrap_err(),
             "stability-run-status: run id must be a string");
         assert_eq!(h.runtime.handle("stability-run-cancel", &wire::encode_json(&json!([null])).unwrap()).unwrap()["outcome"],
@@ -2409,6 +3109,10 @@ mod tests {
         assert_eq!(h.runtime.handle("stability-run-cancel", &wire::encode_json(&json!([{}])).unwrap()).unwrap_err(),
             "stability-run-cancel: run id must be a string");
         assert!(h.runtime.handle("stability-run-cancel", &wire::encode_json(&json!([])).unwrap()).unwrap().is_null());
+        // The cancelled run stays answerable by its id through the wire too.
+        let terminal = h.runtime.handle("stability-run-status", &wire::encode_json(&json!([run_id])).unwrap()).unwrap();
+        assert_eq!(terminal["state"], json!("completed"));
+        assert_eq!(terminal["outcome"], json!("cancelled"));
         h.spawner.run_all();
     }
 
@@ -2570,6 +3274,121 @@ mod tests {
         assert!(unavailable["currentTempC"].is_null());
     }
 
+    fn structured_power_inputs(threshold: Option<f64>, reason: Option<&str>) -> Value {
+        json!({
+            "power": {
+                "gate": if threshold.is_some() { "active" } else { "skipped" },
+                "unit":"W","measurementUnit":"W",
+                "rawValue":114,"rawUnit":"%","percentScale":true,
+                "derived":threshold.is_some(),
+                "derivedFrom": if threshold.is_some() { Some("percent-of-board-power") } else { None },
+                "boardPowerDefaultW": if threshold.is_some() { Some(217.0) } else { None },
+                "thresholdWatts":threshold,
+                "source": if threshold.is_some() { Some("tuning-display.powerLimitW") } else { None },
+                "reason":reason,
+            },
+            "currentTempC":{"value":90,"source":"current-settings.tempLimitC"},
+        })
+    }
+
+    #[test]
+    fn percent_power_limit_derives_watts_from_the_device_board_power() {
+        let percent = device_threshold_inputs_with_control(
+            "Intel(R) Arc(TM) B580 Graphics",
+            &json!({"powerLimitW":114,"tempLimitC":100}),
+            Some("%"), Some("%"),
+            &json!({"sustainedW":247.0,"peakW":217.0}),
+            &json!({"powerLimitRange":{"min":48,"max":114,"step":1,"default":100,"units":"%"}}),
+        );
+        let watts = percent["power"]["thresholdWatts"].as_f64().unwrap();
+        assert!((watts - 247.38).abs() < 0.001, "expected 247.38 W, got {watts}");
+        assert_eq!(percent["power"]["gate"], json!("active"));
+        assert_eq!(percent["power"]["rawUnit"], json!("%"));
+        assert_eq!(percent["power"]["derivedFrom"], json!("percent-of-board-power"));
+        assert_eq!(percent["power"]["boardPowerDefaultW"], json!(217.0));
+        assert_eq!(percent["powerW"], json!({"value":watts,"source":"tuning-display.powerLimitW"}));
+
+        // Some driver builds label the percent control "W". The percent-shaped
+        // default (100) and the board-power figure still prove what it is.
+        let mislabeled = device_threshold_inputs_with_control(
+            "Intel Arc B580",
+            &json!({"powerLimitW":114}),
+            Some("W"), None,
+            &json!({"sustainedW":247.0}),
+            &json!({"powerLimitRange":{"min":48,"max":114,"step":1,"default":100,"units":"W"}}),
+        );
+        assert_eq!(mislabeled["power"]["percentScale"], json!(true));
+        assert!((mislabeled["power"]["thresholdWatts"].as_f64().unwrap() - 247.38).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_percent_limit_without_board_power_skips_the_gate_visibly() {
+        let skipped = device_threshold_inputs_with_control(
+            "Unknown GPU",
+            &json!({"powerLimitW":114}),
+            Some("%"), None, &Value::Null, &Value::Null,
+        );
+        assert!(skipped["powerW"].is_null());
+        assert_eq!(skipped["power"]["gate"], json!("skipped"));
+        assert!(skipped["power"]["reason"].as_str()
+            .is_some_and(|reason| reason.contains("board-power")));
+    }
+
+    #[test]
+    fn a_run_below_the_derived_power_threshold_has_zero_breaches() {
+        let sample = |_: &Value| json!({"sample":{"gpuClockMhz":2400,"gpuUtilPct":95,
+            "tempC":60,"powerW":162},"fpsSample":{"fps":60},"foregroundProcess":{"pid":42}});
+        let h = harness(Some(target("gpu-a")), sample, json!({
+            "stabilityThresholdInputs":structured_power_inputs(Some(247.38), None)
+        }), Some(json!({"started":true})),
+            json!({"available":true,"checked":true,"errorCount":0}), None);
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["thresholdBreaches"], json!(0.0));
+        assert_eq!(report["thresholdLimits"]["powerW"], json!(247.38));
+        assert_eq!(report["powerThreshold"]["gate"], json!("active"));
+        assert_eq!(report["thresholdUnits"]["powerMeasurement"], json!("W"));
+    }
+
+    #[test]
+    fn a_run_above_the_derived_power_threshold_breaches_in_watts() {
+        let sample = |_: &Value| json!({"sample":{"gpuClockMhz":2400,"gpuUtilPct":95,
+            "tempC":60,"powerW":300},"fpsSample":{"fps":60},"foregroundProcess":{"pid":42}});
+        let h = harness(Some(target("gpu-a")), sample, json!({
+            "stabilityThresholdInputs":structured_power_inputs(Some(247.38), None)
+        }), Some(json!({"started":true})),
+            json!({"available":true,"checked":true,"errorCount":0}), None);
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["thresholdBreaches"], json!(10.0));
+        assert_eq!(report["outcome"], json!("warning"));
+        let row = &report["thresholds"][0];
+        assert_eq!(row["metric"], json!("powerW"));
+        assert_eq!(row["limit"], json!(247.38));
+        assert_eq!(row["unit"], json!("W"));
+        assert_eq!(row["limitUnit"], json!("W"));
+        assert_eq!(row["measuredUnit"], json!("W"));
+    }
+
+    #[test]
+    fn a_run_with_a_skipped_power_gate_has_zero_power_breaches() {
+        let sample = |_: &Value| json!({"sample":{"gpuClockMhz":2400,"gpuUtilPct":95,
+            "tempC":60,"powerW":9999},"fpsSample":{"fps":60},"foregroundProcess":{"pid":42}});
+        let h = harness(Some(target("gpu-a")), sample, json!({
+            "stabilityThresholdInputs":structured_power_inputs(None, Some("no board-power default"))
+        }), Some(json!({"started":true})),
+            json!({"available":true,"checked":true,"errorCount":0}), None);
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["thresholdBreaches"], json!(0.0));
+        assert_eq!(report["powerThreshold"]["gate"], json!("skipped"));
+        assert!(report["powerThreshold"]["reason"].as_str().is_some());
+        assert!(report["thresholdLimits"].get("powerW").is_none());
+    }
+
     #[test]
     fn stale_samples_and_threshold_breaches_warn_and_persist_counts() {
         let clock = TestClock::new(1_800_000_000_000.0);
@@ -2597,8 +3416,10 @@ mod tests {
         assert_eq!(report["freshSampleCount"], json!(0.0));
         assert_eq!(report["thresholdBreaches"], json!(20.0));
         assert_eq!(report["thresholds"], json!([
-            {"metric":"tempC","value":80.0,"limit":70.0},
-            {"metric":"powerW","value":300.0,"limit":250.0}
+            {"metric":"tempC","value":80.0,"limit":70.0,
+                "unit":"C","limitUnit":"C","measuredUnit":"C"},
+            {"metric":"powerW","value":300.0,"limit":250.0,
+                "unit":"W","limitUnit":"W","measuredUnit":"W"}
         ]));
         let status = h.statuses.lock().unwrap().last().cloned().unwrap();
         assert_eq!(status["thresholds"], report["thresholds"]);
@@ -2882,6 +3703,86 @@ mod tests {
     }
 
     #[test]
+    fn an_unsupported_sysman_interface_degrades_the_lane_not_the_verdict() {
+        let h = default_harness_with_sysman(json!({
+            "available":false,"checked":true,"status":"unsupported","bdf":"0000:03:00.0",
+            "reset":0,"repaired":false,"requiresReset":false,"memoryDegraded":false,
+            "memory":null,"memoryStatus":"absent","memoryError":null,
+            "error":"zesDeviceGetState failed (0x78000003)"
+        }));
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("passed"), "an unsupported interface must not fail a clean workload");
+        assert_eq!(report["sysman"]["available"], json!(false));
+        assert_eq!(report["sysman"]["status"], json!("unsupported"));
+        assert_eq!(report["sysman"]["error"], json!("zesDeviceGetState failed (0x78000003)"));
+    }
+
+    #[test]
+    fn degraded_sysman_memory_still_fails_the_window() {
+        let h = default_harness_with_sysman(json!({
+            "available":true,"checked":true,"status":"ok","bdf":"0000:03:00.0",
+            "reset":0,"repaired":false,"requiresReset":false,"memoryDegraded":true,
+            "memory":{"health":2,"label":"degraded","freeBytes":0,"sizeBytes":0},
+            "memoryStatus":"ok","memoryError":null,"error":null
+        }));
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["reason"], json!("sysman-memory-degraded"));
+        assert_eq!(report["sysman"]["memoryDegraded"], json!(true));
+    }
+
+    #[test]
+    fn a_genuine_sysman_read_failure_keeps_the_unavailable_verdict() {
+        let h = default_harness_with_sysman(json!({
+            "available":false,"checked":true,"status":"error","bdf":"0000:03:00.0",
+            "reset":0,"repaired":false,"requiresReset":false,"memoryDegraded":false,
+            "error":"zesDeviceGetState failed (0x70000001)"
+        }));
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("unavailable"));
+        assert_eq!(report["sysman"]["status"], json!("error"));
+    }
+
+    #[test]
+    fn live_workload_counters_reach_the_status_and_report() {
+        let h = harness(Some(target("gpu-a")), |_| good_sample(), json!({}),
+            Some(json!({"started":true,"tdrCount":0,"artifactErrorCount":0,"artifactChecks":80,
+                "workloadFramesInFlight":2,"workloadSweepPasses":256,
+                "workloadBandwidthBytesPerSec":349_000_000_000u64,
+                "workloadUniqueBytes":54_000_000_000u64,
+                "workloadUniqueBytesPerSec":262_000_000_000u64})),
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}), None);
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["workloadFramesInFlight"], json!(2.0));
+        assert_eq!(report["workloadSweepPasses"], json!(256.0));
+        // The legacy field keeps its name and value; its basis is now explicit
+        // and the DRAM-comparable unique figure is reported next to it.
+        assert_eq!(report["workloadBandwidthBytesPerSec"], json!(349_000_000_000.0));
+        assert_eq!(report["workloadBandwidthBasis"], json!("issued"));
+        assert_eq!(report["workloadUniqueBytes"], json!(54_000_000_000.0));
+        assert_eq!(report["workloadUniqueBytesPerSec"], json!(262_000_000_000.0));
+        assert_eq!(report["workloadUniqueBytesBasis"], json!("unique"));
+        assert_eq!(report["workloadUniqueBytesExceedsPeak"], json!(false));
+        assert_eq!(report["workloadPeakBytesPerSec"], json!(WORKLOAD_DRAM_PEAK_BYTES_PER_SEC as f64));
+        let published = h.statuses.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(published["workloadFramesInFlight"], json!(2));
+        assert_eq!(published["workloadSweepPasses"], json!(256));
+        assert_eq!(published["workloadBandwidthBytesPerSec"], json!(349_000_000_000u64));
+        assert_eq!(published["workloadBandwidthBasis"], json!("issued"));
+        assert_eq!(published["workloadUniqueBytes"], json!(54_000_000_000u64));
+        assert_eq!(published["workloadUniqueBytesPerSec"], json!(262_000_000_000u64));
+        assert_eq!(published["workloadUniqueBytesExceedsPeak"], json!(false));
+    }
+
+    #[test]
     fn a_window_end_probe_mismatch_fails_an_otherwise_clean_window() {
         let h = default_harness();
         // The periodic probes were clean; only the probe that runs while the
@@ -3018,6 +3919,12 @@ mod tests {
         assert_eq!(stats["powerW"]["mean"], json!(100.0));
         assert_eq!(stats["currentTempC"]["max"], json!(60.0));
         assert_eq!(stats["gpuUtilPct"]["min"], json!(95.0));
+        // VRAM temperature is aggregated in the same shape as the core
+        // temperature, so offline review can see VRAM thermals from the report.
+        assert_eq!(stats["vramTempC"]["count"], json!(17.0));
+        assert_eq!(stats["vramTempC"]["min"], json!(65.0));
+        assert_eq!(stats["vramTempC"]["mean"], json!(65.0));
+        assert_eq!(stats["vramTempC"]["max"], json!(65.0));
         // Existing fields keep their names and meaning.
         assert_eq!(report["outcome"], json!("passed"));
         assert_eq!(report["workloadEvidence"], json!(true));
@@ -3064,5 +3971,114 @@ mod tests {
         assert_eq!(match_device_by_key(&[alias.clone()], "pci:test").unwrap()["deviceKey"], json!("pnp:test"));
         assert!(match_device_by_key(&[alias.clone(), alias], "pci:test").is_none());
         assert!(match_device_by_key(&devices, "gpu-missing").is_none());
+    }
+
+    fn b580_pnp() -> &'static str {
+        "PCI\\VEN_8086&DEV_E20B&SUBSYS_10201849&REV_00"
+    }
+
+    #[test]
+    fn a_pci_key_resolves_to_a_row_stored_under_pnp() {
+        let pnp = b580_pnp();
+        let row = json!({
+            "id":1,"name":"Intel Arc B580",
+            "deviceKey":format!("pnp:{pnp}"),
+            "deviceKeys":[format!("pnp:{pnp}")],
+            "pciVendorId":"0x8086","pciDeviceId":"0xe20b",
+            "bdf":{"bus":3,"device":0,"function":0},
+        });
+        let resolved = match_device_by_key(&[row], "pci:0x8086:0xe20b@3:0.0")
+            .expect("the pci form must resolve the pnp row");
+        assert_eq!(resolved["deviceKey"], json!(format!("pnp:{pnp}")));
+        // The canonical Windows BDF spelling resolves through the same identity.
+        assert_eq!(match_device_by_key(&[resolved], "pci:0x00008086:0x0000e20b@0000:03:00.0")
+            .unwrap()["deviceKey"], json!(format!("pnp:{pnp}")));
+    }
+
+    #[test]
+    fn a_pnp_key_resolves_to_a_row_stored_under_pci() {
+        let pnp = b580_pnp();
+        let row = json!({
+            "id":1,"name":"Intel Arc B580",
+            "deviceKey":"pci:0x00008086:0x0000e20b@3:0.0",
+            "pciVendorId":"0x8086","pciDeviceId":"0xe20b",
+            "bdf":{"bus":3,"device":0,"function":0},
+            "luid":"0x00000000:0x00000001",
+        });
+        let resolved = match_device_by_key(&[row], &format!("pnp:{pnp}"))
+            .expect("the pnp form must resolve the pci row");
+        assert_eq!(resolved["deviceKey"], json!("pci:0x00008086:0x0000e20b@3:0.0"));
+    }
+
+    #[test]
+    fn an_unknown_device_key_still_fails_to_resolve() {
+        let row = json!({
+            "deviceKey":"pci:0x00008086:0x0000e20b@3:0.0",
+            "pciVendorId":"0x8086","pciDeviceId":"0xe20b",
+            "bdf":{"bus":3,"device":0,"function":0},
+        });
+        assert!(match_device_by_key(&[row], "pci:0x8086:0x56a0@4:0.0").is_none());
+    }
+
+    #[test]
+    fn two_candidate_adapters_fail_closed_for_an_ambiguous_identity() {
+        let pnp = b580_pnp();
+        let first = json!({
+            "deviceKey":"pci:0x00008086:0x0000e20b@3:0.0",
+            "pciVendorId":"0x8086","pciDeviceId":"0xe20b",
+            "bdf":{"bus":3,"device":0,"function":0},
+        });
+        let second = json!({
+            "deviceKey":"pci:0x00008086:0x0000e20b@4:0.0",
+            "pciVendorId":"0x8086","pciDeviceId":"0xe20b",
+            "bdf":{"bus":4,"device":0,"function":0},
+        });
+        // A pnp key carries no BDF, so two same-model adapters are ambiguous:
+        // the resolver must not guess one of them.
+        assert!(match_device_by_key(&[first, second], &format!("pnp:{pnp}")).is_none());
+    }
+
+    struct CountingSleeper { slept: Mutex<Vec<Duration>> }
+    impl Default for CountingSleeper {
+        fn default() -> Self { Self { slept: Mutex::new(Vec::new()) } }
+    }
+    impl RunSleeper for CountingSleeper {
+        fn sleep(&self, duration: Duration) { self.slept.lock().unwrap().push(duration); }
+    }
+
+    #[test]
+    fn the_enrichment_wait_is_bounded_when_no_row_appears() {
+        let sleeper = CountingSleeper::default();
+        let calls = AtomicUsize::new(0);
+        let resolver = |_: &str| -> Option<Value> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            None
+        };
+        assert!(resolve_with_bounded_wait(&resolver, "pci:0x8086:0xe20b@3:0.0", &sleeper).is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), DEVICE_KEY_ENRICHMENT_ATTEMPTS);
+        assert_eq!(sleeper.slept.lock().unwrap().len(), DEVICE_KEY_ENRICHMENT_ATTEMPTS - 1);
+        assert!(sleeper.slept.lock().unwrap().iter()
+            .all(|duration| *duration == Duration::from_millis(DEVICE_KEY_ENRICHMENT_POLL_MS)));
+    }
+
+    #[test]
+    fn the_bounded_wait_recovers_the_adapter_once_enrichment_lands() {
+        let pnp = b580_pnp();
+        let row = json!({
+            "deviceKey":format!("pnp:{pnp}"),
+            "deviceKeys":[format!("pnp:{pnp}")],
+            "pciVendorId":"0x8086","pciDeviceId":"0xe20b",
+            "bdf":{"bus":3,"device":0,"function":0},
+        });
+        let sleeper = CountingSleeper::default();
+        let calls = AtomicUsize::new(0);
+        let resolver = move |key: &str| -> Option<Value> {
+            let attempt = calls.fetch_add(1, Ordering::SeqCst);
+            if attempt < 2 { None } else { match_device_by_key(&[row.clone()], key) }
+        };
+        let resolved = resolve_with_bounded_wait(&resolver, "pci:0x8086:0xe20b@3:0.0", &sleeper)
+            .expect("the enriched row must be found inside the wait window");
+        assert_eq!(resolved["deviceKey"], json!(format!("pnp:{pnp}")));
+        assert_eq!(sleeper.slept.lock().unwrap().len(), 2);
     }
 }

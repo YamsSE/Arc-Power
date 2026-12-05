@@ -31,6 +31,59 @@ type MemoryGetFn = unsafe extern "system" fn(Handle, *mut MemoryStateRaw) -> ZeR
 
 const SUCCESS: ZeResult = 0;
 const ERROR_NOT_AVAILABLE: ZeResult = 0x7800_0009;
+const ERROR_DEVICE_LOST: ZeResult = 0x7000_0001;
+const ERROR_DEVICE_REQUIRES_RESET: ZeResult = 0x7000_0006;
+const ERROR_UNSUPPORTED_VERSION: ZeResult = 0x7800_0002;
+const ERROR_UNSUPPORTED_FEATURE: ZeResult = 0x7800_0003;
+const ERROR_UNSUPPORTED_SIZE: ZeResult = 0x7800_0009;
+const ERROR_INVALID_ENUMERATION: ZeResult = 0x7800_000c;
+const ERROR_UNSUPPORTED_ENUMERATION: ZeResult = 0x7800_000d;
+const ERROR_SYSMAN_NOT_AVAILABLE: ZeResult = 0x7001_0001;
+
+/// Why a read-only Sysman health read did not produce a value. Only
+/// `UnsupportedInterface` degrades the lane without invalidating the run: the
+/// driver does not implement the queried interface. A `DeviceFault` is real
+/// hardware evidence, and a `ReadFailure` is a real inability to verify.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysmanErrorClass { UnsupportedInterface, DeviceFault, ReadFailure }
+impl SysmanErrorClass {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::UnsupportedInterface => "unsupported", Self::DeviceFault => "fault", Self::ReadFailure => "error" }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SysmanReadError { pub class: SysmanErrorClass, pub status: Option<u32>, pub detail: String }
+impl SysmanReadError {
+    fn unsupported(detail: impl Into<String>) -> Self {
+        Self { class: SysmanErrorClass::UnsupportedInterface, status: None, detail: detail.into() }
+    }
+    fn read(detail: impl Into<String>) -> Self {
+        Self { class: SysmanErrorClass::ReadFailure, status: None, detail: detail.into() }
+    }
+    fn from_status(operation: &str, status: u32) -> Self {
+        Self { class: classify_sysman_status(status), status: Some(status),
+            detail: format!("{operation} failed (0x{status:08x})") }
+    }
+}
+impl std::fmt::Display for SysmanReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.detail) }
+}
+
+/// Classify a Level Zero result. 0x78000003 is the value the live 32.0.101.9261
+/// driver returned for `zesDeviceGetState`; current headers name it
+/// ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, while older headers called it
+/// UNSUPPORTED_VERSION. Both are the same "this driver does not implement the
+/// interface" class, along with unsupported size/enumeration and Sysman not
+/// available. Device-lost/reset results stay genuine faults.
+pub fn classify_sysman_status(status: u32) -> SysmanErrorClass {
+    match status {
+        ERROR_UNSUPPORTED_VERSION | ERROR_UNSUPPORTED_FEATURE | ERROR_UNSUPPORTED_SIZE
+        | ERROR_INVALID_ENUMERATION | ERROR_UNSUPPORTED_ENUMERATION | ERROR_SYSMAN_NOT_AVAILABLE =>
+            SysmanErrorClass::UnsupportedInterface,
+        ERROR_DEVICE_LOST | ERROR_DEVICE_REQUIRES_RESET => SysmanErrorClass::DeviceFault,
+        _ => SysmanErrorClass::ReadFailure,
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -317,35 +370,35 @@ pub struct SysmanDevice<'a> { session: &'a mut SysmanSession, index: usize }
 
 impl SysmanDevice<'_> {
     /// Read-only `zesDeviceGetState`. This module never calls a reset API.
-    pub fn health(&mut self) -> Result<DeviceHealth, String> {
+    pub fn health(&mut self) -> Result<DeviceHealth, SysmanReadError> {
         let device = &self.session.devices[self.index];
         let function = self.session.functions.device_state
-            .ok_or_else(|| "zesDeviceGetState is unavailable".to_owned())?;
+            .ok_or_else(|| SysmanReadError::unsupported("zesDeviceGetState is unavailable"))?;
         let mut raw = DeviceStateRaw { stype: ZES_STRUCTURE_TYPE_DEVICE_STATE, ..Default::default() };
         let status = unsafe { function(device.handle, &mut raw) };
-        if status != SUCCESS { return Err(format!("zesDeviceGetState failed (0x{status:08x})")); }
-        validated_device_state(raw.stype, raw.reset, raw.repaired)
+        if status != SUCCESS { return Err(SysmanReadError::from_status("zesDeviceGetState", status)); }
+        validated_device_state(raw.stype, raw.reset, raw.repaired).map_err(SysmanReadError::read)
     }
 
     /// Read-only `zesMemoryGetState` on the first memory module. `Ok(None)`
     /// when the SKU exposes none; an error is reported, never zeroed.
-    pub fn memory_health(&mut self) -> Result<Option<MemoryHealth>, String> {
+    pub fn memory_health(&mut self) -> Result<Option<MemoryHealth>, SysmanReadError> {
         let device = &self.session.devices[self.index];
         let (Some(enumerate), Some(read)) = (self.session.functions.enum_memory, self.session.functions.memory_get) else {
-            return Err("zesDeviceEnumMemoryModules/zesMemoryGetState are unavailable".into());
+            return Err(SysmanReadError::unsupported("zesDeviceEnumMemoryModules/zesMemoryGetState are unavailable"));
         };
         let mut count = 0u32;
         let status = unsafe { enumerate(device.handle, &mut count, ptr::null_mut()) };
-        if status != SUCCESS { return Err(format!("zesDeviceEnumMemoryModules failed (0x{status:08x})")); }
+        if status != SUCCESS { return Err(SysmanReadError::from_status("zesDeviceEnumMemoryModules", status)); }
         if count == 0 { return Ok(None); }
         let mut handles = vec![ptr::null_mut(); count as usize];
         let status = unsafe { enumerate(device.handle, &mut count, handles.as_mut_ptr()) };
-        if status != SUCCESS { return Err(format!("zesDeviceEnumMemoryModules failed (0x{status:08x})")); }
+        if status != SUCCESS { return Err(SysmanReadError::from_status("zesDeviceEnumMemoryModules", status)); }
         let Some(handle) = handles.into_iter().find(|handle| !handle.is_null()) else { return Ok(None) };
         let mut raw = MemoryStateRaw { stype: ZES_STRUCTURE_TYPE_MEM_STATE, ..Default::default() };
         let status = unsafe { read(handle, &mut raw) };
-        if status != SUCCESS { return Err(format!("zesMemoryGetState failed (0x{status:08x})")); }
-        validated_memory_state(raw.stype, raw.health, raw.free, raw.size).map(Some)
+        if status != SUCCESS { return Err(SysmanReadError::from_status("zesMemoryGetState", status)); }
+        validated_memory_state(raw.stype, raw.health, raw.free, raw.size).map(Some).map_err(SysmanReadError::read)
     }
 
     fn read_frequency_state(&self) -> Option<FrequencyState> {
@@ -492,6 +545,26 @@ mod tests {
         assert_eq!(unique_device_index(&[device(Some(target))], target), Some(0));
         assert_eq!(unique_device_index(&[device(Some(target)), device(Some(target))], target), None);
         assert_eq!(unique_device_index(&[device(Some(Bdf { bus: 4, ..target }))], target), None);
+    }
+
+    #[test]
+    fn unsupported_interface_results_are_a_lane_class_not_a_device_fault() {
+        for status in [ERROR_UNSUPPORTED_VERSION, ERROR_UNSUPPORTED_FEATURE, ERROR_UNSUPPORTED_SIZE,
+            ERROR_INVALID_ENUMERATION, ERROR_UNSUPPORTED_ENUMERATION, ERROR_SYSMAN_NOT_AVAILABLE] {
+            assert_eq!(classify_sysman_status(status), SysmanErrorClass::UnsupportedInterface,
+                "0x{status:08x} must degrade the lane only");
+        }
+        // The live B580 driver returned 0x78000003; older headers called it
+        // UNSUPPORTED_VERSION and current headers call it UNSUPPORTED_FEATURE.
+        assert_eq!(classify_sysman_status(0x7800_0003), SysmanErrorClass::UnsupportedInterface);
+        for status in [ERROR_DEVICE_LOST, ERROR_DEVICE_REQUIRES_RESET] {
+            assert_eq!(classify_sysman_status(status), SysmanErrorClass::DeviceFault);
+        }
+        assert_eq!(classify_sysman_status(0x7800_0001), SysmanErrorClass::ReadFailure,
+            "an uninitialized loader is a load failure, not an unsupported interface");
+        let error = SysmanReadError::from_status("zesDeviceGetState", 0x7800_0003);
+        assert_eq!(error.class.as_str(), "unsupported");
+        assert_eq!(error.status, Some(0x7800_0003));
     }
 
     #[test]

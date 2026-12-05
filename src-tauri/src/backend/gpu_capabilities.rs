@@ -521,10 +521,20 @@ pub fn current_settings(dll_path: &Path, device_id: u64) -> Result<Value, String
 /// percent-shaped Battlemage read-backs in the same display units as Tuning.
 pub fn current_settings_with_units(dll_path: &Path, device_id: u64) -> Result<(Value, Value), String> {
     let (snapshot, device, _) = load_snapshot(dll_path, device_id, ProbePolicy::Skip)?;
-    let units = json!({
+    let mut units = json!({
         "powerLimitW":canonical_unit(snapshot.oc.powerLimit.units),
         "tempLimitC":canonical_unit(snapshot.oc.temperatureLimit.units),
     });
+    // The control's own min/max/default/step let a consumer tell a
+    // percent-shaped drive (default 100) from a genuine watt range even when a
+    // driver build mislabels the unit. The raw string keys above are kept for
+    // existing callers.
+    if snapshot.oc.powerLimit.bSupported != 0 {
+        units["powerLimitRange"] = control_range(&snapshot.oc.powerLimit);
+    }
+    if snapshot.oc.temperatureLimit.bSupported != 0 {
+        units["temperatureLimitRange"] = control_range(&snapshot.oc.temperatureLimit);
+    }
     Ok((map_state(&snapshot, &device), units))
 }
 

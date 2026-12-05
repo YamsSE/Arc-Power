@@ -79,14 +79,15 @@ impl SysmanLane for SysmanHealthMonitor {
         self.stop_polling();
         let Some(bdf) = bdf_from_target(target) else {
             *self.inner.state.lock().map_err(|_| "Sysman monitor lock failed")? = json!({
-                "available":false,"checked":true,"error":"the device target has no BDF",
+                "available":false,"checked":true,"status":"error","error":"the device target has no BDF",
                 "lastCheckedAt":now_ms(),
             });
             return Ok(self.snapshot());
         };
         *self.inner.state.lock().map_err(|_| "Sysman monitor lock failed")? = json!({
-            "available":false,"checked":false,"bdf":bdf_label(bdf),
-            "reset":0,"repaired":false,"requiresReset":false,"memory":Value::Null,
+            "available":false,"checked":false,"status":"starting","bdf":bdf_label(bdf),
+            "reset":0,"repaired":false,"requiresReset":false,"memoryDegraded":false,
+            "memory":Value::Null,"memoryStatus":Value::Null,"memoryError":Value::Null,
             "error":Value::Null,"lastCheckedAt":Value::Null,
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -98,7 +99,7 @@ impl SysmanLane for SysmanHealthMonitor {
                     Ok(session) => session,
                     Err(error) => {
                         set_state(&inner, json!({
-                            "available":false,"checked":true,"bdf":bdf_label(bdf),
+                            "available":false,"checked":true,"status":"error","bdf":bdf_label(bdf),
                             "error":truncate(&error, 240),"lastCheckedAt":now_ms(),
                         }));
                         return;
@@ -109,25 +110,39 @@ impl SysmanLane for SysmanHealthMonitor {
                     let update = match session.device(bdf) {
                         Some(mut device) => match device.health() {
                             Ok(health) => {
-                                let memory = device.memory_health().ok().flatten().map(|memory| json!({
-                                    "health":memory.health,"label":memory.label(),
-                                    "freeBytes":memory.free_bytes,"sizeBytes":memory.size_bytes,
-                                }));
+                                let (memory, memory_status, memory_error) = match device.memory_health() {
+                                    Ok(Some(memory)) => (Some(json!({
+                                        "health":memory.health,"label":memory.label(),
+                                        "freeBytes":memory.free_bytes,"sizeBytes":memory.size_bytes,
+                                    })), "ok", Value::Null),
+                                    Ok(None) => (None, "absent", Value::Null),
+                                    Err(error) => (None, error.class.as_str(), json!(truncate(&error.detail, 240))),
+                                };
+                                let memory_degraded = memory.as_ref()
+                                    .and_then(|memory| memory.get("health")).and_then(Value::as_u64)
+                                    .is_some_and(|health| health >= 2);
                                 json!({
-                                    "available":true,"checked":true,"bdf":bdf_label(bdf),
+                                    "available":true,"checked":true,"status":"ok","bdf":bdf_label(bdf),
                                     "reset":health.reset,"repaired":health.repaired,
                                     "requiresReset":requires_reset(health.reset, health.repaired),
-                                    "memory":memory,"error":Value::Null,"lastCheckedAt":now_ms(),
+                                    "memoryDegraded":memory_degraded,
+                                    "memory":memory,"memoryStatus":memory_status,"memoryError":memory_error,
+                                    "error":Value::Null,"lastCheckedAt":now_ms(),
                                 })
                             }
-                            Err(error) => json!({
-                                "available":false,"checked":true,"bdf":bdf_label(bdf),
-                                "error":truncate(&error, 240),
-                                "lastCheckedAt":now_ms(),
-                            }),
+                            Err(error) => {
+                                // A driver that does not implement the query is
+                                // "unsupported", not evidence of instability.
+                                let class = error.class;
+                                json!({
+                                    "available":false,"checked":true,"status":class.as_str(),"bdf":bdf_label(bdf),
+                                    "error":truncate(&error.detail, 240),
+                                    "lastCheckedAt":now_ms(),
+                                })
+                            }
                         },
                         None => json!({
-                            "available":false,"checked":true,"bdf":bdf_label(bdf),
+                            "available":false,"checked":true,"status":"error","bdf":bdf_label(bdf),
                             "error":"the BDF device was not found in Sysman",
                             "lastCheckedAt":now_ms(),
                         }),
@@ -166,8 +181,9 @@ fn set_state(inner: &Inner, update: Value) {
 
 fn initial_state() -> Value {
     json!({
-        "available":false,"checked":false,"bdf":Value::Null,"reset":0,
-        "repaired":false,"requiresReset":false,"memory":Value::Null,
+        "available":false,"checked":false,"status":"starting","bdf":Value::Null,"reset":0,
+        "repaired":false,"requiresReset":false,"memoryDegraded":false,
+        "memory":Value::Null,"memoryStatus":Value::Null,"memoryError":Value::Null,
         "error":Value::Null,"lastCheckedAt":Value::Null,
     })
 }

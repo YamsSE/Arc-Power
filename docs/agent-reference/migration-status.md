@@ -38,14 +38,19 @@
   Downloads/installs are fixture/seam tested; live Intel download and installer
   execution remain gated. No `runas` is used. Mock runs stay on Electron.
 - Native telemetry owns renderer sampling in the Tauri host: the LHM bridge
-  and mapper (`lhm_bridge.rs`), main and overlay lanes, and
-  `telemetry-start` / `telemetry-stop` / `telemetry-latest` /
+  and mapper (`lhm_bridge.rs`), IGCL power telemetry, main and overlay lanes,
+  and `telemetry-start` / `telemetry-stop` / `telemetry-latest` /
   `overlay-telemetry-start`. Samples are emitted directly to WebView windows and
   feed the native RTSS OSD publisher; Electron is not the RTSS consumer in
-  normal Tauri runs. Windows D3DKMT node
-  utilization and the PDH GPU Engine fallback are native. Native NVML/ADL
-  sampling covers the no-device/fallback lane and `vendor-info:get` covers OS
-  rows; native OS-only GPU inventory is merged from SetupAPI/registry.
+  normal Tauri runs. VRAM temperature is resolved as IGCL
+  `vramCurrentTemperature` first, then the LHM memory-junction sensor for the
+  matched adapter, and only then null. The resolved sample carries
+  `vramTempSource: "igcl" | "lhm" | null`, and the source is sticky per lane;
+  a null/unsupported item is logged with the structure size/version and raw
+  value instead of disappearing. Windows D3DKMT node utilization and the PDH
+  GPU Engine fallback are native. Native NVML/ADL sampling covers the
+  no-device/fallback lane and `vendor-info:get` covers OS rows; native
+  OS-only GPU inventory is merged from SetupAPI/registry.
   NVML/ADL select the provider instance by the target BDF, so secondary
   non-Intel overlay lanes resolve OS-only ids too.
 - The native host owns the tray (show/hide, quit, apply-profile relay, rebuild,
@@ -135,6 +140,13 @@
   `stability_whea.rs`) own `stability-run-start/status/cancel` and the
   main-only `stability:status` event: native D3D11 workload, WHEA polling,
   telemetry/RTSS sampling, durable-key revalidation, reports and cleanup.
+  `stability-run-status` is total for a run id: the active run answers with its
+  live status, the run that just finished stays answerable by its id with the
+  terminal status (state `completed`/`aborted` plus outcome/reason) after it
+  leaves the active slot, and an untracked id answers an explicit
+  `state: "unknown"`, `known: false` record instead of null. Only "no run id
+  and no active run" is null. The Electron lifecycle service carries the same
+  contract for the mock/unelevated path.
   Live GPU stress remains an explicit approval gate; reports list/latest were
   already native.
 - Native fan-resume owns `fan-resume:get`/`fan-resume:set`, saved physical-GPU
@@ -325,8 +337,29 @@
   `repaired`) and `zesMemoryGetState` at 1 s for the run's BDF; a reset
   requirement aborts with `sysman-reset-required` and names the BDF. A lane
   that cannot read reports `available:false` and makes the verdict
-  `unavailable` (never passed, never failed). A DXGI TDR remains the primary
-  reason; Display evidence is corroboration. No reset/diagnostics API and no
-  ETW session is ever created. The read-only Sysman probe (`zesInit`, BDF
+  `unavailable` (never passed, never failed). An interface the driver does
+  not implement (`ZE_RESULT_ERROR_UNSUPPORTED_VERSION`/`..._FEATURE`,
+  unsupported size/enumeration, or Sysman not available) is classified as
+  `status:"unsupported"`, recorded in the report and degrades only the lane:
+  a clean workload/WHEA/artifact run can still pass. Degraded/critical
+  `zesMemoryGetState` health remains a genuine fault and aborts with
+  `sysman-memory-degraded`. The report also carries
+  `workloadFramesInFlight`, `workloadSweepPasses` and
+  `workloadBandwidthBytesPerSec` from the live workload.
+  `workloadBandwidthBytesPerSec` accumulates **issued** traffic (every blend
+  and sweep pass, L2 hits and re-reads included), so it is not DRAM throughput
+  and can read above the B580's ~456 GB/s peak; status and report make that
+  explicit with `workloadBandwidthBasis: "issued"`. The additive
+  `workloadUniqueBytes`/`workloadUniqueBytesPerSec` pair counts each
+  distinct target once per submission, derived from the plan rather than from
+  counters, which is the figure comparable to DRAM;
+  `workloadUniqueBytesExceedsPeak` flags a unique rate above the published
+  `workloadPeakBytesPerSec` instead of letting it read as a measurement.
+  Persisted reports aggregate `vramTempC` in `metricStats` alongside
+  `powerW`, `currentTempC`, the clocks and utilization (null samples are
+  skipped; an all-null aggregate is omitted), so VRAM thermals are reviewable
+  from the saved report alone. A DXGI TDR remains
+  the primary reason; Display evidence is corroboration. No reset/diagnostics
+  API and no ETW session is ever created. The read-only Sysman probe (`zesInit`, BDF
   match, `zesDeviceGetState`, `zesMemoryGetState().health`) is DEFERRED with
   all live-GPU work, so no probe values are recorded yet.

@@ -1096,12 +1096,13 @@ fn native_stability_settings(target: &Value) -> Value {
     if !settings.is_object() { settings = json!({}); }
     let name = target.get("name").and_then(Value::as_str).unwrap_or("");
     let power_limits = arc_power_tauri::backend::services::read_power_limits_for_device(device_id);
-    let threshold_inputs = arc_power_tauri::backend::stability_runtime::device_threshold_inputs(
+    let threshold_inputs = arc_power_tauri::backend::stability_runtime::device_threshold_inputs_with_control(
         name,
         &settings,
         control_units["powerLimitW"].as_str(),
         control_units["tempLimitC"].as_str(),
         &power_limits,
+        &control_units,
     );
     settings["stabilityThresholdInputs"] = threshold_inputs;
     // The snapshot keeps the driver's raw value under `powerLimitW`, which on
@@ -1333,6 +1334,22 @@ struct NativeSessionEnvironment {
     store: Arc<arc_power_tauri::backend::native_store::NativeStore>,
     guard: arc_power_tauri::backend::postprocess_sharpening::IdentityGuard,
     started: std::time::Instant,
+    /// The 1 Hz collector asks for the catalog and the selected device every
+    /// tick. Both live behind one revision-gated cache that the store writers
+    /// invalidate, so a steady state does no file IO.
+    session_cache: std::sync::Mutex<arc_power_tauri::backend::session_inputs::SessionInputsCache>,
+}
+
+impl NativeSessionEnvironment {
+    fn load_catalog(&self) -> Result<Value, String> {
+        let encoded = self.store.invoke("game-load-catalog", &json!({"t":"array","v":[]}))?;
+        arc_power_tauri::backend::wire::decode(&encoded)?.into_json()
+    }
+    fn load_selected_device(&self) -> Option<u64> {
+        self.store.settings_store().try_load_settings_sync()
+            .or_else(|| self.store.settings_store().load_settings().ok())
+            .and_then(|settings| settings.get("deviceId").and_then(Value::as_u64))
+    }
 }
 
 impl arc_power_tauri::backend::game_session_hub::SessionEnvironment for NativeSessionEnvironment {
@@ -1348,14 +1365,20 @@ impl arc_power_tauri::backend::game_session_hub::SessionEnvironment for NativeSe
     }
     fn sample(&self, device_id: u64) -> Option<Value> { self.telemetry.latest_for_device(device_id) }
     fn catalog(&self) -> Result<Value, String> {
-        let encoded = self.store.invoke("game-load-catalog", &json!({"t":"array","v":[]}))?;
-        arc_power_tauri::backend::wire::decode(&encoded)?.into_json()
+        let Ok(mut cache) = self.session_cache.lock() else { return self.load_catalog(); };
+        cache.catalog(
+            arc_power_tauri::backend::session_inputs::global(),
+            || self.load_catalog(),
+        )
     }
     fn selected_device(&self) -> u64 {
-        self.store.settings_store().try_load_settings_sync()
-            .or_else(|| self.store.settings_store().load_settings().ok())
-            .and_then(|settings| settings.get("deviceId").and_then(Value::as_u64))
-            .unwrap_or(0)
+        let Ok(mut cache) = self.session_cache.lock() else {
+            return self.load_selected_device().unwrap_or(0);
+        };
+        cache.selected_device(
+            arc_power_tauri::backend::session_inputs::global(),
+            || self.load_selected_device(),
+        )
     }
     fn monotonic_ms(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
@@ -1479,6 +1502,7 @@ impl Broker {
             arc_power_tauri::backend::graphics::set_runtime_emit(graphics_emit)
                 .map_err(|error| format!("Native graphics hooks unavailable: {error}"))?;
         }
+        telemetry::set_igcl_telemetry_enabled(!mock_mode);
         let telemetry = Arc::new(telemetry::TelemetryHub::new(host_events.clone()));
         if !mock_mode { host_shell::start(host_events.clone()); }
         let recording = arc_power_tauri::backend::recording_hub::RecordingHub::new(app.clone(), host_events.clone(), native_store.clone(), !mock_mode);
@@ -1506,6 +1530,8 @@ impl Broker {
                     store: native_store.clone(),
                     guard,
                     started: std::time::Instant::now(),
+                    session_cache: std::sync::Mutex::new(
+                        arc_power_tauri::backend::session_inputs::SessionInputsCache::new()),
                 }),
             )?)),
             _ => None,
@@ -2331,6 +2357,9 @@ impl Broker {
             ));
         }
         self.rtss_osd.clear();
+        // Monitoring log-to-file keeps up to one flush interval of samples in
+        // memory; land them before the host exits.
+        arc_power_tauri::backend::monitor_log::flush_now();
         arc_power_tauri::backend::postprocess_sharpening::shutdown_shared();
         self.recording.shutdown();
         let _ = self.send(json!({"kind":"shutdown"}));

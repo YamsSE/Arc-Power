@@ -123,10 +123,15 @@ pub fn classify_stability_run(input:&Value)->Value {
         // has no hardware-error evidence, so it can never be "passed".
         else if input.get("wheaAvailable")==Some(&Value::Bool(false))||input.get("wheaError").is_some_and(|v|!v.is_null()){"unavailable"}
         // A lane that ran but could not read is "not verified", never passed.
-        else if input.get("sysmanAvailable")==Some(&Value::Bool(false)){"unavailable"}
-        // A Sysman reset request or a Display driver fault invalidates the run
-        // even when no TDR fired (the black-screen-without-removal case).
+        // The ONE exception is an interface the driver does not implement:
+        // that is a lane status ("unsupported"), not missing evidence.
+        else if input.get("sysmanAvailable")==Some(&Value::Bool(false))
+            &&input.get("sysmanUnsupported")!=Some(&Value::Bool(true)){"unavailable"}
+        // A Sysman reset request, degraded memory or a Display driver fault
+        // invalidates the run even when no TDR fired (the
+        // black-screen-without-removal case).
         else if input.get("sysmanResetRequired")==Some(&Value::Bool(true))
+            ||input.get("sysmanMemoryDegraded")==Some(&Value::Bool(true))
             ||input.get("driverFaultCount").is_some_and(|value|numeric_or_zero(Some(value))>0.0){"aborted"}
         // Zero artifact checks means the integrity probe never ran; that is
         // "not measured", never a pass.
@@ -197,7 +202,16 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
             let Some(limit)=finite(row.get("limit")) else { continue; };
             let metric=slice(metric,32)?;
             if value<=limit || !seen.insert(metric.clone()) { continue; }
-            thresholds.push(json!({"metric":metric,"value":value,"limit":limit}));
+            let mut observation=json!({"metric":metric,"value":value,"limit":limit});
+            // Keep the comparison unit explicit on the evidence: a watts-vs-
+            // percent regression must be visible on the breach itself.
+            if let Some(unit)=row.get("unit").and_then(Value::as_str).filter(|unit|!unit.is_empty()) {
+                let unit=slice(unit,16)?;
+                observation["unit"]=json!(unit.clone());
+                observation["limitUnit"]=json!(unit.clone());
+                observation["measuredUnit"]=json!(unit);
+            }
+            thresholds.push(observation);
             if thresholds.len()>=16 { break; }
         }
         if !thresholds.is_empty() { normalized["thresholds"]=Value::Array(thresholds); }
@@ -229,11 +243,50 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
             .map(|metric|json!(metric)).collect();
         normalized["thresholdFallbacks"]=json!(cleaned);
     }
+    // Units and the power-gate decision are first-class evidence: a skipped
+    // power gate (no watt threshold derivable) must stay visible in the
+    // persisted report instead of silently reading as a clean zero.
+    if let Some(units)=report.get("thresholdUnits").filter(|value|value.is_object()) {
+        let mut clean=Map::new();
+        for key in ["powerLimit","powerThreshold","powerMeasurement","temperatureLimit","temperatureMeasurement"] {
+            if let Some(unit)=units.get(key).and_then(Value::as_str).filter(|unit|!unit.is_empty()) {
+                clean.insert(key.into(),json!(slice(unit,16)?));
+            }
+        }
+        if !clean.is_empty() { normalized["thresholdUnits"]=Value::Object(clean); }
+    }
+    if let Some(power)=report.get("powerThreshold").filter(|value|value.is_object()) {
+        let mut clean=Map::new();
+        if let Some(gate)=power.get("gate").and_then(Value::as_str)
+            .filter(|gate|["active","skipped","fallback"].contains(gate)) {
+            clean.insert("gate".into(),json!(gate));
+        }
+        for key in ["unit","measurementUnit","derivedFrom","rawUnit","source","reason"] {
+            if let Some(text)=power.get(key).and_then(Value::as_str).filter(|text|!text.is_empty()) {
+                clean.insert(key.into(),json!(slice(text,160)?));
+            }
+        }
+        if let Some(value)=power.get("derived").and_then(Value::as_bool) {
+            clean.insert("derived".into(),json!(value));
+        }
+        if let Some(value)=power.get("percentScale").and_then(Value::as_bool) {
+            clean.insert("percentScale".into(),json!(value));
+        }
+        if let Some(value)=finite(power.get("rawValue")) {
+            clean.insert("rawValue".into(),json!(value));
+        }
+        if let Some(value)=finite(power.get("boardPowerDefaultW")).filter(|value|*value>0.0) {
+            clean.insert("boardPowerDefaultW".into(),json!(value));
+        }
+        if !clean.is_empty() { normalized["powerThreshold"]=Value::Object(clean); }
+    }
     // Per-metric aggregates: what the card actually did during the run, so a
     // finished report can be reviewed offline instead of from a screenshot.
+    // VRAM temperature is aggregated like the core temperature; an aggregate
+    // with no samples is omitted (never zero-filled), exactly like the others.
     if let Some(stats)=report.get("metricStats").and_then(Value::as_object) {
         let mut clean=serde_json::Map::new();
-        for key in ["powerW","currentTempC","coreClockMhz","vramClockMhz","gpuUtilPct"] {
+        for key in ["powerW","currentTempC","coreClockMhz","vramClockMhz","gpuUtilPct","vramTempC"] {
             let Some(row)=stats.get(key).and_then(Value::as_object) else { continue; };
             let count=finite(row.get("count")).unwrap_or(0.0);
             if count<1.0 { continue; }
@@ -288,10 +341,33 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
         }
         if !cleaned.is_empty() { normalized["utilSamples"]=json!(cleaned); }
     }
-    for key in ["workloadSubmits","workloadDraws","workloadCopies"] {
+    for key in ["workloadSubmits","workloadDraws","workloadCopies",
+        "workloadFramesInFlight","workloadSweepPasses","workloadBandwidthBytesPerSec",
+        "workloadUniqueBytes","workloadUniqueBytesPerSec","workloadPeakBytesPerSec"] {
         if let Some(value)=finite(report.get(key)).filter(|value|*value>=0.0) {
             normalized[key]=json!(js_round(value));
         }
+    }
+    // Bandwidth provenance: the legacy counter is issued traffic, never DRAM
+    // throughput, and a report must carry that basis. The unique figure is the
+    // DRAM-comparable one; its flag survives so a reader of a reloaded report
+    // can still see that the number was implausible for this card.
+    if let Some(basis)=report.get("workloadBandwidthBasis").and_then(Value::as_str)
+        .filter(|basis|["issued"].contains(basis)) {
+        normalized["workloadBandwidthBasis"]=json!(basis);
+    }
+    if let Some(basis)=report.get("workloadUniqueBytesBasis").and_then(Value::as_str)
+        .filter(|basis|["unique"].contains(basis)) {
+        normalized["workloadUniqueBytesBasis"]=json!(basis);
+    }
+    if let Some(flag)=report.get("workloadUniqueBytesExceedsPeak").and_then(Value::as_bool) {
+        normalized["workloadUniqueBytesExceedsPeak"]=json!(flag);
+    }
+    // VRAM-temperature provenance: a value without its source is exactly the
+    // silent-null failure this report exists to prevent.
+    if let Some(source)=report.get("vramTempSource").and_then(Value::as_str)
+        .filter(|source|["igcl","lhm"].contains(source)) {
+        normalized["vramTempSource"]=json!(source);
     }
     // Device-removed, render-integrity and probe-readback counters are workload
     // health evidence. Present only when the producer reported one, so reports
@@ -358,13 +434,20 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
     // the UI use.
     if let Some(sysman)=report.get("sysman").filter(|value|is_object(value)) {
         let mut clean=serde_json::Map::new();
-        for key in ["available","checked","repaired","requiresReset"] {
+        for key in ["available","checked","repaired","requiresReset","memoryDegraded"] {
             if let Some(value)=sysman.get(key).and_then(Value::as_bool) { clean.insert(key.into(),json!(value)); }
         }
         if let Some(value)=finite(sysman.get("reset")).filter(|value|*value>=0.0) { clean.insert("reset".into(),json!(js_round(value))); }
         if let Some(text)=sysman.get("bdf").and_then(Value::as_str) { clean.insert("bdf".into(),json!(slice(text,32)?)); }
-        if let Some(text)=sysman.get("error").and_then(Value::as_str).filter(|text|!text.is_empty()) {
-            clean.insert("error".into(),json!(slice(text,240)?));
+        for key in ["status","memoryStatus"] {
+            if let Some(text)=sysman.get(key).and_then(Value::as_str).filter(|text|!text.is_empty()) {
+                clean.insert(key.into(),json!(slice(text,16)?));
+            }
+        }
+        for key in ["error","memoryError"] {
+            if let Some(text)=sysman.get(key).and_then(Value::as_str).filter(|text|!text.is_empty()) {
+                clean.insert(key.into(),json!(slice(text,240)?));
+            }
         }
         if let Some(memory)=sysman.get("memory").filter(|value|is_object(value)) {
             let mut clean_memory=serde_json::Map::new();
@@ -456,6 +539,19 @@ mod tests {
         // An absent Sysman lane is not a failure.
         let mut absent = base.clone(); absent["sysmanAvailable"]=json!(true);
         assert_eq!(classify_stability_run(&absent)["outcome"],json!("passed"));
+        // An interface the driver does not implement is a lane status, not a
+        // verdict failure: the workload/WHEA/artifact gates still decide.
+        let mut unsupported = base.clone();
+        unsupported["sysmanAvailable"]=json!(false);
+        unsupported["sysmanUnsupported"]=json!(true);
+        assert_eq!(classify_stability_run(&unsupported)["outcome"],json!("passed"));
+        // Degraded memory is a genuine Sysman fault: it still fails the window.
+        let mut degraded = base.clone(); degraded["sysmanMemoryDegraded"]=json!(true);
+        assert_eq!(classify_stability_run(&degraded)["outcome"],json!("aborted"));
+        // A genuine device reset still fails even if the lane was readable.
+        let mut reset_fault = base.clone();
+        reset_fault["sysmanAvailable"]=json!(true); reset_fault["sysmanResetRequired"]=json!(true);
+        assert_eq!(classify_stability_run(&reset_fault)["outcome"],json!("aborted"));
     }
 
     #[test]
@@ -506,6 +602,19 @@ mod tests {
         assert_eq!(report["artifactChecks"],json!(5.0));
         assert_eq!(report["workloadThreadFinished"],json!(true));
 
+        // The three live workload counters and the VRAM source survive the
+        // whitelist additively.
+        let observability=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","workloadFramesInFlight":2,"workloadSweepPasses":256,
+            "workloadBandwidthBytesPerSec":349000000000u64,"vramTempSource":"lhm"}),&clock).unwrap().unwrap();
+        assert_eq!(observability["workloadFramesInFlight"],json!(2.0));
+        assert_eq!(observability["workloadSweepPasses"],json!(256.0));
+        assert_eq!(observability["workloadBandwidthBytesPerSec"],json!(349000000000.0));
+        assert_eq!(observability["vramTempSource"],json!("lhm"));
+        let invalid_source=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","vramTempSource":"nvml"}),&clock).unwrap().unwrap();
+        assert!(invalid_source.get("vramTempSource").is_none());
+
         // A clean run keeps all three explicit zeros and a false thread flag.
         let clean=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},"outcome":"passed",
             "tdrCount":0,"artifactErrorCount":0,"artifactChecks":0,"workloadThreadFinished":false}),&clock).unwrap().unwrap();
@@ -540,6 +649,48 @@ mod tests {
             assert!(report.get("artifactChecks").is_none(),"invalid artifactChecks must not serialize: {report}");
             assert!(report.get("workloadThreadFinished").is_none(),"invalid workloadThreadFinished must not serialize: {report}");
         }
+    }
+
+    #[test]
+    fn report_keeps_the_vram_aggregate_and_the_bandwidth_basis() {
+        let clock=Clock{ms:1000.25,iso:"fixed".into()};
+        let report=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed",
+            "metricStats":{
+                "powerW":{"count":2,"min":90,"mean":100,"max":110},
+                "vramTempC":{"count":2,"min":60,"mean":63,"max":66},
+                // An aggregate with no samples is omitted, never zero-filled.
+                "currentTempC":{"count":0,"min":null,"mean":null,"max":null}
+            },
+            "workloadBandwidthBasis":"issued",
+            "workloadUniqueBytes":54_000_000_000u64,
+            "workloadUniqueBytesPerSec":262_000_000_000u64,
+            "workloadUniqueBytesBasis":"unique",
+            "workloadUniqueBytesExceedsPeak":false,
+            "workloadPeakBytesPerSec":456_000_000_000u64}),&clock).unwrap().unwrap();
+        // The VRAM aggregate survives persistence in the same shape as the others.
+        assert_eq!(report["metricStats"]["vramTempC"],json!({"count":2.0,"min":60.0,"mean":63.0,"max":66.0}));
+        assert_eq!(report["metricStats"]["powerW"]["mean"],json!(100.0));
+        assert!(report["metricStats"].get("currentTempC").is_none());
+        // The legacy counter's basis travels with it through the allowlist.
+        assert_eq!(report["workloadBandwidthBasis"],json!("issued"));
+        assert_eq!(report["workloadUniqueBytes"],json!(54_000_000_000.0));
+        assert_eq!(report["workloadUniqueBytesPerSec"],json!(262_000_000_000.0));
+        assert_eq!(report["workloadUniqueBytesBasis"],json!("unique"));
+        assert_eq!(report["workloadUniqueBytesExceedsPeak"],json!(false));
+        assert_eq!(report["workloadPeakBytesPerSec"],json!(456_000_000_000.0));
+
+        // An unknown basis is refused rather than echoed into a report where it
+        // could be read as a DRAM measurement.
+        let unknown=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","workloadBandwidthBasis":"dram",
+            "workloadUniqueBytesBasis":"issued"}),&clock).unwrap().unwrap();
+        assert!(unknown.get("workloadBandwidthBasis").is_none());
+        assert!(unknown.get("workloadUniqueBytesBasis").is_none());
+        // Only a real boolean survives; a string is not coerced.
+        let coerced=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","workloadUniqueBytesExceedsPeak":"true"}),&clock).unwrap().unwrap();
+        assert!(coerced.get("workloadUniqueBytesExceedsPeak").is_none());
     }
 
     #[test]
