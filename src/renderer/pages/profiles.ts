@@ -37,6 +37,9 @@ import { normalizeBattlemageProfileSettings } from '../pure/profile-compat.ts';
 import { isValidNativeVfCurve } from '../pure/vf-curve.ts';
 import { gpuApplyTargetOptions } from '../pure/gpu-apply-target.ts';
 import { formatSessionSummary, latestSessionForPath, sessionCatalogLine } from '../pure/game-session.ts';
+import { pageVisitIsAlive } from '../pure/page-visit.ts';
+import { loadProfilesDeviceState, profilesDeviceStateAvailable } from '../pure/profiles-device-state.ts';
+import { artworkInitials, artworkTone, fallbackArtworkKey, GAME_ARTWORK_FALLBACK_SRC, gameArtworkModel, isDataImage, isSafeArtworkKey, MAX_GAME_ARTWORK_DATA_LENGTH } from '../pure/game-artwork.ts';
 import { profileDraftFanMode, profileEditControlSupported, profileEditFanModeOptions, profileEditGpuLockVisible, profileEditUnavailableReason, profileEditVisibleScalarKeys, profileEditorShouldCloseOnEscape, profileEditorTabbables, profileEditorTabWrapTargetIndex, profileFanSettingsFromDraft, PROFILE_EDIT_SETTING_KEYS, validateProfileEditSettings } from '../pure/profile-editor.ts';
 import { effectiveFanModes } from '../pure/fan-modes.ts';
 import { addPointAtMidGap, curveDomain, fanCurvePresets, MIN_CURVE_POINTS, movePoint, removePoint, tempToX, xToTemp } from '../pure/curve.ts';
@@ -46,7 +49,6 @@ import type { AppState } from '../router.ts';
 import type { Capabilities, DeviceInfo, DeviceState, FanMode, FlipMode, FrameGenOverride, GameCatalogEntry, GameGpuProfile, GameProfileCapabilities, GameProfileGraphics, GameSession, GameSettingsRecord, LowLatency, Profile, ProfilesEnvelope, RangeInfo, Settings, StartupGetState } from '../types.ts';
 
 const SCALAR_KEYS = ['powerLimitW', 'gpuVoltOffsetV', 'gpuFreqOffsetMhz', 'tempLimitC', 'vramFreqOffsetGts', 'vramVoltOffsetV', 'fixedFanPct'];
-const MAX_GAME_BANNER_DATA_LENGTH = 12_000_000;
 
 // M4-D: the automatic waiver re-prompt + single retry counter - a
 // profile load can hit waiver-not-set (the driver lost the waiver while the
@@ -510,34 +512,25 @@ export function profileSettingsForCapabilities(settings: Settings, caps: Capabil
 }
 
 function artworkTile(artwork: string | undefined, label: string, className = ''): HTMLElement {
-  const isDataArtwork = typeof artwork === 'string' && artwork.length <= 750000
-    && /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(artwork);
-  const safeKey = isDataArtwork || (typeof artwork === 'string' && /^(?:local:arc-power|fallback-[a-z0-9_-]{1,48})$/.test(artwork))
-    ? artwork : `fallback-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32) || 'app'}`;
-  let hash = 0;
-  for (const char of safeKey) hash = ((hash << 5) - hash + char.charCodeAt(0)) | 0;
-  const initials = label.split(/[^A-Za-z0-9]+/).filter(Boolean).slice(0, 2).map((part) => part[0].toUpperCase()).join('') || '?';
-  return el('span', { class: `profile-artwork profile-artwork-tone-${Math.abs(hash) % 5}${isDataArtwork ? ' has-artwork' : ''}${className ? ` ${className}` : ''}`, dataset: { artwork: safeKey } }, [
-    el('img', { src: isDataArtwork ? artwork : './assets/game-cover-fallback.png', alt: '', 'aria-hidden': 'true' }),
-    el('span', { class: 'profile-artwork-initials', text: initials }),
+  const isDataArtwork = isDataImage(artwork, MAX_GAME_ARTWORK_DATA_LENGTH);
+  const safeKey = isDataArtwork || isSafeArtworkKey(artwork) ? artwork : fallbackArtworkKey(label);
+  return el('span', {
+    class: `profile-artwork profile-artwork-tone-${artworkTone(safeKey)}${isDataArtwork ? ' has-artwork' : ''}${className ? ` ${className}` : ''}`,
+    dataset: { artwork: safeKey },
+  }, [
+    el('img', { src: isDataArtwork ? artwork : GAME_ARTWORK_FALLBACK_SRC, alt: '', 'aria-hidden': 'true' }),
+    el('span', { class: 'profile-artwork-initials', text: artworkInitials(label) }),
   ]);
 }
 
 function gameBannerTile(banner: string | undefined, artwork: string | undefined, label: string, className = ''): HTMLElement {
-  const isDataBanner = typeof banner === 'string' && banner.length <= MAX_GAME_BANNER_DATA_LENGTH
-    && /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(banner);
-  const isDataArtwork = typeof artwork === 'string' && artwork.length <= 750000
-    && /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(artwork);
-  const image = isDataBanner ? banner : isDataArtwork ? artwork : './assets/game-cover-fallback.png';
-  let hash = 0;
-  for (const char of label) hash = ((hash << 5) - hash + char.charCodeAt(0)) | 0;
-  const initials = label.split(/[^A-Za-z0-9]+/).filter(Boolean).slice(0, 2).map((part) => part[0].toUpperCase()).join('') || '?';
+  const model = gameArtworkModel(banner, artwork, label);
   return el('span', {
-    class: `profile-artwork profile-artwork-tone-${Math.abs(hash) % 5}${isDataBanner || isDataArtwork ? ' has-artwork' : ''}${className ? ` ${className}` : ''}`,
-    dataset: { hasBanner: isDataBanner ? 'true' : 'false' },
+    class: `profile-artwork profile-artwork-tone-${model.tone}${model.hasArtwork ? ' has-artwork' : ''}${className ? ` ${className}` : ''}`,
+    dataset: { hasBanner: model.hasBanner ? 'true' : 'false' },
   }, [
-    el('img', { src: image, alt: '', 'aria-hidden': 'true', decoding: 'async' }),
-    el('span', { class: 'profile-artwork-initials', text: initials }),
+    el('img', { src: model.src, alt: '', 'aria-hidden': 'true', decoding: 'async' }),
+    el('span', { class: 'profile-artwork-initials', text: model.initials }),
   ]);
 }
 
@@ -618,11 +611,24 @@ function confirmModal(title: string, text: string): Promise<boolean> {
 // Page
 // ---------------------------------------------------------------------------
 
+// Each visit gets a generation. leave() (called by the router before every
+// navigation, including a same-page re-render) and a newer render invalidate
+// it, so a boot-time mount that resolves after the router replaced the tree
+// cannot write into the detached DOM. The guard's retry keeps the SAME visit:
+// a still-active post-await render is accepted, not dropped.
+let profilesVisit = 0;
+// The guard's store subscription, released on the next render/leave so a
+// stuck page never keeps a listener alive.
+let releaseProfilesGuard: (() => void) | null = null;
+
 export const profilesPage: Page = {
   id: 'profiles',
 
   render(container: HTMLElement, ctx: PageContext) {
+    releaseProfilesGuard?.();
+    releaseProfilesGuard = null;
     clear(container);
+    const visit = ++profilesVisit;
     container.append(
       el('header', { class: 'arc-page-hero profiles-page-hero' }, [
         el('div', { class: 'arc-page-hero-copy' }, [
@@ -637,7 +643,14 @@ export const profilesPage: Page = {
       ]),
       el('div', { id: 'profiles-root', class: 'profiles-root' }, [el('p', { class: 'page-subtitle', text: 'Loading profiles…' })]),
     );
-    void mount(ctx, container);
+    void mount(ctx, container, visit);
+  },
+
+  leave() {
+    // Invalidate every in-flight continuation and the guard subscription.
+    ++profilesVisit;
+    releaseProfilesGuard?.();
+    releaseProfilesGuard = null;
   },
 };
 
@@ -665,19 +678,116 @@ export function gameProfileTargetDevice(devices: DeviceInfo[], deviceKey: string
   return matches.length === 1 ? matches[0] : null;
 }
 
-async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
+/**
+ * The actionable replacement for the old passive "Device state not loaded
+ * yet" sentence. It (a) subscribes to the store so a boot/refresh that lands
+ * caps+state clears the guard immediately, and (b) offers a Retry that
+ * performs a REAL caps/settings re-read for the focused device, reports the
+ * failure reason when the read fails, and never clears valid state.
+ */
+function mountDeviceStateGuard(ctx: PageContext, container: HTMLElement, root: HTMLElement, visit: number): void {
+  const alive = (): boolean => pageVisitIsAlive(visit, profilesVisit, container.isConnected);
+  let busy = false;
+  let failure: string | null = null;
+  let released = false;
+
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    unsubscribe();
+    if (releaseProfilesGuard === release) releaseProfilesGuard = null;
+  };
+
+  const retry = async (): Promise<void> => {
+    if (busy || !alive()) return;
+    const live = ctx.store.get();
+    if (profilesDeviceStateAvailable(live) && live.deviceId !== null) { paint(); return; }
+    busy = true;
+    failure = null;
+    paint();
+    const result = await loadProfilesDeviceState({
+      store: ctx.store,
+      getCapabilities: (deviceId) => api.getCapabilities(deviceId),
+      getCurrentSettings: (deviceId) => api.getCurrentSettings(deviceId),
+      visit,
+      currentVisit: () => profilesVisit,
+      containerConnected: () => container.isConnected,
+    });
+    if (!alive()) return;
+    busy = false;
+    // A loaded pair (or a pair the boot owner published while the read was in
+    // flight) is painted by the store subscription / this repaint; a stale
+    // read proves the page or the focused device moved on.
+    if (result.status === 'loaded' || result.status === 'ready' || result.status === 'stale') { paint(); return; }
+    failure = result.message;
+    paint();
+  };
+
+  const paint = (): void => {
+    if (!alive()) { release(); return; }
+    const live = ctx.store.get();
+    if (profilesDeviceStateAvailable(live) && live.deviceId !== null) {
+      release();
+      void mount(ctx, container, visit);
+      return;
+    }
+    clear(root);
+    const noGpu = live.noIntel === true;
+    const title = noGpu ? 'No GPU available' : busy ? 'Loading device state…' : 'Device state not loaded yet';
+    // A failed retry wins; otherwise surface a boot failure verbatim (the
+    // boot owner returns early and leaves caps/state null), so the guard
+    // explains WHY it cannot render instead of repeating "try again".
+    const problem = failure ?? live.bootError ?? null;
+    const body = problem
+      ? problem
+      : noGpu
+        ? 'Arc Power could not find a selectable GPU on this machine.'
+        : live.devices.length === 0
+          ? 'Waiting for the GPU inventory before the profile cards can render.'
+          : live.deviceId === null
+            ? 'No GPU is focused yet. Retry once the GPU inventory has settled.'
+            : 'The selected GPU\'s capabilities and settings are still loading.';
+    root.append(el('section', { class: 'card profiles-device-guard', dataset: { profilesDeviceGuard: 'true' } }, [
+      el('h2', { class: 'card-title', text: title }),
+      el('p', { class: problem ? 'text-error profiles-device-guard-error' : 'card-note', role: 'status', text: body }),
+      el('div', { class: 'profile-browser-actions' }, [
+        el('button', {
+          class: 'btn btn-primary btn-sm profiles-device-retry',
+          text: busy ? 'Retrying…' : 'Retry',
+          disabled: busy,
+          onClick: () => void retry(),
+        }),
+      ]),
+    ]));
+  };
+
+  // Only repaint for guard-relevant slots - telemetry ticks must not churn
+  // (or steal focus from) the Retry button.
+  const guardSlots: Array<keyof AppState> = ['caps', 'state', 'deviceId', 'devices', 'noIntel', 'bootError'];
+  const unsubscribe = ctx.store.subscribe((changed) => {
+    if (released) return;
+    if (!alive()) { release(); return; }
+    if (busy) return;
+    if (!guardSlots.some((key) => changed.has(key))) return;
+    paint();
+  });
+  releaseProfilesGuard = release;
+  paint();
+}
+
+async function mount(ctx: PageContext, container: HTMLElement, visit: number): Promise<void> {
   const root = container.querySelector('#profiles-root') as HTMLElement;
+  const alive = (): boolean => pageVisitIsAlive(visit, profilesVisit, container.isConnected);
+  if (!root) return;
   const s = ctx.store.get();
   const caps = s.caps;
   const state = s.state;
-  if (!caps || !state) {
-    clear(root);
-    root.append(el('p', { class: 'page-subtitle', text: 'Device state not loaded yet - try again in a moment.' }));
-    return;
-  }
-  if (s.deviceId === null) {
-    clear(root);
-    root.append(el('p', { class: 'page-subtitle', text: 'No GPU available.' }));
+  // A render can land before the boot owner publishes the focused pair (a
+  // direct #/profiles start or reload). Show an ACTIONABLE guard, keep it
+  // subscribed to the store, and mount as soon as the pair arrives - never a
+  // passive sentence that can never be retried.
+  if (!caps || !state || s.deviceId === null) {
+    mountDeviceStateGuard(ctx, container, root, visit);
     return;
   }
 
@@ -711,7 +821,9 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
     // Keep the independent profile/startup calls usable even when the
     // sidecar is corrupt, partially written, or from a newer schema.
     envelope = await api.profilesList();
+    if (!alive()) return;
   } catch (err) {
+    if (!alive()) return;
     clear(root);
     root.append(el('p', { class: 'text-error', text: `Could not load profiles: ${err instanceof Error ? err.message : String(err)}` }));
     return;
@@ -1034,6 +1146,7 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
   };
 
   const renderList = (): void => {
+    if (!alive()) return;
     const activeProfiles = validActiveProfiles(envelope.settings, envelope.profiles);
     const activeRows = new Set<Profile>(activeProfiles);
     const waiverAccepted = caps.waiverAccepted === true;
