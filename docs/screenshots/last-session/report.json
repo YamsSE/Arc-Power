@@ -1,0 +1,413 @@
+{
+  "measured": {
+    "pageHeight": 1219,
+    "fittedHeight": 1313,
+    "measurement": {
+      "cardRect": {
+        "top": 1055.4,
+        "bottom": 1275.1,
+        "left": 212,
+        "right": 1260,
+        "width": 1048,
+        "height": 219.8
+      },
+      "gridRect": {
+        "top": 760.6,
+        "bottom": 1275.1,
+        "left": 212,
+        "right": 1260,
+        "width": 1048,
+        "height": 514.5
+      },
+      "cpuRect": {
+        "top": 760.6,
+        "bottom": 957.4,
+        "left": 212,
+        "right": 725,
+        "width": 513,
+        "height": 196.8
+      },
+      "lastGridChild": true,
+      "gridChildren": [
+        "card sysinfo-card",
+        "card device-card",
+        "card device-card",
+        "card dashboard-last-session-card"
+      ],
+      "fullWidth": true,
+      "cardStyle": {
+        "fontSize": "15px",
+        "fontWeight": "400",
+        "padding": "13px 15px",
+        "borderTopWidth": "0px",
+        "borderBottomWidth": "0px",
+        "borderRadius": "0px",
+        "backgroundColor": "rgba(0, 0, 0, 0)",
+        "gridColumn": "1 / -1"
+      },
+      "titleStyle": {
+        "fontSize": "15px",
+        "fontWeight": "600",
+        "padding": "0px",
+        "borderTopWidth": "0px",
+        "borderBottomWidth": "0px",
+        "borderRadius": "0px",
+        "backgroundColor": "rgba(0, 0, 0, 0)",
+        "gridColumn": "auto / auto"
+      },
+      "cpuTitleStyle": {
+        "fontSize": "15px",
+        "fontWeight": "600",
+        "padding": "0px",
+        "borderTopWidth": "0px",
+        "borderBottomWidth": "0px",
+        "borderRadius": "0px",
+        "backgroundColor": "rgba(0, 0, 0, 0)",
+        "gridColumn": "auto / auto"
+      },
+      "headBorderBottom": "1px",
+      "cpuHeadBorderBottom": "1px",
+      "stats": [
+        {
+          "label": "Frame rate",
+          "value": "60 avg · 35–62"
+        },
+        {
+          "label": "Duration",
+          "value": "21m 11s"
+        },
+        {
+          "label": "1% low",
+          "value": "38 1%"
+        },
+        {
+          "label": "GPU temp",
+          "value": "55.3 °C avg"
+        },
+        {
+          "label": "Power",
+          "value": "81.6 W avg"
+        },
+        {
+          "label": "VRAM",
+          "value": "4.7 / 12.0 GB"
+        }
+      ],
+      "gameName": "Need for Speed™ Hot Pursuit Remastered",
+      "meta": "Ended Today 17:46 · nfs11remastered.exe",
+      "uncataloguedChip": null,
+      "artwork": {
+        "srcPrefix": "data:image/jpeg;base64,/9j/4AAQSkZJRgABA",
+        "complete": true,
+        "naturalWidth": 1920,
+        "hasArtworkClass": true
+      }
+    },
+    "full": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\last-session\\dashboard-with-session-1280.png",
+    "card": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\last-session\\dashboard-session-card-1280.png"
+  },
+  "empty": {
+    "pageHeight": 1086,
+    "measurement": {
+      "cardRect": {
+        "top": 1055.4,
+        "bottom": 1142.7,
+        "left": 212,
+        "right": 1260,
+        "width": 1048,
+        "height": 87.3
+      },
+      "gridRect": {
+        "top": 760.6,
+        "bottom": 1142.7,
+        "left": 212,
+        "right": 1260,
+        "width": 1048,
+        "height": 382.1
+      },
+      "cpuRect": {
+        "top": 760.6,
+        "bottom": 957.4,
+        "left": 212,
+        "right": 725,
+        "width": 513,
+        "height": 196.8
+      },
+      "lastGridChild": true,
+      "gridChildren": [
+        "card sysinfo-card",
+        "card device-card",
+        "card device-card",
+        "card dashboard-last-session-card"
+      ],
+      "fullWidth": true,
+      "cardStyle": {
+        "fontSize": "15px",
+        "fontWeight": "400",
+        "padding": "13px 15px",
+        "borderTopWidth": "0px",
+        "borderBottomWidth": "0px",
+        "borderRadius": "0px",
+        "backgroundColor": "rgba(0, 0, 0, 0)",
+        "gridColumn": "1 / -1"
+      },
+      "titleStyle": {
+        "fontSize": "15px",
+        "fontWeight": "600",
+        "padding": "0px",
+        "borderTopWidth": "0px",
+        "borderBottomWidth": "0px",
+        "borderRadius": "0px",
+        "backgroundColor": "rgba(0, 0, 0, 0)",
+        "gridColumn": "auto / auto"
+      },
+      "cpuTitleStyle": {
+        "fontSize": "15px",
+        "fontWeight": "600",
+        "padding": "0px",
+        "borderTopWidth": "0px",
+        "borderBottomWidth": "0px",
+        "borderRadius": "0px",
+        "backgroundColor": "rgba(0, 0, 0, 0)",
+        "gridColumn": "auto / auto"
+      },
+      "headBorderBottom": "1px",
+      "cpuHeadBorderBottom": "1px",
+      "stats": [],
+      "gameName": null,
+      "meta": null,
+      "uncataloguedChip": null,
+      "artwork": null
+    },
+    "text": "No completed sessions yet. Play a catalogued game while telemetry is running.",
+    "full": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\last-session\\dashboard-no-sessions-1280.png"
+  },
+  "noFps": {
+    "measurement": {
+      "cardRect": {
+        "top": 650.4,
+        "bottom": 870.1,
+        "left": 212,
+        "right": 1250,
+        "width": 1038,
+        "height": 219.8
+      },
+      "gridRect": {
+        "top": 355.6,
+        "bottom": 870.1,
+        "left": 212,
+        "right": 1250,
+        "width": 1038,
+        "height": 514.5
+      },
+      "cpuRect": {
+        "top": 355.6,
+        "bottom": 552.4,
+        "left": 212,
+        "right": 720,
+        "width": 508,
+        "height": 196.8
+      },
+      "lastGridChild": true,
+      "gridChildren": [
+        "card sysinfo-card",
+        "card device-card",
+        "card device-card",
+        "card dashboard-last-session-card"
+      ],
+      "fullWidth": true,
+      "cardStyle": {
+        "fontSize": "15px",
+        "fontWeight": "400",
+        "padding": "13px 15px",
+        "borderTopWidth": "0px",
+        "borderBottomWidth": "0px",
+        "borderRadius": "0px",
+        "backgroundColor": "rgba(0, 0, 0, 0)",
+        "gridColumn": "1 / -1"
+      },
+      "titleStyle": {
+        "fontSize": "15px",
+        "fontWeight": "600",
+        "padding": "0px",
+        "borderTopWidth": "0px",
+        "borderBottomWidth": "0px",
+        "borderRadius": "0px",
+        "backgroundColor": "rgba(0, 0, 0, 0)",
+        "gridColumn": "auto / auto"
+      },
+      "cpuTitleStyle": {
+        "fontSize": "15px",
+        "fontWeight": "600",
+        "padding": "0px",
+        "borderTopWidth": "0px",
+        "borderBottomWidth": "0px",
+        "borderRadius": "0px",
+        "backgroundColor": "rgba(0, 0, 0, 0)",
+        "gridColumn": "auto / auto"
+      },
+      "headBorderBottom": "1px",
+      "cpuHeadBorderBottom": "1px",
+      "stats": [
+        {
+          "label": "Frame rate",
+          "value": "Not captured"
+        },
+        {
+          "label": "Duration",
+          "value": "1s"
+        },
+        {
+          "label": "GPU temp",
+          "value": "55.3 °C avg"
+        },
+        {
+          "label": "Power",
+          "value": "81.6 W avg"
+        },
+        {
+          "label": "VRAM",
+          "value": "4.7 / 12.0 GB"
+        }
+      ],
+      "gameName": "Need for Speed™ Hot Pursuit Remastered",
+      "meta": "Ended Today 17:17 · nfs11remastered.exe",
+      "uncataloguedChip": null,
+      "artwork": {
+        "srcPrefix": "data:image/jpeg;base64,/9j/4AAQSkZJRgABA",
+        "complete": true,
+        "naturalWidth": 1920,
+        "hasArtworkClass": true
+      }
+    },
+    "card": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\last-session\\dashboard-fps-absent-1280.png"
+  },
+  "uncatalogued": {
+    "measurement": {
+      "cardRect": {
+        "top": 650.4,
+        "bottom": 870.1,
+        "left": 212,
+        "right": 1250,
+        "width": 1038,
+        "height": 219.8
+      },
+      "gridRect": {
+        "top": 355.6,
+        "bottom": 870.1,
+        "left": 212,
+        "right": 1250,
+        "width": 1038,
+        "height": 514.5
+      },
+      "cpuRect": {
+        "top": 355.6,
+        "bottom": 552.4,
+        "left": 212,
+        "right": 720,
+        "width": 508,
+        "height": 196.8
+      },
+      "lastGridChild": true,
+      "gridChildren": [
+        "card sysinfo-card",
+        "card device-card",
+        "card device-card",
+        "card dashboard-last-session-card"
+      ],
+      "fullWidth": true,
+      "cardStyle": {
+        "fontSize": "15px",
+        "fontWeight": "400",
+        "padding": "13px 15px",
+        "borderTopWidth": "0px",
+        "borderBottomWidth": "0px",
+        "borderRadius": "0px",
+        "backgroundColor": "rgba(0, 0, 0, 0)",
+        "gridColumn": "1 / -1"
+      },
+      "titleStyle": {
+        "fontSize": "15px",
+        "fontWeight": "600",
+        "padding": "0px",
+        "borderTopWidth": "0px",
+        "borderBottomWidth": "0px",
+        "borderRadius": "0px",
+        "backgroundColor": "rgba(0, 0, 0, 0)",
+        "gridColumn": "auto / auto"
+      },
+      "cpuTitleStyle": {
+        "fontSize": "15px",
+        "fontWeight": "600",
+        "padding": "0px",
+        "borderTopWidth": "0px",
+        "borderBottomWidth": "0px",
+        "borderRadius": "0px",
+        "backgroundColor": "rgba(0, 0, 0, 0)",
+        "gridColumn": "auto / auto"
+      },
+      "headBorderBottom": "1px",
+      "cpuHeadBorderBottom": "1px",
+      "stats": [
+        {
+          "label": "Frame rate",
+          "value": "Not captured"
+        },
+        {
+          "label": "Duration",
+          "value": "1s"
+        },
+        {
+          "label": "GPU temp",
+          "value": "55.3 °C avg"
+        },
+        {
+          "label": "Power",
+          "value": "81.6 W avg"
+        },
+        {
+          "label": "VRAM",
+          "value": "4.7 / 12.0 GB"
+        }
+      ],
+      "gameName": "mystery.exe",
+      "meta": "Ended Today 17:17",
+      "uncataloguedChip": "Not in catalog",
+      "artwork": {
+        "srcPrefix": "file:///C:/Users/Yams/Documents/Arc%20Po",
+        "complete": true,
+        "naturalWidth": 1024,
+        "hasArtworkClass": false
+      }
+    },
+    "card": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\last-session\\dashboard-uncatalogued-fallback-1280.png"
+  },
+  "monitoring": {
+    "legacyCards": 0,
+    "monitoringColumnCards": 0,
+    "children": [
+      {
+        "className": "card stability-lab-panel",
+        "top": -71.9,
+        "bottom": 115.4,
+        "height": 187.4
+      },
+      {
+        "className": "card arc-surface-card telemetry-metrics-card",
+        "top": 135.4,
+        "bottom": 2713.8,
+        "height": 2578.4
+      }
+    ],
+    "gaps": [
+      20
+    ],
+    "cssGap": "10px",
+    "columnHeight": 2785.8,
+    "contentBottom": 2785.7,
+    "scrollHeight": 2786,
+    "trailingSpace": 0.3,
+    "pageHeight": 3062,
+    "screenshot": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\last-session\\monitoring-no-session-card-1280.png"
+  }
+}

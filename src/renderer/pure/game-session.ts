@@ -3,8 +3,15 @@
 // The native host records one summary per completed game session in
 // game-sessions.json; the mock/unelevated Electron broker serves the same
 // read-only channels from that sidecar. This module owns the DOM-free
-// formatting shared by Monitoring and Profiles and never throws on a
+// formatting shared by the Dashboard and Profiles and never throws on a
 // malformed or partial row.
+//
+// A session row persists the catalog path, never a display name or artwork.
+// The catalog is the single source of truth for both, so the join lives here
+// (catalogEntryForPath / resolveSessionGame) and the UI only falls back to the
+// executable name when there is no catalog entry at all.
+
+import type { GameCatalogEntry } from '../types.ts';
 
 export interface GameSessionMetric {
   count: number;
@@ -100,9 +107,111 @@ export function formatSessionSummary(session: GameSession | null | undefined): G
   };
 }
 
-function normalizeSessionPath(value: unknown): string {
+/** Case-insensitive Windows path key (the catalog and the session store
+ *  already agree on separators; this keeps a trailing slash from missing). */
+export function normalizeSessionPath(value: unknown): string {
   if (typeof value !== 'string') return '';
-  return value.replace(/\//g, '\\').trim().replace(/[ ]+$/, '').toLowerCase();
+  return value.replace(/\//g, '\\').trim().replace(/[\\/ ]+$/, '').toLowerCase();
+}
+
+/** The session store keeps the executable path only; this is the fallback
+ *  label shown when the catalog has no matching entry. */
+export function sessionExeName(catalogPath: string | null | undefined): string {
+  const trimmed = typeof catalogPath === 'string' ? catalogPath.replace(/[\\/]+$/, '') : '';
+  const name = trimmed.split(/[\\/]/).pop();
+  return name && name.length > 0 ? name : 'Unknown game';
+}
+
+/** Exact (case-insensitive) catalog lookup by executable path. */
+export function catalogEntryForPath(
+  catalog: GameCatalogEntry[] | null | undefined,
+  exePath: string | null | undefined,
+): GameCatalogEntry | null {
+  if (!Array.isArray(catalog)) return null;
+  const target = normalizeSessionPath(exePath);
+  if (!target) return null;
+  for (const entry of catalog) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (normalizeSessionPath(entry.exePath) === target) return entry;
+  }
+  return null;
+}
+
+export interface SessionGameIdentity {
+  /** Catalog display name, or the executable name when uncatalogued. */
+  displayName: string;
+  /** False means the name is the executable fallback, not a catalog name. */
+  catalogued: boolean;
+  /** Always the executable file name, shown as the secondary identifier. */
+  exeName: string;
+  artwork: string | null;
+  banner: string | null;
+}
+
+export function resolveSessionGame(
+  session: GameSession | null | undefined,
+  catalog: GameCatalogEntry[] | null | undefined,
+): SessionGameIdentity {
+  const exeName = sessionExeName(session?.catalogPath);
+  const entry = catalogEntryForPath(catalog, session?.catalogPath);
+  if (!entry) {
+    return { displayName: exeName, catalogued: false, exeName, artwork: null, banner: null };
+  }
+  const name = typeof entry.displayName === 'string' ? entry.displayName.trim() : '';
+  return {
+    displayName: name.length > 0 ? name : exeName,
+    catalogued: true,
+    exeName,
+    artwork: typeof entry.artwork === 'string' && entry.artwork.length > 0 ? entry.artwork : null,
+    banner: typeof entry.banner === 'string' && entry.banner.length > 0 ? entry.banner : null,
+  };
+}
+
+/**
+ * A focus loss (alt-tab) ends the tracked session. The return trip to the
+ * game can leave a sub-minute tail record with zero verified FPS samples as
+ * the newest row, which would make the card's headline FPS read "not
+ * captured" even though the play just recorded one. When that happens, use
+ * the same game's newest measured record inside a short tail window; any
+ * other case stays strictly newest-by-end-time.
+ */
+export const LAST_SESSION_FPS_TAIL_WINDOW_MS = 5 * 60 * 1000;
+
+export function selectLastSession(list: GameSession[] | null | undefined): GameSession | null {
+  const newest = newestSession(list);
+  if (!newest || finiteNumber(newest.sampledMeanFps) !== null) return newest;
+  const newestEnd = finiteNumber(newest.endMs) ?? 0;
+  const newestPath = normalizeSessionPath(newest.catalogPath);
+  let measured: GameSession | null = null;
+  let measuredEnd = Number.NEGATIVE_INFINITY;
+  for (const session of list ?? []) {
+    if (!session || typeof session !== 'object') continue;
+    if (normalizeSessionPath(session.catalogPath) !== newestPath) continue;
+    if (finiteNumber(session.sampledMeanFps) === null) continue;
+    const end = finiteNumber(session.endMs);
+    if (end === null || end > newestEnd || newestEnd - end > LAST_SESSION_FPS_TAIL_WINDOW_MS) continue;
+    if (end > measuredEnd) {
+      measured = session;
+      measuredEnd = end;
+    }
+  }
+  return measured ?? newest;
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** Compact local end time: "Today 18:32", "Yesterday 18:32", "Dec 3, 18:32". */
+export function formatSessionEnded(endMs: number | null | undefined, nowMs = Date.now()): string {
+  const end = finiteNumber(endMs);
+  if (end === null || end <= 0) return '';
+  const ended = new Date(end);
+  const now = new Date(finiteNumber(nowMs) ?? Date.now());
+  const startOfDay = (date: Date): number => new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const dayDelta = Math.round((startOfDay(now) - startOfDay(ended)) / 86_400_000);
+  const time = `${String(ended.getHours()).padStart(2, '0')}:${String(ended.getMinutes()).padStart(2, '0')}`;
+  if (dayDelta === 0) return `Today ${time}`;
+  if (dayDelta === 1) return `Yesterday ${time}`;
+  return `${MONTHS[ended.getMonth()]} ${ended.getDate()}, ${time}`;
 }
 
 /** Case-insensitive Windows-path lookup against the latest-by-path map. */

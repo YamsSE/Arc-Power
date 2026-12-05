@@ -156,10 +156,15 @@ Quick access and apply-on-startup controls without opening the window.
 When a catalogued game has focus, Arc Power records one summary when the
 session ends: duration, sampled average, minimum and maximum FPS, the sampled
 1% low, GPU temperature, board power, GPU utilization and the VRAM peak.
-Monitoring shows the most recent session, and each Game Profile shows its own
-game's last session. The store keeps at most 1000 sessions for 30 days, and no
-process id or other process identifier is written to disk. "Sampled" means the
-value comes from the telemetry poll cadence, not from a per-frame capture.
+The Dashboard's bottom card shows the most recent session resolved against the
+game catalog (catalog display name plus banner/artwork), falling back to the
+executable name with a "Not in catalog" chip and a neutral cover when there is
+no catalog match. When the newest row is a zero-sample focus-loss tail, the
+card shows the same game's last measured session instead; FPS with no samples
+reads "Not captured". Each Game Profile shows its own game's last session. The
+store keeps at most 1000 sessions for 30 days, and no process id or other
+process identifier is written to disk. "Sampled" means the value comes from
+the telemetry poll cadence, not from a per-frame capture.
 
 ## Overlay layouts
 

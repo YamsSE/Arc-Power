@@ -26,7 +26,9 @@ import { confirmIntelDriverInstall, showIntelDriverUpdateDialog } from '../compo
 import { aibOf, aibOfPnpDeviceId } from '../pure/aib.ts';
 import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
-import type { TelemetrySample } from '../types.ts';
+import type { GameCatalogEntry, GameSession, TelemetrySample } from '../types.ts';
+import { formatSessionEnded, formatSessionSummary, resolveSessionGame, selectLastSession } from '../pure/game-session.ts';
+import { gameArtworkModel } from '../pure/game-artwork.ts';
 import { TELEMETRY_HISTORY_POINTS, TELEMETRY_PULSE_COLORS } from '../pure/telemetry-visuals.ts';
 import { dashboardSparklinePaths, nearestDashboardTelemetryPoint } from '../pure/dashboard-telemetry-graph.ts';
 
@@ -705,6 +707,124 @@ function hardwareIcon(path: string | null, alt: string, kind: 'cpu' | 'gpu'): HT
  *  ghzFreq helper, the mock's 4300 MHz reads '4.3'), Temperature and the
  *  Power tile (M4N: renamed from Wattage; cpuPowerW from the PowerMeter
  *  counter - the class is often absent on desktops -> honest '-'). */
+type LastSessionCardState = {
+  catalog: GameCatalogEntry[] | null;
+  catalogLoading: Promise<GameCatalogEntry[]> | null;
+  timer: number | null;
+};
+
+const lastSessionCardState: LastSessionCardState = { catalog: null, catalogLoading: null, timer: null };
+
+function clearLastSessionTimer(): void {
+  if (lastSessionCardState.timer !== null) {
+    window.clearInterval(lastSessionCardState.timer);
+    lastSessionCardState.timer = null;
+  }
+}
+
+/** The catalog is the single source of truth for the game name and artwork;
+ *  cache one read per page visit and reload it only on the manual Refresh. */
+async function lastSessionCatalog(force = false): Promise<GameCatalogEntry[]> {
+  if (!force && lastSessionCardState.catalog) return lastSessionCardState.catalog;
+  if (!force && lastSessionCardState.catalogLoading) return lastSessionCardState.catalogLoading;
+  const loading = api.gameCatalogList()
+    .then((result) => {
+      const catalog = Array.isArray(result?.catalog) ? result.catalog : [];
+      lastSessionCardState.catalog = catalog;
+      return catalog;
+    })
+    .catch(() => [] as GameCatalogEntry[]);
+  lastSessionCardState.catalogLoading = loading;
+  try {
+    return await loading;
+  } finally {
+    if (lastSessionCardState.catalogLoading === loading) lastSessionCardState.catalogLoading = null;
+  }
+}
+
+function lastSessionStat(label: string, value: string): HTMLElement {
+  return el('div', { class: 'kv', 'data-label': label }, [el('span', { text: value })]);
+}
+
+function lastSessionEmptyNote(text: string): HTMLElement {
+  return el('p', { class: 'card-note dashboard-last-session-empty', text });
+}
+
+function renderLastSessionBody(session: GameSession | null, catalog: GameCatalogEntry[]): HTMLElement {
+  if (!session) return lastSessionEmptyNote('No completed sessions yet. Play a catalogued game while telemetry is running.');
+  const game = resolveSessionGame(session, catalog);
+  const artwork = gameArtworkModel(game.banner, game.artwork, game.displayName);
+  const summary = formatSessionSummary(session);
+  const ended = formatSessionEnded(session.endMs);
+  const meta = [ended ? `Ended ${ended}` : '', game.catalogued ? game.exeName : ''].filter(Boolean).join(' · ');
+  return el('div', { class: 'dashboard-last-session-content' }, [
+    el('div', { class: 'dashboard-last-session-identity' }, [
+      el('span', {
+        class: `profile-artwork profile-artwork-tone-${artwork.tone}${artwork.hasArtwork ? ' has-artwork' : ''} dashboard-last-session-artwork`,
+        dataset: { artwork: artwork.key, hasBanner: artwork.hasBanner ? 'true' : 'false' },
+      }, [
+        el('img', { src: artwork.src, alt: '', 'aria-hidden': 'true', decoding: 'async' }),
+        el('span', { class: 'profile-artwork-initials', text: artwork.initials }),
+      ]),
+      el('div', { class: 'dashboard-last-session-copy' }, [
+        el('div', { class: 'dashboard-last-session-name-row' }, [
+          el('strong', { class: 'dashboard-last-session-game', text: game.displayName }),
+          ...(game.catalogued ? [] : [el('span', { class: 'chip dashboard-last-session-uncatalogued', text: 'Not in catalog' })]),
+        ]),
+        el('span', { class: 'dashboard-last-session-meta', text: meta }),
+      ]),
+    ]),
+    el('div', { class: 'card-body kv-grid dashboard-last-session-stats' }, [
+      lastSessionStat('Frame rate', summary.fps === '—' ? 'Not captured' : summary.fps),
+      lastSessionStat('Duration', summary.duration),
+      ...(summary.low ? [lastSessionStat('1% low', summary.low)] : []),
+      lastSessionStat('GPU temp', summary.temperature),
+      lastSessionStat('Power', summary.power),
+      lastSessionStat('VRAM', summary.vram),
+    ]),
+  ]);
+}
+
+function renderDashboardLastSessionCard(): HTMLElement {
+  const body = el('div', { class: 'dashboard-last-session-body' }, [lastSessionEmptyNote('Loading last session…')]);
+  const refresh = el('button', {
+    class: 'btn btn-ghost btn-sm dashboard-last-session-refresh',
+    type: 'button',
+    text: 'Refresh',
+  });
+  const card = el('section', { class: 'card dashboard-last-session-card', dataset: { lastSession: 'true' } }, [
+    el('div', { class: 'dashboard-last-session-head' }, [
+      el('h2', { class: 'card-title', text: 'Last session' }),
+      refresh,
+    ]),
+    body,
+  ]);
+  const load = async (forceCatalog = false): Promise<void> => {
+    refresh.disabled = true;
+    try {
+      const [result, catalog] = await Promise.all([api.gameSessionList(), lastSessionCatalog(forceCatalog)]);
+      if (!card.isConnected) return;
+      refresh.disabled = false;
+      body.replaceChildren(renderLastSessionBody(selectLastSession(Array.isArray(result) ? result : []), catalog));
+    } catch {
+      if (!card.isConnected) return;
+      refresh.disabled = false;
+      body.replaceChildren(lastSessionEmptyNote('Session history is unavailable on this host.'));
+    }
+  };
+  refresh.addEventListener('click', () => void load(true));
+  void load();
+  clearLastSessionTimer();
+  lastSessionCardState.timer = window.setInterval(() => {
+    if (!card.isConnected) {
+      clearLastSessionTimer();
+      return;
+    }
+    void load();
+  }, 30_000);
+  return card;
+}
+
 /** The store slots that decide whether the dashboard must fully re-render. */
 function currentSig(ctx: PageContext): DashboardSig {
   const s = ctx.store.get();
@@ -920,12 +1040,17 @@ export const dashboardPage: Page = {
 
         ...dashboardDevices.slice(1).map((gpu, index) => dashboardGpuCard(gpu, index + 1, dashboardDevices.length, s, activeDashboardKey === null || dashboardDeviceKey(gpu) === activeDashboardKey)),
 
+        // Bottom of the Dashboard: the most recent completed game session.
+        // It participates in the same supporting grid (and therefore the same
+        // card grammar); CSS spans it across every column.
+        renderDashboardLastSessionCard(),
       ]),
     );
   },
 
   leave() {
     clearIntelDriverNotices();
+    clearLastSessionTimer();
   },
 
   onUpdate(container: HTMLElement, ctx: PageContext) {
