@@ -10,6 +10,7 @@ import type { Page, PageId } from './router.ts';
 import { displayVersion, GpuHeader } from './components/header.ts';
 import { setErrorDiagnosticsHandler, toast } from './components/toast.ts';
 import { applyUiPreferences, readUiPreferences } from './pure/ui-preferences.ts';
+import { headerNeedsRender } from './pure/header-slots.ts';
 import { initTitlebar, initUpdaterControl, startupUpdateCheck } from './components/titlebar.ts';
 import { promptWaiverAtBoot } from './components/waiver-dialog.ts';
 import { dashboardPage } from './pages/dashboard.ts';
@@ -639,8 +640,10 @@ async function boot() {
     // The initial store status keeps capture actions available to the page.
   });
 
-  store.subscribe(() => {
-    header.render();
+  store.subscribe((changed) => {
+    // Telemetry samples arrive ~1.7 Hz x lanes and never feed the GPU header;
+    // only rebuild it when one of its own slots changed.
+    if (headerNeedsRender(changed)) header.render();
     if (current?.onUpdate) {
       const container = document.getElementById('page') as HTMLElement;
       const page = current;
