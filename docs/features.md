@@ -77,6 +77,23 @@ requests above the ceiling are refused honestly, never clamped.
   error with a message you can act on, never a silent failure or a fake success
   state.
 
+## Stability Lab
+
+A Stability run drives a native D3D11 workload that keeps several submissions
+in flight and adds a streaming sweep over the whole resident set. On the
+owner's B580 a 60 s stock run moved from 42% mean utilisation and ~2.4 GB
+touched to ~96% and ~11.6 GB of the card's 12 GB, so the soak exercises the
+memory system instead of idling between submissions. The run gates on WHEA,
+Display driver-fault events, WebView2 process faults, telemetry freshness, a
+rotating band integrity probe and VRAM evidence; the power threshold is 114%
+of the reported board power (skipped, and stated, when no watt base exists).
+A Sysman interface the driver does not implement degrades only that lane and
+is recorded, so a run with clean workload/WHEA/artifact evidence can still
+pass. A pass means no crash, TDR, artifact or WHEA in the window - a starting
+point, not a guarantee. Reports carry the workload counters, both bandwidth
+bases (issued traffic and unique per-submission traffic) and the VRAM
+temperature source.
+
 ## Runtime capability detection
 
 Limits, ranges, steps, and units are read from the GPU at launch - never
@@ -166,6 +183,27 @@ store keeps at most 1000 sessions for 30 days, and no process id or other
 process identifier is written to disk. "Sampled" means the value comes from
 the telemetry poll cadence, not from a per-frame capture.
 
+## Recording and clip export
+
+Clip export in the recording editor reports real progress. FFmpeg runs with
+`-progress pipe:1 -nostats`, and the parsed progress blocks move
+monotonically through 1-95% while the clip is written; 100% appears only after
+the file is published. A rejected encoder is pushed back to the page as
+Automatic with an explicit error, and a stop that times out reconciles the
+engine instead of reporting success over a recorder that is still running.
+
+## Resizable BAR (ReBAR)
+
+The ReBAR pill is decided from the BAR the OS assigned (Windows ConfigMgr's
+allocated log config, readable without elevation), not from the driver's
+`resizable_bar_enabled` flag. An assigned memory window of at least 2 GiB
+reads "on"; a small ConfigMgr window reads "off"; a WMI-only small range needs
+an explicit supported-but-disabled driver answer before it can say "off"; a
+sub-256 MiB WMI figure is ignored as a mis-join; unreadable or conflicting
+evidence stays unknown rather than claiming "off". The driver flag is
+corroboration, not the verdict. Each adapter's evidence is appended to
+`%APPDATA%\ArcPower\rebar-diagnostic.log` under one session header.
+
 ## Overlay layouts
 
 Overlay Settings can keep several named layouts. A layout is a list of rows;
@@ -175,6 +213,19 @@ and rows drag on an 8 px grid inside a safe-margin guide. Layouts saved before
 rows existed open as the historical six-line stack and migrate on save. The
 renderer validates every payload and falls back to the six-line stack rather
 than showing a malformed HUD.
+
+## Tweaks
+
+Each Tweaks card is a fixed two-column status table: the category pill and the
+state pill share one width, with centred labels and one row height, so all
+twelve pills align at every window width. The **Long computation stability
+(TDR delay)** card raises `TdrDelay`/`TdrDdiDelay` to 60 s for long compute
+runs and carries a **Restart required** chip; the app snapshots each prior
+value before writing, so Revert restores an exact custom value or removes a
+value that did not exist, and the card reports the live default, applied and
+custom values. The other cards (MPO, HAGS, Game DVR, Windows Update driver
+exclusion, power plan) report their live state the same way and revert to the
+OS default rather than a guessed value.
 
 ## Auto Tuning
 

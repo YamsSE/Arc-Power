@@ -12,9 +12,12 @@
   notices and never fault a run. A new read-only Sysman lane polls
   `zesDeviceGetState` / `zesMemoryGetState` at 1 s; reset bit 0/1 or
   `repaired` aborts with `sysman-reset-required` (BDF named), a Display fault
-  with `driver-fault`. A lane that cannot read reports `available:false` and
-  the window is **not verified** (never passed, never failed). **No live GPU
-  verification of these lanes has been performed**: the Level Zero
+  with `driver-fault`. A lane that cannot read reports `available:false`;
+  an interface the driver does not implement is classified
+  `status:"unsupported"`, recorded in the report and degrades only that lane,
+  so a clean workload/WHEA/artifact run can still pass. A lane that should be
+  readable but returns nothing still leaves the window unverified. **No live
+  GPU verification of these lanes has been performed**: the Level Zero
   structure-type constants and the Display event ids are code-complete but
   hardware-unverified, and the read-only Sysman probe is deferred with all
   live-GPU work.
@@ -99,6 +102,29 @@
 - **Stability hardening.** The run adds a workload-band integrity probe and
   gates on WHEA, telemetry freshness and VRAM evidence, plus a hung-device
   watchdog for a stalled window.
+- **Stability soak saturation.** The workload keeps several submissions in
+  flight (a ring of three event queries instead of one fence) and adds a
+  streaming sweep phase that reads the whole resident set, so a live 60 s
+  stock soak on the owner's B580 reaches ~96% mean utilisation instead of the
+  42% recorded before the change, and the resident set grows from ~2.4 GB to
+  ~11.6 GB of the card's 12 GB. The report exposes
+  `workloadFramesInFlight`, `workloadSweepPasses` and two bandwidth figures:
+  `workloadBandwidthBytesPerSec` counts **issued** traffic (L2 hits and
+  re-reads included, so it can exceed the ~456 GB/s peak and is labelled
+  `"issued"`), while `workloadUniqueBytesPerSec` counts each distinct target
+  once per submission and is the figure comparable to DRAM.
+- **Stability power threshold is derived in watts.** The gate compared the
+  measured wattage with the literal percentage, which counted 113 breaches on
+  a healthy 147 W run. It now compares against 114% of the reported board
+  power (247.4 W on the B580's 217 W limit); when no watt base exists the gate
+  is skipped and the report says so.
+- **The standard NSIS setup owns install and removal.** `build/setup.nsi`
+  installs per machine into `%ProgramFiles%\Arc Power` with an HKLM
+  registration, its own `uninstall.exe`, a Start Menu shortcut and an opt-in
+  Desktop shortcut, and preserves user data unless the explicit cleanup is
+  chosen. This replaces the bespoke Rust `--install`/`--uninstall` executor
+  and the WebView setup window; the installed updater runs the same setup
+  silently with `/S` and `/D=<install dir>` last.
 
 ### Known limits
 
@@ -120,8 +146,9 @@
 - **Two ASR tests fail pre-existing.** `asr-game-overrides.test.js` has two
   known failures unrelated to this release; the rest of the suite is green.
 - **Live GPU runs remain deferred by the user.** The driver-fault/WHEA lanes
-  are code-complete but hardware-unverified; no live Auto Tuning or Stability
-  sweep was run for this package.
+  are code-complete but hardware-unverified, and no live Auto Tuning sweep was
+  run for this package. The 42% -> ~96% soak figures above are one live 60 s
+  stock run on the owner's B580, not a step-by-step stability sweep.
 
 ### Added
 
@@ -147,9 +174,14 @@
 - **Per-game session summaries.** While a catalogued game is in the foreground,
   the native host now records one completed session: duration, sampled average
   and min/max FPS, sampled 1% low, GPU temperature, power, utilization and VRAM
-  peak. Monitoring gains a "Last session" card, and each Game Profile shows its
-  game's most recent session. The sidecar keeps 30 days or 1000 sessions and
-  stores no process identifiers.
+  peak. The Dashboard's bottom card shows the most recent session resolved
+  against the game catalog (display name plus banner/artwork, with an
+  executable-name fallback and a "Not in catalog" chip), displays FPS as
+  mean/min-max or "Not captured" when unsampled, and skips a zero-sample
+  focus-loss tail in favour of that game's last measured session. Each Game
+  Profile shows its game's most recent session, and Monitoring keeps no
+  orphaned copy. The sidecar keeps 30 days or 1000 sessions and stores no
+  process identifiers.
 - **Overlay layouts.** Overlay Settings gains named layouts built from rows:
   reorder the six HUD lines, group stats into rows, set per-row alignment, gap
   and an 8 px-snapped offset, and drag rows in a live preview that uses the same
@@ -199,9 +231,79 @@
   VF-curve and fan-curve controls without applying changes to the GPU. Copying
   a Tuning VF curve is explicit and uses only cached state; rounded scalar
   fields no longer fail browser step validation before profile validation.
+- **Native telemetry reads VRAM temperature again.** `gpu_telemetry` shipped
+  in 1.4.0 as an orphaned module with no callers, so the native lane never
+  queried IGCL. VRAM temperature now resolves from IGCL
+  `vramCurrentTemperature` with the matched LHM memory-junction sensor as the
+  fallback, and the sample records `vramTempSource` (`igcl` / `lhm` /
+  `null`, sticky per lane). A null/unsupported read is logged with the
+  structure size/version and raw value instead of disappearing. The Metrics
+  tile, overlay rows, layout rows, monitor log and Stability report share it.
+- **An unsupported Sysman interface degrades its lane, not the run.** A driver
+  that does not implement `zesDeviceGetState` / `zesMemoryGetState`
+  (`ZE_RESULT_ERROR_UNSUPPORTED_VERSION`/`..._FEATURE`, unsupported size or
+  enumeration, Sysman unavailable) is recorded as `status:"unsupported"` and
+  no longer forces the run verdict to `unavailable`; a clean
+  workload/WHEA/artifact run can still pass. A degraded/critical
+  `zesMemoryGetState` health remains a genuine fault and aborts with
+  `sysman-memory-degraded`.
+- **Clip export progress is real.** The editor ran FFmpeg with
+  `-loglevel error`, which suppresses the `time=` stats the progress parser
+  reads, so a job reported 1% and then jumped to 100%. It now runs
+  `-progress pipe:1 -nostats`, parses the progress blocks on both the native
+  and Electron paths, and maps them monotonically onto 1-95 with 100 only
+  after the clip is published.
+- **The Profiles device-state guard recovers after boot.** `mount()` returned
+  permanently when capabilities were absent, leaving a dead sentence with no
+  retry and no subscription. It now subscribes for device state, clears itself
+  when the caps/settings pair arrives, offers a Retry that performs a real
+  re-read and reports the failure reason, and drops the read on a stale visit
+  or a device switch instead of writing a mixed pair.
+- **ReBAR is derived from the OS-assigned BAR, not the driver flag.** Detection
+  now reads the ConfigMgr allocated log config (unelevated), with WMI and the
+  D3D12 full-VRAM probe as additional evidence and the IGCL
+  `resizable_bar_enabled` bytes as corroboration only. An assigned memory BAR
+  at or above 2 GiB is `on`; ConfigMgr's own small range is `off`; a
+  plausible (>=256 MiB) WMI range is `off` only with an explicit
+  supported-but-disabled driver flag; a sub-256 MiB WMI figure is treated as
+  no observation; unreadable or conflicting evidence stays `unknown` and is
+  never reported as `off`. Every adapter appends one line to
+  `%APPDATA%\ArcPower\rebar-diagnostic.log` under one session header, with
+  the verdict, source, BAR bytes and raw driver answer, rotating at 256 KiB.
+  **The 1.3.5 -> 1.4 release contained no ReBAR fix**; the detection shipped
+  with the 1.3 native migration and had only been verified on one B580.
+- **UI consistency pass.** The Tweaks category/tag pills share one fixed
+  two-column table (all twelve size identically, labels centred, one row
+  min-height), Settings pairs the Hotkeys card with Sidebar tabs in one shared
+  row, the Driver Library hero no longer clips its title, and Dashboard,
+  Graphics, Tuning and the Overlay sub-view use one hero/toolbar grammar with
+  the frozen page-title and body type scale. Unavailable telemetry fields
+  render as "-" instead of a real 0 A / 0 C reading, while a genuine zero is
+  preserved.
 
 ### Known issues
 
+- **The 1.4 installer has never been executed.** `build/setup.nsi` compiles
+  and its source is fixture-checked, but no install, upgrade, silent update or
+  uninstall has been run on a machine or VM. An elevated VM pass (install,
+  uninstall with data preserved, opt-in cleanup, silent update) is still
+  required before shipping the setup.
+- **ReBAR is unverified on A-series and OEM-driver hardware.** The new
+  ConfigMgr rule is live-verified on the owner's B580 (16 GiB assigned window
+  versus a 20 MiB WMI join); no A-series or OEM machine has reported a
+  `configmgr` verdict, a genuine `off`, or a multi-adapter log yet.
+- **Boot stock-restore is still unwired.** The Auto-OC journal blocks a boot
+  profile apply while a run is pending, but the host does not apply the stock
+  tuple after a crash mid-sweep; `auto_oc.rs` holds policy only.
+- **`--mock` and `--ui-verify` still run under Electron.** Shipped builds are
+  Electron-free, but mock mode and the UI verification harness need the
+  Electron compatibility host; a native-only package cannot start `--mock`
+  while mock forces `headless = false`.
+- **The stability bandwidth counter is issued-vs-unique, not DRAM-metered.**
+  `workloadBandwidthBytesPerSec` counts issued traffic and is labelled
+  `"issued"`; it can read above the card's peak. The unique figure is derived
+  from the plan, and `workloadUniqueBytesExceedsPeak` flags an implausible
+  rate instead of presenting it as a measurement.
 - **Global Apply partial results are unit-tested only.** The multi-control
   batch's partial path has fixtures, not a live hardware run.
 - **Two ASR tests are pre-existing failures**
@@ -212,9 +314,10 @@
 - **The new fault lanes have no live GPU evidence** (Sysman constants, Display
   event ids); see the Added section above.
 - **Live GPU runs remain deferred by the user.** No live Auto Tuning,
-  VF-overclock or Stability sweep was run for this package; the VF adoption
-  allowance and the soft-session-end step-back are fixture/unit-proven only.
-  The driver-fault/WHEA lanes remain hardware-unverified.
+  VF-overclock or step-by-step Stability sweep was run for this package; the
+  soak figures above come from one 60 s stock run. The VF adoption allowance
+  and the soft-session-end step-back are fixture/unit-proven only. The
+  driver-fault/WHEA lanes remain hardware-unverified.
 
 ## 1.4.0 — 2026-11-27
 

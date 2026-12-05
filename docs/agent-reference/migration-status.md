@@ -47,19 +47,42 @@
   matched adapter, and only then null. The resolved sample carries
   `vramTempSource: "igcl" | "lhm" | null`, and the source is sticky per lane;
   a null/unsupported item is logged with the structure size/version and raw
-  value instead of disappearing. Windows D3DKMT node utilization and the PDH
-  GPU Engine fallback are native. Native NVML/ADL sampling covers the
+  value instead of disappearing. `gpu_telemetry` shipped in the 1.4.0 package
+  as an orphaned module with no callers, so the native lane never issued the
+  IGCL query and VRAM temperature stayed absent there; the fixes wire it in.
+  Windows D3DKMT node utilization and the PDH GPU Engine fallback are native. Native NVML/ADL sampling covers the
   no-device/fallback lane and `vendor-info:get` covers OS rows; native
   OS-only GPU inventory is merged from SetupAPI/registry.
   NVML/ADL select the provider instance by the target BDF, so secondary
   non-Intel overlay lanes resolve OS-only ids too.
+- Native sysinfo derives ReBAR from the OS-assigned BAR (`native_sysinfo.rs`,
+  ConfigMgr `ALLOC_LOG_CONF`, unelevated), with WMI and the D3D12 full-VRAM
+  probe as additional evidence and IGCL `resizable_bar_enabled` as
+  corroboration only. The three-state truth table is: an assigned BAR of at
+  least 2 GiB is `on`; a successful ConfigMgr small range is `off`; a plausible
+  (at least 256 MiB) WMI range is `off` only with explicit
+  supported-but-disabled driver evidence; WMI below 256 MiB is no observation;
+  unreadable or conflicting stays `unknown` (never `off`). Rows carry
+  `rebarActive`, `rebarSource` (`configmgr`/`wmi`/`d3d12`/`igcl`/null),
+  `rebarBarBytes` and the raw driver answer, and each adapter appends one line
+  to `%APPDATA%\\ArcPower\\rebar-diagnostic.log` under one session header
+  (256 KiB rotation). The Electron `sysinfo.js` differential mirrors the same
+  precedence. Live evidence is the owner's B580 (ConfigMgr 16 GiB versus WMI
+  20 MiB); A-series and OEM-driver behaviour is unverified.
 - The native host owns the tray (show/hide, quit, apply-profile relay, rebuild,
   recording badge), suspend/resume notifications, the
   overlay/advanced-overlay/postprocess global shortcuts, and the recording
   toggle/save/screenshot hotkeys. Fan-resume restore also runs natively after
   suspend/resume. The apply-profile action is relayed to Electron; installation
   and removal are owned by the standard NSIS setup (`build/setup.nsi`), and the
-  installed updater remains host-side.
+  installed updater remains host-side. The setup is per machine
+  (`$PROGRAMFILES64\Arc Power`, HKLM registration, its own `uninstall.exe`,
+  Start Menu shortcut, opt-in Desktop shortcut) and keeps user data unless the
+  explicit cleanup is chosen; the updater exits, stages a supervisor and runs
+  `Arc-Power_Installer.exe /S /D=<install dir>` with `/D=` last. The Rust
+  `--install`/`--uninstall` executor, WebView setup window and uninstall-worker
+  scaffold are removed; `build/setup.nsi` compiles in packaging but has never
+  been executed, and the uninstaller still needs an elevated VM pass.
 - Native device selection (`device_selection.rs`) owns
   `device-selection-request`, `device-selection-generation-get`,
   `device-selection-push`, `device-preferred-get` and `device-set` in normal
@@ -363,3 +386,13 @@
   API and no ETW session is ever created. The read-only Sysman probe (`zesInit`, BDF
   match, `zesDeviceGetState`, `zesMemoryGetState().health`) is DEFERRED with
   all live-GPU work, so no probe values are recorded yet.
+- The Stability workload is saturated: three event queries in a ring replace
+  the single submission fence and a streaming sweep phase reads the whole
+  resident set, so the live B580 60 s stock run moved from 42% to ~96% mean
+  utilisation and from ~2.4 GB to ~11.6 GB of the 12 GB card. The power gate
+  compares 114% of the reported board power in watts (247.4 W on the B580's
+  217 W limit) instead of comparing watts with a percentage; with no watt base
+  the gate is skipped and the report states it. Mock mode and `--ui-verify`
+  still run under the Electron compatibility host; shipped Tauri builds do not,
+  and a native-only package cannot start `--mock` while mock forces
+  `headless = false`.
