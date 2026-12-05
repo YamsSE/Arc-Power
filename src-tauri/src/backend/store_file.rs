@@ -115,6 +115,11 @@ impl SchemaStore {
             atomic_replace(&temporary, &destination)
         })();
         if result.is_err() { let _ = fs::remove_file(&temporary); }
+        // settings.json feeds the game-session host loop (selected device).
+        // Bump the shared revision only after the replacement landed.
+        if result.is_ok() && matches!(kind, StoreFile::Settings) {
+            super::session_inputs::global().invalidate();
+        }
         result
     }
 
@@ -215,6 +220,16 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(),legacy);
         assert!(store.transaction(StoreFile::Settings, |_| Ok(json!({"schemaVersion":99}))).is_err());
         assert_eq!(fs::read(&path).unwrap(),legacy);
+    }
+
+    #[test]
+    fn saving_settings_bumps_the_session_input_revision() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let before = super::super::session_inputs::global().current();
+        store.save(StoreFile::Settings, &json!({"schemaVersion":3})).unwrap();
+        assert!(super::super::session_inputs::global().current() > before,
+            "settings.json writers must invalidate the session input cache");
     }
 
     #[test]

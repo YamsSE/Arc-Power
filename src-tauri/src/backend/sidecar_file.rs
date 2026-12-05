@@ -59,6 +59,11 @@ impl SidecarFile {
             atomic_replace(&temporary,&destination)
         })();
         if result.is_err() { let _ = fs::remove_file(&temporary); }
+        // game-profiles.json feeds the game-session host loop (catalog).
+        // Bump the shared revision only after the replacement landed.
+        if result.is_ok() && matches!(self.file, Sidecar::Games) {
+            super::session_inputs::global().invalidate();
+        }
         result
     }
     /// Remove the sidecar (a completed Auto-OC journal). Missing is success.
@@ -94,6 +99,16 @@ mod tests {
     struct Temp(PathBuf);
     impl Temp { fn new()->Self { let root=std::env::temp_dir().join(format!("arc-sidecar-test-{:032x}",rand::random::<u128>())); fs::create_dir(&root).unwrap();Self(root) } }
     impl Drop for Temp { fn drop(&mut self) { if self.0.parent()==Some(std::env::temp_dir().as_path()) {let _=fs::remove_dir_all(&self.0);} } }
+    #[test]
+    fn writing_the_games_sidecar_bumps_the_session_input_revision() {
+        let temp = Temp::new();
+        let store = SidecarFile::new(temp.0.clone(), Sidecar::Games).unwrap();
+        let before = super::super::session_inputs::global().current();
+        store.transaction(|_| Ok((json!({"catalog": [], "settings": []}), ()))).unwrap();
+        assert!(super::super::session_inputs::global().current() > before,
+            "game-profiles.json writers must invalidate the session input cache");
+    }
+
     #[test]
     fn failed_domain_validation_leaves_original_bytes_and_missing_reads_create_nothing() {
         let temp=Temp::new(); let root=temp.0.join("missing");
