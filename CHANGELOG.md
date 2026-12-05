@@ -36,6 +36,13 @@
   fails that row (or the previous row when the timestamp predates the window),
   steps the axis back and retests for 60 s. With no run active it stays a host
   notice.
+- **TDR delay tweak.** **Tweaks > Long computation stability (TDR delay)**
+  raises `TdrDelay` / `TdrDdiDelay` to 60 s for long compute runs and carries a
+  **Restart required** chip. The native helper snapshots each value (app-owned
+  `HKLM\SOFTWARE\ArcPower\Tweaks\tdr-delay`) before writing, so Revert
+  restores a user's exact custom value or removes a value that did not exist;
+  the card reports the live default / applied / custom values. Standalone
+  Electron (dev) refuses the action instead of writing without a snapshot.
 
 ### Changed
 
@@ -160,6 +167,13 @@
 
 ### Fixed
 
+- **Installed auto-update now drives the NSIS setup.** The updater reads
+  `InstallLocation` from the HKLM uninstall registration (HKCU fallback),
+  stages a host copy as a supervisor, exits, then runs
+  `Arc-Power_Installer.exe /S /D=<install-dir>` with `/D=` last and unquoted.
+  A non-zero setup exit is reported and the app is not relaunched; the old
+  `--update --update-parent-pid` worker and the broken `--legacy-wrapper`
+  installer path were removed.
 - **A soft session end inside a VRAM/core window now steps back and
   validates.** An `artifact-error` (or WHEA) that ends the shared Stability
   session is classified from the abort reason even when the terminal counter

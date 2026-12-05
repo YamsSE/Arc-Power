@@ -38,6 +38,11 @@ MSVC 14.44 and Windows SDK paths without changing global environment settings.
 ./scripts/run-tauri.ps1
 ```
 
+`scripts/` is git-ignored: `run-tauri.ps1` and `cargo-test.ps1` are
+local-only and absent in a fresh clone. Without them, run `cargo build
+--locked` (add `--release` for the release host) and `cargo test` from
+`src-tauri` with the same isolated toolchain.
+
 The development host discovers its compatibility runtime from its compiled
 checkout root; the launcher can override those fixed absolute paths in debug
 builds. Release builds accept only the fixed `compatibility-backend` directory
@@ -55,51 +60,79 @@ There is no HTTP server or renderer shell/filesystem plugin.
 `src-tauri/target/debug/arc-power-tauri.exe` is a development host requiring the
 checkout. Release builds can be staged with `scripts/build-tauri-dist.mjs`: the
 native executable and root icons sit beside the complete remaining
-`compatibility-backend` payload. The build creates native NSIS self-extracting
-`Arc-Power_Portable.exe` and `Arc-Power_Installer.exe` wrappers plus an
-`Arc-Power_Tauri.zip` containing both. The wrappers extract and run the Tauri
-host; the portable wrapper passes its own path as the portable build marker.
-The distribution does not use Electron Builder to create its wrappers.
+`compatibility-backend` payload. The build creates an `Arc-Power_Portable.exe`
+NSIS self-extractor (unchanged), an `Arc-Power_Installer.exe` **standard
+per-machine NSIS setup**, and an `Arc-Power_Tauri.zip` containing both. The
+installer is compiled from `build/setup.nsi` through the shared
+`compileSetup`/`locateNsisCompiler` pair in `scripts/build-nsis-setup.mjs`, so
+the distribution and the standalone setup build cannot drift. The setup copies
+the payload itself and writes its own `uninstall.exe` with `WriteUninstaller`;
+it does not extract to `%TEMP%` and does not run `Arc Power.exe --install`.
+The portable wrapper still extracts and runs the Tauri host and passes its own
+path as the portable build marker. Only the standard setup is built; the old
+self-extracting installer wrapper is gone because it ran the removed
+`Arc Power.exe --install` entry point. A rollback should re-publish or re-download
+a previously released `Arc-Power_Installer.exe`, not rebuild the broken wrapper.
+The distribution does not use Electron Builder to create its artifacts.
 This preview retains the existing application's administrator model; debug
 mock development stays unelevated. A standard-user WebView host with a separate
 privileged Rust service remains future work.
 
-Native setup installs the staged host and compatibility service under the
-current user's Local AppData, writes the uninstall registration, and creates
-Start Menu plus optional Desktop shortcuts. Native `--uninstall` currently
-refuses removal before changing files or registration: its legacy elevated
-temporary-script worker cannot safely support partial-removal recovery. A
-trusted native recovery worker is required before removal can be re-enabled.
-The setup window and classic fallback explain that this attempt retains the
-remaining files, registration, profiles and recordings; they advise against
-old recovery scripts or deleting folders and direct the user to support.
-`native_owned_removal.rs` is a fake-tested exact-file core only: it has no
-production Windows adapter or authenticated installation-time manifest, and
-must not be treated as evidence that a legacy installation is owned. Its
-deterministic package-inventory draft requires all fixed payload files and
-rejects unsafe paths, duplicate names, reparse points and unsupported entries, but a draft is not
-proof of ownership and is not provisioned or used by the live installer.
-`native_worker_stage.rs` contains a fake-tested, uncommitted worker staging
-sequence and conservative ACL policy. It has no Windows security-descriptor
-adapter, worker launcher or authenticated commit, and cannot enable removal.
-`native_worker_windows.rs` only opens a regular non-reparse leaf for read with
-write/delete sharing denied; it does not validate ancestors, hard links or ACLs
-and is not used to stage or launch a worker.
-Existing registrations that already point directly to a legacy recovery script
-are not changed by this safeguard. The native
-installed-update path also runs before WebView startup. Compatibility services
-remain required for channels that have not migrated.
+The setup installs under `$PROGRAMFILES64\Arc Power`, writes the per-machine
+`HKLM` uninstall registration, and creates the Start Menu shortcut. The Desktop
+shortcut is created by an interactive install through the finish-page checkbox
+and by a silent install only when `/DESKTOPSHORTCUT` is passed explicitly, so an
+auto-update can no longer resurrect a shortcut the user deleted. During install
+the setup removes a legacy 1.4.0 per-user registration
+(`HKCU\...\Uninstall\Arc Power`) only when its `InstallLocation` is exactly
+`%LOCALAPPDATA%\Programs\Arc Power`; the folder itself is never deleted and any
+other location is left alone.
 
-The legacy 1.2.5 updater uses the exact `Arc-Power_Installer.exe` and
-`Arc-Power_Portable.exe` names. The native wrappers forward its update arguments
-to the staged Tauri host and carry the full compatibility payload.
+User data is preserved by default. The uninstaller's opt-in "remove my settings
+and profiles" path deletes only direct profile children outside the keep-list,
+never follows reparse points, and refuses the whole cleanup when
+`recording.json` configures a recordings folder inside `%APPDATA%\ArcPower`
+(the NSIS guard is a deliberately one-sided substring check that can only
+over-keep).
+
+### Uninstall ownership
+
+The shipping uninstaller is the setup's own `$INSTDIR\uninstall.exe`, written
+by `WriteUninstaller` and launched by Windows from the
+`HKLM\...\Uninstall\Arc Power` registration (`UninstallString` is
+`"$INSTDIR\uninstall.exe"`; the quiet form appends `/S`). The setup owns the
+install directory and that registration, and supports the in-place
+`_?=<install dir>` mode for repair/repeat runs. It stops the product processes
+first, removes the logon tasks, Run values, shortcuts, disposable cache and
+install tree, and deletes the registration last so a failed run can be repeated
+from Apps & features. Only the explicit checkbox enables profile cleanup, and
+the keep-list is generated from `PROTECTED_PROFILE_CHILDREN` in
+`src-tauri/src/native_uninstall_policy.rs` by `scripts/build-nsis-setup.mjs`.
+
+The withdrawn elevated temporary-script handoff (`cleanup_script` +
+`start_cleanup_helper`) stays rejected: it ran elevated from user-writable data,
+could not recover from partial deletion, and could not bind a verified worker to
+the confirmed target. Do not re-enable it, or treat a marker file, PID or script
+hash in user-writable data as verification. The Rust `--install`/`--uninstall`
+entry points and the protected-worker staging modules were deleted with the
+setup change; a legacy `--uninstall` flag now only fails with a pointer to
+`uninstall.exe`. The native installed-update path still runs before WebView
+startup and updates through the same registration, accepting both the NSIS
+`uninstall.exe` shape and the legacy `"<exe>" --uninstall` shape.
+Compatibility services remain required for channels that have not migrated.
+
+The legacy 1.2.5 updater still uses the exact `Arc-Power_Installer.exe` and
+`Arc-Power_Portable.exe` asset names, and the updater itself is unchanged in
+this batch. `Arc-Power_Installer.exe` now carries the standard setup instead of
+the launcher; `Arc-Power_Portable.exe` still forwards its arguments to the
+staged Tauri host and carries the full compatibility payload.
 
 `--test-mock-fixtures` explicitly includes fixed B580 mock data in the service
 resources for isolated packaged verification. It does not select mock mode on
-normal launches; tests must launch `--mock`. Native installation and removal
-have not been run on a desktop in this migration turn. The compatibility
-backend remains Electron until its remaining channels migrate.
-
+normal launches; tests must launch `--mock`. The setup artifacts have not been
+executed on a desktop in this migration turn; installation and removal remain a
+disposable-VM gate. The compatibility backend remains Electron until its
+remaining channels migrate.
 For an isolated packaged UI probe, launch `--mock --ui-test-port=9347`.
 The validated mock-only port is passed directly to WebView2 and bound to
 loopback; normal launches leave diagnostics disabled. Runtime 150 and later
@@ -113,10 +146,12 @@ through a fresh portable extraction. It cannot be enabled without `--mock`.
 `scripts/build-tauri-frontend.mjs` compiles the actual `src/preload.cjs` with an
 esbuild alias from `electron` to
 `src/renderer/platform/tauri-electron-adapter.ts`. It does not reimplement public
-methods or substitute mock return values. The source preload's 159 invokes, 20
+methods or substitute mock return values. The source preload's 166 invokes, 22
 subscriptions, defaults, argument ordering and unsubscribe behavior remain
 unchanged. A generated native allowlist is derived from that same source and
-checked against expected counts during the build.
+checked against expected counts during the build. The enforced gate in
+`scripts/build-tauri-frontend.mjs` is the authority for these counts (166
+invokes, 22 preload event subscriptions); the numbers here only mirror it.
 
 The adapter registers the native event listener before loading the preload and
 existing `app.ts`. It announces renderer readiness only after the application's
@@ -1238,8 +1273,16 @@ The private `registry-apply-plan` operation also selects the ordered action
 descriptors from that embedded shared catalog. Every non-mock Tauri apply uses
 the strict Rust helper: an already-elevated host directly spawns the same
 executable, while an unelevated host uses `ShellExecuteExW` with `runas`. The
-helper executes only the fixed-catalog `REG_DWORD` add/delete operations with
-`winreg`; it does not launch `reg.exe` for writes. Both launch modes use the
+helper executes only the fixed-catalog `REG_DWORD` add/delete and
+snapshot/restore operations with `winreg`; it does not launch `reg.exe` for
+writes. A `snapshot` step records the live value once in the app-owned
+`HKLM\SOFTWARE\ArcPower\Tweaks\<entry>` key (a captured marker plus the
+previous data, or the recorded absence), so the TDR delay tweak can restore a
+user's custom value exactly instead of deleting it. A `restore` step writes
+that recorded data back, or removes the value when it did not exist before; a
+missing snapshot key is a no-op, never a blind delete. A completed restore
+clears its recording so a later Revert cannot overwrite a newer user value. The
+store path must be under `HKLM\SOFTWARE\ArcPower` and is rejected otherwise. Both launch modes use the
 same one-use pipe
 whose DACL grants the launching user, built-in Administrators and SYSTEM, and
 rejects remote clients. It verifies the parent/server PID, executable identity
@@ -1276,10 +1319,13 @@ step as `not-run`; UAC decline remains a separate cancellation result. If the
 request may have been delivered but the helper response is lost, every step is
 reported as `unknown` with an indeterminate outcome. That result advises
 waiting for the helper and refreshing before retry or revert. No helper launch
-or transport failure falls back to Electron. Standalone Electron
-and mock apply behavior remain unchanged; mock catalog reads and applies stay
-in Electron so they share mutable state. Standalone Electron does not yet use
-the native apply mutex. The host builds and focused fake and private-pipe tests
+or transport failure falls back to Electron. Standalone Electron mock apply
+behavior is unchanged, and its mock state implements the same snapshot/restore
+semantics so tests and `--ui-verify` never touch the real registry. The
+standalone Electron non-mock adapter refuses actions that contain
+snapshot/restore steps instead of writing the new delay without a snapshot; the
+installed Tauri build is the supported apply path for those tweaks. Standalone
+Electron does not yet use the native apply mutex. The host builds and focused fake and private-pipe tests
 pass; the helper has not been runtime-verified with UAC, alternate credentials
 or registry operations.
 
@@ -1288,9 +1334,14 @@ fetches the GitHub `releases/latest` metadata over HTTPS, selects the asset
 with the pure Rust selector (`update_release.rs`: tag, matching asset
 URL/name, size and SHA-256 digest), streams the verified download with
 progress events, and issues an opaque one-use receipt token before the
-install handoff (`update_hub.rs`: an installed build re-runs the wrapper
-with `--update --update-parent-pid <pid> --update-install-dir <dir>`, a
-portable build hands off with `--portable-update`, then the host exits). The
+install handoff. An installed build reads `InstallLocation` from the HKLM
+uninstall registration (HKCU is the migrated per-user fallback), stages a copy
+of the host as `--apply-update <pid> <setup> <install-dir>`, then exits. That
+supervisor waits for the host to exit, runs `Arc-Power_Installer.exe /S
+/D=<install-dir>` (the `/D=` argument is last and deliberately unquoted, as
+NSIS requires), waits for setup, and relaunches only after a zero exit; a
+non-zero exit shows an update-failed dialog instead of starting a dead binary.
+A portable build hands off with `--portable-update`. The
 splash update decision and its timeout belong to the native
 `startup_update.rs` coordinator, and the renderer receives only the selected
 asset fields and the receipt token. Electron's update channels still enter

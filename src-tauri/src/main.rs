@@ -4,7 +4,6 @@ mod protocol;
 mod transport;
 mod lifecycle;
 mod runtime;
-mod setup_ui;
 mod overlay_monitors;
 mod registry_apply_helper;
 mod roles;

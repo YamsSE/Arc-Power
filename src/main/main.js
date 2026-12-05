@@ -107,8 +107,6 @@ import { createRtssProfileHelperProxy } from './rtss-profile-helper-proxy.js';
 import { createNativeRtssProfileProxy } from './rtss-native-profile.js';
 import { createQuitTeardownGate } from './quit-teardown-gate.js';
 import { attachStartupUpdateStatus, createStartupSplash } from './splash.js';
-import { runInstallerMode } from './installer.js';
-import { INSTALLED_EXECUTABLE_NAME, INSTALLED_LAUNCH_ENV, installerModeFromEnvironment, resolveNewerInstalledExecutable } from './installer-pure.js';
 import { checkForUpdates } from './auto-update.js';
 import { createStartupUpdateCoordinator, shouldBlockStartupSplashClose } from './startup-update.js';
 import { createStartupUpdateHandoff } from './startup-update-handoff.js';
@@ -378,53 +376,7 @@ function readInstalledRegistryRegistration() {
   }
 }
 
-function redirectStaleInstalledLaunch() {
-  if (!app.isPackaged || process.platform !== 'win32' || portableWrapperPath
-    || headless || uiVerify || profileBoot || bootApply
-    || applyProfileId || workerReqFile || sysmanHelperIdx >= 0 || sysmanHelperPipeIdx >= 0) return false;
-  const registration = readInstalledRegistryRegistration();
-  const registeredExecutable = typeof registration?.InstallLocation === 'string' && path.isAbsolute(registration.InstallLocation)
-    ? path.join(path.resolve(registration.InstallLocation), INSTALLED_EXECUTABLE_NAME)
-    : null;
-  const target = resolveNewerInstalledExecutable({
-    currentExecutable: process.execPath,
-    currentVersion: app.getVersion(),
-    registration,
-    executableExists: registeredExecutable ? fs.existsSync(registeredExecutable) : false,
-  });
-  if (!target) return false;
-  const environment = { ...process.env };
-  delete environment.PORTABLE_EXECUTABLE_FILE;
-  delete environment.PORTABLE_EXECUTABLE_DIR;
-  delete environment.PORTABLE_EXECUTABLE_APP_FILENAME;
-  try {
-    const child = spawn(target, [], {
-      cwd: path.dirname(target),
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: false,
-      env: environment,
-    });
-    return new Promise((resolve) => {
-      child.once('error', (error) => {
-        console.error(`[boot] unable to redirect stale Arc Power launch: ${error.message}`);
-        resolve(false);
-      });
-      child.once('spawn', () => {
-        child.unref();
-        console.log(`[boot] redirected stale Arc Power ${app.getVersion()} launch to ${target}`);
-        void app.whenReady().then(() => app.quit());
-        resolve(true);
-      });
-    });
-  } catch (error) {
-    console.error(`[boot] unable to redirect stale Arc Power launch: ${error.message}`);
-    return false;
-  }
-}
-
-const installedLaunchHandoff = process.env[INSTALLED_LAUNCH_ENV] === '1';
-const parentExecutableFile = (process.env.PORTABLE_EXECUTABLE_FILE || installedLaunchHandoff)
+const parentExecutableFile = process.env.PORTABLE_EXECUTABLE_FILE
   ? null
   : portableParentExecutableFile();
 const portableStartupPath = resolvePortableStartupPath({
@@ -441,11 +393,6 @@ const portableWrapperPath = resolvePortableWrapperPath({
 // including duplicate-download suffixes, for launches and maintenance proofs.
 const tauriLaunchPath = tauriHostExecutable ? portableStartupPath ?? tauriHostExecutable : null;
 
-const installerMode = installerModeFromEnvironment({
-  argv: process.argv,
-  portableExecutableFile: process.env.PORTABLE_EXECUTABLE_FILE ?? null,
-  parentExecutableFile,
-});
 const applyProfileIdx = process.argv.indexOf('--apply-profile');
 const applyProfileId = applyProfileIdx >= 0 ? process.argv[applyProfileIdx + 1] : null;
 // M2C-C apply-worker mode: `--apply-worker <reqFile> <outFile>`.
@@ -863,15 +810,6 @@ async function main() {
     app.exit(exitCode);
     return;
   }
-  if (installerMode) {
-    await runInstallerMode(installerMode);
-    return;
-  }
-  // An older shortcut or pinned taskbar entry may still launch a previous
-  // copy after an update. Check the registered installed target before the
-  // startup splash and instance lock so the stale copy never becomes the
-  // process the user sees again.
-  if (await redirectStaleInstalledLaunch()) return;
   const installedBuild = app.isPackaged && !portableWrapperPath && installedRegistryMatchesExecutable();
   // Set the Windows identity before any window is created so taskbar grouping
   // resolves to the Arc Power app and not a stale/default Electron identity.

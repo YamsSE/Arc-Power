@@ -116,57 +116,44 @@ fn resolve_relaunch_target(current_exe: &Path, portable_file: Option<&std::ffi::
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InstallerMode { Install, Uninstall, Update }
+/// The installed-update supervisor runs from a staged copy of this host in the
+/// update temp directory, so it never holds `Arc Power.exe` open while the NSIS
+/// setup replaces it. It waits for this host to exit, runs the setup silently,
+/// and relaunches only when the setup reports success.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallerMode {
+    ApplyUpdate { parent_pid: u32, setup: PathBuf, install_dir: PathBuf },
+}
 
-/// Classify only original process arguments and the inherited NSIS marker.
-/// This runs before worker, mock, GPU service, or WebView initialization.
-pub fn installer_mode(args: &[String], portable_file: Option<&std::ffi::OsStr>) -> Result<Option<InstallerMode>, String> {
-    let installer_wrapper = portable_file.filter(|value| Path::new(value).file_name()
-        .and_then(|name| name.to_str()).is_some_and(|name| artifact_launch_name(name, "installer")));
-    if let Some(value) = installer_wrapper { validated_wrapper_file(value, "installer")?; }
-    if args.iter().any(|arg| arg == "--uninstall") {
-        return if args.len() == 1 { Ok(Some(InstallerMode::Uninstall)) }
-            else { Err("Uninstall accepts only --uninstall".into()) };
+/// Classify only original process arguments. The standard NSIS setup
+/// (`build/setup.nsi`) owns installation and removal, so this early route
+/// now exists only for the installed-update supervisor. It runs before worker,
+/// mock, GPU service, or WebView initialization.
+pub fn installer_mode(args: &[String]) -> Result<Option<InstallerMode>, String> {
+    if args.first().map(String::as_str) != Some("--apply-update") { return Ok(None); }
+    if args.len() != 4 { return Err("Invalid installed update helper arguments".into()); }
+    if args[1].is_empty() || !args[1].bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("Invalid installed update parent process ID".into());
     }
-    if args.iter().any(|arg| arg == "--install") {
-        return if args.len() == 1 && installer_wrapper.is_none() { Ok(Some(InstallerMode::Install)) }
-            else { Err("Setup accepts only --install from the staged native payload".into()) };
+    let parent_pid = args[1].parse::<u32>()
+        .ok().filter(|pid| *pid > 0 && *pid != std::process::id())
+        .ok_or("Invalid installed update parent process ID")?;
+    let setup = PathBuf::from(&args[2]);
+    if !setup.is_absolute()
+        || setup.components().any(|part| matches!(part, std::path::Component::ParentDir))
+        || !setup.file_name().and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("Arc-Power_Installer.exe"))
+        || args[2].chars().any(|character| matches!(character, '\0' | '\r' | '\n' | '"')) {
+        return Err("Installed update setup path must be the downloaded Arc-Power_Installer.exe".into());
     }
-    if args.iter().any(|arg| arg == "--update") {
-        if args.len() != 5 || args[0] != "--update" { return Err("Invalid installer update arguments".into()); }
-        let mut pid_seen = false;
-        let mut directory_seen = false;
-        for pair in args[1..].chunks_exact(2) {
-            match pair[0].as_str() {
-                "--update-parent-pid" if !pid_seen => {
-                    if pair[1].is_empty() || !pair[1].bytes().all(|byte| byte.is_ascii_digit())
-                        || pair[1].parse::<u32>().ok().filter(|pid| *pid > 0).is_none() {
-                        return Err("Update parent PID must be a positive process ID".into());
-                    }
-                    pid_seen = true;
-                }
-                "--update-install-dir" if !directory_seen => {
-                    let path = Path::new(&pair[1]);
-                    if !path.is_absolute()
-                        || !path.components().any(|part| matches!(part, std::path::Component::Normal(_)))
-                        || path.components().any(|part| matches!(part, std::path::Component::ParentDir))
-                        || pair[1].chars().any(|character| matches!(character, '\0' | '\r' | '\n' | '"')) {
-                        return Err("Update install directory must be an absolute non-root directory".into());
-                    }
-                    directory_seen = true;
-                }
-                _ => return Err("Unsupported or duplicate installer update argument".into()),
-            }
-        }
-        return if pid_seen && directory_seen { Ok(Some(InstallerMode::Update)) }
-            else { Err("Missing installer update arguments".into()) };
+    let install_dir = PathBuf::from(&args[3]);
+    if !install_dir.is_absolute()
+        || !install_dir.components().any(|part| matches!(part, std::path::Component::Normal(_)))
+        || install_dir.components().any(|part| matches!(part, std::path::Component::ParentDir))
+        || args[3].chars().any(|character| matches!(character, '\0' | '\r' | '\n' | '"')) {
+        return Err("Update install directory must be an absolute non-root directory".into());
     }
-    if installer_wrapper.is_some() {
-        return if args.is_empty() { Ok(Some(InstallerMode::Install)) }
-            else { Err("Installer wrapper accepts no application or worker arguments".into()) };
-    }
-    Ok(None)
+    Ok(Some(InstallerMode::ApplyUpdate { parent_pid, setup, install_dir }))
 }
 
 fn relaunch_target() -> Result<PathBuf, String> {
@@ -678,65 +665,54 @@ mod tests {
     fn arguments(values: &[&str]) -> Vec<String> { values.iter().map(|value| (*value).into()).collect() }
 
     #[test]
-    fn installer_modes_are_early_strict_and_do_not_classify_normal_launches() {
-        assert_eq!(installer_mode(&[], None).unwrap(), None);
-        for args in [arguments(&["--mock"]), arguments(&["--boot-apply"]), arguments(&["--profile-boot"])] {
-            assert_eq!(installer_mode(&args, None).unwrap(), None);
+    fn installer_modes_are_early_strict_and_only_classify_the_installed_update_supervisor() {
+        assert_eq!(installer_mode(&[]).unwrap(), None);
+        for args in [arguments(&["--mock"]), arguments(&["--boot-apply"]), arguments(&["--profile-boot"]),
+            arguments(&["--uninstall"]), arguments(&["--install"]), arguments(&["--update"])] {
+            assert_eq!(installer_mode(&args).unwrap(), None);
         }
-        assert_eq!(installer_mode(&arguments(&["--uninstall"]), None).unwrap(), Some(InstallerMode::Uninstall));
         let destination = std::env::temp_dir().join("ArcPower-Installer-Target");
-        let destination = destination.to_str().unwrap();
-        for values in [["--update", "--update-parent-pid", "42", "--update-install-dir", destination],
-            ["--update", "--update-install-dir", destination, "--update-parent-pid", "42"]] {
-            assert_eq!(installer_mode(&arguments(&values), None).unwrap(), Some(InstallerMode::Update));
-        }
-        let root = std::env::temp_dir().join(format!("ArcPower-Tauri-Installer-Test-{}", rand::random::<u128>()));
-        std::fs::create_dir_all(&root).unwrap();
-        let wrapper = root.join("Arc-Power_Installer (1).exe");
-        std::fs::write(&wrapper, b"non-executed installer fixture").unwrap();
-        assert_eq!(installer_mode(&[], Some(wrapper.as_os_str())).unwrap(), Some(InstallerMode::Install));
-        for args in [arguments(&["--mock"]), arguments(&["--installer"]), arguments(&["--boot-apply"]),
-            arguments(&["--tauri-broker"]), arguments(&["--relaunch-after", "42", "--"])] {
-            assert!(installer_mode(&args, Some(wrapper.as_os_str())).is_err());
-        }
-        std::fs::remove_file(&wrapper).unwrap();
-        assert!(installer_mode(&[], Some(wrapper.as_os_str())).is_err());
-        assert!(installer_mode(&[], Some(std::ffi::OsStr::new("Arc-Power_Installer.exe"))).is_err());
-        std::fs::remove_dir(root).unwrap();
-    }
-
-    #[test]
-    fn installer_filename_pattern_is_anchored_and_supports_actual_download_names() {
-        for name in ["Arc-Power_Installer.exe", "Arc-Power_Installer (1).exe", "ARCPOWERINSTALLER.EXE",
-            "Arc Power Installer-1.3.0.exe", "Arc_Power-Installer.test.exe", "ArcPowerInstaller(2).exe"] {
-            assert!(artifact_launch_name(name, "installer"), "{name}");
-        }
-        for name in ["Arc Power.exe", "Arc-Power_Portable.exe", "Arc-Power_InstallerX.exe",
-            "other-Arc-Power_Installer.exe", "Arc-Power_Installer.exe.cmd", "Arc--Power_Installer.exe"] {
-            assert!(!artifact_launch_name(name, "installer"), "{name}");
+        // The retired native copy-update worker is not a setup entry point any
+        // more; those arguments now fall through to normal launch validation.
+        assert_eq!(installer_mode(&arguments(&["--update", "--update-parent-pid", "42",
+            "--update-install-dir", destination.to_str().unwrap()])).unwrap(), None);
+        let setup = destination.join("Arc-Power_Installer.exe");
+        let values = ["--apply-update", "42", setup.to_str().unwrap(), destination.to_str().unwrap()];
+        assert_eq!(installer_mode(&arguments(&values)).unwrap(), Some(InstallerMode::ApplyUpdate {
+            parent_pid: 42,
+            setup,
+            install_dir: destination,
+        }));
+        for args in [arguments(&["--installer"]), arguments(&["--tauri-broker"]),
+            arguments(&["--relaunch-after", "42", "--"])] {
+            assert_eq!(installer_mode(&args).unwrap(), None);
         }
     }
 
     #[test]
-    fn installer_rejects_mixed_worker_update_flags_and_unsafe_directories() {
+    fn installer_rejects_malformed_supervisor_arguments_and_unsafe_paths() {
         let destination = std::env::temp_dir().join("ArcPower-Installer-Target");
-        let destination = destination.to_str().unwrap();
-        for values in [vec!["--uninstall", "--mock"], vec!["--uninstall", "--update"],
-            vec!["--update"], vec!["--update", "--update-parent-pid", "42", "--update-parent-pid", "43"],
-            vec!["--update", "--update-parent-pid", "42", "--update-install-dir", destination, "--apply-worker"],
-            vec!["--update", "--apply-worker", "42", "--update-install-dir", destination]] {
-            assert!(installer_mode(&arguments(&values), None).is_err(), "{values:?}");
+        let setup = destination.join("Arc-Power_Installer.exe");
+        let dir = destination.to_str().unwrap();
+        let setup = setup.to_str().unwrap();
+        for values in [vec!["--apply-update"], vec!["--apply-update", "42", setup],
+            vec!["--apply-update", "42", setup, dir, "extra"]] {
+            assert!(installer_mode(&arguments(&values)).is_err(), "{values:?}");
         }
         for pid in ["0", "-1", "+1", "4294967296", "worker", ""] {
-            assert!(installer_mode(&arguments(&["--update", "--update-parent-pid", pid, "--update-install-dir", destination]), None).is_err());
+            assert!(installer_mode(&arguments(&["--apply-update", pid, setup, dir])).is_err(), "{pid:?}");
+        }
+        for name in ["Arc Power.exe", "installer.exe", ""] {
+            let candidate = destination.join(name);
+            assert!(installer_mode(&arguments(&["--apply-update", "42", candidate.to_str().unwrap(), dir])).is_err(), "{name:?}");
         }
         let root = destination_path_root();
         for directory in ["", "relative", root.as_str(), "C:\\Programs\\..", "C:\\Programs\nUnexpected", "C:\\Programs\"Unexpected"] {
-            assert!(installer_mode(&arguments(&["--update", "--update-parent-pid", "42", "--update-install-dir", directory]), None).is_err(), "{directory:?}");
+            assert!(installer_mode(&arguments(&["--apply-update", "42", setup, directory])).is_err(), "{directory:?}");
         }
         #[cfg(windows)]
         for directory in ["C:\\", "C:\\.", "\\\\server\\share\\"] {
-            assert!(installer_mode(&arguments(&["--update", "--update-parent-pid", "42", "--update-install-dir", directory]), None).is_err());
+            assert!(installer_mode(&arguments(&["--apply-update", "42", setup, directory])).is_err());
         }
     }
 

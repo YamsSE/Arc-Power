@@ -6,21 +6,14 @@ use std::{
     time::Duration,
 };
 
+// The native runtime installer was removed with the NSIS setup cutover. This
+// module remains only as the generated uninstall keep-list authority and its
+// policy tests; no runtime code calls it.
+#[allow(dead_code)]
 #[path = "native_installer.rs"]
 pub(crate) mod native_installer;
 
-pub(super) const NATIVE_PAYLOAD_FILES: &[&str] = &[
-    "Arc Power.exe",
-    "resources/app-icon.ico",
-    "resources/ArcPowerTaskbar-blue-gradient.ico",
-    "resources/lhm/ArcPower.LhmBridge.exe",
-    "resources/recording-runtime/bin/64bit/ffmpeg.exe",
-    "resources/recording-runtime/bin/64bit/ffprobe.exe",
-    "resources/recording-runtime/bin/64bit/ascent-obs.exe",
-    "resources/app.asar.unpacked/src/main/backend/igcl2023/IntelControlLib.dll",
-    "resources/ArcPower.D3D12UploadHeapQuery.exe",
-    "resources/PawnIO_setup.exe",
-];
+
 
 #[derive(Debug)]
 pub struct CompatibilityRuntime { pub executable: PathBuf, pub app_argument: Option<PathBuf> }
@@ -276,294 +269,167 @@ fn hash_file(path: &Path) -> Result<String, String> {
     Ok(hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>())
 }
 
-fn installer_command(runtime: &CompatibilityRuntime, host: &Path, args: &[String]) -> Result<Command, String> {
-    let root = host.parent().filter(|root| root.is_absolute() && root.parent().is_some())
-        .ok_or("Cannot locate native installer payload root")?;
-    let mut child = command(runtime);
-    child.args(args)
-        .env("ARC_POWER_TAURI_INSTALL_ROOT", root)
-        .env("ARC_POWER_TAURI_HOST_EXECUTABLE", host)
-        .env_remove("ELECTRON_RUN_AS_NODE")
-        .env_remove("ARC_POWER_TAURI_SESSION").env_remove("ARC_POWER_TAURI_PIPE");
-    Ok(child)
-}
-
 pub fn run_installer_if_requested(args: &[String]) -> Result<Option<i32>, String> {
-    let host = std::env::current_exe().map_err(|error| error.to_string())?;
-    // The standalone archive carries a copy named Arc-Power_Installer.exe.
-    // Older portable wrappers provide their outer executable through the same
-    // inherited marker, which lifecycle validates before classifying setup.
-    let wrapper = std::env::var_os("PORTABLE_EXECUTABLE_FILE");
-    let marker = wrapper.as_deref().or(Some(host.as_os_str()));
-    let Some(mode) = crate::lifecycle::installer_mode(args, marker)? else { return Ok(None); };
+    // The standard NSIS setup (build/setup.nsi) owns installation and removal.
+    // A legacy registration may still invoke this host with `--uninstall`; do
+    // not treat that as a normal launch, and point at the shipped uninstaller.
+    if args.len() == 1 && args[0] == "--uninstall" {
+        return Err("Arc Power is removed by uninstall.exe from its install folder, or from Apps & features".into());
+    }
+    let Some(mode) = crate::lifecycle::installer_mode(args)? else { return Ok(None); };
     match mode {
-        crate::lifecycle::InstallerMode::Update => {
+        crate::lifecycle::InstallerMode::ApplyUpdate { parent_pid, setup, install_dir } => {
             #[cfg(windows)]
-            return run_native_installed_update(args).map(Some);
+            return run_nsis_installed_update(parent_pid, &setup, &install_dir).map(Some);
             #[cfg(not(windows))]
             return Err("Native installed updates require Windows".into());
-        }
-        mode @ (crate::lifecycle::InstallerMode::Install | crate::lifecycle::InstallerMode::Uninstall) => {
-            native_installer::run(mode).map(Some)
         }
     }
 }
 
 #[cfg(windows)]
-fn run_native_installed_update(args: &[String]) -> Result<i32, String> {
-    match apply_native_installed_update(args) {
+fn run_nsis_installed_update(parent_pid: u32, setup: &Path, install_dir: &Path) -> Result<i32, String> {
+    match apply_nsis_installed_update(parent_pid, setup, install_dir) {
         Ok(()) => Ok(0),
         Err(error) => {
-            show_update_error(&error);
+            crate::append_diagnostic("update.log", &format!("{} pid={} installed-update failed: {error}",
+                crate::wall_clock_ms(), std::process::id()));
+            let details = std::env::var_os("APPDATA").map(PathBuf::from)
+                .map(|root| root.join("ArcPower").join("update.log"));
+            let message = match details {
+                Some(path) => format!("{error}\n\nDetails: {}", path.display()),
+                None => error.clone(),
+            };
+            show_update_error(&message);
             Err(error)
         }
     }
 }
 
+/// The supervisor runs from a staged copy of this host in the update temp
+/// folder, so it never holds the installed `Arc Power.exe` open while the NSIS
+/// setup replaces it. It waits for this host to exit, runs the downloaded setup
+/// silently against the registered install folder, and relaunches only when the
+/// setup reports success.
 #[cfg(windows)]
-fn apply_native_installed_update(args: &[String]) -> Result<(), String> {
-    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
-
-    let value_after = |name: &str| -> Result<&str, String> {
-        let index = args.iter().position(|value| value == name).ok_or("Invalid installer update arguments")?;
-        args.get(index + 1).map(String::as_str).ok_or_else(|| "Invalid installer update arguments".into())
-    };
-    let parent_pid = value_after("--update-parent-pid")?.parse::<u32>()
-        .ok().filter(|pid| *pid > 0 && *pid != std::process::id())
-        .ok_or("Invalid installer update parent process ID")?;
-    let install_dir = PathBuf::from(value_after("--update-install-dir")?);
-    if !install_dir.is_absolute() || install_dir.components().any(|part| matches!(part, std::path::Component::ParentDir))
-        || install_dir.components().filter(|part| matches!(part, std::path::Component::Normal(_))).count() == 0 {
-        return Err("Update install directory must be an absolute non-root path".into());
+fn apply_nsis_installed_update(parent_pid: u32, setup: &Path, install_dir: &Path) -> Result<(), String> {
+    validate_installed_update_setup(setup)?;
+    reject_update_reparse(install_dir)?;
+    let install_dir = install_dir.canonicalize()
+        .map_err(|error| format!("Cannot resolve the registered Arc Power install folder: {error}"))?;
+    if !install_dir.join("Arc Power.exe").is_file() {
+        return Err(format!("Arc Power is not installed in the registered folder: {}", install_dir.display()));
     }
-    let host = std::env::current_exe().map_err(|error| error.to_string())?;
-    let source_root_path = host.parent().ok_or("Cannot locate the native update payload")?;
-    reject_update_reparse(source_root_path)?;
-    let source_root = source_root_path.canonicalize()
-        .map_err(|error| format!("Cannot resolve the native update payload: {error}"))?;
-    reject_update_reparse(&install_dir)?;
-    let install_dir = install_dir.canonicalize().map_err(|error| format!("Cannot resolve installed Arc Power directory: {error}"))?;
-    reject_update_reparse(&source_root)?;
-    reject_update_reparse(&install_dir)?;
-    if path_overlaps(&source_root, &install_dir) { return Err("Update payload overlaps the installed Arc Power directory".into()); }
-    validate_native_payload(&source_root)?;
-    validate_registered_install(&install_dir)?;
-    let uninstall_key = RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey_with_flags(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Arc Power",
-            winreg::enums::KEY_QUERY_VALUE | winreg::enums::KEY_SET_VALUE)
-        .map_err(|error| format!("Cannot update Arc Power uninstall registration: {error}"))?;
-    let previous_display_version: String = uninstall_key.get_value("DisplayVersion")
-        .map_err(|error| format!("Cannot read the installed Arc Power version registration: {error}"))?;
-
     crate::lifecycle::wait_process_exit(parent_pid, Duration::from_secs(60))?;
-    let parent = install_dir.parent().ok_or("Installed Arc Power directory has no parent")?;
-    let pid = std::process::id();
-    let stage = parent.join(format!(".ArcPower-update-{pid}.stage"));
-    let backup = parent.join(format!(".ArcPower-update-{pid}.backup"));
-    if stage.exists() || backup.exists() { return Err("A previous Arc Power update recovery directory needs attention".into()); }
-    fs::create_dir(&stage).map_err(|error| format!("Cannot create update staging directory: {error}"))?;
-    let staged = (|| {
-        for entry in fs::read_dir(&install_dir).map_err(|error| error.to_string())? {
-            let entry = entry.map_err(|error| error.to_string())?;
-            if entry.file_name().to_string_lossy().eq_ignore_ascii_case("compatibility-backend") {
-                continue;
-            }
-            copy_update_tree(&entry.path(), &stage.join(entry.file_name()))?;
-        }
-        copy_update_tree(&source_root, &stage)?;
-        validate_native_payload(&stage)?;
-        verify_update_payload(&source_root, &stage)?;
-        Ok::<(), String>(())
-    })();
-    if let Err(error) = staged {
-        let _ = fs::remove_dir_all(&stage);
-        return Err(error);
+    let command_line = nsis_update_command_line(setup, &install_dir)?;
+    crate::append_diagnostic("update.log", &format!("{} pid={} installed-update command: {command_line}",
+        crate::wall_clock_ms(), std::process::id()));
+    let status = nsis_update_command(setup, &install_dir)?
+        .status()
+        .map_err(|error| format!("Could not run Arc-Power_Installer.exe: {error}"))?;
+    let outcome = complete_installed_update(status.code(), &install_dir, |executable| {
+        relaunch_installed_app(executable, &install_dir)
+    });
+    if outcome.is_ok() {
+        crate::append_diagnostic("update.log", &format!("{} pid={} installed-update succeeded",
+            crate::wall_clock_ms(), std::process::id()));
     }
+    outcome
+}
 
-    if let Err(error) = native_installer::rename_with_retry(
-        &install_dir, &backup, "Cannot preserve the installed Arc Power files") {
-        let _ = fs::remove_dir_all(&stage);
-        return Err(error);
+#[cfg(windows)]
+fn validate_installed_update_setup(setup: &Path) -> Result<(), String> {
+    let root = std::env::temp_dir().join("arc-power-updates");
+    reject_update_reparse(&root)?;
+    let root = root.canonicalize()
+        .map_err(|_| "The update staging folder is unavailable; download the update again")?;
+    reject_update_reparse(setup)?;
+    let setup = setup.canonicalize().map_err(|_| "The downloaded update setup is unavailable")?;
+    if !setup.starts_with(&root) {
+        return Err("The downloaded update setup is outside the fixed update staging folder".into());
     }
-    if let Err(error) = fs::rename(&stage, &install_dir) {
-        let restored = fs::rename(&backup, &install_dir).is_ok();
-        let _ = fs::remove_dir_all(&stage);
-        return Err(if restored {
-            format!("Cannot install the update; the previous files were restored: {error}")
-        } else {
-            format!("Cannot install the update and could not restore the previous files; recovery directory: {}", backup.display())
-        });
+    if !setup.is_file() {
+        return Err("The downloaded update setup is not a file".into());
     }
+    Ok(())
+}
 
-    if let Err(error) = validate_native_payload(&install_dir).and_then(|_| verify_update_payload(&source_root, &install_dir)) {
-        let failed = parent.join(format!(".ArcPower-update-{pid}.failed"));
-        let _ = fs::rename(&install_dir, &failed);
-        let restored = fs::rename(&backup, &install_dir).is_ok();
-        return Err(if restored {
-            format!("Installed update verification failed; the previous files were restored: {error}")
-        } else {
-            format!("Installed update verification failed; recovery files are at {} and {}: {error}", backup.display(), failed.display())
-        });
+/// NSIS consumes `/D=` itself: it must be the last argument and must not be
+/// quoted, even when the install path contains spaces. `Command::arg` would
+/// quote such a path, so the caller appends this argument with `raw_arg`.
+#[cfg(windows)]
+fn nsis_update_arguments(install_dir: &Path) -> Result<Vec<String>, String> {
+    let install_dir = install_dir.to_str().ok_or("Arc Power install folder is not representable on the command line")?;
+    if install_dir.chars().any(|character| matches!(character, '\0' | '\r' | '\n' | '"')) {
+        return Err("Arc Power install folder cannot be passed to the setup".into());
     }
+    Ok(vec!["/S".to_owned(), format!("/D={install_dir}")])
+}
 
-    if let Err(error) = uninstall_key.set_value("DisplayVersion", &env!("CARGO_PKG_VERSION")) {
-        let failed = parent.join(format!(".ArcPower-update-{pid}.failed"));
-        let _ = fs::rename(&install_dir, &failed);
-        let restored = fs::rename(&backup, &install_dir).is_ok();
-        let registration_restored = uninstall_key.set_value("DisplayVersion", &previous_display_version).is_ok();
-        return Err(if restored {
-            format!("Cannot update the installed version registration; the previous files were restored{}: {error}",
-                if registration_restored { "" } else { ", but the previous version registration could not be restored" })
-        } else {
-            format!("Cannot update version registration and restore the previous files; recovery files are at {} and {}{}", backup.display(), failed.display(),
-                if registration_restored { "" } else { " and the previous version registration could not be restored" })
-        });
+#[cfg(windows)]
+fn nsis_update_command_line(setup: &Path, install_dir: &Path) -> Result<String, String> {
+    let arguments = nsis_update_arguments(install_dir)?;
+    let setup = setup.to_str().ok_or("Arc Power setup path is not representable on the command line")?;
+    let setup = if setup.chars().any(char::is_whitespace) { format!("\"{setup}\"") } else { setup.to_owned() };
+    Ok(format!("{setup} {}", arguments.join(" ")))
+}
+
+#[cfg(windows)]
+fn nsis_update_command(setup: &Path, install_dir: &Path) -> Result<Command, String> {
+    use std::os::windows::process::CommandExt;
+    let arguments = nsis_update_arguments(install_dir)?;
+    let mut command = Command::new(setup);
+    command.arg(&arguments[0]);
+    // Keep /D= unquoted and last: NSIS reads everything after it as the path.
+    command.raw_arg(&arguments[1]);
+    command.current_dir(std::env::temp_dir())
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .creation_flags(0x08000000); // CREATE_NO_WINDOW
+    Ok(command)
+}
+
+/// A non-zero setup exit, or a missing installed executable after a zero exit,
+/// is a failed update. The relaunch callback is only reached on success, so a
+/// failed install never starts a dead binary.
+#[cfg(windows)]
+fn complete_installed_update(
+    exit_code: Option<i32>,
+    install_dir: &Path,
+    relaunch: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let Some(code) = exit_code else {
+        return Err("Arc Power Setup ended without an exit code; the update was not completed and Arc Power was not restarted".into());
+    };
+    if code != 0 {
+        return Err(format!(
+            "Arc Power Setup failed with exit code {code}; the update was not completed and Arc Power was not restarted. Run Arc-Power_Installer.exe again."
+        ));
     }
-
     let executable = install_dir.join("Arc Power.exe");
-    let mut launch = Command::new(&executable);
-    launch.current_dir(&install_dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+    if !executable.is_file() {
+        return Err(format!(
+            "Arc Power Setup reported success but {} is missing; Arc Power was not restarted. Run Arc-Power_Installer.exe again.",
+            executable.display()
+        ));
+    }
+    relaunch(&executable).map_err(|error| format!(
+        "Arc Power was updated but could not be restarted automatically: {error}. Start Arc Power from {}.",
+        install_dir.display()
+    ))
+}
+
+#[cfg(windows)]
+fn relaunch_installed_app(executable: &Path, install_dir: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let mut launch = Command::new(executable);
+    launch.current_dir(install_dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .env_remove("PORTABLE_EXECUTABLE_FILE")
         .env_remove("PORTABLE_EXECUTABLE_DIR")
         .env_remove("PORTABLE_EXECUTABLE_APP_FILENAME")
         .env_remove("ARC_POWER_TAURI_SESSION")
-        .env_remove("ARC_POWER_TAURI_PIPE");
-    #[cfg(windows)] {
-        use std::os::windows::process::CommandExt;
-        launch.creation_flags(0x00000008 | 0x00000200); // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-    }
-    if let Err(error) = launch.spawn() {
-        let failed = parent.join(format!(".ArcPower-update-{pid}.failed"));
-        let _ = fs::rename(&install_dir, &failed);
-        let restored = fs::rename(&backup, &install_dir).is_ok();
-        let registration_restored = uninstall_key.set_value("DisplayVersion", &previous_display_version).is_ok();
-        return Err(if restored {
-            format!("Updated Arc Power could not be launched; the previous files were restored{}: {error}",
-                if registration_restored { "" } else { ", but the previous version registration could not be restored" })
-        } else {
-            format!("Updated Arc Power could not be launched; recovery files are at {} and {}{}: {error}", backup.display(), failed.display(),
-                if registration_restored { "" } else { " and the previous version registration could not be restored" })
-        });
-    }
-
-    if let Err(error) = remove_update_tree_checked(&backup) {
-        eprintln!("Arc Power updated successfully; previous files remain at {}: {error}", backup.display());
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn validate_registered_install(install_dir: &Path) -> Result<(), String> {
-    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
-    let key = RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Arc Power")
-        .map_err(|_| "Arc Power update registration is missing".to_owned())?;
-    let name: String = key.get_value("DisplayName").map_err(|_| "Arc Power update registration is invalid")?;
-    let registered_dir: String = key.get_value("InstallLocation").map_err(|_| "Arc Power update registration is invalid")?;
-    let uninstall: String = key.get_value("UninstallString").map_err(|_| "Arc Power update registration is invalid")?;
-    if !name.trim().eq_ignore_ascii_case("Arc Power") { return Err("Arc Power update registration identity conflicts with this installation".into()); }
-    let registered_dir = PathBuf::from(registered_dir);
-    reject_update_reparse(&registered_dir)?;
-    let registered_dir = registered_dir.canonicalize().map_err(|_| "Arc Power update registration directory is unavailable")?;
-    if !same_windows_path(install_dir, &registered_dir) { return Err("Arc Power update directory conflicts with its registration".into()); }
-    let registered_executable = if uninstall.trim_start().starts_with('"') {
-        uninstall.trim_start().trim_start_matches('"').split('"').next().unwrap_or("")
-    } else { uninstall.split_whitespace().next().unwrap_or("") };
-    let executable = PathBuf::from(registered_executable);
-    reject_update_reparse(&executable)?;
-    let executable = executable.canonicalize()
-        .map_err(|_| "Arc Power uninstall registration does not identify an installed executable")?;
-    if !same_windows_path(&executable, &install_dir.join("Arc Power.exe"))
-        || !install_dir.join("Arc Power.exe").is_file() {
-        return Err("Arc Power uninstall registration does not identify this installation".into());
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn validate_native_payload(root: &Path) -> Result<(), String> {
-    for &relative in NATIVE_PAYLOAD_FILES {
-        let path = root.join(relative);
-        reject_update_reparse(&path)?;
-        if !path.is_file() { return Err(format!("Native update payload is missing {relative}")); }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn copy_update_tree(source: &Path, destination: &Path) -> Result<(), String> {
-    reject_update_reparse(source)?;
-    let metadata = fs::symlink_metadata(source).map_err(|error| error.to_string())?;
-    if is_update_reparse(&metadata) { return Err(format!("Update payload contains a reparse point: {}", source.display())); }
-    if metadata.is_dir() {
-        fs::create_dir_all(destination).map_err(|error| format!("Cannot create update directory: {error}"))?;
-        for entry in fs::read_dir(source).map_err(|error| error.to_string())? {
-            let entry = entry.map_err(|error| error.to_string())?;
-            copy_update_tree(&entry.path(), &destination.join(entry.file_name()))?;
-        }
-        Ok(())
-    } else if metadata.is_file() {
-        if let Some(parent) = destination.parent() { fs::create_dir_all(parent).map_err(|error| error.to_string())?; }
-        fs::copy(source, destination).map(|_| ()).map_err(|error| format!("Cannot copy update payload file: {error}"))
-    } else { Err(format!("Update payload contains an unsupported entry: {}", source.display())) }
-}
-
-#[cfg(windows)]
-fn verify_update_payload(source: &Path, destination: &Path) -> Result<(), String> {
-    use sha2::{Digest, Sha256};
-    for &relative in NATIVE_PAYLOAD_FILES {
-        let hash = |path: &Path| -> Result<String, String> {
-            let mut file = File::open(path).map_err(|error| error.to_string())?;
-            let mut hasher = Sha256::new();
-            let mut buffer = [0u8; 64 * 1024];
-            loop {
-                let read = file.read(&mut buffer).map_err(|error| error.to_string())?;
-                if read == 0 { break; }
-                hasher.update(&buffer[..read]);
-            }
-            Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>())
-        };
-        if hash(&source.join(relative))? != hash(&destination.join(relative))? {
-            return Err(format!("Installed update verification failed for {relative}"));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn is_update_reparse(metadata: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    metadata.file_attributes() & 0x400 != 0
-}
-
-#[cfg(windows)]
-fn remove_update_tree_checked(path: &Path) -> Result<(), String> {
-    let canonical = path.canonicalize().map_err(|error| error.to_string())?;
-    let parent = path.parent().ok_or("Update cleanup path has no parent")?.canonicalize().map_err(|error| error.to_string())?;
-    if canonical.parent() != Some(parent.as_path()) || !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".ArcPower-update-")) {
-        return Err("Update cleanup path is outside the fixed recovery location".into());
-    }
-    validate_update_tree_without_reparse(&canonical)?;
-    fs::remove_dir_all(path).map_err(|error| error.to_string())
-}
-
-#[cfg(windows)]
-fn validate_update_tree_without_reparse(path: &Path) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if is_update_reparse(&metadata) { return Err("Update recovery directory contains a reparse point".into()); }
-    if metadata.is_dir() {
-        for entry in fs::read_dir(path).map_err(|error| error.to_string())? {
-            validate_update_tree_without_reparse(&entry.map_err(|error| error.to_string())?.path())?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn path_overlaps(left: &Path, right: &Path) -> bool {
-    let left = left.to_string_lossy().to_ascii_lowercase();
-    let right = right.to_string_lossy().to_ascii_lowercase();
-    left == right || left.starts_with(&format!("{right}\\")) || right.starts_with(&format!("{left}\\"))
+        .env_remove("ARC_POWER_TAURI_PIPE")
+        .creation_flags(0x00000008 | 0x00000200); // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    launch.spawn().map(|_| ()).map_err(|error| error.to_string())
 }
 
 #[cfg(windows)]
@@ -581,23 +447,79 @@ pub fn show_portable_update_error(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_fixture(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("ArcPower-Tauri-{tag}-{}", rand::random::<u128>()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[cfg(windows)]
     #[test]
-    fn installer_delegation_uses_fixed_runtime_and_native_payload_without_private_rpc() {
-        let root = std::env::temp_dir().join("ArcPower-Tauri-Installer-Command-Test");
-        let host = root.join("Arc Power.exe");
-        let runtime = CompatibilityRuntime { executable: root.join("compatibility-backend/ArcPower.Backend.exe"), app_argument: None };
-        let args = vec!["--update".into(), "--update-parent-pid".into(), "42".into(),
-            "--update-install-dir".into(), root.join("installed").to_str().unwrap().into()];
-        let child = installer_command(&runtime, &host, &args).unwrap();
-        assert_eq!(child.get_program(), runtime.executable.as_os_str());
-        assert_eq!(child.get_args().collect::<Vec<_>>(), args.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>());
-        let environment: std::collections::HashMap<_, _> = child.get_envs().collect();
-        assert_eq!(environment.get(std::ffi::OsStr::new("ARC_POWER_TAURI_INSTALL_ROOT")), Some(&Some(root.as_os_str())));
-        assert_eq!(environment.get(std::ffi::OsStr::new("ARC_POWER_TAURI_HOST_EXECUTABLE")), Some(&Some(host.as_os_str())));
-        for name in ["ELECTRON_RUN_AS_NODE", "ARC_POWER_TAURI_SESSION", "ARC_POWER_TAURI_PIPE"] {
-            assert_eq!(environment.get(std::ffi::OsStr::new(name)), Some(&None));
-        }
-        assert!(installer_command(&runtime, Path::new("relative/Arc Power.exe"), &args).is_err());
+    fn setup_arguments_are_silent_and_end_with_an_unquoted_d_directory() {
+        let install_dir = Path::new(r"C:\Program Files\Arc Power");
+        let arguments = nsis_update_arguments(install_dir).unwrap();
+        assert_eq!(arguments, vec!["/S".to_owned(), r"/D=C:\Program Files\Arc Power".to_owned()]);
+        assert_eq!(arguments.last().map(String::as_str), Some(r"/D=C:\Program Files\Arc Power"));
+        assert!(!arguments.last().unwrap().contains('"'), "NSIS rejects a quoted /D=");
+        assert!(!arguments.iter().any(|argument| argument.eq_ignore_ascii_case("/DESKTOPSHORTCUT")),
+            "a silent update must not recreate a deleted desktop shortcut");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_command_line_quotes_the_setup_executable_but_not_the_d_directory() {
+        let setup = Path::new(r"C:\Users\Tester\Arc Power\Arc-Power_Installer.exe");
+        let line = nsis_update_command_line(setup, Path::new(r"C:\Program Files\Arc Power")).unwrap();
+        assert_eq!(line, format!("\"{}\" /S /D=C:\\Program Files\\Arc Power", setup.display()));
+        assert_eq!(line.matches('"').count(), 2, "only the executable path is quoted");
+        assert!(line.ends_with(r"/D=C:\Program Files\Arc Power"));
+        assert!(!line.contains("/DESKTOPSHORTCUT"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_arguments_reject_an_unrepresentable_install_folder() {
+        assert!(nsis_update_arguments(Path::new("C:\\Program Files\\Arc \"Power")).is_err());
+        assert!(nsis_update_arguments(Path::new("C:\\Program Files\\Arc\nPower")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_setup_exit_is_reported_without_relaunching() {
+        let root = temp_fixture("Update-Exit");
+        std::fs::write(root.join("Arc Power.exe"), b"app").unwrap();
+        let mut relaunched = false;
+        let error = complete_installed_update(Some(2), &root, |_| { relaunched = true; Ok(()) }).unwrap_err();
+        assert!(error.contains("exit code 2"), "{error}");
+        assert!(!relaunched, "a failed install must not start the old binary");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn successful_setup_exit_relaunches_the_installed_app() {
+        let root = temp_fixture("Update-Success");
+        let executable = root.join("Arc Power.exe");
+        std::fs::write(&executable, b"app").unwrap();
+        let mut launched = None;
+        complete_installed_update(Some(0), &root, |path| {
+            launched = Some(path.to_path_buf());
+            Ok(())
+        }).unwrap();
+        assert_eq!(launched.as_deref(), Some(executable.as_path()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn success_without_the_installed_executable_does_not_relaunch() {
+        let root = temp_fixture("Update-Missing");
+        let mut relaunched = false;
+        let error = complete_installed_update(Some(0), &root, |_| { relaunched = true; Ok(()) }).unwrap_err();
+        assert!(error.contains("missing"), "{error}");
+        assert!(!relaunched);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

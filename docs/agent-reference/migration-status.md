@@ -52,8 +52,9 @@
   recording badge), suspend/resume notifications, the
   overlay/advanced-overlay/postprocess global shortcuts, and the recording
   toggle/save/screenshot hotkeys. Fan-resume restore also runs natively after
-  suspend/resume. The apply-profile action is relayed to Electron;
-  installer/updater remain Electron-owned.
+  suspend/resume. The apply-profile action is relayed to Electron; installation
+  and removal are owned by the standard NSIS setup (`build/setup.nsi`), and the
+  installed updater remains host-side.
 - Native device selection (`device_selection.rs`) owns
   `device-selection-request`, `device-selection-generation-get`,
   `device-selection-push`, `device-preferred-get` and `device-set` in normal
