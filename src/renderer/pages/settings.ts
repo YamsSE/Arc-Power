@@ -543,6 +543,10 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       ]),
       navigationCard,
     ]);
+    // Groups 04/05 share one row at desktop width; the wrapper lets the pair
+    // use its own grid without restructuring .settings-root (their headings
+    // and cards then sit on shared subgrid rows).
+    const hotkeysRow = el('div', { class: 'settings-hotkeys-row' }, [hotkeysGroup, navigationGroup]);
     const settingGroups = [
       { node: preferencesGroup, cards: [startWithCard, startMinimizedCard, closeToTrayCard, memorySavingCard] },
       { node: interfaceGroup, cards: [interfaceCard, themeCard] },
@@ -577,6 +581,8 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         if (matches) visible += 1;
       }
       for (const group of settingGroups) group.node.hidden = !group.cards.some((card) => !card.hidden);
+      // The 04/05 wrapper must disappear too, or it leaves a row gap behind.
+      hotkeysRow.hidden = hotkeysGroup.hidden && navigationGroup.hidden;
       resultCount.textContent = `${visible} ${visible === 1 ? 'section' : 'sections'}`;
     };
     search.addEventListener('input', filterSettings);
@@ -587,8 +593,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       preferencesGroup,
       interfaceGroup,
       maintenanceGroup,
-      hotkeysGroup,
-      navigationGroup,
+      hotkeysRow,
     );
     filterSettings();
   };

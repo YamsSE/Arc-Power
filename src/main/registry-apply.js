@@ -60,6 +60,12 @@ export const REG_APPLY_CANCELED_ERROR = 'Applying this tweak requires administra
 // approval may have been granted just too late, so the write may still land.
 export const REG_APPLY_TIMEOUT_ERROR = `The elevated apply timed out after ${REG_APPLY_TIMEOUT_MS / 60000} minutes - no administrator approval completed in time (or the elevated process hung). If approval was granted after this message, the registry write may still have landed - refresh the state and use Revert if needed.`;
 export const REG_ACTIONS = ['enable', 'disable', 'revert'];
+// Snapshot/restore steps need the native helper that opens the app-owned
+// snapshot key directly. The standalone Electron adapter has no original data
+// to restore, so it REFUSES these actions instead of writing 60 s over a
+// user's custom values (see createRegistryApply.apply).
+export const NATIVE_ONLY_STEP_KINDS = Object.freeze(['snapshot', 'restore']);
+export const NATIVE_SNAPSHOT_REQUIRED_ERROR = 'This tweak keeps a snapshot of the previous registry values, which only the native Arc Power helper can do. Nothing was written - apply it from the installed Arc Power build.';
 
 // ---------------------------------------------------------------------------
 // Pure builders (unit-testable, no process calls)
@@ -88,6 +94,9 @@ export function buildRegArgs(step) {
  */
 export function stepCommand(step) {
   if (step.kind === 'powercfg') return { program: 'powercfg', args: ['/setactive', step.scheme] };
+  if (NATIVE_ONLY_STEP_KINDS.includes(step.kind)) {
+    throw new Error(`registry-apply: '${step.kind}' steps require the native registry helper`);
+  }
   return { program: 'reg', args: buildRegArgs(step) };
 }
 
@@ -99,6 +108,8 @@ export function stepCommand(step) {
 export function stepLabel(step) {
   if (step.kind === 'add') return `${step.value}=${step.data} written to ${step.path}`;
   if (step.kind === 'powercfg') return `power plan set to ${step.scheme}`;
+  if (step.kind === 'snapshot') return `${step.value}: current value recorded before applying`;
+  if (step.kind === 'restore') return `${step.value}: previous value restored (deleted if it did not exist)`;
   return `${step.value} deleted from ${step.path}`;
 }
 
@@ -361,6 +372,18 @@ export function createRegistryApply(catalog = REGISTRY_CATALOG, deps = {}) {
         // errors propagate without falling back to a local write plan.
         const plan = await planApply(entryId, action);
         ({ entry: selectedEntry, steps } = resolveNativePlan(plan, entry, action, steps));
+      }
+      // Snapshot/restore steps are executed by the native helper only. Fail
+      // closed here (Electron dev shell) - never run the add steps without the
+      // snapshot, because Revert would then have nothing to restore.
+      if (steps.some((step) => NATIVE_ONLY_STEP_KINDS.includes(step.kind))) {
+        log(`[registry-apply] ${entryId} ${action}: snapshot steps require the native helper - refusing to write`);
+        return {
+          ok: false,
+          canceled: false,
+          message: NATIVE_SNAPSHOT_REQUIRED_ERROR,
+          perStep: steps.map((s, i) => ({ step: i, ok: false, status: 'not-run', label: stepLabel(s) })),
+        };
       }
       if (isElevated()) return applyDirect(selectedEntry, action, steps);
       const outPath = path.join(tmpdir(), `arcpower-reg-${randomUUID()}.json`);

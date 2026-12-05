@@ -324,7 +324,12 @@ fn path_for_user_hive(path: &str, user_sid: &str) -> Result<String, String> {
 enum RegistryRoot { AuthenticatedUser, LocalMachine }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RegistryWrite { AddDword(u32), DeleteValue, PowerScheme }
+enum RegistryWrite { AddDword(u32), DeleteValue, PowerScheme, Snapshot, Restore }
+
+/// Suffixes of the two app-owned DWORDs kept per tracked value in the
+/// snapshot key: whether a value was captured, and the data it held.
+const SNAPSHOT_CAPTURED_SUFFIX: &str = ".arcpower-captured";
+const SNAPSHOT_DATA_SUFFIX: &str = ".arcpower-data";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PreparedStep {
@@ -334,6 +339,9 @@ struct PreparedStep {
     write: RegistryWrite,
     /// Set only for a `powercfg` step: the validated scheme GUID to activate.
     power_scheme: Option<String>,
+    /// Set only for snapshot/restore steps: the app-owned key (relative to
+    /// HKLM) that holds the pre-apply values for this value name.
+    snapshot_key: Option<String>,
     label: String,
 }
 
@@ -396,6 +404,7 @@ fn prepare_step(step: &Value, user_sid: Option<&str>) -> Result<PreparedStep, St
             value_name: String::new(),
             write: RegistryWrite::PowerScheme,
             power_scheme: Some(scheme.to_owned()),
+            snapshot_key: None,
             label: format!("power plan set to {scheme}"),
         });
     }
@@ -405,6 +414,7 @@ fn prepare_step(step: &Value, user_sid: Option<&str>) -> Result<PreparedStep, St
     if value_name.is_empty() || value_name.contains('\\') || value_name.contains('/') || value_name.contains('\0') {
         return Err("registry-apply: invalid embedded registry value name".into());
     }
+    let mut snapshot_key = None;
     let write = match kind {
         "add" => {
             if !required_step_text(step, "type")?.eq_ignore_ascii_case("REG_DWORD") {
@@ -417,14 +427,34 @@ fn prepare_step(step: &Value, user_sid: Option<&str>) -> Result<PreparedStep, St
             RegistryWrite::AddDword(data.parse::<u32>().map_err(|_| "registry-apply: embedded DWORD data is out of range")?)
         }
         "delete" => RegistryWrite::DeleteValue,
+        // Snapshot and restore never accept caller-supplied data: they read the
+        // live value on capture and the app-owned snapshot key on restore. The
+        // store is constrained to the app's own HKLM root so a descriptor
+        // cannot redirect writes into another vendor's or Windows' key.
+        "snapshot" | "restore" => {
+            let (store_root, store_path) = parse_registry_path(required_step_text(step, "store")?, user_sid)?;
+            if store_root != RegistryRoot::LocalMachine
+                || !store_path.to_ascii_lowercase().starts_with("software\\arcpower\\") {
+                return Err("registry-apply: snapshot store must be under the app-owned HKLM\\SOFTWARE\\ArcPower root".into());
+            }
+            // The executor writes the store through the source value's hive, so
+            // a current-user source with a machine store is not supported yet.
+            if root != RegistryRoot::LocalMachine {
+                return Err("registry-apply: snapshot steps currently support machine values only".into());
+            }
+            snapshot_key = Some(store_path);
+            if kind == "snapshot" { RegistryWrite::Snapshot } else { RegistryWrite::Restore }
+        }
         _ => return Err(format!("registry-apply: unknown step kind '{kind}'")),
     };
     let label = match &write {
         RegistryWrite::AddDword(data) => format!("{value_name}={data} written to {original_path}"),
         RegistryWrite::DeleteValue => format!("{value_name} deleted from {original_path}"),
+        RegistryWrite::Snapshot => format!("{value_name}: current value recorded before applying"),
+        RegistryWrite::Restore => format!("{value_name}: previous value restored (deleted if it did not exist)"),
         RegistryWrite::PowerScheme => unreachable!("power steps return before the registry parse"),
     };
-    Ok(PreparedStep { root, key_path, value_name: value_name.to_owned(), write, power_scheme: None, label })
+    Ok(PreparedStep { root, key_path, value_name: value_name.to_owned(), write, power_scheme: None, snapshot_key, label })
 }
 
 /// Canonical `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX` GUID as emitted by
@@ -557,6 +587,86 @@ where F: FnMut() -> ApplyLease, E: RegistryExecutor {
 struct WinregExecutor { authenticated_user_hive: Option<winreg::RegKey> }
 
 #[cfg(windows)]
+fn snapshot_marker_name(value_name: &str, suffix: &str) -> String { format!("{value_name}{suffix}") }
+
+#[cfg(windows)]
+fn snapshot_captured(store: &winreg::RegKey, value_name: &str) -> Result<bool, String> {
+    match store.get_value::<u32, _>(snapshot_marker_name(value_name, SNAPSHOT_CAPTURED_SUFFIX)) {
+        Ok(1) => Ok(true),
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("Cannot read the snapshot marker for {value_name}: {error}")),
+    }
+}
+
+/// Record the live value ONCE per store key. A second Enable (e.g. after a
+/// reboot) must not overwrite the pre-tweak snapshot with the 60 s values.
+#[cfg(windows)]
+fn capture_value(hive: &winreg::RegKey, source_path: &str, value_name: &str, store: &winreg::RegKey) -> Result<(), String> {
+    use winreg::enums::KEY_QUERY_VALUE;
+    if snapshot_captured(store, value_name)? { return Ok(()); }
+    let current = match hive.open_subkey_with_flags(source_path, KEY_QUERY_VALUE) {
+        Ok(key) => match key.get_value::<u32, _>(value_name) {
+            Ok(data) => Some(data),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            // Wrong type or no read access: fail the step instead of silently
+            // recording "did not exist" and losing the user's value on revert.
+            Err(error) => return Err(format!("Cannot read the current {value_name} value: {error}")),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("Cannot open {source_path} to read {value_name}: {error}")),
+    };
+    match current {
+        Some(data) => store.set_value(snapshot_marker_name(value_name, SNAPSHOT_DATA_SUFFIX), &data)
+            .map_err(|error| format!("Cannot record the previous {value_name} value: {error}"))?,
+        None => {
+            // Absent before the tweak - absence itself is the recorded state.
+            let _ = store.delete_value(snapshot_marker_name(value_name, SNAPSHOT_DATA_SUFFIX));
+        }
+    }
+    store.set_value(snapshot_marker_name(value_name, SNAPSHOT_CAPTURED_SUFFIX), &1u32)
+        .map_err(|error| format!("Cannot record the {value_name} snapshot marker: {error}"))
+}
+
+/// Restore exactly what capture_value recorded: the previous data, or the
+/// absence of the value. A missing snapshot key is a no-op (nothing was
+/// recorded), never a blind delete of the user's value. A successful restore
+/// also clears the recording, so a later Revert cannot overwrite a value the
+/// user changed after this revert.
+#[cfg(windows)]
+fn restore_value(hive: &winreg::RegKey, source_path: &str, value_name: &str, store_path: &str) -> Result<(), String> {
+    use winreg::enums::{KEY_QUERY_VALUE, KEY_SET_VALUE};
+    let store = match hive.open_subkey_with_flags(store_path, KEY_QUERY_VALUE | KEY_SET_VALUE) {
+        Ok(store) => store,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("Cannot open the snapshot key {store_path}: {error}")),
+    };
+    if !snapshot_captured(&store, value_name)? { return Ok(()); }
+    let previous = match store.get_value::<u32, _>(snapshot_marker_name(value_name, SNAPSHOT_DATA_SUFFIX)) {
+        Ok(data) => Some(data),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("Cannot read the recorded {value_name} value: {error}")),
+    };
+    let target = hive.open_subkey_with_flags(source_path, KEY_SET_VALUE)
+        .map_err(|error| format!("Cannot open {source_path} to restore {value_name}: {error}"))?;
+    match previous {
+        Some(data) => target.set_value(value_name, &data)
+            .map_err(|error| format!("Cannot restore {value_name}: {error}"))?,
+        None => match target.delete_value(value_name) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Cannot remove {value_name}: {error}")),
+        },
+    }
+    let _ = store.delete_value(snapshot_marker_name(value_name, SNAPSHOT_DATA_SUFFIX));
+    match store.delete_value(snapshot_marker_name(value_name, SNAPSHOT_CAPTURED_SUFFIX)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Cannot clear the {value_name} snapshot marker: {error}")),
+    }
+}
+
+#[cfg(windows)]
 fn apply_step_to_hive(hive: &winreg::RegKey, step: &PreparedStep) -> Result<(), String> {
     use winreg::enums::{KEY_CREATE_SUB_KEY, KEY_SET_VALUE};
     match step.write {
@@ -571,6 +681,18 @@ fn apply_step_to_hive(hive: &winreg::RegKey, step: &PreparedStep) -> Result<(), 
                 .map_err(|error| format!("Cannot open embedded registry key: {error}"))?;
             key.delete_value(&step.value_name)
                 .map_err(|error| format!("Cannot delete embedded registry value: {error}"))
+        }
+        RegistryWrite::Snapshot => {
+            let store_path = step.snapshot_key.as_deref()
+                .ok_or("registry-apply: snapshot step has no store key")?;
+            let (store, _) = hive.create_subkey_with_flags(store_path, KEY_CREATE_SUB_KEY | KEY_SET_VALUE)
+                .map_err(|error| format!("Cannot open the snapshot key {store_path}: {error}"))?;
+            capture_value(hive, &step.key_path, &step.value_name, &store)
+        }
+        RegistryWrite::Restore => {
+            let store_path = step.snapshot_key.as_deref()
+                .ok_or("registry-apply: restore step has no store key")?;
+            restore_value(hive, &step.key_path, &step.value_name, store_path)
         }
         RegistryWrite::PowerScheme => Err("registry-apply: power steps are not registry writes".into()),
     }
@@ -835,7 +957,100 @@ mod user_hive_path_tests {
         assert_eq!(timeout["perStep"].as_array().unwrap().len(), 3);
         assert_eq!(timeout["perStep"][1]["label"], "MPOHack=1 written to HKCU\\SOFTWARE\\Microsoft\\DirectX\\UserGpuPreferences");
     }
+
+    #[test]
+    fn tdr_plan_snapshots_before_writing_and_restores_from_the_app_store() {
+        let plan = plan_apply(&json!("tdr-delay"), &json!("enable")).unwrap();
+        let prepared = prepared_steps(plan["steps"].as_array().unwrap(), None).unwrap();
+        assert_eq!(prepared.len(), 4);
+        assert_eq!(prepared[0].write, RegistryWrite::Snapshot);
+        assert_eq!(prepared[1].write, RegistryWrite::Snapshot);
+        assert_eq!(prepared[0].snapshot_key.as_deref(), Some(r"SOFTWARE\ArcPower\Tweaks\tdr-delay"));
+        assert_eq!(prepared[0].label, "TdrDelay: current value recorded before applying");
+        assert_eq!(prepared[0].key_path, r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers");
+        assert_eq!(prepared[2].write, RegistryWrite::AddDword(60));
+        assert_eq!(prepared[3].value_name, "TdrDdiDelay");
+
+        let revert = plan_apply(&json!("tdr-delay"), &json!("revert")).unwrap();
+        let revert_steps = prepared_steps(revert["steps"].as_array().unwrap(), None).unwrap();
+        assert_eq!(revert_steps.len(), 2);
+        assert_eq!(revert_steps[0].write, RegistryWrite::Restore);
+        assert_eq!(revert_steps[1].value_name, "TdrDdiDelay");
+        assert_eq!(revert_steps[1].label, "TdrDdiDelay: previous value restored (deleted if it did not exist)");
+        // Machine-only: no parent hive is required to apply or restore.
+        assert!(!apply_plan_uses_authenticated_user_hive("tdr-delay", "enable", "S-1-5-21-100-200-300-1001").unwrap());
+        assert!(!apply_plan_uses_authenticated_user_hive("tdr-delay", "revert", "S-1-5-21-100-200-300-1001").unwrap());
+    }
+
+    #[test]
+    fn tdr_enable_records_every_value_before_the_first_write() {
+        let plan = plan_apply(&json!("tdr-delay"), &json!("enable")).unwrap();
+        let prepared = prepared_steps(plan["steps"].as_array().unwrap(), None).unwrap();
+        let mut executor = FakeExecutor::default();
+        let result = execute_prepared_plan("Long computation stability (TDR delay)", &prepared,
+            &mut || ApplyLease::Continue, &mut executor);
+        assert_eq!(executor.calls, vec!["TdrDelay", "TdrDdiDelay", "TdrDelay", "TdrDdiDelay"]);
+        assert_eq!(result["ok"], Value::Bool(true));
+        assert_eq!(result["perStep"][0]["label"], "TdrDelay: current value recorded before applying");
+    }
+
+    #[test]
+    fn tdr_timeout_template_keeps_static_step_labels_and_not_run_status() {
+        let timeout = helper_start_timeout_result("tdr-delay", "enable").unwrap();
+        let steps = timeout["perStep"].as_array().unwrap();
+        assert_eq!(steps.len(), 4);
+        assert!(steps.iter().all(|step| step["status"] == "not-run"));
+        assert_eq!(steps[2]["label"], "TdrDelay=60 written to HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers");
+
+        let revert = stopped_apply_result("tdr-delay", "revert", "timeout").unwrap();
+        let steps = revert["perStep"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["label"], "TdrDelay: previous value restored (deleted if it did not exist)");
+    }
+
+    #[test]
+    fn snapshot_steps_must_store_under_the_app_owned_hklm_root() {
+        let valid = json!({
+            "kind": "snapshot",
+            "path": r"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
+            "value": "TdrDelay",
+            "store": r"HKLM\SOFTWARE\ArcPower\Tweaks\tdr-delay"
+        });
+        let prepared = prepare_step(&valid, None).unwrap();
+        assert_eq!(prepared.write, RegistryWrite::Snapshot);
+        assert_eq!(prepared.snapshot_key.as_deref(), Some(r"SOFTWARE\ArcPower\Tweaks\tdr-delay"));
+
+        for store in [
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            r"HKCU\SOFTWARE\ArcPower\Tweaks\tdr-delay",
+            r"HKLM\SOFTWARE\ArcPowerEvil\Tweaks\tdr-delay",
+            r"HKLM\Software\ArcPower",
+        ] {
+            let step = json!({
+                "kind": "restore",
+                "path": r"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
+                "value": "TdrDelay",
+                "store": store
+            });
+            assert!(prepare_step(&step, None).is_err(), "store {store} must be rejected");
+        }
+        let missing_store = json!({
+            "kind": "snapshot",
+            "path": r"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
+            "value": "TdrDelay"
+        });
+        assert!(prepare_step(&missing_store, None).is_err());
+
+        let current_user_source = json!({
+            "kind": "snapshot",
+            "path": r"HKCU\SOFTWARE\Example",
+            "value": "TdrDelay",
+            "store": r"HKLM\SOFTWARE\ArcPower\Tweaks\tdr-delay"
+        });
+        assert!(prepare_step(&current_user_source, Some("S-1-5-21-1")).is_err());
+    }
 }
+
 
 fn is_js_whitespace(character: char) -> bool {
     matches!(character,

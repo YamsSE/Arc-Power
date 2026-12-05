@@ -404,10 +404,10 @@ export interface RegistryEntry {
  * for honest display (tooltips, revert notes).
  */
 export interface RegistryApplyStep {
-  kind: 'add' | 'delete' | 'powercfg';
-  /** Registry path (add/delete steps). */
+  kind: 'add' | 'delete' | 'powercfg' | 'snapshot' | 'restore';
+  /** Registry path (add/delete/snapshot/restore steps). */
   path?: string;
-  /** Registry value name (add/delete steps). */
+  /** Registry value name (add/delete/snapshot/restore steps). */
   value?: string;
   /** REG_DWORD etc. (add steps only). */
   type?: string;
@@ -415,6 +415,8 @@ export interface RegistryApplyStep {
   data?: string;
   /** The power scheme GUID (powercfg steps only). */
   scheme?: string;
+  /** App-owned snapshot key (snapshot/restore steps; native helper only). */
+  store?: string;
 }
 
 /** The M3-B apply surface of one catalog entry. */
@@ -423,8 +425,10 @@ export interface RegistryApplyDescriptor {
   applyable: boolean;
   /** What the revert restores - shown on the card. */
   revertNote: string;
-  /** The exact command lists per action (present iff applyable). */
-  actions?: Record<'enable' | 'disable' | 'revert', RegistryApplyStep[]>;
+  /** The exact command lists per action (present iff applyable). An action
+   *  the tweak cannot express honestly (e.g. Disable for a delay value) is
+   *  omitted, and the card renders no button for it. */
+  actions?: Partial<Record<'enable' | 'disable' | 'revert', RegistryApplyStep[]>>;
 }
 
 /** One step's outcome in an apply result (per-step honesty, no silent partial state). */
