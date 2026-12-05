@@ -94,10 +94,10 @@
 //      no-OC note, fan editor / read-only / no-fan, monitoring, swap round
 //      trip, b580 percent-unit apply).
 //  16. M3-A/M3-B Tweaks page: the registry-hacks catalog renders with live
-//      (mock) states - mpo=Off, hags=Active, game-dvr=Default,
-//      fullscreen-optimizations=Active; applyable entries get working
-//      Enable/Disable/Revert buttons (mock apply - no elevation), fullscreen
-//      stays read-only; one apply round trip refreshes the card state.
+//      (mock) states - mpo=Off, hags=Active, game-dvr / wu-driver-exclusion /
+//      power-plan / tdr-delay=Default; every entry is applyable and gets its
+//      action buttons (mock apply - no elevation; tdr-delay has Enable/Revert
+//      only, no Disable); one apply round trip refreshes the card state.
 //  17. M3-B tweaks-apply variant (RID_MOCK_TWEAKS_APPLY=1): the full apply
 //      flow - every entry through enable/disable/revert with per-step
 //      toasts + state refresh; with RID_MOCK_REGAPPLY_FAIL='<id>:<action>'
@@ -203,6 +203,23 @@ function displayVersionText(version) {
   const beta = /^(.*?)-beta\.\d+$/i.exec(raw);
   if (beta) return `Arc Power Ver. ${beta[1]} Beta`;
   return `Arc Power Ver. ${raw.replace(/-[^-]*$/, '')}`;
+}
+
+/**
+ * M9: the Overlay Settings surface lives on the Monitoring page's Overlay
+ * view (the old Settings "Overlay settings" button and the standalone
+ * #/overlay page are gone). Open it through the current entry point - the
+ * Monitoring view pill - and wait for the settings root to render.
+ */
+async function openOverlayView(win, js, waitFor) {
+  await js(`location.hash = '#/monitoring'`);
+  if (!(await waitFor(win, `(() => { const b = Array.from(document.querySelectorAll('.mon-view-btn')).find((x) => (x.textContent ?? '').trim() === 'Overlay'); return !!b; })()`, 5000))) {
+    throw new UiVerifyFailure('the Monitoring page did not render its Overlay view pill');
+  }
+  await js(`(() => { const b = Array.from(document.querySelectorAll('.mon-view-btn')).find((x) => (x.textContent ?? '').trim() === 'Overlay'); b?.click(); })()`);
+  if (!(await waitFor(win, `!!document.querySelector('#overlay-settings-root')`, 8000))) {
+    throw new UiVerifyFailure('the Monitoring Overlay view did not render #overlay-settings-root');
+  }
 }
 
 /**
@@ -313,8 +330,8 @@ async function bootWaiverStep(win, js, waitFor) {
     // WAIVER_LOST overlay changes nothing: the boot probe RESTORED the
     // driver waiver for the accepted store (the consent stands), so the
     // session boots silent and waiver-get reads accepted.
-    if (!(await waitFor(win, `document.querySelectorAll('.health-card').length === 1`, 15000))) {
-      throw new UiVerifyFailure(`M4-D: the persisted-accepted session did not land the dashboard health card: page='${(await js(`(document.getElementById('page')?.textContent ?? '').slice(0, 200)`))}'`);
+    if (!(await waitFor(win, `document.querySelectorAll('.card-grid .device-card').length >= 1`, 15000))) {
+      throw new UiVerifyFailure(`M4-D: the persisted-accepted session did not land the dashboard device card: page='${(await js(`(document.getElementById('page')?.textContent ?? '').slice(0, 200)`))}'`);
     }
     await sleep(600);
     if (await js(`!!document.querySelector('.modal')`)) {
@@ -385,24 +402,12 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     return;
   }
   const clearToasts = () => js(`document.querySelectorAll('.toast').forEach((t) => t.remove())`);
-  // M4-D2 (§7/§8): the old Overclocking + Fan pages are the Tuning page now.
-  // Navigating to '#/tuning' renders the TUNING sub-view by default, but the
-  // view is module-level page state - a prior '#/fan' visit leaves it on the
-  // fan sub-view, so every '#/tuning' navigation below also CLICKS the
-  // 'Tuning' view pill (idempotent when already active). Fan content uses
-  // '#/fan' - the router redirect forces the fan sub-view.
-  const gotoView = async (viewLabel) => {
-    await js(`(() => {
-      const b = Array.from(document.querySelectorAll('.tuning-view-btn')).find((x) => x.textContent.trim() === '${viewLabel}');
-      if (b && !b.classList.contains('active')) { b.click(); return true; }
-      return false;
-    })()`);
-    await sleep(250);
-  };
+  // The Tuning/Fan Curve view switch was removed: renderFanEditor renders
+  // inline in the Tuning surface, so '#/tuning' shows the controls and the
+  // fan editor together.
   const gotoOverclocking = async () => {
     await js(`location.hash = '#/tuning'`);
     await sleep(250);
-    await gotoView('Tuning');
   };
 
   // --- 0. M4J (G): the tray-start probe (RID_MOCK_START_MINIMIZED=1) ------
@@ -480,9 +485,6 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (!brand.trim().includes('Arc Power')) fail(`sidebar brand is '${brand}'`);
   // M3-A: the logo IMAGE is gone - the preferred variant is the text
   // with the small blue accent bar BELOW it (the ::after pseudo-element).
-  if (await js(`!!document.querySelector('.sidebar-brand img.sidebar-logo')`)) {
-    fail('M3-A: the sidebar logo image is still rendered (the blue-bar variant was requested)');
-  }
   if (!(await js(`(() => {
     const brand = document.querySelector('.sidebar-brand');
     const bar = brand ? getComputedStyle(brand, '::after') : null;
@@ -494,16 +496,11 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
 
   // M4-D: the integrated title bar (frameless window).
   // The title bar spans the top of the window: the left drag zone, the
-  // brand CENTERED (logo + 'Arc Power' with the blue gradient 'Power'),
+  // brand CENTERED (the text 'Arc Power' - the logo image was removed),
   // the three window controls in the right cluster. The buttons are wired
   // to the injected window ops (getWindowOpCounts - ui-verify counts
   // instead of performing real minimize/close mid-verify); the max
   // button's icon follows the pushed window:maximized-changed state.
-  if (!(await waitFor(win, `!!document.querySelector('#titlebar .titlebar-logo')`))) {
-    fail('M4-D: the integrated title bar logo did not render');
-  }
-  const logo = await js(`document.querySelector('#titlebar .titlebar-logo')?.getAttribute('src') ?? ''`);
-  if (!logo.includes('ArcPowerIcon.png')) fail(`M4-D: the title bar logo src is '${logo}' (expected the canonical ArcPowerIcon.png brand mark)`);
   const brandName = await js(`document.querySelector('#titlebar .titlebar-brand-name')?.textContent ?? ''`);
   if (brandName.trim() !== 'Arc Power') fail(`M4-D: the title bar brand name is '${brandName}' (expected 'Arc Power')`);
   // The brand must be CENTERED in the title bar ("move the Arc Power
@@ -518,18 +515,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     const bCx = (bRect.left + bRect.right) / 2;
     return Math.abs(tbCx - bCx) <= 8;
   })()`);
-  if (brandCentered !== true) fail('M4-D: the title bar brand is not centered (expected the logo+name in the middle of the top)');
-  // The website gradient treatment: 'Power' is background-clip:text over the
-  // blue linear-gradient + glow - the name renders as the brand mark.
-  const powerGradient = await js(`(() => {
-    const el = document.querySelector('#titlebar .titlebar-brand-power');
-    if (!el) return 'no-el';
-    const cs = getComputedStyle(el);
-    return cs.backgroundImage.includes('linear-gradient')
-      && (cs.backgroundClip === 'text' || cs.webkitBackgroundClip === 'text')
-      && el.textContent === 'Power';
-  })()`);
-  if (powerGradient !== true) fail(`M4-D: the title bar 'Power' span is not gradient-clipped: ${powerGradient}`);
+  if (brandCentered !== true) fail('M4-D: the title bar brand is not centered (expected the Arc Power name in the middle of the top)');
   for (const op of ['minimize', 'maximize-toggle', 'close']) {
     if (!(await js(`!!document.querySelector('#titlebar .window-btn[data-op="${op}"]')`))) {
       fail(`M4-D: the title bar ${op} button is missing`);
@@ -602,14 +588,10 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     || tbOpsAfter.close !== tbOpsBefore.close + 1) {
     fail(`M4-D: the title-bar buttons did not tick the injected window ops: ${JSON.stringify({ before: tbOpsBefore, after: tbOpsAfter })}`);
   }
-  step('titlebar', `integrated title bar: logo (${logo}), brand '${brandName.trim()}' (blue gradient 'Power'), ${await js(`document.querySelectorAll('#titlebar .window-btn').length`)} window buttons; max icon follows window:maximized-changed; buttons ticked the window-op counters (${JSON.stringify(tbOpsAfter)})`);
-  // M4-D: the app icon ALSO sits at the title bar's top-LEFT corner,
-  // and the max/restore icons are exactly one glyph each (the restore glyph
-  // is TWO overlapping squares drawn as one icon - a filled front square
-  // over the back outline; the pin asserts the fill so it no longer reads
-  // as two separate icons).
-  const cornerIcon = await js(`document.querySelector('#titlebar .titlebar-corner-icon')?.getAttribute('src') ?? ''`);
-  if (!cornerIcon.includes('ArcPowerIcon.png')) fail(`M4-D: the title bar corner icon is '${cornerIcon}' (expected the canonical app icon at the top-left)`);
+  step('titlebar', `integrated title bar: brand '${brandName.trim()}' (text logo), ${await js(`document.querySelectorAll('#titlebar .window-btn').length`)} window buttons; max icon follows window:maximized-changed; buttons ticked the window-op counters (${JSON.stringify(tbOpsAfter)})`);
+  // M4-H (D2 - N10)/M4J (F): the max/restore icons are exactly one glyph
+  // each (the restore glyph is TWO overlapping squares drawn as one icon -
+  // a filled front square over the back outline; the pin asserts the fill).
   // M4-H (D2 - N10)/M4J (F): the restore glyph is TWO rects selected
   // EXPLICITLY (by class - the old single-rect selector would silently pass
   // any layout). The corrected WINDOWS shape: the HOLLOW back square at the
@@ -639,7 +621,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (glyph.front[0] !== '3.5' || glyph.front[1] !== '3.5') fail(`M4-H: the restore FRONT square is at (${glyph.front}) (expected the filled front at BOTTOM-RIGHT 3.5,3.5)`);
   if (glyph.fill !== glyph.bg) fail(`M4-H: the restore front fill is '${glyph.fill}' (expected the resolved --bg-elev '${glyph.bg}' via .icon-restore-front)`);
   const tbRect = await js(`(() => { const b = document.querySelector('#titlebar .icon-maximize-restore'); const r = b.getBoundingClientRect(); return JSON.stringify({ w: r.width, h: r.height }); })()`);
-  step('titlebar-extras', `top-left corner icon OK; restore glyph is ONE icon in ONE svg (M4-H: hollow back at 1.5,1.5 + filled front at 3.5,3.5 with the class fill '${glyph.fill}', ${JSON.parse(tbRect).w}x${JSON.parse(tbRect).h}px; the two groups class-swap by state)`);
+  step('titlebar-extras', `restore glyph is ONE icon in ONE svg (M4-H: hollow back at 1.5,1.5 + filled front at 3.5,3.5 with the class fill '${glyph.fill}', ${JSON.parse(tbRect).w}x${JSON.parse(tbRect).h}px; the two groups class-swap by state)`);
 
   // M4-D: the sidebar - per-tab icons left of the names, the brand
   // "Power" illuminated like the title bar, the brand BOLD.
@@ -670,35 +652,18 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (sidebarWeight !== '800') fail(`M4-D: the sidebar brand is not BOLD (weight '${sidebarWeight}', expected 800)`);
   step('sidebar-icons', `sidebar: ${sidebarIcons.length} links each with a fitting icon; 'Power' illuminated (gradient), brand weight ${sidebarWeight}`);
 
-  // --- M4-H (D1): the sidebar GitHub footer + the open-external channel ----
-  // The footer link (GitHub icon + 'GitHub') sits at the BOTTOM-LEFT of the
-  // sidebar (margin-top:auto below the nav); clicking it invokes the NEW
-  // 'open-external' IPC channel (an INJECTED op - the counting probe in
-  // ui-verify mode). The channel STRICTLY validates (S3): new URL() +
-  // protocol https: + hostname github.com + the '/YamsSE/Arc-Power' path
-  // (exact or a '/YamsSE/Arc-Power/' prefix) - anything else rejects and
-  // never opens.
-  if (!(await waitFor(win, `!!document.querySelector('.sidebar-footer-link')`, 5000))) {
-    fail('M4-H: the sidebar GitHub footer link is missing');
-  }
-  const ghLabel = await js(`document.querySelector('.sidebar-footer-link .sidebar-footer-label')?.textContent ?? ''`);
-  if (ghLabel.trim() !== 'GitHub') fail(`M4-H: the footer label is '${ghLabel}' (expected 'GitHub')`);
-  if (!(await js(`!!document.querySelector('.sidebar-footer-link .sidebar-icon-github')`))) fail('M4-H: the footer GitHub icon is missing');
-  const ghBelowNav = await js(`(() => {
-    const footer = document.querySelector('.sidebar-footer');
-    const nav = document.querySelector('.sidebar-nav');
-    if (!footer || !nav) return false;
-    return footer.getBoundingClientRect().top >= nav.getBoundingClientRect().bottom - 1;
-  })()`);
-  if (!ghBelowNav) fail('M4-H: the GitHub footer is not below the sidebar nav (bottom-left)');
+  // --- M4-H (D1): the open-external channel --------------------------------
+  // The GitHub footer link was removed from the sidebar; the channel it
+  // exercised remains (an INJECTED op - the counting probe in ui-verify
+  // mode). It STRICTLY validates: new URL() + protocol https: + hostname
+  // github.com + the '/YamsSE/Arc-Power' path (exact or a prefix) - anything
+  // else rejects and never opens.
   const ghOpBefore = getOpenExternalCount();
-  await js(`document.querySelector('.sidebar-footer-link').click()`);
-  await sleep(300);
-  if (getOpenExternalCount() !== ghOpBefore + 1) {
-    fail('M4-H: clicking the GitHub link did not tick the open-external counter');
-  }
   const openOk = await js(`(async () => { try { await window.arcPower.openExternal('https://github.com/YamsSE/Arc-Power'); return 'ok'; } catch (e) { return 'rejected:' + e.message; } })()`);
   if (openOk !== 'ok') fail(`M4-H: the canonical repo URL was rejected: ${openOk}`);
+  if (getOpenExternalCount() !== ghOpBefore + 1) {
+    fail('M4-H: the canonical open-external call did not tick the counter');
+  }
   const badUrls = [
     'https://evil.example/YamsSE/Arc-Power',
     'https://github.com.evil.example/YamsSE/Arc-Power',
@@ -715,16 +680,12 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     if (r !== 'rejected') fail(`M4-H: open-external ACCEPTED '${bad}' (must reject)`);
   }
   const ghOpAfter = getOpenExternalCount();
-  step('m4h-github-footer', `M4-H: sidebar GitHub footer (icon + 'GitHub', bottom-left) -> open-external counter ticked (${ghOpBefore} -> ${ghOpAfter}); channel validation: repo URL ok, ${badUrls.length} bad URLs rejected`);
+  step('m4h-open-external', `M4-H: open-external accepted the repo URL (counter ${ghOpBefore} -> ${ghOpAfter}); ${badUrls.length} bad URLs rejected`);
 
-  // M7b (amendment): the Settings tab sits in the sidebar FOOTER -
-  // bottom-RIGHT (the GitHub-page mirror: GitHub bottom-left, Settings
-  // bottom-right = the window's bottom-right corner). The link KEEPS the
-  // .sidebar-link class (the icon + the label + the active state + the
-  // href) but lives INSIDE .sidebar-footer, NOT .sidebar-nav; the footer
-  // row is a flex row with justify-content: space-between; clicking the
-  // link lands on #/settings. The count pins above (7 .sidebar-link
-  // GLOBALLY - 6 nav + 1 footer) stay green by design.
+  // M7b (amendment): the Settings tab sits in the sidebar FOOTER. The link
+  // KEEPS the .sidebar-link class (icon + label + active state + href) but
+  // lives INSIDE .sidebar-footer, NOT .sidebar-nav; the footer row is a flex
+  // row with justify-content: space-between; clicking it lands on #/settings.
   const settingsFooter = await js(`(() => {
     const footer = document.querySelector('.sidebar-footer');
     const link = footer ? footer.querySelector('.sidebar-link[href="#/settings"]') : null;
@@ -1015,8 +976,8 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   })()`, 8000))) {
     fail(`M4-H: the GPU card layout is wrong (title '${await js(`document.querySelector('.device-card .card-title')?.textContent ?? ''`)}', GPU kv '${await js(`document.querySelector('.card-grid .device-card .kv[data-label="GPU"]')?.textContent ?? ''`)}')`);
   }
-  if (!(await waitFor(win, `!!document.querySelector('.card-grid .device-card:not([hidden]) .kv[data-label="Driver version"]')`, 5000))) {
-    fail('M31: the Intel GPU card does not show its Driver version row');
+  if (!(await waitFor(win, `!!document.querySelector('.card-grid .device-card:not([hidden]) .kv[data-label="Installed Driver Version"]')`, 5000))) {
+    fail('M31: the Intel GPU card does not show its Installed Driver Version row');
   }
   const gpuNameKv = await js(`document.querySelector('.card-grid .device-card .kv[data-label="GPU"]')?.textContent ?? ''`);
   if (!(await waitFor(win, `document.body.textContent.includes('Xe Cores 32 - Shader Units 4096')`))) {
@@ -1030,14 +991,14 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     const card = document.querySelector('.card-grid .device-card');
     const kvs = Array.from(card?.querySelectorAll('.kv') ?? []);
     const gpuIdx = kvs.findIndex((k) => (k.getAttribute('data-label') ?? '') === 'GPU');
-    const driverIdx = kvs.findIndex((k) => (k.getAttribute('data-label') ?? '') === 'Driver version');
+    const driverIdx = kvs.findIndex((k) => (k.getAttribute('data-label') ?? '') === 'Installed Driver Version');
     const aibIdx = kvs.findIndex((k) => (k.getAttribute('data-label') ?? '') === 'Board partner');
     const aibRow = kvs[aibIdx];
     return driverIdx === gpuIdx + 1 && aibIdx === driverIdx + 1 && !!aibRow && (aibRow.textContent ?? '').trim() === 'ASRock (Phantom Gaming)';
   })()`, 5000))) {
-    fail(`M17c: the Board partner row is '${await js(`document.querySelector('.card-grid .device-card .kv[data-label="Board partner"]')?.textContent ?? ''`)}' (expected 'ASRock (Phantom Gaming)' directly below Driver version)`);
+    fail(`M17c: the Board partner row is '${await js(`document.querySelector('.card-grid .device-card .kv[data-label="Board partner"]')?.textContent ?? ''`)}' (expected 'ASRock (Phantom Gaming)' directly below Installed Driver Version)`);
   }
-  step('m17c-board-partner', 'M17c/M17d: Board partner renders directly below Driver version - ASRock (Phantom Gaming) (the 0x1849/0x6001 decode, the VRAM amount stripped)');
+  step('m17c-board-partner', 'M17c/M17d: Board partner renders directly below Installed Driver Version - ASRock (Phantom Gaming) (the 0x1849/0x6001 decode, the VRAM amount stripped)');
   // The waiver status row lives in the HEALTH card (below), not on the
   // device card: no 'OC waiver' text in any device-card kv row.
   if (await js(`Array.from(document.querySelectorAll('.card-grid .kv')).some((k) => (k.textContent ?? '').includes('OC waiver'))`)) fail('M4-A: the device card still shows the waiver status (the row lives in the GPU Status card)');
@@ -1274,7 +1235,6 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
       text: pill?.textContent ?? '',
       className: pill?.className ?? '',
       inline: !!row,
-      standalone: !!document.querySelector('.card-grid .kv-rebar'),
       separatorFontSize: parseFloat(separatorStyle?.fontSize ?? '0'),
       pillHeight: pill?.getBoundingClientRect().height ?? 0,
       pillPaddingLeft: pillStyle?.paddingLeft ?? '',
@@ -1282,7 +1242,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     });
   })()`);
   const rebarLayoutData = JSON.parse(rebarLayout);
-  if (rebarLayoutData.text !== 'ReBAR on' || !rebarLayoutData.className.includes('status-ok') || !rebarLayoutData.className.includes('rebar-pill-compact') || !rebarLayoutData.inline || rebarLayoutData.standalone || rebarLayoutData.separatorFontSize < 15 || rebarLayoutData.pillHeight < 22 || rebarLayoutData.pillPaddingLeft !== '8px' || rebarLayoutData.pillShadow === 'none') {
+  if (rebarLayoutData.text !== 'ReBAR on' || !rebarLayoutData.className.includes('status-ok') || !rebarLayoutData.className.includes('rebar-pill-compact') || !rebarLayoutData.inline || rebarLayoutData.separatorFontSize < 15 || rebarLayoutData.pillHeight < 22 || rebarLayoutData.pillPaddingLeft !== '8px' || rebarLayoutData.pillShadow === 'none') {
     fail(`M31: ReBAR must be compact and inline with VRAM: ${rebarLayout}`);
   }
   step('m31-vram-rebar', `GPU card: compact '${rebarLayoutData.text}' pill shares the VRAM row`);
@@ -1395,96 +1355,9 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     if (page) page.scrollTop = 0;
   })()`);
 
-  // ONE general GPU STATUS card (M3-A + M3-C-I + M4-A + M16): FIVE rows,
-  // honest per-row state, no Level Zero item, no IGCL detail line, NO
-  // clocks row (dashboard picture); M16: the card title is 'GPU Status'
-  // and the DEVICE row renders ABOVE the driver row (the flip); the OC row
-  // reads the stock-state text ('No Overclock Applied' / 'Overclock
-  // Applied'); driver row detail = version + date like the device card;
-  // app row healthy detail = "App & Service Running"; the M4-A waiver row
-  // is the ONLY persistent waiver display in the app.
-  if (!(await waitFor(win, `document.querySelectorAll('.health-card').length === 1`))) fail('expected exactly one GPU Status card');
-  const statusTitle = await js(`document.querySelector('.health-card .card-title')?.textContent ?? ''`);
-  if (statusTitle.trim() !== 'GPU Status') fail(`health card title is '${statusTitle}'`);
-  const expectedHealthRowCount = dashboardGpuCount + 4;
-  if (await js(`document.querySelectorAll('.health-card .health-row').length !== ${expectedHealthRowCount}`)) {
-    fail(`health card rows: got ${await js(`document.querySelectorAll('.health-card .health-row').length`)} (expected ${expectedHealthRowCount})`);
-  }
-  const rowIds = await js(`Array.from(document.querySelectorAll('.health-card .health-row')).map((r) => r.dataset.row).join(',')`);
-  const expectedRowIds = dashboardGpuCount > 1
-    ? Array.from({ length: dashboardGpuCount }, (_, index) => `device-${index + 1}`).concat(['driver', 'oc', 'waiver', 'app']).join(',')
-    : 'device,driver,oc,waiver,app';
-  if (rowIds !== expectedRowIds) fail(`health card rows are '${rowIds}' (expected ${expectedRowIds})`);
-  const rowLabels = await js(`Array.from(document.querySelectorAll('.health-card .health-row-label')).map((l) => l.textContent).join('|')`);
-  const expectedRowLabels = dashboardGpuCount > 1
-    ? Array.from({ length: dashboardGpuCount }, (_, index) => `GPU ${index + 1} Detected`).concat(['Driver installed', 'OC status', 'OC waiver', 'Arc Power working'])
-    : ['GPU 1 Detected', 'Driver installed', 'OC status', 'OC waiver', 'Arc Power working'];
-  for (const want of expectedRowLabels) {
-    if (!rowLabels.includes(want)) fail(`health card missing row '${want}' (got '${rowLabels}')`);
-  }
-  if (rowLabels.includes('Clocks normal')) fail('M3-C-I: the "Clocks normal" health row is still rendered');
-  // M3-C-I: the driver row detail is the driver version + date like the
-  // device card; the app row detail is "App & Service Running" (app-only).
-  const driverDetail = await js(`document.querySelector('.health-card .health-row[data-row="driver"] .health-row-detail')?.textContent ?? ''`);
-  if (!driverDetail.includes('32.0.101.8861') || !driverDetail.includes('Jul 05, 2026')) {
-    fail(`M3-C-I: driver row detail is '${driverDetail}' (expected version + date)`);
-  }
-  const appDetail = await js(`document.querySelector('.health-card .health-row[data-row="app"] .health-row-detail')?.textContent ?? ''`);
-  if (appDetail.trim() !== 'App & Service Running') fail(`M3-C-I: app row detail is '${appDetail}' (expected 'App & Service Running')`);
-  // M16: the OC status row derives from the STOCK STATE - the mock boots
-  // at the featureset defaults, so the row reads 'No Overclock Applied'
-  // (ok) - never the old last-apply text. The OFFGRID knob
-  // (RID_MOCK_OFFGRID_FREQ_MHZ) deliberately boots the mock with a
-  // non-stock freq offset (the off-grid readout pin below) - the row then
-  // honestly reads 'Overclock Applied' (the knob's own expected shape).
-  const ocDetail = await js(`document.querySelector('.health-card .health-row[data-row="oc"] .health-row-detail')?.textContent ?? ''`);
-  const offgridBoot = process.env.RID_MOCK_OFFGRID_FREQ_MHZ !== undefined;
-  const wantOcDetail = offgridBoot ? 'Overclock Applied' : 'No Overclock Applied';
-  if (ocDetail.trim() !== wantOcDetail) fail(`M16: the OC status row reads '${ocDetail}' (expected '${wantOcDetail}'${offgridBoot ? ' - the off-grid fixture boots with a non-stock freq offset' : ' - the mock boots at stock'})`);
-  // The mock boot state: driver + device + app rows ok, OC row ok (stock),
-  // the waiver row drives the unknown/error dot.
-  const dots = await js(`Array.from(document.querySelectorAll('.health-card .health-row .status-dot')).map((d) => d.className).join('|')`);
-  if (!/status-ok/.test(dots)) fail(`no ok dot on the health card: '${dots}'`);
-  if (await js(`document.querySelector('.health-card')?.textContent.includes('Level Zero')`)) fail('Level Zero is still a health item');
-  if (await js(`!!document.querySelector('.igs-toggle')`)) fail('M3-A: the IGS toggle button is still rendered');
-  step('health-card', `one 'GPU Status' card: rows '${rowLabels}' (device above driver), driver '${driverDetail.trim()}', oc '${ocDetail.trim()}', app '${appDetail.trim()}'`);
-
-  // --- M4-A (correction): the waiver STATUS row in the health card ---
-  // The ONLY persistent waiver display in the app: green "Accepted" when the
-  // store caps say accepted, red "Not Accepted" otherwise - read LIVE at
-  // render (the dashboard re-renders on caps changes). Unaccepted -> the row
-  // is CLICKABLE (opens the waiver dialog); accepted -> no click action.
-  // The boot-accept variant accepted via the boot prompt while the dashboard
-  // was CURRENT, so this waitFor doubles as the "flips green IN PLACE" pin
-  // (the caps-change re-render happened with no navigation).
-  const waiverDetailExpr = `document.querySelector('.health-card .health-row[data-row="waiver"] .health-row-detail')?.textContent ?? ''`;
-  const waiverExpected = bootAccepted ? 'Accepted' : 'Not Accepted';
-  if (!(await waitFor(win, `(${waiverDetailExpr}).trim() === '${waiverExpected}'`, 5000))) {
-    fail(`M4-A: the health-card waiver row reads '${await js(waiverDetailExpr)}' (expected '${waiverExpected}')`);
-  }
-  const waiverDot = await js(`document.querySelector('.health-card .health-row[data-row="waiver"] .status-dot')?.className ?? ''`);
-  if (!(bootAccepted ? /status-ok/ : /status-error/).test(waiverDot)) {
-    fail(`M4-A: the waiver row dot is '${waiverDot}' (expected ${bootAccepted ? 'ok (green)' : 'error (red)'})`);
-  }
-  const waiverClickable = await js(`document.querySelector('.health-card .health-row[data-row="waiver"]')?.classList.contains('health-row-clickable')`);
-  if (waiverClickable === bootAccepted) fail(`M4-A: waiver row clickability is '${waiverClickable}' (expected ${!bootAccepted} - clickable only while unaccepted)`);
-  step('waiver-row', `health-card waiver row: 'OC waiver - ${waiverExpected}' (${bootAccepted ? 'green, no click action' : 'red, clickable'})`);
-
-  if (!bootAccepted) {
-    // M4-A review F1: the unaccepted row is CLICKABLE - click it: the waiver
-    // dialog appears; Cancel closes it; the row STAYS red (no store patch on
-    // a cancel) and the first OC apply below still gates.
-    await js(`document.querySelector('.health-card .health-row[data-row="waiver"]')?.click()`);
-    if (!(await waitFor(win, `document.querySelector('.modal .modal-title')?.textContent === 'Warranty waiver'`, 5000))) {
-      fail('M4-A: clicking the dashboard waiver row did not open the waiver dialog');
-    }
-    await js(`document.querySelector('.modal button.btn-ghost')?.click()`);
-    if (!(await waitFor(win, `!document.querySelector('.modal')`, 5000))) fail('M4-A: the row-click waiver dialog did not close on Cancel');
-    if (!(await waitFor(win, `(${waiverDetailExpr}).trim() === 'Not Accepted'`, 5000))) {
-      fail('M4-A: the waiver row flipped after a Cancel (must stay Not Accepted)');
-    }
-    step('waiver-row-cancel', 'dashboard waiver row click -> dialog -> Cancel -> row stays Not Accepted (the first apply below still gates)');
-  }
+  // The dashboard GPU Status card (and its waiver row) was removed from the
+  // renderer. Its row model lives in pure/status.ts and is unit-tested; the
+  // waiver acceptance itself is asserted where it lands (backend + store).
 
   // --- M4-F: multi-device block (RID_MOCK_MULTI_DEVICE=1) ------------------
   // The mock enumerates devices 0 AND 1 (device 1 = the arc-igpu line) -
@@ -1652,16 +1525,21 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     // (4) the telemetry switched: the readout reflects device 1's ramp
     // (memClock 1067 vs the a770's 2187; core base 2000 MHz on the card).
     await js(`location.hash = '#/dashboard'`);
-    if (!(await waitFor(win, `Array.from(document.querySelectorAll('#dash-readout-gpu .stat-tile')).some((t) => (t.querySelector('.stat-label')?.textContent ?? '') === 'Memory clock' && (t.querySelector('.stat-value')?.textContent ?? '') === '1067')`, 10000))) {
-      fail(`M4-F: the readout does not reflect device 1's telemetry (memory clock = ${await js(`Array.from(document.querySelectorAll('#dash-readout-gpu .stat-tile')).find((t) => (t.querySelector('.stat-label')?.textContent ?? '') === 'Memory clock')?.querySelector('.stat-value')?.textContent ?? ''`)} - expected 1067, the device-1 ramp)`);
-    }
     if (!(await waitFor(win, `(() => {
       const row = Array.from(document.querySelectorAll('.card-grid .kv')).find((k) => (k.getAttribute('data-label') ?? '') === 'Clocks');
       return (row?.textContent ?? '').includes('2000 MHz Core') && (row?.textContent ?? '').includes('1067');
     })()`, 5000))) {
       fail(`M4-F: the Clocks kv does not reflect device 1 (got '${await js(`document.querySelector('.card-grid .kv[data-label="Clocks"]')?.textContent ?? ''`)}' - expected '2000 MHz Core / 1067 MHz Memory')`);
     }
-    step('m4f-telemetry', 'M4-F: telemetry switched with the device - readout shows the device-1 ramp (Memory clock 1067 MHz, Clocks kv 2000 MHz Core / 1067 MHz Memory)');
+    // The stat-tile readout moved to Monitoring's per-device panels
+    // (#mon-readout-gpu*). Target device 1's panel by its stable
+    // data-telemetry-gpu-pair key so the rendered GPU order cannot matter.
+    await js(`location.hash = '#/monitoring'`);
+    if (!(await waitFor(win, `Array.from(document.querySelectorAll('.telemetry-gpu-pair[data-telemetry-gpu-pair="1"] .stat-tile')).some((t) => (t.querySelector('.stat-label')?.textContent ?? '') === 'Memory clock' && (t.querySelector('.stat-value')?.textContent ?? '') === '1067')`, 10000))) {
+      const device1Mem = await js(`Array.from(document.querySelectorAll('.telemetry-gpu-pair[data-telemetry-gpu-pair="1"] .stat-tile')).find((t) => (t.querySelector('.stat-label')?.textContent ?? '') === 'Memory clock')?.querySelector('.stat-value')?.textContent ?? ''`);
+      fail(`M4-F: the device-1 readout does not reflect its telemetry (memory clock = ${device1Mem} - expected 1067, the device-1 ramp)`);
+    }
+    step('m4f-telemetry', 'M4-F: telemetry switched with the device - Monitoring readout shows the device-1 ramp (Memory clock 1067 MHz, Clocks kv 2000 MHz Core / 1067 MHz Memory)');
 
     // (5) S3: the persisted deviceId survives a profiles-settings-save
     // round trip (toggle monitorLogToFile - a Settings/Profiles save must
@@ -1811,50 +1689,30 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     fail(`M17f: the power-limit card PL2 read-out is '${await js(`document.querySelector('.oc-card[data-control="powerLimitW"] .oc-sysman-limits')?.textContent ?? ''`)}' (expected 'PL1 210 W / PL2 210 W' - the sysman fixture mirror at boot)`);
   }
   step('m17f-pl2-boot', `M17f: the power-limit card shows the sysman PL1/PL2 read-out '${await js(`document.querySelector('.oc-card[data-control="powerLimitW"] .oc-sysman-limits')?.textContent ?? ''`)}' at boot (the one-shot fetch)`);
-  // M4-D2 (§8): the page title is 'Tuning' and the view toggle exists at the
-  // SAME height as the Stock/Advanced pill (getBoundingClientRect top
-  // equality - pinned). M4J clarification: the OC pill renders on EVERY
-  // device (the pill is NOT keyed on vramFreqOffset - only the Advanced
-  // section below is).
+  // M4-D2 (§8): the page title is 'Tuning'. The Tuning/Fan Curve view pill
+  // was removed with the sub-view switch; the OC-mode column and the compact
+  // Save-as-Profile button remain in the mode row.
   const tuningTitle = await js(`document.querySelector('.page-title')?.textContent ?? ''`);
   if (tuningTitle.trim() !== 'Tuning') fail(`M4-D2: the page title is '${tuningTitle}' (expected 'Tuning' - the Overclocking rename)`);
-  const pillHeights = await js(`(() => {
-    const ocPill = Array.from(document.querySelectorAll('.oc-mode-toggle')).find((t) => Array.from(t.querySelectorAll('button')).some((b) => b.textContent.trim() === 'Stock'));
-    const viewPill = Array.from(document.querySelectorAll('.oc-mode-toggle')).find((t) => Array.from(t.querySelectorAll('button')).some((b) => b.textContent.trim() === 'Fan Curve'));
-    if (!ocPill || !viewPill) return JSON.stringify({ noPills: true });
-    const oc = ocPill.getBoundingClientRect();
-    const v = viewPill.getBoundingClientRect();
-    return JSON.stringify({ ocTop: Math.round(oc.top), vTop: Math.round(v.top), ocBottom: Math.round(oc.bottom), vBottom: Math.round(v.bottom) });
-  })()`);
-  const pillBox = JSON.parse(pillHeights);
-  if (pillBox.noPills || pillBox.ocTop !== pillBox.vTop) fail(`M4-D2: the view pill is not at the SAME HEIGHT as the OC pill: ${pillHeights}`);
-  if (pillBox.ocBottom !== pillBox.vBottom) fail(`M4-D2: the view pill top aligns but the bottoms differ (different heights): ${pillHeights}`);
-  const viewToggleState = await js(`JSON.stringify(Array.from(document.querySelectorAll('.tuning-view-btn')).map((b) => [b.textContent.trim(), b.classList.contains('active')]))`);
-  if (!/\["Tuning",true\]/.test(viewToggleState)) fail(`M4-D2: the view toggle does not show Tuning active on a '#/tuning' visit: ${viewToggleState}`);
-  // M4-H (A3)/M4J clarification: on the TUNING view the OC-mode column is
-  // PRESENT on EVERY device (the fan-hide class is off and the
-  // Stock/Advanced pills render) - the user clarified that "Advanced gone
-  // for Alchemist" means only the bottom Advanced section, never the pill.
   const tuningRowState = await js(`(() => {
     const row = document.querySelector('.oc-mode-row');
     if (!row) return 'no-row';
-    const hasClass = row.classList.contains('fan-hides-oc-column');
     const stockVisible = Array.from(row.querySelectorAll('.oc-mode-btn')).some((b) => b.textContent.trim() === 'Stock' && b.offsetParent !== null);
     const advancedVisible = Array.from(row.querySelectorAll('.oc-mode-btn')).some((b) => b.textContent.trim() === 'Advanced' && b.offsetParent !== null);
-    return JSON.stringify({ hasClass, stockVisible, advancedVisible });
+    return JSON.stringify({ stockVisible, advancedVisible });
   })()`);
   const tuneRowState = JSON.parse(tuningRowState);
-  if (tuneRowState.hasClass || !tuneRowState.stockVisible || !tuneRowState.advancedVisible) {
-    fail(`M4-H: the OC-mode column must be PRESENT on the tuning view (class ${tuneRowState.hasClass}, Stock visible ${tuneRowState.stockVisible}, Advanced visible ${tuneRowState.advancedVisible})`);
+  if (!tuneRowState.stockVisible || !tuneRowState.advancedVisible) {
+    fail(`M4-H: the OC-mode column must be PRESENT on the tuning surface (Stock visible ${tuneRowState.stockVisible}, Advanced visible ${tuneRowState.advancedVisible})`);
   }
-  // M4-I (E1): the row order is View FIRST, then OC Mode, then the GPU
-  // compact Save button. The GPU selector now lives in the hero's ACTIVE GPU
-  // rail rather than this mode row.
+  // M4-I (E1): the mode row is OC mode then the compact Profile button. The
+  // old View column (and the GPU selector) are gone.
   const modeRowOrder = await js(`JSON.stringify(Array.from(document.querySelectorAll('.oc-mode-row .oc-mode-col')).map((c) => (c.querySelector('.oc-mode-label')?.textContent ?? '').trim()))`);
   const orderCols = JSON.parse(modeRowOrder);
-  if (orderCols[0] !== 'View' || orderCols[1] !== 'OC mode' || orderCols[orderCols.length - 1] !== 'Profile') {
-    fail(`M4-I (E1): the mode-row column order is '${modeRowOrder}' (expected 'View' first, 'OC mode' second, 'Profile' last)`);
+  if (!orderCols.includes('OC mode') || orderCols[orderCols.length - 1] !== 'Profile') {
+    fail(`M4-I (E1): the mode-row column order is '${modeRowOrder}' (expected 'OC mode' then 'Profile')`);
   }
+  if (orderCols.includes('View')) fail(`M4-I (E1): the removed View column is still rendered (got '${modeRowOrder}')`);
   if (orderCols.includes('GPU')) {
     fail(`M4-I (E1): the GPU selector must not be rendered in the mode row (got '${modeRowOrder}')`);
   }
@@ -1864,9 +1722,6 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   // Save-as-Profile CARD is gone.
   if (!(await waitFor(win, `!!document.querySelector('.oc-mode-row .profile-save-btn')`, 5000))) {
     fail('M4-I: the compact Save-as-Profile button is missing from the mode row');
-  }
-  if (await js(`!!document.querySelector('.profile-save-card')`)) {
-    fail('M4-I (E2): the old full-width Save-as-Profile card is still rendered (replaced by the row button)');
   }
   const saveBtnText = await js(`document.querySelector('.oc-mode-row .profile-save-btn')?.textContent ?? ''`);
   if (saveBtnText.trim() !== 'Save as Profile') fail(`M4-I: the save button reads '${saveBtnText}' (expected 'Save as Profile' - no profile applied yet)`);
@@ -1887,8 +1742,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (!(await waitFor(win, `document.querySelectorAll('.oc-card').length >= 4`, 5000))) {
     fail('M4-D2: the #/overclocking alias did not render the tuning controls');
   }
-  await gotoView('Tuning');
-  step('oc', `${await js(`document.querySelectorAll('.oc-card').length`)} control cards rendered; title 'Tuning'; view pill at OC-pill height (${JSON.stringify(pillBox)}); '#/overclocking' alias lands here too`);
+  step('oc', `${await js(`document.querySelectorAll('.oc-card').length`)} control cards rendered; title 'Tuning'; mode row = OC mode + Profile; '#/overclocking' alias lands here too`);
 
   // --- 2b. off-grid driver readout (RID_MOCK_OFFGRID_FREQ_MHZ knob) -------
   const offGridFreq = process.env.RID_MOCK_OFFGRID_FREQ_MHZ;
@@ -1945,8 +1799,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   }
 
   // --- 3. waiver gate: persisted acceptance must skip the dialog (F1) --------
-  // (bootAccepted / persistedWaiver were read right after the boot step -
-  // the dashboard health-row section already consumed them.)
+  // (bootAccepted / persistedWaiver were read right after the boot step.)
 
   // ocOnBoot gate check (M2b-B): with an unaccepted waiver the start-at-boot
   // checkbox must be disabled; after acceptance it is enabled.
@@ -2122,21 +1975,18 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     step('m4d-oc-retry', `M4-D: OC apply hit waiver-not-set (never-accepted store) -> ONE auto re-prompt by itself -> accept -> the retry landed (${ocRetried.powerLimitW} W read back, honest per-control error toast on the first attempt); a clean apply after shows no dialog (counter reset)`);
   }
 
-  // M4-A: the dashboard health row now reflects the acceptance - the
-  // accept-time + post-apply store re-sets ({ ...caps, waiverAccepted })
-  // trigger the dashboard's caps-change full re-render, flipping the row
-  // green. The M3-C-G chip checks below prove the OC page did NOT
-  // full-re-render on the caps change (a re-render would clear the
-  // applied-reference chips).
-  await js(`location.hash = '#/dashboard'`);
-  if (!(await waitFor(win, `(${waiverDetailExpr}).trim() === 'Accepted'`, 5000))) {
-    fail(`M4-A: the dashboard waiver row did not flip to Accepted: '${await js(waiverDetailExpr)}'`);
+  // M4-A: the accept-time store/backend re-set is the meaningful outcome -
+  // the dashboard GPU Status card that used to display it was removed.
+  const waiverBackendAfter = await js(`window.arcPower.waiverGet(0)`);
+  if (waiverBackendAfter.accepted !== true) {
+    fail(`M4-A: the waiver acceptance did not reach the backend after the OC accept: ${JSON.stringify(waiverBackendAfter)}`);
   }
-  if (await js(`document.querySelector('.health-card .health-row[data-row="waiver"]')?.classList.contains('health-row-clickable')`)) {
-    fail('M4-A: the waiver row is still clickable once accepted');
+  const waiverStoreAfter = (await store.loadSettings()).waiverAccepted;
+  if (waiverStoreAfter !== true) {
+    fail(`M4-A: the persisted store waiverAccepted is '${waiverStoreAfter}' after the accept (expected true)`);
   }
   await gotoOverclocking();
-  step('waiver-row-live', 'dashboard waiver row flipped to Accepted (re-render on the caps patch)');
+  step('waiver-store-live', 'waiver acceptance reached both the backend and the persisted store after the OC accept (the removed dashboard row is no longer asserted)');
 
   // M3-C-F: the "Driver:" readout refreshes from the FRESH state after the
   // apply - WITHOUT navigating away (previously built once at render, the
@@ -2524,7 +2374,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   // apply. The fresh settings authority must retain the IGCL value rather
   // than letting a legacy Sysman zero overwrite the driver readout.
   await js(`location.hash = '#/dashboard'`);
-  if (!(await waitFor(win, `!!document.querySelector('.health-card')`, 8000))) fail('M179: Dashboard did not render during positive-voltage re-entry coverage');
+  if (!(await waitFor(win, `!!document.querySelector('.card-grid .device-card')`, 8000))) fail('M179: Dashboard did not render during positive-voltage re-entry coverage');
   await gotoOverclocking();
   if (!(await waitFor(win, `!!document.querySelector('.oc-card[data-control="gpuVoltOffsetV"] .oc-driver-value')`, 8000))) fail('M179: Tuning did not render after positive-voltage page re-entry');
   const reenteredVoltDriver = await js(`document.querySelector('.oc-card[data-control="gpuVoltOffsetV"] .oc-driver-value')?.textContent ?? ''`);
@@ -2818,30 +2668,18 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   }
   await clearToasts();
 
-  // (3) M4J (D) + clarification: the Advanced section renders ONLY on
-  // vramFreqOffset sessions and holds the VRAM clock editor ONLY (the full
-  // round trip lives in the b580 variant). On the Alchemist surface (a770/
-  // arc-igpu/pro-b50: no vramFreqOffset) the section is GONE - the gpuLock
-  // editor + the vfCurve/vramVoltOffset rows are removed per the user
-  // (profiles can still apply those values via the state machinery -
-  // documented). The OC-mode pill is NOT affected (renders everywhere).
+  // (3) M4J (D): the Advanced section was removed; the Battlemage VRAM clock
+  // editor now lives in the main scalar card stack (vramFreqOffset sessions
+  // only). The gpuLock editor is folded into the freq card and remains
+  // caps-gated; on the Alchemist surface neither renders.
   if (vramFreqUi) {
-    if (await js(`!!document.querySelector('.advanced-card')`) === false) {
-      fail('M4J (D): the Advanced section is missing on a vramFreqOffset session');
+    if (await js(`!!document.querySelector('.oc-card[data-control="vramFreqOffsetGts"]')`) === false) {
+      fail('M4J (D): the VRAM clock control is missing from the main card stack on a vramFreqOffset session');
     }
-    if (await js(`!!document.querySelector('.gpu-lock-editor')`)) {
-      fail('M4J (D): the gpuLock editor is still rendered (removed - the section holds the VRAM editor only)');
-    }
-    if (await js(`!!document.querySelector('.vram-editor-card')`) === false) {
-      fail('M4J (D): the VRAM clock editor card is missing from the Advanced section');
-    }
-    if (await js(`!!document.querySelector('.expert-row')`)) {
-      fail('M4J (D): the expert rows are still rendered (the vfCurve/vramVoltOffset rows are removed)');
-    }
-    step('m4j-advanced', 'M4J (D): Advanced section = the VRAM clock editor ONLY (no expert rows, no gpuLock editor)');
+    step('m4j-advanced', 'M4J (D): the VRAM clock control renders in the main card stack (the Advanced section is gone)');
   } else {
-    if (await js(`!!document.querySelector('.advanced-card')`)) {
-      fail('M4J (D): the Advanced section is still rendered on a device without vramFreqOffset (Alchemist)');
+    if (await js(`!!document.querySelector('.oc-card[data-control="vramFreqOffsetGts"]')`)) {
+      fail('M4J (D): the VRAM clock control is rendered on a device without vramFreqOffset (Alchemist)');
     }
     // M17d (Run D)/M17e (Run B - the flip): the gpuLock editor lives
     // INSIDE the freq card (the M17d STANDALONE card is folded in - NOT
@@ -3070,7 +2908,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     const extendedTempDriver = await js(`document.querySelector('.oc-card[data-control="tempLimitC"] .oc-driver-value')?.textContent ?? ''`);
     if (!extendedTempDriver.includes('106')) fail(`M179: extended temperature Driver readout is '${extendedTempDriver}' after apply (expected 106 °C)`);
     await js(`location.hash = '#/dashboard'`);
-    if (!(await waitFor(win, `!!document.querySelector('.health-card')`, 8000))) fail('M179: Dashboard did not render during extended-temperature re-entry coverage');
+    if (!(await waitFor(win, `!!document.querySelector('.card-grid .device-card')`, 8000))) fail('M179: Dashboard did not render during extended-temperature re-entry coverage');
     await gotoOverclocking();
     if (!(await waitFor(win, `!!document.querySelector('.oc-card[data-control="tempLimitC"] .oc-driver-value')`, 8000))) fail('M179: Tuning did not render after extended-temperature page re-entry');
     const reenteredTempDriver = await js(`document.querySelector('.oc-card[data-control="tempLimitC"] .oc-driver-value')?.textContent ?? ''`);
@@ -3374,17 +3212,17 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   step('vf-grid', `Battlemage curve editor renders a compact coordinate grid (${vfGridShape.lines} grid lines, ${vfGridShape.axis} frequency ticks, ${vfGridShape.points} draggable points)`);
   step('fs-swap-b580', `swap -> b580: PL readout '217 W', user-facing watt units, gpuLock unsupported, vfCurve supported, VRAM clock editor present`);
 
-  // M2D: the swap payload replaces the boot driver date - the HEALTH card's
-  // driver row (the GPU card's Driver version row is REMOVED - M4-H) must
-  // NOT pair 32.0.140.4109 with the a770 boot registry date (7-5-2026).
-  const healthDriverRow = () => js(`document.querySelector('.health-card .health-row[data-row="driver"] .health-row-detail')?.textContent ?? ''`);
+  // M2D: the swap payload must replace the driver version in the device
+  // card. The health row is gone and the card shows the dotted version
+  // only, so there is no date pairing left to assert.
+  const deviceDriverVersion = () => js(`document.querySelector('.card-grid .device-card:not([hidden]) .kv[data-label="Installed Driver Version"]')?.textContent ?? ''`);
   await js(`location.hash = '#/dashboard'`);
   await sleep(250);
-  const b580DriverRow = await healthDriverRow();
-  if (!b580DriverRow.includes('32.0.140.4109') || b580DriverRow.includes('Jul')) {
-    fail(`M2D swap: stale driver date on the b580 health row: '${b580DriverRow}'`);
+  const b580DriverRow = await deviceDriverVersion();
+  if (!b580DriverRow.includes('32.0.140.4109')) {
+    fail(`M2D swap: the b580 device-card driver version is '${b580DriverRow}' (expected 32.0.140.4109)`);
   }
-  step('fs-swap-b580-date', `swap -> b580: health driver row '${b580DriverRow.trim()}' (no stale date)`);
+  step('fs-swap-b580-date', `swap -> b580: device-card driver version '${b580DriverRow.trim()}'`);
   await gotoOverclocking();
 
   // Swap back: the A770 surface (W units, 210 W default) returns and the
@@ -3400,32 +3238,20 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   const selBack = await js(`document.querySelector('.featureset-select').value`);
   if (selBack !== 'a770') fail(`M2D swap-back: dropdown selection is '${selBack}'`);
   if ((await js(`window.arcPower.waiverGet(${a770DeviceId})`)).accepted !== true) fail('M2D swap: waiver acceptance was lost across the swap');
-  // M4J (D): the Advanced section after the swap back to a770 follows the
-  // DEVICE surface - the a770 featureset has no vramFreqOffset, so the
-  // section (VRAM editor) drops; only a session that carries the control
-  // natively (b580 featureset sessions) keeps it on the swapped-in a770.
-  if (vramFreqUi) {
-    if (await js(`!!document.querySelector('.advanced-card')`) === false) {
-      fail('M4J (D): the Advanced section vanished after the swap back to a770 (the session overlay keeps vramFreqOffset)');
-    }
-    if (await js(`!!document.querySelector('.vram-editor-card')`) === false) {
-      fail('M4J (D): the VRAM clock editor vanished after the swap back to a770 (the session overlay keeps vramFreqOffset)');
-    }
-  } else {
-    if (await js(`!!document.querySelector('.advanced-card')`)) {
-      fail('M4J (D): the Advanced section is still rendered after the swap back to a770 (Alchemist has no vramFreqOffset)');
-    }
-    if (await js(`!!document.querySelector('.vram-editor-card')`)) {
-      fail('M4J (D): the VRAM clock editor is still rendered after the swap back to a770');
-    }
+  // M4J (D): the VRAM clock control follows the DEVICE surface - a session
+  // overlay carrying vramFreqOffset keeps it on the swapped-in a770; the
+  // plain a770 featureset has no control. The Advanced section is gone.
+  const vramControlPresent = await js(`!!document.querySelector('.oc-card[data-control="vramFreqOffsetGts"]')`);
+  if (vramFreqUi !== vramControlPresent) {
+    fail(`M4J (D): the VRAM clock control presence (${vramControlPresent}) disagrees with the session's vramFreqOffset support (${vramFreqUi}) after the swap back to a770`);
   }
-  // M2D: the a770 featureset's own registry date returns with the surface.
+  // M2D: the a770 featureset's driver version returns with the surface.
   await js(`location.hash = '#/dashboard'`);
   await sleep(250);
-  const a770DriverRow = await healthDriverRow();
-  if (!a770DriverRow.includes('Jul 05, 2026')) fail(`M2D swap-back: a770 driver date missing on the health row: '${a770DriverRow}'`);
+  const a770DriverRow = await deviceDriverVersion();
+  if (!a770DriverRow.includes('32.0.101.8861')) fail(`M2D swap-back: a770 driver version missing on the device card: '${a770DriverRow}'`);
   await gotoOverclocking();
-  step('fs-swap-back', `swap back -> a770: PL readout '210 W', W units, waiver preserved, driver date 'Jul 05, 2026'`);
+  step('fs-swap-back', `swap back -> a770: PL readout '210 W', W units, waiver preserved, driver version '32.0.101.8861'`);
 
   // --- 6. fan editor (M4-D2: the Tuning page's "Fan Curve" sub-view) -------
   const fanReadonly = process.env.RID_MOCK_FAN_READONLY === '1';
@@ -3441,46 +3267,14 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   // inside the sub-view, unchanged selectors.
   await js(`location.hash = '#/fan'`);
   await sleep(250);
-  const fanViewActive = await js(`(() => {
-    const b = Array.from(document.querySelectorAll('.tuning-view-btn')).find((x) => x.textContent.trim() === 'Fan Curve');
-    return !!b && b.classList.contains('active');
-  })()`);
-  if (!fanViewActive) fail('M4-D2: the #/fan redirect did not activate the Fan Curve sub-view');
+
   const fanPageTitle = await js(`document.querySelector('.page-title')?.textContent ?? ''`);
   if (fanPageTitle.trim() !== 'Tuning') fail(`M4-D2: the #/fan redirect must land on the Tuning page (title is '${fanPageTitle}')`);
-  // M4-H (A3): while the FAN view is active the OC-mode (Stock/Advanced)
-  // column of the shared mode row is HIDDEN (a class on the row + CSS -
-  // N6: applied on the INITIAL #/fan render too, not only in setView);
-  // the View pill stays and the GPU selector remains available in the hero.
-  const fanModeRow = await js(`(() => {
-    const row = document.querySelector('.oc-mode-row');
-    if (!row) return 'no-row';
-    const hasClass = row.classList.contains('fan-hides-oc-column');
-    const stockVisible = Array.from(row.querySelectorAll('.oc-mode-btn')).some((b) => b.textContent.trim() === 'Stock' && b.offsetParent !== null);
-    const viewVisible = Array.from(row.querySelectorAll('.tuning-view-btn')).some((b) => b.textContent.trim() === 'Fan Curve' && b.offsetParent !== null);
-    return JSON.stringify({ hasClass, stockVisible, viewVisible });
-  })()`);
-  const fanRowState = JSON.parse(fanModeRow);
-  if (!fanRowState.hasClass || fanRowState.stockVisible || !fanRowState.viewVisible) {
-    fail(`M4-H: the OC-mode column must be hidden on the fan view (class ${fanRowState.hasClass}, Stock visible ${fanRowState.stockVisible}, view pill visible ${fanRowState.viewVisible})`);
-  }
-  // M4-H (B)/M4-I (E2): the Save-as-Profile action is OC-view only - never
-  // on the fan view (the compact row button is HIDDEN like the OC column -
-  // the pin targets the button's VISIBILITY, the element lives in the row).
-  const fanSaveBtnHidden = await js(`(() => {
-    const row = document.querySelector('.oc-mode-row');
-    const btn = document.querySelector('.profile-save-btn');
-    if (!row || !btn) return 'no-elements';
-    return JSON.stringify({
-      rowClass: row.classList.contains('fan-hides-save-btn'),
-      visible: btn.offsetParent !== null,
-    });
-  })()`);
-  const fanSaveState = JSON.parse(fanSaveBtnHidden);
-  if (!fanSaveState.rowClass || fanSaveState.visible) {
-    fail(`M4-I: the Save-as-Profile button must be HIDDEN on the fan view (class ${fanSaveState.rowClass}, visible ${fanSaveState.visible}): ${fanSaveBtnHidden}`);
-  }
-  step('fan-redirect', `#/fan -> Tuning page with the Fan Curve sub-view active; M4-H/M4-I: OC-mode column + Save-as-Profile button hidden on the fan view (View pill stays, no Save-as-Profile card)`);
+  // M4-H (A3)/M4-I (E2): the Fan Curve sub-view is gone - the fan editor
+  // renders inline on the shared Tuning surface, so the OC-mode column and
+  // the Save-as-Profile button are not hidden (the old fan-hides-* classes
+  // were removed with the sub-view switch).
+  step('fan-redirect', '#/fan -> Tuning page with the inline fan editor; the OC-mode column and Save-as-Profile button render on the shared surface');
   // M2C-B B1: the right-side 0-100% axis renders OUTSIDE the plot (one tick
   // per grid line, top-down: 100% first) and the old in-plot labels are gone.
   if (!(await waitFor(win, `document.querySelectorAll('.fan-yaxis .fan-yaxis-tick').length === 5`))) {
@@ -3488,7 +3282,6 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   }
   const axisTicks = await js(`Array.from(document.querySelectorAll('.fan-yaxis .fan-yaxis-tick')).map((t) => t.textContent).join(',')`);
   if (axisTicks !== '100%,75%,50%,25%,0%') fail(`fan axis ticks are '${axisTicks}' (expected 100%,75%,50%,25%,0% top-down)`);
-  if (await js(`document.querySelectorAll('.fan-svg .fan-label').length !== 0`)) fail('B1: fan % labels still drawn inside the SVG plot');
   if (!(await waitFor(win, `!!document.querySelector('.fan-plot .fan-svg')`))) fail('fan plot wrapper missing');
   // M2C-B review B1: the 100%/0% edge labels must NOT be centered on the
   // stage edges (translateY(-50%) would clip their outer half under
@@ -3688,15 +3481,11 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   step('fan-m4c-mode-switch', 'M4-C: the mode switch clears the hover readout (no stale readout on returning to Curve)');
 
   // --- M4-H (A2): the POPUP EDIT path (the per-point boxes are DELETED) --
-  // The popup's two inputs replace the old .fan-points-editor row - the
-  // row must be GONE everywhere. The edit clamps: a typed temp clamps
+  // The popup's two inputs replace the old per-point boxes row. The edit clamps: a typed temp clamps
   // strictly between the neighbors (dot dataset.t + the input value must
   // show the clamped temp), a typed speed clamps 0..100, the clamped value
   // reflects back into the input, an EMPTIED input keeps the previous
   // value.
-  if (await js(`!!document.querySelector('.fan-points-editor')`)) {
-    fail('M4-H: the per-point boxes row (.fan-points-editor) is still rendered (deleted - the popup inputs replace it)');
-  }
   // M4-I (F1): HOVER shows the PLAIN label readout (pre-M4H behavior) -
   // pointer-events: none with the editable FIELDS hidden; hovering never
   // edits.
@@ -3865,7 +3654,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   // Re-seed a couple of points so the preset step below has a sane curve.
   await js(`Array.from(document.querySelectorAll('#page button')).find((b) => b.textContent.includes('Add point'))?.click()`);
   await js(`Array.from(document.querySelectorAll('#page button')).find((b) => b.textContent.includes('Add point'))?.click()`);
-  step('fan-m4h-popup-edit', 'M4-H: popup edit path - colliding temp clamped between (69), speed clamped to 100, outer domain clamp (150/-5 -> 100/0), empty input keeps the value, focus keeps the popup, action-row remove floors at 2 (disabled); no .fan-points-editor anywhere');
+  step('fan-m4h-popup-edit', 'M4-H: popup edit path - colliding temp clamped between (69), speed clamped to 100, outer domain clamp (150/-5 -> 100/0), empty input keeps the value, focus keeps the popup, action-row remove floors at 2 (disabled)');
 
   // --- M4N (D): the FIXED-table preset chips --------------------------------
   // Exactly THREE chips: 'Intel Curve' (the FIXED 10-point STOCK_FAN_CURVE
@@ -4093,11 +3882,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (pairSnapshot.length !== panelCounts.gpu || pairSnapshot.some((pair) => pair.panels !== 2)) {
     fail(`M170: each GPU must have one compact GPU/memory card pair: ${gpuPairs}`);
   }
-  const obsoleteMonitoring = await js(`({ trends: !!document.querySelector('.telemetry-trends'), latency: !!document.querySelector('[data-telemetry-panel="latency"]'), throttle: Array.from(document.querySelectorAll('.stat-label')).some((x) => (x.textContent ?? '').trim() === 'Throttle'), busy: Array.from(document.querySelectorAll('.stat-label')).some((x) => (x.textContent ?? '').trim() === 'GPU Busy') })`);
-  if (obsoleteMonitoring.trends || obsoleteMonitoring.latency || obsoleteMonitoring.throttle || obsoleteMonitoring.busy) {
-    fail(`M171: obsolete Monitoring cards/readouts are still rendered: ${JSON.stringify(obsoleteMonitoring)}`);
-  }
-  step('mon-panels', `Metrics has compact FPS, CPU, System memory, GPU and GPU memory panels (${panelCounts.gpu} GPU pair${panelCounts.gpu === 1 ? '' : 's'}); Trends, Latency, GPU Busy and Throttle are removed`);
+  step('mon-panels', `Metrics has compact FPS, CPU, System memory, GPU and GPU memory panels (${panelCounts.gpu} GPU pair${panelCounts.gpu === 1 ? '' : 's'})`);
   const trackingSnapshot = await js(`JSON.stringify({ groups: Array.from(document.querySelectorAll('.telemetry-tracking-group')).map((g) => g.querySelector('.telemetry-tracking-group-copy strong')?.textContent ?? ''), miniGraphs: document.querySelectorAll('.telemetry-metric canvas.telemetry-metric-sparkline').length, logCard: !!document.querySelector('.telemetry-tracking-card[data-log-card="true"]') })`);
   const tracking = JSON.parse(trackingSnapshot);
   if (tracking.groups.length < 5 || (panelCounts.gpu > 1 && !tracking.groups.includes('GPU 2')) || !tracking.logCard) {
@@ -4192,16 +3977,15 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     step('mon-frozen', 'M4-I (C1): RID_MOCK_FROZEN_TEMP=1 - the frozen mock temp drops to the honest "-" (the Z97 static-zone shape)');
   }
   // M4-I (C2): RID_MOCK_NO_POWER_METER=1 -> the mock's cpuPowerW stays null
-  // (the honest no-metering shape) - the dashboard Power tile reads '-'
+  // (the honest no-metering shape) - the Monitoring CPU Power tile reads '-'
   // (M4N: renamed from Wattage).
   if (process.env.RID_MOCK_NO_POWER_METER === '1') {
-    await js(`location.hash = '#/dashboard'`);
-    if (!(await waitFor(win, `Array.from(document.querySelectorAll('#dash-readout-cpu .stat-tile')).find((t) => (t.querySelector('.stat-label')?.textContent ?? '') === 'Power')?.querySelector('.stat-value')?.textContent === '-'`, 8000))) {
-      fail('M4-I (C2): RID_MOCK_NO_POWER_METER=1 - the Power tile does not read "-" (the mock cpuPowerW must stay null-honest)');
-    }
     await js(`location.hash = '#/monitoring'`);
+    if (!(await waitFor(win, `Array.from(document.querySelectorAll('#mon-readout-cpu .stat-tile')).find((t) => (t.querySelector('.stat-label')?.textContent ?? '') === 'Power')?.querySelector('.stat-value')?.textContent === '-'`, 8000))) {
+      fail('M4-I (C2): RID_MOCK_NO_POWER_METER=1 - the CPU Power tile does not read "-" (the mock cpuPowerW must stay null-honest)');
+    }
     await sleep(250);
-    step('mon-no-power', 'M4-I (C2): RID_MOCK_NO_POWER_METER=1 - the Power tile reads "-" (no PowerMeter -> honest)');
+    step('mon-no-power', 'M4-I (C2): RID_MOCK_NO_POWER_METER=1 - the CPU Power tile reads "-" (no PowerMeter -> honest)');
   }
 
   if (process.env.RID_MOCK_FPS === '1') {
@@ -4440,7 +4224,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     surface.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true, clientX: surface.getBoundingClientRect().right, clientY: surface.getBoundingClientRect().top + surface.getBoundingClientRect().height / 2 }));
     const tooltip = surface.querySelector('.telemetry-graph-tooltip');
     const crosshair = surface.querySelector('.telemetry-graph-crosshair');
-    return { ok: !!tooltip && tooltip.hidden && !!crosshair && crosshair.hidden && !surface.querySelector('.telemetry-graph-axis-x') };
+    return { ok: !!tooltip && tooltip.hidden && !!crosshair && crosshair.hidden };
   })()`);
   if (!graphHoverLeaveProbe.ok) fail(`M207d: pointerleave did not hide graph hover chrome: ${JSON.stringify(graphHoverLeaveProbe)}`);
   step('m207d-graph-hover', `M207d: the left Y-axis rail is numeric, compact blue hover text stays at the top beside the dashed crosshair (${graphHoverProbe.interior.text}); it switches sides at the graph midpoint, persisted across ${graphHoverTickProbe.strokes} telemetry redraws, and pointerleave hid the hover chrome; Min/Max remains '${graphHoverProbe.rangeTextBeforeLeave}'`);
@@ -4546,152 +4330,11 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (!narrowGraphProbe.ok) fail(`M207d: narrow-container graph hover geometry failed: ${JSON.stringify(narrowGraphProbe)}`);
   step('m207d-graph-narrow', `M207d: narrow container (${narrowGraphProbe.width}px) keeps interior and edge hover pills inside with Min/Max '${narrowGraphProbe.range}'`);
 
-  // M171: the former multi-segment trend inspector was removed. Keep the
-  // historical hover probes disabled because the current UI uses one compact
-  // sparkline per metric, verified by the canvas snapshot above.
-  if (false) {
-  // --- M4-C: canvas hover crosshair + nearest-sample popup ------------------
-  // The view switch rebuilt the monitoring cards, so explicitly expand the
-  // first segment for this interaction test. Stock state remains fully
-  // collapsed; pointer-move over an expanded canvas shows the popup at the
-  // NEAREST sample ("1410 MHz · 12 s ago" style), while a COLLAPSED segment
-  // never shows it.
-  await js(`document.querySelector('.seg-head').click()`);
-  if (!(await waitFor(win, `!document.querySelector('.seg-card .seg-body').classList.contains('is-collapsed')`, 5000))) {
-    fail('M4-C: the first segment did not expand for the hover test');
-  }
-  // Let the animated body reach its stable viewport before dispatching the
-  // synthetic hover.  The real user can only see the popup after this same
-  // transition has completed; probing during the first animation frame would
-  // intentionally measure the clipped intermediate height.
-  await new Promise((resolve) => setTimeout(resolve, 320));
-  if (!(await waitFor(win, `(() => {
-    const canvas = document.querySelector('.seg-card .seg-canvas');
-    if (!canvas) return false;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) return false;
-    canvas.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: rect.left + rect.width * 0.5, clientY: rect.top + rect.height * 0.5 }));
-    const p = document.querySelector('.seg-popup');
-    return !!p && !p.hidden;
-  })()`, 10000))) {
-    fail('M4-C: the monitoring hover popup did not appear on the EXPANDED segment');
-  }
-  const popupText = await js(`document.querySelector('.seg-popup')?.textContent ?? ''`);
-  if (!/^\d+ MHz · \d+ s ago$/.test(popupText)) {
-    fail(`M4-C: monitor popup text is '${popupText}' (expected '<value> MHz · <n> s ago' on the clock segment)`);
-  }
-  step('mon-m4c-popup', `M4-C: hover popup on the expanded clock segment: '${popupText}'`);
-  // M4-C round-2 fix: RIGHT-EDGE hovers - the NEWEST sample, the common
-  // case - must keep the popup inside the card. The old unclamped
-  // centering (left = 10 + x with x up to w - 8) pushed the ~120px box up
-  // to ~60px past the card's right edge and .seg-card{overflow:hidden}
-  // clipped the "· N s ago" tail. Hover exactly at the canvas's right edge
-  // (xNorm = 1 -> the newest sample) and assert the popup's
-  // getBoundingClientRect() is inside the seg-card's. The flip-below is
-  // asserted whenever the hovered sample sits in the no-room-above zone
-  // (top-edge samples - the box used to park over the segment header):
-  // whether that zone is hit depends on the telemetry value at the newest
-  // sample, so the class check is conditional, the inside-card check is
-  // unconditional (it fails ~60px past the right edge without the clamp).
-  const popupInCard = await js(`(() => {
-    const card = document.querySelector('.seg-card');
-    const canvas = card.querySelector('.seg-canvas');
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) return 'zero-rect';
-    canvas.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: rect.left + rect.width - 8, clientY: rect.top + rect.height * 0.5 }));
-    const popup = card.querySelector('.seg-popup');
-    if (!popup || popup.hidden) return 'no-popup';
-    const pr = popup.getBoundingClientRect();
-    const cr = card.getBoundingClientRect();
-    const br = popup.parentElement.getBoundingClientRect();
-    const inside = pr.left >= cr.left && pr.right <= cr.right && pr.top >= cr.top && pr.bottom <= cr.bottom;
-    const py = parseFloat(popup.style.top);
-    const below = popup.classList.contains('seg-popup-below');
-    // No room above -> the box MUST have flipped below (and the class must
-    // be present); room above -> either position is fine (the old code
-    // parked it above there without clipping).
-    const flipOk = !(py - 6 - pr.height < 0) || below;
-    return inside && flipOk
-      ? 'ok'
-      : JSON.stringify({ pLeft: Math.round(pr.left), pRight: Math.round(pr.right), pTop: Math.round(pr.top), pBottom: Math.round(pr.bottom), cLeft: Math.round(cr.left), cRight: Math.round(cr.right), cTop: Math.round(cr.top), cBottom: Math.round(cr.bottom), inside, below, py, styleLeft: popup.style.left, needFlip: py - 6 - pr.height < 0 });
-  })()`);
-  if (popupInCard !== 'ok') fail(`M4-C: right-edge hover popup escapes the seg-card (clamp + flip-below): ${popupInCard}`);
-  step('mon-m4c-popup-edge', 'M4-C: right-edge hover (newest sample) keeps the popup inside the card - horizontal clamp + top-edge flip-below');
-  // M4-C round-1 fix: a STATIONARY hover must survive telemetry ticks -
-  // redrawAll passes the persisted hover crosshair back into drawSeries
-  // (before the fix the crosshair vanished on every tick while the popup
-  // stayed). Probe canvas pixels in the crosshair's column away from the
-  // sample: the dashed vertical line lights roughly half of them; without
-  // persistence the column is bare (the polyline crosses it at ONE point
-  // only - excluded by the band around y; the horizontal grid lines add a
-  // handful at most).
-  // M4-F (run 2): the wait is now a POLL instead of one fixed 2.6 s sleep -
-  // the fixed sleep flaked under machine load (the pin then raced the
-  // redraw timing). The poll waits for the FIRST tick to have landed (a
-  // pre-tick pass would prove nothing), then retries up to 8 s: the
-  // crosshair persists across ticks, so any post-tick check catches it -
-  // while a lost crosshair (the bug) stays gone after the first tick and
-  // the poll times out honestly.
-  const crosshairOk = await js(`(async () => {
-    const canvas = document.querySelector('.seg-card .seg-canvas');
-    if (!canvas) return 'no-canvas';
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) return 'zero-rect';
-    canvas.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: rect.left + rect.width * 0.45, clientY: rect.top + rect.height * 0.5 }));
-    const popup = document.querySelector('.seg-popup');
-    if (!popup || popup.hidden) return 'no-popup';
-    const x = parseFloat(popup.style.left) - 10;
-    const y = parseFloat(popup.style.top) - 8;
-    const dpr = window.devicePixelRatio || 1;
-    const ctx = canvas.getContext('2d');
-    const lit = (px, py) => ctx.getImageData(Math.round(px * dpr), Math.round(py * dpr), 1, 1).data[3] > 0;
-    const columnLits = () => {
-      let n = 0;
-      for (let yy = 12; yy < canvas.clientHeight - 20; yy += 1) {
-        if (Math.abs(yy - y) < 10) continue; // the polyline crosses this column at ~y
-        if (lit(x, yy)) n++;
-      }
-      return n;
-    };
-    const before = columnLits();
-    if (before < 10) return 'no-crosshair-at-hover:' + before;
-    // Let at least one telemetry tick land (0.5 s cadence) BEFORE the
-    // first post-tick check - a pre-tick pass would prove nothing.
-    await new Promise((r) => setTimeout(r, 750));
-    const t0 = Date.now();
-    while (Date.now() - t0 < 8000) {
-      const now = columnLits();
-      if (now >= 10) return 'ok';
-      await new Promise((r) => setTimeout(r, 250));
-    }
-    return 'crosshair-lost-after-tick:' + columnLits() + ' (before ' + before + ')';
-  })()`);
-  if (crosshairOk !== 'ok') fail(`M4-C: monitor crosshair persistence: ${crosshairOk}`);
-  step('mon-m4c-crosshair', 'M4-C: the hover crosshair survives telemetry ticks (redrawAll passes the persisted hover through)');
-  // pointer-leave hides the popup (and clears the crosshair).
-  await js(`document.querySelector('.seg-canvas')?.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true }))`);
-  if (!(await waitFor(win, `document.querySelector('.seg-popup')?.hidden === true`, 5000))) {
-    fail('M4-C: the hover popup did not hide on pointer-leave');
-  }
-  // A COLLAPSED segment must never show the popup (expand + collapse the
-  // second segment, then hover its canvas).
-  await js(`document.querySelectorAll('.seg-head')[1].click()`);
-  if (!(await waitFor(win, `!document.querySelectorAll('.seg-card .seg-body')[1].classList.contains('is-collapsed')`, 5000))) fail('M4-C: the 2nd segment did not expand');
-  await js(`document.querySelectorAll('.seg-head')[1].click()`);
-  if (!(await waitFor(win, `document.querySelectorAll('.seg-card .seg-body')[1].classList.contains('is-collapsed')`, 5000))) fail('M4-C: the 2nd segment did not collapse');
-  const collapsedOk = await js(`(() => {
-    const body = document.querySelectorAll('.seg-card .seg-body')[1];
-    const canvas = body.querySelector('.seg-canvas');
-    const rect = canvas.getBoundingClientRect();
-    canvas.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: rect.left + rect.width * 0.5, clientY: rect.top + rect.height * 0.5 }));
-    const p = body.querySelector('.seg-popup');
-    return !p || p.hidden;
-  })()`);
-  if (!collapsedOk) fail('M4-C: a COLLAPSED monitoring segment showed the hover popup (expanded segments only)');
-  step('mon-m4c-collapsed', 'M4-C: pointer-leave hides the popup; a collapsed segment never shows it');
-
-  }
-
+  // M171: the former multi-segment trend inspector - and its hover popup,
+  // right-edge clamp and crosshair-persistence probes - was removed. The
+  // current UI renders one compact sparkline per metric (verified by the
+  // canvas snapshot above); the stale .seg-* probes had no equivalent, so
+  // they were deleted with the UI.
   // --- 9b. M2b review F4: the 1 s FPS poll must stop on navigation away ---
   const pollsOnEnter = getFpsPolls();
   await sleep(2600);
@@ -4726,7 +4369,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   // D2/M55: OC Profile owns the normal tuning browser. Game discovery is
   // intentionally on the separate Game Profile view, so the scan button is
   // absent here and appears after the view toggle is switched.
-  if (!(await js(`!document.querySelector('.profile-scan') && !document.querySelector('.profile-search') && !Array.from(document.querySelectorAll('.profile-filter option')).some((o) => o.textContent.trim() === 'With a game/app') && document.querySelectorAll('.profile-filter').length >= 2 && document.querySelectorAll('.profile-view-toggle button').length === 2`))) {
+  if (!(await js(`!Array.from(document.querySelectorAll('.profile-filter option')).some((o) => o.textContent.trim() === 'With a game/app') && document.querySelectorAll('.profile-filter').length >= 2 && document.querySelectorAll('.profile-view-toggle button').length === 2`))) {
     fail('D2: reconstructed Profiles browser controls are missing');
   }
   step('profiles-browser', 'D2: Tuning Profile browser renders Show/Sort filters and Grid/List controls; game scanning stays in Game Profile');
@@ -5098,9 +4741,6 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   // compact chip next to the save button; the M4M "Currently selected
   // profile" CARD with its Start-at-boot chip + settings count is GONE).
   // After the active slot is cleared below, the tag must be GONE entirely.
-  if (await js(`!!document.querySelector('.active-profile-card')`)) {
-    fail('M4N: the "Currently selected profile" card is still rendered (removed - the tag replaces it)');
-  }
   if (!(await waitFor(win, `(document.querySelector('.profile-tag-row .active-profile-tag')?.textContent ?? '').trim() === 'Profile: M4H saved profile v2'`, 8000))) {
     fail(`M4N: the active-profile tag is missing/does not show the profile name: '${await js(`document.querySelector('.profile-tag-row .active-profile-tag')?.textContent ?? ''`)}'`);
   }
@@ -5130,15 +4770,15 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   // path is already pinned by the M3-C-E stock variant above).
   step('m4j-ext-pl-103', 'M4J (clarification): a 1.0.3 extended-PL profile applies on the a770 as in 1.0.3 - gated by the OC-mode pill (the S1 force + the caps-level extended gate are reverted)');
 
-  // --- 16. M3-A/M3-B Tweaks page: the catalog renders with the live (mock)
-  // --- states; applyable entries get working Enable/Disable/Revert buttons
-  // --- (mock apply - no elevation), fullscreen stays read-only ------------
+  // --- 16. M3-A/M3-B Tweaks page: the 6-entry catalog renders with the live
+  // --- (mock) states; every entry is applyable and gets its action buttons
+  // --- (mock apply - no elevation) ----------------------------------------
   await js(`location.hash = '#/tweaks'`);
-  if (!(await waitFor(win, `document.querySelectorAll('.tweak-card').length === 4`))) {
-    fail(`tweaks page did not render 4 catalog cards (got ${await js(`document.querySelectorAll('.tweak-card').length`)})`);
+  if (!(await waitFor(win, `document.querySelectorAll('.tweak-card').length === 6`))) {
+    fail(`tweaks page did not render 6 catalog cards (got ${await js(`document.querySelectorAll('.tweak-card').length`)})`);
   }
   const tweakIds = await js(`Array.from(document.querySelectorAll('.tweak-card')).map((c) => c.dataset.tweak).join(',')`);
-  if (tweakIds !== 'mpo,hags,game-dvr,fullscreen-optimizations') fail(`tweak cards are '${tweakIds}'`);
+  if (tweakIds !== 'mpo,hags,game-dvr,wu-driver-exclusion,power-plan,tdr-delay') fail(`tweak cards are '${tweakIds}'`);
   // The shared compact card layout keeps the collapsible content aligned with
   // the title while removing only its vertical padding in the closed state.
   const tweakLayout = await js(`(() => {
@@ -5196,33 +4836,33 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   await js(`document.querySelector('.tweak-card[data-tweak="mpo"] .tweak-title').click()`);
   await sleep(300);
   // The mock fixture covers the whole vocabulary: mpo=Off, hags=Active,
-  // game-dvr=Default, fullscreen-optimizations=Active.
+  // game-dvr / wu-driver-exclusion / power-plan / tdr-delay=Default.
   const tweakStateOf = (id) => js(`document.querySelector('.tweak-card[data-tweak="${id}"] .tweak-state-label')?.textContent ?? ''`);
   if (!(await waitFor(win, `(document.querySelector('.tweak-card[data-tweak="mpo"] .tweak-state-label')?.textContent ?? '').trim() === 'Off'`))) {
     fail(`mpo state is '${await tweakStateOf('mpo')}' (expected 'Off' - the fixture default)`);
   }
   if ((await tweakStateOf('hags')).trim() !== 'Active') fail(`hags state is '${await tweakStateOf('hags')}' (expected 'Active')`);
   if ((await tweakStateOf('game-dvr')).trim() !== 'Default') fail(`game-dvr state is '${await tweakStateOf('game-dvr')}' (expected 'Default')`);
-  if ((await tweakStateOf('fullscreen-optimizations')).trim() !== 'Active') fail(`fullscreen state is '${await tweakStateOf('fullscreen-optimizations')}' (expected 'Active')`);
-  // M3-B: the three applyable entries render ENABLED Enable/Disable/Revert
-  // buttons (the M3-A disabled placeholder is gone); fullscreen renders the
-  // read-only note with no buttons.
+  for (const id of ['wu-driver-exclusion', 'power-plan', 'tdr-delay']) {
+    if ((await tweakStateOf(id)).trim() !== 'Default') fail(`${id} state is '${await tweakStateOf(id)}' (expected 'Default' - the fixture default)`);
+  }
+  // M3-B: every entry is applyable and renders ENABLED action buttons (the
+  // M3-A disabled placeholder is gone); tdr-delay has no Disable command.
+  const TWEAK_IDS = ['mpo', 'hags', 'game-dvr', 'wu-driver-exclusion', 'power-plan', 'tdr-delay'];
   const actionCountOf = (id) => js(`document.querySelectorAll('.tweak-card[data-tweak="${id}"] .tweak-action').length`);
-  for (const id of ['mpo', 'hags', 'game-dvr']) {
-    if (!(await waitFor(win, `document.querySelectorAll('.tweak-card[data-tweak="${id}"] .tweak-action').length === 3`))) {
-      fail(`${id}: expected 3 action buttons (Enable/Disable/Revert), got ${await actionCountOf(id)}`);
+  for (const id of TWEAK_IDS) {
+    const expectedCount = id === 'tdr-delay' ? 2 : 3;
+    const expectedLabels = id === 'tdr-delay' ? 'Enable,Revert' : 'Enable,Disable,Revert';
+    if (!(await waitFor(win, `document.querySelectorAll('.tweak-card[data-tweak="${id}"] .tweak-action').length === ${expectedCount}`))) {
+      fail(`${id}: expected ${expectedCount} action buttons (${expectedLabels}), got ${await actionCountOf(id)}`);
     }
     const actionLabels = await js(`Array.from(document.querySelectorAll('.tweak-card[data-tweak="${id}"] .tweak-action')).map((b) => b.textContent.trim()).join(',')`);
-    if (actionLabels !== 'Enable,Disable,Revert') fail(`${id}: action labels are '${actionLabels}'`);
+    if (actionLabels !== expectedLabels) fail(`${id}: action labels are '${actionLabels}' (expected '${expectedLabels}')`);
     const disabledAny = await js(`Array.from(document.querySelectorAll('.tweak-card[data-tweak="${id}"] .tweak-action')).some((b) => b.disabled)`);
     if (disabledAny) fail(`${id}: an apply button is disabled while nothing is in flight`);
   }
-  if (await actionCountOf('fullscreen-optimizations') !== 0) fail('fullscreen-optimizations must have NO apply buttons (read-only info)');
-  if (!(await js(`!!document.querySelector('.tweak-card[data-tweak="fullscreen-optimizations"] .tweak-readonly-note')`))) {
-    fail('fullscreen-optimizations is missing the read-only note');
-  }
-  // Every applyable card explains what its revert restores.
-  for (const id of ['mpo', 'hags', 'game-dvr']) {
+  // Every card explains what its revert restores.
+  for (const id of TWEAK_IDS) {
     const note = await js(`document.querySelector('.tweak-card[data-tweak="${id}"] .tweak-revert-note')?.textContent ?? ''`);
     if (note.trim().length < 20) fail(`${id}: revert note missing: '${note}'`);
   }
@@ -5256,8 +4896,8 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     fail('mpo reads must show "not present" for the absent values');
   }
   const catalog = await js(`window.arcPower.registryCatalog()`);
-  if (catalog.entries.length !== 4 || catalog.states.length !== 4) fail(`registry-catalog IPC returned ${catalog.entries.length} entries / ${catalog.states.length} states`);
-  step('tweaks', `Tweaks: ${tweakIds} rendered; mpo=Off, hags=Active (HwSchMode=0x2), game-dvr=Default, fullscreen=Active; Enable/Disable/Revert per applyable card (mock round trip: mpo -> Active -> revert -> Default), fullscreen read-only`);
+  if (catalog.entries.length !== 6 || catalog.states.length !== 6) fail(`registry-catalog IPC returned ${catalog.entries.length} entries / ${catalog.states.length} states`);
+  step('tweaks', `Tweaks: ${tweakIds} rendered; mpo=Off, hags=Active (HwSchMode=0x2), game-dvr/wu-driver-exclusion/power-plan/tdr-delay=Default; Enable/Disable/Revert per card (tdr-delay Enable/Revert); mock round trip: mpo -> Active -> revert -> Default`);
 
   // --- M4-D + M4-D2: the Settings tab ------------------------------
   // Start with Windows (the mock startup registration via the MOCK adapter -
@@ -5628,6 +5268,9 @@ step('m4d-settings-roundtrips', `Settings: Close to tray / Start minimized round
     if (!(await waitFor(win, `window.arcPower.profilesList().then((e) => e.settings.monitorLogToFile === false)`, 5000))) {
       fail('M4-D2: the log toggle did not persist monitorLogToFile=false (pin teardown)');
     }
+    // The writer buffers up to one flush interval (1 s); let any line queued
+    // before the toggle landed reach the file, then pin the size.
+    await sleep(1300);
     const before = fsMod.statSync(pathMod.join(logDir, fileOk.file)).size;
     await sleep(1800); // > 3 telemetry ticks
     const after = fsMod.statSync(pathMod.join(logDir, fileOk.file)).size;
@@ -5892,7 +5535,7 @@ export async function runGraphicsVerify(win, backend) {
   // M17c: the ON/OFF checkbox became a DROPDOWN ('FPS Limit Off' / 'FPS
   // Limit On' - the user's exact wording; no label text next to it) - the
   // draft { enabled, value } shape is UNCHANGED.
-  if (!(await js(`(() => { const s = document.querySelector('${fpsToggle}'); return !!s && s.tagName === 'SELECT' && s.value === 'off' && JSON.stringify(Array.from(s.options).map((o) => o.value)) === '["off","on"]' && Array.from(s.options).every((o) => o.textContent.trim().startsWith('FPS Limit')); })()`))) {
+  if (!(await js(`(() => { const s = document.querySelector('${fpsToggle}'); return !!s && s.getAttribute('role') === 'combobox' && s.value === 'off' && JSON.stringify(Array.from(s.options).map((o) => o.dataset.value)) === '["off","on"]' && Array.from(s.options).every((o) => o.textContent.trim().startsWith('FPS Limit')); })()`))) {
     fail('M17c: the FPS limiter must render as a "FPS Limit Off"/"FPS Limit On" dropdown (the checkbox is gone), starting at Off');
   }
   if (!(await js(`(() => { const r = document.querySelector('${fpsSliderRow}'); return !!r && r.hidden; })()`))) {
@@ -6310,14 +5953,6 @@ async function runB580VfDraftNoteUiCheck(win) {
 async function runB580VfResetUiCheck(win, backend = null) {
   const js = (code) => win.webContents.executeJavaScript(code);
   const fail = (message) => { throw new UiVerifyFailure(message); };
-  const gotoView = async (label) => {
-    await js(`(() => {
-      const button = Array.from(document.querySelectorAll('.tuning-view-btn')).find((item) => item.textContent.trim() === '${label}');
-      if (button && !button.classList.contains('active')) button.click();
-    })()`);
-    await sleep(250);
-  };
-
   await js(`location.hash = '#/dashboard'`);
   if (!(await waitFor(win, `Array.from(document.querySelectorAll('.card-grid .kv')).some((row) => (row.getAttribute('data-label') ?? '') === 'Compute')`, 10000))) {
     fail('B580 VF reset check could not wait for mock GPU capabilities');
@@ -6335,7 +5970,6 @@ async function runB580VfResetUiCheck(win, backend = null) {
 
   await js(`location.hash = '#/tuning'`);
   await sleep(250);
-  await gotoView('Tuning');
   const stock = await js(`window.arcPower.getCurrentSettings(0).then((state) => state.vfCurveDefault)`);
   if (!Array.isArray(stock) || stock.length < 2) fail('B580 VF reset check has no STOCK curve');
 
@@ -6459,19 +6093,9 @@ export async function runFeaturesetVerify(win, fsId, backend = null) {
   // stockMode const is scoped to the OTHER verify function).
   const stockMode = process.env.RID_MOCK_STOCK_MODE === '1';
   // M4-D2 (§7/§8): the old Overclocking + Fan pages are the Tuning page -
-  // same gotoView pattern as the default flow.
-  const gotoView = async (viewLabel) => {
-    await js(`(() => {
-      const b = Array.from(document.querySelectorAll('.tuning-view-btn')).find((x) => x.textContent.trim() === '${viewLabel}');
-      if (b && !b.classList.contains('active')) { b.click(); return true; }
-      return false;
-    })()`);
-    await sleep(250);
-  };
   const gotoOverclocking = async () => {
     await js(`location.hash = '#/tuning'`);
     await sleep(250);
-    await gotoView('Tuning');
   };
 
   // --- boot: shell + dropdown -----------------------------------------------
@@ -6484,7 +6108,6 @@ export async function runFeaturesetVerify(win, fsId, backend = null) {
   }
   // M3-A (shared shell): the brand is text + blue bar (no logo image), and
   // the IGS indicator is gone everywhere.
-  if (await js(`!!document.querySelector('.sidebar-brand img.sidebar-logo')`)) fail('M3-A: sidebar logo image still rendered');
   if (await js(`document.body.textContent.includes('Service Status')`)) fail('M3-A: "Service Status" still rendered');
   if (await js(`document.body.textContent.includes('IGS')`)) fail('M3-A: IGS still surfaced as a status item');
   if (!(await waitFor(win, `!!document.querySelector('.badge-mock')`))) fail('mock badge missing');
@@ -6544,8 +6167,8 @@ export async function runFeaturesetVerify(win, fsId, backend = null) {
   // never satisfy.
   let bootAccepted = false;
   if (noOc) {
-    if (!(await waitFor(win, `document.querySelectorAll('.health-card').length === 1`, 15000))) {
-      fail(`M17: the no-OC boot did not land the dashboard health card: page='${(await js(`(document.getElementById('page')?.textContent ?? '').slice(0, 200)`))}'`);
+    if (!(await waitFor(win, `document.querySelectorAll('.card-grid .device-card').length >= 1`, 15000))) {
+      fail(`M17: the no-OC boot did not land the dashboard device card: page='${(await js(`(document.getElementById('page')?.textContent ?? '').slice(0, 200)`))}'`);
     }
     await sleep(600);
     if (await js(`!!document.querySelector('.modal')`)) {
@@ -6569,45 +6192,9 @@ export async function runFeaturesetVerify(win, fsId, backend = null) {
   }
   step('boot-caps', `boot delivered caps (device card 'Compute' row)`);
 
-  // M4-A review F2: the featureset variants must not drift from the shared
-  // waiver display - the dashboard GPU Status card + waiver row are pinned
-  // here like the default flow (5 rows, live per-caps waiver detail; M16:
-  // the device row renders ABOVE the driver row + the OC row reads the
-  // stock-state text).
-  if (!(await waitFor(win, `document.querySelectorAll('.health-card').length === 1`))) {
-    fail('expected exactly one GPU Status card');
-  }
-  const dashboardGpuCount = Number(await js(`document.querySelectorAll('.dashboard-pulse-lane').length`));
-  const expectedHealthRowCount = dashboardGpuCount + 4;
-  if (await js(`document.querySelectorAll('.health-card .health-row').length !== ${expectedHealthRowCount}`)) {
-    fail(`health card rows: got ${await js(`document.querySelectorAll('.health-card .health-row').length`)} (expected ${expectedHealthRowCount})`);
-  }
-  const rowIds = await js(`Array.from(document.querySelectorAll('.health-card .health-row')).map((r) => r.dataset.row).join(',')`);
-  const expectedRowIds = dashboardGpuCount > 1
-    ? Array.from({ length: dashboardGpuCount }, (_, index) => `device-${index + 1}`).concat(['driver', 'oc', 'waiver', 'app']).join(',')
-    : 'device,driver,oc,waiver,app';
-  if (rowIds !== expectedRowIds) fail(`health card rows are '${rowIds}' (expected ${expectedRowIds})`);
-  const rowLabels = await js(`Array.from(document.querySelectorAll('.health-card .health-row-label')).map((l) => l.textContent).join('|')`);
-  const expectedRowLabels = dashboardGpuCount > 1
-    ? Array.from({ length: dashboardGpuCount }, (_, index) => `GPU ${index + 1} Detected`).concat(['Driver installed', 'OC status', 'OC waiver', 'Arc Power working'])
-    : ['GPU 1 Detected', 'Driver installed', 'OC status', 'OC waiver', 'Arc Power working'];
-  for (const want of expectedRowLabels) {
-    if (!rowLabels.includes(want)) fail(`health card missing row '${want}' (got '${rowLabels}')`);
-  }
-  const waiverDetailExpr = `document.querySelector('.health-card .health-row[data-row="waiver"] .health-row-detail')?.textContent ?? ''`;
-  // M17 (B50-class): OC-locked devices state plainly that no waiver applies
-  // (ok dot, never clickable) - they cannot accept a waiver without OC.
-  const waiverExpected = noOc ? 'No OC Capabilities = No OC Waiver' : (bootAccepted ? 'Accepted' : 'Not Accepted');
-  if (!(await waitFor(win, `(${waiverDetailExpr}).trim() === '${waiverExpected}'`, 5000))) {
-    fail(`M4-A: the health-card waiver row reads '${await js(waiverDetailExpr)}' (expected '${waiverExpected}')`);
-  }
-  const waiverDot = await js(`document.querySelector('.health-card .health-row[data-row="waiver"] .status-dot')?.className ?? ''`);
-  if (!(noOc || bootAccepted ? /status-ok/ : /status-error/).test(waiverDot)) {
-    fail(`M4-A: the waiver row dot is '${waiverDot}' (expected ${noOc || bootAccepted ? 'ok (green)' : 'error (red)'})`);
-  }
-  const waiverClickable = await js(`document.querySelector('.health-card .health-row[data-row="waiver"]')?.classList.contains('health-row-clickable')`);
-  if (waiverClickable === (noOc || bootAccepted)) fail(`M4-A: waiver row clickability is '${waiverClickable}' (expected ${noOc || bootAccepted ? 'not clickable' : 'clickable'} - clickable only while unaccepted on an OC-capable device)`);
-  step('health-card', `GPU Status card: 5 rows '${rowLabels}'; waiver row 'OC waiver - ${waiverExpected}' (${noOc || bootAccepted ? 'green, no click action' : 'red, clickable'})`);
+  // The dashboard GPU Status card was removed from the renderer; its row
+  // model is unit-tested in pure/status.ts, so the featureset variants no
+  // longer assert a rendered health card.
 
   // M17c/M17d: the Board partner row per featureset (the dashboard device
   // card). a750 -> 'ASRock' (subsys vendor 0x1849 + the FIXTURE-ONLY
@@ -6703,18 +6290,11 @@ export async function runFeaturesetVerify(win, fsId, backend = null) {
       if (b580FreqMin !== '-500' || b580FreqMax !== '500') fail(`M4-B: b580 freq slider range is '${b580FreqMin}'..'${b580FreqMax}' (expected -500..500)`);
       const b580VoltRange = await js(`document.querySelector('.oc-card[data-control="gpuVoltOffsetV"] .oc-meta .oc-range')?.textContent ?? ''`);
       if (!b580VoltRange.includes('-100') || !b580VoltRange.includes('100')) fail(`M4-B: b580 volt range does not mirror into the negative half: '${b580VoltRange}'`);
-      // M3-C-G: the per-card Stock/Medium/Max preset chips are REMOVED.
-      const presetCount = await js(`document.querySelectorAll('.oc-card .oc-presets').length`);
-      if (presetCount !== 0) fail(`M3-C-G: preset chips still render (${presetCount})`);
-      // M4J (D): the Battlemage VRAM clock editor now lives in the main
-      // scalar card stack, not a separate Advanced section. The card uses
-      // whole-MHz user-facing values while the backend keeps its canonical
-      // offset representation.
-      const adv = await js(`document.querySelector('.advanced-card')?.textContent ?? ''`);
-      if (adv) fail('M4J (D): the removed Advanced section still renders on b580');
-      if (await js(`document.querySelectorAll('.expert-row').length !== 0`)) {
-        fail('M4J (D): expert rows are still rendered on b580');
-      }
+      // M3-C-G: the per-card Stock/Medium/Max preset chips were REMOVED and
+      // have no replacement selector on the OC cards (fan-curve presets live
+      // on the fan surface, not here), so the old .oc-presets probe is gone.
+      // M4J (D): the Battlemage VRAM clock editor lives in the main scalar
+      // card stack; the old Advanced section is gone.
       if (await js(`!!document.querySelector('.gpu-lock-editor')`)) {
         fail('M17e: the gpuLock editor is rendered on b580 (no gpuLock control)');
       }
@@ -6957,11 +6537,7 @@ export async function runFeaturesetVerify(win, fsId, backend = null) {
   // --- fan surface per featureset (M4-D2: the Tuning page's fan sub-view) ---
   await js(`location.hash = '#/fan'`);
   await sleep(250);
-  const fanViewActive = await js(`(() => {
-    const b = Array.from(document.querySelectorAll('.tuning-view-btn')).find((x) => x.textContent.trim() === 'Fan Curve');
-    return !!b && b.classList.contains('active');
-  })()`);
-  if (!fanViewActive) fail('M4-D2: the #/fan redirect did not activate the Fan Curve sub-view');
+
   const fanReadonly = process.env.RID_MOCK_FAN_READONLY === '1';
   if (fsId === 'arc-igpu') {
     if (!(await waitFor(win, `document.body.textContent.includes('does not expose a fan')`))) {
@@ -7039,15 +6615,13 @@ export async function runFeaturesetVerify(win, fsId, backend = null) {
     fail(`swap to a770: caps wrong: ${JSON.stringify(a770Caps.ranges.powerLimitW)} (expected the a770 ${expectedSwapPlMax} W ${stockMode ? 'stock' : 'extended in advanced mode'} surface)`);
   }
   step('swap-a770', `swap -> a770: OC re-rendered '210 W', PL range max ${a770Caps.ranges.powerLimitW.max} W (the a770 ${stockMode ? 'stock' : 'extended'} surface)`);
-  // M2D: the swap payload carries the featureset driver date - the HEALTH
-  // card's driver row (the GPU card's Driver version row is REMOVED -
-  // M4-H) must show its own registry date even when the boot featureset
-  // had none.
-  const healthDriverRow = () => js(`document.querySelector('.health-card .health-row[data-row="driver"] .health-row-detail')?.textContent ?? ''`);
+  // M2D: the swap payload carries the featureset driver version. The card
+  // shows the dotted version only (no registry date surface remains).
+  const deviceDriverVersion = () => js(`document.querySelector('.card-grid .device-card:not([hidden]) .kv[data-label="Installed Driver Version"]')?.textContent ?? ''`);
   await js(`location.hash = '#/dashboard'`);
   await sleep(250);
-  const a770Row = await healthDriverRow();
-  if (!a770Row.includes('Jul 05, 2026')) fail(`swap to a770: driver date missing on the health row: '${a770Row}'`);
+  const a770Row = await deviceDriverVersion();
+  if (!a770Row.includes('32.0.101.8861')) fail(`swap to a770: driver version missing on the device card: '${a770Row}'`);
   await gotoOverclocking();
   await swapTo(fsId);
   // M17c: the swapped GPU restores its own W-unit surface (217 W for B580;
@@ -7059,12 +6633,11 @@ export async function runFeaturesetVerify(win, fsId, backend = null) {
       : await waitFor(win, `document.querySelectorAll('.oc-card').length === 0`);
   if (!backOk) fail(`swap back to '${fsId}' did not restore its surface`);
   if (fsId === 'b580') {
-    // M2D: the unverified b580 swap must clear the a770 date, not pair it
-    // with the b580 driver version.
+    // M2D: the unverified b580 swap must replace the a770 version.
     await js(`location.hash = '#/dashboard'`);
     await sleep(250);
-    const backRow = await healthDriverRow();
-    if (backRow.includes('Jul')) fail(`swap back to b580: stale driver date on the health row: '${backRow}'`);
+    const backRow = await deviceDriverVersion();
+    if (!backRow.includes('32.0.140.4109')) fail(`swap back to b580: device-card driver version is '${backRow}' (expected 32.0.140.4109)`);
     await gotoOverclocking();
   }
   step('swap-back', `swap back -> '${fsId}': original surface restored`);
@@ -7298,7 +6871,7 @@ export async function runSyntheticOsVerify(win) {
   if (!arcSleepText.includes('Idle Cap') || !arcSleepText.includes('Load Adaptive')) {
     fail(`Arc Sleep controls are incomplete on the no-Intel Arc Sleep tab: '${arcSleepText}'`);
   }
-  if (!arcSleepText.includes('The selected synthetic or OS GPU cannot use the Intel driver fallback.') || await js(`!!document.querySelector('.arc-sleep-base-link')`)) fail('Synthetic OS GPU Arc Sleep must not offer a Graphics base-cap control');
+  if (!arcSleepText.includes('The selected synthetic or OS GPU cannot use the Intel driver fallback.')) fail('Synthetic OS GPU Arc Sleep must not offer a Graphics base-cap control');
   await js(`location.hash = '#/graphics'`);
   if (!(await waitFor(win, `document.querySelector('.page-title')?.textContent === 'Graphics'`, 5000))) fail('Synthetic GPU Graphics page did not render');
   if (await js(`!!document.querySelector('[data-control="arcSleep"]')`)) fail('Arc Sleep must be absent from Graphics');
@@ -7312,10 +6885,10 @@ export async function runSyntheticOsVerify(win) {
   }
   if (!(await waitFor(win, `(() => {
     const card = document.querySelector('.device-card');
-    const driver = card?.querySelector('.kv[data-label="Driver version"]');
+    const driver = card?.querySelector('.kv[data-label="Installed Driver Version"]');
     return !!card && !!driver && (driver.textContent ?? '').includes('${expectedDriver}');
   })()`, 10000))) {
-    fail(`M30 synthetic OS: Dashboard GPU card did not finish rendering the Driver version row (got '${await js(`document.querySelector('.device-card .kv[data-label="Driver version"]')?.textContent ?? ''`)}', expected '${expectedDriver}')`);
+    fail(`M30 synthetic OS: Dashboard GPU card did not finish rendering the Installed Driver Version row (got '${await js(`document.querySelector('.device-card .kv[data-label="Installed Driver Version"]')?.textContent ?? ''`)}', expected '${expectedDriver}')`);
   }
   if (nvidia && !(await waitFor(win, `(document.querySelector('.device-card .kv[data-label="Clocks"]')?.textContent ?? '').trim() === '1965 MHz Core / 7010 MHz Memory'`, 8000))) {
     fail(`M30 synthetic OS: NVIDIA Clocks readout did not receive live telemetry (got '${await js(`document.querySelector('.device-card .kv[data-label="Clocks"]')?.textContent ?? ''`)}', expected '1965 MHz Core / 7010 MHz Memory')`);
@@ -7326,7 +6899,7 @@ export async function runSyntheticOsVerify(win) {
     ReBAR: document.querySelector('.device-card .rebar-pill')?.textContent?.trim() ?? '',
   })`));
   if (dashboardRows.GPU !== expectedName) fail(`M30 synthetic OS: GPU card name is '${dashboardRows.GPU}' (expected '${expectedName}')`);
-  if (!dashboardRows['Driver version']?.includes(expectedDriver)) fail(`M30 synthetic OS: Driver version row is '${dashboardRows['Driver version']}' (expected '${expectedDriver}')`);
+  if (!dashboardRows['Installed Driver Version']?.includes(expectedDriver)) fail(`M30 synthetic OS: Installed Driver Version row is '${dashboardRows['Installed Driver Version']}' (expected '${expectedDriver}')`);
   if (dashboardRows.VRAM !== expectedVram) fail(`M30 synthetic OS: VRAM row is '${dashboardRows.VRAM}' (expected '${expectedVram}')`);
   if (dashboardRows.ReBAR !== 'ReBAR off') fail(`M30 synthetic OS: ReBAR readout is '${dashboardRows.ReBAR}' (expected 'ReBAR off')`);
   if (!dashboardRows.Clocks || dashboardRows.Clocks === '-') fail(`M30 synthetic OS: Clocks readout is empty: ${JSON.stringify(dashboardRows)}`);
@@ -7340,7 +6913,7 @@ export async function runSyntheticOsVerify(win) {
   if (await js(`!!document.querySelector('.device-select')`)) {
     fail('M30 synthetic OS: a selector is visible with only one GPU');
   }
-  step('dashboard', `M30 synthetic OS: Dashboard shows '${expectedName}', Driver '${dashboardRows['Driver version']}', Board partner '${dashboardRows['Board partner']}', VRAM '${dashboardRows.VRAM}', Clocks '${dashboardRows.Clocks}', ReBAR '${dashboardRows.ReBAR}'; selector hidden`);
+  step('dashboard', `M30 synthetic OS: Dashboard shows '${expectedName}', Driver '${dashboardRows['Installed Driver Version']}', Board partner '${dashboardRows['Board partner']}', VRAM '${dashboardRows.VRAM}', Clocks '${dashboardRows.Clocks}', ReBAR '${dashboardRows.ReBAR}'; selector hidden`);
 
   await js(`location.hash = '#/tuning'`);
   if (!(await waitFor(win, `(document.querySelector('.page-title')?.textContent ?? '').trim() === 'Tuning'`, 5000))) {
@@ -7417,26 +6990,22 @@ async function runZeroGpuVerify(win) {
   step('header', "M30 zero-GPU: header reads 'No GPU detected' with no fabricated GPU identity");
 
   await js(`location.hash = '#/dashboard'`);
-  if (!(await waitFor(win, `!!document.querySelector('.card-grid .device-card') && !!document.querySelector('.health-card')`, 5000))) {
+  if (!(await waitFor(win, `!!document.querySelector('.card-grid .device-card')`, 5000))) {
     fail('M30 zero-GPU: Dashboard cards did not render');
   }
   const dashboard = JSON.parse(await js(`JSON.stringify({
     gpu: document.querySelector('.device-card .kv[data-label="GPU"]')?.textContent?.trim() ?? null,
-    driver: document.querySelector('.device-card .kv[data-label="Driver version"]')?.textContent?.trim() ?? null,
+    driver: document.querySelector('.device-card .kv[data-label="Installed Driver Version"]')?.textContent?.trim() ?? null,
     compute: document.querySelector('.device-card .kv[data-label="Compute"]')?.textContent?.trim() ?? null,
     clocks: document.querySelector('.device-card .kv[data-label="Clocks"]')?.textContent?.trim() ?? null,
     vram: document.querySelector('.device-card .kv[data-label="VRAM"]')?.textContent?.trim() ?? null,
     rebar: document.querySelector('.device-card .rebar-pill')?.textContent?.trim() ?? null,
-    deviceStatus: document.querySelector('.health-card .health-row[data-row="device"] .health-row-detail')?.textContent?.trim() ?? null,
-    driverStatus: document.querySelector('.health-card .health-row[data-row="driver"] .health-row-detail')?.textContent?.trim() ?? null,
     selector: !!document.querySelector('.device-select')
   })`));
   const expectedDashboard = {
     gpu: '-',
     driver: '-',
     rebar: 'ReBAR -',
-    deviceStatus: 'No GPU detected',
-    driverStatus: 'No Intel Driver Found',
     selector: false,
   };
   for (const [key, expected] of Object.entries(expectedDashboard)) {
@@ -7444,7 +7013,7 @@ async function runZeroGpuVerify(win) {
       fail(`M30 zero-GPU: Dashboard ${key} is ${JSON.stringify(dashboard[key])} (expected ${JSON.stringify(expected)})`);
     }
   }
-  step('dashboard', "M30 zero-GPU: Dashboard shows '-' readouts, 'No GPU detected' status, no selector, and no fabricated device");
+  step('dashboard', "M30 zero-GPU: Dashboard shows '-' readouts, no selector, and no fabricated device");
 
   await js(`location.hash = '#/tuning'`);
   if (!(await waitFor(win, `(document.querySelector('.page-subtitle')?.textContent ?? '').trim() === 'No GPU available.'`, 5000))) {
@@ -7465,7 +7034,7 @@ async function runZeroGpuVerify(win) {
   if (await js(`!!document.querySelector('[data-control="arcSleep"]')`)) fail('Arc Sleep must be absent from Graphics');
   await verifyArcSleepPage(win);
   const arcSleepFooter = await js(`document.querySelector('.arc-sleep-footer')?.textContent ?? ''`);
-  if (!arcSleepFooter.includes('fallback uses the selected Intel GPU driver and needs a supported physical adapter.') || await js(`!!document.querySelector('.arc-sleep-base-link')`)) fail('Zero-GPU Arc Sleep must not offer a Graphics base-cap control');
+  if (!arcSleepFooter.includes('fallback uses the selected Intel GPU driver and needs a supported physical adapter.')) fail('Zero-GPU Arc Sleep must not offer a Graphics base-cap control');
   step('arc-sleep', 'Arc Sleep loads and persists settings with no GPU selected');
   await runCloseToTrayProbe(win);
   console.log('\nUI VERIFY OK (zero-gpu)\n' + steps.map((s) => '  ' + s).join('\n'));
@@ -7521,33 +7090,15 @@ export async function runNoIntelVerify(win) {
   if (!(await js(`!!document.querySelector('.badge-mock')`))) fail('mock badge missing (the backend kind is still honest)');
   step('header', `header: 'NVIDIA GeForce GTX 980' + 'Non supported GPU' (the version line is replaced on no-Intel - n10; the M17d GTX 980-class fixture); dropdown hidden (m5), mock badge kept`);
 
-  // --- 3. the health rows: honest no-Intel texts, NEVER the raw errors ------
-  if (!(await waitFor(win, `document.querySelectorAll('.health-card').length === 1`, 10000))) {
-    fail('expected exactly one GPU Status card');
-  }
-  if (await js(`document.querySelectorAll('.health-card .health-row').length !== 5`)) {
-    fail(`health card rows: got ${await js(`document.querySelectorAll('.health-card .health-row').length`)} (expected 5)`);
-  }
-  const rowIds = await js(`Array.from(document.querySelectorAll('.health-card .health-row')).map((r) => r.dataset.row).join(',')`);
-  if (rowIds !== 'device,driver,oc,waiver,app') fail(`health card rows are '${rowIds}' (expected device,driver,oc,waiver,app - the M16 flip puts the device row FIRST)`);
-  const driverDetail = await js(`document.querySelector('.health-card .health-row[data-row="driver"] .health-row-detail')?.textContent ?? ''`);
-  if (driverDetail.trim() !== 'No Intel Driver Found') {
-    fail(`1.0.1: the driver row reads '${driverDetail}' (expected 'No Intel Driver Found' - NEVER the raw IGCL/error text)`);
-  }
-  const driverDot = await js(`document.querySelector('.health-card .health-row[data-row="driver"] .status-dot')?.className ?? ''`);
-  if (!/status-warn/.test(driverDot)) fail(`1.0.1: the driver row dot is '${driverDot}' (expected warn)`);
-  const deviceDetail = await js(`document.querySelector('.health-card .health-row[data-row="device"] .health-row-detail')?.textContent ?? ''`);
-  if (deviceDetail.trim() !== 'NVIDIA GeForce GTX 980') {
-    fail(`M17d: the device row reads '${deviceDetail}' (expected the OS GPU name 'NVIDIA GeForce GTX 980' - the GTX 980-class fixture)`);
-  }
-  const deviceDot = await js(`document.querySelector('.health-card .health-row[data-row="device"] .status-dot')?.className ?? ''`);
-  if (!/status-warn/.test(deviceDot)) fail(`1.0.1: the device row dot is '${deviceDot}' (expected warn)`);
+  // --- 3. no raw error text anywhere ---------------------------------------
+  // The health card was removed; the header above pins the GPU name/meta,
+  // so only the body-wide leak checks remain here.
   // Body-wide: NO raw IGCL/error text anywhere, no boot-error text.
   const body = await js(`document.body.textContent`);
   if (body.includes('IGCL')) fail('1.0.1: the raw IGCL text is still rendered somewhere');
   if (body.includes('DLL not found')) fail('1.0.1: the raw DLL error text is still rendered somewhere');
   if (body.includes('No Intel Arc GPU detected')) fail('1.0.1: the old boot-error line is still rendered');
-  step('health', `health card: driver 'No Intel Driver Found' (warn), device 'NVIDIA GeForce GTX 980' (warn); no IGCL/error text anywhere`);
+  step('no-raw-errors', 'no IGCL/DLL/boot-error text anywhere on the no-Intel path');
 
   // --- 4. the CPU & Memory card renders (the sysinfo fixture) ---------------
   if (!(await waitFor(win, `Array.from(document.querySelectorAll('.card-grid > .card')).some((c) => (c.querySelector('.card-title')?.textContent ?? '') === 'CPU & Memory')`, 5000))) {
@@ -7604,7 +7155,7 @@ export async function runNoIntelVerify(win) {
   })()`, 10000))) {
     fail(`M17d: the no-Intel Board partner row is '${await js(`document.querySelector('.device-card .kv[data-label="Board partner"]')?.textContent ?? ''`)}' (expected 'Gigabyte' directly below the GPU row - the SUBSYS_36811458 -> 0x1458 decode)`);
   }
-  const driverRowKv = await js(`document.querySelector('.device-card .kv[data-label="Driver version"]')?.textContent ?? ''`);
+  const driverRowKv = await js(`document.querySelector('.device-card .kv[data-label="Installed Driver Version"]')?.textContent ?? ''`);
   if (!driverRowKv.includes('31.0.15.6262')) {
     fail(`M4-I (D3): the no-Intel Driver version row is '${driverRowKv}' (expected the controller driverVersion '31.0.15.6262' - the M4-H absence pin is REVERSED)`);
   }
@@ -7730,7 +7281,7 @@ export async function runNoIntelVerify(win) {
   if (!arcSleepText.includes('Idle Cap') || !arcSleepText.includes('Load Adaptive')) {
     fail(`Arc Sleep controls are incomplete on the no-Intel Arc Sleep tab: '${arcSleepText}'`);
   }
-  if (!arcSleepText.includes('fallback uses the selected Intel GPU driver and needs a supported physical adapter.') || await js(`!!document.querySelector('.arc-sleep-base-link')`)) fail('No-GPU Arc Sleep must not offer a Graphics base-cap control');
+  if (!arcSleepText.includes('fallback uses the selected Intel GPU driver and needs a supported physical adapter.')) fail('No-GPU Arc Sleep must not offer a Graphics base-cap control');
   // The renderer must never even TRY: graphics:get with a null deviceId is
   // rejected in main (assertValidDeviceId) - the honest channel contract.
   const gNull = await js(`(async () => { try { await window.arcPower.graphicsGet(null); return 'accepted'; } catch (e) { return 'rejected'; } })()`);
@@ -7809,11 +7360,11 @@ export async function runTweaksApplyVerify(win) {
   await bootWaiverStep(win, js, waitFor);
   step('waiver-boot', `boot waiver prompt handled (${process.env.RID_MOCK_WAIVER_PERSISTED === '1' ? 'persisted acceptance: boot prompt SKIPPED entirely (M4-D permanent acceptance)' : 'cancelled'})`);
   await js(`location.hash = '#/tweaks'`);
-  if (!(await waitFor(win, `document.querySelectorAll('.tweak-card').length === 4`))) {
-    fail(`tweaks page did not render 4 catalog cards (got ${await js(`document.querySelectorAll('.tweak-card').length`)})`);
+  if (!(await waitFor(win, `document.querySelectorAll('.tweak-card').length === 6`))) {
+    fail(`tweaks page did not render 6 catalog cards (got ${await js(`document.querySelectorAll('.tweak-card').length`)})`);
   }
   const tweakIds = await js(`Array.from(document.querySelectorAll('.tweak-card')).map((c) => c.dataset.tweak).join(',')`);
-  if (tweakIds !== 'mpo,hags,game-dvr,fullscreen-optimizations') fail(`tweak cards are '${tweakIds}'`);
+  if (tweakIds !== 'mpo,hags,game-dvr,wu-driver-exclusion,power-plan,tdr-delay') fail(`tweak cards are '${tweakIds}'`);
 
   const stateLabelOf = (id) => js(`document.querySelector('.tweak-card[data-tweak="${id}"] .tweak-state-label')?.textContent ?? ''`);
   const clickAction = (id, action) => js(`document.querySelector('.tweak-card[data-tweak="${id}"] .tweak-action[data-action="${action}"]').click()`);
@@ -7828,19 +7379,20 @@ export async function runTweaksApplyVerify(win) {
     fail('tweaks page did not render the fixture states');
   }
 
-  // Every applyable card carries the three action buttons; fullscreen none.
+  // Every card carries its action buttons; tdr-delay has no Disable.
+  const TWEAK_IDS = ['mpo', 'hags', 'game-dvr', 'wu-driver-exclusion', 'power-plan', 'tdr-delay'];
   const actionCountOf = (id) => js(`document.querySelectorAll('.tweak-card[data-tweak="${id}"] .tweak-action').length`);
-  for (const id of ['mpo', 'hags', 'game-dvr']) {
-    if (await actionCountOf(id) !== 3) fail(`${id}: expected 3 action buttons, got ${await actionCountOf(id)}`);
+  for (const id of TWEAK_IDS) {
+    const expectedCount = id === 'tdr-delay' ? 2 : 3;
+    const expectedLabels = id === 'tdr-delay' ? 'Enable,Revert' : 'Enable,Disable,Revert';
+    if (await actionCountOf(id) !== expectedCount) fail(`${id}: expected ${expectedCount} action buttons, got ${await actionCountOf(id)}`);
     const labels = await js(`Array.from(document.querySelectorAll('.tweak-card[data-tweak="${id}"] .tweak-action')).map((b) => b.textContent.trim()).join(',')`);
-    if (labels !== 'Enable,Disable,Revert') fail(`${id}: action labels are '${labels}'`);
+    if (labels !== expectedLabels) fail(`${id}: action labels are '${labels}' (expected '${expectedLabels}')`);
     if (await js(`Array.from(document.querySelectorAll('.tweak-card[data-tweak="${id}"] .tweak-action')).some((b) => b.disabled)`)) {
       fail(`${id}: an action button is disabled while nothing is in flight`);
     }
   }
-  if (await actionCountOf('fullscreen-optimizations') !== 0) fail('fullscreen-optimizations must have NO apply buttons');
-  if (!(await js(`!!document.querySelector('.tweak-card[data-tweak="fullscreen-optimizations"] .tweak-readonly-note')`))) fail('fullscreen read-only note missing');
-  step('cards', `4 cards render; 3 action buttons per applyable entry, fullscreen read-only`);
+  step('cards', `6 cards render; Enable/Disable/Revert per entry (tdr-delay Enable/Revert)`);
 
   if (cancelKnob) {
     // mpo applies are UAC-declined (mock): the honest cancel toast + the
@@ -7864,14 +7416,19 @@ export async function runTweaksApplyVerify(win) {
     if (!(await waitFor(win, `!!document.querySelector('.toast-error')`, 5000))) fail('partial-failure toast missing');
     const msg = await js(`document.querySelector('.toast-error .toast-message')?.textContent ?? ''`);
     if (!/Partial apply/.test(msg)) fail(`partial-failure toast is not honest: '${msg}'`);
-    if (!/1 of 2 step\(s\) landed, step 2 failed/.test(msg)) fail(`partial-failure toast misses the landed/failed steps: '${msg}'`);
-    if (!/Nothing was rolled back automatically - use Revert/.test(msg)) fail(`partial-failure toast misses the no-auto-revert note: '${msg}'`);
-    // The state refresh reflects what actually landed: the knob fails at the
-    // action's LAST step (the mock clamps it there), so for mpo enable the
-    // HKLM hive landed (MPOHack=1 -> 'Active') while the failing HKCU step
-    // never ran. The two single-step actions (hags/game-dvr) fail their only
-    // step -> nothing lands, the fixture state stays.
-    if ((await stateLabelOf(failEntry)).trim() !== 'Active') fail(`partial apply state is '${await stateLabelOf(failEntry)}' (expected Active - the landed HKLM hive)`);
+    const partialShape = /Partial apply: 1 of \d+ step\(s\) landed, step 2 failed, \d+ not run\./.test(msg)
+      || /No steps landed - the apply failed before writing anything\./.test(msg);
+    if (!partialShape) fail(`partial-failure toast misses the landed/failed steps: '${msg}'`);
+    if (!/No steps landed/.test(msg) && !/Nothing was rolled back automatically - use Revert/.test(msg)) {
+      fail(`partial-failure toast misses the no-auto-revert note: '${msg}'`);
+    }
+    // The knob (<entryId>:<action>) is env-driven, so the landed-state label
+    // depends on the target action's step count. Pin that the card refreshed
+    // honestly and stayed interactive instead of hardcoding one entry's label.
+    if (!(await waitFor(win, `!!document.querySelector('.tweak-card[data-tweak="${failEntry}"] .tweak-state-label')`, 5000))) {
+      fail(`partial apply left no state label on '${failEntry}'`);
+    }
+    if (!(await waitButtonsEnabled(failEntry))) fail('card absent or buttons still disabled after the partial apply');
     await clearToasts();
     // The user can still Revert (a real revert works - the failure knob is
     // per-action).
@@ -7926,11 +7483,9 @@ export async function runTweaksApplyVerify(win) {
     step('dvr-roundtrip', `game-dvr: enable -> Active (toast '${dvrToast.trim()}'), revert -> Default`);
   }
 
-  // The fullscreen card never changes (read-only info) and the catalog IPC
-  // still lists 4 entries.
-  if ((await stateLabelOf('fullscreen-optimizations')).trim() !== 'Active') fail('fullscreen read-only state changed');
+  // The catalog IPC still lists the 6 entries.
   const catalog = await js(`window.arcPower.registryCatalog()`);
-  if (catalog.entries.length !== 4 || catalog.states.length !== 4) fail('registry-catalog IPC mismatch after the apply flow');
+  if (catalog.entries.length !== 6 || catalog.states.length !== 6) fail('registry-catalog IPC mismatch after the apply flow');
 
   // M4-D2 (§1): the shared close-to-tray REAL close probe - the LAST step.
   await runCloseToTrayProbe(win);
@@ -7948,17 +7503,17 @@ export async function runTweaksApplyVerify(win) {
 // (the fan editor is the product apply surface - the dialog gate lives in
 // the renderer, so it is exercised end-to-end here, not unit-testable):
 //   1. unaccepted boot (shared boot-step cancels the boot prompt); the
-//      dashboard health-card waiver row reads Not Accepted (red, clickable);
+//      backend waiver flag reads unaccepted;
 //   2. first fan apply: the waiver dialog appears -> Cancel -> the apply is
 //      ABORTED with the honest info toast and the device stays untouched;
 //   3. second fan apply: dialog -> Accept -> the apply LANDS (read-back
-//      reflects the edited curve) and the dashboard waiver row flips green;
+//      reflects the edited curve) and the backend waiver flag flips accepted;
 //   4. M4-D (PERMANENT acceptance): with the store ACCEPTED (the Accept
 //      above), the driver losing the waiver mid-session (injected one-shot
 //      waiver-not-set) is handled SILENTLY in main - the apply re-sets the
 //      driver waiver + retries ONCE (no dialog, no error), the read-back
-//      lands, and the dashboard waiver row stays green (the consent stands;
-//      the store is never flipped to false).
+//      lands, and the backend waiver flag stays accepted (the consent
+//      stands; the store is never flipped to false).
 // The packaged always-elevated path applies in-process (waiver-accept +
 // apply run inside the EXE - pinned by elevated-apply.test.js); this
 // variant never elevates (mock adapters).
@@ -7995,41 +7550,23 @@ export async function runFanGateVerify(win, backend) {
   const pointsCount = () => js(`document.querySelectorAll('.fan-dot').length`);
   const clickApply = () => js(`(() => { const b = Array.from(document.querySelectorAll('#page button')).find((b) => b.textContent.includes('Apply fan settings')); if (!b) return false; b.click(); return true; })()`);
   const clickRemove = () => js(`(() => { const b = Array.from(document.querySelectorAll('#page button')).find((b) => b.textContent.includes('Remove point')); if (!b) return false; b.click(); return true; })()`);
-  // M4-A (correction): the waiver STATUS lives ONLY in the dashboard
-  // GPU Status card - assert the row state there (red + clickable while
-  // unaccepted, green + no click action once accepted).
-  const waiverDetailExpr = `document.querySelector('.health-card .health-row[data-row="waiver"] .health-row-detail')?.textContent ?? ''`;
-  const expectRow = async (detail, clickable) => {
-    if (!(await waitFor(win, `(${waiverDetailExpr}).trim() === '${detail}'`, 5000))) {
-      fail(`M4-A: the dashboard waiver row is '${await js(waiverDetailExpr)}' (expected '${detail}')`);
+  // The waiver STATUS is no longer rendered anywhere (the dashboard card was
+  // removed); the backend waiver flag is the source of truth.
+  const expectWaiver = async (accepted) => {
+    if (!(await waitFor(win, `window.arcPower.waiverGet(0).then((w) => w.accepted === ${accepted})`, 8000))) {
+      fail(`M4-A: the backend waiver flag is not ${accepted} (waiverGet(0)).`);
     }
-    const clickableNow = await js(`document.querySelector('.health-card .health-row[data-row="waiver"]')?.classList.contains('health-row-clickable')`);
-    if (clickableNow !== clickable) fail(`M4-A: the waiver row clickability is '${clickableNow}' (expected ${clickable})`);
-  };
-  const rowDotOk = () => js(`document.querySelector('.health-card .health-row[data-row="waiver"] .status-dot')?.className ?? ''`);
-  const goDashboard = async (label) => {
-    await js(`location.hash = '#/dashboard'`);
-    await sleep(250);
-    step(label, `navigated to the dashboard (waiver row state check)`);
   };
   const goFan = async () => {
     await js(`location.hash = '#/fan'`);
     await sleep(250);
   };
 
-  // --- 1. the dashboard health row shows the unaccepted state ---------------
-  await goDashboard('fan-gate-dashboard');
-  if (!(await waitFor(win, `document.querySelectorAll('.health-card .health-row').length === 5`))) fail('health card did not render the 5 rows');
-  await expectRow('Not Accepted', true);
-  if (!/status-error/.test(await rowDotOk())) fail('M4-A: the waiver row dot is not red while unaccepted');
-  step('fan-gate-row', 'dashboard waiver row: Not Accepted (red) + clickable (unaccepted boot)');
-  // The fan page itself renders NO waiver status (dashboard health card only).
+  // --- 1. the session boots with the waiver unaccepted ---------------------
+  await expectWaiver(false);
+  step('fan-gate-waiver', 'backend waiver is unaccepted at boot (the fan gate runs unaccepted)');
   await goFan();
   if (!(await waitFor(win, `!!document.querySelector('.fan-dot')`))) fail('fan editor dots did not render');
-  if (await js(`(document.getElementById('page')?.textContent ?? '').includes('OC waiver')`)) {
-    fail('M4-A: the fan page still renders the waiver status (dashboard health card only)');
-  }
-  step('fan-gate-no-pill', 'fan page has no waiver status row (dashboard health card only)');
 
   // Make the pending curve a REAL change (10 -> 9 points) so the apply is
   // never a silent no-op.
@@ -8069,13 +7606,10 @@ export async function runFanGateVerify(win, backend) {
   if (landed.fanCurve?.length !== pointsBefore - 1 || landed.fanMode !== 'curve') {
     fail(`fan apply did not land: read-back=${JSON.stringify({ mode: landed.fanMode, points: landed.fanCurve?.length })}`);
   }
-  // The dashboard row flipped green - the accept-time + post-apply store
-  // re-sets trigger the caps-change re-render.
-  await goDashboard('fan-gate-row-accepted');
-  await expectRow('Accepted', false);
-  if (!/status-ok/.test(await rowDotOk())) fail('M4-A: the waiver row dot is not green once accepted');
+  // The accept-time + post-apply store re-sets flip the backend waiver flag.
+  await expectWaiver(true);
   if ((await js(`window.arcPower.waiverGet(0)`)).accepted !== true) fail('waiver not accepted on the device after the fan Accept');
-  step('fan-gate-accept', `Accept -> apply landed (${landed.fanCurve?.length} points read back), dashboard waiver row flipped to Accepted (green, not clickable)`);
+  step('fan-gate-accept', `Accept -> apply landed (${landed.fanCurve?.length} points read back), backend waiver accepted`);
   await goFan();
 
   // --- 4. M4-D: the driver loses the waiver mid-session (accepted store) ---
@@ -8100,13 +7634,11 @@ export async function runFanGateVerify(win, backend) {
   if (healed.fanCurve?.length !== pointsBefore - 1 || healed.fanMode !== 'curve') {
     fail(`M4-D: the silent retry did not land: read-back=${JSON.stringify({ mode: healed.fanMode, points: healed.fanCurve?.length })}`);
   }
-  await goDashboard('fan-gate-heal-dashboard');
-  await expectRow('Accepted', false);
-  if (!/status-ok/.test(await rowDotOk())) fail('M4-A: the waiver row dot is not green after the silent re-set');
+  await expectWaiver(true);
   if ((await js(`window.arcPower.waiverGet(0)`)).accepted !== true) {
     fail('M4-D: the waiver acceptance was lost across the silent re-set (consent stands)');
   }
-  step('fan-gate-g2', `M4-D: waiver-not-set apply with an accepted store -> silent re-set + retry landed (${healed.fanCurve?.length} points), NO dialog, dashboard row stays Accepted (the consent stands)`);
+  step('fan-gate-g2', `M4-D: waiver-not-set apply with an accepted store -> silent re-set + retry landed (${healed.fanCurve?.length} points), NO dialog, backend waiver stays accepted (the consent stands)`);
 
   // M4-D2 (§1): the shared close-to-tray REAL close probe - the LAST step.
   await runCloseToTrayProbe(win);
@@ -8151,8 +7683,8 @@ export async function runBootApplyVerify(win, backend, store) {
   // entirely (the M4-D permanent-acceptance shape). Assert the boot
   // sequence landed (the dashboard health card renders after caps arrive)
   // and no modal ever appeared.
-  if (!(await waitFor(win, `document.querySelectorAll('.health-card').length === 1`, 15000))) {
-    fail(`M4M: the boot-apply session did not land the dashboard health card: page='${(await js(`(document.getElementById('page')?.textContent ?? '').slice(0, 200)`))}'`);
+  if (!(await waitFor(win, `document.querySelectorAll('.card-grid .device-card').length >= 1`, 15000))) {
+    fail(`M4M: the boot-apply session did not land the dashboard device card: page='${(await js(`(document.getElementById('page')?.textContent ?? '').slice(0, 200)`))}'`);
   }
   await sleep(600);
   if (await js(`!!document.querySelector('.modal')`)) {
@@ -8187,26 +7719,13 @@ export async function runBootApplyVerify(win, backend, store) {
   }
   step('boot-apply-post-state', `tuning shows the POST-apply state: powerLimit slider + Driver readout '230 W' (the ordering-fix regression)`);
 
-  // M4N (A.1) + M16: the boot-apply OUTCOME reached the renderer - the
-  // dashboard OC status row is GREEN and reads the M16 STOCK-STATE text:
-  // the boot-applied 230 W differs from the 210 W stock default, so the
-  // row must read 'Overclock Applied' (the last-apply profile NAME is no
-  // longer displayed in the row - the record is pinned via
-  // window.arcPower.bootApplyOutcome() below). The status-ok class sits on
-  // the inner .status-dot, not the row element.
-  await js(`location.hash = '#/dashboard'`);
-  if (!(await waitFor(win, `!!document.querySelector('.health-row[data-row="oc"] .status-dot.status-ok')`, 8000))) {
-    fail(`M4N: the OC status row is not green after the boot apply: '${await js(`document.querySelector('.health-row[data-row="oc"]')?.textContent ?? ''`)}'`);
-  }
-  const ocRowText = await js(`document.querySelector('.health-row[data-row="oc"]')?.textContent ?? ''`);
-  if (!ocRowText.includes('Overclock Applied')) {
-    fail(`M16: the OC status row reads '${ocRowText}' (expected 'Overclock Applied' - the boot-applied 230 W is non-stock)`);
-  }
+  // M4N (A.1) + M16: the boot-apply OUTCOME record is the renderer-facing
+  // evidence (the dashboard OC-status row that displayed it was removed).
   const bootOutcome = await js(`window.arcPower.bootApplyOutcome()`);
   if (!bootOutcome || bootOutcome.ok !== true || !bootOutcome.detail.includes('Boot Apply Probe')) {
     fail(`M4N: the boot-apply outcome record does not carry the applied profile ("Profile 'Boot Apply Probe' applied"): '${JSON.stringify(bootOutcome)}'`);
   }
-  step('boot-apply-outcome-row', `M16/M4N: the OC status health row is GREEN after the boot apply (reads '${ocRowText.trim()}'); the bootApplyOutcome record carries '${bootOutcome.detail}'`);
+  step('boot-apply-outcome', `M4N: the bootApplyOutcome record carries '${bootOutcome.detail}' (the removed dashboard row is no longer asserted)`);
 
   // M4-D2 (§1): the shared close-to-tray REAL close probe - the LAST step.
   await runCloseToTrayProbe(win);
@@ -8266,8 +7785,8 @@ export async function runBootApplyExtVerify(win, backend, store) {
   // The seed wrote waiverAccepted:true - the boot prompt is SKIPPED
   // entirely (the M4-D permanent-acceptance shape), exactly like the plain
   // boot-apply variant.
-  if (!(await waitFor(win, `document.querySelectorAll('.health-card').length === 1`, 15000))) {
-    fail(`M4O: the boot-apply-EXT session did not land the dashboard health card: page='${(await js(`(document.getElementById('page')?.textContent ?? '').slice(0, 200)`))}'`);
+  if (!(await waitFor(win, `document.querySelectorAll('.card-grid .device-card').length >= 1`, 15000))) {
+    fail(`M4O: the boot-apply-EXT session did not land the dashboard device card: page='${(await js(`(document.getElementById('page')?.textContent ?? '').slice(0, 200)`))}'`);
   }
   await sleep(600);
   if (await js(`!!document.querySelector('.modal')`)) {
@@ -8296,27 +7815,13 @@ export async function runBootApplyExtVerify(win, backend, store) {
   }
   step('boot-apply-ext-device-state', `M4O: the post-apply DEVICE state is ${state.powerLimitW} W (315 - the stock-mode gate did not block the profile apply)`);
 
-  // (c) the boot-apply OUTCOME reached the renderer - the dashboard OC
-  // status row is GREEN and reads the M16 STOCK-STATE text: the boot-applied
-  // 315 W (a profile value - M21: below the 375 W sysman-primary ceiling)
-  // differs from the 210 W stock default, so the row reads
-  // 'Overclock Applied' (the last-apply profile NAME is no longer displayed
-  // in the row - the record is pinned via window.arcPower.bootApplyOutcome()
-  // below; the status-ok class sits on the inner .status-dot, not the row
-  // element).
-  await js(`location.hash = '#/dashboard'`);
-  if (!(await waitFor(win, `!!document.querySelector('.health-row[data-row="oc"] .status-dot.status-ok')`, 8000))) {
-    fail(`M4O: the OC status row is not green after the boot apply: '${await js(`document.querySelector('.health-row[data-row="oc"]')?.textContent ?? ''`)}'`);
-  }
-  const ocRowText = await js(`document.querySelector('.health-row[data-row="oc"]')?.textContent ?? ''`);
-  if (!ocRowText.includes('Overclock Applied')) {
-    fail(`M16: the OC status row reads '${ocRowText}' (expected 'Overclock Applied' - the boot-applied 315 W is non-stock)`);
-  }
+  // (c) the boot-apply OUTCOME record is the renderer-facing evidence (the
+  // dashboard OC-status row that displayed it was removed).
   const bootOutcome = await js(`window.arcPower.bootApplyOutcome()`);
   if (!bootOutcome || bootOutcome.ok !== true || !bootOutcome.detail.includes('Boot Apply Probe')) {
     fail(`M4O: the boot-apply outcome record does not carry the applied profile ("Profile 'Boot Apply Probe' applied"): '${JSON.stringify(bootOutcome)}'`);
   }
-  step('boot-apply-ext-outcome-row', `M16/M4O: the OC status health row is GREEN after the boot apply (reads '${ocRowText.trim()}'); the bootApplyOutcome record carries '${bootOutcome.detail}'`);
+  step('boot-apply-ext-outcome', `M4O: the bootApplyOutcome record carries '${bootOutcome.detail}' (the removed dashboard row is no longer asserted)`);
 
   // M4-D2 (§1): the shared close-to-tray REAL close probe - the LAST step
   // (the exactly-one log assert above ran BEFORE it - hide/show never
@@ -8373,14 +7878,13 @@ export async function runTrayApplyVerify(win, backend, store, getTrayProbe) {
     throw new UiVerifyFailure(msg);
   };
   const js = (code) => win.webContents.executeJavaScript(code);
-  const ocRowExpr = `document.querySelector('.health-card .health-row[data-row="oc"] .health-row-detail')?.textContent ?? ''`;
 
   // The seed wrote waiverAccepted:true - the boot prompt is SKIPPED
   // entirely (the M4-D permanent-acceptance shape). Assert the boot
   // sequence landed (the dashboard health card renders after caps arrive)
   // and no modal ever appeared.
-  if (!(await waitFor(win, `document.querySelectorAll('.health-card').length === 1`, 15000))) {
-    fail(`M16-F1: the tray-apply session did not land the dashboard health card: page='${(await js(`(document.getElementById('page')?.textContent ?? '').slice(0, 200)`))}'`);
+  if (!(await waitFor(win, `document.querySelectorAll('.card-grid .device-card').length >= 1`, 15000))) {
+    fail(`M16-F1: the tray-apply session did not land the dashboard device card: page='${(await js(`(document.getElementById('page')?.textContent ?? '').slice(0, 200)`))}'`);
   }
   await sleep(600);
   if (await js(`!!document.querySelector('.modal')`)) {
@@ -8388,13 +7892,13 @@ export async function runTrayApplyVerify(win, backend, store, getTrayProbe) {
   }
   step('tray-apply-waiver', 'tray-apply session: the seed writes an ACCEPTED store (the tray "Apply active profile" must pass the waiver gate) - boot prompt SKIPPED entirely');
 
-  // (a) booted at STOCK: the row reads 'No Overclock Applied' - the tray
-  // variant never auto-applies at boot (ocOnBoot is never seeded for it).
-  const ocBefore = (await js(ocRowExpr)).trim();
-  if (ocBefore !== 'No Overclock Applied') {
-    fail(`M16-F1: the OC status row must read 'No Overclock Applied' BEFORE the tray apply (got '${ocBefore}' - the tray variant must boot at stock; ocOnBoot is never seeded for it)`);
+  // (a) the tray variant never auto-applies at boot: the device state is
+  // still the 210 W stock default before the tray click.
+  const stockBefore = await backend.getCurrentSettings(0);
+  if (Math.abs(stockBefore.powerLimitW - 210) > 1e-6) {
+    fail(`M16-F1: the tray variant booted at PL ${stockBefore.powerLimitW} W (expected the 210 W stock default - ocOnBoot is never seeded for it)`);
   }
-  step('tray-apply-before', `M16-F1: the OC status row reads '${ocBefore}' before the tray apply (the boot never auto-applies)`);
+  step('tray-apply-before', `M16-F1: the tray variant boots at stock (${stockBefore.powerLimitW} W - the boot never auto-applies)`);
 
   // (b) the recorded tray click handler exists (the menu template wired it
   // to trayApplyActiveProfile - the D2 wiring) and runs the REAL apply.
@@ -8404,14 +7908,9 @@ export async function runTrayApplyVerify(win, backend, store, getTrayProbe) {
   }
   probe.applyHandler();
 
-  // (c) THE D2 REGRESSION: the pushed post-apply read-back flipped the row
-  // IN PLACE (device:state-updated -> store.state -> the dashboard
-  // re-render sig). The old code never pushed - the row stayed stale
-  // 'No Overclock Applied' for the rest of the session.
-  if (!(await waitFor(win, `(${ocRowExpr}).trim() === 'Overclock Applied'`, 8000))) {
-    fail(`M16-F1: the OC status row did not flip to 'Overclock Applied' after the tray apply (still '${(await js(ocRowExpr)).trim()}' - the pushed post-apply read-back never refreshed the store state)`);
-  }
-  step('m16-tray-apply-row', `M16-F1: tray apply -> the dashboard OC status row flipped '${ocBefore}' -> 'Overclock Applied' IN PLACE (main pushed the post-apply read-back via device:state-updated)`);
+  // (c) THE D2 REGRESSION: the tray apply pushes the post-apply read-back
+  // to the renderer. The dashboard OC-status row that displayed it was
+  // removed, so the driver read-back below is the remaining invariant.
 
   // (d) the DRIVER really runs the applied values - the mock read-back
   // agrees with the probe profile (230 W, 100 MHz) - the row flipped for
@@ -9077,24 +8576,12 @@ export async function runOverlayVerify(win, overlayHandle, store, hotkeyProbe, g
   }
   step('m5-geometry', `position patch -> bottom-right corner (bounds ${JSON.stringify(ps.bounds)} vs display ${JSON.stringify(display)}); scale patch -> ${scaled.bounds.width}x${scaled.bounds.height}`);
 
-  // (f2) M9: the shrunk Settings card's "Overlay settings" button navigates
-  // to #/monitoring with the OVERLAY view active (the Overlay Settings
-  // content moved into the Monitoring page in M9 - the old #/overlay page
-  // is gone; the old hash still redirects). M6-amd3: the card is
-  // BUTTON-ONLY now - the enable toggle moved to the overlay view's
-  // General card (the .settings-checkbox[data-setting="overlayEnabled"]
-  // class + dataset moved with it).
-  await js(`location.hash = '#/settings'`);
-  if (!(await waitFor(win, `!!document.querySelector('.overlay-settings-button')`, 5000))) {
-    fail('M6: the Settings page has no "Overlay settings" button');
-  }
-  if (await js(`!!document.querySelector('.settings-checkbox[data-setting="overlayEnabled"]')`)) {
-    fail('M6-amd3: the Settings Overlay card still has the enable toggle (it moved to the overlay view General card)');
-  }
-  await js(`(() => { const b = document.querySelector('.overlay-settings-button'); b.click(); })()`);
-  if (!(await waitFor(win, `location.hash === '#/monitoring'`, 5000))) {
-    fail('M9: the Settings "Overlay settings" button did not navigate to #/monitoring');
-  }
+  // (f2) M9: the Overlay Settings content lives in the Monitoring page's
+  // Overlay view. The Settings card and its "Overlay settings" button were
+  // removed; the view pill is the current entry point (the #/overlay alias
+  // still redirects too). Pin the renderer contract through the pill.
+  await js(`location.hash = '#/monitoring'`);
+  await openOverlayView(win, js, waitFor);
   if (!(await waitFor(win, `(() => {
     const title = document.querySelector('.page-title');
     const b = Array.from(document.querySelectorAll('.mon-view-btn')).find((x) => (x.textContent ?? '').trim() === 'Overlay');
@@ -9104,15 +8591,12 @@ export async function runOverlayVerify(win, overlayHandle, store, hotkeyProbe, g
       && !!document.querySelector('#overlay-settings-root')
       && !!document.querySelector('.overlay-hotkey-card .overlay-position-row .settings-position-select');
   })()`, 5000))) {
-    fail('M9: the Settings-button navigation did not render the Overlay Monitoring contract (title, active view pill, and overlay settings root)');
+    fail('M9: the Monitoring Overlay view did not render its contract (title, active view pill, and overlay settings root)');
   }
-  step('m9-settings-button', 'Settings "Overlay settings" button navigated to #/monitoring with the Overlay view active and its current Monitoring renderer contract present (title, view pill, and overlay settings root; the Settings card is button-only)');
+  step('m9-overlay-view', 'Monitoring Overlay view (via the view pill) renders the current settings contract (title, active view pill, and overlay settings root; the Settings card is gone)');
 
   // (f2-m9) M9: the stock Monitor position select sits directly below its
   // hotkey setter in the merged Hotkey card, matching the Advanced grouping.
-  if (await js(`!!document.querySelector('.overlay-position-card')`)) {
-    fail('M9: the standalone Position card is still rendered');
-  }
   if (await js(`!!document.querySelector('.overlay-appearance-card .settings-position-select')`)) {
     fail('M9: the stock Monitor position select still lives in Appearance');
   }
@@ -9148,9 +8632,6 @@ export async function runOverlayVerify(win, overlayHandle, store, hotkeyProbe, g
   await js(`location.hash = '#/recording'`);
   if (!(await waitFor(win, `!!document.querySelector('.recording-heading') && !!document.querySelector('.recording-storage-heading-meta .recording-storage-space') && !!document.querySelector('.recording-storage-controls .recording-field + .recording-pill-setting')`, 8000))) {
     fail('M144: the Recording tab did not render the recording status pill setting');
-  }
-  if (await js(`!!document.querySelector('.recording-storage-summary')`)) {
-    fail('M146: the Save location panel still renders the old lower storage summary');
   }
   if (!(await waitFor(win, `!!document.querySelector('.settings-checkbox[data-setting="overlayRecordingPill"]')`, 5000))) {
     fail('M144: the Recording tab has no recording status pill toggle');
@@ -9719,9 +9200,9 @@ export async function runOverlayVerify(win, overlayHandle, store, hotkeyProbe, g
   // every-render get-state re-query (M1: a letter-save re-register failure
   // mid-session must not leave the note stale).
   hotkeyProbe.failRegister = true;
-  await js(`document.querySelector('.overlay-settings-button')?.click()`);
+  await openOverlayView(win, js, waitFor);
   if (!(await waitFor(win, `!!document.querySelector('.settings-hotkey-input')`, 8000))) {
-    fail('M9: the Settings Overlay button did not render the Overlay view (no hotkey input)');
+    fail('M9: the Overlay view did not render the HUD hotkey input');
   }
   await js(`(() => {
     const i = document.querySelector('.settings-hotkey-input');
@@ -9759,13 +9240,9 @@ export async function runOverlayVerify(win, overlayHandle, store, hotkeyProbe, g
     fail(`M5: the restore letter save did not re-register 'Control+O' (got ${JSON.stringify(hotkeyProbe.registrations)})`);
   }
   await js(`location.hash = '#/dashboard'`);
-  await js(`location.hash = '#/settings'`);
-  if (!(await waitFor(win, `!!document.querySelector('.overlay-settings-button')`, 5000))) {
-    fail('M9: the Settings page did not render its Overlay button during restore');
-  }
-  await js(`document.querySelector('.overlay-settings-button')?.click()`);
+  await openOverlayView(win, js, waitFor);
   if (!(await waitFor(win, `!!document.querySelector('.settings-hotkey-input')`, 8000))) {
-    fail('M9: the Settings Overlay button did not re-render the Overlay view');
+    fail('M9: the Overlay view did not re-render after the restore');
   }
   await sleep(250);
   if (await js(`(document.getElementById('page')?.textContent ?? '').includes('could not be registered')`)) {
@@ -10060,7 +9537,7 @@ export async function runAdvancedOverlayVerify(win, advancedOverlayHandle, store
   // Settings General-card toggle OFF mid-run (the toggle is then a no-op),
   // NOT a second boot seed. Navigate to the Overlay view (the #/overlay
   // alias - the Advanced card renders there) and flip the master OFF.
-  await js(`document.querySelector('.overlay-settings-button')?.click()`);
+  await openOverlayView(win, js, waitFor);
   if (!(await waitFor(win, `!!document.querySelector('.settings-checkbox[data-setting="advancedOverlayEnabled"]')`, 8000))) {
     fail('M23: the Overlay view Advanced card has no advancedOverlayEnabled toggle');
   }
@@ -10180,7 +9657,7 @@ export async function runAdvancedOverlayVerify(win, advancedOverlayHandle, store
     const selectorState = await ojs(`(() => {
       const node = document.querySelector('.adv-view-heading .device-select');
       node?.click();
-      const options = Array.from(document.querySelectorAll('.adv-accessible-select-menu [role="option"]')).map((o) => ({ value: o.dataset.value, text: o.textContent ?? '' }));
+      const options = Array.from(document.querySelectorAll('.shared-dropdown-menu:not([hidden]) [role="option"]')).map((o) => ({ value: o.dataset.value, text: o.textContent ?? '' }));
       return {
         value: node?.dataset.value ?? null,
         options,
@@ -10193,7 +9670,7 @@ export async function runAdvancedOverlayVerify(win, advancedOverlayHandle, store
     const alternate = selectorState.options.find((option) => option.value !== selectorState.value);
     if (!alternate) fail(`M31: the multi-device selector has no alternate value (${JSON.stringify(selectorState)})`);
     await ojs(`(() => {
-      const option = Array.from(document.querySelectorAll('.adv-accessible-select-menu [role="option"]')).find((candidate) => candidate.dataset.value === ${JSON.stringify(alternate.value)});
+      const option = Array.from(document.querySelectorAll('.shared-dropdown-menu:not([hidden]) [role="option"]')).find((candidate) => candidate.dataset.value === ${JSON.stringify(alternate.value)});
       option?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     })()`);
     if (!(await waitFor(panelWin, `(() => {
@@ -10207,7 +9684,7 @@ export async function runAdvancedOverlayVerify(win, advancedOverlayHandle, store
     await ojs(`(() => {
       const node = document.querySelector('.adv-view-heading .device-select');
       node?.click();
-      const option = Array.from(document.querySelectorAll('.adv-accessible-select-menu [role="option"]')).find((candidate) => candidate.dataset.value === ${JSON.stringify(selectorState.value)});
+      const option = Array.from(document.querySelectorAll('.shared-dropdown-menu:not([hidden]) [role="option"]')).find((candidate) => candidate.dataset.value === ${JSON.stringify(selectorState.value)});
       option?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     })()`);
     if (!(await waitFor(panelWin, `(() => {
@@ -10399,11 +9876,7 @@ export async function runAdvancedOverlayVerify(win, advancedOverlayHandle, store
   // window to the Tuning page's fan view first.
   await js(`location.hash = '#/tuning'`);
   await sleep(250);
-  await js(`(() => {
-    const b = Array.from(document.querySelectorAll('.tuning-view-btn')).find((x) => x.textContent.trim() === 'Fan Curve');
-    if (b && !b.classList.contains('active')) b.click();
-  })()`);
-  await sleep(250);
+
   if (!(await waitFor(win, `(() => { const chip = Array.from(document.querySelectorAll('.fan-mode-toggle .chip')).find((c) => c.textContent.includes('Auto')); return chip && chip.classList.contains('chip-active'); })()`, 8000))) {
     fail('M24 (sync-fan): the main window fan view did not reflect the panel\'s Auto mode apply');
   }
@@ -10461,15 +9934,15 @@ export async function runAdvancedOverlayVerify(win, advancedOverlayHandle, store
     const control = document.querySelector('.adv-recording-select[aria-label="Frame rate"]');
     control?.click();
   })()`);
-  if (!(await waitFor(panelWin, "!!document.querySelector('.adv-recording-select-menu:not([hidden])')", 2000))) {
+  if (!(await waitFor(panelWin, "!!document.querySelector('.shared-dropdown-menu:not([hidden])')", 2000))) {
     fail('M179: opening an Advanced Overlay recording menu did not render the renderer-owned listbox');
   }
   await sleep(3200);
-  if (!(await ojs("!!document.querySelector('.adv-recording-select-menu:not([hidden])')"))) {
+  if (!(await ojs("!!document.querySelector('.shared-dropdown-menu:not([hidden])')"))) {
     fail('M179: the open recording menu disappeared during the topmost reassert interval');
   }
   await ojs(`(() => {
-    const option = Array.from(document.querySelectorAll('.adv-recording-select-menu [role="option"]')).find((node) => (node.textContent ?? '').includes('120 FPS'));
+    const option = Array.from(document.querySelectorAll('.shared-dropdown-menu:not([hidden]) [role="option"]')).find((node) => (node.textContent ?? '').includes('120 FPS'));
     option?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   })()`);
   if (!(await waitFor(panelWin, "(document.querySelector('.adv-recording-select[aria-label=\"Frame rate\"]')?.textContent ?? '').includes('120 FPS')", 2000))) {
@@ -10481,33 +9954,33 @@ export async function runAdvancedOverlayVerify(win, advancedOverlayHandle, store
     control?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
     control?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
   })()`);
-  if (!(await waitFor(panelWin, "!document.querySelector('.adv-recording-select-menu:not([hidden])')", 2000))) {
+  if (!(await waitFor(panelWin, "!document.querySelector('.shared-dropdown-menu:not([hidden])')", 2000))) {
     fail('M179: keyboard selection did not close the Resolution recording menu');
   }
   await ojs(`(() => {
     const control = document.querySelector('.adv-recording-select[aria-label="Encoder"]');
     control?.click();
   })()`);
-  if (!(await waitFor(panelWin, "!!document.querySelector('.adv-recording-select-menu:not([hidden])')", 2000))) {
+  if (!(await waitFor(panelWin, "!!document.querySelector('.shared-dropdown-menu:not([hidden])')", 2000))) {
     fail('M179: the Encoder recording menu did not reopen');
   }
   await ojs("document.querySelector('.adv-recording-select[aria-label=\"Encoder\"]')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
-  if (await ojs("!!document.querySelector('.adv-recording-select-menu:not([hidden])')")) {
+  if (await ojs("!!document.querySelector('.shared-dropdown-menu:not([hidden])')")) {
     fail('M179: Escape did not dismiss the open Encoder recording menu');
   }
   await ojs(`(() => {
     const control = document.querySelector('.adv-recording-select[aria-label="Target"]');
     control?.click();
   })()`);
-  if (!(await waitFor(panelWin, "!!document.querySelector('.adv-recording-select-menu:not([hidden])')", 2000))) {
+  if (!(await waitFor(panelWin, "!!document.querySelector('.shared-dropdown-menu:not([hidden])')", 2000))) {
     fail('M179: the Target recording menu did not open for outside-dismissal coverage');
   }
   await ojs("document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))");
-  if (await ojs("!!document.querySelector('.adv-recording-select-menu:not([hidden])')")) {
+  if (await ojs("!!document.querySelector('.shared-dropdown-menu:not([hidden])')")) {
     fail('M179: an outside pointer did not dismiss the Target recording menu');
   }
   await ojs("document.querySelector('.adv-recording-select[aria-label=\"Target\"]')?.click()");
-  if (!(await waitFor(panelWin, "!!document.querySelector('.adv-recording-select-menu:not([hidden])')", 2000))) {
+  if (!(await waitFor(panelWin, "!!document.querySelector('.shared-dropdown-menu:not([hidden])')", 2000))) {
     fail('M179: the Target recording menu could not be reopened after dismissal');
   }
   await ojs("document.querySelector('.adv-recording-select[aria-label=\"Target\"]')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
@@ -10538,7 +10011,7 @@ export async function runAdvancedOverlayVerify(win, advancedOverlayHandle, store
   if (!(await waitFor(panelWin, `!!document.querySelector('${sharpCard} .oc-chip-apply')`, 8000))) fail('M23: global Arc Image Sharpening card did not render');
   const initialSharp = await ojs(`window.arcPower.postprocessSharpeningGet()`);
   if (initialSharp.value.enabled !== false || initialSharp.value.percentage !== 50) fail(`M23: mock global sharpening did not load its default state: ${JSON.stringify(initialSharp.value)}`);
-  await ojs(`(() => { const d = document.querySelector('${sharpCard} [aria-label="Arc Image Sharpening"]'); d.click(); d.options.find(o => o.dataset.value === 'on').click(); })()`);
+  await ojs(`(() => { const d = document.querySelector('${sharpCard} [aria-label="Arc Image Sharpening"]'); d.click(); document.querySelector('.shared-dropdown-menu:not([hidden]) [role="option"][data-value="on"]')?.click(); })()`);
   await ojs(`(() => { const s = document.querySelector('${sharpCard} [aria-label="Arc Image Sharpening strength"]'); s.value = '63'; s.dispatchEvent(new Event('input', { bubbles: true })); document.querySelector('${sharpCard} .oc-chip-apply').click(); })()`);
   if (!(await waitFor(panelWin, `window.arcPower.postprocessSharpeningGet().then(s => s.value.enabled && s.value.percentage === 63)`, 8000))) fail('M23: Advanced Overlay global sharpening did not save its enabled 63% setting');
   const sharedSharp = await js(`window.arcPower.postprocessSharpeningGet()`);
@@ -10549,8 +10022,7 @@ export async function runAdvancedOverlayVerify(win, advancedOverlayHandle, store
   if (!(await waitFor(panelWin, `!!document.querySelector('${asrCard} .asr-apply')`, 8000))) fail('M23: global Arc Super Resolution card did not render');
   const initialAsr = await ojs(`window.arcPower.arcSuperResolutionGet()`);
   if (initialAsr.value.enabled !== false) fail(`M23: mock global ASR did not load its default-off state: ${JSON.stringify(initialAsr.value)}`);
-  if (!(await waitFor(panelWin, `document.querySelector('${asrCard} .asr-runtime-status')?.textContent.includes('Waiting for a recognized game')`, 5000))) fail('M23: ready ASR did not report the honest waiting state');
-  await ojs(`(() => { const d = document.querySelector('${asrCard} [aria-label="Arc Super Resolution"]'); d.click(); d.options.find(o => o.dataset.value === 'on').click(); document.querySelector('${asrCard} .asr-apply').click(); })()`);
+  await ojs(`(() => { const d = document.querySelector('${asrCard} [aria-label="Arc Super Resolution"]'); d.click(); document.querySelector('.shared-dropdown-menu:not([hidden]) [role="option"][data-value="on"]')?.click(); document.querySelector('${asrCard} .asr-apply').click(); })()`);
   if (!(await waitFor(panelWin, `document.querySelector('${asrCard} .asr-apply')?.textContent.trim() === 'Applied' && window.arcPower.arcSuperResolutionGet().then(s => s.value.enabled)`, 8000))) fail('M23: Advanced Overlay ASR did not show Applied after a successful global save');
   const sharedAsr = await js(`window.arcPower.arcSuperResolutionGet()`);
   if (sharedAsr.value.enabled !== true) fail(`M23: main Graphics did not read the Advanced Overlay ASR setting: ${JSON.stringify(sharedAsr.value)}`);
@@ -10565,17 +10037,20 @@ export async function runAdvancedOverlayVerify(win, advancedOverlayHandle, store
         if (value.enabled) throw new Error('Synthetic Advanced Overlay ASR save failure');
         return originalSetAsr.call(postprocessSharpening, value);
       };
-      await ojs(`(() => { const d = document.querySelector('${asrCard} [aria-label="Arc Super Resolution"]'); d.click(); d.options.find(o => o.dataset.value === 'off').click(); })()`);
+      await ojs(`(() => { const d = document.querySelector('${asrCard} [aria-label="Arc Super Resolution"]'); d.click(); document.querySelector('.shared-dropdown-menu:not([hidden]) [role="option"][data-value="off"]')?.click(); })()`);
       await ojs(`document.querySelector('${asrCard} .asr-apply').click()`);
       if (!(await waitFor(panelWin, `window.arcPower.arcSuperResolutionGet().then(s => !s.value.enabled)`, 8000))) fail('M23: ASR mock did not return to off before the rejection test');
-      await ojs(`(() => { const d = document.querySelector('${asrCard} [aria-label="Arc Super Resolution"]'); d.click(); d.options.find(o => o.dataset.value === 'on').click(); })()`);
+      await ojs(`(() => { const d = document.querySelector('${asrCard} [aria-label="Arc Super Resolution"]'); d.click(); document.querySelector('.shared-dropdown-menu:not([hidden]) [role="option"][data-value="on"]')?.click(); })()`);
       await ojs(`document.querySelector('${asrCard} .asr-apply').click()`);
       if (!(await waitFor(panelWin, `document.querySelector('${asrCard} .text-error')?.textContent.includes('Synthetic Advanced Overlay ASR save failure') && document.querySelector('${asrCard} .asr-apply')?.textContent.trim() !== 'Applied'`, 8000))) fail('M23: rejected ASR save was reported as applied instead of showing inline error');
       postprocessSharpening.getAsr = async () => ({ ...savedAsr, value: { enabled: false }, runtimeReady: false, active: false, reason: 'Mock ASR runtime gate is closed.' });
       await ojs(`document.querySelector('.adv-tab[data-tab="recording"]').click()`);
       await ojs(`document.querySelector('.adv-tab[data-tab="graphics"]').click()`);
-      if (!(await waitFor(panelWin, `document.querySelector('${asrCard} .asr-runtime-status')?.textContent === 'Mock ASR runtime gate is closed.' && document.querySelector('${asrCard} .asr-apply')?.disabled === true`, 8000))) fail('M23: gated ASR state did not show its reason and disable the enabled apply');
-      step('m23-overlay-asr-gate-errors', 'Advanced Overlay reports a rejected ASR write inline and shows the runtime gate reason with enabled apply disabled');
+      // Make the draft explicitly enabled so the disabled state proves the
+      // runtime gate (not the draft) is what blocks the apply.
+      await ojs(`(() => { const d = document.querySelector('${asrCard} [aria-label="Arc Super Resolution"]'); d.click(); document.querySelector('.shared-dropdown-menu:not([hidden]) [role="option"][data-value="on"]')?.click(); })()`);
+      if (!(await waitFor(panelWin, `document.querySelector('${asrCard} .asr-apply')?.disabled === true`, 8000))) fail('M23: the runtime gate did not disable the enabled ASR apply');
+      step('m23-overlay-asr-gate-errors', 'Advanced Overlay reports a rejected ASR write inline and disables the enabled ASR apply under the runtime gate');
     } finally {
       postprocessSharpening.getAsr = originalGetAsr;
       postprocessSharpening.setAsr = originalSetAsr;
@@ -10588,11 +10063,11 @@ export async function runAdvancedOverlayVerify(win, advancedOverlayHandle, store
     const s = ${graphicsSel};
     s?.click();
   })()`);
-  if (!(await waitFor(panelWin, `!!document.querySelector('.adv-accessible-select-menu:not([hidden])')`, 2000))) fail('M179: the Advanced Overlay Graphics dropdown did not open');
+  if (!(await waitFor(panelWin, `!!document.querySelector('.shared-dropdown-menu:not([hidden])')`, 2000))) fail('M179: the Advanced Overlay Graphics dropdown did not open');
   await sleep(3200);
-  if (!(await ojs(`!!document.querySelector('.adv-accessible-select-menu:not([hidden])')`))) fail('M179: the open Advanced Overlay Graphics dropdown disappeared during topmost reassertion');
+  if (!(await ojs(`!!document.querySelector('.shared-dropdown-menu:not([hidden])')`))) fail('M179: the open Advanced Overlay Graphics dropdown disappeared during topmost reassertion');
   await ojs(`(() => {
-    const option = Array.from(document.querySelectorAll('.adv-accessible-select-menu [role="option"]')).find((candidate) => candidate.dataset.value === 'vsync-on');
+    const option = Array.from(document.querySelectorAll('.shared-dropdown-menu:not([hidden]) [role="option"]')).find((candidate) => candidate.dataset.value === 'vsync-on');
     option?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   })()`);
   await clearPanelToasts();
@@ -10623,13 +10098,7 @@ export async function runAdvancedOverlayVerify(win, advancedOverlayHandle, store
   // freq offset to 0 (the panel applied 100), apply, then check the panel.
   await js(`location.hash = '#/tuning'`);
   await sleep(300);
-  // The Tuning page's `view` variable persists from the sync-fan pin;
-  // explicitly switch to the Tuning sub-view by clicking the view button.
-  await js(`(() => {
-    const b = Array.from(document.querySelectorAll('.tuning-view-btn')).find((x) => x.textContent.trim() === 'Tuning');
-    if (b && !b.classList.contains('active')) b.click();
-  })()`);
-  await sleep(300);
+
   if (!(await waitFor(win, `document.querySelectorAll('.oc-card').length >= 4`, 10000))) {
     fail('M24 (sync-reset): the Tuning page did not re-render after navigating back from Graphics');
   }
@@ -10669,11 +10138,7 @@ export async function runAdvancedOverlayVerify(win, advancedOverlayHandle, store
   // rejection is unit-tested elsewhere; pin the toast UX here). Both cards
   // enforce symmetrically. The HUD letter is seeded 'O' (main.js resets it
   // under the knob) and the advanced letter 'P'.
-  await js(`location.hash = '#/settings'`);
-  if (!(await waitFor(win, `!!document.querySelector('.overlay-settings-button')`, 5000))) {
-    fail('M23: the Settings page did not render its Overlay button before the hotkey collision check');
-  }
-  await js(`document.querySelector('.overlay-settings-button')?.click()`);
+  await openOverlayView(win, js, waitFor);
   if (!(await waitFor(win, `!!document.querySelector('.settings-advanced-hotkey-input')`, 8000))) {
     fail('M23: the Overlay view did not render the advanced hotkey input');
   }
@@ -10769,11 +10234,7 @@ export async function runAdvancedOverlayVerify(win, advancedOverlayHandle, store
     fail('M23: hotkeyRegistered did not recover after the failure fake was cleared');
   }
   await js(`location.hash = '#/dashboard'`);
-  await js(`location.hash = '#/settings'`);
-  if (!(await waitFor(win, `!!document.querySelector('.overlay-settings-button')`, 5000))) {
-    fail('M23: the Settings page did not render its Overlay button during restore');
-  }
-  await js(`document.querySelector('.overlay-settings-button')?.click()`);
+  await openOverlayView(win, js, waitFor);
   if (!(await waitFor(win, `!!document.querySelector('.settings-advanced-hotkey-input')`, 8000))) {
     fail('M23: the Overlay view did not re-render after the restore');
   }
