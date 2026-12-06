@@ -24,8 +24,31 @@
   --warn: #fbbf24;
   --error: #f87171;
   --danger: #ef4444;
-  --radius: 10px;
-  --radius-sm: 6px;
+  /* Concentric corner geometry: one base radius, every inner radius derived
+     from the parent radius minus the real padding + border inset. The 6px
+     floor keeps compact controls deliberately soft instead of hard-edged;
+     capsules opt in via --radius-pill and paint at height/2. See the
+     "Concentric radius" block at the end of this file. */
+  --radius-min: 6px;
+  --radius-card: 10px;
+  --radius-inset-card: 16px;
+  --radius-inset-row: 8px;
+  --radius-inset-chip: 4px;
+  --radius-menu-gap: 4px;
+  --radius-row: max(var(--radius-min), calc(var(--radius-card) - var(--radius-inset-card)));
+  --radius-control: max(var(--radius-min), calc(var(--radius-row) - var(--radius-inset-row)));
+  /* Rectangular chip/panel inset (capsules do NOT use this - they use --radius-pill). */
+  --radius-chip: max(var(--radius-min), calc(var(--radius-control) - var(--radius-inset-chip)));
+  --radius-menu: max(var(--radius-min), calc(var(--radius-control) - var(--radius-menu-gap)));
+  --radius-menu-option: max(var(--radius-min), calc(var(--radius-menu) - var(--radius-inset-chip)));
+  --radius-popover: max(var(--radius-min), calc(var(--radius-row) - var(--radius-inset-chip)));
+  /* Capsule helper: 999px clamps to height/2 at paint time, so pills are true
+     semicircular-ended capsules at every height and density. */
+  --radius-pill: 999px;
+  /* Back-compat aliases: every existing var(--radius) call site now reads the
+     canonical scale instead of a hand-picked number. */
+  --radius: var(--radius-card);
+  --radius-sm: var(--radius-control);
   --shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
   /* Windows-first UI typography: Segoe UI Variable has cleaner large
      counters and smoother weight interpolation than the generic system-ui
@@ -539,7 +562,7 @@ html { font-size: 14px; }
 .driver-library-release-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; flex: 0 0 auto; }
 .driver-library-rollback-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-inset); }
 .driver-library-rollback-hint { color: var(--text-muted); font-size: 12px; }
-.driver-library-rollback-select { min-height: 30px; padding: 4px 8px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--control-bg); color: var(--text); font: 500 13px var(--font); }
+.driver-library-rollback-row > .driver-library-rollback-select { flex: 0 0 auto; max-width: 100%; height: 28px; min-height: 28px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--control-bg); color: var(--text); font: 500 13px var(--font); }
 .driver-library-rollback-error { flex: 1 1 100%; margin: 0; font-size: 13px; }
 .driver-library-delete-download { white-space: nowrap; }
 .driver-library-delete-error { margin: 10px 0 0; font-size: 13px; }
@@ -2485,12 +2508,17 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .stability-lab-panel { margin-bottom: 10px; padding: 11px; }
 .stability-lab-controls { display: grid; grid-template-columns: minmax(120px, 1.5fr) repeat(2, minmax(85px, .7fr)) auto; gap: 8px; align-items: end; }
 .stability-lab-controls label { display: grid; gap: 4px; color: var(--text-muted); font-size: 11px; }
-.stability-lab-controls input, .stability-lab-controls select { min-width: 0; height: 31px; padding: 5px 7px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); color: var(--text); background: var(--control-bg); font: 600 12px var(--mono); }
+.stability-lab-controls input, .stability-lab-controls .stability-lab-device { min-width: 0; height: 28px; min-height: 28px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); color: var(--text); background: var(--control-bg); }
+.stability-lab-controls input { font: 600 12px var(--mono); }
+.stability-lab-controls .stability-lab-device { width: 100%; font-size: 13px; }
 .stability-lab-actions { display: flex; gap: 6px; }
 .stability-lab-actions .btn { white-space: nowrap; }
 .stability-lab-panel [data-stability-status][data-outcome="passed"] { color: var(--success); }
 .stability-lab-panel [data-stability-status][data-outcome="warning"], .stability-lab-panel [data-stability-status][data-outcome="no-workload"] { color: var(--warn); }
-@media (max-width: 760px) { .stability-lab-controls { grid-template-columns: 1fr 1fr; } .stability-lab-actions { grid-column: 1 / -1; } }
+/* The four-control row plus its action buttons no longer fit once the
+   monitoring rail narrows the panel (1000/900 clipped Cancel); wrap the
+   actions beneath the fields before that point. */
+@media (max-width: 1100px) { .stability-lab-controls { grid-template-columns: 1fr 1fr; } .stability-lab-actions { grid-column: 1 / -1; } }
 
 .stress-dialog {
   position: fixed;
@@ -2557,8 +2585,7 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .sd-foot-actions { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; }
 .sd-field { display: inline-flex; align-items: center; gap: 8px; }
 .sd-field-label { color: var(--text-muted); font-size: 12px; }
-.sd-select { height: 31px; min-width: 82px; padding: 5px 7px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--control-bg); color: var(--text); font: 600 12px var(--mono); }
-.sd-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.sd-select { height: 28px; min-height: 28px; min-width: 82px; padding: 0 8px; font-size: 13px; }
 .sd-status-time[hidden], .sd-foot-text[hidden], .sd-field[hidden], .sd-cap[hidden] { display: none; }
 @media (max-width: 640px) {
   .sd-row-split { grid-template-columns: minmax(0, 1fr); }
@@ -5072,8 +5099,6 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 /* Arc Power refreshed UI flow: consistent page headers, working surfaces,
    and a clear separation between controls and their supporting information. */
 :root {
-  --radius: 6px;
-  --radius-sm: 4px;
   --shadow: none;
 }
 
@@ -6687,7 +6712,7 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .recording-editor-ascent .recording-editor-gif-options { margin-top: 12px; padding-top: 12px; }
 .recording-editor-preset-field,
 .recording-editor-advanced-controls label { display: flex; flex-direction: column; gap: 5px; color: var(--text-muted); font: 600 13px var(--font); }
-.recording-editor-preset { min-width: 240px; min-height: 36px; padding: 6px 30px 6px 9px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--control-bg); color: var(--text); font: 500 13px var(--font); }
+.recording-editor-preset { min-width: 240px; height: 28px; min-height: 28px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--control-bg); color: var(--text); font: 500 13px var(--font); }
 .recording-editor-advanced-options { align-self: center; color: var(--text-muted); font-size: 13px; }
 .recording-editor-advanced-options summary { padding: 8px 4px; cursor: pointer; }
 .recording-editor-advanced-controls { display: flex; flex-wrap: wrap; gap: 10px; padding: 8px 0; }
@@ -7971,3 +7996,192 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
   .shortcuts-key .recording-hotkey { padding: 0 4px; }
   .shortcuts-row .overlay-hotkey-none { width: 36px; }
 }
+
+/* The Overlay Monitors and Visuals corner use the shared dropdown, not a
+   native <select>. Size the monitor column like the compact editor controls
+   and give both rows one width so their right edges line up. The Shortcuts
+   Edge keeps the card's 32px control height (its key badges and None buttons
+   are 32px), with the same 13px label text. */
+.overlay-settings-root .settings-row > .shared-dropdown.settings-position-select {
+  flex: 0 0 auto;
+  width: 220px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 8px;
+  font-size: 13px;
+  margin-left: auto;
+}
+.shortcuts-edge .shared-dropdown { font-size: 13px; }
+@media (max-width: 760px) {
+  .overlay-settings-root .settings-row > .shared-dropdown.settings-position-select { width: 190px; }
+}
+
+/* The Visuals Layout row has three controls: size slider, size value and
+   position dropdown. A flex row let the fixed 150px dropdown overflow the
+   editor card at 1280/1000/900. Use explicit tracks and let the dropdown
+   shrink to a 90px floor; the slider absorbs the remaining width. */
+.visual-layout-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(90px, 150px);
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.visual-layout-row .visual-slider {
+  width: 100%;
+  min-width: 70px;
+}
+.visual-layout-row .visual-position {
+  width: 100%;
+  min-width: 0;
+}
+/* -------------------------------------------------------------------------
+   Concentric radius application. The scale is defined once in :root above;
+   these rules only map surfaces onto it. Rectangular surfaces derive from
+   their parent radius minus the real padding+border inset, with a 6px floor.
+   Capsules are
+   opt-in and paint at 999px (= height/2): metric chips, status pills, key
+   badges, toggles and segmented-control containers are capsules by intent.
+   A text segment inside a capsule track is inset uniformly, so its
+   concentric radius is its own half-height:
+     r_child = 999px -> min(w/2, h/2) = H_child/2 = H_capsule/2 - inset.
+   Icon-only segments are rectangular children instead:
+     r_child = max(6px, min(--radius-control, H_capsule/2 - inset)) = 6px.
+   Neither expression subtracts from the parent's 999px, so no absurd value. */
+#app :is(
+  .card,
+  .settings-card,
+  .arc-page-hero,
+  .arc-surface-card,
+  .arc-page-toolbar,
+  .arc-sleep-hero,
+  .postprocess-feature-panel,
+  .game-catalog-card,
+  .game-profile-hero,
+  .tweak-card,
+  .graphics-card
+) { border-radius: var(--radius-card); }
+
+#app :is(
+  .overlay-section-card,
+  .overlay-layout-row,
+  .overlay-preview,
+  .overlay-renderer-option,
+  .overlay-stat-group,
+  .driver-library-release,
+  .profile-setting-row,
+  .recording-panel,
+  .recording-profile-strip,
+  .recording-pill-setting,
+  .recording-cursor-setting,
+  .recording-replay-toggle-card,
+  .recording-editor-drawer,
+  .recording-quickstart,
+  .recording-audio-section,
+  .recording-tabs,
+  .display-control,
+  .telemetry-metric,
+  .telemetry-tracking-list,
+  .settings-row
+) { border-radius: var(--radius-row); }
+
+#app :is(
+  .btn,
+  .shared-dropdown,
+  .overlay-stepper,
+  .overlay-layout-name,
+  .overlay-row-label-input,
+  .overlay-metric-picker,
+  .overlay-add-section,
+  .overlay-hotkey-none,
+  .settings-search,
+  .settings-position-select,
+  .recording-input,
+  .recording-select,
+  .recording-number,
+  .recording-search,
+  .profile-filter,
+  .profile-setting-control,
+  .profile-setting-number,
+  .display-number-input,
+  .sd-select,
+  .driver-library-search,
+  .driver-library-rollback-select,
+  .driver-library-launch,
+  .sidebar-link,
+  .visual-gpu-toggle,
+  .recording-tab
+) { border-radius: var(--radius-control); }
+
+#app :is(
+  .overlay-preview-panel
+) { border-radius: var(--radius-control); }
+#app :is(
+  .overlay-preview-chart,
+  .overlay-preview-chart-plot
+) { border-radius: var(--radius-chip); }
+#app :is(.overlay-preview-guide) { border-radius: var(--radius-popover); }
+#app :is(.overlay-row-label-editor) { border-radius: var(--radius-popover); }
+#app :is(.overlay-section-label-button:focus-visible) { border-radius: var(--radius-control); }
+
+/* Menus are portalled to <body>, so they cannot use the #app prefix. */
+.shared-dropdown-menu { border-radius: var(--radius-menu); }
+.shared-dropdown-menu .shared-dropdown-option { border-radius: var(--radius-menu-option); }
+#app :is(.recording-editor-audio-menu, .recording-player-speed-popover, .tuning-result-tooltip) {
+  border-radius: var(--radius-popover);
+}
+
+/* Toasts and dialogs are portalled to <body> too. */
+.toast { border-radius: var(--radius-card); }
+.modal { border-radius: var(--radius-card); }
+.toast-action,
+.modal .btn { border-radius: var(--radius-control); }
+
+/* Capsules by intent: true semicircular ends (999px clamps to height/2). */
+#app :is(
+  .chip,
+  .overlay-row-chip,
+  .overlay-value-badge,
+  .overlay-preview-badge,
+  .tweak-meta-badge,
+  .rebar-pill,
+  .badge,
+  .featureset-select,
+  .device-select,
+  .telemetry-panel-badge,
+  .telemetry-live-badge,
+  .telemetry-tracking-live,
+  .telemetry-tracking-count,
+  .telemetry-tracking-toggle,
+  .recording-settings-state,
+  .recording-clip-kind,
+  .arc-sleep-cap-device,
+  .arc-sleep-toggle,
+  .arc-sleep-base-toggle,
+  .oc-mode-toggle,
+  .overlay-segmented,
+  .overlay-align-segmented
+) { border-radius: var(--radius-pill); }
+
+/* Key badges are pills; the None buttons stay rectangular controls. */
+#app :is(.recording-hotkey, .settings-hotkey-input) { border-radius: var(--radius-pill); }
+#app :is(.recording-hotkey-none, .overlay-hotkey-none) { border-radius: var(--radius-control); }
+
+/* Children inside a capsule track: because the child is inset uniformly,
+   H_child/2 = H_capsule/2 - inset, so the concentric value is the child's
+   own half-height. 999px clamps to exactly that; we never subtract from the
+   parent's 999px, so the derivation cannot produce an absurd number. */
+#app :is(.oc-mode-btn, .overlay-segmented .oc-mode-btn, .overlay-align-segmented .oc-mode-btn) {
+  border-radius: var(--radius-pill);
+}
+/* Icon-only alignment segments are rectangular children, not pills:
+   r_child = max(6px, min(--radius-control, capsule height/2 - inset)) = 6px. */
+#app :is(.overlay-align-segmented .oc-mode-btn) { border-radius: var(--radius-control); }
+/* Arc Sleep and display action surfaces use the same rectangular ladder. */
+#app :is(.arc-sleep-cap-control, .display-general-actions, .recording-audio-summary) {
+  border-radius: var(--radius-row);
+}
+#app :is(.arc-sleep-cap-enable, .arc-sleep-number, .arc-sleep-base-cap .graphics-fps-value) {
+  border-radius: var(--radius-control);
+}
+

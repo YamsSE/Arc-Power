@@ -29,8 +29,22 @@
   --warn: #fbbf24;
   --error: #f87171;
   --danger: #ef4444;
-  --radius: 10px;
-  --radius-sm: 6px;
+  /* Mirror of the main-window concentric radius scale (styles.css :root). */
+  --radius-min: 6px;
+  --radius-card: 10px;
+  --radius-inset-card: 16px;
+  --radius-inset-row: 8px;
+  --radius-inset-chip: 4px;
+  --radius-menu-gap: 4px;
+  --radius-row: max(var(--radius-min), calc(var(--radius-card) - var(--radius-inset-card)));
+  --radius-control: max(var(--radius-min), calc(var(--radius-row) - var(--radius-inset-row)));
+  --radius-chip: max(var(--radius-min), calc(var(--radius-control) - var(--radius-inset-chip)));
+  --radius-menu: max(var(--radius-min), calc(var(--radius-control) - var(--radius-menu-gap)));
+  --radius-menu-option: max(var(--radius-min), calc(var(--radius-menu) - var(--radius-inset-chip)));
+  --radius-popover: max(var(--radius-min), calc(var(--radius-row) - var(--radius-inset-chip)));
+  --radius-pill: 999px;
+  --radius: var(--radius-card);
+  --radius-sm: var(--radius-control);
   --shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
   --font: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-display: "Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
@@ -1354,3 +1368,26 @@ select:focus-visible {
   .shared-dropdown-menu,
   .toast { animation: none; }
 }
+/* Concentric radius application (mirrors the main window): cards 10px,
+   nested rows/controls/menus derived from the shared insets; pills stay
+   true 999px capsules. A text segment inside the capsule track is inset
+   uniformly, so its concentric radius is its own half-height (999px clamp).
+   The tab strip (.adv-tab) keeps its underline treatment. */
+.card { border-radius: var(--radius-card); }
+.adv-recording-capture-panel { border-radius: var(--radius-row); }
+.adv-readout-cell,
+.adv-close,
+.adv-recording-select,
+.adv-recording-number,
+.btn,
+.shared-dropdown { border-radius: var(--radius-control); }
+/* A segment inside the capsule track is inset uniformly, so its concentric
+   radius is its own half-height (999px clamps to it). */
+.adv-oc-mode-btn:not(.adv-tab) { border-radius: var(--radius-pill); }
+.adv-recording-select-menu,
+.shared-dropdown-menu { border-radius: var(--radius-menu); }
+.adv-recording-select-option,
+.shared-dropdown-menu .shared-dropdown-option { border-radius: var(--radius-menu-option); }
+.chip,
+.device-select,
+.adv-oc-mode-toggle { border-radius: var(--radius-pill); }
