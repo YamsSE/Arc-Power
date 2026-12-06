@@ -26,7 +26,7 @@ import { isValidTheme, reconcileThemeSave, THEMES, type Theme } from '../pure/th
 import { applyUiPreferences, readUiPreferences, UI_SCALES, uiScaleLabel, writeUiPreferences } from '../pure/ui-preferences.ts';
 import { HIDEABLE_TABS, HIDDEN_TABS_EVENT, readHiddenTabs, writeHiddenTabs } from '../pure/hidden-tabs.ts';
 import type { StartupGetState } from '../types.ts';
-import { launchPreferenceCheckbox, launchPreferenceState, saveLaunchPreference } from '../pure/startup-preferences.ts';
+import { launchPreferenceCheckbox, launchPreferenceState, saveLaunchPreference, startupBlocked, startupWarningText } from '../pure/startup-preferences.ts';
 import { pageVisitIsAlive } from '../pure/page-visit.ts';
 
 function showMaintenanceConfirm(title: string, message: string): Promise<boolean> {
@@ -178,8 +178,12 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
   const render = (): void => {
     if (!alive() || !root.isConnected) return;
     const launch = launchPreferenceState(persisted.startWithWindows, bootState, persisted.ocOnBoot);
+    // A disposable running location (temp, build folder, removable or network
+    // drive) can never hold a startup registration, so the box is disabled
+    // instead of silently doing nothing.
+    const launchBlocked = startupBlocked(bootState);
     const startupCheckbox = launchPreferenceCheckbox(launch.checked, startupIntentKnown, startupCheckPending,
-      (checked) => void onStartWithWindowsToggle(checked));
+      (checked) => void onStartWithWindowsToggle(checked), launchBlocked);
 
     const startWithCard = el('section', { class: 'card settings-card settings-startup-card arc-surface-card' }, [
       el('h2', { class: 'card-title', text: 'Start with Windows' }),
@@ -189,11 +193,13 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
           el('span', { text: 'Launch Arc Power when Windows starts' }),
         ]),
       ]),
-      el('p', { class: 'card-note', text: 'This preference is independent of profile boot apply. Either can keep the shared Windows startup registration active.' }),
+      el('p', { class: 'card-note', text: 'Start with Windows only launches Arc Power. Start at boot (Profiles) is a separate setting that applies the active profile once Arc Power starts; either can keep the shared Windows startup registration active.' }),
       el('p', { class: 'card-note settings-state', role: 'status', text: !startupIntentKnown
         ? 'Could not read the saved launch preference. Retry to check it.'
         : startupCheckPending ? 'Checking the saved preference and startup registration…'
         : launch.status === 'unknown' ? 'The saved preference is shown, but Windows startup registration could not be verified.'
+        : launch.status === 'blocked' && bootState?.warning ? startupWarningText(bootState.warning)
+        : launch.status === 'stale' && bootState?.warning ? startupWarningText(bootState.warning)
         : launch.status === 'unverified' ? 'Launch is saved as enabled, but the Windows startup registration is not verified. Retry to repair it.'
         : launch.status === 'profile-unverified' ? 'Profile boot apply is enabled, but its startup registration or active profile could not be verified. Check Profiles.'
         : launch.status === 'launch' ? 'Launch is enabled and its Windows startup registration is verified.'
@@ -384,23 +390,23 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     ]);
 
     type HotkeyRow = {
-      key: string; label: string; description: string; off: string | null;
+      key: string; label: string; short: string; description: string; off: string | null;
       modifier: boolean; save: (value: string) => Promise<unknown>;
     };
     const hotkeyRows: HotkeyRow[] = [
-      { key: 'overlay', label: 'HUD overlay', description: 'Toggle the in-game HUD from any window.', off: 'None', modifier: true,
+      { key: 'overlay', label: 'HUD overlay', short: 'HUD', description: 'Toggle the in-game HUD from any window.', off: 'None', modifier: true,
         save: (value) => api.profilesSettingsSave({ overlayHotkeyLetter: value }) },
-      { key: 'advanced', label: 'Advanced overlay', description: 'Open the advanced tuning panel from any window.', off: 'None', modifier: true,
+      { key: 'advanced', label: 'Advanced overlay', short: 'Advanced', description: 'Open the advanced tuning panel from any window.', off: 'None', modifier: true,
         save: (value) => api.profilesSettingsSave({ advancedOverlayHotkeyLetter: value }) },
-      { key: 'scale', label: 'Post-process scale', description: 'Start or stop selected-window scaling from any window.', off: 'None', modifier: true,
+      { key: 'scale', label: 'Post-process scale', short: 'Scaling', description: 'Start or stop selected-window scaling from any window.', off: 'None', modifier: true,
         save: (value) => api.postprocessSharpeningHotkeySet(value).then(() => undefined) },
-      { key: 'toggle', label: 'Start / stop recording', description: 'Begin or finish video capture. Instant Replay continues independently.', off: '', modifier: false,
+      { key: 'toggle', label: 'Start / stop recording', short: 'Record', description: 'Begin or finish video capture. Instant Replay continues independently.', off: '', modifier: false,
         save: (value) => api.recordingSettingsSave({ hotkeys: { toggle: value } }) },
-      { key: 'saveClip', label: 'Save Instant Replay', description: 'Export the configured Instant Replay window.', off: '', modifier: false,
+      { key: 'saveClip', label: 'Save Instant Replay', short: 'Replay', description: 'Export the configured Instant Replay window.', off: '', modifier: false,
         save: (value) => api.recordingSettingsSave({ hotkeys: { saveClip: value } }) },
-      { key: 'screenshot', label: 'Screenshot', description: 'Save the selected display or window as a PNG.', off: '', modifier: false,
+      { key: 'screenshot', label: 'Screenshot', short: 'Capture', description: 'Save the selected display or window as a PNG.', off: '', modifier: false,
         save: (value) => api.recordingSettingsSave({ hotkeys: { screenshot: value } }) },
-      { key: 'marker', label: 'Add marker', description: 'Mark a moment in the current recording.', off: '', modifier: false,
+      { key: 'marker', label: 'Add marker', short: 'Marker', description: 'Mark a moment in the current recording.', off: '', modifier: false,
         save: (value) => api.recordingSettingsSave({ hotkeys: { marker: value } }) },
     ];
     // Overlay chords are persisted in shorthand ('o', 'p'); the UI must show
@@ -418,9 +424,9 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
           await commitHotkey(row, next);
         }),
       });
-      return el('div', { class: 'recording-hotkey-row' }, [
+      return el('div', { class: 'recording-hotkey-row', title: row.description }, [
         el('div', { class: 'recording-hotkey-copy' }, [
-          el('strong', { text: row.label }), el('span', { text: row.description }),
+          el('strong', { text: row.short }), el('span', { text: row.description }),
         ]),
         el('div', { class: 'recording-hotkey-status' }, [
           picker,
@@ -444,7 +450,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         toast('error', `${row.label} hotkey could not be changed`, err instanceof Error ? err.message : String(err));
       }
     };
-    const hotkeysCard = el('section', { class: 'recording-panel settings-hotkeys-card arc-surface-card' }, [
+    const hotkeysCard = el('section', { class: 'recording-panel settings-hotkeys-card settings-shortcut-card arc-surface-card' }, [
       el('div', { class: 'recording-panel-heading recording-panel-heading-compact' }, [
         el('div', {}, [el('span', { class: 'recording-eyebrow', text: 'SHORTCUTS' }), el('h2', { class: 'recording-panel-title', text: 'Hotkeys' })]),
         el('span', { class: 'recording-panel-badge', text: 'Global' }),
