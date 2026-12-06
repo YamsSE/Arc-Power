@@ -6,6 +6,7 @@ const LAYOUT_SCHEMA_VERSION = 1;
 const LAYOUT_VERSION = 2;
 const MAX_ROWS = 12;
 const MAX_ROW_STATS = 32;
+const MAX_ROW_LABEL = 24;
 const POSITIONS = new Set(['top-left', 'top-right', 'bottom-left', 'bottom-right']);
 const ADVANCED_POSITIONS = new Set(['left', 'right']);
 const ROW_ALIGNS = new Set(['left', 'center', 'right']);
@@ -15,10 +16,12 @@ const ROW_STAT_IDS = new Set([
   'gpu-mem-clock', 'gpu-vram', 'gpu-vram-temp',
   'fps', 'fps-avg', 'fps-01pct-low', 'fps-1pct-low', 'fps-99pct', 'api', 'frametime',
 ]);
-// The historical six-line HUD order. A v1 flat `stats` list migrates to these
-// rows, so today's overlay keeps rendering exactly as before.
+// The historical HUD order. A v1 flat `stats` list migrates to these rows,
+// so today's overlay keeps rendering exactly as before. Frametime is its own
+// row directly after FPS (where the chart rendered previously).
 const ROW_CATEGORIES = [
-  ['fps', ['fps', 'fps-avg', 'fps-01pct-low', 'fps-1pct-low', 'fps-99pct', 'frametime']],
+  ['fps', ['fps', 'fps-avg', 'fps-01pct-low', 'fps-1pct-low', 'fps-99pct']],
+  ['frametime', ['frametime']],
   ['cpu', ['cpu-util', 'cpu-clock', 'cpu-temp', 'cpu-power']],
   ['ram', ['memory-util']],
   ['gpu', ['gpu-util', 'gpu-clock', 'gpu-voltage', 'gpu-temp', 'gpu-power', 'gpu-fan']],
@@ -67,9 +70,20 @@ function rowStats(value, seen) {
   return stats;
 }
 
+function rowLabel(value) {
+  if (typeof value !== 'string') return null;
+  const cleaned = value
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, ' ')
+    .replace(/[<>{}]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+  return Array.from(cleaned).slice(0, MAX_ROW_LABEL).join('');
+}
+
 function normalizeRow(raw, index, used, seen) {
   const offset = isPlainObject(raw.offset) ? raw.offset : null;
-  return {
+  const row = {
     id: rowId(raw.id, index, used),
     stats: rowStats(raw.stats, seen),
     align: ROW_ALIGNS.has(raw.align) ? raw.align : 'left',
@@ -79,6 +93,9 @@ function normalizeRow(raw, index, used, seen) {
       y: offset ? clamp(offset.y, -2048, 2048) : 0,
     },
   };
+  const label = rowLabel(raw.label);
+  if (label !== null) row.label = label;
+  return row;
 }
 
 function migrateRows(source) {
@@ -108,7 +125,29 @@ function normalizeRows(raw, fallback) {
   // layout: migrate the flat stats instead. An explicit empty array stays
   // empty (it is a deliberate "no rows" document).
   if (rows.length === 0 && raw.rows.length > 0) return migrateRows(raw.stats ?? fallback.stats);
-  return rows;
+  return splitFrametime(rows);
+}
+
+// Frametime used to live inside the FPS row. Split it into its own last row
+// so the chart can be reordered/removed like any other section.
+function splitFrametime(rows) {
+  if (!rows.some((row) => row.stats.includes('frametime') && row.stats.length > 1)) return rows;
+  const cleaned = [];
+  let insertAt = -1;
+  for (const row of rows) {
+    if (row.stats.includes('frametime') && insertAt < 0) insertAt = cleaned.length;
+    const stats = row.stats.filter((stat) => stat !== 'frametime');
+    if (stats.length > 0) cleaned.push({ ...row, stats });
+  }
+  if (insertAt < 0) insertAt = cleaned.length;
+  let id = 'frametime';
+  let suffix = 2;
+  while (cleaned.some((row) => row.id === id)) {
+    id = 'frametime-' + suffix;
+    suffix += 1;
+  }
+  cleaned.splice(insertAt, 0, { id, stats: ['frametime'], align: 'left', gap: 0, offset: { x: 0, y: 0 } });
+  return cleaned;
 }
 
 function mirrorStats(rows) {

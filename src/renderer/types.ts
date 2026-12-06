@@ -438,6 +438,19 @@ export interface RegistryApplyStepResult {
   status: 'done' | 'failed' | 'not-run' | 'unknown';
   /** Human description of the command ("MPOHack=1 written to HKLM\..."). */
   label: string;
+  /** Present only on a failed step: the raw command failure (stderr / Win32
+   *  text, e.g. "access denied (0x5): ...") plus the exact target. */
+  error?: string;
+}
+
+/** What this host can honestly promise about applying a catalog action. */
+export interface RegistryApplyCapability {
+  /** False = this build cannot apply at all (no native registry helper). */
+  available: boolean;
+  /** The process runs as administrator (otherwise the helper asks once). */
+  elevated: boolean;
+  /** Why - shown on the card and disabled with the apply buttons. */
+  reason: string;
 }
 
 /** The registry-apply IPC envelope. */
@@ -477,6 +490,9 @@ export interface RegistryEntryState {
 export interface RegistryCatalogResponse {
   entries: RegistryEntry[];
   states: RegistryEntryState[];
+  /** Native hosts report whether an apply can succeed here; absent = unknown
+   *  (the compatibility host), where the buttons keep working as before. */
+  apply?: RegistryApplyCapability;
 }
 
 /**
@@ -491,6 +507,12 @@ export interface StartupGetState {
   applyOnBoot: boolean;
   /** Packaged Windows builds report the verified elevated task path. */
   registration?: 'task' | 'run';
+  /**
+   * Present when the saved startup entry will not survive. A disposable running
+   * location (temp, build folder, removable or network drive) blocks the toggle;
+   * `missing-target` only hints, because launch-time reconcile repairs it.
+   */
+  warning?: 'temp' | 'build-folder' | 'removable-drive' | 'network-drive' | 'missing-target';
 }
 
 /** Independent RTSS per-user startup registration state. */
@@ -799,7 +821,7 @@ export interface AutoOcGate {
   reason: string;
   /** The staged sweep scope: power limit + scalar voltage + core offset + VF curve. */
   scope: 'staged-pl-voltage-core+vf-curve';
-  /** Preview-only package: the card and no-write preview are visible. */
+  /** Mock host: the dialog runs a labelled, write-free preview. */
   preview: boolean;
 }
 export interface OverlayLayoutRow {
@@ -1353,8 +1375,16 @@ export interface GameAssociation {
   updatedAt: string;
 }
 
+/** A stored association that points at a non-game binary and needs the user's attention. */
+export interface GameCatalogAttention {
+  exePath: string;
+  displayName: string;
+  profileId: string;
+  reason: 'installer-executable';
+}
+
 export interface GameProfilesEnvelope { associations: GameAssociation[]; }
-export interface GameCatalogEnvelope { catalog: GameCatalogEntry[]; settings: GameSettingsRecord[]; }
+export interface GameCatalogEnvelope { catalog: GameCatalogEntry[]; settings: GameSettingsRecord[]; attention?: GameCatalogAttention[]; }
 
 /** Phase 3B: per-game completed-session summaries (native sidecar rows). */
 export type { GameSession, GameSessionMetric } from './pure/game-session.ts';

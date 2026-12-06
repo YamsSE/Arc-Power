@@ -278,6 +278,7 @@ fn rows_field(value: Option<&WireValue>) -> Option<Option<Value>> {
                 if let Some(align) = well_formed_string(field(entries, "align"))? { result.insert("align".into(), align); }
                 if let Some(gap) = finite_number_payload(field(entries, "gap"))? { result.insert("gap".into(), gap); }
                 if let Some(offset) = offset_field(field(entries, "offset"))? { result.insert("offset".into(), offset); }
+                if let Some(label) = well_formed_string(field(entries, "label"))? { result.insert("label".into(), label); }
                 projected.push(Value::Object(result));
             }
             Some(Some(Value::Array(projected)))

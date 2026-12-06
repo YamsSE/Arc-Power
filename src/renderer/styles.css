@@ -846,6 +846,14 @@ html { font-size: 14px; }
   color: var(--text-muted);
   font-size: 13px;
 }
+/* Host capability note under the action buttons (cannot apply, or one UAC
+   prompt per action) - the reason the buttons are disabled when they are. */
+.tweak-apply-note {
+  flex-basis: 100%;
+  margin: 0 0 0 4px;
+  font-size: 13px;
+  max-width: 620px;
+}
 
 /* ------------------------------------------------------------------- page */
 
@@ -6731,66 +6739,632 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 }
 
 /* -------------------------------------------------------------------------
-   Overlay layout v2 editor (Monitoring > Overlay). The preview reuses the
-   HUD's .overlay-line markup and formatter; only the surrounding stage is
-   app-styled. */
-.overlay-layouts-card { display: grid; gap: 0.75rem; }
+   Overlay Editor (Phase B). One surface: renderer picker, saved layouts, the
+   selected layout editor (name + truthful preview + section plan) and the
+   visual options. Typography stays on the app's frozen scale; density comes
+   from one control line per section. */
+.overlay-editor-card { display: grid; gap: 0.85rem; }
+.overlay-editor-renderer {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 0.75rem 1rem; flex-wrap: wrap;
+}
+.overlay-editor-heading { display: grid; gap: 0.15rem; min-width: 0; }
+.overlay-editor-heading .card-title { margin: 0; }
+.overlay-renderer-segmented { padding: 3px; }
+.overlay-renderer-segmented .oc-mode-btn { padding: 6px 14px; }
+.overlay-editor-body {
+  display: grid; grid-template-columns: minmax(230px, 0.34fr) minmax(0, 1fr);
+  gap: 1rem; align-items: start; min-width: 0;
+}
+.overlay-editor-layouts {
+  display: grid; gap: 0.6rem; min-width: 0;
+  padding-right: 1rem; border-right: 1px solid var(--border);
+}
+.overlay-editor-surface { min-width: 0; }
+.overlay-editor-shortcuts { width: 100%; min-width: 0; container-type: inline-size; }
+.overlay-editor-layouts .overlay-editor-shortcuts,
+.overlay-editor-surface > .overlay-editor-shortcuts { margin-top: 10px; }
+.overlay-settings-root .overlay-editor-shortcuts {
+  display: grid; gap: 6px; padding: 8px 10px;
+}
+.shortcuts-title-row {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; height: 36px; min-height: 36px; min-width: 0;
+  overflow: hidden;
+}
+.shortcuts-title-row .card-title { margin: 0; font-size: 14px; }
+.shortcuts-section-row {
+  display: flex; align-items: center; min-height: 24px; min-width: 0;
+  color: var(--text-muted); font-size: 11px; letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+.shortcuts-row {
+  display: grid;
+  grid-template-columns: 68px minmax(0, 1fr) 40px;
+  justify-content: start;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  max-width: 360px;
+  width: 100%;
+  min-width: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+}
+.shortcuts-row:last-of-type { border-bottom: 0; }
+.shortcuts-label {
+  min-width: 0; overflow: hidden; color: var(--text-dim);
+  font-size: 13px; text-overflow: ellipsis; white-space: nowrap;
+}
+.shortcuts-key { display: flex; align-items: center; min-width: 0; }
+.shortcuts-key .recording-hotkey {
+  height: 32px; min-height: 32px; width: auto; max-width: 100%;
+  padding: 0 8px; justify-content: center; white-space: nowrap;
+}
+.shortcuts-row .overlay-hotkey-none {
+  width: 40px; min-width: 0; height: 32px; min-height: 32px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.shortcuts-note {
+  grid-column: 2 / -1; min-width: 0; color: var(--text-muted);
+  font-size: 12px; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis;
+}
+.shortcuts-edge { grid-column: 2 / 3; display: flex; align-items: center; min-width: 0; }
+.shortcuts-edge .shared-dropdown {
+  height: 32px; min-height: 32px; width: 100%; padding: 0 8px;
+}
+.shortcuts-fail {
+  grid-column: 1 / -1; margin: 0; color: var(--warn);
+  font-size: 12px; line-height: 1.35;
+}
+.overlay-editor-section-heading {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 8px; min-width: 0;
+}
+.overlay-editor-section-heading > div { min-width: 0; flex: 1 1 auto; }
+.overlay-editor-section-heading .btn { flex: 0 0 auto; white-space: nowrap; }
+.overlay-editor-subtitle {
+  margin: 0; color: var(--text); font-size: 14px; font-weight: 600;
+  letter-spacing: 0.02em;
+}
 .overlay-layouts-list { display: grid; gap: 0.4rem; }
 .overlay-layout-row {
-  display: flex; align-items: center; justify-content: space-between;
-  gap: 0.75rem; padding: 0.5rem 0.65rem;
+  display: grid; gap: 8px; padding: 8px 10px;
   border: 1px solid var(--border); border-radius: var(--radius-sm);
   background: var(--bg-inset);
 }
+.overlay-layout-row.is-editing {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-inset));
+}
 .overlay-layout-row-copy { display: grid; gap: 0.15rem; min-width: 0; }
-.overlay-layout-row-copy small { color: var(--text-muted); font-size: 0.75rem; }
-.overlay-layout-actions { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; }
-.overlay-layout-name-row .settings-input { max-width: 22rem; }
+.overlay-layout-copy-line, .overlay-layout-name-line {
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+}
+.overlay-layout-name-line strong {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.overlay-layout-row-copy small { color: var(--text-muted); font-size: 12px; }
+.overlay-layout-actions {
+  display: flex; align-items: center; gap: 6px; flex-wrap: nowrap;
+}
+.overlay-layout-actions .btn { flex: 0 0 auto; white-space: nowrap; }
+.overlay-editing-badge { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.overlay-editor-shell { display: grid; gap: 0.75rem; min-width: 0; }
+.overlay-editor-shell-head { display: grid; gap: 0.15rem; }
+.overlay-layout-name-row { align-items: flex-start; }
+.overlay-layout-name-control {
+  display: flex; align-items: center; gap: 0.5rem; flex: 1 1 auto;
+  min-width: 0; flex-wrap: wrap;
+}
+.overlay-layout-name {
+  flex: 1 1 220px; min-width: 0; max-width: 26rem;
+  height: var(--overlay-editor-control-h, 32px); box-sizing: border-box;
+  padding: 0 9px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--bg-inset); color: var(--text); font: inherit;
+}
+.overlay-layout-name:focus-visible {
+  outline: none; border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.overlay-dirty-badge[data-state="dirty"] {
+  color: #ffb020; border-color: color-mix(in srgb, #ffb020 55%, var(--border));
+}
+.overlay-dirty-badge[data-state="clean"] { color: var(--text-muted); }
+.overlay-editor-status { color: var(--text-muted); font-size: 12px; }
+.overlay-editor-placeholder { display: grid; gap: 0.35rem; padding: 0.9rem 0.25rem; }
+.overlay-editor-empty { margin: 0; color: var(--text-muted); font-size: 13px; }
+
+/* Premonition-free preview: the stage is a dark game-like surface. */
 .overlay-preview {
-  position: relative; min-height: 12rem; padding: 0.85rem;
+  position: relative; display: grid; gap: 0.55rem;
+  min-height: 16rem; padding: 8px;
   border: 1px solid var(--border); border-radius: var(--radius-sm);
   background: radial-gradient(circle at 30% 20%, #1b2233, #0a0c11 70%);
   overflow: hidden;
 }
-.overlay-preview::after {
-  content: ''; position: absolute; inset: 8px;
-  border: 1px dashed rgba(var(--accent-rgb), 0.35); border-radius: 4px;
+.overlay-preview-guide {
+  position: absolute; inset: 3px; z-index: 0;
+  border: 1px dashed rgba(var(--accent-rgb), 0.3); border-radius: 4px;
   pointer-events: none;
 }
-.overlay-preview-stage { position: relative; display: flex; flex-direction: column; gap: 0.15rem; min-height: 10rem; }
-.overlay-preview-row {
-  position: relative;
+.overlay-preview-head {
+  position: relative; z-index: 1;
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 0.75rem;
+}
+.overlay-preview-title { display: grid; gap: 0.1rem; min-width: 0; }
+.overlay-preview-caption { color: var(--text-muted); font-size: 12px; }
+.overlay-preview-badge {
+  flex: 0 0 auto; padding: 3px 6px; border: 1px solid var(--border);
+  border-radius: 4px; color: var(--text-muted); font-size: 11px;
+  font-weight: 700; letter-spacing: 0.06em;
+}
+.overlay-preview-badge[data-state="live"] {
+  color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.overlay-preview-stage {
+  position: relative; z-index: 1; display: flex; flex-direction: column;
+  gap: 0.15rem; min-height: 12rem; overflow: hidden;
+}
+.preview-position-top-left { align-items: flex-start; justify-content: flex-start; }
+.preview-position-top-right { align-items: flex-end; justify-content: flex-start; }
+.preview-position-bottom-left { align-items: flex-start; justify-content: flex-end; }
+.preview-position-bottom-right { align-items: flex-end; justify-content: flex-end; }
+.overlay-preview-lines {
   font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
-  font-size: 0.8rem; line-height: 1.35; color: #eef4ff;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
-  cursor: grab; touch-action: none; user-select: none; padding: 1px 0;
+  font-size: calc(13px * var(--overlay-preview-scale, 1));
+  line-height: 1.35; color: #ffffff; white-space: pre;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.95);
 }
-.overlay-preview-row.dragging { cursor: grabbing; }
-.overlay-preview-row .overlay-line { white-space: pre; }
-.overlay-line-empty { color: var(--text-dim); font-style: italic; }
-.overlay-row-editors { display: grid; gap: 0.5rem; }
-.overlay-row-editor {
-  display: grid; gap: 0.45rem; padding: 0.6rem 0.7rem;
+.overlay-preview-line { white-space: pre; }
+.overlay-preview-panel {
+  box-sizing: border-box; display: flex; flex-direction: column;
+  width: min(100%, calc(336px * var(--overlay-preview-scale, 1)));
+  max-width: 100%; padding: 8px 10px; overflow: hidden;
+  border: 1px solid rgba(70, 191, 255, 0.28); border-radius: 0.45rem;
+  background: color-mix(in srgb, var(--arcpower-bg, transparent) var(--arcpower-bg-opacity, 50%), transparent);
+  color: var(--overlay-color, #f3f6ff);
+  font-size: calc(13px * var(--overlay-preview-scale, 1));
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.025);
+}
+.overlay-preview-panel[data-arcpower-bg="disabled"] {
+  background: transparent; border-color: transparent; box-shadow: none;
+}
+.overlay-preview-panel[data-arcpower-theme="classic"] {
+  border-color: rgba(150, 160, 180, 0.4); border-radius: 0.2rem; box-shadow: none;
+}
+.overlay-preview-section { display: grid; gap: 0.12rem; margin-bottom: 0.35rem; min-width: 0; }
+.overlay-preview-section:last-child { margin-bottom: 0; }
+.overlay-preview-section-title { color: var(--overlay-label-color, #b17cff); font-size: inherit; font-weight: 700; white-space: nowrap; }
+.overlay-preview-row {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 0.75rem; min-width: 0;
+}
+.overlay-preview-row-label { color: var(--overlay-label-color, #b17cff); white-space: nowrap; }
+.overlay-preview-row-values { color: var(--overlay-value-color, #ffe800); font-weight: 700; white-space: pre; text-align: right; }
+.overlay-preview-summary { display: grid; gap: 0.1rem; }
+.overlay-preview-summary-row {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 0.75rem; min-width: 0;
+}
+.overlay-preview-summary-row strong { color: var(--overlay-value-color, #5bd5ff); font-weight: 700; }
+.overlay-preview-chart {
+  display: grid; gap: 0.2rem; margin-top: 0.2rem; padding: 0.25rem 0.35rem;
+  border: 1px solid rgba(112, 117, 143, 0.3); border-radius: 0.28rem;
+}
+.overlay-preview-chart-heading { display: flex; justify-content: space-between; color: var(--overlay-label-color, #b9bdcf); }
+.overlay-preview-chart-heading strong { color: var(--overlay-value-color, #5bd5ff); }
+.overlay-preview-chart-plot {
+  height: 0.55rem; border-radius: 2px;
+  background: linear-gradient(180deg, transparent, rgba(91, 213, 255, 0.12));
+  border-bottom: 1px solid rgba(91, 213, 255, 0.45);
+}
+.overlay-preview-gpu { display: grid; gap: 0.35rem; }
+.overlay-preview-gpu-section { display: grid; gap: 0.12rem; }
+
+/* Section plan: one explicit column grid shared by every row. The column
+   header, every row and its controls use the same tracks, so a control's left
+   edge is identical down the whole list. The row is one control line: the
+   chips are the only content that may clip/scroll, never a control. */
+.overlay-editor-card {
+  --overlay-editor-control-h: 28px;
+  --overlay-editor-chip-h: 22px;
+  --overlay-editor-row-gap: 6px;
+  --overlay-editor-track-order: 24px;
+  --overlay-editor-track-label: 108px;
+  --overlay-editor-track-align: 70px;
+  --overlay-editor-track-field: 68px;
+  --overlay-editor-track-remove: 32px;
+}
+.overlay-sections-header { margin-bottom: 4px; }
+.overlay-header-order { grid-area: order; }
+.overlay-header-label { grid-area: label; }
+.overlay-header-align { grid-area: align; }
+.overlay-header-gap { grid-area: gap; }
+.overlay-header-x { grid-area: x; }
+.overlay-header-y { grid-area: y; }
+.overlay-header-remove { grid-area: remove; }
+.overlay-header-stats { grid-area: stats; }
+.overlay-sections-header-cell {
+  min-width: 0; padding-left: 2px; color: var(--text-muted);
+  font-size: 12px; font-weight: 600; white-space: nowrap;
+}
+.overlay-row-editors { display: grid; gap: var(--overlay-editor-row-gap); }
+.overlay-section-grid {
+  display: grid;
+  grid-template-columns:
+    var(--overlay-editor-track-order)
+    var(--overlay-editor-track-label)
+    var(--overlay-editor-track-align)
+    var(--overlay-editor-track-field)
+    var(--overlay-editor-track-field)
+    var(--overlay-editor-track-field)
+    var(--overlay-editor-track-remove)
+    minmax(0, 1fr);
+  grid-template-areas: "order label align gap x y remove stats";
+  align-items: center;
+  column-gap: var(--overlay-editor-row-gap);
+  row-gap: var(--overlay-editor-row-gap);
+  min-width: 0;
+}
+.overlay-section-order {
+  grid-area: order; display: flex; align-items: center;
+  height: var(--overlay-editor-control-h); min-width: 0;
+}
+.overlay-order-btn {
+  width: var(--overlay-editor-track-order); height: var(--overlay-editor-control-h);
+  min-height: 0; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+}
+.overlay-section-label {
+  grid-area: label; display: flex; align-items: center; gap: 4px;
+  min-width: 0; height: var(--overlay-editor-control-h);
+}
+.overlay-section-label-button {
+  display: flex; align-items: center; gap: 4px; width: 100%;
+  height: var(--overlay-editor-control-h); min-width: 0; padding: 0;
+  border: 0; background: none; color: inherit; font: inherit;
+  text-align: left; cursor: text; overflow: hidden;
+}
+.overlay-section-label-button:disabled,
+.overlay-section-label-button[aria-disabled="true"] { cursor: not-allowed; opacity: 0.6; }
+.overlay-section-label-button:not(:disabled):hover .overlay-section-name { color: var(--accent); }
+.overlay-section-label-dot {
+  flex: none; width: 4px; height: 4px; border-radius: 50%; background: var(--accent);
+}
+.overlay-row-label-editor {
+  position: absolute; left: 30px; top: calc(100% + 3px); z-index: 30;
+  display: flex; align-items: center; gap: 8px; padding: 5px 7px;
+  border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+  background: var(--bg-elev); box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+}
+.overlay-row-label-input {
+  width: 220px; max-width: calc(100vw - 120px); height: var(--overlay-editor-control-h);
+  box-sizing: border-box; padding: 0 8px;
+  border: 1px solid var(--border); border-radius: 5px;
+  background: var(--bg-inset); color: var(--text); font: inherit;
+}
+.overlay-row-label-input:focus { outline: none; border-color: var(--accent); }
+.overlay-row-label-hint { color: var(--text-muted); font-size: 11px; white-space: nowrap; }
+.overlay-section-index { flex: none; color: var(--text-muted); font: 650 11px var(--mono); }
+.overlay-section-name {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; color: var(--text);
+  font-weight: 600; text-overflow: ellipsis; white-space: nowrap;
+}
+.overlay-section-label-button:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px;
+}
+.overlay-section-align {
+  grid-area: align; display: flex; align-items: center;
+  height: var(--overlay-editor-control-h); min-width: 0;
+}
+.overlay-section-gap { grid-area: gap; }
+.overlay-section-x { grid-area: x; }
+.overlay-section-y { grid-area: y; }
+.overlay-section-gap, .overlay-section-x, .overlay-section-y {
+  display: flex; align-items: center; height: var(--overlay-editor-control-h); min-width: 0;
+}
+.overlay-section-remove {
+  grid-area: remove; display: flex; align-items: center;
+  height: var(--overlay-editor-control-h); min-width: 0;
+}
+.overlay-section-remove .btn {
+  width: var(--overlay-editor-track-remove); height: var(--overlay-editor-control-h);
+  min-height: 0; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+}
+.overlay-remove-icon { width: 14px; height: 14px; fill: currentColor; }
+.overlay-section-stats {
+  grid-area: stats; display: flex; align-items: center;
+  gap: var(--overlay-editor-row-gap);
+  min-width: 0; min-height: var(--overlay-editor-control-h);
+  overflow: hidden;
+}
+.overlay-section-note { grid-column: 2 / -1; }
+
+/* The single control line holds down to 900px; below 820px the chips move to
+   their own line. Both variants use the same tracks, so alignment never
+   drifts at the wrap. */
+@media (max-width: 820px) {
+  /* The wrapped layout has vertical room; give the label the space that the
+     row index consumed so "Frametime" is complete at 760 without changing
+     the 36 px single-line rows at 900+. */
+  .overlay-editor-card { --overlay-editor-track-label: 92px; }
+  .overlay-section-index { display: none; }
+  .overlay-section-grid {
+    grid-template-columns:
+      var(--overlay-editor-track-order)
+      var(--overlay-editor-track-label)
+      var(--overlay-editor-track-align)
+      var(--overlay-editor-track-field)
+      var(--overlay-editor-track-field)
+      var(--overlay-editor-track-field)
+      var(--overlay-editor-track-remove);
+    grid-template-areas:
+      "order label align gap x y remove"
+      "stats stats stats stats stats stats stats";
+    row-gap: var(--overlay-editor-row-gap);
+  }
+}
+
+/* Section card: equal top/bottom padding and a fixed internal grid. */
+.overlay-section-card {
+  position: relative; display: grid; padding: 3px 8px;
   border: 1px solid var(--border); border-radius: var(--radius-sm);
-  background: var(--bg-elev);
+  background: var(--bg-elev); min-width: 0;
 }
-.overlay-row-editor-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
-.overlay-row-title { font-weight: 600; color: var(--text); }
-.overlay-row-controls { display: flex; flex-wrap: wrap; gap: 0.6rem; }
-.overlay-row-control { display: grid; gap: 0.2rem; font-size: 0.75rem; color: var(--text-muted); }
-.overlay-row-control .settings-select,
-.overlay-row-control input { min-width: 5.5rem; }
-.overlay-row-stats { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; }
+.overlay-section-card.dragging { opacity: 0.65; }
+.overlay-section-card.drop-target { border-color: var(--accent); box-shadow: inset 2px 0 0 var(--accent); }
+.overlay-section-copy { display: flex; flex: 1 1 auto; align-items: baseline; gap: 0.5rem; min-width: 0; }
+.overlay-section-copy small { color: var(--text-muted); font-size: 12px; }
+.overlay-drag-handle { cursor: grab; letter-spacing: 0.1em; }
+.overlay-drag-handle:active { cursor: grabbing; }
+
+/* Chips scroll horizontally instead of wrapping, so every row keeps the same
+   control-line height; the picker stays pinned at the end of the strip. */
+.overlay-row-stats {
+  display: flex; flex: 1 1 auto; flex-wrap: nowrap; align-items: center;
+  gap: 4px; min-width: 0; overflow-x: auto; overflow-y: hidden;
+  scrollbar-width: none;
+}
+.overlay-row-stats::-webkit-scrollbar { display: none; }
+.overlay-row-stats {
+  mask-image: linear-gradient(to right, #000 calc(100% - 10px), transparent);
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 10px), transparent);
+}
 .overlay-row-chip {
-  display: inline-flex; align-items: center; gap: 0.3rem;
-  padding: 0.15rem 0.45rem; border: 1px solid var(--border-strong);
-  border-radius: 999px; font-size: 0.75rem; color: var(--text);
-  background: var(--bg-inset);
+  display: inline-flex; flex: 0 0 auto; align-items: center; gap: 3px;
+  height: var(--overlay-editor-chip-h); padding: 0 6px;
+  border: 1px solid var(--border-strong); border-radius: 999px;
+  font-size: 12px; color: var(--text); background: var(--bg-inset);
 }
-.overlay-row-chip button { border: 0; background: none; color: var(--text-muted); cursor: pointer; padding: 0; font-size: 0.9rem; line-height: 1; }
+.overlay-row-chip button {
+  border: 0; background: none; color: var(--text-muted); cursor: pointer;
+  padding: 0; font-size: 0.9rem; line-height: 1;
+}
 .overlay-row-chip button:hover { color: var(--error); }
-.overlay-layout-footer { display: flex; gap: 0.5rem; flex-wrap: wrap; }
-.overlay-layout-add-row { display: flex; }
+.overlay-row-chip-empty {
+  display: inline-flex; flex: 0 0 auto; align-items: center;
+  height: var(--overlay-editor-chip-h); color: var(--text-muted); font-size: 12px;
+}
+.overlay-section-stats .overlay-metric-picker {
+  flex: 0 0 24px; width: 24px; height: 24px;
+  min-height: 24px; box-sizing: border-box;
+  padding: 0; justify-content: center; gap: 0;
+}
+.overlay-section-stats .overlay-metric-picker .shared-dropdown-value { display: none; }
+.overlay-section-stats .overlay-metric-picker::after {
+  content: '+'; color: var(--text); font-size: 16px; font-weight: 600; line-height: 1;
+}
+.overlay-add-section { min-width: 10rem; height: var(--overlay-editor-control-h); box-sizing: border-box; }
+.overlay-add-section-row { display: flex; align-items: center; gap: 0.5rem; min-height: var(--overlay-editor-control-h); }
+.overlay-add-section-note { margin: 0; }
+
+/* Reusable numeric stepper: one compact control line, unit suffix, no raw
+   number input. */
+.overlay-stepper {
+  display: inline-flex; align-items: center;
+  height: var(--overlay-editor-control-h, 32px); min-width: 0; width: 100%;
+  border: 1px solid var(--border); border-radius: 6px;
+  background: var(--bg-inset); overflow: hidden;
+}
+.overlay-stepper:focus-within { border-color: var(--accent); }
+.overlay-stepper.is-disabled { opacity: 0.6; }
+.overlay-stepper.is-disabled .overlay-stepper-grip { pointer-events: none; }
+.overlay-stepper-grip {
+  flex: 0 0 10px; width: 10px; padding: 0; color: var(--text-muted);
+  cursor: ns-resize; user-select: none; font-size: 10px;
+  letter-spacing: -0.18em; text-align: center; overflow: hidden;
+}
+.overlay-stepper.scrubbing { border-color: var(--accent); }
+.overlay-stepper-btn {
+  width: 24px; height: 100%; border: 0; background: transparent;
+  color: var(--text); cursor: pointer; font: inherit; line-height: 1;
+}
+.overlay-stepper-btn:hover:not(:disabled) { background: var(--bg-elev); }
+.overlay-stepper-btn:disabled { color: var(--text-dim); cursor: not-allowed; }
+.overlay-stepper-input {
+  flex: 1 1 auto; width: 100%; min-width: 0; height: 100%; padding: 0 2px;
+  border: 0; background: transparent; color: var(--text);
+  font: inherit; text-align: right;
+}
+.overlay-stepper-input:focus { outline: none; }
+.overlay-stepper-input:disabled { color: var(--text-dim); cursor: not-allowed; }
+.overlay-stepper-unit { padding-right: 4px; color: var(--text-muted); font-size: 12px; }
+
+/* Footer: one line, right-aligned actions, same control height. */
+.overlay-editor-footer {
+  display: flex; flex-wrap: nowrap; align-items: center; gap: 8px;
+  min-height: var(--overlay-editor-control-h, 32px); min-width: 0;
+}
+.overlay-editor-footer .btn {
+  height: var(--overlay-editor-control-h, 32px); min-height: 0;
+  padding: 0 12px; display: inline-flex; align-items: center; justify-content: center;
+}
+.overlay-editor-footer .btn[hidden] { display: none; }
+.overlay-editor-footer-actions {
+  display: flex; flex: 0 0 auto; align-items: center; gap: 8px; margin-left: auto;
+}
+.overlay-editor-error {
+  flex: 1 1 auto; min-width: 0; margin: 0; overflow: hidden;
+  color: var(--error); font-size: 12px; text-overflow: ellipsis; white-space: nowrap;
+}
+.overlay-editor-status {
+  flex: 0 1 auto; min-width: 0; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap;
+}
+
+/* Visual option rows share the section grid's 88px label track, so every
+   visual control starts at the same x as the section controls. */
+.overlay-visuals { display: grid; gap: 4px; min-width: 0; }
+.overlay-visuals > .overlay-editor-subtitle { margin: 6px 0 4px; }
+.overlay-visuals .settings-row {
+  display: grid;
+  grid-template-columns:
+    var(--overlay-editor-track-order)
+    var(--overlay-editor-track-label)
+    minmax(0, 1fr);
+  align-items: center;
+  gap: var(--overlay-editor-row-gap);
+  padding-left: 9px;
+}
+.overlay-visual-row { min-width: 0; }
+.overlay-visual-row::before { content: ''; grid-column: 1; }
+.overlay-visual-row > .settings-row-label {
+  grid-column: 2; width: auto; flex: none;
+  color: var(--text-muted);
+}
+.overlay-visual-row > :not(.settings-row-label) {
+  grid-column: 3; min-width: 0;
+}
+.overlay-theme-segmented { justify-self: start; width: fit-content; }
+.overlay-position-select { width: 16rem; max-width: 100%; justify-self: start; }
+.overlay-color-options {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+  gap: 6px; align-items: stretch; min-width: 0;
+}
+.overlay-color-options > * { min-width: 0; }
+.overlay-slider-row {
+  display: flex; align-items: center; gap: 10px; min-width: 0; width: 100%;
+}
+.overlay-slider-row input[type="range"] { flex: 1 1 auto; min-width: 8rem; }
+.overlay-slider-row .settings-scale-value { flex: 0 0 auto; text-align: right; }
+.overlay-row-color-pair {
+  display: flex; align-items: center; gap: 16px; flex-wrap: wrap; min-width: 0;
+}
+.overlay-color-pair-item { display: flex; align-items: center; gap: 8px; }
+.overlay-custom-color { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.overlay-background-controls {
+  display: flex; align-items: center; gap: 16px; flex-wrap: wrap; min-width: 0;
+}
+.overlay-background-color, .overlay-background-opacity {
+  display: flex; align-items: center; gap: 8px;
+}
+.overlay-background-opacity input[type="range"] { width: 10rem; }
+.overlay-device-options {
+  display: flex; flex-wrap: wrap; gap: 6px 14px; min-width: 0; width: 100%;
+}
+.overlay-visuals .settings-row {
+  min-height: var(--overlay-editor-control-h, 32px);
+  padding: 4px 0 4px 9px;
+}
+
+/* Compact Visuals block: four rows on the same 64px label track and 28px
+   control height as the section rows. Rare GPU selection lives behind one
+   collapsed disclosure, so the steady-state block stays four rows. */
+.overlay-visuals { display: grid; gap: 4px; min-width: 0; }
+.overlay-visuals > .overlay-editor-subtitle { margin: 4px 0 2px; }
+.visuals-compact { display: grid; gap: 4px; min-width: 0; }
+.visual-row {
+  display: grid; grid-template-columns: var(--overlay-editor-track-label) minmax(0, 1fr);
+  align-items: center; gap: 8px; min-height: var(--overlay-editor-control-h);
+  min-width: 0; padding: 2px 0;
+}
+.visual-row-label {
+  min-width: 0; overflow: hidden; color: var(--text-muted);
+  font-size: 13px; text-overflow: ellipsis; white-space: nowrap;
+}
+.visual-row-content {
+  display: flex; align-items: center; gap: 8px; min-width: 0;
+}
+.visual-colour-row { gap: 6px; }
+.visual-swatches { display: flex; align-items: center; gap: 4px; flex: none; }
+.overlay-color-dot {
+  width: 20px; height: 20px; flex: none; padding: 0;
+  border: 1px solid var(--border-strong); border-radius: 50%;
+  background-clip: padding-box; cursor: pointer;
+}
+.overlay-color-dot.active { outline: 2px solid var(--accent); outline-offset: 1px; }
+.visual-colour-well {
+  display: inline-flex; align-items: center; gap: 4px;
+  color: var(--text-muted); font-size: 11px; white-space: nowrap;
+}
+.visual-colour-well input[type="color"],
+.settings-color-input.overlay-custom-color-input {
+  width: var(--overlay-editor-control-h); height: var(--overlay-editor-control-h);
+  padding: 0; border: 1px solid var(--border); border-radius: 5px;
+  background: var(--bg-inset); cursor: pointer;
+}
+.compact-toggle {
+  display: inline-flex; align-items: center; gap: 4px;
+  height: var(--overlay-editor-control-h); color: var(--text);
+  font-size: 12px; white-space: nowrap;
+}
+.compact-toggle .settings-checkbox { flex: none; }
+.visual-slider {
+  height: var(--overlay-editor-control-h); width: 150px; min-width: 70px;
+  flex: 1 1 120px; accent-color: var(--accent);
+}
+.visual-value {
+  min-width: 32px; color: var(--text-muted); font-size: 12px; text-align: right;
+}
+.visual-panel-row, .visual-layout-row { gap: 8px; }
+.visual-position,
+.visual-position.shared-dropdown {
+  width: 150px; height: var(--overlay-editor-control-h);
+  min-height: var(--overlay-editor-control-h); padding: 0 8px;
+}
+.overlay-theme-segmented,
+.overlay-temperature-segmented { height: var(--overlay-editor-control-h); padding: 1px; }
+.overlay-theme-segmented .oc-mode-btn,
+.overlay-temperature-segmented .oc-mode-btn { height: 22px; padding: 0 10px; }
+.visual-display-row { gap: 6px; }
+.visual-gpu-toggle {
+  display: inline-flex; align-items: center; height: var(--overlay-editor-control-h);
+  padding: 0 8px; border: 1px solid var(--border); border-radius: 5px;
+  background: var(--bg-inset); color: var(--text); font-size: 12px;
+  cursor: pointer; white-space: nowrap;
+}
+.visual-gpu-toggle[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
+.visual-gpu-panel {
+  padding-left: calc(var(--overlay-editor-track-label) + 8px);
+  min-width: 0;
+}
+.visual-gpu-panel[hidden] { display: none; }
+.visual-gpu-options { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 4px; }
+.visual-gpu-options .boot-toggle { font-size: 12px; }
+.visual-capability-note {
+  grid-column: 1 / -1; margin: 0; color: var(--text-muted);
+  font-size: 11px; line-height: 1.35;
+}
+
+/* Segmented controls reuse the app's OC-mode pill; alignment is icon-only. */
+.overlay-segmented {
+  gap: 2px; height: var(--overlay-editor-control-h, 32px);
+  box-sizing: border-box; padding: 2px; align-items: center;
+}
+.overlay-segmented-btn { display: inline-flex; align-items: center; gap: 6px; height: 100%; }
+.overlay-align-segmented { padding: 1px; gap: 1px; height: 24px; }
+.overlay-align-segmented .oc-mode-btn {
+  width: 20px; height: 22px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.overlay-align-icon { display: block; width: 14px; height: 14px; fill: currentColor; }
+
+@media (max-width: 1100px) {
+  .overlay-editor-body { grid-template-columns: minmax(0, 1fr); }
+  .overlay-editor-layouts { padding-right: 0; border-right: 0; border-bottom: 1px solid var(--border); padding-bottom: 0.75rem; }
+}
 
 /* -------------------------------------------------------------------------
    Auto Tuning modal + its Tuning Controls header entry point. */
@@ -7358,4 +7932,42 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
   .dashboard-last-session-content { grid-template-columns: minmax(0, 1fr); }
   .dashboard-last-session-artwork { flex-basis: 104px; width: 104px; height: 60px; }
   .dashboard-supporting-grid .card-body.dashboard-last-session-stats { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* The Settings seven-hotkey card uses the same compact shortcut metrics as
+   the Overlay page card: 36px row, 68px label, 32px control, 6px gap. The
+   description stays in the row tooltip so the label line fits one row. */
+.settings-shortcut-card .recording-hotkey-row {
+  grid-template-columns: 68px minmax(0, 1fr);
+  gap: 6px;
+  min-height: 36px;
+  padding: 0;
+}
+.settings-shortcut-card .recording-hotkey-copy { min-width: 0; }
+.settings-shortcut-card .recording-hotkey-copy span { display: none; }
+.settings-shortcut-card .recording-hotkey-copy strong {
+  overflow: hidden; color: var(--text); font-size: 13px;
+  text-overflow: ellipsis; white-space: nowrap;
+}
+.settings-shortcut-card .recording-hotkey-status {
+  grid-column: 2; justify-content: flex-start; gap: 6px;
+}
+.settings-shortcut-card .recording-hotkey {
+  height: 32px; min-height: 32px; padding: 0 8px;
+}
+.settings-shortcut-card .recording-hotkey-none {
+  height: 32px; min-height: 32px; padding: 0 8px;
+}
+
+.settings-shortcut-card { justify-content: start; }
+.settings-shortcut-card > .recording-hotkey-row + .recording-hotkey-row { margin-top: 0; }
+
+/* The Shortcuts card sits under the layouts list when the editor is open; at
+   ~236 px the shared 68 px label + 36 px None track leaves the key badge only
+   ~100 px. Tighten the gap and the badge padding (not the type or label
+   column) so "Control+O" stays complete at that width. */
+@container (max-width: 300px) {
+  .shortcuts-row { grid-template-columns: 68px minmax(0, 1fr) 36px; gap: 4px; }
+  .shortcuts-key .recording-hotkey { padding: 0 4px; }
+  .shortcuts-row .overlay-hotkey-none { width: 36px; }
 }

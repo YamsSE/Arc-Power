@@ -36,6 +36,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { applyWindowIconLifecycle, resolveWindowIconPath } from './window-icon.js';
 import { TELEMETRY_POLL_MS_DEFAULT } from './telemetry/constants.js';
+import { arcpowerLayout } from './overlay-sizing.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -51,24 +52,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
  *  M16 200px bump is rolled back. */
 const OVERLAY_BASE_WIDTH = 460;
 const OVERLAY_BASE_HEIGHT = 170;
-// The hook-free renderer follows the compact 336px reference surface: a
-// grouped telemetry stack, three-line FPS summary, and two chart cards.
-// Keep this as the CSS-pixel contract at scale 1.0; the renderer's rem sizes
-// and the native window geometry both scale from the same value.
-const ARCPOWER_BASE_WIDTH = 336;
-const ARCPOWER_BASE_HEIGHT = 426;
-// The base height includes one GPU section with the default four visible GPU
-// rows. Keep the per-section estimate in CSS pixels and scale it together
-// with the rest of the window so enabling more telemetry cannot clip the HUD.
-const ARCPOWER_GPU_SECTION_OVERHEAD = 24;
-const ARCPOWER_GPU_ROW_HEIGHT = 21;
-const ARCPOWER_DEFAULT_GPU_ROWS = 4;
-const ARCPOWER_DEFAULT_CPU_ROWS = 3;
-const ARCPOWER_DEFAULT_SUMMARY_ROWS = 5;
-const ARCPOWER_GPU_ROW_STATS = [
-  'gpu-util', 'gpu-temp', 'gpu-voltage', 'gpu-power', 'gpu-fan', 'gpu-vram', 'gpu-vram-temp',
-];
-const ARCPOWER_SUMMARY_STATS = ['fps-avg', 'fps-1pct-low', 'fps-01pct-low', 'fps-99pct', 'fps'];
+// The hook-free renderer follows the compact 336px reference surface. Its
+// window size is computed by overlay-sizing.js (the main mirror of the
+// renderer's pure/overlay-sizing.ts) from the row plan, enabled stats, GPU
+// count, gaps, and offsets - never a fixed grid.
 /** The margin from the display edge (every corner). */
 const OVERLAY_MARGIN = 8;
 
@@ -222,6 +209,20 @@ function normalizeSettings(raw = {}) {
   };
 }
 
+const MAX_ROW_LABEL = 24;
+
+/** Custom row label, plain text only (same gate as the layout store). */
+function rowLabel(value) {
+  if (typeof value !== 'string') return null;
+  const cleaned = value
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, ' ')
+    .replace(/[<>{}]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+  return Array.from(cleaned).slice(0, MAX_ROW_LABEL).join('');
+}
+
 /** Normalize the v2 rows pushed with the settings (the HUD keeps the flat
  *  stack when this returns null). */
 function normalizeRows(value) {
@@ -233,13 +234,16 @@ function normalizeRows(value) {
       : [];
     const offset = item.offset && typeof item.offset === 'object' && !Array.isArray(item.offset) ? item.offset : null;
     const clamp = (n, min, max) => (typeof n === 'number' && Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : 0);
-    rows.push({
+    const row = {
       id: typeof item.id === 'string' && item.id ? item.id : 'row' + (rows.length + 1),
       stats,
       align: item.align === 'center' || item.align === 'right' ? item.align : 'left',
       gap: clamp(item.gap, 0, 64),
       offset: { x: clamp(offset?.x, -2048, 2048), y: clamp(offset?.y, -2048, 2048) },
-    });
+    };
+    const label = rowLabel(item.label);
+    if (label !== null) row.label = label;
+    rows.push(row);
   }
   return rows;
 }
@@ -368,37 +372,21 @@ export function createOverlayWindow({ getOverlaySettings, deferBuild = false, cr
       : Math.max(1, configuredCount);
     const secondaryCount = Math.max(0, deviceCount - 1);
     const arcpower = applied.renderer === 'arcpower';
-    const arcpowerGpuRows = ARCPOWER_GPU_ROW_STATS.reduce(
-      (count, statId) => count + (applied.stats.includes(statId) ? 1 : 0),
-      0,
-    );
-    const arcpowerGpuTitleRows = (applied.stats.includes('gpu-clock') || applied.stats.includes('gpu-mem-clock')) ? 1 : 0;
-    const arcpowerGpuSectionHeight = ARCPOWER_GPU_SECTION_OVERHEAD
-      + (arcpowerGpuRows + arcpowerGpuTitleRows) * ARCPOWER_GPU_ROW_HEIGHT;
-    const arcpowerDefaultGpuSectionHeight = ARCPOWER_GPU_SECTION_OVERHEAD
-      + ARCPOWER_DEFAULT_GPU_ROWS * ARCPOWER_GPU_ROW_HEIGHT;
-    const arcpowerCpuRows = (applied.stats.includes('cpu-clock') ? 1 : 0)
-      + (applied.stats.includes('cpu-util') ? 1 : 0)
-      + (applied.stats.includes('cpu-power') || applied.stats.includes('cpu-temp') ? 1 : 0);
-    const arcpowerCpuHeight = ARCPOWER_GPU_SECTION_OVERHEAD
-      + arcpowerCpuRows * ARCPOWER_GPU_ROW_HEIGHT;
-    const arcpowerDefaultCpuHeight = ARCPOWER_GPU_SECTION_OVERHEAD
-      + ARCPOWER_DEFAULT_CPU_ROWS * ARCPOWER_GPU_ROW_HEIGHT;
-    const arcpowerSummaryRows = ARCPOWER_SUMMARY_STATS.reduce(
-      (count, statId) => count + (applied.stats.includes(statId) ? 1 : 0),
-      0,
-    );
-    const arcpowerApiRows = applied.stats.includes('api') ? 1 : 0;
+    // The Arc Power window sizes from the ordered section stack: section
+    // heights (enabled stats + live GPU count) plus the plan's gaps and
+    // offsets. The renderer applies the same insets, so a reorder or a
+    // translated row cannot clip.
+    const arcpowerSize = arcpower
+      ? arcpowerLayout({
+        stats: applied.stats,
+        gpuCount: deviceCount,
+        rows: applied.rows,
+        scale,
+      })
+      : null;
     return {
-      width: Math.round((arcpower ? ARCPOWER_BASE_WIDTH : OVERLAY_BASE_WIDTH) * scale),
-      height: Math.round((arcpower
-        ? ARCPOWER_BASE_HEIGHT
-          + Math.max(0, arcpowerGpuSectionHeight - arcpowerDefaultGpuSectionHeight)
-          + Math.max(0, arcpowerCpuHeight - arcpowerDefaultCpuHeight)
-          + Math.max(0, arcpowerSummaryRows - ARCPOWER_DEFAULT_SUMMARY_ROWS) * ARCPOWER_GPU_ROW_HEIGHT
-          + arcpowerApiRows * ARCPOWER_GPU_ROW_HEIGHT
-          + secondaryCount * arcpowerGpuSectionHeight
-        : OVERLAY_BASE_HEIGHT + secondaryCount * 28) * scale),
+      width: Math.round(arcpower ? arcpowerSize.width : OVERLAY_BASE_WIDTH * scale),
+      height: Math.round(arcpower ? arcpowerSize.height : (OVERLAY_BASE_HEIGHT + secondaryCount * 28) * scale),
     };
   };
 

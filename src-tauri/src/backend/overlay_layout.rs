@@ -7,6 +7,7 @@ pub const SCHEMA_VERSION:u64=1;
 pub const LAYOUT_VERSION:u64=2;
 const MAX_ROWS:usize=12;
 const MAX_ROW_STATS:usize=32;
+const MAX_ROW_LABEL:usize=24;
 const ROW_STAT_IDS:[&str;21]=[
     "cpu-util","cpu-clock","cpu-temp","cpu-power","memory-util",
     "gpu-util","gpu-clock","gpu-voltage","gpu-temp","gpu-power","gpu-fan",
@@ -15,8 +16,9 @@ const ROW_STAT_IDS:[&str;21]=[
 ];
 // The historical six-line HUD order. A v1 flat `stats` list migrates to these
 // rows, so today's overlay keeps rendering exactly as before.
-const ROW_CATEGORIES:[(&str,&[&str]);6]=[
-    ("fps",&["fps","fps-avg","fps-01pct-low","fps-1pct-low","fps-99pct","frametime"]),
+const ROW_CATEGORIES:[(&str,&[&str]);7]=[
+    ("fps",&["fps","fps-avg","fps-01pct-low","fps-1pct-low","fps-99pct"]),
+    ("frametime",&["frametime"]),
     ("cpu",&["cpu-util","cpu-clock","cpu-temp","cpu-power"]),
     ("ram",&["memory-util"]),
     ("gpu",&["gpu-util","gpu-clock","gpu-voltage","gpu-temp","gpu-power","gpu-fan"]),
@@ -52,6 +54,20 @@ fn row_stats(value:Option<&Value>,seen:&mut HashSet<String>)->Vec<Value> {
     }
     stats
 }
+/// Custom row label, plain text only. Control/reserved characters become
+/// spaces, whitespace collapses, the value trims, and it caps at 24 code
+/// points. Blank input returns None (use the renderer's stock heading).
+fn row_label(value:Option<&Value>)->Option<String> {
+    let source=value.and_then(Value::as_str)?;
+    let mut text=String::with_capacity(source.len());
+    for c in source.chars() {
+        let reserved=c.is_control()||matches!(c,'<'|'>'|'{'|'}')
+            ||matches!(c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}')||c=='\u{feff}';
+        text.push(if reserved{' '}else{c});
+    }
+    let cleaned=text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!cleaned.is_empty()).then(||cleaned.chars().take(MAX_ROW_LABEL).collect())
+}
 fn row_align(value:Option<&Value>)->&'static str {
     match value.and_then(Value::as_str){Some("center")=>"center",Some("right")=>"right",_=>"left"}
 }
@@ -74,19 +90,51 @@ fn normalize_rows(raw:&Value,fallback:&Value)->Vec<Value> {
         let offset=item.get("offset").filter(|value|value.is_object());
         let x=clamped_number(offset.and_then(|value|value.get("x")),-2048.0,2048.0);
         let y=clamped_number(offset.and_then(|value|value.get("y")),-2048.0,2048.0);
-        rows.push(json!({
+        let mut row=json!({
             "id":row_id(item.get("id"),index+1,&mut used),
             "stats":row_stats(item.get("stats"),&mut seen),
             "align":row_align(item.get("align")),
             "gap":clamped_number(item.get("gap"),0.0,64.0),
             "offset":{"x":x,"y":y},
-        }));
+        });
+        if let Some(label)=row_label(item.get("label")) {
+            row.as_object_mut().expect("row is an object").insert("label".into(),json!(label));
+        }
+        rows.push(row);
     }
     // A non-empty rows array whose entries are all unusable must not erase the
     // layout: migrate the flat stats instead. An explicit empty array stays
     // empty (a deliberate "no rows" document).
     if rows.is_empty() && !items.is_empty() { return migrate_rows(raw,fallback); }
-    rows
+    split_frametime(rows)
+}
+
+/// Frametime used to live inside the FPS row. Split it into its own last row
+/// so the chart can be reordered/removed like any other section.
+fn split_frametime(rows:Vec<Value>)->Vec<Value> {
+    let has_frametime=rows.iter().any(|row|row.get("stats").and_then(Value::as_array).is_some_and(|stats|stats.len()>1&&stats.iter().any(|stat|stat.as_str()==Some("frametime"))));
+    if !has_frametime{return rows;}
+    let mut cleaned:Vec<Value>=Vec::new();
+    let mut insert_at:Option<usize>=None;
+    for mut row in rows {
+        let had=row.get("stats").and_then(Value::as_array).is_some_and(|stats|stats.iter().any(|stat|stat.as_str()==Some("frametime")));
+        if had&&insert_at.is_none(){insert_at=Some(cleaned.len());}
+        if let Some(object)=row.as_object_mut() {
+            if let Some(Value::Array(stats))=object.get_mut("stats") {
+                stats.retain(|stat|stat.as_str()!=Some("frametime"));
+            }
+        }
+        let empty=row.get("stats").and_then(Value::as_array).map_or(true,|stats|stats.is_empty());
+        if !empty{cleaned.push(row);}
+    }
+    let at=insert_at.unwrap_or(cleaned.len()).min(cleaned.len());
+    let mut id="frametime".to_string();
+    let mut suffix=2u64;
+    while cleaned.iter().any(|row|row.get("id").and_then(Value::as_str)==Some(id.as_str())) {
+        id=format!("frametime-{suffix}");suffix+=1;
+    }
+    cleaned.insert(at,json!({"id":id,"stats":["frametime"],"align":"left","gap":0.0,"offset":{"x":0.0,"y":0.0}}));
+    cleaned
 }
 fn mirror_stats(rows:&[Value])->Vec<Value> {
     let mut seen=HashSet::new();let mut stats=Vec::new();
@@ -143,6 +191,131 @@ pub fn normalize_overlay_layout(raw:&Value,fallback:&Value)->Result<Value,String
     }))
 }
 
+// ---------------------------------------------------------------------------
+// Arc Power Overlay window sizing (the native mirror of
+// src/renderer/pure/overlay-sizing.ts and src/main/overlay-sizing.js).
+//
+// The panel stacks six category sections in row-plan order. Window height =
+// (ARCPOWER_BASE_HEIGHT + deltaVsDefault) * scale + gaps + negative-offset
+// padding + positive-offset extent; width = base * scale + left padding +
+// right extent. The renderer applies the matching panel padding, so a
+// reordered/translated row cannot clip.
+const ARCPOWER_BASE_WIDTH:f64=336.0;
+const ARCPOWER_BASE_HEIGHT:f64=426.0;
+const ARCPOWER_ROW_HEIGHT:f64=21.0;
+const ARCPOWER_SECTION_OVERHEAD:f64=24.0;
+const ARCPOWER_CHART_HEIGHT:f64=38.0;
+const ARCPOWER_DEFAULT_STATS:[&str;11]=[
+    "cpu-util","cpu-temp","cpu-power","memory-util","gpu-util","gpu-temp","gpu-power","gpu-vram","fps","api","frametime",
+];
+const ARCPOWER_SUMMARY_STATS:[&str;5]=["fps-avg","fps-1pct-low","fps-01pct-low","fps-99pct","fps"];
+
+fn arcpower_category(stat:&str)->Option<usize>{
+    match stat{
+        "fps"|"fps-avg"|"fps-01pct-low"|"fps-1pct-low"|"fps-99pct"=>Some(0),
+        "frametime"=>Some(1),
+        "cpu-util"|"cpu-clock"|"cpu-temp"|"cpu-power"=>Some(2),
+        "memory-util"=>Some(3),
+        "gpu-util"|"gpu-clock"|"gpu-voltage"|"gpu-temp"|"gpu-power"|"gpu-fan"=>Some(4),
+        "gpu-mem-clock"|"gpu-vram"|"gpu-vram-temp"=>Some(5),
+        "api"=>Some(6),
+        _=>None,
+    }
+}
+
+fn arcpower_section_heights(stats:&[String],gpu_count:usize)->[f64;7]{
+    let enabled=|id:&str|stats.iter().any(|stat|stat==id);
+    let gpus=gpu_count.clamp(1,32) as f64;
+    let summary_rows=ARCPOWER_SUMMARY_STATS.iter().filter(|id|enabled(id)).count() as f64;
+    let cpu_rows=f64::from(enabled("cpu-clock"))+f64::from(enabled("cpu-util"))
+        +f64::from(enabled("cpu-power")||enabled("cpu-temp"));
+    let gpu_rows=f64::from(enabled("gpu-util")||enabled("gpu-clock"))+f64::from(enabled("gpu-temp"))
+        +f64::from(enabled("gpu-voltage")||enabled("gpu-power"))+f64::from(enabled("gpu-fan"));
+    let vram_enabled=enabled("gpu-mem-clock")||enabled("gpu-vram")||enabled("gpu-vram-temp");
+    [
+        summary_rows*ARCPOWER_ROW_HEIGHT,
+        if enabled("frametime"){ARCPOWER_CHART_HEIGHT}else{0.0},
+        ARCPOWER_SECTION_OVERHEAD+cpu_rows*ARCPOWER_ROW_HEIGHT,
+        if enabled("memory-util"){ARCPOWER_ROW_HEIGHT}else{0.0},
+        gpus*(ARCPOWER_SECTION_OVERHEAD+gpu_rows*ARCPOWER_ROW_HEIGHT),
+        if vram_enabled{gpus*ARCPOWER_ROW_HEIGHT}else{0.0},
+        if enabled("api"){ARCPOWER_ROW_HEIGHT}else{0.0},
+    ]
+}
+
+/// The required Arc Power window size in CSS px (the caller applies DPI).
+pub fn arcpower_window_size(stats:Option<&Value>,rows:Option<&Value>,gpu_count:usize,scale:f64)->(f64,f64){
+    let mut normalized:Vec<String>=Vec::new();
+    if let Some(items)=stats.and_then(Value::as_array){
+        for item in items{
+            let Some(id)=item.as_str() else{continue};
+            if ROW_STAT_IDS.contains(&id)&&!normalized.iter().any(|existing|existing==id){normalized.push(id.to_owned());}
+        }
+    }else{
+        normalized=ARCPOWER_DEFAULT_STATS.iter().map(|stat|(*stat).to_owned()).collect();
+    }
+    let heights=arcpower_section_heights(&normalized,gpu_count);
+    let mut order=[0usize,1,2,3,4,5,6];
+    let mut gaps=[0.0f64;7];
+    let mut offset_x=[0.0f64;7];
+    let mut offset_y=[0.0f64;7];
+    if let Some(items)=rows.and_then(Value::as_array){
+        let mut claimed=[false;7];
+        let mut next_order=0usize;
+        for item in items.iter().take(12){
+            let Some(stats)=item.get("stats").and_then(Value::as_array) else{continue};
+            let mut categories:Vec<usize>=Vec::new();
+            for value in stats{
+                let Some(index)=value.as_str().and_then(arcpower_category) else{continue};
+                if !claimed[index]&&!categories.contains(&index){categories.push(index);}
+            }
+            if categories.is_empty(){continue;}
+            let gap=item.get("gap").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0,64.0);
+            let offset=item.get("offset");
+            let x=offset.and_then(|value|value.get("x")).and_then(Value::as_f64).unwrap_or(0.0).clamp(-2048.0,2048.0);
+            let y=offset.and_then(|value|value.get("y")).and_then(Value::as_f64).unwrap_or(0.0).clamp(-2048.0,2048.0);
+            for (position,&category) in categories.iter().enumerate(){
+                claimed[category]=true;
+                order[category]=next_order;
+                gaps[category]=if position==0{gap}else{0.0};
+                offset_x[category]=x;
+                offset_y[category]=y;
+            }
+            next_order+=1;
+        }
+        for index in 0..7{if !claimed[index]{order[index]=next_order;next_order+=1;}}
+    }
+    let mut sections:Vec<(usize,usize,f64,f64,f64,f64)>=Vec::new();
+    for category in 0..7{
+        if heights[category]>0.0{
+            sections.push((order[category],category,heights[category],gaps[category],offset_x[category],offset_y[category]));
+        }
+    }
+    sections.sort_by(|left,right|left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+    let reference=arcpower_section_heights(&ARCPOWER_DEFAULT_STATS.iter().map(|stat|(*stat).to_owned()).collect::<Vec<_>>(),1);
+    let reference_total:f64=reference.iter().sum();
+    let mut total=0.0f64;
+    let mut gap_total=0.0f64;
+    // Only the first section can use the panel's top padding for a negative
+    // Y. A middle negative is clamped to its real flow gap by the renderer, so
+    // it must not grow the window. Positive Y reserves its own flow space.
+    let pad_top=sections.first().map(|(_,_,_,_,_,y)|(-*y).max(0.0)).unwrap_or(0.0);
+    let mut pad_left=0.0f64;
+    let mut pad_right=0.0f64;
+    let mut flow_bottom=0.0f64;
+    for (_,_,height,gap,x,y) in &sections{
+        total+=height;
+        gap_total+=gap;
+        pad_left=pad_left.max(-x);
+        pad_right=pad_right.max(*x);
+        flow_bottom+=(*y).max(0.0);
+    }
+    let scale=if scale.is_finite()&&scale>0.0{scale.clamp(0.5,2.0)}else{1.0};
+    let width=ARCPOWER_BASE_WIDTH*scale+pad_left+pad_right;
+    let height=(ARCPOWER_BASE_HEIGHT+total-reference_total)*scale+gap_total+pad_top+flow_bottom;
+    (width,height)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +347,18 @@ mod tests {
             cases.push(json!([{"id":"rows","stats":["api"],"rows":rows},defaults]));
         }
         cases.push(json!([{"id":"version","layoutVersion":9,"rows":[{"id":"r","gap":1.5}]},defaults]));
+        // Custom row labels: absent/blank, trimming/collapse, control/reserved
+        // stripping, the 24-code-point cap, and a non-string member.
+        cases.push(json!([{"id":"labels","rows":[
+            {"id":"a","stats":["fps"]},
+            {"id":"b","stats":["cpu-util"],"label":""},
+            {"id":"c","stats":["memory-util"],"label":"   "},
+            {"id":"d","stats":["gpu-util"],"label":"  Frame   Rate  "},
+            {"id":"e","stats":["gpu-temp"],"label":"<b>{GPU}</b>"},
+            {"id":"f","stats":["api"],"label":"Bad\u{0007}\u{001f} label"},
+            {"id":"g","stats":["gpu-vram"],"label":"y".repeat(40)},
+            {"id":"h","stats":["gpu-fan"],"label":42}
+        ]},defaults]));
         let script=r#"import fs from 'node:fs';import {pathToFileURL} from 'node:url';const m=await import(pathToFileURL(process.argv[1]).href);const c=JSON.parse(fs.readFileSync(0,'utf8'));console.log(JSON.stringify(c.map(([a,b])=>{try{return {value:m.normalizeOverlayLayout(a,b)}}catch(e){return {error:true}}})));"#;
         use std::io::Write;
         let mut child=std::process::Command::new("node").args(["--input-type=module","-e",script]).arg(repo.join("src/main/overlay-layout-store.js"))
@@ -201,6 +386,20 @@ mod tests {
         assert_eq!(store.save(&Value::Null,&defaults).unwrap_err(),"overlay-layouts.json was created by a newer Arc Power version");
         assert_eq!(std::fs::read(path).unwrap(),future);
         assert_eq!(root.parent(),Some(std::env::temp_dir().as_path()));std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn arcpower_window_size_follows_rows_gaps_and_offsets(){
+        let stats=json!(["cpu-util","cpu-temp","cpu-power","memory-util","gpu-util","gpu-temp","gpu-power","gpu-vram","fps","api","frametime"]);
+        let (width,height)=arcpower_window_size(Some(&stats),None,1,1.0);
+        assert_eq!((width,height),(336.0,426.0));
+        let rows=json!([{"stats":["gpu-util"],"gap":12.0,"offset":{"x":24.0,"y":-16.0}}]);
+        let (width,height)=arcpower_window_size(Some(&stats),Some(&rows),1,1.0);
+        assert_eq!(width,336.0+24.0);
+        assert_eq!(height,426.0+12.0+16.0);
+        let (_,height)=arcpower_window_size(Some(&stats),None,2,1.0);
+        assert!(height>426.0,"a second GPU must grow the window");
+        let (_,height)=arcpower_window_size(Some(&json!([])),None,1,1.0);
+        assert!(height<426.0,"hiding every stat must shrink the window");
     }
     #[test]
     fn serialized_nan_opacity_remains_null_and_inherits_later_defaults(){

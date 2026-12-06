@@ -989,7 +989,63 @@
                                   {
                                     "t": "string",
                                     "v": "fps"
-                                  },
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ]
+                          ]
+                        },
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
+                                "v": "frametime"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
                                   {
                                     "t": "string",
                                     "v": "frametime"
@@ -1700,7 +1756,63 @@
                                   {
                                     "t": "string",
                                     "v": "fps-avg"
-                                  },
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ]
+                          ]
+                        },
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
+                                "v": "frametime"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
                                   {
                                     "t": "string",
                                     "v": "frametime"
@@ -2497,11 +2609,11 @@
                       "v": [
                         {
                           "t": "string",
-                          "v": "fps"
+                          "v": "frametime"
                         },
                         {
                           "t": "string",
-                          "v": "frametime"
+                          "v": "fps"
                         },
                         {
                           "t": "string",
@@ -2522,6 +2634,66 @@
                               "id",
                               {
                                 "t": "string",
+                                "v": "frametime"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
+                                  {
+                                    "t": "string",
+                                    "v": "frametime"
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ]
+                          ]
+                        },
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
                                 "v": "frames"
                               }
                             ],
@@ -2533,10 +2705,6 @@
                                   {
                                     "t": "string",
                                     "v": "fps"
-                                  },
-                                  {
-                                    "t": "string",
-                                    "v": "frametime"
                                   }
                                 ]
                               }
@@ -2741,6 +2909,656 @@
           "deviceKeys": [
             "gpu-a"
           ]
+        }
+      ]
+    },
+    "{\n  \"schemaVersion\": 1,\n  \"activeId\": \"labels\",\n  \"layouts\": [\n    {\n      \"id\": \"labels\",\n      \"name\": \"Labels\",\n      \"position\": \"top-left\",\n      \"scale\": 1,\n      \"theme\": \"arc\",\n      \"stats\": [\n        \"fps\",\n        \"cpu-util\",\n        \"memory-util\",\n        \"gpu-util\",\n        \"gpu-vram\",\n        \"api\"\n      ],\n      \"layoutVersion\": 2,\n      \"rows\": [\n        {\n          \"id\": \"fps\",\n          \"stats\": [\n            \"fps\"\n          ],\n          \"align\": \"left\",\n          \"gap\": 0,\n          \"offset\": {\n            \"x\": 0,\n            \"y\": 0\n          }\n        },\n        {\n          \"id\": \"cpu\",\n          \"stats\": [\n            \"cpu-util\"\n          ],\n          \"align\": \"left\",\n          \"gap\": 0,\n          \"offset\": {\n            \"x\": 0,\n            \"y\": 0\n          },\n          \"label\": \"\"\n        },\n        {\n          \"id\": \"ram\",\n          \"stats\": [\n            \"memory-util\"\n          ],\n          \"align\": \"left\",\n          \"gap\": 0,\n          \"offset\": {\n            \"x\": 0,\n            \"y\": 0\n          },\n          \"label\": \"   \"\n        },\n        {\n          \"id\": \"gpu\",\n          \"stats\": [\n            \"gpu-util\"\n          ],\n          \"align\": \"left\",\n          \"gap\": 0,\n          \"offset\": {\n            \"x\": 0,\n            \"y\": 0\n          },\n          \"label\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\n        },\n        {\n          \"id\": \"vram\",\n          \"stats\": [\n            \"gpu-vram\"\n          ],\n          \"align\": \"left\",\n          \"gap\": 0,\n          \"offset\": {\n            \"x\": 0,\n            \"y\": 0\n          },\n          \"label\": \"Bad\\u0007\\u001f label\"\n        },\n        {\n          \"id\": \"api\",\n          \"stats\": [\n            \"api\"\n          ],\n          \"align\": \"left\",\n          \"gap\": 0,\n          \"offset\": {\n            \"x\": 0,\n            \"y\": 0\n          },\n          \"label\": \"<b>{GPU}</b>\"\n        }\n      ],\n      \"deviceKeys\": null\n    }\n  ]\n}",
+    {
+      "t": "object",
+      "v": [
+        [
+          "schemaVersion",
+          {
+            "t": "number",
+            "v": 1
+          }
+        ],
+        [
+          "activeId",
+          {
+            "t": "string",
+            "v": "labels"
+          }
+        ],
+        [
+          "layouts",
+          {
+            "t": "array",
+            "v": [
+              {
+                "t": "object",
+                "v": [
+                  [
+                    "id",
+                    {
+                      "t": "string",
+                      "v": "labels"
+                    }
+                  ],
+                  [
+                    "name",
+                    {
+                      "t": "string",
+                      "v": "Labels"
+                    }
+                  ],
+                  [
+                    "layoutVersion",
+                    {
+                      "t": "number",
+                      "v": 2
+                    }
+                  ],
+                  [
+                    "position",
+                    {
+                      "t": "string",
+                      "v": "top-left"
+                    }
+                  ],
+                  [
+                    "scale",
+                    {
+                      "t": "number",
+                      "v": 1
+                    }
+                  ],
+                  [
+                    "theme",
+                    {
+                      "t": "string",
+                      "v": "arc"
+                    }
+                  ],
+                  [
+                    "stats",
+                    {
+                      "t": "array",
+                      "v": [
+                        {
+                          "t": "string",
+                          "v": "fps"
+                        },
+                        {
+                          "t": "string",
+                          "v": "cpu-util"
+                        },
+                        {
+                          "t": "string",
+                          "v": "memory-util"
+                        },
+                        {
+                          "t": "string",
+                          "v": "gpu-util"
+                        },
+                        {
+                          "t": "string",
+                          "v": "gpu-vram"
+                        },
+                        {
+                          "t": "string",
+                          "v": "api"
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    "rows",
+                    {
+                      "t": "array",
+                      "v": [
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
+                                "v": "fps"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
+                                  {
+                                    "t": "string",
+                                    "v": "fps"
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ]
+                          ]
+                        },
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
+                                "v": "cpu"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
+                                  {
+                                    "t": "string",
+                                    "v": "cpu-util"
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ]
+                          ]
+                        },
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
+                                "v": "ram"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
+                                  {
+                                    "t": "string",
+                                    "v": "memory-util"
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ]
+                          ]
+                        },
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
+                                "v": "gpu"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
+                                  {
+                                    "t": "string",
+                                    "v": "gpu-util"
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ],
+                            [
+                              "label",
+                              {
+                                "t": "string",
+                                "v": "xxxxxxxxxxxxxxxxxxxxxxxx"
+                              }
+                            ]
+                          ]
+                        },
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
+                                "v": "vram"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
+                                  {
+                                    "t": "string",
+                                    "v": "gpu-vram"
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ],
+                            [
+                              "label",
+                              {
+                                "t": "string",
+                                "v": "Bad label"
+                              }
+                            ]
+                          ]
+                        },
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
+                                "v": "api"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
+                                  {
+                                    "t": "string",
+                                    "v": "api"
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ],
+                            [
+                              "label",
+                              {
+                                "t": "string",
+                                "v": "b GPU /b"
+                              }
+                            ]
+                          ]
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    "deviceKeys",
+                    {
+                      "t": "array",
+                      "v": [
+                        {
+                          "t": "string",
+                          "v": "gpu-a"
+                        },
+                        {
+                          "t": "string",
+                          "v": "gpu-b"
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    "background",
+                    {
+                      "t": "object",
+                      "v": [
+                        [
+                          "enabled",
+                          {
+                            "t": "boolean",
+                            "v": true
+                          }
+                        ],
+                        [
+                          "color",
+                          {
+                            "t": "string",
+                            "v": "#0a0b0c"
+                          }
+                        ],
+                        [
+                          "opacity",
+                          {
+                            "t": "number",
+                            "v": 0.75
+                          }
+                        ]
+                      ]
+                    }
+                  ],
+                  [
+                    "advancedPosition",
+                    {
+                      "t": "string",
+                      "v": "left"
+                    }
+                  ]
+                ]
+              }
+            ]
+          }
+        ]
+      ]
+    },
+    {
+      "schemaVersion": 1,
+      "activeId": "labels",
+      "layouts": [
+        {
+          "id": "labels",
+          "name": "Labels",
+          "position": "top-left",
+          "scale": 1,
+          "theme": "arc",
+          "stats": [
+            "fps",
+            "cpu-util",
+            "memory-util",
+            "gpu-util",
+            "gpu-vram",
+            "api"
+          ],
+          "layoutVersion": 2,
+          "rows": [
+            {
+              "id": "fps",
+              "stats": [
+                "fps"
+              ],
+              "align": "left",
+              "gap": 0,
+              "offset": {
+                "x": 0,
+                "y": 0
+              }
+            },
+            {
+              "id": "cpu",
+              "stats": [
+                "cpu-util"
+              ],
+              "align": "left",
+              "gap": 0,
+              "offset": {
+                "x": 0,
+                "y": 0
+              },
+              "label": ""
+            },
+            {
+              "id": "ram",
+              "stats": [
+                "memory-util"
+              ],
+              "align": "left",
+              "gap": 0,
+              "offset": {
+                "x": 0,
+                "y": 0
+              },
+              "label": "   "
+            },
+            {
+              "id": "gpu",
+              "stats": [
+                "gpu-util"
+              ],
+              "align": "left",
+              "gap": 0,
+              "offset": {
+                "x": 0,
+                "y": 0
+              },
+              "label": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            },
+            {
+              "id": "vram",
+              "stats": [
+                "gpu-vram"
+              ],
+              "align": "left",
+              "gap": 0,
+              "offset": {
+                "x": 0,
+                "y": 0
+              },
+              "label": "Bad\u0007\u001f label"
+            },
+            {
+              "id": "api",
+              "stats": [
+                "api"
+              ],
+              "align": "left",
+              "gap": 0,
+              "offset": {
+                "x": 0,
+                "y": 0
+              },
+              "label": "<b>{GPU}</b>"
+            }
+          ],
+          "deviceKeys": null
         }
       ]
     },
@@ -9024,7 +9842,63 @@
                                   {
                                     "t": "string",
                                     "v": "fps"
-                                  },
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ]
+                          ]
+                        },
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
+                                "v": "frametime"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
                                   {
                                     "t": "string",
                                     "v": "frametime"
@@ -9548,7 +10422,18 @@
             {
               "id": "fps",
               "stats": [
-                "fps",
+                "fps"
+              ],
+              "align": "left",
+              "gap": 0,
+              "offset": {
+                "x": 0,
+                "y": 0
+              }
+            },
+            {
+              "id": "frametime",
+              "stats": [
                 "frametime"
               ],
               "align": "left",
@@ -33458,6 +34343,1170 @@
                     "id",
                     {
                       "t": "string",
+                      "v": "labels"
+                    }
+                  ],
+                  [
+                    "name",
+                    {
+                      "t": "string",
+                      "v": "Labels"
+                    }
+                  ],
+                  [
+                    "layoutVersion",
+                    {
+                      "t": "number",
+                      "v": 2
+                    }
+                  ],
+                  [
+                    "position",
+                    {
+                      "t": "string",
+                      "v": "bottom-left"
+                    }
+                  ],
+                  [
+                    "scale",
+                    {
+                      "t": "number",
+                      "v": 1.25
+                    }
+                  ],
+                  [
+                    "theme",
+                    {
+                      "t": "string",
+                      "v": "classic"
+                    }
+                  ],
+                  [
+                    "stats",
+                    {
+                      "t": "array",
+                      "v": [
+                        {
+                          "t": "string",
+                          "v": "fps"
+                        },
+                        {
+                          "t": "string",
+                          "v": "cpu-util"
+                        },
+                        {
+                          "t": "string",
+                          "v": "memory-util"
+                        },
+                        {
+                          "t": "string",
+                          "v": "gpu-util"
+                        },
+                        {
+                          "t": "string",
+                          "v": "gpu-vram"
+                        },
+                        {
+                          "t": "string",
+                          "v": "api"
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    "rows",
+                    {
+                      "t": "array",
+                      "v": [
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
+                                "v": "fps"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
+                                  {
+                                    "t": "string",
+                                    "v": "fps"
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ],
+                            [
+                              "label",
+                              {
+                                "t": "string",
+                                "v": "Frame Rate"
+                              }
+                            ]
+                          ]
+                        },
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
+                                "v": "cpu"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
+                                  {
+                                    "t": "string",
+                                    "v": "cpu-util"
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ]
+                          ]
+                        },
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
+                                "v": "ram"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
+                                  {
+                                    "t": "string",
+                                    "v": "memory-util"
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ]
+                          ]
+                        },
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
+                                "v": "gpu"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
+                                  {
+                                    "t": "string",
+                                    "v": "gpu-util"
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ],
+                            [
+                              "label",
+                              {
+                                "t": "string",
+                                "v": "yyyyyyyyyyyyyyyyyyyyyyyy"
+                              }
+                            ]
+                          ]
+                        },
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
+                                "v": "vram"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
+                                  {
+                                    "t": "string",
+                                    "v": "gpu-vram"
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ],
+                            [
+                              "label",
+                              {
+                                "t": "string",
+                                "v": "Bad label"
+                              }
+                            ]
+                          ]
+                        },
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
+                                "v": "api"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
+                                  {
+                                    "t": "string",
+                                    "v": "api"
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ],
+                            [
+                              "label",
+                              {
+                                "t": "string",
+                                "v": "b GPU /b"
+                              }
+                            ]
+                          ]
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    "deviceKeys",
+                    {
+                      "t": "array",
+                      "v": [
+                        {
+                          "t": "string",
+                          "v": "gpu-a"
+                        },
+                        {
+                          "t": "string",
+                          "v": "gpu-b"
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    "background",
+                    {
+                      "t": "object",
+                      "v": [
+                        [
+                          "enabled",
+                          {
+                            "t": "boolean",
+                            "v": true
+                          }
+                        ],
+                        [
+                          "color",
+                          {
+                            "t": "string",
+                            "v": "#0a0b0c"
+                          }
+                        ],
+                        [
+                          "opacity",
+                          {
+                            "t": "number",
+                            "v": 0.75
+                          }
+                        ]
+                      ]
+                    }
+                  ],
+                  [
+                    "advancedPosition",
+                    {
+                      "t": "string",
+                      "v": "left"
+                    }
+                  ]
+                ]
+              }
+            ]
+          }
+        ]
+      ]
+    },
+    {
+      "schemaVersion": 1,
+      "activeId": "gpu-night",
+      "layouts": [
+        {
+          "id": "default",
+          "name": "Default",
+          "layoutVersion": 2,
+          "position": "top-left",
+          "scale": 1,
+          "theme": "arc",
+          "stats": [
+            "fps"
+          ],
+          "rows": [
+            {
+              "id": "fps",
+              "stats": [
+                "fps"
+              ],
+              "align": "left",
+              "gap": 0,
+              "offset": {
+                "x": 0,
+                "y": 0
+              }
+            }
+          ],
+          "deviceKeys": [
+            "gpu-a"
+          ],
+          "background": {
+            "enabled": false,
+            "color": "#000000",
+            "opacity": 0.5
+          },
+          "advancedPosition": "right"
+        },
+        {
+          "id": "gpu-night",
+          "name": "Night",
+          "layoutVersion": 2,
+          "position": "bottom-right",
+          "scale": 1.5,
+          "theme": "classic",
+          "stats": [
+            "fps",
+            "gpu-temp"
+          ],
+          "rows": [
+            {
+              "id": "fps",
+              "stats": [
+                "fps"
+              ],
+              "align": "left",
+              "gap": 0,
+              "offset": {
+                "x": 0,
+                "y": 0
+              }
+            },
+            {
+              "id": "gpu",
+              "stats": [
+                "gpu-temp"
+              ],
+              "align": "left",
+              "gap": 0,
+              "offset": {
+                "x": 0,
+                "y": 0
+              }
+            }
+          ],
+          "deviceKeys": [
+            "gpu-a",
+            "gpu-b"
+          ],
+          "background": {
+            "enabled": true,
+            "color": "#101010",
+            "opacity": 0.65
+          },
+          "advancedPosition": "left"
+        },
+        {
+          "id": "labels",
+          "name": "Labels",
+          "layoutVersion": 2,
+          "position": "bottom-left",
+          "scale": 1.25,
+          "theme": "classic",
+          "stats": [
+            "fps",
+            "cpu-util",
+            "memory-util",
+            "gpu-util",
+            "gpu-vram",
+            "api"
+          ],
+          "rows": [
+            {
+              "id": "fps",
+              "stats": [
+                "fps"
+              ],
+              "align": "left",
+              "gap": 0,
+              "offset": {
+                "x": 0,
+                "y": 0
+              },
+              "label": "Frame Rate"
+            },
+            {
+              "id": "cpu",
+              "stats": [
+                "cpu-util"
+              ],
+              "align": "left",
+              "gap": 0,
+              "offset": {
+                "x": 0,
+                "y": 0
+              }
+            },
+            {
+              "id": "ram",
+              "stats": [
+                "memory-util"
+              ],
+              "align": "left",
+              "gap": 0,
+              "offset": {
+                "x": 0,
+                "y": 0
+              }
+            },
+            {
+              "id": "gpu",
+              "stats": [
+                "gpu-util"
+              ],
+              "align": "left",
+              "gap": 0,
+              "offset": {
+                "x": 0,
+                "y": 0
+              },
+              "label": "yyyyyyyyyyyyyyyyyyyyyyyy"
+            },
+            {
+              "id": "vram",
+              "stats": [
+                "gpu-vram"
+              ],
+              "align": "left",
+              "gap": 0,
+              "offset": {
+                "x": 0,
+                "y": 0
+              },
+              "label": "Bad label"
+            },
+            {
+              "id": "api",
+              "stats": [
+                "api"
+              ],
+              "align": "left",
+              "gap": 0,
+              "offset": {
+                "x": 0,
+                "y": 0
+              },
+              "label": "b GPU /b"
+            }
+          ],
+          "deviceKeys": [
+            "gpu-a",
+            "gpu-b"
+          ],
+          "background": {
+            "enabled": true,
+            "color": "#0a0b0c",
+            "opacity": 0.75
+          },
+          "advancedPosition": "left"
+        }
+      ]
+    },
+    {
+      "t": "object",
+      "v": [
+        [
+          "schemaVersion",
+          {
+            "t": "number",
+            "v": 1
+          }
+        ],
+        [
+          "activeId",
+          {
+            "t": "string",
+            "v": "gpu-night"
+          }
+        ],
+        [
+          "layouts",
+          {
+            "t": "array",
+            "v": [
+              {
+                "t": "object",
+                "v": [
+                  [
+                    "id",
+                    {
+                      "t": "string",
+                      "v": "default"
+                    }
+                  ],
+                  [
+                    "name",
+                    {
+                      "t": "string",
+                      "v": "Default"
+                    }
+                  ],
+                  [
+                    "layoutVersion",
+                    {
+                      "t": "number",
+                      "v": 2
+                    }
+                  ],
+                  [
+                    "position",
+                    {
+                      "t": "string",
+                      "v": "top-left"
+                    }
+                  ],
+                  [
+                    "scale",
+                    {
+                      "t": "number",
+                      "v": 1
+                    }
+                  ],
+                  [
+                    "theme",
+                    {
+                      "t": "string",
+                      "v": "arc"
+                    }
+                  ],
+                  [
+                    "stats",
+                    {
+                      "t": "array",
+                      "v": [
+                        {
+                          "t": "string",
+                          "v": "fps"
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    "rows",
+                    {
+                      "t": "array",
+                      "v": [
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
+                                "v": "fps"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
+                                  {
+                                    "t": "string",
+                                    "v": "fps"
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ]
+                          ]
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    "deviceKeys",
+                    {
+                      "t": "array",
+                      "v": [
+                        {
+                          "t": "string",
+                          "v": "gpu-a"
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    "background",
+                    {
+                      "t": "object",
+                      "v": [
+                        [
+                          "enabled",
+                          {
+                            "t": "boolean",
+                            "v": false
+                          }
+                        ],
+                        [
+                          "color",
+                          {
+                            "t": "string",
+                            "v": "#000000"
+                          }
+                        ],
+                        [
+                          "opacity",
+                          {
+                            "t": "number",
+                            "v": 0.5
+                          }
+                        ]
+                      ]
+                    }
+                  ],
+                  [
+                    "advancedPosition",
+                    {
+                      "t": "string",
+                      "v": "right"
+                    }
+                  ]
+                ]
+              },
+              {
+                "t": "object",
+                "v": [
+                  [
+                    "id",
+                    {
+                      "t": "string",
+                      "v": "gpu-night"
+                    }
+                  ],
+                  [
+                    "name",
+                    {
+                      "t": "string",
+                      "v": "Night"
+                    }
+                  ],
+                  [
+                    "layoutVersion",
+                    {
+                      "t": "number",
+                      "v": 2
+                    }
+                  ],
+                  [
+                    "position",
+                    {
+                      "t": "string",
+                      "v": "bottom-right"
+                    }
+                  ],
+                  [
+                    "scale",
+                    {
+                      "t": "number",
+                      "v": 1.5
+                    }
+                  ],
+                  [
+                    "theme",
+                    {
+                      "t": "string",
+                      "v": "classic"
+                    }
+                  ],
+                  [
+                    "stats",
+                    {
+                      "t": "array",
+                      "v": [
+                        {
+                          "t": "string",
+                          "v": "fps"
+                        },
+                        {
+                          "t": "string",
+                          "v": "gpu-temp"
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    "rows",
+                    {
+                      "t": "array",
+                      "v": [
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
+                                "v": "fps"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
+                                  {
+                                    "t": "string",
+                                    "v": "fps"
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ]
+                          ]
+                        },
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
+                                "v": "gpu"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
+                                  {
+                                    "t": "string",
+                                    "v": "gpu-temp"
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ]
+                          ]
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    "deviceKeys",
+                    {
+                      "t": "array",
+                      "v": [
+                        {
+                          "t": "string",
+                          "v": "gpu-a"
+                        },
+                        {
+                          "t": "string",
+                          "v": "gpu-b"
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    "background",
+                    {
+                      "t": "object",
+                      "v": [
+                        [
+                          "enabled",
+                          {
+                            "t": "boolean",
+                            "v": true
+                          }
+                        ],
+                        [
+                          "color",
+                          {
+                            "t": "string",
+                            "v": "#101010"
+                          }
+                        ],
+                        [
+                          "opacity",
+                          {
+                            "t": "number",
+                            "v": 0.65
+                          }
+                        ]
+                      ]
+                    }
+                  ],
+                  [
+                    "advancedPosition",
+                    {
+                      "t": "string",
+                      "v": "left"
+                    }
+                  ]
+                ]
+              },
+              {
+                "t": "object",
+                "v": [
+                  [
+                    "id",
+                    {
+                      "t": "string",
                       "v": "many"
                     }
                   ],
@@ -35857,7 +37906,63 @@
                                   {
                                     "t": "string",
                                     "v": "fps"
-                                  },
+                                  }
+                                ]
+                              }
+                            ],
+                            [
+                              "align",
+                              {
+                                "t": "string",
+                                "v": "left"
+                              }
+                            ],
+                            [
+                              "gap",
+                              {
+                                "t": "number",
+                                "v": 0
+                              }
+                            ],
+                            [
+                              "offset",
+                              {
+                                "t": "object",
+                                "v": [
+                                  [
+                                    "x",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ],
+                                  [
+                                    "y",
+                                    {
+                                      "t": "number",
+                                      "v": 0
+                                    }
+                                  ]
+                                ]
+                              }
+                            ]
+                          ]
+                        },
+                        {
+                          "t": "object",
+                          "v": [
+                            [
+                              "id",
+                              {
+                                "t": "string",
+                                "v": "frametime"
+                              }
+                            ],
+                            [
+                              "stats",
+                              {
+                                "t": "array",
+                                "v": [
                                   {
                                     "t": "string",
                                     "v": "frametime"
@@ -36381,7 +38486,18 @@
             {
               "id": "fps",
               "stats": [
-                "fps",
+                "fps"
+              ],
+              "align": "left",
+              "gap": 0,
+              "offset": {
+                "x": 0,
+                "y": 0
+              }
+            },
+            {
+              "id": "frametime",
+              "stats": [
                 "frametime"
               ],
               "align": "left",
@@ -60376,7 +62492,7 @@
       "reactions": []
     },
     {
-      "name": "list on a twenty-layout document",
+      "name": "list normalizes custom row labels",
       "channel": "overlay-layouts-list",
       "initialSettingsJson": 0,
       "initialLayoutsJson": 23,
@@ -60389,6 +62505,24 @@
       "expectedReplyWire": 24,
       "expectedReplyKeys": 3,
       "expectedLayouts": 25,
+      "expectedLayoutsKeys": 3,
+      "expectedSettings": 5,
+      "reactions": []
+    },
+    {
+      "name": "list on a twenty-layout document",
+      "channel": "overlay-layouts-list",
+      "initialSettingsJson": 0,
+      "initialLayoutsJson": 26,
+      "wire": {
+        "t": "array",
+        "v": []
+      },
+      "delegate": false,
+      "expectedError": null,
+      "expectedReplyWire": 27,
+      "expectedReplyKeys": 3,
+      "expectedLayouts": 28,
       "expectedLayoutsKeys": 3,
       "expectedSettings": 5,
       "reactions": []
@@ -60420,7 +62554,7 @@
       "name": "list refuses a newer schema",
       "channel": "overlay-layouts-list",
       "initialSettingsJson": 0,
-      "initialLayoutsJson": 26,
+      "initialLayoutsJson": 29,
       "wire": {
         "t": "array",
         "v": []
@@ -60429,7 +62563,7 @@
       "expectedError": "overlay-layouts.json was created by a newer Arc Power version",
       "expectedReplyWire": 6,
       "expectedReplyKeys": 6,
-      "expectedLayouts": 27,
+      "expectedLayouts": 30,
       "expectedLayoutsKeys": 3,
       "expectedSettings": 5,
       "reactions": []
@@ -60550,15 +62684,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 28,
+      "expectedReplyWire": 31,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 29,
+      "expectedLayouts": 32,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -60593,15 +62727,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 32,
+      "expectedReplyWire": 35,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 33,
+      "expectedLayouts": 36,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -60636,15 +62770,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 34,
+      "expectedReplyWire": 37,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 35,
+      "expectedLayouts": 38,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 36,
+      "expectedSettings": 39,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -60659,15 +62793,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 37,
+      "expectedReplyWire": 40,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 38,
+      "expectedLayouts": 41,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -60687,15 +62821,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 37,
+      "expectedReplyWire": 40,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 38,
+      "expectedLayouts": 41,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -60730,15 +62864,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 39,
+      "expectedReplyWire": 42,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 40,
+      "expectedLayouts": 43,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 41,
+      "expectedSettings": 44,
       "reactions": [
         {
           "kind": "apply",
-          "value": 42
+          "value": 45
         }
       ]
     },
@@ -60780,15 +62914,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 43,
+      "expectedReplyWire": 46,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 44,
+      "expectedLayouts": 47,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -60823,15 +62957,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 45,
+      "expectedReplyWire": 48,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 46,
+      "expectedLayouts": 49,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -60866,15 +63000,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 47,
+      "expectedReplyWire": 50,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 48,
+      "expectedLayouts": 51,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -60909,15 +63043,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 49,
+      "expectedReplyWire": 52,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 50,
+      "expectedLayouts": 53,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -60952,15 +63086,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 51,
+      "expectedReplyWire": 54,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 52,
+      "expectedLayouts": 55,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -60995,15 +63129,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 53,
+      "expectedReplyWire": 56,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 54,
+      "expectedLayouts": 57,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -61038,15 +63172,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 55,
+      "expectedReplyWire": 58,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 56,
+      "expectedLayouts": 59,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -61081,15 +63215,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 57,
+      "expectedReplyWire": 60,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 58,
+      "expectedLayouts": 61,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -61124,15 +63258,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 59,
+      "expectedReplyWire": 62,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 60,
+      "expectedLayouts": 63,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -61167,15 +63301,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 61,
+      "expectedReplyWire": 64,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 62,
+      "expectedLayouts": 65,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -61209,15 +63343,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 63,
+      "expectedReplyWire": 66,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 64,
+      "expectedLayouts": 67,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -61252,15 +63386,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 65,
+      "expectedReplyWire": 68,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 66,
+      "expectedLayouts": 69,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -61300,15 +63434,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 67,
+      "expectedReplyWire": 70,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 68,
+      "expectedLayouts": 71,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -61343,15 +63477,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 69,
+      "expectedReplyWire": 72,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 70,
+      "expectedLayouts": 73,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -61386,15 +63520,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 71,
+      "expectedReplyWire": 74,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 72,
+      "expectedLayouts": 75,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -61429,15 +63563,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 73,
+      "expectedReplyWire": 76,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 74,
+      "expectedLayouts": 77,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -61471,15 +63605,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 75,
+      "expectedReplyWire": 78,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 76,
+      "expectedLayouts": 79,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -61514,15 +63648,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 77,
+      "expectedReplyWire": 80,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 78,
+      "expectedLayouts": 81,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -61557,15 +63691,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 79,
+      "expectedReplyWire": 82,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 80,
+      "expectedLayouts": 83,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -61600,15 +63734,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 81,
+      "expectedReplyWire": 84,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 82,
+      "expectedLayouts": 85,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -61671,15 +63805,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 83,
+      "expectedReplyWire": 86,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 84,
+      "expectedLayouts": 87,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -61714,15 +63848,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 85,
+      "expectedReplyWire": 88,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 86,
+      "expectedLayouts": 89,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -61900,15 +64034,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 87,
+      "expectedReplyWire": 90,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 88,
+      "expectedLayouts": 91,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -61967,15 +64101,15 @@
       },
       "delegate": true,
       "expectedError": null,
-      "expectedReplyWire": 89,
+      "expectedReplyWire": 92,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 90,
+      "expectedLayouts": 93,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -62022,15 +64156,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 91,
+      "expectedReplyWire": 94,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 92,
+      "expectedLayouts": 95,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -62186,15 +64320,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 93,
+      "expectedReplyWire": 96,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 94,
+      "expectedLayouts": 97,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -62355,15 +64489,259 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 95,
+      "expectedReplyWire": 98,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 96,
+      "expectedLayouts": 99,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
+        }
+      ]
+    },
+    {
+      "name": "save normalizes custom row labels",
+      "channel": "overlay-layout-save",
+      "initialSettingsJson": 0,
+      "initialLayoutsJson": 1,
+      "wire": {
+        "t": "array",
+        "v": [
+          {
+            "t": "object",
+            "v": [
+              [
+                "id",
+                {
+                  "t": "string",
+                  "v": "labels"
+                }
+              ],
+              [
+                "name",
+                {
+                  "t": "string",
+                  "v": "Labels"
+                }
+              ],
+              [
+                "layoutVersion",
+                {
+                  "t": "number",
+                  "v": 2
+                }
+              ],
+              [
+                "rows",
+                {
+                  "t": "array",
+                  "v": [
+                    {
+                      "t": "object",
+                      "v": [
+                        [
+                          "id",
+                          {
+                            "t": "string",
+                            "v": "fps"
+                          }
+                        ],
+                        [
+                          "stats",
+                          {
+                            "t": "array",
+                            "v": [
+                              {
+                                "t": "string",
+                                "v": "fps"
+                              }
+                            ]
+                          }
+                        ],
+                        [
+                          "label",
+                          {
+                            "t": "string",
+                            "v": " Frame   Rate "
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "t": "object",
+                      "v": [
+                        [
+                          "id",
+                          {
+                            "t": "string",
+                            "v": "cpu"
+                          }
+                        ],
+                        [
+                          "stats",
+                          {
+                            "t": "array",
+                            "v": [
+                              {
+                                "t": "string",
+                                "v": "cpu-util"
+                              }
+                            ]
+                          }
+                        ],
+                        [
+                          "label",
+                          {
+                            "t": "string",
+                            "v": ""
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "t": "object",
+                      "v": [
+                        [
+                          "id",
+                          {
+                            "t": "string",
+                            "v": "ram"
+                          }
+                        ],
+                        [
+                          "stats",
+                          {
+                            "t": "array",
+                            "v": [
+                              {
+                                "t": "string",
+                                "v": "memory-util"
+                              }
+                            ]
+                          }
+                        ],
+                        [
+                          "label",
+                          {
+                            "t": "string",
+                            "v": "   "
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "t": "object",
+                      "v": [
+                        [
+                          "id",
+                          {
+                            "t": "string",
+                            "v": "gpu"
+                          }
+                        ],
+                        [
+                          "stats",
+                          {
+                            "t": "array",
+                            "v": [
+                              {
+                                "t": "string",
+                                "v": "gpu-util"
+                              }
+                            ]
+                          }
+                        ],
+                        [
+                          "label",
+                          {
+                            "t": "string",
+                            "v": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "t": "object",
+                      "v": [
+                        [
+                          "id",
+                          {
+                            "t": "string",
+                            "v": "vram"
+                          }
+                        ],
+                        [
+                          "stats",
+                          {
+                            "t": "array",
+                            "v": [
+                              {
+                                "t": "string",
+                                "v": "gpu-vram"
+                              }
+                            ]
+                          }
+                        ],
+                        [
+                          "label",
+                          {
+                            "t": "string",
+                            "v": "Bad\u0007\u001f label"
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "t": "object",
+                      "v": [
+                        [
+                          "id",
+                          {
+                            "t": "string",
+                            "v": "api"
+                          }
+                        ],
+                        [
+                          "stats",
+                          {
+                            "t": "array",
+                            "v": [
+                              {
+                                "t": "string",
+                                "v": "api"
+                              }
+                            ]
+                          }
+                        ],
+                        [
+                          "label",
+                          {
+                            "t": "string",
+                            "v": "<b>{GPU}</b>"
+                          }
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              ]
+            ]
+          }
+        ]
+      },
+      "delegate": false,
+      "expectedError": null,
+      "expectedReplyWire": 100,
+      "expectedReplyKeys": 3,
+      "expectedLayouts": 101,
+      "expectedLayoutsKeys": 3,
+      "expectedSettings": 33,
+      "reactions": [
+        {
+          "kind": "apply",
+          "value": 34
         }
       ]
     },
@@ -62651,15 +65029,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 97,
+      "expectedReplyWire": 102,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 98,
+      "expectedLayouts": 103,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -62693,15 +65071,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 99,
+      "expectedReplyWire": 104,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 100,
+      "expectedLayouts": 105,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -62735,15 +65113,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 101,
+      "expectedReplyWire": 106,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 102,
+      "expectedLayouts": 107,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 36,
+      "expectedSettings": 39,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -62786,15 +65164,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 103,
+      "expectedReplyWire": 108,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 104,
+      "expectedLayouts": 109,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -62837,15 +65215,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 105,
+      "expectedReplyWire": 110,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 106,
+      "expectedLayouts": 111,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -62888,15 +65266,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 107,
+      "expectedReplyWire": 112,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 108,
+      "expectedLayouts": 113,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -62938,15 +65316,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 109,
+      "expectedReplyWire": 114,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 110,
+      "expectedLayouts": 115,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -62989,15 +65367,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 111,
+      "expectedReplyWire": 116,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 112,
+      "expectedLayouts": 117,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -63048,15 +65426,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 113,
+      "expectedReplyWire": 118,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 114,
+      "expectedLayouts": 119,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -63099,15 +65477,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 115,
+      "expectedReplyWire": 120,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 116,
+      "expectedLayouts": 121,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -63150,15 +65528,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 117,
+      "expectedReplyWire": 122,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 118,
+      "expectedLayouts": 123,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -63201,15 +65579,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 119,
+      "expectedReplyWire": 124,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 120,
+      "expectedLayouts": 125,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -63251,15 +65629,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 121,
+      "expectedReplyWire": 126,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 122,
+      "expectedLayouts": 127,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -63293,15 +65671,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 123,
+      "expectedReplyWire": 128,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 124,
+      "expectedLayouts": 129,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -63344,15 +65722,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 125,
+      "expectedReplyWire": 130,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 126,
+      "expectedLayouts": 131,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -63386,15 +65764,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 127,
+      "expectedReplyWire": 132,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 128,
+      "expectedLayouts": 133,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -63429,15 +65807,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 129,
+      "expectedReplyWire": 134,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 130,
+      "expectedLayouts": 135,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -63472,15 +65850,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 131,
+      "expectedReplyWire": 136,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 132,
+      "expectedLayouts": 137,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -63488,7 +65866,7 @@
       "name": "save a twenty-first layout is dropped at capacity",
       "channel": "overlay-layout-save",
       "initialSettingsJson": 0,
-      "initialLayoutsJson": 23,
+      "initialLayoutsJson": 26,
       "wire": {
         "t": "array",
         "v": [
@@ -63515,15 +65893,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 24,
+      "expectedReplyWire": 27,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 133,
+      "expectedLayouts": 138,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 134,
+      "expectedSettings": 139,
       "reactions": [
         {
           "kind": "apply",
-          "value": 135
+          "value": 140
         }
       ]
     },
@@ -63531,7 +65909,7 @@
       "name": "save an existing layout at capacity still lands",
       "channel": "overlay-layout-save",
       "initialSettingsJson": 0,
-      "initialLayoutsJson": 23,
+      "initialLayoutsJson": 26,
       "wire": {
         "t": "array",
         "v": [
@@ -63558,15 +65936,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 136,
+      "expectedReplyWire": 141,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 137,
+      "expectedLayouts": 142,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 134,
+      "expectedSettings": 139,
       "reactions": [
         {
           "kind": "apply",
-          "value": 135
+          "value": 140
         }
       ]
     },
@@ -63619,15 +65997,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 37,
+      "expectedReplyWire": 40,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 38,
+      "expectedLayouts": 41,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -63635,7 +66013,7 @@
       "name": "save refuses a newer schema",
       "channel": "overlay-layout-save",
       "initialSettingsJson": 0,
-      "initialLayoutsJson": 26,
+      "initialLayoutsJson": 29,
       "wire": {
         "t": "array",
         "v": [
@@ -63657,7 +66035,7 @@
       "expectedError": "overlay-layouts.json was created by a newer Arc Power version",
       "expectedReplyWire": 6,
       "expectedReplyKeys": 6,
-      "expectedLayouts": 27,
+      "expectedLayouts": 30,
       "expectedLayoutsKeys": 3,
       "expectedSettings": 5,
       "reactions": []
@@ -63728,15 +66106,15 @@
       },
       "delegate": true,
       "expectedError": null,
-      "expectedReplyWire": 138,
+      "expectedReplyWire": 143,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 139,
+      "expectedLayouts": 144,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -63771,15 +66149,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 140,
+      "expectedReplyWire": 145,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 141,
+      "expectedLayouts": 146,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -63814,15 +66192,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 142,
+      "expectedReplyWire": 147,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 143,
+      "expectedLayouts": 148,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -63865,15 +66243,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 144,
+      "expectedReplyWire": 149,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 145,
+      "expectedLayouts": 150,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -63893,15 +66271,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 37,
+      "expectedReplyWire": 40,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 38,
+      "expectedLayouts": 41,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -63921,15 +66299,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 37,
+      "expectedReplyWire": 40,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 38,
+      "expectedLayouts": 41,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -63964,9 +66342,9 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 146,
+      "expectedReplyWire": 151,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 147,
+      "expectedLayouts": 152,
       "expectedLayoutsKeys": 3,
       "expectedSettings": 5,
       "reactions": []
@@ -64002,9 +66380,9 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 148,
+      "expectedReplyWire": 153,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 149,
+      "expectedLayouts": 154,
       "expectedLayoutsKeys": 3,
       "expectedSettings": 5,
       "reactions": []
@@ -64035,7 +66413,7 @@
       "expectedError": null,
       "expectedReplyWire": 2,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 150,
+      "expectedLayouts": 155,
       "expectedLayoutsKeys": 3,
       "expectedSettings": 5,
       "reactions": []
@@ -64073,7 +66451,7 @@
       "expectedError": null,
       "expectedReplyWire": 2,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 150,
+      "expectedLayouts": 155,
       "expectedLayoutsKeys": 3,
       "expectedSettings": 5,
       "reactions": []
@@ -64111,7 +66489,7 @@
       "expectedError": null,
       "expectedReplyWire": 2,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 150,
+      "expectedLayouts": 155,
       "expectedLayoutsKeys": 3,
       "expectedSettings": 5,
       "reactions": []
@@ -64149,7 +66527,7 @@
       "expectedError": null,
       "expectedReplyWire": 2,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 150,
+      "expectedLayouts": 155,
       "expectedLayoutsKeys": 3,
       "expectedSettings": 5,
       "reactions": []
@@ -64192,9 +66570,9 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 151,
+      "expectedReplyWire": 156,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 152,
+      "expectedLayouts": 157,
       "expectedLayoutsKeys": 3,
       "expectedSettings": 5,
       "reactions": []
@@ -64304,7 +66682,7 @@
       "name": "rename refuses a newer schema",
       "channel": "overlay-layout-rename",
       "initialSettingsJson": 0,
-      "initialLayoutsJson": 26,
+      "initialLayoutsJson": 29,
       "wire": {
         "t": "array",
         "v": [
@@ -64333,7 +66711,7 @@
       "expectedError": "overlay-layouts.json was created by a newer Arc Power version",
       "expectedReplyWire": 6,
       "expectedReplyKeys": 6,
-      "expectedLayouts": 27,
+      "expectedLayouts": 30,
       "expectedLayoutsKeys": 3,
       "expectedSettings": 5,
       "reactions": []
@@ -64354,15 +66732,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 153,
+      "expectedReplyWire": 158,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 154,
+      "expectedLayouts": 159,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 155,
+      "expectedSettings": 160,
       "reactions": [
         {
           "kind": "apply",
-          "value": 156
+          "value": 161
         }
       ]
     },
@@ -64488,13 +66866,13 @@
       "expectedError": null,
       "expectedReplyWire": 12,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 157,
+      "expectedLayouts": 162,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 158,
+      "expectedSettings": 163,
       "reactions": [
         {
           "kind": "apply",
-          "value": 159
+          "value": 164
         }
       ]
     },
@@ -64502,7 +66880,7 @@
       "name": "select refuses a newer schema",
       "channel": "overlay-layout-select",
       "initialSettingsJson": 0,
-      "initialLayoutsJson": 26,
+      "initialLayoutsJson": 29,
       "wire": {
         "t": "array",
         "v": [
@@ -64516,7 +66894,7 @@
       "expectedError": "overlay-layouts.json was created by a newer Arc Power version",
       "expectedReplyWire": 6,
       "expectedReplyKeys": 6,
-      "expectedLayouts": 27,
+      "expectedLayouts": 30,
       "expectedLayoutsKeys": 3,
       "expectedSettings": 5,
       "reactions": []
@@ -64560,15 +66938,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 160,
+      "expectedReplyWire": 165,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 161,
+      "expectedLayouts": 166,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 155,
+      "expectedSettings": 160,
       "reactions": [
         {
           "kind": "apply",
-          "value": 156
+          "value": 161
         }
       ]
     },
@@ -64588,15 +66966,15 @@
       },
       "delegate": false,
       "expectedError": null,
-      "expectedReplyWire": 162,
+      "expectedReplyWire": 167,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 163,
+      "expectedLayouts": 168,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -64618,13 +66996,13 @@
       "expectedError": null,
       "expectedReplyWire": 2,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 150,
+      "expectedLayouts": 155,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -64646,13 +67024,13 @@
       "expectedError": null,
       "expectedReplyWire": 2,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 150,
+      "expectedLayouts": 155,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -64669,13 +67047,13 @@
       "expectedError": null,
       "expectedReplyWire": 2,
       "expectedReplyKeys": 3,
-      "expectedLayouts": 150,
+      "expectedLayouts": 155,
       "expectedLayoutsKeys": 3,
-      "expectedSettings": 30,
+      "expectedSettings": 33,
       "reactions": [
         {
           "kind": "apply",
-          "value": 31
+          "value": 34
         }
       ]
     },
@@ -64683,7 +67061,7 @@
       "name": "delete refuses a newer schema",
       "channel": "overlay-layout-delete",
       "initialSettingsJson": 0,
-      "initialLayoutsJson": 26,
+      "initialLayoutsJson": 29,
       "wire": {
         "t": "array",
         "v": [
@@ -64697,7 +67075,7 @@
       "expectedError": "overlay-layouts.json was created by a newer Arc Power version",
       "expectedReplyWire": 6,
       "expectedReplyKeys": 6,
-      "expectedLayouts": 27,
+      "expectedLayouts": 30,
       "expectedLayoutsKeys": 3,
       "expectedSettings": 5,
       "reactions": []
