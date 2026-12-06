@@ -140,6 +140,13 @@
   chosen. This replaces the bespoke Rust `--install`/`--uninstall` executor
   and the WebView setup window; the installed updater runs the same setup
   silently with `/S` and `/D=<install dir>` last.
+- **The last native selects use the shared dropdown.** Driver Library's rollback
+  version, both Stability Lab selectors and the Recording GIF preset now use the
+  same animated, keyboard-navigable menu as Overlay/Settings (`Space`/`Enter`
+  to open, arrows to move, `Enter` to commit, `Esc` to cancel, typeahead on
+  long catalogues). The controls are 28 px with 13 px text, and the Stability
+  Lab row wraps its actions below 1100 px so Cancel is no longer clipped at
+  1000/900 px.
 
 ### Known limits
 

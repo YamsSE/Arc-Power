@@ -31,6 +31,7 @@ import { chipLabelGpu } from '../pure/chip-label.ts';
 import { deviceHardwareKey, stripVramSuffix } from '../pure/device.ts';
 import { dashboardGpuOrder, gpuSectionLabel } from '../pure/dashboard.ts';
 import { clearOverlayHeroStatus, renderOverlaySettings } from './overlay-settings.ts';
+import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
 import {
   upsertSeriesPoint,
   trimSeriesWindow,
@@ -1152,12 +1153,16 @@ function renderStabilityStressDialog(): HTMLElement {
       el('div', { class: 'sd-foot-info', dataset: { stabilityStressFootInfo: 'true' } }, [
         el('label', { class: 'sd-field', dataset: { stabilityStressDurationField: 'true' } }, [
           el('span', { class: 'sd-field-label', text: 'Duration' }),
-          el('select', { class: 'sd-select', 'aria-label': 'Test duration', dataset: { stabilityStressDuration: 'true' } }, [
-            el('option', { value: '30', text: '0:30' }),
-            el('option', { value: '60', text: '1:00' }),
-            el('option', { value: '300', text: '5:00' }),
-            el('option', { value: '600', text: '10:00' }),
-          ]),
+          buildDropdown('30', [
+            { value: '30', label: '0:30' },
+            { value: '60', label: '1:00' },
+            { value: '300', label: '5:00' },
+            { value: '600', label: '10:00' },
+          ], {
+            className: 'sd-select',
+            ariaLabel: 'Test duration',
+            dataset: { stabilityStressDuration: 'true' },
+          }),
         ]),
         el('span', { class: 'sd-foot-text', dataset: { stabilityStressFootText: 'true' }, hidden: true }),
       ]),
@@ -1191,7 +1196,7 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
   const action = dialog.querySelector<HTMLButtonElement>('[data-stability-stress-action]');
   const close = dialog.querySelector<HTMLButtonElement>('[data-stability-stress-close]');
   const durationField = dialog.querySelector<HTMLElement>('[data-stability-stress-duration-field]');
-  const durationSelect = dialog.querySelector<HTMLSelectElement>('[data-stability-stress-duration]');
+  const durationSelect = dialog.querySelector<DropdownElement>('[data-stability-stress-duration]');
   const footText = dialog.querySelector<HTMLElement>('[data-stability-stress-foot-text]');
   const status = dialog.querySelector<HTMLElement>('[data-stability-stress-status]');
   const dot = dialog.querySelector<HTMLElement>('[data-stability-stress-dot]');
@@ -1200,7 +1205,7 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
   const timeNode = dialog.querySelector<HTMLElement>('[data-stability-stress-time]');
   const note = dialog.querySelector<HTMLElement>('[data-stability-stress-note]');
   const statusSeparator = dialog.querySelector<HTMLElement>('.sd-status-sep');
-  const select = root.querySelector<HTMLSelectElement>('.stability-lab-controls select');
+  const select = root.querySelector<DropdownElement>('.stability-lab-device');
   const durationInput = root.querySelector<HTMLInputElement>('.stability-lab-duration');
   const selectedDevice = state.devices.find((device) => (device.deviceKey ?? deviceHardwareKey(device)) === select?.value)
     ?? state.devices.find((device) => device.id === state.deviceId)
@@ -1309,8 +1314,8 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
   if (close) close.hidden = Boolean(active);
   if (durationField) durationField.hidden = Boolean(run);
   if (durationSelect) {
-    const option = Array.from(durationSelect.options).find((item) => Number(item.value) === duration);
-    durationSelect.value = option?.value ?? '30';
+    const option = Array.from(durationSelect.options).find((item) => Number(item.dataset.value) === duration);
+    durationSelect.value = option?.dataset.value ?? '30';
   }
   if (action) {
     action.disabled = false;
@@ -1420,7 +1425,13 @@ function updateStabilityLabPanel(root: HTMLElement, state: AppState): void {
 
 function renderStabilityLabPanel(state: AppState, ctx: PageContext): HTMLElement {
   const selected = state.devices.find((device) => device.id === state.deviceId) ?? state.devices[0] ?? null;
-  const select = el('select', { class: 'stability-lab-device', 'aria-label': 'Stability Lab GPU' }, state.devices.map((device) => el('option', { value: device.deviceKey ?? deviceHardwareKey(device), text: shortGpuName(device) })));
+  const select = buildDropdown('', state.devices.map((device) => ({
+    value: device.deviceKey ?? deviceHardwareKey(device),
+    label: shortGpuName(device),
+  })), {
+    className: 'stability-lab-device',
+    ariaLabel: 'Stability Lab GPU',
+  });
   if (selected) select.value = selected.deviceKey ?? deviceHardwareKey(selected);
   const cadence = el('input', { class: 'stability-lab-cadence', type: 'number', min: '250', max: '2000', step: '50', value: String(STABILITY_CADENCE_DEFAULT_MS), 'aria-label': 'Sampling interval in milliseconds' }) as HTMLInputElement;
   const duration = el('input', { class: 'stability-lab-duration', type: 'number', min: '10', max: '900', step: '10', value: '30', 'aria-label': 'Run duration in seconds' }) as HTMLInputElement;
@@ -1464,15 +1475,15 @@ function renderStabilityLabPanel(state: AppState, ctx: PageContext): HTMLElement
     try { await api.stabilityRunCancel(runId); }
     catch (error) { const node = root.querySelector<HTMLElement>('[data-stability-note]'); if (node) node.textContent = error instanceof Error ? error.message : String(error); }
   });
-  stressDialog.querySelector<HTMLSelectElement>('[data-stability-stress-duration]')?.addEventListener('change', (event) => {
-    const target = event.currentTarget as HTMLSelectElement;
+  stressDialog.querySelector<DropdownElement>('[data-stability-stress-duration]')?.addEventListener('change', (event) => {
+    const target = event.currentTarget as DropdownElement;
     duration.value = target.value;
   });
   stressDialog.querySelector<HTMLButtonElement>('[data-stability-stress-action]')?.addEventListener('click', async () => {
     const current = ctx.store.get().stabilityRun;
     const runId = current?.runId;
     if (!runId) {
-      const selectedDuration = stressDialog.querySelector<HTMLSelectElement>('[data-stability-stress-duration]');
+      const selectedDuration = stressDialog.querySelector<DropdownElement>('[data-stability-stress-duration]');
       if (selectedDuration) duration.value = selectedDuration.value;
       await startRun();
       return;

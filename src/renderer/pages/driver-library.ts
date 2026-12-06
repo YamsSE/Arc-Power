@@ -10,6 +10,7 @@ import {
 import { showIntelDriverUpdateDialog } from '../components/intel-driver-update-dialog.ts';
 import { showIntelDriverDownloadDeleteConfirm } from '../components/intel-driver-download-delete-dialog.ts';
 import { renderIntelDriverChangelog } from '../components/intel-driver-changelog.ts';
+import { buildDropdown } from '../components/dropdown.ts';
 
 type DriverLibraryApi = {
   intelDriverLibrary(kind: IntelDriverKind): Promise<{ versions: string[]; partial: boolean }>;
@@ -207,19 +208,17 @@ export const driverLibraryPage: Page = {
           );
         } else {
           const choice = catalogChoice && shouldOfferRollback(installed, catalogChoice) ? catalogChoice : older;
-          const select = el('select', {
-            class: 'driver-library-rollback-select',
-            'aria-label': 'Previous driver version',
-            value: choice,
-            onChange: (event: Event) => {
-              const next = (event.currentTarget as HTMLSelectElement).value;
+          const select = buildDropdown(choice, versions
+            .filter((version) => shouldOfferRollback(installed, version))
+            .map((version) => ({ value: version, label: version })), {
+            className: 'driver-library-rollback-select',
+            ariaLabel: 'Previous driver version',
+            onChange: (next) => {
               catalogChoice = next;
               const button = row.querySelector<HTMLButtonElement>('.driver-library-rollback-action');
               if (button && shouldOfferRollback(installed, next)) button.textContent = `Roll back to ${next}`;
             },
-          }, versions
-            .filter((version) => shouldOfferRollback(installed, version))
-            .map((version) => el('option', { value: version, text: version }))) as HTMLSelectElement;
+          });
           row.append(
             el('span', { class: 'driver-library-rollback-hint', text: 'Installing an older catalogue package is a normal downgrade, not a Windows rollback.' }),
             select,

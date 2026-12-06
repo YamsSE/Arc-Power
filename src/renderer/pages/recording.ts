@@ -1622,12 +1622,15 @@ function renderRecordingEditor(clip: RecordingClip, getVideo: () => HTMLVideoEle
   const gifButton = button('Export GIF', () => void startJob('gif'), 'btn btn-secondary');
   const fps = el('input', { class: 'recording-editor-number', type: 'number', min: 5, max: 30, step: 1, value: 15, 'aria-label': 'GIF frames per second' }) as HTMLInputElement;
   const width = el('input', { class: 'recording-editor-number', type: 'number', min: 2, max: 1920, step: 2, value: 640, 'aria-label': 'GIF width' }) as HTMLInputElement;
-  const gifPreset = el('select', { class: 'recording-editor-preset', 'aria-label': 'GIF size and smoothness' }, [
-    el('option', { value: 'compact', text: 'Small file · 10 fps, 480 px' }),
-    el('option', { value: 'balanced', text: 'Balanced · 15 fps, 640 px', selected: true }),
-    el('option', { value: 'smooth', text: 'Smoother · 20 fps, 960 px' }),
-    el('option', { value: 'custom', text: 'Custom settings' }),
-  ]) as HTMLSelectElement;
+  const gifPreset = buildDropdown('balanced', [
+    { value: 'compact', label: 'Small file · 10 fps, 480 px' },
+    { value: 'balanced', label: 'Balanced · 15 fps, 640 px' },
+    { value: 'smooth', label: 'Smoother · 20 fps, 960 px' },
+    { value: 'custom', label: 'Custom settings' },
+  ], {
+    className: 'recording-editor-preset',
+    ariaLabel: 'GIF size and smoothness',
+  });
   gifPreset.addEventListener('change', () => {
     if (gifPreset.value === 'custom') return;
     const preset = gifPreset.value === 'compact' ? [10, 480] : gifPreset.value === 'smooth' ? [20, 960] : [15, 640];
