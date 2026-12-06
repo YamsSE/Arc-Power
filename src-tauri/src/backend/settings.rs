@@ -67,6 +67,17 @@ fn bounded(value: Option<&Value>, fallback: f64, min: f64, max: f64) -> f64 {
 fn enum_value(value: Option<&Value>, allowed: &[&str], fallback: &str) -> Value {
     json!(value.and_then(Value::as_str).filter(|v| allowed.contains(v)).unwrap_or(fallback))
 }
+/// The persisted overlay provider ids. `capframex` is the legacy spelling of
+/// Arc Power Overlay; reads normalize it to `arcpower` so an upgraded build
+/// keeps the same overlay selected.
+const OVERLAY_RENDERERS: &[&str] = &["rtss", "arcpower"];
+fn overlay_renderer(value: Option<&Value>) -> Value {
+    match value.and_then(Value::as_str) {
+        Some("capframex") => json!("arcpower"),
+        Some(text) if OVERLAY_RENDERERS.contains(&text) => json!(text),
+        _ => json!("rtss"),
+    }
+}
 fn color(value: Option<&Value>) -> Option<&str> {
     value.and_then(Value::as_str).filter(|s| s.len() == 7 && s.starts_with('#') && s.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit))
 }
@@ -174,7 +185,7 @@ pub fn normalize_settings(data: Option<&Value>, oc_mode_default: &str) -> Value 
     for (key, modes) in [("activeProfileIds", false), ("ocModes", true)] { if get(key).is_some() { out.insert(key.into(), normalized_map(get(key), modes)); } }
     if get("monitorLogMetrics").is_some() { out.insert("monitorLogMetrics".into(), filtered_strings(get("monitorLogMetrics"), Some(LOG_METRICS), json!(LOG_METRICS))); }
     if get("rtssOnBoot").is_some() { out.insert("rtssOnBoot".into(), json!(true_value(get("rtssOnBoot")))); }
-    if get("overlayRenderer").is_some() { out.insert("overlayRenderer".into(), enum_value(get("overlayRenderer"), &["rtss", "capframex"], "rtss")); }
+    if get("overlayRenderer").is_some() { out.insert("overlayRenderer".into(), overlay_renderer(get("overlayRenderer"))); }
     Value::Object(out)
 }
 
@@ -232,5 +243,15 @@ mod tests {
         assert_eq!(output["monitorLogMetrics"], json!([]));
         assert_eq!(output["rtssOnBoot"], false);
         assert_eq!(output["overlayRenderer"], "rtss");
+    }
+
+    #[test]
+    fn legacy_overlay_renderer_alias_reads_as_arcpower() {
+        let migrated = normalize_settings(Some(&json!({"overlayRenderer": "capframex"})), "stock");
+        assert_eq!(migrated["overlayRenderer"], "arcpower");
+        let canonical = normalize_settings(Some(&json!({"overlayRenderer": "arcpower"})), "stock");
+        assert_eq!(canonical["overlayRenderer"], "arcpower");
+        let garbage = normalize_settings(Some(&json!({"overlayRenderer": "bogus"})), "stock");
+        assert_eq!(garbage["overlayRenderer"], "rtss");
     }
 }

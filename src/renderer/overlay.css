@@ -41,9 +41,9 @@ body {
 /* -------------------------------------------------------------------------
    Independent hook-free renderer. The layout borrows the useful visual
    language of modern performance HUDs (grouped labels, right-aligned values,
-   compact charts) but is Arc Power markup and styling, with no CapFrameX
-   binary or asset dependency. */
-#capframex-root {
+   compact charts) but is Arc Power markup and styling, with no third-party
+   overlay binary or asset dependency. */
+#arcpower-root {
   display: none;
   position: relative;
   width: 100%;
@@ -55,51 +55,51 @@ body {
   text-shadow: none;
 }
 
-/* The active Arc Power renderer is built from capframex-* elements. Give
+/* The active Arc Power renderer is built from arcpower-* elements. Give
    every text-bearing descendant the same crisp edge as the legacy rows so
    colored labels and values remain legible over bright scenes. The canvas
    is excluded because its chart is drawn independently. */
-#capframex-root,
-#capframex-root *:not(canvas) {
+#arcpower-root,
+#arcpower-root *:not(canvas) {
   font-weight: 700;
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.95);
   -webkit-text-stroke: 1px rgba(0, 0, 0, 0.95);
   paint-order: stroke fill;
 }
 
-html[data-overlay-renderer="capframex"] #capframex-root { display: block; }
-html[data-overlay-renderer="capframex"] #overlay-root {
+html[data-overlay-renderer="arcpower"] #arcpower-root { display: block; }
+html[data-overlay-renderer="arcpower"] #overlay-root {
   background: transparent;
 }
-html[data-overlay-renderer="capframex"] #overlay-backdrop,
-html[data-overlay-renderer="capframex"] #overlay-divider,
-html[data-overlay-renderer="capframex"] #overlay-fps,
-html[data-overlay-renderer="capframex"] #overlay-cpu,
-html[data-overlay-renderer="capframex"] #overlay-memory,
-html[data-overlay-renderer="capframex"] #overlay-gpu,
-html[data-overlay-renderer="capframex"] #overlay-vram,
-html[data-overlay-renderer="capframex"] #overlay-gpu2,
-html[data-overlay-renderer="capframex"] #overlay-vram2,
-html[data-overlay-renderer="capframex"] #overlay-secondary-rows,
-html[data-overlay-renderer="capframex"] #overlay-api,
-html[data-overlay-renderer="capframex"] #overlay-frametime,
-html[data-overlay-renderer="capframex"] #overlay-frametime-value {
+html[data-overlay-renderer="arcpower"] #overlay-backdrop,
+html[data-overlay-renderer="arcpower"] #overlay-divider,
+html[data-overlay-renderer="arcpower"] #overlay-fps,
+html[data-overlay-renderer="arcpower"] #overlay-cpu,
+html[data-overlay-renderer="arcpower"] #overlay-memory,
+html[data-overlay-renderer="arcpower"] #overlay-gpu,
+html[data-overlay-renderer="arcpower"] #overlay-vram,
+html[data-overlay-renderer="arcpower"] #overlay-gpu2,
+html[data-overlay-renderer="arcpower"] #overlay-vram2,
+html[data-overlay-renderer="arcpower"] #overlay-secondary-rows,
+html[data-overlay-renderer="arcpower"] #overlay-api,
+html[data-overlay-renderer="arcpower"] #overlay-frametime,
+html[data-overlay-renderer="arcpower"] #overlay-frametime-value {
   display: none !important;
 }
 
-.capframex-panel {
+.arcpower-panel {
   box-sizing: border-box;
   position: relative;
   width: 100%;
   padding: 0.2rem 0.5rem 0.3rem;
-  background: color-mix(in srgb, var(--capframex-bg, transparent) var(--capframex-bg-opacity, 50%), transparent);
+  background: color-mix(in srgb, var(--arcpower-bg, transparent) var(--arcpower-bg-opacity, 50%), transparent);
   border: 1px solid rgba(70, 191, 255, 0.25);
   border-radius: 0.45rem;
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.025), 0 0 1.4rem rgba(0, 167, 255, 0.08);
   overflow: hidden;
 }
 
-.capframex-panel::before {
+.arcpower-panel::before {
   position: absolute;
   inset: 0;
   content: '';
@@ -108,7 +108,7 @@ html[data-overlay-renderer="capframex"] #overlay-frametime-value {
   pointer-events: none;
 }
 
-.capframex-panel::after {
+.arcpower-panel::after {
   position: absolute;
   inset: 0 auto 0 0;
   width: 2px;
@@ -118,31 +118,31 @@ html[data-overlay-renderer="capframex"] #overlay-frametime-value {
   pointer-events: none;
 }
 
-html[data-overlay-bg="disabled"] .capframex-panel {
+html[data-overlay-bg="disabled"] .arcpower-panel {
   background: transparent;
   border-color: transparent;
   box-shadow: none;
 }
 
-html[data-overlay-bg="disabled"] .capframex-panel::before,
-html[data-overlay-bg="disabled"] .capframex-panel::after {
+html[data-overlay-bg="disabled"] .arcpower-panel::before,
+html[data-overlay-bg="disabled"] .arcpower-panel::after {
   display: none;
 }
 
-.capframex-panel > * { position: relative; z-index: 1; }
+.arcpower-panel > * { position: relative; z-index: 1; }
 
 /* The renderer toggles optional rows with the native hidden attribute. Keep
    the display-grid declarations above from resurrecting those rows. */
-#capframex-root [hidden] { display: none !important; }
+#arcpower-root [hidden] { display: none !important; }
 
-.capframex-section {
+.arcpower-section {
   margin: 0 0 0.48rem;
   padding-bottom: 0;
   border-bottom: 0;
 }
 
-.capframex-section-title,
-.capframex-gpu-title {
+.arcpower-section-title,
+.arcpower-gpu-title {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 5.8rem 6.4rem;
   align-items: baseline;
@@ -156,21 +156,21 @@ html[data-overlay-bg="disabled"] .capframex-panel::after {
   white-space: nowrap;
 }
 
-.capframex-gpu-title span:first-child,
-.capframex-cpu-title span:first-child { overflow: hidden; text-overflow: ellipsis; }
-.capframex-gpu-title > .capframex-title-label,
-.capframex-cpu-title > .capframex-title-label { grid-column: 1 / -1; min-width: 0; }
-.capframex-cpu-title { grid-template-columns: minmax(0, 1fr); }
-.capframex-gpu-title .capframex-clock { grid-column: 2; grid-row: 2; }
-.capframex-gpu-title .capframex-memory-clock { grid-column: 3; grid-row: 2; }
+.arcpower-gpu-title span:first-child,
+.arcpower-cpu-title span:first-child { overflow: hidden; text-overflow: ellipsis; }
+.arcpower-gpu-title > .arcpower-title-label,
+.arcpower-cpu-title > .arcpower-title-label { grid-column: 1 / -1; min-width: 0; }
+.arcpower-cpu-title { grid-template-columns: minmax(0, 1fr); }
+.arcpower-gpu-title .arcpower-clock { grid-column: 2; grid-row: 2; }
+.arcpower-gpu-title .arcpower-memory-clock { grid-column: 3; grid-row: 2; }
 
-.capframex-gpu-title .capframex-clock,
-.capframex-gpu-title .capframex-memory-clock {
+.arcpower-gpu-title .arcpower-clock,
+.arcpower-gpu-title .arcpower-memory-clock {
   color: var(--overlay-value-color, #ffe800);
   font-weight: 700;
 }
 
-.capframex-row {
+.arcpower-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 5.8rem 6.4rem;
   align-items: baseline;
@@ -180,19 +180,19 @@ html[data-overlay-bg="disabled"] .capframex-panel::after {
   line-height: 1.18;
 }
 
-.capframex-label { overflow: hidden; color: var(--overlay-label-color, #b17cff); text-overflow: ellipsis; white-space: nowrap; }
-.capframex-row > span:not(.capframex-label) { grid-column: 3; min-width: 0; overflow: hidden; color: var(--overlay-value-color, #ffe800); font-weight: 700; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
-.capframex-row > span:not(.capframex-label):nth-child(2):not(:last-child) { grid-column: 2; }
-.capframex-cpu-title { color: var(--overlay-label-color, #ff3d48); }
-.capframex-cpu-section .capframex-label { color: var(--overlay-label-color, #ff5057); }
-.capframex-cpu-section .capframex-row > span:not(.capframex-label) { color: var(--overlay-value-color, #f1f2f8); }
-.capframex-memory-row { margin: 0.2rem 0 0.34rem; }
-.capframex-memory-row .capframex-label { color: var(--overlay-label-color, #91d9ee); }
-.capframex-api-row { display: grid; grid-template-columns: minmax(0, 1fr) 5.8rem 6.4rem; align-items: baseline; column-gap: 0.85rem; margin: 0.02rem 0 0.3rem; color: var(--overlay-value-color, #ffffff); font-size: 0.9rem; font-weight: 700; }
-.capframex-api-row .capframex-label { grid-column: 1; color: var(--overlay-label-color, #ffffff); }
-.capframex-api-row > span:last-child { grid-column: 3; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: right; }
+.arcpower-label { overflow: hidden; color: var(--overlay-label-color, #b17cff); text-overflow: ellipsis; white-space: nowrap; }
+.arcpower-row > span:not(.arcpower-label) { grid-column: 3; min-width: 0; overflow: hidden; color: var(--overlay-value-color, #ffe800); font-weight: 700; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
+.arcpower-row > span:not(.arcpower-label):nth-child(2):not(:last-child) { grid-column: 2; }
+.arcpower-cpu-title { color: var(--overlay-label-color, #ff3d48); }
+.arcpower-cpu-section .arcpower-label { color: var(--overlay-label-color, #ff5057); }
+.arcpower-cpu-section .arcpower-row > span:not(.arcpower-label) { color: var(--overlay-value-color, #f1f2f8); }
+.arcpower-memory-row { margin: 0.2rem 0 0.34rem; }
+.arcpower-memory-row .arcpower-label { color: var(--overlay-label-color, #91d9ee); }
+.arcpower-api-row { display: grid; grid-template-columns: minmax(0, 1fr) 5.8rem 6.4rem; align-items: baseline; column-gap: 0.85rem; margin: 0.02rem 0 0.3rem; color: var(--overlay-value-color, #ffffff); font-size: 0.9rem; font-weight: 700; }
+.arcpower-api-row .arcpower-label { grid-column: 1; color: var(--overlay-label-color, #ffffff); }
+.arcpower-api-row > span:last-child { grid-column: 3; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: right; }
 
-.capframex-summary {
+.arcpower-summary {
   display: grid;
   grid-template-columns: 1fr;
   gap: 0;
@@ -202,7 +202,7 @@ html[data-overlay-bg="disabled"] .capframex-panel::after {
   border-bottom: 0;
 }
 
-.capframex-summary > div {
+.arcpower-summary > div {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 5.8rem 6.4rem;
   align-items: baseline;
@@ -211,36 +211,36 @@ html[data-overlay-bg="disabled"] .capframex-panel::after {
   font-size: 0.9rem;
   line-height: 1.18;
 }
-.capframex-summary-label { grid-column: 1; display: block; color: var(--overlay-label-color, #5bd5ff); font-size: 0.9rem; white-space: nowrap; }
-.capframex-summary strong,
-.capframex-summary span:last-child { min-width: 0; overflow: hidden; color: var(--overlay-value-color, #5bd5ff); font-size: 0.9rem; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
-.capframex-summary strong { grid-column: 3; margin-right: 0.25rem; color: var(--overlay-value-color, #5bd5ff); font-size: 0.9rem; font-weight: 700; text-align: right; white-space: nowrap; }
+.arcpower-summary-label { grid-column: 1; display: block; color: var(--overlay-label-color, #5bd5ff); font-size: 0.9rem; white-space: nowrap; }
+.arcpower-summary strong,
+.arcpower-summary span:last-child { min-width: 0; overflow: hidden; color: var(--overlay-value-color, #5bd5ff); font-size: 0.9rem; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+.arcpower-summary strong { grid-column: 3; margin-right: 0.25rem; color: var(--overlay-value-color, #5bd5ff); font-size: 0.9rem; font-weight: 700; text-align: right; white-space: nowrap; }
 /* Single FPS metrics terminate in the right value track. */
-#capframex-performance { grid-column: 3; }
-.capframex-summary [hidden] { display: none; }
+#arcpower-performance { grid-column: 3; }
+.arcpower-summary [hidden] { display: none; }
 
-.capframex-chart-card {
+.arcpower-chart-card {
   margin-top: 0.25rem;
   padding: 0.25rem 0.35rem 0.28rem;
-  background: color-mix(in srgb, var(--capframex-bg, transparent) var(--capframex-bg-opacity, 50%), transparent);
+  background: color-mix(in srgb, var(--arcpower-bg, transparent) var(--arcpower-bg-opacity, 50%), transparent);
   border: 1px solid rgba(112, 117, 143, 0.27);
   border-radius: 0.28rem;
 }
 
-.capframex-chart-heading {
+.arcpower-chart-heading {
   display: flex;
   justify-content: space-between;
   color: var(--overlay-label-color, #b9bdcf);
   font-size: 0.72rem;
 }
 
-.capframex-chart-heading span:last-child { min-width: 0; overflow: hidden; color: var(--overlay-value-color, #5bd5ff); font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
-.capframex-chart-heading small { color: #8e93aa; font-size: 0.86em; font-weight: 500; }
-.capframex-chart-plot { position: relative; height: 3.15rem; margin-top: 0.1rem; }
-.capframex-chart { display: block; width: 100%; height: 100%; }
-.capframex-axis-label { position: absolute; right: 0; color: #8294aa; font-size: 0.64rem; line-height: 1; pointer-events: none; }
-.capframex-axis-top { top: 0; }
-.capframex-axis-bottom { bottom: 0; }
+.arcpower-chart-heading span:last-child { min-width: 0; overflow: hidden; color: var(--overlay-value-color, #5bd5ff); font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+.arcpower-chart-heading small { color: #8e93aa; font-size: 0.86em; font-weight: 500; }
+.arcpower-chart-plot { position: relative; height: 3.15rem; margin-top: 0.1rem; }
+.arcpower-chart { display: block; width: 100%; height: 100%; }
+.arcpower-axis-label { position: absolute; right: 0; color: #8294aa; font-size: 0.64rem; line-height: 1; pointer-events: none; }
+.arcpower-axis-top { top: 0; }
+.arcpower-axis-bottom { bottom: 0; }
 
 /* M7b (fix 4): the OPTIONAL background box behind the HUD (the Appearance
    card's Background section). Hidden by default; overlay.ts toggles the

@@ -49,6 +49,11 @@
 
 ### Changed
 
+- **The app's own overlay is named Arc Power Overlay.** The hook-free renderer
+  and its persisted provider id (`arcpower`) now use the product's own name
+  everywhere. A settings file that still stores the former `capframex` id is
+  read as the same overlay and rewritten to `arcpower`, so an existing HUD
+  stays selected across the update.
 - **Auto Tuning reconciliation.** One-step-back + 60 s retest is now
   Auto-Tuning-wide (core ramp, VF points, UV candidates and VRAM); the VF OC
   cap is **3350 MHz** with the +30 mV lift expressed **per point in the curve**;

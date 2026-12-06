@@ -123,9 +123,18 @@ export function formatOverlayTemperature(valueC: number | null, preferredUnit: u
 }
 
 /** Optional overlay presentation providers. RTSS remains the default; the
- * CapFrameX-style provider is Arc Power's independent hook-free renderer. */
-export const OVERLAY_RENDERERS = ['rtss', 'capframex'] as const;
+ * Arc Power Overlay is Arc Power's independent hook-free renderer. The legacy
+ * persisted spelling `capframex` is read as `arcpower`. */
+export const OVERLAY_RENDERERS = ['rtss', 'arcpower'] as const;
 export type OverlayRenderer = typeof OVERLAY_RENDERERS[number];
+
+/** Canonical overlay provider id, or null for an unknown value. */
+export function normalizeOverlayRenderer(v: unknown): OverlayRenderer | null {
+  if (v === 'capframex') return 'arcpower';
+  return typeof v === 'string' && (OVERLAY_RENDERERS as readonly string[]).includes(v)
+    ? v as OverlayRenderer
+    : null;
+}
 
 export function isValidOverlayRenderer(v: unknown): v is OverlayRenderer {
   return typeof v === 'string' && (OVERLAY_RENDERERS as readonly string[]).includes(v);

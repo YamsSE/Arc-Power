@@ -48,6 +48,7 @@ import {
   isValidOverlayPosition,
   isValidOverlayColor,
   isValidOverlayRenderer,
+  normalizeOverlayRenderer,
   clampOverlayScale,
   clampOverlayPollMs,
   clampOverlayBgOpacity,
@@ -227,7 +228,7 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
     const s = envelope.settings;
     persisted = {
       enabled: s.overlayEnabled === true,
-      renderer: isValidOverlayRenderer(s.overlayRenderer) ? s.overlayRenderer : 'rtss',
+      renderer: normalizeOverlayRenderer(s.overlayRenderer) ?? 'rtss',
       hotkeyLetter: typeof s.overlayHotkeyLetter === 'string'
         && s.overlayHotkeyLetter.length <= 40
         ? s.overlayHotkeyLetter
@@ -336,7 +337,7 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
       ? overlayState.available === true
       : overlayState?.exists === true);
     const liveHotkey = overlayState?.hotkeyRegistered !== false;
-    const rendererLabel = persisted.renderer === 'capframex' ? 'Arc Power Overlay · hook-free' : 'RTSS · native';
+    const rendererLabel = persisted.renderer === 'arcpower' ? 'Arc Power Overlay' : 'RTSS · native';
     // The Monitoring page's Overlay hero is the only page title; this
     // sub-view contributes only the live HUD status pill to the hero side.
     const heroStatus = el('div', { class: 'overlay-hero-status', dataset: { status: liveOverlay ? 'active' : 'idle' } }, [
@@ -422,9 +423,9 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
       }, [el('strong', { text: 'RTSS' }), el('small', { text: 'Native OSD' })]),
       el('button', {
         type: 'button',
-        class: `theme-option overlay-renderer-option${persisted.renderer === 'capframex' ? ' active' : ''}`,
-        dataset: { overlayRenderer: 'capframex' },
-        onclick: () => void onRendererSelect('capframex'),
+        class: `theme-option overlay-renderer-option${persisted.renderer === 'arcpower' ? ' active' : ''}`,
+        dataset: { overlayRenderer: 'arcpower' },
+        onclick: () => void onRendererSelect('arcpower'),
       }, [el('strong', { text: 'Arc Power Overlay' }), el('small', { text: 'Hook-free telemetry' })]),
     ]);
     // --- General card (M6-amd3): the enable TOGGLE - moved here from the
@@ -492,7 +493,7 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
             checked: persisted.enabled,
             onchange: (ev: Event) => void onOverlayEnabledToggle((ev.target as HTMLInputElement).checked),
           }),
-          el('span', { text: persisted.renderer === 'capframex' ? 'Show Arc Power Overlay' : 'Show RTSS Overlay' }),
+          el('span', { text: persisted.renderer === 'arcpower' ? 'Show Arc Power Overlay' : 'Show RTSS Overlay' }),
         ]),
       ]),
       // M25: the "Show Advanced Overlay" toggle moved here from the
@@ -676,7 +677,7 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
       ariaLabel: 'Overlay position',
       onChange: (value) => void onPositionChange(value),
     });
-    const backgroundControls = persisted.renderer === 'capframex' ? [
+    const backgroundControls = persisted.renderer === 'arcpower' ? [
       el('div', { class: 'settings-row overlay-background-row' }, [
         el('span', { class: 'settings-row-label', text: 'Background' }),
         el('label', { class: 'boot-toggle overlay-background-toggle-label', title: 'Show a colored background behind the Arc Power Overlay.' }, [
@@ -697,7 +698,7 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
     const appearanceCard = el('section', { class: 'card settings-card overlay-appearance-card' }, [
       el('div', { class: 'overlay-card-heading' }, [
         el('div', {}, [el('span', { class: 'overlay-card-eyebrow', text: 'VISUAL SYSTEM' }), el('h2', { class: 'card-title', text: 'Visual System' })]),
-        el('span', { class: 'overlay-value-badge', text: persisted.renderer === 'capframex' ? 'ARC POWER' : 'CLASSIC' }),
+        el('span', { class: 'overlay-value-badge', text: persisted.renderer === 'arcpower' ? 'ARC POWER' : 'CLASSIC' }),
       ]),
       el('div', { class: 'overlay-color-options' }, [
         ...colorOptions,
@@ -854,7 +855,7 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
     render();
     try {
       await api.profilesSettingsSave({ overlayRenderer: nextRenderer });
-      toast('success', nextRenderer === 'capframex' ? 'Hook-free overlay selected' : 'RTSS overlay selected', nextRenderer === 'capframex'
+      toast('success', nextRenderer === 'arcpower' ? 'Arc Power Overlay selected' : 'RTSS overlay selected', nextRenderer === 'arcpower'
         ? 'Arc Power will render the grouped performance HUD directly.'
         : 'RTSS will render the native telemetry HUD.');
       await refresh();

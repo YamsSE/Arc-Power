@@ -9252,35 +9252,35 @@ export async function runOverlayVerify(win, overlayHandle, store, hotkeyProbe, g
 
   // M24: verify the current hook-free Arc Power Overlay provider and its
   // single frametime surface, then restore RTSS.
-  await js(`document.querySelector('[data-overlay-renderer="capframex"]')?.click()`);
-  if (!(await waitFor(overlayWin, `document.documentElement.dataset.overlayRenderer === 'capframex'`, 8000))) {
+  await js(`document.querySelector('[data-overlay-renderer="arcpower"]')?.click()`);
+  if (!(await waitFor(overlayWin, `document.documentElement.dataset.overlayRenderer === 'arcpower'`, 8000))) {
     fail(`M24: Arc Power Overlay provider did not become active (renderer='${await ojs(`document.documentElement.dataset.overlayRenderer ?? ''`)}')`);
   }
-  const capframexControls = await js(`JSON.stringify({
+  const arcpowerControls = await js(`JSON.stringify({
     background: !!document.querySelector('.overlay-background-toggle'),
     color: !!document.querySelector('.settings-background-color-input'),
     opacity: !!document.querySelector('.settings-background-opacity-slider')
   })`);
-  const capframexControlState = JSON.parse(capframexControls);
-  if (!capframexControlState.background || !capframexControlState.color || !capframexControlState.opacity) {
-    fail(`M24: Arc Power background controls are incomplete (${capframexControls})`);
+  const arcpowerControlState = JSON.parse(arcpowerControls);
+  if (!arcpowerControlState.background || !arcpowerControlState.color || !arcpowerControlState.opacity) {
+    fail(`M24: Arc Power background controls are incomplete (${arcpowerControls})`);
   }
   await js(`window.arcPower.profilesSettingsSave({ overlayBgEnabled: true, overlayBgColor: '#123456', overlayBgOpacity: 0.3 })`);
-  if (!(await waitFor(overlayWin, `document.documentElement.style.getPropertyValue('--capframex-bg') === '#123456' && document.documentElement.style.getPropertyValue('--capframex-bg-opacity') === '30%'`, 5000))) {
-    fail(`M24: Arc Power background settings did not reach the renderer (bg='${await ojs(`document.documentElement.style.getPropertyValue('--capframex-bg')`)}', opacity='${await ojs(`document.documentElement.style.getPropertyValue('--capframex-bg-opacity')`)}')`);
+  if (!(await waitFor(overlayWin, `document.documentElement.style.getPropertyValue('--arcpower-bg') === '#123456' && document.documentElement.style.getPropertyValue('--arcpower-bg-opacity') === '30%'`, 5000))) {
+    fail(`M24: Arc Power background settings did not reach the renderer (bg='${await ojs(`document.documentElement.style.getPropertyValue('--arcpower-bg')`)}', opacity='${await ojs(`document.documentElement.style.getPropertyValue('--arcpower-bg-opacity')`)}')`);
   }
   step('m24-arc-power-background', 'Arc Power background controls are live (color #123456, opacity 30%, toggle present)');
-  const capframexSurface = await ojs(`(() => ({
-    rootVisible: getComputedStyle(document.getElementById('capframex-root')).display !== 'none',
+  const arcpowerSurface = await ojs(`(() => ({
+    rootVisible: getComputedStyle(document.getElementById('arcpower-root')).display !== 'none',
     rtssHidden: getComputedStyle(document.getElementById('overlay-fps')).display === 'none',
-    frametime: !!document.getElementById('capframex-frametime'),
-    displaytime: !!document.getElementById('capframex-displaytime'),
-    text: document.getElementById('capframex-root')?.textContent ?? ''
+    frametime: !!document.getElementById('arcpower-frametime'),
+    displaytime: !!document.getElementById('arcpower-displaytime'),
+    text: document.getElementById('arcpower-root')?.textContent ?? ''
   }))()`);
-  if (!capframexSurface.rootVisible || !capframexSurface.rtssHidden || !capframexSurface.frametime || capframexSurface.displaytime || capframexSurface.text.includes('Displaytime')) {
-    fail(`M24: Arc Power Overlay surface is incomplete (${JSON.stringify(capframexSurface)})`);
+  if (!arcpowerSurface.rootVisible || !arcpowerSurface.rtssHidden || !arcpowerSurface.frametime || arcpowerSurface.displaytime || arcpowerSurface.text.includes('Displaytime')) {
+    fail(`M24: Arc Power Overlay surface is incomplete (${JSON.stringify(arcpowerSurface)})`);
   }
-  step('m24-arc-power-provider', `Arc Power Overlay provider is active with one frametime graph and no Displaytime surface (${JSON.stringify(capframexSurface)})`);
+  step('m24-arc-power-provider', `Arc Power Overlay provider is active with one frametime graph and no Displaytime surface (${JSON.stringify(arcpowerSurface)})`);
   await js(`window.arcPower.profilesSettingsSave({ overlayBgEnabled: false, overlayBgColor: '#000000', overlayBgOpacity: 0.5 })`);
   await js(`window.arcPower.profilesSettingsSave({ overlayRenderer: 'rtss' })`);
   if (!(await waitFor(overlayWin, `document.documentElement.dataset.overlayRenderer === 'rtss'`, 8000))) {

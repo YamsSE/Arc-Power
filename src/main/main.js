@@ -60,7 +60,7 @@ import { collectHealth } from './health.js';
 import { registerIpc } from './ipc.js';
 import { guardMainFrameIpcHandler } from './restricted-renderer-ipc.js';
 import { seedWaiverState, probeWaiverState, seedOcMode, resolveBootDeviceId, resolvePreferredDevice, clampOverlayScale, overlayHotkeysCollide, validateOverlayHotkeyLetter, validatePostprocessScaleHotkey, waiverProbeDue, pushRecordingActionResult } from './ipc-core.js';
-import { ProfileStore, activeProfileEntries, OVERLAY_POSITIONS, OVERLAY_STAT_IDS, OVERLAY_STATS_DEFAULT, OVERLAY_THEMES, OVERLAY_THEME_DEFAULT, OVERLAY_RENDERERS } from './store/profile-store.js';
+import { ProfileStore, activeProfileEntries, OVERLAY_POSITIONS, OVERLAY_STAT_IDS, OVERLAY_STATS_DEFAULT, OVERLAY_THEMES, OVERLAY_THEME_DEFAULT, normalizeOverlayRenderer } from './store/profile-store.js';
 import { setBrokerApplyTransactionDelegate } from './apply-lock.js';
 import { NativeProfileStore } from './store/tauri-native-store.js';
 import { NativeOverlayLayoutStore } from './store/tauri-native-layout-store.js';
@@ -2807,7 +2807,7 @@ async function main() {
     try {
       const initialOverlaySettings = store.loadSettingsSync() ?? {};      rtssOverlay.updateSettings({
         enabled: initialOverlaySettings.overlayEnabled === true
-          && initialOverlaySettings.overlayRenderer !== 'capframex',
+          && initialOverlaySettings.overlayRenderer !== 'arcpower',
         position: initialOverlaySettings.overlayPosition,
         scale: initialOverlaySettings.overlayScale,
         color: initialOverlaySettings.overlayColor,
@@ -2825,7 +2825,7 @@ async function main() {
         overlayChipNames: initialOverlaySettings.overlayChipNames === true,
         pollMs: initialOverlaySettings.overlayPollMs,
       });
-      const rtssSelected = initialOverlaySettings.overlayRenderer !== 'capframex';
+      const rtssSelected = initialOverlaySettings.overlayRenderer !== 'arcpower';
       rtssOverlay.setVisible(initialOverlaySettings.overlayEnabled === true && rtssSelected);
       void rtssProfile?.apply({ enabled: initialOverlaySettings.overlayEnabled === true && rtssSelected });
     } catch {
@@ -3577,7 +3577,7 @@ async function main() {
 
   // --- M5: the software overlay / RTSS telemetry HUD ----------------------
   // The product path can publish the native RTSS HUD or the independent,
-  // hook-free CapFrameX-style renderer. The optional Chromium renderer is
+  // hook-free Arc Power Overlay renderer. The optional Chromium renderer is
   // created only by its shortcut (and released again when hidden).
   // M7b (fix 5): the hotkey/shortcut NEVER shows the HUD while the master
   // overlayEnabled is OFF.
@@ -3588,9 +3588,8 @@ async function main() {
   let recordingToastHandle = null;
   let nativeRecordingState = null;
   let overlayHotkeyAccelerator = null;
-  const overlayRendererOf = (settings = {}) => OVERLAY_RENDERERS.includes(settings.overlayRenderer)
-    ? settings.overlayRenderer
-    : 'rtss';
+  const overlayRendererOf = (settings = {}) => normalizeOverlayRenderer(settings.overlayRenderer)
+    ?? 'rtss';
   const currentOverlayRenderer = () => {
     try { return overlayRendererOf(store.loadSettingsSync() ?? {}); } catch { return 'rtss'; }
   };
@@ -3628,7 +3627,7 @@ async function main() {
     rtssOverlay.setVisible(rtssOverlayVisible);
   };
   trayOverlayActionHandler = async () => {
-    if (currentOverlayRenderer() === 'capframex') {
+    if (currentOverlayRenderer() === 'arcpower') {
       if (overlayHandle) await overlayHandle.toggle();
     } else {
       await toggleRtssOverlay();
@@ -3666,7 +3665,7 @@ async function main() {
     let ok = false;
     try {
       ok = globalShortcut.register(accel, () => {
-        if (currentOverlayRenderer() === 'capframex' && overlayHandle) void overlayHandle.toggle();
+        if (currentOverlayRenderer() === 'arcpower' && overlayHandle) void overlayHandle.toggle();
         else void toggleRtssOverlay();
       });
     } catch {
@@ -3702,7 +3701,7 @@ async function main() {
     const rendererChanged = patch
       && typeof patch === 'object'
       && Object.prototype.hasOwnProperty.call(patch, 'overlayRenderer');
-    const electronSelected = renderer === 'capframex' || uiVerify;
+    const electronSelected = renderer === 'arcpower' || uiVerify;
     if (overlayHandle && electronSelected) {
       applyOverlaySettings({ preserveVisibility: !masterChanged && !rendererChanged });
       // The software HUD is an optional Chromium renderer.  Release it when
@@ -3710,7 +3709,7 @@ async function main() {
       // off, immediately gives the memory back to Windows.  ui-verify keeps
       // its real sibling window alive because the verifier exercises the
       // disable/re-enable lifecycle in one session.
-      if (!uiVerify && !(renderer === 'capframex' && settings.overlayEnabled === true)) {
+      if (!uiVerify && !(renderer === 'arcpower' && settings.overlayEnabled === true)) {
         overlayHandle.destroy();
       }
     } else if (overlayHandle && (rendererChanged || masterChanged)) {
@@ -4666,20 +4665,20 @@ async function main() {
   };
   const overlayOps = (overlayHandle || rtssOverlay) ? {
     getState: async () => {
-      if (currentOverlayRenderer() === 'capframex' && overlayHandle) {
-        return { ...overlayHandle.getState(), provider: 'electron', renderer: 'capframex' };
+      if (currentOverlayRenderer() === 'arcpower' && overlayHandle) {
+        return { ...overlayHandle.getState(), provider: 'electron', renderer: 'arcpower' };
       }
       if (rtssOverlay) return { ...getRtssOverlayState(), provider: 'rtss', renderer: 'rtss' };
       if (overlayHandle) return { ...overlayHandle.getState(), provider: 'electron', renderer: currentOverlayRenderer() };
       return { exists: false, visible: false, bounds: null, position: 'top-left', scale: 1, enabled: false, hotkeyRegistered: false };
     },
     toggle: async () => {
-      if (currentOverlayRenderer() === 'capframex' && overlayHandle) await overlayHandle.toggle();
+      if (currentOverlayRenderer() === 'arcpower' && overlayHandle) await overlayHandle.toggle();
       else if (!rtssOverlay && overlayHandle) await overlayHandle.toggle();
       else await toggleRtssOverlay();
     },
     resize: async (deviceCount) => {
-      if (overlayHandle && (currentOverlayRenderer() === 'capframex' || !rtssOverlay)) await overlayHandle.resize(deviceCount);
+      if (overlayHandle && (currentOverlayRenderer() === 'arcpower' || !rtssOverlay)) await overlayHandle.resize(deviceCount);
     },
   } : undefined;
   tauriService?.setRecordingStateHandler?.((state) => {
@@ -4695,7 +4694,7 @@ async function main() {
   tauriService?.setShortcutHandler?.((payload) => {
     const action = payload?.action;
     if (action === 'overlay') {
-      if (currentOverlayRenderer() === 'capframex' && overlayHandle) void overlayHandle.toggle();
+      if (currentOverlayRenderer() === 'arcpower' && overlayHandle) void overlayHandle.toggle();
       else void toggleRtssOverlay();
     } else if (action === 'advanced-overlay') {
       void advancedOverlayHandle?.toggle();
@@ -4715,10 +4714,10 @@ async function main() {
     getWindow: () => win,
     // M5: the RTSS publisher consumes telemetry directly through rtssOverlay
     // in the normal product path. The Electron renderer is also a real
-    // telemetry consumer when CapFrameX mode is selected, and remains exposed
+    // telemetry consumer when the Arc Power Overlay is selected, and stays exposed
     // to the ui-verify seam regardless of the provider default.
     getOverlayWindow: () => (overlayHandle
-      && (currentOverlayRenderer() === 'capframex' || uiVerify)
+      && (currentOverlayRenderer() === 'arcpower' || uiVerify)
       ? overlayHandle.getWindow()
       : null),
     // M23 (Part B): the ADVANCED overlay window - the telemetry push's THIRD

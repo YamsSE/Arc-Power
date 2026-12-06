@@ -3929,7 +3929,7 @@ fn publish_native_overlay_settings(app: &tauri::AppHandle, broker: &Broker, targ
 fn refresh_native_overlay(app: &tauri::AppHandle, broker: &Broker, refresh_lanes: bool, reveal: bool) {
     if let Ok(Some(settings)) = broker.native_store.settings_store().load_settings_sync() {
         broker.rtss_osd.apply_settings(&settings);
-        let uses_rtss = settings["overlayRenderer"].as_str() != Some("capframex");
+        let uses_rtss = settings["overlayRenderer"].as_str() != Some("arcpower");
         let enabled = settings["overlayEnabled"].as_bool() == Some(true);
         let lanes = if uses_rtss && enabled {
             settings["overlayDeviceKeys"].as_array().cloned().unwrap_or_default()

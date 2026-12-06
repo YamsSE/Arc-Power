@@ -430,6 +430,12 @@ fn load_settings() -> Settings {
     settings_from_value(&value)
 }
 
+/// Whether a persisted renderer id selects the Arc Power Overlay, including
+/// the legacy `capframex` spelling from before the rename.
+fn is_arc_power_overlay(renderer: &str) -> bool {
+    matches!(renderer, "arcpower" | "capframex")
+}
+
 fn settings_from_value(value: &Value) -> Settings {
     let color = |key: &str, fallback: &str| value.get(key).and_then(Value::as_str)
         .filter(|value| value.len() == 7 && value.starts_with('#') && value[1..].bytes().all(|byte| byte.is_ascii_hexdigit()))
@@ -441,7 +447,12 @@ fn settings_from_value(value: &Value) -> Settings {
     let hotkey = value.get("overlayHotkeyLetter").and_then(Value::as_str).unwrap_or("O");
     Settings {
         enabled: value.get("overlayEnabled").and_then(Value::as_bool) == Some(true),
-        renderer: value.get("overlayRenderer").and_then(Value::as_str).unwrap_or("rtss").to_owned(),
+        renderer: {
+            let renderer = value.get("overlayRenderer").and_then(Value::as_str).unwrap_or("rtss");
+            // Normalize the legacy persisted id before settings are rewritten,
+            // so the RTSS lane stays hidden across the upgrade.
+            if is_arc_power_overlay(renderer) { "arcpower".to_owned() } else { renderer.to_owned() }
+        },
         position: value.get("overlayPosition").and_then(Value::as_str).unwrap_or("top-left").to_owned(),
         scale: value.get("overlayScale").and_then(Value::as_f64).unwrap_or(1.0),
         label_color: color("overlayLabelColor", &color("overlayColor", "#FFFFFF")),
@@ -665,7 +676,7 @@ impl Publisher {
     }
     fn update_settings(&mut self, settings: Settings) {
         self.settings = settings;
-        if !self.settings.enabled || self.settings.renderer == "capframex" {
+        if !self.settings.enabled || self.settings.renderer == "arcpower" {
             self.visible = false;
             self.request_clear();
         }
@@ -679,7 +690,7 @@ impl Publisher {
         if !self.pending_clear { return; }
         if self.mapping.as_mut().map_or(true, |mapping| mapping.clear()) {
             self.pending_clear = false;
-            if self.visible && !self.stopped && self.settings.enabled && self.settings.renderer != "capframex" {
+            if self.visible && !self.stopped && self.settings.enabled && self.settings.renderer != "arcpower" {
                 // Reuse the validated mapping; a failed claim/write is retried
                 // independently of telemetry by the same worker.
                 self.pending_publish = true;
@@ -714,7 +725,7 @@ impl Publisher {
             }
             self.latest.insert(key, sample);
         }
-        if self.pending_clear || !self.settings.enabled || self.settings.renderer == "capframex" || !self.visible { return; }
+        if self.pending_clear || !self.settings.enabled || self.settings.renderer == "arcpower" || !self.visible { return; }
         if !self.ensure_mapping() { return; }
         if let Some(mapping) = self.mapping.as_mut() {
             if mapping.slot.is_none() && mapping.claim_slot().is_none() { return; }
@@ -773,7 +784,7 @@ impl Publisher {
             "bounds": Value::Null,
             "position": self.settings.position,
             "scale": self.settings.scale,
-            "enabled": self.settings.enabled && self.settings.renderer != "capframex",
+            "enabled": self.settings.enabled && self.settings.renderer != "arcpower",
             "hotkeyRegistered": self.settings.hotkey_registered,
         })
     }
@@ -869,7 +880,7 @@ fn build_text(settings: &Settings, latest: &BTreeMap<String, Value>, stats: &Fps
 /// updates may hide an unavailable provider, but enabling or selecting a
 /// provider never reveals the overlay by itself.
 fn toggled_visibility(visible: bool, settings: &Settings) -> Option<bool> {
-    (settings.enabled && settings.renderer != "capframex").then_some(!visible)
+    (settings.enabled && settings.renderer != "arcpower").then_some(!visible)
 }
 
 pub struct RtssOsdHub {
@@ -920,7 +931,7 @@ impl RtssOsdHub {
         store.invoke("load-settings", &args).ok()
             .and_then(|reply| super::wire::decode(&reply).ok())
             .and_then(|value| value.into_json().ok())
-            .map(|value| value.get("overlayRenderer").and_then(Value::as_str).unwrap_or("rtss") != "capframex")
+            .map(|value| !is_arc_power_overlay(value.get("overlayRenderer").and_then(Value::as_str).unwrap_or("rtss")))
             .unwrap_or(true)
     }
 }
@@ -928,6 +939,15 @@ impl RtssOsdHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_overlay_renderer_keeps_the_rtss_lane_hidden() {
+        let legacy = settings_from_value(&json!({"overlayEnabled": true, "overlayRenderer": "capframex"}));
+        assert_eq!(legacy.renderer, "arcpower");
+        assert!(!is_arc_power_overlay("rtss"));
+        assert!(is_arc_power_overlay("arcpower"));
+        assert!(is_arc_power_overlay("capframex"));
+    }
 
     fn fake_publisher(memory: &mut [u32]) -> std::mem::ManuallyDrop<Publisher> {
         let mapping = Mapping { handle: std::ptr::null_mut(), view: memory.as_mut_ptr().cast(),
@@ -1010,7 +1030,7 @@ mod tests {
             publisher.toggle();
             publisher.toggle();
             if provider_switch {
-                publisher.update_settings(Settings { enabled: true, renderer: "capframex".into(), ..Settings::default() });
+                publisher.update_settings(Settings { enabled: true, renderer: "arcpower".into(), ..Settings::default() });
             } else {
                 publisher.toggle();
             }
@@ -1045,7 +1065,7 @@ mod tests {
         let mut memory = vec![0u32; 2048];
         let mut publisher = fake_publisher(&mut memory);
         publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 1).unwrap();
-        publisher.update_settings(Settings { enabled: true, renderer: "capframex".into(), ..Settings::default() });
+        publisher.update_settings(Settings { enabled: true, renderer: "arcpower".into(), ..Settings::default() });
         publisher.clear();
         assert!(publisher.pending_clear && !publisher.visible && publisher.stopped);
         publisher.update_settings(Settings { enabled: true, ..Settings::default() });

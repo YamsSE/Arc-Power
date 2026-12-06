@@ -218,7 +218,7 @@
         "gpu-memory-clock"
       ],
       "rtssOnBoot": true,
-      "overlayRenderer": "capframex"
+      "overlayRenderer": "arcpower"
     }
   },
   {
@@ -406,7 +406,7 @@
         "gpu-memory-clock"
       ],
       "rtssOnBoot": true,
-      "overlayRenderer": "capframex"
+      "overlayRenderer": "arcpower"
     }
   },
   {
@@ -594,7 +594,7 @@
         "gpu-memory-clock"
       ],
       "rtssOnBoot": true,
-      "overlayRenderer": "capframex"
+      "overlayRenderer": "arcpower"
     }
   },
   {

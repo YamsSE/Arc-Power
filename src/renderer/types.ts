@@ -863,7 +863,7 @@ export type OverlayPosition = 'top-left' | 'top-right' | 'bottom-left' | 'bottom
 
 /** Optional overlay presentation provider. Missing persisted values resolve to
  * the native RTSS path for backwards compatibility. */
-export type OverlayRenderer = 'rtss' | 'capframex';
+export type OverlayRenderer = 'rtss' | 'arcpower';
 
 /** M5: the persisted overlay settings (absent on old files -> the defaults). */
 export interface OverlaySettings {
@@ -1096,7 +1096,7 @@ export interface FpsSample {
   fps: number | null;
   frameTimeMs: number | null;
   gpuBusy: number | null;
-  /** M12: the window AVERAGE fps - the CapFrameX harmonic mean (the
+  /** M12: the window AVERAGE fps - the harmonic mean (the
    *  frame-weighted mean of the frame times over the 30 s ring, converted);
    *  the same 60-frame floor as the percentiles. The overlay FPS-row AVG
    *  field. */

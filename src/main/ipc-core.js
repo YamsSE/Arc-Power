@@ -50,7 +50,7 @@ import { amdComputeUnitsOf } from '../shared/amd-static-info.ts';
 import { normalizeArcSleepSettings } from './arc-sleep-policy.js';
 import { executeApply, withCapabilityFlags, createNullOldIgcl, ocModeRefusal, refusalPerControl, extendedUnavailableRefusal, extendedUnavailablePerControl, extendedRangesFor, tempCapabilityRefusal, tempCapabilityPerControl, isSysmanPrimaryPowerRequest, wcUnitControls, EXTENDED_UNAVAILABLE_MSG, OC_MODES, OC_MODE_ADVANCED, ALCHEMIST_NEGATIVE_VOLT_OFFSET_MIN_V, applyStateMayHaveChanged } from './apply-routing.js';
 import { isElevated as detectElevated } from './elevation.js';
-import { THEMES, OVERLAY_POSITIONS, OVERLAY_STAT_IDS, OVERLAY_STATS_DEFAULT, OVERLAY_POLL_MS_DEFAULT, OVERLAY_RENDERERS, normalizeMonitorLogMetrics, activeProfileEntries } from './store/profile-store.js';
+import { THEMES, OVERLAY_POSITIONS, OVERLAY_STAT_IDS, OVERLAY_STATS_DEFAULT, OVERLAY_POLL_MS_DEFAULT, OVERLAY_RENDERERS, normalizeOverlayRenderer, normalizeMonitorLogMetrics, activeProfileEntries } from './store/profile-store.js';
 // M17c: the vendor-telemetry lane (non-Intel GPU readouts - NVML/ADL via
 // koffi, hook = the no-device telemetry path, mock fixtures under
 // RID_MOCK_VENDOR).
@@ -554,13 +554,15 @@ export function clampOverlayScale(v) {
 }
 
 /** The optional overlay renderer is deliberately additive: omitted/legacy
- * settings use RTSS, while the hook-free CapFrameX-style surface is explicit.
+ * settings use RTSS, while the hook-free Arc Power Overlay is explicit. The
+ * legacy persisted `capframex` id is accepted and canonicalized.
  */
 export function validateOverlayRenderer(v) {
-  if (typeof v !== 'string' || !OVERLAY_RENDERERS.includes(v)) {
+  const renderer = normalizeOverlayRenderer(v);
+  if (renderer === null) {
     throw new Error(`overlayRenderer must be one of: ${OVERLAY_RENDERERS.join(', ')}`);
   }
-  return v;
+  return renderer;
 }
 
 /**
@@ -2644,7 +2646,7 @@ export function createIpcHandlers({
       const knownGroups = devices.map(aliasesOf);
       rtssOverlay.setKnownDeviceKeys?.([...new Set(knownOrder)], knownOrder, knownGroups);
     }
-    if (settings?.overlayEnabled !== true || settings?.overlayRenderer === 'capframex') {
+    if (settings?.overlayEnabled !== true || settings?.overlayRenderer === 'arcpower') {
       overlayTelemetryOwners.delete('rtss');
     } else {
       if (!Array.isArray(devices)) return;

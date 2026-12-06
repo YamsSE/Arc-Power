@@ -67,7 +67,7 @@ const PATCH_ERROR: &str = "profiles-settings-save: patch must be an object";
 // can be promoted to the native settings writer without changing the saved
 // envelope by even one field.
 const OVERLAY_POSITIONS: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
-const OVERLAY_RENDERERS: [&str; 2] = ["rtss", "capframex"];
+const OVERLAY_RENDERERS: [&str; 2] = ["rtss", "arcpower"];
 const OVERLAY_THEMES: [&str; 2] = ["classic", "arc"];
 const OVERLAY_STAT_IDS: [&str; 21] = [
     "fps", "fps-avg", "fps-01pct-low", "fps-1pct-low", "fps-99pct", "api",
@@ -90,6 +90,17 @@ fn overlay_choice(key: &str, value: &Value, allowed: &[&str]) -> Result<String, 
     let error = format!("{key} must be one of: {}", allowed.join(", "));
     match value.as_str() {
         Some(text) if allowed.contains(&text) => Ok(text.to_owned()),
+        _ => Err(error),
+    }
+}
+
+/// `capframex` is the legacy persisted spelling of the Arc Power Overlay
+/// provider; accept it from an old renderer and persist the canonical id.
+fn overlay_renderer(value: &Value) -> Result<String, String> {
+    let error = format!("overlayRenderer must be one of: {}", OVERLAY_RENDERERS.join(", "));
+    match value.as_str() {
+        Some("capframex") => Ok("arcpower".to_owned()),
+        Some(text) if OVERLAY_RENDERERS.contains(&text) => Ok(text.to_owned()),
         _ => Err(error),
     }
 }
@@ -692,7 +703,7 @@ fn apply_advanced_overlay_patch(next: &mut Value, current: &Value, patch: &Map<S
         next["overlayPosition"] = json!(overlay_choice("overlayPosition", value, &OVERLAY_POSITIONS)?);
     }
     if let Some(value) = patch.get("overlayRenderer") {
-        next["overlayRenderer"] = json!(overlay_choice("overlayRenderer", value, &OVERLAY_RENDERERS)?);
+        next["overlayRenderer"] = json!(overlay_renderer(value)?);
     }
     if let Some(value) = patch.get("overlayScale") {
         next["overlayScale"] = json!(overlay_scale(Some(value)));
@@ -1698,5 +1709,13 @@ mod tests {
         assert_eq!(PHASE1_KEYS.iter().filter(|key| DELEGATED_KEYS.contains(key)).count(), 0);
         assert_eq!(PHASE1_KEYS.len() + DELEGATED_KEYS.len(), 35);
         for key in DELEGATED_KEYS { assert!(!PHASE1_KEYS.contains(&key)); }
+    }
+
+    #[test]
+    fn legacy_overlay_renderer_patch_id_is_canonicalized() {
+        assert_eq!(overlay_renderer(&json!("capframex")).unwrap(), "arcpower");
+        assert_eq!(overlay_renderer(&json!("arcpower")).unwrap(), "arcpower");
+        assert_eq!(overlay_renderer(&json!("rtss")).unwrap(), "rtss");
+        assert!(overlay_renderer(&json!("bogus")).is_err());
     }
 }
