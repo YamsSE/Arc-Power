@@ -215,4 +215,14 @@ mod tests {
         assert!(legacy.persisted.get("recordingToastsEnabled").is_none());
         assert_eq!(legacy.cache["recordingToastsEnabled"], false);
     }
+
+    #[test]
+    fn settings_write_persists_the_canonical_overlay_renderer_id() {
+        let legacy = prepare_settings_write(&json!({"overlayRenderer": "capframex"}), &json!({}), None, "stock").unwrap();
+        assert_eq!(legacy.persisted["overlayRenderer"], "arcpower");
+        assert_eq!(legacy.cache["overlayRenderer"], "arcpower");
+        let canonical = prepare_settings_write(&json!({"overlayRenderer": "arcpower"}), &json!({}), None, "stock").unwrap();
+        assert_eq!(canonical.persisted["overlayRenderer"], "arcpower");
+        assert_eq!(canonical.cache["overlayRenderer"], "arcpower");
+    }
 }

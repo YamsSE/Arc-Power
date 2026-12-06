@@ -1,8 +1,8 @@
 // Arc Power - M7a the FPS percentile math (pure, DOM-free; unit-tested in
 // test/fps-percentiles.test.js with hand-computed fixtures).
 //
-// The 1% Low / 99% FPS definitions (the CapFrameX conventions, pinned by
-// the tests):
+// The 1% Low / 99% FPS definitions (the standard benchmark conventions,
+// pinned by the tests):
 //   - the ring holds ONE entry per 200 ms sampler tick - { tMs, ftMs,
 //     frames } (ftMs = the tick's mean frame time, frames = the frames the
 //     tick counted);
@@ -20,7 +20,7 @@
 //     samples).
 //
 // M12 (the percentile extension):
-//   - avgFps (the window AVERAGE): the CapFrameX harmonic mean -
+//   - avgFps (the window AVERAGE): the harmonic mean -
 //     1000 * totalFrames / sum(ft * frames) over the age-evicted ring (the
 //     frame-time mean weighted by the frames each tick counted, converted
 //     to fps - the correct average of a rate). Same 60-frame floor.
@@ -122,7 +122,7 @@ export function rollingFps(ring, nowMs, windowMs) {
  * window - { avgFps, low1Pct, low01Pct, p99 } or null (the 60-frame floor
  * / an empty ring after age eviction - the honest degrade). Age eviction
  * happens FIRST: entries older than windowMs never contribute.
- * M12: avgFps is the CapFrameX harmonic mean (1000 * totalFrames /
+ * M12: avgFps is the harmonic mean (1000 * totalFrames /
  * sum(ft * frames)); low01Pct is the 0.1% low (the ceil(0.999N) boundary +
  * the weighted tail average - the 1%-low family) with the >= 300-frame
  * floor (below it -> null -> the honest '-').

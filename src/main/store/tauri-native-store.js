@@ -32,6 +32,18 @@ export class NativeProfileStore {
     await this._request('save-profile', [profile]);
   }
 
+  async updateProfileSettingsIfUnchanged({ id, deviceKey, expectedProfile, settings }) {
+    const status = await this._request('update-profile-settings-if-unchanged', [
+      id, deviceKey, expectedProfile, settings,
+    ]);
+    if (!['updated', 'not-found', 'stale', 'owner-mismatch', 'ambiguous'].includes(status)) {
+      throw new TypeError('Native store returned invalid profile update status');
+    }
+    return status === 'updated'
+      ? { status }
+      : { status: 'conflict', reason: status };
+  }
+
   async deleteProfile(id) {
     const result = await this._request('delete-profile', [id]);
     if (typeof result !== 'boolean') throw new TypeError('Native store returned invalid delete result');
@@ -58,8 +70,17 @@ export class NativeProfileStore {
     this._settingsCache = cache;
   }
 
-  async saveSettings(settings) {
-    await this._saveSettings('save-settings', [settings]);
+  async saveSettings(settings, baselineActiveProfileState = undefined) {
+    // When no read-time baseline is supplied, make this a no-op delta for the
+    // active map/scalar. The mutable cache may already include a native tray
+    // activation newer than the full snapshot being saved. A bare map remains
+    // accepted for compatibility with existing callers.
+    const baseline = baselineActiveProfileState === undefined
+      ? [settings?.activeProfileIds ?? {}, settings?.activeProfileId ?? null]
+      : Array.isArray(baselineActiveProfileState)
+        ? baselineActiveProfileState
+        : [baselineActiveProfileState, settings?.activeProfileId ?? null];
+    await this._saveSettings('save-settings-preserving-active-profiles', [settings, baseline]);
   }
 
   async patchSettings(patch) {
@@ -74,7 +95,14 @@ export class NativeProfileStore {
     await this._saveSettings('save-arc-sleep-state', [patch]);
   }
 
-  async saveSettingsWithArcSleep(settings, arcSleepPatch) {
-    await this._saveSettings('save-settings-with-arc-sleep', [settings, arcSleepPatch]);
+  async saveSettingsWithArcSleep(settings, arcSleepPatch, baselineActiveProfileState = undefined) {
+    const baseline = baselineActiveProfileState === undefined
+      ? [settings?.activeProfileIds ?? {}, settings?.activeProfileId ?? null]
+      : Array.isArray(baselineActiveProfileState)
+        ? baselineActiveProfileState
+        : [baselineActiveProfileState, settings?.activeProfileId ?? null];
+    await this._saveSettings('save-settings-with-arc-sleep-preserving-active-profiles', [
+      settings, arcSleepPatch, baseline,
+    ]);
   }
 }

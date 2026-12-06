@@ -21,12 +21,14 @@ import { dashboardGpuOrder, gpuSectionLabel } from '../pure/dashboard.ts';
 import { amdComputeUnitsForDashboardDevice } from '../pure/dashboard-vendor-info.ts';
 import { dashboardGpuDisplayName, dashboardRetailAssetPath } from '../pure/dashboard-retail-assets.ts';
 import { gpuDisplayName } from '../pure/gpu-display-name.ts';
-import { createIntelDriverCheckLoader, intelDriverKind, newerIntelRelease, type IntelDriverKind, type IntelDriverUpdateCheck } from '../pure/intel-driver-updates.ts';
+import { createIntelDriverCheckLoader, watchIntelDriverCheck, intelDriverKind, newerIntelRelease, type IntelDriverKind, type IntelDriverUpdateCheck } from '../pure/intel-driver-updates.ts';
 import { confirmIntelDriverInstall, showIntelDriverUpdateDialog } from '../components/intel-driver-update-dialog.ts';
 import { aibOf, aibOfPnpDeviceId } from '../pure/aib.ts';
 import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
-import type { TelemetrySample } from '../types.ts';
+import type { GameCatalogEntry, GameSession, TelemetrySample } from '../types.ts';
+import { formatSessionEnded, formatSessionSummary, resolveSessionGame, selectLastSession } from '../pure/game-session.ts';
+import { gameArtworkModel } from '../pure/game-artwork.ts';
 import { TELEMETRY_HISTORY_POINTS, TELEMETRY_PULSE_COLORS } from '../pure/telemetry-visuals.ts';
 import { dashboardSparklinePaths, nearestDashboardTelemetryPoint } from '../pure/dashboard-telemetry-graph.ts';
 
@@ -61,6 +63,14 @@ function noIntelClocksText(sample: TelemetrySample | null): string {
   return `${coreText} MHz Core / ${memText} MHz Memory`;
 }
 
+function dashboardIntelClocksText(sample: TelemetrySample | null): string {
+  const core = sample?.gpuClockMhz;
+  const memory = sample?.memClockMhz;
+  const coreText = typeof core === 'number' && Number.isFinite(core) ? core : '--';
+  const memoryText = typeof memory === 'number' && Number.isFinite(memory) ? memory : '--';
+  return `${coreText} MHz Core / ${memoryText} MHz Memory`;
+}
+
 function statValue(v: number | null | undefined, decimals = 0): string {
   return v === undefined || v === null || !Number.isFinite(v) ? '-' : decimals > 0 ? v.toFixed(decimals) : String(Math.round(v));
 }
@@ -76,6 +86,11 @@ const DASHBOARD_PULSE: Array<{ id: DashboardPulseId; label: string; unit: string
 
 const DASHBOARD_HISTORY_LIMIT = TELEMETRY_HISTORY_POINTS;
 const intelDriverNoticeNodes = new Map<string, { row: HTMLElement; content: HTMLElement; kind: IntelDriverKind; installed: string; release?: import('../pure/intel-driver-updates.ts').IntelDriverRelease; downloaded: boolean; confirming: boolean; installing: boolean }>();
+const intelDriverNoticeStops: Array<() => void> = [];
+function clearIntelDriverNotices(): void {
+  for (const stop of intelDriverNoticeStops.splice(0)) stop();
+  intelDriverNoticeNodes.clear();
+}
 const loadIntelDriverCheck = createIntelDriverCheckLoader(() => api.intelDriverUpdateCheck());
 type IntelDownloadStatus = { downloaded: boolean; sizeBytes: number | null };
 type IntelDashboardApi = {
@@ -596,10 +611,9 @@ function dashboardGpuCard(device: AppState['devices'][number], index: number, to
     || /\b(?:amd|radeon)\b/i.test(device.name);
   const amdUnits = amdComputeUnitsForDashboardDevice(device, state.deviceId, state.vendorInfo);
   const amdCompute = amdUnits !== null ? `${amdUnits} Compute Units` : null;
-  const core = Number.isFinite(device.graphicsClockMHz) ? device.graphicsClockMHz : null;
-  const memory = typeof sample?.memClockMhz === 'number' && Number.isFinite(sample.memClockMhz)
-    ? sample.memClockMhz
-    : null;
+  const osOnly = device.synthetic === true && device.backendKind === 'os';
+  const osCore = Number.isFinite(device.graphicsClockMHz) ? device.graphicsClockMHz : null;
+  const osMemory = typeof sample?.memClockMhz === 'number' && Number.isFinite(sample.memClockMhz) ? sample.memClockMhz : null;
   const intelKind = intelDriverKind(device.gpuVendor, device.name, device.pciVendorId);
   const installedDriver = decodeDriverVersion(device.osController?.driverVersion ?? device.driverVersion);
   const driverRow = intelKind
@@ -624,9 +638,11 @@ function dashboardGpuCard(device: AppState['devices'][number], index: number, to
       installing: false,
     };
     intelDriverNoticeNodes.set(key, entry);
-    void loadIntelDriverCheck().then((check) => {
-      if (check && intelDriverNoticeNodes.get(key) === entry) renderIntelDriverNotice(key, check);
-    });
+    intelDriverNoticeStops.push(watchIntelDriverCheck(
+      loadIntelDriverCheck, intelKind,
+      () => intelDriverNoticeNodes.get(key) === entry && entry.row.isConnected,
+      (check) => renderIntelDriverNotice(key, check),
+    ));
   }
   return el('section', { class: 'card device-card', hidden: !visible, dataset: { deviceKey: dashboardDeviceKey(device), deviceId: String(device.id) } }, [
     el('div', { class: 'device-card-head' }, [
@@ -652,7 +668,7 @@ function dashboardGpuCard(device: AppState['devices'][number], index: number, to
       })]),
       el('div', { class: 'kv', 'data-label': 'Clocks' }, [el('span', {
         class: 'kv-clocks',
-        text: `${core ?? '--'} MHz Core / ${memory ?? '--'} MHz Memory`,
+        text: osOnly ? `${osCore ?? '--'} MHz Core / ${osMemory ?? '--'} MHz Memory` : dashboardIntelClocksText(sample),
       })]),
       el('div', { class: 'kv', 'data-label': 'VRAM' }, [el('span', { class: 'dashboard-vram-value' }, [
         el('span', { text: vramRowValue(device.vramBytes, device.memType) }),
@@ -691,6 +707,124 @@ function hardwareIcon(path: string | null, alt: string, kind: 'cpu' | 'gpu'): HT
  *  ghzFreq helper, the mock's 4300 MHz reads '4.3'), Temperature and the
  *  Power tile (M4N: renamed from Wattage; cpuPowerW from the PowerMeter
  *  counter - the class is often absent on desktops -> honest '-'). */
+type LastSessionCardState = {
+  catalog: GameCatalogEntry[] | null;
+  catalogLoading: Promise<GameCatalogEntry[]> | null;
+  timer: number | null;
+};
+
+const lastSessionCardState: LastSessionCardState = { catalog: null, catalogLoading: null, timer: null };
+
+function clearLastSessionTimer(): void {
+  if (lastSessionCardState.timer !== null) {
+    window.clearInterval(lastSessionCardState.timer);
+    lastSessionCardState.timer = null;
+  }
+}
+
+/** The catalog is the single source of truth for the game name and artwork;
+ *  cache one read per page visit and reload it only on the manual Refresh. */
+async function lastSessionCatalog(force = false): Promise<GameCatalogEntry[]> {
+  if (!force && lastSessionCardState.catalog) return lastSessionCardState.catalog;
+  if (!force && lastSessionCardState.catalogLoading) return lastSessionCardState.catalogLoading;
+  const loading = api.gameCatalogList()
+    .then((result) => {
+      const catalog = Array.isArray(result?.catalog) ? result.catalog : [];
+      lastSessionCardState.catalog = catalog;
+      return catalog;
+    })
+    .catch(() => [] as GameCatalogEntry[]);
+  lastSessionCardState.catalogLoading = loading;
+  try {
+    return await loading;
+  } finally {
+    if (lastSessionCardState.catalogLoading === loading) lastSessionCardState.catalogLoading = null;
+  }
+}
+
+function lastSessionStat(label: string, value: string): HTMLElement {
+  return el('div', { class: 'kv', 'data-label': label }, [el('span', { text: value })]);
+}
+
+function lastSessionEmptyNote(text: string): HTMLElement {
+  return el('p', { class: 'card-note dashboard-last-session-empty', text });
+}
+
+function renderLastSessionBody(session: GameSession | null, catalog: GameCatalogEntry[]): HTMLElement {
+  if (!session) return lastSessionEmptyNote('No completed sessions yet. Play a catalogued game while telemetry is running.');
+  const game = resolveSessionGame(session, catalog);
+  const artwork = gameArtworkModel(game.banner, game.artwork, game.displayName);
+  const summary = formatSessionSummary(session);
+  const ended = formatSessionEnded(session.endMs);
+  const meta = [ended ? `Ended ${ended}` : '', game.catalogued ? game.exeName : ''].filter(Boolean).join(' · ');
+  return el('div', { class: 'dashboard-last-session-content' }, [
+    el('div', { class: 'dashboard-last-session-identity' }, [
+      el('span', {
+        class: `profile-artwork profile-artwork-tone-${artwork.tone}${artwork.hasArtwork ? ' has-artwork' : ''} dashboard-last-session-artwork`,
+        dataset: { artwork: artwork.key, hasBanner: artwork.hasBanner ? 'true' : 'false' },
+      }, [
+        el('img', { src: artwork.src, alt: '', 'aria-hidden': 'true', decoding: 'async' }),
+        el('span', { class: 'profile-artwork-initials', text: artwork.initials }),
+      ]),
+      el('div', { class: 'dashboard-last-session-copy' }, [
+        el('div', { class: 'dashboard-last-session-name-row' }, [
+          el('strong', { class: 'dashboard-last-session-game', text: game.displayName }),
+          ...(game.catalogued ? [] : [el('span', { class: 'chip dashboard-last-session-uncatalogued', text: 'Not in catalog' })]),
+        ]),
+        el('span', { class: 'dashboard-last-session-meta', text: meta }),
+      ]),
+    ]),
+    el('div', { class: 'card-body kv-grid dashboard-last-session-stats' }, [
+      lastSessionStat('Frame rate', summary.fps === '—' ? 'Not captured' : summary.fps),
+      lastSessionStat('Duration', summary.duration),
+      ...(summary.low ? [lastSessionStat('1% low', summary.low)] : []),
+      lastSessionStat('GPU temp', summary.temperature),
+      lastSessionStat('Power', summary.power),
+      lastSessionStat('VRAM', summary.vram),
+    ]),
+  ]);
+}
+
+function renderDashboardLastSessionCard(): HTMLElement {
+  const body = el('div', { class: 'dashboard-last-session-body' }, [lastSessionEmptyNote('Loading last session…')]);
+  const refresh = el('button', {
+    class: 'btn btn-ghost btn-sm dashboard-last-session-refresh',
+    type: 'button',
+    text: 'Refresh',
+  });
+  const card = el('section', { class: 'card dashboard-last-session-card', dataset: { lastSession: 'true' } }, [
+    el('div', { class: 'dashboard-last-session-head' }, [
+      el('h2', { class: 'card-title', text: 'Last session' }),
+      refresh,
+    ]),
+    body,
+  ]);
+  const load = async (forceCatalog = false): Promise<void> => {
+    refresh.disabled = true;
+    try {
+      const [result, catalog] = await Promise.all([api.gameSessionList(), lastSessionCatalog(forceCatalog)]);
+      if (!card.isConnected) return;
+      refresh.disabled = false;
+      body.replaceChildren(renderLastSessionBody(selectLastSession(Array.isArray(result) ? result : []), catalog));
+    } catch {
+      if (!card.isConnected) return;
+      refresh.disabled = false;
+      body.replaceChildren(lastSessionEmptyNote('Session history is unavailable on this host.'));
+    }
+  };
+  refresh.addEventListener('click', () => void load(true));
+  void load();
+  clearLastSessionTimer();
+  lastSessionCardState.timer = window.setInterval(() => {
+    if (!card.isConnected) {
+      clearLastSessionTimer();
+      return;
+    }
+    void load();
+  }, 30_000);
+  return card;
+}
+
 /** The store slots that decide whether the dashboard must fully re-render. */
 function currentSig(ctx: PageContext): DashboardSig {
   const s = ctx.store.get();
@@ -765,21 +899,33 @@ export const dashboardPage: Page = {
     const deviceSelect = buildDeviceSelect(ctx.store, (id) => void ctx.selectDevice?.(id));
 
     clear(container);
-    intelDriverNoticeNodes.clear();
+    clearIntelDriverNotices();
     container.append(
-      el('header', { class: 'dashboard-hud-header' }, [
-        el('div', { class: 'dashboard-hud-header-copy' }, [
-          el('h1', { class: 'dashboard-hud-title', text: 'Dashboard' }),
+      // UI package 2: Dashboard uses the same hero grammar as the other
+      // pages. The existing dashboard-hud-* hooks stay as additive classes
+      // so current selectors and ui-verify pins keep working.
+      el('header', { class: 'arc-page-hero dashboard-hud-header' }, [
+        el('div', { class: 'arc-page-hero-copy dashboard-hud-header-copy' }, [
+          el('span', { class: 'arc-section-kicker', text: 'SYSTEM OVERVIEW' }),
+          el('h1', { class: 'page-title dashboard-hud-title', text: 'Dashboard' }),
+          el('p', {
+            class: 'page-subtitle',
+            text: 'Hardware inventory and live telemetry for every installed graphics adapter.',
+          }),
         ]),
-        el('div', { class: 'dashboard-hud-header-controls' }, [
+        el('div', { class: 'arc-page-hero-side dashboard-hud-header-controls arc-gpu-focus' }, [
           ...(deviceSelect ? [
             el('div', { class: 'dashboard-hud-selector' }, [
-              el('span', { class: 'dashboard-hud-selector-label', text: 'ACTIVE GPU' }),
+              el('span', { class: 'dashboard-hud-selector-label arc-gpu-focus-label', text: 'ACTIVE GPU' }),
               deviceSelect,
             ]),
           ] : []),
         ]),
       ]),
+
+      // Reserved page-level toolbar slot (same grammar as the other pages).
+      // It stays empty and collapses until Dashboard gains a page control.
+      el('div', { class: 'arc-page-toolbar dashboard-page-toolbar' }),
 
       dashboardPulse(ctx),
 
@@ -894,8 +1040,17 @@ export const dashboardPage: Page = {
 
         ...dashboardDevices.slice(1).map((gpu, index) => dashboardGpuCard(gpu, index + 1, dashboardDevices.length, s, activeDashboardKey === null || dashboardDeviceKey(gpu) === activeDashboardKey)),
 
+        // Bottom of the Dashboard: the most recent completed game session.
+        // It participates in the same supporting grid (and therefore the same
+        // card grammar); CSS spans it across every column.
+        renderDashboardLastSessionCard(),
       ]),
     );
+  },
+
+  leave() {
+    clearIntelDriverNotices();
+    clearLastSessionTimer();
   },
 
   onUpdate(container: HTMLElement, ctx: PageContext) {
@@ -927,9 +1082,7 @@ export const dashboardPage: Page = {
         const memText = typeof sample?.memClockMhz === 'number' && Number.isFinite(sample.memClockMhz) ? sample.memClockMhz : '-';
         clocksValue.textContent = `${coreText} MHz Core / ${memText} MHz Memory`;
       } else {
-        const core = liveDevice?.graphicsClockMHz;
-        const mem = sample?.memClockMhz;
-        clocksValue.textContent = `${core !== undefined ? core : '--'} MHz Core / ${mem !== undefined ? mem : '--'} MHz Memory`;
+        clocksValue.textContent = dashboardIntelClocksText(sample);
       }
     });
     // A no-device system card has no physical key. Keep its existing

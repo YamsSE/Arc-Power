@@ -26,20 +26,29 @@ import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
 import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
 import { ensureWaiver } from '../components/waiver-dialog.ts';
-import { applyFailureText, CONTROL_LABELS } from '../pure/errors.ts';
-import { isNoopApply, validateSettingsPayload, profileApplyOutcome } from '../pure/settings.ts';
+import { applyFailureText, CONTROL_LABELS, shouldRetryWaiverApply } from '../pure/errors.ts';
+import { isNoopApply, validateSettingsPayload, profileApplyOutcome, tuningStateIsStock, vfDivergenceMessage } from '../pure/settings.ts';
+import { showAutoOcModal } from '../components/auto-oc-modal.ts';
 import { hasScalarCoreOffsets, isExactStockVfCurve, repairLegacyScalarProfile } from '../pure/profile-core-surface.ts';
 import { chipLabelGpu } from '../pure/chip-label.ts';
 import { isAlchemistGpuName, isBattlemageGpuName } from '../pure/hardware-icons.ts';
-import { controlDisplay, formatValue } from '../pure/slider.ts';
+import { controlDisplay, controlDisplayRange, controlValueToDisplay, formatValue, snapToRange } from '../pure/slider.ts';
 import { normalizeBattlemageProfileSettings } from '../pure/profile-compat.ts';
 import { isValidNativeVfCurve } from '../pure/vf-curve.ts';
 import { gpuApplyTargetOptions } from '../pure/gpu-apply-target.ts';
+import { formatSessionSummary, latestSessionForPath, sessionCatalogLine } from '../pure/game-session.ts';
+import { pageVisitIsAlive } from '../pure/page-visit.ts';
+import { loadProfilesDeviceState, profilesDeviceStateAvailable } from '../pure/profiles-device-state.ts';
+import { artworkInitials, artworkTone, fallbackArtworkKey, GAME_ARTWORK_FALLBACK_SRC, gameArtworkModel, isDataImage, isSafeArtworkKey, MAX_GAME_ARTWORK_DATA_LENGTH } from '../pure/game-artwork.ts';
+import { profileDraftFanMode, profileEditControlSupported, profileEditFanModeOptions, profileEditGpuLockVisible, profileEditUnavailableReason, profileEditVisibleScalarKeys, profileEditorShouldCloseOnEscape, profileEditorTabbables, profileEditorTabWrapTargetIndex, profileFanSettingsFromDraft, PROFILE_EDIT_SETTING_KEYS, validateProfileEditSettings } from '../pure/profile-editor.ts';
+import { effectiveFanModes } from '../pure/fan-modes.ts';
+import { addPointAtMidGap, curveDomain, fanCurvePresets, MIN_CURVE_POINTS, movePoint, removePoint, tempToX, xToTemp } from '../pure/curve.ts';
+import { fanAxis, fanCurvePlot } from '../components/fan-curve-view.ts';
+import { createScalarNumberInput, createScalarSliderRangeInput, scalarDisplayUnit, scalarSliderRange } from '../components/scalar-slider.ts';
 import type { AppState } from '../router.ts';
-import type { Capabilities, DeviceInfo, DeviceState, FlipMode, FrameGenOverride, GameCatalogEntry, GameGpuProfile, GameProfileCapabilities, GameProfileGraphics, GameSettingsRecord, LowLatency, Profile, ProfilesEnvelope, RangeInfo, Settings, StartupGetState } from '../types.ts';
+import type { Capabilities, DeviceInfo, DeviceState, FanMode, FlipMode, FrameGenOverride, GameCatalogEntry, GameGpuProfile, GameProfileCapabilities, GameProfileGraphics, GameSession, GameSettingsRecord, LowLatency, Profile, ProfilesEnvelope, RangeInfo, Settings, StartupGetState } from '../types.ts';
 
 const SCALAR_KEYS = ['powerLimitW', 'gpuVoltOffsetV', 'gpuFreqOffsetMhz', 'tempLimitC', 'vramFreqOffsetGts', 'vramVoltOffsetV', 'fixedFanPct'];
-const MAX_GAME_BANNER_DATA_LENGTH = 12_000_000;
 
 // M4-D: the automatic waiver re-prompt + single retry counter - a
 // profile load can hit waiver-not-set (the driver lost the waiver while the
@@ -83,6 +92,29 @@ function loadGameCatalogSession(force = false): Promise<void> {
   return gameCatalogSession.loading;
 }
 
+// Latest completed session per catalog path, cached for remounts like the
+// catalog itself. A missing/corrupt sidecar is an honest empty map.
+let gameSessionLatest: Record<string, GameSession> = {};
+let gameSessionLatestLoaded = false;
+let gameSessionLatestLoading: Promise<void> | null = null;
+
+function loadGameSessionLatest(force = false): Promise<void> {
+  if (gameSessionLatestLoading) return gameSessionLatestLoading;
+  if (gameSessionLatestLoaded && !force) return Promise.resolve();
+  gameSessionLatestLoading = api.gameSessionLatest().then((result) => {
+    gameSessionLatest = result && typeof result === 'object' && !Array.isArray(result)
+      ? result
+      : {};
+    gameSessionLatestLoaded = true;
+  }).catch(() => {
+    gameSessionLatest = {};
+    gameSessionLatestLoaded = true;
+  }).finally(() => {
+    gameSessionLatestLoading = null;
+  });
+  return gameSessionLatestLoading;
+}
+
 function refreshGameCatalogSession(scan: boolean): Promise<void> {
   if (!scan) return loadGameCatalogSession();
   if (gameCatalogSession.scanLoading) return gameCatalogSession.scanLoading;
@@ -117,7 +149,7 @@ export function profileGpuIdentity(state: Pick<AppState, 'devices' | 'deviceId' 
 
 /** Resolve a saved profile to its physical adapter without using the focused
  * adapter as an ordinal fallback. Legacy profiles intentionally target the
- * focused adapter until their first successful load binds them. */
+ * focused adapter without persisting a binding during renderer load. */
 export function profileTargetDevice(
   state: Pick<AppState, 'devices' | 'deviceId'>,
   profile: Pick<Profile, 'deviceKey'>,
@@ -149,8 +181,8 @@ export function profileOwnerLabel(profile: Pick<Profile, 'deviceKey' | 'deviceNa
   return profile.deviceKey ? 'GPU: Unknown' : 'GPU: Legacy';
 }
 
-/** A profile without a key is a legacy profile and can be migrated on the
- * first successful load; keyed profiles are usable only on that adapter. */
+/** A profile without a key is a legacy profile; keyed profiles are usable
+ * only on that adapter. */
 export function profileMatchesGpu(profile: Profile, deviceKey: string | null): boolean {
   const profileKey = profile.deviceKey ?? null;
   return profileKey === null ? deviceKey === null || deviceKey.length > 0 : profileKey === deviceKey;
@@ -162,43 +194,103 @@ export function activeProfileIds(settings: ProfilesEnvelope['settings']): Record
   return Object.fromEntries(Object.entries(value).filter(([key, id]) => Boolean(key) && typeof id === 'string' && id.length > 0));
 }
 
-/** Resolve the active profile for the focused GPU, retaining scalar legacy
- * compatibility without showing GPU A's profile as active on GPU B. */
-export function activeProfileIdForGpu(settings: ProfilesEnvelope['settings'], profiles: Profile[], deviceKey: string | null): string | null {
-  const mapped = deviceKey ? activeProfileIds(settings)[deviceKey] : undefined;
-  if (mapped && profiles.some((profile) => profile.id === mapped && profileMatchesGpu(profile, deviceKey))) return mapped;
-  const legacy = settings.activeProfileId;
-  const profile = profiles.find((candidate) => candidate.id === legacy);
-  return profile && profileMatchesGpu(profile, deviceKey) ? legacy : null;
+/** Refuse stale or ambiguous rows before applying data associated with an ID. */
+export function profileLoadIsCurrent(profile: Profile, profiles: Profile[]): boolean {
+  const matches = profiles.filter((candidate) => candidate.id === profile.id);
+  return matches.length === 1 && JSON.stringify(matches[0]) === JSON.stringify(profile);
 }
 
-/** Only mappings whose profile is actually bound to the mapped physical GPU
- * count as active. Stale or cross-GPU IDs are intentionally ignored. */
-export function validActiveProfileIds(settings: ProfilesEnvelope['settings'], profiles: Profile[]): Set<string> {
-  const ids = new Set<string>();
-  const keys = new Set<string>();
-  for (const [deviceKey, profileId] of Object.entries(activeProfileIds(settings))) {
-    const profile = profiles.find((candidate) => candidate.id === profileId);
-    if (profile && profileMatchesGpu(profile, deviceKey) && !keys.has(deviceKey)) {
-      ids.add(profileId);
-      keys.add(deviceKey);
-    }
+export async function activateLoadedProfile(
+  profile: Profile, device: DeviceInfo,
+  invoke: typeof api.profilesActivateSnapshot,
+): Promise<Awaited<ReturnType<typeof api.profilesActivateSnapshot>>> {
+  if (!profile.deviceKey || profile.deviceKey !== device.deviceKey || !Number.isInteger(device.id)) {
+    return { status: 'unsupported', committed: false };
   }
-  const legacy = profiles.find((profile) => profile.id === settings.activeProfileId);
-  if (legacy && (!legacy.deviceKey || !keys.has(legacy.deviceKey))) ids.add(legacy.id);
-  return ids;
+  try { return await invoke(profile, device.id, profile.deviceKey); }
+  catch { return { status: 'unsupported', committed: false }; }
+}
+
+export function deletedProfileWasActive(id: string, settings: ProfilesEnvelope['settings']): boolean {
+  return settings.activeProfileId === id || Object.values(activeProfileIds(settings)).includes(id);
+}
+
+/** Duplicate legacy IDs resolve to the last-saved row, matching the native
+ * canonicalProfileById policy used by apply, tray and boot. */
+function canonicalProfileById(profiles: Profile[], id: string | null | undefined): Profile | null {
+  if (typeof id !== 'string' || id.length === 0 || id.length > 256 || /\s/u.test(id)) return null;
+  for (let index = profiles.length - 1; index >= 0; index -= 1) {
+    if (profiles[index]?.id === id) return profiles[index];
+  }
+  return null;
+}
+
+/** Whether a canonical row is the caller's profile. A unique ID keeps the
+ * previous ID-based behavior; duplicate IDs require the canonical row itself
+ * so only one card can be active. */
+function canonicalRowMatchesProfile(profile: Profile, canonical: Profile | null, profiles: Profile[]): boolean {
+  if (!canonical) return false;
+  if (canonical === profile) return true;
+  return canonical.id === profile.id
+    && profiles.filter((candidate) => candidate.id === profile.id).length === 1;
+}
+
+/** Resolve the canonical active row for the focused GPU, retaining scalar
+ * legacy compatibility without showing GPU A's profile as active on GPU B. */
+export function activeProfileForGpu(settings: ProfilesEnvelope['settings'], profiles: Profile[], deviceKey: string | null): Profile | null {
+  const mapped = deviceKey ? activeProfileIds(settings)[deviceKey] : undefined;
+  if (mapped) {
+    const profile = canonicalProfileById(profiles, mapped);
+    if (profile && profileMatchesGpu(profile, deviceKey)) return profile;
+  }
+  const legacy = canonicalProfileById(profiles, settings.activeProfileId);
+  return legacy && profileMatchesGpu(legacy, deviceKey) ? legacy : null;
+}
+
+export function activeProfileIdForGpu(settings: ProfilesEnvelope['settings'], profiles: Profile[], deviceKey: string | null): string | null {
+  return activeProfileForGpu(settings, profiles, deviceKey)?.id ?? null;
+}
+
+/** Canonical active rows, deduplicated per profile ID and physical target like
+ * the native active-profile entries. Stale or cross-GPU IDs are ignored, and
+ * a duplicate ID never marks more than one row active. */
+export function validActiveProfiles(settings: ProfilesEnvelope['settings'], profiles: Profile[]): Profile[] {
+  const active: Profile[] = [];
+  const seenIds = new Set<string>();
+  const seenKeys = new Set<string>();
+  for (const [deviceKey, profileId] of Object.entries(activeProfileIds(settings))) {
+    const profile = canonicalProfileById(profiles, profileId);
+    if (!profile || seenIds.has(profile.id)) continue;
+    const profileKey = profile.deviceKey ?? null;
+    if (profileKey !== null && profileKey !== deviceKey) continue;
+    const effectiveKey = profileKey ?? deviceKey;
+    if (seenKeys.has(effectiveKey)) continue;
+    seenIds.add(profile.id);
+    seenKeys.add(effectiveKey);
+    active.push(profile);
+  }
+  const legacy = canonicalProfileById(profiles, settings.activeProfileId);
+  if (legacy && !seenIds.has(legacy.id)) {
+    const legacyKey = legacy.deviceKey ?? null;
+    if (legacyKey === null || !seenKeys.has(legacyKey)) active.push(legacy);
+  }
+  return active;
 }
 
 export function profileIsActiveForGpu(profile: Profile, settings: ProfilesEnvelope['settings'], profiles: Profile[], deviceKey: string | null): boolean {
-  return activeProfileIdForGpu(settings, profiles, deviceKey) === profile.id;
+  return canonicalRowMatchesProfile(profile, activeProfileForGpu(settings, profiles, deviceKey), profiles);
 }
 
 export function profileIsActiveOnOtherGpu(profile: Profile, settings: ProfilesEnvelope['settings'], profiles: Profile[], deviceKey: string | null): boolean {
-  const mappedElsewhere = Object.entries(activeProfileIds(settings)).some(([mappedKey, profileId]) => (
-    mappedKey !== deviceKey && profileId === profile.id && profileMatchesGpu(profile, mappedKey)
-  ));
+  const mappedElsewhere = Object.entries(activeProfileIds(settings)).some(([mappedKey, profileId]) => {
+    if (mappedKey === deviceKey) return false;
+    const mapped = canonicalProfileById(profiles, profileId);
+    return canonicalRowMatchesProfile(profile, mapped, profiles)
+      && mapped !== null
+      && profileMatchesGpu(mapped, mappedKey);
+  });
   if (mappedElsewhere) return true;
-  return settings.activeProfileId === profile.id
+  return canonicalRowMatchesProfile(profile, canonicalProfileById(profiles, settings.activeProfileId), profiles)
     && !profileMatchesGpu(profile, deviceKey);
 }
 
@@ -246,13 +338,14 @@ export function settingsFromState(state: DeviceState, includeVfReference = false
     if (typeof v === 'number') (out as Record<string, number>)[key] = v;
   }
   if (state.fanMode) out.fanMode = flatTableFixed ? 'curve' : state.fanMode;
-  // M20-B step-5 R3 (R4): fanCurve is meaningful ONLY in curve (or
-  // derived-fixed) mode - an auto read-back can still carry the last table
-  // points (the config struct keeps the table across mode switches; the mock
-  // mirrors it). Shipping them in an auto payload would make the
-  // profile-load RE-write the table (flipping the mode back to curve) -
-  // auto never carries a table.
-  if (state.fanCurve && state.fanMode !== 'auto') out.fanCurve = state.fanCurve;
+  // M20-B step-5 R3 (R4): fanCurve is meaningful only in curve mode. Auto
+  // read-back can retain an old table; fixed mode can too when its speed
+  // differs from that table. The apply path writes a table before applying
+  // the final mode/speed, so those inactive points must not travel with an
+  // auto or genuine fixed payload. Derived flat-table fixed was normalized
+  // to curve mode above and keeps its table.
+  if (state.fanCurve && state.fanMode !== 'auto'
+    && (state.fanMode !== 'fixed' || flatTableFixed)) out.fanCurve = state.fanCurve;
   // Battlemage scalar offsets and VF curves share one tuning surface, so do
   // not save its offset-generated LIVE table beside those offsets. The
   // Alchemist path keeps its historical cached-table behavior.
@@ -419,34 +512,25 @@ export function profileSettingsForCapabilities(settings: Settings, caps: Capabil
 }
 
 function artworkTile(artwork: string | undefined, label: string, className = ''): HTMLElement {
-  const isDataArtwork = typeof artwork === 'string' && artwork.length <= 750000
-    && /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(artwork);
-  const safeKey = isDataArtwork || (typeof artwork === 'string' && /^(?:local:arc-power|fallback-[a-z0-9_-]{1,48})$/.test(artwork))
-    ? artwork : `fallback-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32) || 'app'}`;
-  let hash = 0;
-  for (const char of safeKey) hash = ((hash << 5) - hash + char.charCodeAt(0)) | 0;
-  const initials = label.split(/[^A-Za-z0-9]+/).filter(Boolean).slice(0, 2).map((part) => part[0].toUpperCase()).join('') || '?';
-  return el('span', { class: `profile-artwork profile-artwork-tone-${Math.abs(hash) % 5}${isDataArtwork ? ' has-artwork' : ''}${className ? ` ${className}` : ''}`, dataset: { artwork: safeKey } }, [
-    el('img', { src: isDataArtwork ? artwork : './assets/game-cover-fallback.png', alt: '', 'aria-hidden': 'true' }),
-    el('span', { class: 'profile-artwork-initials', text: initials }),
+  const isDataArtwork = isDataImage(artwork, MAX_GAME_ARTWORK_DATA_LENGTH);
+  const safeKey = isDataArtwork || isSafeArtworkKey(artwork) ? artwork : fallbackArtworkKey(label);
+  return el('span', {
+    class: `profile-artwork profile-artwork-tone-${artworkTone(safeKey)}${isDataArtwork ? ' has-artwork' : ''}${className ? ` ${className}` : ''}`,
+    dataset: { artwork: safeKey },
+  }, [
+    el('img', { src: isDataArtwork ? artwork : GAME_ARTWORK_FALLBACK_SRC, alt: '', 'aria-hidden': 'true' }),
+    el('span', { class: 'profile-artwork-initials', text: artworkInitials(label) }),
   ]);
 }
 
 function gameBannerTile(banner: string | undefined, artwork: string | undefined, label: string, className = ''): HTMLElement {
-  const isDataBanner = typeof banner === 'string' && banner.length <= MAX_GAME_BANNER_DATA_LENGTH
-    && /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(banner);
-  const isDataArtwork = typeof artwork === 'string' && artwork.length <= 750000
-    && /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(artwork);
-  const image = isDataBanner ? banner : isDataArtwork ? artwork : './assets/game-cover-fallback.png';
-  let hash = 0;
-  for (const char of label) hash = ((hash << 5) - hash + char.charCodeAt(0)) | 0;
-  const initials = label.split(/[^A-Za-z0-9]+/).filter(Boolean).slice(0, 2).map((part) => part[0].toUpperCase()).join('') || '?';
+  const model = gameArtworkModel(banner, artwork, label);
   return el('span', {
-    class: `profile-artwork profile-artwork-tone-${Math.abs(hash) % 5}${isDataBanner || isDataArtwork ? ' has-artwork' : ''}${className ? ` ${className}` : ''}`,
-    dataset: { hasBanner: isDataBanner ? 'true' : 'false' },
+    class: `profile-artwork profile-artwork-tone-${model.tone}${model.hasArtwork ? ' has-artwork' : ''}${className ? ` ${className}` : ''}`,
+    dataset: { hasBanner: model.hasBanner ? 'true' : 'false' },
   }, [
-    el('img', { src: image, alt: '', 'aria-hidden': 'true', decoding: 'async' }),
-    el('span', { class: 'profile-artwork-initials', text: initials }),
+    el('img', { src: model.src, alt: '', 'aria-hidden': 'true', decoding: 'async' }),
+    el('span', { class: 'profile-artwork-initials', text: model.initials }),
   ]);
 }
 
@@ -527,11 +611,24 @@ function confirmModal(title: string, text: string): Promise<boolean> {
 // Page
 // ---------------------------------------------------------------------------
 
+// Each visit gets a generation. leave() (called by the router before every
+// navigation, including a same-page re-render) and a newer render invalidate
+// it, so a boot-time mount that resolves after the router replaced the tree
+// cannot write into the detached DOM. The guard's retry keeps the SAME visit:
+// a still-active post-await render is accepted, not dropped.
+let profilesVisit = 0;
+// The guard's store subscription, released on the next render/leave so a
+// stuck page never keeps a listener alive.
+let releaseProfilesGuard: (() => void) | null = null;
+
 export const profilesPage: Page = {
   id: 'profiles',
 
   render(container: HTMLElement, ctx: PageContext) {
+    releaseProfilesGuard?.();
+    releaseProfilesGuard = null;
     clear(container);
+    const visit = ++profilesVisit;
     container.append(
       el('header', { class: 'arc-page-hero profiles-page-hero' }, [
         el('div', { class: 'arc-page-hero-copy' }, [
@@ -546,7 +643,14 @@ export const profilesPage: Page = {
       ]),
       el('div', { id: 'profiles-root', class: 'profiles-root' }, [el('p', { class: 'page-subtitle', text: 'Loading profiles…' })]),
     );
-    void mount(ctx, container);
+    void mount(ctx, container, visit);
+  },
+
+  leave() {
+    // Invalidate every in-flight continuation and the guard subscription.
+    ++profilesVisit;
+    releaseProfilesGuard?.();
+    releaseProfilesGuard = null;
   },
 };
 
@@ -574,19 +678,116 @@ export function gameProfileTargetDevice(devices: DeviceInfo[], deviceKey: string
   return matches.length === 1 ? matches[0] : null;
 }
 
-async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
+/**
+ * The actionable replacement for the old passive "Device state not loaded
+ * yet" sentence. It (a) subscribes to the store so a boot/refresh that lands
+ * caps+state clears the guard immediately, and (b) offers a Retry that
+ * performs a REAL caps/settings re-read for the focused device, reports the
+ * failure reason when the read fails, and never clears valid state.
+ */
+function mountDeviceStateGuard(ctx: PageContext, container: HTMLElement, root: HTMLElement, visit: number): void {
+  const alive = (): boolean => pageVisitIsAlive(visit, profilesVisit, container.isConnected);
+  let busy = false;
+  let failure: string | null = null;
+  let released = false;
+
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    unsubscribe();
+    if (releaseProfilesGuard === release) releaseProfilesGuard = null;
+  };
+
+  const retry = async (): Promise<void> => {
+    if (busy || !alive()) return;
+    const live = ctx.store.get();
+    if (profilesDeviceStateAvailable(live) && live.deviceId !== null) { paint(); return; }
+    busy = true;
+    failure = null;
+    paint();
+    const result = await loadProfilesDeviceState({
+      store: ctx.store,
+      getCapabilities: (deviceId) => api.getCapabilities(deviceId),
+      getCurrentSettings: (deviceId) => api.getCurrentSettings(deviceId),
+      visit,
+      currentVisit: () => profilesVisit,
+      containerConnected: () => container.isConnected,
+    });
+    if (!alive()) return;
+    busy = false;
+    // A loaded pair (or a pair the boot owner published while the read was in
+    // flight) is painted by the store subscription / this repaint; a stale
+    // read proves the page or the focused device moved on.
+    if (result.status === 'loaded' || result.status === 'ready' || result.status === 'stale') { paint(); return; }
+    failure = result.message;
+    paint();
+  };
+
+  const paint = (): void => {
+    if (!alive()) { release(); return; }
+    const live = ctx.store.get();
+    if (profilesDeviceStateAvailable(live) && live.deviceId !== null) {
+      release();
+      void mount(ctx, container, visit);
+      return;
+    }
+    clear(root);
+    const noGpu = live.noIntel === true;
+    const title = noGpu ? 'No GPU available' : busy ? 'Loading device state…' : 'Device state not loaded yet';
+    // A failed retry wins; otherwise surface a boot failure verbatim (the
+    // boot owner returns early and leaves caps/state null), so the guard
+    // explains WHY it cannot render instead of repeating "try again".
+    const problem = failure ?? live.bootError ?? null;
+    const body = problem
+      ? problem
+      : noGpu
+        ? 'Arc Power could not find a selectable GPU on this machine.'
+        : live.devices.length === 0
+          ? 'Waiting for the GPU inventory before the profile cards can render.'
+          : live.deviceId === null
+            ? 'No GPU is focused yet. Retry once the GPU inventory has settled.'
+            : 'The selected GPU\'s capabilities and settings are still loading.';
+    root.append(el('section', { class: 'card profiles-device-guard', dataset: { profilesDeviceGuard: 'true' } }, [
+      el('h2', { class: 'card-title', text: title }),
+      el('p', { class: problem ? 'text-error profiles-device-guard-error' : 'card-note', role: 'status', text: body }),
+      el('div', { class: 'profile-browser-actions' }, [
+        el('button', {
+          class: 'btn btn-primary btn-sm profiles-device-retry',
+          text: busy ? 'Retrying…' : 'Retry',
+          disabled: busy,
+          onClick: () => void retry(),
+        }),
+      ]),
+    ]));
+  };
+
+  // Only repaint for guard-relevant slots - telemetry ticks must not churn
+  // (or steal focus from) the Retry button.
+  const guardSlots: Array<keyof AppState> = ['caps', 'state', 'deviceId', 'devices', 'noIntel', 'bootError'];
+  const unsubscribe = ctx.store.subscribe((changed) => {
+    if (released) return;
+    if (!alive()) { release(); return; }
+    if (busy) return;
+    if (!guardSlots.some((key) => changed.has(key))) return;
+    paint();
+  });
+  releaseProfilesGuard = release;
+  paint();
+}
+
+async function mount(ctx: PageContext, container: HTMLElement, visit: number): Promise<void> {
   const root = container.querySelector('#profiles-root') as HTMLElement;
+  const alive = (): boolean => pageVisitIsAlive(visit, profilesVisit, container.isConnected);
+  if (!root) return;
   const s = ctx.store.get();
   const caps = s.caps;
   const state = s.state;
-  if (!caps || !state) {
-    clear(root);
-    root.append(el('p', { class: 'page-subtitle', text: 'Device state not loaded yet - try again in a moment.' }));
-    return;
-  }
-  if (s.deviceId === null) {
-    clear(root);
-    root.append(el('p', { class: 'page-subtitle', text: 'No GPU available.' }));
+  // A render can land before the boot owner publishes the focused pair (a
+  // direct #/profiles start or reload). Show an ACTIONABLE guard, keep it
+  // subscribed to the store, and mount as soon as the pair arrives - never a
+  // passive sentence that can never be retried.
+  if (!caps || !state || s.deviceId === null) {
+    mountDeviceStateGuard(ctx, container, root, visit);
     return;
   }
 
@@ -620,7 +821,9 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
     // Keep the independent profile/startup calls usable even when the
     // sidecar is corrupt, partially written, or from a newer schema.
     envelope = await api.profilesList();
+    if (!alive()) return;
   } catch (err) {
+    if (!alive()) return;
     clear(root);
     root.append(el('p', { class: 'text-error', text: `Could not load profiles: ${err instanceof Error ? err.message : String(err)}` }));
     return;
@@ -736,9 +939,11 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
   const renderGameCatalog = (): void => {
     const cards = gameCatalog.map((game) => {
       const settings = gameSettingFor(game.exePath);
+      const status = gameProfileEnabled(settings) ? 'Game Profile enabled' : 'Game Profile off';
+      const sessionLine = sessionCatalogLine(latestSessionForPath(gameSessionLatest, game.exePath));
       return el('button', { class: 'game-catalog-card', dataset: { exePath: game.exePath }, onclick: () => void openGameDetail(game) }, [
         gameBannerTile(game.banner, game.artwork, game.displayName, 'game-catalog-artwork'),
-        el('span', { class: 'game-catalog-copy' }, [el('strong', { text: game.displayName }), el('small', { text: gameProfileEnabled(settings) ? 'Game Profile enabled' : 'Game Profile off' })]),
+        el('span', { class: 'game-catalog-copy' }, [el('strong', { text: game.displayName }), el('small', { text: sessionLine ? `${status} · ${sessionLine}` : status })]),
       ]);
     });
     clear(root);
@@ -785,6 +990,8 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
     }
     const current = gameSettingFor(game.exePath);
     const gpuSettings = gameGpuSettingFor(current, targetDevice);
+    const lastSession = latestSessionForPath(gameSessionLatest, game.exePath);
+    const lastSessionSummary = lastSession ? formatSessionSummary(lastSession) : null;
     const targetKey = targetDevice.deviceKey ?? null;
     const availableProfiles = envelope.profiles.filter((profile) => !profile.deviceKey || profile.deviceKey === targetKey);
     const selectedTuningProfileId = gpuSettings.tuningProfileId && availableProfiles.some((profile) => profile.id === gpuSettings.tuningProfileId)
@@ -841,6 +1048,20 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
         ]),
       el('div', { class: 'profile-app-badge' }, [artworkTile(game.artwork, game.displayName, 'profile-artwork-small'), el('span', { text: `${game.displayName}  ·  ${game.exePath}` })]),
       el('section', { class: 'card game-profile-target-card' }, [el('div', { class: 'game-profile-target-copy' }, [el('strong', { text: 'GPU target' }), el('small', { text: targetDevice.name })]), gpuSwitch]),
+      lastSessionSummary
+        ? el('section', { class: 'profile-settings-section game-igs-settings' }, [
+          el('h3', { class: 'profile-section-title', text: 'Last session' }),
+          settingRow('Duration', 'Most recent completed session for this executable.', el('span', { class: 'profile-inline-control', text: lastSessionSummary.duration })),
+          settingRow('Frame rate', 'Average and sampled minimum/maximum FPS.', el('span', { class: 'profile-inline-control', text: lastSessionSummary.fps })),
+          ...(lastSessionSummary.low ? [settingRow('1% low', 'Sampled 1% low frame rate.', el('span', { class: 'profile-inline-control', text: lastSessionSummary.low }))] : []),
+          settingRow('GPU temperature', 'Average sampled temperature.', el('span', { class: 'profile-inline-control', text: lastSessionSummary.temperature })),
+          settingRow('Power', 'Average sampled board power.', el('span', { class: 'profile-inline-control', text: lastSessionSummary.power })),
+          settingRow('VRAM', 'Peak VRAM use against the device total.', el('span', { class: 'profile-inline-control', text: lastSessionSummary.vram })),
+        ])
+        : el('section', { class: 'profile-settings-section game-igs-settings' }, [
+          el('h3', { class: 'profile-section-title', text: 'Last session' }),
+          el('p', { class: 'card-note', text: 'No completed sessions recorded for this game yet.' }),
+        ]),
       el('section', { class: 'card profile-use-card' }, [el('label', { class: 'profile-use-toggle' }, [el('input', { class: 'game-use-profile', type: 'checkbox', checked: gpuSettings.enabled === true, onchange: (ev: Event) => save({ enabled: (ev.target as HTMLInputElement).checked }) }), el('span', { text: `Use Profile for ${gameGpuLabel(targetDevice)}` })]), el('span', { class: 'card-note', text: 'This assignment affects only the selected GPU. Other GPU assignments remain independent.' })]),
       el('section', { class: 'profile-settings-section game-igs-settings' }, [
         el('h3', { class: 'profile-section-title', text: 'Tuning Profile' }),
@@ -925,8 +1146,9 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
   };
 
   const renderList = (): void => {
-    const activeIds = validActiveProfileIds(envelope.settings, envelope.profiles);
-    const activeProfiles = envelope.profiles.filter((p) => activeIds.has(p.id));
+    if (!alive()) return;
+    const activeProfiles = validActiveProfiles(envelope.settings, envelope.profiles);
+    const activeRows = new Set<Profile>(activeProfiles);
     const waiverAccepted = caps.waiverAccepted === true;
     // Honest ocOnBoot state: the startup-get derivation is the truth
     // (applyOnBoot = the verified startup registration exists AND ocOnBoot is
@@ -962,7 +1184,7 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
         ? el('p', { class: 'card-note', text: 'Accept the warranty waiver to enable start-at-boot.' })
         : activeProfiles.length > 0
           ? el('p', { class: 'card-note', text: `Applies ${activeProfiles.map((profile) => `"${profile.name}"`).join(' and ')} at boot.` })
-          : el('p', { class: 'card-note', text: 'Load a profile first - start-at-boot applies active profiles for each GPU.' }),
+          : el('p', { class: 'card-note', text: 'No active profile is available. Loading a profile applies its settings but does not select it for start-at-boot.' }),
       startupTaskMissing
         ? el('p', { class: 'card-note boot-hint', text: 'Packaged startup needs one-time administrator approval to launch Arc Power reliably at logon.' })
         : null,
@@ -975,7 +1197,7 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
     // still controls which card can be overwritten, but it must not decide
     // which already-loaded profile receives the blue active treatment.
     const filtered = envelope.profiles
-      .filter((p) => showFilter === 'all' || activeIds.has(p.id));
+      .filter((p) => showFilter === 'all' || activeRows.has(p));
     filtered.sort((a, b) => sortMode === 'recent' ? b.createdAt.localeCompare(a.createdAt) : a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
     const listCard = el('section', { class: 'card profile-browser profile-list-card arc-surface-card' }, [
       el('div', { class: 'profile-browser-head' }, [
@@ -1007,7 +1229,7 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
         ? el('p', { class: 'card-note profile-empty', text: envelope.profiles.length === 0 ? 'No profiles yet - add one to get started.' : 'No profiles match the current filter.' })
         : el('div', { class: `profile-list profile-cards ${cardMode === 'grid' ? 'profile-grid' : 'profile-list-mode'}` }, filtered.map((p) => profileRow(
           p,
-          activeIds.has(p.id),
+          activeRows.has(p),
           gpuIdentity.key,
         ))),
     ]);
@@ -1018,15 +1240,755 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
     root.append(modeToggle(), bootCard, listCard);
   };
 
+  const openProfileEditor = async (profile: Profile, opener: HTMLButtonElement): Promise<void> => {
+    const openedState = ctx.store.get();
+    const ownerKey = profileGpuIdentity(openedState).key;
+    const ownerDevice = gameProfileTargetDevice(gameProfileTargetDevices(openedState.devices), ownerKey);
+    let unavailable = profileEditUnavailableReason(profile, ownerKey, openedState.deviceId, ownerDevice);
+    const loadedCaps = openedState.caps;
+    if (!unavailable && (!loadedCaps || (loadedCaps.deviceKey && loadedCaps.deviceKey !== profile.deviceKey))) {
+      unavailable = 'Loaded capabilities do not match this profile owner; refresh the selected GPU before editing.';
+    }
+    if (unavailable || !loadedCaps || openedState.deviceId === null || !ownerDevice) {
+      toast('warn', 'Profile cannot be edited', unavailable ?? 'The selected GPU capabilities are not loaded.');
+      return;
+    }
+
+    // Only the saved profile row seeds the form. Live DeviceState is
+    // intentionally never read here; editing is persistence-only.
+    const expectedProfile = structuredClone(profile);
+    const originalSettings = profile.settings && typeof profile.settings === 'object'
+      ? structuredClone(profile.settings)
+      : {};
+    const settingsRecord = originalSettings as Record<string, unknown>;
+    const originalKnown = Object.fromEntries(PROFILE_EDIT_SETTING_KEYS
+      .filter((key) => Object.hasOwn(originalSettings, key))
+      .map((key) => [key, (originalSettings as Record<string, unknown>)[key]])) as Settings;
+    const root = modalRoot();
+    clear(root);
+    const titleId = 'profile-editor-title-' + profile.id.replace(/[^a-zA-Z0-9_-]/g, '-');
+    let cleanupEditorUi: (() => void) | null = null;
+    const close = (restoreFocus = true): void => {
+      cleanupEditorUi?.();
+      cleanupEditorUi = null;
+      clear(root);
+      if (!restoreFocus) return;
+      const refreshed = root.parentElement?.querySelector<HTMLElement>(
+        '.profile-row[data-id="' + CSS.escape(profile.id) + '"] .profile-edit-button',
+      );
+      (refreshed ?? opener).focus();
+    };
+
+    // Stored values can predate today's min/max. Let the explicit draft
+    // validator preserve unchanged values and reject invalid edits on submit.
+    const form = el('form', { class: 'profile-editor-form', novalidate: true });
+    const body = el('div', { class: 'profile-editor-body' });
+    const errorText = el('p', { class: 'text-error profile-editor-error', role: 'alert', hidden: true });
+    const setError = (message: string): void => {
+      errorText.textContent = message;
+      errorText.hidden = !message;
+    };
+    const field = (label: string, note: string, control: Node): HTMLElement => el('div', {
+      class: 'profile-editor-field',
+    }, [
+      el('div', { class: 'profile-editor-field-copy' }, [
+        el('strong', { text: label }),
+        el('small', { text: note }),
+      ]),
+      control,
+    ]);
+
+    const scalarMeta: Array<{ key: string; label: string; units: string }> = [
+      { key: 'powerLimitW', label: 'Power limit', units: 'W' },
+      { key: 'gpuVoltOffsetV', label: 'GPU voltage offset', units: 'V' },
+      { key: 'gpuFreqOffsetMhz', label: 'GPU frequency offset', units: 'MHz' },
+      { key: 'tempLimitC', label: 'Temperature limit', units: 'C' },
+      { key: 'vramFreqOffsetGts', label: 'VRAM frequency offset', units: 'GTS' },
+      { key: 'vramVoltOffsetV', label: 'VRAM voltage offset', units: 'V' },
+    ];
+    const visibleScalars = new Set(profileEditVisibleScalarKeys(loadedCaps));
+    type ScalarDraft = { value: number | null; touched: boolean };
+    const scalarDrafts = new Map<string, ScalarDraft>();
+    const formatScalarDisplay = (key: string, value: number): string => {
+      const range = scalarSliderRange(loadedCaps, key);
+      if (!range) return String(value);
+      const display = controlDisplay(key, range, loadedCaps.deviceName);
+      return formatValue(controlValueToDisplay(value, key, range, loadedCaps.deviceName), display.units, display.decimals);
+    };
+    const buildScalarRow = (key: string, label: string): { control: HTMLElement; field: HTMLElement } => {
+      const range = scalarSliderRange(loadedCaps, key);
+      if (!range) throw new Error('Missing range for ' + key);
+      const stored = settingsRecord[key];
+      const draft: ScalarDraft = {
+        value: typeof stored === 'number' && Number.isFinite(stored) ? stored : null,
+        touched: false,
+      };
+      scalarDrafts.set(key, draft);
+      const displayRange = controlDisplayRange(key, range, loadedCaps.deviceName);
+      const initialDisplay = draft.value === null
+        ? ''
+        : String(Number(controlValueToDisplay(draft.value, key, range, loadedCaps.deviceName).toFixed(controlDisplay(key, range, loadedCaps.deviceName).decimals)));
+      const numberInput = createScalarNumberInput({
+        key,
+        caps: loadedCaps,
+        value: draft.value ?? range.default,
+        ariaLabel: label,
+        anyStep: true,
+        onCommit: (next) => {
+          draft.value = next;
+          draft.touched = true;
+          numberInput.value = String(Number(controlValueToDisplay(next, key, range, loadedCaps.deviceName).toFixed(controlDisplay(key, range, loadedCaps.deviceName).decimals)));
+          rangeInput.value = String(snapToRange(controlValueToDisplay(next, key, range, loadedCaps.deviceName), displayRange));
+          unsetButton.disabled = false;
+        },
+      });
+      numberInput.value = initialDisplay;
+      const rangeInput = createScalarSliderRangeInput({
+        key,
+        caps: loadedCaps,
+        value: draft.value ?? range.default,
+        ariaLabel: label,
+        onInput: (next) => {
+          draft.value = next;
+          draft.touched = true;
+          numberInput.value = String(Number(controlValueToDisplay(next, key, range, loadedCaps.deviceName).toFixed(controlDisplay(key, range, loadedCaps.deviceName).decimals)));
+          unsetButton.disabled = false;
+        },
+      });
+      const unit = el('span', { class: 'oc-value-unit', text: scalarDisplayUnit(loadedCaps, key) });
+      const unsetButton = el('button', {
+        class: 'btn btn-ghost btn-sm',
+        type: 'button',
+        text: 'Unset',
+        title: 'Remove this saved value',
+        disabled: draft.value === null,
+        onClick: () => {
+          draft.value = null;
+          draft.touched = true;
+          numberInput.value = '';
+          rangeInput.value = String(displayRange.default);
+          unsetButton.disabled = true;
+        },
+      }) as HTMLButtonElement;
+      const control = el('div', { class: 'profile-editor-control profile-editor-slider' }, [
+        el('div', { class: 'oc-slider' }, [rangeInput]),
+        el('div', { class: 'oc-value-field' }, [numberInput, unit]),
+        unsetButton,
+      ]);
+      const storedNote = typeof stored === 'number'
+        ? 'Saved value: ' + formatScalarDisplay(key, stored) + '.'
+        : Object.hasOwn(settingsRecord, key)
+          ? 'The saved value is malformed; move the slider to replace it.'
+          : 'Not saved in this profile.';
+      return {
+        control,
+        field: field(label, storedNote + ' Edit the slider to change it; Unset removes it.', control),
+      };
+    };
+
+    const lockVisible = profileEditGpuLockVisible(loadedCaps);
+    const savedLock = settingsRecord.gpuLock as { voltageV?: unknown; freqMhz?: unknown } | undefined;
+    let lockDraft: { voltageV: number; freqMhz: number } | null = savedLock
+      && typeof savedLock.voltageV === 'number' && typeof savedLock.freqMhz === 'number'
+      ? { voltageV: savedLock.voltageV, freqMhz: savedLock.freqMhz }
+      : null;
+    let lockEnabled = lockDraft !== null;
+    let lockVoltage!: HTMLInputElement;
+    let lockFrequency!: HTMLInputElement;
+    const lockGroup = el('div', { class: 'profile-editor-control profile-editor-lock' });
+    if (lockVisible) {
+      lockVoltage = el('input', {
+        type: 'number',
+        class: 'profile-editor-number',
+        step: 0.001,
+        min: loadedCaps.lockRange!.voltMin,
+        max: loadedCaps.lockRange!.voltMax,
+        value: lockDraft ? lockDraft.voltageV : '',
+        disabled: !lockEnabled,
+        'aria-label': 'GPU lock voltage in volts',
+      }) as HTMLInputElement;
+      lockFrequency = el('input', {
+        type: 'number',
+        class: 'profile-editor-number',
+        step: 1,
+        min: loadedCaps.lockRange!.freqMin,
+        max: loadedCaps.lockRange!.freqMax,
+        value: lockDraft ? lockDraft.freqMhz : '',
+        disabled: !lockEnabled,
+        'aria-label': 'GPU lock frequency in MHz',
+      }) as HTMLInputElement;
+      const lockCheck = el('input', {
+        type: 'checkbox',
+        checked: lockEnabled,
+        'aria-label': 'Set GPU lock',
+      }) as HTMLInputElement;
+      lockCheck.addEventListener('change', () => {
+        lockEnabled = lockCheck.checked;
+        lockVoltage.disabled = !lockEnabled;
+        lockFrequency.disabled = !lockEnabled;
+      });
+      lockGroup.append(el('label', { class: 'profile-editor-check-label' }, [lockCheck, el('span', { text: 'Set GPU lock' })]));
+      lockGroup.append(lockVoltage, lockFrequency);
+    }
+
+    const fanSupported = loadedCaps.fan?.canControl === true;
+    const fanModes = fanSupported ? effectiveFanModes(loadedCaps.fan) : [];
+    const fanModeOptions = profileEditFanModeOptions(loadedCaps);
+    const savedFanMode = settingsRecord.fanMode;
+    const fanInvalidSaved = Object.hasOwn(settingsRecord, 'fanMode')
+      && (typeof savedFanMode !== 'string' || !fanModes.includes(savedFanMode));
+    let fanMode: FanMode | null = profileDraftFanMode(settingsRecord, fanModes) as FanMode | null;
+    let fanPoints: Array<{ t: number; speedPct: number }> = Array.isArray(settingsRecord.fanCurve)
+      ? structuredClone(settingsRecord.fanCurve as Array<{ t: number; speedPct: number }>)
+      : [];
+    let fanFixedPct = typeof settingsRecord.fixedFanPct === 'number' ? settingsRecord.fixedFanPct : 50;
+    let fanTouched = false;
+    let fanInvalidCleared = false;
+    const fanBody = el('div', { class: 'profile-editor-fan' });
+    if (fanSupported) {
+      const maxPoints = loadedCaps.fan.maxCurvePoints > 0 ? loadedCaps.fan.maxCurvePoints : 10;
+      const domain = curveDomain(fanPoints);
+      const stage = el('div', { class: 'fan-stage profile-editor-fan-stage' });
+      let selected = Math.max(0, fanPoints.length - 1);
+      let editingFanPointIndex: number | null = null;
+      let fanReadoutVisible = false;
+      let fanDragActive = false;
+      let fanDragMoved = false;
+      let fanPointerInsideReadout = false;
+      let fanEditingCleanup: (() => void) | null = null;
+      let fanDragCleanup: (() => void) | null = null;
+      let activeFanPlot: HTMLElement | null = null;
+      let activeFanDots: HTMLElement | null = null;
+      let activeFanReadout: HTMLElement | null = null;
+      const fanReadoutContains = (node: EventTarget | null): boolean =>
+        !!activeFanReadout && !!node && node instanceof Node
+          && (node === activeFanReadout || activeFanReadout.contains(node));
+      const stopFanEditing = (): void => {
+        editingFanPointIndex = null;
+        fanEditingCleanup?.();
+        fanEditingCleanup = null;
+      };
+      const hideFanReadout = (): void => {
+        if (activeFanReadout) activeFanReadout.hidden = true;
+        fanReadoutVisible = false;
+        fanPointerInsideReadout = false;
+      };
+      const resetFanReadout = (): void => {
+        fanDragCleanup?.();
+        fanDragCleanup = null;
+        hideFanReadout();
+        fanDragActive = false;
+        fanDragMoved = false;
+        stopFanEditing();
+      };
+      cleanupEditorUi = resetFanReadout;
+      const showFanReadout = (index: number, editable: boolean): void => {
+        const point = fanPoints[index];
+        const readout = activeFanReadout;
+        if (!point || !readout) return;
+        readout.classList.toggle('fan-dot-readout-editing', editable);
+        const label = readout.querySelector<HTMLElement>('.fan-dot-readout-label');
+        const speedInput = readout.querySelector<HTMLInputElement>('input[data-readout-field="speed"]');
+        const tempInput = readout.querySelector<HTMLInputElement>('input[data-readout-field="t"]');
+        if (label) label.textContent = `${point.speedPct}% @ ${point.t} °C · #${index}`;
+        if (speedInput) speedInput.value = String(point.speedPct);
+        if (tempInput) tempInput.value = String(point.t);
+        readout.dataset['idx'] = String(index);
+        readout.hidden = false;
+        const layer = readout.parentElement;
+        const rect = layer?.getBoundingClientRect();
+        if (rect && rect.width > 0 && rect.height > 0) {
+          const box = readout.getBoundingClientRect();
+          const dotX = rect.width * tempToX(point.t, domain) / 100;
+          const dotY = rect.height * (100 - point.speedPct) / 100;
+          const flipBelow = dotY - 8 - box.height < 0 && dotY + 10 + box.height <= rect.height;
+          readout.classList.toggle('fan-dot-readout-below', flipBelow);
+          readout.style.left = `${Math.min(Math.max(box.width / 2, dotX), rect.width - box.width / 2)}px`;
+          readout.style.top = `${dotY}px`;
+        } else {
+          readout.classList.remove('fan-dot-readout-below');
+          readout.style.left = `${tempToX(point.t, domain)}%`;
+          readout.style.top = `${100 - point.speedPct}%`;
+        }
+        fanReadoutVisible = true;
+      };
+      const startFanEditing = (index: number): void => {
+        fanEditingCleanup?.();
+        selected = index;
+        editingFanPointIndex = index;
+        fanReadoutVisible = true;
+        const guard = (event: PointerEvent): void => {
+          if (!fanBody.isConnected) {
+            stopFanEditing();
+            return;
+          }
+          if (event.target instanceof Element && event.target.closest('.fan-dot, .fan-dot-readout')) return;
+          stopFanEditing();
+          hideFanReadout();
+        };
+        document.addEventListener('pointerdown', guard);
+        fanEditingCleanup = () => document.removeEventListener('pointerdown', guard);
+        redrawFan();
+      };
+      const updateFanPoint = (index: number, fieldName: 't' | 'speed', input: HTMLInputElement): void => {
+        if (input.value.trim() === '') return;
+        const raw = Number(input.value);
+        const point = fanPoints[index];
+        if (!Number.isFinite(raw) || !point) return;
+        const nextTemp = fieldName === 't'
+          ? Math.min(domain.maxT, Math.max(domain.minT, raw))
+          : point.t;
+        const nextSpeed = fieldName === 'speed' ? raw : point.speedPct;
+        fanTouched = true;
+        fanPoints = movePoint(fanPoints, index,
+          nextTemp,
+          nextSpeed);
+        selected = index;
+        const updated = fanPoints[index];
+        if (fieldName === 't') input.value = String(updated.t);
+        else input.value = String(updated.speedPct);
+        const svg = activeFanPlot?.querySelector('svg');
+        svg?.replaceWith(fanCurvePlot(fanPoints, loadedCaps.fan.maxRpm, true, domain));
+        activeFanDots?.querySelectorAll<HTMLElement>('.fan-dot').forEach((dot, dotIndex) => {
+          const next = fanPoints[dotIndex];
+          if (!next) return;
+          dot.dataset['t'] = String(next.t);
+          dot.dataset['speed'] = String(next.speedPct);
+          dot.style.left = tempToX(next.t, domain) + '%';
+          dot.style.top = (100 - next.speedPct) + '%';
+          dot.classList.toggle('fan-dot-selected', dotIndex === selected);
+        });
+        if (fanReadoutVisible) showFanReadout(index, editingFanPointIndex !== null);
+      };
+      const redrawFan = (): void => {
+        clear(stage);
+        activeFanPlot = null;
+        activeFanDots = null;
+        activeFanReadout = null;
+        if (fanMode !== 'curve') return;
+        const maxRpm = loadedCaps.fan.maxRpm;
+        const plot = el('div', { class: 'fan-plot' });
+        activeFanPlot = plot;
+        plot.append(fanCurvePlot(fanPoints, maxRpm, true, domain));
+        const dotsLayer = el('div', { class: 'fan-dots' });
+        activeFanDots = dotsLayer;
+        fanPoints.forEach((point, index) => {
+          const dot = el('div', {
+            class: 'fan-dot' + (index === selected ? ' fan-dot-selected' : ''),
+            role: 'button',
+            tabindex: '0',
+            'aria-label': 'Fan point ' + (index + 1) + ': ' + point.speedPct + '% at ' + point.t + ' C',
+            dataset: { t: String(point.t), speed: String(point.speedPct), idx: String(index) },
+          });
+          dot.style.left = tempToX(point.t, domain) + '%';
+          dot.style.top = (100 - point.speedPct) + '%';
+          dot.addEventListener('pointerover', () => {
+            if (editingFanPointIndex === null) showFanReadout(index, false);
+          });
+          dot.addEventListener('pointerout', (event: PointerEvent) => {
+            if (fanDragActive || editingFanPointIndex !== null) return;
+            if (fanReadoutContains(event.relatedTarget) || fanPointerInsideReadout) return;
+            hideFanReadout();
+          });
+          dot.addEventListener('pointerdown', (event: PointerEvent) => {
+            event.preventDefault();
+            selected = index;
+            fanDragActive = true;
+            fanDragMoved = false;
+            fanReadoutVisible = true;
+            const rect = plot.getBoundingClientRect();
+            const startX = event.clientX;
+            const startY = event.clientY;
+            const cleanupDrag = (): void => {
+              window.removeEventListener('pointermove', onMove);
+              window.removeEventListener('pointerup', onUp);
+              window.removeEventListener('pointercancel', onCancel);
+              if (fanDragCleanup === cleanupDrag) fanDragCleanup = null;
+            };
+            const onMove = (moveEvent: PointerEvent): void => {
+              if (!fanDragMoved && (Math.abs(moveEvent.clientX - startX) > 4 || Math.abs(moveEvent.clientY - startY) > 4)) fanDragMoved = true;
+              if (!fanDragMoved || !rect.width || !rect.height) return;
+              const xPct = Math.min(100, Math.max(0, ((moveEvent.clientX - rect.left) / rect.width) * 100));
+              const yPct = Math.min(100, Math.max(0, ((moveEvent.clientY - rect.top) / rect.height) * 100));
+              fanPoints = movePoint(fanPoints, index, xToTemp(xPct, domain), 100 - yPct);
+              fanTouched = true;
+              selected = index;
+              editingFanPointIndex = null;
+              redrawFan();
+            };
+            const onUp = (): void => {
+              cleanupDrag();
+              fanDragActive = false;
+              if (fanDragMoved) {
+                stopFanEditing();
+                hideFanReadout();
+              } else {
+                startFanEditing(index);
+              }
+            };
+            const onCancel = (): void => {
+              cleanupDrag();
+              fanDragActive = false;
+              stopFanEditing();
+              hideFanReadout();
+            };
+            fanDragCleanup?.();
+            fanDragCleanup = cleanupDrag;
+            window.addEventListener('pointermove', onMove);
+            window.addEventListener('pointerup', onUp);
+            window.addEventListener('pointercancel', onCancel);
+          });
+          dot.addEventListener('keydown', (event: KeyboardEvent) => {
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            event.preventDefault();
+            startFanEditing(index);
+            activeFanReadout?.querySelector<HTMLInputElement>('input[data-readout-field="speed"]')?.focus();
+          });
+          dotsLayer.append(dot);
+        });
+        const speedInput = el('input', {
+          type: 'number', class: 'fan-readout-input', dataset: { readoutField: 'speed' },
+          min: 0, max: 100, step: 1,
+          'aria-label': 'Fan speed percent',
+          oninput: (event: Event) => updateFanPoint(Number(activeFanReadout?.dataset['idx'] ?? selected), 'speed', event.target as HTMLInputElement),
+        }) as HTMLInputElement;
+        const tempInput = el('input', {
+          type: 'number', class: 'fan-readout-input', dataset: { readoutField: 't' },
+          min: domain.minT, max: domain.maxT, step: 1,
+          'aria-label': 'Fan temperature',
+          oninput: (event: Event) => updateFanPoint(Number(activeFanReadout?.dataset['idx'] ?? selected), 't', event.target as HTMLInputElement),
+        }) as HTMLInputElement;
+        const readout = el('div', { class: 'fan-dot-readout', hidden: true }, [
+            el('span', { class: 'fan-dot-readout-label' }),
+            el('div', { class: 'fan-dot-readout-fields' }, [
+              el('label', { class: 'fan-dot-readout-field' }, [el('span', { class: 'fan-dot-readout-field-label', text: 'Fan %' }), speedInput]),
+              el('label', { class: 'fan-dot-readout-field' }, [el('span', { class: 'fan-dot-readout-field-label', text: 'Temp' }), tempInput]),
+            ]),
+          ]);
+        readout.addEventListener('pointerenter', () => { fanPointerInsideReadout = true; });
+        readout.addEventListener('pointerleave', () => {
+          fanPointerInsideReadout = false;
+          if (fanDragActive || editingFanPointIndex !== null) return;
+          if (!readout.contains(document.activeElement)) hideFanReadout();
+        });
+        readout.addEventListener('focusout', (event: FocusEvent) => {
+          if (fanReadoutContains(event.relatedTarget) || fanPointerInsideReadout || fanDragActive || editingFanPointIndex !== null) return;
+          hideFanReadout();
+        });
+        activeFanReadout = readout;
+        dotsLayer.append(readout);
+        plot.append(dotsLayer);
+        stage.append(plot, fanAxis());
+        if (fanReadoutVisible) {
+          const readoutIndex = editingFanPointIndex ?? selected;
+          showFanReadout(readoutIndex, editingFanPointIndex !== null);
+        }
+      };
+      const modeRow = el('div', { class: 'chips fan-mode-toggle' });
+      const renderModeRow = (): void => {
+        clear(modeRow);
+        for (const { mode, supported } of fanModeOptions) {
+          modeRow.append(el('button', {
+            class: 'chip chip-btn' + (fanMode === mode ? ' chip-active' : '') + (supported ? '' : ' chip-disabled'),
+            type: 'button',
+            text: mode === 'curve' ? 'Manual' : mode[0].toUpperCase() + mode.slice(1),
+            disabled: !supported,
+            title: supported ? undefined : 'Fixed speed is not supported on this GPU',
+          onClick: () => {
+            fanInvalidCleared = true;
+            if (!supported) return;
+            fanTouched = true;
+            fanMode = mode as FanMode;
+              resetFanReadout();
+              renderModeRow();
+              renderFanModeContent();
+            },
+          }));
+        }
+        modeRow.append(el('button', {
+          class: 'chip chip-btn' + (fanMode === null ? ' chip-active' : ''),
+          type: 'button',
+          text: 'Unset',
+          onClick: () => {
+            fanInvalidCleared = true;
+            fanTouched = true;
+            fanMode = null;
+            fanPoints = [];
+            resetFanReadout();
+            renderModeRow();
+            renderFanModeContent();
+          },
+        }));
+      };
+      const modeContent = el('div', { class: 'profile-editor-fan-mode-content' });
+      const renderFanModeContent = (): void => {
+        clear(modeContent);
+        resetFanReadout();
+        if (fanInvalidSaved && !fanInvalidCleared) {
+          modeContent.append(
+            el('p', { class: 'card-note text-error', text: 'The saved fan mode is not supported by this GPU. Clear the saved fan controls to edit or leave them untouched.' }),
+            el('button', {
+              class: 'btn btn-ghost btn-sm',
+              type: 'button',
+              text: 'Clear saved fan controls',
+              onClick: () => {
+                fanTouched = true;
+                fanMode = null;
+                fanPoints = [];
+                fanInvalidCleared = true;
+                resetFanReadout();
+                renderModeRow();
+                renderFanModeContent();
+              },
+            }),
+          );
+        }
+        if (fanMode === 'curve') {
+          const syncPointActions = (addButton: HTMLButtonElement, removeButton: HTMLButtonElement): void => {
+            addButton.disabled = fanPoints.length >= maxPoints;
+            removeButton.disabled = fanPoints.length <= MIN_CURVE_POINTS;
+          };
+          const addButton = el('button', {
+            class: 'btn btn-ghost btn-sm',
+            type: 'button',
+            text: 'Add point',
+            disabled: fanPoints.length >= maxPoints,
+            onClick: () => {
+              resetFanReadout();
+              if (fanPoints.length === 0) fanPoints = [{ t: 30, speedPct: 30 }, { t: 70, speedPct: 70 }];
+              else {
+                const next = addPointAtMidGap(fanPoints, maxPoints);
+                if (!next) return;
+                fanPoints = next;
+              }
+              fanTouched = true;
+              selected = fanPoints.length - 1;
+              syncPointActions(addButton, removeButton);
+              redrawFan();
+            },
+          }) as HTMLButtonElement;
+          const removeButton = el('button', {
+            class: 'btn btn-ghost btn-sm',
+            type: 'button',
+            text: 'Remove point',
+            disabled: fanPoints.length <= MIN_CURVE_POINTS,
+            onClick: () => {
+              resetFanReadout();
+              fanPoints = removePoint(fanPoints, selected);
+              fanTouched = true;
+              selected = Math.max(0, Math.min(selected, fanPoints.length - 1));
+              syncPointActions(addButton, removeButton);
+              redrawFan();
+            },
+          }) as HTMLButtonElement;
+          const presets = fanCurvePresets(maxPoints).map((preset) => el('button', {
+            class: 'chip chip-btn',
+            type: 'button',
+            text: preset.id === 'driver' ? 'Intel Stock' : preset.name,
+            onClick: () => {
+              resetFanReadout();
+              fanPoints = preset.points.map((point) => ({ ...point }));
+              fanTouched = true;
+              selected = fanPoints.length - 1;
+              syncPointActions(addButton, removeButton);
+              redrawFan();
+            },
+          }));
+          modeContent.append(
+            el('p', { class: 'card-note fan-curve-help', text: 'Hover a point to inspect it; click to edit fan speed or temperature. Drag points or use Add/Remove and presets.' }),
+            stage,
+            el('div', { class: 'fan-axis' }, [
+              el('span', { text: `${domain.minT} °C` }),
+              el('span', { class: 'fan-axis-mid', text: `${Math.round((domain.minT + domain.maxT) / 2)} °C` }),
+              el('span', { text: `${domain.maxT} °C` }),
+            ]),
+            el('div', { class: 'fan-actions' }, [addButton, removeButton]),
+            el('div', { class: 'chips fan-presets' }, presets),
+          );
+          redrawFan();
+        } else if (fanMode === 'fixed' && fanModes.includes('fixed')) {
+          const fixedValue = el('span', { class: 'oc-value', text: fanFixedPct + ' %' });
+          const fixedRange = el('input', {
+            type: 'range', min: 0, max: 100, step: 1, value: fanFixedPct,
+            'aria-label': 'Fixed fan speed percent',
+            oninput: (event: Event) => {
+              fanFixedPct = Number((event.target as HTMLInputElement).value);
+              fanTouched = true;
+              fixedValue.textContent = fanFixedPct + ' %';
+            },
+          });
+          modeContent.append(el('div', { class: 'fan-fixed-row' }, [fixedRange, fixedValue]));
+        } else if (fanMode === 'fixed') {
+          modeContent.append(el('p', { class: 'card-note fan-fixed-note', text: 'Fixed speed is not supported on this GPU.' }));
+        } else if (fanMode === 'auto') {
+          modeContent.append(el('p', { class: 'card-note', text: 'Auto mode leaves fan control to the driver.' }));
+        } else {
+          modeContent.append(el('p', { class: 'card-note', text: 'Fan settings are unset in this profile.' }));
+        }
+      };
+      fanBody.append(modeRow);
+      if (!fanModes.includes('fixed')) {
+        fanBody.append(el('p', { class: 'card-note fan-fixed-note', text: 'Fixed speed is not supported on this GPU.' }));
+      }
+      fanBody.append(modeContent);
+      renderModeRow();
+      renderFanModeContent();
+    }
+
+    // Scalar fields are rendered in the same order Tuning uses, but only
+    // when the loaded capabilities actually expose the control.
+    for (const item of scalarMeta) {
+      if (visibleScalars.has(item.key)) body.append(buildScalarRow(item.key, item.label).field);
+    }
+    if (lockVisible) {
+      body.append(field('GPU lock', 'A non-zero lock requires zero core voltage and frequency offsets.', lockGroup));
+    }
+    if (fanSupported) {
+      body.append(field('Fan control', 'Edits are saved to the profile only. Nothing is applied.', fanBody));
+    }
+
+    const note = el('p', {
+      class: 'card-note profile-editor-safety-note',
+      text: 'Save edits the stored profile only. Nothing is applied now; Load or the next enabled boot apply will use the edited values.',
+    });
+    const actions = el('div', { class: 'modal-actions profile-editor-actions' });
+    const cancelButton = el('button', { class: 'btn btn-ghost', type: 'button', text: 'Cancel' }) as HTMLButtonElement;
+    const saveButton = el('button', { class: 'btn btn-primary', type: 'submit', text: 'Save changes' }) as HTMLButtonElement;
+    cancelButton.addEventListener('click', () => close());
+    actions.append(cancelButton, saveButton);
+    form.append(errorText, body, note, actions);
+    const dialog = el('div', {
+      class: 'modal profile-editor-modal',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-labelledby': titleId,
+      tabindex: '-1',
+    }, [
+      el('h2', { class: 'modal-title', id: titleId, text: 'Edit ' + profile.name }),
+      el('p', { class: 'modal-device', text: profileOwnerLabel(profile) }),
+      form,
+    ]);
+    root.append(el('div', { class: 'modal-overlay profile-editor-overlay' }, [dialog]));
+    dialog.focus();
+
+    dialog.addEventListener('keydown', (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        if (profileEditorShouldCloseOnEscape(saving)) close();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const focusable = profileEditorTabbables(dialog);
+      if (focusable.length === 0) { event.preventDefault(); dialog.focus(); return; }
+      const index = focusable.indexOf(document.activeElement as HTMLElement);
+      const activeIndex = index < 0 ? null : index;
+      const wrapTarget = profileEditorTabWrapTargetIndex(focusable.length, activeIndex, event.shiftKey);
+      if (wrapTarget === null) return;
+      event.preventDefault();
+      focusable[wrapTarget].focus();
+    });
+
+    form.addEventListener('submit', (event: Event) => {
+      event.preventDefault();
+      setError('');
+      const currentState = ctx.store.get();
+      const currentKey = profileGpuIdentity(currentState).key;
+      const currentDevice = gameProfileTargetDevice(gameProfileTargetDevices(currentState.devices), currentKey);
+      if (currentState.deviceId !== openedState.deviceId || currentKey !== ownerKey
+        || profileEditUnavailableReason(profile, currentKey, currentState.deviceId, currentDevice)
+        || (currentState.caps?.deviceKey && currentState.caps.deviceKey !== ownerKey)) {
+        setError('The selected GPU changed while this editor was open. Cancel and reopen the profile on its owning GPU.');
+        return;
+      }
+      const candidate = { ...originalKnown } as Settings;
+      const candidateRecord = candidate as Record<string, unknown>;
+      for (const [key, draft] of scalarDrafts) {
+        if (!draft.touched) continue;
+        if (draft.value === null) delete candidateRecord[key];
+        else candidateRecord[key] = draft.value;
+      }
+      if (lockVisible) {
+        if (!lockEnabled) delete candidateRecord.gpuLock;
+        else {
+          if (!lockVoltage.value.trim() || !lockFrequency.value.trim()) {
+            setError('Enter both GPU lock voltage and frequency, or turn the lock off.');
+            return;
+          }
+          candidate.gpuLock = { voltageV: Number(lockVoltage.value), freqMhz: Number(lockFrequency.value) };
+        }
+      }
+      const fanSettings = profileFanSettingsFromDraft({
+        touched: fanSupported && (!fanInvalidSaved || fanInvalidCleared) && fanTouched,
+        mode: fanMode,
+        curve: fanPoints,
+        fixedFanPct: fanFixedPct,
+      });
+      if (fanSettings) {
+        for (const key of ['fanMode', 'fanCurve', 'fixedFanPct']) delete candidateRecord[key];
+        Object.assign(candidateRecord, fanSettings);
+      }
+
+      const validation = validateProfileEditSettings(candidate, loadedCaps, originalKnown);
+      if (!validation.ok) { setError(validation.error); return; }
+      if (saving) return;
+      saving = true;
+      saveButton.disabled = true;
+      cancelButton.disabled = true;
+      void api.profilesUpdateSettings({
+        id: expectedProfile.id,
+        deviceKey: ownerKey!,
+        expectedProfile,
+        settings: candidate,
+      }).then((result) => {
+        if (result.status === 'conflict') {
+          const messages = {
+            'not-found': 'This profile was deleted while the editor was open. Your draft was not saved.',
+            stale: 'This profile changed while the editor was open. Your draft was not saved; close and reopen to review the latest values.',
+            'owner-mismatch': 'This profile is no longer bound to the selected GPU. Your draft was not saved.',
+            ambiguous: 'More than one saved profile has this ID. Resolve the duplicate before editing.',
+          };
+          setError(messages[result.reason]);
+          saveButton.disabled = false;
+          cancelButton.disabled = false;
+          saving = false;
+          return;
+        }
+        envelope = { profiles: result.profiles, settings: result.settings };
+        close(false);
+        renderList();
+        const refreshedButton = container.querySelector<HTMLElement>(
+          '.profile-row[data-id="' + CSS.escape(profile.id) + '"] .profile-edit-button',
+        );
+        refreshedButton?.focus();
+        toast('success', 'Profile updated', profile.name + ' was saved. The GPU was not changed.');
+      }).catch((error) => {
+        setError('Could not save profile: ' + (error instanceof Error ? error.message : String(error)));
+        saveButton.disabled = false;
+        cancelButton.disabled = false;
+        saving = false;
+      });
+    });
+    let saving = false;
+  };
+
   const profileRow = (p: Profile, active: boolean, deviceKey: string | null): HTMLElement => {
     const usableOnCurrentGpu = profileMatchesGpu(p, deviceKey);
     const gpuLabel = profileOwnerLabel(p);
+    const live = ctx.store.get();
+    const selectedKey = profileGpuIdentity(live).key;
+    const selectedDevice = gameProfileTargetDevice(gameProfileTargetDevices(live.devices), selectedKey);
+    let editReason = profileEditUnavailableReason(p, selectedKey, live.deviceId, selectedDevice);
+    if (!editReason && live.caps?.deviceKey && live.caps.deviceKey !== p.deviceKey) {
+      editReason = 'Loaded capabilities do not match this profile owner; refresh the selected GPU before editing.';
+    }
     // F3 instant apply (M2C-B): the Load button is a single trigger - one
     // attempt, immediate result (no in-flight cancel surface anymore).
+    const ambiguousId = envelope.profiles.filter((candidate) => candidate.id === p.id).length !== 1;
     const loadBtn = el('button', {
       class: 'btn btn-primary btn-sm',
       text: 'Load',
-      title: usableOnCurrentGpu ? 'Apply this profile to the current GPU' : `Apply this profile directly to ${gpuLabel}`,
+      disabled: ambiguousId,
+      title: ambiguousId ? 'Cannot load profiles with duplicate IDs; deleting one removes every profile with that ID.' : usableOnCurrentGpu ? 'Apply this profile to the current GPU' : `Apply this profile directly to ${gpuLabel}`,
     });
     let loadInFlight = false;
     loadBtn.addEventListener('click', () => {
@@ -1042,11 +2004,20 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
         el('span', { class: 'profile-name', text: p.name }),
         el('span', { class: 'badge profile-gpu-badge', text: gpuLabel, title: 'GPU this tuning profile belongs to' }),
         active ? el('span', { class: 'badge profile-badge', text: 'Active', title: 'Active for this profile\'s GPU' }) : null,
+        editReason ? el('small', { class: 'profile-edit-note', text: editReason }) : null,
       ]),
       el('div', { class: 'chips profile-chips' }, settingsSummary(p.settings, caps, p.deviceName ?? caps?.deviceName ?? '').map((t) => el('span', { class: 'chip', text: t }))),
       el('div', { class: 'profile-actions' }, [
         loadBtn,
         el('button', { class: 'btn btn-ghost btn-sm', text: 'Save', disabled: !usableOnCurrentGpu, title: usableOnCurrentGpu ? 'Overwrite this profile with the current driver settings' : 'This profile belongs to another GPU', onClick: () => void onSave(p) }),
+        el('button', {
+          class: 'btn btn-ghost btn-sm profile-edit-button',
+          text: 'Edit',
+          disabled: !!editReason,
+          title: editReason ?? 'Edit the saved tuning values without applying them to the GPU',
+          'aria-label': editReason ? `Edit ${p.name} unavailable: ${editReason}` : `Edit saved tuning values for ${p.name}`,
+          onClick: (event: Event) => { if (!editReason) void openProfileEditor(p, event.currentTarget as HTMLButtonElement); },
+        }),
         el('button', { class: 'btn btn-ghost btn-sm', text: 'Rename', onClick: () => void onRename(p) }),
         el('button', { class: 'btn btn-ghost btn-sm btn-danger-text', text: 'Delete', onClick: () => void onDelete(p) }),
       ]),
@@ -1098,16 +2069,15 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
     try {
       if (checked) {
         const activeMap = Object.fromEntries(Object.entries(activeProfileIds(envelope.settings)).filter(([deviceKey, profileId]) => {
-          const profile = envelope.profiles.find((candidate) => candidate.id === profileId);
+          const profile = canonicalProfileById(envelope.profiles, profileId);
           return profile ? profileMatchesGpu(profile, deviceKey) : false;
         }));
-        const activeProfiles = envelope.profiles.filter((profile) => validActiveProfileIds(envelope.settings, envelope.profiles).has(profile.id));
-        const currentActiveId = activeProfileIdForGpu(envelope.settings, envelope.profiles, profileGpuIdentity(ctx.store.get()).key);
-        const activeProfile = envelope.profiles.find((profile) => profile.id === currentActiveId)
+        const activeProfiles = validActiveProfiles(envelope.settings, envelope.profiles);
+        const activeProfile = activeProfileForGpu(envelope.settings, envelope.profiles, profileGpuIdentity(ctx.store.get()).key)
           ?? activeProfiles[0]
-          ?? (envelope.settings.activeProfileId ? envelope.profiles.find((p) => p.id === envelope.settings.activeProfileId) : null);
+          ?? canonicalProfileById(envelope.profiles, envelope.settings.activeProfileId);
         if (!activeProfile && activeProfiles.length === 0) {
-          toast('warn', 'No active profile', 'Load a profile first - start-at-boot applies active profiles for each GPU.');
+          toast('warn', 'No active profile', 'Loading a profile applies its settings but does not select it for start-at-boot.');
           if (box) box.checked = false;
           return;
         }
@@ -1207,20 +2177,18 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
   };
 
   const onDelete = async (p: Profile): Promise<void> => {
-    const yes = await confirmModal('Delete profile', `Delete "${p.name}"? This cannot be undone.`);
+    const duplicates = envelope.profiles.filter((candidate) => candidate.id === p.id).length > 1;
+    const yes = await confirmModal('Delete profile', duplicates
+      ? `Delete "${p.name}" and all profiles sharing its ID? This cannot be undone.`
+      : `Delete "${p.name}"? This cannot be undone.`);
     if (!yes) return;
     try {
-      const activeMap = activeProfileIds(envelope.settings);
-      const wasActive = Object.values(activeMap).includes(p.id) || envelope.settings.activeProfileId === p.id;
-      await api.profilesDelete(p.id);
+      const before = await api.profilesList();
+      const wasActive = deletedProfileWasActive(p.id, before.settings);
+      const after = await api.profilesDelete(p.id);
       if (wasActive) {
-        const nextMap = Object.fromEntries(Object.entries(activeMap).filter(([, profileId]) => profileId !== p.id));
-        const remainingActive = envelope.profiles.some((candidate) => candidate.id !== p.id && Object.values(nextMap).includes(candidate.id));
-        await api.profilesSettingsSave({
-          ocOnBoot: remainingActive ? envelope.settings.ocOnBoot : false,
-          activeProfileIds: nextMap,
-          activeProfileId: envelope.settings.activeProfileId === p.id ? null : envelope.settings.activeProfileId,
-        });
+        const remainingActive = validActiveProfiles(after.settings, after.profiles).length > 0;
+        if (!remainingActive) await api.profilesSettingsSave({ ocOnBoot: false });
         toast('info', 'Active profile deleted', remainingActive ? 'The other GPU profiles remain active.' : 'Start-at-boot was disabled.');
       }
       toast('success', 'Profile deleted', p.name);
@@ -1240,7 +2208,6 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
       return;
     }
     const targetDeviceId = targetDevice.id;
-    const targetGpuKey = targetDevice.deviceKey ?? null;
     const targetGpuLabel = targetDevice.name || p.deviceName || 'this GPU';
     const updateFocusedStore = (patch: Partial<AppState>): void => {
       // Loading a profile for GPU 2 must not replace GPU 1's focused state or
@@ -1249,9 +2216,8 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
       if (ctx.store.get().deviceId === targetDeviceId) ctx.store.set(patch);
     };
     try {
-      // A profile's physical key is authoritative. Only legacy profiles use
-      // the focused adapter, and only until their first successful load binds
-      // them to that adapter.
+      // A profile's physical key is authoritative. Legacy profiles use the
+      // focused adapter; this path does not persist a new binding.
       let targetCaps = targetDeviceId === live.deviceId ? live.caps : await api.getCapabilities(targetDeviceId);
       let targetState = targetDeviceId === live.deviceId ? live.state : await api.getCurrentSettings(targetDeviceId);
       if (!targetCaps || !targetState) throw new Error(`Could not read ${profileOwnerLabel(p)} before loading the profile.`);
@@ -1273,11 +2239,38 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
 
       let appliedResponse: Awaited<ReturnType<typeof api.applySettings>> | null = null;
       let before = targetState;
+      // A profile starts from stock: an old offset cannot conflict with a
+      // saved VF curve, and the apply is a clean two-step transaction.
+      if (!tuningStateIsStock(targetState, targetCaps)) {
+        toast('info', 'Resetting to stock before applying…', p.name);
+        let reset: Awaited<ReturnType<typeof api.resetToDefaults>> | null = null;
+        try { reset = await api.resetToDefaults(targetDeviceId); } catch { reset = null; }
+        const resetState = reset?.state ?? null;
+        if (!resetState || !tuningStateIsStock(resetState, targetCaps)) {
+          toast('error', 'Profile not applied',
+            'The reset to stock could not be verified; no profile settings were written.');
+          return;
+        }
+        targetState = resetState;
+        before = resetState;
+      }
       for (;;) {
+        const current = await api.profilesList();
+        if (!profileLoadIsCurrent(p, current.profiles)) {
+          toast('warn', 'Profile changed or has duplicate IDs', 'Refresh the profile list and resolve duplicate IDs before loading.');
+          return;
+        }
         // M4O: { profileApply: true } keeps saved profiles independent of the
         // interactive OC-mode gate; runtime capability refusals still surface
         // as per-control error toasts.
         const settingsToApply = profileSettingsForCapabilities(p.settings, targetCaps, targetState);
+        // Old Auto Tuning VF profiles did not carry the marker; infer it from
+        // the name so the apply/activation allowance matches the stored curve.
+        if (Array.isArray(settingsToApply.vfCurve)
+          && (p.name === 'Auto Tuning' || p.name.startsWith('Auto OC VFCurve')
+            || p.name.startsWith('Auto UV VFCurve') || p.name.startsWith('Auto Tuning (VF '))) {
+          settingsToApply.vfCurveAutoTuned = true;
+        }
         appliedResponse = await api.applySettings(targetDeviceId, settingsToApply, { profileApply: true, ...gpuApplyTargetOptions(targetDevice) });
         const { result, state: fresh } = appliedResponse;
         if (fresh) {
@@ -1287,8 +2280,7 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
         // M4-D: a waiver-not-set failure re-prompts once using fresh caps and
         // retries the same physical target. This local retry deliberately
         // avoids re-reading the focused GPU's caps for GPU 2 profiles.
-        if (!result.ok && waiverRetryCount === 0
-          && Object.values(result.perControl).some((control) => control?.errorCode === 'waiver-not-set')) {
+        if (shouldRetryWaiverApply(result, waiverRetryCount)) {
           const freshCaps = await api.getCapabilities(targetDeviceId);
           targetCaps = freshCaps;
           updateFocusedStore({ caps: freshCaps });
@@ -1323,31 +2315,71 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
 
       let changed = 0;
       for (const [key, per] of Object.entries(result.perControl)) {
+        const verdict = typeof per.activationVerdict === 'string' ? per.activationVerdict : null;
+        const divergentVf = key === 'vfCurve'
+          && (verdict === 'normalized-divergent' || verdict === 'refused-upward');
+        if (divergentVf) {
+          changed += 1;
+          continue; // the outcome warning/refusal carries the Δ and re-run action
+        }
         if (!per.ok) {
           toast('error', `${CONTROL_LABELS[key] ?? key} failed`, applyFailureText(per, key));
         } else if (!isNoopApply(key, p.settings, before)) {
           changed += 1;
-          toast('success', `${CONTROL_LABELS[key] ?? key} applied`, '');
+          const normalized = per.normalized === true || per.driverAdjusted === true;
+          toast('success', `${CONTROL_LABELS[key] ?? key} applied`,
+            normalized
+              ? (typeof per.message === 'string' && per.message
+                ? per.message
+                : 'The driver returned a normalized curve; the LIVE values differ from the saved value.')
+              : '');
         }
       }
       // M4-D: a successful load resets the auto-retry counter - a later
       // driver-side waiver loss gets its own single retry.
       if (result.ok) waiverRetryCount = 0;
-      // Only a fully-successful apply may mark the profile active. The map is
-      // keyed by the target physical GPU, never by the currently focused one.
-      const outcome = profileApplyOutcome(result, p.name, changed);
+      const vfControl = result.perControl?.vfCurve;
+      const vfVerdict = typeof vfControl?.activationVerdict === 'string' ? vfControl.activationVerdict : null;
+      const vfDeltas = Array.isArray(vfControl?.frequencyDeltas) ? vfControl.frequencyDeltas : null;
+      const vfEffective = Array.isArray(vfControl?.readBackCurve)
+        ? vfControl.readBackCurve.map((point) => point.freqMhz)
+        : null;
+      const driverNormalized = vfControl?.normalized === true || vfControl?.readBackEqual === false;
+      const outcome = profileApplyOutcome(result, p.name, changed, driverNormalized, {
+        verdict: vfVerdict, deltas: vfDeltas, effectiveFreqs: vfEffective,
+      });
+      const rerun = (): void => { showAutoOcModal(ctx); };
       if (outcome.markActive) {
-        // A uniquely verified deviceKeys alias can resolve profiles written
-        // by the prior Electron inventory. Canonicalize that old key only
-        // after a successful apply, using the target row's current key.
-        if (targetGpuKey && p.deviceKey !== targetGpuKey) {
-          await api.profilesSave({ ...p, deviceKey: targetGpuKey, deviceName: targetGpuLabel });
+        // Only the exact canonical key is eligible. The host independently
+        // checks its current inventory and the complete row under its lock.
+        const activation = await activateLoadedProfile(p, targetDevice, api.profilesActivateSnapshot);
+        if (activation?.status === 'success' && activation.committed === true) {
+          toast('success', 'Profile activated', p.name);
+        } else if (activation?.status === 'adopted-upward' && activation.committed === true) {
+          toast('success', 'Profile activated',
+            activation.message || 'Activated with the driver\'s re-solved curve within the ±50 MHz allowance.');
+        } else if (activation?.status === 'normalized-divergent') {
+          toast('warn', 'Profile applied — revalidation needed',
+            vfDivergenceMessage(
+              activation.effectiveCurve?.map((point) => point.freqMhz) ?? null,
+              activation.frequencyDeltas ?? null,
+            ),
+            { label: 'Re-run Auto Tuning', run: rerun });
+        } else if (activation?.status === 'refused-upward') {
+          toast('error', 'Profile not activated',
+            activation.message || 'The driver returned a point above the saved curve.',
+            { label: 'Re-run Auto Tuning', run: rerun });
+        } else if (activation?.committed === true) {
+          toast('warn', 'Profile activated with a warning', activation.message || 'The active profile was saved, but startup registration failed.');
+        } else {
+          const detail = activation?.status === 'conflict'
+            ? 'The saved profile changed, was deleted, or has duplicate IDs. Refresh before loading again.'
+            : (activation?.message || 'The active profile and start-at-boot selection were not changed; they may not match the applied GPU settings.');
+          toast('warn', 'Profile activation not updated', detail);
         }
-        const currentMap = activeProfileIds((await api.profilesList()).settings);
-        if (targetGpuKey) currentMap[targetGpuKey] = p.id;
-        await api.profilesSettingsSave({ activeProfileIds: currentMap, activeProfileId: p.id });
-        toast('info', 'Profile loaded', outcome.toast ?? `Applied to ${profileOwnerLabel({ deviceKey: targetGpuKey, deviceName: targetGpuLabel })}.`);
-        void api.trayRebuild().catch(() => {});
+      } else if (outcome.toast) {
+        const title = outcome.tone === 'error' ? 'Profile not activated' : 'Profile applied — revalidation needed';
+        toast(outcome.tone, title, outcome.toast, { label: 'Re-run Auto Tuning', run: rerun });
       }
       await refresh();
     } catch (err) {
@@ -1366,13 +2398,19 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
   renderList();
   // Load the persisted catalog first so a remount can render it immediately;
   // only the first session mount starts the optional scan, in the background.
-  void loadGameCatalog().then(() => {
+  void Promise.all([loadGameCatalog(), loadGameSessionLatest()]).then(() => {
     if (!gameCatalogSession.scanStarted) return refreshGameCatalog(true, true);
     return undefined;
   }).then(() => {
     // A background scan must not make the user switch away from an open game
     // detail page, but the catalog view should reflect newly discovered games
     // as soon as the background refresh completes.
-    if (viewMode === 'game' && !selectedGameExePath) renderGameCatalog();
+    if (viewMode !== 'game') return;
+    if (!selectedGameExePath) {
+      renderGameCatalog();
+      return;
+    }
+    const selected = gameCatalog.find((item) => item.exePath === selectedGameExePath);
+    if (selected) renderGameDetail(selected);
   }).catch(() => {});
 }

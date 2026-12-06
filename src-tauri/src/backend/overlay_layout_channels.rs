@@ -114,9 +114,9 @@ fn restore_nan_opacity(value: &mut WireValue, id: &str) {
 /// The normalizer reads these top-level fields only. Keeping the projection
 /// narrow matters for tagged values in ignored fields: JavaScript never
 /// coerces them, so they must not force a broker round trip.
-const LAYOUT_FIELDS: [&str; 9] = [
-    "id", "name", "position", "scale", "theme", "stats", "deviceKeys",
-    "background", "advancedPosition",
+const LAYOUT_FIELDS: [&str; 11] = [
+    "id", "name", "layoutVersion", "position", "scale", "theme", "stats",
+    "rows", "deviceKeys", "background", "advancedPosition",
 ];
 
 fn field<'a>(entries: &'a [(String, WireValue)], key: &str) -> Option<&'a WireValue> {
@@ -219,6 +219,73 @@ fn background_field(value: Option<&WireValue>) -> Option<Value> {
     }
 }
 
+/// A v2 row member keeps the JavaScript normalizer's shape checks. `None`
+/// means the shape would need the handler's coercion rules, so the whole
+/// payload stays with Electron.
+fn well_formed_string(value: Option<&WireValue>) -> Option<Option<Value>> {
+    match value {
+        None | Some(WireValue::Undefined) => Some(None),
+        Some(WireValue::String(value)) => Some(Some(json!(value))),
+        _ => None,
+    }
+}
+
+fn well_formed_string_array(value: Option<&WireValue>) -> Option<Option<Value>> {
+    match value {
+        None | Some(WireValue::Undefined) => Some(None),
+        Some(WireValue::Array(values)) => values.iter().map(|value| match value {
+            WireValue::String(value) => Some(json!(value)),
+            _ => None,
+        }).collect::<Option<Vec<_>>>().map(|values| Some(Value::Array(values))),
+        _ => None,
+    }
+}
+
+/// Finite number / null / absent. `-0` is finite in JavaScript and the wire
+/// preserves it as a special number.
+fn finite_number_payload(value: Option<&WireValue>) -> Option<Option<Value>> {
+    match value {
+        None | Some(WireValue::Undefined) | Some(WireValue::Null) => Some(None),
+        Some(WireValue::Number(value)) => Some(Some(Value::Number(value.clone()))),
+        Some(WireValue::SpecialNumber(text)) if text == "-0" => Some(Some(json!(0.0))),
+        _ => None,
+    }
+}
+
+fn offset_field(value: Option<&WireValue>) -> Option<Option<Value>> {
+    match value {
+        None | Some(WireValue::Undefined) | Some(WireValue::Null) => Some(None),
+        Some(WireValue::Object(entries)) => {
+            let mut result = Map::new();
+            if let Some(x) = finite_number_payload(field(entries, "x"))? { result.insert("x".into(), x); }
+            if let Some(y) = finite_number_payload(field(entries, "y"))? { result.insert("y".into(), y); }
+            Some(Some(Value::Object(result)))
+        }
+        _ => None,
+    }
+}
+
+fn rows_field(value: Option<&WireValue>) -> Option<Option<Value>> {
+    match value {
+        None | Some(WireValue::Undefined) | Some(WireValue::Null) => Some(None),
+        Some(WireValue::Array(rows)) => {
+            let mut projected = Vec::with_capacity(rows.len());
+            for row in rows {
+                let WireValue::Object(entries) = row else { return None; };
+                let mut result = Map::new();
+                if let Some(id) = well_formed_string(field(entries, "id"))? { result.insert("id".into(), id); }
+                if let Some(stats) = well_formed_string_array(field(entries, "stats"))? { result.insert("stats".into(), stats); }
+                if let Some(align) = well_formed_string(field(entries, "align"))? { result.insert("align".into(), align); }
+                if let Some(gap) = finite_number_payload(field(entries, "gap"))? { result.insert("gap".into(), gap); }
+                if let Some(offset) = offset_field(field(entries, "offset"))? { result.insert("offset".into(), offset); }
+                projected.push(Value::Object(result));
+            }
+            Some(Some(Value::Array(projected)))
+        }
+        _ => None,
+    }
+}
+
 fn save_object_payload(entries: &[(String, WireValue)]) -> Option<Value> {
     let mut result = Map::new();
     for key in LAYOUT_FIELDS {
@@ -227,6 +294,8 @@ fn save_object_payload(entries: &[(String, WireValue)]) -> Option<Value> {
             "id" | "name" | "position" | "theme" | "advancedPosition" => string_field(value),
             "scale" => optional_number_field(value)?,
             "stats" | "deviceKeys" => string_array_field(value),
+            "layoutVersion" => finite_number_payload(value)?,
+            "rows" => rows_field(value)?,
             "background" => background_field(value),
             _ => unreachable!(),
         };
@@ -317,6 +386,19 @@ mod tests {
         }
     }
 
+    /// The normalized layout projection is order-sensitive: the same members
+    /// in a different order would still be a contract break.
+    fn ordered_equivalent(actual: &Value, expected: &Value) -> bool {
+        match (actual, expected) {
+            (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+            (Value::Array(a), Value::Array(b)) => a.len() == b.len()
+                && a.iter().zip(b).all(|(a, b)| ordered_equivalent(a, b)),
+            (Value::Object(a), Value::Object(b)) => a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|((key_a, a), (key_b, b))| key_a == key_b && ordered_equivalent(a, b)),
+            _ => actual == expected,
+        }
+    }
+
     /// The top-level member order of the renderer's tagged reply.
     fn tagged_keys(value: &Value) -> Vec<&str> {
         value["v"].as_array().unwrap().iter().map(|pair| pair[0].as_str().unwrap()).collect()
@@ -363,7 +445,7 @@ mod tests {
             Ok(encoded) => {
                 assert!(case["expectedError"].is_null(), "{name}: expected {:?}", case["expectedError"]);
                 let expected = shared(data, case, "expectedReplyWire");
-                assert!(equivalent(&encoded, expected), "{name}: reply {encoded}");
+                assert!(ordered_equivalent(&encoded, expected), "{name}: reply {encoded}");
                 assert_eq!(tagged_keys(&encoded), shared(data, case, "expectedReplyKeys")
                     .as_array().unwrap().iter().map(|key| key.as_str().unwrap()).collect::<Vec<_>>(),
                     "{name}: reply key order");
@@ -374,7 +456,7 @@ mod tests {
             }
         }
         let layouts = read(&layouts_path);
-        assert!(equivalent(&layouts, shared(data, case, "expectedLayouts")), "{name}: layout sidecar {layouts}");
+        assert!(ordered_equivalent(&layouts, shared(data, case, "expectedLayouts")), "{name}: layout sidecar {layouts}");
         if layouts.is_object() {
             assert_eq!(keys_of(&layouts), shared(data, case, "expectedLayoutsKeys")
                 .as_array().unwrap().iter().map(|key| key.as_str().unwrap()).collect::<Vec<_>>(),
@@ -392,14 +474,11 @@ mod tests {
         for case in cases { replay(&data, case); }
         let delegated = cases.iter().filter(|case| case["delegate"] == true).count();
         // The per-field payload adapter answers every shape the JavaScript
-        // normalizer reads, so exactly two payload kinds still delegate to the
-        // handler: a top-level null layout (the normalizer's own TypeError)
-        // and a top-level null rename payload (the destructuring TypeError).
-        // Every formerly delegated case is pinned natively by the replay
-        // above, so the guard only requires the delegated matrix to exist.
-        // The remaining special-value cases are now owned natively; keep the
-        // count assertion so the fixture still records how many were covered.
-        assert_eq!(delegated, 2, "the delegated matrix must keep its two JavaScript payloads");
+        // normalizer reads. What still delegates to the handler: the two
+        // JavaScript TypeErrors (a top-level null layout and a top-level null
+        // rename) plus the v2 row shapes the projection deliberately leaves
+        // with Electron (an object in a scalar slot, and a non-object row).
+        assert_eq!(delegated, 4, "the delegated matrix must keep its JavaScript payloads");
     }
 
     #[test]

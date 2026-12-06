@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicU32, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
     time::SystemTime,
 };
@@ -234,6 +234,13 @@ impl Mapping {
         let ansi = ansi_bytes(text);
         let lock = self.version >= BUSY_VERSION;
         if lock && !self.acquire_busy() { return None; }
+        if self.read_u32(HEADER.signature) != Some(SIGNATURE)
+            || self.read_u32(HEADER.version) != Some(self.version)
+            || self.read_text(base + ENTRY_OWNER, 256) != "ArcPower" {
+            if lock { self.release_busy(); }
+            self.slot = None;
+            return None;
+        }
         self.zero(base + offset, size)?;
         let count = ansi.len().min(size.saturating_sub(1));
         self.write_bytes(base + offset, &ansi[..count])?;
@@ -253,24 +260,51 @@ impl Mapping {
         let base = self.entry_offset + slot * self.entry_size;
         let lock = self.version >= BUSY_VERSION;
         if lock && !self.acquire_busy() { return None; }
+        if self.read_u32(HEADER.signature) != Some(SIGNATURE)
+            || self.read_u32(HEADER.version) != Some(self.version)
+            || self.read_text(base + ENTRY_OWNER, 256) != "ArcPower" {
+            if lock { self.release_busy(); }
+            self.slot = None;
+            return None;
+        }
         self.zero(base + ENTRY_BUFFER, BUFFER_SIZE)?;
         self.write_bytes(base + ENTRY_BUFFER, graph)?;
         if lock { self.release_busy(); }
         Some(())
     }
-    fn clear(&mut self) {
-        let Some(slot) = self.slot else { return; };
+    fn clear(&mut self) -> bool {
+        let Some(slot) = self.slot else { return true; };
         let base = self.entry_offset + slot * self.entry_size;
+        if self.read_u32(HEADER.signature) != Some(SIGNATURE)
+            || self.read_u32(HEADER.version) != Some(self.version) {
+            self.slot = None;
+            return true;
+        }
         let lock = self.version >= BUSY_VERSION;
-        if lock && !self.acquire_busy() { return; }
+        if lock && !self.acquire_busy() { return false; }
+        // An RTSS restart or another owner replacing this slot invalidates our
+        // claim. Never clear a slot whose current ownership we cannot prove.
+        if self.read_u32(HEADER.signature) != Some(SIGNATURE)
+            || self.read_u32(HEADER.version) != Some(self.version)
+            || self.read_text(base + ENTRY_OWNER, 256) != "ArcPower" {
+            if lock { self.release_busy(); }
+            self.slot = None;
+            return true;
+        }
         let (offset, size) = self.text_span();
         let _ = self.zero(base + offset, size);
         let _ = self.zero(base + ENTRY_OWNER, 256);
+        if let Some(frame) = self.read_u32(HEADER.frame) {
+            let _ = self.write_u32(HEADER.frame, frame.wrapping_add(1));
+        }
         if lock { self.release_busy(); }
         self.slot = None;
+        true
     }
 
     fn foreground_pid(&self) -> Option<u32> {
+        #[cfg(test)]
+        if self.handle.is_null() { return None; }
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
         let hwnd = unsafe { GetForegroundWindow() };
         if hwnd.is_null() { return None; }
@@ -293,11 +327,14 @@ impl Mapping {
             let base = app_offset + index * app_entry_size;
             if base + 284 > self.length { continue; }
             if self.read_u32(base + APP_PROCESS_ID) != Some(pid) { continue; }
-            let time0 = self.read_u32(base + APP_TIME0).unwrap_or(0) as f64;
-            let time1 = self.read_u32(base + APP_TIME1).unwrap_or(0) as f64;
+            let time0 = self.read_u32(base + APP_TIME0).unwrap_or(0);
+            let time1 = self.read_u32(base + APP_TIME1).unwrap_or(0);
             let frames = self.read_u32(base + APP_FRAMES).unwrap_or(0) as f64;
             let frame_us = self.read_u32(base + APP_FRAME_TIME_US).unwrap_or(0) as f64;
-            let interval = if time1 > time0 && frames > 0.0 { (frames * 1000.0) / (time1 - time0) } else { 0.0 };
+            let elapsed = time1.wrapping_sub(time0);
+            let interval = if time0 != 0 && time1 != 0 && (1..=60_000).contains(&elapsed) && frames > 0.0 {
+                (frames * 1000.0) / f64::from(elapsed)
+            } else { 0.0 };
             let instant = if frame_us > 0.0 { 1_000_000.0 / frame_us } else { 0.0 };
             let fps = if interval > 0.0 { interval } else { instant };
             let fps = (fps > 0.0 && fps <= 100_000.0).then_some(fps);
@@ -393,6 +430,12 @@ fn load_settings() -> Settings {
     settings_from_value(&value)
 }
 
+/// Whether a persisted renderer id selects the Arc Power Overlay, including
+/// the legacy `capframex` spelling from before the rename.
+fn is_arc_power_overlay(renderer: &str) -> bool {
+    matches!(renderer, "arcpower" | "capframex")
+}
+
 fn settings_from_value(value: &Value) -> Settings {
     let color = |key: &str, fallback: &str| value.get(key).and_then(Value::as_str)
         .filter(|value| value.len() == 7 && value.starts_with('#') && value[1..].bytes().all(|byte| byte.is_ascii_hexdigit()))
@@ -404,7 +447,12 @@ fn settings_from_value(value: &Value) -> Settings {
     let hotkey = value.get("overlayHotkeyLetter").and_then(Value::as_str).unwrap_or("O");
     Settings {
         enabled: value.get("overlayEnabled").and_then(Value::as_bool) == Some(true),
-        renderer: value.get("overlayRenderer").and_then(Value::as_str).unwrap_or("rtss").to_owned(),
+        renderer: {
+            let renderer = value.get("overlayRenderer").and_then(Value::as_str).unwrap_or("rtss");
+            // Normalize the legacy persisted id before settings are rewritten,
+            // so the RTSS lane stays hidden across the upgrade.
+            if is_arc_power_overlay(renderer) { "arcpower".to_owned() } else { renderer.to_owned() }
+        },
         position: value.get("overlayPosition").and_then(Value::as_str).unwrap_or("top-left").to_owned(),
         scale: value.get("overlayScale").and_then(Value::as_f64).unwrap_or(1.0),
         label_color: color("overlayLabelColor", &color("overlayColor", "#FFFFFF")),
@@ -604,6 +652,9 @@ struct Publisher {
     settings: Settings,
     last_mtime: Option<SystemTime>,
     visible: bool,
+    pending_clear: bool,
+    pending_publish: bool,
+    stopped: bool,
     latest: BTreeMap<String, Value>,
     frame_history: Vec<f64>,
     cpu_name: Option<String>,
@@ -612,7 +663,7 @@ struct Publisher {
 impl Publisher {
     fn new() -> Self {
         Self {
-            mapping: None, settings: load_settings(), last_mtime: None, visible: false,
+            mapping: None, settings: load_settings(), last_mtime: None, visible: false, pending_clear: false, pending_publish: false, stopped: false,
             latest: BTreeMap::new(), frame_history: Vec::new(),
             cpu_name: super::native_sysinfo::cpu_name(),
         }
@@ -625,19 +676,44 @@ impl Publisher {
     }
     fn update_settings(&mut self, settings: Settings) {
         self.settings = settings;
-        if !self.settings.enabled || self.settings.renderer == "capframex" {
+        if !self.settings.enabled || self.settings.renderer == "arcpower" {
             self.visible = false;
-            if let Some(mapping) = self.mapping.as_mut() { mapping.clear(); }
-            self.mapping = None;
+            self.request_clear();
         }
     }
+    fn request_clear(&mut self) {
+        self.pending_publish = false;
+        self.pending_clear = self.mapping.as_ref().is_some_and(|mapping| mapping.slot.is_some());
+        self.retry_clear();
+    }
+    fn retry_clear(&mut self) {
+        if !self.pending_clear { return; }
+        if self.mapping.as_mut().map_or(true, |mapping| mapping.clear()) {
+            self.pending_clear = false;
+            if self.visible && !self.stopped && self.settings.enabled && self.settings.renderer != "arcpower" {
+                // Reuse the validated mapping; a failed claim/write is retried
+                // independently of telemetry by the same worker.
+                self.pending_publish = true;
+            } else {
+                self.mapping = None;
+            }
+        }
+    }
+    fn retry_work(&mut self) {
+        self.retry_clear();
+        if self.pending_publish { self.publish(None); }
+    }
     fn ensure_mapping(&mut self) -> bool {
-        if self.mapping.as_ref().is_some_and(|mapping| mapping.view.is_null()) { self.mapping = None; }
+        if self.mapping.as_ref().is_some_and(|mapping| mapping.view.is_null()
+            || mapping.read_u32(HEADER.signature) != Some(SIGNATURE)
+            || mapping.read_u32(HEADER.version) != Some(mapping.version)) { self.mapping = None; }
         if self.mapping.is_none() { self.mapping = Mapping::open(); }
         self.mapping.is_some()
     }
     fn publish(&mut self, sample: Option<Value>) {
+        if self.stopped { return; }
         self.refresh();
+        self.retry_clear();
         if let Some(sample) = sample {
             let key = sample.get("deviceKey").and_then(Value::as_str).map(str::to_owned)
                 .or_else(|| sample.get("deviceKeys").and_then(Value::as_array).and_then(|keys| keys.iter().find_map(Value::as_str)).map(str::to_owned))
@@ -649,7 +725,7 @@ impl Publisher {
             }
             self.latest.insert(key, sample);
         }
-        if !self.settings.enabled || self.settings.renderer == "capframex" || !self.visible { return; }
+        if self.pending_clear || !self.settings.enabled || self.settings.renderer == "arcpower" || !self.visible { return; }
         if !self.ensure_mapping() { return; }
         if let Some(mapping) = self.mapping.as_mut() {
             if mapping.slot.is_none() && mapping.claim_slot().is_none() { return; }
@@ -663,10 +739,11 @@ impl Publisher {
         let text = build_text(&self.settings, &self.latest, &stats, graph_supported, self.cpu_name.as_deref());
         if let Some(mapping) = self.mapping.as_mut() {
             if mapping.write_text(&text).is_none() {
-                // A stale/restarted RTSS mapping is reopened on the next tick.
-                self.mapping = None;
+                // Busy is transient: retaining the slot lets a later publish
+                // or hide retry without orphaning its visible contents.
                 return;
             }
+            self.pending_publish = false;
             if self.settings.stats.contains("frametime") && mapping.graph_supported() {
                 let graph = graph_bytes(&self.frame_history);
                 let _ = mapping.write_graph(&graph);
@@ -690,10 +767,11 @@ impl Publisher {
     }
 
     fn toggle(&mut self) -> Value {
+        if self.stopped { return self.state(); }
         self.refresh();
         if let Some(visible) = toggled_visibility(self.visible, &self.settings) {
             self.visible = visible;
-            if self.visible { self.publish(None); } else if let Some(mapping) = self.mapping.as_mut() { mapping.clear(); self.mapping = None; }
+            if self.visible { self.publish(None); } else { self.request_clear(); }
         }
         self.state()
     }
@@ -706,13 +784,15 @@ impl Publisher {
             "bounds": Value::Null,
             "position": self.settings.position,
             "scale": self.settings.scale,
-            "enabled": self.settings.enabled && self.settings.renderer != "capframex",
+            "enabled": self.settings.enabled && self.settings.renderer != "arcpower",
             "hotkeyRegistered": self.settings.hotkey_registered,
         })
     }
     fn clear(&mut self) {
-        if let Some(mapping) = self.mapping.as_mut() { mapping.clear(); }
-        self.mapping = None;
+        self.stopped = true;
+        self.visible = false;
+        self.request_clear();
+        if self.pending_clear { eprintln!("[rtss-osd] shutdown left a busy OSD slot pending; cleanup is not guaranteed before exit"); }
     }
 }
 
@@ -800,15 +880,26 @@ fn build_text(settings: &Settings, latest: &BTreeMap<String, Value>, stats: &Fps
 /// updates may hide an unavailable provider, but enabling or selecting a
 /// provider never reveals the overlay by itself.
 fn toggled_visibility(visible: bool, settings: &Settings) -> Option<bool> {
-    (settings.enabled && settings.renderer != "capframex").then_some(!visible)
+    (settings.enabled && settings.renderer != "arcpower").then_some(!visible)
 }
 
 pub struct RtssOsdHub {
-    publisher: Mutex<Publisher>,
+    publisher: Arc<Mutex<Publisher>>,
 }
 
 impl RtssOsdHub {
-    pub fn new() -> Self { Self { publisher: Mutex::new(Publisher::new()) } }
+    pub fn new() -> Self {
+        let publisher = Arc::new(Mutex::new(Publisher::new()));
+        let weak = Arc::downgrade(&publisher);
+        // One bounded-attempt worker per hub. It never holds a strong reference
+        // while sleeping, so dropping the hub cannot strand the process.
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let Some(publisher) = weak.upgrade() else { break; };
+            if let Ok(mut publisher) = publisher.lock() { publisher.retry_work(); };
+        });
+        Self { publisher }
+    }
     pub fn publish(&self, sample: &Value) {
         if let Ok(mut publisher) = self.publisher.lock() { publisher.publish(Some(sample.clone())); }
     }
@@ -822,7 +913,7 @@ impl RtssOsdHub {
     pub fn state(&self) -> Value {
         self.publisher.lock().map(|mut publisher| {
             publisher.refresh();
-            publisher.ensure_mapping();
+            if !publisher.stopped && !publisher.pending_clear { publisher.ensure_mapping(); }
             publisher.state()
         }).unwrap_or_else(|_| json!({}))
     }
@@ -840,7 +931,7 @@ impl RtssOsdHub {
         store.invoke("load-settings", &args).ok()
             .and_then(|reply| super::wire::decode(&reply).ok())
             .and_then(|value| value.into_json().ok())
-            .map(|value| value.get("overlayRenderer").and_then(Value::as_str).unwrap_or("rtss") != "capframex")
+            .map(|value| !is_arc_power_overlay(value.get("overlayRenderer").and_then(Value::as_str).unwrap_or("rtss")))
             .unwrap_or(true)
     }
 }
@@ -848,6 +939,160 @@ impl RtssOsdHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_overlay_renderer_keeps_the_rtss_lane_hidden() {
+        let legacy = settings_from_value(&json!({"overlayEnabled": true, "overlayRenderer": "capframex"}));
+        assert_eq!(legacy.renderer, "arcpower");
+        assert!(!is_arc_power_overlay("rtss"));
+        assert!(is_arc_power_overlay("arcpower"));
+        assert!(is_arc_power_overlay("capframex"));
+    }
+
+    fn fake_publisher(memory: &mut [u32]) -> std::mem::ManuallyDrop<Publisher> {
+        let mapping = Mapping { handle: std::ptr::null_mut(), view: memory.as_mut_ptr().cast(),
+            length: memory.len() * 4, version: BUSY_VERSION, entry_size: ENTRY_EX + EX_SIZE,
+            entry_offset: 40, count: 1, slot: Some(0) };
+        mapping.write_u32(HEADER.signature, SIGNATURE).unwrap();
+        mapping.write_u32(HEADER.version, BUSY_VERSION).unwrap();
+        mapping.write_bytes(40 + ENTRY_OWNER, OWNER).unwrap();
+        mapping.write_bytes(40 + ENTRY_EX, b"visible").unwrap();
+        let mtime = settings_path().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok());
+        std::mem::ManuallyDrop::new(Publisher { mapping: Some(mapping),
+            settings: Settings { enabled: true, ..Settings::default() }, last_mtime: mtime,
+            visible: true, pending_clear: false, pending_publish: false, stopped: false, latest: BTreeMap::new(), frame_history: Vec::new(), cpu_name: None })
+    }
+
+    #[test]
+    fn toggle_off_retains_busy_slot_until_a_retry_clears_it() {
+        let mut memory = vec![0u32; 2048];
+        let mut publisher = fake_publisher(&mut memory);
+        publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 1).unwrap();
+        publisher.toggle();
+        assert!(!publisher.visible);
+        assert!(publisher.mapping.is_some(), "busy slot must remain available for retry");
+        for _ in 0..100 { publisher.retry_clear(); }
+        assert!(publisher.pending_clear && !publisher.visible);
+        publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 0).unwrap();
+        publisher.publish(None);
+        assert!(!publisher.visible);
+        assert_eq!(memory[(40 + ENTRY_OWNER) / 4], 0);
+        assert_eq!(memory[(40 + ENTRY_EX) / 4], 0);
+    }
+
+    #[test]
+    fn explicit_reenable_waits_for_pending_clear_before_publishing() {
+        let mut memory = vec![0u32; 4096];
+        let mut publisher = fake_publisher(&mut memory);
+        let mapping = publisher.mapping.as_mut().unwrap();
+        mapping.zero(40 + ENTRY_OWNER, 256).unwrap();
+        mapping.zero(40 + ENTRY_EX, EX_SIZE).unwrap();
+        let base = 40 + mapping.entry_size;
+        mapping.count = 2;
+        mapping.slot = Some(1);
+        mapping.write_bytes(base + ENTRY_OWNER, OWNER).unwrap();
+        mapping.write_bytes(base + ENTRY_EX, b"visible").unwrap();
+        publisher.latest.insert("gpu".into(), json!({"gpuUtilPct":42}));
+        publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 1).unwrap();
+        publisher.toggle();
+        publisher.toggle();
+        assert!(publisher.visible && publisher.pending_clear);
+        assert_eq!(memory[(base + ENTRY_EX) / 4], u32::from_le_bytes(*b"visi"));
+        publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 0).unwrap();
+        publisher.retry_work();
+        assert!(publisher.visible && !publisher.pending_clear);
+        assert_ne!(memory[(base + ENTRY_EX) / 4], 0, "retry must republish without another telemetry sample");
+
+        // A slot can be taken between clearing and the republish attempt.
+        // Keep retrying instead of writing over the other owner or going blank.
+        publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 1).unwrap();
+        publisher.toggle();
+        publisher.toggle();
+        publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 0).unwrap();
+        publisher.retry_clear();
+        let mapping = publisher.mapping.as_ref().unwrap();
+        mapping.write_bytes(base + ENTRY_OWNER, b"Other").unwrap();
+        publisher.retry_work();
+        assert!(publisher.pending_publish);
+        assert_eq!(publisher.mapping.as_ref().unwrap().read_text(base + ENTRY_OWNER, 256), "Other");
+        publisher.mapping.as_ref().unwrap().zero(base + ENTRY_OWNER, 256).unwrap();
+        publisher.retry_work();
+        assert!(!publisher.pending_publish);
+        assert_ne!(memory[(base + ENTRY_EX) / 4], 0);
+    }
+
+    #[test]
+    fn hide_or_provider_switch_cancels_pending_republish() {
+        for provider_switch in [false, true] {
+            let mut memory = vec![0u32; 2048];
+            let mut publisher = fake_publisher(&mut memory);
+            publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 1).unwrap();
+            publisher.toggle();
+            publisher.toggle();
+            if provider_switch {
+                publisher.update_settings(Settings { enabled: true, renderer: "arcpower".into(), ..Settings::default() });
+            } else {
+                publisher.toggle();
+            }
+            publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 0).unwrap();
+            publisher.retry_work();
+            assert!(!publisher.visible && !publisher.pending_publish);
+            assert_eq!(memory[(40 + ENTRY_OWNER) / 4], 0);
+            assert_eq!(memory[(40 + ENTRY_EX) / 4], 0);
+        }
+    }
+
+    #[test]
+    fn pending_clear_does_not_touch_replaced_or_restarted_slots() {
+        for restart in [false, true] {
+            let mut memory = vec![0u32; 2048];
+            let mut publisher = fake_publisher(&mut memory);
+            publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 1).unwrap();
+            publisher.update_settings(Settings { enabled: false, ..Settings::default() });
+            assert!(publisher.pending_clear);
+            let mapping = publisher.mapping.as_ref().unwrap();
+            if restart { mapping.write_u32(HEADER.signature, 0xdead).unwrap(); }
+            else { mapping.zero(40 + ENTRY_OWNER, 256).unwrap(); mapping.write_bytes(40 + ENTRY_OWNER, b"Other").unwrap(); }
+            mapping.write_u32(HEADER.busy, 0).unwrap();
+            publisher.retry_clear();
+            assert!(!publisher.pending_clear);
+            assert_eq!(memory[(40 + ENTRY_EX) / 4], u32::from_le_bytes(*b"visi"));
+        }
+    }
+
+    #[test]
+    fn provider_switch_and_shutdown_keep_busy_cleanup_pending_without_revealing_overlay() {
+        let mut memory = vec![0u32; 2048];
+        let mut publisher = fake_publisher(&mut memory);
+        publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 1).unwrap();
+        publisher.update_settings(Settings { enabled: true, renderer: "arcpower".into(), ..Settings::default() });
+        publisher.clear();
+        assert!(publisher.pending_clear && !publisher.visible && publisher.stopped);
+        publisher.update_settings(Settings { enabled: true, ..Settings::default() });
+        publisher.toggle();
+        assert!(!publisher.visible);
+        publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 0).unwrap();
+        publisher.retry_clear();
+        assert!(!publisher.pending_clear && !publisher.visible);
+        assert_eq!(memory[(40 + ENTRY_OWNER) / 4], 0);
+    }
+
+    #[test]
+    fn fps_interval_handles_tick_counter_wrap_without_instant_frametime() {
+        let mut memory = vec![0u32; 2048];
+        let publisher = fake_publisher(&mut memory);
+        let mapping = publisher.mapping.as_ref().unwrap();
+        let base = 5000;
+        mapping.write_u32(HEADER.app_entry_size, 312).unwrap();
+        mapping.write_u32(HEADER.app_arr_offset, base as u32).unwrap();
+        mapping.write_u32(HEADER.app_arr_size, 1).unwrap();
+        mapping.write_u32(base + APP_PROCESS_ID, 42).unwrap();
+        mapping.write_u32(base + APP_TIME0, u32::MAX - 499).unwrap();
+        mapping.write_u32(base + APP_TIME1, 500).unwrap();
+        mapping.write_u32(base + APP_FRAMES, 60).unwrap();
+        assert_eq!(mapping.foreground_fps_for_pid(42).fps, Some(60.0));
+        assert_eq!(mapping.foreground_fps_for_pid(43).fps, None);
+    }
 
     #[test]
     fn foreground_sample_exposes_available_frame_pacing_metrics() {
@@ -869,6 +1114,9 @@ mod tests {
             settings: Settings::default(),
             last_mtime: None,
             visible: false,
+            pending_clear: false,
+            pending_publish: false,
+            stopped: false,
             latest: BTreeMap::new(),
             frame_history: Vec::new(),
             cpu_name: None,
@@ -980,6 +1228,26 @@ mod tests {
         assert_eq!(color("#12abef", "FFFFFF"), "12ABEF");
         assert_eq!(color("bad", "abcdef"), "ABCDEF");
         assert_eq!(short_gpu("Intel(R) Arc(TM) B580 Graphics"), "B580");
+    }
+
+    #[test]
+    fn clearing_a_slot_notifies_rtss_of_the_changed_frame() {
+        let mut memory = vec![0u32; 2048];
+        let mut mapping = std::mem::ManuallyDrop::new(Mapping {
+            handle: std::ptr::null_mut(), view: memory.as_mut_ptr().cast(),
+            length: memory.len() * 4, version: EXT_VERSION,
+            entry_size: ENTRY_EX + EX_SIZE, entry_offset: 40, count: 1, slot: Some(0),
+        });
+        let base = mapping.entry_offset;
+        mapping.write_u32(HEADER.signature, SIGNATURE).unwrap();
+        mapping.write_u32(HEADER.version, EXT_VERSION).unwrap();
+        mapping.write_bytes(base + ENTRY_OWNER, OWNER).unwrap();
+        mapping.write_bytes(base + ENTRY_EX, b"visible").unwrap();
+        mapping.write_u32(HEADER.frame, 7).unwrap();
+        mapping.clear();
+        assert!(mapping.read_text(base + ENTRY_OWNER, 256).is_empty());
+        assert!(mapping.read_text(base + ENTRY_EX, EX_SIZE).is_empty());
+        assert_eq!(mapping.read_u32(HEADER.frame), Some(8));
     }
 
     #[test]

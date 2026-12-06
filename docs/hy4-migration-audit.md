@@ -112,7 +112,7 @@ hoist the compatibility paths, and add a default native-only staging test.
 | Overlay push sends `chipNames`/`pollMs` but the renderer reads `overlayChipNames`/`overlayPollMs` | `main.rs:3125-3126`, `overlay.ts:551,555` | Chip names never appear; a non-default FPS poll cadence is ignored. |
 | `overlay:get-state` returns only `{exists, visible}` for the software HUD | `main.rs:3664-3665`, `overlay-settings.ts:286-301` | The Overlay page can say "Overlay disabled" while the master switch is on. |
 | `overlay-resize` ignores the renderer's measured GPU count | `main.rs:3663`, `overlay.ts:1333` | Multi-GPU HUDs can be clipped because the host sizes for one GPU. |
-| Enabling the software (capframex) overlay from Settings never shows the HUD | `main.rs:3135-3151` | Only the hotkey creates/shows the window; the Settings toggle appears to do nothing. |
+| Enabling the Arc Power Overlay from Settings never shows the HUD | `main.rs:3135-3151` | Only the hotkey creates/shows the window; the Settings toggle appears to do nothing. |
 | Delayed sysinfo refresh replaces the device list without re-resolving the focused id/caps/state | `app.ts:781-803` | A reassigned numeric id can target/display the wrong GPU. |
 | `window:maximized-changed` is queued but dropped in native-only | `main.rs:4443-4451`, `1584-1591` | The custom titlebar max icon/tooltip stays stale. |
 | Accepted extended temperature setpoint is not remembered in native-only | `services.rs:1474-1489` | A page refresh can show the 90 °C sentinel after an accepted extended limit. |

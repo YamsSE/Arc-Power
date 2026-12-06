@@ -60,7 +60,8 @@
  * sidecar/mock can map 1:1).
  * @typedef {'waiver-not-set'|'out-of-range'|'locked-mode'|'reset-required'
  *   |'unsupported'|'unavailable-symbol'|'invalid-argument'|'permission-denied'|'io-failed'
- *   |'driver-adjusted'|'readback-unverified'|'driver-invalid-readback'|'dependency-failed'} OcErrorCode
+ *   |'driver-adjusted'|'readback-unverified'|'readback-unstable'|'readback-upward'
+ *   |'driver-invalid-readback'|'cleanup-pending'|'dependency-failed'} OcErrorCode
  */
 
 /**

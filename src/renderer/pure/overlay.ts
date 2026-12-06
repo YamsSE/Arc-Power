@@ -123,9 +123,18 @@ export function formatOverlayTemperature(valueC: number | null, preferredUnit: u
 }
 
 /** Optional overlay presentation providers. RTSS remains the default; the
- * CapFrameX-style provider is Arc Power's independent hook-free renderer. */
-export const OVERLAY_RENDERERS = ['rtss', 'capframex'] as const;
+ * Arc Power Overlay is Arc Power's independent hook-free renderer. The legacy
+ * persisted spelling `capframex` is read as `arcpower`. */
+export const OVERLAY_RENDERERS = ['rtss', 'arcpower'] as const;
 export type OverlayRenderer = typeof OVERLAY_RENDERERS[number];
+
+/** Canonical overlay provider id, or null for an unknown value. */
+export function normalizeOverlayRenderer(v: unknown): OverlayRenderer | null {
+  if (v === 'capframex') return 'arcpower';
+  return typeof v === 'string' && (OVERLAY_RENDERERS as readonly string[]).includes(v)
+    ? v as OverlayRenderer
+    : null;
+}
 
 export function isValidOverlayRenderer(v: unknown): v is OverlayRenderer {
   return typeof v === 'string' && (OVERLAY_RENDERERS as readonly string[]).includes(v);
@@ -412,6 +421,133 @@ export function normalizeOverlayStats(v: unknown): string[] {
     }
   }
   return out;
+}
+
+/** Layout v2: the six HUD line categories, in their historical order. */
+export const OVERLAY_ROW_CATEGORIES = ['fps', 'cpu', 'ram', 'gpu', 'vram', 'api'] as const;
+export type OverlayRowCategory = (typeof OVERLAY_ROW_CATEGORIES)[number];
+export type OverlayRowAlign = 'left' | 'center' | 'right';
+
+/** One user-defined block of the HUD (normalized by overlay-layout-store.js). */
+export interface OverlayRow {
+  id: string;
+  stats: string[];
+  align: OverlayRowAlign;
+  gap: number;
+  offset: { x: number; y: number };
+}
+
+/** The single stat -> HUD line mapping shared by the HUD and the editor. */
+const OVERLAY_STAT_CATEGORY: Record<string, OverlayRowCategory> = {
+  'fps': 'fps', 'fps-avg': 'fps', 'fps-01pct-low': 'fps', 'fps-1pct-low': 'fps', 'fps-99pct': 'fps', frametime: 'fps',
+  'cpu-util': 'cpu', 'cpu-clock': 'cpu', 'cpu-temp': 'cpu', 'cpu-power': 'cpu',
+  'memory-util': 'ram',
+  'gpu-util': 'gpu', 'gpu-clock': 'gpu', 'gpu-voltage': 'gpu', 'gpu-temp': 'gpu', 'gpu-power': 'gpu', 'gpu-fan': 'gpu',
+  'gpu-mem-clock': 'vram', 'gpu-vram': 'vram', 'gpu-vram-temp': 'vram',
+  api: 'api',
+};
+
+/** The HUD line a stat renders in, or null for an unknown id. */
+export function overlayCategoryOfStat(stat: string): OverlayRowCategory | null {
+  return typeof stat === 'string' ? OVERLAY_STAT_CATEGORY[stat] ?? null : null;
+}
+
+/** Tolerant reader for the pushed rows field (a malformed layout never
+ *  reaches the HUD: the push normalizes it, and this gate must not throw). */
+export function normalizeOverlayRows(value: unknown): OverlayRow[] {
+  if (!Array.isArray(value)) return [];
+  const rows: OverlayRow[] = [];
+  for (const item of value.slice(0, 12)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const row = item as Record<string, unknown>;
+    if (!Array.isArray(row.stats)) continue;
+    const stats: string[] = [];
+    for (const stat of row.stats) {
+      if (typeof stat === 'string' && overlayCategoryOfStat(stat) && !stats.includes(stat)) stats.push(stat);
+      if (stats.length >= 32) break;
+    }
+    const offset = row.offset && typeof row.offset === 'object' && !Array.isArray(row.offset)
+      ? row.offset as Record<string, unknown>
+      : null;
+    const clamp = (n: unknown, min: number, max: number): number => {
+      const number = typeof n === 'number' && Number.isFinite(n) ? n : 0;
+      return Math.min(max, Math.max(min, number));
+    };
+    rows.push({
+      id: typeof row.id === 'string' && row.id ? row.id : 'row' + (rows.length + 1),
+      stats,
+      align: row.align === 'center' || row.align === 'right' ? row.align : 'left',
+      gap: clamp(row.gap, 0, 64),
+      offset: { x: clamp(offset?.x, -2048, 2048), y: clamp(offset?.y, -2048, 2048) },
+    });
+  }
+  return rows;
+}
+
+export interface OverlayRowPlacement {
+  order: number;
+  align: OverlayRowAlign;
+  gap: number;
+  offset: { x: number; y: number };
+}
+
+export interface OverlayRowPlan {
+  /** False for a v1/flat payload: the HUD keeps its untouched layout. */
+  active: boolean;
+  /** True when the plan differs from the canonical stack (divider off). */
+  custom: boolean;
+  placements: Record<OverlayRowCategory, OverlayRowPlacement>;
+}
+
+function canonicalPlacements(): Record<OverlayRowCategory, OverlayRowPlacement> {
+  return Object.fromEntries(OVERLAY_ROW_CATEGORIES.map((category, index) => [category, {
+    order: index, align: 'left' as const, gap: 0, offset: { x: 0, y: 0 },
+  }])) as Record<OverlayRowCategory, OverlayRowPlacement>;
+}
+
+/**
+ * Map the rows onto the six HUD lines. A category belongs to the first row
+ * that names one of its stats; a row's gap applies once, before its first
+ * line. Unknown/duplicate categories are ignored.
+ */
+export function overlayRowPlan(value: unknown): OverlayRowPlan {
+  const rows = normalizeOverlayRows(value);
+  const placements = canonicalPlacements();
+  if (rows.length === 0) return { active: false, custom: false, placements };
+  const claimed = new Set<OverlayRowCategory>();
+  let order = 0;
+  for (const row of rows) {
+    const categories: OverlayRowCategory[] = [];
+    for (const stat of row.stats) {
+      const category = overlayCategoryOfStat(stat);
+      if (category && !claimed.has(category) && !categories.includes(category)) categories.push(category);
+    }
+    if (categories.length === 0) continue;
+    categories.forEach((category, index) => {
+      claimed.add(category);
+      placements[category] = {
+        order,
+        align: row.align,
+        gap: index === 0 ? row.gap : 0,
+        offset: { ...row.offset },
+      };
+    });
+    order += 1;
+  }
+  // Categories no row names keep their canonical slot after the plan.
+  let fallbackOrder = order;
+  OVERLAY_ROW_CATEGORIES.forEach((category) => {
+    if (!claimed.has(category)) {
+      placements[category] = { order: fallbackOrder, align: 'left', gap: 0, offset: { x: 0, y: 0 } };
+      fallbackOrder += 1;
+    }
+  });
+  const custom = OVERLAY_ROW_CATEGORIES.some((category, index) => {
+    const placement = placements[category];
+    return placement.order !== index || placement.align !== 'left' || placement.gap !== 0
+      || placement.offset.x !== 0 || placement.offset.y !== 0;
+  });
+  return { active: true, custom, placements };
 }
 
 /** M6: whether v is a valid 6-digit hex color (the ipc-core + store

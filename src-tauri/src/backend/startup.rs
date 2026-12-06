@@ -152,6 +152,15 @@ fn xml_text(xml: &str, tag: &str) -> Option<String> {
         .replace("&gt;", ">").replace("&amp;", "&"))
 }
 
+fn task_enabled(xml: &str) -> bool {
+    // Trigger and task settings each have an Enabled element. Only the latter
+    // describes whether Task Scheduler will run the task at all.
+    xml_text(xml, "Settings")
+        .and_then(|settings| xml_text(&settings, "Enabled"))
+        .map(|value| !value.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
 fn read_task(exec: &Path) -> Result<Registration, String> {
     let output = command("schtasks", &["/query", "/tn", TASK_NAME, "/xml"])?;
     if !output.status.success() {
@@ -163,7 +172,10 @@ fn read_task(exec: &Path) -> Result<Registration, String> {
     let xml = decode_console(&output.stdout);
     let command_text = xml_text(&xml, "Command").unwrap_or_default();
     let arguments = xml_text(&xml, "Arguments").unwrap_or_default();
-    let enabled = xml_text(&xml, "Enabled").map(|value| !value.eq_ignore_ascii_case("false")).unwrap_or(true);
+    // Retain the existing first-Enabled check as well: it commonly reflects
+    // the logon trigger, which can independently be disabled.
+    let enabled = task_enabled(&xml)
+        && xml_text(&xml, "Enabled").map(|value| !value.eq_ignore_ascii_case("false")).unwrap_or(true);
     let matches = enabled
         && quoted_path(&command_text).or_else(|| Some(command_text.trim().to_owned()))
             .is_some_and(|command| command.eq_ignore_ascii_case(&exec.to_string_lossy()))
@@ -491,6 +503,10 @@ mod tests {
         assert_eq!(xml_text(xml, "Command").as_deref(), Some(r#""C:\Arc Power.exe""#));
         assert_eq!(xml_text(xml, "Arguments").as_deref(), Some(""));
         assert_eq!(xml_text(xml, "Enabled").as_deref(), Some("true"));
+        let disabled_task = r#"<Task><Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers><Settings><Enabled>false</Enabled></Settings></Task>"#;
+        assert!(!task_enabled(disabled_task));
+        let enabled_task = r#"<Task><Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers><Settings><Enabled>true</Enabled></Settings></Task>"#;
+        assert!(task_enabled(enabled_task));
     }
 
     #[test]

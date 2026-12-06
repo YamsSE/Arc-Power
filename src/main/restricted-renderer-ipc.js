@@ -50,6 +50,7 @@ const MAIN_RENDERER_ONLY_CHANNELS = new Set([
   'intel-driver-download-delete',
   'intel-driver-install',
   'profiles-save',
+  'profiles-update-settings',
   'profiles-delete',
   'profiles-rename',
   'profiles-import',

@@ -48,6 +48,10 @@ export function createStabilityLabService({
   onStatus = () => {},
 } = {}) {
   let active = null;
+  // The last finished run's terminal status, kept so a poller asking by id
+  // still gets completed/aborted + summary after the run leaves `active`.
+  // Dropping it answered null, which is indistinguishable from a wrong id.
+  let last = null;
 
   const publish = (run) => {
     const status = statusOf(run);
@@ -70,6 +74,9 @@ export function createStabilityLabService({
     workloadActive: run.workloadActive,
     workloadStatus: run.workloadStatus,
     workloadReason: run.workloadReason ?? null,
+    // The Electron workload does not run the native stress checks, so these
+    // fields are omitted rather than written as zeros that would read as
+    // "measured clean". Only the native runtime emits them.
     metrics: { ...run.metrics },
     limits: { ...run.limits },
     whea: { ...run.whea },
@@ -128,6 +135,7 @@ export function createStabilityLabService({
     }
     try { await reportStore?.append?.(report); } catch (error) { run.reason = `${finalReason ? `${finalReason}; ` : ''}report persistence failed: ${error.message}`; }
     publish(run);
+    last = { runId: run.runId, status: statusOf(run) };
     if (active === run) active = null;
     return report;
   };
@@ -259,7 +267,21 @@ export function createStabilityLabService({
       const report = await finish(run, 'cancelled', 'cancelled by user');
       return report;
     },
-    status(runId) { return !active || (runId && active.runId !== runId) ? null : statusOf(active); },
+    // Total for a run id: the active run, else the run that just finished,
+    // else an explicit `unknown` record (never null), matching the native host.
+    status(runId) {
+      const id = typeof runId === 'string' && runId.length > 0 ? runId : null;
+      if (active && (!id || id === active.runId)) return statusOf(active);
+      if (!id) return null;
+      if (last && last.runId === id) return last.status;
+      return {
+        runId: id, state: 'unknown', known: false, target: null,
+        effectiveCadenceMs: 0, effectiveDurationSec: 0, sampleCount: 0, freshSampleCount: 0,
+        missingMetrics: [], workloadEvidence: false, workloadActive: false,
+        workloadStatus: 'unavailable', metrics: {}, limits: {}, whea: {},
+        outcome: null, reason: 'unknown-run', startedAt: null, endedAt: null,
+      };
+    },
     active() { return statusOf(active); },
     async stop() { if (active) await finish(active, 'cancelled', 'application shutdown'); },
   };

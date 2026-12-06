@@ -212,6 +212,19 @@ const FAN_EDITABLE = Object.freeze({ canControl: true, modes: ['auto', 'curve'],
 // ctl_vf_curve table cap - mirrors pure/curve.ts MAX_CURVE_POINTS.
 const MAX_VF_POINTS = 32;
 
+/**
+ * M4-D (three-state): RID_MOCK_REBAR_ENABLED=1 (default) -> on, 0 -> off,
+ * "unknown" -> the driver left the flag unpopulated (null). The driver
+ * contract keeps boolean|null, so a real unpopulated flag round-trips
+ * exactly instead of masquerading as a definite "off".
+ */
+function mockDriverRebarEnabled() {
+  const raw = String(process.env.RID_MOCK_REBAR_ENABLED ?? '').trim().toLowerCase();
+  if (raw === '0' || raw === 'false' || raw === 'off') return false;
+  if (raw === 'unknown' || raw === 'null') return null;
+  return true;
+}
+
 export class MockBackend {
   /**
    * @param {{
@@ -947,14 +960,15 @@ export class MockBackend {
   /**
    * M4-D2 (driver ReBAR state): the mock reports the fixture's driver
    * PCI properties - the PRIMARY device's resizableBarEnabled defaults TRUE
-   * (the pinned green pill), overridable via the knob for the off-state pin.
+   * (the pinned green pill). RID_MOCK_REBAR_ENABLED exercises all three
+   * states: 1 -> on, 0 -> off, "unknown" -> unpopulated (both flags null).
    * M4-F: per device - the second device (iGPU) has no ReBAR capability
    * (honest: resizableBarSupported false, no BAR window).
    * @returns {Promise<object>}
    */
   async pciProperties(deviceId = 0) {
     if (deviceId === 0) {
-      const enabled = process.env.RID_MOCK_REBAR_ENABLED !== '0';
+      const enabled = mockDriverRebarEnabled();
       return {
         domain: 0,
         bus: 3,
@@ -963,7 +977,9 @@ export class MockBackend {
         gen: 4,
         width: 16,
         maxBandwidth: 31547565840,
-        resizableBarSupported: true,
+        // "unknown" models a driver that leaves the flags unpopulated: both
+        // booleans are null and createDriverReBar returns null.
+        resizableBarSupported: enabled === null ? null : true,
         resizableBarEnabled: enabled,
       };
     }

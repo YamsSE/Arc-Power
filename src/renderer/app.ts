@@ -10,6 +10,7 @@ import type { Page, PageId } from './router.ts';
 import { displayVersion, GpuHeader } from './components/header.ts';
 import { setErrorDiagnosticsHandler, toast } from './components/toast.ts';
 import { applyUiPreferences, readUiPreferences } from './pure/ui-preferences.ts';
+import { headerNeedsRender } from './pure/header-slots.ts';
 import { initTitlebar, initUpdaterControl, startupUpdateCheck } from './components/titlebar.ts';
 import { promptWaiverAtBoot } from './components/waiver-dialog.ts';
 import { dashboardPage } from './pages/dashboard.ts';
@@ -547,9 +548,18 @@ function createUpdaterControl(): HTMLButtonElement {
   return button;
 }
 
+// Driver Library is a contextual page reached from the Dashboard's Intel
+// GPU card, not a sidebar tab. When it is active, softly mark its parent
+// (Dashboard) so the sidebar still answers "where am I?" - without claiming
+// that Dashboard is the current page (no aria-current, no .active class).
+const DERIVED_NAV_PARENT: Partial<Record<PageId, PageId>> = {
+  'driver-library': 'dashboard',
+};
+
 function renderSidebar() {
   const nav = document.getElementById('sidebar') as HTMLElement;
   const active = currentPage();
+  const parent = DERIVED_NAV_PARENT[active] ?? null;
   sidebarUpdateButton ??= createUpdaterControl();
   clear(nav);
   // Settings stays at the foot of the navigation. Tweaks and the Driver
@@ -565,10 +575,12 @@ function renderSidebar() {
     ]),
     el('nav', { class: 'sidebar-nav' }, navIds.map((id) =>
       el('a', {
-        class: `sidebar-link${id === active ? ' active' : ''}`,
+        class: `sidebar-link${id === active ? ' active' : ''}${id === parent ? ' active-parent' : ''}`,
         href: `#/${id}`,
-      'aria-label': NAV_LABELS[id],
-      title: NAV_LABELS[id],
+        'aria-label': NAV_LABELS[id],
+        title: NAV_LABELS[id],
+        'aria-current': id === active ? 'page' : undefined,
+        'data-nav-parent': id === parent ? 'true' : undefined,
       }, [
         // M4-D: one fitting icon per tab, left of the name.
         el('span', { class: `sidebar-icon sidebar-icon-${id}` }),
@@ -628,8 +640,10 @@ async function boot() {
     // The initial store status keeps capture actions available to the page.
   });
 
-  store.subscribe(() => {
-    header.render();
+  store.subscribe((changed) => {
+    // Telemetry samples arrive ~1.7 Hz x lanes and never feed the GPU header;
+    // only rebuild it when one of its own slots changed.
+    if (headerNeedsRender(changed)) header.render();
     if (current?.onUpdate) {
       const container = document.getElementById('page') as HTMLElement;
       const page = current;
@@ -774,17 +788,20 @@ async function boot() {
     store.set({ buildKind: 'dev' });
   }
 
-  // M4N (A.1): the window-path boot apply's outcome record (kept for the
-  // boot-apply verification contract). M16: the dashboard OC status row no
-  // longer displays it - the row derives its stock-state verdict from the
-  // driver read-back `state` (a status slot in the dashboard render
-  // signature, so the row flips when the read-back lands/changes).
-  try {
-    const o = await api.bootApplyOutcome();
-    if (o) store.set({ lastApply: { ok: o.ok === true, at: o.at, detail: o.detail } });
-  } catch {
-    // degraded: the row stays on its pre-fetch state (the OC row is honest)
-  }
+  // M4N (A.1): keep the boot result query out of the critical renderer boot
+  // sequence. Native-only hosts wait for the detached apply worker to publish
+  // a terminal report; Electron continues returning its legacy record.
+  void api.bootApplyOutcome().then((o) => {
+    if (!o) return;
+    store.set({ lastApply: { ok: o.ok === true, at: o.at, detail: o.detail } });
+    if (o.status === 'no-active-entries' || o.status === 'preflight-blocked'
+      || o.status === 'store-failure' || o.status === 'inventory-failure'
+      || o.status === 'partial' || o.status === 'failed') {
+      toast('warn', 'Boot profile apply', o.detail);
+    }
+  }).catch(() => {
+    // Degraded: keep the renderer boot sequence alive without a report.
+  });
 
   // Display-driver registry date (M2b-B, read-only): a lookup failure
   // degrades to null and the dashboard card shows the driver version alone.
@@ -1024,6 +1041,30 @@ async function boot() {
     }
   };
   api.onTelemetrySample(acceptTelemetrySample);
+  // A rebuilt view after a WebView2 process death must explain itself: the
+  // tuning panel closed because the GPU/renderer process restarted, and the
+  // journal recovery says whether the pre-sweep settings came back.
+  api.onRenderProcessRestarted?.((payload) => {
+    const process = payload?.process && payload.process !== 'unknown' ? payload.process : payload?.kind ?? 'WebView2 process';
+    const recovery = payload?.recovery === 'restored'
+      ? ' The pre-sweep GPU settings were restored.'
+      : payload?.recovery && payload.recovery.startsWith('failed:')
+        ? ' The pre-sweep restore could not be verified; it will be retried.'
+        : '';
+    toast('warn', 'Renderer restarted', process + ' stopped responding and the window was rebuilt.' + recovery);
+  });
+
+  // A GPU-process exit / unresponsive renderer can leave the window up while
+  // the active Stability window is failed as `driver-fault`. The host has
+  // already attached the evidence to the run; this is the human notice.
+  api.onRenderProcessFailed?.((payload) => {
+    const kind = payload?.kind ?? 'process';
+    if (payload?.fatal === true) return;
+    if (!/gpu-process-exited|render-process-unresponsive/.test(kind)) return;
+    toast('warn', 'WebView2 process fault',
+      kind + ' was reported. An active stability window is failed as a driver fault and stepped back.');
+  });
+
   api.onStabilityStatus((status) => {
     if (!status) return;
     store.set({ stabilityRun: status });

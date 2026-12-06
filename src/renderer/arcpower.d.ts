@@ -8,12 +8,14 @@ import type {
   AdvancedOverlaySettings,
   AdvancedOverlayState,
   ArcSleepSnapshot,
+  AutoOcGate,
   Capabilities,
   DeviceInfo,
   DeviceState,
   GameApplication,
   GameAssociation,
   GameProfileCapabilities,
+  GameSession,
   GameProfilesEnvelope,
   DisplayApplyResponse,
   DisplaySettings,
@@ -36,6 +38,8 @@ import type {
   OverlaySettings,
   OverlayState,
   Profile,
+  ProfileSettingsUpdateRequest,
+  ProfileSettingsUpdateResult,
   ProfilesEnvelope,
   ProfileSettingsState,
   PowerLimitsRead,
@@ -70,6 +74,7 @@ import type {
   VendorDeviceInfo,
 } from './types.ts';
 import type { IntelDriverChangelogEntry } from './pure/intel-driver-updates.ts';
+import type { DriverVersionTransition } from './pure/driver-rollback.ts';
 
 export interface DeviceSelectionPayload {
   deviceId: number;
@@ -82,13 +87,81 @@ export interface DeviceSelectionPayload {
 
 /** M3-C-E: keyed capability/state refresh after an OC-mode write. A null
  * pair is an explicit invalidation when the mode changed but readback failed. */
-export interface OcModeUpdatedPayload {
+export interface RenderProcessRestartedPayload {
+  reason?: string;
+  kind?: string | null;
+  process?: string | null;
+  recovery?: string | null;
+}
+
+export interface RenderProcessFailedPayload {
+  reason?: string;
+  kind?: string | null;
+  kindCode?: number | null;
+  process?: string | null;
+  fatal?: boolean;
+}
+
+interface OcModeUpdatedPayload {
   deviceId: number;
   deviceKey: string | null;
   ocMode: OcMode;
   caps: Capabilities | null;
   state: DeviceState | null;
   revision: number;
+}
+
+/** DriverMonitor persistence reply: the latest observation per durable
+ *  device key plus the recorded version transitions. */
+/** The schema-v2 VF block of a durable live-sweep record. */
+export interface AutoOcJournalVf {
+  pointIndex: number;
+  pointVoltageV: number;
+  targetFreqMhz: number;
+  voltageTrialMv: number;
+  step: number;
+  stockCurve: Array<{ voltageV: number; freqMhz: number }>;
+  restoreCurve: Array<{ voltageV: number; freqMhz: number }>;
+  verifiedCurve: Array<{ voltageV: number; freqMhz: number }>;
+}
+
+/** One durable live-sweep record (src-tauri/src/backend/auto_oc.rs). */
+export interface AutoOcJournal {
+  schemaVersion: number;
+  runId: string;
+  deviceKey: string;
+  phase: 'applying' | 'soaking' | 'step-back' | 'restoring' | 'completed';
+  attempt: number;
+  targetMhz: number;
+  lastVerifiedMhz: number;
+  stockPowerLimit: number | null;
+  stockTempLimit: number | null;
+  stockFanMode: string | null;
+  /** Raw live offsets captured before the first write (restore baseline).
+   *  Voltage stays in the RAW control unit (mV on a percent-shaped B580).
+   *  Absent in journals written before the staged sweep. */
+  stockVoltOffsetRaw?: number | null;
+  stockFreqOffsetMhz?: number | null;
+  /** Raw VRAM clock captured before the first write. */
+  stockVramFreqOffset?: number | null;
+  startedAt: string;
+  updatedAt: string;
+  /** Optional staged-sweep context: the control this write belongs to.
+   *  Schema v2 uses 'pl' | 'vf' | 'validate'; v1 keeps 'pl' | 'voltage' | 'core' | 'vram'.
+   *  Absent in journals written before the staged sweep. */
+  stage?: 'pl' | 'voltage' | 'core' | 'vram' | 'vf' | 'validate' | null;
+  /** Optional display-unit control value being written (W, V or MHz). */
+  target?: number | null;
+  /** Schema-v2 VF block. Absent on v1 records and on scalar-only writes. */
+  vf?: AutoOcJournalVf | null;
+}
+export interface DriverMonitorStatus {
+  schemaVersion: number;
+  observations: Record<string, unknown>;
+  /** Transition log; the wire payload is keyed by dedupeKey today, so readers
+   *  must use the tolerant `parseDriverTransitions` helper. */
+  /** Keyed by dedupeKey in both backends; use parseDriverTransitions() to read it. */
+  transitions: Record<string, DriverVersionTransition>;
 }
 
 export interface IntelDriverDownloadProgress {
@@ -203,7 +276,7 @@ export interface ArcPowerApi {
   /** 1.0.1 no-Intel round: telemetryStop(null) is the symmetric stop for
    *  the no-device mode. */
   telemetryStop(deviceId: number | null, options?: { expectReplacement?: boolean }): Promise<void>;
-  stabilityRunStart(payload: { deviceKey: string; cadenceMs?: number; durationSec?: number }): Promise<StabilityRunStatus>;
+  stabilityRunStart(payload: { deviceKey: string; cadenceMs?: number; durationSec?: number; probeInterval?: number }): Promise<StabilityRunStatus>;
   stabilityRunStatus(runId?: string): Promise<StabilityRunStatus | null>;
   stabilityRunCancel(runId?: string): Promise<StabilityReport | StabilityRunStatus | null>;
   stabilityReportsList(): Promise<StabilityReport[]>;
@@ -288,12 +361,29 @@ export interface ArcPowerApi {
   appClearCacheAndRestart(): Promise<{ ok: boolean; restarting: boolean }>;
   /** Clear Arc Power caches or reset saved state, optionally deleting downloaded drivers, and restart. */
   appMaintenanceAndRestart(action: 'clear-cache' | 'reset' | 'reset-with-drivers'): Promise<{ ok: boolean; restarting: boolean }>;
-  /** M4N (A.1): the window-path boot apply's outcome record ({ ok, detail,
-   *  at }) or null when no boot apply ran this session. M16: the dashboard
+  /** M4N (A.1): the boot apply outcome record ({ ok, detail, at }) or null
+   *  when no outcome is available. Native-only runs add diagnostic fields;
+   *  Electron keeps the legacy shape. M16: the dashboard
    *  OC status row no longer displays the record - the row's stock-state
    *  verdict derives from the driver read-back; the channel stays for the
    *  boot-apply ui-verify pins (window.arcPower.bootApplyOutcome). */
-  bootApplyOutcome(): Promise<{ ok: boolean; detail: string; at: number } | null>;
+  bootApplyOutcome(): Promise<{
+    ok: boolean;
+    detail: string;
+    at: number;
+    /** Native-only diagnostic fields; absent on the Electron compatibility path. */
+    status?: 'starting' | 'disabled' | 'no-active-entries' | 'store-failure'
+      | 'inventory-failure' | 'preflight-blocked' | 'applying' | 'partial' | 'completed' | 'failed';
+    blocker?: { profileId: string; category: string; reason: string };
+    entries?: Array<{
+      profileId: string;
+      status: 'planned' | 'blocked' | 'not-attempted' | 'applying' | 'partial' | 'completed' | 'failed';
+      category?: string;
+      reason?: string;
+      targetKey?: string;
+      refusedControls?: string[];
+    }>;
+  } | null>;
   /** M2C-C: elevation state (cached koffi probe, no spawn). */
   appElevated(): Promise<ElevationState>;
   /** M3-C-E/M157: get the Stock/Advanced mode for one physical GPU. */
@@ -316,6 +406,17 @@ export interface ArcPowerApi {
   monitorLogAppend(sample: TelemetrySample & { fps?: number | null }): Promise<{ ok: boolean; error?: string; file?: string }>;
   profilesList(): Promise<ProfilesEnvelope>;
   profilesSave(profile: Partial<Profile> & { id: string; name: string; settings: Settings; ocOnBoot: boolean }): Promise<ProfilesEnvelope>;
+  /** Update settings only if the opened profile snapshot and GPU owner are still current; never upserts. */
+  profilesUpdateSettings(request: ProfileSettingsUpdateRequest): Promise<ProfileSettingsUpdateResult>;
+  profilesActivateSnapshot(profile: Profile, deviceId: number, deviceKey: string): Promise<{
+    status: 'success' | 'conflict' | 'unsupported' | 'error' | 'adopted-upward' | 'normalized-divergent' | 'refused-upward';
+    committed: boolean;
+    message?: string;
+    requestedCurve?: Array<{ voltageV: number; freqMhz: number }>;
+    effectiveCurve?: Array<{ voltageV: number; freqMhz: number }>;
+    frequencyDeltas?: number[];
+    maxFrequencyDeltaMhz?: number;
+  }>;
   profilesDelete(id: string): Promise<ProfilesEnvelope>;
   profilesRename(id: string, name: string): Promise<ProfilesEnvelope>;
   profilesSettingsSave(patch: Partial<ProfileSettingsState>): Promise<ProfileSettingsState>;
@@ -323,10 +424,18 @@ export interface ArcPowerApi {
   arcSleepStateGet(): Promise<ArcSleepSnapshot | null>;
   profilesExport(): Promise<Record<string, unknown>>;
   profilesImport(payload: Record<string, unknown>): Promise<ProfilesEnvelope & { imported: number }>;
-  driverMonitorStatus(): Promise<{ schemaVersion: number; observations: Record<string, unknown> }>;
-  driverMonitorCheck(): Promise<{ schemaVersion: number; observations: Record<string, unknown>; changes: unknown[] }>;
+  /** Native Auto-OC gate (live sweep is debug-build + env + elevation only). */
+  autoOcGate(): Promise<AutoOcGate>;
+  /** Durable Auto-OC sweep journal (developer live test; null when absent). */
+  autoOcJournalGet(): Promise<AutoOcJournal | null>;
+  autoOcJournalWrite(journal: AutoOcJournal): Promise<AutoOcJournal>;
+  autoOcJournalClear(): Promise<null>;
+  driverMonitorStatus(): Promise<DriverMonitorStatus>;
+  driverMonitorCheck(): Promise<DriverMonitorStatus & { changes: unknown[] }>;
   gamesScan(): Promise<{ apps: GameApplication[]; error?: string; sidecarError?: string }>;
   gameCatalogList(): Promise<GameCatalogEnvelope>;
+  gameSessionList(): Promise<GameSession[]>;
+  gameSessionLatest(): Promise<Record<string, GameSession>>;
   gameCatalogAdd(): Promise<GameCatalogEnvelope & { canceled: boolean }>;
   gameProfileCapabilities(deviceId: number, exePath?: string): Promise<GameProfileCapabilities>;
   gameCatalogSync(apps: GameApplication[]): Promise<{ catalog: GameCatalogEntry[] }>;
@@ -385,6 +494,11 @@ export interface ArcPowerApi {
   onDeviceSelectionUpdated(cb: (payload: DeviceSelectionPayload) => void): () => void;
   /** M3-C-E: mode refresh delivered without changing the selected GPU. */
   onOcModeUpdated(cb: (payload: OcModeUpdatedPayload) => void): () => void;
+  /** A WebView2 process restarted and the view was rebuilt. */
+  onRenderProcessRestarted(cb: (payload: RenderProcessRestartedPayload) => void): () => void;
+  /** A WebView2 process failed while the view survived; the host has already
+   *  recorded it against any active Stability run. */
+  onRenderProcessFailed?(cb: (payload: RenderProcessFailedPayload) => void): () => void;
   /** M4-D2 (mock mode only): run the REAL window-path boot-apply code path
    *  (applyRunner-less, defaults-fallback skipped) and record the attempt
    *  in the session mock apply log. */

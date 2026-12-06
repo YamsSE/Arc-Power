@@ -34,7 +34,7 @@
 // and the number - a stat off hides them together.
 
 import { api } from './ipc.ts';
-import { overlayLines, apiLabelOf, normalizeOverlayStats, deriveFrameTimeMs, formatFrametime, clampOverlayScale, isValidOverlayColor, clampOverlayBgOpacity, clampOverlayPollMs, OVERLAY_BG_COLOR_DEFAULT, isValidOverlayTheme, OVERLAY_THEME_DEFAULT, isValidOverlayRenderer, isValidOverlayTemperatureUnit, formatOverlayTemperature } from './pure/overlay.ts';
+import { overlayLines, apiLabelOf, normalizeOverlayStats, deriveFrameTimeMs, formatFrametime, clampOverlayScale, isValidOverlayColor, clampOverlayBgOpacity, clampOverlayPollMs, OVERLAY_BG_COLOR_DEFAULT, isValidOverlayTheme, OVERLAY_THEME_DEFAULT, normalizeOverlayRenderer, isValidOverlayTemperatureUnit, formatOverlayTemperature, overlayRowPlan, OVERLAY_ROW_CATEGORIES, type OverlayRowCategory } from './pure/overlay.ts';
 // M17b (2c): the chip-name cut-down rules (pure; the boot names fetch
 // derives the row labels from the sysinfo fixture/real names).
 import { chipLabelGpu, chipLabelCpu, humanCpuName, humanGpuName } from './pure/chip-label.ts';
@@ -373,6 +373,10 @@ let telemetryTicks = 0;
 // pushed color). The dataset.themeStroke flag exposes the stroke kind for
 // the ui-verify pin.
 let theme: 'classic' | 'arc' = OVERLAY_THEME_DEFAULT;
+// Layout v2: the last pushed rows. A flat/v1 payload leaves this null and the
+// HUD keeps its untouched six-line stack (render-time fallback: an invalid
+// payload is treated as absent, never as an error).
+let overlayRows: unknown = null;
 let overlayRenderer: OverlayRenderer = 'rtss';
 let softwareRenderer = false;
 let overlayEnabled = false;
@@ -397,24 +401,24 @@ const valueEl = document.getElementById('overlay-frametime-value') as HTMLElemen
 // the CSS calc carrying the --overlay-label-w var).
 const rootEl = document.getElementById('overlay-root') as HTMLElement;
 const dividerEl = document.getElementById('overlay-divider');
-const capframexRoot = document.getElementById('capframex-root');
-const capframexGpuSections = document.getElementById('capframex-gpu-sections');
-const capframexCpuTitle = document.getElementById('capframex-cpu-title');
-const capframexMemory = document.getElementById('capframex-memory');
-const capframexMemoryRow = document.querySelector<HTMLElement>('.capframex-memory-row');
-const capframexApi = document.getElementById('capframex-api');
-const capframexApiRow = document.getElementById('capframex-api-row');
-const capframexSummary = document.querySelector<HTMLElement>('.capframex-summary');
-const capframexAvg = document.getElementById('capframex-avg');
-const capframexLow1 = document.getElementById('capframex-low1');
-const capframexLow01 = document.getElementById('capframex-low01');
-const capframexP99 = document.getElementById('capframex-p99');
-const capframexPerformance = document.getElementById('capframex-performance');
-const capframexFrametimeCard = document.getElementById('capframex-frametime-card');
-const capframexFrametimeCanvas = document.getElementById('capframex-frametime') as HTMLCanvasElement | null;
-const capframexFrametimeValue = document.getElementById('capframex-frametime-value');
-const capframexFrametimeAxisTop = document.getElementById('capframex-frametime-axis-top');
-const capframexFrametimeAxisBottom = document.getElementById('capframex-frametime-axis-bottom');
+const arcpowerRoot = document.getElementById('arcpower-root');
+const arcpowerGpuSections = document.getElementById('arcpower-gpu-sections');
+const arcpowerCpuTitle = document.getElementById('arcpower-cpu-title');
+const arcpowerMemory = document.getElementById('arcpower-memory');
+const arcpowerMemoryRow = document.querySelector<HTMLElement>('.arcpower-memory-row');
+const arcpowerApi = document.getElementById('arcpower-api');
+const arcpowerApiRow = document.getElementById('arcpower-api-row');
+const arcpowerSummary = document.querySelector<HTMLElement>('.arcpower-summary');
+const arcpowerAvg = document.getElementById('arcpower-avg');
+const arcpowerLow1 = document.getElementById('arcpower-low1');
+const arcpowerLow01 = document.getElementById('arcpower-low01');
+const arcpowerP99 = document.getElementById('arcpower-p99');
+const arcpowerPerformance = document.getElementById('arcpower-performance');
+const arcpowerFrametimeCard = document.getElementById('arcpower-frametime-card');
+const arcpowerFrametimeCanvas = document.getElementById('arcpower-frametime') as HTMLCanvasElement | null;
+const arcpowerFrametimeValue = document.getElementById('arcpower-frametime-value');
+const arcpowerFrametimeAxisTop = document.getElementById('arcpower-frametime-axis-top');
+const arcpowerFrametimeAxisBottom = document.getElementById('arcpower-frametime-axis-bottom');
 
 function clearOverlaySampling(): void {
   latestFps = null;
@@ -438,12 +442,12 @@ api.onOverlaySettings((settings) => {
   scale = clampOverlayScale(s.scale);
   const previousRenderer = overlayRenderer;
   const previousEnabled = overlayEnabled;
-  overlayRenderer = isValidOverlayRenderer(s.renderer) ? s.renderer : 'rtss';
+  overlayRenderer = normalizeOverlayRenderer(s.renderer) ?? 'rtss';
   softwareRenderer = s.softwareRenderer === true;
   overlayEnabled = s.enabled === true;
   document.documentElement.dataset.overlayRenderer = overlayRenderer;
   document.documentElement.dataset.overlayBg = s.overlayBgEnabled === true ? 'enabled' : 'disabled';
-  if (capframexRoot) capframexRoot.setAttribute('aria-hidden', overlayRenderer === 'capframex' ? 'false' : 'true');
+  if (arcpowerRoot) arcpowerRoot.setAttribute('aria-hidden', overlayRenderer === 'arcpower' ? 'false' : 'true');
   // The CSSOM font-size scaling (CSP-safe): one change scales every rem
   // size in the HUD - the same persisted scale the window was resized with.
   document.documentElement.style.fontSize = `${BASE_FONT_PX * scale}px`;
@@ -459,7 +463,7 @@ api.onOverlaySettings((settings) => {
   document.documentElement.style.setProperty('--overlay-color', color);
   document.documentElement.style.setProperty('--overlay-label-color', labelColor);
   document.documentElement.style.setProperty('--overlay-value-color', valueColor);
-  document.documentElement.style.setProperty('--capframex-accent', color);
+  document.documentElement.style.setProperty('--arcpower-accent', color);
   // M7b (fix 4): the background box - the two CSS vars via CSSOM (the
   // same CSP-safe pattern) + the .visible class from overlayBgEnabled.
   // The backdrop exists in the fixed overlay.html markup; a bg change
@@ -474,14 +478,14 @@ api.onOverlaySettings((settings) => {
     '--overlay-bg-opacity',
     String(clampOverlayBgOpacity(s.overlayBgOpacity)),
   );
-  const capframexBackground = s.overlayBgEnabled === true && isValidOverlayColor(s.overlayBgColor)
+  const arcpowerBackground = s.overlayBgEnabled === true && isValidOverlayColor(s.overlayBgColor)
     ? s.overlayBgColor
     : 'transparent';
   document.documentElement.style.setProperty(
-    '--capframex-bg',
-    capframexBackground,
+    '--arcpower-bg',
+    arcpowerBackground,
   );
-  document.documentElement.style.setProperty('--capframex-bg-opacity', `${Math.round(clampOverlayBgOpacity(s.overlayBgOpacity) * 100)}%`);
+  document.documentElement.style.setProperty('--arcpower-bg-opacity', `${Math.round(clampOverlayBgOpacity(s.overlayBgOpacity) * 100)}%`);
   // M35: monitoring selection is a live setting. Refresh the inventory before
   // applying it: numeric session ids can be reassigned after a driver reset
   // or device hotplug, so reusing the boot list could route the overlay to a
@@ -490,7 +494,7 @@ api.onOverlaySettings((settings) => {
   overlayDeviceKeys = Array.isArray(s.deviceKeys)
     ? s.deviceKeys.filter((key: unknown): key is string => typeof key === 'string' && key.length > 0)
     : null;
-  const softwareRendererSelected = overlayRenderer === 'capframex' || softwareRenderer;
+  const softwareRendererSelected = overlayRenderer === 'arcpower' || softwareRenderer;
   const requestGeneration = ++overlayRequestGeneration;
   if (softwareRendererSelected && overlayEnabled) {
     void api.listDevices().then(async (devices) => {
@@ -545,6 +549,9 @@ api.onOverlaySettings((settings) => {
   // the user's 11 ON / the others OFF - the M6 full-set default FLIPS;
   // overlayLines normalizes).
   stats = s.stats;
+  // Layout v2: the pushed rows reorder/reposition the six fixed lines. The
+  // plan is CSS-only and a v1 payload restores the canonical stack.
+  overlayRows = (s as { rows?: unknown }).rows;
   // M17b (2c): the chip-name row labels flag - on -> the boot-derived
   // labels replace the stock 'CPU '/'GPU ' prefixes (null labels degrade
   // to the stock prefixes inside overlayLines).
@@ -566,10 +573,56 @@ api.onOverlaySettings((settings) => {
   // re-arms its interval when the pushed value changes (the FPS line then
   // updates at the user's chosen rate, not the stock 1000 ms).
   applyFpsPollMs(pollMs);
+  applyOverlayRowLayout();
   if (previousRenderer !== overlayRenderer || previousEnabled !== overlayEnabled) armFpsLoop();
   sizeCanvas();
   render();
 });
+
+/**
+ * Apply the v2 row plan to the fixed HUD lines. Ordering/alignment/offset are
+ * CSS-only (flex order + text-align + translate), so the line elements keep
+ * their identities and the per-frame render path is untouched. A v1 payload
+ * (or a malformed one) restores the canonical stack.
+ */
+function applyOverlayRowLayout(): void {
+  const plan = overlayRowPlan(overlayRows);
+  const elements: Record<OverlayRowCategory, HTMLElement> = {
+    fps: fpsEl, cpu: cpuEl, ram: memoryEl, gpu: gpuEl, vram: vramEl, api: apiEl,
+  };
+  // The hook-free Arc Power Overlay document has its own grid layout; never switch it
+  // to the row flex stack.
+  const rowsActive = plan.active && overlayRenderer !== 'arcpower';
+  rootEl.classList.toggle('overlay-rows', rowsActive);
+  for (const category of OVERLAY_ROW_CATEGORIES) {
+    const element = elements[category];
+    if (!element) continue;
+    const placement = plan.placements[category];
+    element.style.order = rowsActive ? String(placement.order) : '';
+    element.style.textAlign = rowsActive && placement.align !== 'left' ? placement.align : '';
+    element.style.marginTop = rowsActive && placement.gap > 0 ? `${placement.gap}px` : '';
+    element.style.transform = rowsActive && (placement.offset.x !== 0 || placement.offset.y !== 0)
+      ? `translate(${placement.offset.x}px, ${placement.offset.y}px)`
+      : '';
+  }
+  // The frametime strip and its value line belong to the FPS row.
+  const fpsPlacement = plan.placements.fps;
+  for (const element of [canvas, valueEl]) {
+    element.style.order = rowsActive ? String(fpsPlacement.order) : '';
+    element.style.textAlign = rowsActive && fpsPlacement.align !== 'left' ? fpsPlacement.align : '';
+    element.style.transform = rowsActive && (fpsPlacement.offset.x !== 0 || fpsPlacement.offset.y !== 0)
+      ? `translate(${fpsPlacement.offset.x}px, ${fpsPlacement.offset.y}px)`
+      : '';
+  }
+  // Multi-GPU secondary rows (the fixed gpu2/vram2 lines and the extra-row
+  // container) follow the VRAM row instead of taking flex order 0.
+  for (const element of [gpu2El, vram2El]) {
+    element.style.order = rowsActive ? String(plan.placements.vram.order) : '';
+  }
+  if (extraRowsEl) extraRowsEl.style.order = rowsActive ? '90' : '';
+  // The divider assumes the canonical stack; a custom plan hides it.
+  if (dividerEl) dividerEl.style.display = plan.active && plan.custom ? 'none' : '';
+}
 
 function sizeCanvas(): void {
   // Match the canvas bitmap to its scaled CSS size (the polyline spans the
@@ -731,9 +784,9 @@ function capGpuTitle(sample: TelemetrySample | null, device: OverlayDeviceIdenti
 
 function capRow(parent: HTMLElement, label: string, values: string[]): void {
   const row = document.createElement('div');
-  row.className = 'capframex-row';
+  row.className = 'arcpower-row';
   const labelEl = document.createElement('span');
-  labelEl.className = 'capframex-label';
+  labelEl.className = 'arcpower-label';
   labelEl.textContent = label;
   row.append(labelEl);
   for (const value of values) {
@@ -802,10 +855,10 @@ function drawCapSeries(
   ctx.stroke();
 }
 
-function renderCapframex(displaySample: TelemetrySample | null): void {
-  if (!capframexGpuSections) return;
+function renderArcPowerOverlay(displaySample: TelemetrySample | null): void {
+  if (!arcpowerGpuSections) return;
   const enabled = new Set(normalizeOverlayStats(stats));
-  capframexGpuSections.replaceChildren();
+  arcpowerGpuSections.replaceChildren();
   const primary = currentDisplayDevice();
   const gpuEntries: Array<{ sample: TelemetrySample | null; device: OverlayDeviceIdentity | null; ordinal: number }> = [
     { sample: displaySample, device: primary, ordinal: overlayDisplayOrdinal || 1 },
@@ -820,11 +873,11 @@ function renderCapframex(displaySample: TelemetrySample | null): void {
   });
   gpuEntries.forEach(({ sample, device, ordinal }) => {
     const section = document.createElement('section');
-    section.className = 'capframex-section capframex-gpu-section';
+    section.className = 'arcpower-section arcpower-gpu-section';
     const title = document.createElement('div');
-    title.className = 'capframex-gpu-title';
+    title.className = 'arcpower-gpu-title';
     const name = document.createElement('span');
-    name.className = 'capframex-title-label';
+    name.className = 'arcpower-title-label';
     name.textContent = capGpuTitle(sample, device, ordinal);
     title.prepend(name);
     section.append(title);
@@ -842,20 +895,20 @@ function renderCapframex(displaySample: TelemetrySample | null): void {
     if (enabled.has('gpu-vram')) vramValues.push(capValue(capGb(sample?.gpuMemUsedBytes), 'GB', 1));
     if (enabled.has('gpu-vram-temp')) vramValues.push(capTemperature(sample?.vramTempC ?? sample?.memTempC));
     if (vramValues.length) capRow(section, 'VRAM', vramValues);
-    capframexGpuSections.append(section);
+    arcpowerGpuSections.append(section);
   });
 
-  if (capframexCpuTitle) {
+  if (arcpowerCpuTitle) {
     const cpuName = document.createElement('span');
-    cpuName.className = 'capframex-title-label';
+    cpuName.className = 'arcpower-title-label';
     cpuName.textContent = chipNamesEnabled
       ? (cpuChipLabel ?? cpuHumanName ?? 'CPU')
       : (cpuHumanName ?? 'CPU');
-    capframexCpuTitle.replaceChildren(cpuName);
+    arcpowerCpuTitle.replaceChildren(cpuName);
   }
-  const cpuSection = capframexCpuTitle?.parentElement;
+  const cpuSection = arcpowerCpuTitle?.parentElement;
   if (cpuSection) {
-    [...cpuSection.querySelectorAll<HTMLElement>('.capframex-row')].forEach((row) => row.remove());
+    [...cpuSection.querySelectorAll<HTMLElement>('.arcpower-row')].forEach((row) => row.remove());
     capStatRow(cpuSection, enabled, 'cpu-clock', 'CPU Clock', [capValue(displaySample?.cpuFreqMhz, 'MHz')]);
     capStatRow(cpuSection, enabled, 'cpu-util', 'CPU Load', [capValue(displaySample?.cpuUtilPct, '%')]);
     const packageValues = [capValue(displaySample?.cpuPowerW, 'W', 1)];
@@ -863,37 +916,37 @@ function renderCapframex(displaySample: TelemetrySample | null): void {
     capStatRow(cpuSection, enabled, 'cpu-power', 'CPU Package', packageValues);
     if (enabled.has('cpu-temp') && !enabled.has('cpu-power')) capStatRow(cpuSection, enabled, 'cpu-temp', 'CPU Temp', [capTemperature(displaySample?.cpuTempC)]);
   }
-  if (capframexMemory) {
+  if (arcpowerMemory) {
     const used = capGb(displaySample?.memoryUsedBytes);
     const total = capGb(ramTotalBytes);
-    capframexMemory.textContent = used !== null && total !== null ? `${used.toFixed(1)}/${total.toFixed(1)}GB` : '-';
+    arcpowerMemory.textContent = used !== null && total !== null ? `${used.toFixed(1)}/${total.toFixed(1)}GB` : '-';
   }
-  if (capframexMemoryRow) capframexMemoryRow.hidden = !enabled.has('memory-util');
+  if (arcpowerMemoryRow) arcpowerMemoryRow.hidden = !enabled.has('memory-util');
   const apiLabel = apiLabelOf(latestApi);
-  if (capframexApi) capframexApi.textContent = apiLabel ?? '';
-  if (capframexApiRow) capframexApiRow.hidden = !enabled.has('api') || !apiLabel;
-  if (capframexAvg) capframexAvg.textContent = capValue(latestAvgFps, 'FPS');
-  if (capframexLow1) capframexLow1.textContent = capValue(latestLow1Pct, 'FPS');
-  if (capframexLow01) capframexLow01.textContent = capValue(latestLow01Pct, 'FPS');
-  if (capframexP99) capframexP99.textContent = capValue(latestP99, 'FPS');
-  if (capframexPerformance) capframexPerformance.textContent = capValue(latestFps, 'FPS');
-  if (capframexFrametimeValue) capframexFrametimeValue.textContent = capValue(latestFrameTime, 'ms', 1);
-  if (capframexSummary) {
-    capframexSummary.hidden = !['fps', 'fps-avg', 'fps-1pct-low', 'fps-01pct-low', 'fps-99pct', 'frametime'].some((id) => enabled.has(id));
-    const summaryItems = capframexSummary.querySelectorAll<HTMLElement>(':scope > div');
+  if (arcpowerApi) arcpowerApi.textContent = apiLabel ?? '';
+  if (arcpowerApiRow) arcpowerApiRow.hidden = !enabled.has('api') || !apiLabel;
+  if (arcpowerAvg) arcpowerAvg.textContent = capValue(latestAvgFps, 'FPS');
+  if (arcpowerLow1) arcpowerLow1.textContent = capValue(latestLow1Pct, 'FPS');
+  if (arcpowerLow01) arcpowerLow01.textContent = capValue(latestLow01Pct, 'FPS');
+  if (arcpowerP99) arcpowerP99.textContent = capValue(latestP99, 'FPS');
+  if (arcpowerPerformance) arcpowerPerformance.textContent = capValue(latestFps, 'FPS');
+  if (arcpowerFrametimeValue) arcpowerFrametimeValue.textContent = capValue(latestFrameTime, 'ms', 1);
+  if (arcpowerSummary) {
+    arcpowerSummary.hidden = !['fps', 'fps-avg', 'fps-1pct-low', 'fps-01pct-low', 'fps-99pct', 'frametime'].some((id) => enabled.has(id));
+    const summaryItems = arcpowerSummary.querySelectorAll<HTMLElement>(':scope > div');
     const summaryIds = ['fps-avg', 'fps-1pct-low', 'fps-01pct-low', 'fps-99pct', 'fps'];
     summaryItems.forEach((item, index) => { item.hidden = !enabled.has(summaryIds[index]); });
   }
-  if (capframexFrametimeCard) capframexFrametimeCard.hidden = !enabled.has('frametime');
-  drawCapSeries(capframexFrametimeCanvas, series, '#5bd5ff', capframexFrametimeAxisTop, capframexFrametimeAxisBottom);
+  if (arcpowerFrametimeCard) arcpowerFrametimeCard.hidden = !enabled.has('frametime');
+  drawCapSeries(arcpowerFrametimeCanvas, series, '#5bd5ff', arcpowerFrametimeAxisTop, arcpowerFrametimeAxisBottom);
 }
 
 function render(): void {
   const displaySample = latestCpuSource
     ? { ...latestCpuSource, ...(latestSample ?? {}) }
     : latestSample;
-  if (overlayRenderer === 'capframex') {
-    renderCapframex(displaySample);
+  if (overlayRenderer === 'arcpower') {
+    renderArcPowerOverlay(displaySample);
     return;
   }
   const lines = overlayLines(
@@ -1167,7 +1220,7 @@ function armFpsLoop(): void {
     window.clearInterval(fpsInterval);
     fpsInterval = null;
   }
-  const softwareRendererSelected = overlayRenderer === 'capframex' || softwareRenderer;
+  const softwareRendererSelected = overlayRenderer === 'arcpower' || softwareRenderer;
   if (!softwareRendererSelected || !overlayEnabled || fpsDeviceId === null) return;
   const pollMs = clampOverlayPollMs(fpsPollMs);
   fpsInterval = window.setInterval(() => {
@@ -1243,7 +1296,7 @@ async function configureOverlayDevices(
 ): Promise<void> {
   if (requestGeneration !== overlayRequestGeneration) return;
   const generation = ++overlayConfigureGeneration;
-  const softwareRendererSelected = overlayRenderer === 'capframex' || softwareRenderer;
+  const softwareRendererSelected = overlayRenderer === 'arcpower' || softwareRenderer;
   const enrichedDevices = await Promise.all(devices.map(async (device) => {
     const known = device.displayActive === true || device.displayActive === false
       || device.osController?.displayActive === true || device.osController?.displayActive === false;
@@ -1344,7 +1397,7 @@ api.onDeviceSelectionUpdated((payload) => {
   mainSelectedDeviceKey = typeof payload.deviceKey === 'string' ? payload.deviceKey : null;
   mainSelectedDevice = null;
   const requestGeneration = ++overlayRequestGeneration;
-  if (overlayRenderer !== 'capframex' && !softwareRenderer) return;
+  if (overlayRenderer !== 'arcpower' && !softwareRenderer) return;
   void api.listDevices()
     .then((devices) => {
       const targetId = devices.find((device) => (

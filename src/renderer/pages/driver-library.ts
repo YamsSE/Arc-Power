@@ -3,6 +3,10 @@ import type { Page, PageContext } from '../router.ts';
 import { api } from '../ipc.ts';
 import { intelDriverKind, type IntelDriverKind, type IntelDriverRelease } from '../pure/intel-driver-updates.ts';
 import { decodeDriverVersion } from '../pure/driver.ts';
+import {
+  catalogRollbackTarget, parseDriverTransitions, rollbackTargetFor, shouldOfferRollback,
+  type DriverVersionTransition,
+} from '../pure/driver-rollback.ts';
 import { showIntelDriverUpdateDialog } from '../components/intel-driver-update-dialog.ts';
 import { showIntelDriverDownloadDeleteConfirm } from '../components/intel-driver-download-delete-dialog.ts';
 import { renderIntelDriverChangelog } from '../components/intel-driver-changelog.ts';
@@ -56,6 +60,12 @@ export const driverLibraryPage: Page = {
     let catalogPartial = false;
     let catalogLoading = true;
     let searchQuery = '';
+    let transitions: DriverVersionTransition[] = [];
+    let transitionsLoaded = false;
+    let rollbackBusy = false;
+    let rollbackError: string | null = null;
+    let catalogPickerOpen = false;
+    let catalogChoice: string | null = null;
     const root = el('div', { class: 'driver-library-page arc-page-shell' });
     container.replaceChildren(root);
 
@@ -130,6 +140,105 @@ export const driverLibraryPage: Page = {
         detailsError = true;
         render();
       });
+    };
+
+    const startRollback = (version: string, installed: string) => {
+      const releaseKind = kind;
+      if (!releaseKind || rollbackBusy || !shouldOfferRollback(installed, version)) return;
+      rollbackBusy = true;
+      rollbackError = null;
+      render();
+      void libraryApi.intelDriverRelease(releaseKind, version).then((release) => {
+        if (!root.isConnected) return;
+        if (kind !== releaseKind || selectedInstalledVersion() !== installed) {
+          rollbackBusy = false;
+          render();
+          return;
+        }
+        if (!release || release.version !== version) throw new Error('Intel returned unexpected release details');
+        rollbackBusy = false;
+        render();
+        showIntelDriverUpdateDialog(releaseKind, installed, release, false, () => {
+          if (root.isConnected) render();
+        });
+      }).catch(() => {
+        if (!root.isConnected) return;
+        if (kind !== releaseKind || selectedInstalledVersion() !== installed) {
+          rollbackBusy = false;
+          render();
+          return;
+        }
+        rollbackBusy = false;
+        rollbackError = `Could not load Intel driver ${version}. Check your connection and try again.`;
+        render();
+      });
+    };
+
+    /** Downgrade entry point: an observed transition first, the catalogue only after an explicit click. */
+    const renderRollback = (installed: string, deviceKey: string): HTMLElement | null => {
+      if (!transitionsLoaded) return null;
+      const transition = rollbackTargetFor(transitions, deviceKey, installed);
+      const older = catalogRollbackTarget(installed, versions);
+      if (!transition && !older) return null;
+      const row = el('div', { class: 'driver-library-rollback-row' });
+      if (transition) {
+        row.append(
+          el('span', { class: 'driver-library-rollback-hint', text: `Arc Power detected driver ${transition.version} on this GPU before ${installed}.` }),
+          el('button', {
+            class: 'btn btn-ghost btn-sm driver-library-rollback-action',
+            type: 'button', disabled: rollbackBusy,
+            text: rollbackBusy ? 'Preparing rollback…' : `Roll back to ${transition.version}`,
+            onClick: () => startRollback(transition.version, installed),
+          }),
+        );
+      } else if (older) {
+        if (!catalogPickerOpen) {
+          row.append(
+            el('span', { class: 'driver-library-rollback-hint', text: 'No previous version was detected on this GPU.' }),
+            el('button', {
+              class: 'btn btn-ghost btn-sm driver-library-rollback-choose',
+              type: 'button', disabled: rollbackBusy, text: 'Choose a previous version',
+              onClick: () => {
+                catalogPickerOpen = true;
+                catalogChoice = older;
+                render();
+              },
+            }),
+          );
+        } else {
+          const choice = catalogChoice && shouldOfferRollback(installed, catalogChoice) ? catalogChoice : older;
+          const select = el('select', {
+            class: 'driver-library-rollback-select',
+            'aria-label': 'Previous driver version',
+            value: choice,
+            onChange: (event: Event) => {
+              const next = (event.currentTarget as HTMLSelectElement).value;
+              catalogChoice = next;
+              const button = row.querySelector<HTMLButtonElement>('.driver-library-rollback-action');
+              if (button && shouldOfferRollback(installed, next)) button.textContent = `Roll back to ${next}`;
+            },
+          }, versions
+            .filter((version) => shouldOfferRollback(installed, version))
+            .map((version) => el('option', { value: version, text: version }))) as HTMLSelectElement;
+          row.append(
+            el('span', { class: 'driver-library-rollback-hint', text: 'Installing an older catalogue package is a normal downgrade, not a Windows rollback.' }),
+            select,
+            el('button', {
+              class: 'btn btn-ghost btn-sm driver-library-rollback-action',
+              type: 'button', disabled: rollbackBusy,
+              text: `Roll back to ${choice}`,
+              onClick: () => {
+                if (!shouldOfferRollback(installed, select.value)) return;
+                startRollback(select.value, installed);
+              },
+            }),
+          );
+        }
+      }
+      if (rollbackError) {
+        row.append(el('p', { class: 'driver-library-rollback-error text-error', role: 'status', text: rollbackError }));
+      }
+      return row;
     };
 
     const renderDetails = () => {
@@ -220,21 +329,25 @@ export const driverLibraryPage: Page = {
       root.setAttribute('data-kind', String(kind));
       root.setAttribute('data-device-id', String(selectedDevice()?.id ?? ''));
       const device = selectedDevice();
+      const installedVersion = selectedInstalledVersion();
       root.append(el('header', { class: 'arc-page-hero driver-library-hero' }, [
         el('div', { class: 'arc-page-hero-copy' }, [
           el('span', { class: 'arc-section-kicker', text: 'INTEL DRIVER CATALOG' }),
           el('h1', { class: 'page-title', text: 'Driver Library' }),
           el('p', { class: 'page-subtitle', text: 'Browse Intel releases for this GPU, review release details, and download an installer.' }),
           el('p', { class: 'driver-library-catalog-note', text: 'The catalog includes versions Intel currently exposes on its current and historical driver pages.' }),
+          el('p', { class: 'driver-library-catalog-note driver-rollback-guidance', text: 'Rollback guidance: when Arc Power detected the previous driver version on this GPU, it can download and launch that older official Intel installer from its catalog. That is a normal installer downgrade, not a Windows Device Manager rollback. Compatibility is not guaranteed and availability depends on Intel still listing the version. Arc Power does not automatically roll back drivers.' }),
         ]),
         el('div', { class: 'arc-page-hero-status', role: 'status' }, [
           el('span', { class: 'arc-status-dot', 'aria-hidden': 'true' }),
           el('span', { class: 'arc-status-copy' }, [
             el('strong', { text: kind ? device?.name ?? 'Selected Intel GPU' : 'No supported Intel GPU selected' }),
-            el('small', { text: kind ? `Installed driver ${selectedInstalledVersion()}` : 'Select an Intel Arc or Arc Pro GPU' }),
+            el('small', { text: kind ? `Installed driver ${installedVersion}` : 'Select an Intel Arc or Arc Pro GPU' }),
           ]),
         ]),
       ]));
+      const rollback = renderRollback(installedVersion, device?.deviceKey ?? '');
+      if (rollback) root.append(rollback);
       const layout = el('div', { class: 'driver-library-layout' });
       const list = el('section', { class: 'driver-library-list card arc-surface-card', 'aria-label': 'Available Intel drivers' });
       const details = el('section', { class: 'driver-library-details card arc-surface-card', 'aria-live': 'polite' });
@@ -323,6 +436,16 @@ export const driverLibraryPage: Page = {
     };
 
     render();
+    void libraryApi.driverMonitorStatus().then((status) => {
+      if (!root.isConnected) return;
+      transitions = parseDriverTransitions(status);
+      transitionsLoaded = true;
+      render();
+    }).catch(() => {
+      if (!root.isConnected) return;
+      transitionsLoaded = true;
+      render();
+    });
     if (kind) void libraryApi.intelDriverLibrary(kind).then((catalog) => {
       if (!root.isConnected) return;
       catalogLoading = false;

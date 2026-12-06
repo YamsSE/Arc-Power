@@ -14,8 +14,9 @@
 //                 apply) - the "Apply" button.
 //
 // The old "Unapplied" warn chip is GONE - a changed setting shows the
-// per-card Apply button instead. The floating Apply button (both pages)
-// is untouched (applies everything).
+// per-card Apply button instead. The Tuning page's global Apply is
+// dirty-only: it sends exactly the controls whose chip state is 'dirty'
+// (plus the active VF curve), never fan, GPU Lock or Auto Tuning.
 
 export type ChipState = 'none' | 'applied' | 'dirty';
 

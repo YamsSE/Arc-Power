@@ -4,6 +4,101 @@ use serde_json::{json,Value};
 use std::{collections::HashSet,path::PathBuf};
 pub const MAX_LAYOUTS:usize=20;
 pub const SCHEMA_VERSION:u64=1;
+pub const LAYOUT_VERSION:u64=2;
+const MAX_ROWS:usize=12;
+const MAX_ROW_STATS:usize=32;
+const ROW_STAT_IDS:[&str;21]=[
+    "cpu-util","cpu-clock","cpu-temp","cpu-power","memory-util",
+    "gpu-util","gpu-clock","gpu-voltage","gpu-temp","gpu-power","gpu-fan",
+    "gpu-mem-clock","gpu-vram","gpu-vram-temp",
+    "fps","fps-avg","fps-01pct-low","fps-1pct-low","fps-99pct","api","frametime",
+];
+// The historical six-line HUD order. A v1 flat `stats` list migrates to these
+// rows, so today's overlay keeps rendering exactly as before.
+const ROW_CATEGORIES:[(&str,&[&str]);6]=[
+    ("fps",&["fps","fps-avg","fps-01pct-low","fps-1pct-low","fps-99pct","frametime"]),
+    ("cpu",&["cpu-util","cpu-clock","cpu-temp","cpu-power"]),
+    ("ram",&["memory-util"]),
+    ("gpu",&["gpu-util","gpu-clock","gpu-voltage","gpu-temp","gpu-power","gpu-fan"]),
+    ("vram",&["gpu-mem-clock","gpu-vram","gpu-vram-temp"]),
+    ("api",&["api"]),
+];
+fn clamped_number(value:Option<&Value>,minimum:f64,maximum:f64)->f64 {
+    let number=js_number(value);
+    if number.is_finite(){number.clamp(minimum,maximum)}else{0.0}
+}
+fn row_id(value:Option<&Value>,index:usize,used:&mut HashSet<String>)->String {
+    let base=match value.and_then(Value::as_str).map(js_trim).filter(|s|!s.is_empty()&&s.encode_utf16().count()<=32){
+        Some(text)=>text.to_string(),None=>format!("row{index}"),
+    };
+    let base:String=base.encode_utf16().map(|unit|if unit<128&&((unit as u8).is_ascii_alphanumeric()||unit==45||unit==95){unit as u8 as char}else{'_'}).collect();
+    let mut suffix=2u64;let mut candidate=base.clone();
+    while used.contains(&candidate){
+        let tail=format!("-{suffix}");suffix+=1;
+        let keep=32usize.saturating_sub(tail.chars().count());
+        let truncated:String=base.chars().take(keep).collect();
+        candidate=format!("{truncated}{tail}");
+    }
+    used.insert(candidate.clone());candidate
+}
+fn row_stats(value:Option<&Value>,seen:&mut HashSet<String>)->Vec<Value> {
+    let mut stats=Vec::new();
+    let Some(array)=value.and_then(Value::as_array) else {return stats;};
+    for item in array {
+        let Some(id)=item.as_str() else {continue;};
+        if !ROW_STAT_IDS.contains(&id)||!seen.insert(id.to_owned()){continue;}
+        if stats.len()>=MAX_ROW_STATS{break;}
+        stats.push(json!(id));
+    }
+    stats
+}
+fn row_align(value:Option<&Value>)->&'static str {
+    match value.and_then(Value::as_str){Some("center")=>"center",Some("right")=>"right",_=>"left"}
+}
+fn migrate_rows(raw:&Value,fallback:&Value)->Vec<Value> {
+    let source=nullish(raw.get("stats"),fallback.get("stats"));
+    let mut seen=HashSet::new();
+    let present:HashSet<String>=source.and_then(Value::as_array).map(|values|values.iter().filter_map(Value::as_str)
+        .filter(|id|ROW_STAT_IDS.contains(id)).take(64).filter(|id|seen.insert((*id).to_owned())).map(str::to_owned).collect()).unwrap_or_default();
+    ROW_CATEGORIES.iter().filter_map(|(id,stats)|{
+        let selected:Vec<&str>=stats.iter().copied().filter(|stat|present.contains(*stat)).collect();
+        (!selected.is_empty()).then(||json!({"id":id,"stats":selected,"align":"left","gap":0.0,"offset":{"x":0.0,"y":0.0}}))
+    }).collect()
+}
+fn normalize_rows(raw:&Value,fallback:&Value)->Vec<Value> {
+    let Some(items)=raw.get("rows").and_then(Value::as_array) else {return migrate_rows(raw,fallback);};
+    let mut used=HashSet::new();let mut seen=HashSet::new();let mut rows=Vec::new();
+    for (index,item) in items.iter().enumerate() {
+        if rows.len()>=MAX_ROWS{break;}
+        if !item.is_object(){continue;}
+        let offset=item.get("offset").filter(|value|value.is_object());
+        let x=clamped_number(offset.and_then(|value|value.get("x")),-2048.0,2048.0);
+        let y=clamped_number(offset.and_then(|value|value.get("y")),-2048.0,2048.0);
+        rows.push(json!({
+            "id":row_id(item.get("id"),index+1,&mut used),
+            "stats":row_stats(item.get("stats"),&mut seen),
+            "align":row_align(item.get("align")),
+            "gap":clamped_number(item.get("gap"),0.0,64.0),
+            "offset":{"x":x,"y":y},
+        }));
+    }
+    // A non-empty rows array whose entries are all unusable must not erase the
+    // layout: migrate the flat stats instead. An explicit empty array stays
+    // empty (a deliberate "no rows" document).
+    if rows.is_empty() && !items.is_empty() { return migrate_rows(raw,fallback); }
+    rows
+}
+fn mirror_stats(rows:&[Value])->Vec<Value> {
+    let mut seen=HashSet::new();let mut stats=Vec::new();
+    for row in rows {
+        if let Some(values)=row.get("stats").and_then(Value::as_array){
+            for value in values {
+                if let Some(id)=value.as_str(){if seen.insert(id.to_owned()){stats.push(json!(id));}}
+            }
+        }
+    }
+    stats
+}
 fn text(value:Option<&Value>,fallback:&str,max:usize)->String {
     value.and_then(Value::as_str).map(js_trim).filter(|s|!s.is_empty()&&s.encode_utf16().count()<=max).unwrap_or(fallback).into()
 }
@@ -32,11 +127,14 @@ pub fn normalize_overlay_layout(raw:&Value,fallback:&Value)->Result<Value,String
     let raw_bg=raw.get("background");let fallback_bg=fallback.get("background");
     let scale=js_number(nullish(raw.get("scale"),fallback.get("scale")));
     let opacity=js_number(nullish(field(raw_bg,"opacity"),field(fallback_bg,"opacity")).or(Some(&Value::from(0.5))));
-    Ok(json!({"id":id,"name":name,
+    let rows=normalize_rows(raw,fallback);
+    let stats=mirror_stats(&rows);
+    Ok(json!({"id":id,"name":name,"layoutVersion":LAYOUT_VERSION,
         "position":position(raw.get("position"),fallback.get("position"),&["top-left","top-right","bottom-left","bottom-right"],"top-left"),
         "scale":if scale.is_finite(){scale.clamp(0.5,2.0)}else{1.0},
         "theme":position(raw.get("theme"),fallback.get("theme"),&["classic","arc"],"arc"),
-        "stats":strings(nullish(raw.get("stats"),fallback.get("stats")),None).unwrap_or_default(),
+        "stats":stats,
+        "rows":rows,
         "deviceKeys":strings(nullish(raw.get("deviceKeys"),fallback.get("deviceKeys")),Some(256)),
         "background":{"enabled":field(raw_bg,"enabled")==Some(&Value::Bool(true))||(raw_bg.is_none()&&field(fallback_bg,"enabled")==Some(&Value::Bool(true))),
             "color":color(nullish(field(raw_bg,"color"),field(fallback_bg,"color"))),
@@ -64,6 +162,18 @@ mod tests {
         }
         for value in &values {cases.push(json!([{"background":value},defaults]));for key in ["enabled","color","opacity"]{cases.push(json!([{"background":{key:*value}},defaults]));}}
         cases.push(json!([{"id":"A😀 B","stats":["",""]},defaults]));
+        // v2 rows: explicit, non-array (migrates), clamped, globally deduped,
+        // duplicate/unsafe ids, and the twelve-row cap.
+        let many_rows:Vec<Value>=(0..13).map(|index|json!({"id":"dup","stats":if index==0{json!(["fps"])}else{json!([])}})).collect();
+        for rows in [json!("x"),json!([]),json!([{}]),json!(42),json!({}),
+            json!([
+                {"id":"a b","stats":["fps","fps","bogus","gpu-temp"],"align":"center","gap":-1,"offset":{"x":9999,"y":-9999}},
+                {"id":"a b","stats":["gpu-temp","api"],"align":"middle","gap":"2.5","offset":{"x":"4","y":null}}
+            ]),
+            Value::Array(many_rows)] {
+            cases.push(json!([{"id":"rows","stats":["api"],"rows":rows},defaults]));
+        }
+        cases.push(json!([{"id":"version","layoutVersion":9,"rows":[{"id":"r","gap":1.5}]},defaults]));
         let script=r#"import fs from 'node:fs';import {pathToFileURL} from 'node:url';const m=await import(pathToFileURL(process.argv[1]).href);const c=JSON.parse(fs.readFileSync(0,'utf8'));console.log(JSON.stringify(c.map(([a,b])=>{try{return {value:m.normalizeOverlayLayout(a,b)}}catch(e){return {error:true}}})));"#;
         use std::io::Write;
         let mut child=std::process::Command::new("node").args(["--input-type=module","-e",script]).arg(repo.join("src/main/overlay-layout-store.js"))

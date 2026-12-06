@@ -55,20 +55,20 @@ const OVERLAY_BASE_HEIGHT = 170;
 // grouped telemetry stack, three-line FPS summary, and two chart cards.
 // Keep this as the CSS-pixel contract at scale 1.0; the renderer's rem sizes
 // and the native window geometry both scale from the same value.
-const CAPFRAMEX_BASE_WIDTH = 336;
-const CAPFRAMEX_BASE_HEIGHT = 426;
+const ARCPOWER_BASE_WIDTH = 336;
+const ARCPOWER_BASE_HEIGHT = 426;
 // The base height includes one GPU section with the default four visible GPU
 // rows. Keep the per-section estimate in CSS pixels and scale it together
 // with the rest of the window so enabling more telemetry cannot clip the HUD.
-const CAPFRAMEX_GPU_SECTION_OVERHEAD = 24;
-const CAPFRAMEX_GPU_ROW_HEIGHT = 21;
-const CAPFRAMEX_DEFAULT_GPU_ROWS = 4;
-const CAPFRAMEX_DEFAULT_CPU_ROWS = 3;
-const CAPFRAMEX_DEFAULT_SUMMARY_ROWS = 5;
-const CAPFRAMEX_GPU_ROW_STATS = [
+const ARCPOWER_GPU_SECTION_OVERHEAD = 24;
+const ARCPOWER_GPU_ROW_HEIGHT = 21;
+const ARCPOWER_DEFAULT_GPU_ROWS = 4;
+const ARCPOWER_DEFAULT_CPU_ROWS = 3;
+const ARCPOWER_DEFAULT_SUMMARY_ROWS = 5;
+const ARCPOWER_GPU_ROW_STATS = [
   'gpu-util', 'gpu-temp', 'gpu-voltage', 'gpu-power', 'gpu-fan', 'gpu-vram', 'gpu-vram-temp',
 ];
-const CAPFRAMEX_SUMMARY_STATS = ['fps-avg', 'fps-1pct-low', 'fps-01pct-low', 'fps-99pct', 'fps'];
+const ARCPOWER_SUMMARY_STATS = ['fps-avg', 'fps-1pct-low', 'fps-01pct-low', 'fps-99pct', 'fps'];
 /** The margin from the display edge (every corner). */
 const OVERLAY_MARGIN = 8;
 
@@ -119,7 +119,7 @@ const OVERLAY_BG_OPACITY_DEFAULT = 0.5;
 // stays one click away via the Overlay Settings Theme row).
 const OVERLAY_THEMES = ['classic', 'arc'];
 const OVERLAY_THEME_DEFAULT = 'arc';
-const OVERLAY_RENDERERS = ['rtss', 'capframex'];
+const OVERLAY_RENDERERS = ['rtss', 'arcpower'];
 
 /**
  * Normalize a raw settings object into the overlay's applied shape (the
@@ -138,7 +138,11 @@ function normalizeSettings(raw = {}) {
     && (raw.hotkeyLetter === 'None' || /^[A-Za-z]$/.test(raw.hotkeyLetter) || /^(?:Control|Alt|Shift)(?:\+(?:Control|Alt|Shift)){0,2}\+(?:[A-Za-z0-9]|F(?:[1-9]|1[0-9]|2[0-4]))$/i.test(raw.hotkeyLetter))
     ? (/^[A-Za-z]$/.test(raw.hotkeyLetter) ? `Control+${raw.hotkeyLetter.toUpperCase()}` : raw.hotkeyLetter)
     : 'Control+O';
-  const renderer = OVERLAY_RENDERERS.includes(raw.renderer) ? raw.renderer : 'rtss';
+  // 'capframex' is the legacy persisted Arc Power Overlay id; normalize it so
+  // a settings.json written before the rename never falls back to RTSS.
+  const renderer = raw.renderer === 'capframex'
+    ? 'arcpower'
+    : OVERLAY_RENDERERS.includes(raw.renderer) ? raw.renderer : 'rtss';
   // M6: the text color (a /^#[0-9a-fA-F]{6}$/ hex - the stock white
   // default) + the enabled stats (known ids, deduped; absent/garbage ->
   // the DEFAULT set - M17g: the user's 11 ON / the others OFF, the same
@@ -173,6 +177,10 @@ function normalizeSettings(raw = {}) {
   const deviceKeys = Array.isArray(raw.deviceKeys)
     ? [...new Set(raw.deviceKeys.filter((key) => typeof key === 'string' && key.length > 0 && key.length <= 256))]
     : null;
+  // Layout v2: the selected layout's rows ride the same push. This is the
+  // final gate - the renderer's row plan tolerates garbage, but the payload
+  // should carry only normalized rows (ids/stats/align/gap/offset).
+  const rows = Array.isArray(raw.rows) ? normalizeRows(raw.rows) : null;
   return {
     enabled: raw.enabled === true,
     renderer,
@@ -210,7 +218,30 @@ function normalizeSettings(raw = {}) {
     // carries the theme so the renderer applies it from the push (the
     // single-source-of-truth rule).
     theme: OVERLAY_THEMES.includes(raw.theme) ? raw.theme : OVERLAY_THEME_DEFAULT,
+    rows,
   };
+}
+
+/** Normalize the v2 rows pushed with the settings (the HUD keeps the flat
+ *  stack when this returns null). */
+function normalizeRows(value) {
+  const rows = [];
+  for (const item of value.slice(0, 12)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const stats = Array.isArray(item.stats)
+      ? [...new Set(item.stats.filter((id) => typeof id === 'string' && OVERLAY_STAT_IDS.includes(id)))].slice(0, 32)
+      : [];
+    const offset = item.offset && typeof item.offset === 'object' && !Array.isArray(item.offset) ? item.offset : null;
+    const clamp = (n, min, max) => (typeof n === 'number' && Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : 0);
+    rows.push({
+      id: typeof item.id === 'string' && item.id ? item.id : 'row' + (rows.length + 1),
+      stats,
+      align: item.align === 'center' || item.align === 'right' ? item.align : 'left',
+      gap: clamp(item.gap, 0, 64),
+      offset: { x: clamp(offset?.x, -2048, 2048), y: clamp(offset?.y, -2048, 2048) },
+    });
+  }
+  return rows;
 }
 
 /**
@@ -336,37 +367,37 @@ export function createOverlayWindow({ getOverlaySettings, deferBuild = false, cr
       ? measuredDeviceCount
       : Math.max(1, configuredCount);
     const secondaryCount = Math.max(0, deviceCount - 1);
-    const capframex = applied.renderer === 'capframex';
-    const capframexGpuRows = CAPFRAMEX_GPU_ROW_STATS.reduce(
+    const arcpower = applied.renderer === 'arcpower';
+    const arcpowerGpuRows = ARCPOWER_GPU_ROW_STATS.reduce(
       (count, statId) => count + (applied.stats.includes(statId) ? 1 : 0),
       0,
     );
-    const capframexGpuTitleRows = (applied.stats.includes('gpu-clock') || applied.stats.includes('gpu-mem-clock')) ? 1 : 0;
-    const capframexGpuSectionHeight = CAPFRAMEX_GPU_SECTION_OVERHEAD
-      + (capframexGpuRows + capframexGpuTitleRows) * CAPFRAMEX_GPU_ROW_HEIGHT;
-    const capframexDefaultGpuSectionHeight = CAPFRAMEX_GPU_SECTION_OVERHEAD
-      + CAPFRAMEX_DEFAULT_GPU_ROWS * CAPFRAMEX_GPU_ROW_HEIGHT;
-    const capframexCpuRows = (applied.stats.includes('cpu-clock') ? 1 : 0)
+    const arcpowerGpuTitleRows = (applied.stats.includes('gpu-clock') || applied.stats.includes('gpu-mem-clock')) ? 1 : 0;
+    const arcpowerGpuSectionHeight = ARCPOWER_GPU_SECTION_OVERHEAD
+      + (arcpowerGpuRows + arcpowerGpuTitleRows) * ARCPOWER_GPU_ROW_HEIGHT;
+    const arcpowerDefaultGpuSectionHeight = ARCPOWER_GPU_SECTION_OVERHEAD
+      + ARCPOWER_DEFAULT_GPU_ROWS * ARCPOWER_GPU_ROW_HEIGHT;
+    const arcpowerCpuRows = (applied.stats.includes('cpu-clock') ? 1 : 0)
       + (applied.stats.includes('cpu-util') ? 1 : 0)
       + (applied.stats.includes('cpu-power') || applied.stats.includes('cpu-temp') ? 1 : 0);
-    const capframexCpuHeight = CAPFRAMEX_GPU_SECTION_OVERHEAD
-      + capframexCpuRows * CAPFRAMEX_GPU_ROW_HEIGHT;
-    const capframexDefaultCpuHeight = CAPFRAMEX_GPU_SECTION_OVERHEAD
-      + CAPFRAMEX_DEFAULT_CPU_ROWS * CAPFRAMEX_GPU_ROW_HEIGHT;
-    const capframexSummaryRows = CAPFRAMEX_SUMMARY_STATS.reduce(
+    const arcpowerCpuHeight = ARCPOWER_GPU_SECTION_OVERHEAD
+      + arcpowerCpuRows * ARCPOWER_GPU_ROW_HEIGHT;
+    const arcpowerDefaultCpuHeight = ARCPOWER_GPU_SECTION_OVERHEAD
+      + ARCPOWER_DEFAULT_CPU_ROWS * ARCPOWER_GPU_ROW_HEIGHT;
+    const arcpowerSummaryRows = ARCPOWER_SUMMARY_STATS.reduce(
       (count, statId) => count + (applied.stats.includes(statId) ? 1 : 0),
       0,
     );
-    const capframexApiRows = applied.stats.includes('api') ? 1 : 0;
+    const arcpowerApiRows = applied.stats.includes('api') ? 1 : 0;
     return {
-      width: Math.round((capframex ? CAPFRAMEX_BASE_WIDTH : OVERLAY_BASE_WIDTH) * scale),
-      height: Math.round((capframex
-        ? CAPFRAMEX_BASE_HEIGHT
-          + Math.max(0, capframexGpuSectionHeight - capframexDefaultGpuSectionHeight)
-          + Math.max(0, capframexCpuHeight - capframexDefaultCpuHeight)
-          + Math.max(0, capframexSummaryRows - CAPFRAMEX_DEFAULT_SUMMARY_ROWS) * CAPFRAMEX_GPU_ROW_HEIGHT
-          + capframexApiRows * CAPFRAMEX_GPU_ROW_HEIGHT
-          + secondaryCount * capframexGpuSectionHeight
+      width: Math.round((arcpower ? ARCPOWER_BASE_WIDTH : OVERLAY_BASE_WIDTH) * scale),
+      height: Math.round((arcpower
+        ? ARCPOWER_BASE_HEIGHT
+          + Math.max(0, arcpowerGpuSectionHeight - arcpowerDefaultGpuSectionHeight)
+          + Math.max(0, arcpowerCpuHeight - arcpowerDefaultCpuHeight)
+          + Math.max(0, arcpowerSummaryRows - ARCPOWER_DEFAULT_SUMMARY_ROWS) * ARCPOWER_GPU_ROW_HEIGHT
+          + arcpowerApiRows * ARCPOWER_GPU_ROW_HEIGHT
+          + secondaryCount * arcpowerGpuSectionHeight
         : OVERLAY_BASE_HEIGHT + secondaryCount * 28) * scale),
     };
   };
@@ -420,6 +451,8 @@ export function createOverlayWindow({ getOverlaySettings, deferBuild = false, cr
     // main.js applyOverlaySettings MUST forward it; the normalize is the
     // final gate).
     theme: applied.theme,
+    // Layout v2: the selected layout's row plan (null keeps the flat stack).
+    rows: applied.rows,
   });
 
   return {

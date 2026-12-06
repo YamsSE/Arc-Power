@@ -124,7 +124,7 @@ export function normalizeStabilityReport(report = {}) {
   const sampleCount = Math.max(0, Math.min(100000, Math.round(Number(report.sampleCount) || 0)));
   const missingMetrics = Array.isArray(report.missingMetrics) ? [...new Set(report.missingMetrics.map((item) => String(item).slice(0, 80)))].slice(0, 32) : [];
   const outcome = ['passed', 'warning', 'no-workload', 'unavailable', 'cancelled'].includes(report.outcome) ? report.outcome : 'unavailable';
-  return {
+  const normalized = {
     runId: typeof report.runId === 'string' && report.runId.length <= 128 ? report.runId : `stability-${Date.now()}`,
     target: { deviceKey, name: typeof target.name === 'string' ? target.name.slice(0, 160) : null, id: Number.isInteger(target.id) ? target.id : null },
     settingsSnapshot: report.settingsSnapshot && typeof report.settingsSnapshot === 'object' ? { ...report.settingsSnapshot } : {},
@@ -142,4 +142,21 @@ export function normalizeStabilityReport(report = {}) {
     driverErrorCount: Math.max(0, Math.round(Number(report.driverErrorCount) || 0)),
     wheaErrorCount: Math.max(0, Math.round(Number(report.wheaErrorCount) || 0)),
   };
+  // Stress-check evidence is optional in the stored shape: serialize it only
+  // when the producer reported a finite, non-negative count. The native contract
+  // mirrors this condition so old reports keep their exact shape.
+  for (const key of ['tdrCount', 'artifactErrorCount', 'artifactChecks']) {
+    const count = typeof report[key] === 'number' && Number.isFinite(report[key]) && report[key] >= 0
+      ? Math.round(report[key]) : null;
+    if (count !== null) normalized[key] = count;
+  }
+  if (typeof report.workloadThreadFinished === 'boolean') {
+    normalized.workloadThreadFinished = report.workloadThreadFinished;
+  }
+  // Run WHEA delta (the verdict basis) is optional evidence, like the stress
+  // counters: serialize it only when the producer measured one.
+  const wheaDelta = typeof report.wheaDelta === 'number' && Number.isFinite(report.wheaDelta) && report.wheaDelta >= 0
+    ? Math.round(report.wheaDelta) : null;
+  if (wheaDelta !== null) normalized.wheaDelta = wheaDelta;
+  return normalized;
 }

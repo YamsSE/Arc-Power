@@ -7,8 +7,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import { migrateStoreData, SCHEMA_VERSION } from './migrations.js';
 import { TELEMETRY_POLL_MS_DEFAULT } from '../telemetry/constants.js';
+import { isValidProfileId } from './profile-identity.js';
 
 // 1.0.1 Themes: the canonical theme ids - the persisted-truth owner of the
 // list. The renderer mirror lives in src/renderer/pure/theme.ts and the
@@ -96,8 +98,19 @@ const OVERLAY_THEME_DEFAULT = 'arc';
 
 // The overlay renderer is additive so older settings files keep their
 // existing envelope. Missing values intentionally resolve to the native RTSS
-// path everywhere; the hook-free renderer is opt-in.
-export const OVERLAY_RENDERERS = ['rtss', 'capframex'];
+// path everywhere; the hook-free Arc Power Overlay is opt-in.
+export const OVERLAY_RENDERERS = ['rtss', 'arcpower'];
+
+// The legacy persisted spelling of the Arc Power Overlay provider. It is read
+// so a settings.json written before the rename keeps showing the same overlay
+// after upgrade, and it is never written again.
+const LEGACY_OVERLAY_RENDERER = 'capframex';
+
+/** Canonical overlay provider id, or null for an unknown value. */
+export function normalizeOverlayRenderer(value) {
+  if (value === LEGACY_OVERLAY_RENDERER) return 'arcpower';
+  return typeof value === 'string' && OVERLAY_RENDERERS.includes(value) ? value : null;
+}
 
 // M23: the ADVANCED overlay's anchored-edge ids - the persisted-truth owner
 // of the list (the OVERLAY_POSITIONS pattern). The renderer mirror lives in
@@ -224,7 +237,7 @@ function normalizeActiveProfileIds(v) {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
   const out = {};
   for (const [deviceKey, profileId] of Object.entries(v)) {
-    if (normalizeProfileGpuKey(deviceKey) && typeof profileId === 'string' && profileId.length > 0 && profileId.length <= 256) {
+    if (normalizeProfileGpuKey(deviceKey) && isValidProfileId(profileId)) {
       out[deviceKey] = profileId;
     }
   }
@@ -269,7 +282,7 @@ export function activeProfileEntries(settings, profiles) {
     seenKeys.add(effectiveKey);
     out.push({ profileId, deviceKey: effectiveKey, profile });
   }
-  const legacyId = typeof settings?.activeProfileId === 'string' ? settings.activeProfileId : null;
+  const legacyId = isValidProfileId(settings?.activeProfileId) ? settings.activeProfileId : null;
   const legacy = legacyId ? byId.get(legacyId) : null;
   if (legacy && !seen.has(legacy.id)) {
     const profileKey = normalizeProfileGpuKey(legacy.deviceKey);
@@ -458,6 +471,50 @@ export class ProfileStore {
   }
 
   /**
+   * Update only a profile's tuning settings when the complete row opened by
+   * the editor is still current. This synchronous read/compare/write is one
+   * event-loop turn, so callers cannot race a delete or upsert between the
+   * stale check and the atomic file replacement.
+   */
+  async updateProfileSettingsIfUnchanged({ id, deviceKey, expectedProfile, settings }) {
+    const data = this._readMigrated(this.profilesPath, 'profiles');
+    const profiles = data === null ? [] : data.profiles;
+    if (!Array.isArray(profiles)) throw new Error('profiles.json is missing the "profiles" array');
+    const matches = profiles
+      .map((profile, index) => ({ profile, index }))
+      .filter(({ profile }) => profile?.id === id);
+    if (matches.length === 0) return { status: 'conflict', reason: 'not-found' };
+    if (matches.length !== 1) return { status: 'conflict', reason: 'ambiguous' };
+    const { profile: current, index } = matches[0];
+    if (current?.deviceKey !== deviceKey || expectedProfile?.deviceKey !== deviceKey) {
+      return { status: 'conflict', reason: 'owner-mismatch' };
+    }
+    if (!isDeepStrictEqual(current, expectedProfile)) return { status: 'conflict', reason: 'stale' };
+    if (current.settings !== undefined && current.settings !== null
+      && (typeof current.settings !== 'object' || Array.isArray(current.settings))) {
+      throw new Error('Saved profile settings are not an object and cannot be edited safely.');
+    }
+
+    const editableKeys = [
+      'powerLimitW', 'gpuVoltOffsetV', 'gpuFreqOffsetMhz', 'tempLimitC',
+      'vramFreqOffsetGts', 'vramVoltOffsetV', 'gpuLock', 'fanMode', 'fanCurve', 'fixedFanPct',
+    ];
+    const mergedSettings = current.settings && typeof current.settings === 'object' && !Array.isArray(current.settings)
+      ? { ...current.settings }
+      : {};
+    for (const key of editableKeys) delete mergedSettings[key];
+    for (const [key, value] of Object.entries(settings)) {
+      if (editableKeys.includes(key)) mergedSettings[key] = value;
+    }
+    if (isDeepStrictEqual(current.settings ?? {}, mergedSettings)) return { status: 'updated' };
+
+    const updatedProfiles = profiles.slice();
+    updatedProfiles[index] = { ...current, settings: mergedSettings };
+    this._writeAtomic(this.profilesPath, { schemaVersion: SCHEMA_VERSION, profiles: updatedProfiles });
+    return { status: 'updated' };
+  }
+
+  /**
    * @param {string} id
    * @returns {Promise<boolean>} true when a profile was deleted
    */
@@ -494,7 +551,7 @@ export class ProfileStore {
    * files -> the defaults (off / 'P' / 'right'; the M5 overlaySettings
    * pattern, NO schema bump - NO scale key, the panel is a fixed compact
    * size).
-   * @returns {Promise<{ waiverAccepted: boolean, ocOnBoot: boolean, activeProfileId: string|null, activeProfileIds?: Record<string,string>, ocMode: 'stock'|'advanced', ocModes?: Record<string,'stock'|'advanced'>, advancedModeAccepted: boolean, startWithWindows: boolean, rtssOnBoot?: boolean, startMinimized: boolean, closeToTray: boolean, monitorLogToFile: boolean, monitorLogMetrics?: string[], deviceId: number|null, theme: 'dark'|'midnight'|'light', memorySavingMode: boolean, overlayEnabled: boolean, overlayRenderer?: 'rtss'|'capframex', overlayHotkeyLetter: string, overlayPosition: string, overlayScale: number, overlayColor: string, overlayLabelColor: string, overlayValueColor: string, overlayTemperatureUnit: 'C'|'F', overlayStats: string[], overlayBgEnabled: boolean, overlayBgColor: string, overlayBgOpacity: number, overlayChipNames: boolean, overlayPollMs: number, overlayTheme: 'classic'|'arc', overlayRecordingPill: boolean, recordingToastsEnabled: boolean, advancedOverlayEnabled: boolean, advancedOverlayHotkeyLetter: string, advancedOverlayPosition: 'left'|'right' }>}
+   * @returns {Promise<{ waiverAccepted: boolean, ocOnBoot: boolean, activeProfileId: string|null, activeProfileIds?: Record<string,string>, ocMode: 'stock'|'advanced', ocModes?: Record<string,'stock'|'advanced'>, advancedModeAccepted: boolean, startWithWindows: boolean, rtssOnBoot?: boolean, startMinimized: boolean, closeToTray: boolean, monitorLogToFile: boolean, monitorLogMetrics?: string[], deviceId: number|null, theme: 'dark'|'midnight'|'light', memorySavingMode: boolean, overlayEnabled: boolean, overlayRenderer?: 'rtss'|'arcpower', overlayHotkeyLetter: string, overlayPosition: string, overlayScale: number, overlayColor: string, overlayLabelColor: string, overlayValueColor: string, overlayTemperatureUnit: 'C'|'F', overlayStats: string[], overlayBgEnabled: boolean, overlayBgColor: string, overlayBgOpacity: number, overlayChipNames: boolean, overlayPollMs: number, overlayTheme: 'classic'|'arc', overlayRecordingPill: boolean, recordingToastsEnabled: boolean, advancedOverlayEnabled: boolean, advancedOverlayHotkeyLetter: string, advancedOverlayPosition: 'left'|'right' }>}
    */
   async loadSettings() {
     const data = this._readMigrated(this.settingsPath, 'settings');
@@ -705,15 +762,13 @@ export class ProfileStore {
     // every consumer treats an absent value as disabled.
     if (data.rtssOnBoot !== undefined) out.rtssOnBoot = data.rtssOnBoot === true;
     if (data.overlayRenderer !== undefined) {
-      out.overlayRenderer = OVERLAY_RENDERERS.includes(data.overlayRenderer)
-        ? data.overlayRenderer
-        : 'rtss';
+      out.overlayRenderer = normalizeOverlayRenderer(data.overlayRenderer) ?? 'rtss';
     }
     return out;
   }
 
   /**
-   * @param {{ waiverAccepted?: boolean, ocOnBoot?: boolean, activeProfileId?: string|null, activeProfileIds?: Record<string,string>, ocMode?: 'stock'|'advanced', ocModes?: Record<string,'stock'|'advanced'>, advancedModeAccepted?: boolean, startWithWindows?: boolean, rtssOnBoot?: boolean, startMinimized?: boolean, closeToTray?: boolean, monitorLogToFile?: boolean, monitorLogMetrics?: string[], deviceId?: number|null, theme?: 'dark'|'midnight'|'light', memorySavingMode?: boolean, overlayEnabled?: boolean, overlayRenderer?: 'rtss'|'capframex', overlayHotkeyLetter?: string, overlayPosition?: string, overlayScale?: number, overlayColor?: string, overlayTemperatureUnit?: 'C'|'F', overlayStats?: string[], overlayDeviceKeys?: string[]|null, overlayBgEnabled?: boolean, overlayBgColor?: string, overlayBgOpacity?: number, overlayChipNames?: boolean, overlayPollMs?: number, overlayTheme?: 'classic'|'arc', overlayRecordingPill?: boolean, recordingToastsEnabled?: boolean, advancedOverlayEnabled?: boolean, advancedOverlayHotkeyLetter?: string, advancedOverlayPosition?: 'left'|'right' }} settings
+   * @param {{ waiverAccepted?: boolean, ocOnBoot?: boolean, activeProfileId?: string|null, activeProfileIds?: Record<string,string>, ocMode?: 'stock'|'advanced', ocModes?: Record<string,'stock'|'advanced'>, advancedModeAccepted?: boolean, startWithWindows?: boolean, rtssOnBoot?: boolean, startMinimized?: boolean, closeToTray?: boolean, monitorLogToFile?: boolean, monitorLogMetrics?: string[], deviceId?: number|null, theme?: 'dark'|'midnight'|'light', memorySavingMode?: boolean, overlayEnabled?: boolean, overlayRenderer?: 'rtss'|'arcpower', overlayHotkeyLetter?: string, overlayPosition?: string, overlayScale?: number, overlayColor?: string, overlayTemperatureUnit?: 'C'|'F', overlayStats?: string[], overlayDeviceKeys?: string[]|null, overlayBgEnabled?: boolean, overlayBgColor?: string, overlayBgOpacity?: number, overlayChipNames?: boolean, overlayPollMs?: number, overlayTheme?: 'classic'|'arc', overlayRecordingPill?: boolean, recordingToastsEnabled?: boolean, advancedOverlayEnabled?: boolean, advancedOverlayHotkeyLetter?: string, advancedOverlayPosition?: 'left'|'right' }} settings
    */
   _enqueueSettingsWrite(write) {
     const result = this._settingsWriteQueue.then(write);
@@ -878,7 +933,7 @@ export class ProfileStore {
       : this._settingsCache?.recordingToastsEnabled;
     if (recordingToastsEnabled !== undefined) persisted.recordingToastsEnabled = recordingToastsEnabled === true;
     const overlayRenderer = settings.overlayRenderer !== undefined
-      ? (OVERLAY_RENDERERS.includes(settings.overlayRenderer) ? settings.overlayRenderer : 'rtss')
+      ? (normalizeOverlayRenderer(settings.overlayRenderer) ?? 'rtss')
       : this._settingsCache?.overlayRenderer;
     if (overlayRenderer !== undefined) persisted.overlayRenderer = overlayRenderer;
     const arcSleepFrameLimitBase = Object.hasOwn(arcSleepPatch ?? {}, 'arcSleepFrameLimitBase')

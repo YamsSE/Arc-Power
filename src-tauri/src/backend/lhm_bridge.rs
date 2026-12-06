@@ -293,6 +293,13 @@ fn map_gpu(hardware: &[&Value], target: Option<&Value>, out: &mut Map<String, Va
     if let Some(value) = first_value(&sensors, |sensor| sensor_type(sensor) == "temperature"
         && ["vram", "gpu memory", "memory junction"].iter().any(|name| sensor_name(sensor).contains(name))) {
         out.insert("vramTempC".into(), json!(value));
+        // The telemetry lane uses this provenance to keep a resolved VRAM
+        // temperature attributable when the IGCL struct has no usable item.
+        // Only Intel uses the IGCL -> LHM chain; vendor lanes keep their own
+        // source semantics.
+        if hardware_type(gpu) == "gpuintel" {
+            out.insert("vramTempSource".into(), json!("lhm"));
+        }
     }
     if let Some(value) = first_value(&sensors, |sensor| sensor_type(sensor) == "voltage"
         && ["gpu core", "gpu"].iter().any(|name| sensor_name(sensor).contains(name))) {
@@ -368,6 +375,8 @@ mod tests {
                 {"type":"Load","name":"GPU Core","value":42.0,"fresh":true},
                 {"type":"Clock","name":"GPU Core","value":2400.0},
                 {"type":"Temperature","name":"GPU Core","value":61.0},
+                {"type":"Temperature","name":"GPU Hot Spot","value":88.0},
+                {"type":"Temperature","name":"GPU VRAM","value":57.0},
                 {"type":"Power","name":"GPU Package","value":180.0},
                 {"type":"Fan","name":"GPU Fan","value":1300.0},
                 {"type":"SmallData","name":"GPU Memory Used","value":2048.0}
@@ -387,9 +396,24 @@ mod tests {
         assert_eq!(mapped["gpuUtilSource"], "libre-hardware-monitor");
         assert_eq!(mapped["gpuClockMhz"], 2400.0);
         assert_eq!(mapped["tempC"], 61.0);
+        // The memory-junction sensor is the only VRAM source; the hotspot is
+        // deliberately not accepted as VRAM temperature.
+        assert_eq!(mapped["vramTempC"], 57.0);
+        assert_eq!(mapped["vramTempSource"], "lhm");
         assert_eq!(mapped["powerW"], 180.0);
         assert_eq!(mapped["fanRpm"], json!([1300.0]));
         assert_eq!(mapped["gpuMemUsedBytes"], 2048.0 * 1024_f64.powi(2));
+    }
+    #[test]
+    fn a_hotspot_sensor_is_not_published_as_vram_temperature() {
+        let mut fixture = payload();
+        fixture["hardware"][2]["sensors"].as_array_mut().unwrap()
+            .retain(|sensor| sensor["name"] != json!("GPU VRAM"));
+        let target = json!({"pciVendorId":"0x00008086","pciDeviceId":"0x000056a0"});
+        let mapped = map_snapshot(&fixture, Some(&target));
+        assert!(mapped.get("vramTempC").is_none());
+        assert!(mapped.get("vramTempSource").is_none());
+        assert_eq!(mapped["tempC"], 61.0, "the core temperature is unaffected");
     }
     #[test]
     fn refuses_ambiguous_or_mismatched_gpu_identity() {

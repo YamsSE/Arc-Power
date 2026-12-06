@@ -117,6 +117,71 @@ fn ze_failure(code: u32) -> Value {
     fail(name, format!("{name} (0x{code:08x})"))
 }
 
+fn setter_failure(stage: &str, code: u32) -> Value {
+    let name = describe_ze_result(code);
+    fail(name, format!("{stage} failed: {name} (0x{code:08x})"))
+}
+
+fn voltage_set_failure(stage: &str, code: u32) -> Value {
+    partial_failure(setter_failure(stage, code))
+}
+
+/// Undo the overclock mode a mid-sequence write enabled.
+///
+/// `zesFrequencyOcSetMode(2)` succeeded, so the OC mode is on even when a later
+/// setter fails. Sysman exposes no OC-mode getter, so the best available proof
+/// is the `set_mode(0)` result plus a fresh read whose voltage offset is clear.
+/// When that cannot be established the apply is `cleanup-pending` and names
+/// what the driver still reports.
+fn restore_oc_mode(backend: &mut dyn SysmanVoltage, cause: Value) -> Value {
+    let cause_message = cause["message"].as_str().unwrap_or("Sysman voltage apply failed.").to_owned();
+    let set_result = backend.set_mode(0);
+    let read_back = backend.read_voltage().ok();
+    let scale = read_back.as_ref().map(read_scale).unwrap_or(1.0);
+    let offset_clear = read_back.as_ref().is_some_and(|reading| {
+        reading.offset_native.is_finite() && (reading.offset_native / scale).abs() <= VOLT_EPSILON
+    });
+    let verified = set_result == 0 && offset_clear;
+    let read_back_json = read_back.as_ref().map(|reading| {
+        let mut value = json!({
+            "offsetV": if reading.offset_native.is_finite() { json!(reading.offset_native / scale) } else { Value::Null },
+        });
+        if reading.target_native.is_finite() { value["targetV"] = json!(reading.target_native / scale); }
+        if let Some(frequency) = reading.frequency_target_mhz.filter(|value| value.is_finite() && *value > 0.0) {
+            value["frequencyTargetMhz"] = json!(frequency);
+        }
+        value
+    }).unwrap_or(Value::Null);
+    let rollback_message = if verified {
+        "the overclock mode was disabled and the voltage offset read-back is clear"
+    } else if set_result != 0 {
+        "disabling the overclock mode failed; the OC mode state could not be verified"
+    } else {
+        "the overclock mode setter accepted, but the read-back does not show a cleared voltage offset"
+    };
+    let mut result = cause;
+    result["stateMayHaveChanged"] = json!(true);
+    result["rollback"] = json!({
+        "attempted": true,
+        "ok": verified,
+        "mode": 0,
+        "setResult": set_result,
+        "readBack": read_back_json,
+        "message": rollback_message,
+    });
+    if verified {
+        result["message"] = json!(format!(
+            "{cause_message} The overclock mode was disabled; Sysman exposes no OC-mode getter, so the mode state is inferred from a clear voltage-offset read-back."
+        ));
+    } else {
+        result["errorCode"] = json!("cleanup-pending");
+        result["message"] = json!(format!(
+            "{cause_message} The overclock mode could not be verified off (zesFrequencyOcSetMode(0) result 0x{set_result:08x}); the previous OC mode, frequency and voltage target may still be applied. Refresh before another apply."
+        ));
+    }
+    result
+}
+
 fn voltage_from_native(value: f64) -> Option<f64> {
     if !value.is_finite() { return None; }
     Some(if value.abs() > 10.0 { value / 1000.0 } else { value })
@@ -142,6 +207,24 @@ fn voltage_to_native(value: f64, scale: f64) -> f64 {
 
 fn read_scale(reading: &VoltageReading) -> f64 {
     if reading.target_native.is_finite() && reading.target_native.abs() > 10.0 { 1000.0 } else { 1.0 }
+}
+
+/// The setters' native scale. Frequency capabilities are authoritative; when
+/// they are absent the just-read target's own units decide, exactly as the
+/// getter does. With neither signal the write is refused rather than guessed:
+/// writing a volts target as millivolts is a 1000x overvoltage.
+fn write_scale(caps: Option<VoltageCapabilities>, reading: &VoltageReading) -> Option<f64> {
+    // A present-but-zeroed capability block carries no unit signal; treat it
+    // exactly like absent capabilities instead of assuming millivolts.
+    let usable_caps = caps.filter(|caps| [
+        caps.max_factory_default_voltage,
+        caps.max_oc_voltage,
+        caps.min_oc_voltage_offset,
+        caps.max_oc_voltage_offset,
+    ].into_iter().any(|value| value.is_finite() && value.abs() > 0.0));
+    if usable_caps.is_some() { return Some(native_scale(usable_caps)); }
+    (reading.target_native.is_finite() && reading.target_native.abs() > 0.0)
+        .then(|| read_scale(reading))
 }
 
 fn clamp_offset(offset_v: f64) -> f64 { offset_v.max(ALCHEMIST_NEGATIVE_VOLT_OFFSET_MIN_V) }
@@ -193,7 +276,9 @@ pub fn apply_voltage_offset(backend: &mut dyn SysmanVoltage, request: VoltageReq
         Err(code) => return ze_failure(code),
     };
     let caps = backend.read_capabilities();
-    let scale = native_scale(caps);
+    let Some(scale) = write_scale(caps, &current) else {
+        return fail("unavailable", "the Sysman voltage target units could not be established from the driver capabilities or the current target; no write was sent");
+    };
     let current_target = voltage_from_native(current.target_native);
     let target_v = request.target_v.filter(|value| value.is_finite() && *value > 0.0)
         .or_else(|| current_target.filter(|value| *value > 0.0))
@@ -215,17 +300,23 @@ pub fn apply_voltage_offset(backend: &mut dyn SysmanVoltage, request: VoltageReq
     // working IGCL waiver.
     let _ = backend.apply_waiver();
     let mode = backend.set_mode(2);
-    if mode != 0 { return partial_failure(ze_failure(mode)); }
+    if mode != 0 { return voltage_set_failure("zesFrequencyOcSetMode", mode); }
+    // Every failure from here on has already enabled OC mode, so it must be
+    // disabled again (and verified) instead of reporting the bare setter error.
     let frequency = backend.set_frequency_target(frequency_target_mhz);
-    if frequency != 0 { return partial_failure(ze_failure(frequency)); }
+    if frequency != 0 {
+        return restore_oc_mode(backend, setter_failure("zesFrequencyOcSetFrequencyTarget", frequency));
+    }
     let voltage = backend.set_voltage_target(
         voltage_to_native(target_v, scale),
         voltage_to_native(offset_v, scale),
     );
-    if voltage != 0 { return partial_failure(ze_failure(voltage)); }
+    if voltage != 0 {
+        return restore_oc_mode(backend, setter_failure("zesFrequencyOcSetVoltageTarget", voltage));
+    }
     let after = match backend.read_voltage() {
         Ok(reading) => reading,
-        Err(code) => return partial_failure(ze_failure(code)),
+        Err(code) => return restore_oc_mode(backend, ze_failure(code)),
     };
     let after_scale = read_scale(&after);
     let after_offset = if after.offset_native.is_finite() {
@@ -241,7 +332,9 @@ pub fn apply_voltage_offset(backend: &mut dyn SysmanVoltage, request: VoltageReq
         if let Some(target) = after_target { result["targetV"] = json!(target); }
         if let Some(offset) = after_offset { result["offsetV"] = json!(offset); }
         if let Some(frequency) = after.frequency_target_mhz { result["frequencyTargetMhz"] = json!(frequency); }
-        return finish(partial_failure(result));
+        // The sequence completed but the driver's own state does not match the
+        // request; OC mode is still on, so disable and verify it.
+        return restore_oc_mode(backend, result);
     }
     let mut result = json!({"ok": true, "targetV": after_target, "offsetV": after_offset});
     if let Some(frequency) = after.frequency_target_mhz { result["frequencyTargetMhz"] = json!(frequency); }
@@ -260,9 +353,13 @@ mod tests {
         caps: Option<VoltageCapabilities>,
         read_error: Option<u32>,
         mode_error: u32,
+        mode_restore_error: u32,
         frequency_error: u32,
         voltage_error: u32,
         waiver: Option<u32>,
+        oc_mode_enabled: bool,
+        oc_disabled_once: bool,
+        read_error_after_oc_disable: Option<u32>,
         calls: Vec<String>,
     }
     impl Default for Mock {
@@ -276,14 +373,18 @@ mod tests {
                     max_oc_voltage_offset: 234.0,
                     max_oc_voltage: 1200.0,
                 }),
-                read_error: None, mode_error: 0, frequency_error: 0,
-                voltage_error: 0, waiver: Some(0), calls: Vec::new(),
+                read_error: None, mode_error: 0, mode_restore_error: 0, frequency_error: 0,
+                voltage_error: 0, waiver: Some(0), oc_mode_enabled: false, oc_disabled_once: false,
+                read_error_after_oc_disable: None, calls: Vec::new(),
             }
         }
     }
     impl SysmanVoltage for Mock {
         fn read_voltage(&mut self) -> Result<VoltageReading, u32> {
             if let Some(code) = self.read_error { return Err(code); }
+            if self.oc_disabled_once {
+                if let Some(code) = self.read_error_after_oc_disable { return Err(code); }
+            }
             Ok(VoltageReading {
                 target_native: self.target_native,
                 offset_native: self.offset_native,
@@ -295,7 +396,14 @@ mod tests {
         fn read_capabilities(&mut self) -> Option<VoltageCapabilities> { self.caps }
         fn set_mode(&mut self, mode: u32) -> u32 {
             self.calls.push(format!("mode:{mode}"));
-            self.mode_error
+            if mode == 0 {
+                self.oc_mode_enabled = false;
+                self.oc_disabled_once = true;
+                self.mode_restore_error
+            } else {
+                if self.mode_error == 0 { self.oc_mode_enabled = true; }
+                self.mode_error
+            }
         }
         fn set_frequency_target(&mut self, mhz: f64) -> u32 {
             self.calls.push(format!("freq:{mhz}"));
@@ -390,6 +498,107 @@ mod tests {
     }
 
     #[test]
+    fn volts_without_frequency_capabilities_is_scaled_from_the_read_target() {
+        // A legacy driver that reports its target in volts and exposes no
+        // frequency OC capabilities must not be scaled as millivolts: writing
+        // 0.883 as 883 would be a 1000x overvoltage.
+        let mut mock = Mock {
+            target_native: 0.883, offset_native: 0.0,
+            state_voltage: Some(0.883), caps: None,
+            ..Mock::default()
+        };
+        let result = apply_voltage_offset(&mut mock, request(-0.1));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(mock.calls, vec!["waiver", "mode:2", "freq:2400", "volt:0.883:-0.1"]);
+    }
+
+    #[test]
+    fn zeroed_capabilities_fall_back_to_the_read_target_instead_of_guessing() {
+        let mut mock = Mock {
+            target_native: 0.883, offset_native: 0.0,
+            caps: Some(VoltageCapabilities::default()),
+            ..Mock::default()
+        };
+        let result = apply_voltage_offset(&mut mock, request(-0.1));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(mock.calls.last().unwrap(), "volt:0.883:-0.1");
+        let mut cold = Mock {
+            target_native: 0.0, offset_native: 0.0, state_voltage: Some(0.883),
+            caps: Some(VoltageCapabilities::default()),
+            ..Mock::default()
+        };
+        let refused = apply_voltage_offset(&mut cold, request(-0.1));
+        assert_eq!(refused["errorCode"], "unavailable");
+        assert!(cold.calls.is_empty());
+    }
+
+    #[test]
+    fn refuses_the_write_when_neither_caps_nor_the_target_establish_native_units() {
+        let mut mock = Mock {
+            target_native: 0.0, offset_native: 0.0,
+            state_voltage: Some(0.883), caps: None,
+            ..Mock::default()
+        };
+        let result = apply_voltage_offset(&mut mock, request(-0.1));
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["errorCode"], "unavailable");
+        assert!(mock.calls.is_empty(), "a refused unit guess must not reach any setter");
+    }
+
+    #[test]
+    fn a_mid_sequence_failure_disables_the_oc_mode_it_enabled() {
+        let mut mock = Mock { frequency_error: 0x7800_0030, ..Mock::default() };
+        let result = apply_voltage_offset(&mut mock, request(-0.1));
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["errorCode"], "ERROR_INVALID_OVERCLOCK_VOLTAGE");
+        assert_eq!(result["stateMayHaveChanged"], true);
+        assert_eq!(result["rollback"]["attempted"], true);
+        assert_eq!(result["rollback"]["ok"], true);
+        assert_eq!(result["rollback"]["mode"], 0);
+        assert_eq!(mock.calls, vec!["waiver", "mode:2", "freq:2400", "mode:0"]);
+        assert!(!mock.oc_mode_enabled, "the enabled OC mode must be turned back off");
+    }
+
+    #[test]
+    fn a_mid_sequence_failure_after_the_target_write_also_disables_the_oc_mode() {
+        let mut mock = Mock { voltage_error: 0x7800_0032, ..Mock::default() };
+        let result = apply_voltage_offset(&mut mock, request(-0.1));
+        assert_eq!(result["errorCode"], "ERROR_OVERCLOCK_FAILURE");
+        assert_eq!(result["rollback"]["ok"], true);
+        assert_eq!(mock.calls, vec!["waiver", "mode:2", "freq:2400", "volt:883:-100", "mode:0"]);
+        assert!(!mock.oc_mode_enabled);
+    }
+
+    #[test]
+    fn an_unverifiable_oc_mode_restore_reports_cleanup_pending() {
+        let mut mock = Mock {
+            voltage_error: 0x7800_0032, mode_restore_error: 0x7800_0009,
+            ..Mock::default()
+        };
+        let result = apply_voltage_offset(&mut mock, request(-0.1));
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["errorCode"], "cleanup-pending");
+        assert_eq!(result["rollback"]["attempted"], true);
+        assert_eq!(result["rollback"]["ok"], false);
+        assert_eq!(result["rollback"]["setResult"], 0x7800_0009);
+        assert!(result["message"].as_str().unwrap().contains("could not be verified"));
+        assert_eq!(mock.calls, vec!["waiver", "mode:2", "freq:2400", "volt:883:-100", "mode:0"]);
+    }
+
+    #[test]
+    fn an_unreadable_state_after_the_restore_is_also_cleanup_pending() {
+        let mut mock = Mock {
+            frequency_error: 0x7800_0030,
+            read_error_after_oc_disable: Some(0x7800_0009),
+            ..Mock::default()
+        };
+        let result = apply_voltage_offset(&mut mock, request(-0.1));
+        assert_eq!(result["errorCode"], "cleanup-pending");
+        assert_eq!(result["rollback"]["ok"], false);
+        assert_eq!(result["rollback"]["readBack"], Value::Null);
+    }
+
+    #[test]
     fn getter_and_setter_failures_are_mapped() {
         let mut getter = Mock { read_error: Some(0x7800_0009), ..Mock::default() };
         let failed = apply_voltage_offset(&mut getter, request(-0.1));
@@ -399,12 +608,23 @@ mod tests {
         let failed = apply_voltage_offset(&mut mode, request(-0.1));
         assert_eq!(failed["errorCode"], "ERROR_OVERCLOCK_WAIVER_NOT_SET");
         assert_eq!(failed["stateMayHaveChanged"], true);
+        assert!(failed["message"].as_str().unwrap().contains("zesFrequencyOcSetMode"));
+        assert!(failed["message"].as_str().unwrap().contains("0x78000026"));
+        assert_eq!(mode.calls, vec!["waiver", "mode:2"]);
         let mut frequency = Mock { frequency_error: 0x7800_0030, ..Mock::default() };
         let failed = apply_voltage_offset(&mut frequency, request(-0.1));
         assert_eq!(failed["errorCode"], "ERROR_INVALID_OVERCLOCK_VOLTAGE");
         assert_eq!(failed["stateMayHaveChanged"], true);
+        assert!(failed["message"].as_str().unwrap().contains("zesFrequencyOcSetFrequencyTarget"));
+        assert!(failed["message"].as_str().unwrap().contains("0x78000030"));
+        assert_eq!(frequency.calls, vec!["waiver", "mode:2", "freq:2400", "mode:0"]);
         let mut voltage = Mock { voltage_error: 0x7800_0032, ..Mock::default() };
-        assert_eq!(apply_voltage_offset(&mut voltage, request(-0.1))["errorCode"], "ERROR_OVERCLOCK_FAILURE");
+        let failed = apply_voltage_offset(&mut voltage, request(-0.1));
+        assert_eq!(failed["errorCode"], "ERROR_OVERCLOCK_FAILURE");
+        assert_eq!(failed["stateMayHaveChanged"], true);
+        assert!(failed["message"].as_str().unwrap().contains("zesFrequencyOcSetVoltageTarget"));
+        assert!(failed["message"].as_str().unwrap().contains("0x78000032"));
+        assert_eq!(voltage.calls, vec!["waiver", "mode:2", "freq:2400", "volt:883:-100", "mode:0"]);
     }
 
     #[test]

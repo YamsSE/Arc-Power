@@ -1,0 +1,134 @@
+{
+  "640": {
+    "rootFont": "14px",
+    "bodyFont": "14px",
+    "bad": [
+      {
+        "tag": "SPAN",
+        "cls": "shared-dropdown-value",
+        "text": "Mock Arc B580 Graphics (fixture) 12GB GDDR6",
+        "sw": 285,
+        "cw": 174,
+        "sh": 20,
+        "ch": 20,
+        "fs": "14px"
+      },
+      {
+        "tag": "SECTION",
+        "cls": "card oc-card",
+        "text": "Core clockMHz0 MHz-500 – 500 MHzApply",
+        "sw": 686,
+        "cw": 616,
+        "sh": 198,
+        "ch": 88,
+        "fs": "14px"
+      },
+      {
+        "tag": "SECTION",
+        "cls": "card oc-card",
+        "text": "Voltage offsetmV0 mV-100 – 100 mVApply",
+        "sw": 686,
+        "cw": 616,
+        "sh": 198,
+        "ch": 88,
+        "fs": "14px"
+      },
+      {
+        "tag": "SECTION",
+        "cls": "card oc-card",
+        "text": "Temperature limit°C100 °C0 – 100 CApply",
+        "sw": 686,
+        "cw": 616,
+        "sh": 198,
+        "ch": 88,
+        "fs": "14px"
+      },
+      {
+        "tag": "SECTION",
+        "cls": "card oc-card",
+        "text": "VRAM clockMHz2375 MHz2375 – 3000 MHzApply",
+        "sw": 686,
+        "cw": 616,
+        "sh": 198,
+        "ch": 88,
+        "fs": "14px"
+      },
+      {
+        "tag": "SECTION",
+        "cls": "card oc-card",
+        "text": "Power limitW217 W0 – 326 WApply",
+        "sw": 686,
+        "cw": 616,
+        "sh": 198,
+        "ch": 88,
+        "fs": "14px"
+      }
+    ]
+  },
+  "1280": {
+    "rootFont": "14px",
+    "bodyFont": "14px",
+    "bad": [
+      {
+        "tag": "SPAN",
+        "cls": "shared-dropdown-value",
+        "text": "Mock Arc B580 Graphics (fixture) 12GB GDDR6",
+        "sw": 285,
+        "cw": 174,
+        "sh": 20,
+        "ch": 20,
+        "fs": "14px"
+      },
+      {
+        "tag": "SECTION",
+        "cls": "card oc-card",
+        "text": "Core clockMHz0 MHz-500 – 500 MHzApply",
+        "sw": 1326,
+        "cw": 1256,
+        "sh": 198,
+        "ch": 88,
+        "fs": "14px"
+      },
+      {
+        "tag": "SECTION",
+        "cls": "card oc-card",
+        "text": "Voltage offsetmV0 mV-100 – 100 mVApply",
+        "sw": 1326,
+        "cw": 1256,
+        "sh": 198,
+        "ch": 88,
+        "fs": "14px"
+      },
+      {
+        "tag": "SECTION",
+        "cls": "card oc-card",
+        "text": "Temperature limit°C100 °C0 – 100 CApply",
+        "sw": 1326,
+        "cw": 1256,
+        "sh": 198,
+        "ch": 88,
+        "fs": "14px"
+      },
+      {
+        "tag": "SECTION",
+        "cls": "card oc-card",
+        "text": "VRAM clockMHz2375 MHz2375 – 3000 MHzApply",
+        "sw": 1326,
+        "cw": 1256,
+        "sh": 198,
+        "ch": 88,
+        "fs": "14px"
+      },
+      {
+        "tag": "SECTION",
+        "cls": "card oc-card",
+        "text": "Power limitW217 W0 – 326 WApply",
+        "sw": 1326,
+        "cw": 1256,
+        "sh": 198,
+        "ch": 88,
+        "fs": "14px"
+      }
+    ]
+  }
+}

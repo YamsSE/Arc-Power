@@ -12,7 +12,8 @@
 // renders ONLY the fan card content. The read-only note + the no-fan note
 // live here (the honest states the Tuning page must show in the sub-view).
 
-import { el, clear, svgEl } from '../dom.ts';
+import { el, clear } from '../dom.ts';
+import { fanAxis, fanCurvePlot } from '../components/fan-curve-view.ts';
 import type { PageContext } from '../router.ts';
 import { api } from '../ipc.ts';
 import type { CurvePoint } from '../pure/curve.ts';
@@ -28,11 +29,11 @@ import {
   clampFanTemps,
   seedCurvePoints,
   fanCurvePresets,
-  fanSpeedTicks,
   STOCK_FAN_CURVE,
   MIN_CURVE_POINTS,
 } from '../pure/curve.ts';
 import { buildFanSettings, validateSettingsPayload, fanStateSignature } from '../pure/settings.ts';
+import { effectiveFanModes } from '../pure/fan-modes.ts';
 import { applyFailureText, CONTROL_LABELS } from '../pure/errors.ts';
 import { gpuApplyTargetOptions } from '../pure/gpu-apply-target.ts';
 import { ensureWaiver } from '../components/waiver-dialog.ts';
@@ -114,6 +115,11 @@ interface EditorState {
   fixedPct: number;
 }
 
+interface FanResumeCard {
+  element: HTMLElement;
+  afterAttach: () => void;
+}
+
 function modeFromCaps(capsMode: FanMode | null, modes: string[]): FanMode {
   if (capsMode && modes.includes(capsMode)) return capsMode;
   if (modes.includes('curve')) return 'curve';
@@ -191,7 +197,7 @@ export function renderFanEditor(container: HTMLElement, ctx: PageContext): void 
   // cannot happen - the constant has 10 points).
   const editorPoints = seedCurvePoints(curveSource, maxPoints);
   const editor: EditorState = {
-    mode: modeFromCaps(state.fanMode, caps.fan.modes),
+    mode: modeFromCaps(state.fanMode, effectiveFanModes(caps.fan)),
     points: editorPoints,
     selectedIdx: Math.max(0, editorPoints.length - 1),
     fixedPct: state.fixedFanPct ?? 50,
@@ -203,7 +209,7 @@ export function renderFanEditor(container: HTMLElement, ctx: PageContext): void 
   renderEditor(container, ctx, editor, maxPoints, resumeRow);
 }
 
-function renderFanResumeCard(ctx: PageContext): HTMLElement | null {
+function renderFanResumeCard(ctx: PageContext): FanResumeCard | null {
   const selectedDeviceId = ctx.store.get().deviceId;
   const key = ctx.store.get().devices.find((device) => device.id === selectedDeviceId)?.deviceKey;
   if (!key) return null;
@@ -237,8 +243,6 @@ function renderFanResumeCard(ctx: PageContext): HTMLElement | null {
     } catch { if (card.isConnected) message.textContent = 'Fan resume status is unavailable.'; }
     finally { if (!pending && isCurrentSelection()) input.disabled = false; }
   };
-  activeFanResumeCleanup = api.onFanResumeStatus(() => { void refresh(); });
-  void refresh();
   input.addEventListener('change', () => {
     if (pending) return;
     pending = true;
@@ -261,7 +265,36 @@ function renderFanResumeCard(ctx: PageContext): HTMLElement | null {
       message.textContent = error instanceof Error ? error.message : String(error);
     }).finally(() => { pending = false; input.disabled = false; });
   });
-  return card;
+  return {
+    element: card,
+    afterAttach: () => {
+      // The fan editor can be rendered inside a subtree that its caller has
+      // not appended to the document yet. Wait for the actual DOM attachment
+      // before subscribing or fetching, rather than treating that render-time
+      // detached state as a reason to clean up permanently.
+      let cancelled = false;
+      let removeStatusListener: (() => void) | null = null;
+      let attachObserver: MutationObserver | null = null;
+      activeFanResumeCleanup = () => {
+        cancelled = true;
+        attachObserver?.disconnect();
+        removeStatusListener?.();
+      };
+      const startWhenAttached = () => {
+        if (cancelled) return;
+        if (!card.isConnected) return;
+        attachObserver?.disconnect();
+        attachObserver = null;
+        removeStatusListener = api.onFanResumeStatus(() => { void refresh(); });
+        void refresh();
+      };
+      if (card.isConnected) startWhenAttached();
+      else {
+        attachObserver = new MutationObserver(startWhenAttached);
+        attachObserver.observe(document.documentElement, { childList: true, subtree: true });
+      }
+    },
+  };
 }
 
 /**
@@ -342,7 +375,7 @@ function renderReadOnly(container: HTMLElement, ctx: PageContext, points: CurveP
       ]),
       el('div', { class: 'fan-stage' }, [
         el('div', { class: 'fan-plot' }, [
-          editorSvg(points, maxRpm, false),
+          fanCurvePlot(points, maxRpm, false),
           el('div', { class: 'fan-marker', id: 'fan-rpm-marker', hidden: true, tabindex: '0', role: 'img' }, [
             el('span', { class: 'fan-marker-tooltip', 'aria-hidden': 'true' }),
           ]),
@@ -358,10 +391,10 @@ function renderReadOnly(container: HTMLElement, ctx: PageContext, points: CurveP
 // Editable editor (canControl=true - real A770 via the M3-D probe, or mock)
 // ---------------------------------------------------------------------------
 
-function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorState, maxPoints: number, resumeRow: HTMLElement | null = null) {
+function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorState, maxPoints: number, resumeRow: FanResumeCard | null = null) {
   const s = ctx.store.get();
   const caps = s.caps as NonNullable<typeof s.caps>;
-  const modes = caps.fan.modes.length > 0 ? caps.fan.modes : ['auto', 'curve', 'fixed'];
+  const modes = effectiveFanModes(caps.fan);
   // M4-C: the Fixed tab ALWAYS renders - even when the probe never learned
   // 'fixed' (the real A770's learned modes are ['auto','curve']). A mode
   // outside caps.fan.modes renders DISABLED with the honest note; the mode
@@ -371,9 +404,10 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
 
   const card = el('section', { class: 'card fan-card' });
   const body = el('div', { class: 'fan-body' });
-  if (resumeRow) card.append(resumeRow);
+  if (resumeRow) card.append(resumeRow.element);
   card.append(body);
   container.append(card);
+  resumeRow?.afterAttach();
 
   // M4-C: point hover/drag readout state - lives at renderEditor scope so it
   // SURVIVES redraw() (each redraw re-runs the curve branch; any state
@@ -583,7 +617,7 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
 
       const stage = el('div', { class: 'fan-stage' }, [
         el('div', { class: 'fan-plot' }, [
-          editorSvg(editor.points, maxRpm, true, domain),
+          fanCurvePlot(editor.points, maxRpm, true, domain),
           el('div', { class: 'fan-marker', id: 'fan-rpm-marker', hidden: true, tabindex: '0', role: 'img' }, [
             el('span', { class: 'fan-marker-tooltip', 'aria-hidden': 'true' }),
           ]),
@@ -977,58 +1011,4 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
   };
 
   redraw();
-}
-
-// ---------------------------------------------------------------------------
-// Shared SVG curve view
-// ---------------------------------------------------------------------------
-
-/**
- * The right-side 0-100% axis (M2C-B B1): one label per horizontal grid
- * line, aligned to the same normalized y - the labels live OUTSIDE the
- * plot (they used to sit inside the SVG at x:99/x:1).
- */
-function fanAxis(): HTMLElement {
-  return el('div', { class: 'fan-yaxis' }, fanSpeedTicks().map((tick) => {
-    const label = el('span', { class: 'fan-yaxis-tick', text: `${tick.pct}%` });
-    label.style.top = `${tick.y}%`;
-    // Edge labels keep their FULL height inside .fan-stage (overflow:hidden):
-    // the top tick hangs below the 100% grid line, the bottom tick sits
-    // above the 0% line - the interior ticks stay centered (translateY(-50%)).
-    if (tick.y === 0) label.classList.add('fan-yaxis-tick-edge-top');
-    if (tick.y === 100) label.classList.add('fan-yaxis-tick-edge-bottom');
-    return label;
-  }));
-}
-
-function editorSvg(points: CurvePoint[], maxRpm: number, interactive: boolean, domain = curveDomain(points)): HTMLElement {
-  const svg = svgEl('svg', {
-    viewBox: '0 0 100 100',
-    preserveAspectRatio: 'none',
-    class: 'fan-svg',
-  });
-  svg.append(
-    svgEl('rect', { x: 0, y: 0, width: 100, height: 100, class: 'fan-grid-bg' }),
-  );
-  for (let i = 0; i <= 4; i++) {
-    const y = i * 25;
-    svg.append(svgEl('line', { x1: 0, y1: y, x2: 100, y2: y, class: 'fan-grid-h' }));
-  }
-  for (let i = 0; i <= 4; i++) {
-    const x = i * 25;
-    svg.append(svgEl('line', { x1: x, y1: 0, x2: x, y2: 100, class: 'fan-grid-v' }));
-  }
-  if (points.length >= 2) {
-    const d = points
-      .map((p, i) => `${i === 0 ? 'M' : 'L'}${tempToX(p.t, domain).toFixed(2)},${(100 - p.speedPct).toFixed(2)}`)
-      .join(' ');
-    svg.append(svgEl('path', { d, class: 'fan-polyline' }));
-  }
-  if (maxRpm > 0) {
-    const y = rpmMarkerY(100, maxRpm);
-    svg.append(svgEl('line', { x1: 0, y1: y, x2: 100, y2: y, class: 'fan-maxline' }));
-  }
-  const elNode = svg as unknown as HTMLElement;
-  if (interactive) elNode.dataset['interactive'] = '1';
-  return elNode;
 }

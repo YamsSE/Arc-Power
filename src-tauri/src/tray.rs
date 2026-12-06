@@ -1,6 +1,6 @@
-//! Native Tauri tray. Window toggle and quit are native; "Apply active
-//! profile" is relayed to the compatibility service until profile apply is
-//! fully native.
+//! Native Tauri tray. Window/quit, profile quick actions, recording and overlay
+//! toggles route through the native host when it owns them, with the
+//! compatibility service retained for delegated and mock operations.
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::PathBuf;
@@ -8,7 +8,7 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{
     image::Image,
-    menu::{Menu, MenuItem},
+    menu::{Menu, MenuItem, Submenu},
     tray::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent},
     AppHandle, Manager, Wry,
 };
@@ -31,6 +31,63 @@ fn webview_log(message: &str) {
 static TRAY: OnceLock<Mutex<Option<TrayIcon<Wry>>>> = OnceLock::new();
 static RECORDING_STATUS: OnceLock<Mutex<&'static str>> = OnceLock::new();
 static BASE_ICON: OnceLock<Mutex<Option<(Vec<u8>, u32, u32)>>> = OnceLock::new();
+
+#[derive(Debug, PartialEq, Eq)]
+struct QuickProfile {
+    id: String,
+    label: String,
+}
+
+fn profile_menu_label(name: &str) -> String {
+    let label: String = name
+        .chars()
+        .map(|character| if character.is_control() { ' ' } else { character })
+        .take(64)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if label.is_empty() { "Unnamed profile".into() } else { label }
+}
+
+fn quick_profiles(profiles: &Value, settings: &Value) -> Vec<QuickProfile> {
+    let Some(profiles) = profiles.as_array() else { return Vec::new(); };
+    use arc_power_tauri::backend::profile_store::{
+        active_profile_entries, is_valid_profile_id, normalize_profile_name, profile_by_id,
+    };
+    let active: std::collections::HashSet<String> =
+        active_profile_entries(settings, profiles)
+            .into_iter()
+            .filter_map(|entry| entry.get("profileId").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+    let mut seen = std::collections::HashSet::new();
+    profiles
+        .iter()
+        .filter_map(|profile| {
+            let id = profile.get("id").and_then(Value::as_str)?;
+            if !is_valid_profile_id(id) { return None; }
+            let canonical = profile_by_id(profiles, id)?;
+            if !std::ptr::eq(canonical, profile) || !seen.insert(id.to_owned()) { return None; }
+            profile.get("settings").filter(|settings| settings.is_object())?;
+            let name = normalize_profile_name(profile.get("name").unwrap_or(&Value::Null))?;
+            let label = profile_menu_label(&name);
+            let marker = if active.contains(id) { " ✓" } else { "" };
+            Some(QuickProfile {
+                id: id.to_owned(),
+                label: format!("Activate Profile: {label}{marker}"),
+            })
+        })
+        .collect()
+}
+
+pub fn recording_mode_active(state: &Value, mode: &str) -> Option<bool> {
+    if !matches!(mode, "video" | "replay") { return None; }
+    state["activeModes"][mode].as_bool().or_else(|| {
+        let running = state["running"].as_bool()?;
+        let current_mode = state["mode"].as_str()?;
+        Some(running && current_mode == mode)
+    })
+}
 
 fn recording_status() -> &'static Mutex<&'static str> {
     RECORDING_STATUS.get_or_init(|| Mutex::new("ready"))
@@ -108,7 +165,7 @@ pub fn create(app: &AppHandle, store: &arc_power_tauri::backend::native_store::N
     if let Ok(mut base) = base_icon().lock() {
         *base = Some((icon.rgba().to_vec(), icon.width(), icon.height()));
     }
-    let (menu, _) = build_menu(app, store)?;
+    let menu = build_menu(app, store)?;
     let tray_events = events.clone();
     let tray = TrayIconBuilder::new()
         .icon(icon)
@@ -118,6 +175,13 @@ pub fn create(app: &AppHandle, store: &arc_power_tauri::backend::native_store::N
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "toggle" => toggle_main(app),
             "apply" => { let _ = tray_events.try_send(("main".to_owned(), "tray-action".to_owned(), json!({"action":"apply-profile"}))); }
+            "record" => { let _ = tray_events.try_send(("main".to_owned(), "tray-action".to_owned(), json!({"action":"record-toggle"}))); }
+            "replay" => { let _ = tray_events.try_send(("main".to_owned(), "tray-action".to_owned(), json!({"action":"replay-toggle"}))); }
+            "overlay" => { let _ = tray_events.try_send(("main".to_owned(), "tray-action".to_owned(), json!({"action":"overlay-toggle"}))); }
+            id if id.starts_with("apply-profile:") => {
+                let profile_id = id.strip_prefix("apply-profile:").unwrap_or_default().to_owned();
+                let _ = tray_events.try_send(("main".to_owned(), "tray-action".to_owned(), json!({"action":"apply-profile-id", "profileId": profile_id})));
+            }
             "quit" => quit(app),
             _ => {}
         })
@@ -136,12 +200,12 @@ pub fn rebuild(app: &AppHandle, store: &arc_power_tauri::backend::native_store::
     let Some(tray) = TRAY.get().and_then(|tray| tray.lock().ok().and_then(|tray| tray.as_ref().map(TrayIcon::clone))) else {
         return Ok(json!({"ok":true}));
     };
-    let (menu, _) = build_menu(app, store)?;
+    let menu = build_menu(app, store)?;
     tray.set_menu(Some(menu)).map_err(|error| error.to_string())?;
     Ok(json!({"ok":true}))
 }
 
-fn build_menu(app: &AppHandle, store: &arc_power_tauri::backend::native_store::NativeStore) -> Result<(Menu<Wry>, bool), String> {
+fn build_menu(app: &AppHandle, store: &arc_power_tauri::backend::native_store::NativeStore) -> Result<Menu<Wry>, String> {
     use arc_power_tauri::backend::wire;
     let load = |method: &str| -> Option<Value> {
         let args = wire::encode_json(&json!([])).ok()?;
@@ -150,19 +214,40 @@ fn build_menu(app: &AppHandle, store: &arc_power_tauri::backend::native_store::N
     };
     let settings = load("load-settings").unwrap_or_else(|| json!({}));
     let profiles = load("load-profiles").unwrap_or_else(|| json!([]));
-    let has_active = !arc_power_tauri::backend::profile_store::active_profile_entries(
-        &settings, profiles.as_array().map(Vec::as_slice).unwrap_or(&[])).is_empty();
+    let quick = quick_profiles(&profiles, &settings);
     let toggle = MenuItem::with_id(app, "toggle", "Show / Hide window", true, None::<&str>)
         .map_err(|error| error.to_string())?;
-    let apply = has_active.then(|| MenuItem::with_id(app, "apply", "Apply active profile", true, None::<&str>))
-        .transpose().map_err(|error| error.to_string())?;
+    let profile_items: Vec<MenuItem<Wry>> = quick.iter().map(|profile| {
+        MenuItem::with_id(app, format!("apply-profile:{}", profile.id),
+            profile.label.clone(), true, None::<&str>)
+            .map_err(|error| error.to_string())
+    }).collect::<Result<_, _>>()?;
+    let profile_item_refs: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = profile_items.iter()
+        .map(|item| item as &dyn tauri::menu::IsMenuItem<Wry>).collect();
+    let profile_submenu = if profile_item_refs.is_empty() {
+        None
+    } else {
+        Some(Submenu::with_items(app, "Saved Profiles", true, &profile_item_refs)
+            .map_err(|error| error.to_string())?)
+    };
+    let record = MenuItem::with_id(app, "record", "Start / Stop Recording", true, None::<&str>)
+        .map_err(|error| error.to_string())?;
+    let replay = MenuItem::with_id(app, "replay", "Start / Stop Instant Replay", true, None::<&str>)
+        .map_err(|error| error.to_string())?;
+    let overlay = MenuItem::with_id(app, "overlay", "Toggle Overlay", true, None::<&str>)
+        .map_err(|error| error.to_string())?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)
         .map_err(|error| error.to_string())?;
     let mut items: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = vec![&toggle];
-    if let Some(apply) = &apply { items.push(apply); }
+    if let Some(submenu) = &profile_submenu { items.push(submenu); }
+    items.extend([
+        &record as &dyn tauri::menu::IsMenuItem<Wry>,
+        &replay as &dyn tauri::menu::IsMenuItem<Wry>,
+        &overlay as &dyn tauri::menu::IsMenuItem<Wry>,
+    ]);
     items.push(&quit);
     let menu = Menu::with_items(app, &items).map_err(|error| error.to_string())?;
-    Ok((menu, has_active))
+    Ok(menu)
 }
 
 fn toggle_main(app: &AppHandle) {
@@ -249,6 +334,83 @@ fn quit(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_profiles_list_all_unique_valid_saved_profiles_and_mark_active_ones() {
+        let profiles = json!([
+            {"id":"p1","name":"Quiet","settings":{"powerLimitW":180}},
+            {"id":"p1","name":"Duplicate","settings":{"powerLimitW":190}},
+            {"id":"p2","name":"  ","settings":{}},
+            {"id":"p3","name":"Gaming","deviceKey":"gpu-a","settings":{"powerLimitW":220}},
+            {"id":"p4","name":"Creator","settings":{"powerLimitW":210}},
+            {"id":"p5","name":"Spare","settings":{"powerLimitW":200}},
+            {"id":"p6","name":"Not saved","settings":null}
+        ]);
+        let settings = json!({
+            "activeProfileIds":{"gpu-a":"p3"},
+            "activeProfileId":"p5"
+        });
+        let quick = quick_profiles(&profiles, &settings);
+        assert_eq!(
+            quick.iter().map(|profile| profile.id.as_str()).collect::<Vec<_>>(),
+            ["p1", "p3", "p4", "p5"]
+        );
+        assert_eq!(quick[0].label, "Activate Profile: Duplicate");
+        assert_eq!(quick[1].label, "Activate Profile: Gaming ✓");
+        assert_eq!(quick[2].label, "Activate Profile: Creator");
+        assert_eq!(quick[3].label, "Activate Profile: Spare ✓");
+        assert!(!quick.iter().any(|profile| profile.label == "Apply active profile"));
+    }
+
+    #[test]
+    fn quick_profiles_keep_valid_saved_names_longer_than_256_utf16_units() {
+        let long_name = "P".repeat(300);
+        let profiles = json!([{
+            "id":"long-name","name":long_name,"settings":{"powerLimitW":180}
+        }]);
+        let quick = quick_profiles(&profiles, &json!({}));
+        assert_eq!(quick.len(), 1, "valid saved profiles must not be hidden by a new name cap");
+        assert_eq!(quick[0].id, "long-name");
+        assert!(quick[0].label.starts_with("Activate Profile: "));
+    }
+
+    #[test]
+    fn quick_profile_labels_strip_control_characters_and_bound_length() {
+        assert_eq!(profile_menu_label("  Quiet\nprofile\t"), "Quiet profile");
+        assert_eq!(profile_menu_label(&"x".repeat(200)).chars().count(), 64);
+        assert_eq!(profile_menu_label(" \n\t "), "Unnamed profile");
+    }
+
+    #[test]
+    fn quick_profiles_resolve_last_valid_duplicate_and_share_profile_identity_rules() {
+        let emoji_128 = "😀".repeat(128);
+        let emoji_129 = "😀".repeat(129);
+        let profiles = json!([
+            {"id":"duplicate","name":"Invalid first","deviceKey":"gpu-a","settings":null},
+            {"id":"duplicate","name":"Earlier valid","deviceKey":"gpu-a","settings":{"powerLimitW":180}},
+            {"id":"duplicate","name":"Canonical last","deviceKey":"gpu-b","settings":{"powerLimitW":220}},
+            {"id":"js-trim","name":"\u{0085}","settings":{}},
+            {"id":emoji_128,"name":"Boundary","settings":{}},
+            {"id":emoji_129,"name":"Too long","settings":{}}
+        ]);
+        let settings = json!({"activeProfileIds":{"gpu-b":"duplicate"}});
+        let quick = quick_profiles(&profiles, &settings);
+        assert_eq!(
+            quick.iter().map(|profile| profile.id.as_str()).collect::<Vec<_>>(),
+            ["duplicate", "js-trim", emoji_128.as_str()]
+        );
+        assert_eq!(quick[0].label, "Activate Profile: Canonical last ✓");
+        assert_eq!(quick[1].label, "Activate Profile: Unnamed profile");
+    }
+
+    #[test]
+    fn recording_toggle_requires_a_known_state_and_uses_explicit_modes_first() {
+        assert_eq!(recording_mode_active(&json!({"activeModes":{"video":true},"running":false}), "video"), Some(true));
+        assert_eq!(recording_mode_active(&json!({"running":true,"mode":"replay"}), "replay"), Some(true));
+        assert_eq!(recording_mode_active(&json!({"running":false,"mode":"replay"}), "video"), Some(false));
+        assert_eq!(recording_mode_active(&json!({}), "video"), None);
+        assert_eq!(recording_mode_active(&json!({"activeModes":{"video":true}}), "audio"), None);
+    }
 
     #[test]
     fn recording_state_badges_match_the_electron_tray_contract() {

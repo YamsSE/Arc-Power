@@ -45,6 +45,7 @@ const TWEAK_META: Record<string, { category: string; risk: string }> = {
   hags: { category: 'Scheduling', risk: 'Restart required' },
   'game-dvr': { category: 'Recording', risk: 'System-wide' },
   'wu-driver-exclusion': { category: 'Drivers', risk: 'Policy' },
+  'tdr-delay': { category: 'Stability', risk: 'Restart required' },
 };
 
 /** One elevated apply is in flight - all apply buttons disable until it returns. */
@@ -54,6 +55,8 @@ let applyInFlight = false;
 function stepLabel(step: RegistryApplyStep): string {
   if (step.kind === 'add') return `${step.value}=${step.data} written to ${step.path}`;
   if (step.kind === 'powercfg') return `power plan set to ${step.scheme}`;
+  if (step.kind === 'snapshot') return `${step.value}: current value recorded before applying`;
+  if (step.kind === 'restore') return `${step.value}: previous value restored (deleted if it did not exist)`;
   return `${step.value} deleted from ${step.path}`;
 }
 
@@ -135,10 +138,17 @@ function actionButtons(entry: RegistryEntry, onApply: (action: ApplyAction) => v
     const steps = descriptor.actions?.[action] ?? [];
     return `${ACTION_LABEL[action]} the tweak: ${steps.map(stepLabel).join('; ')}`;
   };
+  // Render only the actions the descriptor can honestly express: a tweak
+  // with no inactive value (e.g. the TDR delay) has no Disable command, and
+  // showing a dead button would imply one.
+  const available = (['enable', 'disable', 'revert'] as const)
+    .filter((action) => (descriptor.actions?.[action]?.length ?? 0) > 0);
   return el('div', { class: 'tweak-actions' }, [
-    ...(['enable', 'disable'] as const).map((action) =>
+    ...available.map((action) =>
       el('button', {
-        class: `btn btn-sm tweak-action tweak-${action}${action === 'enable' ? ' btn-primary' : ' btn-ghost'}`,
+        class: action === 'revert'
+          ? 'btn btn-sm btn-ghost btn-danger-text tweak-action tweak-revert'
+          : `btn btn-sm tweak-action tweak-${action}${action === 'enable' ? ' btn-primary' : ' btn-ghost'}`,
         dataset: { action },
         disabled: applyInFlight,
         title: tooltip(action),
@@ -146,14 +156,6 @@ function actionButtons(entry: RegistryEntry, onApply: (action: ApplyAction) => v
         onClick: () => onApply(action),
       }),
     ),
-    el('button', {
-      class: 'btn btn-sm btn-ghost btn-danger-text tweak-action tweak-revert',
-      dataset: { action: 'revert' },
-      disabled: applyInFlight,
-      title: tooltip('revert'),
-      text: 'Revert',
-      onClick: () => onApply('revert'),
-    }),
     el('p', { class: 'tweak-revert-note', text: descriptor.revertNote }),
   ]);
 }
@@ -163,6 +165,13 @@ function tweakDescription(entry: RegistryEntry, state: RegistryEntryState | unde
     if (state?.state === 'enabled') return 'MPO suppression is enabled with MPOHack and DWM OverlayTestMode=5. Disable or Revert to restore the normal path.';
     if (state?.state === 'disabled') return 'MPO is active. Enable writes both the legacy MPOHack value and DWM OverlayTestMode=5 for compatibility testing.';
     return 'MPO follows the Windows default. Enable writes MPOHack plus DWM OverlayTestMode=5; validate behavior with PresentMon or GPUView.';
+  }
+  if (entry.id === 'tdr-delay') {
+    const actual = state?.reads?.map((r) => `${r.read.value ?? r.read.path}=${r.found ? (r.value ?? r.detail) : 'not set'}`).join(', ');
+    if (state?.state === 'enabled') return 'The TDR delay is raised to 60 s, so Windows will not reset the driver during a long compute run. Restart Windows for the change to take effect.';
+    if (state?.state === 'disabled') return 'Windows uses its default 2 s TDR delay and 5 s DDI delay. Enable raises both to 60 s; Revert restores whatever was set before Arc Power applied it.';
+    if (state?.state === 'unknown') return `A custom TDR delay is set (${actual ?? 'inspect the values below'}). Enable raises both values to 60 s; Revert restores these exact values.`;
+    return 'Windows uses its default 2 s TDR delay and 5 s DDI delay. Enable raises both to 60 s so long compute runs are not reset; a restart is required.';
   }
   if (entry.id === 'game-dvr') {
     if (state?.state === 'enabled') return 'The Windows policy disables Game Bar background recording. This setting may have been changed by another app. Disable or Revert the tweak to change the policy.';

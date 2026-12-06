@@ -241,6 +241,11 @@ const MOCK_READ_STATES = {
   hags: [{ found: true, value: '0x2', state: 'enabled', detail: 'HwSchMode=0x2' }],
   // Game DVR policy not configured.
   'game-dvr': [{ found: false, value: null, state: 'default', detail: 'not present' }],
+  // TDR delay: both values absent - Windows uses its 2 s / 5 s defaults.
+  'tdr-delay': [
+    { found: false, value: null, state: 'default', detail: 'not present' },
+    { found: false, value: null, state: 'default', detail: 'not present' },
+  ],
   // One app flagged for fullscreen-optimizations-off (enumerate read).
   'fullscreen-optimizations': [{
     found: true,
@@ -256,12 +261,22 @@ const MOCK_READ_STATES = {
  * fixture states (one per vocabulary entry). The returned `applyStep`
  * applies ONE command step (the exact shape the M3-B descriptors use):
  * add -> the matching read becomes present with the step's data; delete ->
- * the matching read becomes absent. A step that matches no read is a no-op
- * (the catalog only writes what it reads - but it must not throw).
+ * the matching read becomes absent; snapshot -> the value's CURRENT data is
+ * recorded once per store key; restore -> the recorded data is written back,
+ * or the value is deleted when it did not exist when the snapshot was taken.
+ * A step that matches no read is a no-op (the catalog only writes what it
+ * reads - but it must not throw).
+ *
+ * The snapshot map is the mock twin of the elevated helper's
+ * `HKLM\SOFTWARE\ArcPower\Tweaks\<entry>` snapshot key: first snapshot
+ * wins, so re-applying never overwrites the pre-tweak values, and a completed
+ * restore clears the recording so it cannot apply twice.
  * @param {RegistryEntry[]} [catalog]
  */
 export function createMockRegistryState(catalog = REGISTRY_CATALOG) {
   const state = new Map();
+  /** store key -> Map(value name -> { captured: true, data: string | null }) */
+  const snapshots = new Map();
   for (const entry of catalog) {
     const readStates = MOCK_READ_STATES[entry.id] ?? entry.reads.map(() => ({ found: false, value: null, state: 'default', detail: 'not present' }));
     state.set(entry.id, entry.reads.map((read, i) => ({
@@ -271,14 +286,48 @@ export function createMockRegistryState(catalog = REGISTRY_CATALOG) {
       values: readStates[i]?.values ?? null,
     })));
   }
+  /** The one read record that owns (path, value) - the write target of a step. */
+  const targetOf = (path, value) => {
+    for (const reads of state.values()) {
+      for (const rec of reads) {
+        if (rec.read.value !== null && rec.read.path === path && rec.read.value === value) return rec;
+      }
+    }
+    return null;
+  };
+  /** DWORD step data is decimal in the catalog; the read side shows reg.exe hex. */
+  const dwordHex = (data) => `0x${(Number.parseInt(String(data), 10) >>> 0).toString(16)}`;
   return {
     applyStep(step) {
+      if (step.kind === 'snapshot') {
+        const store = snapshots.get(step.store) ?? new Map();
+        snapshots.set(step.store, store);
+        // First snapshot wins - a second Enable must not record the 60 s values.
+        if (store.has(step.value)) return;
+        const rec = targetOf(step.path, step.value);
+        store.set(step.value, { captured: true, data: rec?.found ? rec.value : null });
+        return;
+      }
+      if (step.kind === 'restore') {
+        const store = snapshots.get(step.store);
+        const prior = store?.get(step.value);
+        if (!prior) return; // No snapshot recorded - nothing to restore.
+        const rec = targetOf(step.path, step.value);
+        if (!rec) return;
+        rec.found = prior.data !== null;
+        rec.value = prior.data;
+        rec.values = null;
+        // One-shot restore: a later Revert must not overwrite a value the
+        // user changed after this revert.
+        store.delete(step.value);
+        return;
+      }
       for (const reads of state.values()) {
         for (const rec of reads) {
           if (rec.read.value === null || rec.read.path !== step.path || rec.read.value !== step.value) continue;
           if (step.kind === 'add') {
             rec.found = true;
-            rec.value = `0x${String(step.data).toLowerCase()}`;
+            rec.value = dwordHex(step.data);
             rec.values = null;
           } else if (step.kind === 'delete') {
             rec.found = false;
@@ -290,6 +339,20 @@ export function createMockRegistryState(catalog = REGISTRY_CATALOG) {
     },
     readsOf(entryId) {
       return state.get(entryId) ?? [];
+    },
+    /**
+     * Test-only seed: replace one read's current state (e.g. a user's custom
+     * TDR delay) before applying, so the snapshot/restore path is provable.
+     */
+    seedRead(entryId, valueName, next) {
+      const rec = state.get(entryId)?.find((r) => r.read.value === valueName);
+      if (!rec) throw new Error(`unknown mock read ${entryId}/${valueName}`);
+      rec.found = next?.found ?? false;
+      rec.value = next?.value ?? null;
+      rec.values = next?.values ?? null;
+    },
+    snapshotOf(store) {
+      return snapshots.get(store) ?? new Map();
     },
   };
 }

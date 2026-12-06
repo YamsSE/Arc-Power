@@ -33,28 +33,28 @@
   <div id="overlay-root">
     <!-- Independent hook-free provider. This is an original Arc Power
          renderer inspired by grouped performance HUDs; it does not load or
-         redistribute CapFrameX binaries. -->
-    <div id="capframex-root" aria-hidden="true">
-      <div class="capframex-panel">
-        <div class="capframex-gpu-sections" id="capframex-gpu-sections"></div>
-        <div class="capframex-section capframex-cpu-section">
-          <div class="capframex-section-title capframex-cpu-title" id="capframex-cpu-title">CPU</div>
+         redistribute third-party overlay binaries. -->
+    <div id="arcpower-root" aria-hidden="true">
+      <div class="arcpower-panel">
+        <div class="arcpower-gpu-sections" id="arcpower-gpu-sections"></div>
+        <div class="arcpower-section arcpower-cpu-section">
+          <div class="arcpower-section-title arcpower-cpu-title" id="arcpower-cpu-title">CPU</div>
         </div>
-        <div class="capframex-row capframex-memory-row"><span class="capframex-label">RAM</span><span id="capframex-memory"></span></div>
-        <div class="capframex-api-row" id="capframex-api-row"><span class="capframex-label">API</span><span id="capframex-api"></span></div>
-        <div class="capframex-summary" aria-label="Frame rate summary">
-          <div><span class="capframex-summary-label">Average</span><strong id="capframex-avg"></strong></div>
-          <div><span class="capframex-summary-label">1% Low</span><strong id="capframex-low1"></strong></div>
-          <div><span class="capframex-summary-label">0.1% Low</span><strong id="capframex-low01"></strong></div>
-          <div><span class="capframex-summary-label">99%tile</span><strong id="capframex-p99"></strong></div>
-          <div><span class="capframex-summary-label">FPS</span><strong id="capframex-performance"></strong></div>
+        <div class="arcpower-row arcpower-memory-row"><span class="arcpower-label">RAM</span><span id="arcpower-memory"></span></div>
+        <div class="arcpower-api-row" id="arcpower-api-row"><span class="arcpower-label">API</span><span id="arcpower-api"></span></div>
+        <div class="arcpower-summary" aria-label="Frame rate summary">
+          <div><span class="arcpower-summary-label">Average</span><strong id="arcpower-avg"></strong></div>
+          <div><span class="arcpower-summary-label">1% Low</span><strong id="arcpower-low1"></strong></div>
+          <div><span class="arcpower-summary-label">0.1% Low</span><strong id="arcpower-low01"></strong></div>
+          <div><span class="arcpower-summary-label">99%tile</span><strong id="arcpower-p99"></strong></div>
+          <div><span class="arcpower-summary-label">FPS</span><strong id="arcpower-performance"></strong></div>
         </div>
-        <div class="capframex-chart-card" id="capframex-frametime-card">
-          <div class="capframex-chart-heading"><span>Frametime</span><span id="capframex-frametime-value"></span></div>
-          <div class="capframex-chart-plot">
-            <canvas id="capframex-frametime" class="capframex-chart"></canvas>
-            <span class="capframex-axis-label capframex-axis-top" id="capframex-frametime-axis-top">25.0ms</span>
-            <span class="capframex-axis-label capframex-axis-bottom" id="capframex-frametime-axis-bottom">0.0ms</span>
+        <div class="arcpower-chart-card" id="arcpower-frametime-card">
+          <div class="arcpower-chart-heading"><span>Frametime</span><span id="arcpower-frametime-value"></span></div>
+          <div class="arcpower-chart-plot">
+            <canvas id="arcpower-frametime" class="arcpower-chart"></canvas>
+            <span class="arcpower-axis-label arcpower-axis-top" id="arcpower-frametime-axis-top">25.0ms</span>
+            <span class="arcpower-axis-label arcpower-axis-bottom" id="arcpower-frametime-axis-bottom">0.0ms</span>
           </div>
         </div>
       </div>

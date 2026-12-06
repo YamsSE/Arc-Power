@@ -23,6 +23,7 @@
 use super::store_file::reject_reparse_components;
 use serde_json::{json, Map, Value};
 use std::{
+    cmp::Ordering,
     collections::{HashMap, HashSet},
     fs,
     io::Read,
@@ -56,12 +57,20 @@ const PAGE_HTML_CACHE_TTL_MS: f64 = 60.0 * 1000.0;
 const MAX_CHANGELOG_ITEMS: usize = 20;
 const MAX_CHANGELOG_ITEM_LENGTH: usize = 500;
 const MAX_CHANGELOG_LENGTH: usize = 4000;
+/// Newest releases kept by `library`. The cap runs after the merged
+/// catalogue is ordered by numeric version, so it always truncates the oldest
+/// tail no matter which order Intel's pages list the releases in.
 const MAX_CATALOG_RELEASES: usize = 100;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const DOWNLOAD_FILE_NAME: &str = "gfx_win_101.exe";
 
 /// An explicit, stable desktop-Chrome User-Agent for Intel's public pages.
-pub const INTEL_FETCH_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 ArcPower/1.3.0";
+/// The product token follows the crate version so the release recorded in the
+/// binary and the value sent over the network cannot drift apart.
+pub const INTEL_FETCH_USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 ArcPower/",
+    env!("CARGO_PKG_VERSION"),
+);
 
 #[derive(Clone, Copy)]
 pub struct IntelPages {
@@ -268,6 +277,27 @@ fn version_at_start(value: &str) -> Option<String> {
 
 pub fn is_full_driver_version(value: &str) -> bool {
     regex::Regex::new(r"^\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5}$").unwrap().is_match(value)
+}
+
+/// Numeric ordering key for a driver version, matching
+/// `compareDriverVersions` in `src/renderer/pure/intel-driver-updates.ts`:
+/// one to four dot-separated numeric segments, widened to four with zeros and
+/// compared positionally as numbers. `None` means the value is not orderable
+/// (an empty or non-numeric segment, more than four segments, or a segment
+/// above JavaScript's safe-integer range) and is never compared as text.
+fn driver_version_key(value: &str) -> Option<[u64; 4]> {
+    const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+    let trimmed = value.trim();
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 { return None; }
+    let mut key = [0u64; 4];
+    for (index, part) in parts.iter().enumerate() {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) { return None; }
+        let segment: u64 = part.parse().ok()?;
+        if segment > MAX_SAFE_INTEGER { return None; }
+        key[index] = segment;
+    }
+    Some(key)
 }
 
 fn body_version(text: &str) -> Option<String> {
@@ -859,8 +889,13 @@ impl IntelDriverCatalog {
         vec![self.catalog_source(kind, 0), self.catalog_source(kind, 1)]
     }
 
-    /// Dedupes the official page before the historical page and promotes the
-    /// official page's own version, matching the merged `versions` order.
+    /// Dedupes the official page before the historical page, promotes the
+    /// official page's own version, then orders every entry by numeric version
+    /// descending. The ordering is the truncation key: `MAX_CATALOG_RELEASES`
+    /// keeps the newest releases, so a page that lists oldest-first can never
+    /// push a newer release out of the catalogue. Unorderable values keep their
+    /// page order at the tail rather than being dropped, so a spelling the
+    /// comparator cannot read never hides a release.
     fn merged_options(sources: &[CatalogSource]) -> Vec<(String, String)> {
         let mut options: Vec<(String, String)> = Vec::new();
         let mut seen = HashSet::new();
@@ -874,6 +909,12 @@ impl IntelDriverCatalog {
                 if !seen.contains(version) { options.insert(0, (version.to_owned(), sources[0].page_url.clone())); }
             }
         }
+        options.sort_by(|(left, _), (right, _)| match (driver_version_key(left), driver_version_key(right)) {
+            (Some(left), Some(right)) => right.cmp(&left),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        });
         options
     }
 
@@ -1034,6 +1075,11 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn fetch_user_agent_tracks_the_crate_version_instead_of_a_pinned_release() {
+        assert!(INTEL_FETCH_USER_AGENT.ends_with(concat!("ArcPower/", env!("CARGO_PKG_VERSION"))));
+    }
 
     fn page(version: &str, date: &str) -> String {
         format!("<main>Intel Graphics Driver {version}. {date}</main>")
@@ -1271,10 +1317,78 @@ mod tests {
         let pages = HashMap::from([(ARC_OFFICIAL_PAGE_URL.to_owned(), selector(&option_refs, "32.0.101.104"))]);
         let service = IntelDriverCatalog::with_fetcher(fake_fetch(pages, Arc::new(Mutex::new(Vec::new()))), fake_now(Arc::new(Mutex::new(0.0))));
         let catalog = service.library("arc").unwrap();
-        assert_eq!(catalog["versions"].as_array().unwrap().len(), 100);
+        let versions = catalog["versions"].as_array().unwrap();
+        assert_eq!(versions.len(), 100);
         assert_eq!(catalog["partial"], true);
-        assert_eq!(catalog["versions"][0], "32.0.101.0");
-        assert_eq!(catalog["versions"][99], "32.0.101.99");
+        // The cap keeps the newest hundred releases, not the first hundred
+        // rows of whichever Intel page happened to be read first.
+        assert_eq!(versions[0], "32.0.101.104");
+        assert_eq!(versions[99], "32.0.101.5");
+    }
+
+    #[test]
+    fn catalog_orders_newest_first_before_the_cap() {
+        // 120 oldest-first page entries: 60 builds of the older 8xxx series,
+        // then 60 builds of the newer 9xxx series. The page's own latest
+        // version is newer than every option, as on Intel's real page.
+        let mut options = Vec::new();
+        for build in 8861..=8920u32 {
+            let value = format!("/content/www/us/en/download/785597/{}/intel-arc-graphics-windows.html", 200_000 + build);
+            options.push((format!("32.0.101.{build}"), value));
+        }
+        for build in 9100..=9159u32 {
+            let value = format!("/content/www/us/en/download/785597/{}/intel-arc-graphics-windows.html", 200_000 + build);
+            options.push((format!("32.0.101.{build}"), value));
+        }
+        let option_refs: Vec<(&str, &str)> = options.iter().map(|(version, url)| (version.as_str(), url.as_str())).collect();
+        let pages = HashMap::from([(ARC_OFFICIAL_PAGE_URL.to_owned(), selector(&option_refs, "32.0.101.9175"))]);
+        let service = IntelDriverCatalog::with_fetcher(fake_fetch(pages, Arc::new(Mutex::new(Vec::new()))), fake_now(Arc::new(Mutex::new(0.0))));
+        let catalog = service.library("arc").unwrap();
+        let versions: Vec<&str> = catalog["versions"].as_array().unwrap().iter().map(|value| value.as_str().unwrap()).collect();
+
+        let mut expected = vec!["32.0.101.9175".to_owned()];
+        expected.extend((9100..=9159u32).rev().map(|build| format!("32.0.101.{build}")));
+        expected.extend((8882..=8920u32).rev().map(|build| format!("32.0.101.{build}")));
+        assert_eq!(versions, expected);
+        assert_eq!(catalog["partial"], true);
+        assert!(!versions.contains(&"32.0.101.8881"), "the cap drops the oldest releases, not the newest");
+        assert!(!versions.contains(&"32.0.101.8861"));
+    }
+
+    #[test]
+    fn merged_options_orders_mixed_segments_five_digit_builds_and_unorderable_values() {
+        let sources = vec![CatalogSource {
+            page_url: ARC_OFFICIAL_PAGE_URL.to_owned(),
+            options: vec![
+                ("32.0.101".to_owned(), "a".to_owned()),
+                ("32.0.101.9175".to_owned(), "b".to_owned()),
+                ("32.0.101.10175".to_owned(), "c".to_owned()),
+                ("32.0.101.9175-beta".to_owned(), "d".to_owned()),
+                ("9007199254740992.0.0.0".to_owned(), "e".to_owned()),
+                ("32.0.100.9000".to_owned(), "f".to_owned()),
+            ],
+            latest: None,
+            partial: false,
+        }];
+        let versions: Vec<String> = IntelDriverCatalog::merged_options(&sources).into_iter().map(|(version, _)| version).collect();
+        // A three-segment value pads to .0, a five-digit build outranks the
+        // four-digit one, and values the shared comparator cannot order (a
+        // suffix, or a segment past JavaScript's safe-integer range) sort last
+        // in page order instead of disappearing.
+        assert_eq!(versions, [
+            "32.0.101.10175", "32.0.101.9175", "32.0.101", "32.0.100.9000",
+            "32.0.101.9175-beta", "9007199254740992.0.0.0",
+        ]);
+
+        // The synthetic latest entry is kept but no longer trusted to be first.
+        let page_latest = vec![CatalogSource {
+            page_url: ARC_OFFICIAL_PAGE_URL.to_owned(),
+            options: vec![("32.0.101.9175".to_owned(), "x".to_owned())],
+            latest: Some(json!({"version": "32.0.101.5000"})),
+            partial: false,
+        }];
+        let versions: Vec<String> = IntelDriverCatalog::merged_options(&page_latest).into_iter().map(|(version, _)| version).collect();
+        assert_eq!(versions, ["32.0.101.9175", "32.0.101.5000"]);
     }
 
     #[test]

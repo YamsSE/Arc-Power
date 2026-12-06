@@ -63,12 +63,56 @@ pub struct TelemetryItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exact_integer: Option<String>,
 }
+/// How a telemetry field read ended. "unsupported" means the driver marked
+/// the item absent for this adapter; "read-failed" means the structure or the
+/// value could not be read safely. The two are deliberately distinct so a
+/// silent null cannot hide behind a supported-looking device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VramTempStatus { Available, #[default] Unsupported, ReadFailed }
+impl VramTempStatus {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Available => "available", Self::Unsupported => "unsupported", Self::ReadFailed => "read-failed" }
+    }
+}
+
+/// The VRAM-temperature read, including the evidence needed to explain a null:
+/// which entry point answered, the structure size/version and the raw item.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VramTempReading {
+    pub value: Option<f64>,
+    pub status: VramTempStatus,
+    pub api: &'static str,
+    pub struct_size: u32,
+    pub struct_version: u8,
+    pub raw_supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")] pub raw_type: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub raw_value: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub detail: Option<String>,
+}
+impl VramTempReading {
+    pub fn available(value: f64, api: &'static str, struct_size: u32, struct_version: u8) -> Self {
+        Self { value: Some(value), status: VramTempStatus::Available, api, struct_size, struct_version,
+            raw_supported: true, raw_type: Some(9), raw_value: Some(value), detail: None }
+    }
+    pub fn unsupported(api: &'static str, struct_size: u32, struct_version: u8, detail: impl Into<String>) -> Self {
+        Self { status: VramTempStatus::Unsupported, api, struct_size, struct_version,
+            detail: Some(detail.into()), ..Self::default() }
+    }
+    pub fn read_failed(api: &'static str, struct_size: u32, struct_version: u8, detail: impl Into<String>) -> Self {
+        Self { status: VramTempStatus::ReadFailed, api, struct_size, struct_version,
+            detail: Some(detail.into()), ..Self::default() }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RawTelemetry {
     pub adapter_index: usize, pub api: &'static str,
     pub items: BTreeMap<String, TelemetryItem>, pub fan_rpm: Vec<TelemetryItem>,
     pub throttle: BTreeMap<String, bool>,
+    pub vram_temp: VramTempReading,
 }
 
 enum Request {
@@ -243,7 +287,10 @@ impl Session {
             let mut data: ctl_power_telemetry_v2_t = unsafe { std::mem::zeroed() };
             data.Size = std::mem::size_of::<ctl_power_telemetry_v2_t>() as u32; data.Version = 1;
             let status = unsafe { function(handle, &mut data) };
-            if status == SUCCESS { return Ok(telemetry_snapshot!(index, "ctlPowerTelemetryGetV2", data)); }
+            if status == SUCCESS {
+                let vram_temp = vram_temp_v2(&data);
+                return Ok(telemetry_snapshot!(index, "ctlPowerTelemetryGetV2", data, vram_temp));
+            }
             if !v2_compatibility_error(status) || self.functions.telemetry_v1.is_none() {
                 return Err(RuntimeError::native("ctlPowerTelemetryGetV2", status));
             }
@@ -253,7 +300,8 @@ impl Session {
         data.Size = std::mem::size_of::<ctl_power_telemetry_t>() as u32; data.Version = 1;
         let status = unsafe { function(handle, &mut data) };
         if status != SUCCESS { return Err(RuntimeError::native("ctlPowerTelemetryGet", status)); }
-        Ok(telemetry_snapshot!(index, "ctlPowerTelemetryGet", data))
+        let vram_temp = vram_temp_v1(&data);
+        Ok(telemetry_snapshot!(index, "ctlPowerTelemetryGet", data, vram_temp))
     }
     fn close(&mut self) -> Result<(), RuntimeError> {
         if self.api.is_null() { return Ok(()); }
@@ -299,10 +347,72 @@ fn decode_item(item: ctl_oc_telemetry_item_t) -> Option<TelemetryItem> {
     Some(TelemetryItem { units: item.units, data_type: item.r#type, value, exact_integer })
 }
 
+/// Size of one `ctl_oc_telemetry_item_t` in the verified ABI (24 bytes: a
+/// one-byte support flag, padding, units/type and the eight-byte value union).
+const TELEMETRY_ITEM_SIZE: usize = 24;
+
+/// Decode `vramCurrentTemperature` from the raw telemetry bytes without trusting
+/// the driver's structure header. A short buffer is a read failure, not a
+/// panic; an unsupported item is explicitly "unsupported".
+pub fn decode_vram_temperature_bytes(bytes: &[u8], offset: usize, api: &'static str,
+    struct_size: u32, struct_version: u8) -> VramTempReading {
+    let Some(item) = bytes.get(offset..offset.saturating_add(TELEMETRY_ITEM_SIZE)) else {
+        return VramTempReading::read_failed(api, struct_size, struct_version, format!(
+            "telemetry structure is short: {} bytes available, {} required for the VRAM item at offset {}",
+            bytes.len(), offset.saturating_add(TELEMETRY_ITEM_SIZE), offset));
+    };
+    let raw_supported = item[0] != 0;
+    let raw_type = i32::from_ne_bytes(item[8..12].try_into().unwrap_or([0; 4]));
+    let raw_bits = u64::from_ne_bytes(item[16..24].try_into().unwrap_or([0; 8]));
+    let raw_value = f64::from_bits(raw_bits);
+    if !raw_supported {
+        return VramTempReading { value: None, status: VramTempStatus::Unsupported, api, struct_size,
+            struct_version, raw_supported, raw_type: Some(raw_type), raw_value: Some(raw_value),
+            detail: Some(format!("the driver marked vramCurrentTemperature unsupported (type={raw_type}, raw={raw_value})")) };
+    }
+    let value = match raw_type {
+        // CTL_UNITS data types 8 (float) and 9 (double) are the temperature
+        // shapes the driver uses; integer variants are accepted defensively.
+        0 => Some(raw_bits as i8 as f64), 1 => Some(raw_bits as u8 as f64),
+        2 => Some(raw_bits as i16 as f64), 3 => Some(raw_bits as u16 as f64),
+        4 => Some(raw_bits as u32 as i32 as f64), 5 => Some(raw_bits as u32 as f64),
+        6 => Some(raw_bits as i64 as f64), 7 => Some(raw_bits as f64),
+        8 => Some(f32::from_bits(raw_bits as u32) as f64), 9 => Some(raw_value),
+        _ => None,
+    };
+    let Some(value) = value.filter(|value| value.is_finite()) else {
+        return VramTempReading { value: None, status: VramTempStatus::ReadFailed, api, struct_size,
+            struct_version, raw_supported, raw_type: Some(raw_type), raw_value: Some(raw_value),
+            detail: Some(format!("vramCurrentTemperature is not a finite number (type={raw_type}, raw={raw_value})")) };
+    };
+    // A garbage union can still be finite. Reject values outside the physical
+    // range so a mis-sized struct cannot surface as a plausible temperature.
+    if !(-40.0..=150.0).contains(&value) {
+        return VramTempReading { value: None, status: VramTempStatus::ReadFailed, api, struct_size,
+            struct_version, raw_supported, raw_type: Some(raw_type), raw_value: Some(raw_value),
+            detail: Some(format!("vramCurrentTemperature is outside the physical range (type={raw_type}, raw={value})")) };
+    }
+    VramTempReading { value: Some(value), status: VramTempStatus::Available, api, struct_size,
+        struct_version, raw_supported, raw_type: Some(raw_type), raw_value: Some(raw_value), detail: None }
+}
+
+fn vram_temp_v2(data: &ctl_power_telemetry_v2_t) -> VramTempReading {
+    let bytes = unsafe { std::slice::from_raw_parts((data as *const ctl_power_telemetry_v2_t).cast::<u8>(),
+        std::mem::size_of::<ctl_power_telemetry_v2_t>()) };
+    decode_vram_temperature_bytes(bytes, std::mem::offset_of!(ctl_power_telemetry_v2_t, vramCurrentTemperature),
+        "ctlPowerTelemetryGetV2", data.Size, data.Version)
+}
+fn vram_temp_v1(data: &ctl_power_telemetry_t) -> VramTempReading {
+    let bytes = unsafe { std::slice::from_raw_parts((data as *const ctl_power_telemetry_t).cast::<u8>(),
+        std::mem::size_of::<ctl_power_telemetry_t>()) };
+    decode_vram_temperature_bytes(bytes, std::mem::offset_of!(ctl_power_telemetry_t, vramCurrentTemperature),
+        "ctlPowerTelemetryGet", data.Size, data.Version)
+}
+
 // Both ABI versions expose these common items. V1-only VRAM throttle bits are
 // deliberately excluded; this snapshot never pretends they exist in V2.
 macro_rules! telemetry_snapshot {
-    ($index:expr, $api:expr, $data:expr) => {{
+    ($index:expr, $api:expr, $data:expr, $vram_temp:expr) => {{
         let data = $data;
         let mut items = BTreeMap::new();
         insert_telemetry_items!(items, data, timeStamp, gpuEnergyCounter, gpuVoltage, gpuCurrentClockFrequency, gpuCurrentTemperature,
@@ -317,7 +427,8 @@ macro_rules! telemetry_snapshot {
             ("util".into(), data.gpuUtilizationLimited != 0),
         ]);
         RawTelemetry { adapter_index: $index, api: $api, items,
-            fan_rpm: data.fanSpeed.into_iter().filter_map(decode_item).collect(), throttle }
+            fan_rpm: data.fanSpeed.into_iter().filter_map(decode_item).collect(), throttle,
+            vram_temp: $vram_temp }
     }};
 }
 use telemetry_snapshot;
@@ -458,11 +569,65 @@ mod tests {
         let mut v1: ctl_power_telemetry_t = unsafe { std::mem::zeroed() };
         v1.gpuCurrentTemperature = item(9, 55_f64.to_bits());
         v1.gpuPowerLimited = 1;
-        let one = telemetry_snapshot!(0, "v1", v1);
+        let one = telemetry_snapshot!(0, "v1", v1, VramTempReading::default());
         assert_eq!(one.items.len(), 1); assert_eq!(one.items["gpuCurrentTemperature"].value, Some(55.0));
         assert_eq!(one.throttle["power"], true);
         let v2: ctl_power_telemetry_v2_t = unsafe { std::mem::zeroed() };
-        assert!(telemetry_snapshot!(0, "v2", v2).items.is_empty());
+        assert!(telemetry_snapshot!(0, "v2", v2, VramTempReading::default()).items.is_empty());
+    }
+
+    fn item_bytes(kind: i32, value: f64, supported: bool) -> [u8; TELEMETRY_ITEM_SIZE] {
+        let mut bytes = [0u8; TELEMETRY_ITEM_SIZE];
+        bytes[0] = supported as u8;
+        bytes[8..12].copy_from_slice(&kind.to_ne_bytes());
+        bytes[16..24].copy_from_slice(&value.to_bits().to_ne_bytes());
+        bytes
+    }
+
+    #[test]
+    fn captured_vram_temperature_struct_surfaces_and_classifies_the_null_cases() {
+        let offset = std::mem::offset_of!(ctl_power_telemetry_v2_t, vramCurrentTemperature);
+        let mut bytes = vec![0u8; std::mem::size_of::<ctl_power_telemetry_v2_t>()];
+        bytes[offset..offset + TELEMETRY_ITEM_SIZE].copy_from_slice(&item_bytes(9, 57.0, true));
+        let reading = decode_vram_temperature_bytes(&bytes, offset, "ctlPowerTelemetryGetV2", 1016, 1);
+        assert_eq!(reading.status, VramTempStatus::Available);
+        assert_eq!(reading.value, Some(57.0));
+        assert_eq!(reading.struct_version, 1);
+        assert_eq!(reading.struct_size, 1016);
+        assert_eq!(reading.raw_value, Some(57.0));
+
+        // The driver's own "unsupported" marker is not a read failure.
+        let mut unsupported = bytes.clone();
+        unsupported[offset..offset + TELEMETRY_ITEM_SIZE].copy_from_slice(&item_bytes(9, 0.0, false));
+        let reading = decode_vram_temperature_bytes(&unsupported, offset, "ctlPowerTelemetryGetV2", 1016, 1);
+        assert_eq!(reading.status, VramTempStatus::Unsupported);
+        assert_eq!(reading.value, None);
+        assert!(reading.detail.as_deref().unwrap_or_default().contains("unsupported"));
+
+        // A short/malformed structure is a read failure, never a panic.
+        let short = vec![0u8; offset + 8];
+        let reading = decode_vram_temperature_bytes(&short, offset, "ctlPowerTelemetryGetV2", 1016, 1);
+        assert_eq!(reading.status, VramTempStatus::ReadFailed);
+        assert_eq!(reading.value, None);
+        assert!(reading.detail.as_deref().unwrap_or_default().contains("short"));
+
+        // A finite but impossible union is malformed, not a plausible reading.
+        let mut impossible = bytes.clone();
+        impossible[offset..offset + TELEMETRY_ITEM_SIZE].copy_from_slice(&item_bytes(9, 9_000.0, true));
+        let reading = decode_vram_temperature_bytes(&impossible, offset, "ctlPowerTelemetryGetV2", 1016, 1);
+        assert_eq!(reading.status, VramTempStatus::ReadFailed);
+        assert_eq!(reading.value, None);
+    }
+
+    #[test]
+    fn a_supported_vram_item_reaches_the_snapshot() {
+        let mut v2: ctl_power_telemetry_v2_t = unsafe { std::mem::zeroed() };
+        v2.vramCurrentTemperature = item(9, 58.5_f64.to_bits());
+        let reading = vram_temp_v2(&v2);
+        assert_eq!(reading.value, Some(58.5));
+        let snapshot = telemetry_snapshot!(0, "v2", v2, reading);
+        assert_eq!(snapshot.items["vramCurrentTemperature"].value, Some(58.5));
+        assert_eq!(snapshot.vram_temp.value, Some(58.5));
     }
     #[test]
     fn fallback_cleans_partial_init_and_preserves_zero_uid() {

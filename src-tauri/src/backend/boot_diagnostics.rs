@@ -1,0 +1,402 @@
+//! Best-effort, privacy-filtered record of the native boot coordinator.
+//! No profile, path, device identity, free-form message or settings value is stored.
+use super::{host_apply::BootApplyReport, store_file};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{fs::{self, File, OpenOptions}, io::Write, path::{Path, PathBuf}};
+
+pub const FILE_NAME: &str = "BootApplyDiagnostics.json";
+const MAX_BYTES: usize = 65536;
+const MAX_EVENTS: usize = 24;
+const MAX_CONTROLS: usize = 16;
+const MAX_SUMMARIES: usize = 128;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ControlSummary {
+    entry_index: usize,
+    control: &'static str,
+    at_ms: u64,
+    ok: Option<bool>,
+    error_code: Option<&'static str>,
+    stage: Option<&'static str>,
+    state_may_have_changed: Option<bool>,
+}
+
+// Keep this in sync with gpu_apply, VF, Sysman and preflight producers. Only
+// fixed literals are emitted; arbitrary driver/user strings never cross here.
+fn known_code(code: &str) -> Option<&'static str> {
+    match code {
+        "waiver-not-set" => Some("waiver-not-set"), "locked-mode" => Some("locked-mode"),
+        "reset-required" => Some("reset-required"), "unavailable-symbol" => Some("unavailable-symbol"),
+        "readback-unstable" => Some("readback-unstable"), "permission-denied" => Some("permission-denied"),
+        "driver-adjustment-out-of-range" => Some("driver-adjustment-out-of-range"),
+        "refusal-cache-unavailable" => Some("refusal-cache-unavailable"),
+        "cleanup-pending" => Some("cleanup-pending"), "stale-state" => Some("stale-state"),
+        "readback-unavailable" => Some("readback-unavailable"),
+        "io-failed" => Some("io-failed"), "unsupported" => Some("unsupported"),
+        "out-of-range" => Some("out-of-range"), "waiver-required" => Some("waiver-required"),
+        "stale-target" => Some("stale-target"), "not-available" => Some("not-available"),
+        "invalid-argument" => Some("invalid-argument"), "unknown" => Some("unknown"),
+        "access-denied" => Some("access-denied"), "driver-error" => Some("driver-error"),
+        "timeout" => Some("timeout"), "readback-unverified" => Some("readback-unverified"),
+        "dependency-failed" => Some("dependency-failed"),
+        "driver-invalid-readback" => Some("driver-invalid-readback"), "driver-noop" => Some("driver-noop"),
+        _ => (0..=0x32).map(|n| super::sysman_voltage::describe_ze_result(0x7800_0000 + n))
+            .chain([super::sysman_voltage::describe_ze_result(0x7000_0001),
+                super::sysman_voltage::describe_ze_result(0x7001_0001),
+                super::sysman_voltage::describe_ze_result(0x7fff_fffe)])
+            .find(|known| *known == code),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Snapshot {
+    schema_version: u8,
+    app_version: &'static str,
+    build_kind: &'static str,
+    started_at_ms: u64,
+    status: String,
+    registration: &'static str,
+    events_dropped: usize,
+    events: Vec<Value>,
+    control_summaries: Vec<ControlSummary>,
+    control_summaries_truncated: usize,
+}
+
+impl Snapshot {
+    fn new(build: &str, now: u64) -> Self {
+        let mut snapshot = Self {
+            schema_version: 2, app_version: env!("CARGO_PKG_VERSION"),
+            build_kind: match build { "portable" => "portable", "installed" => "installed", "dev" => "dev", _ => "unknown" },
+            started_at_ms: now, status: "starting".into(), registration: "not-observed",
+            events_dropped: 0, events: Vec::new(), control_summaries: Vec::new(), control_summaries_truncated: 0,
+        };
+        snapshot.phase("startup-entered", now);
+        snapshot
+    }
+    fn push(&mut self, event: Value) {
+        // Preserve the initial startup witness and the most recent observations.
+        if self.events.len() == MAX_EVENTS { self.events.remove(1); self.events_dropped += 1; }
+        self.events.push(event);
+    }
+    fn phase(&mut self, phase: &str, at: u64) {
+        let phase = match phase {
+            "startup-entered" | "broker-ready" | "intent-enabled" | "intent-disabled" |
+            "active-targets-found" | "targets-ready" | "targets-unavailable" |
+            "target-blocked" | "preflight-started" => phase,
+            _ => return,
+        };
+        self.push(json!({"phase":phase,"atMs":at}));
+    }
+    fn report(&mut self, report: &BootApplyReport, at: u64) {
+        self.status = serde_json::to_value(report.status).ok().and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "unknown".into());
+        let entries: Vec<Value> = report.entries.iter().take(MAX_CONTROLS).map(|entry| {
+            json!({"status":entry.status, "targetResolved":entry.target_key.is_some()})
+        }).collect();
+        self.push(json!({"phase":"report","atMs":at,"status":self.status,
+            "entryCount":report.entries.len(),"entries":entries}));
+    }
+    fn controls(&mut self, index: usize, controls: &Value, at: u64) {
+        let Some(map) = controls.as_object() else { return; };
+        for (name, item) in map {
+            let name = match name.as_str() {
+                name @ ("powerLimitW" | "tempLimitC" | "gpuFreqOffsetMhz" | "gpuVoltOffsetV" |
+                "vramFreqOffsetGts" | "fanMode" | "fanCurve" | "fixedFanPct" |
+                "gpuLock" | "vfCurve" | "gpuVoltageOffsetV" | "gpuFrequencyOffsetMHz") => match name {
+                    "powerLimitW" => "powerLimitW", "tempLimitC" => "tempLimitC",
+                    "gpuFreqOffsetMhz" => "gpuFreqOffsetMhz", "gpuVoltOffsetV" => "gpuVoltOffsetV",
+                    "vramFreqOffsetGts" => "vramFreqOffsetGts", "fanMode" => "fanMode",
+                    "fanCurve" => "fanCurve", "fixedFanPct" => "fixedFanPct", "gpuLock" => "gpuLock",
+                    "vfCurve" => "vfCurve", "gpuVoltageOffsetV" => "gpuVoltageOffsetV",
+                    _ => "gpuFrequencyOffsetMHz",
+                },
+                _ => continue,
+            };
+            let code = item.get("errorCode").and_then(Value::as_str).and_then(known_code);
+            let stage = match item.get("stage").and_then(Value::as_str) {
+                Some("preflight") => Some("preflight"), Some("read") => Some("read"),
+                Some("write") => Some("write"), Some("apply") => Some("apply"),
+                Some("verify") => Some("verify"), Some("readback") => Some("readback"),
+                Some("rollback") => Some("rollback"),
+                _ => None,
+            };
+            let summary = ControlSummary { entry_index: index, control: name, at_ms: at,
+                ok: item.get("ok").and_then(Value::as_bool), error_code: code, stage,
+                state_may_have_changed: item.get("stateMayHaveChanged").and_then(Value::as_bool) };
+            if let Some(existing) = self.control_summaries.iter_mut().find(|s| s.entry_index == index && s.control == name) {
+                *existing = summary;
+            } else if self.control_summaries.len() < MAX_SUMMARIES {
+                self.control_summaries.push(summary);
+            } else {
+                self.control_summaries_truncated = self.control_summaries_truncated.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// Exclusive sidecar handle prevents two cooperating host processes from
+/// replacing one another's report. Failure disables diagnostics, not apply.
+pub struct Diagnostic { root: PathBuf, _lock: File, snapshot: Snapshot }
+
+#[derive(Debug)]
+pub enum WorkerEvent {
+    Phase(&'static str, u64),
+    Controls(usize, Value, u64),
+    Result(usize, Value, u64),
+    Report(BootApplyReport, u64),
+}
+
+/// Drains accepted events in FIFO order until all senders are dropped.
+pub fn deliver_events(receiver: std::sync::mpsc::Receiver<WorkerEvent>, mut deliver: impl FnMut(WorkerEvent)) {
+    for event in receiver { deliver(event); }
+}
+
+impl Diagnostic {
+    pub fn start(root: &Path, build: &str, now: u64) -> Result<Self, String> {
+        store_file::reject_reparse_components(root)?;
+        fs::create_dir_all(root).map_err(|_| "diagnostic directory unavailable")?;
+        let lock_path = root.join(".BootApplyDiagnostics.lock");
+        store_file::reject_reparse_components(&lock_path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(windows)]
+        { use std::os::windows::fs::OpenOptionsExt; options.share_mode(0); }
+        let lock = options.open(lock_path).map_err(|_| "diagnostic already in use or unavailable")?;
+        let writer = Self { root: root.to_owned(), _lock: lock, snapshot: Snapshot::new(build, now) };
+        writer.persist()?;
+        Ok(writer)
+    }
+    fn persist(&self) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(&self.snapshot).map_err(|_| "diagnostic serialization failed")?;
+        if bytes.len() > MAX_BYTES { return Err("diagnostic exceeds size limit".into()); }
+        let destination = self.root.join(FILE_NAME);
+        store_file::reject_reparse_components(&self.root)?;
+        store_file::reject_reparse_components(&destination)?;
+        let temp = self.root.join(format!(".boot-diagnostic-{:032x}.tmp", rand::random::<u128>()));
+        let result = (|| {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|_| "diagnostic temporary file unavailable")?;
+            file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|_| "diagnostic write failed")?;
+            drop(file);
+            store_file::reject_reparse_components(&destination)?;
+            store_file::atomic_replace(&temp, &destination)
+        })();
+        if result.is_err() { let _ = fs::remove_file(&temp); }
+        result
+    }
+    pub fn phase(&mut self, phase: &str, now: u64) { self.snapshot.phase(phase, now); let _ = self.persist(); }
+    pub fn report(&mut self, report: &BootApplyReport, now: u64) { self.snapshot.report(report, now); let _ = self.persist(); }
+    pub fn controls(&mut self, index: usize, controls: &Value, now: u64) { self.snapshot.controls(index, controls, now); let _ = self.persist(); }
+    pub fn result(&mut self, index: usize, result: &Value, now: u64) {
+        self.snapshot.push(json!({"phase":"execution-result","atMs":now,"entryIndex":index,
+            "ok":result.get("ok").and_then(Value::as_bool),
+            "stateMayHaveChanged":result.get("stateMayHaveChanged").and_then(Value::as_bool)}));
+        if let Some(controls) = result.get("perControl") { self.snapshot.controls(index, controls, now); }
+        let _ = self.persist();
+    }
+    pub fn deliver(&mut self, event: WorkerEvent) {
+        match event {
+            WorkerEvent::Phase(phase, at) => self.phase(phase, at),
+            WorkerEvent::Controls(index, controls, at) => self.controls(index, &controls, at),
+            WorkerEvent::Result(index, result, at) => self.result(index, &result, at),
+            WorkerEvent::Report(report, at) => self.report(&report, at),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn fixed_igcl_and_sysman_result_vocabulary_is_preserved_without_free_text() {
+        for raw in [0x4400_0008, 0x4400_0002, 0x4400_0006, 0x4400_0007,
+            0x4000_000a, 0x4000_0006, 0x4000_000b] {
+            let code = super::super::gpu_apply::igcl_error_code(raw).unwrap();
+            assert_eq!(known_code(code), Some(code));
+        }
+        for raw in (0x7800_0001..=0x7800_0032).chain([0x7000_0001, 0x7001_0001, 0x7fff_fffe]) {
+            let code = super::super::sysman_voltage::describe_ze_result(raw);
+            assert_eq!(known_code(code), Some(code));
+        }
+        for code in ["unavailable-symbol", "driver-adjustment-out-of-range", "driver-noop",
+            "driver-invalid-readback", "readback-unstable", "readback-unavailable", "readback-unverified",
+            "dependency-failed", "refusal-cache-unavailable", "cleanup-pending", "stale-state"] {
+            assert_eq!(known_code(code), Some(code));
+        }
+        assert_eq!(known_code("ERROR_USER_C:\\Users\\private"), None);
+    }
+
+    #[test]
+    fn producer_codes_and_control_failures_survive_phase_ring_pressure() {
+        let mut diagnostic = Snapshot::new("portable", 1);
+        for (index, code) in ["waiver-not-set", "locked-mode", "reset-required", "unavailable-symbol",
+            "readback-unstable", "permission-denied", "refusal-cache-unavailable",
+            "ERROR_OVERCLOCK_WAIVER_NOT_SET"].iter().enumerate() {
+            diagnostic.controls(index, &json!({"gpuVoltOffsetV":{"ok":false,"errorCode":code}}), 2);
+        }
+        for index in 0..100 { diagnostic.phase("targets-ready", index); }
+        let result = serde_json::to_value(&diagnostic).unwrap();
+        let text = result.to_string();
+        for code in ["waiver-not-set", "locked-mode", "reset-required", "unavailable-symbol",
+            "readback-unstable", "permission-denied", "refusal-cache-unavailable",
+            "ERROR_OVERCLOCK_WAIVER_NOT_SET"] { assert!(text.contains(code), "missing {code}"); }
+        assert_eq!(result["controlSummaries"].as_array().unwrap().len(), 8);
+        diagnostic.controls(1000, &json!({"powerLimitW":{"errorCode":"C:\\Users\\private"}}), 4);
+        let text = serde_json::to_string(&diagnostic).unwrap();
+        assert!(!text.contains("private"));
+        for index in 8..140 {
+            diagnostic.controls(index, &json!({"gpuVoltOffsetV":{"ok":false,"errorCode":"io-failed"}}), 5);
+        }
+        diagnostic.controls(0, &json!({"gpuVoltOffsetV":{"ok":false,"errorCode":"locked-mode"}}), 6);
+        let result = serde_json::to_value(&diagnostic).unwrap();
+        assert_eq!(result["controlSummaries"].as_array().unwrap().len(), MAX_SUMMARIES);
+        assert!(result["controlSummariesTruncated"].as_u64().unwrap() > 0);
+        assert_eq!(result["controlSummaries"][0]["errorCode"], "locked-mode");
+        assert!(serde_json::to_vec_pretty(&result).unwrap().len() < MAX_BYTES);
+        let mut report = super::super::host_apply::BootApplyReport::new(
+            super::super::host_apply::BootApplyStatus::Applying, false, "");
+        report.entries = (0..16).map(|_| super::super::host_apply::BootApplyEntryReport {
+            profile_id: "private".into(), status: super::super::host_apply::BootApplyEntryStatus::NotAttempted,
+            category: None, reason: None, target_key: Some("private".into()), refused_controls: None,
+        }).collect();
+        for _ in 0..MAX_EVENTS { diagnostic.report(&report, u64::MAX); }
+        let encoded = serde_json::to_vec_pretty(&diagnostic).unwrap();
+        assert!(encoded.len() < MAX_BYTES);
+        assert!(!String::from_utf8(encoded).unwrap().contains("private"));
+    }
+
+    #[test]
+    fn worker_delivery_drains_shutdown_and_queue_pressure_never_waits() {
+        use super::super::host_apply::{BootApplyReport, BootApplyStatus};
+        use std::sync::mpsc::{sync_channel, TrySendError};
+        for (phase, status) in [
+            ("intent-enabled", BootApplyStatus::Completed),
+            ("intent-disabled", BootApplyStatus::Disabled),
+            ("intent-enabled", BootApplyStatus::NoActiveEntries),
+            ("intent-enabled", BootApplyStatus::Failed),
+            ("intent-enabled", BootApplyStatus::Applying),
+        ] {
+            let (sender, receiver) = sync_channel(2);
+            sender.try_send(WorkerEvent::Phase(phase, 2)).unwrap();
+            sender.try_send(WorkerEvent::Report(BootApplyReport::new(status, false, "private"), 3)).unwrap();
+            assert!(matches!(sender.try_send(WorkerEvent::Phase("targets-ready", 4)), Err(TrySendError::Full(_))));
+            drop(sender);
+            let mut fake = Snapshot::new("portable", 1);
+            deliver_events(receiver, |event| match event {
+                WorkerEvent::Phase(p, at) => fake.phase(p, at),
+                WorkerEvent::Report(report, at) => fake.report(&report, at),
+                _ => panic!("unexpected fixture event"),
+            });
+            assert_eq!(fake.status, serde_json::to_value(status).unwrap().as_str().unwrap());
+            assert_eq!(fake.events[1]["phase"], phase);
+            assert!(!serde_json::to_string(&fake).unwrap().contains("private"));
+        }
+        let (sender, receiver) = sync_channel::<WorkerEvent>(1);
+        drop(receiver);
+        assert!(matches!(sender.try_send(WorkerEvent::Phase("targets-ready", 4)), Err(TrySendError::Disconnected(_))));
+    }
+
+    #[test]
+    fn accepted_worker_events_reach_the_persisted_snapshot() {
+        use super::super::host_apply::{BootApplyReport, BootApplyStatus};
+        use std::sync::mpsc::sync_channel;
+        let root = std::env::temp_dir().join(format!("arc-boot-worker-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir(&root).unwrap();
+        for (phase, status) in [("intent-enabled", BootApplyStatus::Completed),
+            ("intent-disabled", BootApplyStatus::Disabled), ("intent-enabled", BootApplyStatus::NoActiveEntries),
+            ("intent-enabled", BootApplyStatus::Failed), ("intent-enabled", BootApplyStatus::Applying)] {
+            let mut writer = Diagnostic::start(&root, "portable", 1).unwrap();
+            let (sender, receiver) = sync_channel(4);
+            sender.try_send(WorkerEvent::Phase(phase, 2)).unwrap();
+            sender.try_send(WorkerEvent::Controls(0, json!({"gpuVoltOffsetV":{"ok":false,
+                "errorCode":"waiver-not-set","message":"C:\\Users\\secret"}}), 3)).unwrap();
+            sender.try_send(WorkerEvent::Result(0, json!({"ok":false,"stateMayHaveChanged":true,
+                "perControl":{"gpuVoltOffsetV":{"ok":false,"errorCode":"locked-mode",
+                    "stage":"write","stateMayHaveChanged":true}}}), 3)).unwrap();
+            sender.try_send(WorkerEvent::Report(BootApplyReport::new(status, false, "secret"), 4)).unwrap();
+            drop(sender);
+            deliver_events(receiver, |event| writer.deliver(event));
+            let bytes = std::fs::read(root.join(FILE_NAME)).unwrap();
+            let saved: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(saved["status"], serde_json::to_value(status).unwrap());
+            assert_eq!(saved["controlSummaries"][0]["errorCode"], "locked-mode");
+            assert_eq!(saved["controlSummaries"][0]["stateMayHaveChanged"], true);
+            assert!(!String::from_utf8(bytes).unwrap().contains("secret"));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snapshots_capture_phases_outcomes_and_filter_untrusted_values() {
+        let mut diagnostic = Snapshot::new("portable", 10);
+        diagnostic.phase("intent-enabled", 11);
+        diagnostic.phase("targets-ready", 12);
+        diagnostic.controls(0, &json!({
+            "powerLimitW": {"ok":false,"errorCode":"io-failed","stage":"write", "stateMayHaveChanged":true, "message":"C:\\Users\\secret"},
+            "C:\\secret": {"errorCode":"secret"}
+        }), 13);
+        diagnostic.report(&super::super::host_apply::BootApplyReport::new(super::super::host_apply::BootApplyStatus::Partial, false, "private"), 14);
+        let text = serde_json::to_string(&diagnostic).unwrap();
+        assert!(text.contains("targets-ready") && text.contains("io-failed") && text.contains("stateMayHaveChanged"));
+        assert!(!text.contains("secret") && !text.contains("private"));
+        assert_eq!(diagnostic.status, "partial");
+        diagnostic.report(&super::super::host_apply::BootApplyReport::new(super::super::host_apply::BootApplyStatus::Completed, true, ""), 15);
+        assert_eq!(diagnostic.status, "completed");
+        diagnostic.report(&super::super::host_apply::BootApplyReport::new(super::super::host_apply::BootApplyStatus::Failed, false, ""), 16);
+        assert_eq!(diagnostic.status, "failed");
+        for i in 0..1000 { diagnostic.phase("targets-ready", i); }
+        assert!(serde_json::to_vec(&diagnostic).unwrap().len() < MAX_BYTES);
+        for i in 0..100 {
+            diagnostic.controls(i, &json!({
+                "powerLimitW":{"ok":false,"errorCode":"driver-invalid-readback","stage":"rollback","stateMayHaveChanged":true},
+                "tempLimitC":{"ok":false,"errorCode":"driver-invalid-readback","stage":"rollback","stateMayHaveChanged":true},
+                "gpuFreqOffsetMhz":{"ok":false,"errorCode":"driver-invalid-readback","stage":"rollback","stateMayHaveChanged":true},
+                "gpuVoltOffsetV":{"ok":false,"errorCode":"driver-invalid-readback","stage":"rollback","stateMayHaveChanged":true},
+                "vramFreqOffsetGts":{"ok":false,"errorCode":"driver-invalid-readback","stage":"rollback","stateMayHaveChanged":true},
+                "fanMode":{"ok":false,"errorCode":"driver-invalid-readback","stage":"rollback","stateMayHaveChanged":true},
+                "fanCurve":{"ok":false,"errorCode":"driver-invalid-readback","stage":"rollback","stateMayHaveChanged":true},
+                "fixedFanPct":{"ok":false,"errorCode":"driver-invalid-readback","stage":"rollback","stateMayHaveChanged":true},
+                "gpuLock":{"ok":false,"errorCode":"driver-invalid-readback","stage":"rollback","stateMayHaveChanged":true},
+                "vfCurve":{"ok":false,"errorCode":"driver-invalid-readback","stage":"rollback","stateMayHaveChanged":true}
+            }), i as u64);
+        }
+        assert!(serde_json::to_vec_pretty(&diagnostic).unwrap().len() < MAX_BYTES);
+    }
+
+    #[test]
+    fn persistence_is_atomic_best_effort_and_lock_prevents_overwrite() {
+        let root = std::env::temp_dir().join(format!("arc-boot-diagnostic-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir(&root).unwrap();
+        let mut writer = Diagnostic::start(&root, "portable", 1).unwrap();
+        assert!(Diagnostic::start(&root, "portable", 2).is_err());
+        writer.phase("intent-disabled", 3);
+        let snapshot: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join(FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(snapshot["status"], "starting");
+        assert_eq!(snapshot["events"][1]["phase"], "intent-disabled");
+        writer.report(&super::super::host_apply::BootApplyReport::new(super::super::host_apply::BootApplyStatus::Disabled, true, ""), 4);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(root.join(FILE_NAME)).unwrap()).unwrap()["status"], "disabled");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let exclusive = OpenOptions::new().read(true).share_mode(0).open(root.join(FILE_NAME)).unwrap();
+            // A replacement failure must leave the last complete snapshot intact.
+            writer.report(&super::super::host_apply::BootApplyReport::new(super::super::host_apply::BootApplyStatus::Failed, false, ""), 5);
+            drop(exclusive);
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(root.join(FILE_NAME)).unwrap()).unwrap()["status"], "disabled");
+        }
+        drop(writer);
+        let mut interrupted = Diagnostic::start(&root, "portable", 5).unwrap();
+        interrupted.phase("targets-ready", 6);
+        drop(interrupted);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(root.join(FILE_NAME)).unwrap()).unwrap()["status"], "starting");
+        let bad = root.join("not-directory");
+        std::fs::write(&bad, "witness").unwrap();
+        assert!(Diagnostic::start(&bad, "portable", 1).is_err());
+        assert_eq!(std::fs::read(&bad).unwrap(), b"witness");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

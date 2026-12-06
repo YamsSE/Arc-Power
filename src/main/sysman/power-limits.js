@@ -47,6 +47,11 @@ const resultFailure = (res) => ({
   errorCode: describeZeResult(res).split(' ')[0],
   message: describeZeResult(res),
 });
+const voltageStateUncertain = (result) => ({
+  ...result,
+  stateMayHaveChanged: true,
+  message: `${result.message} Driver state may have changed; refresh before another apply.`,
+});
 
 /**
  * The real sysman power-limits adapter. Lazily resolves ze_loader.dll + the
@@ -493,6 +498,7 @@ export function createSysmanPowerLimits({ findLoader = findZeLoaderDll, load = l
       const required = ['zesFrequencyOcSetMode', 'zesFrequencyOcSetFrequencyTarget', 'zesFrequencyOcSetVoltageTarget'];
       const missing = required.filter((name) => typeof r.lib[name] !== 'function');
       if (missing.length > 0) return { ok: false, errorCode: 'unsupported', message: `the Sysman voltage offset setter is missing exports: ${missing.join(', ')}` };
+      let setterAttempted = false;
       try {
         const current = readVoltage(r, device);
         if (current?.ok === false) return current;
@@ -521,18 +527,20 @@ export function createSysmanPowerLimits({ findLoader = findZeLoaderDll, load = l
         // optional Sysman call is therefore informational and never masks a
         // working IGCL waiver.
         if (typeof r.lib.zesDeviceSetOverclockWaiver === 'function') {
+          setterAttempted = true;
           const waiver = r.lib.zesDeviceSetOverclockWaiver(device.zesHandle);
           if (!zeOk(waiver)) log(`Sysman overclock-waiver replay returned ${describeZeResult(waiver)}; continuing with the IGCL waiver state`);
         }
+        setterAttempted = true;
         let res = r.lib.zesFrequencyOcSetMode(device.freqHandle, 2);
         if (!zeOk(res)) {
           log(`Sysman voltage write: zesFrequencyOcSetMode(2) returned ${describeZeResult(res)}`);
-          return resultFailure(res);
+          return voltageStateUncertain({ ...resultFailure(res), message: `zesFrequencyOcSetMode failed: ${describeZeResult(res)}` });
         }
         res = r.lib.zesFrequencyOcSetFrequencyTarget(device.freqHandle, frequencyTargetMhz);
         if (!zeOk(res)) {
           log(`Sysman voltage write: zesFrequencyOcSetFrequencyTarget(${frequencyTargetMhz}) returned ${describeZeResult(res)}`);
-          return resultFailure(res);
+          return voltageStateUncertain({ ...resultFailure(res), message: `zesFrequencyOcSetFrequencyTarget failed: ${describeZeResult(res)}` });
         }
         res = r.lib.zesFrequencyOcSetVoltageTarget(
           device.freqHandle,
@@ -541,7 +549,7 @@ export function createSysmanPowerLimits({ findLoader = findZeLoaderDll, load = l
         );
         if (!zeOk(res)) {
           log(`Sysman voltage write: zesFrequencyOcSetVoltageTarget(${voltageToNative(targetV, scale)}, ${voltageToNative(clampedOffsetV, scale)}) returned ${describeZeResult(res)}`);
-          return resultFailure(res);
+          return voltageStateUncertain({ ...resultFailure(res), message: `zesFrequencyOcSetVoltageTarget failed: ${describeZeResult(res)}` });
         }
         const after = readVoltage(r, device);
         const offsetMatches = after?.ok === true && finite(after.offsetV)
@@ -562,18 +570,19 @@ export function createSysmanPowerLimits({ findLoader = findZeLoaderDll, load = l
           && (after.frequencyTargetMhz === undefined
             || (finite(after.frequencyTargetMhz) && after.frequencyTargetMhz > 0));
         if (!offsetMatches || !targetReadBackValid || !frequencyReadBackValid) {
-          return {
+          return voltageStateUncertain({
             ok: false,
             errorCode: 'io-failed',
             message: 'the Sysman voltage offset write did not persist (target, offset, or frequency read-back was invalid)',
             ...(after?.targetV !== undefined ? { targetV: after.targetV } : {}),
             ...(after?.offsetV !== undefined ? { offsetV: after.offsetV } : {}),
             ...(after?.frequencyTargetMhz !== undefined ? { frequencyTargetMhz: after.frequencyTargetMhz } : {}),
-          };
+          });
         }
         return { ok: true, targetV: after.targetV, offsetV: after.offsetV, ...(after.frequencyTargetMhz !== undefined ? { frequencyTargetMhz: after.frequencyTargetMhz } : {}) };
       } catch (err) {
-        return { ok: false, errorCode: 'io-failed', message: err instanceof Error ? err.message : String(err) };
+        const result = { ok: false, errorCode: 'io-failed', message: err instanceof Error ? err.message : String(err) };
+        return setterAttempted ? voltageStateUncertain(result) : result;
       }
     },
   };

@@ -127,6 +127,12 @@ export function resolvePortableUpdateTarget({ portableWrapperPath = null, downlo
   return validatePortableTargetPath(portableWrapperPath, downloadedPath);
 }
 
+/**
+ * Electron dev/mock installed handoff. Packaged Tauri builds do not use this:
+ * the native updater reads the registered InstallLocation and drives the NSIS
+ * setup with `/S /D=<folder>` through `--apply-update`. This helper remains
+ * only for the Electron differential harness.
+ */
 export function installedUpdateArguments({ parentPid, installDir } = {}) {
   if (!Number.isInteger(parentPid) || parentPid < 1) throw new TypeError('parent PID must be a positive integer');
   if (typeof installDir !== 'string' || !isAbsolute(installDir)) throw new TypeError('install directory must be absolute');

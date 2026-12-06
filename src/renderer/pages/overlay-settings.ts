@@ -34,6 +34,7 @@ import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
 import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
 import { showRecordingHotkeyDialog } from '../components/recording-hotkey-dialog.ts';
+import { createOverlayLayoutsCard } from '../components/overlay-layouts-card.ts';
 import {
   OVERLAY_POSITIONS,
   OVERLAY_POSITION_LABELS,
@@ -47,6 +48,7 @@ import {
   isValidOverlayPosition,
   isValidOverlayColor,
   isValidOverlayRenderer,
+  normalizeOverlayRenderer,
   clampOverlayScale,
   clampOverlayPollMs,
   clampOverlayBgOpacity,
@@ -69,12 +71,31 @@ import type { OverlayPosition, OverlayRenderer, OverlayState, AdvancedOverlaySta
 // ui-verify pins the title text).
 // M25: the "Overlay Settings" heading + subtitle are REMOVED - the
 // Monitoring page's own title + subtitle now serve as the description.
-export function renderOverlaySettings(container: HTMLElement, ctx: PageContext): void {
+let overlayHeroStatusHost: HTMLElement | null = null;
+// The pill host is one shared slot for the whole session. mount() resolves its
+// state asynchronously, so a stale in-flight mount must not write into a newer
+// host (or into a slot cleared by a view switch): every mount and every clear
+// bumps this generation, and only the current generation writes the pill.
+let overlayHeroStatusGeneration = 0;
+
+/** Clear the Monitoring hero's Overlay status slot (view switch / leave). */
+export function clearOverlayHeroStatus(): void {
+  overlayHeroStatusGeneration += 1;
+  overlayHeroStatusHost?.replaceChildren();
+  overlayHeroStatusHost = null;
+}
+
+export function renderOverlaySettings(container: HTMLElement, ctx: PageContext, heroStatusHost?: HTMLElement): void {
+  // The Monitoring page owns the single Overlay page hero; this sub-view
+  // only contributes the live HUD status pill to its side slot.
+  const generation = ++overlayHeroStatusGeneration;
+  overlayHeroStatusHost = heroStatusHost ?? null;
+  overlayHeroStatusHost?.replaceChildren();
   clear(container);
   container.append(
     el('div', { id: 'overlay-settings-root', class: 'overlay-settings-root' }, [el('p', { class: 'page-subtitle', text: 'Loading settings…' })]),
   );
-  void mount(ctx, container);
+  void mount(ctx, container, generation);
 }
 
 interface OverlayDevice {
@@ -190,7 +211,7 @@ const OVERLAY_STAT_GROUPS: readonly OverlayStatGroup[] = [
   },
 ];
 
-async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
+async function mount(ctx: PageContext, container: HTMLElement, generation: number): Promise<void> {
   const root = container.querySelector('#overlay-settings-root') as HTMLElement;
 
   // M5/M6: the overlay window's live state - the page re-queries it on
@@ -207,7 +228,7 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
     const s = envelope.settings;
     persisted = {
       enabled: s.overlayEnabled === true,
-      renderer: isValidOverlayRenderer(s.overlayRenderer) ? s.overlayRenderer : 'rtss',
+      renderer: normalizeOverlayRenderer(s.overlayRenderer) ?? 'rtss',
       hotkeyLetter: typeof s.overlayHotkeyLetter === 'string'
         && s.overlayHotkeyLetter.length <= 40
         ? s.overlayHotkeyLetter
@@ -259,7 +280,15 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
   let overlayMonitors: Array<{ name: string; label: string; primary: boolean }> = [];
   let overlayMonitorChoice: { hud: string | null; advanced: string | null } = { hud: null, advanced: null };
   try {
-    const [monitors, choice] = await Promise.all([api.monitorsList(), api.overlayMonitorsGet()]);
+    // Both are optional native channels. A host that does not answer them
+    // (the mock broker does not implement monitors:list) must not hold the
+    // whole Overlay view on "Loading settings…" forever.
+    const monitorData = await Promise.race([
+      Promise.all([api.monitorsList(), api.overlayMonitorsGet()]).catch(() => null),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+    ]);
+    if (!monitorData) throw new Error('optional monitor channels did not answer');
+    const [monitors, choice] = monitorData;
     overlayMonitors = Array.isArray(monitors)
       ? monitors.map((monitor) => ({ name: monitor.name, label: monitor.label, primary: monitor.primary }))
       : [];
@@ -278,6 +307,18 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
   try {
     rtssStartupState = await api.rtssStartupGet();
   } catch { /* the card degrades to a disabled/unavailable state */ }
+  // Layout v2: one card instance survives the page's own re-renders, so an
+  // in-progress edit is not lost when a neighbouring setting changes. A
+  // layout apply changes the flat settings, so the page re-mounts instead.
+  const layoutsCard = createOverlayLayoutsCard(() => ({
+    stats: [...persisted.stats],
+    position: persisted.position,
+    scale: persisted.scale,
+    backgroundEnabled: persisted.backgroundEnabled,
+    backgroundColor: persisted.backgroundColor,
+    backgroundOpacity: persisted.backgroundOpacity,
+    advancedPosition: persisted.advPosition,
+  }), () => renderOverlaySettings(container, ctx, overlayHeroStatusHost ?? undefined));
   const refresh = async (): Promise<void> => {
     try {
       overlayState = await api.overlayGetState();
@@ -296,21 +337,17 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
       ? overlayState.available === true
       : overlayState?.exists === true);
     const liveHotkey = overlayState?.hotkeyRegistered !== false;
-    const rendererLabel = persisted.renderer === 'capframex' ? 'Arc Power Overlay · hook-free' : 'RTSS · native';
-    const hero = el('header', { class: 'overlay-settings-hero' }, [
-      el('div', { class: 'overlay-hero-copy' }, [
-        el('span', { class: 'overlay-section-kicker', text: 'IN-GAME DISPLAY' }),
-        el('h2', { class: 'overlay-hero-title', text: 'HUD settings' }),
-        el('p', { class: 'overlay-hero-subtitle', text: 'Choose a provider, select what to show, and set its appearance.' }),
-      ]),
-      el('div', { class: 'overlay-hero-status', dataset: { status: liveOverlay ? 'active' : 'idle' } }, [
-        el('span', { class: 'overlay-status-dot' }),
-        el('span', { class: 'overlay-status-copy' }, [
-          el('strong', { text: liveOverlay ? 'Overlay active' : 'Overlay disabled' }),
-          el('small', { text: `${rendererLabel} · ${liveHotkey ? 'HUD ready' : 'HUD hotkey unavailable'}` }),
-        ]),
+    const rendererLabel = persisted.renderer === 'arcpower' ? 'Arc Power Overlay' : 'RTSS · native';
+    // The Monitoring page's Overlay hero is the only page title; this
+    // sub-view contributes only the live HUD status pill to the hero side.
+    const heroStatus = el('div', { class: 'overlay-hero-status', dataset: { status: liveOverlay ? 'active' : 'idle' } }, [
+      el('span', { class: 'overlay-status-dot' }),
+      el('span', { class: 'overlay-status-copy' }, [
+        el('strong', { text: liveOverlay ? 'Overlay active' : 'Overlay disabled' }),
+        el('small', { text: `${rendererLabel} · ${liveHotkey ? 'HUD ready' : 'HUD hotkey unavailable'}` }),
       ]),
     ]);
+    if (generation === overlayHeroStatusGeneration) overlayHeroStatusHost?.replaceChildren(heroStatus);
     // M17e: the polling-rate slider's live value label (declared before the
     // General card - the scale-slider pattern).
     const pollMsValue = el('span', { class: 'settings-poll-ms-value', text: `${persisted.pollMs} ms` });
@@ -386,9 +423,9 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
       }, [el('strong', { text: 'RTSS' }), el('small', { text: 'Native OSD' })]),
       el('button', {
         type: 'button',
-        class: `theme-option overlay-renderer-option${persisted.renderer === 'capframex' ? ' active' : ''}`,
-        dataset: { overlayRenderer: 'capframex' },
-        onclick: () => void onRendererSelect('capframex'),
+        class: `theme-option overlay-renderer-option${persisted.renderer === 'arcpower' ? ' active' : ''}`,
+        dataset: { overlayRenderer: 'arcpower' },
+        onclick: () => void onRendererSelect('arcpower'),
       }, [el('strong', { text: 'Arc Power Overlay' }), el('small', { text: 'Hook-free telemetry' })]),
     ]);
     // --- General card (M6-amd3): the enable TOGGLE - moved here from the
@@ -456,7 +493,7 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
             checked: persisted.enabled,
             onchange: (ev: Event) => void onOverlayEnabledToggle((ev.target as HTMLInputElement).checked),
           }),
-          el('span', { text: persisted.renderer === 'capframex' ? 'Show Arc Power Overlay' : 'Show RTSS Overlay' }),
+          el('span', { text: persisted.renderer === 'arcpower' ? 'Show Arc Power Overlay' : 'Show RTSS Overlay' }),
         ]),
       ]),
       // M25: the "Show Advanced Overlay" toggle moved here from the
@@ -640,7 +677,7 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
       ariaLabel: 'Overlay position',
       onChange: (value) => void onPositionChange(value),
     });
-    const backgroundControls = persisted.renderer === 'capframex' ? [
+    const backgroundControls = persisted.renderer === 'arcpower' ? [
       el('div', { class: 'settings-row overlay-background-row' }, [
         el('span', { class: 'settings-row-label', text: 'Background' }),
         el('label', { class: 'boot-toggle overlay-background-toggle-label', title: 'Show a colored background behind the Arc Power Overlay.' }, [
@@ -661,7 +698,7 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
     const appearanceCard = el('section', { class: 'card settings-card overlay-appearance-card' }, [
       el('div', { class: 'overlay-card-heading' }, [
         el('div', {}, [el('span', { class: 'overlay-card-eyebrow', text: 'VISUAL SYSTEM' }), el('h2', { class: 'card-title', text: 'Visual System' })]),
-        el('span', { class: 'overlay-value-badge', text: persisted.renderer === 'capframex' ? 'ARC POWER' : 'CLASSIC' }),
+        el('span', { class: 'overlay-value-badge', text: persisted.renderer === 'arcpower' ? 'ARC POWER' : 'CLASSIC' }),
       ]),
       el('div', { class: 'overlay-color-options' }, [
         ...colorOptions,
@@ -804,7 +841,7 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
 
     const workspace = el('div', { class: 'overlay-settings-workspace' }, [generalCard, appearanceCard, displaysCard]);
     clear(root);
-    root.append(hero, workspace, statsCard, hotkeyCard);
+    root.append(workspace, layoutsCard, statsCard, hotkeyCard);
   };
 
   // --- M6 handlers (every save goes through profiles-settings-save;
@@ -818,7 +855,7 @@ async function mount(ctx: PageContext, container: HTMLElement): Promise<void> {
     render();
     try {
       await api.profilesSettingsSave({ overlayRenderer: nextRenderer });
-      toast('success', nextRenderer === 'capframex' ? 'Hook-free overlay selected' : 'RTSS overlay selected', nextRenderer === 'capframex'
+      toast('success', nextRenderer === 'arcpower' ? 'Arc Power Overlay selected' : 'RTSS overlay selected', nextRenderer === 'arcpower'
         ? 'Arc Power will render the grouped performance HUD directly.'
         : 'RTSS will render the native telemetry HUD.');
       await refresh();
