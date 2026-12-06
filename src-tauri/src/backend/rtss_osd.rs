@@ -405,7 +405,10 @@ struct Settings {
     stats: HashSet<String>,
     monitored_keys: Option<HashSet<String>>,
     hotkey_registered: bool,
+    #[allow(dead_code)]
     chip_names: bool,
+    /// The selected layout's v2 rows. Empty keeps the canonical stack.
+    rows: Vec<Value>,
 }
 
 impl Default for Settings {
@@ -414,7 +417,7 @@ impl Default for Settings {
             enabled: false, renderer: "rtss".into(), position: "top-left".into(), scale: 1.0,
             label_color: "#FFFFFF".into(), value_color: "#FFFFFF".into(), temperature_unit: "C".into(),
             stats: DEFAULT_STATS.iter().map(|value| (*value).to_owned()).collect(), monitored_keys: None, hotkey_registered: true,
-            chip_names: false,
+            chip_names: false, rows: Vec::new(),
         }
     }
 }
@@ -463,6 +466,7 @@ fn settings_from_value(value: &Value) -> Settings {
             .map(|keys| keys.iter().filter_map(Value::as_str).map(str::to_owned).collect::<HashSet<_>>()),
         hotkey_registered: !hotkey.eq_ignore_ascii_case("none") && !hotkey.trim().is_empty(),
         chip_names: value.get("overlayChipNames").and_then(Value::as_bool) == Some(true),
+        rows: value.get("rows").and_then(Value::as_array).cloned().unwrap_or_default(),
     }
 }
 
@@ -672,7 +676,12 @@ impl Publisher {
         let mtime = settings_path().and_then(|path| std::fs::metadata(path).ok()).and_then(|metadata| metadata.modified().ok());
         if mtime == self.last_mtime { return; }
         self.last_mtime = mtime;
-        self.update_settings(load_settings());
+        // Settings.json owns colours/scale/stats; the active layout rows arrive
+        // through apply_settings(). Preserve the last applied rows so a normal
+        // settings write cannot silently flatten the RTSS line order.
+        let mut next = load_settings();
+        next.rows = self.settings.rows.clone();
+        self.update_settings(next);
     }
     fn update_settings(&mut self, settings: Settings) {
         self.settings = settings;
@@ -796,50 +805,95 @@ impl Publisher {
     }
 }
 
+const ROW_CATEGORIES: [&str; 7] = ["fps", "frametime", "cpu", "ram", "gpu", "vram", "api"];
+
+fn stat_category(stat: &str) -> Option<&'static str> {
+    match stat {
+        "fps" | "fps-avg" | "fps-01pct-low" | "fps-1pct-low" | "fps-99pct" => Some("fps"),
+        "frametime" => Some("frametime"),
+        "cpu-util" | "cpu-clock" | "cpu-temp" | "cpu-power" => Some("cpu"),
+        "memory-util" => Some("ram"),
+        "gpu-util" | "gpu-clock" | "gpu-voltage" | "gpu-temp" | "gpu-power" | "gpu-fan" => Some("gpu"),
+        "gpu-mem-clock" | "gpu-vram" | "gpu-vram-temp" => Some("vram"),
+        "api" => Some("api"),
+        _ => None,
+    }
+}
+
+/// The emitted line-group order for a v2 row plan. A category belongs to the
+/// first row that names one of its stats; unclaimed categories keep their
+/// canonical slot after the plan.
+fn ordered_row_categories(rows: &[Value]) -> Vec<&'static str> {
+    if rows.is_empty() { return ROW_CATEGORIES.to_vec(); }
+    let mut claimed = HashSet::new();
+    let mut ordered = Vec::new();
+    for row in rows.iter().take(12) {
+        let Some(stats) = row.get("stats").and_then(Value::as_array) else { continue };
+        for stat in stats {
+            if let Some(category) = stat.as_str().and_then(stat_category) {
+                if claimed.insert(category) { ordered.push(category); }
+            }
+        }
+    }
+    for category in ROW_CATEGORIES { if !claimed.contains(category) { ordered.push(category); } }
+    ordered
+}
+
+fn push_group(groups: &mut BTreeMap<&'static str, Vec<String>>, category: &'static str, line: String) {
+    if !line.is_empty() { groups.entry(category).or_default().push(line); }
+}
+
 fn build_text(settings: &Settings, latest: &BTreeMap<String, Value>, stats: &FpsStats, graph_supported: bool, cpu_name: Option<&str>) -> String {
     let enabled = |id: &str| settings.stats.contains(id);
-    let mut lines = Vec::new();
-    let mut push = |line: String| if !line.is_empty() { lines.push(line); };
     let label = color(&settings.label_color, "FFFFFF");
     let value = color(&settings.value_color, "FFFFFF");
     let row = |name: &str, fields: Vec<String>| {
         if fields.is_empty() { return String::new(); }
         format!("<C0={label}><C0>{}<C1={value}><C1> {}<C>", escape(name), fields.into_iter().map(|field| escape(&field)).collect::<Vec<_>>().join(" "))
     };
+    let mut groups: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+
     let mut fps_fields = Vec::new();
     if enabled("fps") { fps_fields.push(number(stats.fps, 0, "-")); }
     if enabled("fps-avg") { fps_fields.push(format!("AVG {}", number(stats.avg, 0, "-"))); }
     if enabled("fps-1pct-low") { fps_fields.push(format!("1% {}", number(stats.low1, 0, "-"))); }
     if enabled("fps-01pct-low") { fps_fields.push(format!("0.1% {}", number(stats.low01, 0, "-"))); }
     if enabled("fps-99pct") { fps_fields.push(format!("99% {}", number(stats.p99, 0, "-"))); }
-    push(row("FPS", fps_fields));
+    push_group(&mut groups, "fps", row("FPS", fps_fields));
+
     let mut cpu_fields = Vec::new();
     if enabled("cpu-util") { cpu_fields.push(format!("{}%", number(latest.values().find_map(|sample| sample.get("cpuUtilPct").and_then(Value::as_f64)), 0, "-"))); }
     if enabled("cpu-clock") { cpu_fields.push(format!("{}GHz", number(latest.values().find_map(|sample| sample.get("cpuFreqMhz").and_then(Value::as_f64)).map(|value| value / 1000.0), 1, "-"))); }
     if enabled("cpu-temp") { cpu_fields.push(temperature(latest.values().find_map(|sample| sample.get("cpuTempC").and_then(Value::as_f64)), &settings.temperature_unit)); }
     if enabled("cpu-power") { cpu_fields.push(format!("{}W", number(latest.values().find_map(|sample| sample.get("cpuPowerW").and_then(Value::as_f64)), 1, "-"))); }
-    // The chip-name toggle replaces the stock "CPU" prefix with the cut-down
-    // model ("i7 5960X", "R5 3600"); a missing name keeps the stock prefix.
-    let cpu_label = if settings.chip_names {
-        cpu_name.and_then(chip_label_cpu).unwrap_or_else(|| "CPU".into())
-    } else { "CPU".to_owned() };
-    push(row(&cpu_label, cpu_fields));
+    // Row labels own naming now: the CPU heading is the compact model name
+    // when a name is known, and the stock "CPU" otherwise.
+    let cpu_label = cpu_name.and_then(chip_label_cpu).unwrap_or_else(|| "CPU".into());
+    push_group(&mut groups, "cpu", row(&cpu_label, cpu_fields));
+
     if enabled("memory-util") {
         let bytes = latest.values().find_map(|sample| sample.get("memoryUsedBytes").and_then(Value::as_f64));
-        push(row("RAM", vec![number(bytes.map(|value| value / 1_000_000_000.0), 1, "-") + "GB"]));
+        push_group(&mut groups, "ram", row("RAM", vec![number(bytes.map(|value| value / 1_000_000_000.0), 1, "-") + "GB"]));
     }
     let visible: Vec<(&String, &Value)> = latest.iter()
         .filter(|(key, _)| !settings.monitored_keys.as_ref()
             .is_some_and(|keys| !keys.is_empty() && !keys.contains(*key) && !key.starts_with("id:")))
         .collect();
     let multi = visible.len() > 1;
+    let mut seen_labels: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (index, (_key, sample)) in visible.into_iter().enumerate() {
         let ordinal = index + 1;
-        let chip = sample.get("deviceName").and_then(Value::as_str).map(short_gpu).unwrap_or_else(|| "GPU".into());
-        // The chip-name toggle only affects the GPU row label. The VRAM row is
-        // always "VRAM" (numbered only when several GPUs are shown), so the chip
-        // name never appears twice.
-        let gpu_label = if settings.chip_names { chip } else if multi { format!("GPU{ordinal}") } else { "GPU".into() };
+        let compact = sample.get("deviceName").and_then(Value::as_str).map(short_gpu)
+            .unwrap_or_else(|| if multi { format!("GPU{ordinal}") } else { "GPU".into() });
+        let occurrence = *seen_labels.get(&compact).unwrap_or(&0);
+        seen_labels.insert(compact.clone(), occurrence + 1);
+        let gpu_label = if occurrence == 0 || compact.to_ascii_lowercase().starts_with("gpu") {
+            compact
+        } else if occurrence == 1 {
+            format!("{compact} Secondary")
+        } else {
+            format!("{compact} {ordinal}")
+        };
         let mut fields = Vec::new();
         if enabled("gpu-util") { fields.push(format!("{}%", number(sample.get("gpuUtilPct").and_then(Value::as_f64), 0, "-"))); }
         if enabled("gpu-clock") { fields.push(format!("{}MHz", number(sample.get("gpuClockMhz").and_then(Value::as_f64), 0, "-"))); }
@@ -850,7 +904,7 @@ fn build_text(settings: &Settings, latest: &BTreeMap<String, Value>, stats: &Fps
             let rpm = sample.get("fanRpm").and_then(|value| value.as_f64().or_else(|| value.as_array().and_then(|items| items.first()).and_then(Value::as_f64)));
             fields.push(format!("{}RPM", number(rpm, 0, "-")));
         }
-        push(row(&gpu_label, fields));
+        push_group(&mut groups, "gpu", row(&gpu_label, fields));
         let mut fields = Vec::new();
         if enabled("gpu-mem-clock") { fields.push(format!("{}MHz", number(sample["memClockMhz"].as_f64(), 0, "-"))); }
         if enabled("gpu-vram") {
@@ -864,14 +918,30 @@ fn build_text(settings: &Settings, latest: &BTreeMap<String, Value>, stats: &Fps
         }
         if enabled("gpu-vram-temp") { fields.push(temperature(sample["vramTempC"].as_f64(), &settings.temperature_unit)); }
         let vram_label = if multi { format!("VRAM{ordinal}") } else { "VRAM".into() };
-        push(row(&vram_label, fields));
+        push_group(&mut groups, "vram", row(&vram_label, fields));
     }
-    if enabled("api") { if let Some(api) = stats.api.as_ref().filter(|api| !api.is_empty()) { push(row("API", vec![api.clone()])); } }
-    if enabled("frametime") { push(row("Frametime", vec![format!("{}ms", number(stats.frame_time, 2, "-"))])); }
+    if enabled("api") {
+        if let Some(api) = stats.api.as_ref().filter(|api| !api.is_empty()) {
+            push_group(&mut groups, "api", row("API", vec![api.clone()]));
+        }
+    }
+    if enabled("frametime") {
+        push_group(&mut groups, "frametime", row("Frametime", vec![format!("{}ms", number(stats.frame_time, 2, "-"))]));
+    }
+
+    // Emit the groups in the layout's row order. The graph object belongs to
+    // the Frametime row, so it follows that row instead of always sitting at
+    // the very end of the block.
+    let mut lines = Vec::new();
+    for category in ordered_row_categories(&settings.rows) {
+        if let Some(group) = groups.get(category) { lines.extend(group.iter().cloned()); }
+        if category == "frametime" && enabled("frametime") && graph_supported {
+            lines.push("<OBJ=00000000>".to_owned());
+        }
+    }
     let body = lines.join("\n");
-    let graph = if enabled("frametime") && graph_supported { "\n<OBJ=00000000>".to_owned() } else { String::new() };
     let font = (((settings.scale.clamp(0.5, 2.0)) * 14.0).round().max(8.0).min(28.0)) as u32;
-    format!("{}{}<FNT=Tahoma,{font},700,1><C0={label}><C0><C1={value}><C1>{body}{graph}",
+    format!("{}{}<FNT=Tahoma,{font},700,1><C0={label}><C0><C1={value}><C1>{body}",
         position_tag(&settings.position), "")
         .chars().take(MAX_TEXT).collect()
 }
@@ -917,9 +987,15 @@ impl RtssOsdHub {
             publisher.state()
         }).unwrap_or_else(|_| json!({}))
     }
-    pub fn apply_settings(&self, value: &Value) {
+    pub fn apply_settings(&self, value: &Value, rows: Option<Value>) {
+        let mut merged = value.clone();
+        if let Some(rows) = rows {
+            if let Some(object) = merged.as_object_mut() {
+                object.insert("rows".to_owned(), rows);
+            }
+        }
         if let Ok(mut publisher) = self.publisher.lock() {
-            publisher.update_settings(settings_from_value(value));
+            publisher.update_settings(settings_from_value(&merged));
             publisher.publish(None);
         }
     }
@@ -1158,24 +1234,25 @@ mod tests {
         assert_eq!(short_gpu("Intel(R) Arc(TM) A770 Graphics"), "A770");
         assert_eq!(short_gpu("NVIDIA GeForce RTX 4070 12GB GDDR6X"), "RTX 4070");
 
-        let off = Settings { enabled: true, ..Settings::default() };
+        let settings = Settings { enabled: true, ..Settings::default() };
         let mut latest = BTreeMap::new();
         latest.insert("gpu".into(), json!({"deviceName":"Intel Arc B580 12GB GDDR6","vramTotalBytes":12.9e9,"gpuMemUsedBytes":3.2e9}));
-        let text = build_text(&off, &latest, &FpsStats::default(), false, None);
-        assert!(text.contains(">GPU<"), "chip names off must use the stock GPU label: {text}");
+        let text = build_text(&settings, &latest, &FpsStats::default(), false, None);
+        assert!(text.contains("B580"), "the compact model name is the default GPU label: {text}");
         assert!(text.contains(">VRAM<"), "the VRAM row is always plain: {text}");
-        assert!(text.contains(">CPU<"), "chip names off must use the stock CPU label: {text}");
-        assert!(!text.contains("B580") && !text.contains("12GB"), "chip names off must not leak the model or memory: {text}");
+        assert!(text.contains(">CPU<"), "an absent CPU name keeps the stock CPU label: {text}");
+        assert!(!text.contains("12GB") && !text.contains("GDDR6"), "the model label must not leak memory tokens: {text}");
     }
 
     #[test]
-    fn multiple_gpus_are_numbered_when_chip_names_are_off() {
+    fn multiple_gpus_disambiguate_duplicate_model_names() {
         let settings = Settings { enabled: true, ..Settings::default() };
         let mut latest = BTreeMap::new();
         latest.insert("gpu-a".into(), json!({"deviceName":"Intel Arc B580"}));
         latest.insert("gpu-b".into(), json!({"deviceName":"Intel Arc B580"}));
         let text = build_text(&settings, &latest, &FpsStats::default(), false, None);
-        assert!(text.contains(">GPU1<") && text.contains(">GPU2<"), "{text}");
+        assert!(text.contains("B580"), "{text}");
+        assert!(text.contains("B580 Secondary"), "{text}");
         assert!(text.contains(">VRAM1<") && text.contains(">VRAM2<"), "{text}");
     }
 
@@ -1190,6 +1267,66 @@ mod tests {
         let stats = FpsStats { fps: Some(60.0), frame_time: Some(16.67), ..FpsStats::default() };
         assert!(build_text(&settings, &latest, &stats, true, None).contains("<OBJ=00000000>"));
         assert!(!build_text(&settings, &latest, &stats, false, None).contains("<OBJ="));
+    }
+
+    #[test]
+    fn row_order_moves_line_groups_and_the_frametime_graph() {
+        let settings = Settings {
+            enabled: true,
+            stats: ["fps", "frametime", "gpu-util", "cpu-util"].into_iter().map(str::to_owned).collect(),
+            rows: vec![
+                json!({"id":"gpu","stats":["gpu-util"]}),
+                json!({"id":"fps","stats":["fps"]}),
+                json!({"id":"frametime","stats":["frametime"]}),
+                json!({"id":"cpu","stats":["cpu-util"]}),
+            ],
+            ..Settings::default()
+        };
+        let mut latest = BTreeMap::new();
+        latest.insert("gpu".into(), json!({"deviceName":"Intel Arc B580","gpuUtilPct":42.0}));
+        let stats = FpsStats { fps: Some(60.0), frame_time: Some(16.67), ..FpsStats::default() };
+        let text = build_text(&settings, &latest, &stats, true, Some("Intel Core i7-5960X"));
+        let gpu = text.find("B580").unwrap();
+        let fps = text.find(">FPS<").unwrap();
+        let frametime = text.find("Frametime").unwrap();
+        let graph = text.find("<OBJ=").unwrap();
+        let cpu = text.find("i7 5960X").unwrap();
+        assert!(gpu < fps && fps < frametime && frametime < graph && graph < cpu, "{text}");
+    }
+
+    #[test]
+    fn legacy_fps_plus_frametime_row_keeps_frametime_after_fps() {
+        let settings = Settings {
+            enabled: true,
+            stats: ["fps", "frametime"].into_iter().map(str::to_owned).collect(),
+            rows: vec![json!({"id":"fps","stats":["fps","frametime"]})],
+            ..Settings::default()
+        };
+        let stats = FpsStats { fps: Some(60.0), frame_time: Some(16.67), ..FpsStats::default() };
+        let text = build_text(&settings, &BTreeMap::new(), &stats, true, None);
+        let fps = text.find(">FPS<").unwrap();
+        let frametime = text.find("Frametime").unwrap();
+        let graph = text.find("<OBJ=").unwrap();
+        assert!(fps < frametime && frametime < graph, "{text}");
+    }
+
+    #[test]
+    fn frametime_row_at_top_puts_the_graph_before_fps() {
+        let settings = Settings {
+            enabled: true,
+            stats: ["fps", "frametime"].into_iter().map(str::to_owned).collect(),
+            rows: vec![
+                json!({"id":"frametime","stats":["frametime"]}),
+                json!({"id":"fps","stats":["fps"]}),
+            ],
+            ..Settings::default()
+        };
+        let stats = FpsStats { fps: Some(60.0), frame_time: Some(16.67), ..FpsStats::default() };
+        let text = build_text(&settings, &BTreeMap::new(), &stats, true, None);
+        let frametime = text.find("Frametime").unwrap();
+        let graph = text.find("<OBJ=").unwrap();
+        let fps = text.find(">FPS<").unwrap();
+        assert!(frametime < graph && graph < fps, "{text}");
     }
 
     #[test]

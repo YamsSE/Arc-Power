@@ -90,8 +90,17 @@ html[data-overlay-renderer="arcpower"] #overlay-frametime-value {
 .arcpower-panel {
   box-sizing: border-box;
   position: relative;
+  display: flex;
+  flex-direction: column;
   width: 100%;
-  padding: 0.2rem 0.5rem 0.3rem;
+  /* Layout v2: negative row offsets shift a section up/left; the renderer
+     reserves matching padding so the translated section stays inside the
+     panel (the window is sized from the same rule). */
+  padding:
+    calc(0.2rem + var(--arcpower-pad-top, 0px))
+    calc(0.5rem + var(--arcpower-pad-right, 0px))
+    0.3rem
+    calc(0.5rem + var(--arcpower-pad-left, 0px));
   background: color-mix(in srgb, var(--arcpower-bg, transparent) var(--arcpower-bg-opacity, 50%), transparent);
   border: 1px solid rgba(70, 191, 255, 0.25);
   border-radius: 0.45rem;
@@ -118,6 +127,17 @@ html[data-overlay-renderer="arcpower"] #overlay-frametime-value {
   pointer-events: none;
 }
 
+/* The Visuals theme now applies to the Arc Power panel itself. Classic is a
+   flat, square control surface; Arc keeps the glass panel, accent bar and
+   watermark. Both variants read the same background/text tokens. */
+.arcpower-panel[data-arcpower-theme="classic"] {
+  border-color: rgba(150, 160, 180, 0.4);
+  border-radius: 0.2rem;
+  box-shadow: none;
+}
+.arcpower-panel[data-arcpower-theme="classic"]::before,
+.arcpower-panel[data-arcpower-theme="classic"]::after { display: none; }
+
 html[data-overlay-bg="disabled"] .arcpower-panel {
   background: transparent;
   border-color: transparent;
@@ -129,7 +149,15 @@ html[data-overlay-bg="disabled"] .arcpower-panel::after {
   display: none;
 }
 
-.arcpower-panel > * { position: relative; z-index: 1; }
+.arcpower-panel > * { position: relative; z-index: 1; min-width: 0; }
+
+/* Layout v2: the category blocks are flex items ordered by the row plan. */
+.arcpower-gpu-sections,
+.arcpower-vram-sections {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
 
 /* The renderer toggles optional rows with the native hidden attribute. Keep
    the display-grid declarations above from resurrecting those rows. */
@@ -219,9 +247,13 @@ html[data-overlay-bg="disabled"] .arcpower-panel::after {
 #arcpower-performance { grid-column: 3; }
 .arcpower-summary [hidden] { display: none; }
 
+/* The Frametime row owns exactly the chart card; the section wrapper must
+   not add its own margin or the measured window height drifts. */
+.arcpower-frametime-section { margin: 0; }
 .arcpower-chart-card {
-  margin-top: 0.25rem;
-  padding: 0.25rem 0.35rem 0.28rem;
+  display: grid; gap: 0.2rem;
+  margin-top: 0.2rem;
+  padding: 0.25rem 0.35rem;
   background: color-mix(in srgb, var(--arcpower-bg, transparent) var(--arcpower-bg-opacity, 50%), transparent);
   border: 1px solid rgba(112, 117, 143, 0.27);
   border-radius: 0.28rem;
@@ -231,16 +263,15 @@ html[data-overlay-bg="disabled"] .arcpower-panel::after {
   display: flex;
   justify-content: space-between;
   color: var(--overlay-label-color, #b9bdcf);
-  font-size: 0.72rem;
+  font-size: 0.9rem;
+  line-height: 1.45;
 }
 
 .arcpower-chart-heading span:last-child { min-width: 0; overflow: hidden; color: var(--overlay-value-color, #5bd5ff); font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
 .arcpower-chart-heading small { color: #8e93aa; font-size: 0.86em; font-weight: 500; }
-.arcpower-chart-plot { position: relative; height: 3.15rem; margin-top: 0.1rem; }
+.arcpower-chart-plot { position: relative; height: 0.55rem; margin-top: 0; }
 .arcpower-chart { display: block; width: 100%; height: 100%; }
-.arcpower-axis-label { position: absolute; right: 0; color: #8294aa; font-size: 0.64rem; line-height: 1; pointer-events: none; }
-.arcpower-axis-top { top: 0; }
-.arcpower-axis-bottom { bottom: 0; }
+.arcpower-axis-label { display: none; }
 
 /* M7b (fix 4): the OPTIONAL background box behind the HUD (the Appearance
    card's Background section). Hidden by default; overlay.ts toggles the

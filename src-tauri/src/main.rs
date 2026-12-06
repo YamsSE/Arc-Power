@@ -36,14 +36,33 @@ static BOOT_APPLY_REPORT: OnceLock<
 use arc_power_tauri::backend::boot_diagnostics::WorkerEvent as BootDiagnosticEvent;
 static BOOT_DIAGNOSTIC: Mutex<Option<mpsc::SyncSender<BootDiagnosticEvent>>> = Mutex::new(None);
 
-fn start_boot_diagnostic(root: PathBuf, build: &'static str) {
+fn start_boot_diagnostic(
+    root: PathBuf, build: &'static str, owner: arc_power_tauri::backend::boot_diagnostics::Owner,
+) {
     let (sender, receiver) = mpsc::sync_channel(64);
     let started = boot_diagnostic_now();
     if std::thread::Builder::new().name("boot-diagnostic".into()).spawn(move || {
-        let Ok(mut writer) = arc_power_tauri::backend::boot_diagnostics::Diagnostic::start(&root, build, started) else { return; };
+        let Ok(mut writer) = arc_power_tauri::backend::boot_diagnostics::Diagnostic::start(&root, build, owner, started) else { return; };
         arc_power_tauri::backend::boot_diagnostics::deliver_events(receiver, |event| writer.deliver(event));
     }).is_ok() {
         if let Ok(mut guard) = BOOT_DIAGNOSTIC.lock() { *guard = Some(sender); }
+    }
+}
+
+/// Which boot-apply owner this process records. An unelevated packaged run
+/// performs no apply at all, so it must still write the witness with
+/// `owner: "none"` instead of leaving an older run's record as the only
+/// evidence. Mock runs and dev runs are not a boot path and write nothing.
+fn boot_diagnostic_owner(
+    build_kind: arc_power_tauri::backend::native_system::BuildKind,
+    mock_mode: bool, elevated: bool,
+) -> Option<arc_power_tauri::backend::boot_diagnostics::Owner> {
+    use arc_power_tauri::backend::{boot_diagnostics::Owner, native_system::BuildKind};
+    if mock_mode { return None; }
+    if elevated { return Some(Owner::NATIVE); }
+    match build_kind {
+        BuildKind::Installed | BuildKind::Portable => Some(Owner::UNELEVATED),
+        BuildKind::Dev => None,
     }
 }
 
@@ -1363,6 +1382,11 @@ impl arc_power_tauri::backend::game_session_hub::SessionEnvironment for NativeSe
         let low1 = metrics.get("low1Pct").and_then(Value::as_f64).filter(|value| value.is_finite() && *value >= 0.0);
         Some((pid, fps, low1))
     }
+    /// Read-only enumeration; the session tracker keeps a game alive while its
+    /// process exists even when the player alt-tabs away.
+    fn running_processes(&self) -> Vec<arc_power_tauri::backend::process_scan::ProcessSnapshot> {
+        arc_power_tauri::backend::process_scan::snapshot()
+    }
     fn sample(&self, device_id: u64) -> Option<Value> { self.telemetry.latest_for_device(device_id) }
     fn catalog(&self) -> Result<Value, String> {
         let Ok(mut cache) = self.session_cache.lock() else { return self.load_catalog(); };
@@ -1398,8 +1422,11 @@ impl Broker {
         let build_kind = arc_power_tauri::backend::native_system::build_kind(mock_mode);
         let native_boot_apply_owner =
             !mock_mode && arc_power_tauri::backend::arc_sleep_system::host_elevated();
-        if native_boot_apply_owner {
-            start_boot_diagnostic(data_root.clone(), build_kind.as_str());
+        // Every packaged run writes the witness, including the unelevated one
+        // that performs no apply: silently leaving an older file in place is
+        // what made the last field report unreadable.
+        if let Some(owner) = boot_diagnostic_owner(build_kind, mock_mode, native_boot_apply_owner) {
+            start_boot_diagnostic(data_root.clone(), build_kind.as_str(), owner);
         }
         let native_store = Arc::new(arc_power_tauri::backend::native_store::NativeStore::new(data_root, mode)?);
         let recording_status_pill = if mock_mode { None } else {
@@ -3928,7 +3955,7 @@ fn publish_native_overlay_settings(app: &tauri::AppHandle, broker: &Broker, targ
 
 fn refresh_native_overlay(app: &tauri::AppHandle, broker: &Broker, refresh_lanes: bool, reveal: bool) {
     if let Ok(Some(settings)) = broker.native_store.settings_store().load_settings_sync() {
-        broker.rtss_osd.apply_settings(&settings);
+        broker.rtss_osd.apply_settings(&settings, broker.native_store.active_overlay_rows());
         let uses_rtss = settings["overlayRenderer"].as_str() != Some("arcpower");
         let enabled = settings["overlayEnabled"].as_bool() == Some(true);
         let lanes = if uses_rtss && enabled {
@@ -3985,20 +4012,15 @@ fn native_overlay_geometry(app: &tauri::AppHandle, broker: &Broker) -> (f64, f64
     // The renderer reports the live monitored count after resolving the
     // inventory; stale or empty settings must not keep a multi-GPU HUD short.
     let gpu_count = if measured > 0 { measured.min(32) } else { configured };
-    let stats = settings.get("overlayStats").and_then(Value::as_array);
-    let enabled = |name: &str| stats.map_or(true, |items| items.iter().any(|item| item.as_str() == Some(name)));
-    let gpu_rows = ["gpu-util", "gpu-temp", "gpu-voltage", "gpu-power", "gpu-fan", "gpu-vram", "gpu-vram-temp"]
-        .iter().filter(|name| enabled(name)).count();
-    let cpu_rows = usize::from(enabled("cpu-clock")) + usize::from(enabled("cpu-util"))
-        + usize::from(enabled("cpu-power") || enabled("cpu-temp"));
-    let summary_rows = ["fps-avg", "fps-1pct-low", "fps-01pct-low", "fps-99pct", "fps"]
-        .iter().filter(|name| enabled(name)).count();
-    let gpu_height = 24 + gpu_rows * 21 + usize::from(enabled("gpu-clock") || enabled("gpu-mem-clock")) * 21;
-    let extra_height = gpu_height.saturating_sub(108) + cpu_rows.saturating_sub(3) * 21
-        + summary_rows.saturating_sub(5) * 21 + usize::from(enabled("api")) * 21
-        + gpu_count.saturating_sub(1) * gpu_height;
-    let width = (336.0 * scale * dpi).min(area_w - 16.0).max(200.0);
-    let height = ((426 + extra_height) as f64 * scale * dpi).min(area_h - 16.0).max(120.0);
+    // The Arc Power panel sizes from the ordered section stack: section
+    // heights (enabled stats + live GPU count) plus the row plan's gaps and
+    // offsets. The renderer applies the same insets, so a reorder or a
+    // translated row cannot clip.
+    let rows = broker.native_store.active_overlay_rows();
+    let (width_css, height_css) = arc_power_tauri::backend::overlay_layout::arcpower_window_size(
+        settings.get("overlayStats"), rows.as_ref(), gpu_count, scale);
+    let width = (width_css * dpi).min(area_w - 16.0).max(200.0);
+    let height = (height_css * dpi).min(area_h - 16.0).max(120.0);
     let margin = 8.0 * dpi;
     let x = if position.ends_with("right") { origin_x + area_w - width - margin } else { origin_x + margin };
     let y = if position.starts_with("bottom") { origin_y + area_h - height - margin } else { origin_y + margin };
@@ -6268,6 +6290,21 @@ mod tests {
             BootApplyOutcomeRoute::NoReport,
             "without a native owner or compatibility writer there is no outcome source"
         );
+    }
+
+    #[test]
+    fn an_unelevated_packaged_run_still_records_the_boot_apply_witness() {
+        use arc_power_tauri::backend::boot_diagnostics::Owner;
+        use arc_power_tauri::backend::native_system::BuildKind;
+        // Elevated packaged and elevated dev runs own the apply.
+        assert_eq!(boot_diagnostic_owner(BuildKind::Installed, false, true), Some(Owner::NATIVE));
+        // The silent no-op from the field report now names itself.
+        assert_eq!(boot_diagnostic_owner(BuildKind::Installed, false, false), Some(Owner::UNELEVATED));
+        assert_eq!(boot_diagnostic_owner(BuildKind::Portable, false, false), Some(Owner::UNELEVATED));
+        // Dev runs and mock runs are not a boot path and must not replace the
+        // user's real witness.
+        assert_eq!(boot_diagnostic_owner(BuildKind::Dev, false, false), None);
+        assert_eq!(boot_diagnostic_owner(BuildKind::Installed, true, false), None);
     }
 
     #[test]

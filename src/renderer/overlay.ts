@@ -34,7 +34,12 @@
 // and the number - a stat off hides them together.
 
 import { api } from './ipc.ts';
-import { overlayLines, apiLabelOf, normalizeOverlayStats, deriveFrameTimeMs, formatFrametime, clampOverlayScale, isValidOverlayColor, clampOverlayBgOpacity, clampOverlayPollMs, OVERLAY_BG_COLOR_DEFAULT, isValidOverlayTheme, OVERLAY_THEME_DEFAULT, normalizeOverlayRenderer, isValidOverlayTemperatureUnit, formatOverlayTemperature, overlayRowPlan, OVERLAY_ROW_CATEGORIES, type OverlayRowCategory } from './pure/overlay.ts';
+import { overlayLines, deriveFrameTimeMs, formatFrametime, clampOverlayScale, isValidOverlayColor, clampOverlayBgOpacity, clampOverlayPollMs, OVERLAY_BG_COLOR_DEFAULT, OVERLAY_THEME_DEFAULT, normalizeOverlayRenderer, isValidOverlayTemperatureUnit, overlayRowPlan, overlayRowLabels, OVERLAY_ROW_CATEGORIES, type OverlayRowCategory } from './pure/overlay.ts';
+import { arcpowerPanelModel } from './pure/arcpower-panel.ts';
+import { resolveArcPowerPresentation } from './pure/arcpower-presentation.ts';
+import { applyArcPowerSectionFlow } from './components/arcpower-section-flow.ts';
+import { applyArcPowerPresentation } from './components/arcpower-presentation.ts';
+import { arcpowerLayout } from './pure/overlay-sizing.ts';
 // M17b (2c): the chip-name cut-down rules (pure; the boot names fetch
 // derives the row labels from the sysinfo fixture/real names).
 import { chipLabelGpu, chipLabelCpu, humanCpuName, humanGpuName } from './pure/chip-label.ts';
@@ -402,12 +407,19 @@ const valueEl = document.getElementById('overlay-frametime-value') as HTMLElemen
 const rootEl = document.getElementById('overlay-root') as HTMLElement;
 const dividerEl = document.getElementById('overlay-divider');
 const arcpowerRoot = document.getElementById('arcpower-root');
+const arcpowerPanel = document.getElementById('arcpower-panel');
+const arcpowerFpsSection = document.getElementById('arcpower-fps-section');
+const arcpowerCpuSection = document.getElementById('arcpower-cpu-section');
+const arcpowerRamSection = document.getElementById('arcpower-ram-section');
 const arcpowerGpuSections = document.getElementById('arcpower-gpu-sections');
+const arcpowerVramSections = document.getElementById('arcpower-vram-sections');
+const arcpowerApiSection = document.getElementById('arcpower-api-row');
 const arcpowerCpuTitle = document.getElementById('arcpower-cpu-title');
 const arcpowerMemory = document.getElementById('arcpower-memory');
 const arcpowerMemoryRow = document.querySelector<HTMLElement>('.arcpower-memory-row');
 const arcpowerApi = document.getElementById('arcpower-api');
 const arcpowerApiRow = document.getElementById('arcpower-api-row');
+const arcpowerFrametimeSection = document.getElementById('arcpower-frametime-section');
 const arcpowerSummary = document.querySelector<HTMLElement>('.arcpower-summary');
 const arcpowerAvg = document.getElementById('arcpower-avg');
 const arcpowerLow1 = document.getElementById('arcpower-low1');
@@ -446,7 +458,9 @@ api.onOverlaySettings((settings) => {
   softwareRenderer = s.softwareRenderer === true;
   overlayEnabled = s.enabled === true;
   document.documentElement.dataset.overlayRenderer = overlayRenderer;
-  document.documentElement.dataset.overlayBg = s.overlayBgEnabled === true ? 'enabled' : 'disabled';
+  // The background enable flag is retired: the box is always drawn, and its
+  // opacity is the only visibility control.
+  document.documentElement.dataset.overlayBg = 'enabled';
   if (arcpowerRoot) arcpowerRoot.setAttribute('aria-hidden', overlayRenderer === 'arcpower' ? 'false' : 'true');
   // The CSSOM font-size scaling (CSP-safe): one change scales every rem
   // size in the HUD - the same persisted scale the window was resized with.
@@ -455,15 +469,25 @@ api.onOverlaySettings((settings) => {
   // the line color + by draw() for the canvas stroke (a non-white color
   // must recolor BOTH - the old hardcoded '#ffffff' stroke would betray a
   // color change). Garbage degrades to the stock white.
-  color = isValidOverlayColor(s.color) ? s.color : '#ffffff';
-  labelColor = isValidOverlayColor(s.labelColor) ? s.labelColor : color;
-  valueColor = isValidOverlayColor(s.valueColor) ? s.valueColor : color;
+  const presentation = resolveArcPowerPresentation({
+    color: s.color,
+    labelColor: s.labelColor,
+    valueColor: s.valueColor,
+    theme: s.theme,
+    backgroundEnabled: s.overlayBgEnabled === true,
+    backgroundColor: s.overlayBgColor,
+    backgroundOpacity: s.overlayBgOpacity,
+    scale: s.scale,
+    position: s.position,
+    temperatureUnit: isValidOverlayTemperatureUnit(s.temperatureUnit) ? s.temperatureUnit : 'C',
+  });
+  color = presentation.color;
+  labelColor = presentation.labelColor;
+  valueColor = presentation.valueColor;
   temperatureUnit = isValidOverlayTemperatureUnit(s.temperatureUnit) ? s.temperatureUnit : 'C';
   document.documentElement.dataset.overlayTemperatureUnit = temperatureUnit;
-  document.documentElement.style.setProperty('--overlay-color', color);
-  document.documentElement.style.setProperty('--overlay-label-color', labelColor);
-  document.documentElement.style.setProperty('--overlay-value-color', valueColor);
-  document.documentElement.style.setProperty('--arcpower-accent', color);
+  applyArcPowerPresentation(document.documentElement, presentation);
+  if (arcpowerPanel) applyArcPowerPresentation(arcpowerPanel, presentation);
   // M7b (fix 4): the background box - the two CSS vars via CSSOM (the
   // same CSP-safe pattern) + the .visible class from overlayBgEnabled.
   // The backdrop exists in the fixed overlay.html markup; a bg change
@@ -478,14 +502,6 @@ api.onOverlaySettings((settings) => {
     '--overlay-bg-opacity',
     String(clampOverlayBgOpacity(s.overlayBgOpacity)),
   );
-  const arcpowerBackground = s.overlayBgEnabled === true && isValidOverlayColor(s.overlayBgColor)
-    ? s.overlayBgColor
-    : 'transparent';
-  document.documentElement.style.setProperty(
-    '--arcpower-bg',
-    arcpowerBackground,
-  );
-  document.documentElement.style.setProperty('--arcpower-bg-opacity', `${Math.round(clampOverlayBgOpacity(s.overlayBgOpacity) * 100)}%`);
   // M35: monitoring selection is a live setting. Refresh the inventory before
   // applying it: numeric session ids can be reassigned after a driver reset
   // or device hotplug, so reusing the boot list could route the overlay to a
@@ -544,7 +560,7 @@ api.onOverlaySettings((settings) => {
     if (!overlayEnabled) clearOverlaySampling();
   }
   const backdrop = document.getElementById('overlay-backdrop');
-  if (backdrop) backdrop.classList.toggle('visible', s.overlayBgEnabled === true);
+  if (backdrop) backdrop.classList.add('visible');
   // M6: the enabled stats - an absent value means the DEFAULT set (M17g:
   // the user's 11 ON / the others OFF - the M6 full-set default FLIPS;
   // overlayLines normalizes).
@@ -555,7 +571,9 @@ api.onOverlaySettings((settings) => {
   // M17b (2c): the chip-name row labels flag - on -> the boot-derived
   // labels replace the stock 'CPU '/'GPU ' prefixes (null labels degrade
   // to the stock prefixes inside overlayLines).
-  chipNamesEnabled = s.overlayChipNames === true;
+  // The chip-name opt-in is retired: the compact model name is the default
+  // heading and a custom row label overrides it.
+  chipNamesEnabled = true;
   // M17e: the pushed polling-rate - the renderer carries the clamped value
   // on the documentElement dataset (the ui-verify payload pin's surface;
   // the cadence itself is main-side).
@@ -566,7 +584,7 @@ api.onOverlaySettings((settings) => {
   // product default. The renderer applies the theme from the push (the M7
   // single-source-of-truth rule - the push and the window are applied
   // together).
-  theme = isValidOverlayTheme(s.theme) ? s.theme : OVERLAY_THEME_DEFAULT;
+  theme = presentation.theme;
   document.documentElement.dataset.overlayTheme = theme;
   document.documentElement.dataset.themeStroke = theme === 'arc' ? 'gradient' : 'flat';
   // M17f: the FPS-poll cadence follows the SAME slider - the bootFpsLoop
@@ -587,11 +605,14 @@ api.onOverlaySettings((settings) => {
  */
 function applyOverlayRowLayout(): void {
   const plan = overlayRowPlan(overlayRows);
-  const elements: Record<OverlayRowCategory, HTMLElement> = {
+  // The fixed canvas HUD is the legacy Electron surface; it still draws the
+  // frametime strip with the FPS row. The Arc Power panel owns the standalone
+  // Frametime row through applyArcPowerRowLayout.
+  const elements: Partial<Record<OverlayRowCategory, HTMLElement>> = {
     fps: fpsEl, cpu: cpuEl, ram: memoryEl, gpu: gpuEl, vram: vramEl, api: apiEl,
   };
-  // The hook-free Arc Power Overlay document has its own grid layout; never switch it
-  // to the row flex stack.
+  // The Arc Power Overlay document has its own category-block layout
+  // (applyArcPowerRowLayout); never switch it to the HUD row flex stack.
   const rowsActive = plan.active && overlayRenderer !== 'arcpower';
   rootEl.classList.toggle('overlay-rows', rowsActive);
   for (const category of OVERLAY_ROW_CATEGORIES) {
@@ -622,6 +643,72 @@ function applyOverlayRowLayout(): void {
   if (extraRowsEl) extraRowsEl.style.order = rowsActive ? '90' : '';
   // The divider assumes the canonical stack; a custom plan hides it.
   if (dividerEl) dividerEl.style.display = plan.active && plan.custom ? 'none' : '';
+}
+
+/**
+ * Apply the v2 row plan to the Arc Power panel's six category blocks. The
+ * panel is a vertical flex stack, so order/align/gap/offset are CSS-only and
+ * mirror applyOverlayRowLayout's semantics on the six fixed HUD lines. The
+ * plan's negative offsets need reserved padding; arcpowerLayout computes the
+ * same insets (and the window size main applies) from the section heights.
+ */
+function applyArcPowerRowLayout(gpuCount: number): void {
+  const layout = arcpowerLayout({ stats, gpuCount, rows: overlayRows, scale });
+  // The api category has a second vanish rule (no detected API -> no row even
+  // when the stat is on); preserve the row's own decision after the plan sets
+  // the block's hidden state. The window keeps the small reservation.
+  const apiRowHidden = arcpowerApiRow?.hidden === true;
+  const blocks: Record<OverlayRowCategory, HTMLElement | null> = {
+    fps: arcpowerFpsSection,
+    cpu: arcpowerCpuSection,
+    ram: arcpowerRamSection,
+    gpu: arcpowerGpuSections,
+    vram: arcpowerVramSections,
+    api: arcpowerApiSection,
+    frametime: arcpowerFrametimeSection,
+  };
+  const sections = new Map(layout.sections.map((section) => [section.category, section]));
+  for (const category of OVERLAY_ROW_CATEGORIES) {
+    const block = blocks[category];
+    if (!block) continue;
+    const section = sections.get(category);
+    if (!section) {
+      block.hidden = true;
+      block.style.order = '';
+      block.style.textAlign = '';
+      block.style.marginTop = '';
+      block.style.paddingBottom = '';
+      block.style.transform = '';
+      continue;
+    }
+    block.hidden = false;
+    block.style.order = String(section.order);
+    block.style.textAlign = section.align === 'left' ? '' : section.align;
+  }
+  if (apiRowHidden && arcpowerApiSection) arcpowerApiSection.hidden = true;
+  // The preview and the live panel use the same flow helper: positive Y grows
+  // the section's flow box, a middle negative Y is clamped to the real gap.
+  if (arcpowerPanel) {
+    const flow = layout.sections
+      .map((section) => ({ section, block: blocks[section.category] }))
+      .filter((entry): entry is { section: typeof layout.sections[number]; block: HTMLElement } => !!entry.block && !entry.block.hidden)
+      .map(({ section, block }) => ({
+        block,
+        gap: section.gap,
+        offset: section.offset,
+        flowBottom: section.flowBottom,
+      }));
+    applyArcPowerSectionFlow(arcpowerPanel, flow);
+  }
+  if (arcpowerPanel) arcpowerPanel.dataset.arcpowerSections = layout.sections.map((section) => section.category).join(',');
+  const root = document.documentElement;
+  root.style.setProperty('--arcpower-pad-top', `${layout.padTop}px`);
+  root.style.setProperty('--arcpower-pad-left', `${layout.padLeft}px`);
+  root.style.setProperty('--arcpower-pad-right', `${layout.padRight}px`);
+  // The measured sizing rule (mock/ui-verify surface): the same numbers main
+  // uses for the window, in CSS px at the current scale.
+  root.dataset.arcpowerWindowWidth = String(Math.round(layout.width));
+  root.dataset.arcpowerWindowHeight = String(Math.round(layout.height));
 }
 
 function sizeCanvas(): void {
@@ -730,26 +817,6 @@ function positionOverlayDivider(maxLabelLen: number): void {
   dividerEl.style.left = `${Math.max(0, labelEnd - rootRect.left + charWidth * 0.75)}px`;
 }
 
-function capNumber(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
-function capValue(value: unknown, suffix: string, decimals = 0): string {
-  const n = capNumber(value);
-  if (n === null) return '-';
-  const text = decimals > 0 ? n.toFixed(decimals) : String(Math.round(n));
-  return `${text}${suffix}`;
-}
-
-function capGb(value: unknown): number | null {
-  const n = capNumber(value);
-  return n === null ? null : n / 1e9;
-}
-
-function capTemperature(valueC: unknown): string {
-  return formatOverlayTemperature(capNumber(valueC), temperatureUnit);
-}
-
 function setColorizedOverlayRow(element: HTMLElement, line: string): void {
   const match = line.match(/^(.*?)(\s{2,})(.*)$/);
   if (!match) {
@@ -772,16 +839,6 @@ function setColorizedOverlayRow(element: HTMLElement, line: string): void {
   element.replaceChildren(header, values);
 }
 
-function capGpuTitle(sample: TelemetrySample | null, device: OverlayDeviceIdentity | null, ordinal: number): string {
-  const raw = sample?.deviceName ?? device?.name ?? null;
-  if (chipNamesEnabled) {
-    return chipLabelGpu(raw)
-      ?? (humanGpuName(raw) ?? (typeof raw === 'string' && raw.trim() ? raw.trim() : `GPU ${ordinal}`));
-  }
-  return humanGpuName(raw)
-    ?? (typeof raw === 'string' && raw.trim() ? raw.trim() : `GPU ${ordinal}`);
-}
-
 function capRow(parent: HTMLElement, label: string, values: string[]): void {
   const row = document.createElement('div');
   row.className = 'arcpower-row';
@@ -795,10 +852,6 @@ function capRow(parent: HTMLElement, label: string, values: string[]): void {
     row.append(valueEl);
   }
   parent.append(row);
-}
-
-function capStatRow(parent: HTMLElement, enabled: Set<string>, statId: string, label: string, values: string[]): void {
-  if (enabled.has(statId)) capRow(parent, label, values);
 }
 
 function capCanvasSize(canvasEl: HTMLCanvasElement | null): void {
@@ -857,8 +910,8 @@ function drawCapSeries(
 
 function renderArcPowerOverlay(displaySample: TelemetrySample | null): void {
   if (!arcpowerGpuSections) return;
-  const enabled = new Set(normalizeOverlayStats(stats));
   arcpowerGpuSections.replaceChildren();
+  arcpowerVramSections?.replaceChildren();
   const primary = currentDisplayDevice();
   const gpuEntries: Array<{ sample: TelemetrySample | null; device: OverlayDeviceIdentity | null; ordinal: number }> = [
     { sample: displaySample, device: primary, ordinal: overlayDisplayOrdinal || 1 },
@@ -871,73 +924,113 @@ function renderArcPowerOverlay(displaySample: TelemetrySample | null): void {
       ordinal: secondaryDeviceOrdinals[index] ?? index + 2,
     });
   });
-  gpuEntries.forEach(({ sample, device, ordinal }) => {
+  // One panel model feeds both this renderer and the Overlay Editor preview.
+  const model = arcpowerPanelModel({
+    stats,
+    fps: {
+      fps: latestFps,
+      avgFps: latestAvgFps,
+      low1Pct: latestLow1Pct,
+      low01Pct: latestLow01Pct,
+      p99: latestP99,
+      frameTimeMs: latestFrameTime,
+    },
+    api: latestApi,
+    cpuSample: displaySample,
+    cpuHumanName,
+    cpuChipLabel,
+    ramTotalBytes,
+    gpuEntries: gpuEntries.map(({ sample, device, ordinal }) => ({
+      sample,
+      name: sample?.deviceName ?? device?.name ?? null,
+      ordinal,
+    })),
+    chipNames: chipNamesEnabled,
+    temperatureUnit,
+    rowLabels: overlayRowLabels(overlayRows),
+  });
+  model.gpuSections.forEach((sectionModel) => {
     const section = document.createElement('section');
     section.className = 'arcpower-section arcpower-gpu-section';
     const title = document.createElement('div');
     title.className = 'arcpower-gpu-title';
     const name = document.createElement('span');
     name.className = 'arcpower-title-label';
-    name.textContent = capGpuTitle(sample, device, ordinal);
+    name.textContent = sectionModel.title;
     title.prepend(name);
     section.append(title);
-    const gpuLoad = [capValue(sample?.utilPct ?? sample?.gpuUtilPct, '%')];
-    if (enabled.has('gpu-clock')) gpuLoad.push(capValue(sample?.gpuClockMhz, 'MHz'));
-    if (enabled.has('gpu-util') || enabled.has('gpu-clock')) capRow(section, 'GPU Load', gpuLoad);
-    capStatRow(section, enabled, 'gpu-temp', 'GPU Temp', [capTemperature(sample?.tempC)]);
-    const powerValues = [];
-    if (enabled.has('gpu-voltage')) powerValues.push(capValue(sample?.gpuVoltageV, 'V', 3));
-    if (enabled.has('gpu-power')) powerValues.push(capValue(sample?.powerW, 'W', 1));
-    if (powerValues.length) capRow(section, 'GPU Power', powerValues);
-    capStatRow(section, enabled, 'gpu-fan', 'GPU Fan', [capValue(sample?.fanRpm?.[0], 'RPM')]);
-    const vramValues = [];
-    if (enabled.has('gpu-mem-clock')) vramValues.push(capValue(sample?.memClockMhz, 'MHz'));
-    if (enabled.has('gpu-vram')) vramValues.push(capValue(capGb(sample?.gpuMemUsedBytes), 'GB', 1));
-    if (enabled.has('gpu-vram-temp')) vramValues.push(capTemperature(sample?.vramTempC ?? sample?.memTempC));
-    if (vramValues.length) capRow(section, 'VRAM', vramValues);
+    for (const row of sectionModel.rows) capRow(section, row.label, row.values);
     arcpowerGpuSections.append(section);
+    // The vram row category is its own section (owner decision): the section
+    // holds one memory row per GPU so secondary adapters map into the plan
+    // without nesting inside another GPU's section.
+    if (arcpowerVramSections) {
+      const vramSection = document.createElement('section');
+      vramSection.className = 'arcpower-section arcpower-vram-section';
+      for (const row of sectionModel.vramRows) capRow(vramSection, row.label, row.values);
+      arcpowerVramSections.append(vramSection);
+    }
   });
 
   if (arcpowerCpuTitle) {
     const cpuName = document.createElement('span');
     cpuName.className = 'arcpower-title-label';
-    cpuName.textContent = chipNamesEnabled
-      ? (cpuChipLabel ?? cpuHumanName ?? 'CPU')
-      : (cpuHumanName ?? 'CPU');
+    cpuName.textContent = model.cpuTitle;
     arcpowerCpuTitle.replaceChildren(cpuName);
   }
   const cpuSection = arcpowerCpuTitle?.parentElement;
   if (cpuSection) {
     [...cpuSection.querySelectorAll<HTMLElement>('.arcpower-row')].forEach((row) => row.remove());
-    capStatRow(cpuSection, enabled, 'cpu-clock', 'CPU Clock', [capValue(displaySample?.cpuFreqMhz, 'MHz')]);
-    capStatRow(cpuSection, enabled, 'cpu-util', 'CPU Load', [capValue(displaySample?.cpuUtilPct, '%')]);
-    const packageValues = [capValue(displaySample?.cpuPowerW, 'W', 1)];
-    if (enabled.has('cpu-temp')) packageValues.push(capTemperature(displaySample?.cpuTempC));
-    capStatRow(cpuSection, enabled, 'cpu-power', 'CPU Package', packageValues);
-    if (enabled.has('cpu-temp') && !enabled.has('cpu-power')) capStatRow(cpuSection, enabled, 'cpu-temp', 'CPU Temp', [capTemperature(displaySample?.cpuTempC)]);
+    for (const row of model.cpuRows) capRow(cpuSection, row.label, row.values);
   }
-  if (arcpowerMemory) {
-    const used = capGb(displaySample?.memoryUsedBytes);
-    const total = capGb(ramTotalBytes);
-    arcpowerMemory.textContent = used !== null && total !== null ? `${used.toFixed(1)}/${total.toFixed(1)}GB` : '-';
+  if (arcpowerMemory) arcpowerMemory.textContent = model.ram.value;
+  if (arcpowerMemoryRow) {
+    arcpowerMemoryRow.hidden = !model.ram.visible;
+    const label = arcpowerMemoryRow.querySelector<HTMLElement>('.arcpower-label');
+    if (label) label.textContent = model.ram.label;
   }
-  if (arcpowerMemoryRow) arcpowerMemoryRow.hidden = !enabled.has('memory-util');
-  const apiLabel = apiLabelOf(latestApi);
-  if (arcpowerApi) arcpowerApi.textContent = apiLabel ?? '';
-  if (arcpowerApiRow) arcpowerApiRow.hidden = !enabled.has('api') || !apiLabel;
-  if (arcpowerAvg) arcpowerAvg.textContent = capValue(latestAvgFps, 'FPS');
-  if (arcpowerLow1) arcpowerLow1.textContent = capValue(latestLow1Pct, 'FPS');
-  if (arcpowerLow01) arcpowerLow01.textContent = capValue(latestLow01Pct, 'FPS');
-  if (arcpowerP99) arcpowerP99.textContent = capValue(latestP99, 'FPS');
-  if (arcpowerPerformance) arcpowerPerformance.textContent = capValue(latestFps, 'FPS');
-  if (arcpowerFrametimeValue) arcpowerFrametimeValue.textContent = capValue(latestFrameTime, 'ms', 1);
+  if (arcpowerApi) arcpowerApi.textContent = model.api.value;
+  if (arcpowerApiRow) {
+    arcpowerApiRow.hidden = !model.api.visible;
+    const label = arcpowerApiRow.querySelector<HTMLElement>('.arcpower-label');
+    if (label) label.textContent = model.api.label;
+  }
+  if (arcpowerFpsSection) {
+    let title = arcpowerFpsSection.querySelector<HTMLElement>('.arcpower-fps-title');
+    if (model.fpsTitle) {
+      if (!title) {
+        title = document.createElement('div');
+        title.className = 'arcpower-section-title arcpower-fps-title';
+        arcpowerFpsSection.prepend(title);
+      }
+      title.textContent = model.fpsTitle;
+    } else {
+      title?.remove();
+    }
+  }
+  const summaryNodes: Record<string, HTMLElement | null> = {
+    'fps-avg': arcpowerAvg,
+    'fps-1pct-low': arcpowerLow1,
+    'fps-01pct-low': arcpowerLow01,
+    'fps-99pct': arcpowerP99,
+    fps: arcpowerPerformance,
+  };
+  for (const item of model.summaryItems) {
+    const node = summaryNodes[item.id];
+    if (node) node.textContent = item.value;
+  }
+  if (arcpowerFrametimeValue) arcpowerFrametimeValue.textContent = model.frametimeValue;
+  const frametimeHeading = arcpowerFrametimeCard?.querySelector<HTMLElement>('.arcpower-chart-heading span:first-child');
+  if (frametimeHeading) frametimeHeading.textContent = model.frametimeLabel;
   if (arcpowerSummary) {
-    arcpowerSummary.hidden = !['fps', 'fps-avg', 'fps-1pct-low', 'fps-01pct-low', 'fps-99pct', 'frametime'].some((id) => enabled.has(id));
+    arcpowerSummary.hidden = !model.summaryVisible;
     const summaryItems = arcpowerSummary.querySelectorAll<HTMLElement>(':scope > div');
-    const summaryIds = ['fps-avg', 'fps-1pct-low', 'fps-01pct-low', 'fps-99pct', 'fps'];
-    summaryItems.forEach((item, index) => { item.hidden = !enabled.has(summaryIds[index]); });
+    summaryItems.forEach((item, index) => {
+      item.hidden = !model.summaryItems[index]?.enabled;
+    });
   }
-  if (arcpowerFrametimeCard) arcpowerFrametimeCard.hidden = !enabled.has('frametime');
+  if (arcpowerFrametimeCard) arcpowerFrametimeCard.hidden = !model.frametimeVisible;
+  applyArcPowerRowLayout(gpuEntries.length);
   drawCapSeries(arcpowerFrametimeCanvas, series, '#5bd5ff', arcpowerFrametimeAxisTop, arcpowerFrametimeAxisBottom);
 }
 

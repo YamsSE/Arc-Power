@@ -2824,6 +2824,18 @@ async function main() {
         overlayBgOpacity: 0.5,
         overlayChipNames: initialOverlaySettings.overlayChipNames === true,
         pollMs: initialOverlaySettings.overlayPollMs,
+        // The initial push precedes the later activeOverlayRows declaration;
+        // read the selected layout directly so RTSS boots with its order.
+        rows: (() => {
+          try {
+            const doc = overlayLayoutStore?.load?.();
+            if (!doc || typeof doc.then === 'function' || !Array.isArray(doc.layouts)) return null;
+            const layout = doc.layouts.find((item) => item.id === doc.activeId) ?? doc.layouts[0];
+            return Array.isArray(layout?.rows) ? layout.rows : null;
+          } catch {
+            return null;
+          }
+        })(),
       });
       const rtssSelected = initialOverlaySettings.overlayRenderer !== 'arcpower';
       rtssOverlay.setVisible(initialOverlaySettings.overlayEnabled === true && rtssSelected);
@@ -2865,7 +2877,9 @@ async function main() {
         failAt: regApplyFail
           ? (() => {
               const [entryId, action] = regApplyFail.split(':');
-              return { entryId, action, step: 1 };
+              // The reason the toast must carry: a bare step index is never a
+              // diagnosis (this is exactly what the TDR Enable reported live).
+              return { entryId, action, step: 1, error: 'access denied (0x5)' };
             })()
           : null,
         canceledActions: process.env.RID_MOCK_REGAPPLY_CANCEL === '1' ? new Set(['mpo']) : new Set(),
@@ -3755,6 +3769,7 @@ async function main() {
         overlayBgOpacity: 0.5,
         overlayChipNames: settings.overlayChipNames === true,
         pollMs: settings.overlayPollMs,
+        rows: activeOverlayRows,
       });
       void rtssProfile?.apply({ enabled: settings.overlayEnabled === true && renderer === 'rtss' });
       if (masterChanged || rendererChanged) rtssOverlayVisible = settings.overlayEnabled === true;
