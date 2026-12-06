@@ -50,12 +50,34 @@ fn known_code(code: &str) -> Option<&'static str> {
     }
 }
 
+/// Who performs the boot apply in this process. The installed logon task runs
+/// the host elevated; an unelevated packaged run performs no apply at all, and a
+/// silent absence of evidence is exactly what made the last field report hard to
+/// read. Recording the owner keeps a no-op run distinguishable from a run that
+/// never reached the coordinator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owner {
+    kind: &'static str,
+    reason: Option<&'static str>,
+}
+
+impl Owner {
+    /// This process owns the boot apply.
+    pub const NATIVE: Owner = Owner { kind: "native", reason: None };
+    /// This packaged process is not elevated, so it performs no apply.
+    pub const UNELEVATED: Owner = Owner { kind: "none", reason: Some("unelevated") };
+}
+
+const SKIPPED_PHASE: &str = "boot-apply-skipped";
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot {
     schema_version: u8,
     app_version: &'static str,
     build_kind: &'static str,
+    owner: &'static str,
+    owner_reason: Option<&'static str>,
     started_at_ms: u64,
     status: String,
     registration: &'static str,
@@ -66,15 +88,24 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn new(build: &str, now: u64) -> Self {
+    fn new(build: &str, owner: Owner, now: u64) -> Self {
         let mut snapshot = Self {
             schema_version: 2, app_version: env!("CARGO_PKG_VERSION"),
             build_kind: match build { "portable" => "portable", "installed" => "installed", "dev" => "dev", _ => "unknown" },
-            started_at_ms: now, status: "starting".into(), registration: "not-observed",
+            owner: owner.kind, owner_reason: owner.reason,
+            started_at_ms: now,
+            // A process that owns no apply is not "starting": it will never
+            // publish a report, and that must be readable, not ambiguous.
+            status: if owner.kind == "native" { "starting" } else { "not-run" }.into(),
+            registration: "not-observed",
             events_dropped: 0, events: Vec::new(), control_summaries: Vec::new(), control_summaries_truncated: 0,
         };
         snapshot.phase("startup-entered", now);
+        if let Some(reason) = owner.reason { snapshot.skipped(reason, now); }
         snapshot
+    }
+    fn skipped(&mut self, reason: &'static str, at: u64) {
+        self.push(json!({"phase":SKIPPED_PHASE,"atMs":at,"reason":reason}));
     }
     fn push(&mut self, event: Value) {
         // Preserve the initial startup witness and the most recent observations.
@@ -85,7 +116,7 @@ impl Snapshot {
         let phase = match phase {
             "startup-entered" | "broker-ready" | "intent-enabled" | "intent-disabled" |
             "active-targets-found" | "targets-ready" | "targets-unavailable" |
-            "target-blocked" | "preflight-started" => phase,
+            "target-blocked" | "preflight-started" | SKIPPED_PHASE => phase,
             _ => return,
         };
         self.push(json!({"phase":phase,"atMs":at}));
@@ -155,7 +186,7 @@ pub fn deliver_events(receiver: std::sync::mpsc::Receiver<WorkerEvent>, mut deli
 }
 
 impl Diagnostic {
-    pub fn start(root: &Path, build: &str, now: u64) -> Result<Self, String> {
+    pub fn start(root: &Path, build: &str, owner: Owner, now: u64) -> Result<Self, String> {
         store_file::reject_reparse_components(root)?;
         fs::create_dir_all(root).map_err(|_| "diagnostic directory unavailable")?;
         let lock_path = root.join(".BootApplyDiagnostics.lock");
@@ -165,7 +196,7 @@ impl Diagnostic {
         #[cfg(windows)]
         { use std::os::windows::fs::OpenOptionsExt; options.share_mode(0); }
         let lock = options.open(lock_path).map_err(|_| "diagnostic already in use or unavailable")?;
-        let writer = Self { root: root.to_owned(), _lock: lock, snapshot: Snapshot::new(build, now) };
+        let writer = Self { root: root.to_owned(), _lock: lock, snapshot: Snapshot::new(build, owner, now) };
         writer.persist()?;
         Ok(writer)
     }
@@ -232,7 +263,7 @@ mod tests {
 
     #[test]
     fn producer_codes_and_control_failures_survive_phase_ring_pressure() {
-        let mut diagnostic = Snapshot::new("portable", 1);
+        let mut diagnostic = Snapshot::new("portable", Owner::NATIVE, 1);
         for (index, code) in ["waiver-not-set", "locked-mode", "reset-required", "unavailable-symbol",
             "readback-unstable", "permission-denied", "refusal-cache-unavailable",
             "ERROR_OVERCLOCK_WAIVER_NOT_SET"].iter().enumerate() {
@@ -285,7 +316,7 @@ mod tests {
             sender.try_send(WorkerEvent::Report(BootApplyReport::new(status, false, "private"), 3)).unwrap();
             assert!(matches!(sender.try_send(WorkerEvent::Phase("targets-ready", 4)), Err(TrySendError::Full(_))));
             drop(sender);
-            let mut fake = Snapshot::new("portable", 1);
+            let mut fake = Snapshot::new("portable", Owner::NATIVE, 1);
             deliver_events(receiver, |event| match event {
                 WorkerEvent::Phase(p, at) => fake.phase(p, at),
                 WorkerEvent::Report(report, at) => fake.report(&report, at),
@@ -309,7 +340,7 @@ mod tests {
         for (phase, status) in [("intent-enabled", BootApplyStatus::Completed),
             ("intent-disabled", BootApplyStatus::Disabled), ("intent-enabled", BootApplyStatus::NoActiveEntries),
             ("intent-enabled", BootApplyStatus::Failed), ("intent-enabled", BootApplyStatus::Applying)] {
-            let mut writer = Diagnostic::start(&root, "portable", 1).unwrap();
+            let mut writer = Diagnostic::start(&root, "portable", Owner::NATIVE, 1).unwrap();
             let (sender, receiver) = sync_channel(4);
             sender.try_send(WorkerEvent::Phase(phase, 2)).unwrap();
             sender.try_send(WorkerEvent::Controls(0, json!({"gpuVoltOffsetV":{"ok":false,
@@ -331,8 +362,39 @@ mod tests {
     }
 
     #[test]
+    fn an_unelevated_packaged_run_records_that_it_owns_no_boot_apply() {
+        // The silent no-op from the field report: packaged, unelevated, no
+        // apply, no Electron fallback and previously no evidence at all.
+        let value = serde_json::to_value(Snapshot::new("installed", Owner::UNELEVATED, 10)).unwrap();
+        assert_eq!(value["owner"], "none");
+        assert_eq!(value["ownerReason"], "unelevated");
+        assert_eq!(value["status"], "not-run");
+        assert_eq!(value["events"][1]["phase"], "boot-apply-skipped");
+        assert_eq!(value["events"][1]["reason"], "unelevated");
+        // The elevated owner says so, carries no reason and stays in progress.
+        let native = serde_json::to_value(Snapshot::new("installed", Owner::NATIVE, 10)).unwrap();
+        assert_eq!(native["owner"], "native");
+        assert!(native["ownerReason"].is_null());
+        assert_eq!(native["status"], "starting");
+        assert_eq!(native["events"].as_array().unwrap().len(), 1);
+        // The witness must reach the file support reads, not just memory.
+        let root = std::env::temp_dir().join(format!("arc-boot-owner-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir(&root).unwrap();
+        {
+            let _writer = Diagnostic::start(&root, "installed", Owner::UNELEVATED, 4).unwrap();
+        }
+        let bytes = std::fs::read(root.join(FILE_NAME)).unwrap();
+        let saved: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(saved["owner"], "none");
+        assert_eq!(saved["ownerReason"], "unelevated");
+        assert_eq!(saved["status"], "not-run");
+        assert!(!String::from_utf8(bytes).unwrap().contains("private"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn snapshots_capture_phases_outcomes_and_filter_untrusted_values() {
-        let mut diagnostic = Snapshot::new("portable", 10);
+        let mut diagnostic = Snapshot::new("portable", Owner::NATIVE, 10);
         diagnostic.phase("intent-enabled", 11);
         diagnostic.phase("targets-ready", 12);
         diagnostic.controls(0, &json!({
@@ -371,8 +433,8 @@ mod tests {
     fn persistence_is_atomic_best_effort_and_lock_prevents_overwrite() {
         let root = std::env::temp_dir().join(format!("arc-boot-diagnostic-{:032x}", rand::random::<u128>()));
         std::fs::create_dir(&root).unwrap();
-        let mut writer = Diagnostic::start(&root, "portable", 1).unwrap();
-        assert!(Diagnostic::start(&root, "portable", 2).is_err());
+        let mut writer = Diagnostic::start(&root, "portable", Owner::NATIVE, 1).unwrap();
+        assert!(Diagnostic::start(&root, "portable", Owner::NATIVE, 2).is_err());
         writer.phase("intent-disabled", 3);
         let snapshot: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join(FILE_NAME)).unwrap()).unwrap();
         assert_eq!(snapshot["status"], "starting");
@@ -389,13 +451,13 @@ mod tests {
             assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(root.join(FILE_NAME)).unwrap()).unwrap()["status"], "disabled");
         }
         drop(writer);
-        let mut interrupted = Diagnostic::start(&root, "portable", 5).unwrap();
+        let mut interrupted = Diagnostic::start(&root, "portable", Owner::NATIVE, 5).unwrap();
         interrupted.phase("targets-ready", 6);
         drop(interrupted);
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(root.join(FILE_NAME)).unwrap()).unwrap()["status"], "starting");
         let bad = root.join("not-directory");
         std::fs::write(&bad, "witness").unwrap();
-        assert!(Diagnostic::start(&bad, "portable", 1).is_err());
+        assert!(Diagnostic::start(&bad, "portable", Owner::NATIVE, 1).is_err());
         assert_eq!(std::fs::read(&bad).unwrap(), b"witness");
         std::fs::remove_dir_all(root).unwrap();
     }

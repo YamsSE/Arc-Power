@@ -609,8 +609,11 @@ fn save_profile_activation_checked_under_save_queue(
                     has_active_profile = !active_profile_entries(&next, rows).is_empty()
                         || has_active_profile;
                 }
-                let wanted = next["startWithWindows"] == Value::Bool(true)
-                    || (next["ocOnBoot"] == Value::Bool(true) && has_active_profile);
+                let wanted = super::startup::registration_wanted(
+                    next["startWithWindows"] == Value::Bool(true),
+                    next["ocOnBoot"] == Value::Bool(true),
+                    has_active_profile,
+                );
                 post_commit_error = register(wanted).err();
                 Ok(next)
             })?;
@@ -662,8 +665,13 @@ fn apply(store: &NativeStore, patch: &Value, kind: BuildKind,
         let rows = profiles.as_array().map(Vec::as_slice).unwrap_or(&[]);
         has_active_profile = !active_profile_entries(&next, rows).is_empty() || has_active_profile;
     }
-    let wanted = next["startWithWindows"] == Value::Bool(true)
-        || (next["ocOnBoot"] == Value::Bool(true) && has_active_profile);
+    // One registration serves both toggles, so either intent asks for it. The
+    // registration itself refuses a disposable location at write time.
+    let wanted = super::startup::registration_wanted(
+        next["startWithWindows"] == Value::Bool(true),
+        next["ocOnBoot"] == Value::Bool(true),
+        has_active_profile,
+    );
     // The registration write lands BEFORE the settings write, so a partial
     // failure leaves the registration ahead of the intent and the renderer's
     // startup mismatch hint explains the disagreement honestly.

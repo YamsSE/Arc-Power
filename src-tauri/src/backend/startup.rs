@@ -13,6 +13,12 @@ use winreg::{
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "ArcPower";
 const TASK_NAME: &str = "ArcPowerStartup";
+/// Folder names that hold build output or a per-release artifact. A startup
+/// registration pointing into one survives only until the next build or a
+/// cleanup, so it must not be created there.
+const BUILD_ARTIFACT_SEGMENTS: &[&str] = &["dist", "dist-tauri", "tauri-dist", "preview-dist"];
+/// The date-stamped artifact folders look like `arcpower-1.4.0-native-20261205-fresh`.
+const BUILD_ARTIFACT_PREFIX: &str = "arcpower-";
 const BOOT_APPLY_TASK_NAME: &str = "ArcPowerBootApply";
 const LEGACY_TASK_NAMES: &[&str] = &["ArcPowerAppOnBoot", "ArcPowerApplyOnBoot"];
 const LEGACY_RUN_VALUES: &[&str] = &["Arc Power"];
@@ -24,8 +30,12 @@ pub struct LegacyRegistrationSnapshot {
 }
 
 struct Registration {
+    /// The entry names this build's own executable.
     value_exists: bool,
-    task_exists: bool,
+    /// Any entry exists in this kind's location, whatever it names.
+    entry_exists: bool,
+    /// The registered executable text, when an entry exists.
+    target: Option<String>,
 }
 
 fn command(program: &str, args: &[&str]) -> Result<Output, String> {
@@ -73,11 +83,6 @@ fn decode_oem(bytes: &[u8]) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer))
 }
 
-fn quoted_path(value: &str) -> Option<String> {
-    let value = value.trim();
-    value.strip_prefix('"')?.strip_suffix('"').map(str::to_owned).filter(|value| !value.is_empty())
-}
-
 fn build_run_value(exec: &Path) -> String { format!("\"{}\"", exec.to_string_lossy()) }
 
 /// Read one HKCU Run value straight from the registry. Using the registry API
@@ -116,19 +121,178 @@ fn remove_run_value(name: &str) -> Result<(), String> {
     }
 }
 
-fn read_run() -> Result<Registration, String> {
-    Ok(Registration { value_exists: run_value(RUN_VALUE)?.is_some(), task_exists: false })
+fn read_run(exec: &Path) -> Result<Registration, String> {
+    let value = run_value(RUN_VALUE)?;
+    let matches = value.as_deref().is_some_and(|value| {
+        normalized_path(value).eq_ignore_ascii_case(&normalized_path(&exec.to_string_lossy()))
+    });
+    Ok(Registration { value_exists: matches, entry_exists: value.is_some(), target: value })
 }
 
-fn logon_executable(kind: BuildKind) -> Result<PathBuf, String> {
-    if kind == BuildKind::Portable {
-        if let Some(value) = std::env::var_os("PORTABLE_EXECUTABLE_FILE") {
-            let path = PathBuf::from(value);
-            if path.is_file() { return Ok(dunce::canonicalize(path).map_err(|error| error.to_string())?); }
+/// Whether the merged settings intent needs a startup registration at all.
+/// One registration serves both toggles, so either intent asks for it.
+pub fn registration_wanted(
+    start_with_windows: bool, oc_on_boot: bool, has_active_profile: bool,
+) -> bool {
+    start_with_windows || (oc_on_boot && has_active_profile)
+}
+
+/// Somewhere a startup registration cannot survive. A legitimately registered
+/// portable copy at a fixed folder is fine; only these locations are refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisposableLocation {
+    /// The user's temporary directory, for example a self-extractor's staging
+    /// folder or a "run from a zip" extraction.
+    Temp,
+    /// Build output: a dist folder or a date-stamped per-release artifact.
+    BuildArtifact,
+    /// A removable drive, which is absent on the next logon.
+    Removable,
+    /// A network or UNC share, which may be unavailable or slow at logon.
+    Network,
+}
+
+impl DisposableLocation {
+    /// Stable token for the renderer's startup hint.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Temp => "temp",
+            Self::BuildArtifact => "build-folder",
+            Self::Removable => "removable-drive",
+            Self::Network => "network-drive",
         }
     }
+
+    /// The refusal a user sees when they enable startup from such a location.
+    pub fn refusal(self) -> &'static str {
+        match self {
+            Self::Temp | Self::BuildArtifact =>
+                "Arc Power is running from a temporary or build folder, so it will not register to start with Windows. Move it to a permanent folder or install Arc Power, then enable startup again.",
+            Self::Removable | Self::Network =>
+                "Arc Power is running from a removable or network drive, so it will not register to start with Windows. Copy it to a local drive or install Arc Power, then enable startup again.",
+        }
+    }
+}
+
+/// The executable a logon registration uses, plus the refusal when that
+/// executable lives where a registration cannot survive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LogonPlan {
+    executable: PathBuf,
+    refusal: Option<DisposableLocation>,
+}
+
+/// Choose and vet the executable a logon registration would use.
+///
+/// A portable build runs from the self-extractor's temporary folder, so the
+/// stable location is the wrapper the user launched
+/// (`PORTABLE_EXECUTABLE_FILE`), never `current_exe()`. An installed build is
+/// already running from its own fixed program path, which survives an update.
+/// The result stays pure so the rule is provable without a registry, a task or
+/// a real drive.
+fn plan_logon(
+    kind: BuildKind, current: &Path, portable_wrapper: Option<&Path>, temp: Option<&Path>,
+    drive_type: impl Fn(char) -> u32,
+) -> LogonPlan {
+    let executable = match kind {
+        BuildKind::Portable => portable_wrapper.unwrap_or(current),
+        BuildKind::Dev | BuildKind::Installed => current,
+    };
+    LogonPlan {
+        executable: executable.to_owned(),
+        refusal: transient_location(executable, temp, drive_type),
+    }
+}
+
+/// Describe why an executable must not be registered for logon launch.
+fn transient_location(
+    path: &Path, temp: Option<&Path>, drive_type: impl Fn(char) -> u32,
+) -> Option<DisposableLocation> {
+    let text = path.to_string_lossy();
+    // A UNC share is unreachable whenever the machine is offline or the server
+    // is slow, which is exactly what logon cannot afford. The extended-length
+    // spelling of the same share counts too.
+    let network = text.starts_with(r"\\?\UNC\")
+        || (text.starts_with(r"\\") && !text.starts_with(r"\\?\"));
+    if network {
+        return Some(DisposableLocation::Network);
+    }
+    if network {
+        return Some(DisposableLocation::Network);
+    }
+    if temp.is_some_and(|temp| is_under(path, temp)) {
+        return Some(DisposableLocation::Temp);
+    }
+    if let Some(letter) = drive_letter(&text) {
+        // DRIVE_REMOVABLE(2) and DRIVE_REMOTE(4) both vanish or stall at logon.
+        match drive_type(letter) {
+            2 => return Some(DisposableLocation::Removable),
+            4 => return Some(DisposableLocation::Network),
+            _ => {}
+        }
+    }
+    if path.components().any(|component| match component {
+        std::path::Component::Normal(name) => is_build_artifact(&name.to_string_lossy()),
+        _ => false,
+    }) {
+        return Some(DisposableLocation::BuildArtifact);
+    }
+    None
+}
+
+/// Compare component-wise so `C:\Temp2\app.exe` is not under `C:\Temp`.
+fn is_under(path: &Path, root: &Path) -> bool {
+    let mut components = path.components();
+    for root_component in root.components() {
+        let Some(component) = components.next() else { return false; };
+        if !component.as_os_str().to_string_lossy()
+            .eq_ignore_ascii_case(&root_component.as_os_str().to_string_lossy())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// The drive letter of a local path, with or without an extended-length prefix.
+fn drive_letter(value: &str) -> Option<char> {
+    let value = value.strip_prefix(r"\\?\").unwrap_or(value);
+    let mut chars = value.chars();
+    let letter = chars.next()?;
+    if !letter.is_ascii_alphabetic() || chars.next() != Some(':') { return None; }
+    Some(letter.to_ascii_uppercase())
+}
+
+fn is_build_artifact(segment: &str) -> bool {
+    let segment = segment.to_ascii_lowercase();
+    if BUILD_ARTIFACT_SEGMENTS.contains(&segment.as_str()) { return true; }
+    segment.strip_prefix(BUILD_ARTIFACT_PREFIX)
+        .is_some_and(|rest| rest.starts_with(|character: char| character.is_ascii_digit()))
+}
+
+#[cfg(windows)]
+fn own_drive_type(letter: char) -> u32 {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { GetDriveTypeW(root.as_ptr()) }
+}
+
+#[cfg(not(windows))]
+fn own_drive_type(_letter: char) -> u32 { 0 }
+
+fn current_executable() -> Result<PathBuf, String> {
     let current = std::env::current_exe().map_err(|error| error.to_string())?;
-    dunce::canonicalize(&current).map_err(|_| format!("Cannot resolve the Arc Power executable at {}", current.display()))
+    dunce::canonicalize(&current)
+        .map_err(|_| format!("Cannot resolve the Arc Power executable at {}", current.display()))
+}
+
+/// Resolve the executable and its vetting from this process's own context.
+fn logon_plan(kind: BuildKind) -> Result<LogonPlan, String> {
+    let current = current_executable()?;
+    let wrapper = std::env::var_os("PORTABLE_EXECUTABLE_FILE").map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .and_then(|path| dunce::canonicalize(path).ok());
+    Ok(plan_logon(kind, &current, wrapper.as_deref(), Some(&std::env::temp_dir()), own_drive_type))
 }
 
 /// `reg` and `schtasks` localize their error text, so "the value/task does not
@@ -161,30 +325,58 @@ fn task_enabled(xml: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// One spelling of a Windows path, ready for comparison. Windows and
+/// `schtasks` accept a quote pair, an extended-length (`\\?\`) prefix and a
+/// trailing separator around the same file, so none of them may decide whether
+/// a registration matches. The caller compares case-insensitively because
+/// Windows paths are.
+fn normalized_path(value: &str) -> String {
+    let trimmed = value.trim();
+    let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    let unquoted = unquoted.trim();
+    let without_prefix = match unquoted.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => unquoted.strip_prefix(r"\\?\").unwrap_or(unquoted).to_owned(),
+    };
+    without_prefix.trim_end_matches(['\\', '/']).to_owned()
+}
+
+/// Does the task XML describe this executable and nothing else? A different
+/// executable must still be rejected, and a task that carries its own arguments
+/// is not the bare logon launch this code creates.
+fn task_registration_matches(xml: &str, exec: &Path) -> bool {
+    let command = xml_text(xml, "Command").unwrap_or_default();
+    let arguments = xml_text(xml, "Arguments").unwrap_or_default();
+    let enabled = task_enabled(xml)
+        && xml_text(xml, "Enabled").map(|value| !value.eq_ignore_ascii_case("false")).unwrap_or(true);
+    enabled
+        && !command.trim().is_empty()
+        && normalized_path(&command).eq_ignore_ascii_case(&normalized_path(&exec.to_string_lossy()))
+        && arguments.trim().is_empty()
+}
+
 fn read_task(exec: &Path) -> Result<Registration, String> {
     let output = command("schtasks", &["/query", "/tn", TASK_NAME, "/xml"])?;
     if !output.status.success() {
         if query_found_nothing(&output) {
-            return Ok(Registration { value_exists: false, task_exists: false });
+            return Ok(Registration { value_exists: false, entry_exists: false, target: None });
         }
         return Err(format!("startup-get: task query failed: {}", decode_console(&output.stderr).trim()));
     }
     let xml = decode_console(&output.stdout);
-    let command_text = xml_text(&xml, "Command").unwrap_or_default();
-    let arguments = xml_text(&xml, "Arguments").unwrap_or_default();
     // Retain the existing first-Enabled check as well: it commonly reflects
     // the logon trigger, which can independently be disabled.
-    let enabled = task_enabled(&xml)
-        && xml_text(&xml, "Enabled").map(|value| !value.eq_ignore_ascii_case("false")).unwrap_or(true);
-    let matches = enabled
-        && quoted_path(&command_text).or_else(|| Some(command_text.trim().to_owned()))
-            .is_some_and(|command| command.eq_ignore_ascii_case(&exec.to_string_lossy()))
-        && arguments.trim().is_empty();
-    Ok(Registration { value_exists: matches, task_exists: true })
+    let matches = task_registration_matches(&xml, exec);
+    let target = xml_text(&xml, "Command").filter(|command| !command.trim().is_empty());
+    Ok(Registration { value_exists: matches, entry_exists: true, target })
 }
 
 fn read_registration(kind: BuildKind, exec: &Path) -> Result<Registration, String> {
-    if kind == BuildKind::Dev { read_run() } else { read_task(exec) }
+    if kind == BuildKind::Dev { read_run(exec) } else { read_task(exec) }
 }
 
 fn ignore_exit(output: Result<Output, String>) { let _ = output; }
@@ -342,7 +534,7 @@ fn set_task(exec: &Path, enabled: bool) -> Result<(), String> {
         }
         delete_run_value()?;
     } else {
-        if current.task_exists {
+        if current.entry_exists {
             let output = command("schtasks", &["/delete", "/tn", TASK_NAME, "/f"])?;
             if !output.status.success() {
                 return Err("startup-set: administrator approval is required to remove the Windows startup task".into());
@@ -358,28 +550,28 @@ fn set_task(exec: &Path, enabled: bool) -> Result<(), String> {
 }
 
 pub fn set_registration(kind: BuildKind, enabled: bool) -> Result<(), String> {
-    let exec = logon_executable(kind)?;
-    if kind == BuildKind::Dev { set_run(&exec, enabled) } else { set_task(&exec, enabled) }
+    let plan = logon_plan(kind)?;
+    // Refuse to create a registration that cannot survive: a build folder, the
+    // temp folder, a removable drive or a network share. Disabling always
+    // works, from anywhere, because it only removes.
+    if enabled {
+        if let Some(reason) = plan.refusal { return Err(reason.refusal().to_owned()); }
+    }
+    if kind == BuildKind::Dev {
+        set_run(&plan.executable, enabled)
+    } else {
+        set_task(&plan.executable, enabled)
+    }
 }
 
 /// Whether a startup registration currently exists, regardless of which
 /// executable it points at.
 pub fn registration_present(kind: BuildKind) -> Result<bool, String> {
     if kind == BuildKind::Dev {
-        Ok(read_run()?.value_exists)
+        Ok(run_value(RUN_VALUE)?.is_some())
     } else {
         Ok(read_legacy_task_xml(TASK_NAME)?.is_some())
     }
-}
-
-/// Re-point an existing logon registration at a new executable after an
-/// install location change. Called by the elevated setup; a missing
-/// registration is left untouched.
-pub fn repair_logon_registration(kind: BuildKind, exec: &Path) -> Result<bool, String> {
-    if !registration_present(kind)? { return Ok(false); }
-    let exec = dunce::canonicalize(exec).map_err(|error| error.to_string())?;
-    if kind == BuildKind::Dev { set_run(&exec, true)?; } else { set_task(&exec, true)?; }
-    Ok(true)
 }
 
 #[derive(Clone, Debug)]
@@ -444,20 +636,91 @@ pub fn restore_boot_apply_task(previous: Option<&[u8]>) -> Result<(), String> {
     restore_legacy_task(BOOT_APPLY_TASK_NAME, previous)
 }
 
-/// Restore a missing registration when persisted startup/profile intent still
-/// requests logon launch. This mirrors the Electron launch-time repair.
-pub fn reconcile(store: &NativeStore, kind: BuildKind) -> Result<bool, String> {
-    let exec = logon_executable(kind)?;
-    let registration = read_registration(kind, &exec)?;
-    if registration.value_exists { return Ok(false); }
-    let settings = native_json(store, "load-settings")?;
+/// What launch-time reconcile must do about the shared registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReconcilePlan {
+    /// Nothing to do: the entry already names this build, or nothing is
+    /// registered and nothing asks for it.
+    Settled,
+    /// Self-heal: (re)point the entry at this build's executable. A saved
+    /// target that is missing or names another executable is how a moved
+    /// install and a replaced per-build folder are fixed.
+    Repair,
+    /// This build cannot own a registration from where it runs and the saved
+    /// entry is dead, so drop it instead of leaving logon pointed at nothing.
+    Remove,
+}
+
+/// The reconcile decision, kept pure so the repair rules are testable without
+/// touching schtasks.
+///
+/// `entry_exists` means an entry exists in this kind's location, whatever it
+/// names. `matches` means it already names this build. `target_missing` means
+/// the saved target file is gone. `intended` means this build's persisted
+/// preference (or the existing entry itself) asks for launch. `can_register`
+/// is false when this build runs from a disposable folder.
+fn reconcile_plan(
+    entry_exists: bool, matches: bool, target_missing: bool, intended: bool, can_register: bool,
+) -> ReconcilePlan {
+    if matches { return ReconcilePlan::Settled; }
+    if !entry_exists && !intended { return ReconcilePlan::Settled; }
+    if !can_register {
+        // Never point logon at a folder that the next build or a cleanup
+        // deletes. A dead entry is removed; a live one is left alone.
+        return if target_missing { ReconcilePlan::Remove } else { ReconcilePlan::Settled };
+    }
+    ReconcilePlan::Repair
+}
+
+fn startup_intent(settings: &Value) -> bool {
     let intended_start = settings.get("startWithWindows").and_then(Value::as_bool) == Some(true);
     let intended_boot = settings.get("ocOnBoot").and_then(Value::as_bool) == Some(true)
         && (settings.get("activeProfileId").and_then(Value::as_str).is_some_and(|value| !value.trim().is_empty())
             || settings.get("activeProfileIds").and_then(Value::as_object).is_some_and(|values| values.values().any(|value| value.as_str().is_some_and(|value| !value.trim().is_empty()))));
-    if !intended_start && !intended_boot { return Ok(false); }
-    set_registration(kind, true)?;
-    Ok(true)
+    intended_start || intended_boot
+}
+
+/// Restore a missing registration when persisted startup/profile intent still
+/// requests logon launch, and re-point one that no longer names this build.
+/// This is the main defence against a moved install or a per-build folder
+/// disappearing; it mirrors the Electron launch-time repair.
+///
+/// Accepted tradeoff: two legitimately registered copies of Arc Power on one
+/// account both want the single registration, so the copy launched most
+/// recently owns it. That is the same rule that repairs a move, and it can
+/// never point at a disposable folder.
+pub fn reconcile(store: &NativeStore, kind: BuildKind) -> Result<bool, String> {
+    let plan = logon_plan(kind)?;
+    let registration = read_registration(kind, &plan.executable)?;
+    if registration.value_exists { return Ok(false); }
+    let target_missing = registration.target.as_deref()
+        .is_some_and(|target| !Path::new(&normalized_path(target)).is_file());
+    // An existing entry already asks for launch, whatever this settings file
+    // says, so the settings read is only needed when nothing is registered.
+    let intended = registration.entry_exists
+        || startup_intent(&native_json(store, "load-settings")?);
+    match reconcile_plan(
+        registration.entry_exists,
+        registration.value_exists,
+        target_missing,
+        intended,
+        plan.refusal.is_none(),
+    ) {
+        ReconcilePlan::Settled => Ok(false),
+        ReconcilePlan::Repair => { set_registration(kind, true)?; Ok(true) }
+        ReconcilePlan::Remove => { set_registration(kind, false)?; Ok(true) }
+    }
+}
+
+/// Delete the packaged logon task if it exists. Removing an absent task is
+/// success: that is the state the caller wants.
+fn remove_logon_task() -> Result<(), String> {
+    if read_legacy_task_xml(TASK_NAME)?.is_none() { return Ok(()); }
+    let output = command("schtasks", &["/delete", "/tn", TASK_NAME, "/f"])?;
+    if !output.status.success() || read_legacy_task_xml(TASK_NAME)?.is_some() {
+        return Err("startup-set: administrator approval is required to remove the stale Windows startup task".into());
+    }
+    Ok(())
 }
 
 fn native_json(store: &NativeStore, method: &str) -> Result<Value, String> {
@@ -469,8 +732,8 @@ fn native_json(store: &NativeStore, method: &str) -> Result<Value, String> {
 /// Compose the public toggle state from registration truth and persisted
 /// startup/profile intent, matching the Electron handler.
 pub fn state(store: &NativeStore, kind: BuildKind) -> Result<Value, String> {
-    let exec = logon_executable(kind)?;
-    let registration = read_registration(kind, &exec)?;
+    let plan = logon_plan(kind)?;
+    let registration = read_registration(kind, &plan.executable)?;
     let settings = native_json(store, "load-settings")?;
     let _profiles = native_json(store, "load-profiles").unwrap_or_else(|_| json!([]));
     let has_active_profile = settings.get("activeProfileId").and_then(Value::as_str).is_some_and(|value| !value.trim().is_empty())
@@ -482,6 +745,14 @@ pub fn state(store: &NativeStore, kind: BuildKind) -> Result<Value, String> {
         "applyOnBoot": registration.value_exists && boot && has_active_profile,
     });
     if kind != BuildKind::Dev { output["registration"] = json!("task"); }
+    // The hint is not a per-launch nag: it appears only when this build cannot
+    // register from where it runs, or when the saved entry names a file that no
+    // longer exists. A legitimate fixed-path portable copy never sees it.
+    if let Some(reason) = plan.refusal {
+        output["warning"] = json!(reason.as_str());
+    } else if registration.target.as_deref().is_some_and(|target| !Path::new(&normalized_path(target)).is_file()) {
+        output["warning"] = json!("missing-target");
+    }
     Ok(output)
 }
 
@@ -489,12 +760,189 @@ pub fn state(store: &NativeStore, kind: BuildKind) -> Result<Value, String> {
 mod tests {
     use super::*;
 
+    const INSTALLED: &str = r"C:\Program Files\Arc Power\Arc Power.exe";
+    /// The self-extractor stages the real binary here, so this must never be
+    /// what a portable build registers.
+    const EXTRACTED: &str = r"C:\Users\owner\AppData\Local\Temp\nsv1A2\Arc Power.exe";
+    const TEMP: &str = r"C:\Users\owner\AppData\Local\Temp";
+    /// A stable, user-chosen home for a portable copy: legitimately registrable.
+    const PORTABLE_HOME: &str = r"D:\Games\Arc Power\Arc-Power_Portable.exe";
+    const FIXED_DRIVE: u32 = 3;
+
+    fn fixed(letter: char) -> u32 {
+        assert!(letter.is_ascii_uppercase());
+        FIXED_DRIVE
+    }
+
+    fn plan(kind: BuildKind, current: &str, wrapper: Option<&str>) -> LogonPlan {
+        plan_logon(
+            kind,
+            Path::new(current),
+            wrapper.map(Path::new),
+            Some(Path::new(TEMP)),
+            fixed,
+        )
+    }
+
+    fn task_xml(command: &str, arguments: &str, enabled: &str) -> String {
+        format!(
+            "<Task><Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>\
+             <Actions><Exec><Command>{command}</Command><Arguments>{arguments}</Arguments></Exec></Actions>\
+             <Settings><Enabled>{enabled}</Enabled></Settings></Task>"
+        )
+    }
+
     #[test]
     fn run_values_and_queries_are_parsed_exactly() {
-        let exec = Path::new(r"C:\Program Files\Arc Power\Arc Power.exe");
+        let exec = Path::new(INSTALLED);
         let value = build_run_value(exec);
         assert_eq!(value, r#""C:\Program Files\Arc Power\Arc Power.exe""#);
-        assert_eq!(quoted_path(&value).as_deref(), Some(r"C:\Program Files\Arc Power\Arc Power.exe"));
+        assert_eq!(normalized_path(&value), INSTALLED);
+    }
+
+    #[test]
+    fn the_installed_build_registers_its_own_stable_executable() {
+        // The installed build runs from its own fixed program path. It must
+        // ignore a portable wrapper marker and keep that path, which is the
+        // only one that survives an update.
+        let installed = plan(BuildKind::Installed, INSTALLED, Some(PORTABLE_HOME));
+        assert_eq!(installed.executable, PathBuf::from(INSTALLED));
+        assert_eq!(installed.refusal, None);
+        // A development build behaves the same way for its Run value.
+        assert_eq!(plan(BuildKind::Dev, INSTALLED, None).executable, PathBuf::from(INSTALLED));
+    }
+
+    #[test]
+    fn a_portable_copy_at_a_fixed_path_registers_normally() {
+        // Portability is not the problem: the user's own portable exe is a
+        // stable path, so it may own startup like any other copy.
+        let portable = plan(BuildKind::Portable, PORTABLE_HOME, None);
+        assert_eq!(portable.executable, PathBuf::from(PORTABLE_HOME));
+        assert_eq!(portable.refusal, None);
+        assert!(registration_wanted(true, false, false));
+    }
+
+    #[test]
+    fn a_portable_build_registers_its_wrapper_not_the_extraction_folder() {
+        // The self-extractor runs the binary from %TEMP% and sets
+        // PORTABLE_EXECUTABLE_FILE to the file the user launched. Registering
+        // current_exe() would point every logon at a folder that is deleted on
+        // exit, so the wrapper must win.
+        let portable = plan(BuildKind::Portable, EXTRACTED, Some(PORTABLE_HOME));
+        assert_eq!(portable.executable, PathBuf::from(PORTABLE_HOME));
+        assert_eq!(portable.refusal, None);
+    }
+
+    #[test]
+    fn the_guard_refuses_only_disposable_locations() {
+        let cases = [
+            // A build artifact folder: the exact failure from the field report.
+            (r"D:\builds\dist\arcpower-1.4.0-native-20261205-fresh\Arc-Power_Portable.exe", DisposableLocation::BuildArtifact),
+            (r"D:\projects\arc-power\dist-tauri\Arc Power.exe", DisposableLocation::BuildArtifact),
+            (r"D:\projects\arc-power\tauri-dist\Arc Power.exe", DisposableLocation::BuildArtifact),
+            (r"D:\projects\arc-power\preview-dist\Arc Power.exe", DisposableLocation::BuildArtifact),
+            // The temp folder, including "run from a zip" extractions.
+            (r"C:\Users\owner\AppData\Local\Temp\Arc Power\Arc Power.exe", DisposableLocation::Temp),
+        ];
+        for (path, expected) in cases {
+            let refused = plan(BuildKind::Portable, path, Some(path));
+            assert_eq!(refused.refusal, Some(expected), "accepted {path}");
+            assert!(expected.refusal().contains("will not register to start with Windows"));
+        }
+        // A fixed folder that merely contains "dist" in a longer name is fine.
+        for path in [
+            r"D:\Games\Arc Power\Arc-Power_Portable.exe",
+            r"D:\Games\distribution-notes\Arc Power.exe",
+            r"D:\Apps\arcpower-tools\Arc Power.exe",
+        ] {
+            assert_eq!(plan(BuildKind::Portable, path, None).refusal, None, "refused {path}");
+        }
+        // Removable and network locations are refused when the drive reports
+        // it; a mapped drive is caught by the same call.
+        for (drive_type, expected) in [
+            (2u32, DisposableLocation::Removable),
+            (4u32, DisposableLocation::Network),
+        ] {
+            let refused = plan_logon(
+                BuildKind::Portable,
+                Path::new(r"E:\Arc Power\Arc Power.exe"),
+                None,
+                Some(Path::new(TEMP)),
+                |_| drive_type,
+            );
+            assert_eq!(refused.refusal, Some(expected));
+        }
+        let unc = plan_logon(
+            BuildKind::Installed,
+            Path::new(INSTALLED),
+            Some(Path::new(r"\\server\share\Arc Power\Arc Power.exe")),
+            Some(Path::new(TEMP)),
+            fixed,
+        );
+        assert_eq!(unc.executable, PathBuf::from(INSTALLED));
+        assert_eq!(unc.refusal, None);
+        let network = plan_logon(
+            BuildKind::Portable,
+            Path::new(r"\\server\share\Arc Power\Arc Power.exe"),
+            None,
+            Some(Path::new(TEMP)),
+            fixed,
+        );
+        assert_eq!(network.refusal, Some(DisposableLocation::Network));
+        // The refusal text is the user-facing hint, not an internal code.
+        assert!(DisposableLocation::BuildArtifact.refusal().contains("temporary or build folder"));
+        assert_eq!(DisposableLocation::BuildArtifact.as_str(), "build-folder");
+        assert_eq!(DisposableLocation::Temp.as_str(), "temp");
+    }
+
+    #[test]
+    fn task_matching_tolerates_every_spelling_of_the_same_executable() {
+        let exec = Path::new(INSTALLED);
+        for command in [
+            r#""C:\Program Files\Arc Power\Arc Power.exe""#,
+            r"C:\Program Files\Arc Power\Arc Power.exe",
+            r"\\?\C:\Program Files\Arc Power\Arc Power.exe",
+            r"C:\Program Files\Arc Power\Arc Power.exe\",
+            r#""c:\program files\arc power\arc power.exe""#,
+        ] {
+            assert!(task_registration_matches(&task_xml(command, "", "true"), exec), "rejected {command}");
+        }
+        // A different executable is still a mismatch, as are arguments and a
+        // disabled task.
+        assert!(!task_registration_matches(&task_xml(r#""C:\Other\Arc Power.exe""#, "", "true"), exec));
+        assert!(!task_registration_matches(&task_xml(r#""C:\Program Files\Arc Power\Arc Power.exe""#, "--minimized", "true"), exec));
+        assert!(!task_registration_matches(&task_xml(r#""C:\Program Files\Arc Power\Arc Power.exe""#, "", "false"), exec));
+        assert!(!task_registration_matches(&task_xml("", "", "true"), exec));
+    }
+
+    #[test]
+    fn reconcile_repairs_a_missing_or_moved_registration() {
+        // Already pointing at this build: nothing to do.
+        assert_eq!(reconcile_plan(true, true, false, true, true), ReconcilePlan::Settled);
+        // Missing registration plus intent: create it at this build.
+        assert_eq!(reconcile_plan(false, false, false, true, true), ReconcilePlan::Repair);
+        // Nothing registered and no intent: leave the machine alone.
+        assert_eq!(reconcile_plan(false, false, false, false, true), ReconcilePlan::Settled);
+        // A moved install or a previous dist folder: re-point it at this build.
+        assert_eq!(reconcile_plan(true, false, false, true, true), ReconcilePlan::Repair);
+        // A live entry that names another executable is re-pointed too, which is
+        // what repairs a replaced per-release folder.
+        assert_eq!(reconcile_plan(true, false, false, false, true), ReconcilePlan::Repair);
+        // The registered file is gone and this build cannot register from where
+        // it runs: remove the dead entry rather than copy a disposable path.
+        assert_eq!(reconcile_plan(true, false, true, true, false), ReconcilePlan::Remove);
+        // A live entry owned elsewhere is left alone when this build cannot
+        // register and does not want to.
+        assert_eq!(reconcile_plan(true, false, false, false, false), ReconcilePlan::Settled);
+    }
+
+    #[test]
+    fn startup_registration_is_shared_by_both_toggles() {
+        assert!(registration_wanted(true, false, false));
+        assert!(registration_wanted(false, true, true));
+        assert!(!registration_wanted(false, true, false));
+        assert!(!registration_wanted(false, false, false));
+        assert!(registration_wanted(true, false, false));
     }
 
     #[test]
@@ -511,8 +959,8 @@ mod tests {
 
     #[test]
     fn read_only_run_query_is_bounded() {
-        let registration = read_run().unwrap();
-        let _ = registration.value_exists;
+        let registration = read_run(Path::new(INSTALLED)).unwrap();
+        let _ = registration.entry_exists;
     }
 
     #[test]
@@ -583,6 +1031,6 @@ mod tests {
         // never fail just because the executable moved.
         let registration = read_task(Path::new(r"C:\nonexistent\Arc Power.exe"))
             .expect("querying the startup task must not fail");
-        let _ = registration.task_exists;
+        let _ = registration.entry_exists;
     }
 }
