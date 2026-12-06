@@ -116,7 +116,7 @@ Var ocClauseDialog
 Var finishDialog
 Var unRemoveDataCheckbox
 Var removeUserData
-Var legacyPerUserRemoved
+Var legacyRegistrationRemoved
 
 ; ---------------------------------------------------------------------------
 ; Theme helpers, recovered from build/installer.nsh.
@@ -321,6 +321,42 @@ Function arcPowerDesktopShortcutRequested
   arc_power_desktop_arg_done:
 FunctionEnd
 ; ---------------------------------------------------------------------------
+; Compare registry install locations in every spelling Windows accepts: an
+; extended-length ("\\?\") prefix and a trailing separator are optional, and
+; StrCmp is case-insensitive like the registry's own path comparison.
+; $0 in -> $0 out.
+; ---------------------------------------------------------------------------
+Function arcPowerNormalizeInstallLocation
+  Exch $0
+  Push $1
+  Push $2
+  StrCpy $1 $0
+  StrLen $2 $1
+  ${If} $2 > 0
+    IntOp $2 $2 - 1
+    StrCpy $0 $1 1 $2
+    ${If} $0 == "\"
+    ${OrIf} $0 == "/"
+      StrCpy $1 $1 $2
+    ${EndIf}
+  ${EndIf}
+  StrCpy $0 $1 4
+  ${If} $0 == "\\?\"
+    StrLen $2 $1
+    IntOp $2 $2 - 4
+    ${If} $2 > 0
+      StrCpy $1 $1 $2 4
+    ${Else}
+      StrCpy $1 ""
+    ${EndIf}
+  ${EndIf}
+  StrCpy $0 $1
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; ---------------------------------------------------------------------------
 ; Installer pages: welcome -> directory -> OC risk clause -> install -> finish.
 ; ---------------------------------------------------------------------------
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW "arcPowerWelcomePageShow"
@@ -392,8 +428,8 @@ Function finishPageCreate
   ${NSD_CreateLabel} 0 0 100% 40u "Arc Power is installed. Choose the finishing actions below."
   Pop $0
   SetCtlColors $0 "B4C2D8" "${MUI_BGCOLOR}"
-  ${If} $legacyPerUserRemoved == 1
-    ${NSD_CreateLabel} 0 24u 100% 30u "An older per-user Arc Power registration was removed. Its files under your Local AppData Programs folder were left in place and can be deleted manually."
+  ${If} $legacyRegistrationRemoved == 1
+    ${NSD_CreateLabel} 0 24u 100% 30u "An older Arc Power uninstall registration was removed. Its files outside this installation folder were left in place and can be deleted manually."
     Pop $0
     SetCtlColors $0 "B4C2D8" "${MUI_BGCOLOR}"
   ${EndIf}
@@ -453,7 +489,7 @@ Function .onInit
   StrCpy $ocAcknowledged 1
   StrCpy $desktopShortcutChecked 1
   StrCpy $launchNowChecked 1
-  StrCpy $legacyPerUserRemoved 0
+  StrCpy $legacyRegistrationRemoved 0
   ; Upgrade in place when the existing registration points at another folder,
   ; but never override an explicit /D= choice.
   ReadRegStr $0 HKLM "${UNINSTALL_KEY}" "InstallLocation"
@@ -545,22 +581,41 @@ Section "Install"
     CreateShortCut "$DESKTOP\Arc Power.lnk" "$INSTDIR\Arc Power.exe" "" "$INSTDIR\Arc Power.exe" 0 "" "" "Arc Power"
   install_desktop_shortcut_done:
 
-  ; A 1.4.0 per-user install registers under HKCU. Its registration must not
-  ; linger beside this per-machine install, but only the registration is ours
-  ; to remove, and only when InstallLocation is exactly the per-user Programs
-  ; folder. The folder and its files are never deleted. A missing value, a
-  ; custom folder, another user's profile or any other location is left alone.
-  ; Under elevation HKCU and $LOCALAPPDATA resolve to the elevating user, so a
-  ; standard user who authenticated as a different administrator is untouched;
-  ; that conservative miss is preferable to deleting a stranger's key.
-  StrCpy $legacyPerUserRemoved 0
+  ; An older Arc Power install leaves an HKCU uninstall registration behind: the
+  ; 1.4.0 per-user install under ${LOCALAPPDATA}\Programs, and a moved or
+  ; redirected install whose InstallLocation is this same folder spelled with an
+  ; extended-length ("\\?\") prefix or a trailing separator. Only the
+  ; registration is ours to remove, never the folder or its files. A missing
+  ; value, a custom folder, another user's profile or any other location is left
+  ; alone. Under elevation HKCU and ${LOCALAPPDATA} resolve to the elevating user,
+  ; so a standard user who authenticated as a different administrator is
+  ; untouched; that conservative miss is preferable to deleting a stranger's key.
+  StrCpy $legacyRegistrationRemoved 0
   ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
-  StrCmp $0 "$LOCALAPPDATA\Programs\Arc Power" 0 install_legacy_registration_done
+  ${If} $0 == ""
+    Goto install_legacy_registration_done
+  ${EndIf}
+  ; $1 = recorded location, $2 = this install folder, $3 = the 1.4.0 per-user
+  ; folder. All three are normalized so every spelling of one folder compares
+  ; equal (StrCmp is case-insensitive, like the registry path comparison).
+  Push $0
+  Call arcPowerNormalizeInstallLocation
+  Pop $1
+  Push "$INSTDIR"
+  Call arcPowerNormalizeInstallLocation
+  Pop $2
+  Push "$LOCALAPPDATA\Programs\Arc Power"
+  Call arcPowerNormalizeInstallLocation
+  Pop $3
+  StrCmp $1 $2 install_legacy_registration_remove
+  StrCmp $1 $3 install_legacy_registration_remove
+  Goto install_legacy_registration_done
+  install_legacy_registration_remove:
     ClearErrors
     DeleteRegKey HKCU "${UNINSTALL_KEY}"
     IfErrors install_legacy_registration_done
-    StrCpy $legacyPerUserRemoved 1
-    DetailPrint "Removed the legacy per-user uninstall registration; the files under $LOCALAPPDATA\Programs\Arc Power were left in place."
+    StrCpy $legacyRegistrationRemoved 1
+    DetailPrint "Removed a stale Arc Power uninstall registration for $1; its files were left in place."
   install_legacy_registration_done:
 
   ; EstimatedSize is in KB and must be written as a DWORD.
