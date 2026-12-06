@@ -76,6 +76,7 @@ import {
 } from '../pure/arcpower-panel.ts';
 import { overlayRtssPreviewLines } from '../pure/overlay-preview.ts';
 import { chipLabelCpu } from '../pure/chip-label.ts';
+import { OVERLAY_STOCK_ROWS } from '../../shared/overlay-stock-layout.js';
 import { resolveArcPowerPresentation } from '../pure/arcpower-presentation.ts';
 import { applyArcPowerPresentation } from './arcpower-presentation.ts';
 import { applyArcPowerSectionFlow, type ArcPowerSectionFlowEntry } from './arcpower-section-flow.ts';
@@ -428,15 +429,21 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
 
   function draftFromBasis(): OverlayLayout {
     const count = doc?.layouts.length ?? 0;
+    // A new layout starts from the stock plan, not the legacy flat stat set.
+    const stockRows = OVERLAY_STOCK_ROWS.map((row) => ({
+      ...row,
+      stats: [...row.stats],
+      offset: { ...row.offset },
+    }));
     return {
       id: 'custom-' + Date.now().toString(36),
       name: 'Layout ' + (count + 1),
       layoutVersion: 2,
       position: visuals.position,
       scale: visuals.scale,
-      theme: 'arc',
-      stats: [...baseStats],
-      rows: rowsFromStats(baseStats),
+      theme: 'classic',
+      stats: dedupeOverlayStats(stockRows),
+      rows: stockRows,
       deviceKeys: visuals.monitoredDeviceKeys,
       background: {
         enabled: true,
@@ -457,7 +464,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       rows: cloneRows(draftRows),
       position: visuals.position,
       scale: visuals.scale,
-      theme: 'arc',
+      theme: 'classic',
       deviceKeys: visuals.monitoredDeviceKeys,
       background: {
         enabled: true,
@@ -477,9 +484,11 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       doc = await api.overlayLayoutsList();
     } catch (error) {
       loadError = message(error);
+    } finally {
+      // Every async shell path clears the in-flight flag before repainting.
+      busy = false;
+      paintShell();
     }
-    busy = false;
-    paintShell();
   }
 
   async function save(): Promise<void> {
@@ -488,6 +497,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
     busy = true;
     saveError = null;
     updateFooter();
+    let saved = false;
     try {
       doc = await api.overlayLayoutSave(payload);
       // The saved layout is the one the HUD is now showing; select it so the
@@ -506,16 +516,24 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       originalFingerprint = '';
       confirmDiscard = false;
       saveError = null;
+      saved = true;
       toast('success', 'Overlay layout saved', 'The layout is active for the HUD.');
       host.onApplied();
-      paintShell();
     } catch (error) {
       saveError = message(error);
       toast('error', 'Overlay layout could not be saved', saveError);
-      updateFooter();
     } finally {
+      // Clear the in-flight flag BEFORE repainting. paintShell()/paintList()
+      // build every layout action with disabled: busy; painting while busy was
+      // still true left New/Use/Edit/Delete permanently disabled after a
+      // successful save.
       busy = false;
-      updateFooter();
+      if (saved) {
+        paintShell();
+      } else {
+        paintList();
+        updateFooter();
+      }
     }
   }
 
@@ -716,7 +734,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
     }
     listHost.append(
       list,
-      el('p', { class: 'card-note', text: 'Layouts saved before row editing open as the six-line stack and migrate when saved.' }),
+      el('p', { class: 'card-note', text: 'Older layouts open as the legacy line stack and migrate when saved.' }),
     );
     placeShortcuts();
   }
@@ -1072,7 +1090,8 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       });
     }
     if (options.length === 1) {
-      return el('p', { class: 'card-note overlay-add-section-note', text: 'All six HUD sections are present.' });
+      const sectionCount = Object.keys(CATEGORY_LABELS).length;
+      return el('p', { class: 'card-note overlay-add-section-note', text: `All ${sectionCount} HUD sections are present.` });
     }
     const dropdown = buildDropdown('', options, {
       className: 'overlay-add-section',
@@ -1460,7 +1479,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       color: visuals.color,
       labelColor: visuals.labelColor,
       valueColor: visuals.valueColor,
-      theme: 'arc',
+      theme: 'classic',
       backgroundEnabled: true,
       backgroundColor: visuals.backgroundColor,
       backgroundOpacity: visuals.backgroundOpacity,
@@ -1508,8 +1527,14 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
     previewStage.style.setProperty('--overlay-preview-scale', String(visuals.scale));
 
     if (surface === 'fixed-lines') {
+      const rtssGpus = data.gpuEntries.map((entry) => ({
+        ...(entry.sample ?? {}),
+        deviceName: entry.name ?? null,
+        deviceKey: entry.key ?? null,
+      }));
       const lines = overlayRtssPreviewLines({
         sample: data.sample,
+        gpus: rtssGpus.length > 1 ? rtssGpus : null,
         cpuName: data.cpuName,
         fps: data.fps,
         stats: dedupeOverlayStats(draftRows),
@@ -1550,10 +1575,39 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
     cancelButton = null;
     resetButton = null;
     if (!editing) {
-      editorHost.append(el('div', { class: 'overlay-editor-placeholder' }, [
-        el('h3', { class: 'overlay-editor-subtitle', text: 'No layout selected' }),
-        el('p', { class: 'card-note', text: 'Edit a saved layout, or create a new one to start from the current HUD.' }),
-      ]));
+      const active = doc?.layouts.find((layout) => layout.id === doc?.activeId) ?? null;
+      if (active) {
+        const sections = Array.isArray(active.rows) ? active.rows.length : 0;
+        editorHost.append(el('div', {
+          class: 'overlay-editor-placeholder overlay-editor-selected',
+          dataset: { selectedLayout: active.id },
+        }, [
+          el('div', { class: 'overlay-editor-section-heading' }, [
+            el('div', {}, [
+              el('div', { class: 'overlay-layout-name-line' }, [
+                el('h3', { class: 'overlay-editor-subtitle', text: active.name }),
+                el('span', { class: 'overlay-value-badge', text: 'ACTIVE' }),
+              ]),
+              el('p', {
+                class: 'card-note',
+                text: `${sections} section${sections === 1 ? '' : 's'} · ${active.position} · ${Math.round(active.scale * 100)}% · active for the HUD`,
+              }),
+            ]),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-ghost btn-sm',
+              text: 'Edit layout',
+              dataset: { overlayAction: 'edit-selected-layout' },
+              onClick: () => beginEdit(active),
+            }),
+          ]),
+        ]));
+      } else {
+        editorHost.append(el('div', { class: 'overlay-editor-placeholder' }, [
+          el('h3', { class: 'overlay-editor-subtitle', text: 'No layout selected' }),
+          el('p', { class: 'card-note', text: 'Edit a saved layout, or create a new one to start from the current HUD.' }),
+        ]));
+      }
       placeShortcuts();
       return;
     }

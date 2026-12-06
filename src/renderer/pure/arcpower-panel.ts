@@ -123,13 +123,22 @@ export function capTemperature(valueC: unknown, unit: OverlayTemperatureUnit): s
 }
 
 /** The GPU section title, including the chip-name cut-down rule. */
-export function arcpowerGpuTitle(name: string | null, ordinal: number, chipNames: boolean): string {
+export function arcpowerGpuTitle(
+  name: string | null,
+  ordinal: number,
+  chipNames: boolean,
+  multiple = false,
+): string {
+  // The ordinal fallback is only for disambiguating several rendered
+  // adapters; a single GPU heading stays "GPU" even when its physical
+  // ordinal is 2.
+  const fallback = multiple ? `GPU ${ordinal}` : 'GPU';
   if (chipNames) {
     return chipLabelGpu(name)
-      ?? (humanGpuName(name) ?? (typeof name === 'string' && name.trim() ? name.trim() : `GPU ${ordinal}`));
+      ?? (humanGpuName(name) ?? (typeof name === 'string' && name.trim() ? name.trim() : fallback));
   }
   return humanGpuName(name)
-    ?? (typeof name === 'string' && name.trim() ? name.trim() : `GPU ${ordinal}`);
+    ?? (typeof name === 'string' && name.trim() ? name.trim() : fallback);
 }
 
 /** The CPU title, including the chip-name cut-down rule. */
@@ -201,7 +210,7 @@ export function arcpowerPanelModel(input: ArcPowerPanelInput): ArcPowerPanelMode
     if (enabled.has('gpu-mem-clock')) vramValues.push(capValue(sample?.memClockMhz, 'MHz'));
     if (enabled.has('gpu-vram')) vramValues.push(capValue(capGb(sample?.gpuMemUsedBytes), 'GB', 1));
     if (enabled.has('gpu-vram-temp')) vramValues.push(capTemperature(sample?.vramTempC ?? sample?.memTempC, unit));
-    const numbered = multipleGpus || entry.ordinal !== 1 ? ` ${entry.ordinal}` : '';
+    const numbered = multipleGpus ? ` ${entry.ordinal}` : '';
     const vramLabel = input.rowLabels?.vram ?? gpuMemoryLabel(sample?.gpuMemorySource);
     const vramRows: ArcPowerPanelRow[] = vramValues.length > 0
       ? [{ label: `${vramLabel}${numbered}`, values: vramValues }]
@@ -210,7 +219,7 @@ export function arcpowerPanelModel(input: ArcPowerPanelInput): ArcPowerPanelMode
     return {
       title: gpuLabel
         ? `${gpuLabel}${multipleGpus ? ` ${entry.ordinal}` : ''}`
-        : arcpowerGpuTitle(entry.name, entry.ordinal, input.chipNames),
+        : arcpowerGpuTitle(entry.name, entry.ordinal, input.chipNames, multipleGpus),
       ordinal: entry.ordinal,
       rows,
       vramRows,

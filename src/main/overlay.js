@@ -104,8 +104,7 @@ const OVERLAY_BG_OPACITY_DEFAULT = 0.5;
 // the renderer mirror is pure/overlay.ts - keep the three in lockstep).
 // 'arc' is the PRODUCT default (the Intel-Arc harness redesign; 'classic'
 // stays one click away via the Overlay Settings Theme row).
-const OVERLAY_THEMES = ['classic', 'arc'];
-const OVERLAY_THEME_DEFAULT = 'arc';
+const OVERLAY_THEME_DEFAULT = 'classic';
 const OVERLAY_RENDERERS = ['rtss', 'arcpower'];
 
 /**
@@ -200,11 +199,10 @@ function normalizeSettings(raw = {}) {
       && Number.isFinite(raw.overlayPollMs)
       ? Math.min(2000, Math.max(100, Math.round(raw.overlayPollMs)))
       : TELEMETRY_POLL_MS_DEFAULT,
-    // M24: the overlay theme - 'arc' when absent/garbage (the redesign IS
-    // the product default; 'classic' stays one click away). The payload
-    // carries the theme so the renderer applies it from the push (the
-    // single-source-of-truth rule).
-    theme: OVERLAY_THEMES.includes(raw.theme) ? raw.theme : OVERLAY_THEME_DEFAULT,
+    // M24: the overlay theme - classic is the stock theme. A stored 'arc'
+    // is ignored at read time; the payload always carries classic so the
+    // renderer and the RTSS/native paths agree.
+    theme: OVERLAY_THEME_DEFAULT,
     rows,
   };
 }
@@ -438,7 +436,7 @@ export function createOverlayWindow({ getOverlaySettings, deferBuild = false, cr
     // never know when to flip the arc harness / the classic HUD (the
     // main.js applyOverlaySettings MUST forward it; the normalize is the
     // final gate).
-    theme: applied.theme,
+    theme: OVERLAY_THEME_DEFAULT,
     // Layout v2: the selected layout's row plan (null keeps the flat stack).
     rows: applied.rows,
   });

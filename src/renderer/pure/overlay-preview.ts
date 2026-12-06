@@ -21,6 +21,8 @@ export interface OverlayPreviewVisuals {
 
 export interface OverlayRtssPreviewInput {
   sample: (OverlaySample & { deviceName?: string | null }) | null;
+  /** Every monitored adapter, so the preview and publisher agree on multi-GPU rows. */
+  gpus?: Array<Record<string, unknown>> | null;
   cpuName?: string | null;
   fps: {
     fps: number | null;
@@ -44,8 +46,12 @@ export interface OverlayRtssPreviewInput {
  * values and fixed line order as the hypertext surface.
  */
 export function overlayRtssPreviewLines(input: OverlayRtssPreviewInput): string[] {
+  const telemetry = {
+    ...((input.sample ?? {}) as Record<string, unknown>),
+    ...(input.gpus && input.gpus.length > 0 ? { gpus: input.gpus } : {}),
+  };
   const text = buildRtssTelemetryText({
-    telemetry: (input.sample ?? {}) as Record<string, unknown>,
+    telemetry,
     cpuName: input.cpuName ?? null,
     fps: input.fps,
     settings: {

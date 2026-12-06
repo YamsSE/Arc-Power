@@ -844,7 +844,11 @@ fn push_group(groups: &mut BTreeMap<&'static str, Vec<String>>, category: &'stat
 }
 
 fn build_text(settings: &Settings, latest: &BTreeMap<String, Value>, stats: &FpsStats, graph_supported: bool, cpu_name: Option<&str>) -> String {
-    let enabled = |id: &str| settings.stats.contains(id);
+    // The layout rows are the truth for the stock plan; union their stats so
+    // a stale flat overlayStats default cannot hide a row's fields.
+    let enabled = |id: &str| settings.stats.contains(id) || settings.rows.iter().any(|row| {
+        row.get("stats").and_then(Value::as_array).is_some_and(|stats| stats.iter().any(|stat| stat.as_str() == Some(id)))
+    });
     let label = color(&settings.label_color, "FFFFFF");
     let value = color(&settings.value_color, "FFFFFF");
     let row = |name: &str, fields: Vec<String>| {
@@ -1223,6 +1227,7 @@ mod tests {
         assert!(text.contains("i7 5960X"), "chip names replace the CPU prefix: {text}");
         assert!(text.contains("B580"));
         assert!(text.contains("VRAM"));
+        assert!(!text.contains("VRAM1"), "a single adapter must not number its VRAM row: {text}");
         assert!(!text.contains("B580 VRAM"), "the VRAM row must not repeat the chip name");
         assert!(text.contains("DX12"));
         assert!(text.len() <= MAX_TEXT);
@@ -1242,6 +1247,36 @@ mod tests {
         assert!(text.contains(">VRAM<"), "the VRAM row is always plain: {text}");
         assert!(text.contains(">CPU<"), "an absent CPU name keeps the stock CPU label: {text}");
         assert!(!text.contains("12GB") && !text.contains("GDDR6"), "the model label must not leak memory tokens: {text}");
+    }
+
+    #[test]
+    fn single_gpu_keeps_plain_gpu_and_vram_labels() {
+        let settings = Settings {
+            enabled: true,
+            stats: ["gpu-util", "gpu-vram"].into_iter().map(str::to_owned).collect(),
+            ..Settings::default()
+        };
+        let mut latest = BTreeMap::new();
+        latest.insert("gpu".into(), json!({"gpuUtilPct": 42.0, "gpuMemUsedBytes": 3.2e9}));
+        let text = build_text(&settings, &latest, &FpsStats::default(), false, None);
+        assert!(text.contains(">GPU<"), "single adapter keeps the plain GPU heading: {text}");
+        assert!(text.contains(">VRAM<"), "single adapter keeps the plain VRAM heading: {text}");
+        assert!(!text.contains(">GPU1<") && !text.contains(">VRAM1<"), "single adapter must not gain an ordinal: {text}");
+    }
+
+    #[test]
+    fn multiple_gpus_without_names_keep_ordered_ordinals() {
+        let settings = Settings {
+            enabled: true,
+            stats: ["gpu-util", "gpu-vram"].into_iter().map(str::to_owned).collect(),
+            ..Settings::default()
+        };
+        let mut latest = BTreeMap::new();
+        latest.insert("gpu-a".into(), json!({"gpuUtilPct": 42.0, "gpuMemUsedBytes": 3.2e9}));
+        latest.insert("gpu-b".into(), json!({"gpuUtilPct": 30.0, "gpuMemUsedBytes": 4e9}));
+        let text = build_text(&settings, &latest, &FpsStats::default(), false, None);
+        assert!(text.contains(">GPU1<") && text.contains(">GPU2<"), "{text}");
+        assert!(text.contains(">VRAM1<") && text.contains(">VRAM2<"), "{text}");
     }
 
     #[test]

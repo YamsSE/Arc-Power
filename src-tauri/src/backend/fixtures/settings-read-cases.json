@@ -696,7 +696,7 @@
       "overlayBgOpacity": null,
       "overlayChipNames": null,
       "overlayPollMs": null,
-      "overlayTheme": null,
+      "overlayTheme": "classic",
       "overlayRecordingPill": null,
       "recordingToastsEnabled": null,
       "arcSleep": null,
@@ -775,7 +775,7 @@
       "overlayBgOpacity": null,
       "overlayChipNames": null,
       "overlayPollMs": null,
-      "overlayTheme": null,
+      "overlayTheme": "classic",
       "overlayRecordingPill": null,
       "recordingToastsEnabled": null,
       "arcSleep": null,
@@ -855,7 +855,7 @@
       "overlayBgOpacity": null,
       "overlayChipNames": null,
       "overlayPollMs": null,
-      "overlayTheme": null,
+      "overlayTheme": "classic",
       "overlayRecordingPill": null,
       "recordingToastsEnabled": null,
       "arcSleep": null,
@@ -934,7 +934,7 @@
       "overlayBgOpacity": false,
       "overlayChipNames": false,
       "overlayPollMs": false,
-      "overlayTheme": false,
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": false,
       "arcSleep": false,
@@ -1013,7 +1013,7 @@
       "overlayBgOpacity": false,
       "overlayChipNames": false,
       "overlayPollMs": false,
-      "overlayTheme": false,
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": false,
       "arcSleep": false,
@@ -1093,7 +1093,7 @@
       "overlayBgOpacity": false,
       "overlayChipNames": false,
       "overlayPollMs": false,
-      "overlayTheme": false,
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": false,
       "arcSleep": false,
@@ -1172,7 +1172,7 @@
       "overlayBgOpacity": true,
       "overlayChipNames": true,
       "overlayPollMs": true,
-      "overlayTheme": true,
+      "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
       "arcSleep": true,
@@ -1266,7 +1266,7 @@
       "overlayBgOpacity": true,
       "overlayChipNames": true,
       "overlayPollMs": true,
-      "overlayTheme": true,
+      "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
       "arcSleep": true,
@@ -1361,7 +1361,7 @@
       "overlayBgOpacity": true,
       "overlayChipNames": true,
       "overlayPollMs": true,
-      "overlayTheme": true,
+      "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
       "arcSleep": true,
@@ -1455,7 +1455,7 @@
       "overlayBgOpacity": -100,
       "overlayChipNames": -100,
       "overlayPollMs": -100,
-      "overlayTheme": -100,
+      "overlayTheme": "classic",
       "overlayRecordingPill": -100,
       "recordingToastsEnabled": -100,
       "arcSleep": -100,
@@ -1537,7 +1537,7 @@
       "overlayBgOpacity": -100,
       "overlayChipNames": -100,
       "overlayPollMs": -100,
-      "overlayTheme": -100,
+      "overlayTheme": "classic",
       "overlayRecordingPill": -100,
       "recordingToastsEnabled": -100,
       "arcSleep": -100,
@@ -1620,7 +1620,7 @@
       "overlayBgOpacity": -100,
       "overlayChipNames": -100,
       "overlayPollMs": -100,
-      "overlayTheme": -100,
+      "overlayTheme": "classic",
       "overlayRecordingPill": -100,
       "recordingToastsEnabled": -100,
       "arcSleep": -100,
@@ -1702,7 +1702,7 @@
       "overlayBgOpacity": 0,
       "overlayChipNames": 0,
       "overlayPollMs": 0,
-      "overlayTheme": 0,
+      "overlayTheme": "classic",
       "overlayRecordingPill": 0,
       "recordingToastsEnabled": 0,
       "arcSleep": 0,
@@ -1785,7 +1785,7 @@
       "overlayBgOpacity": 0,
       "overlayChipNames": 0,
       "overlayPollMs": 0,
-      "overlayTheme": 0,
+      "overlayTheme": "classic",
       "overlayRecordingPill": 0,
       "recordingToastsEnabled": 0,
       "arcSleep": 0,
@@ -1869,7 +1869,7 @@
       "overlayBgOpacity": 0,
       "overlayChipNames": 0,
       "overlayPollMs": 0,
-      "overlayTheme": 0,
+      "overlayTheme": "classic",
       "overlayRecordingPill": 0,
       "recordingToastsEnabled": 0,
       "arcSleep": 0,
@@ -1952,7 +1952,7 @@
       "overlayBgOpacity": 1,
       "overlayChipNames": 1,
       "overlayPollMs": 1,
-      "overlayTheme": 1,
+      "overlayTheme": "classic",
       "overlayRecordingPill": 1,
       "recordingToastsEnabled": 1,
       "arcSleep": 1,
@@ -2034,7 +2034,7 @@
       "overlayBgOpacity": 1,
       "overlayChipNames": 1,
       "overlayPollMs": 1,
-      "overlayTheme": 1,
+      "overlayTheme": "classic",
       "overlayRecordingPill": 1,
       "recordingToastsEnabled": 1,
       "arcSleep": 1,
@@ -2117,7 +2117,7 @@
       "overlayBgOpacity": 1,
       "overlayChipNames": 1,
       "overlayPollMs": 1,
-      "overlayTheme": 1,
+      "overlayTheme": "classic",
       "overlayRecordingPill": 1,
       "recordingToastsEnabled": 1,
       "arcSleep": 1,
@@ -2199,7 +2199,7 @@
       "overlayBgOpacity": 10000,
       "overlayChipNames": 10000,
       "overlayPollMs": 10000,
-      "overlayTheme": 10000,
+      "overlayTheme": "classic",
       "overlayRecordingPill": 10000,
       "recordingToastsEnabled": 10000,
       "arcSleep": 10000,
@@ -2282,7 +2282,7 @@
       "overlayBgOpacity": 10000,
       "overlayChipNames": 10000,
       "overlayPollMs": 10000,
-      "overlayTheme": 10000,
+      "overlayTheme": "classic",
       "overlayRecordingPill": 10000,
       "recordingToastsEnabled": 10000,
       "arcSleep": 10000,
@@ -2366,7 +2366,7 @@
       "overlayBgOpacity": 10000,
       "overlayChipNames": 10000,
       "overlayPollMs": 10000,
-      "overlayTheme": 10000,
+      "overlayTheme": "classic",
       "overlayRecordingPill": 10000,
       "recordingToastsEnabled": 10000,
       "arcSleep": 10000,
@@ -2449,7 +2449,7 @@
       "overlayBgOpacity": 0.625,
       "overlayChipNames": 0.625,
       "overlayPollMs": 0.625,
-      "overlayTheme": 0.625,
+      "overlayTheme": "classic",
       "overlayRecordingPill": 0.625,
       "recordingToastsEnabled": 0.625,
       "arcSleep": 0.625,
@@ -2531,7 +2531,7 @@
       "overlayBgOpacity": 0.625,
       "overlayChipNames": 0.625,
       "overlayPollMs": 0.625,
-      "overlayTheme": 0.625,
+      "overlayTheme": "classic",
       "overlayRecordingPill": 0.625,
       "recordingToastsEnabled": 0.625,
       "arcSleep": 0.625,
@@ -2614,7 +2614,7 @@
       "overlayBgOpacity": 0.625,
       "overlayChipNames": 0.625,
       "overlayPollMs": 0.625,
-      "overlayTheme": 0.625,
+      "overlayTheme": "classic",
       "overlayRecordingPill": 0.625,
       "recordingToastsEnabled": 0.625,
       "arcSleep": 0.625,
@@ -2696,7 +2696,7 @@
       "overlayBgOpacity": "",
       "overlayChipNames": "",
       "overlayPollMs": "",
-      "overlayTheme": "",
+      "overlayTheme": "classic",
       "overlayRecordingPill": "",
       "recordingToastsEnabled": "",
       "arcSleep": "",
@@ -2776,7 +2776,7 @@
       "overlayBgOpacity": "",
       "overlayChipNames": "",
       "overlayPollMs": "",
-      "overlayTheme": "",
+      "overlayTheme": "classic",
       "overlayRecordingPill": "",
       "recordingToastsEnabled": "",
       "arcSleep": "",
@@ -2857,7 +2857,7 @@
       "overlayBgOpacity": "",
       "overlayChipNames": "",
       "overlayPollMs": "",
-      "overlayTheme": "",
+      "overlayTheme": "classic",
       "overlayRecordingPill": "",
       "recordingToastsEnabled": "",
       "arcSleep": "",
@@ -2937,7 +2937,7 @@
       "overlayBgOpacity": "true",
       "overlayChipNames": "true",
       "overlayPollMs": "true",
-      "overlayTheme": "true",
+      "overlayTheme": "classic",
       "overlayRecordingPill": "true",
       "recordingToastsEnabled": "true",
       "arcSleep": "true",
@@ -3018,7 +3018,7 @@
       "overlayBgOpacity": "true",
       "overlayChipNames": "true",
       "overlayPollMs": "true",
-      "overlayTheme": "true",
+      "overlayTheme": "classic",
       "overlayRecordingPill": "true",
       "recordingToastsEnabled": "true",
       "arcSleep": "true",
@@ -3100,7 +3100,7 @@
       "overlayBgOpacity": "true",
       "overlayChipNames": "true",
       "overlayPollMs": "true",
-      "overlayTheme": "true",
+      "overlayTheme": "classic",
       "overlayRecordingPill": "true",
       "recordingToastsEnabled": "true",
       "arcSleep": "true",
@@ -3181,7 +3181,7 @@
       "overlayBgOpacity": "0x64",
       "overlayChipNames": "0x64",
       "overlayPollMs": "0x64",
-      "overlayTheme": "0x64",
+      "overlayTheme": "classic",
       "overlayRecordingPill": "0x64",
       "recordingToastsEnabled": "0x64",
       "arcSleep": "0x64",
@@ -3262,7 +3262,7 @@
       "overlayBgOpacity": "0x64",
       "overlayChipNames": "0x64",
       "overlayPollMs": "0x64",
-      "overlayTheme": "0x64",
+      "overlayTheme": "classic",
       "overlayRecordingPill": "0x64",
       "recordingToastsEnabled": "0x64",
       "arcSleep": "0x64",
@@ -3344,7 +3344,7 @@
       "overlayBgOpacity": "0x64",
       "overlayChipNames": "0x64",
       "overlayPollMs": "0x64",
-      "overlayTheme": "0x64",
+      "overlayTheme": "classic",
       "overlayRecordingPill": "0x64",
       "recordingToastsEnabled": "0x64",
       "arcSleep": "0x64",
@@ -3425,7 +3425,7 @@
       "overlayBgOpacity": [],
       "overlayChipNames": [],
       "overlayPollMs": [],
-      "overlayTheme": [],
+      "overlayTheme": "classic",
       "overlayRecordingPill": [],
       "recordingToastsEnabled": [],
       "arcSleep": [],
@@ -3483,7 +3483,7 @@
       "overlayBgOpacity": [],
       "overlayChipNames": [],
       "overlayPollMs": [],
-      "overlayTheme": [],
+      "overlayTheme": "classic",
       "overlayRecordingPill": [],
       "recordingToastsEnabled": [],
       "arcSleep": [],
@@ -3542,7 +3542,7 @@
       "overlayBgOpacity": [],
       "overlayChipNames": [],
       "overlayPollMs": [],
-      "overlayTheme": [],
+      "overlayTheme": "classic",
       "overlayRecordingPill": [],
       "recordingToastsEnabled": [],
       "arcSleep": [],
@@ -3658,9 +3658,7 @@
       "overlayPollMs": [
         1
       ],
-      "overlayTheme": [
-        1
-      ],
+      "overlayTheme": "classic",
       "overlayRecordingPill": [
         1
       ],
@@ -3806,9 +3804,7 @@
       "overlayPollMs": [
         1
       ],
-      "overlayTheme": [
-        1
-      ],
+      "overlayTheme": "classic",
       "overlayRecordingPill": [
         1
       ],
@@ -3955,9 +3951,7 @@
       "overlayPollMs": [
         1
       ],
-      "overlayTheme": [
-        1
-      ],
+      "overlayTheme": "classic",
       "overlayRecordingPill": [
         1
       ],
@@ -4045,7 +4039,7 @@
       "overlayBgOpacity": {},
       "overlayChipNames": {},
       "overlayPollMs": {},
-      "overlayTheme": {},
+      "overlayTheme": "classic",
       "overlayRecordingPill": {},
       "recordingToastsEnabled": {},
       "arcSleep": {},
@@ -4129,7 +4123,7 @@
       "overlayBgOpacity": {},
       "overlayChipNames": {},
       "overlayPollMs": {},
-      "overlayTheme": {},
+      "overlayTheme": "classic",
       "overlayRecordingPill": {},
       "recordingToastsEnabled": {},
       "arcSleep": {},
@@ -4214,7 +4208,7 @@
       "overlayBgOpacity": {},
       "overlayChipNames": {},
       "overlayPollMs": {},
-      "overlayTheme": {},
+      "overlayTheme": "classic",
       "overlayRecordingPill": {},
       "recordingToastsEnabled": {},
       "arcSleep": {},
@@ -4356,9 +4350,7 @@
       "overlayPollMs": [
         "2"
       ],
-      "overlayTheme": [
-        "2"
-      ],
+      "overlayTheme": "classic",
       "overlayRecordingPill": [
         "2"
       ],
@@ -4507,9 +4499,7 @@
       "overlayPollMs": [
         "2"
       ],
-      "overlayTheme": [
-        "2"
-      ],
+      "overlayTheme": "classic",
       "overlayRecordingPill": [
         "2"
       ],
@@ -4659,9 +4649,7 @@
       "overlayPollMs": [
         "2"
       ],
-      "overlayTheme": [
-        "2"
-      ],
+      "overlayTheme": "classic",
       "overlayRecordingPill": [
         "2"
       ],
@@ -4810,9 +4798,7 @@
       "overlayPollMs": [
         "bad"
       ],
-      "overlayTheme": [
-        "bad"
-      ],
+      "overlayTheme": "classic",
       "overlayRecordingPill": [
         "bad"
       ],
@@ -4961,9 +4947,7 @@
       "overlayPollMs": [
         "bad"
       ],
-      "overlayTheme": [
-        "bad"
-      ],
+      "overlayTheme": "classic",
       "overlayRecordingPill": [
         "bad"
       ],
@@ -5113,9 +5097,7 @@
       "overlayPollMs": [
         "bad"
       ],
-      "overlayTheme": [
-        "bad"
-      ],
+      "overlayTheme": "classic",
       "overlayRecordingPill": [
         "bad"
       ],

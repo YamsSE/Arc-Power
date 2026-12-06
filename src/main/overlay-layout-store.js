@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { OVERLAY_STOCK_ROWS } from '../shared/overlay-stock-layout.js';
 
 const MAX_LAYOUTS = 20;
 const LAYOUT_SCHEMA_VERSION = 1;
@@ -112,7 +113,17 @@ function migrateRows(source) {
 }
 
 function normalizeRows(raw, fallback) {
-  if (!Array.isArray(raw.rows)) return migrateRows(raw.stats ?? fallback.stats);
+  if (!Array.isArray(raw.rows)) {
+    // A legacy layout with flat stats migrates those stats. A layout with
+    // neither rows nor stats is the stock plan (fresh install / empty sidecar),
+    // not the legacy settings-stat default.
+    if (Array.isArray(raw.stats)) return migrateRows(raw.stats);
+    return OVERLAY_STOCK_ROWS.map((row) => ({
+      ...row,
+      stats: [...row.stats],
+      offset: { ...row.offset },
+    }));
+  }
   const used = new Set();
   const seen = new Set();
   const rows = [];
@@ -173,7 +184,9 @@ export function normalizeOverlayLayout(raw = {}, fallback = {}) {
     layoutVersion: LAYOUT_VERSION,
     position: POSITIONS.has(raw.position) ? raw.position : (POSITIONS.has(fallback.position) ? fallback.position : 'top-left'),
     scale: Math.min(2, Math.max(.5, Number.isFinite(Number(raw.scale ?? fallback.scale)) ? Number(raw.scale ?? fallback.scale) : 1)),
-    theme: raw.theme === 'classic' || raw.theme === 'arc' ? raw.theme : (fallback.theme === 'classic' ? 'classic' : 'arc'),
+    // Classic is the stock theme. A stored 'arc' is ignored at read time (no
+    // rewrite) so both hosts resolve the same classic presentation.
+    theme: 'classic',
     stats: mirrorStats(rows),
     rows,
     deviceKeys,

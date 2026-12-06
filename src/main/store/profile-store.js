@@ -90,11 +90,10 @@ const OVERLAY_SCALE_STEP = 0.25;
 // OVERLAY_POSITIONS pattern). The renderer mirror lives in
 // src/renderer/pure/overlay.ts and the envelope validation in
 // src/main/ipc-core.js (keep the three in lockstep). Absent on old settings
-// files -> 'arc' (the redesign IS the product default - the Intel-Arc
-// harness; 'classic' stays one click away via the Overlay Settings Theme
-// row); a garbage value degrades to 'arc' at the STORE.
+// files -> 'classic' (the stock theme). A stored 'arc' is ignored at read
+// time and a garbage value degrades to 'classic' at the STORE.
 const OVERLAY_THEMES = ['classic', 'arc'];
-const OVERLAY_THEME_DEFAULT = 'arc';
+const OVERLAY_THEME_DEFAULT = 'classic';
 
 // The overlay renderer is additive so older settings files keep their
 // existing envelope. Missing values intentionally resolve to the native RTSS
@@ -620,9 +619,7 @@ export class ProfileStore {
         // M17e: the overlay polling-rate - absent -> the shared 600 ms default
         // (the same absent-field mechanism; the telemetry-service default).
         overlayPollMs: OVERLAY_POLL_MS_DEFAULT,
-        // M24: the overlay theme - absent -> 'arc' (the redesign IS the
-        // product default; 'classic' stays one click away via the Theme
-        // row - the same absent-field mechanism, NO schema bump).
+        // M24: the overlay theme - absent -> 'classic' (the stock theme).
         overlayTheme: OVERLAY_THEME_DEFAULT,
         // M145: absent on old settings files -> disabled; users opt in from the
         // recording/replay indicator without changing any capture behavior.
@@ -714,12 +711,9 @@ export class ProfileStore {
       // 600 ms default (a garbage value degrades to 600 - never a crash,
       // never an out-of-range cadence).
       overlayPollMs: clampOverlayPollMs(data.overlayPollMs),
-      // M24: the overlay theme - absent on old files -> 'arc' (the
-      // redesign IS the product default; a garbage value degrades to 'arc'
-      // - never a crash, never an unknown theme).
-      overlayTheme: OVERLAY_THEMES.includes(data.overlayTheme)
-        ? data.overlayTheme
-        : OVERLAY_THEME_DEFAULT,
+      // M24: the overlay theme - classic is the stock theme. A stored
+      // 'arc' is ignored at read time; a garbage value degrades to classic.
+      overlayTheme: OVERLAY_THEME_DEFAULT,
       // M145: the status pill is on only when explicitly enabled; missing or
       // garbage values keep the stock opt-in default off.
       overlayRecordingPill: data.overlayRecordingPill === true,
@@ -875,12 +869,10 @@ export class ProfileStore {
       // store fallback covers direct callers - an absent/garbage value
       // persists as the shared 600 ms default).
       overlayPollMs: clampOverlayPollMs(settings.overlayPollMs),
-      // M24: the overlay theme - validated on save like the rest (the
-      // channel validates first; the store fallback covers direct callers -
-      // an absent/garbage value persists as the 'arc' default).
-      overlayTheme: OVERLAY_THEMES.includes(settings.overlayTheme)
-        ? settings.overlayTheme
-        : OVERLAY_THEME_DEFAULT,
+      // M24: the overlay theme - classic is the stock theme. The channel
+      // still accepts the legacy 'arc' value, but the store resolves it to
+      // classic so both hosts report the same value.
+      overlayTheme: OVERLAY_THEME_DEFAULT,
       // M145: only explicit true enables the live status pill; missing or
       // garbage direct saves receive the stock opt-in default.
       overlayRecordingPill: settings.overlayRecordingPill === true,

@@ -47,13 +47,13 @@ export const OVERLAY_POSITION_LABELS: Record<OverlayPosition, string> = {
 
 /** M24: the overlay THEME ids - the persisted-truth owner is
  *  profile-store.js; this is the renderer mirror (keep both in lockstep).
- *  'classic' is a retired compatibility value; the product is Arc only and
- *  the resolver treats any persisted 'classic' as 'arc'. Absent/garbage ->
- *  'arc' (the store's absent-field default). */
+ *  'classic' is the stock product theme. A persisted 'arc' is a retired
+ *  compatibility value; the resolver ignores it and renders classic. Absent/
+ *  garbage -> 'classic' (the store's default). */
 export const OVERLAY_THEMES: readonly string[] = ['classic', 'arc'];
 /** M24: the product-default overlay theme ('arc' - the redesign; the
  *  persisted-truth owner is profile-store.js, keep both in lockstep). */
-export const OVERLAY_THEME_DEFAULT = 'arc';
+export const OVERLAY_THEME_DEFAULT = 'classic';
 export type OverlayTemperatureUnit = 'C' | 'F';
 export const OVERLAY_TEMPERATURE_UNIT_DEFAULT: OverlayTemperatureUnit = 'C';
 

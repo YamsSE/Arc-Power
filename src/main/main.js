@@ -60,7 +60,7 @@ import { collectHealth } from './health.js';
 import { registerIpc } from './ipc.js';
 import { guardMainFrameIpcHandler } from './restricted-renderer-ipc.js';
 import { seedWaiverState, probeWaiverState, seedOcMode, resolveBootDeviceId, resolvePreferredDevice, clampOverlayScale, overlayHotkeysCollide, validateOverlayHotkeyLetter, validatePostprocessScaleHotkey, waiverProbeDue, pushRecordingActionResult } from './ipc-core.js';
-import { ProfileStore, activeProfileEntries, OVERLAY_POSITIONS, OVERLAY_STAT_IDS, OVERLAY_STATS_DEFAULT, OVERLAY_THEMES, OVERLAY_THEME_DEFAULT, normalizeOverlayRenderer } from './store/profile-store.js';
+import { ProfileStore, activeProfileEntries, OVERLAY_POSITIONS, OVERLAY_STAT_IDS, OVERLAY_STATS_DEFAULT, normalizeOverlayRenderer } from './store/profile-store.js';
 import { setBrokerApplyTransactionDelegate } from './apply-lock.js';
 import { NativeProfileStore } from './store/tauri-native-store.js';
 import { NativeOverlayLayoutStore } from './store/tauri-native-layout-store.js';
@@ -2054,7 +2054,7 @@ async function main() {
     const current = store.loadSettingsSync() ?? {};
     return {
       position: current.overlayPosition ?? 'top-left', scale: current.overlayScale ?? 1,
-      theme: current.overlayTheme ?? 'arc', stats: current.overlayStats ?? [],
+      theme: 'classic', stats: current.overlayStats ?? [],
       deviceKeys: current.overlayDeviceKeys ?? null,
       background: { enabled: current.overlayBgEnabled === true, color: current.overlayBgColor ?? '#000000', opacity: current.overlayBgOpacity ?? .5 },
       advancedPosition: current.advancedOverlayPosition ?? 'right',
@@ -2426,7 +2426,7 @@ async function main() {
       await store.saveSettings({
         ...cur,
         theme: ['light', 'red', 'yellow'].includes(process.env.RID_MOCK_THEME) ? process.env.RID_MOCK_THEME : 'dark',
-        overlayTheme: 'arc',
+        overlayTheme: 'classic',
       });
     } catch (err) {
       console.log(`[boot] theme session seed skipped: ${err.message}`);
@@ -2481,7 +2481,7 @@ async function main() {
         overlayBgEnabled: overlayOn ? false : cur.overlayBgEnabled,
         overlayBgColor: overlayOn ? '#000000' : cur.overlayBgColor,
         overlayBgOpacity: overlayOn ? 0.5 : cur.overlayBgOpacity,
-        overlayTheme: overlayOn ? 'classic' : cur.overlayTheme,
+        overlayTheme: 'classic',
         // M145: the status-pill verifier starts from the product default OFF;
         // keep the isolated mock store deterministic between variants.
         overlayRecordingPill: overlayOn ? false : cur.overlayRecordingPill,
@@ -3743,7 +3743,7 @@ async function main() {
         deviceKeys: settings.overlayDeviceKeys,
         overlayChipNames: settings.overlayChipNames === true,
         overlayPollMs: settings.overlayPollMs,
-        theme: settings.overlayTheme,
+        theme: 'classic',
       }, { preserveVisibility: false });
       if (!uiVerify) overlayHandle.destroy();
     }
@@ -3864,13 +3864,9 @@ async function main() {
       // Layout v2: the selected layout's rows (null keeps the flat stack).
       rows: activeOverlayRows,
       // M24: the overlay THEME - forwarded like the rest (the payload
-      // shortens to 'theme'; the renderer applies it from the push -
-      // dataset.overlayTheme + the arc canvas gradient). Garbage degrades
-      // to the 'arc' product default (the overlay.js normalize is the
-      // final gate).
-      theme: OVERLAY_THEMES.includes(settings.overlayTheme)
-        ? settings.overlayTheme
-        : OVERLAY_THEME_DEFAULT,
+      // shortens to 'theme'; classic is the stock theme. A stored 'arc' is
+      // ignored at read time; the push always carries classic.
+      theme: 'classic',
     }, { preserveVisibility });
   };
   if (!uiVerify
@@ -4864,7 +4860,7 @@ async function main() {
           ...current,
           overlayPosition: layout.position,
           overlayScale: layout.scale,
-          overlayTheme: layout.theme,
+          overlayTheme: 'classic',
           overlayStats: layout.stats,
           overlayDeviceKeys: layout.deviceKeys,
           overlayBgEnabled: layout.background?.enabled === true,

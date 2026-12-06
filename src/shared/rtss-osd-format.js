@@ -186,8 +186,18 @@ function clamp(value, min, max, fallback) {
 }
 
 export function statsOf(settings) {
-  if (!Array.isArray(settings?.stats)) return new Set(DEFAULT_STATS);
-  return new Set(settings.stats.filter((value) => typeof value === 'string'));
+  const stats = new Set(Array.isArray(settings?.stats)
+    ? settings.stats.filter((value) => typeof value === 'string')
+    : DEFAULT_STATS);
+  // The layout rows are the truth for what the stock plan shows. Union their
+  // stats so a stale flat overlayStats default cannot hide a row's fields.
+  if (Array.isArray(settings?.rows)) {
+    for (const row of settings.rows) {
+      if (!row || typeof row !== 'object' || !Array.isArray(row.stats)) continue;
+      for (const stat of row.stats) if (typeof stat === 'string') stats.add(stat);
+    }
+  }
+  return stats;
 }
 
 export function statEnabled(stats, id) {
@@ -320,12 +330,17 @@ function formatGpuRows(telemetry, settings, stats, deviceOrdinals = null) {
   const gpuRows = [];
   const vramRows = [];
   const seenLabels = new Map();
+  // Ordinals exist only to disambiguate multiple rendered adapters. A single
+  // GPU keeps the plain "GPU" / "VRAM" labels even when its physical ordinal
+  // is 2 (e.g. the display adapter is the second enumerated card).
+  const multi = filtered.length > 1;
   filtered.forEach((gpu, index) => {
     const ordinal = gpuOrdinalOf(gpu, index, deviceOrdinals);
     // Row labels own naming now, and the chip-name opt-in is gone: the GPU
     // heading is the compact physical model label when known, falling back to
-    // the GPU ordinal. The full CIM/IGCL adapter name never leaks out.
-    const compactLabel = shortGpuLabel(gpu.name, `GPU${ordinal}`).slice(0, 24);
+    // the GPU ordinal only when several adapters are rendered. The full
+    // CIM/IGCL adapter name never leaks out.
+    const compactLabel = shortGpuLabel(gpu.name, multi ? `GPU${ordinal}` : 'GPU').slice(0, 24);
     const label = disambiguateGpuLabel(compactLabel, ordinal, seenLabels).slice(0, 24);
     const gpuFields = [];
     if (statEnabled(stats, 'gpu-util')) gpuFields.push(`${numberText(gpu.util)}%`);
@@ -341,7 +356,7 @@ function formatGpuRows(telemetry, settings, stats, deviceOrdinals = null) {
     if (statEnabled(stats, 'gpu-mem-clock')) vramFields.push(`${numberText(gpu.memClock)}MHz`);
     if (statEnabled(stats, 'gpu-vram')) vramFields.push(byteSizeToGb(gpu.vram));
     if (statEnabled(stats, 'gpu-vram-temp')) vramFields.push(temperatureText(gpu.vramTemp, settings));
-    const vramRow = coloredRow(`VRAM${ordinal}`, vramFields, settings);
+    const vramRow = coloredRow(multi ? `VRAM${ordinal}` : 'VRAM', vramFields, settings);
     if (vramRow) vramRows.push(vramRow);
   });
   return { gpu: gpuRows, vram: vramRows };

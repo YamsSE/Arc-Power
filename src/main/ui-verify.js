@@ -820,17 +820,14 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     fail(`M51: main renderer theme query is '${await js(`new URL(window.location.href).searchParams.get('theme') ?? ''`)}' (expected '${bootTheme}')`);
   }
   step('themes-boot', `M51: boot theme '${bootTheme}' + computed --bg ${bootBg} + validated query`);
-  // --- M24 (Part A): the PRODUCT-DEFAULT overlay theme. This variant's
-  // seeds never touch overlayTheme (only the RID_MOCK_OVERLAY boot seed
-  // writes 'classic' when its knob is on), so the fresh store must carry
-  // the product default 'arc' - the redesign IS the product; 'classic' is
-  // one click away via the Overlay Settings Theme row. (The overlay
-  // variant is classic-seeded by design and cannot host this pin.)
+  // --- M24 (Part A): the PRODUCT-DEFAULT overlay theme. Classic is the
+  // stock theme; the Theme control is retired. The fresh store must carry
+  // classic, and a stored 'arc' resolves to classic at read time.
   const productTheme = await js(`window.arcPower.profilesList().then((e) => e.settings.overlayTheme)`);
-  if (productTheme !== 'arc') {
-    fail(`M24: the product-default overlayTheme is '${productTheme}' (expected 'arc' on the fresh store - the redesign IS the product default)`);
+  if (productTheme !== 'classic') {
+    fail(`M24: the product-default overlayTheme is '${productTheme}' (expected 'classic' on the fresh store - the stock theme)`);
   }
-  step('m24-theme-default', `M24: the fresh-store overlayTheme defaults to 'arc' (the product default - the Arc look; 'classic' stays one click away)`);
+  step('m24-theme-default', `M24: the fresh-store overlayTheme defaults to 'classic' (the stock theme; the theme control is retired)`);
 
   const expectControlBg = async (sel, theme) => {
     const bg = await js(`getComputedStyle(document.querySelector('${sel}')).backgroundColor`);
@@ -9413,7 +9410,7 @@ export async function runAdvancedOverlayVerify(win, advancedOverlayHandle, store
   if (basicOverlayThemeAfterClassic !== 'classic') {
     fail(`M51: software theme changes overwrote Basic Overlay theme '${basicOverlayThemeAfterClassic}'`);
   }
-  await js(`window.arcPower.profilesSettingsSave({ overlayTheme: 'arc' })`);
+  await js(`window.arcPower.profilesSettingsSave({ overlayTheme: 'classic' })`);
 
   // The apply-settings payload recorder (the M22-safe payload pins): when
   // the backend is passed, every applySettings call's payload is recorded

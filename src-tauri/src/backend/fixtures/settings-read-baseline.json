@@ -40,7 +40,7 @@
   "overlayBgOpacity": 0.5,
   "overlayChipNames": false,
   "overlayPollMs": 600,
-  "overlayTheme": "arc",
+  "overlayTheme": "classic",
   "overlayRecordingPill": false,
   "recordingToastsEnabled": false,
   "arcSleep": {

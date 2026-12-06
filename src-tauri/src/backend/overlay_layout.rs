@@ -71,6 +71,20 @@ fn row_label(value:Option<&Value>)->Option<String> {
 fn row_align(value:Option<&Value>)->&'static str {
     match value.and_then(Value::as_str){Some("center")=>"center",Some("right")=>"right",_=>"left"}
 }
+fn stock_rows()->Vec<Value> {
+    vec![
+        json!({"id":"cpu","stats":["cpu-util","cpu-temp","cpu-power"],"align":"center","gap":0.0,"offset":{"x":0.0,"y":0.0}}),
+        json!({"id":"gpu","stats":["gpu-util","gpu-clock","gpu-temp","gpu-power"],"align":"center","gap":0.0,"offset":{"x":0.0,"y":0.0}}),
+        json!({"id":"vram","stats":["gpu-vram","gpu-vram-temp"],"align":"center","gap":0.0,"offset":{"x":0.0,"y":0.0}}),
+        json!({"id":"ram","stats":["memory-util"],"align":"center","gap":0.0,"offset":{"x":0.0,"y":0.0}}),
+        json!({"id":"fps","stats":["fps"],"align":"center","gap":0.0,"offset":{"x":0.0,"y":0.0}}),
+        json!({"id":"frametime","stats":["frametime"],"align":"center","gap":0.0,"offset":{"x":0.0,"y":0.0}}),
+        json!({"id":"api","stats":["api"],"align":"center","gap":0.0,"offset":{"x":0.0,"y":0.0}}),
+    ]
+}
+fn migrated_or_stock(raw:&Value,fallback:&Value)->Vec<Value> {
+    if raw.get("stats").and_then(Value::as_array).is_some() { migrate_rows(raw,fallback) } else { stock_rows() }
+}
 fn migrate_rows(raw:&Value,fallback:&Value)->Vec<Value> {
     let source=nullish(raw.get("stats"),fallback.get("stats"));
     let mut seen=HashSet::new();
@@ -82,7 +96,7 @@ fn migrate_rows(raw:&Value,fallback:&Value)->Vec<Value> {
     }).collect()
 }
 fn normalize_rows(raw:&Value,fallback:&Value)->Vec<Value> {
-    let Some(items)=raw.get("rows").and_then(Value::as_array) else {return migrate_rows(raw,fallback);};
+    let Some(items)=raw.get("rows").and_then(Value::as_array) else {return migrated_or_stock(raw,fallback);};
     let mut used=HashSet::new();let mut seen=HashSet::new();let mut rows=Vec::new();
     for (index,item) in items.iter().enumerate() {
         if rows.len()>=MAX_ROWS{break;}
@@ -105,7 +119,7 @@ fn normalize_rows(raw:&Value,fallback:&Value)->Vec<Value> {
     // A non-empty rows array whose entries are all unusable must not erase the
     // layout: migrate the flat stats instead. An explicit empty array stays
     // empty (a deliberate "no rows" document).
-    if rows.is_empty() && !items.is_empty() { return migrate_rows(raw,fallback); }
+    if rows.is_empty() && !items.is_empty() { return migrated_or_stock(raw,fallback); }
     split_frametime(rows)
 }
 
@@ -180,7 +194,8 @@ pub fn normalize_overlay_layout(raw:&Value,fallback:&Value)->Result<Value,String
     Ok(json!({"id":id,"name":name,"layoutVersion":LAYOUT_VERSION,
         "position":position(raw.get("position"),fallback.get("position"),&["top-left","top-right","bottom-left","bottom-right"],"top-left"),
         "scale":if scale.is_finite(){scale.clamp(0.5,2.0)}else{1.0},
-        "theme":position(raw.get("theme"),fallback.get("theme"),&["classic","arc"],"arc"),
+        // Classic is the stock theme; a stored arc is ignored at read time.
+        "theme":"classic",
         "stats":stats,
         "rows":rows,
         "deviceKeys":strings(nullish(raw.get("deviceKeys"),fallback.get("deviceKeys")),Some(256)),
@@ -401,6 +416,33 @@ mod tests {
         let (_,height)=arcpower_window_size(Some(&json!([])),None,1,1.0);
         assert!(height<426.0,"hiding every stat must shrink the window");
     }
+    #[test]
+    fn default_layout_uses_the_stock_plan_and_classic_theme(){
+        let layout=normalize_overlay_layout(&json!({"id":"default","name":"Default"}),&json!({})).unwrap();
+        assert_eq!(layout["theme"],json!("classic"));
+        let rows=layout["rows"].as_array().unwrap();
+        let ids:Vec<&str>=rows.iter().map(|row|row["id"].as_str().unwrap()).collect();
+        assert_eq!(ids,vec!["cpu","gpu","vram","ram","fps","frametime","api"]);
+        assert_eq!(rows[0]["stats"],json!(["cpu-util","cpu-temp","cpu-power"]));
+        assert_eq!(rows[1]["stats"],json!(["gpu-util","gpu-clock","gpu-temp","gpu-power"]));
+        assert_eq!(rows[2]["stats"],json!(["gpu-vram","gpu-vram-temp"]));
+        for row in rows {
+            assert_eq!(row["align"],json!("center"));
+            assert_eq!(row["gap"],json!(0.0));
+            assert_eq!(row["offset"],json!({"x":0.0,"y":0.0}));
+        }
+    }
+
+    #[test]
+    fn an_existing_layout_keeps_its_rows_and_a_legacy_flat_layout_migrates_its_stats(){
+        let existing=normalize_overlay_layout(&json!({"id":"custom","rows":[{"id":"gpu","stats":["gpu-util"],"align":"right","gap":8.0,"offset":{"x":16.0,"y":-8.0}}]}),&json!({})).unwrap();
+        assert_eq!(existing["rows"][0]["align"],json!("right"));
+        assert_eq!(existing["rows"][0]["gap"],json!(8.0));
+        let legacy=normalize_overlay_layout(&json!({"id":"legacy","stats":["fps","memory-util"]}),&json!({})).unwrap();
+        let ids:Vec<&str>=legacy["rows"].as_array().unwrap().iter().map(|row|row["id"].as_str().unwrap()).collect();
+        assert_eq!(ids,vec!["fps","ram"]);
+    }
+
     #[test]
     fn serialized_nan_opacity_remains_null_and_inherits_later_defaults(){
         let root=std::env::temp_dir().join(format!("arc-layout-nan-{:032x}",rand::random::<u128>()));

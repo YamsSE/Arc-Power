@@ -3942,10 +3942,11 @@ fn publish_native_overlay_settings(app: &tauri::AppHandle, broker: &Broker, targ
         "overlayBgOpacity": settings.get("overlayBgOpacity").cloned().unwrap_or(json!(0.5)),
         "overlayChipNames": settings.get("overlayChipNames").cloned().unwrap_or(json!(false)),
         "overlayPollMs": settings.get("overlayPollMs").cloned().unwrap_or(json!(600)),
-        "theme": text("overlayTheme", "arc"),
+        // Classic is the stock theme; a stored 'arc' is ignored at read time.
+        "theme": "classic",
         "deviceKeys": settings.get("overlayDeviceKeys").cloned().unwrap_or(Value::Null),
         // Layout v2: the selected layout's rows reorder/position the fixed
-        // HUD lines. Absent rows keep the flat six-line stack.
+        // HUD lines. Absent rows keep the legacy flat stack.
         "rows": broker.native_store.active_overlay_rows(),
     });
     if let Ok(args) = arc_power_tauri::backend::wire::encode_json(&json!([payload])) {

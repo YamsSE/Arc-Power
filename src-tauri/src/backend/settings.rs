@@ -173,7 +173,7 @@ pub fn normalize_settings(data: Option<&Value>, oc_mode_default: &str) -> Value 
     out.insert("overlayBgColor".into(), json!(color(get("overlayBgColor")).unwrap_or("#000000")));
     out.insert("overlayBgOpacity".into(), json!(finite_number(get("overlayBgOpacity")).unwrap_or(0.5).clamp(0.0, 1.0)));
     out.insert("overlayPollMs".into(), json!((finite_number(get("overlayPollMs")).unwrap_or(TELEMETRY_POLL_MS_DEFAULT as f64) + 0.5).floor().clamp(100.0, 2000.0) as u64));
-    out.insert("overlayTheme".into(), enum_value(get("overlayTheme"), &["classic", "arc"], "arc"));
+    out.insert("overlayTheme".into(), enum_value(get("overlayTheme"), &["classic", "arc"], "classic"));
     out.insert("arcSleep".into(), arc_sleep(get("arcSleep")));
     let base = get("arcSleepFrameLimitBase").and_then(Value::as_object).map(|v| json!({"enabled":true_value(v.get("enabled")), "value":bounded(v.get("value"),60.0,1.0,1000.0) as u64})).unwrap_or(Value::Null);
     out.insert("arcSleepFrameLimitBase".into(), base);

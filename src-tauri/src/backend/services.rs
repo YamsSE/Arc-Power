@@ -4694,7 +4694,7 @@ pub(super) fn overlay_defaults(settings: &Value) -> Value {
     json!({
         "position": get("overlayPosition", json!("top-left")),
         "scale": get("overlayScale", json!(1)),
-        "theme": get("overlayTheme", json!("arc")),
+        "theme": json!("classic"),
         "stats": get("overlayStats", json!([])),
         "deviceKeys": get("overlayDeviceKeys", Value::Null),
         "background": {

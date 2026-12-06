@@ -49,9 +49,9 @@ export function resolveArcPowerPresentation(input: ArcPowerVisualSettings): ArcP
   const labelColor = isValidOverlayColor(labelValue) ? labelValue : color;
   const valueValue = input.valueColor;
   const valueColor = isValidOverlayColor(valueValue) ? valueValue : color;
-  // The product is Arc only. A persisted 'classic' value is ignored, never
-  // migrated: every surface renders the Arc presentation.
-  const theme: 'classic' | 'arc' = 'arc';
+  // Classic is the stock presentation. A persisted 'arc' is ignored at read
+  // time (no rewrite), so both hosts render the same stock surface.
+  const theme: 'classic' | 'arc' = 'classic';
   // The background enable flag is retired. The box is always drawn; opacity 0
   // is the only way to hide it. A persisted "disabled" state is ignored.
   const backgroundEnabled = true;

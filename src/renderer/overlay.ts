@@ -34,7 +34,8 @@
 // and the number - a stat off hides them together.
 
 import { api } from './ipc.ts';
-import { overlayLines, deriveFrameTimeMs, formatFrametime, clampOverlayScale, isValidOverlayColor, clampOverlayBgOpacity, clampOverlayPollMs, OVERLAY_BG_COLOR_DEFAULT, OVERLAY_THEME_DEFAULT, normalizeOverlayRenderer, isValidOverlayTemperatureUnit, overlayRowPlan, overlayRowLabels, OVERLAY_ROW_CATEGORIES, type OverlayRowCategory } from './pure/overlay.ts';
+import { overlayLines, deriveFrameTimeMs, formatFrametime, clampOverlayScale, isValidOverlayColor, clampOverlayBgOpacity, clampOverlayPollMs, OVERLAY_BG_COLOR_DEFAULT, OVERLAY_THEME_DEFAULT, normalizeOverlayRenderer, isValidOverlayTemperatureUnit, overlayRowPlan, overlayRowLabels, normalizeOverlayRows, OVERLAY_ROW_CATEGORIES, type OverlayRowCategory } from './pure/overlay.ts';
+import { dedupeOverlayStats } from './pure/overlay-layout-editor.ts';
 import { arcpowerPanelModel } from './pure/arcpower-panel.ts';
 import { resolveArcPowerPresentation } from './pure/arcpower-presentation.ts';
 import { applyArcPowerSectionFlow } from './components/arcpower-section-flow.ts';
@@ -579,10 +580,10 @@ api.onOverlaySettings((settings) => {
   // the cadence itself is main-side).
   const pollMs = clampOverlayPollMs(s.overlayPollMs);
   document.documentElement.dataset.overlayPollMs = String(pollMs);
-  // M24: the overlay theme - the documentElement dataset drives the arc CSS
-  // block (the harness vs the classic HUD); garbage degrades to the 'arc'
-  // product default. The renderer applies the theme from the push (the M7
-  // single-source-of-truth rule - the push and the window are applied
+  // M24: the overlay theme - classic is the stock theme. The pushed value is
+  // resolved through the shared presentation resolver, so a stored 'arc'
+  // still renders classic. The renderer applies the theme from the push (the
+  // M7 single-source-of-truth rule - the push and the window are applied
   // together).
   theme = presentation.theme;
   document.documentElement.dataset.overlayTheme = theme;
@@ -653,7 +654,7 @@ function applyOverlayRowLayout(): void {
  * same insets (and the window size main applies) from the section heights.
  */
 function applyArcPowerRowLayout(gpuCount: number): void {
-  const layout = arcpowerLayout({ stats, gpuCount, rows: overlayRows, scale });
+  const layout = arcpowerLayout({ stats: effectiveOverlayStats(), gpuCount, rows: overlayRows, scale });
   // The api category has a second vanish rule (no detected API -> no row even
   // when the stat is on); preserve the row's own decision after the plan sets
   // the block's hidden state. The window keeps the small reservation.
@@ -908,6 +909,13 @@ function drawCapSeries(
   ctx.stroke();
 }
 
+function effectiveOverlayStats(): unknown {
+  // The row plan is the truth for the stock layout; the flat settings stats
+  // remain the legacy fallback when no rows are pushed.
+  const rows = normalizeOverlayRows(overlayRows);
+  return rows.length > 0 ? dedupeOverlayStats(rows) : stats;
+}
+
 function renderArcPowerOverlay(displaySample: TelemetrySample | null): void {
   if (!arcpowerGpuSections) return;
   arcpowerGpuSections.replaceChildren();
@@ -926,7 +934,7 @@ function renderArcPowerOverlay(displaySample: TelemetrySample | null): void {
   });
   // One panel model feeds both this renderer and the Overlay Editor preview.
   const model = arcpowerPanelModel({
-    stats,
+    stats: effectiveOverlayStats(),
     fps: {
       fps: latestFps,
       avgFps: latestAvgFps,
@@ -1049,7 +1057,9 @@ function render(): void {
   );
   const hasSecondary = secondaryDeviceIds.length > 0;
   const primaryOrdinal = overlayDisplayOrdinal > 0 ? overlayDisplayOrdinal : 1;
-  const showPrimaryNumber = hasSecondary || primaryOrdinal !== 1;
+  // Only a second rendered adapter needs an ordinal; a single GPU whose
+  // physical ordinal is 2 keeps the plain GPU / VRAM labels.
+  const showPrimaryNumber = hasSecondary;
   const primaryNumber = showPrimaryNumber ? primaryOrdinal : null;
   ensureExtraRows(Math.max(0, secondaryDeviceIds.length - 1));
   const secondaryRows = secondaryDeviceIds.map((deviceId, index) => {

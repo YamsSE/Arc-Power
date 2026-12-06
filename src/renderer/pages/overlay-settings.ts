@@ -332,7 +332,12 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
         low01Pct: fps.low01Pct,
         p99: fps.p99,
         frameTimeMs: fps.frameTimeMs,
-        api: null,
+        // The editor preview must see the same foreground API the live
+        // panel receives; the sample carries it at runtime (the type is
+        // wider than TelemetrySample's numeric fields).
+        api: typeof (sample as { api?: unknown } | null)?.api === 'string'
+          ? (sample as unknown as { api: string }).api
+          : null,
       },
       gpuEntries,
       gpuCount: Math.max(1, gpuEntries.length),
@@ -568,7 +573,12 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
       saveRenderer: async (next) => {
         await api.profilesSettingsSave({ overlayRenderer: next });
         persisted.renderer = next;
-        paintHero();
+        // Do not repaint the whole page: the editor owns the renderer switch
+        // (paintRows/paintVisuals/updatePreview) and must keep the open draft.
+        // Only the HUD master-toggle caption changes with the renderer.
+        const toggle = root.querySelector<HTMLInputElement>('input[data-setting="overlayEnabled"]');
+        const caption = toggle?.closest('label')?.querySelector('span');
+        if (caption) caption.textContent = next === 'arcpower' ? 'Show Arc Power Overlay' : 'Show RTSS Overlay';
       },
       saveVisuals,
       saveDeviceKeys: async (keys) => {

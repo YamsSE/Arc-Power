@@ -136,6 +136,16 @@ Quick access and apply-on-startup controls without opening the window.
   loaded modules: Vulkan and OpenGL-with-a-vendor-ICD rank above DirectX, a
   bare system OpenGL falls through to DirectX, and launcher-owned windows
   fall back to the child process that renders.
+- **Classic stock theme** - the overlay renders the flat Classic surface by
+  default. The former Arc theme is retired; a stored `arc` resolves to Classic
+  at read time and the theme control is gone.
+- **Stock HUD plan** - a fresh install and the editor's `New layout` start from
+  CPU (Util, Temp, Power), GPU (Util, Core clock, Temp, Power), VRAM (VRAM,
+  VRAM temp), RAM, FPS, Frametime, API - all centered with zero gap/offset.
+  Existing saved layouts are never rewritten.
+- **Single-adapter labels** - one GPU shows `GPU` / `VRAM` with no ordinal;
+  two or more show `GPU1`/`GPU2` and `VRAM1`/`VRAM2` (custom labels get the
+  `1`/`2` suffix only on multi-adapter plans).
 - **Model-name headings** - CPU/GPU headings show the compact chip model
   (for example "A770" or "i7 5775C") by default. A custom row label overrides
   it; the old chip-name toggle was removed.
