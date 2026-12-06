@@ -24,7 +24,11 @@ export interface GameSession {
   id: string;
   catalogPath: string;
   endMs: number;
+  /** Process lifetime for new rows; focused time for rows written before
+   *  process-lifetime duration existed (those have no focusMs). */
   durationMs: number;
+  /** Foreground time inside durationMs. Absent on legacy rows. */
+  focusMs?: number | null;
   fpsSampleCount: number;
   sampledMeanFps: number | null;
   deviceKey?: string | null;
@@ -40,6 +44,11 @@ export interface GameSession {
 
 export interface GameSessionSummary {
   duration: string;
+  /** True when the row predates process-lifetime duration: durationMs is
+   *  then focused time, so the UI must not label it as the whole session. */
+  durationIsFocusOnly: boolean;
+  /** Focused time inside the session, or null when the row has no focusMs. */
+  focus: string | null;
   fps: string;
   low: string | null;
   temperature: string;
@@ -88,6 +97,7 @@ function formatVram(peakBytes: number | null, totalBytes: number | null): string
 
 export function formatSessionSummary(session: GameSession | null | undefined): GameSessionSummary {
   const duration = formatSessionDuration(finiteNumber(session?.durationMs) ?? 0);
+  const focusMs = finiteNumber(session?.focusMs);
   const mean = finiteNumber(session?.sampledMeanFps);
   const min = finiteNumber(session?.sampledMinFps);
   const max = finiteNumber(session?.sampledMaxFps);
@@ -99,6 +109,8 @@ export function formatSessionSummary(session: GameSession | null | undefined): G
   const lowValue = finiteNumber(session?.sampledLow1Pct);
   return {
     duration,
+    durationIsFocusOnly: focusMs === null,
+    focus: focusMs === null ? null : formatSessionDuration(focusMs),
     fps,
     low: lowValue === null ? null : `${Math.round(lowValue)} 1%`,
     temperature: sessionMetricText(session?.gpuTempC, '°C', 1),
@@ -168,12 +180,12 @@ export function resolveSessionGame(
 }
 
 /**
- * A focus loss (alt-tab) ends the tracked session. The return trip to the
- * game can leave a sub-minute tail record with zero verified FPS samples as
- * the newest row, which would make the card's headline FPS read "not
- * captured" even though the play just recorded one. When that happens, use
- * the same game's newest measured record inside a short tail window; any
- * other case stays strictly newest-by-end-time.
+ * A session can end without a single verified FPS sample (RTSS never attached
+ * to that game, or the game never presented while in focus). That would make
+ * the card's headline FPS read "not captured" even though the same game has a
+ * measured record nearby. When that happens, use the same game's newest
+ * measured record inside a short tail window; any other case stays strictly
+ * newest-by-end-time.
  */
 export const LAST_SESSION_FPS_TAIL_WINDOW_MS = 5 * 60 * 1000;
 

@@ -1,9 +1,6 @@
-//! Pure foreground session tracking; callers supply all observations and time.
-
+//! Pure process-lifetime session tracking; callers supply all observations and time.
 use serde::{Deserialize, Serialize};
 use std::mem;
-
-const MAX_INTERVAL_MS: u64 = 10_000;
 
 /// A PID plus a caller-provided process creation identity; PID alone is insufficient.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,16 +28,27 @@ pub(crate) struct SampleMetrics {
     pub low1_pct: Option<f64>,
 }
 
-/// Both paths must already be canonicalized by the caller; comparison is exact.
+/// One tick for a catalogued game process that the caller observed running.
+///
+/// `catalog_path` must already be canonicalized by the caller; comparison is
+/// exact. The observation is not gated on focus: a background game keeps its
+/// session alive, while `in_focus` decides whether this tick also contributes
+/// focus time, an FPS sample and a telemetry sample.
 #[derive(Clone, Debug)]
 pub(crate) struct Observation {
     pub monotonic_ms: u64,
     pub catalog_path: String,
-    pub foreground_path: String,
     pub identity: ProcessIdentity,
     pub device_key: Option<String>,
     pub fps: Option<FpsSample>,
     pub metrics: SampleMetrics,
+    /// True when this process owned the foreground at this tick.
+    pub in_focus: bool,
+    /// Process age at `monotonic_ms` when the caller could read its creation
+    /// time. Used once to backdate the session start; `observe` caps the
+    /// backdate at the host's own start (monotonic zero) through
+    /// `saturating_sub`, so time before Arc Power started is never claimed.
+    pub process_age_ms: Option<u64>,
 }
 
 /// Min/mean/max over every polled finite value. A zero count means the metric
@@ -86,7 +94,10 @@ fn add_mean(value: &mut Option<f64>, count: &mut u64, next: Option<f64>) {
 #[derive(Debug, PartialEq)]
 pub(crate) struct SessionSummary {
     pub catalog_path: String,
+    /// Wall-clock lifetime of the game process while the host watched it.
     pub duration_ms: u64,
+    /// Time the game owned the foreground during that lifetime.
+    pub focus_ms: u64,
     pub sampled_mean_fps: Option<f64>,
     pub fps_sample_count: u64,
     /// Minimum of the verified FPS samples observed during the session.
@@ -109,6 +120,7 @@ impl SessionSummary {
         Self {
             catalog_path: observation.catalog_path.clone(),
             duration_ms: 0,
+            focus_ms: 0,
             sampled_mean_fps: None,
             fps_sample_count: 0,
             sampled_min_fps: None,
@@ -128,22 +140,27 @@ impl SessionSummary {
 #[derive(Default)]
 pub(crate) struct SessionTracker {
     state: State,
+    /// Set after a suspend stop: the process may still be running, but its
+    /// pre-suspend lifetime was already reported, so the next session must not
+    /// backdate to the process creation time and double-count it.
+    no_backdate: bool,
 }
 
 #[derive(Default)]
 enum State {
     #[default]
     Empty,
-    Candidate(Observation),
-    Active { last: Observation, summary: SessionSummary },
+    Active(ActiveSession),
 }
 
-fn matches(previous: &Observation, next: &Observation) -> Option<u64> {
-    let delta = next.monotonic_ms.checked_sub(previous.monotonic_ms)?;
-    (delta <= MAX_INTERVAL_MS
-        && previous.catalog_path == next.catalog_path
-        && previous.identity == next.identity
-        && previous.device_key == next.device_key).then_some(delta)
+struct ActiveSession {
+    summary: SessionSummary,
+    identity: ProcessIdentity,
+    start_ms: u64,
+    last_ms: u64,
+    /// Foreground state at the last observation; an interval is attributed to
+    /// the state that began it, so the final partial interval is counted too.
+    last_focus: bool,
 }
 
 fn completed(summary: SessionSummary) -> Option<SessionSummary> {
@@ -179,58 +196,110 @@ fn add_metrics(summary: &mut SessionSummary, observation: &Observation) {
     add_mean(&mut summary.sampled_low1_pct, &mut summary.sampled_low1_count, metrics.low1_pct);
 }
 
-fn confirmed(observation: &Observation, delta: u64) -> SessionSummary {
-    let mut summary = SessionSummary::new(observation);
-    summary.duration_ms = delta;
-    // An unconfirmed first observation contributes no sample; the confirming
-    // observation starts both the FPS mean and the metric aggregates.
-    add_sample(&mut summary, observation);
-    add_metrics(&mut summary, observation);
-    summary
+impl ActiveSession {
+    /// The first observation starts the session. `process_age_ms` backdates
+    /// the start to the process creation time, capped at the host's own start
+    /// because monotonic zero is the host start and the subtraction saturates.
+    fn start(observation: &Observation, no_backdate: bool) -> Self {
+        let backdate_ms = if no_backdate { 0 } else { observation.process_age_ms.unwrap_or(0) };
+        let start_ms = observation.monotonic_ms.saturating_sub(backdate_ms);
+        let mut summary = SessionSummary::new(observation);
+        summary.duration_ms = observation.monotonic_ms.saturating_sub(start_ms);
+        // Focus time needs an interval; the first tick only proves the state
+        // at that instant. FPS and telemetry are instantaneous samples, so
+        // they count immediately.
+        add_sample(&mut summary, observation);
+        add_metrics(&mut summary, observation);
+        Self {
+            summary,
+            identity: observation.identity.clone(),
+            start_ms,
+            last_ms: observation.monotonic_ms,
+            last_focus: observation.in_focus,
+        }
+    }
+
+    fn matches(&self, next: &Observation) -> bool {
+        // The process identity is the session key. The catalog path is only
+        // the display/store key and is resolved by the caller; a catalog edit
+        // mid-session must not split one process lifetime.
+        self.identity == next.identity
+    }
+
+    fn update(&mut self, next: &Observation) {
+        // A monotonic clock regression must never shrink the recorded
+        // lifetime; it only stops adding.
+        let delta = next.monotonic_ms.saturating_sub(self.last_ms);
+        if self.last_focus {
+            self.summary.focus_ms = self.summary.focus_ms.saturating_add(delta);
+        }
+        self.last_ms = self.last_ms.max(next.monotonic_ms);
+        self.last_focus = next.in_focus;
+        let elapsed = next.monotonic_ms.saturating_sub(self.start_ms);
+        self.summary.duration_ms = self.summary.duration_ms.max(elapsed);
+        self.summary.focus_ms = self.summary.focus_ms.min(self.summary.duration_ms);
+        add_sample(&mut self.summary, next);
+        add_metrics(&mut self.summary, next);
+    }
+
+    /// The session ends at the tick that noticed it, not at the last sample
+    /// that happened to match; the process was still running in between.
+    fn finish(mut self, end_ms: u64) -> Option<SessionSummary> {
+        let end_ms = end_ms.max(self.last_ms).max(self.start_ms);
+        if self.last_focus {
+            self.summary.focus_ms = self.summary.focus_ms.saturating_add(end_ms.saturating_sub(self.last_ms));
+        }
+        self.summary.duration_ms = self.summary.duration_ms.max(end_ms.saturating_sub(self.start_ms));
+        self.summary.focus_ms = self.summary.focus_ms.min(self.summary.duration_ms);
+        completed(self.summary)
+    }
 }
 
 impl SessionTracker {
-    /// Returns a completed session when an observation ends it. The current
-    /// valid observation becomes the first candidate for a new session.
-    pub(crate) fn observe(&mut self, observation: Option<Observation>) -> Option<SessionSummary> {
-        let observation = observation.filter(|o| !o.catalog_path.is_empty() && o.catalog_path == o.foreground_path);
+    /// `now_ms` is the tick time used to finalise a session whose process is
+    /// gone. `None` means no catalogued game process was observed running.
+    /// Returns a completed session when this tick ends one.
+    pub(crate) fn observe(&mut self, now_ms: u64, observation: Option<Observation>) -> Option<SessionSummary> {
+        let next = observation.filter(|observation| !observation.catalog_path.is_empty());
         let previous = mem::take(&mut self.state);
-        match (previous, observation) {
-            (State::Empty, Some(next)) => self.state = State::Candidate(next),
-            (State::Candidate(last), Some(next)) => {
-                if let Some(delta) = matches(&last, &next) {
-                    self.state = State::Active { summary: confirmed(&next, delta), last: next };
-                } else {
-                    self.state = State::Candidate(next);
-                }
+        match (previous, next) {
+            (State::Empty, Some(next)) => {
+                self.state = State::Active(ActiveSession::start(&next, self.no_backdate));
+                self.no_backdate = false;
+                None
             }
-            (State::Active { last, mut summary }, Some(next)) => {
-                if let Some(delta) = matches(&last, &next) {
-                    summary.duration_ms = summary.duration_ms.saturating_add(delta);
-                    add_sample(&mut summary, &next);
-                    add_metrics(&mut summary, &next);
-                    self.state = State::Active { last: next, summary };
-                } else {
-                    self.state = State::Candidate(next);
-                    return completed(summary);
-                }
+            (State::Active(mut active), Some(next)) if active.matches(&next) => {
+                active.update(&next);
+                self.state = State::Active(active);
+                None
             }
-            (State::Active { summary, .. }, None) => return completed(summary),
-            (_, None) => {}
+            (State::Active(active), Some(next)) => {
+                let summary = active.finish(now_ms);
+                self.state = State::Active(ActiveSession::start(&next, self.no_backdate));
+                self.no_backdate = false;
+                summary
+            }
+            (State::Active(active), None) => active.finish(now_ms),
+            (State::Empty, None) => None,
         }
-        None
     }
 
-    /// Stop at the last observed instant; neither suspend nor shutdown adds time.
-    pub(crate) fn finish(&mut self) -> Option<SessionSummary> {
+    /// App exit: the process was still running at `now_ms` (or the host lost
+    /// it), so the lifetime ends here rather than at the last observation.
+    pub(crate) fn finish(&mut self, now_ms: u64) -> Option<SessionSummary> {
         match mem::take(&mut self.state) {
-            State::Active { summary, .. } => completed(summary),
-            _ => None,
+            State::Active(active) => active.finish(now_ms),
+            State::Empty => None,
         }
     }
 
-    pub(crate) fn suspend(&mut self) -> Option<SessionSummary> {
-        self.finish()
+    /// Machine suspend: report the lifetime up to now, then start any session
+    /// after resume at its first observation so the pre-suspend span is never
+    /// counted twice.
+    pub(crate) fn suspend(&mut self, now_ms: u64) -> Option<SessionSummary> {
+        let summary = self.finish(now_ms);
+        self.no_backdate = true;
+        summary
     }
 }
 
@@ -242,58 +311,113 @@ mod tests {
         Observation {
             monotonic_ms: t,
             catalog_path: "C:\\games\\game.exe".into(),
-            foreground_path: "C:\\games\\game.exe".into(),
             identity: ProcessIdentity { pid, birth_token: birth },
             device_key: None,
             fps: None,
             metrics: SampleMetrics::default(),
+            in_focus: true,
+            process_age_ms: None,
         }
     }
 
-    #[test]
-    fn confirmation_duration_and_identity_reuse() {
-        let mut tracker = SessionTracker::default();
-        assert_eq!(tracker.observe(Some(obs(0, 5, 1))), None);
-        assert_eq!(tracker.observe(Some(obs(1000, 5, 1))), None);
-        assert_eq!(tracker.observe(Some(obs(3000, 5, 2))).unwrap().duration_ms, 1000);
-        assert_eq!(tracker.observe(Some(obs(4000, 5, 2))), None);
-        let summary = tracker.finish().unwrap();
-        assert_eq!(summary.duration_ms, 1000);
-        assert_eq!(summary.catalog_path, "C:\\games\\game.exe");
-        assert_eq!(summary.sampled_mean_fps, None);
-        assert_eq!(summary.gpu_temp_c, MetricAggregate::default());
-        assert_eq!(summary.vram_peak_bytes, None);
+    fn background(mut observation: Observation) -> Observation {
+        observation.in_focus = false;
+        observation
     }
 
     #[test]
-    fn mismatches_missing_gap_and_clock_regression_end_sessions() {
+    fn session_starts_from_process_creation_time() {
         let mut tracker = SessionTracker::default();
-        tracker.observe(Some(obs(0, 1, 1)));
-        tracker.observe(Some(obs(10_000, 1, 1)));
-        assert_eq!(tracker.observe(Some(obs(20_001, 1, 1))).unwrap().duration_ms, 10_000);
-        tracker.observe(Some(obs(20_002, 1, 1)));
-        assert_eq!(tracker.observe(Some(obs(20_001, 1, 1))).unwrap().duration_ms, 1);
-        tracker.observe(Some(obs(20_002, 1, 1)));
-        assert_eq!(tracker.observe(None).unwrap().duration_ms, 1);
-        let mut mismatch = obs(1, 1, 1);
-        mismatch.foreground_path = "c:\\games\\game.exe".into();
-        tracker.observe(Some(mismatch));
-        assert_eq!(tracker.finish(), None);
+        let mut first = obs(30_000, 5, 1);
+        first.process_age_ms = Some(20_000);
+        assert_eq!(tracker.observe(30_000, Some(first)), None);
+        assert_eq!(tracker.finish(40_000).unwrap().duration_ms, 30_000);
+    }
+
+    #[test]
+    fn a_game_already_running_is_capped_at_the_host_start() {
+        let mut tracker = SessionTracker::default();
+        let mut first = obs(2_000, 5, 1);
+        first.process_age_ms = Some(3 * 60 * 60 * 1000);
+        tracker.observe(2_000, Some(first));
+        let summary = tracker.finish(10_000).unwrap();
+        assert_eq!(summary.duration_ms, 10_000, "never claims time before Arc Power started");
+    }
+
+    #[test]
+    fn alt_tab_does_not_shorten_duration_and_focus_stays_separate() {
+        let mut tracker = SessionTracker::default();
+        tracker.observe(0, Some(obs(0, 5, 1)));
+        tracker.observe(1_000, Some(obs(1_000, 5, 1)));
+        tracker.observe(2_000, Some(background(obs(2_000, 5, 1))));
+        tracker.observe(60_000, Some(background(obs(60_000, 5, 1))));
+        tracker.observe(60_500, Some(obs(60_500, 5, 1)));
+        let summary = tracker.finish(61_000).unwrap();
+        assert_eq!(summary.duration_ms, 61_000);
+        assert_eq!(summary.focus_ms, 2_500);
+    }
+
+    #[test]
+    fn process_exit_finalises_with_lifetime_not_last_sample() {
+        let mut tracker = SessionTracker::default();
+        tracker.observe(0, Some(obs(0, 5, 1)));
+        tracker.observe(1_000, Some(obs(1_000, 5, 1)));
+        let summary = tracker.observe(130_000, None).unwrap();
+        assert_eq!(summary.duration_ms, 130_000);
+    }
+
+    #[test]
+    fn app_exit_and_suspend_finalise_at_the_reported_time() {
+        let mut tracker = SessionTracker::default();
+        tracker.observe(0, Some(obs(0, 5, 1)));
+        assert_eq!(tracker.finish(90_000).unwrap().duration_ms, 90_000);
+
+        tracker.observe(100_000, Some(obs(100_000, 5, 1)));
+        assert_eq!(tracker.suspend(140_000).unwrap().duration_ms, 40_000);
+        // The process survived the sleep and is still running. Its pre-suspend
+        // lifetime was already reported, so the new session starts now.
+        let mut resumed = obs(500_000, 5, 1);
+        resumed.process_age_ms = Some(400_000);
+        tracker.observe(500_000, Some(resumed));
+        assert_eq!(tracker.finish(501_000).unwrap().duration_ms, 1_000);
+    }
+
+    #[test]
+    fn identity_change_ends_the_previous_session_at_the_detection_tick() {
+        let mut tracker = SessionTracker::default();
+        tracker.observe(0, Some(obs(0, 5, 1)));
+        tracker.observe(1_000, Some(obs(1_000, 5, 1)));
+        let summary = tracker.observe(50_000, Some(obs(50_000, 5, 2))).unwrap();
+        assert_eq!(summary.duration_ms, 50_000);
+        assert_eq!(tracker.finish(51_000).unwrap().duration_ms, 1_000);
+    }
+
+    #[test]
+    fn device_changes_do_not_split_one_process_lifetime() {
+        let mut tracker = SessionTracker::default();
+        let mut first = obs(0, 5, 1);
+        first.device_key = Some("gpu-a".into());
+        tracker.observe(0, Some(first));
+        let mut second = obs(1_000, 5, 1);
+        second.device_key = Some("gpu-b".into());
+        tracker.observe(1_000, Some(second));
+        let summary = tracker.finish(2_000).unwrap();
+        assert_eq!(summary.duration_ms, 2_000);
+        assert_eq!(summary.device_key.as_deref(), Some("gpu-a"));
     }
 
     #[test]
     fn samples_require_identity_verification_and_finite_nonnegative_fps() {
         let mut tracker = SessionTracker::default();
-        tracker.observe(Some(obs(0, 10, 4)));
-        let mut second = obs(1000, 10, 4);
-        second.fps = Some(FpsSample { verified_identity: Some(ProcessIdentity { pid: 10, birth_token: 4 }), fps: 60.0 });
-        tracker.observe(Some(second));
+        let mut first = obs(0, 10, 4);
+        first.fps = Some(FpsSample { verified_identity: Some(ProcessIdentity { pid: 10, birth_token: 4 }), fps: 60.0 });
+        tracker.observe(0, Some(first));
         for (time, pid, fps) in [(2000, 11, 200.0), (3000, 10, f64::NAN), (4000, 10, f64::INFINITY), (5000, 10, -1.0), (6000, 10, 120.0)] {
             let mut item = obs(time, 10, 4);
             item.fps = Some(FpsSample { verified_identity: Some(ProcessIdentity { pid, birth_token: 4 }), fps });
-            tracker.observe(Some(item));
+            tracker.observe(time, Some(item));
         }
-        let summary = tracker.finish().unwrap();
+        let summary = tracker.finish(6000).unwrap();
         assert_eq!(summary.sampled_mean_fps, Some(90.0));
         assert_eq!(summary.fps_sample_count, 2);
         assert_eq!(summary.duration_ms, 6000);
@@ -302,17 +426,17 @@ mod tests {
     #[test]
     fn fps_rejects_reused_pid_and_unavailable_identity() {
         let mut tracker = SessionTracker::default();
-        tracker.observe(Some(obs(0, 10, 4)));
+        tracker.observe(0, Some(obs(0, 10, 4)));
         let mut second = obs(1000, 10, 4);
         second.fps = Some(FpsSample {
             verified_identity: Some(ProcessIdentity { pid: 10, birth_token: 3 }),
             fps: 200.0,
         });
-        tracker.observe(Some(second));
+        tracker.observe(1000, Some(second));
         let mut third = obs(2000, 10, 4);
         third.fps = Some(FpsSample { verified_identity: None, fps: 100.0 });
-        tracker.observe(Some(third));
-        let summary = tracker.finish().unwrap();
+        tracker.observe(2000, Some(third));
+        let summary = tracker.finish(2000).unwrap();
         assert_eq!(summary.sampled_mean_fps, None);
         assert_eq!(summary.fps_sample_count, 0);
     }
@@ -321,31 +445,29 @@ mod tests {
     fn zero_duration_is_discarded_on_every_end_path_but_can_grow() {
         for end in 0..4 {
             let mut tracker = SessionTracker::default();
-            tracker.observe(Some(obs(100, 1, 1)));
-            tracker.observe(Some(obs(100, 1, 1)));
+            tracker.observe(100, Some(obs(100, 1, 1)));
             let ended = match end {
-                0 => tracker.observe(None),
-                1 => tracker.observe(Some(obs(100, 1, 2))),
-                2 => tracker.suspend(),
-                _ => tracker.finish(),
+                0 => tracker.observe(100, None),
+                1 => tracker.observe(100, Some(obs(100, 1, 2))),
+                2 => tracker.suspend(100),
+                _ => tracker.finish(100),
             };
             assert_eq!(ended, None);
             if end == 1 {
-                tracker.observe(Some(obs(101, 1, 2)));
-                assert_eq!(tracker.finish().unwrap().duration_ms, 1);
+                tracker.observe(101, Some(obs(101, 1, 2)));
+                assert_eq!(tracker.finish(102).unwrap().duration_ms, 2);
             }
         }
         let mut tracker = SessionTracker::default();
-        tracker.observe(Some(obs(100, 1, 1)));
-        tracker.observe(Some(obs(100, 1, 1)));
-        tracker.observe(Some(obs(101, 1, 1)));
-        assert_eq!(tracker.finish().unwrap().duration_ms, 1);
+        tracker.observe(100, Some(obs(100, 1, 1)));
+        tracker.observe(101, Some(obs(101, 1, 1)));
+        assert_eq!(tracker.finish(102).unwrap().duration_ms, 2);
     }
 
     #[test]
     fn extreme_finite_samples_keep_finite_mean_and_identity_proof() {
         let mut tracker = SessionTracker::default();
-        tracker.observe(Some(obs(0, 10, 4)));
+        tracker.observe(0, Some(obs(0, 10, 4)));
         for (time, value, birth) in [
             (1, f64::MAX, 4),
             (2, f64::MAX, 3),
@@ -357,9 +479,9 @@ mod tests {
                 verified_identity: Some(ProcessIdentity { pid: 10, birth_token: birth }),
                 fps: value,
             });
-            tracker.observe(Some(observation));
+            tracker.observe(time, Some(observation));
         }
-        let summary = tracker.finish().unwrap();
+        let summary = tracker.finish(4).unwrap();
         let mean = summary.sampled_mean_fps.unwrap();
         assert!(mean.is_finite());
         assert!((mean / f64::MAX - 2.0 / 3.0).abs() < 1e-15);
@@ -367,23 +489,9 @@ mod tests {
     }
 
     #[test]
-    fn suspend_and_shutdown_discard_unconfirmed_and_stop_at_last_observation() {
-        let mut tracker = SessionTracker::default();
-        tracker.observe(Some(obs(0, 1, 1)));
-        assert_eq!(tracker.suspend(), None);
-        tracker.observe(Some(obs(10, 1, 1)));
-        tracker.observe(Some(obs(20, 1, 1)));
-        assert_eq!(tracker.suspend().unwrap().duration_ms, 10);
-        assert_eq!(tracker.finish(), None);
-        tracker.observe(Some(obs(100, 1, 1)));
-        tracker.observe(Some(obs(110, 1, 1)));
-        assert_eq!(tracker.finish().unwrap().duration_ms, 10);
-    }
-
-    #[test]
     fn metrics_aggregate_min_mean_max_skip_nan_and_track_vram_peak() {
         let mut tracker = SessionTracker::default();
-        tracker.observe(Some(obs(0, 1, 1)));
+        tracker.observe(0, Some(obs(0, 1, 1)));
         let mut first = obs(1000, 1, 1);
         first.metrics = SampleMetrics {
             temp_c: Some(50.0),
@@ -394,7 +502,7 @@ mod tests {
             low1_pct: Some(20.0),
         };
         first.fps = Some(FpsSample { verified_identity: Some(ProcessIdentity { pid: 1, birth_token: 1 }), fps: 60.0 });
-        tracker.observe(Some(first));
+        tracker.observe(1000, Some(first));
         let mut second = obs(2000, 1, 1);
         second.metrics = SampleMetrics {
             temp_c: Some(70.0),
@@ -405,8 +513,8 @@ mod tests {
             low1_pct: None,
         };
         second.fps = Some(FpsSample { verified_identity: Some(ProcessIdentity { pid: 1, birth_token: 1 }), fps: 120.0 });
-        tracker.observe(Some(second));
-        let summary = tracker.finish().unwrap();
+        tracker.observe(2000, Some(second));
+        let summary = tracker.finish(2000).unwrap();
         assert_eq!(summary.gpu_temp_c, MetricAggregate { count: 2, min: Some(50.0), mean: Some(60.0), max: Some(70.0) });
         assert_eq!(summary.power_w, MetricAggregate { count: 1, min: Some(100.0), mean: Some(100.0), max: Some(100.0) });
         assert_eq!(summary.gpu_util_pct, MetricAggregate { count: 1, min: Some(10.0), mean: Some(10.0), max: Some(10.0) });
@@ -420,9 +528,9 @@ mod tests {
     #[test]
     fn absent_metrics_keep_zero_counts_and_none_statistics() {
         let mut tracker = SessionTracker::default();
-        tracker.observe(Some(obs(0, 1, 1)));
-        tracker.observe(Some(obs(1000, 1, 1)));
-        let summary = tracker.finish().unwrap();
+        tracker.observe(0, Some(obs(0, 1, 1)));
+        tracker.observe(1000, Some(obs(1000, 1, 1)));
+        let summary = tracker.finish(1000).unwrap();
         for aggregate in [summary.gpu_temp_c, summary.power_w, summary.gpu_util_pct] {
             assert_eq!(aggregate, MetricAggregate::default());
             assert_eq!(aggregate.count, 0);
@@ -438,19 +546,14 @@ mod tests {
     }
 
     #[test]
-    fn device_key_change_ends_the_session_like_an_identity_mismatch() {
+    fn background_observations_do_not_add_focus_time() {
         let mut tracker = SessionTracker::default();
-        let mut first = obs(0, 1, 1);
-        first.device_key = Some("gpu-a".into());
-        tracker.observe(Some(first));
-        let mut second = obs(1000, 1, 1);
-        second.device_key = Some("gpu-a".into());
-        tracker.observe(Some(second));
-        let mut third = obs(2000, 1, 1);
-        third.device_key = Some("gpu-b".into());
-        let summary = tracker.observe(Some(third)).unwrap();
-        assert_eq!(summary.duration_ms, 1000);
-        assert_eq!(summary.device_key.as_deref(), Some("gpu-a"));
-        assert_eq!(tracker.finish(), None, "the new device starts an unconfirmed candidate");
+        tracker.observe(0, Some(background(obs(0, 1, 1))));
+        for time in [1_000, 40_000, 80_000] {
+            tracker.observe(time, Some(background(obs(time, 1, 1))));
+        }
+        let summary = tracker.finish(81_000).unwrap();
+        assert_eq!(summary.duration_ms, 81_000);
+        assert_eq!(summary.focus_ms, 0);
     }
 }

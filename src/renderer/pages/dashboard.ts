@@ -775,8 +775,9 @@ function renderLastSessionBody(session: GameSession | null, catalog: GameCatalog
       ]),
     ]),
     el('div', { class: 'card-body kv-grid dashboard-last-session-stats' }, [
-      lastSessionStat('Frame rate', summary.fps === '—' ? 'Not captured' : summary.fps),
-      lastSessionStat('Duration', summary.duration),
+      lastSessionStat(summary.durationIsFocusOnly ? 'Duration (focused)' : 'Duration', summary.duration),
+      ...(summary.focus !== null ? [lastSessionStat('In focus', summary.focus)] : []),
+      lastSessionStat('Frame rate (in focus)', summary.fps === '—' ? 'Not captured' : summary.fps),
       ...(summary.low ? [lastSessionStat('1% low', summary.low)] : []),
       lastSessionStat('GPU temp', summary.temperature),
       lastSessionStat('Power', summary.power),

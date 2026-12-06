@@ -1,6 +1,6 @@
 {
   "provenance": "Original GameProfileStore class methods, function bodies unchanged; fixed Date; in-memory file/candidate inputs; writes captured",
-  "sourceSha256": "ef0d653449af8f591142b3c8d8fadf3180ea1b598b38f3bbc8a68da893c5edd6",
+  "sourceSha256": "056fd5363b73e3e35c54b29f67b15a9f6fb550ff1907dfa034ed78941b797fcd",
   "now": "2026-11-08T12:34:56.000Z",
   "lex": [
     "c:\\games\\a.exe",
@@ -620,7 +620,8 @@
           "args": [],
           "result": {
             "catalog": [],
-            "settings": []
+            "settings": [],
+            "attention": []
           },
           "writes": 0,
           "persistedText": null,
@@ -2373,7 +2374,8 @@
                 "createdAt": "2026-11-08T12:34:56.000Z",
                 "updatedAt": "2026-11-08T12:34:56.000Z"
               }
-            ]
+            ],
+            "attention": []
           },
           "writes": 11,
           "persistedText": "{\"schemaVersion\":3,\"associations\":[],\"catalog\":[{\"exePath\":\"c:\\\\games\\\\a.exe\",\"processName\":\"a.exe\",\"displayName\":\"Alpha\",\"artwork\":\"data:image/png;base64,AAA=\",\"banner\":\"data:image/webp;base64,BBB=\",\"source\":\"scan\",\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"},{\"exePath\":\"c:\\\\games\\\\b.exe\",\"processName\":\"b.exe\",\"displayName\":\"Beta\",\"artwork\":\"fallback-836105bf\",\"banner\":null,\"source\":\"manual\",\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"}],\"settings\":[{\"exePath\":\"c:\\\\games\\\\a.exe\",\"enabled\":true,\"tuningProfileId\":null,\"graphics\":{\"flipMode\":\"vsync-off\",\"frameLimit\":{\"enabled\":true,\"value\":120},\"enduranceGaming\":\"on\"},\"gpuProfiles\":[{\"deviceKey\":\"gpu-a\",\"deviceName\":\"GPU A\",\"enabled\":false,\"tuningProfileId\":null,\"graphics\":{\"flipMode\":\"vsync-off\",\"frameLimit\":{\"enabled\":true,\"value\":120}},\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"},{\"deviceKey\":\"gpu-b\",\"deviceName\":null,\"enabled\":true,\"tuningProfileId\":\"p2\",\"graphics\":{\"lowLatency\":\"on\"},\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"},{\"deviceKey\":null,\"deviceName\":null,\"enabled\":true,\"tuningProfileId\":null,\"graphics\":{\"flipMode\":\"vsync-off\",\"frameLimit\":{\"enabled\":true,\"value\":120},\"enduranceGaming\":\"on\"},\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"}],\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"}]}",
@@ -2872,7 +2874,8 @@
           "args": [],
           "result": {
             "catalog": [],
-            "settings": []
+            "settings": [],
+            "attention": []
           },
           "writes": 1,
           "persistedText": "{\"schemaVersion\":3,\"associations\":[{\"id\":\"game-70317c633a5c67616d65735c6d697373\",\"profileId\":\"p1\",\"exePath\":\"c:\\\\games\\\\missing.exe\",\"processName\":\"missing.exe\",\"displayName\":\"missing\",\"artwork\":\"fallback-c646b365\",\"banner\":null,\"source\":\"scan\",\"enabled\":true,\"graphics\":{},\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"}],\"catalog\":[],\"settings\":[]}",
@@ -3207,7 +3210,8 @@
                 "createdAt": "2026-11-08T12:34:56.000Z",
                 "updatedAt": "2026-11-08T12:34:56.000Z"
               }
-            ]
+            ],
+            "attention": []
           },
           "writes": 1,
           "persistedText": "{\"schemaVersion\":3,\"associations\":[{\"id\":\"game-70317c633a5c67616d65735c612e6578\",\"profileId\":\"p1\",\"exePath\":\"c:\\\\games\\\\a.exe\",\"processName\":\"a.exe\",\"displayName\":\"Alpha\",\"artwork\":\"data:image/png;base64,AAA=\",\"banner\":\"data:image/webp;base64,BBB=\",\"source\":\"scan\",\"enabled\":true,\"graphics\":{},\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"}],\"catalog\":[{\"exePath\":\"c:\\\\games\\\\a.exe\",\"processName\":\"a.exe\",\"displayName\":\"Alpha\",\"artwork\":\"data:image/png;base64,AAA=\",\"banner\":\"data:image/webp;base64,BBB=\",\"source\":\"scan\",\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"},{\"exePath\":\"c:\\\\games\\\\b.exe\",\"processName\":\"b.exe\",\"displayName\":\"Beta\",\"artwork\":\"fallback-836105bf\",\"banner\":null,\"source\":\"scan\",\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"}],\"settings\":[{\"exePath\":\"c:\\\\games\\\\a.exe\",\"enabled\":false,\"tuningProfileId\":null,\"graphics\":{},\"gpuProfiles\":[{\"deviceKey\":null,\"deviceName\":null,\"enabled\":false,\"tuningProfileId\":null,\"graphics\":{},\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"}],\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"},{\"exePath\":\"c:\\\\games\\\\b.exe\",\"enabled\":false,\"tuningProfileId\":null,\"graphics\":{},\"gpuProfiles\":[{\"deviceKey\":null,\"deviceName\":null,\"enabled\":false,\"tuningProfileId\":null,\"graphics\":{},\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"}],\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"}]}",
@@ -3433,7 +3437,8 @@
                 "createdAt": "2026-11-08T12:34:56.000Z",
                 "updatedAt": "2026-11-08T12:34:56.000Z"
               }
-            ]
+            ],
+            "attention": []
           },
           "writes": 2,
           "persistedText": "{\"schemaVersion\":3,\"associations\":[],\"catalog\":[{\"exePath\":\"c:\\\\games\\\\a.exe\",\"processName\":\"a.exe\",\"displayName\":\"Alpha\",\"artwork\":\"data:image/png;base64,AAA=\",\"banner\":\"data:image/webp;base64,BBB=\",\"source\":\"scan\",\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"},{\"exePath\":\"c:\\\\games\\\\b.exe\",\"processName\":\"b.exe\",\"displayName\":\"Beta\",\"artwork\":\"fallback-836105bf\",\"banner\":null,\"source\":\"scan\",\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"}],\"settings\":[{\"exePath\":\"c:\\\\games\\\\a.exe\",\"enabled\":false,\"tuningProfileId\":null,\"graphics\":{},\"gpuProfiles\":[{\"deviceKey\":null,\"deviceName\":null,\"enabled\":false,\"tuningProfileId\":null,\"graphics\":{},\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"}],\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"},{\"exePath\":\"c:\\\\games\\\\b.exe\",\"enabled\":false,\"tuningProfileId\":null,\"graphics\":{},\"gpuProfiles\":[{\"deviceKey\":null,\"deviceName\":null,\"enabled\":false,\"tuningProfileId\":null,\"graphics\":{},\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"}],\"createdAt\":\"2026-11-08T12:34:56.000Z\",\"updatedAt\":\"2026-11-08T12:34:56.000Z\"}]}",
@@ -3643,7 +3648,8 @@
           "args": [],
           "result": {
             "catalog": [],
-            "settings": []
+            "settings": [],
+            "attention": []
           },
           "writes": 1,
           "persistedText": "{\"schemaVersion\":3,\"associations\":[],\"catalog\":[],\"settings\":[]}",
@@ -3712,7 +3718,8 @@
           "args": [],
           "result": {
             "catalog": [],
-            "settings": []
+            "settings": [],
+            "attention": []
           },
           "writes": 0,
           "persistedText": "{ \"schemaVersion\":3, \"associations\":[], \"catalog\":[], \"settings\":[], \"unknown\":true }",
@@ -3836,7 +3843,8 @@
           "args": [],
           "result": {
             "catalog": [],
-            "settings": []
+            "settings": [],
+            "attention": []
           },
           "writes": 1,
           "persistedText": "{\"schemaVersion\":3,\"associations\":[],\"catalog\":[],\"settings\":[]}",

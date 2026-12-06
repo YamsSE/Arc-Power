@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { canonicalExePath, validateSafeGameCandidate } from '../game-candidate.js';
+import { canonicalExePath, isInstallerLikeExecutable, validateSafeGameCandidate } from '../game-candidate.js';
 
 // Backward-compatible export for existing store callers/tests.
 export { canonicalExePath } from '../game-candidate.js';
@@ -511,7 +511,18 @@ export class GameProfileStore {
     return this._mutate(() => {
       const data = this._loadDataUnlocked();
       this._catalogPathCache = new Set(data.catalog.map((item) => item.exePath));
-      return { catalog: data.catalog, settings: data.settings };
+      // Installer/updater paths are pruned from the catalog projection, but
+      // their association row is retained so the UI can name the profile that
+      // needs attention instead of silently rewriting or forgetting it.
+      const attention = data.associations
+        .filter((item) => isInstallerLikeExecutable(item?.exePath))
+        .map((item) => ({
+          exePath: item.exePath,
+          displayName: item.displayName,
+          profileId: item.profileId,
+          reason: 'installer-executable',
+        }));
+      return { catalog: data.catalog, settings: data.settings, attention };
     });
   }
 

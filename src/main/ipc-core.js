@@ -1106,6 +1106,7 @@ function normalizeSessionRow(value) {
     catalogPath: value.catalogPath,
     endMs,
     durationMs,
+    focusMs: finiteSessionNumber(value.focusMs),
     fpsSampleCount: finiteSessionCount(value.fpsSampleCount),
     sampledMeanFps: finiteSessionNumber(value.sampledMeanFps),
     deviceKey: typeof value.deviceKey === 'string' ? value.deviceKey : null,

@@ -38,6 +38,7 @@ import { isValidNativeVfCurve } from '../pure/vf-curve.ts';
 import { gpuApplyTargetOptions } from '../pure/gpu-apply-target.ts';
 import { formatSessionSummary, latestSessionForPath, sessionCatalogLine } from '../pure/game-session.ts';
 import { pageVisitIsAlive } from '../pure/page-visit.ts';
+import { bootApplyState, startupBlocked } from '../pure/startup-preferences.ts';
 import { loadProfilesDeviceState, profilesDeviceStateAvailable } from '../pure/profiles-device-state.ts';
 import { artworkInitials, artworkTone, fallbackArtworkKey, GAME_ARTWORK_FALLBACK_SRC, gameArtworkModel, isDataImage, isSafeArtworkKey, MAX_GAME_ARTWORK_DATA_LENGTH } from '../pure/game-artwork.ts';
 import { profileDraftFanMode, profileEditControlSupported, profileEditFanModeOptions, profileEditGpuLockVisible, profileEditUnavailableReason, profileEditVisibleScalarKeys, profileEditorShouldCloseOnEscape, profileEditorTabbables, profileEditorTabWrapTargetIndex, profileFanSettingsFromDraft, PROFILE_EDIT_SETTING_KEYS, validateProfileEditSettings } from '../pure/profile-editor.ts';
@@ -46,7 +47,7 @@ import { addPointAtMidGap, curveDomain, fanCurvePresets, MIN_CURVE_POINTS, moveP
 import { fanAxis, fanCurvePlot } from '../components/fan-curve-view.ts';
 import { createScalarNumberInput, createScalarSliderRangeInput, scalarDisplayUnit, scalarSliderRange } from '../components/scalar-slider.ts';
 import type { AppState } from '../router.ts';
-import type { Capabilities, DeviceInfo, DeviceState, FanMode, FlipMode, FrameGenOverride, GameCatalogEntry, GameGpuProfile, GameProfileCapabilities, GameProfileGraphics, GameSession, GameSettingsRecord, LowLatency, Profile, ProfilesEnvelope, RangeInfo, Settings, StartupGetState } from '../types.ts';
+import type { Capabilities, DeviceInfo, DeviceState, FanMode, FlipMode, FrameGenOverride, GameCatalogAttention, GameCatalogEntry, GameGpuProfile, GameProfileCapabilities, GameProfileGraphics, GameSession, GameSettingsRecord, LowLatency, Profile, ProfilesEnvelope, RangeInfo, Settings, StartupGetState } from '../types.ts';
 
 const SCALAR_KEYS = ['powerLimitW', 'gpuVoltOffsetV', 'gpuFreqOffsetMhz', 'tempLimitC', 'vramFreqOffsetGts', 'vramVoltOffsetV', 'fixedFanPct'];
 
@@ -61,6 +62,7 @@ let waiverRetryCount = 0;
 type GameCatalogSessionCache = {
   catalog: GameCatalogEntry[];
   settings: GameSettingsRecord[];
+  attention: GameCatalogAttention[];
   loaded: boolean;
   loading: Promise<void> | null;
   scanStarted: boolean;
@@ -73,6 +75,7 @@ type GameCatalogSessionCache = {
 const gameCatalogSession: GameCatalogSessionCache = {
   catalog: [],
   settings: [],
+  attention: [],
   loaded: false,
   loading: null,
   scanStarted: false,
@@ -85,6 +88,7 @@ function loadGameCatalogSession(force = false): Promise<void> {
   gameCatalogSession.loading = api.gameCatalogList().then((result) => {
     gameCatalogSession.catalog = Array.isArray(result.catalog) ? result.catalog : [];
     gameCatalogSession.settings = Array.isArray(result.settings) ? result.settings : [];
+    gameCatalogSession.attention = Array.isArray(result.attention) ? result.attention : [];
     gameCatalogSession.loaded = true;
   }).finally(() => {
     gameCatalogSession.loading = null;
@@ -936,6 +940,22 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
 
   const gameProfileEnabled = (record: GameSettingsRecord | null): boolean => record?.gpuProfiles?.some((profile) => profile.enabled === true) || record?.enabled === true;
 
+  // Installed Games flags stored profiles whose executable is an installer,
+  // uninstaller, updater or redistributable. The association is retained; only
+  // the non-game catalog projection was pruned, so naming it here keeps the
+  // repair honest instead of silently forgetting the profile.
+  const gameAttentionNotice = (): HTMLElement | null => {
+    const attention = gameCatalogSession.attention;
+    if (!attention.length) return null;
+    const names = attention.slice(0, 3).map((item) => item.displayName || item.exePath).join(', ');
+    const more = attention.length > 3 ? ` and ${attention.length - 3} more` : '';
+    return el('p', {
+      class: 'card-note profile-sidecar-warning game-catalog-attention',
+      role: 'status',
+      text: `${attention.length} saved game profile${attention.length === 1 ? '' : 's'} point${attention.length === 1 ? 's' : ''} at an installer, uninstaller, updater or redistributable instead of the game: ${names}${more}. Add the real game executable with "Manually Add Game".`,
+    });
+  };
+
   const renderGameCatalog = (): void => {
     const cards = gameCatalog.map((game) => {
       const settings = gameSettingFor(game.exePath);
@@ -947,7 +967,10 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       ]);
     });
     clear(root);
-    root.append(modeToggle(), el('section', { class: 'profile-browser game-catalog-browser' }, [
+    root.append(modeToggle());
+    const attentionNotice = gameAttentionNotice();
+    if (attentionNotice) root.append(attentionNotice);
+    root.append(el('section', { class: 'profile-browser game-catalog-browser' }, [
       el('div', { class: 'profile-browser-head' }, [
         el('div', { class: 'profile-browser-title' }, [el('h2', { class: 'card-title', text: 'Installed Games' }), el('p', { class: 'card-note', text: 'Installed games remain here even when they are not running.' })]),
         el('div', { class: 'profile-browser-actions' }, [
@@ -1051,8 +1074,9 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       lastSessionSummary
         ? el('section', { class: 'profile-settings-section game-igs-settings' }, [
           el('h3', { class: 'profile-section-title', text: 'Last session' }),
-          settingRow('Duration', 'Most recent completed session for this executable.', el('span', { class: 'profile-inline-control', text: lastSessionSummary.duration })),
-          settingRow('Frame rate', 'Average and sampled minimum/maximum FPS.', el('span', { class: 'profile-inline-control', text: lastSessionSummary.fps })),
+          settingRow(lastSessionSummary.durationIsFocusOnly ? 'Duration (focused)' : 'Duration', lastSessionSummary.durationIsFocusOnly ? 'Focused time from a session recorded before process-lifetime tracking.' : 'Process lifetime of the most recent completed session for this executable.', el('span', { class: 'profile-inline-control', text: lastSessionSummary.duration })),
+          ...(lastSessionSummary.focus !== null ? [settingRow('In focus', 'Time the game owned the foreground during that session.', el('span', { class: 'profile-inline-control', text: lastSessionSummary.focus }))] : []),
+          settingRow('Frame rate', 'Average and sampled minimum/maximum FPS while the game was in focus.', el('span', { class: 'profile-inline-control', text: lastSessionSummary.fps })),
           ...(lastSessionSummary.low ? [settingRow('1% low', 'Sampled 1% low frame rate.', el('span', { class: 'profile-inline-control', text: lastSessionSummary.low }))] : []),
           settingRow('GPU temperature', 'Average sampled temperature.', el('span', { class: 'profile-inline-control', text: lastSessionSummary.temperature })),
           settingRow('Power', 'Average sampled board power.', el('span', { class: 'profile-inline-control', text: lastSessionSummary.power })),
@@ -1156,6 +1180,15 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     // a mismatch surfaces as a hint, never a lie.
     const applyOnBoot = bootState?.applyOnBoot === true;
     const bootMismatch = applyOnBoot !== (envelope.settings.ocOnBoot === true && activeProfiles.length > 0);
+    // These are two independent toggles: Settings owns the Windows launch, this
+    // card owns the profile apply that runs once Arc Power is up. The note names
+    // the actual reason boot apply will not run instead of a bare "off".
+    const bootCopy = bootApplyState({
+      ocOnBoot: envelope.settings.ocOnBoot === true,
+      activeProfileNames: activeProfiles.map((profile) => profile.name),
+      waiverAccepted,
+      blocked: startupBlocked(bootState),
+    });
     const packagedStartup = ctx.store.get().buildKind === 'installed' || ctx.store.get().buildKind === 'portable';
     const startupTaskMissing = packagedStartup && bootState?.registration !== 'task';
 
@@ -1164,7 +1197,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         el('div', { class: 'arc-card-copy' }, [
           el('span', { class: 'arc-section-kicker', text: 'PROFILE AUTOMATION' }),
           el('h2', { class: 'card-title', text: 'Start at boot' }),
-          el('p', { class: 'arc-card-subtitle', text: 'Apply the active profile automatically when Arc Power starts.' }),
+          el('p', { class: 'arc-card-subtitle', text: 'Apply the active profile automatically when Arc Power starts. This is independent of Start with Windows, which only launches Arc Power.' }),
         ]),
         el('span', { class: `arc-card-status${applyOnBoot ? ' is-active' : ''}`, text: applyOnBoot ? 'ENABLED' : 'DISABLED' }),
       ]),
@@ -1180,12 +1213,8 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
           el('span', { text: 'Apply the active profile when Arc Power starts' }),
         ]),
       ]),
-      !waiverAccepted
-        ? el('p', { class: 'card-note', text: 'Accept the warranty waiver to enable start-at-boot.' })
-        : activeProfiles.length > 0
-          ? el('p', { class: 'card-note', text: `Applies ${activeProfiles.map((profile) => `"${profile.name}"`).join(' and ')} at boot.` })
-          : el('p', { class: 'card-note', text: 'No active profile is available. Loading a profile applies its settings but does not select it for start-at-boot.' }),
-      startupTaskMissing
+      el('p', { class: `card-note boot-reason is-${bootCopy.reason}`, role: 'status', text: bootCopy.note }),
+      startupTaskMissing && !startupBlocked(bootState)
         ? el('p', { class: 'card-note boot-hint', text: 'Packaged startup needs one-time administrator approval to launch Arc Power reliably at logon.' })
         : null,
       bootMismatch

@@ -1,5 +1,5 @@
 //! Serialized game association/catalog/settings store on the fixed Games sidecar.
-use super::{game_profile_contract::*,sidecar_file::{Sidecar,SidecarFile}};
+use super::{game_candidate::is_installer_like_executable,game_profile_contract::*,sidecar_file::{Sidecar,SidecarFile}};
 use serde_json::{json,Value};
 use std::{collections::HashSet,path::PathBuf,sync::{Arc,Mutex}};
 
@@ -101,9 +101,19 @@ impl GameProfileStore {
             data["associations"]=json!(next);data["settings"]=json!(cleaned);if changed{*data=normalize_game_profile_data(data,ctx)?;}Ok((next,changed))
         })
     }
+    /// Catalog view plus a read-only attention list. Installer/updater paths
+    /// are pruned from the catalog projection by the safe-record filter, but
+    /// their association row is retained: the UI names the profile instead of
+    /// silently rewriting it, and the user keeps the tuning profile itself.
     pub fn load_catalog(&self,ctx:&impl GameProfileContext)->Result<Value,String>{
         let mut state=self.state()?;
-        let result=self.with_data(&mut state,None,ctx,|data|Ok((json!({"catalog":data["catalog"],"settings":data["settings"]}),false)))?;
+        let result=self.with_data(&mut state,None,ctx,|data|{
+            let attention=json!(data["associations"].as_array().into_iter().flatten()
+                .filter(|item|is_installer_like_executable(&item["exePath"]))
+                .map(|item|json!({"exePath":item["exePath"],"displayName":item["displayName"],"profileId":item["profileId"],"reason":"installer-executable"}))
+                .collect::<Vec<_>>());
+            Ok((json!({"catalog":data["catalog"],"settings":data["settings"],"attention":attention}),false))
+        })?;
         state.catalog_path_cache=Some(result["catalog"].as_array().unwrap().iter().map(|p|p["exePath"].as_str().unwrap().to_owned()).collect());Ok(result)
     }
     pub fn has_catalog_path(&self,value:&Value,ctx:&impl GameProfileContext)->Result<bool,String>{
@@ -220,6 +230,43 @@ mod tests{
                 let writes=step["writes"].as_u64().unwrap();if writes==previous_writes{assert_eq!(fs::read(&path).ok(),before,"{label}: no-op changed existing bytes");}previous_writes=writes;
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn load_catalog_flags_installer_associations_without_rewriting_them(){
+        struct RealContext;
+        impl GameProfileContext for RealContext{
+            fn now_iso(&self)->&str{"2026-01-01T00:00:00.000Z"}
+            fn canonical_exe_path(&self,value:&Value)->Option<String>{game_candidate::canonical_exe_path(value)}
+            fn is_safe_existing_game(&self,value:&Value)->bool{game_candidate::validate_safe_game_candidate(value,&Value::Null,&[],true).is_some()}
+            fn compare_text(&self,left:&str,right:&str,_base:bool)->Ordering{left.cmp(right)}
+        }
+        let temp=Temp::new();
+        let game_dir=temp.0.join("Game");fs::create_dir_all(&game_dir).unwrap();
+        let installer=game_dir.join("unins000.exe");fs::write(&installer,b"fixture only").unwrap();
+        let real=game_dir.join("Game.exe");fs::write(&real,b"fixture only").unwrap();
+        let doc=json!({"schemaVersion":3,
+            "associations":[
+                {"profileId":"p-installer","exePath":installer.to_string_lossy(),"displayName":"Old Installer","processName":"unins000.exe"},
+                {"profileId":"p-real","exePath":real.to_string_lossy(),"displayName":"Game","processName":"Game.exe"}],
+            "catalog":[
+                {"exePath":installer.to_string_lossy(),"displayName":"Old Installer","processName":"unins000.exe","source":"scan"},
+                {"exePath":real.to_string_lossy(),"displayName":"Game","processName":"Game.exe","source":"scan"}],
+            "settings":[]});
+        fs::write(temp.0.join("game-profiles.json"),serde_json::to_vec(&doc).unwrap()).unwrap();
+        let store=GameProfileStore::new(temp.0.clone()).unwrap();
+        let catalog=store.load_catalog(&RealContext).unwrap();
+        assert_eq!(catalog["catalog"].as_array().unwrap().len(),1,"installer catalog row is pruned");
+        assert_eq!(catalog["catalog"][0]["exePath"],json!(real.to_string_lossy().to_lowercase()));
+        let attention=catalog["attention"].as_array().unwrap();
+        assert_eq!(attention.len(),1);
+        assert_eq!(attention[0]["profileId"],json!("p-installer"));
+        assert_eq!(attention[0]["reason"],json!("installer-executable"));
+        assert_eq!(attention[0]["exePath"],json!(installer.to_string_lossy().to_lowercase()));
+        // The association is kept and named; nothing is silently re-pointed.
+        let associations=store.load(None,&RealContext).unwrap();
+        assert!(associations.iter().any(|item|item["profileId"]==json!("p-installer")));
     }
 
     #[test]

@@ -20,6 +20,11 @@ pub(crate) struct StoredSession {
     pub catalog_path: String,
     pub end_ms: u64,
     pub duration_ms: u64,
+    /// Foreground time inside `duration_ms`. Absent on rows written before
+    /// process-lifetime duration existed; those rows' `duration_ms` is their
+    /// focused time, so the UI never presents it as a whole-process lifetime.
+    #[serde(default)]
+    pub focus_ms: Option<u64>,
     pub fps_sample_count: u64,
     pub sampled_mean_fps: Option<f64>,
     pub device_key: Option<String>,
@@ -71,6 +76,7 @@ fn validate(session: &StoredSession) -> Result<(), String> {
     };
     if !valid_id(&session.id) || !catalog_ok || !device_ok
         || session.duration_ms == 0 || session.duration_ms > session.end_ms
+        || session.focus_ms.is_some_and(|focus| focus > session.duration_ms)
         || !fps_ok
         || !finite_nonnegative(session.sampled_min_fps)
         || !finite_nonnegative(session.sampled_max_fps)
@@ -211,6 +217,7 @@ mod tests {
             catalog_path: "c:\\games\\game.exe".into(),
             end_ms,
             duration_ms: 1000,
+            focus_ms: Some(1000),
             fps_sample_count: 2,
             sampled_mean_fps: Some(60.0),
             device_key: Some("gpu-a".into()),
@@ -240,8 +247,34 @@ mod tests {
         assert_eq!(raw["sessions"][0]["gpuTempC"]["mean"], 55.0);
         assert_eq!(raw["sessions"][0]["deviceKey"], "gpu-a");
         assert_eq!(raw["sessions"][0]["fpsSampleCount"], 2);
+        assert_eq!(raw["sessions"][0]["focusMs"], 1000);
         let text = fs::read_to_string(temp.0.join("game-sessions.json")).unwrap();
         assert!(!text.contains("pid") && !text.contains("birth"));
+    }
+
+    #[test]
+    fn legacy_rows_without_focus_ms_still_load_with_their_focused_duration() {
+        let temp = Temp::new();
+        let store = SessionStore::new(temp.0.clone()).unwrap();
+        // The pre-process-lifetime shape: durationMs was the foreground time.
+        fs::write(temp.0.join("game-sessions.json"), serde_json::to_vec(&json!({
+            "schemaVersion": 1,
+            "sessions": [{
+                "id": "legacy", "catalogPath": "c:\\games\\game.exe", "endMs": BASE,
+                "durationMs": 70_000, "fpsSampleCount": 0, "sampledMeanFps": null,
+                "sampledMinFps": null, "sampledMaxFps": null, "sampledLow1Pct": null,
+                "gpuTempC": {"count": 0, "min": null, "mean": null, "max": null},
+                "powerW": {"count": 0, "min": null, "mean": null, "max": null},
+                "gpuUtilPct": {"count": 0, "min": null, "mean": null, "max": null},
+                "vramPeakBytes": null, "vramTotalBytes": null,
+            }],
+        })).unwrap()).unwrap();
+        let rows = store.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].duration_ms, 70_000);
+        assert_eq!(rows[0].focus_ms, None, "no focus time was ever stored");
+        store.append(&session("new", BASE + 1)).unwrap();
+        assert_eq!(store.list().unwrap().len(), 2);
     }
 
     #[test]
@@ -345,6 +378,7 @@ mod tests {
             Box::new(|session: &mut StoredSession| session.catalog_path = "\0".into()),
             Box::new(|session: &mut StoredSession| session.duration_ms = 0),
             Box::new(|session: &mut StoredSession| session.duration_ms = session.end_ms + 1),
+            Box::new(|session: &mut StoredSession| session.focus_ms = Some(session.duration_ms + 1)),
             Box::new(|session: &mut StoredSession| session.fps_sample_count = 0),
             Box::new(|session: &mut StoredSession| session.sampled_min_fps = Some(f64::INFINITY)),
             Box::new(|session: &mut StoredSession| { session.sampled_min_fps = Some(90.0); session.sampled_max_fps = Some(10.0); }),

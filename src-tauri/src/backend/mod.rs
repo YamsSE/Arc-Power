@@ -88,6 +88,7 @@ pub mod recording_contract;
 pub mod gpu_units;
 pub mod game_candidate;
 pub mod game_scan;
+pub mod process_scan;
 pub(crate) mod game_session_tracker;
 pub mod game_session_store;
 pub mod game_session_hub;
