@@ -1,9 +1,9 @@
 // Auto Tuning: staged sweep modal opened from the Tuning Controls header.
 //
 // The surface is an in-app floating dialog above Tuning (not a second OS
-// window). The live sweep is locked unless the native gate enables it (debug
-// build + ARC_POWER_AUTO_OC_LIVE=1 + elevated); a mock host runs a clearly
-// labelled no-write preview. Release builds hide the entry point.
+// window). The entry point renders in every build kind; the live sweep is
+// locked unless the native gate enables it (elevation on a real host). A mock
+// host runs a clearly labelled no-write preview.
 import { el, clear } from '../dom.ts';
 import { api } from '../ipc.ts';
 import { toast } from './toast.ts';
@@ -23,6 +23,7 @@ import {
   type AutoOcStagePlan, type AutoOcStagedPlan, type AutoOcUnitConversion,
 } from '../pure/auto-oc.ts';
 import { autoOcPassMark } from '../pure/auto-oc-pass.ts';
+import { autoOcEntryVisible, autoOcLiveRunAllowed } from '../pure/auto-oc-gate.ts';
 import { deactivationPatch, hasActiveProfiles, resolveActiveProfile } from '../pure/active-profile.ts';
 import {
   runAutoOc,
@@ -92,13 +93,6 @@ interface VfModalFacts {
   elevated: boolean;
   gateEnabled: boolean;
 }
-/** The header button is hidden in release builds unless the preview flag is on. */
-export function autoOcEntryVisible(gate: AutoOcGate | null): boolean {
-  if (!gate) return false;
-  if (gate.preview) return true;
-  return gate.build === 'dev' || gate.enabled === true;
-}
-
 /** The Tuning Controls header's Auto Tuning entry point. */
 export function createAutoOcOpenButton(ctx: PageContext): HTMLButtonElement {
   const button = el('button', {
@@ -1187,7 +1181,9 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
 
   async function run(): Promise<void> {
     if (running || !plan || !facts || !device) return;
-    if (!preview && (!gate?.enabled || refusal || !expectedTarget)) return;
+    if (!autoOcLiveRunAllowed({
+      preview, refusal, gateEnabled: gate?.enabled === true, hasTarget: expectedTarget !== null,
+    })) return;
     running = true;
     cancelled = false;
     status = null;
@@ -2391,7 +2387,9 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       // A blocking preflight disables the button in every mode. The mock's
       // write-free preview used to bypass it, which let the UI say "Blocked"
       // and still offer a run.
-      const enabled = !refusal && (preview || (gate?.enabled === true && expectedTarget !== null));
+      const enabled = autoOcLiveRunAllowed({
+        preview, refusal, gateEnabled: gate?.enabled === true, hasTarget: expectedTarget !== null,
+      });
       actions.append(el('button', {
         type: 'button',
         class: 'btn btn-primary btn-sm auto-oc-run',

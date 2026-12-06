@@ -2218,8 +2218,8 @@ export const tuningPage: Page = {
             el('h2', { class: 'card-title', text: 'Tuning Controls' }),
             el('p', { class: 'tuning-control-description', text: 'Only controls and ranges supported by this GPU are shown.' }),
           ]),
-          // Auto Tuning opens an in-app floating modal; the entry point stays
-          // hidden in release builds unless the preview flag is on.
+          // Auto Tuning opens an in-app floating modal. The entry point is
+          // present in every build kind; the native gate decides live runs.
           createAutoOcOpenButton(ctx),
         ]),
         controls.length > 0

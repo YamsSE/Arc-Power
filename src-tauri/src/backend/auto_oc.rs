@@ -2,27 +2,21 @@
 //!
 //! This is the fixture-testable half of `docs/auto-oc-b-series.md`: preflight
 //! refusals, the bounded +step plan, the durable journal record and the sweep
-//! state machine. It never touches a GPU. The live apply/soak loop stays
-//! disabled (`LIVE_SWEEP_ENABLED`) until the hardware approval run named in
-//! the design document has passed (`AUTO_OC_LIVE_SWEEP_ENABLED`).
+//! state machine. It never touches a GPU. The renderer-run staged sweep is the
+//! live path; the native `auto-oc-gate` only decides whether it may run.
 
 use super::vf_curve::{VfCurvePoint, VF_MIN_POINTS};
 use serde::{Deserialize, Serialize};
 
-/// The live sweep is hard-gated off in every build until a B-series approval
-/// run has exercised stock restore, a forced step-back, a kill during a
-/// setter, and cancel at each phase.
-pub const AUTO_OC_LIVE_SWEEP_ENABLED: bool = false;
 pub const OFFSET_STEP_MHZ: i64 = 25;
 
 /// Pure Auto Tuning live-gate decision used by the native `auto-oc-gate`
-/// command. A mock host never runs live; the build/runtime request and
-/// elevation are both required. There is deliberately no debug-build term: a
-/// release package compiled with `ARC_POWER_AUTO_OC_LIVE=1` (or run with the
-/// variable set) is live-enabled when elevated. A normal release without the
-/// request keeps `enabled = false` and hides the button.
-pub fn auto_oc_live_enabled(mock: bool, elevated: bool, requested: bool) -> bool {
-    !mock && requested && elevated
+/// command. A mock host never runs live; otherwise elevation is the only
+/// switch, so a release build runs the sweep when elevated. Hardware support,
+/// idle Stability Lab, AC power, stock core and the journal stay enforced by
+/// the preflight and the runner, not here.
+pub fn auto_oc_live_enabled(mock: bool, elevated: bool) -> bool {
+    !mock && elevated
 }
 pub const OFFSET_CAP_MHZ: i64 = 150;
 pub const SOAK_WINDOW_SEC: u32 = 75;
@@ -517,20 +511,14 @@ mod tests {
     }
 
     #[test]
-    fn the_live_sweep_ships_disabled() {
-        assert!(!AUTO_OC_LIVE_SWEEP_ENABLED);
-    }
-
-    #[test]
-    fn the_live_gate_requires_a_request_and_elevation_and_refuses_mock() {
+    fn the_live_gate_needs_only_elevation_on_a_real_host() {
         // Mock hosts are always preview-only.
-        assert!(!auto_oc_live_enabled(true, true, true));
-        assert!(!auto_oc_live_enabled(true, false, true));
-        // A request without elevation, or elevation without a request, stays off.
-        assert!(!auto_oc_live_enabled(false, false, true));
-        assert!(!auto_oc_live_enabled(false, true, false));
-        // The live-enabled package: requested (compile-time or runtime) + elevated.
-        assert!(auto_oc_live_enabled(false, true, true));
+        assert!(!auto_oc_live_enabled(true, true));
+        assert!(!auto_oc_live_enabled(true, false));
+        // Release and debug hosts behave identically: elevation is the switch,
+        // with no debug-build or environment-variable request.
+        assert!(!auto_oc_live_enabled(false, false));
+        assert!(auto_oc_live_enabled(false, true));
     }
 
     #[test]
