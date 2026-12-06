@@ -7416,11 +7416,14 @@ export async function runTweaksApplyVerify(win) {
     if (!(await waitFor(win, `!!document.querySelector('.toast-error')`, 5000))) fail('partial-failure toast missing');
     const msg = await js(`document.querySelector('.toast-error .toast-message')?.textContent ?? ''`);
     if (!/Partial apply/.test(msg)) fail(`partial-failure toast is not honest: '${msg}'`);
-    const partialShape = /Partial apply: 1 of \d+ step\(s\) landed, step 2 failed, \d+ not run\./.test(msg)
+    // The toast must name the failing step AND why it failed - "step 2 failed"
+    // alone was the bug that made the live TDR failure undiagnosable.
+    const partialShape = /Partial apply: 1 of \d+ step\(s\) landed; step 2 "[^"]+" failed: .+\. \d+ step\(s\) not run\./.test(msg)
       || /No steps landed - the apply failed before writing anything\./.test(msg);
-    if (!partialShape) fail(`partial-failure toast misses the landed/failed steps: '${msg}'`);
-    if (!/No steps landed/.test(msg) && !/Nothing was rolled back automatically - use Revert/.test(msg)) {
-      fail(`partial-failure toast misses the no-auto-revert note: '${msg}'`);
+    if (!partialShape) fail(`partial-failure toast misses the failing step and its label: '${msg}'`);
+    if (!/failed: access denied \(0x5\)/.test(msg)) fail(`partial-failure toast misses the underlying reason: '${msg}'`);
+    if (!/Nothing was rolled back automatically - use Revert|Nothing was written, so Revert is a no-op/.test(msg)) {
+      fail(`partial-failure toast misses the rollback note: '${msg}'`);
     }
     // The knob (<entryId>:<action>) is env-driven, so the landed-state label
     // depends on the target action's step count. Pin that the card refreshed

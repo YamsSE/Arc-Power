@@ -11,17 +11,17 @@ const LOG_FILES: &[&str] = &["webview.log", "dialog.log", "recording.log", "reba
 const TAIL_LINES: usize = 40;
 const TAIL_BYTES: u64 = 8192;
 
-pub fn text(kind: super::native_system::BuildKind, root: &Path) -> String {
+pub fn text(kind: super::native_system::BuildKind, root: &Path, elevated: bool) -> String {
     let startup = match super::startup::registration_present(kind) {
         Ok(present) => format!("registered={present}"),
         Err(error) => format!("error: {error}"),
     };
     let gpus = super::gpu_devices::list_devices_merged()
         .as_array().cloned().unwrap_or_default();
-    render(kind, root, &startup, &gpus)
+    render(kind, root, &startup, &gpus, elevated)
 }
 
-fn render(kind: super::native_system::BuildKind, root: &Path, startup: &str, gpus: &[Value]) -> String {
+fn render(kind: super::native_system::BuildKind, root: &Path, startup: &str, gpus: &[Value], elevated: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Arc Power {} ({})", env!("CARGO_PKG_VERSION"), kind.as_str());
     match windows_version() {
@@ -36,6 +36,8 @@ fn render(kind: super::native_system::BuildKind, root: &Path, startup: &str, gpu
         .map(|duration| duration.as_secs()).unwrap_or(0);
     let _ = writeln!(out, "Captured at unix {seconds}");
     let _ = writeln!(out, "Startup: {startup}");
+    let _ = writeln!(out, "Elevation: {}", if elevated { "administrator" } else { "not elevated" });
+    write_registry_tweaks(&mut out, elevated);
     if gpus.is_empty() {
         let _ = writeln!(out, "GPU: none reported");
     }
@@ -55,6 +57,42 @@ fn render(kind: super::native_system::BuildKind, root: &Path, startup: &str, gpu
         }
     }
     out
+}
+
+/// The tweak engine, flattened for a bug report: whether this host can apply
+/// at all, and the last attempt with its resolved steps, the failing step's
+/// target and the raw executor error. A toast alone cannot be diagnosed.
+fn write_registry_tweaks(out: &mut String, elevated: bool) {
+    let capability = super::registry_catalog::apply_capability(super::registry_catalog::ApplyCapability {
+        available: cfg!(windows),
+        elevated,
+    });
+    let _ = writeln!(out, "Registry tweaks: apply={} reason={}",
+        if capability["available"] == Value::Bool(true) { "available" } else { "unavailable" },
+        capability["reason"].as_str().unwrap_or("unknown"));
+    let Some(record) = super::registry_catalog::last_apply() else {
+        let _ = writeln!(out, "Last registry apply: none this session");
+        return;
+    };
+    let result = &record["result"];
+    let _ = writeln!(out, "\n--- last registry apply ---");
+    let _ = writeln!(out, "entry={} action={} ok={} canceled={} timedOut={} indeterminate={}",
+        record["entryId"].as_str().unwrap_or("unknown"),
+        record["action"].as_str().unwrap_or("unknown"),
+        result["ok"].as_bool().unwrap_or(false),
+        result["canceled"].as_bool().unwrap_or(false),
+        result["timedOut"].as_bool().unwrap_or(false),
+        result["indeterminate"].as_bool().unwrap_or(false));
+    let _ = writeln!(out, "message: {}", result["message"].as_str().unwrap_or(""));
+    for step in result["perStep"].as_array().into_iter().flatten() {
+        let _ = writeln!(out, "  step {} {} - {}",
+            step["step"].as_u64().unwrap_or(0) + 1,
+            step["status"].as_str().unwrap_or("unknown"),
+            step["label"].as_str().unwrap_or(""));
+        if let Some(error) = step["error"].as_str() {
+            let _ = writeln!(out, "    error: {error}");
+        }
+    }
 }
 
 fn windows_version() -> Option<(String, String, String)> {
@@ -99,7 +137,7 @@ mod tests {
         let log: String = (0..60).map(|index| format!("line {index}\n")).collect();
         std::fs::write(root.join("dialog.log"), log).unwrap();
         let gpus = vec![json!({"name":"Intel Arc B580","driverVersion":"0x1","deviceKey":"pci:test"})];
-        let text = render(super::super::native_system::BuildKind::Installed, &root, "registered=true", &gpus);
+        let text = render(super::super::native_system::BuildKind::Installed, &root, "registered=true", &gpus, true);
         assert!(text.contains(env!("CARGO_PKG_VERSION")));
         assert!(text.contains("Intel Arc B580"));
         assert!(text.contains("driver 0x1"));
@@ -110,12 +148,45 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_names_the_elevation_and_the_last_tweak_failure() {
+        let root = std::env::temp_dir().join(format!("arcpower-diagnostics-tweaks-{}", std::process::id()));
+        super::super::registry_catalog::record_last_apply("tdr-delay", "enable", &json!({
+            "ok": false,
+            "canceled": false,
+            "message": "Partial apply: 0 of 4 step(s) landed; step 1 \"TdrDelay: current value recorded before applying\" failed: Access is denied. (os error 5). 3 step(s) not run. Nothing was written, so Revert is a no-op.",
+            "perStep": [
+                {
+                    "step": 0,
+                    "ok": false,
+                    "status": "failed",
+                    "label": "TdrDelay: current value recorded before applying",
+                    "error": "Cannot read the snapshot marker for TdrDelay in HKLM\\SOFTWARE\\ArcPower\\Tweaks\\tdr-delay: Access is denied. (os error 5)"
+                },
+                {
+                    "step": 1,
+                    "ok": false,
+                    "status": "not-run",
+                    "label": "TdrDdiDelay: current value recorded before applying"
+                }
+            ]
+        }));
+        let text = render(super::super::native_system::BuildKind::Installed, &root, "registered=true", &[], false);
+        assert!(text.contains("Elevation: not elevated"), "{text}");
+        assert!(text.contains("Registry tweaks: apply=available"), "{text}");
+        assert!(text.contains("entry=tdr-delay action=enable ok=false"), "{text}");
+        assert!(text.contains("step 1 failed - TdrDelay: current value recorded before applying"), "{text}");
+        assert!(text.contains("error: Cannot read the snapshot marker for TdrDelay"), "{text}");
+        assert!(text.contains("Access is denied. (os error 5)"), "{text}");
+        assert!(text.contains("step 2 not-run - TdrDdiDelay"), "{text}");
+    }
+
+    #[test]
     fn missing_logs_are_skipped_without_failing() {
         let root = std::env::temp_dir().join(format!("arcpower-diagnostics-missing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let text = render(super::super::native_system::BuildKind::Dev, &root, "registered=false", &[]);
+        let text = render(super::super::native_system::BuildKind::Dev, &root, "registered=false", &[], false);
         assert!(text.contains("GPU: none reported"));
         assert!(text.contains("Startup: registered=false"));
-        assert!(!text.contains("---"));
+        assert!(!text.contains("webview.log"), "no log section without log files");
     }
 }

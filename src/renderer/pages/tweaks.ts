@@ -20,7 +20,7 @@ import { el, clear } from '../dom.ts';
 import type { Page, PageContext } from '../router.ts';
 import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
-import type { RegistryApplyStep, RegistryCatalogResponse, RegistryEntry, RegistryEntryState, RegistryState } from '../types.ts';
+import type { RegistryApplyCapability, RegistryApplyStep, RegistryCatalogResponse, RegistryEntry, RegistryEntryState, RegistryState } from '../types.ts';
 
 const STATE_LABEL: Record<RegistryState, string> = {
   enabled: 'Active',
@@ -129,12 +129,21 @@ async function runApply(ctx: PageContext, entry: RegistryEntry, action: ApplyAct
   }
 }
 
-function actionButtons(entry: RegistryEntry, onApply: (action: ApplyAction) => void): HTMLElement {
+function actionButtons(
+  entry: RegistryEntry,
+  onApply: (action: ApplyAction) => void,
+  capability: RegistryApplyCapability | undefined,
+): HTMLElement {
   const descriptor = entry.apply;
   if (!descriptor?.applyable) {
     return el('p', { class: 'tweak-readonly-note', text: descriptor?.revertNote ?? 'Read-only info - no system-wide setting to apply.' });
   }
+  // Refuse before the first step when this host cannot apply at all: a
+  // four-step run that cannot land is worse than a disabled button that
+  // explains why.
+  const unavailable = capability?.available === false;
   const tooltip = (action: ApplyAction): string => {
+    if (unavailable) return capability?.reason ?? 'Changing this tweak is unavailable in this build.';
     const steps = descriptor.actions?.[action] ?? [];
     return `${ACTION_LABEL[action]} the tweak: ${steps.map(stepLabel).join('; ')}`;
   };
@@ -150,13 +159,21 @@ function actionButtons(entry: RegistryEntry, onApply: (action: ApplyAction) => v
           ? 'btn btn-sm btn-ghost btn-danger-text tweak-action tweak-revert'
           : `btn btn-sm tweak-action tweak-${action}${action === 'enable' ? ' btn-primary' : ' btn-ghost'}`,
         dataset: { action },
-        disabled: applyInFlight,
+        disabled: applyInFlight || unavailable,
         title: tooltip(action),
         text: ACTION_LABEL[action],
         onClick: () => onApply(action),
       }),
     ),
     el('p', { class: 'tweak-revert-note', text: descriptor.revertNote }),
+    // Honest availability note: only rendered when this host needs to explain
+    // something (cannot apply at all, or will ask for approval).
+    capability && (unavailable || !capability.elevated)
+      ? el('p', {
+          class: unavailable ? 'tweak-apply-note text-error' : 'tweak-apply-note text-unknown',
+          text: capability.reason,
+        })
+      : null,
   ]);
 }
 
@@ -182,7 +199,12 @@ function tweakDescription(entry: RegistryEntry, state: RegistryEntryState | unde
   return entry.description;
 }
 
-function tweakCard(entry: RegistryEntry, state: RegistryEntryState | undefined, onApply: (action: ApplyAction) => void): HTMLElement {
+function tweakCard(
+  entry: RegistryEntry,
+  state: RegistryEntryState | undefined,
+  capability: RegistryApplyCapability | undefined,
+  onApply: (action: ApplyAction) => void,
+): HTMLElement {
   const level = state ? STATE_LEVEL[state.state] : 'unknown';
   const label = state ? STATE_LABEL[state.state] : 'Unknown';
   const detail = state?.detail ?? 'State not read yet';
@@ -204,7 +226,7 @@ function tweakCard(entry: RegistryEntry, state: RegistryEntryState | undefined, 
             ))
           : null,
       ]),
-      el('div', { class: 'card-footer' }, [actionButtons(entry, onApply)]),
+      el('div', { class: 'card-footer' }, [actionButtons(entry, onApply, capability)]),
     ]),
   ]);
   const title = el('button', { class: 'card-title tweak-title', type: 'button', 'aria-expanded': 'false' }, [
@@ -259,7 +281,7 @@ export const tweaksPage: Page = {
           : entries.length === 0
             ? el('p', { class: 'text-error', text: 'The registry catalog could not be read - no tweaks to show.' })
             : el('div', { class: 'card-stack tweaks-card-stack' }, entries.map((entry) =>
-                tweakCard(entry, states.find((s) => s.id === entry.id), (action) => {
+                tweakCard(entry, states.find((s) => s.id === entry.id), catalog.apply, (action) => {
                   void runApply(ctx, entry, action);
                 }),
               )),

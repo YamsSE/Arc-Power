@@ -152,7 +152,7 @@ fn invoke_inner<'a>(
         })()),
         "diagnostics-text" => Some((|| {
             no_payload(channel, args)?;
-            encode_json(&json!(super::diagnostics::text(context.build_kind, context.store.root())))
+            encode_json(&json!(super::diagnostics::text(context.build_kind, context.store.root(), process_is_elevated())))
         })()),
         "clipboard-copy-text" => Some((|| {
             let WireValue::Array(items) = decode(args)? else { return Err("clipboard-copy-text expects one string".into()); };
@@ -1554,29 +1554,23 @@ fn invoke_inner<'a>(
             encode_json(&native_json(context.store, "game-session-latest", json!([]))?)
         })()),
         // Auto Tuning is native in every host, including the mock harness: the
-        // product has no Electron surface. Mock mode only reports a preview.
-        // The live gate is compile-time OR runtime `ARC_POWER_AUTO_OC_LIVE=1`
-        // plus elevation; there is no debug-build requirement, so a release
-        // package built with the flag can run the sweep while a normal release
-        // without it stays hidden.
+        // product has no Electron surface. The entry point is always visible;
+        // the live gate is elevation on a real host (no build-kind or
+        // environment-variable request). Mock mode only reports a preview.
         "auto-oc-gate" => Some((|| {
             no_payload(channel, args)?;
             let mock = context.mock_mode;
             let dev = cfg!(debug_assertions);
-            let requested = std::env::var("ARC_POWER_AUTO_OC_LIVE").as_deref() == Ok("1")
-                || option_env!("ARC_POWER_AUTO_OC_LIVE") == Some("1");
             let elevated = process_is_elevated();
-            let enabled = super::auto_oc::auto_oc_live_enabled(mock, elevated, requested);
-            let preview = mock || option_env!("ARC_POWER_AUTO_OC_PREVIEW") == Some("1");
+            let enabled = super::auto_oc::auto_oc_live_enabled(mock, elevated);
+            let preview = mock;
             let build = if dev { "dev" } else { "release" };
             let reason = if mock {
-                "Mock host: Auto Tuning preview only."
-            } else if !requested {
-                "Auto Tuning live sweep is not requested for this build. Set ARC_POWER_AUTO_OC_LIVE=1 or build with it to enable the sweep."
+                "Mock host: Auto Tuning preview only (no GPU writes)."
             } else if !elevated {
                 "Restart Arc Power as administrator to enable the Auto Tuning live sweep."
             } else {
-                "Auto Tuning live sweep is enabled for this build."
+                "Auto Tuning live sweep is enabled."
             };
             encode_json(&json!({ "enabled": enabled, "build": build, "elevated": elevated, "reason": reason, "scope": "staged-pl-voltage-core+vf-curve", "preview": preview }))
         })()),
@@ -1605,7 +1599,10 @@ fn invoke_inner<'a>(
         })()),
         "registry-catalog" if !context.mock_mode => Some((|| {
             no_payload_exact(channel, args)?;
-            encode_json(&super::registry_catalog::read_catalog()?)
+            encode_json(&super::registry_catalog::read_catalog(super::registry_catalog::ApplyCapability {
+                available: cfg!(windows),
+                elevated: process_is_elevated(),
+            })?)
         })()),
         // One native dispatcher serializes layout snapshots, mutations, cache
         // publication and the apply reaction. The store side is a single
@@ -4841,6 +4838,23 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let result = invoke(channel, &encode_json(&json!([payload])).unwrap(), context(store)).unwrap().unwrap();
         decode(&result).unwrap().into_json().unwrap()
     }
+    #[test]
+    fn the_auto_oc_gate_follows_mock_and_elevation_only() {
+        let (_root, store) = fixture();
+        let live = decode(&invoke("auto-oc-gate", &encode_json(&json!([])).unwrap(), context(&store))
+            .unwrap().unwrap()).unwrap().into_json().unwrap();
+        assert_eq!(live["preview"], json!(false));
+        assert_eq!(live["enabled"], json!(live["elevated"].as_bool().unwrap()),
+            "a real host is live exactly when elevated, with no build-kind or env-var request");
+
+        let mock = decode(&invoke("auto-oc-gate", &encode_json(&json!([])).unwrap(),
+            ServiceContext { mock_mode: true, ..context(&store) }).unwrap().unwrap())
+            .unwrap().into_json().unwrap();
+        assert_eq!(mock["preview"], json!(true));
+        assert_eq!(mock["enabled"], json!(false));
+        assert!(mock["reason"].as_str().unwrap().contains("Mock host"));
+    }
+
     #[test]
     fn negative_voltage_keeps_the_requested_frequency_offset() {
         let mut derived = Some(json!({"gpuFreqOffsetMhz": 172.0, "gpuVoltOffsetV": -0.075}));

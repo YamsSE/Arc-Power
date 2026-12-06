@@ -298,29 +298,35 @@ export function createMockRegistryState(catalog = REGISTRY_CATALOG) {
   /** DWORD step data is decimal in the catalog; the read side shows reg.exe hex. */
   const dwordHex = (data) => `0x${(Number.parseInt(String(data), 10) >>> 0).toString(16)}`;
   return {
+    /**
+     * Apply one step. Returns true when it changed the state and false when it
+     * was a legitimate no-op (a restore with nothing recorded) - the mock
+     * twin of the native StepOutcome, so the revert message can say
+     * "nothing was restored" instead of claiming a write.
+     */
     applyStep(step) {
       if (step.kind === 'snapshot') {
         const store = snapshots.get(step.store) ?? new Map();
         snapshots.set(step.store, store);
         // First snapshot wins - a second Enable must not record the 60 s values.
-        if (store.has(step.value)) return;
+        if (store.has(step.value)) return false;
         const rec = targetOf(step.path, step.value);
         store.set(step.value, { captured: true, data: rec?.found ? rec.value : null });
-        return;
+        return true;
       }
       if (step.kind === 'restore') {
         const store = snapshots.get(step.store);
         const prior = store?.get(step.value);
-        if (!prior) return; // No snapshot recorded - nothing to restore.
+        if (!prior) return false; // No snapshot recorded - nothing to restore.
         const rec = targetOf(step.path, step.value);
-        if (!rec) return;
+        if (!rec) return false;
         rec.found = prior.data !== null;
         rec.value = prior.data;
         rec.values = null;
         // One-shot restore: a later Revert must not overwrite a value the
         // user changed after this revert.
         store.delete(step.value);
-        return;
+        return true;
       }
       for (const reads of state.values()) {
         for (const rec of reads) {
@@ -336,6 +342,7 @@ export function createMockRegistryState(catalog = REGISTRY_CATALOG) {
           }
         }
       }
+      return true;
     },
     readsOf(entryId) {
       return state.get(entryId) ?? [];
