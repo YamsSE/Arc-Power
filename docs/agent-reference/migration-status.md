@@ -172,6 +172,21 @@
   contract for the mock/unelevated path.
   Live GPU stress remains an explicit approval gate; reports list/latest were
   already native.
+- Native tweak apply (`registry_catalog.rs`, `registry_apply_helper.rs`) owns
+  `registry-catalog` and `registry-apply` in every non-mock Tauri run. The
+  catalog response carries an `apply` capability block (available / elevated /
+  reason) that the Tweaks page uses to disable actions a host cannot perform;
+  an unelevated host keeps them enabled because the fixed helper elevates with
+  one UAC prompt (`main.rs` routes every non-mock apply there, never to the
+  compatibility path). The helper snapshots the prior values into
+  `HKLM\SOFTWARE\ArcPower\Tweaks\<entry>` before writing; a failing step's
+  result now carries its label, target and raw Win32 error, and a revert with
+  nothing recorded is a read-only no-op that says so. `diagnostics-text`
+  reports the elevation and the last apply with its resolved steps. The
+  snapshot store handle opens with `KEY_QUERY_VALUE` - without it the capture
+  path could not read its own marker and every TDR Enable failed at step 1
+  with "Access is denied. (os error 5)". Fake/fixture tested; a live
+  Enable+Revert remains the desktop gate (tests never write HKLM).
 - Native fan-resume owns `fan-resume:get`/`fan-resume:set`, saved physical-GPU
   proof matching, and the read-back-verified fan restore after sleep. Records
   stay in the native `FanResume.json` store; Electron is the mock/unelevated
@@ -193,6 +208,18 @@
   registry, Start Menu shortcut and running-process enumeration, the shared
   candidate gate, shell icon extraction and local poster/Steam-cache banners.
   The scan syncs the native game catalog authoritatively and is read-only.
+  Installer/uninstaller/updater/redistributable binaries are rejected by the
+  shared gate in both hosts: `unins*`, `uninstall*`, `uninst*`, `setup*`,
+  `install*`, `*installer*`, `*updater*`, `*crashreport*`, `*crashhandler*`,
+  `dxsetup`, `vcredist*`, `*redist*`, `dotnet*`, `directx*`, plus any path
+  under `\redist\`, `\_commonredist\`, `\installer\` or `\uninstall\`.
+  Candidate ranking (both hosts) is: non-`DisplayIcon` source, catalog
+  display-name match, shallowest path below the registry install root, no
+  `bin64\`/`support\`/`tools\` style folder, largest file, name resemblance,
+  then helper suffix. A `DisplayIcon` path is retained only when it is the
+  sole candidate. Stored associations whose executable is an installer are
+  kept but reported in `game-catalog-list.attention`; Game Profiles names them
+  instead of guessing, and the real executable must be added manually.
   `game-catalog-sync`, `game-profile-save` and `game-profile-delete` are native
   too. A live scan matched the Electron app/path output on the dev host;
   artwork/banner visual parity is still a desktop gate.
@@ -206,21 +233,31 @@
   failure still need matched live coverage.
 - Native per-game session stats (`game_session_tracker.rs`,
   `game_session_store.rs`, `game_session_hub.rs`) own `game-session-list` and
-  `game-session-latest`. The host tick resolves the foreground identity once,
-  matches the native catalog, verifies the RTSS pid before sampling and appends
-  one summary per completed session (30 days / 1000 rows; no pid on disk).
-  Fake-seam tested; a live foreground session remains a desktop gate.
+  `game-session-latest`. The host tick enumerates running processes, matches
+  each executable against the native catalog, follows one pid/birth identity
+  for its whole process lifetime (backdated to `GetProcessTimes` creation,
+  capped at the host start) and samples RTSS FPS/telemetry only while that
+  process is foreground. It appends one summary per completed process
+  (30 days / 1000 rows; no pid on disk); `focusMs` is additive and old rows
+  without it keep their focused-duration meaning. Fake-seam tested; a live
+  foreground session remains a desktop gate.
 - Overlay layouts are version 2 per layout: `layoutVersion: 2` plus
   `rows[]` (id, stats, align, gap, offset) in both normalizers, with the flat
   `stats` mirror kept as the rows' union. Pre-v2 layouts migrate to the
   historical six-line stack; the selected layout's rows ride the HUD settings
   push and the HUD applies them as flex order/align/gap/translate, falling back
-  to the six-line stack on any malformed payload. Verified in the WebView2 mock
-  host (list, migrated default, editor preview and row editors); a live HUD
+  to the six-line stack on any malformed payload. The Arc Power Overlay panel
+  now consumes the same plan with six category blocks (FPS/chart, CPU, RAM, GPU,
+  VRAM, API); VRAM is its own per-GPU section and the window size derives from
+  the ordered section heights plus gaps and offset extents (336x426 default,
+  never clipping a reorder or translate). `pure/overlay-capabilities.ts` is the
+  renderer x capability matrix the settings page reads. Verified in the Electron
+  mock (list, migrated default, editor preview, row editors, Arc Power section
+  reorder and 336x681 -> 344x721 geometry growth); a live WebView2 HUD
   drag/save pass remains a desktop gate.
-- Auto Tuning (formerly Auto-OC) for B-series ships as a design plus a pure planning layer
-  (`auto_oc.rs`: preflight refusals, step plan, journal validation, state
-  machine) behind `AUTO_OC_LIVE_SWEEP_ENABLED = false`, plus a durable
+- Auto Tuning (formerly Auto-OC) for B-series ships as the renderer-run staged
+  sweep plus a pure planning layer (`auto_oc.rs`: preflight refusals, step
+  plan, journal validation, state machine), plus a durable
   `auto-oc-journal.json` that blocks the boot profile apply while pending. The
   first live pass on a B580 (2026-11-30, driver 32.0.101.9175) verified
   +25..+150 MHz in 25 MHz steps with a 75 s Stability soak each, zero threshold
@@ -240,11 +277,12 @@
   plan: PL = device maximum with a **5 s** soak, +30 mV voltage or the
   bounded negative sweep with a **5 s** soak, core +25 MHz steps with a
   **20 s** window each and a **60 s** final validation; preflight chips, one
-  progress table, the saved **Auto Tuning** profile); it is hidden in normal
-  release builds (a package built with `ARC_POWER_AUTO_OC_LIVE=1` can expose
-  it), preview-only on a mock host, and its live run is gated by the native
-  `auto-oc-gate` (`ARC_POWER_AUTO_OC_LIVE=1` at runtime or embedded at build
-  time, plus elevation; no debug-build requirement). The runner treats any
+  progress table, the saved **Auto Tuning** profile); the entry renders in
+  every build kind (release included) and its live run is gated by the native
+  `auto-oc-gate`, which needs only elevation on a real host. A mock host stays
+  a labelled, no-write preview. Live tuning in a release build is therefore
+  enabled by default, with the preflight refusals, journal-before-apply,
+  verified restore and bounded sweep unchanged. The runner treats any
   Stability `state !== 'running'` as terminal and only passes a step when
   `artifactChecks > 0`; a PL/voltage window that ends with zero artifact
   checks is retested once before it counts as inconclusive. A **terminal**
@@ -271,10 +309,15 @@
   the `--boot-apply` logon mode, on top of the native `main.rs:1630` gate.
 - Debug builds accept `ARC_POWER_DEBUG_PORT=<port>` to open the main WebView2
   debugging port for developer hardware runs; release builds ignore it.
-- A UI preview package can be built with `ARC_POWER_AUTO_OC_PREVIEW=1`: the
-  Auto Tuning button and its no-write staged preview run are visible, while the
-  live sweep stays disabled. A live-enabled package is built with
-  `ARC_POWER_AUTO_OC_LIVE=1`; a normal release build hides the button.
+- Auto Tuning ships enabled. The Tuning Controls entry renders in release and
+  debug builds and the live staged sweep runs when the host is elevated; a mock
+  host offers a labelled no-write preview. The old `ARC_POWER_AUTO_OC_PREVIEW`
+  and `ARC_POWER_AUTO_OC_LIVE` build/runtime flags, the `option_env!` wiring
+  and the `AUTO_OC_LIVE_SWEEP_ENABLED = false` marker were removed on
+  2026-12-05. What still protects the user is unchanged: preflight refusals,
+  the durable journal written before each apply (and the boot apply blocked
+  while it is pending), read-back verification with fail-closed restore, a
+  bounded step/soak budget, and abort on thermal/TDR/WHEA/artifact evidence.
 - Native recording owns the Ascent engine (`recording_engine.rs`), capture
   settings/runtime leases, video and Instant Replay lifecycle, replay save with
   verified duration bounding, APM sampling, markers, editor jobs
@@ -284,7 +327,13 @@
   directly to WebView windows. Screenshot capture is native too (GDI display /
   PrintWindow window capture encoded by bundled FFmpeg); the recording hotkey
   no longer relays through Electron. Native `startup-get`/`startup-set` own the
-  dev Run key and packaged logon task.
+  dev Run key and packaged logon task. Both kinds may register startup; a
+  disposable location (temp, build-artifact folder, removable or network drive)
+  is refused with a user-facing reason and a `warning` token, and launch-time
+  reconcile re-points a moved or dead registration at the running build. The
+  startup guard, reconcile and unelevated diagnostic witness are fixture-tested;
+  a real logon/reboot pass and the NSIS cleanup of the stale HKCU key remain
+  owner-approved desktop checks.
 - Native recording playback owns clip listing, opaque clip URLs, deletion,
   range-capable streaming over `arc-power-media`, and cached FFmpeg thumbnails.
 - GPU apply is native for elevated applies: scalar V2 controls, fan

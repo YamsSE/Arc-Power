@@ -859,6 +859,29 @@ Changing launch saves only that intent, so profile boot apply can continue to
 own the shared registration. A failed task registration may still persist the
 intent; the renderer reloads it and reports the verification failure.
 
+Both build kinds may own startup; portability itself is not the problem. The
+installed build registers its own stable program path (a portable wrapper
+marker is deliberately ignored), and a portable build registers the wrapper
+`PORTABLE_EXECUTABLE_FILE` names rather than `current_exe()`, because the
+portable self-extractor runs the binary from a `%TEMP%` staging folder. A
+location guard refuses only obviously disposable targets: the user's temp
+folder, a build-artifact segment (`dist`, `dist-tauri`, `tauri-dist`,
+`preview-dist`, or `arcpower-<version>[-<tag>]`), a UNC/network path, or a
+removable/mapped drive. The refusal is a user-facing message and
+`startup-get` reports a matching `warning` token (plus `missing-target` when a
+saved entry names a file that no longer exists) so the Settings checkbox is
+disabled with the reason instead of silently doing nothing.
+
+Launch-time `reconcile` is the self-healing defence. A registration that
+already names this build is left alone. A missing one is created only when the
+persisted intent asks for launch. An entry that names a different executable
+or a file that no longer exists is re-pointed at this build, which is what
+repairs a moved install and a replaced per-release folder. When this build's
+own location is disposable, the guard wins: a dead entry is removed instead of
+being copied, and a live entry is left alone. Accepted tradeoff: two
+legitimately registered copies on one account share a single registration, so
+the copy launched most recently owns it — the same rule that repairs a move.
+
 Native fan-resume (`fan_resume.rs`) owns `fan-resume:get`/`fan-resume:set`,
 power suspend/resume handling, saved physical-GPU proof matching, and the
 read-back-verified native fan apply after sleep. Records stay in the native
@@ -900,12 +923,16 @@ the same three apps and executable paths as the Electron scanner;
 artwork/banner cache parity still needs a desktop visual pass.
 Native per-game session stats (game_session_tracker.rs, game_session_store.rs,
 game_session_hub.rs) own game-session-list and game-session-latest. A 1 s host
-tick resolves the foreground process identity once, matches it against the
-native game catalog, verifies the RTSS FPS row's pid before sampling, and
-appends one summary when the session ends. The sidecar keeps 30 days or 1000
+tick enumerates running processes, matches each executable against the native
+game catalog, follows one pid/creation identity for its whole process lifetime
+(start backdated to GetProcessTimes creation but capped at the host start), and
+verifies the RTSS FPS row's pid before sampling while that process is
+foreground. One summary is appended when the process exits or the host exits;
+focus time is stored alongside the lifetime. The sidecar keeps 30 days or 1000
 rows, stores no pid or creation token, and is read-only from the Electron/mock
-broker. The tracker, store and hub are fake-seam tested; a live foreground
-session on a real game is still a desktop gate.
+broker. focusMs is additive: rows without it keep their focused-duration
+meaning. The tracker, store and hub are fake-seam tested; a live session on a
+real game is still a desktop gate.
 
 The overlay layout document is now version 2 per layout: layoutVersion 2 plus
 rows[] (id, stats, align, gap, offset). Both normalizers keep the flat stats
@@ -915,6 +942,22 @@ historical six-line stack on load. The selected layout's rows ride the HUD
 settings push; the renderer applies them as flex order, alignment, gap and a
 translate offset, and falls back to the six-line stack for any malformed
 payload.
+
+The same row plan now drives the Arc Power Overlay (`arcpower`) panel: six
+category blocks (FPS summary/chart, CPU, RAM, GPU, VRAM, API) take the plan's
+order, align, gap and translate offset as CSS on a vertical flex stack. VRAM is
+its own section per GPU (memory clock/usage/temp) instead of a nested GPU row,
+so secondary adapters map into the `vram` category without overlapping the
+primary section. Window sizing moved to a pure rule shared by the renderer, the
+Electron `sizeFor` and the native geometry: section heights scale by the HUD
+scale, gaps and offset extents are literal CSS px, negative offsets reserve
+panel padding, and the stock default stays 336x426 so a reorder or translated
+row cannot clip. `pure/overlay-capabilities.ts` records the renderer x
+capability matrix (applied / not-applied / hidden); the settings page reads its
+renderer block, background controls and theme badge from that table. The
+Electron mock (`RID_MOCK_OVERLAY=1`) confirmed the section order, align/gap/
+offset and the 336x681 -> 344x721 window growth; a live WebView2 drag/save pass
+remains a desktop gate.
 
 `game-profile-capabilities` is native too: it reads
 `ctlGetSupported3DCapabilities` through the same installed IGCL package, applies
@@ -1036,7 +1079,9 @@ Electron's keys and key order.
 The save derives `wanted = startWithWindows || (ocOnBoot && hasActiveProfile)`
 from the merged intent, proving an active profile through the per-device
 `activeProfileIds` map against the loaded profiles or the legacy scalar
-`activeProfileId`. It writes the startup registration BEFORE the settings
+`activeProfileId`. Both writers share the same `registration_wanted` helper,
+so the settings channel and a profile activation cannot disagree. It writes the
+startup registration BEFORE the settings
 write, persists through `save_settings_with_arc_sleep` when the patch carried
 `arcSleep` (so the native Arc Sleep controller adopts the policy on its next
 cadence), then answers `next`. A packaged startup-registration failure still

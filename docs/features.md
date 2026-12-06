@@ -136,8 +136,12 @@ Quick access and apply-on-startup controls without opening the window.
   loaded modules: Vulkan and OpenGL-with-a-vendor-ICD rank above DirectX, a
   bare system OpenGL falls through to DirectX, and launcher-owned windows
   fall back to the child process that renders.
-- **Chip-name labels** - an overlay toggle shows the CPU/GPU row labels as
-  the chip names (for example "A770" or "i7 5775C") instead of "GPU"/"CPU".
+- **Model-name headings** - CPU/GPU headings show the compact chip model
+  (for example "A770" or "i7 5775C") by default. A custom row label overrides
+  it; the old chip-name toggle was removed.
+- **Frametime as a row** - the frametime graph is its own add/remove/reorder
+  row in both renderers. RTSS emits its "<OBJ=...>" graph tag at that row's
+  position; the Arc Power panel draws the chart where the row sits.
 - **Glued units + a header divider** - every overlay value-unit pair is one
   token ("50W", "16.67ms" - never "50 W"), and a single aligned vertical
   divider line separates the FPS/CPU/RAM/GPU/VRAM row headers from their
@@ -170,18 +174,29 @@ Quick access and apply-on-startup controls without opening the window.
 
 ## Game session summaries
 
-When a catalogued game has focus, Arc Power records one summary when the
-session ends: duration, sampled average, minimum and maximum FPS, the sampled
-1% low, GPU temperature, board power, GPU utilization and the VRAM peak.
-The Dashboard's bottom card shows the most recent session resolved against the
-game catalog (catalog display name plus banner/artwork), falling back to the
-executable name with a "Not in catalog" chip and a neutral cover when there is
-no catalog match. When the newest row is a zero-sample focus-loss tail, the
-card shows the same game's last measured session instead; FPS with no samples
-reads "Not captured". Each Game Profile shows its own game's last session. The
-store keeps at most 1000 sessions for 30 days, and no process id or other
-process identifier is written to disk. "Sampled" means the value comes from
-the telemetry poll cadence, not from a per-frame capture.
+Arc Power follows each catalogued game **process** and records one summary when
+that process exits (or the host exits): process lifetime, focused time,
+sampled average/minimum/maximum FPS, the sampled 1% low, GPU temperature,
+board power, GPU utilization and the VRAM peak. Duration is the process
+lifetime, backdated to the process creation time so a game already running
+when Arc Power launches is not reset to zero; the backdate is capped at Arc
+Power's own start, so time before the app was watching is never claimed.
+Alt-tabbing, another monitor or a loading screen does not pause it. "In
+focus" is stored separately and is the time the game owned the foreground.
+FPS and telemetry are still sampled only while the game is in focus, so a
+long background stretch lowers the sample count relative to duration; the
+card labels FPS "Frame rate (in focus)" and no verified sample reads
+"Not captured". Rows written before process-lifetime duration have no
+focusMs and are labelled "Duration (focused)" instead of being presented as a
+whole-session lifetime. The Dashboard's bottom card shows the most recent
+session resolved against the game catalog (catalog display name plus
+banner/artwork), falling back to the executable name with a "Not in catalog"
+chip and a neutral cover when there is no catalog match. When the newest row
+has no verified FPS sample, the card shows the same game's last measured
+session within five minutes instead. Each Game Profile shows its own game's
+last session. The store keeps at most 1000 sessions for 30 days, and no
+process id or other process identifier is written to disk. "Sampled" means
+the value comes from the telemetry poll cadence, not from a per-frame capture.
 
 ## Recording and clip export
 
@@ -225,7 +240,11 @@ value before writing, so Revert restores an exact custom value or removes a
 value that did not exist, and the card reports the live default, applied and
 custom values. The other cards (MPO, HAGS, Game DVR, Windows Update driver
 exclusion, power plan) report their live state the same way and revert to the
-OS default rather than a guessed value.
+OS default rather than a guessed value. An apply reports each step; a failing
+step names what it tried to write and why it failed (for example
+`access denied (0x5)`), a run that landed nothing says Revert is a no-op, and
+a host that cannot apply at all disables the buttons with the reason instead
+of starting a run that cannot land.
 
 ## Auto Tuning
 
@@ -242,11 +261,14 @@ TDR, artifact readbacks, thresholds and temperature. The dialog shows
 a collapsed preflight summary (the full check list expands in place), the dial with
 live progress per step and the saved profile
 (named **Auto Tuning**). A pass means no crash, TDR, artifact or WHEA in the
-soak window - a starting point, not a guarantee. The live run is gated to a build or process that requests
-`ARC_POWER_AUTO_OC_LIVE=1` (at runtime or embedded at build time) and is
-elevated; a mock host offers a labelled no-write preview, a normal release
-build hides the button, and a release package built with the flag can run it
-when elevated.
+soak window - a starting point, not a guarantee. The live run is available in
+every build, release included, whenever Arc Power is running elevated and the
+GPU passes the preflight; no environment variable or special build is needed. A
+mock host offers a labelled no-write preview. Before every apply the sweep
+writes the durable `auto-oc-journal.json`, which blocks the boot profile apply
+while it is pending; stock is restored and read back on abort, cancel or crash,
+and the step/soak budget is bounded. Thermal, TDR, WHEA and artifact evidence
+abort the run.
 
 The dialog also has a **VF curve** mode. It applies the power limit to the
 driver's reported maximum (a driver clamp is reported as the actual max),

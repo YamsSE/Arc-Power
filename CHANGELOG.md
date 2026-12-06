@@ -54,6 +54,16 @@
   everywhere. A settings file that still stores the former `capframex` id is
   read as the same overlay and rewritten to `arcpower`, so an existing HUD
   stays selected across the update.
+- **Auto Tuning ships enabled.** The Tuning Controls entry and the live staged
+  sweep are no longer preview- or debug-gated: a packaged release run as
+  administrator is live-enabled by default. The `ARC_POWER_AUTO_OC_PREVIEW` and
+  `ARC_POWER_AUTO_OC_LIVE` flags, their `option_env!` build wiring and the
+  `AUTO_OC_LIVE_SWEEP_ENABLED = false` marker were removed. Every
+  non-build-kind rail is unchanged: preflight refusals (B-series, AC power, fan
+  Auto, stock core, idle Stability Lab, no active profile, no other sweep), the
+  journal written before each apply (and the boot apply blocked while pending),
+  read-back verification with fail-closed restore, the bounded step/soak
+  budget, and abort on thermal/TDR/WHEA/artifact evidence.
 - **Auto Tuning reconciliation.** One-step-back + 60 s retest is now
   Auto-Tuning-wide (core ramp, VF points, UV candidates and VRAM); the VF OC
   cap is **3350 MHz** with the +30 mV lift expressed **per point in the curve**;
@@ -166,16 +176,16 @@
   `Tuning Finished: Following Settings found as Stable: …` with one ceiling
   line. Toasts are 1 px smaller; all other typography stays at the reverted
   scale.
-- **Auto Tuning in Tuning.** A development-gated **Auto Tuning** button opens
+- **Auto Tuning in Tuning.** An **Auto Tuning** button opens
   a compact floating dialog with the preflight chips, the staged plan, live
   soak progress and the saved **Auto Tuning** profile. Stages: power limit to
   the device maximum, voltage +30 mV when the range allows positive offsets
   (a negative-only range keeps a bounded -10 mV sweep), and core offset in
   25 MHz steps to **+200 MHz**. Core steps use 20 s windows and the final
-  validation runs 60 s. The live run is enabled in a host compiled with
-  `ARC_POWER_AUTO_OC_LIVE=1` (or run with the variable set) when elevated; a
-  mock host offers a clearly labelled, no-write preview. Release builds hide
-  the button while the gate is off.
+  validation runs 60 s. The button renders in every build kind. The live run
+  starts in a release or debug build whenever Arc Power is elevated and the
+  preflight passes; there is no environment variable or special build. A mock
+  host offers a clearly labelled, no-write preview.
 - **Per-game session summaries.** While a catalogued game is in the foreground,
   the native host now records one completed session: duration, sampled average
   and min/max FPS, sampled 1% low, GPU temperature, power, utilization and VRAM

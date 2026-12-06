@@ -2,18 +2,20 @@
 
 Status: the renderer-run staged sweep is the core live path; the pure VF
 planner, the continuous-session VF runner and the modal's VF mode are
-implemented. VF live is available only in an elevated build compiled with
-`ARC_POWER_AUTO_OC_LIVE=1`; preview hosts stay write-free. `src-tauri/src/backend/auto_oc.rs`
-implements the ten preflight refusals, the bounded step plan, the journal
-validation and the sweep state machine, with unit tests; the native orchestrator
-remains behind `AUTO_OC_LIVE_SWEEP_ENABLED = false`. The renderer surface is the Tuning Controls
+implemented. VF live follows the same native gate; a mock host stays
+write-free. `src-tauri/src/backend/auto_oc.rs` implements the ten preflight
+refusals, the bounded step plan, the journal validation and the sweep state
+machine, with unit tests; there is no native orchestrator, so the renderer-run
+sweep is the only live path. The renderer surface is the Tuning Controls
 header's Auto Tuning entry point, which opens the `auto-oc-modal.ts` dialog:
 preflight, the staged PL/voltage/core plan, per-step progress and the saved
-**Auto Tuning** profile. It is hidden in normal release builds, preview-only on
-a mock host, and its live run is gated by the native `auto-oc-gate`
-(`ARC_POWER_AUTO_OC_LIVE=1` at runtime or embedded at build time, plus
-elevation). A package built with the flag is live-enabled when elevated; the
-default release stays hidden. The
+**Auto Tuning** profile. It renders in every build kind - release, debug and
+mock - and its live run is gated by the native
+`auto-oc-gate`, which needs only elevation on a real host. **Live tuning is
+therefore enabled in release builds out of the box.** Every non-build-kind
+safety rail is unchanged: the preflight refusals, journal-before-apply, the
+fail-closed verified restore, the bounded step/soak budget, and abort on
+thermal/TDR/WHEA/artifact evidence. The
 staged scope supersedes the core-only scope described in section 1
 (`docs/auto-oc-redesign.md`). The pure journal record covers the core fields
 (run id, device key, phase, attempt, target/last verified MHz, stock
@@ -21,6 +23,24 @@ PL/TL/fan) plus the optional staged `stage`/`target`; the runtime adds the
 physical BDF/LUID target when the live path is enabled. Live B580 evidence is
 recorded in the P3 section below; each section marks what is fixture-testable
 and what needs a desktop run.
+
+### Visibility and the live-sweep gate
+
+The entry point is not build-gated. `autoOcEntryVisible` (now in
+`src/renderer/pure/auto-oc-gate.ts`, used by the Tuning Controls header in
+`src/renderer/pages/tuning.ts`) returns true for every resolved
+`auto-oc-gate` payload, so release, debug and mock hosts all show the button.
+A missing payload leaves it hidden rather than guessing.
+
+The payload now decides only whether a LIVE sweep may run. `enabled` is true on
+a real host that is elevated and false on a mock host (`preview: true`) or an
+unelevated host. There is no debug-build term and no environment variable:
+`ARC_POWER_AUTO_OC_PREVIEW` and `ARC_POWER_AUTO_OC_LIVE` were removed from the
+source on 2026-12-05. A release build is live-enabled as soon as the process is
+elevated; a mock host opens the same button but runs a labelled, write-free
+preview. Inside the dialog, `autoOcLiveRunAllowed` still refuses a run while a
+preflight refusal is present (another sweep, unsupported hardware, non-stock
+core, no native apply target), so visibility never bypasses a safety check.
 
 ## 1. Scope and non-goals
 
@@ -198,16 +218,15 @@ does not resume the sweep; a journal that is still pending keeps the boot gates 
 
 ## 6. Approval model
 
-The **native orchestrator** ships behind a constant that is false in every build:
-
-    // auto_oc.rs
-    pub const AUTO_OC_LIVE_SWEEP_ENABLED: bool = false;
-
-While false, the planned `auto-oc-start` channel would answer `{ok:false,
-errorCode:"unsupported", message:"Auto Tuning is not enabled in this build. Nothing was
-changed."}`. This constant governs only the native orchestrator; the live path shipped today is
-the renderer-run staged sweep, gated by `auto-oc-gate` (`ARC_POWER_AUTO_OC_LIVE=1` at runtime
-or embedded at build time, plus elevation).
+The live gate is the native `auto-oc-gate` command. It reports `enabled` when the
+host is real and elevated; a mock host reports `preview` only. There is no build-kind
+or environment-variable request, so a packaged release run as administrator is
+live-enabled. The renderer adds the preflight refusals (`auto_oc::preflight` and
+`pure/auto-oc.ts`) before starting, and the runner journals before every apply,
+verifies every read-back, keeps a bounded step/soak budget and restores stock on
+every exit path. The old `AUTO_OC_LIVE_SWEEP_ENABLED = false` marker and the
+planned `auto-oc-start` channel it described were removed because the renderer-run
+staged sweep is the shipped path.
 
 Per-run confirmation, on top of the waiver gate (`waiver.ts:17`; never auto-accepted), must
 state: the GPU name and stable key prefix; start 0, step 25 MHz, cap `<n>` MHz, step count and
@@ -216,8 +235,11 @@ fan are unchanged and must stay Auto; that "verified" means no crash, TDR, WHEA 
 breach in the window and does not guarantee game stability; and that a crash mid-sweep restores
 stock at the next launch.
 
-Flipping the constant requires an approved hardware run recorded here: a full B580 sweep with a
-real 85 C abort, a forced step-back, a kill during a setter with verified boot recovery, and a cancel.
+The live path shipped enabled after the B580 runs recorded in P3 below. A clean staged
+run from stock (with the PL and voltage stages exercised rather than already at
+target), a forced step-back, a kill during a setter with verified boot recovery and a
+cancel remain the outstanding hardware gates; they are open verification items, not
+code switches.
 
 ## 7. Evidence and telemetry
 
@@ -432,8 +454,9 @@ and the strict preflight; the preview path remains write-free.
 
 ## P3 live VF scans (2026-12-01)
 
-Both hosts ran elevated with `ARC_POWER_AUTO_OC_LIVE=1`, the
-`staged-pl-voltage-core+vf-curve` gate enabled and `preview:false`. Preflight
+Both hosts ran elevated (with the then-required `ARC_POWER_AUTO_OC_LIVE=1`
+build request, since removed), the `staged-pl-voltage-core+vf-curve` gate
+enabled and `preview:false`. Preflight
 was stock mode, zero core offsets, fan Auto, no active profile, and STOCK==LIVE
 (10-point table, 1020-3210 MHz).
 
@@ -531,15 +554,16 @@ cleared for the run; the saved profile contents were not modified.
 
 Not yet exercised live: a forced step-back (no step failed), a kill during an
 in-flight setter, cancel at each phase, and boot recovery from a pending
-journal. The native orchestrator's `AUTO_OC_LIVE_SWEEP_ENABLED` remains false;
-the Auto Tuning entry is exposed only by a live-enabled package or a dev host,
-while a normal release build hides it.
+journal. There is no native orchestrator; the renderer-run sweep is the only
+live path. The Auto Tuning entry is visible in every build kind (release
+included), and the live gate is enabled when the app is elevated.
 
 
 ## Live re-validation (2026-12-01/02, adopted VF + Core Offset)
 
-Host: Intel Arc B580, elevated debug host with `ARC_POWER_AUTO_OC_LIVE=1`
-(`staged-pl-voltage-core+vf-curve`, `preview:false`), driven through the real
+Host: Intel Arc B580, elevated debug host (with the then-required
+`ARC_POWER_AUTO_OC_LIVE=1` build request, since removed) on
+`staged-pl-voltage-core+vf-curve` with `preview:false`, driven through the real
 Auto Tuning modal over CDP.
 
 ### VF Overclock pass (successful, adopted)

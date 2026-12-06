@@ -6,16 +6,17 @@ attach it to the support conversation. Inspect it before sharing if desired.
 It is a bounded, best-effort record of the **latest captured native boot
 coordinator run**, not a continuously appended history.
 
-The file includes the application version, build kind, Unix timestamps in
-milliseconds, coordinator phases, intent when observed, target readiness,
-entry statuses and allowlisted per-control error codes, stages and
-`stateMayHaveChanged` where provided by the existing apply result. Null means
+The file includes the application version, build kind, the boot-apply owner,
+Unix timestamps in milliseconds, coordinator phases, intent when observed,
+target readiness, entry statuses and allowlisted per-control error codes,
+stages and `stateMayHaveChanged` where provided by the existing apply result. Null means
 not reported or not on the allowlist, not false. It omits profile names and
 IDs, settings values, device identity, paths, usernames, free-form errors,
 and credentials. Registration is `not-observed`: diagnostic capture does
 not query Windows startup registration. No extra GPU reads or writes are made.
 
-`disabled` and `no-active-entries` are skips; `completed`, `partial`,
+`disabled` and `no-active-entries` are skips; `not-run` means this process
+owns no boot apply at all (see `owner` below); `completed`, `partial`,
 `failed`, `preflight-blocked`, `store-failure` and `inventory-failure`
 have distinct meanings. A nonterminal `starting` or `applying` may mean
 the process was interrupted, is still running, or a later diagnostic write
@@ -31,15 +32,24 @@ already-retained pairs still replace their summaries. Truncation means later
 entries may be absent. Only known fixed producer codes are emitted; unknown
 codes and free-form messages are not included.
 
-The witness is initialized when an elevated, non-mock native host enters
-broker startup, not at Windows logon itself. An absent file does **not** prove
-the app was not launched: the process might never have reached this point,
-used another account or unsupported/mock/unelevated path, or failed to create
-the file. Conversely, an existing file may be from an earlier launch; compare
-its timestamp with the reboot. A concurrent host cannot overwrite the current
-writer's record; its own run may therefore be absent. The lock sidecar is
-internal and need not be shared. Diagnostic writes run on a separate worker
-with a bounded, non-waiting queue: slow or failed storage, queue saturation,
-or process exit can lose observations, including the final result. The last
-successfully replaced file can remain stale; none of these failures stops the
-apply coordinator.
+`owner` names the process that performs the boot apply: `native` for the
+elevated host, or `none` when this packaged process is not elevated and
+therefore performs no apply at all. `ownerReason` carries the fixed token for
+that case (`unelevated`); it is null otherwise. A process that owns no apply
+also reports `status: "not-run"` and records one `boot-apply-skipped` event
+with the same reason, so a no-op run can never be mistaken for an interrupted
+coordinator or for missing evidence.
+
+The witness is initialized when a non-mock packaged host enters broker startup,
+not at Windows logon itself. An absent file does **not** prove the app was not
+launched: the process might never have reached this point, used another
+account, or failed to create the file. Conversely, an existing file may be from
+an earlier launch; compare its timestamp with the reboot. An unelevated
+packaged run replaces an older record with its own honest `not-run` entry
+instead of leaving stale evidence in place. A concurrent host cannot overwrite
+the current writer's record; its own run may therefore be absent. The lock
+sidecar is internal and need not be shared. Diagnostic writes run on a
+separate worker with a bounded, non-waiting queue: slow or failed storage,
+queue saturation, or process exit can lose observations, including the final
+result. The last successfully replaced file can remain stale; none of these
+failures stops the apply coordinator.

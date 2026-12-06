@@ -89,12 +89,11 @@ saved from a tainted sweep), and a throwing restore keeps its error detail in
 the final message.
 
 The gate scope string is `staged-pl-voltage-core+vf-curve` (PL + scalar
-voltage + core offset + VF curve). A normal release build hides the Auto Tuning
-button; a live-enabled package (built with `ARC_POWER_AUTO_OC_LIVE=1`) can run
-the core or VF sweep when elevated. The VF mode additionally requires a valid
-STOCK/LIVE reference, zero core offsets, Auto fan, no active profile, idle Arc
-Sleep/Stability Lab, and the live gate. A mock/preview host remains write-free.
-The shipped default is not enabled.
+voltage + core offset + VF curve). The Auto Tuning button is present in every
+build kind, and a release build can run the core or VF sweep when Arc Power is
+elevated. The VF mode additionally requires a valid STOCK/LIVE reference, zero
+core offsets, Auto fan, no active profile, idle Arc Sleep/Stability Lab, and the
+live gate. A mock host remains write-free. The shipped default is enabled.
 
 The VF clock is informational. After PL, the runner captures an 8 s STOCK
 baseline and records each step's observed max clock and delta; a target/clock
@@ -125,10 +124,10 @@ positive artifact-check evidence; zero samples/checks mean no profile. A
 saved the Auto Tuning profile before this final proof/sample hardening; a
 bounded re-check is the next live gate.
 
-Not implemented here: the native orchestrator still ships behind
-`AUTO_OC_LIVE_SWEEP_ENABLED = false`; the renderer-run staged sweep is the live
-path, and its B580 passes are recorded in AGENTS.md. A clean staged run from
-stock remains the next live gate. The native Stability stress checks are
+Not implemented here: there is no native orchestrator; the renderer-run staged
+sweep is the live path, and its B580 passes are recorded in
+`docs/auto-oc-b-series.md`. A clean staged run from stock remains the next live
+verification, not a code switch. The native Stability stress checks are
 implemented: `tdrCount`,
 `artifactErrorCount`, `artifactChecks` and `workloadThreadFinished` ride the
 live status and the persisted report, and a dead workload thread or grown
@@ -146,11 +145,11 @@ live status and the persisted report, and a dead workload thread or grown
   profile; a supported stage that fails a step holds its last good value. The
   stage always starts from the live value (never a hardcoded 0), and a
   positive-capable range targets +30 mV (capped).
-- Live gate: `ARC_POWER_AUTO_OC_LIVE=1` at runtime or embedded at build time,
-  plus elevation; there is no debug-build requirement for a live-enabled
-  package. Mock hosts run a labelled, no-write simulated preview; the live run
-  applies and genuinely soaks each step. A normal release build hides the
-  button; a package built with the flag exposes it when elevated.
+- Live gate: elevation on a real host, with no build-kind or
+  environment-variable request, so a release build is live-enabled by default.
+  Mock hosts run a labelled, no-write simulated preview; the live run applies
+  and genuinely soaks each step. The button renders in every build kind and the
+  preflight refusals still block a run.
 - Artifact errors, TDR/device-removed and WHEA are all checked during every
   soak. No artifact signal means no pass claim.
 
@@ -396,8 +395,9 @@ when the sensor exists, otherwise the derived effect is labelled.
 
 ## Live re-validation (2026-12-01/02, adopted VF + Core Offset)
 
-Host: Intel Arc B580, elevated debug host with `ARC_POWER_AUTO_OC_LIVE=1`
-(`staged-pl-voltage-core+vf-curve`, `preview:false`), driven through the real
+Host: Intel Arc B580, elevated debug host (with the then-required
+`ARC_POWER_AUTO_OC_LIVE=1` build request, since removed) on
+`staged-pl-voltage-core+vf-curve` with `preview:false`, driven through the real
 Auto Tuning modal over CDP.
 
 ### VF Overclock pass (successful, adopted)

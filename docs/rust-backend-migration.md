@@ -73,7 +73,7 @@ Original scope: overlay/layout state, telemetry subscriptions and multi-device l
 ### Shell, startup, registry and lifecycle (17)
 
 Port app metadata/elevation, user paths, single-instance behavior, startup/task registration, boot apply, registry catalog/apply/rollback, tray actions, window lifecycle, cache maintenance and relaunch teardown. Installer and background launch modes also require native handling.
-In normal non-mock runs the Tauri bridge directly handles `window-minimize`, `window-maximize-toggle`, and read-only `registry-catalog` from shared descriptors; `window-close` and `registry-apply` remain with the compatibility close-to-tray and elevated-write paths. Mock registry reads and writes stay together in Electron because they share mutable state.
+In normal non-mock runs the Tauri bridge directly handles `window-minimize`, `window-maximize-toggle`, `registry-catalog` and `registry-apply`. The apply route always launches the fixed Rust helper (`registry_apply_helper.rs`, one UAC prompt when the host is unelevated) and never falls back to the compatibility write path once the launch may have begun; `window-close` stays with the compatibility close-to-tray path. Mock registry reads and writes stay together in Electron because they share mutable state.
 
 - `app-elevated`
 - `app-version`
