@@ -71,6 +71,27 @@ export async function saveLaunchPreference(
   await save({ startWithWindows: enabled });
 }
 
+/**
+ * The explicit removal action releases the shared registration through the
+ * settings save. Turning the task off directly would not last: the next
+ * launch's reconcile recreates it while either intent stays persisted, and the
+ * save writes the registration before the intent, so both agree afterwards.
+ */
+export function startupRemovalPatch(): { startWithWindows: false; ocOnBoot: false } {
+  return { startWithWindows: false, ocOnBoot: false };
+}
+
+/**
+ * The action is meaningful only where the shared Windows task exists: a
+ * packaged copy that owns one. Dev uses the Run value, and nothing is offered
+ * when no registration is present.
+ */
+export function startupRemovalVisible(
+  buildKind: string, registration: StartupGetState | null,
+): boolean {
+  return (buildKind === 'installed' || buildKind === 'portable') && registration?.registered === true;
+}
+
 export interface BootApplyInput {
   ocOnBoot: boolean;
   activeProfileNames: string[];
@@ -120,7 +141,7 @@ export function bootApplyState(input: BootApplyInput): { reason: BootApplyReason
   if (!input.applyOnBoot) {
     return {
       reason: 'unregistered',
-      note: 'Applies nothing yet: Windows has no Arc Power start-up task. Turn on Start with Windows in Settings to create the shared start-up task.',
+      note: 'Applies nothing yet: Windows has no working Arc Power start-up task. Turn on Start with Windows in Settings to create the shared start-up task.',
     };
   }
   if (input.elevated === false) {

@@ -1201,6 +1201,26 @@ mod tests {
         }
     }
 
+    /// S3: the explicit removal action rides the established settings save, so
+    /// the registration writer is called once with `false` and both intents
+    /// persist off - the next launch's reconcile then has nothing to restore.
+    #[test]
+    fn removing_the_startup_registration_persists_intent_off() {
+        let fixture = Fixture::new(
+            Some(r#"{"schemaVersion":3,"startWithWindows":true,"ocOnBoot":true}"#),
+            "{\"schemaVersion\":3,\"profiles\":[]}");
+        let store = fixture.store("advanced");
+        let mut calls = Vec::new();
+        let next = apply(&store, &json!({"startWithWindows":false,"ocOnBoot":false}),
+            BuildKind::Installed, |enabled| { calls.push(enabled); Ok(()) }).unwrap();
+        assert_eq!(calls, vec![false], "one shared registration, written off once");
+        assert_eq!(next["startWithWindows"], json!(false));
+        assert_eq!(next["ocOnBoot"], json!(false));
+        let read = store.settings_store().load_settings().unwrap();
+        assert_eq!(read["startWithWindows"], json!(false));
+        assert_eq!(read["ocOnBoot"], json!(false));
+    }
+
     /// R4: an Arc Sleep patch merges into the cached policy through the Arc
     /// Sleep writer, so the controller's cached-policy adoption sees it, and
     /// no unrelated field moves.

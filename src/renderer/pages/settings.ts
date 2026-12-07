@@ -26,7 +26,7 @@ import { isValidTheme, reconcileThemeSave, THEMES, type Theme } from '../pure/th
 import { applyUiPreferences, readUiPreferences, UI_SCALES, uiScaleLabel, writeUiPreferences } from '../pure/ui-preferences.ts';
 import { HIDEABLE_TABS, HIDDEN_TABS_EVENT, readHiddenTabs, writeHiddenTabs } from '../pure/hidden-tabs.ts';
 import type { StartupGetState } from '../types.ts';
-import { launchPreferenceCheckbox, launchPreferenceState, saveLaunchPreference, startupBlocked, startupWarningText } from '../pure/startup-preferences.ts';
+import { launchPreferenceCheckbox, launchPreferenceState, saveLaunchPreference, startupBlocked, startupRemovalPatch, startupRemovalVisible, startupWarningText } from '../pure/startup-preferences.ts';
 import { pageVisitIsAlive } from '../pure/page-visit.ts';
 
 function showMaintenanceConfirm(title: string, message: string): Promise<boolean> {
@@ -182,6 +182,8 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     // drive) can never hold a startup registration, so the box is disabled
     // instead of silently doing nothing.
     const launchBlocked = startupBlocked(bootState);
+    // Removal is offered only where a shared packaged registration exists.
+    const removalVisible = startupRemovalVisible(ctx.store.get().buildKind, bootState);
     const startupCheckbox = launchPreferenceCheckbox(launch.checked, startupIntentKnown, startupCheckPending,
       (checked) => void onStartWithWindowsToggle(checked), launchBlocked);
 
@@ -210,6 +212,23 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       // toggle.
       bootState && bootState.warning === 'legacy-task'
         ? el('p', { class: 'card-note settings-state settings-startup-legacy', role: 'status', text: startupWarningText(bootState.warning) })
+        : null,
+      // Launch-time reconcile may take the shared task from another live copy;
+      // that takeover is never silent.
+      bootState?.repossessed === true
+        ? el('p', { class: 'card-note boot-hint', text: 'Another copy of Arc Power owned the Windows start-up task. This copy took it over when it launched, because there is one Arc Power start-up task per account.' })
+        : null,
+      removalVisible
+        ? el('button', {
+          class: 'btn btn-ghost settings-startup-remove',
+          type: 'button',
+          disabled: startupCheckPending,
+          text: 'Remove start-up registration',
+          onclick: () => void onStartupRegistrationRemove(),
+        })
+        : null,
+      removalVisible
+        ? el('p', { class: 'card-note', text: 'Removes the shared Windows start-up task for this account. Arc Power will no longer start with Windows, and start-at-boot will apply nothing until you turn it back on. Any other copy of Arc Power on this account also loses start-up.' })
         : null,
       (!startupIntentKnown || launch.status === 'unknown' || launch.status === 'unverified')
         ? el('button', {
@@ -622,6 +641,26 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       // A task-registration error can be returned after the intent was saved.
       if (!alive()) return;
       toast('error', 'Start with Windows could not be fully changed', err instanceof Error ? err.message : String(err));
+    }
+    await readStartupState();
+    if (!alive()) return;
+    startupCheckPending = false;
+    render();
+  };
+
+  // The task is released through the settings save, not `startupSet(false)`:
+  // the next launch's reconcile would recreate it while the intents stay on.
+  const onStartupRegistrationRemove = async (): Promise<void> => {
+    if (!alive() || startupCheckPending) return;
+    startupCheckPending = true;
+    render();
+    try {
+      await api.profilesSettingsSave(startupRemovalPatch());
+      if (!alive()) return;
+      toast('success', 'Start-up registration removed', '');
+    } catch (err) {
+      if (!alive()) return;
+      toast('error', 'Start-up registration could not be removed', err instanceof Error ? err.message : String(err));
     }
     await readStartupState();
     if (!alive()) return;

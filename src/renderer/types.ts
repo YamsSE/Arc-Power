@@ -512,6 +512,8 @@ export interface StartupGetState {
   registration?: 'task' | 'run';
   /** Whether an entry really exists in this build's startup location. */
   registered?: boolean;
+  /** Set when launch-time reconcile took the shared task from another live copy. */
+  repossessed?: boolean;
   /**
    * Who owns the boot apply, when this build has a boot path at all; dev omits
    * it. Only `native` may claim an apply, because an unelevated launch writes

@@ -1757,8 +1757,9 @@ impl Broker {
                         eprintln!("[startup] legacy start-up registration could not be removed: {error}");
                     }
                 }
-                if let Err(error) = arc_power_tauri::backend::startup::reconcile(&store, kind) {
-                    eprintln!("[startup] saved startup intent could not be restored: {error}");
+                match arc_power_tauri::backend::startup::reconcile(&store, kind) {
+                    Ok(outcome) => arc_power_tauri::backend::startup::note_registration_repossessed(&outcome),
+                    Err(error) => eprintln!("[startup] saved startup intent could not be restored: {error}"),
                 }
                 // Maintenance waits for this one-shot startup repair before it
                 // takes the registration snapshot or disables startup state.

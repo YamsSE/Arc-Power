@@ -882,6 +882,15 @@ being copied, and a live entry is left alone. Accepted tradeoff: two
 legitimately registered copies on one account share a single registration, so
 the copy launched most recently owns it — the same rule that repairs a move.
 
+Settings offers an explicit "Remove start-up registration" action to packaged
+builds that own one. It saves both startup intents off through the settings
+save instead of calling `startup-set false`, because the next launch's
+reconcile would recreate a task removed while either intent stays persisted.
+Reconcile answers `ReconcileOutcome`; when a repair takes the shared task from
+a live copy, the launch records it and `startup-get` adds `repossessed: true`
+(packaged only), so Settings names the takeover instead of it happening
+silently. A relocation repairs without that notice.
+
 Native fan-resume (`fan_resume.rs`) owns `fan-resume:get`/`fan-resume:set`,
 power suspend/resume handling, saved physical-GPU proof matching, and the
 read-back-verified native fan apply after sleep. Records stay in the native
