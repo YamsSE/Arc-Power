@@ -217,6 +217,16 @@ pub fn is_verified_success(per: &Value) -> bool {
             || per.get("normalized") == Some(&Value::Bool(true)))
 }
 
+/// Compose the message `finalize_apply_result` keeps for one per-control
+/// entry. Verified successes and hard canonical codes answer `None` (the
+/// renderer's `ERROR_MESSAGES` maps the hard codes), so a refusal gets the
+/// plain sentence plus its code. An UNCERTAIN write (non-hard code,
+/// `stateMayHaveChanged == true`, non-empty message) instead keeps its stage
+/// diagnostic verbatim - the port of `src/main/apply-once.js:131`
+/// (`if (per.ok === false && per.stateMayHaveChanged === true) continue;`),
+/// which preserves the actionable "refresh before another apply" warning.
+/// That branch sits AFTER the hard-code return so a canonical code's message
+/// is provably still stripped even when the backend flagged the write.
 pub fn refusal_message(control: &str, per: &Value) -> Option<String> {
     if per.is_null() || is_verified_success(per) { return None; }
     if matches!(control, "vfCurve" | "fanCurve" | "fanMode" | "fixedFanPct") {
@@ -226,6 +236,13 @@ pub fn refusal_message(control: &str, per: &Value) -> Option<String> {
     }
     let code = per.get("errorCode").and_then(Value::as_str);
     if code.is_some_and(|code| HARD_ERROR_CODES.contains(&code)) { return None; }
+    // Port drift guard: src/main/apply-once.js:131 keeps an uncertain write's
+    // diagnostic instead of rewriting it into the generic sentence below.
+    if per.get("stateMayHaveChanged") == Some(&Value::Bool(true)) {
+        if let Some(message) = per.get("message").and_then(Value::as_str).filter(|message| !message.trim().is_empty()) {
+            return Some(message.to_owned());
+        }
+    }
     Some(match code {
         Some(code) => format!("{REFUSAL_PLAIN_MSG} ({code})"),
         None => REFUSAL_PLAIN_MSG.to_owned(),
@@ -438,6 +455,88 @@ mod tests {
                 assert_eq!(output["perControl"][control]["message"], "fan curve point 1 read-back 53C/40% != requested 53C/45%");
                 assert_eq!(output["perControl"][control]["ok"], false);
             }
+        }
+    }
+
+    #[test]
+    fn uncertain_lane_refusal_keeps_its_stage_diagnostic() {
+        // Port of src/main/apply-once.js:131: an uncertain write must keep its
+        // actionable refresh warning instead of the generic refusal sentence.
+        let entry = json!({
+            "ok": false,
+            "errorCode": "ERROR_INVALID_ARGUMENT",
+            "message": "zesFrequencyOcSetVoltageTarget failed: ERROR_INVALID_ARGUMENT (0x78000003) Driver state may have changed; refresh before another apply.",
+            "stateMayHaveChanged": true,
+            "readBackEqual": false,
+        });
+        let out = finalize_apply_result(json!({"ok": true, "perControl": {"gpuVoltOffsetV": entry.clone()}}));
+        assert_eq!(out["perControl"]["gpuVoltOffsetV"], entry);
+        assert_eq!(out["ok"], false);
+    }
+
+    #[test]
+    fn canonical_hard_codes_still_lose_their_message() {
+        // The uncertain branch sits AFTER the hard-code return: a canonical
+        // code is always answered by the renderer's ERROR_MESSAGES mapping,
+        // even when the backend flagged the write as uncertain.
+        for code in HARD_ERROR_CODES {
+            for flagged in [false, true] {
+                let mut entry = json!({
+                    "ok": false, "errorCode": code, "message": format!("stage diagnostic ({code})"),
+                });
+                if flagged { entry["stateMayHaveChanged"] = json!(true); }
+                let out = finalize_apply_result(json!({"ok": false, "perControl": {"tempLimitC": entry}}));
+                assert!(out["perControl"]["tempLimitC"].get("message").is_none(), "{code} flagged={flagged}");
+                assert_eq!(out["perControl"]["tempLimitC"]["errorCode"], code);
+            }
+        }
+    }
+
+    #[test]
+    fn uncertain_entry_without_a_message_keeps_the_plain_sentence() {
+        // ERROR_INVALID_ARGUMENT is outside the renderer's OcErrorCode union,
+        // so a message-less uncertain entry must stay "plain sentence (code)"
+        // instead of degrading to the renderer's generic fallback.
+        let out = finalize_apply_result(json!({"ok": false, "perControl": {"gpuVoltOffsetV": {
+            "ok": false, "errorCode": "ERROR_INVALID_ARGUMENT", "message": "", "stateMayHaveChanged": true,
+        }}}));
+        assert_eq!(out["perControl"]["gpuVoltOffsetV"]["message"], "The GPU driver refused the change. (ERROR_INVALID_ARGUMENT)");
+        assert_eq!(out["ok"], false);
+    }
+
+    #[test]
+    fn kept_message_is_never_prefixed_with_the_plain_sentence() {
+        for stage in ["zesFrequencyOcSetVoltageTarget", "zesFrequencyOcSetMode"] {
+            let message = format!("{stage} failed: ERROR_INVALID_ARGUMENT (0x78000003) Driver state may have changed; refresh before another apply.");
+            let out = finalize_apply_result(json!({"ok": false, "perControl": {"gpuVoltOffsetV": {
+                "ok": false, "errorCode": "ERROR_INVALID_ARGUMENT", "message": message, "stateMayHaveChanged": true,
+            }}}));
+            let kept = out["perControl"]["gpuVoltOffsetV"]["message"].as_str().unwrap();
+            assert_eq!(kept, message);
+            assert!(!kept.contains(REFUSAL_PLAIN_MSG), "kept message must not be prefixed: {kept}");
+            assert_eq!(kept.matches("0x78000003").count(), 1);
+            assert!(!kept.contains("(ERROR_INVALID_ARGUMENT)"));
+            assert_eq!(kept.to_ascii_lowercase().matches("state may have changed").count(), 1);
+        }
+    }
+
+    #[test]
+    fn refusal_preserve_cases_match_electron() {
+        // JS twin: test/refusal-preserve-parity.test.js. Both hosts must keep
+        // or strip each per-control message identically; the fixture strings
+        // are copied verbatim from the Sysman/legacy producers.
+        let fixture: Value = serde_json::from_str(include_str!("fixtures/refusal-preserve-cases.json")).unwrap();
+        for case in fixture["cases"].as_array().unwrap() {
+            let control = case["control"].as_str().unwrap();
+            let mut entry = Map::new();
+            entry.insert(control.to_owned(), case["input"].clone());
+            let out = finalize_apply_result(json!({"ok": false, "perControl": entry}));
+            let per = &out["perControl"][control];
+            match case["expectMessage"].as_str() {
+                Some(expected) => assert_eq!(per["message"], expected, "case {}", case["name"]),
+                None => assert!(per.get("message").is_none(), "case {}", case["name"]),
+            }
+            assert_eq!(out["ok"], false, "case {}", case["name"]);
         }
     }
 

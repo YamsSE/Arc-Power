@@ -128,6 +128,8 @@ export async function applyOnce({ backend, deviceId, settings, opts = {}, log = 
   for (const [key, per] of Object.entries(perControl)) {
     if (!per) continue;
     // An uncertain write must retain its actionable refresh warning.
+    // Rust twin: gpu_apply.rs::refusal_message (the uncertain branch AFTER
+    // the hard-code return). Keep the two in lock-step.
     if (per.ok === false && per.stateMayHaveChanged === true) continue;
     const msg = refusalMessage(key, per);
     if (msg !== null) {
