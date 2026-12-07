@@ -1,6 +1,7 @@
 //! Sysman voltage-target policy (legacy Alchemist frequency-domain API).
 //! The adapter supplies raw driver values; this module owns unit inference,
 //! the -200 mV write floor, waiver gating, target preservation, and read-back.
+use serde::Serialize;
 use serde_json::{json, Value};
 
 pub const ALCHEMIST_NEGATIVE_VOLT_OFFSET_MIN_V: f64 = -0.200;
@@ -39,6 +40,38 @@ pub struct VoltageRequest {
     pub target_v: Option<f64>,
     pub frequency_target_mhz: Option<f64>,
     pub waiver_accepted: bool,
+}
+
+/// Numeric context for one Sysman voltage failure, harvested exclusively from
+/// readings this apply already performed (the pre-write read, the derived
+/// request values and the chosen native scale). It never triggers an extra
+/// driver read and never carries a string. A non-finite or unavailable value
+/// serializes as null.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SysmanContext {
+    pub scale: Option<f64>,
+    pub requested_offset_v: Option<f64>,
+    pub offset_v: Option<f64>,
+    pub target_v: Option<f64>,
+    pub target_native: Option<f64>,
+    pub offset_native: Option<f64>,
+    pub frequency_target_mhz: Option<f64>,
+    pub baseline_target_native: Option<f64>,
+    pub baseline_offset_native: Option<f64>,
+    pub baseline_frequency_mhz: Option<f64>,
+}
+
+fn finite_or_none(value: f64) -> Option<f64> {
+    value.is_finite().then_some(value)
+}
+
+/// Attach the fixed failure site and the already-harvested numeric context.
+/// This only promotes values the apply already knows; it never probes.
+fn sysman_failure(mut value: Value, stage: &'static str, context: SysmanContext) -> Value {
+    value["sysmanStage"] = json!(stage);
+    value["sysmanContext"] = serde_json::to_value(context).unwrap_or(Value::Null);
+    value
 }
 
 fn fail(code: &str, message: impl Into<String>) -> Value {
@@ -271,14 +304,27 @@ pub fn apply_voltage_offset(backend: &mut dyn SysmanVoltage, request: VoltageReq
         return fail("waiver-not-set", "the Sysman voltage write requires an accepted overclock waiver");
     }
     let offset_v = clamp_offset(request.offset_v);
+    let mut context = SysmanContext {
+        requested_offset_v: finite_or_none(request.offset_v),
+        offset_v: finite_or_none(offset_v),
+        ..SysmanContext::default()
+    };
     let current = match backend.read_voltage() {
         Ok(reading) => reading,
-        Err(code) => return ze_failure(code),
+        Err(code) => return sysman_failure(ze_failure(code), "read-before", context),
     };
+    context.baseline_target_native = finite_or_none(current.target_native);
+    context.baseline_offset_native = finite_or_none(current.offset_native);
+    context.baseline_frequency_mhz = current.frequency_target_mhz.and_then(finite_or_none);
     let caps = backend.read_capabilities();
     let Some(scale) = write_scale(caps, &current) else {
-        return fail("unavailable", "the Sysman voltage target units could not be established from the driver capabilities or the current target; no write was sent");
+        return sysman_failure(
+            fail("unavailable", "the Sysman voltage target units could not be established from the driver capabilities or the current target; no write was sent"),
+            "scale",
+            context,
+        );
     };
+    context.scale = finite_or_none(scale);
     let current_target = voltage_from_native(current.target_native);
     let target_v = request.target_v.filter(|value| value.is_finite() && *value > 0.0)
         .or_else(|| current_target.filter(|value| *value > 0.0))
@@ -295,28 +341,36 @@ pub fn apply_voltage_offset(backend: &mut dyn SysmanVoltage, request: VoltageReq
     let Some(frequency_target_mhz) = frequency_target_mhz else {
         return fail("unavailable", "the Sysman voltage offset setter could not establish the current core-frequency target");
     };
+    context.target_v = finite_or_none(target_v);
+    context.target_native = finite_or_none(voltage_to_native(target_v, scale));
+    context.offset_native = finite_or_none(voltage_to_native(offset_v, scale));
+    context.frequency_target_mhz = finite_or_none(frequency_target_mhz);
     // The per-process waiver normally comes from IGCL. This replay is
     // informational: an unsupported legacy entry point must not block a
     // working IGCL waiver.
     let _ = backend.apply_waiver();
     let mode = backend.set_mode(2);
-    if mode != 0 { return voltage_set_failure("zesFrequencyOcSetMode", mode); }
+    if mode != 0 {
+        return sysman_failure(voltage_set_failure("zesFrequencyOcSetMode", mode), "set-mode", context);
+    }
     // Every failure from here on has already enabled OC mode, so it must be
     // disabled again (and verified) instead of reporting the bare setter error.
     let frequency = backend.set_frequency_target(frequency_target_mhz);
     if frequency != 0 {
-        return restore_oc_mode(backend, setter_failure("zesFrequencyOcSetFrequencyTarget", frequency));
+        return restore_oc_mode(backend, sysman_failure(
+            setter_failure("zesFrequencyOcSetFrequencyTarget", frequency), "set-frequency-target", context));
     }
     let voltage = backend.set_voltage_target(
         voltage_to_native(target_v, scale),
         voltage_to_native(offset_v, scale),
     );
     if voltage != 0 {
-        return restore_oc_mode(backend, setter_failure("zesFrequencyOcSetVoltageTarget", voltage));
+        return restore_oc_mode(backend, sysman_failure(
+            setter_failure("zesFrequencyOcSetVoltageTarget", voltage), "set-voltage-target", context));
     }
     let after = match backend.read_voltage() {
         Ok(reading) => reading,
-        Err(code) => return restore_oc_mode(backend, ze_failure(code)),
+        Err(code) => return restore_oc_mode(backend, sysman_failure(ze_failure(code), "read-after", context)),
     };
     let after_scale = read_scale(&after);
     let after_offset = if after.offset_native.is_finite() {
@@ -334,7 +388,7 @@ pub fn apply_voltage_offset(backend: &mut dyn SysmanVoltage, request: VoltageReq
         if let Some(frequency) = after.frequency_target_mhz { result["frequencyTargetMhz"] = json!(frequency); }
         // The sequence completed but the driver's own state does not match the
         // request; OC mode is still on, so disable and verify it.
-        return restore_oc_mode(backend, result);
+        return restore_oc_mode(backend, sysman_failure(result, "verify", context));
     }
     let mut result = json!({"ok": true, "targetV": after_target, "offsetV": after_offset});
     if let Some(frequency) = after.frequency_target_mhz { result["frequencyTargetMhz"] = json!(frequency); }
@@ -360,6 +414,8 @@ mod tests {
         oc_mode_enabled: bool,
         oc_disabled_once: bool,
         read_error_after_oc_disable: Option<u32>,
+        read_error_after_write: Option<u32>,
+        readback_offset_delta: f64,
         calls: Vec<String>,
     }
     impl Default for Mock {
@@ -375,13 +431,17 @@ mod tests {
                 }),
                 read_error: None, mode_error: 0, mode_restore_error: 0, frequency_error: 0,
                 voltage_error: 0, waiver: Some(0), oc_mode_enabled: false, oc_disabled_once: false,
-                read_error_after_oc_disable: None, calls: Vec::new(),
+                read_error_after_oc_disable: None, read_error_after_write: None,
+                readback_offset_delta: 0.0, calls: Vec::new(),
             }
         }
     }
     impl SysmanVoltage for Mock {
         fn read_voltage(&mut self) -> Result<VoltageReading, u32> {
             if let Some(code) = self.read_error { return Err(code); }
+            if self.calls.iter().any(|call| call.starts_with("volt:")) {
+                if let Some(code) = self.read_error_after_write.take() { return Err(code); }
+            }
             if self.oc_disabled_once {
                 if let Some(code) = self.read_error_after_oc_disable { return Err(code); }
             }
@@ -414,7 +474,7 @@ mod tests {
             self.calls.push(format!("volt:{target_native}:{offset_native}"));
             if self.voltage_error == 0 {
                 self.target_native = target_native;
-                self.offset_native = offset_native;
+                self.offset_native = offset_native + self.readback_offset_delta;
             }
             self.voltage_error
         }
@@ -665,5 +725,138 @@ mod tests {
         let result = clear_voltage_offset(&mut stale, true);
         assert_eq!(result["ok"], true);
         assert_eq!(stale.calls, vec!["waiver", "mode:2", "freq:2400", "volt:883:0"]);
+    }
+
+    fn assert_numbers_or_nulls(context: &Value) {
+        let object = context.as_object().expect("sysmanContext must be an object");
+        for (key, value) in object {
+            assert!(value.is_number() || value.is_null(),
+                "sysmanContext.{key} must be a number or null, got {value}");
+        }
+    }
+
+    #[test]
+    fn every_failure_site_names_its_sysman_stage_and_keeps_the_driver_text() {
+        // read-before: the preflight read itself failed, so only the request
+        // offset and the clamped offset are known.
+        let mut read = Mock { read_error: Some(0x7800_0009), ..Mock::default() };
+        let failed = apply_voltage_offset(&mut read, request(-0.1));
+        assert_eq!(failed["sysmanStage"], "read-before");
+        assert_eq!(failed["errorCode"], "ERROR_NOT_AVAILABLE");
+        assert_eq!(failed["sysmanContext"]["requestedOffsetV"], json!(-0.1));
+        assert_eq!(failed["sysmanContext"]["offsetV"], json!(-0.1));
+        assert!(failed["sysmanContext"]["scale"].is_null());
+        assert_numbers_or_nulls(&failed["sysmanContext"]);
+
+        // scale: the write units could not be established, so no setter ran.
+        let mut scale = Mock {
+            target_native: 0.0, offset_native: 0.0,
+            state_voltage: Some(0.883), caps: None, ..Mock::default()
+        };
+        let failed = apply_voltage_offset(&mut scale, request(-0.1));
+        assert_eq!(failed["sysmanStage"], "scale");
+        assert_eq!(failed["errorCode"], "unavailable");
+        assert!(scale.calls.is_empty(), "a refused unit guess must never reach a setter");
+        assert!(failed["sysmanContext"]["scale"].is_null());
+        assert_eq!(failed["sysmanContext"]["baselineFrequencyMhz"], json!(2400.0));
+        assert_numbers_or_nulls(&failed["sysmanContext"]);
+
+        // set-mode: the message keeps the historical setter name + code text.
+        let mut mode = Mock { mode_error: 0x7800_0026, ..Mock::default() };
+        let failed = apply_voltage_offset(&mut mode, request(-0.1));
+        assert_eq!(failed["sysmanStage"], "set-mode");
+        assert_eq!(failed["errorCode"], "ERROR_OVERCLOCK_WAIVER_NOT_SET");
+        assert!(failed["message"].as_str().unwrap().contains("zesFrequencyOcSetMode"));
+        assert!(failed["message"].as_str().unwrap().contains("(0x78000026)"));
+        assert_numbers_or_nulls(&failed["sysmanContext"]);
+
+        // set-frequency-target: restore_oc_mode still marks the coarse rollback.
+        let mut frequency = Mock { frequency_error: 0x7800_0030, ..Mock::default() };
+        let failed = apply_voltage_offset(&mut frequency, request(-0.1));
+        assert_eq!(failed["sysmanStage"], "set-frequency-target");
+        assert_eq!(failed["errorCode"], "ERROR_INVALID_OVERCLOCK_VOLTAGE");
+        assert!(failed["message"].as_str().unwrap().contains("zesFrequencyOcSetFrequencyTarget"));
+        assert!(failed["message"].as_str().unwrap().contains("(0x78000030)"));
+        assert_eq!(failed["rollback"]["attempted"], true);
+        assert_numbers_or_nulls(&failed["sysmanContext"]);
+
+        // set-voltage-target.
+        let mut voltage = Mock { voltage_error: 0x7800_0032, ..Mock::default() };
+        let failed = apply_voltage_offset(&mut voltage, request(-0.1));
+        assert_eq!(failed["sysmanStage"], "set-voltage-target");
+        assert_eq!(failed["errorCode"], "ERROR_OVERCLOCK_FAILURE");
+        assert!(failed["message"].as_str().unwrap().contains("zesFrequencyOcSetVoltageTarget"));
+        assert!(failed["message"].as_str().unwrap().contains("(0x78000032)"));
+        assert_numbers_or_nulls(&failed["sysmanContext"]);
+
+        // read-after: the post-write read failed; the pre-write readings still
+        // supply the context.
+        let mut read_after = Mock { read_error_after_write: Some(0x7800_0009), ..Mock::default() };
+        let failed = apply_voltage_offset(&mut read_after, request(-0.1));
+        assert_eq!(failed["sysmanStage"], "read-after");
+        // The restore still runs; the mock keeps the written offset, so the
+        // existing cleanup-pending path remains (unchanged behaviour).
+        assert_eq!(failed["rollback"]["attempted"], true);
+        assert_numbers_or_nulls(&failed["sysmanContext"]);
+
+        // verify: the read-back succeeded but did not match the request.
+        // 5 native mV = 0.005 V, well outside the 0.5 mV read-back epsilon.
+        let mut verify = Mock { readback_offset_delta: 5.0, ..Mock::default() };
+        let failed = apply_voltage_offset(&mut verify, request(-0.1));
+        assert_eq!(failed["sysmanStage"], "verify");
+        // The mock keeps the mismatched offset after the restore, so the
+        // existing cleanup-pending path remains (unchanged behaviour).
+        assert_eq!(failed["rollback"]["attempted"], true);
+        assert_numbers_or_nulls(&failed["sysmanContext"]);
+    }
+
+    #[test]
+    fn sysman_context_round_trips_all_ten_numeric_fields() {
+        let mut mock = Mock { mode_error: 0x7800_0026, ..Mock::default() };
+        let failed = apply_voltage_offset(&mut mock, request(-0.1));
+        assert_eq!(failed["sysmanStage"], "set-mode");
+        let context = failed["sysmanContext"].as_object().expect("sysmanContext must be an object");
+        assert_eq!(context.len(), 10, "exactly the ten documented fields");
+        assert_eq!(context["scale"], json!(1000.0));
+        assert_eq!(context["requestedOffsetV"], json!(-0.1));
+        assert_eq!(context["offsetV"], json!(-0.1));
+        assert_eq!(context["targetV"], json!(0.883));
+        assert_eq!(context["targetNative"], json!(883.0));
+        assert_eq!(context["offsetNative"], json!(-100.0));
+        assert_eq!(context["frequencyTargetMhz"], json!(2400.0));
+        assert_eq!(context["baselineTargetNative"], json!(883.0));
+        assert_eq!(context["baselineOffsetNative"], json!(0.0));
+        assert_eq!(context["baselineFrequencyMhz"], json!(2400.0));
+        for (key, value) in context {
+            assert!(value.is_number(), "{key} must round-trip as a number, got {value}");
+        }
+    }
+
+    #[test]
+    fn non_finite_observations_become_null_and_never_a_string() {
+        // A non-finite pre-write target collapses to null while the derived
+        // request fields stay numeric.
+        let mut nan_target = Mock { target_native: f64::NAN, mode_error: 0x7800_0026, ..Mock::default() };
+        let failed = apply_voltage_offset(&mut nan_target, request(-0.1));
+        assert!(failed["sysmanContext"]["baselineTargetNative"].is_null());
+        assert_eq!(failed["sysmanContext"]["scale"], json!(1000.0));
+        assert_numbers_or_nulls(&failed["sysmanContext"]);
+
+        // Non-finite offset/frequency observations also collapse to null.
+        let mut infinite = Mock {
+            offset_native: f64::INFINITY, frequency: Some(f64::INFINITY),
+            mode_error: 0x7800_0026, ..Mock::default()
+        };
+        let failed = apply_voltage_offset(&mut infinite, request(-0.1));
+        assert!(failed["sysmanContext"]["baselineOffsetNative"].is_null());
+        assert!(failed["sysmanContext"]["baselineFrequencyMhz"].is_null());
+        assert_numbers_or_nulls(&failed["sysmanContext"]);
+
+        // A successful apply never carries the failure-only diagnostic.
+        let mut success = Mock::default();
+        let applied = apply_voltage_offset(&mut success, request(-0.1));
+        assert_eq!(applied["ok"], true);
+        assert!(applied.get("sysmanStage").is_none());
+        assert!(applied.get("sysmanContext").is_none());
     }
 }

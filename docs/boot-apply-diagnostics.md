@@ -23,14 +23,32 @@ the process was interrupted, is still running, or a later diagnostic write
 failed. It does **not** prove whether a setter ran. Entry indices are anonymous
 and correspond only to that run. Older events can be dropped; the counter
 records this. For an execution failure without a reply, state may have changed
-even if no individual control could be reported. Schema version 2 keeps the
-latest observed outcome for each anonymous entry-index/control pair in
+even if no individual control could be reported. Schema versions 2 and 3 keep
+the latest observed outcome for each anonymous entry-index/control pair in
 `controlSummaries`, independently of the transient event ring. It retains up
 to 128 pairs; `controlSummariesTruncated` counts further observations for
 pairs that could not be added, not necessarily distinct pairs. Updates to
 already-retained pairs still replace their summaries. Truncation means later
 entries may be absent. Only known fixed producer codes are emitted; unknown
 codes and free-form messages are not included.
+
+Schema version 3 adds Sysman voltage failure detail to the summary. For a
+failed Sysman voltage control, the entry gains `sysmanStage` - exactly one of
+the fixed literals `read-before`, `scale`, `set-mode`,
+`set-frequency-target`, `set-voltage-target`, `read-after` or `verify` -
+and `sysmanContext`, an object of ten numeric readings: `scale`,
+`requestedOffsetV`, `offsetV`, `targetV`, `targetNative`, `offsetNative`,
+`frequencyTargetMhz`, `baselineTargetNative`, `baselineOffsetNative` and
+`baselineFrequencyMhz`. Unavailable or non-finite values are `null`; a string
+is never stored. The two fields are present only on a failed voltage summary
+(and at most the eight most recent contexts are kept). Every value is captured
+from reads the apply already performs - the diagnostics layer adds no extra GPU
+read or write. The precise failure site is also mapped into the existing coarse
+`stage` field (`read`, `preflight`, `write`, `readback` or `verify`), which
+previously stayed null for Sysman failures. The voltage offset value is included
+deliberately: it is the subject of this report and is not identifying. Profile
+names and IDs, settings payloads, paths and usernames remain excluded. The file
+location is unchanged: `%APPDATA%\ArcPower\BootApplyDiagnostics.json`.
 
 `owner` names the process that performs the boot apply: `native` for the
 elevated host, or `none` when this packaged process is not elevated and
