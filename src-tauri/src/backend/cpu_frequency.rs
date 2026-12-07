@@ -1,13 +1,22 @@
-//! Windows PDH CPU-frequency estimate for the native telemetry lane. Ports the
-//! `cpuFreqMhz` fallback of src/main/sys-stats.js:320-323.
+//! CPU-frequency source chain for the native telemetry lane.
 //!
-//! This is an ESTIMATE, not a per-core MSR reading: the formatted
-//! `% Processor Performance` counter is the aggregate performance of the
-//! processors relative to the OS base clock, so `round(base × percent / 100)`
-//! approximates the current average core clock and rises above 100% while the
-//! CPU boosts. It exists so a machine without the PawnIO kernel driver (where
-//! LibreHardwareMonitor cannot read MSRs and reports no CPU clock) still shows
-//! a CPU frequency instead of null.
+//! Precedence, highest first:
+//! 1. LHM's MSR core-clock average, when the composed sample already carries a
+//!    positive `cpuFreqMhz` (handled by the caller in `telemetry.rs`);
+//! 2. the PDH `% Processor Performance` estimate
+//!    (`round(base × percent / 100)`, ports src/main/sys-stats.js:320-323);
+//! 3. `NtPowerInformation(ProcessorInformation)`, a per-logical-processor
+//!    clock that needs no MSR driver;
+//! 4. the registry `~MHz` value as an explicitly labelled **base** clock.
+//!
+//! PDH is best-effort: on the target host the counter registry is broken
+//! (`c0000bc4`), so a PDH failure of any status is a normal absence with one
+//! debug log, never an error and never a retry loop. The chain always falls
+//! through to a source that does not depend on PDH.
+
+use super::cpu_power_info::{select_mhz, ProcessorPower};
+#[cfg(windows)]
+use super::cpu_power_info::NtProcessorPower;
 
 #[cfg(windows)]
 use windows_sys::Win32::System::Performance::{
@@ -19,43 +28,113 @@ use windows_sys::Win32::System::Performance::{
 #[cfg(windows)]
 const COUNTER_PATH: &str = r"\Processor Information(_Total)\% Processor Performance";
 
+/// Which source produced a reading. Only host logs/diagnostics consume it; it
+/// is not a telemetry wire key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuFreqSource {
+    /// LHM's MSR core-clock average, already in the sample.
+    LhmMsr,
+    /// The PDH `% Processor Performance` estimate.
+    PdhEstimate,
+    /// `NtPowerInformation(ProcessorInformation)`.
+    PowerInformation,
+    /// `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0\~MHz` - a
+    /// BASE clock, not the current clock.
+    RegistryBase,
+}
+
+impl CpuFreqSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LhmMsr => "lhm-msr",
+            Self::PdhEstimate => "pdh-estimate",
+            Self::PowerInformation => "power-information",
+            Self::RegistryBase => "registry-base",
+        }
+    }
+}
+
+/// One reading and the source that produced it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CpuFreqReading {
+    pub mhz: f64,
+    pub source: CpuFreqSource,
+}
+
 /// The live input of the estimator: the formatted `% Processor Performance`.
 pub trait PerformancePercent: Send {
     fn read_percent(&mut self) -> Option<f64>;
 }
 
-/// The `cpuFreqMhz` estimate for one telemetry lane. The base clock is read
-/// once (it does not change), so a tick costs one counter read.
+/// The non-MSR `cpuFreqMhz` chain for one telemetry lane. The registry base
+/// clock is read once (it does not change), so a tick costs one PDH read plus,
+/// only when PDH fails, one `NtPowerInformation` call.
 pub struct CpuFrequency {
+    /// Host base clock from the registry. Also scales the PDH estimate.
     max_clock_mhz: Option<u32>,
     percent: Option<Box<dyn PerformancePercent>>,
+    power_info: Option<Box<dyn ProcessorPower>>,
 }
 
 impl CpuFrequency {
     pub fn new() -> Self {
         #[cfg(windows)]
         {
-            Self::with_percent(
+            Self::with_sources(
                 max_clock_mhz(),
                 PdhProcessorPerformance::open().map(|counter| Box::new(counter) as Box<dyn PerformancePercent>),
+                Some(Box::new(NtProcessorPower::new())),
             )
         }
         #[cfg(not(windows))]
-        { Self::with_percent(None, None) }
+        { Self::with_sources(None, None, None) }
     }
 
-    /// Construction seam: an explicit base clock and performance-counter
-    /// source. The telemetry lane uses [`CpuFrequency::new`]; tests inject a
-    /// fixed counter instead of touching the live PDH query.
+    /// Construction seam kept for the existing lane tests: a base clock and a
+    /// performance-counter source, no power-info source.
     pub fn with_percent(max_clock_mhz: Option<u32>, percent: Option<Box<dyn PerformancePercent>>) -> Self {
-        Self { max_clock_mhz, percent }
+        Self::with_sources(max_clock_mhz, percent, None)
     }
 
-    /// Estimated current CPU clock in MHz. `None` when the counter or the base
-    /// clock is unavailable - never a fabricated zero.
-    pub fn sample(&mut self) -> Option<f64> {
+    /// Full construction seam: every non-MSR source is injectable so the
+    /// precedence chain is testable without a live call.
+    pub fn with_sources(
+        max_clock_mhz: Option<u32>,
+        percent: Option<Box<dyn PerformancePercent>>,
+        power_info: Option<Box<dyn ProcessorPower>>,
+    ) -> Self {
+        Self { max_clock_mhz, percent, power_info }
+    }
+
+    /// The first source that resolves, in precedence order. The registry base
+    /// clock is the last resort and is labelled `registry-base`.
+    pub fn sample_reading(&mut self) -> Option<CpuFreqReading> {
+        // 1. PDH estimate. `estimate_mhz` needs both the percentage and the
+        //    base clock, so a missing base also skips the estimate.
         let percent = self.percent.as_mut().and_then(|percent| percent.read_percent());
-        estimate_mhz(percent, self.max_clock_mhz)
+        if let Some(mhz) = estimate_mhz(percent, self.max_clock_mhz) {
+            return Some(CpuFreqReading { mhz, source: CpuFreqSource::PdhEstimate });
+        }
+        // 2. NtPowerInformation(ProcessorInformation). Read only after PDH
+        //    failed, so a healthy PDH host never pays for the extra call.
+        if let Some(mhz) = self
+            .power_info
+            .as_mut()
+            .and_then(|source| source.read())
+            .and_then(|rows| select_mhz(&rows))
+        {
+            return Some(CpuFreqReading { mhz, source: CpuFreqSource::PowerInformation });
+        }
+        // 3. Registry `~MHz` is the BASE clock Windows records at boot, not the
+        //    current clock. Only reachable when all three live sources failed;
+        //    the label keeps that limitation visible to the log consumer.
+        let base = self.max_clock_mhz.filter(|mhz| *mhz > 0)?;
+        Some(CpuFreqReading { mhz: f64::from(base), source: CpuFreqSource::RegistryBase })
+    }
+
+    /// The reading's MHz without its source label.
+    pub fn sample(&mut self) -> Option<f64> {
+        self.sample_reading().map(|reading| reading.mhz)
     }
 }
 
@@ -73,6 +152,9 @@ pub fn estimate_mhz(perf_pct: Option<f64>, max_clock_mhz: Option<u32>) -> Option
 /// WMI publishes as `Win32_Processor.MaxClockSpeed`; Windows records it in the
 /// processor description key, so reading it there avoids a WMI/PowerShell
 /// round trip and any new dependency. Read once by [`CpuFrequency::new`].
+///
+/// It is a BASE clock: the chain only publishes it, labelled `registry-base`,
+/// after PDH and `NtPowerInformation` both failed.
 #[cfg(windows)]
 fn max_clock_mhz() -> Option<u32> {
     use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
@@ -80,6 +162,20 @@ fn max_clock_mhz() -> Option<u32> {
         .open_subkey(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0").ok()?;
     let mhz: u32 = cpu.get_value("~MHz").ok()?;
     (mhz > 0).then_some(mhz)
+}
+
+/// One debug log per process for a PDH failure. Any status, including
+/// `c0000bc4` (a broken counter registry), is a normal absence: no error, no
+/// retry loop, and the caller falls through to the next source.
+#[cfg(windows)]
+fn log_pdh_failure_once(status: u32) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[telemetry] cpuFreqMhz PDH '% Processor Performance' unavailable (status 0x{status:08x}); using the next source"
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -96,9 +192,15 @@ impl PdhProcessorPerformance {
     fn open() -> Option<Self> {
         let path: Vec<u16> = COUNTER_PATH.encode_utf16().chain(std::iter::once(0)).collect();
         let mut query = std::ptr::null_mut();
-        if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) } != 0 { return None; }
+        let status = unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) };
+        if status != 0 {
+            log_pdh_failure_once(status as u32);
+            return None;
+        }
         let mut counter = std::ptr::null_mut();
-        if unsafe { PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) } != 0 {
+        let status = unsafe { PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) };
+        if status != 0 {
+            log_pdh_failure_once(status as u32);
             unsafe { PdhCloseQuery(query); }
             return None;
         }
@@ -110,11 +212,18 @@ impl PdhProcessorPerformance {
 #[cfg(windows)]
 impl PerformancePercent for PdhProcessorPerformance {
     fn read_percent(&mut self) -> Option<f64> {
-        if unsafe { PdhCollectQueryData(self.query) } != 0 { return None; }
+        let status = unsafe { PdhCollectQueryData(self.query) };
+        if status != 0 {
+            log_pdh_failure_once(status as u32);
+            return None;
+        }
         let mut value: PDH_FMT_COUNTERVALUE = unsafe { std::mem::zeroed() };
         let mut counter_type = 0u32;
         let status = unsafe { PdhGetFormattedCounterValue(self.counter, PDH_FMT_DOUBLE, &mut counter_type, &mut value) };
-        if status != 0 || value.CStatus != 0 { return None; }
+        if status != 0 || value.CStatus != 0 {
+            log_pdh_failure_once(if status != 0 { status as u32 } else { value.CStatus });
+            return None;
+        }
         let percent = unsafe { value.Anonymous.doubleValue };
         (percent.is_finite() && percent > 0.0).then_some(percent)
     }
@@ -131,10 +240,23 @@ unsafe impl Send for PdhProcessorPerformance {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::cpu_power_info::ProcessorMhz;
 
     struct FixedPercent(Option<f64>);
     impl PerformancePercent for FixedPercent {
         fn read_percent(&mut self) -> Option<f64> { self.0 }
+    }
+
+    struct FixedPower(Option<Vec<ProcessorMhz>>);
+    impl ProcessorPower for FixedPower {
+        fn read(&mut self) -> Option<Vec<ProcessorMhz>> { self.0.clone() }
+    }
+
+    fn rows() -> Vec<ProcessorMhz> {
+        vec![
+            ProcessorMhz { number: 0, current_mhz: 800, max_mhz: 4200 },
+            ProcessorMhz { number: 1, current_mhz: 4200, max_mhz: 4200 },
+        ]
     }
 
     #[test]
@@ -161,9 +283,47 @@ mod tests {
     fn lane_estimate_uses_the_counter_and_never_publishes_zero() {
         let counter = || Some(Box::new(FixedPercent(Some(130.0))) as Box<dyn PerformancePercent>);
         assert_eq!(CpuFrequency::with_percent(Some(3301), counter()).sample(), Some(4291.0));
-        assert_eq!(CpuFrequency::with_percent(Some(3301), Some(Box::new(FixedPercent(None)))).sample(), None);
+        // Without a counter the registry base is the labelled last resort.
+        let mut registry = CpuFrequency::with_percent(Some(3301), Some(Box::new(FixedPercent(None))));
+        assert_eq!(registry.sample_reading(),
+            Some(CpuFreqReading { mhz: 3301.0, source: CpuFreqSource::RegistryBase }));
         assert_eq!(CpuFrequency::with_percent(None, counter()).sample(), None);
-        assert_eq!(CpuFrequency::with_percent(Some(3301), None).sample(), None);
+        assert_eq!(CpuFrequency::with_percent(Some(3301), None).sample(),
+            Some(3301.0), "registry base is the fallback, not a zero");
+    }
+
+    #[test]
+    fn the_chain_prefers_pdh_then_power_information_then_registry_base() {
+        // PDH wins when both PDH and power-info resolve.
+        let mut freq = CpuFrequency::with_sources(
+            Some(4192),
+            Some(Box::new(FixedPercent(Some(100.0)))),
+            Some(Box::new(FixedPower(Some(rows())))),
+        );
+        assert_eq!(freq.sample_reading(),
+            Some(CpuFreqReading { mhz: 4192.0, source: CpuFreqSource::PdhEstimate }));
+
+        // PDH absent -> NtPowerInformation picks the busiest logical CPU.
+        let mut freq = CpuFrequency::with_sources(
+            Some(4192),
+            Some(Box::new(FixedPercent(None))),
+            Some(Box::new(FixedPower(Some(rows())))),
+        );
+        assert_eq!(freq.sample_reading(),
+            Some(CpuFreqReading { mhz: 4200.0, source: CpuFreqSource::PowerInformation }));
+
+        // PDH and power-info absent -> the base clock, explicitly labelled.
+        let mut freq = CpuFrequency::with_sources(
+            Some(4192),
+            Some(Box::new(FixedPercent(None))),
+            Some(Box::new(FixedPower(None))),
+        );
+        assert_eq!(freq.sample_reading(),
+            Some(CpuFreqReading { mhz: 4192.0, source: CpuFreqSource::RegistryBase }));
+
+        // Everything absent -> no reading at all.
+        let mut freq = CpuFrequency::with_sources(None, None, None);
+        assert_eq!(freq.sample_reading(), None);
     }
 
     /// Live, read-only proof that the counter path and the base clock resolve
@@ -176,7 +336,8 @@ mod tests {
         assert!(base >= 100, "implausible base clock {base}");
         let mut frequency = CpuFrequency::new();
         std::thread::sleep(std::time::Duration::from_millis(250));
-        let mhz = frequency.sample().expect("the _Total processor-performance counter is readable");
-        assert!((500.0..=15_000.0).contains(&mhz), "implausible estimate {mhz} from base {base}");
+        let reading = frequency.sample_reading().expect("at least one source resolves");
+        assert!((500.0..=15_000.0).contains(&reading.mhz),
+            "implausible estimate {} from source {}", reading.mhz, reading.source.label());
     }
 }
