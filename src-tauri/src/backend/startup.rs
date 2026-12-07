@@ -733,23 +733,48 @@ fn displaced_live_copy(registration: &Registration, exec: &Path) -> bool {
         })
 }
 
+/// What a saved target path proves. Only a definite absence may authorize
+/// deleting a registration: a permission error, an unreachable share or a
+/// transient IO failure says nothing about the file, so deleting on it would
+/// remove another copy's working task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetState { Present, Missing, Unknown }
+
+fn target_state(target: &str) -> TargetState {
+    match std::fs::metadata(normalized_path(target)) {
+        Ok(_) => TargetState::Present,
+        Err(error) => match error.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => TargetState::Missing,
+            _ => TargetState::Unknown,
+        },
+    }
+}
+
+/// The saved target's state; an entry that names nothing has no known target.
+fn saved_target_state(target: Option<&str>) -> TargetState {
+    target.map_or(TargetState::Unknown, target_state)
+}
+
 /// The reconcile decision, kept pure so the repair rules are testable without
 /// touching schtasks.
 ///
 /// `entry_exists` means an entry exists in this kind's location, whatever it
-/// names. `matches` means it already names this build. `target_missing` means
-/// the saved target file is gone. `intended` means this build's persisted
-/// preference (or the existing entry itself) asks for launch. `can_register`
-/// is false when this build runs from a disposable folder.
+/// names. `matches` means it already names this build. `target_state` says
+/// whether the saved target is present, definitely gone, or could not be
+/// probed at all; only a definite absence authorizes a deletion. `intended`
+/// means this build's persisted preference (or the existing entry itself) asks
+/// for launch. `can_register` is false when this build runs from a disposable
+/// folder.
 fn reconcile_plan(
-    entry_exists: bool, matches: bool, target_missing: bool, intended: bool, can_register: bool,
+    entry_exists: bool, matches: bool, target_state: TargetState, intended: bool, can_register: bool,
 ) -> ReconcilePlan {
     if matches { return ReconcilePlan::Settled; }
     if !entry_exists && !intended { return ReconcilePlan::Settled; }
     if !can_register {
         // Never point logon at a folder that the next build or a cleanup
-        // deletes. A dead entry is removed; a live one is left alone.
-        return if target_missing { ReconcilePlan::Remove } else { ReconcilePlan::Settled };
+        // deletes. A dead entry is removed; a live or unreadable one is left
+        // alone: an unknown target is not evidence of death.
+        return if target_state == TargetState::Missing { ReconcilePlan::Remove } else { ReconcilePlan::Settled };
     }
     ReconcilePlan::Repair
 }
@@ -778,8 +803,7 @@ pub fn reconcile(store: &NativeStore, kind: BuildKind) -> Result<ReconcileOutcom
     let plan = logon_plan(kind)?;
     let registration = read_registration(kind, &plan.executable)?;
     if registration.value_exists { return Ok(ReconcileOutcome::Settled); }
-    let target_missing = registration.target.as_deref()
-        .is_some_and(|target| !Path::new(&normalized_path(target)).is_file());
+    let target_state = saved_target_state(registration.target.as_deref());
     // An existing entry already asks for launch, whatever this settings file
     // says, so the settings read is only needed when nothing is registered.
     let intended = registration.entry_exists
@@ -787,7 +811,7 @@ pub fn reconcile(store: &NativeStore, kind: BuildKind) -> Result<ReconcileOutcom
     match reconcile_plan(
         registration.entry_exists,
         registration.value_exists,
-        target_missing,
+        target_state,
         intended,
         plan.refusal.is_none(),
     ) {
@@ -868,8 +892,8 @@ pub fn state(store: &NativeStore, kind: BuildKind) -> Result<Value, String> {
         || settings.get("activeProfileIds").and_then(Value::as_object).is_some_and(|values| values.values().any(|value| value.as_str().is_some_and(|value| !value.trim().is_empty())));
     let intended = settings.get("startWithWindows").and_then(Value::as_bool) == Some(true);
     let boot = settings.get("ocOnBoot").and_then(Value::as_bool) == Some(true);
-    let target_missing = registration.target.as_deref()
-        .is_some_and(|target| !Path::new(&normalized_path(target)).is_file());
+    // Only a definite absence is a hint; an unreadable target proves nothing.
+    let target_missing = saved_target_state(registration.target.as_deref()) == TargetState::Missing;
     let mut output = json!({
         "startWithWindows": registration.value_exists && intended,
         "applyOnBoot": registration.value_exists && boot && has_active_profile,
@@ -1059,22 +1083,22 @@ mod tests {
     #[test]
     fn reconcile_repairs_a_missing_or_moved_registration() {
         // Already pointing at this build: nothing to do.
-        assert_eq!(reconcile_plan(true, true, false, true, true), ReconcilePlan::Settled);
+        assert_eq!(reconcile_plan(true, true, TargetState::Present, true, true), ReconcilePlan::Settled);
         // Missing registration plus intent: create it at this build.
-        assert_eq!(reconcile_plan(false, false, false, true, true), ReconcilePlan::Repair);
+        assert_eq!(reconcile_plan(false, false, TargetState::Present, true, true), ReconcilePlan::Repair);
         // Nothing registered and no intent: leave the machine alone.
-        assert_eq!(reconcile_plan(false, false, false, false, true), ReconcilePlan::Settled);
+        assert_eq!(reconcile_plan(false, false, TargetState::Present, false, true), ReconcilePlan::Settled);
         // A moved install or a previous dist folder: re-point it at this build.
-        assert_eq!(reconcile_plan(true, false, false, true, true), ReconcilePlan::Repair);
+        assert_eq!(reconcile_plan(true, false, TargetState::Present, true, true), ReconcilePlan::Repair);
         // A live entry that names another executable is re-pointed too, which is
         // what repairs a replaced per-release folder.
-        assert_eq!(reconcile_plan(true, false, false, false, true), ReconcilePlan::Repair);
+        assert_eq!(reconcile_plan(true, false, TargetState::Present, false, true), ReconcilePlan::Repair);
         // The registered file is gone and this build cannot register from where
         // it runs: remove the dead entry rather than copy a disposable path.
-        assert_eq!(reconcile_plan(true, false, true, true, false), ReconcilePlan::Remove);
+        assert_eq!(reconcile_plan(true, false, TargetState::Missing, true, false), ReconcilePlan::Remove);
         // A live entry owned elsewhere is left alone when this build cannot
         // register and does not want to.
-        assert_eq!(reconcile_plan(true, false, false, false, false), ReconcilePlan::Settled);
+        assert_eq!(reconcile_plan(true, false, TargetState::Present, false, false), ReconcilePlan::Settled);
     }
 
     #[test]
@@ -1085,16 +1109,52 @@ mod tests {
         for bits in 0u8..32 {
             let entry_exists = bits & 1 != 0;
             let matches = bits & 2 != 0;
-            let target_missing = bits & 4 != 0;
+            let target_state = if bits & 4 != 0 { TargetState::Missing } else { TargetState::Present };
+            let target_missing = target_state == TargetState::Missing;
             let intended = bits & 8 != 0;
             let can_register = bits & 16 != 0;
-            let plan = reconcile_plan(entry_exists, matches, target_missing, intended, can_register);
+            let plan = reconcile_plan(entry_exists, matches, target_state, intended, can_register);
             assert!(!(plan == ReconcilePlan::Remove && !target_missing),
                 "removed a live registration: entry={entry_exists} matches={matches} missing={target_missing} intended={intended} can_register={can_register}");
             assert_eq!(plan == ReconcilePlan::Remove,
                 !matches && (entry_exists || intended) && !can_register && target_missing,
                 "Removed is exactly the dead-target refusal: entry={entry_exists} matches={matches} missing={target_missing} intended={intended} can_register={can_register}");
         }
+        // The third state is never "dead": an unreadable target is unknown
+        // evidence, so the sweep above must not extend to it.
+        for bits in 0u8..16 {
+            let entry_exists = bits & 1 != 0;
+            let matches = bits & 2 != 0;
+            let intended = bits & 4 != 0;
+            let can_register = bits & 8 != 0;
+            let plan = reconcile_plan(entry_exists, matches, TargetState::Unknown, intended, can_register);
+            assert_ne!(plan, ReconcilePlan::Remove,
+                "removed a registration whose target could not be probed: entry={entry_exists} matches={matches} intended={intended} can_register={can_register}");
+            if !can_register {
+                assert_eq!(plan, ReconcilePlan::Settled,
+                    "an unknown target settles the refusal: entry={entry_exists} matches={matches} intended={intended}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_proven_missing_target_authorizes_removal() {
+        // Present and missing are definite answers; a permission error, an
+        // unreachable share or a transient IO failure is UNKNOWN, and an
+        // unknown target is never deleted.
+        let present = target_file("state-present", true);
+        let missing = target_file("state-missing", false);
+        assert_eq!(saved_target_state(Some(present.trim_matches('"'))), TargetState::Present);
+        assert_eq!(saved_target_state(Some(missing.trim_matches('"'))), TargetState::Missing);
+        let _ = std::fs::remove_file(present.trim_matches('"'));
+        // A NUL byte makes fs::metadata fail with InvalidInput, not NotFound:
+        // indeterminate, never "the file is gone".
+        assert_eq!(target_state("unreadable\0target"), TargetState::Unknown);
+        assert_eq!(saved_target_state(None), TargetState::Unknown);
+        // The planner removes only the proven-missing case it always removed.
+        assert_eq!(reconcile_plan(true, false, TargetState::Missing, true, false), ReconcilePlan::Remove);
+        assert_eq!(reconcile_plan(true, false, TargetState::Unknown, true, false), ReconcilePlan::Settled);
+        assert_eq!(reconcile_plan(true, false, TargetState::Unknown, false, false), ReconcilePlan::Settled);
     }
 
     fn target_file(name: &str, exists: bool) -> String {

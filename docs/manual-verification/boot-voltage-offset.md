@@ -29,10 +29,12 @@ whether the apply ran, what it tried, and where it stopped.
 ## Which field answers what
 
 - `sysmanStage` names the exact call that failed. `set-mode`,
-  `set-frequency-target` and `set-voltage-target` are writer stages;
-  `target`/`frequency` failed before any write; `read-before` failed before the
-  request was derived; `read-after`/`verify` mean the write ran and the
-  read-back did not agree.
+  `set-frequency-target` and `set-voltage-target` are writer stages; `scale`,
+  `target` and `frequency` refused before any write (the units could not be
+  established, or the voltage/frequency target could not be derived);
+  `read-before` failed before the request was derived; `read-after` means the
+  post-write read itself failed; only `verify` means the write ran and the
+  read-back disagreed with the request.
 - `sysmanContext.baseline*` separates "the cold driver reported no baseline"
   (the fields are `null`) from "a baseline was present and different" (numbers).
   That distinguishes a driver that had not initialized from a real value

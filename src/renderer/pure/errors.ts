@@ -87,10 +87,15 @@ function requestedOffsetMv(per: import('../types.ts').PerControlResult | null | 
 /**
  * The honest voltage-offset failure sentence. The strength is chosen by
  * PROOF, never by the existence of a Sysman writer:
- * - strong: the IGCL offset was verified clear before Sysman ran, or a
- *   post-rollback read proved the offset clear - the live state IS 0 mV;
+ * - strong: a post-rollback read proved the offset clear, or the pre-write
+ *   Sysman baseline proved the offset was ALREADY 0 and no rollback was
+ *   attempted - the live state IS 0 mV;
  * - weak: a writer ran (`stateMayHaveChanged`) but nothing proved the
  *   offset clear - it MAY now be 0 mV.
+ * `igclOffsetCleared` is NOT proof on its own: it only records that the IGCL
+ * writer cleared its own offset before the Sysman writer ran, so a failing
+ * Sysman write (a verify mismatch in particular) leaves the old offset in
+ * place with that flag still set.
  * Null when the voltage evidence supports neither sentence, so gate/waiver
  * refusals and non-voltage controls keep their existing message untouched.
  */
@@ -99,12 +104,19 @@ export function voltageNotRestoredText(per: import('../types.ts').PerControlResu
   const requestedMv = requestedOffsetMv(per);
   if (requestedMv === null) return null;
   const readBackOffsetV = per.rollback?.readBack?.offsetV;
-  const provenClear = per.igclOffsetCleared === true
-    || (per.rollback?.ok === true && typeof readBackOffsetV === 'number'
-      && Number.isFinite(readBackOffsetV) && Math.abs(readBackOffsetV) <= VOLTAGE_RESTORED_EPSILON_V);
-  if (provenClear) {
+  const rollbackProvenClear = per.rollback?.ok === true
+    && typeof readBackOffsetV === 'number' && Number.isFinite(readBackOffsetV)
+    && Math.abs(readBackOffsetV) <= VOLTAGE_RESTORED_EPSILON_V;
+  const baselineOffsetNative = per.sysmanContext?.baselineOffsetNative;
+  const baselineScale = per.sysmanContext?.scale;
+  const baselineProvenClear = typeof baselineScale === 'number' && Number.isFinite(baselineScale)
+    && typeof baselineOffsetNative === 'number' && Number.isFinite(baselineOffsetNative)
+    && Math.abs(baselineOffsetNative) <= VOLTAGE_RESTORED_EPSILON_V;
+  const strong = rollbackProvenClear
+    || (per.igclOffsetCleared === true && per.rollback?.attempted !== true && baselineProvenClear);
+  if (strong) {
     return `Voltage offset is currently 0 mV (stock); the profile's ${requestedMv} mV was not restored. `
-      + 'The driver did not accept the write. Refresh, then apply the profile again.';
+      + 'The driver did not accept the write. Refresh, then apply again.';
   }
   if (per.stateMayHaveChanged === true) {
     return `The voltage offset may now be 0 mV instead of the profile's ${requestedMv} mV. Refresh before another apply.`;

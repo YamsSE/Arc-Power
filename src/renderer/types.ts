@@ -191,13 +191,22 @@ export interface PerControlResult {
   /** Native Sysman failure site + numeric request context. Declared here so
    *  the honest not-restored copy can name the requested offset; the native
    *  apply already emits it (schema v3), this file adds no producer. */
-  sysmanContext?: { requestedOffsetV?: number | null } | null;
+  sysmanContext?: {
+    requestedOffsetV?: number | null;
+    /** The native units-per-volt scale the writer used. Absent or null means
+     *  the units could not be established, so a baseline is uninterpretable. */
+    scale?: number | null;
+    /** The pre-write Sysman offset in NATIVE units; a finite value within one
+     *  product step of 0 proves the offset was already clear. */
+    baselineOffsetNative?: number | null;
+  } | null;
   /** The IGCL voltage offset was cleared and verified at 0 V before the
    *  Sysman writer ran (native voltage failures only). */
   igclOffsetCleared?: boolean;
   /** The post-failure rollback attempt; `ok` means a fresh read proved the
-   *  voltage offset clear. */
-  rollback?: { ok?: boolean; readBack?: { offsetV?: number | null } };
+   *  voltage offset clear. `attempted` separates "no rollback ran" from "a
+   *  rollback ran and failed". */
+  rollback?: { attempted?: boolean; ok?: boolean; readBack?: { offsetV?: number | null } | null };
   /** Composed failure text (F3 instant apply: refusals get the actionable
    *  message here; hard errors are mapped via pure/errors.ts errorMessage). */
   message?: string;

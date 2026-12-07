@@ -26,6 +26,11 @@ struct ControlSummary {
     sysman_stage: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sysman_context: Option<super::sysman_voltage::SysmanContext>,
+    /// Monotonic write order. Two summaries can share one millisecond, and an
+    /// in-place update keeps its vector position, so neither timestamp nor
+    /// position alone can identify the pair that is oldest.
+    #[serde(skip)]
+    written_seq: u64,
 }
 
 // Keep this in sync with gpu_apply, VF, Sysman and preflight producers. Only
@@ -142,6 +147,13 @@ struct Snapshot {
     truncated: bool,
     #[serde(skip)]
     sysman_context_ring: Vec<(usize, &'static str)>,
+    /// The write counter for `ControlSummary::written_seq`.
+    #[serde(skip)]
+    summary_seq: u64,
+    /// The summary written last. It is exempt from eviction: the failure being
+    /// persisted must survive the trim, whatever its timestamp or position.
+    #[serde(skip)]
+    last_summary: Option<(usize, &'static str)>,
 }
 
 impl Snapshot {
@@ -157,6 +169,7 @@ impl Snapshot {
             registration: "not-observed",
             events_dropped: 0, events: Vec::new(), control_summaries: Vec::new(),
             control_summaries_truncated: 0, truncated: false, sysman_context_ring: Vec::new(),
+            summary_seq: 0, last_summary: None,
         };
         snapshot.phase("startup-entered", now);
         if let Some(reason) = owner.reason { snapshot.skipped(reason, now); }
@@ -227,10 +240,11 @@ impl Snapshot {
             // longer null for a Sysman voltage failure.
             let stage = stage.or_else(|| sysman_stage.and_then(coarse_stage_for_sysman));
             let context_present = sysman_context.is_some();
+            self.summary_seq = self.summary_seq.saturating_add(1);
             let summary = ControlSummary { entry_index: index, control: name, at_ms: at,
                 ok, error_code: code, stage,
                 state_may_have_changed: item.get("stateMayHaveChanged").and_then(Value::as_bool),
-                sysman_stage, sysman_context };
+                sysman_stage, sysman_context, written_seq: self.summary_seq };
             if let Some(existing) = self.control_summaries.iter_mut().find(|s| s.entry_index == index && s.control == name) {
                 *existing = summary;
             } else if self.control_summaries.len() < MAX_SUMMARIES {
@@ -239,6 +253,9 @@ impl Snapshot {
                 self.control_summaries_truncated = self.control_summaries_truncated.saturating_add(1);
                 continue;
             }
+            // Recorded only for a pair that really landed: this is the entry
+            // the caller is writing and the one eviction must never drop.
+            self.last_summary = Some((index, name));
             self.track_sysman_context(index, name, context_present);
         }
     }
@@ -277,14 +294,16 @@ impl Snapshot {
             return true;
         }
         if self.control_summaries.len() > 1 {
-            // Oldest by observation time, and never the newest summary: an
-            // in-place update replaces a pair wherever it sits, so the failure
-            // being written is not necessarily the last element.
-            let newest = self.control_summaries.iter().enumerate()
-                .max_by_key(|(_, summary)| summary.at_ms).map(|(index, _)| index);
+            // Oldest by (observation time, write order) with the pair just
+            // written exempted. Equal `at_ms` values are normal - one apply
+            // writes all of its per-control results in the same millisecond -
+            // and an in-place update keeps the pair wherever it already sits,
+            // so neither timestamp nor position alone identifies the oldest.
             let oldest = self.control_summaries.iter().enumerate()
-                .filter(|(index, _)| Some(*index) != newest)
-                .min_by_key(|(_, summary)| summary.at_ms).map(|(index, _)| index);
+                .filter(|(_, summary)|
+                    Some((summary.entry_index, summary.control)) != self.last_summary)
+                .min_by_key(|(_, summary)| (summary.at_ms, summary.written_seq))
+                .map(|(index, _)| index);
             let Some(oldest) = oldest else { return false; };
             self.control_summaries.remove(oldest);
             let retained: Vec<(usize, &'static str)> = self.sysman_context_ring.iter().copied()
@@ -811,6 +830,29 @@ mod tests {
         assert_eq!(summaries.iter().filter(|summary| summary["sysmanContext"].is_object()).count(), 8);
         assert!(serde_json::to_vec(&diagnostic).unwrap().len() < MAX_BYTES);
         assert!(serde_json::to_vec_pretty(&diagnostic).unwrap().len() < MAX_BYTES);
+    }
+
+    /// Several boot entries can finish inside one millisecond, and an in-place
+    /// update keeps its original vector position. Recency must come from the
+    /// write order, never from where the pair happens to sit.
+    #[test]
+    fn an_equal_timestamp_update_keeps_the_entry_that_was_just_written() {
+        let mut diagnostic = Snapshot::new("portable", Owner::NATIVE, 1);
+        let failure = json!({"gpuVoltOffsetV": {"ok": false, "errorCode": "io-failed",
+            "sysmanStage": "verify", "sysmanContext": sysman_context_json()}});
+        for index in 0..4 { diagnostic.controls(index, &failure, 9); }
+        // The newest failure updates the FIRST vector position in place.
+        diagnostic.controls(0, &failure, 9);
+        while diagnostic.control_summaries.len() > 1 {
+            assert!(diagnostic.evict_oldest(), "every trim but the last must make progress");
+        }
+        let value = serde_json::to_value(&diagnostic).unwrap();
+        let summaries = value["controlSummaries"].as_array().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0]["entryIndex"], 0, "the entry just written must survive");
+        assert_eq!(summaries[0]["atMs"], 9);
+        assert_eq!(summaries[0]["sysmanContext"]["targetV"], 0.883,
+            "and its context must survive with it");
     }
 
     /// The composed maximum the field machine can reach: 16 boot entries x the

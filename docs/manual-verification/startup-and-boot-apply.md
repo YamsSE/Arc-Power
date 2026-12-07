@@ -37,7 +37,7 @@ From the folder that holds the shipped artifacts:
 
 | Check | Command | Expected | Record | PASS/FAIL |
 | --- | --- | --- | --- | --- |
-| Build identity | `Get-Content .\native-distribution.json -Raw` | `compatibilityBackend` reads `none (native-only package)`; record `nativeExecutableSha256`, `portableSha256`, `installerSha256` and `wrapperTechnology` | text | |
+| Build identity | `Get-Content .\native-distribution.json -Raw` | `compatibilityBackend` reads `none (native-only package)`; record `nativeExecutableSha256`, `portableSha256` and `wrapperTechnology`, plus `installerSha256` only on a `--with-installer` build | text | |
 | Installed exe hash | `Get-FileHash 'C:\Program Files\Arc Power\Arc Power.exe' -Algorithm SHA256` | equals `nativeExecutableSha256` | hash | |
 | Windows build | `(Get-CimInstance Win32_OperatingSystem).Caption; (Get-CimInstance Win32_OperatingSystem).Version; (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuildNumber` | record | text | |
 | Account token | `whoami /groups \| findstr /i "S-1-5-32-544"` | the Administrators line is present; if it ends `Group used for deny only` this is a standard-user token, which section 1 needs | line | |
@@ -282,9 +282,11 @@ Payload path row as FAIL and stop - do not carry on with an empty `$task`.
 | `<RunLevel>` | `HighestAvailable` | value | |
 | Elevation in practice | the launched app is elevated: the `BootApplyDiagnostics.json` its own launch writes reports `owner: "native"` (an unelevated launch writes `owner: "none"`), and the Profiles boot card carries no administrator-rights sentence | yes/no | |
 
-The wrapper unpacks to a fresh `%TEMP%\ns<5 chars>.tmp` folder at every launch
-(NSIS `GetTempFileName`, so the prefix is `ns` and the remainder varies) and
-deletes it on exit. That folder is disposable, which is exactly why the
+The wrapper unpacks to a fresh `%TEMP%\ns<letter><4 hex digits>.tmp` folder at
+every launch: NSIS `my_GetTempFileName` passes the prefix `ns` plus one letter
+(`prefix[2]` is `'a' + GetTickCount() % 26`) to `GetTempFileName`, which then
+appends four hex digits and `.tmp`, for example `nsa1f3c.tmp`. It deletes that
+folder on exit. That folder is disposable, which is exactly why the
 registration must name the wrapper. The listing above is a cross-check only: an
 empty listing proves nothing, because the folder exists only while the wrapper's
 child runs, so the assertion is the `False` in the Payload path row.
@@ -339,7 +341,7 @@ process.
 
 | Check | Expected | Record | PASS/FAIL |
 | --- | --- | --- | --- |
-| Logon | no `0x80070002` entry and no "Arc Power" task failure in Event Viewer (Windows Logs > System, source `TaskScheduler`) | observed | |
+| Logon | no `0x80070002` at logon. Cross-check Applications and Services Logs > Microsoft > Windows > TaskScheduler > Operational for a `TaskScheduler` error (Events 201/203, Error Value `2147942402`); Windows Logs > System does not record task-launch failures | observed | |
 | Task | `schtasks /query /tn ArcPowerStartup` exits 1 | exit code | |
 | Process | no Arc Power process at the desktop (`Get-Process -Name 'Arc Power'` is empty) | yes/no | |
 
@@ -351,8 +353,8 @@ of this fix, and must be recorded separately.
 
 | Check | Expected | Record | PASS/FAIL |
 | --- | --- | --- | --- |
-| Logon failure | a `0x80070002` logon task error | observed | |
-| Last result | `(Get-ScheduledTaskInfo -TaskName ArcPowerStartup).LastTaskResult` is `2147942402` (`0x80070002`) | value | |
+| Last result (primary) | `(Get-ScheduledTaskInfo -TaskName ArcPowerStartup).LastTaskResult` is `2147942402` (`0x80070002`) | value | |
+| Logon failure (cross-check) | the same failure in Applications and Services Logs > Microsoft > Windows > TaskScheduler > Operational: Events 201/203 with Error Value `2147942402`. Windows Logs > System never records a task-launch failure | observed | |
 | Orphan remains | the task still exists and still names the deleted path | present | |
 
 Manual fallback, only when the Settings action cannot run and an orphan has to be

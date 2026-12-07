@@ -351,6 +351,62 @@ impl BootApplyReport {
     }
 }
 
+/// The proof threshold for "the offset is at 0 V" (one product mV step).
+const VOLTAGE_RESTORED_EPSILON_V: f64 = 0.0005;
+
+fn finite_number(value: Option<&Value>) -> Option<f64> {
+    value.and_then(Value::as_f64).filter(|value| value.is_finite())
+}
+
+/// `Math.round`: JS rounds `-x.5` toward +infinity where `f64::round` rounds
+/// away from zero. The requested whole-mV value must render identically on
+/// both surfaces, so the JS rule is reproduced rather than assumed.
+fn round_like_js(value: f64) -> f64 {
+    (value + 0.5).floor()
+}
+
+/// The honest voltage-offset failure sentence for the NATIVE boot `detail`.
+///
+/// Mirrors `voltageNotRestoredText` (src/renderer/pure/errors.ts) and
+/// `voltageNotRestoredClause` (src/main/tray.js) exactly. Both sides pin the
+/// same literal: the Rust test `the_native_boot_detail_carries_the_identical_not_restored_clause`
+/// and the JS test `the strong sentence is the exact literal the native boot
+/// detail emits`. Strong only on proof - a
+/// post-rollback read proving the offset clear, or a pre-write Sysman baseline
+/// of 0 at a known scale with no rollback attempted. `igclOffsetCleared` alone
+/// is not proof: it only says the IGCL writer cleared its own offset before
+/// the Sysman writer ran.
+pub fn voltage_not_restored_clause(per: &Value) -> Option<String> {
+    if per.get("ok").and_then(Value::as_bool) == Some(true) { return None; }
+    let context = per.get("sysmanContext");
+    let requested = finite_number(context.and_then(|context| context.get("requestedOffsetV")))?;
+    let requested_mv = round_like_js(requested * 1000.0);
+    if requested_mv == 0.0 { return None; }
+    let rollback = per.get("rollback");
+    let read_back = finite_number(rollback.and_then(|rollback| rollback.get("readBack"))
+        .and_then(|read_back| read_back.get("offsetV")));
+    let rollback_proven_clear = rollback.and_then(|rollback| rollback.get("ok"))
+        .and_then(Value::as_bool) == Some(true)
+        && read_back.is_some_and(|offset| offset.abs() <= VOLTAGE_RESTORED_EPSILON_V);
+    let scale = finite_number(context.and_then(|context| context.get("scale")));
+    let baseline = finite_number(context.and_then(|context| context.get("baselineOffsetNative")));
+    let baseline_proven_clear = scale.is_some()
+        && baseline.is_some_and(|offset| offset.abs() <= VOLTAGE_RESTORED_EPSILON_V);
+    let rollback_attempted = rollback.and_then(|rollback| rollback.get("attempted"))
+        .and_then(Value::as_bool) == Some(true);
+    let strong = rollback_proven_clear
+        || (per.get("igclOffsetCleared").and_then(Value::as_bool) == Some(true)
+            && !rollback_attempted && baseline_proven_clear);
+    let requested_mv = requested_mv as i64;
+    if strong {
+        return Some(format!("Voltage offset is currently 0 mV (stock); the profile's {requested_mv} mV was not restored. The driver did not accept the write. Refresh, then apply again."));
+    }
+    if per.get("stateMayHaveChanged").and_then(Value::as_bool) == Some(true) {
+        return Some(format!("The voltage offset may now be 0 mV instead of the profile's {requested_mv} mV. Refresh before another apply."));
+    }
+    None
+}
+
 pub fn boot_apply_entry_report(
     prepared: &HostApplyBatchPrepared,
     outcome: &HostApplyOutcome,
@@ -371,31 +427,54 @@ pub fn boot_apply_entry_report(
             HostApplyOutcome::Applied { .. } | HostApplyOutcome::AlreadyApplied { .. }
         );
 
+    let status = if partial {
+        BootApplyEntryStatus::Partial
+    } else if matches!(
+        outcome,
+        HostApplyOutcome::Applied { .. } | HostApplyOutcome::AlreadyApplied { .. }
+    ) {
+        BootApplyEntryStatus::Completed
+    } else {
+        BootApplyEntryStatus::Failed
+    };
+    let reason = if partial {
+        Some(
+            "Some requested controls were refused during preflight; routed controls may have applied"
+                .into(),
+        )
+    } else {
+        outcome.reason().map(str::to_owned)
+    };
+    // A failed entry names the voltage state exactly like the renderer toast
+    // and the tray balloon: only the proof-carrying result produces a clause.
+    let voltage = if status == BootApplyEntryStatus::Failed {
+        let per_control = match outcome {
+            HostApplyOutcome::Refused { per_control, .. } => Some(per_control),
+            HostApplyOutcome::Applied { result, .. }
+            | HostApplyOutcome::AlreadyApplied { result, .. } => result.get("perControl"),
+            _ => None,
+        };
+        // The same key the renderer surfaces read: the canonical per-control
+        // result of the voltage lane.
+        per_control.and_then(|per_control| per_control.get("gpuVoltOffsetV"))
+            .and_then(voltage_not_restored_clause)
+    } else {
+        None
+    };
+    let reason = match (reason, voltage) {
+        (Some(reason), Some(clause)) => Some(format!("{reason} {clause}")),
+        (reason, _) => reason,
+    };
+
     BootApplyEntryReport {
         profile_id: prepared.profile_id.clone(),
-        status: if partial {
-            BootApplyEntryStatus::Partial
-        } else if matches!(
-            outcome,
-            HostApplyOutcome::Applied { .. } | HostApplyOutcome::AlreadyApplied { .. }
-        ) {
-            BootApplyEntryStatus::Completed
-        } else {
-            BootApplyEntryStatus::Failed
-        },
+        status,
         category: Some(if partial {
             "partial-apply".into()
         } else {
             outcome.category().to_owned()
         }),
-        reason: if partial {
-            Some(
-                "Some requested controls were refused during preflight; routed controls may have applied"
-                    .into(),
-            )
-        } else {
-            outcome.reason().map(str::to_owned)
-        },
+        reason,
         target_key,
         refused_controls,
     }
@@ -2513,5 +2592,41 @@ mod tests {
         waiter.join().unwrap();
         assert_eq!(report.status, BootApplyStatus::Completed);
         assert_eq!(report.detail, "Applied 1 active profile(s)");
+    }
+
+    /// TWIN: `test/voltage-not-restored.test.js` pins this same literal on the
+    /// JS side. Packaged builds are Electron-free, so the native `detail` is
+    /// the only boot surface in the product; it must say exactly what the
+    /// renderer toast says. Change one, change both.
+    const NOT_RESTORED_STRONG: &str = "Voltage offset is currently 0 mV (stock); the profile's -100 mV was not restored. The driver did not accept the write. Refresh, then apply again.";
+
+    #[test]
+    fn the_native_boot_detail_carries_the_identical_not_restored_clause() {
+        let entry = json!({
+            "ok": false, "stateMayHaveChanged": true, "igclOffsetCleared": true,
+            "sysmanContext": {"requestedOffsetV": -0.1, "scale": 1000.0, "baselineOffsetNative": 0.0},
+        });
+        assert_eq!(voltage_not_restored_clause(&entry).as_deref(), Some(NOT_RESTORED_STRONG));
+        // The clause reaches the persisted detail through the entry reason.
+        let outcome = HostApplyOutcome::Refused {
+            reason: "zesFrequencyOcSetVoltageTarget failed".into(),
+            per_control: json!({"gpuVoltOffsetV": entry}),
+            kind: HostRefusalKind::Driver,
+        };
+        let prepared = HostApplyBatchPrepared { profile_id: "p1".into(), outcome };
+        let mut report = BootApplyReport::new(BootApplyStatus::Applying, false, "");
+        report.entries.push(boot_apply_entry_report(&prepared, &prepared.outcome));
+        report.finish_execution(true);
+        assert_eq!(report.status, BootApplyStatus::Failed);
+        assert_eq!(report.detail.matches(NOT_RESTORED_STRONG).count(), 1, "detail: {}", report.detail);
+        assert!(report.detail.ends_with(NOT_RESTORED_STRONG), "detail: {}", report.detail);
+        // IGCL cleared alone stays the weak sentence here too: the JS rule and
+        // this helper must never drift apart.
+        let weak = json!({"ok": false, "stateMayHaveChanged": true,
+            "igclOffsetCleared": true, "sysmanContext": {"requestedOffsetV": -0.1}});
+        assert_eq!(voltage_not_restored_clause(&weak).as_deref(), Some(
+            "The voltage offset may now be 0 mV instead of the profile's -100 mV. Refresh before another apply."));
+        // No sentence without voltage evidence.
+        assert_eq!(voltage_not_restored_clause(&json!({"ok": false})), None);
     }
 }
