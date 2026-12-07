@@ -54,7 +54,7 @@ import { THEMES, OVERLAY_POSITIONS, OVERLAY_STAT_IDS, OVERLAY_STATS_DEFAULT, OVE
 // M17c: the vendor-telemetry lane (non-Intel GPU readouts - NVML/ADL via
 // koffi, hook = the no-device telemetry path, mock fixtures under
 // RID_MOCK_VENDOR).
-import { createVendorTelemetry } from './vendor-telemetry/vendor-telemetry.js';
+import { createVendorTelemetry, mergeSyntheticSample } from './vendor-telemetry/vendor-telemetry.js';
 import { physicalTargetOf } from './gpu-inventory.js';
 import { displayKeyInNamespace, displayKeySuffix } from './display-identity.js';
 import { GameProfileStore, canonicalExePath, mergeGameGpuProfiles, mergeGameGpuProfilePatch, normalizeAssociation, normalizeGameGpuProfile, normalizeGameSettings } from './store/game-profile-store.js';
@@ -142,6 +142,30 @@ export function mergeIntelTelemetryGpuUtil(extra = {}, sample = null, gpuUtil = 
     gpuUtilPct: pct,
     utilPct: pct,
     gpuUtilSource: typeof gpuUtil.gpuUtilSource === 'string' ? gpuUtil.gpuUtilSource : null,
+  };
+}
+
+/**
+ * Compose one null/focus-unavailable lane sample: the OS/system stats plus the
+ * vendor adapter readouts, using the SAME precedence as the synthetic lanes
+ * (mergeSyntheticSample: OS utilization wins; a present vendor used-VRAM wins
+ * with the OS fallback for gpuMemUsedBytes; the vendor fills temp/clock/power;
+ * metadata never rides the sample).
+ *
+ * System RAM (memoryUsedBytes) belongs to the OS lane alone. It is re-pinned
+ * AFTER the merge so a vendor used-VRAM reading can never be written into it:
+ * an absent OS value stays absent instead of borrowing the GPU byte count.
+ *
+ * Pure: neither input is mutated. Never throws.
+ * @param {object|null} extra the OS/system fast-lane sample
+ * @param {object|null} vendorSample the vendor adapter sample
+ * @returns {object}
+ */
+export function composeNullLaneSample(extra = {}, vendorSample = null) {
+  const osSample = extra && typeof extra === 'object' ? extra : {};
+  return {
+    ...mergeSyntheticSample(osSample, vendorSample),
+    memoryUsedBytes: osSample.memoryUsedBytes,
   };
 }
 
@@ -2091,12 +2115,12 @@ export function createIpcHandlers({
         t: Date.now(),
         deviceId: null,
         sessionGeneration: generation,
-        ...extra,
-        // M17c: vendor readouts win over the WMI sys-stats on overlap.
-        ...(vendorSample ?? {}),
-        // M17g: used-RAM composition stays in the fast lane; vendor used-VRAM
-        // remains the preferred value where it exists.
-        memoryUsedBytes: vendorSample?.gpuMemUsedBytes ?? extra.memoryUsedBytes,
+        // Precedence identical to the other vendor lanes: OS utilization
+        // wins; a present vendor used-VRAM wins with the OS fallback for
+        // gpuMemUsedBytes; the vendor fills temp/clock/power. System RAM
+        // (memoryUsedBytes) stays OS-only - the merge result is spread first,
+        // then pinned to the OS value so GPU bytes can never contaminate it.
+        ...composeNullLaneSample(extra, vendorSample),
       });
       return true;
     };
@@ -2203,8 +2227,10 @@ export function createIpcHandlers({
           deviceKeys: telemetryAliases ? [...new Set([stableDeviceKey, ...telemetryAliases].filter(Boolean))] : null,
           deviceName: target?.name ?? null,
           sessionGeneration: generation,
-          ...extra,
-          ...(sample ?? {}),
+          // Precedence: OS utilization wins; a present vendor used-VRAM
+          // wins with the OS value as fallback; the vendor fills
+          // temp/clock/power and any other field the OS lacks.
+          ...mergeSyntheticSample(extra, sample),
         });
         return true;
       };
@@ -2513,14 +2539,10 @@ export function createIpcHandlers({
             let sample = null;
             try { sample = vendor?.sample ? await vendor.sample() : null; } catch { sample = null; }
             if (generation !== overlayTelemetryGeneration) return;
-            const merged = {
-              ...extra,
-              ...(sample ?? {}),
-              // A vendor adapter may report null for generic fields even
-              // though the OS stats lane has a valid per-target value.
-              gpuMemUsedBytes: sample?.gpuMemUsedBytes ?? extra.gpuMemUsedBytes ?? null,
-              gpuUtilPct: sample?.gpuUtilPct ?? extra.gpuUtilPct ?? null,
-            };
+            // Precedence: OS utilization wins; a present vendor used-VRAM
+            // wins with the OS value as fallback; the vendor fills
+            // temp/clock/power and any other field the OS lacks.
+            const merged = mergeSyntheticSample(extra, sample);
             emitTelemetry({
               t: Date.now(),
               deviceId,

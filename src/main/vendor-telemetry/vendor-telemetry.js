@@ -42,6 +42,79 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // missing dir degrades to the real adapters, never a crash).
 export const VENDOR_FIXTURES_DIR = path.resolve(__dirname, '..', '..', '..', 'mock', 'vendor');
 
+/** Fixture metadata / static-info keys: they describe the fixture (or feed
+ *  deviceInfo()) and must NEVER ride a TelemetrySample. vramBytes is the
+ *  deviceInfo()-only NVML total; pnp/bdf/token/deviceKey are identity; a
+ *  source that ignores this list is still filtered by mergeSyntheticSample.
+ */
+export const VENDOR_SAMPLE_METADATA_KEYS = Object.freeze([
+  'vendor', 'notes', 'vramBytes', 'pnpDeviceId', 'bdf', 'physicalToken', 'deviceKey',
+]);
+const VENDOR_SAMPLE_METADATA = new Set(VENDOR_SAMPLE_METADATA_KEYS);
+/** The fields the OS lane owns whenever it has a value: the device-wide
+ *  utilisation counters only. Used-VRAM is NOT here - the native order is
+ *  vendor > OS fallback for used VRAM. */
+const OS_PRECEDENCE_KEYS = new Set(['gpuUtilPct', 'utilPct']);
+const hasValue = (value) => value !== null && value !== undefined;
+
+/**
+ * Compose one synthetic/vendor sample: the OS per-target stats plus the
+ * vendor adapter readouts.
+ *
+ *   - OS gpuUtilPct/utilPct win over the vendor utilization (the Windows
+ *     device-wide counter is authoritative for utilization);
+ *   - used VRAM follows the native vendor > OS order: a present vendor
+ *     gpuMemUsedBytes overwrites, and the OS value is the fallback when the
+ *     vendor sample has none;
+ *   - the vendor overwrites temperature/clock/power (and any other
+ *     non-util field) with a present value; the OS value survives only
+ *     when the vendor has none;
+ *   - a missing or null value never erases a present one;
+ *   - the vendor's util aliases are normalized first (utilPct is canonical,
+ *     gpuUtilPct mirrors it) and extra.gpuUtilSource is cleared when the
+ *     vendor utilization is used;
+ *   - metadata keys never enter the merged sample.
+ *
+ * Pure: neither input is mutated. Never throws.
+ * @param {object|null} extra the OS/system stats for the target
+ * @param {object|null} vendorSample the adapter sample
+ * @returns {object}
+ */
+export function mergeSyntheticSample(extra = {}, vendorSample = null) {
+  const osSample = extra && typeof extra === 'object' ? extra : {};
+  const merged = { ...osSample };
+  const vendor = vendorSample && typeof vendorSample === 'object' ? vendorSample : {};
+  const osHasUtil = hasValue(osSample.gpuUtilPct) || hasValue(osSample.utilPct);
+  // Native normalizes the vendor pair before merging: utilPct is canonical
+  // and gpuUtilPct mirrors it, never the other way round.
+  const vendorUtil = hasValue(vendor.utilPct)
+    ? vendor.utilPct
+    : (hasValue(vendor.gpuUtilPct) ? vendor.gpuUtilPct : null);
+  let vendorUtilUsed = false;
+  for (const [key, value] of Object.entries(vendor)) {
+    if (!hasValue(value) || VENDOR_SAMPLE_METADATA.has(key)) continue;
+    if (OS_PRECEDENCE_KEYS.has(key)) {
+      // OS utilization wins; only a vendor-only reading is adopted, and then
+      // both aliases carry the same normalized value.
+      if (osHasUtil || !hasValue(vendorUtil)) continue;
+      merged.utilPct = vendorUtil;
+      merged.gpuUtilPct = vendorUtil;
+      if (!vendorUtilUsed) {
+        vendorUtilUsed = true;
+        delete merged.gpuUtilSource;
+      }
+      continue;
+    }
+    // Everything else (used VRAM included): the vendor overwrites when it
+    // has a present value; its null/absent fields were skipped above, so the
+    // OS base value survives as the fallback.
+    merged[key] = value;
+  }
+  if (hasValue(merged.utilPct) && !hasValue(merged.gpuUtilPct)) merged.gpuUtilPct = merged.utilPct;
+  else if (hasValue(merged.gpuUtilPct) && !hasValue(merged.utilPct)) merged.utilPct = merged.gpuUtilPct;
+  return merged;
+}
+
 /** The vendor id -> canonical name map (the sysinfo vendor predicate:
  *  /VEN_10DE -> NVIDIA, /VEN_1002 -> AMD). */
 export function controllerVendorOf(pnpDeviceId) {
@@ -72,14 +145,18 @@ export function vendorOf(sysinfoPayload) {
 }
 
 /**
- * The fixture adapter (RID_MOCK_VENDOR path): reads mock/vendor/<id>.json
- * (the fake-vendor fixture sample - the deterministic shape the ui-verify
- * pins) and reports it verbatim on every sample.
+ * The fixture adapter (RID_MOCK_VENDOR path): reads
+ * <fixturesDir>/<id>.json (default mock/vendor/ - the fake-vendor fixture
+ * sample, the deterministic shape the ui-verify pins) and reports it
+ * verbatim on every sample. fixturesDir is the test injection seam; the
+ * lane default stays mock/vendor.
  * @param {'nvml'|'adl'} vendorId
+ * @param {number} index the adapter ordinal
+ * @param {{ fixturesDir?: string }} [options]
  * @returns {object} the fixture adapter duck type
  */
-export function createVendorFixtureAdapter(vendorId, index = 0) {
-  const file = path.join(VENDOR_FIXTURES_DIR, `${vendorId}.json`);
+export function createVendorFixtureAdapter(vendorId, index = 0, { fixturesDir = VENDOR_FIXTURES_DIR } = {}) {
+  const file = path.join(fixturesDir, `${vendorId}.json`);
   let fixture = null;
   let error = null;
   try {
@@ -94,15 +171,15 @@ export function createVendorFixtureAdapter(vendorId, index = 0) {
     init: () => {},
     // Emit only the non-null SAMPLE fields (a null fixture field = the
     // honest absent source - never a literal null in the sample; the
-    // `notes`/`vendor` fixture metadata never rides the sample). M17d:
-    // `vramBytes` is the deviceInfo()-ONLY static field (the NVML total) -
-    // it must never leak into the telemetry sample (it is not a
-    // TelemetrySample field).
+    // metadata/static-info keys - see VENDOR_SAMPLE_METADATA_KEYS - never
+    // ride the sample). M17d: `vramBytes` is the deviceInfo()-ONLY static
+    // field (the NVML total) - it must never leak into the telemetry sample
+    // (it is not a TelemetrySample field).
     sample: async () => {
       if (!fixture) return null;
       const out = {};
       for (const [k, v] of Object.entries(fixture)) {
-        if ((k === 'notes' || k === 'vendor' || k === 'vramBytes') || v === null || v === undefined) continue;
+        if (VENDOR_SAMPLE_METADATA.has(k) || v === null || v === undefined) continue;
         out[k] = v;
       }
       return out;
@@ -144,12 +221,13 @@ export function createVendorFixtureAdapter(vendorId, index = 0) {
  * @param {{
  *   sysinfo?: { get: () => Promise<unknown> },   // the sysinfo adapter
  *   adapters?: Array<{ vendor: string, ... }>,   // injected adapter list (tests)
+ *   fixturesDir?: string,                         // RID_MOCK_VENDOR fixture dir (tests)
  * }} deps
  * @returns {{
  *   start: () => Promise<{ vendor: 'nvidia'|'amd'|null, sample: () => Promise<object|null> } | null>,
  * }}
  */
-export function createVendorTelemetry({ sysinfo = null, adapters = null } = {}) {
+export function createVendorTelemetry({ sysinfo = null, adapters = null, fixturesDir = VENDOR_FIXTURES_DIR } = {}) {
   let adapter = null;
   let started = false;
   let liveBoundDeviceKey = null;
@@ -230,7 +308,7 @@ export function createVendorTelemetry({ sysinfo = null, adapters = null } = {}) 
     liveBoundDeviceKey = null;
     try {
       if ((knob === 'nvml' && wantedVendor === 'nvidia') || (knob === 'adl' && wantedVendor === 'amd')) {
-        adapter = createVendorFixtureAdapter(knob, wantedIndex);
+        adapter = createVendorFixtureAdapter(knob, wantedIndex, { fixturesDir });
         adapter.deviceKey = wantedKey;
         return manage(adapter, wantedKey, owner);
       }
