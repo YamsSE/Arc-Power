@@ -19,10 +19,13 @@ negative-voltage path additionally clears the IGCL voltage offset to 0 mV
 before the Sysman write. The Sysman write then fails partway (the OC mode can be
 enabled and `set-voltage-target` refused), and the apply correctly refuses.
 Because the offset was already cleared, the adapter stays at stock voltage
-instead of the profile's undervolt. P3 made that state
-honest - the toast and the boot balloon now say "Voltage offset is currently
-0 mV (stock); the profile's -X mV was not restored..." - but the transaction
-still loses the previous offset before the write is attempted.
+instead of the profile's undervolt. P3 made that state honest: when a
+post-rollback read proves the offset clear, the toast and the boot balloon say
+"Voltage offset is currently 0 mV (stock); the profile's -X mV was not
+restored." When the rollback cannot be verified, or a pre-write stage fails
+with no provable zero baseline, they say only that the offset "may now be
+0 mV" - the app does not assert a value it cannot prove - but the
+transaction still loses the previous offset before the write is attempted.
 
 ## Options and consequences
 
@@ -32,8 +35,8 @@ still loses the previous offset before the write is attempted.
   state, so a surviving offset can never silently corrupt a saved VF curve or
   stack under a new undervolt.
 - A mid-transaction failure still loses the previous offset, but the user is
-  told the exact state, the failure names its stage, and no automatic retry
-  touches the driver again.
+  told the state the app can prove, the failure names its stage, and no
+  automatic retry touches the driver again.
 - Cost: no transaction change. The honest copy ships with 1.4.x.
 
 ### B. Stage the reset: clear only the controls the profile overwrites
