@@ -1,14 +1,15 @@
 # Manual verification: start-up and boot apply (Windows logon)
 
 **This procedure is the only way to close the four remaining start-up rows.**
-No test, fixture or code review can: every row below ends at Windows Task
-Scheduler firing `ArcPowerStartup` with a highest-available run level at logon,
-and at the process it starts actually being elevated. **The run is
-owner-approved and manual.** It reboots the machine by hand and contains **no
-scripted reboot**, **no `schtasks /create`** and **no `/delete`** anywhere
-except the single documented manual fallback in section 9, quoted as text. It
-performs **no GPU probe** - no voltage, fan, clock or power write - and applies
-only the profile the operator enables in the UI.
+No test, fixture or code review can close the four rows. Three of them end at
+Windows Task Scheduler firing `ArcPowerStartup` with a highest-available run
+level at logon, and at the process it starts being elevated; the fourth,
+`elevation`, ends the other way round, at a packaged launch that is **not**
+elevated. **The run is owner-approved and manual.** It reboots the machine by
+hand and contains **no scripted reboot**, **no `schtasks /create`** and **no
+`/delete`** anywhere except the single documented manual fallback in section 9,
+quoted as text. It performs **no GPU probe** - no voltage, fan, clock or power
+write - and applies only the profile the operator enables in the UI.
 
 The four rows this procedure closes:
 
@@ -53,15 +54,27 @@ packaged launch is elevated or does not start at all. Confirm that on the
 shipped file instead of trusting the build log:
 
 ```powershell
-$mt = Get-ChildItem "$env:ProgramFiles(x86)\Windows Kits\10\bin\*\x64\mt.exe" |
+$mt = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\mt.exe" |
   Sort-Object FullName -Descending | Select-Object -First 1
+Test-Path $mt.FullName -PathType Leaf   # must print True
 & $mt.FullName -inputresource:'C:\Program Files\Arc Power\Arc Power.exe;#1' -out:"$env:TEMP\arc-power-manifest.xml"
 Select-String -Path "$env:TEMP\arc-power-manifest.xml" -Pattern 'requestedExecutionLevel'
 ```
 
+The braces in `${env:ProgramFiles(x86)}` are required. Without them PowerShell
+expands `$env:ProgramFiles` and then appends the literal `(x86)`, so the search
+path becomes `C:\Program Files(x86)\Windows Kits\10\bin\...`, `$mt` comes back
+`$null` and the extract prints nothing. `Test-Path` printing `False` is a FAIL
+of the Manifest resource row, not a reason to skip the row.
+
 The quotes around `-inputresource` keep PowerShell from reading `;#1` as a
-comment. `sigcheck -m` from Sysinternals is an accepted alternative. Repeat the
-check on `Arc-Power_Portable.exe`.
+comment. `sigcheck -m 'C:\Program Files\Arc Power\Arc Power.exe'` from
+Sysinternals reads the same resource and is the fallback when no Windows SDK is
+installed. With neither tool available, record `SDK absent - manifest resource
+unverified` and take reachability from `src-tauri\windows-test-manifest.xml`
+(attached to release builds by `src-tauri\build.rs`) only as a code reading: the
+Manifest resource and Unelevated packaged launch rows then stay unevidenced and
+unPASSed. Repeat the check on `Arc-Power_Portable.exe`.
 
 | Check | Expected | Record | PASS/FAIL |
 | --- | --- | --- | --- |
@@ -171,7 +184,7 @@ $d.events | ForEach-Object { $_.phase }
 | `status` | terminal: `completed`, `partial`, `failed`, `preflight-blocked`, `store-failure` or `inventory-failure`; never `starting` or `applying` | status | |
 | `registration` | `not-observed` - capture never queries Task Scheduler | value | |
 | phases | include `startup-entered`, `broker-ready`, `intent-enabled` and a final `report` whose status matches `status`; record the full list | phases | |
-| skip event | no `boot-apply-skipped` phase (that token belongs to section 6) | present / absent | |
+| skip event | no `boot-apply-skipped` phase: only a process that owns no apply writes that token, i.e. the unelevated launch of the `elevation` row, never a native run like this one | present / absent | |
 
 Then open Arc Power and confirm the apply it describes: the OC read-back row in
 Profiles shows the applied core offset for the "one active profile", and the card
@@ -202,18 +215,32 @@ in section 5 and record `owner`, `ownerReason`, `status` and the phases.
    `status: "no-active-entries"` and no setters. The card reads: "No active
    profile is selected, so there is nothing to apply when Arc Power launches."
 3. **No registration at all.** Turn Start with Windows off, remove the task with
-   the Settings action (section 9.1) and relaunch. The card reads: "Applies
-   nothing yet: Windows has no working Arc Power start-up task. Turn on Start
-   with Windows in Settings to create the shared start-up task."
+   the Settings action (section 9.1) and relaunch. Expect `status: "disabled"`,
+   an `intent-disabled` phase and the **disabled** note of case 1, not the
+   `unregistered` copy: the action saves **both** intents off, and `ocOnBoot` is
+   the first check in `bootApplyState`, so the card reads "Start at boot is off,
+   so no profile is applied when Arc Power launches. Start with Windows is a
+   separate setting that only launches Arc Power." Case 2's missing active
+   profile would outrank `unregistered` as well.
+
+The `unregistered` copy ("Applies nothing yet: Windows has no working Arc Power
+start-up task. Turn on Start with Windows in Settings to create the shared
+start-up task.") is a **separate, conditional observation**, never a step of
+this row. It needs `ocOnBoot` on, at least one active profile and no
+`ArcPowerStartup` task in the same reading, and launch-time reconcile recreates
+that task as soon as `ocOnBoot` is on, so that state is only observable
+mid-session. Record it, with its own capture, if a run ever shows it; record
+`unobserved` if it does not. Nothing this row's PASS depends on comes from it.
 
 | Check | Expected | Record | PASS/FAIL |
 | --- | --- | --- | --- |
 | Disabled capture | `status: "disabled"` and an `intent-disabled` phase, not a silent empty file | status | |
 | No-profile capture | `status: "no-active-entries"` | status | |
+| Removal capture | `status: "disabled"` after the section 9.1 action, not `unregistered` | status | |
 | Card, disabled | names Start at boot being off | text | |
 | Card, no profile | names the missing active profile | text | |
-| Card, no registration | `Applies nothing yet: Windows has no working Arc Power start-up task.` | text | |
-| Administrator rights | none of the three notes mentions administrator rights, elevation or UAC | yes/no | |
+| Card, after removal | the same disabled note, so it still names Start at boot being off | text | |
+| Administrator rights | none of the notes above mentions administrator rights, elevation or UAC | yes/no | |
 
 `owner` stays `native` in all three: the process owns the coordinator and is
 still elevated. A skip is legible only when the file says which skip it was and
@@ -226,21 +253,27 @@ Copy `Arc-Power_Portable.exe` into a fixed folder such as `D:\Arc Power\`
 Windows** on.
 
 ```powershell
-schtasks /query /tn ArcPowerStartup /xml
-Get-ChildItem $env:TEMP -Filter 'nsk*' -ErrorAction SilentlyContinue | Select-Object -First 5 -ExpandProperty Name
+$task = (schtasks /query /tn ArcPowerStartup /xml | Out-String)
+$task.Length -gt 0   # must print True: an empty string would make the next line pass for the wrong reason
+$task -match '(?i)%TEMP%|\\Temp\\'   # must print False
+Get-ChildItem $env:TEMP -Filter 'ns*.tmp' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
 ```
 
 | Check | Expected | Record | PASS/FAIL |
 | --- | --- | --- | --- |
 | `<Command>` | the wrapper path, `"D:\Arc Power\Arc-Power_Portable.exe"` | value | |
-| Payload path | the command never names a `%TEMP%\nsk*` extraction folder | matches / not | |
+| Payload path | the length check prints `True` (a task document was read) and the match prints `False`: the `<Command>` contains no `%TEMP%` and no `\Temp\` segment, so it never names the extraction folder | `True` / `False` | |
 | `<Arguments>` | empty | value | |
 | `<Enabled>` in `<Settings>` | `true` | value | |
 | `<RunLevel>` | `HighestAvailable` | value | |
-| Elevation in practice | the launched app is elevated (Settings diagnostics show `owner: "native"` after a launch) | yes/no | |
+| Elevation in practice | the launched app is elevated: the `BootApplyDiagnostics.json` its own launch writes reports `owner: "native"` (an unelevated launch writes `owner: "none"`), and the Profiles boot card carries no administrator-rights sentence | yes/no | |
 
-The wrapper unpacks to a `%TEMP%\nsk*` folder at every launch; that folder is
-disposable, which is exactly why the registration must name the wrapper.
+The wrapper unpacks to a fresh `%TEMP%\ns<5 chars>.tmp` folder at every launch
+(NSIS `GetTempFileName`, so the prefix is `ns` and the remainder varies) and
+deletes it on exit. That folder is disposable, which is exactly why the
+registration must name the wrapper. The listing above is a cross-check only: an
+empty listing proves nothing, because the folder exists only while the wrapper's
+child runs, so the assertion is the `False` in the Payload path row.
 
 ## 8. Portable - disposable refusal
 
@@ -259,7 +292,7 @@ schtasks /query /tn ArcPowerStartup
 | Copy in `%TEMP%` | the toggle stays off and disabled, with the existing copy: "Arc Power is running from a temporary or build folder, so it cannot register to start with Windows. Move it to a permanent folder, or install Arc Power." | text | |
 | Copy in `dist\` | the same refusal and the same copy | text | |
 | Query after each refusal | exits 1 - no task was created | exit code | |
-| No payload fallback | the app never registers its own `%TEMP%\nsk*` payload for a refused copy | yes/no | |
+| No payload fallback | no task exists after either refusal, so nothing was registered for a `%TEMP%\ns*.tmp` extraction folder either | yes/no | |
 
 If an unrelated copy already owns a registration, the accepted observation is
 that it is untouched: record
@@ -374,9 +407,9 @@ code reading into a PASS.
 | Row | Sections | PASS condition | Evidence (capture / command output) | Step-1 elevation caveat | PASS/FAIL |
 | --- | --- | --- | --- | --- | --- |
 | `installed-logon` | 2-5 | task XML matches section 2, no Run value and no legacy task, and the logon capture reports `owner: "native"` with a terminal `status` while the profile's offset is applied | `$env:TEMP\arc-boot-installed.json`; the section 2 XML; the section 4 exit codes | n/a | |
-| `portable-logon` | 7-10 | the task names the wrapper (never `%TEMP%\nsk*`), refusals leave no task, the removal action clears it, and deletion/relocation behave as recorded | a portable capture taken as in section 5; the section 7 XML; the section 8-10 exit codes | n/a | |
-| `skip-legible` | 6 | `disabled` and `no-active-entries` captures are recorded and their cards name the skip without mentioning administrator rights | `$env:TEMP\arc-boot-disabled.json` and a no-profile capture; the three card screenshots | n/a | |
-| `elevation` | 1, plus one unelevated launch | an unelevated packaged run is reachable, its capture reports `owner: "none"` / `ownerReason: "unelevated"`, and the card names administrator rights | the unelevated capture; the Settings note that names administrator rights | **applies** if that run is not reachable: the row stays `needs_manual_reboot_verification` (fixture-proven only) | |
+| `portable-logon` | 7-10 | the task names the wrapper and its `<Command>` matches neither `%TEMP%` nor `\Temp\`, refusals leave no task, the removal action clears it, and deletion/relocation behave as recorded | a portable capture taken as in section 5; the section 7 XML; the section 8-10 exit codes | n/a | |
+| `skip-legible` | 6 | `disabled` and `no-active-entries` captures are recorded - including the removal action's `disabled` capture - and their cards name the skip without mentioning administrator rights | `$env:TEMP\arc-boot-disabled.json`, the no-profile capture and the removal capture; the two card screenshots (disabled, no profile) | n/a | |
+| `elevation` | 1, plus one unelevated launch | an unelevated packaged run is reachable, its capture reports `owner: "none"` / `ownerReason: "unelevated"`, and the card names administrator rights | the unelevated capture; the Profiles boot card note that names administrator rights | **applies** if that run is not reachable: the row stays `needs_manual_reboot_verification` (fixture-proven only) | |
 
 Overall: **PASS** only when every executed row passes. Record the failing row,
 the section, the observed value and the capture path - and never mark a row PASS
