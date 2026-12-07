@@ -718,14 +718,19 @@ pub fn note_registration_repossessed(outcome: &ReconcileOutcome) {
 
 pub fn registration_repossessed() -> bool { REPOSSESSED.load(Ordering::SeqCst) }
 
-/// True when the entry a repair replaces still names a file that exists:
-/// another copy of Arc Power is live and is about to lose the shared task.
-/// A missing target is a relocation, not a repossession.
-fn displaced_live_copy(registration: &Registration) -> bool {
+/// True when the entry a repair replaces still names a live file that is not
+/// this executable: another copy of Arc Power is about to lose the shared task.
+/// A missing target is a relocation. A task that names this very executable but
+/// does not match it - disabled, or carrying arguments - is our own broken
+/// registration, so repairing it displaces nobody and must stay silent.
+fn displaced_live_copy(registration: &Registration, exec: &Path) -> bool {
     registration.entry_exists
         && !registration.value_exists
-        && registration.target.as_deref()
-            .is_some_and(|target| Path::new(&normalized_path(target)).is_file())
+        && registration.target.as_deref().is_some_and(|target| {
+            let target = normalized_path(target);
+            !target.eq_ignore_ascii_case(&normalized_path(&exec.to_string_lossy()))
+                && Path::new(&target).is_file()
+        })
 }
 
 /// The reconcile decision, kept pure so the repair rules are testable without
@@ -788,7 +793,7 @@ pub fn reconcile(store: &NativeStore, kind: BuildKind) -> Result<ReconcileOutcom
     ) {
         ReconcilePlan::Settled => Ok(ReconcileOutcome::Settled),
         ReconcilePlan::Repair => {
-            let live_other = displaced_live_copy(&registration);
+            let live_other = displaced_live_copy(&registration, &plan.executable);
             set_registration(kind, true)?;
             Ok(ReconcileOutcome::Repaired { live_other })
         }
@@ -1104,20 +1109,48 @@ mod tests {
 
     #[test]
     fn reconcile_reports_a_live_previous_owner_only() {
+        let exec = Path::new(INSTALLED);
         // The saved entry still names a file that exists: this repair takes the
         // shared task from another live copy of Arc Power.
         let live = target_file("live", true);
-        assert!(displaced_live_copy(&registration(true, false, Some(live.clone()))));
+        assert!(displaced_live_copy(&registration(true, false, Some(live.clone())), exec));
         // A relocation leaves a dead path behind; repairing it displaces
         // nobody and must never be reported as a repossession.
         let missing = target_file("missing", false);
-        assert!(!displaced_live_copy(&registration(true, false, Some(missing))));
+        assert!(!displaced_live_copy(&registration(true, false, Some(missing)), exec));
         // Nothing to displace: the entry already names us, no entry exists, or
         // there is no target text at all.
-        assert!(!displaced_live_copy(&registration(true, true, Some(live.clone()))));
-        assert!(!displaced_live_copy(&registration(false, false, Some(live.clone()))));
-        assert!(!displaced_live_copy(&registration(true, false, None)));
+        assert!(!displaced_live_copy(&registration(true, true, Some(live.clone())), exec));
+        assert!(!displaced_live_copy(&registration(false, false, Some(live.clone())), exec));
+        assert!(!displaced_live_copy(&registration(true, false, None), exec));
         let _ = std::fs::remove_file(live.trim_matches('"'));
+    }
+
+    #[test]
+    fn repairing_our_own_registration_displaces_nobody() {
+        // A task that names this executable but does not match it - disabled,
+        // or carrying arguments - is our own broken registration. Repairing it
+        // takes the shared task from nobody, so the notice must stay silent:
+        // "another copy of Arc Power owned the task" would be false.
+        let ours = target_file("ours", true);
+        let bare = ours.trim_matches('"').to_owned();
+        let exec = Path::new(&bare);
+        for spelling in [
+            ours.clone(),
+            bare.to_ascii_lowercase(),
+            format!(r"\\?\{bare}"),
+            format!("{bare}\\"),
+        ] {
+            assert!(!displaced_live_copy(&registration(true, false, Some(spelling.clone())), exec),
+                "our own registration was reported as another copy: {spelling}");
+        }
+        // A different live copy is still one; a dead or absent target is not.
+        let other = target_file("other", true);
+        assert!(displaced_live_copy(&registration(true, false, Some(other.clone())), exec));
+        let missing = target_file("missing", false);
+        assert!(!displaced_live_copy(&registration(true, false, Some(missing.clone())), exec));
+        assert!(!displaced_live_copy(&registration(true, false, None), exec));
+        for file in [ours, other, missing] { let _ = std::fs::remove_file(file.trim_matches('"')); }
     }
 
     #[test]

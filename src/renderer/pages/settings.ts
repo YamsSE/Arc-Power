@@ -216,7 +216,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       // Launch-time reconcile may take the shared task from another live copy;
       // that takeover is never silent.
       bootState?.repossessed === true
-        ? el('p', { class: 'card-note boot-hint', text: 'Another copy of Arc Power owned the Windows start-up task. This copy took it over when it launched, because there is one Arc Power start-up task per account.' })
+        ? el('p', { class: 'card-note', text: 'Another copy of Arc Power owned the Windows start-up task. This copy took it over when it launched, because there is one Arc Power start-up task per account.' })
         : null,
       removalVisible
         ? el('button', {
