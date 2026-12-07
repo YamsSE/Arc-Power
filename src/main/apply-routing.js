@@ -1380,11 +1380,17 @@ export async function applySettingsRouted({ backend, oldIgcl, deviceId, deviceKe
             log(`[apply] negative Alchemist voltage was capped at ${wantedOffsetV.toFixed(3)} V (the requested value was ${settings.gpuVoltOffsetV.toFixed(3)} V)`);
           }
         } else {
+          // The Sysman setter may already carry the driver-uncertain warning
+          // (sysman_voltage partial_failure). Append only the cleared-first
+          // fact in that case so "state may have changed" appears once; the
+          // native twin is services.rs::igcl_cleared_note.
+          const detail = result?.message ?? 'the Sysman voltage offset setter did not return an exact finite read-back';
+          const cleared = typeof sysmanPowerLimits?.setVoltageOffset === 'function';
           perControl.gpuVoltOffsetV = {
             ok: false,
             errorCode: result?.errorCode ?? 'io-failed',
-            message: `${result?.message ?? 'the Sysman voltage offset setter did not return an exact finite read-back'}${typeof sysmanPowerLimits?.setVoltageOffset === 'function' ? ' The IGCL voltage offset was cleared first; driver state may have changed. Refresh before another apply.' : ''}`,
-            ...(result?.stateMayHaveChanged === true || typeof sysmanPowerLimits?.setVoltageOffset === 'function' ? { stateMayHaveChanged: true } : {}),
+            message: `${detail}${cleared ? (/state may have changed.*refresh/i.test(detail) ? ' The IGCL voltage offset was cleared first.' : ' The IGCL voltage offset was cleared first; driver state may have changed. Refresh before another apply.') : ''}`,
+            ...(result?.stateMayHaveChanged === true || cleared ? { stateMayHaveChanged: true } : {}),
           };
         }
       }

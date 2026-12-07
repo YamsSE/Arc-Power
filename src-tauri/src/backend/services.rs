@@ -1252,9 +1252,7 @@ fn invoke_inner<'a>(
                             result["stateMayHaveChanged"] = json!(true);
                             result["igclOffsetCleared"] = json!(true);
                             let detail = result["message"].as_str().unwrap_or("Sysman voltage offset was not applied.");
-                            result["message"] = json!(format!(
-                                "{detail} The IGCL voltage offset was cleared first; driver state may have changed. Refresh before another apply."
-                            ));
+                            result["message"] = json!(format!("{detail}{}", igcl_cleared_note(detail)));
                         }
                         applied["perControl"]["gpuVoltOffsetV"] = result;
                     }
@@ -4570,6 +4568,18 @@ fn sysman_voltage_apply(
     }
 }
 
+/// Suffix appended to a failed Sysman voltage apply after the IGCL offset was
+/// already cleared and verified. A detail that already carries the
+/// "driver state may have changed" warning keeps a single copy (the same
+/// once-only idiom as the IGCL-clear note in src/main/apply-routing.js).
+fn igcl_cleared_note(detail: &str) -> &'static str {
+    if detail.to_ascii_lowercase().contains("state may have changed") {
+        " The IGCL voltage offset was cleared first."
+    } else {
+        " The IGCL voltage offset was cleared first; driver state may have changed. Refresh before another apply."
+    }
+}
+
 /// Read-before-write zero clear. A verified 0 V state is left untouched, so a
 /// normal positive/no-offset apply does not require a waiver merely to clear a
 /// state that is already clear.
@@ -4838,6 +4848,28 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let result = invoke(channel, &encode_json(&json!([payload])).unwrap(), context(store)).unwrap().unwrap();
         decode(&result).unwrap().into_json().unwrap()
     }
+    #[test]
+    fn igcl_cleared_note_adds_the_warning_once() {
+        let detail = "zesFrequencyOcSetVoltageTarget failed: ERROR_INVALID_ARGUMENT (0x78000003)";
+        let note = igcl_cleared_note(detail);
+        assert_eq!(note, " The IGCL voltage offset was cleared first; driver state may have changed. Refresh before another apply.");
+        let combined = format!("{detail}{note}");
+        assert_eq!(combined.to_ascii_lowercase().matches("state may have changed").count(), 1);
+        // A message-less failure falls back to the generic detail and still
+        // gains exactly one warning.
+        let fallback = format!("{}{}", "Sysman voltage offset was not applied.", igcl_cleared_note("Sysman voltage offset was not applied."));
+        assert_eq!(fallback.to_ascii_lowercase().matches("state may have changed").count(), 1);
+    }
+
+    #[test]
+    fn igcl_cleared_note_keeps_an_existing_warning() {
+        let detail = "zesFrequencyOcSetMode failed: ERROR_INVALID_ARGUMENT (0x78000003) Driver state may have changed; refresh before another apply.";
+        assert_eq!(igcl_cleared_note(detail), " The IGCL voltage offset was cleared first.");
+        let combined = format!("{detail}{}", igcl_cleared_note(detail));
+        assert_eq!(combined.to_ascii_lowercase().matches("state may have changed").count(), 1);
+        assert!(combined.ends_with(" The IGCL voltage offset was cleared first."));
+    }
+
     #[test]
     fn the_auto_oc_gate_follows_mock_and_elevation_only() {
         let (_root, store) = fixture();
