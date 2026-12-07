@@ -696,6 +696,13 @@ fn broker_forward_target(role: &str, label: &str, mock_mode: bool) -> String {
     if !mock_mode && role == "advanced-overlay" { "main".into() } else { label.to_owned() }
 }
 
+/// The native host answers `fps-poll` from the RTSS publisher for every role
+/// whose channel allow-list authorizes it. Mock runs keep the compatibility
+/// broker's synthetic sample.
+fn native_fps_poll_owned(role: &str, channel: &str, mock_mode: bool) -> bool {
+    channel == "fps-poll" && !mock_mode && matches!(role, "main" | "overlay")
+}
+
 /// Run the native main-window close bridge action. Mock runs and other window
 /// roles keep the compatibility service's existing close handling.
 fn native_window_close_request(
@@ -4725,9 +4732,10 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         Some(begin_active_invocation(&broker)?)
     };
     let broker_target = broker_forward_target(role, &target, broker.mock_mode);
-    if role == "main" && !broker.mock_mode && channel == "fps-poll" {
+    if native_fps_poll_owned(&role, &channel, broker.mock_mode) {
         // The native RTSS publisher already owns the foreground FPS/frametime
-        // rows, including the Graphics-API badge. No broker probe is needed.
+        // rows, including the Graphics-API badge, for the main window and the
+        // software HUD. No broker probe is needed.
         return arc_power_tauri::backend::wire::encode_json(&broker.rtss_osd.foreground_metrics());
     }
     if role == "main" && !broker.mock_mode && channel == "reset-to-defaults" {
@@ -6632,6 +6640,38 @@ mod tests {
             "advanced-overlay-1000000000000");
         assert_eq!(broker_forward_target("overlay", "overlay-1000000", false), "overlay-1000000");
         assert_eq!(broker_forward_target("main", "main", false), "main");
+    }
+
+    #[test]
+    fn fps_poll_is_served_for_every_authorized_role_only() {
+        // The software HUD is the `overlay` role, not `main`; both are
+        // authorized for `fps-poll` and must be answered natively. Every other
+        // role, and every mock run, stays on the compatibility route.
+        for (role, channel, mock, expected) in [
+            ("main", "fps-poll", false, true),
+            ("overlay", "fps-poll", false, true),
+            ("advanced-overlay", "fps-poll", false, false),
+            ("recording-toast", "fps-poll", false, false),
+            ("splash", "fps-poll", false, false),
+            ("main", "fps-poll", true, false),
+            ("overlay", "fps-poll", true, false),
+            ("main", "apply-settings", false, false),
+            ("overlay", "telemetry-latest", false, false),
+        ] {
+            assert_eq!(native_fps_poll_owned(role, channel, mock), expected,
+                "{role}/{channel}/mock={mock}");
+        }
+    }
+
+    #[test]
+    fn native_fps_poll_ownership_matches_the_generated_contract() {
+        let contract: Value = serde_json::from_str(CONTRACT).unwrap();
+        let roles = contract["roleChannels"].as_object().unwrap();
+        for (role, channels) in roles {
+            let authorized = channels.as_array().unwrap().contains(&json!("fps-poll"));
+            assert_eq!(native_fps_poll_owned(role, "fps-poll", false), authorized,
+                "{role} must own fps-poll iff its allow-list authorizes it");
+        }
     }
 
     #[test]
