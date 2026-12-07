@@ -6,6 +6,10 @@ attach it to the support conversation. Inspect it before sharing if desired.
 It is a bounded, best-effort record of the **latest captured native boot
 coordinator run**, not a continuously appended history.
 
+For a non-technical collection procedure for a boot apply that left the GPU
+voltage offset at 0 mV (what to attach and which five questions to answer), see
+`docs/manual-verification/boot-voltage-offset.md`.
+
 The file includes the application version, build kind, the boot-apply owner,
 Unix timestamps in milliseconds, coordinator phases, intent when observed,
 target readiness, entry statuses and allowlisted per-control error codes,
