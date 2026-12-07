@@ -24,6 +24,9 @@ export interface DropdownConfig {
   className?: string;
   ariaLabel: string;
   title?: string;
+  /** Keep the native tooltip in sync with the selected label (full text when
+   *  the trigger ellipsises a long value). */
+  titleFromValue?: boolean;
   dataset?: Record<string, string>;
   disabled?: boolean;
   onChange?: (value: string) => void;
@@ -114,6 +117,10 @@ export function buildDropdown(
     const selectedOption = sourceOptions[selected];
     valueNode.textContent = selectedOption?.label ?? '';
     root.dataset.value = selectedOption?.value ?? '';
+    if (config.titleFromValue) {
+      const label = selectedOption?.label ?? '';
+      root.title = config.title ? `${config.title}: ${label}` : label;
+    }
     if (openDropdown?.root === root) {
       root.setAttribute('aria-activedescendant', `${menuId}-option-${active}`);
     }
@@ -158,8 +165,18 @@ export function buildDropdown(
     }
     const margin = 8;
     const gap = 4;
-    const left = Math.max(margin, Math.min(rect.left, window.innerWidth - Math.max(rect.width, 160) - margin));
-    const width = Math.max(rect.width, 160);
+    // The menu may be wider than its trigger (it lists full GPU names), so
+    // measure the natural width, clamp it to the viewport, and place it with
+    // that clamped width. The menu is portalled to <body>, so the trigger's
+    // width can never clip it and its right edge always stays on-screen.
+    menu.style.width = 'max-content';
+    menu.style.maxWidth = 'none';
+    const naturalMenuWidth = Math.ceil(menu.getBoundingClientRect().width);
+    const availableMenuWidth = Math.max(1, window.innerWidth - margin * 2);
+    const menuWidth = Math.min(Math.max(naturalMenuWidth, Math.ceil(rect.width), 160), availableMenuWidth);
+    menu.style.width = `${menuWidth}px`;
+    menu.style.maxWidth = `${availableMenuWidth}px`;
+    const left = Math.max(margin, Math.min(rect.left, window.innerWidth - menuWidth - margin));
     // The portal escapes card and scrollport clipping. Only the browser
     // viewport limits popup space; ancestor bounds above are for deciding
     // whether the anchor itself is still visible.
@@ -170,7 +187,6 @@ export function buildDropdown(
     const available = Math.max(1, Math.min(320, placeBelow ? below : above));
     menu.style.left = `${left}px`;
     menu.style.top = `${placeBelow ? rect.bottom + gap : Math.max(margin, rect.top - Math.min(natural, available) - gap)}px`;
-    menu.style.minWidth = `${Math.min(width, window.innerWidth - margin * 2)}px`;
     menu.style.maxHeight = `${available}px`;
   };
   const schedulePosition = (): void => {

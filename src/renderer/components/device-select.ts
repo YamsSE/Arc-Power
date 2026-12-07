@@ -29,6 +29,9 @@ function buildSelect(store: Store, onSwitch: (id: number) => void): HTMLElement 
   }), {
     className: 'device-select',
     title: 'Select GPU',
+    // The hero trigger ellipsises a long adapter name; the tooltip keeps the
+    // full name readable, and the open menu lists it in full.
+    titleFromValue: true,
     ariaLabel: 'Select GPU',
     onChange: (value) => {
       const id = Number(value);

@@ -485,9 +485,16 @@ function renderRecordingHeadingActions(): HTMLElement {
   ]);
 }
 
+// The tab strip is the shared segmented control: .oc-mode-toggle + .oc-mode-btn
+// are the exact classes the Monitoring view toggle uses, so track, segment
+// radius, height, padding and type come from one CSS block.
+// It deliberately keeps its bespoke <nav>/role=tab/aria-selected/title markup
+// instead of createSegmentedControl(): that helper is a role=group,
+// aria-pressed control, and the tablist semantics (plus the per-tab title note)
+// must not change. The hook classes stay for the narrow-screen rules.
 function renderTabs(): HTMLElement {
-  return el('nav', { class: 'recording-tabs', 'aria-label': 'Recording sections' }, TABS.map(([tab, label, note]) => el('button', {
-    class: `recording-tab${activeTab === tab ? ' active' : ''}`,
+  return el('nav', { class: 'oc-mode-toggle recording-tabs', 'aria-label': 'Recording sections' }, TABS.map(([tab, label, note]) => el('button', {
+    class: `oc-mode-btn recording-tab${activeTab === tab ? ' active' : ''}`,
     type: 'button',
     role: 'tab',
     'aria-selected': String(activeTab === tab),
@@ -2323,13 +2330,15 @@ function render(): void {
       el('div', { class: 'arc-page-hero-copy' }, [
         el('span', { class: 'arc-section-kicker', text: 'ARC CAPTURE' }),
         el('h1', { class: 'page-title', text: 'Recording' }),
-        el('p', { class: 'page-subtitle', text: 'Capture gameplay, manage saved clips, and configure audio.' }),
+        el('p', { class: 'page-subtitle', title: 'Capture gameplay, manage saved clips, and configure audio.', text: 'Capture gameplay, manage saved clips, and configure audio.' }),
       ]),
+    ]),
+    el('div', { class: 'arc-page-toolbar recording-tabs-toolbar' }, [
+      renderTabs(),
       activeTab === 'manual' || activeTab === 'audio'
-        ? el('div', { class: 'arc-page-hero-side recording-heading-actions' }, [renderRecordingHeadingActions()])
+        ? el('div', { class: 'recording-heading-actions' }, [renderRecordingHeadingActions()])
         : null,
     ]),
-    el('div', { class: 'arc-page-toolbar recording-tabs-toolbar' }, [renderTabs()]),
     activeTab === 'manual' ? renderManualView() : activeTab === 'clips' ? renderClipsView() : renderAudioView(),
   ]));
 }
