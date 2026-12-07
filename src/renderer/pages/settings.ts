@@ -564,7 +564,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       el('div', { class: 'arc-page-hero-copy' }, [
         el('span', { class: 'arc-section-kicker', text: 'SYSTEM CONTROL' }),
         el('h1', { class: 'page-title', text: 'Settings' }),
-        el('p', { class: 'page-subtitle', text: 'Configure startup behavior, appearance, and local Arc Power maintenance.' }),
+        el('p', { class: 'page-subtitle', title: 'Configure startup behavior, appearance, and local Arc Power maintenance.', text: 'Configure startup behavior, appearance, and local Arc Power maintenance.' }),
       ]),
       el('div', { class: 'arc-page-hero-side' }, [
         el('span', { class: 'arc-hero-label', text: 'APP PREFERENCES' }),

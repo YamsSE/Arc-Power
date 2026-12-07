@@ -638,7 +638,7 @@ export const profilesPage: Page = {
         el('div', { class: 'arc-page-hero-copy' }, [
           el('span', { class: 'arc-section-kicker', text: 'PROFILE CONTROL' }),
           el('h1', { class: 'page-title', text: 'Profiles' }),
-          el('p', { id: 'profiles-subtitle', class: 'page-subtitle', text: 'Save and load named tuning presets. Loading applies the profile immediately; the active profile can start at boot.' }),
+          el('p', { id: 'profiles-subtitle', class: 'page-subtitle', title: 'Save and load named tuning presets. Loading applies the profile immediately; the active profile can start at boot.', text: 'Save and load named tuning presets. Loading applies the profile immediately; the active profile can start at boot.' }),
         ]),
         el('div', { class: 'arc-page-hero-side' }, [
           el('span', { class: 'arc-hero-label', text: 'PROFILE LIBRARY' }),

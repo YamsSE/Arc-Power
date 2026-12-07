@@ -2685,7 +2685,7 @@ export const tuningPage: Page = {
       el('div', { class: 'arc-page-hero-copy' }, [
         el('span', { class: 'arc-section-kicker', text: 'GPU CONTROL' }),
         el('h1', { class: 'page-title', text: 'Tuning' }),
-        el('p', { class: 'page-subtitle', text: tuningSubtitle }),
+        el('p', { class: 'page-subtitle', title: tuningSubtitle, text: tuningSubtitle }),
       ]),
       el('div', { class: 'arc-page-hero-side tuning-gpu-selector arc-gpu-focus' }, [
         el('span', { class: 'arc-hero-label arc-gpu-focus-label', text: 'ACTIVE GPU' }),

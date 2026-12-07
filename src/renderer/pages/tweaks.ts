@@ -272,10 +272,10 @@ export const tweaksPage: Page = {
           el('div', { class: 'arc-page-hero-copy' }, [
             el('span', { class: 'arc-section-kicker', text: 'SYSTEM ADJUSTMENTS' }),
             el('h1', { class: 'page-title', text: 'Tweaks' }),
-            el('p', { class: 'page-subtitle', text: 'Reversible GPU registry tweaks. Applying a change requests administrator approval.' }),
+            el('p', { class: 'page-subtitle', title: 'Reversible GPU registry tweaks. Applying a change requests administrator approval.', text: 'Reversible GPU registry tweaks. Applying a change requests administrator approval.' }),
           ]),
-          el('div', { class: 'arc-page-hero-side tweaks-page-actions' }, [refreshButton]),
         ]),
+        el('div', { class: 'arc-page-toolbar tweaks-page-toolbar' }, [refreshButton]),
         catalog === null
           ? el('p', { class: 'text-unknown', text: 'Loading registry state…' })
           : entries.length === 0

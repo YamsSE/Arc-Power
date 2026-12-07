@@ -733,7 +733,7 @@ export const graphicsPage: Page = {
       el('div', { class: 'arc-page-hero-copy' }, [
         el('span', { class: 'arc-section-kicker', text: graphicsView === 'display' ? 'DISPLAY CONTROL' : 'GRAPHICS CONTROL' }),
         el('h1', { class: 'page-title', text: graphicsView === 'display' ? 'Display' : 'Graphics' }),
-        el('p', { class: 'page-subtitle', text: graphicsSubtitle }),
+        el('p', { class: 'page-subtitle', title: graphicsSubtitle, text: graphicsSubtitle }),
       ]),
       el('div', { class: 'arc-page-hero-side arc-gpu-focus' }, [
         el('span', { class: 'arc-hero-label arc-gpu-focus-label', text: 'ACTIVE GPU' }),
@@ -797,9 +797,13 @@ export const graphicsPage: Page = {
       const kicker = title.querySelector<HTMLElement>('.arc-section-kicker');
       if (kicker) kicker.textContent = graphicsView === 'display' ? 'DISPLAY CONTROL' : 'GRAPHICS CONTROL';
       const subtitle = container.querySelector<HTMLElement>('.page-subtitle');
-      if (subtitle) subtitle.textContent = graphicsView === 'display'
+      const subtitleText = graphicsView === 'display'
         ? 'Display settings and capabilities reported by the graphics driver.'
         : 'Driver-level graphics settings (the same state the Intel Graphics Software app manages). Changes apply on demand - nothing is applied until you press Apply.';
+      if (subtitle) {
+        subtitle.textContent = subtitleText;
+        subtitle.title = subtitleText;
+      }
       viewToggle.querySelectorAll<HTMLButtonElement>('.graphics-view-btn').forEach((b) => {
         b.classList.toggle('active', b.dataset.view === graphicsView);
       });

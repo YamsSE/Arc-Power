@@ -910,9 +910,10 @@ html { font-size: 14px; }
 .dashboard-hud-header-copy { min-width: 0; }
 .dashboard-hud-title { margin: 1px 0 0; color: #e4f7ff; font: 650 20px/1.1 var(--font-display); letter-spacing: .025em; }
 .dashboard-hud-header-controls { display: flex; align-items: flex-end; gap: 12px; flex: 0 0 auto; }
-.dashboard-hud-selector { display: grid; gap: 4px; min-width: 190px; }
-.dashboard-hud-selector-label { color: #6f8ba5; font: 700 9px var(--mono); letter-spacing: .1em; text-transform: uppercase; }
-.dashboard-hud-selector .device-select { width: 100%; min-width: 190px; max-width: 250px; min-height: 29px; }
+/* Dashboard's GPU focus wrapper only stacks the label above the control; the
+   label type and the control metrics come from the shared .arc-gpu-focus rules
+   (the single GPU focus-control position at the end of this file) so Dashboard,
+   Tuning and Graphics cannot drift apart. */
 .dashboard-pulse-card { padding: 12px 14px; border-color: color-mix(in srgb, #3a7da3 46%, #29435e); border-radius: 7px; background: linear-gradient(145deg, #0b1c2e 0%, #071321 62%, #081725 100%); box-shadow: inset 0 1px 0 rgba(119, 211, 245, .1), 0 8px 24px rgba(0, 0, 0, .16); }
 .dashboard-pulse-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
 .dashboard-pulse-heading .card-title { margin: 0; }
@@ -1227,6 +1228,8 @@ select:focus-visible {
   font-size: 13px;
   line-height: 1.35;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: pointer;
 }
 .shared-dropdown-option.is-active,
@@ -3916,10 +3919,11 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .recording-settings-state { display: inline-flex; align-items: center; min-height: 22px; padding: 0 8px; border: 1px solid color-mix(in srgb, var(--success) 34%, var(--border)); border-radius: 999px; color: var(--success); font: 650 11px var(--font); letter-spacing: .02em; }
 .recording-settings-state.is-unsaved { border-color: color-mix(in srgb, var(--warn) 48%, var(--border)); color: var(--warn); }
 .recording-eyebrow { display: block; color: var(--accent); font-size: 11px; font-weight: 750; letter-spacing: .12em; text-transform: uppercase; }
-.recording-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: min(100%, 560px); gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: 8px; background: var(--control-bg); }
-.recording-tab { min-width: 0; padding: 8px 13px; border: 0; border-radius: 5px; background: transparent; color: var(--text-muted); font: 650 13px var(--font); cursor: pointer; }
-.recording-tab:hover { color: var(--text); background: var(--bg-inset); }
-.recording-tab.active { background: var(--accent-strong); color: var(--on-accent); box-shadow: 0 2px 8px rgba(var(--accent-rgb), .2); }
+/* The Recording strip is the shared segmented control (renderTabs applies
+   .oc-mode-toggle + .oc-mode-btn), so it has no bespoke track/segment rules.
+   The .recording-tabs/.recording-tab classes remain as the recording hook for
+   the narrow-screen rules below. */
+.recording-tabs { max-width: 100%; }
 .recording-content { display: flex; flex-direction: column; gap: 12px; }
 .recording-manual-content { gap: 14px; }
 .recording-panel-column { display: flex; flex-direction: column; gap: 12px; }
@@ -4422,8 +4426,7 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .shared-dropdown,
 .shared-dropdown-option,
 .chip-btn,
-.btn,
-.recording-tab {
+.btn {
   transition-property: background, border-color, color, transform;
   transition-duration: 140ms;
   transition-timing-function: cubic-bezier(.2, .7, .2, 1);
@@ -4438,7 +4441,6 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 }
 .btn:active:not(:disabled),
 .chip-btn:active:not(:disabled),
-.recording-tab:active,
 .sidebar-link:active { transform: translateY(1px); }
 
 @media (prefers-reduced-motion: reduce) {
@@ -4446,13 +4448,11 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
   .shared-dropdown,
   .shared-dropdown-option,
   .chip-btn,
-  .btn,
-  .recording-tab {
+  .btn {
     transition: none;
   }
   .btn:active:not(:disabled),
   .chip-btn:active:not(:disabled),
-  .recording-tab:active,
   .sidebar-link:active { transform: none; }
   .shared-dropdown-menu { animation: none; }
   .toast { animation: none; }
@@ -4508,7 +4508,6 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
   border-bottom-color: #d4dae4;
 }
 [data-theme="light"] .dashboard-hud-title { color: #232a36; }
-[data-theme="light"] .dashboard-hud-selector-label { color: #586476; }
 [data-theme="light"] .dashboard-pulse-card {
   color: #232a36;
   border-color: #cbd5e1;
@@ -4587,7 +4586,6 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 /* Arc Power dashboard and tuning refresh. */
 .dashboard-hud-header { min-height: 50px; margin-bottom: 10px; padding: 0 2px 10px; border-bottom-color: var(--border); }
 .dashboard-hud-title { color: var(--text); font: 600 23px/1.2 var(--font-display); letter-spacing: -.02em; }
-.dashboard-hud-selector-label { color: var(--text-muted); font: 600 11px var(--font); letter-spacing: .04em; }
 .dashboard-pulse-card { padding: 14px 16px 12px; border-color: var(--border); border-radius: 6px; background: var(--bg-elev); box-shadow: none; }
 .dashboard-pulse-heading { align-items: center; margin-bottom: 0; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
 .dashboard-pulse-heading .card-title { font-size: 16px; font-weight: 600; }
@@ -4823,9 +4821,6 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
    in place of separate glowing CPU and GPU panels. */
 .dashboard-hud-header { min-height: 40px; margin-bottom: 0; padding: 0 0 8px; }
 .dashboard-hud-title { font-size: 22px; font-weight: 600; letter-spacing: -.02em; }
-.dashboard-hud-selector { min-width: 170px; }
-.dashboard-hud-selector-label { font: 550 11px var(--font); letter-spacing: .02em; }
-.dashboard-hud-selector .device-select { min-width: 170px; }
 .dashboard-pulse-card { border-radius: 5px; }
 .dashboard-pulse-heading .card-title { font-size: 15px; }
 .dashboard-supporting-grid {
@@ -5262,8 +5257,6 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .recording-page-shell { max-width: none; gap: 14px; }
 .recording-heading { min-height: 0; }
 .recording-tabs-toolbar { justify-content: flex-start; }
-.recording-tabs { display: inline-flex; width: fit-content; max-width: 100%; padding: 2px; border-radius: 4px; background: var(--bg-elev); }
-.recording-tabs button { min-height: 30px; padding: 5px 12px; border-radius: 3px; }
 .recording-panel { border-color: var(--border); background: var(--bg-elev); box-shadow: none; }
 .recording-panel-column { gap: 9px; }
 .arc-sleep-page { width: 100%; max-width: none; gap: 12px; }
@@ -5585,8 +5578,7 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .graphics-view-toggle,
 .mon-view-toggle,
 .profiles-mode-toggle,
-.profile-view-toggle,
-.recording-tabs {
+.profile-view-toggle {
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -5599,8 +5591,7 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .graphics-view-toggle .oc-mode-btn,
 .mon-view-toggle .oc-mode-btn,
 .profiles-mode-toggle > button,
-.profile-view-toggle > button,
-.recording-tabs .recording-tab {
+.profile-view-toggle > button {
   min-height: 29px;
   padding: 5px 11px;
   border: 0;
@@ -5616,14 +5607,12 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .graphics-view-toggle .oc-mode-btn:hover,
 .mon-view-toggle .oc-mode-btn:hover,
 .profiles-mode-toggle > button:hover,
-.profile-view-toggle > button:hover,
-.recording-tabs .recording-tab:hover { background: color-mix(in srgb, var(--accent) 9%, var(--control-bg)); color: var(--text); }
+.profile-view-toggle > button:hover { background: color-mix(in srgb, var(--accent) 9%, var(--control-bg)); color: var(--text); }
 .arc-page-toolbar .oc-mode-btn.active,
 .graphics-view-toggle .oc-mode-btn.active,
 .mon-view-toggle .oc-mode-btn.active,
 .profiles-mode-toggle > button.active,
-.profile-view-toggle > button.active,
-.recording-tabs .recording-tab.active {
+.profile-view-toggle > button.active {
   border: 0;
   background: var(--accent);
   color: var(--on-accent);
@@ -5635,7 +5624,9 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 
 /* Tuning: retain the compact four-column control bar. Supporting range and
    stepping text gets a dedicated line beneath each slider, away from actions. */
-.tuning-page-hero { min-height: 64px; padding: 12px 16px; }
+/* 14px vertical padding matches Dashboard/Graphics so the shared GPU focus
+   control lands on the same baseline in all three headers. */
+.tuning-page-hero { min-height: 64px; padding: 14px 16px; }
 .tuning-page-hero .page-title { margin: 0 0 2px; font-size: 21px; }
 .tuning-page-hero + .arc-page-toolbar { width: 100%; padding: 0 0 8px; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: transparent; }
 .tuning-page-hero + .arc-page-toolbar .oc-mode-row { width: 100%; align-items: center; gap: 14px; margin: 0; }
@@ -5896,7 +5887,7 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .overlay-hero-title { margin: 0 0 2px; font-size: 17px; letter-spacing: 0; }
 .overlay-hero-subtitle { font-size: 12px; }
 .overlay-hero-status { min-width: 0; padding: 5px 8px; border-radius: 4px; background: var(--bg-elev); }
-.overlay-settings-workspace { grid-template-columns: minmax(0, 1.15fr) minmax(0, .85fr); align-items: start; gap: 10px; }
+.overlay-settings-workspace { grid-template-columns: minmax(0, 1.15fr) minmax(0, .85fr); align-items: stretch; gap: 10px; }
 .overlay-settings-root .settings-card { min-width: 0; padding: 14px 16px; border: 1px solid var(--border); border-radius: 5px; background: var(--bg-elev); box-shadow: none; }
 .overlay-card-heading { align-items: center; margin-bottom: 8px; }
 .overlay-card-heading .card-title { margin: 0; font-size: 14px; }
@@ -7003,7 +6994,7 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
   --overlay-editor-track-field: 68px;
   --overlay-editor-track-remove: 32px;
 }
-.overlay-sections-header { margin-bottom: 4px; }
+.overlay-sections-header { margin-bottom: 4px; padding: 0 9px; }
 .overlay-header-order { grid-area: order; }
 .overlay-header-label { grid-area: label; }
 .overlay-header-align { grid-area: align; }
@@ -7013,7 +7004,7 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .overlay-header-remove { grid-area: remove; }
 .overlay-header-stats { grid-area: stats; }
 .overlay-sections-header-cell {
-  min-width: 0; padding-left: 2px; color: var(--text-muted);
+  min-width: 0; padding-left: 0; color: var(--text-muted);
   font-size: 12px; font-weight: 600; white-space: nowrap;
 }
 .overlay-row-editors { display: grid; gap: var(--overlay-editor-row-gap); }
@@ -7381,8 +7372,11 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .overlay-segmented-btn { display: inline-flex; align-items: center; gap: 6px; height: 100%; }
 .overlay-align-segmented { padding: 1px; gap: 1px; height: 24px; }
 .overlay-align-segmented .oc-mode-btn {
-  width: 20px; height: 22px; padding: 0;
+  width: 20px; height: 20px; min-width: 20px; padding: 0; border-radius: 50%;
   display: inline-flex; align-items: center; justify-content: center;
+}
+.overlay-align-segmented .oc-mode-btn:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 1px;
 }
 .overlay-align-icon { display: block; width: 14px; height: 14px; fill: currentColor; }
 
@@ -7787,25 +7781,57 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 }
 
 /* UI package 2: shared page-header grammar (Dashboard + Overlay) and the
-   single GPU focus-control position used by Dashboard, Tuning and Graphics.
-   Appended deliberately: keeps the existing cascade untouched. */
-#page > .arc-page-hero.dashboard-hud-header { flex: 0 0 auto; }
+   single GPU focus control used by Dashboard, Tuning and Graphics.
+
+   The header is a two-column layout that can never collide:
+     - the copy column keeps a 320px floor (its flex-basis AND min-width), so
+       the subtitle always has room to wrap and is never covered;
+     - the control column is clamp(160px, remaining, 250px): flex-grow 1000
+       against the copy's 1 keeps it at its 250px cap until the copy reaches
+       its floor, then it shrinks - but never below its 160px hard minimum;
+     - when 320 + 24 gap + 160 no longer fit (hero content < 504px) the hero
+       WRAPS and the control drops below the copy instead of shrinking or
+       overlapping it.
+
+   The trigger itself is content-sized inside that column:
+     width = max(160px, min(contentWidth, 100% of the column))
+   so a long GPU name grows it to the left only (it is right-aligned), a short
+   name holds the 160px floor instead of collapsing to a stub, and the label
+   ellipsises only once the content exceeds the available width. No width
+   transition: a telemetry re-render or a GPU switch never animates a resize. */
+.dashboard-hud-header,
+.graphics-page-hero,
+.tuning-page-hero { flex-wrap: wrap; }
+.dashboard-hud-header .arc-page-hero-copy,
+.graphics-page-hero .arc-page-hero-copy,
+.tuning-page-hero .arc-page-hero-copy {
+  flex: 1 1 320px;
+  min-width: 320px;
+}
+/* The three page heroes size to their content: #page is a bounded flex column,
+   so without this the hero shrinks to its min-height and the wrapped subtitle
+   spills out of the card (the pre-existing 76px/64px clamp). */
+#page > .arc-page-hero { flex: 0 0 auto; }
 .dashboard-page-toolbar:empty { display: none; }
 .arc-page-hero-side.arc-gpu-focus {
-  flex: 0 0 250px;
-  width: 250px;
-  max-width: 100%;
+  flex: 1000 1 160px;
+  min-width: 160px;
+  max-width: 250px;
+  width: auto;
+  align-self: flex-start;
   align-items: flex-end;
+  margin-left: auto;
   gap: 4px;
 }
 /* The focus column is conditional: Dashboard renders no selector in a
    single-GPU or no-Intel session (showDeviceSelector -> false), so an empty
-   side must collapse instead of reserving 250px (and a 9px stack gap at
-   <=720). Tuning/Graphics always render the label + select/value, so :empty
-   never hides a populated side. */
+   side must collapse instead of reserving space. Tuning/Graphics always
+   render the label + select/value, so :empty never hides a populated side. */
 .arc-page-hero-side.arc-gpu-focus:empty { display: none; }
 .arc-page-hero-side.arc-gpu-focus .arc-gpu-focus-label {
   display: block;
+  align-self: stretch;
+  width: 100%;
   margin: 0;
   color: var(--text-muted);
   font: 600 11px/1.2 var(--font);
@@ -7813,32 +7839,37 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
   text-align: right;
   text-transform: uppercase;
 }
-.arc-page-hero-side.arc-gpu-focus .device-select {
-  width: 100%;
-  min-width: 0;
+.arc-page-hero-side.arc-gpu-focus .shared-dropdown.device-select {
+  box-sizing: border-box;
+  align-self: flex-end;
+  /* Content-sized between a hard 160px floor and the column width; the
+     ellipsis lives on .shared-dropdown-value. */
+  width: max-content;
+  min-width: 160px;
   max-width: 100%;
+  /* 30px: taller than the 29px toolbar segments, clearly below the 34px
+     form-control floor, so the hero control reads as one compact capsule. */
+  height: 30px;
+  min-height: 30px;
+  padding: 0 12px;
+  font-size: 13px;
+  line-height: 1;
 }
-
-/* The Overlay sub-view's status pill is hosted in the Monitoring hero side. */
-.arc-page-hero-side .overlay-status-host { display: contents; }
-.arc-page-hero-side .overlay-status-host:empty { display: none; }
-
-/* Driver Library parent state: lit enough to read as "under Dashboard",
-   deliberately distinct from the solid .active treatment. */
-.sidebar-link.active-parent {
-  background: color-mix(in srgb, var(--accent-soft) 42%, transparent);
-  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--accent) 70%, transparent);
-  color: var(--text);
-  font-weight: 500;
-}
-
-@media (max-width: 720px) {
-  .arc-page-hero-side.arc-gpu-focus {
-    flex: 1 1 auto;
-    width: 100%;
-    align-items: flex-start;
+/* <=760px the hero is a column (the existing .arc-page-hero responsive
+   rule), so the row flex-bases would become HEIGHTS. Reset them to content
+   height and keep the control column right-aligned. */
+@media (max-width: 760px) {
+  .dashboard-hud-header .arc-page-hero-copy,
+  .graphics-page-hero .arc-page-hero-copy,
+  .tuning-page-hero .arc-page-hero-copy {
+    flex: 0 0 auto;
+    min-width: 0;
   }
-  .arc-page-hero-side.arc-gpu-focus .arc-gpu-focus-label { text-align: left; }
+  .arc-page-hero-side.arc-gpu-focus {
+    flex: 0 0 auto;
+    width: 100%;
+    align-self: flex-start;
+  }
 }
 
 /* Settings 04/05: the Hotkeys card and the Sidebar-tabs card share one row on
@@ -8078,7 +8109,6 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
   .recording-editor-drawer,
   .recording-quickstart,
   .recording-audio-section,
-  .recording-tabs,
   .display-control,
   .telemetry-metric,
   .telemetry-tracking-list,
@@ -8109,8 +8139,7 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
   .driver-library-rollback-select,
   .driver-library-launch,
   .sidebar-link,
-  .visual-gpu-toggle,
-  .recording-tab
+  .visual-gpu-toggle
 ) { border-radius: var(--radius-control); }
 
 #app :is(
@@ -8183,5 +8212,274 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 }
 #app :is(.arc-sleep-cap-enable, .arc-sleep-number, .arc-sleep-base-cap .graphics-fps-value) {
   border-radius: var(--radius-control);
+}
+
+
+/* ==========================================================================
+   UI package 3: one page-hero contract across every sidebar tab.
+
+   The budget is the tallest legitimate header: a two-line subtitle plus the
+   title, padding and border. Graphics measures 98px at 1600/1280, so 98px is
+   the uniform border-box height at 1000px and wider. The hero is top-aligned
+   so the title, subtitle and right-side control keep identical offsets even
+   when the card is taller than its copy. Below 901px the copy may wrap, so the
+   height relaxes to content (min-height stays 98px); below 761px the hero is a
+   column and the right-side control drops below the copy. Nothing is clipped:
+   subtitles clamp to the budget with an ellipsis and carry the full text in
+   the title attribute. ========================================================================== */
+:root {
+  --page-hero-height: 98px;
+  --page-hero-pad-y: 14px;
+  --page-hero-pad-x: 16px;
+}
+
+#page :is(.arc-page-hero, .arc-sleep-hero) {
+  box-sizing: border-box;
+  height: var(--page-hero-height);
+  min-height: var(--page-hero-height);
+  padding: var(--page-hero-pad-y) var(--page-hero-pad-x);
+  align-items: flex-start;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+/* Kickers/eyebrows were only present on some pages; hide them so the title
+   starts on the same row in every hero (the current Settings/Dashboard grammar). */
+#page :is(.arc-page-hero, .arc-sleep-hero) :is(.arc-section-kicker, .arc-sleep-eyebrow) {
+  display: none;
+}
+
+#page :is(.arc-page-hero, .arc-sleep-hero) .arc-page-hero-copy {
+  flex: 1 1 320px;
+  min-width: 320px;
+  align-self: flex-start;
+  min-height: 0;
+}
+
+#page :is(.arc-page-hero, .arc-sleep-hero) .page-title {
+  margin: 0 0 3px;
+  color: var(--text);
+  font-family: var(--font-display);
+  font-size: 21px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -.015em;
+}
+
+#page :is(.arc-page-hero, .arc-sleep-hero) .page-subtitle {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  margin: 0;
+  max-width: 760px;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+}
+
+/* Right-side rails: GPU focus controls keep their own 160-250px geometry
+   (the shared .arc-gpu-focus block); every other rail starts on the hero's
+   first content row instead of being vertically centred. */
+#page :is(.arc-page-hero, .arc-sleep-hero) .arc-page-hero-side:not(.arc-gpu-focus),
+#page :is(.arc-page-hero, .arc-sleep-hero) .arc-page-hero-status {
+  flex: 0 1 260px;
+  min-width: 0;
+  align-self: flex-start;
+}
+#page :is(.arc-page-hero, .arc-sleep-hero) .arc-page-hero-side:not(.arc-gpu-focus) {
+  align-items: flex-end;
+  gap: 4px;
+}
+/* Status copy is a two-line capsule; keep the secondary line on one line so
+   the rail fits the 68px content box on narrow desktop widths. */
+#page :is(.arc-page-hero, .arc-sleep-hero) .arc-status-copy small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The Monitoring -> Overlay status pill is the third item in the right rail.
+   Lay it out as one compact capsule so label + value + status still fit the
+   uniform hero height. */
+#page .monitoring-page-hero .overlay-hero-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-elev);
+}
+#page .monitoring-page-hero .overlay-hero-status .overlay-status-copy {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 5px;
+}
+#page .monitoring-page-hero .overlay-hero-status .overlay-status-copy strong,
+#page .monitoring-page-hero .overlay-hero-status .overlay-status-copy small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Toolbar rows below the hero share one top offset: the page/shell gap only.
+   Nested toggle rows must not add their own top margin. */
+#page .arc-page-toolbar { margin-top: 0; }
+#page .arc-page-toolbar .graphics-view-toolbar,
+#page .arc-page-toolbar .graphics-view-toggle-row,
+#page .arc-page-toolbar .mon-view-toggle-row { margin-top: 0; }
+#page .arc-page-toolbar.recording-tabs-toolbar,
+#page .arc-page-toolbar.tweaks-page-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+#page .arc-page-toolbar .recording-heading-actions { margin-left: auto; }
+
+@media (max-width: 900px) {
+  #page :is(.arc-page-hero, .arc-sleep-hero) {
+    height: auto;
+    min-height: var(--page-hero-height);
+  }
+  #page :is(.arc-page-hero, .arc-sleep-hero) .page-subtitle {
+    -webkit-line-clamp: 3;
+  }
+}
+
+@media (max-width: 760px) {
+  #page :is(.arc-page-hero, .arc-sleep-hero) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    height: auto;
+    min-height: var(--page-hero-height);
+  }
+  #page :is(.arc-page-hero, .arc-sleep-hero) .arc-page-hero-copy {
+    flex: 0 0 auto;
+    min-width: 0;
+    width: 100%;
+  }
+  #page :is(.arc-page-hero, .arc-sleep-hero) .arc-page-hero-side:not(.arc-gpu-focus),
+  #page :is(.arc-page-hero, .arc-sleep-hero) .arc-page-hero-status {
+    flex: 0 0 auto;
+    width: 100%;
+    max-width: none;
+    align-self: flex-start;
+  }
+  #page :is(.arc-page-hero, .arc-sleep-hero) .arc-page-hero-side:not(.arc-gpu-focus) {
+    align-items: flex-start;
+  }
+}
+
+/* Driver Library keeps its two catalog notes directly below the uniform hero,
+   so the hero itself is only title + subtitle + status. */
+.driver-library-hero-block { display: grid; gap: 6px; min-width: 0; }
+.driver-library-hero-notes { display: grid; gap: 2px; min-width: 0; padding: 0 2px; }
+.driver-library-hero-notes .driver-library-catalog-note {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+/* ==========================================================================
+   UI package 3b: one card-content inset per axis.
+
+   The dominant top-level card inset in the app is 14px top/bottom and 16px
+   left/right (card, graphics-card, recording-panel, arc-sleep-runtime/panel,
+   driver-library surfaces, profiles cards). This layer applies that pair to
+   the content cards that have drifted, so the Arc Sleep stat card matches
+   every other tab. Header-band cards and dense editor rows are documented
+   exceptions (see the comments beside each rule). ========================================================================== */
+:root {
+  --card-pad-y: 14px;
+  --card-pad-x: 16px;
+}
+
+/* Top-level content cards: the standard 14px / 16px frame. */
+#page :is(
+  .dashboard-pulse-card,
+  .dashboard-last-session-card,
+  .dashboard-supporting-grid > .card,
+  .graphics-card,
+  .postprocess-feature-panel,
+  .fan-card,
+  .recording-panel,
+  .arc-sleep-runtime,
+  .arc-sleep-panel,
+  .profile-list-card,
+  .profile-use-card,
+  .boot-card,
+  .game-profile-target-card,
+  .telemetry-tracking-card,
+  .stability-lab-panel,
+  .telemetry-metrics-card,
+  .settings-hotkeys-card,
+  .driver-library-list,
+  .driver-library-details
+) { padding: var(--card-pad-y) var(--card-pad-x); }
+
+/* Settings group cards keep a header band (the title is the band), but the
+   band and body now use the same 14px vertical / 16px horizontal frame as the
+   rest of the app instead of the old 11/12 + 0 title padding. */
+#page .settings-root .settings-group .settings-card {
+  padding: 0 var(--card-pad-x) var(--card-pad-y);
+}
+#page .settings-root .settings-group .settings-card .card-title {
+  margin: 0 0 5px;
+  padding: var(--card-pad-y) 0 9px;
+}
+/* Overlay cards already use the standard frame and have no header band. */
+#page .overlay-settings-root .settings-card {
+  padding: var(--card-pad-y) var(--card-pad-x);
+}
+
+/* Tweaks keep their 68px disclosure header band (centred title), but the
+   horizontal frame and the expanded body now use 16px / 14px. */
+#page .tweak-card { padding: 0; }
+#page .tweak-title { padding-inline: var(--card-pad-x); }
+#page .tweak-collapse-inner { padding: 10px var(--card-pad-x) var(--card-pad-y); }
+
+/* The Arc Sleep stat strip previously added 7px top/bottom inside each tile on
+   top of the card's own 14px frame, so the first text sat 22px from the wall
+   while the note sat ~17px from the bottom. The card frame owns the inset; the
+   tiles now only separate the columns horizontally (and keep their dividers). */
+#page .arc-sleep-runtime .arc-sleep-summary > div {
+  padding-top: 0;
+  padding-bottom: 0;
+  padding-left: 12px;
+  padding-right: 12px;
+}
+#page .arc-sleep-runtime .arc-sleep-summary > div:first-child { padding-left: 0; }
+
+/* Documented exceptions: dense interactive surfaces keep their compact inner
+   metrics because 14/16 would separate the disclosure control from the card
+   wall or add ~14px per metric row. Their outer card is still the standard
+   frame where it is a real card. */
+/* .telemetry-panel: 0 outer padding; head 7/10 and body 7/8 are the dense
+   collapsible-metric surface used across Monitoring and Dashboard. */
+/* .oc-card: 9/11/7/11 dense tuning control; .tuning-control-surface is the
+   0-padding container that owns the card frame. */
+/* .overlay-section-card: 3/8 dense HUD section row. */
+/* .recording-replay-toggle-card (10/12), .recording-profile-strip (9/11) and
+   .driver-library-release (9/10): list/row items inside a standard card. */
+/* .settings-row (4/5), .tweak-card .card-body/.card-footer (0 inner), and
+   .telemetry-metric (6/7): rows and tiles, not top-level cards. */
+
+/* Monitoring's metric graph layout deliberately bleeds 30px into the
+   label/graph gap on a wide panel. At the narrow container width that bleed
+   would put the canvas beyond the card's content box, so it collapses to the
+   column instead (the card is a documented dense exception, but no element
+   may cross its content edge). */
+@container monitoring-metrics (max-width: 360px) {
+  .telemetry-metric-graph-layout { width: 100%; margin-left: 0; }
+}
+@media (max-width: 900px) {
+  .telemetry-metric-graph { width: 100%; max-width: 100%; overflow: hidden; }
+  .telemetry-metric-graph-layout { width: 100%; max-width: 100%; margin-left: 0; }
 }
 
