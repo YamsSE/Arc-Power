@@ -1746,6 +1746,17 @@ impl Broker {
             let kind = broker.build_kind;
             let reconcile_broker = broker.clone();
             std::thread::spawn(move || {
+                // Retire the Electron-era boot-apply task before the reconcile
+                // reads the shared registration. A failure is reported once and
+                // remembered as a hint; it must never block startup or delay
+                // readiness.
+                if arc_power_tauri::backend::startup::legacy_retirement_required(kind, mock_mode) {
+                    let outcome = arc_power_tauri::backend::startup::retire_legacy_registrations();
+                    arc_power_tauri::backend::startup::note_legacy_retirement(&outcome);
+                    if let Err(error) = outcome {
+                        eprintln!("[startup] legacy start-up registration could not be removed: {error}");
+                    }
+                }
                 if let Err(error) = arc_power_tauri::backend::startup::reconcile(&store, kind) {
                     eprintln!("[startup] saved startup intent could not be restored: {error}");
                 }

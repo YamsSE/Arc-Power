@@ -205,6 +205,12 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         : launch.status === 'launch' ? 'Launch is enabled and its Windows startup registration is verified.'
         : launch.status === 'profile' ? 'Launch is disabled, but profile boot apply keeps the shared startup registration active.'
         : 'Launch is disabled. No enabled preference is verified as owning the startup registration.' }),
+      // Retiring the legacy ArcPowerBootApply task can fail once. That is a hint
+      // whose copy names the administrator action, never a reason to disable the
+      // toggle.
+      bootState && bootState.warning === 'legacy-task'
+        ? el('p', { class: 'card-note settings-state settings-startup-legacy', role: 'status', text: startupWarningText(bootState.warning) })
+        : null,
       (!startupIntentKnown || launch.status === 'unknown' || launch.status === 'unverified')
         ? el('button', {
           class: 'btn btn-ghost settings-startup-retry',

@@ -510,12 +510,21 @@ export interface StartupGetState {
   applyOnBoot: boolean;
   /** Packaged Windows builds report the verified elevated task path. */
   registration?: 'task' | 'run';
+  /** Whether an entry really exists in this build's startup location. */
+  registered?: boolean;
+  /**
+   * Who owns the boot apply, when this build has a boot path at all; dev omits
+   * it. Only `native` may claim an apply, because an unelevated launch writes
+   * nothing.
+   */
+  bootApply?: { owner: 'native' | 'none'; reason?: 'unelevated' };
   /**
    * Present when the saved startup entry will not survive. A disposable running
    * location (temp, build folder, removable or network drive) blocks the toggle;
-   * `missing-target` only hints, because launch-time reconcile repairs it.
+   * `missing-target` only hints, because launch-time reconcile repairs it, and
+   * `legacy-task` only hints, because its copy names the administrator action.
    */
-  warning?: 'temp' | 'build-folder' | 'removable-drive' | 'network-drive' | 'missing-target';
+  warning?: 'temp' | 'build-folder' | 'removable-drive' | 'network-drive' | 'missing-target' | 'legacy-task';
 }
 
 /** Independent RTSS per-user startup registration state. */

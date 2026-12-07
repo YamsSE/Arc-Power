@@ -2,9 +2,10 @@
 //! packaged builds use the explicitly elevated per-user logon task so Windows
 //! can launch the administrator-manifest host reliably at logon.
 use super::{native_store::NativeStore, native_system::BuildKind};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::{io::Write, path::{Path, PathBuf}};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
 use winreg::{
     enums::{HKEY_CURRENT_USER, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ},
     RegKey, RegValue,
@@ -636,6 +637,36 @@ pub fn restore_boot_apply_task(previous: Option<&[u8]>) -> Result<(), String> {
     restore_legacy_task(BOOT_APPLY_TASK_NAME, previous)
 }
 
+/// Whether this launch must retire the Electron-era boot-apply task. Only a
+/// packaged logon path needs it: an Electron-era install leaves
+/// `ArcPowerBootApply` behind, the uninstaller was the only thing that deleted
+/// it, and a native-only build cannot discover a compatibility backend, so it
+/// would fail at every logon with no apply and no explanation. Dev keeps the
+/// Run value and a mock run has no Windows startup path at all.
+pub fn legacy_retirement_required(kind: BuildKind, mock_mode: bool) -> bool {
+    !mock_mode && kind != BuildKind::Dev
+}
+
+static LEGACY_RETIREMENT_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Record the one-shot retirement outcome so `startup-get` can hint at it.
+/// A failure never blocks startup: the flag only decorates later replies.
+pub fn note_legacy_retirement(outcome: &Result<(), String>) {
+    if outcome.is_err() { LEGACY_RETIREMENT_FAILED.store(true, Ordering::SeqCst); }
+}
+
+pub fn legacy_retirement_failed() -> bool { LEGACY_RETIREMENT_FAILED.load(Ordering::SeqCst) }
+
+/// Remove the legacy boot-apply task before anything else can fail. Reuses
+/// `remove_boot_apply_task`, which queries first, verifies absence and never
+/// prompts, so this is idempotent: an absent task is already the wanted state.
+/// `cleanup_legacy` then drops the older names it has always covered.
+pub fn retire_legacy_registrations() -> Result<(), String> {
+    remove_boot_apply_task()?;
+    cleanup_legacy();
+    Ok(())
+}
+
 /// What launch-time reconcile must do about the shared registration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReconcilePlan {
@@ -729,6 +760,38 @@ fn native_json(store: &NativeStore, method: &str) -> Result<Value, String> {
     super::wire::decode(&reply)?.into_json()
 }
 
+/// The one startup hint this launch reports, in precedence order: a disposable
+/// running location, then a dead target, then a legacy task that outlived its
+/// retirement. The first two are actionable, so the new token must never mask
+/// them.
+fn compose_warning(
+    refusal: Option<DisposableLocation>, target_missing: bool, legacy_failed: bool,
+) -> Option<&'static str> {
+    if let Some(reason) = refusal { return Some(reason.as_str()); }
+    if target_missing { return Some("missing-target"); }
+    if legacy_failed { return Some("legacy-task"); }
+    None
+}
+
+/// Who owns the boot apply for this process. An unelevated packaged launch
+/// cannot write a profile, so it reports nobody with the reason instead of
+/// claiming the native owner. This is the same predicate that gates
+/// `native_boot_apply_owner` in main.rs.
+fn boot_apply_field(elevated: bool) -> Value {
+    if elevated { json!({ "owner": "native" }) } else { json!({ "owner": "none", "reason": "unelevated" }) }
+}
+
+/// Additive `startup-get` fields: whether a registration entry really exists,
+/// whatever it names, and who owns the boot apply. Dev has no boot path -
+/// matching `boot_diagnostic_owner` in main.rs - so that field is omitted
+/// rather than reported as `none`.
+fn startup_fields(kind: BuildKind, entry_exists: bool, elevated: bool) -> Map<String, Value> {
+    let mut fields = Map::new();
+    fields.insert("registered".to_owned(), json!(entry_exists));
+    if kind != BuildKind::Dev { fields.insert("bootApply".to_owned(), boot_apply_field(elevated)); }
+    fields
+}
+
 /// Compose the public toggle state from registration truth and persisted
 /// startup/profile intent, matching the Electron handler.
 pub fn state(store: &NativeStore, kind: BuildKind) -> Result<Value, String> {
@@ -740,18 +803,25 @@ pub fn state(store: &NativeStore, kind: BuildKind) -> Result<Value, String> {
         || settings.get("activeProfileIds").and_then(Value::as_object).is_some_and(|values| values.values().any(|value| value.as_str().is_some_and(|value| !value.trim().is_empty())));
     let intended = settings.get("startWithWindows").and_then(Value::as_bool) == Some(true);
     let boot = settings.get("ocOnBoot").and_then(Value::as_bool) == Some(true);
+    let target_missing = registration.target.as_deref()
+        .is_some_and(|target| !Path::new(&normalized_path(target)).is_file());
     let mut output = json!({
         "startWithWindows": registration.value_exists && intended,
         "applyOnBoot": registration.value_exists && boot && has_active_profile,
     });
     if kind != BuildKind::Dev { output["registration"] = json!("task"); }
+    // Additive truth for the Profiles card: whether an entry really exists,
+    // and which process owns the boot apply. Dev has no boot path, so it
+    // omits the owner instead of claiming `none`.
+    if let Some(fields) = output.as_object_mut() {
+        fields.extend(startup_fields(kind, registration.entry_exists, super::arc_sleep_system::host_elevated()));
+    }
     // The hint is not a per-launch nag: it appears only when this build cannot
-    // register from where it runs, or when the saved entry names a file that no
-    // longer exists. A legitimate fixed-path portable copy never sees it.
-    if let Some(reason) = plan.refusal {
-        output["warning"] = json!(reason.as_str());
-    } else if registration.target.as_deref().is_some_and(|target| !Path::new(&normalized_path(target)).is_file()) {
-        output["warning"] = json!("missing-target");
+    // register from where it runs, when the saved entry names a file that no
+    // longer exists, or when the legacy boot task outlived its retirement. A
+    // legitimate fixed-path portable copy never sees it.
+    if let Some(warning) = compose_warning(plan.refusal, target_missing, legacy_retirement_failed()) {
+        output["warning"] = json!(warning);
     }
     Ok(output)
 }
@@ -1032,5 +1102,54 @@ mod tests {
         let registration = read_task(Path::new(r"C:\nonexistent\Arc Power.exe"))
             .expect("querying the startup task must not fail");
         let _ = registration.entry_exists;
+    }
+
+    #[test]
+    fn retire_legacy_registrations_is_a_packaged_only_step() {
+        // Only a real packaged logon path may touch the legacy task. Dev keeps
+        // the HKCU Run value, and a mock run has no Windows startup path at
+        // all, so neither may reach Task Scheduler from here.
+        assert!(!legacy_retirement_required(BuildKind::Dev, false));
+        assert!(!legacy_retirement_required(BuildKind::Dev, true));
+        assert!(!legacy_retirement_required(BuildKind::Installed, true));
+        assert!(!legacy_retirement_required(BuildKind::Portable, true));
+        assert!(legacy_retirement_required(BuildKind::Installed, false));
+        assert!(legacy_retirement_required(BuildKind::Portable, false));
+    }
+
+    #[test]
+    fn startup_warning_precedence_is_ordered() {
+        // A disposable running location and a dead target are both actionable
+        // and both outrank a legacy task that could not be retired, so the new
+        // token must never mask them.
+        assert_eq!(compose_warning(Some(DisposableLocation::BuildArtifact), true, true), Some("build-folder"));
+        assert_eq!(compose_warning(None, true, true), Some("missing-target"));
+        assert_eq!(compose_warning(None, false, true), Some("legacy-task"));
+        assert_eq!(compose_warning(None, false, false), None);
+        assert_eq!(compose_warning(None, true, false), Some("missing-target"));
+        assert_eq!(compose_warning(Some(DisposableLocation::Temp), false, false), Some("temp"));
+        assert_eq!(compose_warning(Some(DisposableLocation::Network), false, true), Some("network-drive"));
+    }
+
+    #[test]
+    fn boot_apply_owner_reports_unelevated_without_claiming_an_apply() {
+        // The Profiles card may only claim an apply the running process can
+        // perform: an unelevated packaged launch writes nothing, so it reports
+        // `none` with the reason instead of `native`.
+        assert_eq!(boot_apply_field(true), json!({"owner": "native"}));
+        assert_eq!(boot_apply_field(false), json!({"owner": "none", "reason": "unelevated"}));
+        // Dev has no boot path at all, matching boot_diagnostic_owner in
+        // main.rs, so the field is omitted; `registered` still tells the truth
+        // about the Run value.
+        let dev = startup_fields(BuildKind::Dev, true, true);
+        assert!(!dev.contains_key("bootApply"));
+        assert_eq!(dev.get("registered"), Some(&json!(true)));
+        // A packaged build always reports the owner, elevated or not.
+        let packaged = startup_fields(BuildKind::Portable, false, false);
+        assert_eq!(packaged.get("bootApply"), Some(&json!({"owner": "none", "reason": "unelevated"})));
+        assert_eq!(packaged.get("registered"), Some(&json!(false)));
+        let elevated = startup_fields(BuildKind::Installed, true, true);
+        assert_eq!(elevated.get("bootApply"), Some(&json!({"owner": "native"})));
+        assert_eq!(elevated.get("registered"), Some(&json!(true)));
     }
 }
