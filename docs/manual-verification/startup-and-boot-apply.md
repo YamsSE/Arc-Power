@@ -1,0 +1,383 @@
+# Manual verification: start-up and boot apply (Windows logon)
+
+**This procedure is the only way to close the four remaining start-up rows.**
+No test, fixture or code review can: every row below ends at Windows Task
+Scheduler firing `ArcPowerStartup` with a highest-available run level at logon,
+and at the process it starts actually being elevated. **The run is
+owner-approved and manual.** It reboots the machine by hand and contains **no
+scripted reboot**, **no `schtasks /create`** and **no `/delete`** anywhere
+except the single documented manual fallback in section 9, quoted as text. It
+performs **no GPU probe** - no voltage, fan, clock or power write - and applies
+only the profile the operator enables in the UI.
+
+The four rows this procedure closes:
+
+| Row | What it proves |
+| --- | --- |
+| `installed-logon` | the installed edition's task starts Arc Power elevated at logon and applies one active profile |
+| `portable-logon` | the portable wrapper's task names the wrapper, refuses disposable folders, and survives deletion and relocation |
+| `skip-legible` | a disabled or empty boot apply is a recorded skip, and the card never claims administrator rights |
+| `elevation` | a packaged unelevated launch reports `owner: "none"` and the card names administrator rights |
+
+Record the output of every command next to its step. Copy each
+`BootApplyDiagnostics.json` capture to a scratch path **before relaunching Arc
+Power**: each launch replaces the file, so a capture taken after a restart
+proves nothing about the earlier logon.
+
+## 0. Scope and machine
+
+Editions under test: the per-machine installer (`Arc-Power_Installer.exe`,
+installing `C:\Program Files\Arc Power\Arc Power.exe`) and the portable
+`Arc-Power_Portable.exe` self-extractor, run from a fixed folder such as
+`D:\Arc Power\`. Run one sitting per edition, plus the two-copy ownership
+pass in section 11.
+
+From the folder that holds the shipped artifacts:
+
+| Check | Command | Expected | Record | PASS/FAIL |
+| --- | --- | --- | --- | --- |
+| Build identity | `Get-Content .\native-distribution.json -Raw` | `compatibilityBackend` reads `none (native-only package)`; record `nativeExecutableSha256`, `portableSha256`, `installerSha256` and `wrapperTechnology` | text | |
+| Installed exe hash | `Get-FileHash 'C:\Program Files\Arc Power\Arc Power.exe' -Algorithm SHA256` | equals `nativeExecutableSha256` | hash | |
+| Windows build | `(Get-CimInstance Win32_OperatingSystem).Caption; (Get-CimInstance Win32_OperatingSystem).Version; (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuildNumber` | record | text | |
+| Account token | `whoami /groups \| findstr /i "S-1-5-32-544"` | the Administrators line is present; if it ends `Group used for deny only` this is a standard-user token, which section 1 needs | line | |
+| UAC | `Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' \| Select-Object EnableLUA, ConsentPromptBehaviorAdmin, PromptOnSecureDesktop` | record | values | |
+
+Record the Windows edition too (`WindowsProductName`): the logon task and the
+UAC prompt behave the same on Home and Pro, but a Pro machine with Group Policy
+overrides can change the run level silently, and the record has to say which.
+
+## 1. Elevation model
+
+The packaged executables are built with a `requireAdministrator` manifest, so a
+packaged launch is elevated or does not start at all. Confirm that on the
+shipped file instead of trusting the build log:
+
+```powershell
+$mt = Get-ChildItem "$env:ProgramFiles(x86)\Windows Kits\10\bin\*\x64\mt.exe" |
+  Sort-Object FullName -Descending | Select-Object -First 1
+& $mt.FullName -inputresource:'C:\Program Files\Arc Power\Arc Power.exe;#1' -out:"$env:TEMP\arc-power-manifest.xml"
+Select-String -Path "$env:TEMP\arc-power-manifest.xml" -Pattern 'requestedExecutionLevel'
+```
+
+The quotes around `-inputresource` keep PowerShell from reading `;#1` as a
+comment. `sigcheck -m` from Sysinternals is an accepted alternative. Repeat the
+check on `Arc-Power_Portable.exe`.
+
+| Check | Expected | Record | PASS/FAIL |
+| --- | --- | --- | --- |
+| Manifest resource | exactly one `<requestedExecutionLevel level="requireAdministrator" .../>` | level | |
+| Unelevated packaged launch | attempt one from a standard-user desktop and record what happens. A UAC prompt that blocks the launch means an unelevated packaged run is **not reachable on this build** | reachable / not reachable | |
+
+**When an unelevated packaged run is not reachable on this build, the
+`elevation` card branch is fixture-proven only.** That row then stays
+`needs_manual_reboot_verification` with this reason, and no PASS may be written
+for it. Do not strip, patch or re-sign the manifest to make the branch
+reachable.
+
+## 2. Installed - registration shape
+
+In the installed build, turn **Start with Windows** on in Settings and accept the
+prompt. Then, in an elevated PowerShell:
+
+```powershell
+schtasks /query /tn ArcPowerStartup /xml
+```
+
+The query must exit 0 and print one task document. Task Scheduler writes an
+`Enabled` element for the trigger and another inside `Settings`; only the
+one inside `Settings` decides whether the task runs.
+
+| Check | Expected | Record | PASS/FAIL |
+| --- | --- | --- | --- |
+| Query | exits 0 and prints the task XML | exit code | |
+| `<Command>` | `"C:\Program Files\Arc Power\Arc Power.exe"` | value | |
+| `<Arguments>` | empty (the element may be empty or absent) | value | |
+| `<Enabled>` in `<Settings>` | `true` | value | |
+| `<RunLevel>` | `HighestAvailable` | value | |
+| Trigger | a `<LogonTrigger>` with its own `<Enabled>true</Enabled>` | present | |
+| `<UserId>` | names the signed-in account | value | |
+
+## 3. Installed - Run key absence
+
+The packaged editions use the task, never the per-user Run value; only a dev
+build writes `ArcPower` there.
+
+```powershell
+Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' | Format-List
+Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name ArcPower -ErrorAction SilentlyContinue
+Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'Arc Power' -ErrorAction SilentlyContinue
+```
+
+| Check | Expected | Record | PASS/FAIL |
+| --- | --- | --- | --- |
+| `ArcPower` value | absent (the second command prints nothing) | present / absent | |
+| `Arc Power` value | absent (the third command prints nothing) | present / absent | |
+
+## 4. Installed - legacy task absence
+
+```powershell
+schtasks /query /tn ArcPowerBootApply
+schtasks /query /tn ArcPowerAppOnBoot
+schtasks /query /tn ArcPowerApplyOnBoot
+```
+
+| Check | Expected | Record | PASS/FAIL |
+| --- | --- | --- | --- |
+| `ArcPowerBootApply` | exits 1 | exit code | |
+| `ArcPowerAppOnBoot` | exits 1 | exit code | |
+| `ArcPowerApplyOnBoot` | exits 1 | exit code | |
+
+### 4.1 Upgrade path
+
+On a machine that still carries the old build, record
+`schtasks /query /tn ArcPowerBootApply` **before** installing and launching the
+new build (exit 0 expected), then launch the new build once and re-query.
+
+| Check | Expected | Record | PASS/FAIL |
+| --- | --- | --- | --- |
+| Pre-launch query | exits 0 on a machine with the old build | exit code | |
+| Post-launch query | exits 1 - the launch-time retirement deleted it | exit code | |
+| User-visible noise | no toast, no dialog, no error window | yes/no | |
+| `Arc Power` Run value | removed as well | present / absent | |
+
+Retirement needs elevation. If it fails, Settings shows the `legacy-task` hint
+instead: "An old Arc Power start-up task (ArcPowerBootApply) could not be removed.
+Run Arc Power as administrator once, or delete that task in Task Scheduler."
+Record that as FAIL of this row and do not treat the launch as a startup
+blocker - the card only hints.
+
+## 5. Installed - logon apply
+
+In Profiles turn **Start at boot** on with exactly one active profile and keep
+**Start with Windows** on. The card must read `Applies "<profile>" when Arc
+Power starts.` (the `ready` reason) and must not mention administrator rights.
+Reboot by hand.
+
+At the logon desktop, **before touching Arc Power**, capture the witness:
+
+```powershell
+Copy-Item "$env:APPDATA\ArcPower\BootApplyDiagnostics.json" "$env:TEMP\arc-boot-installed.json"
+$d = Get-Content "$env:TEMP\arc-boot-installed.json" -Raw | ConvertFrom-Json
+$d | Select-Object schemaVersion, appVersion, buildKind, owner, ownerReason, status, registration, truncated
+$d.events | ForEach-Object { $_.phase }
+```
+
+| Check | Expected | Record | PASS/FAIL |
+| --- | --- | --- | --- |
+| `schemaVersion` | `3` | value | |
+| `buildKind` | `installed` | value | |
+| `owner` | `native` - this process owns the boot apply | value | |
+| `ownerReason` | null | value | |
+| `status` | terminal: `completed`, `partial`, `failed`, `preflight-blocked`, `store-failure` or `inventory-failure`; never `starting` or `applying` | status | |
+| `registration` | `not-observed` - capture never queries Task Scheduler | value | |
+| phases | include `startup-entered`, `broker-ready`, `intent-enabled` and a final `report` whose status matches `status`; record the full list | phases | |
+| skip event | no `boot-apply-skipped` phase (that token belongs to section 6) | present / absent | |
+
+Then open Arc Power and confirm the apply it describes: the OC read-back row in
+Profiles shows the applied core offset for the "one active profile", and the card
+note still names that profile.
+
+| Check | Expected | Record | PASS/FAIL |
+| --- | --- | --- | --- |
+| Read-back | the OC offset row shows the profile's offset, not `-` | value | |
+| Card note | `Applies "<profile>" when Arc Power starts.` | text | |
+| No administrator claim | the note does not mention administrator rights | yes/no | |
+
+A reboot that leaves `status: "starting"` or `status: "applying"` is a FAIL for
+this row, not an inconclusive run: the coordinator did not reach a terminal
+report.
+
+## 6. Installed - skip is legible, not silent
+
+Three observations, each requiring its own capture. For each one, capture
+`$env:APPDATA\ArcPower\BootApplyDiagnostics.json` after the reboot exactly as
+in section 5 and record `owner`, `ownerReason`, `status` and the phases.
+
+1. **Start with Windows on, Start at boot off.** Expect `owner: "native"`,
+   `status: "disabled"`, an `intent-disabled` phase and a `report` event with
+   the same status. The Profiles card reads: "Start at boot is off, so no
+   profile is applied when Arc Power launches. Start with Windows is a separate
+   setting that only launches Arc Power."
+2. **Start at boot on with no active profile.** Expect
+   `status: "no-active-entries"` and no setters. The card reads: "No active
+   profile is selected, so there is nothing to apply when Arc Power launches."
+3. **No registration at all.** Turn Start with Windows off, remove the task with
+   the Settings action (section 9.1) and relaunch. The card reads: "Applies
+   nothing yet: Windows has no working Arc Power start-up task. Turn on Start
+   with Windows in Settings to create the shared start-up task."
+
+| Check | Expected | Record | PASS/FAIL |
+| --- | --- | --- | --- |
+| Disabled capture | `status: "disabled"` and an `intent-disabled` phase, not a silent empty file | status | |
+| No-profile capture | `status: "no-active-entries"` | status | |
+| Card, disabled | names Start at boot being off | text | |
+| Card, no profile | names the missing active profile | text | |
+| Card, no registration | `Applies nothing yet: Windows has no working Arc Power start-up task.` | text | |
+| Administrator rights | none of the three notes mentions administrator rights, elevation or UAC | yes/no | |
+
+`owner` stays `native` in all three: the process owns the coordinator and is
+still elevated. A skip is legible only when the file says which skip it was and
+the card agrees with it.
+
+## 7. Portable - registration shape
+
+Copy `Arc-Power_Portable.exe` into a fixed folder such as `D:\Arc Power\`
+(not `dist\`, not `%TEMP%`). Launch it from there and turn **Start with
+Windows** on.
+
+```powershell
+schtasks /query /tn ArcPowerStartup /xml
+Get-ChildItem $env:TEMP -Filter 'nsk*' -ErrorAction SilentlyContinue | Select-Object -First 5 -ExpandProperty Name
+```
+
+| Check | Expected | Record | PASS/FAIL |
+| --- | --- | --- | --- |
+| `<Command>` | the wrapper path, `"D:\Arc Power\Arc-Power_Portable.exe"` | value | |
+| Payload path | the command never names a `%TEMP%\nsk*` extraction folder | matches / not | |
+| `<Arguments>` | empty | value | |
+| `<Enabled>` in `<Settings>` | `true` | value | |
+| `<RunLevel>` | `HighestAvailable` | value | |
+| Elevation in practice | the launched app is elevated (Settings diagnostics show `owner: "native"` after a launch) | yes/no | |
+
+The wrapper unpacks to a `%TEMP%\nsk*` folder at every launch; that folder is
+disposable, which is exactly why the registration must name the wrapper.
+
+## 8. Portable - disposable refusal
+
+Run this on an account with **no** existing `ArcPowerStartup` task, so the
+refusal is observable on its own: either use a second account, or remove the
+registration from section 7 first with the Settings action (section 9.1). Then
+copy the wrapper into `%TEMP%\` and into the build's `dist\` folder, launch
+each copy and turn **Start with Windows** on.
+
+```powershell
+schtasks /query /tn ArcPowerStartup
+```
+
+| Check | Expected | Record | PASS/FAIL |
+| --- | --- | --- | --- |
+| Copy in `%TEMP%` | the toggle stays off and disabled, with the existing copy: "Arc Power is running from a temporary or build folder, so it cannot register to start with Windows. Move it to a permanent folder, or install Arc Power." | text | |
+| Copy in `dist\` | the same refusal and the same copy | text | |
+| Query after each refusal | exits 1 - no task was created | exit code | |
+| No payload fallback | the app never registers its own `%TEMP%\nsk*` payload for a refused copy | yes/no | |
+
+If an unrelated copy already owns a registration, the accepted observation is
+that it is untouched: record
+`(Get-FileHash "$env:TEMP\before.xml").Hash` from a saved query before and
+after. An added or re-pointed task is a FAIL.
+
+## 9. Portable - deletion test
+
+### 9.1 Remove start-up registration
+
+With **Start with Windows** on, open Settings. **Remove start-up registration**
+is visible only while a shared task exists; click it.
+
+| Check | Expected | Record | PASS/FAIL |
+| --- | --- | --- | --- |
+| Button visibility | present while the task is registered | visible / not | |
+| Toast | `Start-up registration removed` | text | |
+| Intents | Start with Windows off **and** Start at boot off after the save | values | |
+| Task | `schtasks /query /tn ArcPowerStartup` exits 1 | exit code | |
+| Button after | disappears - nothing is registered | visible / not | |
+
+The action saves both startup intents off. Turning the task off alone would not
+last: the next launch's reconcile would restore it from the still-persisted
+intent.
+
+### 9.2 Delete the folder, then reboot
+
+Delete the portable folder and reboot. Expect no logon error and no Arc Power
+process.
+
+| Check | Expected | Record | PASS/FAIL |
+| --- | --- | --- | --- |
+| Logon | no `0x80070002` entry and no "Arc Power" task failure in Event Viewer (Windows Logs > System, source `TaskScheduler`) | observed | |
+| Task | `schtasks /query /tn ArcPowerStartup` exits 1 | exit code | |
+| Process | no Arc Power process at the desktop (`Get-Process -Name 'Arc Power'` is empty) | yes/no | |
+
+### 9.3 Documented limitation - repeat without the action
+
+Register again, delete the folder **without** using the action, and reboot. This
+expects the documented orphan failure; it is a FAIL of the known limitation, not
+of this fix, and must be recorded separately.
+
+| Check | Expected | Record | PASS/FAIL |
+| --- | --- | --- | --- |
+| Logon failure | a `0x80070002` logon task error | observed | |
+| Last result | `(Get-ScheduledTaskInfo -TaskName ArcPowerStartup).LastTaskResult` is `2147942402` (`0x80070002`) | value | |
+| Orphan remains | the task still exists and still names the deleted path | present | |
+
+Manual fallback, only when the Settings action cannot run and an orphan has to be
+cleared by hand. It is quoted text, not a step of this pass:
+
+```text
+schtasks /delete /tn ArcPowerStartup /f
+```
+
+## 10. Relocation test
+
+Register from `D:\Arc Power\`, then move the folder to `D:\Arc Power 2\`
+and reboot. The task still names the old path, so logon start fails.
+
+| Check | Expected | Record | PASS/FAIL |
+| --- | --- | --- | --- |
+| Logon | task failure, `LastTaskResult` `2147942402` (`0x80070002`) | value | |
+| Task before launch | `<Command>` still names `D:\Arc Power\` | value | |
+
+Now launch the moved copy by hand (elevated), then query again.
+
+| Check | Expected | Record | PASS/FAIL |
+| --- | --- | --- | --- |
+| Task after launch | `<Command>` names `"D:\Arc Power 2\Arc-Power_Portable.exe"` | value | |
+| Notice | no repossession notice: a moved copy displaces nobody | present / absent | |
+| Next reboot | Arc Power starts at logon from the new path | started / not | |
+| Capture | `owner: "native"` and a terminal `status` | values | |
+
+The repair happens at launch because the persisted start-up intent still asks for
+it; no manual toggle is needed.
+
+## 11. Ownership notice
+
+There is one `ArcPowerStartup` task per account, so the copy launched most
+recently owns it. Install both editions, or copy the portable wrapper twice (A:
+`D:\Arc Power\`, B: `D:\Arc Power B\`).
+
+1. Enable Start with Windows from copy A and confirm the task names A.
+2. Launch copy B. Settings in B must show: "Another copy of Arc Power owned the
+   Windows start-up task. This copy took it over when it launched, because there
+   is one Arc Power start-up task per account."
+3. Reboot. Copy B starts; copy A does not.
+
+| Check | Expected | Record | PASS/FAIL |
+| --- | --- | --- | --- |
+| Notice in B | the repossession sentence, rendered as a plain card note - not a warning and not the `legacy-task` hint | text / tone | |
+| Task after launch | `<Command>` names copy B | value | |
+| Copy A at logon | does not start | yes/no | |
+| Copy A on next launch | shows the same notice and takes the task back | text | |
+
+A repair of **our own** registration is not a repossession and must stay silent.
+Disable `ArcPowerStartup` in Task Scheduler (Action > Disable - do not delete it)
+and launch Arc Power from the same folder.
+
+| Check | Expected | Record | PASS/FAIL |
+| --- | --- | --- | --- |
+| Task after launch | re-enabled and pointing at this executable | value | |
+| Notice | **no** "Another copy of Arc Power owned..." line: a disabled task that names this build is our own broken registration | present / absent | |
+
+## 12. Verdict
+
+Restate each row with the observation that closed it. A row without an executed
+observation stays `needs_manual_reboot_verification`; do not turn a fixture or a
+code reading into a PASS.
+
+| Row | Sections | PASS condition | Evidence (capture / command output) | Step-1 elevation caveat | PASS/FAIL |
+| --- | --- | --- | --- | --- | --- |
+| `installed-logon` | 2-5 | task XML matches section 2, no Run value and no legacy task, and the logon capture reports `owner: "native"` with a terminal `status` while the profile's offset is applied | `$env:TEMP\arc-boot-installed.json`; the section 2 XML; the section 4 exit codes | n/a | |
+| `portable-logon` | 7-10 | the task names the wrapper (never `%TEMP%\nsk*`), refusals leave no task, the removal action clears it, and deletion/relocation behave as recorded | a portable capture taken as in section 5; the section 7 XML; the section 8-10 exit codes | n/a | |
+| `skip-legible` | 6 | `disabled` and `no-active-entries` captures are recorded and their cards name the skip without mentioning administrator rights | `$env:TEMP\arc-boot-disabled.json` and a no-profile capture; the three card screenshots | n/a | |
+| `elevation` | 1, plus one unelevated launch | an unelevated packaged run is reachable, its capture reports `owner: "none"` / `ownerReason: "unelevated"`, and the card names administrator rights | the unelevated capture; the Settings note that names administrator rights | **applies** if that run is not reachable: the row stays `needs_manual_reboot_verification` (fixture-proven only) | |
+
+Overall: **PASS** only when every executed row passes. Record the failing row,
+the section, the observed value and the capture path - and never mark a row PASS
+from a code reading.

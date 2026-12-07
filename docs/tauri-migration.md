@@ -405,9 +405,10 @@ rejected; a proven request may delegate before mutation when the fan-probe cache
 is missing. Renderer profile applies and native tray applies use that same proof.
 The elevated, non-mock boot coordinator is also native-owned; if batch preflight
 cannot prove an entry, it reports `preflight-blocked` and performs no setter or
-broker fallback. Mock/unelevated and legacy short-lived `--boot-apply` modes
-remain broker-owned. The boot identity route still needs its own cross-host
-audit.
+broker fallback. Mock and dev runs keep the compatibility broker's boot path.
+`--boot-apply` has no native backend: a native-only package cannot serve it, and
+the launch-time legacy-task cleanup retires the `ArcPowerBootApply` task that
+used to invoke it. The boot identity route still needs its own cross-host audit.
 Legacy runtime capability discovery checks exported setter availability only;
 it does not set a waiver or prove that the target driver will accept a write.
 The selected-target apply path checks consent and the required per-control

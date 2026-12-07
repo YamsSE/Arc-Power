@@ -75,9 +75,12 @@ snapshot in place exactly when the largest failure detail arrived.
 `owner` names the process that performs the boot apply: `native` for the
 elevated host, or `none` when this packaged process is not elevated and
 therefore performs no apply at all. `ownerReason` carries the fixed token for
-that case (`unelevated`); it is null otherwise. A process that owns no apply
-also reports `status: "not-run"` and records one `boot-apply-skipped` event
-with the same reason, so a no-op run can never be mistaken for an interrupted
+that case (`unelevated`); it is null otherwise. A packaged, unelevated run is
+the only writer of `owner: "none"`, and the Profiles card's start-at-boot copy
+derives from the same predicate (`bootApply.owner === "native"`), so the file
+and the card cannot disagree about whether this launch can apply. A process
+that owns no apply also reports `status: "not-run"` and records one
+`boot-apply-skipped` event with the same reason, so a no-op run can never be mistaken for an interrupted
 coordinator or for missing evidence.
 
 The witness is initialized when a non-mock packaged host enters broker startup,
