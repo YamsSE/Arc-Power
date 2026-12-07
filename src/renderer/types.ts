@@ -188,6 +188,16 @@ export interface PerControlResult {
   errorCode?: OcErrorCode;
   /** A setter may have changed driver state; do not automatically repeat the apply. */
   stateMayHaveChanged?: boolean;
+  /** Native Sysman failure site + numeric request context. Declared here so
+   *  the honest not-restored copy can name the requested offset; the native
+   *  apply already emits it (schema v3), this file adds no producer. */
+  sysmanContext?: { requestedOffsetV?: number | null } | null;
+  /** The IGCL voltage offset was cleared and verified at 0 V before the
+   *  Sysman writer ran (native voltage failures only). */
+  igclOffsetCleared?: boolean;
+  /** The post-failure rollback attempt; `ok` means a fresh read proved the
+   *  voltage offset clear. */
+  rollback?: { ok?: boolean; readBack?: { offsetV?: number | null } };
   /** Composed failure text (F3 instant apply: refusals get the actionable
    *  message here; hard errors are mapped via pure/errors.ts errorMessage). */
   message?: string;

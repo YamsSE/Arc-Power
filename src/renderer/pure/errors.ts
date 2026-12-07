@@ -73,6 +73,45 @@ export function errorMessage(errorCode: OcErrorCode | undefined, control?: strin
   return control ? `${CONTROL_LABELS[control] ?? control}: ${base}` : base;
 }
 
+/** The proof threshold for "the offset is at 0 V" (one product mV step). */
+const VOLTAGE_RESTORED_EPSILON_V = 0.0005;
+
+/** The requested voltage offset in whole mV - the app's mV precision. */
+function requestedOffsetMv(per: import('../types.ts').PerControlResult | null | undefined): number | null {
+  const value = per?.sysmanContext?.requestedOffsetV;
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  const mv = Math.round(value * 1000);
+  return mv === 0 ? null : mv;
+}
+
+/**
+ * The honest voltage-offset failure sentence. The strength is chosen by
+ * PROOF, never by the existence of a Sysman writer:
+ * - strong: the IGCL offset was verified clear before Sysman ran, or a
+ *   post-rollback read proved the offset clear - the live state IS 0 mV;
+ * - weak: a writer ran (`stateMayHaveChanged`) but nothing proved the
+ *   offset clear - it MAY now be 0 mV.
+ * Null when the voltage evidence supports neither sentence, so gate/waiver
+ * refusals and non-voltage controls keep their existing message untouched.
+ */
+export function voltageNotRestoredText(per: import('../types.ts').PerControlResult | null | undefined): string | null {
+  if (!per || per.ok === true) return null;
+  const requestedMv = requestedOffsetMv(per);
+  if (requestedMv === null) return null;
+  const readBackOffsetV = per.rollback?.readBack?.offsetV;
+  const provenClear = per.igclOffsetCleared === true
+    || (per.rollback?.ok === true && typeof readBackOffsetV === 'number'
+      && Number.isFinite(readBackOffsetV) && Math.abs(readBackOffsetV) <= VOLTAGE_RESTORED_EPSILON_V);
+  if (provenClear) {
+    return `Voltage offset is currently 0 mV (stock); the profile's ${requestedMv} mV was not restored. `
+      + 'The driver did not accept the write. Refresh, then apply the profile again.';
+  }
+  if (per.stateMayHaveChanged === true) {
+    return `The voltage offset may now be 0 mV instead of the profile's ${requestedMv} mV. Refresh before another apply.`;
+  }
+  return null;
+}
+
 /**
  * M17d (Run C, item 0b): the per-control apply-failure text - the toast
  * surface's ONE preference point. The app-side GATE refusals (ocModeRefusal
@@ -90,6 +129,10 @@ export function errorMessage(errorCode: OcErrorCode | undefined, control?: strin
  * @returns {string}
  */
 export function applyFailureText(per: import('../types.ts').PerControlResult | null | undefined, control?: string): string {
+  if (control === 'gpuVoltOffsetV') {
+    const notRestored = voltageNotRestoredText(per);
+    if (notRestored) return notRestored;
+  }
   if (typeof per?.message === 'string' && per.message.length > 0) return per.message;
   return errorMessage(per?.errorCode, control);
 }
