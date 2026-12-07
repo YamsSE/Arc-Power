@@ -11,9 +11,10 @@ Unix timestamps in milliseconds, coordinator phases, intent when observed,
 target readiness, entry statuses and allowlisted per-control error codes,
 stages and `stateMayHaveChanged` where provided by the existing apply result. Null means
 not reported or not on the allowlist, not false. It omits profile names and
-IDs, settings values, device identity, paths, usernames, free-form errors,
-and credentials. Registration is `not-observed`: diagnostic capture does
-not query Windows startup registration. No extra GPU reads or writes are made.
+IDs, settings values other than the voltage offset documented below, device
+identity, paths, usernames, free-form errors, and credentials. Registration is
+`not-observed`: diagnostic capture does not query Windows startup registration.
+No extra GPU reads or writes are made.
 
 `disabled` and `no-active-entries` are skips; `not-run` means this process
 owns no boot apply at all (see `owner` below); `completed`, `partial`,
@@ -34,21 +35,42 @@ codes and free-form messages are not included.
 
 Schema version 3 adds Sysman voltage failure detail to the summary. For a
 failed Sysman voltage control, the entry gains `sysmanStage` - exactly one of
-the fixed literals `read-before`, `scale`, `set-mode`,
-`set-frequency-target`, `set-voltage-target`, `read-after` or `verify` -
-and `sysmanContext`, an object of ten numeric readings: `scale`,
+the fixed literals `read-before`, `scale`, `target`, `frequency`,
+`set-mode`, `set-frequency-target`, `set-voltage-target`, `read-after` or
+`verify` - and `sysmanContext`, an object of ten numeric readings: `scale`,
 `requestedOffsetV`, `offsetV`, `targetV`, `targetNative`, `offsetNative`,
 `frequencyTargetMhz`, `baselineTargetNative`, `baselineOffsetNative` and
-`baselineFrequencyMhz`. Unavailable or non-finite values are `null`; a string
-is never stored. The two fields are present only on a failed voltage summary
-(and at most the eight most recent contexts are kept). Every value is captured
-from reads the apply already performs - the diagnostics layer adds no extra GPU
-read or write. The precise failure site is also mapped into the existing coarse
-`stage` field (`read`, `preflight`, `write`, `readback` or `verify`), which
-previously stayed null for Sysman failures. The voltage offset value is included
-deliberately: it is the subject of this report and is not identifying. Profile
-names and IDs, settings payloads, paths and usernames remain excluded. The file
-location is unchanged: `%APPDATA%\ArcPower\BootApplyDiagnostics.json`.
+`baselineFrequencyMhz`. Unavailable or genuinely unknown values are `null`, not
+absent; a string is never stored. `scale` is the native units per volt the write
+used: `1000` means the driver reports millivolt-style integers and `1` means
+volts. `target` and `frequency` name the two pre-write derivation failures - no
+usable voltage target, no usable core-frequency target - so both occur before any
+setter and carry no `stateMayHaveChanged`. `sysmanContext` is always the
+pre-write/derived state the apply held when it failed; for a `verify` failure the
+top-level `targetV` and `offsetV` are the post-write read-back that failed
+verification, while the context still describes the request. The two fields are
+present only on a failed voltage summary (and at most the eight most recent
+contexts are kept). Every value is captured from reads the apply already
+performs - the diagnostics layer adds no extra GPU read or write. The precise
+failure site is also mapped into the existing coarse `stage` field (`read`,
+`preflight`, `write`, `readback` or `verify`), which previously stayed null for
+Sysman failures; `target` and `frequency` map to `preflight`. The voltage offset
+value is included deliberately: it is the subject of this report and is not
+identifying. Profile names and IDs, settings payloads, paths and usernames
+remain excluded. The file location is unchanged:
+`%APPDATA%\ArcPower\BootApplyDiagnostics.json`.
+
+Every write is bounded at 65,536 bytes. When the composed document would
+exceed that - 128 summary pairs, a full event ring and eight contexts at their
+caps can do it - the writer evicts the oldest observations instead of refusing
+the write, in this order: the oldest `sysmanContext` objects (the newest is
+always kept because it belongs to the failure being recorded), then the oldest
+events, then the oldest summary pairs. The newest summary is never evicted, and
+its `ok`, `errorCode`, `stage`, `stateMayHaveChanged`, `sysmanStage` and
+`sysmanContext` are never rewritten. A trimmed file sets the top-level
+`truncated` field to `true`; `false` means nothing was dropped. Before this
+field existed the write was dropped instead, which left the previous, smaller
+snapshot in place exactly when the largest failure detail arrived.
 
 `owner` names the process that performs the boot apply: `native` for the
 elevated host, or `none` when this packaged process is not elevated and
@@ -71,3 +93,14 @@ separate worker with a bounded, non-waiting queue: slow or failed storage,
 queue saturation, or process exit can lose observations, including the final
 result. The last successfully replaced file can remain stale; none of these
 failures stops the apply coordinator.
+
+## Verifying the boot-path voltage payload locally
+
+`test/apply-volt-payload-parity.test.js` is kept locally (the repository
+git-ignores `test/`) and is therefore not shipped. It runs the JavaScript boot
+path (`applyProfile`) and the manual `apply-settings` handler against fake
+backends and asserts that both clamp one saved offset identically and reach
+`sysmanPowerLimits.setVoltageOffset` with byte-equal arguments. Run it from the
+repository root with `node --test test/apply-volt-payload-parity.test.js`. It
+proves the two JavaScript callers agree; the packaged native boot apply runs
+through `host_apply`/`services.rs`, which this test does not reach.
