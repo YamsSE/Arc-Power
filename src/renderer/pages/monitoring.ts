@@ -719,11 +719,13 @@ export const monitoringPage: Page = {
     const pageTitle = el('h1', { class: 'page-title', text: monView === 'overlay' ? 'Overlay' : 'Monitoring' });
     const heroLabel = el('span', { class: 'arc-hero-label', text: monView === 'overlay' ? 'IN-GAME HUD' : 'LIVE TELEMETRY' });
     const heroValue = el('span', { class: 'arc-hero-value', text: monView === 'overlay' ? 'Display and appearance' : 'System and GPU metrics' });
+    const monitoringSubtitle = monView === 'overlay'
+      ? 'The in-game HUD - enable it, pick the stats, colors, size, position and hotkey.'
+      : `Live values and ${TELEMETRY_HISTORY_WINDOW_LABEL} rolling graphs from the GPU.`;
     const pageSubtitle = el('p', {
       class: 'page-subtitle',
-      text: monView === 'overlay'
-        ? 'The in-game HUD - enable it, pick the stats, colors, size, position and hotkey.'
-        : `Live values and ${TELEMETRY_HISTORY_WINDOW_LABEL} rolling graphs from the GPU.`,
+      title: monitoringSubtitle,
+      text: monitoringSubtitle,
     });
     // UI package 2: the Overlay sub-view no longer renders a second hero;
     // its live HUD status pill mounts into this hero-side slot instead.
@@ -767,9 +769,11 @@ export const monitoringPage: Page = {
       pageTitle.textContent = monView === 'overlay' ? 'Overlay' : 'Monitoring';
       heroLabel.textContent = monView === 'overlay' ? 'IN-GAME HUD' : 'LIVE TELEMETRY';
       heroValue.textContent = monView === 'overlay' ? 'Display and appearance' : 'System and GPU metrics';
-      pageSubtitle.textContent = monView === 'overlay'
+      const monitoringSubtitleText = monView === 'overlay'
         ? 'The in-game HUD - enable it, pick the stats, colors, size, position and hotkey.'
         : `Live values and ${TELEMETRY_HISTORY_WINDOW_LABEL} rolling graphs from the GPU.`;
+      pageSubtitle.textContent = monitoringSubtitleText;
+      pageSubtitle.title = monitoringSubtitleText;
       renderMonView();
       viewToggle.querySelectorAll<HTMLButtonElement>('.mon-view-btn').forEach((b) => {
         b.classList.toggle('active', b.dataset.view === monView);
@@ -949,13 +953,14 @@ function renderTrackingPanel(state: AppState): HTMLElement {
     { key: 'cpu', title: 'CPU', subtitle: 'Processor' },
     { key: 'system-memory', title: 'System Memory', subtitle: 'RAM' },
   ];
-  dashboardGpuOrder(state.devices).forEach((device, index) => {
-    const label = gpuSectionLabel(index, state.devices.length);
+  const gpuOrder = dashboardGpuOrder(state.devices, state.deviceId);
+  gpuOrder.devices.forEach((device, index) => {
+    const label = gpuSectionLabel(index, gpuOrder.count);
     const badge = shortGpuName(device);
     groups.push({ key: `gpu-${device.id}`, title: label, subtitle: badge });
     groups.push({ key: `gpu-memory-${device.id}`, title: `${label} Memory`, subtitle: badge });
   });
-  if (state.devices.length === 0 && state.osGpu) {
+  if (gpuOrder.count === 0 && state.osGpu) {
     const badge = shortGpuNameFromName(state.osGpu.name);
     groups.push({ key: 'gpu-vendor', title: 'GPU', subtitle: badge });
     groups.push({ key: 'gpu-memory-vendor', title: 'GPU Memory', subtitle: badge });
@@ -1547,16 +1552,17 @@ function renderMonitoringView(container: HTMLElement, ctx: PageContext): void {
     telemetryPanel('cpu', 'CPU', 'System', cpuMetricNodes(s), true, 'mon-readout-cpu'),
     telemetryPanel('system-memory', 'System memory', 'System', systemMetricNodes(s), true, 'mon-readout-system-memory'),
   );
+  const gpuOrder = dashboardGpuOrder(s.devices, s.deviceId);
   const appendGpuPair = (device: DeviceInfo | null, index: number, badge: string): void => {
-    const label = gpuSectionLabel(index, s.devices.length);
+    const label = gpuSectionLabel(index, gpuOrder.count);
     const gpuPanel = telemetryPanel(`gpu-${device?.id ?? 'vendor'}`, label, badge, gpuMetricNodes(device, s), true, index === 0 ? 'mon-readout-gpu' : `mon-readout-gpu-${index + 1}`);
     const memoryPanel = telemetryPanel(`gpu-memory-${device?.id ?? 'vendor'}`, `${label} memory`, badge, gpuMemoryMetricNodes(device, s), true, index === 0 ? 'mon-readout-gpu-memory' : `mon-readout-gpu-memory-${index + 1}`);
     panels.append(el('div', { class: 'telemetry-gpu-pair', dataset: { telemetryGpuPair: String(device?.id ?? 'vendor') } }, [gpuPanel, memoryPanel]));
   };
-  dashboardGpuOrder(s.devices).forEach((device, index) => {
+  gpuOrder.devices.forEach((device, index) => {
     appendGpuPair(device, index, shortGpuName(device));
   });
-  if (s.devices.length === 0 && s.osGpu) {
+  if (gpuOrder.count === 0 && s.osGpu) {
     const badge = shortGpuNameFromName(s.osGpu.name);
     appendGpuPair(null, 0, badge);
   }
@@ -1575,7 +1581,7 @@ function renderMonitoringView(container: HTMLElement, ctx: PageContext): void {
   const readout = el('section', { class: 'card arc-surface-card telemetry-metrics-card' }, [
     el('div', { class: 'telemetry-section-heading' }, [
       el('div', {}, [el('h2', { class: 'card-title', text: 'Metrics' }), el('p', { class: 'card-note', text: 'Choose a section to expand its complete live readout.' })]),
-      el('span', { class: 'telemetry-live-badge', text: `${s.devices.length} GPU${s.devices.length === 1 ? '' : 's'}` }),
+      el('span', { class: 'telemetry-live-badge', text: `${gpuOrder.count} GPU${gpuOrder.count === 1 ? '' : 's'}` }),
     ]),
     panels,
     fpsNote,

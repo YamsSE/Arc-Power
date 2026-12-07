@@ -17,7 +17,7 @@ import { cpuCardRows, ghzFreqText, rebarState, vramRowValue } from '../pure/sysi
 import { formatGpuMemoryGb } from '../pure/gpu-memory.ts';
 import { cpuIconKeyOf, cpuIconPath, gpuIconKeyOf, gpuIconPath } from '../pure/hardware-icons.ts';
 import { deviceHardwareKey } from '../pure/device.ts';
-import { dashboardGpuOrder, gpuSectionLabel } from '../pure/dashboard.ts';
+import { dashboardGpuBadgeCount, dashboardGpuClocksText, dashboardGpuOrder, gpuSectionLabel } from '../pure/dashboard.ts';
 import { amdComputeUnitsForDashboardDevice } from '../pure/dashboard-vendor-info.ts';
 import { dashboardGpuDisplayName, dashboardRetailAssetPath } from '../pure/dashboard-retail-assets.ts';
 import { gpuDisplayName } from '../pure/gpu-display-name.ts';
@@ -49,26 +49,6 @@ function boardPartnerText(caps: { aibVendor?: string | null; aibModel?: string |
   if (!vendor) return '-';
   const model = caps?.aibModel;
   return model ? `${vendor} (${model})` : vendor;
-}
-
-/** M17d: the no-Intel Clocks row text - LIVE from the vendor lane sample
- *  (NVML clock graphics = gpuClockMhz + NVML_CLOCK_MEM = memClockMhz) once a
- *  tick reports; the honest static '- MHz Core / - MHz Memory' before the
- *  first tick / when the lane has no source. */
-function noIntelClocksText(sample: TelemetrySample | null): string {
-  const core = sample?.gpuClockMhz;
-  const mem = sample?.memClockMhz;
-  const coreText = typeof core === 'number' && Number.isFinite(core) ? core : '-';
-  const memText = typeof mem === 'number' && Number.isFinite(mem) ? mem : '-';
-  return `${coreText} MHz Core / ${memText} MHz Memory`;
-}
-
-function dashboardIntelClocksText(sample: TelemetrySample | null): string {
-  const core = sample?.gpuClockMhz;
-  const memory = sample?.memClockMhz;
-  const coreText = typeof core === 'number' && Number.isFinite(core) ? core : '--';
-  const memoryText = typeof memory === 'number' && Number.isFinite(memory) ? memory : '--';
-  return `${coreText} MHz Core / ${memoryText} MHz Memory`;
 }
 
 function statValue(v: number | null | undefined, decimals = 0): string {
@@ -334,11 +314,6 @@ function updatePulseLane(lane: DashboardPulseLane, sample: TelemetrySample | nul
   }
 }
 
-function dashboardActiveDevice(state: AppState): AppState['devices'][number] | null {
-  const ordered = dashboardGpuOrder(state.devices);
-  return ordered.find((device) => device.id === state.deviceId) ?? ordered[0] ?? null;
-}
-
 type DashboardRetailArtVariant = 'discrete' | 'integrated';
 
 function dashboardRetailArt(variant: DashboardRetailArtVariant, label: string): SVGSVGElement {
@@ -518,8 +493,12 @@ function pulseLaneElement(
 
 function dashboardPulse(ctx: PageContext): HTMLElement {
   const state = ctx.store.get();
-  const devices = dashboardGpuOrder(state.devices);
-  const activeDevice = dashboardActiveDevice(state);
+  const gpuOrder = dashboardGpuOrder(state.devices, state.deviceId);
+  // The no-device fallback still DRAWS a GPU (the OS controller card), so the
+  // badge follows the drawn card there instead of reading "0 GPUs".
+  const badgeCount = dashboardGpuBadgeCount(gpuOrder, state.osGpu !== null);
+  const devices = gpuOrder.devices;
+  const activeDevice = gpuOrder.selected;
   const activeIndex = activeDevice ? devices.findIndex((device) => device.id === activeDevice.id) : -1;
   const entries = activeDevice
     ? [{
@@ -562,12 +541,12 @@ function dashboardPulse(ctx: PageContext): HTMLElement {
   for (const key of dashboardPulseLanes.keys()) {
     if (!activeKeys.has(key)) dashboardPulseLanes.delete(key);
   }
-  return el('section', { class: 'card dashboard-pulse-card', dataset: { gpuCount: String(devices.length) } }, [
+  return el('section', { class: 'card dashboard-pulse-card', dataset: { gpuCount: String(badgeCount) } }, [
     el('div', { class: 'dashboard-pulse-heading' }, [
       el('div', { class: 'dashboard-pulse-heading-copy' }, [
         el('h2', { class: 'card-title', text: 'Live Monitoring' }),
       ]),
-      el('span', { class: `dashboard-pulse-device${entries.length ? '' : ' text-unknown' }`, text: `${entries.length} GPU${entries.length === 1 ? '' : 's'}` }),
+      el('span', { class: `dashboard-pulse-device${badgeCount ? '' : ' text-unknown' }`, text: `${badgeCount} GPU${badgeCount === 1 ? '' : 's'}` }),
     ]),
     el('div', { class: 'dashboard-pulse-lanes' }, entries.map((entry) => pulseLaneElement(
       pulseLaneFor(entry.key), entry.label, entry.name, entry.caption,
@@ -593,7 +572,7 @@ function dashboardPulse(ctx: PageContext): HTMLElement {
 
 function updateDashboardPulse(ctx: PageContext): void {
   const state = ctx.store.get();
-  const activeDevice = dashboardActiveDevice(state);
+  const activeDevice = dashboardGpuOrder(state.devices, state.deviceId).selected;
   updatePulseLane(
     pulseLaneFor(activeDevice ? dashboardDeviceKey(activeDevice) : 'system'),
     activeDevice ? dashboardSampleFor(state, activeDevice) : state.latestSample,
@@ -611,9 +590,6 @@ function dashboardGpuCard(device: AppState['devices'][number], index: number, to
     || /\b(?:amd|radeon)\b/i.test(device.name);
   const amdUnits = amdComputeUnitsForDashboardDevice(device, state.deviceId, state.vendorInfo);
   const amdCompute = amdUnits !== null ? `${amdUnits} Compute Units` : null;
-  const osOnly = device.synthetic === true && device.backendKind === 'os';
-  const osCore = Number.isFinite(device.graphicsClockMHz) ? device.graphicsClockMHz : null;
-  const osMemory = typeof sample?.memClockMhz === 'number' && Number.isFinite(sample.memClockMhz) ? sample.memClockMhz : null;
   const intelKind = intelDriverKind(device.gpuVendor, device.name, device.pciVendorId);
   const installedDriver = decodeDriverVersion(device.osController?.driverVersion ?? device.driverVersion);
   const driverRow = intelKind
@@ -668,7 +644,7 @@ function dashboardGpuCard(device: AppState['devices'][number], index: number, to
       })]),
       el('div', { class: 'kv', 'data-label': 'Clocks' }, [el('span', {
         class: 'kv-clocks',
-        text: osOnly ? `${osCore ?? '--'} MHz Core / ${osMemory ?? '--'} MHz Memory` : dashboardIntelClocksText(sample),
+        text: dashboardGpuClocksText(sample),
       })]),
       el('div', { class: 'kv', 'data-label': 'VRAM' }, [el('span', { class: 'dashboard-vram-value' }, [
         el('span', { text: vramRowValue(device.vramBytes, device.memType) }),
@@ -866,9 +842,11 @@ export const dashboardPage: Page = {
     lastSig = currentSig(ctx);
     const s = ctx.store.get();
     // Dashboard is an inventory view in multi-GPU mode. Focus selection stays
-    // on Tuning/Graphics; GPU cards are ordered from the complete inventory.
-    const dashboardDevices = dashboardGpuOrder(s.devices);
-    const activeDashboardDevice = dashboardActiveDevice(s);
+    // on Tuning/Graphics; GPU cards, their numbers, the hero and the Live
+    // Monitoring badge all come from ONE enumeration (pure/dashboard.ts).
+    const gpuOrder = dashboardGpuOrder(s.devices, s.deviceId);
+    const dashboardDevices = gpuOrder.devices;
+    const activeDashboardDevice = gpuOrder.selected;
     const activeDashboardKey = activeDashboardDevice ? dashboardDeviceKey(activeDashboardDevice) : null;
     const device = dashboardDevices[0] ?? null;
     const firstSample = device ? dashboardSampleFor(s, device) : s.latestSample;
@@ -911,15 +889,17 @@ export const dashboardPage: Page = {
           el('h1', { class: 'page-title dashboard-hud-title', text: 'Dashboard' }),
           el('p', {
             class: 'page-subtitle',
+            title: 'Hardware inventory and live telemetry for every installed graphics adapter.',
             text: 'Hardware inventory and live telemetry for every installed graphics adapter.',
           }),
         ]),
         el('div', { class: 'arc-page-hero-side dashboard-hud-header-controls arc-gpu-focus' }, [
+          // Same two children as Graphics/Tuning: the shared GPU focus label
+          // followed by the shared selector. No wrapper - the side is already
+          // the layout column.
           ...(deviceSelect ? [
-            el('div', { class: 'dashboard-hud-selector' }, [
-              el('span', { class: 'dashboard-hud-selector-label arc-gpu-focus-label', text: 'ACTIVE GPU' }),
-              deviceSelect,
-            ]),
+            el('span', { class: 'arc-gpu-focus-label', text: 'ACTIVE GPU' }),
+            deviceSelect,
           ] : []),
         ]),
       ]),
@@ -995,7 +975,7 @@ export const dashboardPage: Page = {
               el('section', { class: 'card device-card', dataset: device ? { deviceKey: dashboardDeviceKey(device) } : undefined }, [
                 el('div', { class: 'device-card-head' }, [
                   el('div', { class: 'hardware-card-heading' }, [
-                    el('h2', { class: 'card-title', text: 'GPU 1' }),
+                    el('h2', { class: 'card-title', text: gpuSectionLabel(0, gpuOrder.count) }),
                     hardwareIcon(gpuIcon, `${gpuName || 'GPU'} icon`, 'gpu'),
                   ]),
                 ]),
@@ -1022,7 +1002,7 @@ export const dashboardPage: Page = {
                         ? `${s.vendorInfo.computeCores} Cores`
                         : '-',
                   })]),
-                  el('div', { class: 'kv', 'data-label': 'Clocks' }, [el('span', { class: 'kv-clocks', text: noIntelClocksText(firstSample) })]),
+                  el('div', { class: 'kv', 'data-label': 'Clocks' }, [el('span', { class: 'kv-clocks', text: dashboardGpuClocksText(firstSample) })]),
                   el('div', { class: 'kv', 'data-label': 'VRAM' }, [el('span', { class: 'dashboard-vram-value' }, [
                     el('span', { text: vramRowValue(s.vendorInfo?.vramBytes ?? s.osGpu?.vramBytes, null) }),
                     el('span', { class: 'dashboard-vram-separator', 'aria-hidden': 'true', text: '·' }),
@@ -1036,10 +1016,10 @@ export const dashboardPage: Page = {
               ]),
             ]
           : device
-            ? [dashboardGpuCard(device, 0, dashboardDevices.length, s, activeDashboardKey === null || dashboardDeviceKey(device) === activeDashboardKey)]
+            ? [dashboardGpuCard(device, 0, gpuOrder.count, s, activeDashboardKey === null || dashboardDeviceKey(device) === activeDashboardKey)]
             : [el('section', { class: 'card device-card' }, [el('div', { class: 'card-body', text: s.bootError ?? 'Searching for a graphics device…' })])]),
 
-        ...dashboardDevices.slice(1).map((gpu, index) => dashboardGpuCard(gpu, index + 1, dashboardDevices.length, s, activeDashboardKey === null || dashboardDeviceKey(gpu) === activeDashboardKey)),
+        ...dashboardDevices.slice(1).map((gpu, index) => dashboardGpuCard(gpu, index + 1, gpuOrder.count, s, activeDashboardKey === null || dashboardDeviceKey(gpu) === activeDashboardKey)),
 
         // Bottom of the Dashboard: the most recent completed game session.
         // It participates in the same supporting grid (and therefore the same
@@ -1068,29 +1048,21 @@ export const dashboardPage: Page = {
     // tracks the latest sample in place (the card itself only re-renders
     // on status changes). M17d: the no-Intel branch is wired the same way -
     // the vendor lane's sample (NVML clock graphics = gpuClockMhz +
-    // NVML_CLOCK_MEM = memClockMhz) replaces the static '- MHz Core / -
-    // MHz Memory' on ticks (the pre-M17d noIntel flag skipped the row).
+    // NVML_CLOCK_MEM = memClockMhz) through the same one-format pure
+    // helper on ticks (the pre-M17d noIntel flag skipped the row).
     const live = ctx.store.get();
     const clockNodes = container.querySelectorAll<HTMLElement>('.device-card[data-device-key] .kv[data-label="Clocks"] span');
     clockNodes.forEach((clocksValue) => {
       const key = clocksValue.closest<HTMLElement>('.device-card')?.dataset.deviceKey;
       const liveDevice = live.devices.find((candidate) => dashboardDeviceKey(candidate) === key) ?? null;
       const sample = liveDevice ? dashboardSampleFor(live, liveDevice) : null;
-      const osOnly = liveDevice?.synthetic === true && liveDevice.backendKind === 'os';
-      if (live.noIntel || osOnly) {
-        const core = sample?.gpuClockMhz;
-        const coreText = typeof core === 'number' && Number.isFinite(core) ? core : '-';
-        const memText = typeof sample?.memClockMhz === 'number' && Number.isFinite(sample.memClockMhz) ? sample.memClockMhz : '-';
-        clocksValue.textContent = `${coreText} MHz Core / ${memText} MHz Memory`;
-      } else {
-        clocksValue.textContent = dashboardIntelClocksText(sample);
-      }
+      clocksValue.textContent = dashboardGpuClocksText(sample);
     });
     // A no-device system card has no physical key. Keep its existing
     // OS/vendor clock path alive for that explicit fallback view.
     if (live.devices.length === 0) {
       const clocksValue = container.querySelector<HTMLElement>('.card-grid .kv[data-label="Clocks"] span');
-      if (clocksValue) clocksValue.textContent = noIntelClocksText(live.latestSample);
+      if (clocksValue) clocksValue.textContent = dashboardGpuClocksText(live.latestSample);
     }
     // M4-D2 (§6): the CPU card's "Cores / clock" LIVE half (the current
     // frequency, GHz always) tracks the telemetry tick in place - same
