@@ -279,11 +279,13 @@ fn map_gpu(hardware: &[&Value], target: Option<&Value>, out: &mut Map<String, Va
             }
         }
     }
-    if let Some(value) = first_value(&sensors, |sensor| sensor_type(sensor) == "clock" && sensor_name(sensor) == "gpu core") {
+    if let Some(value) = first_value(&sensors, |sensor| sensor_type(sensor) == "clock"
+        && sensor_name(sensor) == "gpu core" && sensor.get("fresh") == Some(&Value::Bool(true))) {
         out.insert("gpuClockMhz".into(), json!(value));
     }
     if let Some(value) = first_value(&sensors, |sensor| sensor_type(sensor) == "clock"
-        && ["gpu memory", "memory clock", "vram"].iter().any(|name| sensor_name(sensor).contains(name))) {
+        && ["gpu memory", "memory clock", "vram"].iter().any(|name| sensor_name(sensor).contains(name))
+        && sensor.get("fresh") == Some(&Value::Bool(true))) {
         out.insert("memClockMhz".into(), json!(value));
     }
     if let Some(value) = first_value(&sensors, |sensor| sensor_type(sensor) == "temperature"
@@ -373,7 +375,8 @@ mod tests {
             ]},
             {"type":"GpuIntel","identifier":"/gpu-intel/0/0x56a0","sensors":[
                 {"type":"Load","name":"GPU Core","value":42.0,"fresh":true},
-                {"type":"Clock","name":"GPU Core","value":2400.0},
+                {"type":"Clock","name":"GPU Core","value":2400.0,"fresh":true},
+                {"type":"Clock","name":"GPU Memory","value":9500.0,"fresh":true},
                 {"type":"Temperature","name":"GPU Core","value":61.0},
                 {"type":"Temperature","name":"GPU Hot Spot","value":88.0},
                 {"type":"Temperature","name":"GPU VRAM","value":57.0},
@@ -395,6 +398,7 @@ mod tests {
         assert_eq!(mapped["gpuUtilPct"], 42.0);
         assert_eq!(mapped["gpuUtilSource"], "libre-hardware-monitor");
         assert_eq!(mapped["gpuClockMhz"], 2400.0);
+        assert_eq!(mapped["memClockMhz"], 9500.0);
         assert_eq!(mapped["tempC"], 61.0);
         // The memory-junction sensor is the only VRAM source; the hotspot is
         // deliberately not accepted as VRAM temperature.
@@ -446,11 +450,35 @@ mod tests {
         assert_eq!(map_snapshot(&fixture, None)["cpuTempC"], 60.0);
     }
     #[test]
-    fn fresh_gate_only_applies_to_intel_gpu_load() {
-        let mut stale = payload();
-        stale["hardware"][2]["sensors"][0]["fresh"] = json!(false);
+    fn fresh_gate_applies_to_intel_gpu_load_and_clocks() {
         let target = json!({"pciVendorId":"0x00008086","pciDeviceId":"0x000056a0"});
-        assert!(map_snapshot(&stale, Some(&target)).get("gpuUtilPct").is_none());
+        // Each stale sensor is withheld on its own.
+        let mut stale_load = payload();
+        stale_load["hardware"][2]["sensors"][0]["fresh"] = json!(false);
+        assert!(map_snapshot(&stale_load, Some(&target)).get("gpuUtilPct").is_none());
+        let mut stale_core = payload();
+        stale_core["hardware"][2]["sensors"][1]["fresh"] = json!(false);
+        let mapped = map_snapshot(&stale_core, Some(&target));
+        assert!(mapped.get("gpuClockMhz").is_none());
+        assert_eq!(mapped["memClockMhz"], 9500.0, "only the stale sensor is withheld");
+        let mut stale_memory = payload();
+        stale_memory["hardware"][2]["sensors"][2]["fresh"] = json!(false);
+        assert!(map_snapshot(&stale_memory, Some(&target)).get("memClockMhz").is_none());
+        // A stale clock listed before a fresh one must not shadow the fresh
+        // value: the predicate gates inside first_value.
+        let mut shadow = payload();
+        shadow["hardware"][2]["sensors"].as_array_mut().unwrap()
+            .insert(1, json!({"type":"Clock","name":"GPU Core","value":100.0,"fresh":false}));
+        assert_eq!(map_snapshot(&shadow, Some(&target))["gpuClockMhz"], 2400.0);
+        // All fresh: load and both clocks are present.
+        let mapped = map_snapshot(&payload(), Some(&target));
+        assert_eq!(mapped["gpuUtilPct"], 42.0);
+        assert_eq!(mapped["gpuClockMhz"], 2400.0);
+        assert_eq!(mapped["memClockMhz"], 9500.0);
+        // A legitimately low idle clock is still fresh and must publish.
+        let mut idle = payload();
+        idle["hardware"][2]["sensors"][1]["value"] = json!(300.0);
+        assert_eq!(map_snapshot(&idle, Some(&target))["gpuClockMhz"], 300.0);
     }
     #[test]
     fn non_positive_cpu_power_is_omitted_instead_of_published_as_zero() {
