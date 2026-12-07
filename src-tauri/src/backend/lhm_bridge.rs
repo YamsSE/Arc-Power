@@ -161,6 +161,11 @@ fn hardware_type(row: &Value) -> String { text(row.get("type")).map(|value| valu
 fn sensor_type(sensor: &Value) -> String { text(sensor.get("type")).map(|value| value.to_lowercase()).unwrap_or_default() }
 fn sensor_name(sensor: &Value) -> String { text(sensor.get("name")).map(|value| value.to_lowercase()).unwrap_or_default() }
 fn sensor_value(sensor: &Value) -> Option<f64> { finite(sensor.get("value")) }
+/// The producer reports a sensor as stale only by saying so explicitly. An
+/// absent `fresh` key predates the clock freshness contract (LHM used to tag
+/// only the Intel GPU load sensor) and must stay publishable, or every
+/// already-shipped bridge would lose both Intel clocks.
+fn is_fresh(sensor: &Value) -> bool { sensor.get("fresh") != Some(&Value::Bool(false)) }
 
 fn first_value(sensors: &[&Value], predicate: impl Fn(&Value) -> bool) -> Option<f64> {
     sensors.iter().filter(|sensor| predicate(sensor)).find_map(|sensor| sensor_value(sensor))
@@ -272,7 +277,7 @@ fn map_gpu(hardware: &[&Value], target: Option<&Value>, out: &mut Map<String, Va
     let sensors = sensors_of(gpu);
     if hardware_type(gpu) == "gpuintel" {
         if let Some(value) = first_value(&sensors, |sensor| sensor_type(sensor) == "load"
-            && sensor_name(sensor) == "gpu core" && sensor.get("fresh") == Some(&Value::Bool(true))) {
+            && sensor_name(sensor) == "gpu core" && is_fresh(sensor)) {
             if (0.0..=100.0).contains(&value) {
                 out.insert("gpuUtilPct".into(), json!(value));
                 out.insert("gpuUtilSource".into(), json!("libre-hardware-monitor"));
@@ -280,12 +285,12 @@ fn map_gpu(hardware: &[&Value], target: Option<&Value>, out: &mut Map<String, Va
         }
     }
     if let Some(value) = first_value(&sensors, |sensor| sensor_type(sensor) == "clock"
-        && sensor_name(sensor) == "gpu core" && sensor.get("fresh") == Some(&Value::Bool(true))) {
+        && sensor_name(sensor) == "gpu core" && is_fresh(sensor)) {
         out.insert("gpuClockMhz".into(), json!(value));
     }
     if let Some(value) = first_value(&sensors, |sensor| sensor_type(sensor) == "clock"
         && ["gpu memory", "memory clock", "vram"].iter().any(|name| sensor_name(sensor).contains(name))
-        && sensor.get("fresh") == Some(&Value::Bool(true))) {
+        && is_fresh(sensor)) {
         out.insert("memClockMhz".into(), json!(value));
     }
     if let Some(value) = first_value(&sensors, |sensor| sensor_type(sensor) == "temperature"
@@ -375,8 +380,8 @@ mod tests {
             ]},
             {"type":"GpuIntel","identifier":"/gpu-intel/0/0x56a0","sensors":[
                 {"type":"Load","name":"GPU Core","value":42.0,"fresh":true},
-                {"type":"Clock","name":"GPU Core","value":2400.0,"fresh":true},
-                {"type":"Clock","name":"GPU Memory","value":9500.0,"fresh":true},
+                {"type":"Clock","name":"GPU Core","value":2400.0},
+                {"type":"Clock","name":"GPU Memory","value":9500.0},
                 {"type":"Temperature","name":"GPU Core","value":61.0},
                 {"type":"Temperature","name":"GPU Hot Spot","value":88.0},
                 {"type":"Temperature","name":"GPU VRAM","value":57.0},
@@ -452,6 +457,13 @@ mod tests {
     #[test]
     fn fresh_gate_applies_to_intel_gpu_load_and_clocks() {
         let target = json!({"pciVendorId":"0x00008086","pciDeviceId":"0x000056a0"});
+        // Production shape: the bridge that shipped before the clock
+        // freshness change emits no `fresh` key on clocks. Both clocks must
+        // stay publishable, otherwise real Intel hardware loses them.
+        let production = map_snapshot(&payload(), Some(&target));
+        assert_eq!(production["gpuClockMhz"], 2400.0, "a clock without a fresh key is publishable");
+        assert_eq!(production["memClockMhz"], 9500.0, "a clock without a fresh key is publishable");
+        assert_eq!(production["gpuUtilPct"], 42.0);
         // Each stale sensor is withheld on its own.
         let mut stale_load = payload();
         stale_load["hardware"][2]["sensors"][0]["fresh"] = json!(false);
@@ -464,20 +476,23 @@ mod tests {
         let mut stale_memory = payload();
         stale_memory["hardware"][2]["sensors"][2]["fresh"] = json!(false);
         assert!(map_snapshot(&stale_memory, Some(&target)).get("memClockMhz").is_none());
+        // A rebuilt bridge marks the clocks explicitly fresh; both publish.
+        let mut fresh_clocks = payload();
+        fresh_clocks["hardware"][2]["sensors"][1]["fresh"] = json!(true);
+        fresh_clocks["hardware"][2]["sensors"][2]["fresh"] = json!(true);
+        let mapped = map_snapshot(&fresh_clocks, Some(&target));
+        assert_eq!(mapped["gpuClockMhz"], 2400.0);
+        assert_eq!(mapped["memClockMhz"], 9500.0);
         // A stale clock listed before a fresh one must not shadow the fresh
         // value: the predicate gates inside first_value.
         let mut shadow = payload();
         shadow["hardware"][2]["sensors"].as_array_mut().unwrap()
             .insert(1, json!({"type":"Clock","name":"GPU Core","value":100.0,"fresh":false}));
         assert_eq!(map_snapshot(&shadow, Some(&target))["gpuClockMhz"], 2400.0);
-        // All fresh: load and both clocks are present.
-        let mapped = map_snapshot(&payload(), Some(&target));
-        assert_eq!(mapped["gpuUtilPct"], 42.0);
-        assert_eq!(mapped["gpuClockMhz"], 2400.0);
-        assert_eq!(mapped["memClockMhz"], 9500.0);
         // A legitimately low idle clock is still fresh and must publish.
         let mut idle = payload();
         idle["hardware"][2]["sensors"][1]["value"] = json!(300.0);
+        idle["hardware"][2]["sensors"][1]["fresh"] = json!(true);
         assert_eq!(map_snapshot(&idle, Some(&target))["gpuClockMhz"], 300.0);
     }
     #[test]
