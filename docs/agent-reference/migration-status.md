@@ -202,10 +202,15 @@
   stay in the native `FanResume.json` store; Electron is the mock/unelevated
   fallback.
 - Native RTSS OSD owns the `RTSSSharedMemoryV2` slot, Classic text/color/
-  position tags, foreground RTSS FPS/frametime/API rows, the embedded frametime
-  graph, RTSS percentile rows, and the
-  `overlay:get-state`/`overlay:toggle` channels for the RTSS renderer.
-  Electron's RTSS publisher runs with `sharedMemory:false` in normal Tauri runs.
+  position tags, the foreground FPS/frametime/API slot text, the embedded
+  frametime graph, and the RTSS percentile rows for the RTSS renderer, plus the
+  `overlay:get-state`/`overlay:toggle` channels. The same RTSS reader backs
+  `fps-poll` for every role whose channel allow-list authorizes it (`main` and
+  `overlay`), which is what makes the Arc Power Overlay's FPS rows live. The
+  earlier native branch served only `main`, so the software HUD's request fell
+  through to the unavailable compatibility service and the row went dead; that
+  defect is fixed. Electron's RTSS publisher runs with `sharedMemory:false` in
+  normal Tauri runs.
 - Native RTSS startup (`rtss_startup.rs`) owns the independent `ArcPowerRTSS`
   HKCU Run value and the persisted `rtssOnBoot` intent. Native RTSS profile/
   frame-limit control (`rtss_profile.rs`) loads `RTSSHooks64.dll` and owns the

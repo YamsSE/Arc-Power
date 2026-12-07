@@ -76,7 +76,8 @@ the window after a bounded delay. Dev/mock runs keep the Electron window via
 - `health`: native wire-encoded report.
 - `sysinfo:get`: new `backend/native_sysinfo.rs`, built from Win32 registry and
   memory APIs plus the native GPU inventory; unknown fields stay null.
-- `fps-poll`: native RTSS foreground FPS/frametime/API rows.
+- `fps-poll`: native RTSS foreground FPS/frametime/API rows for every role
+  whose channel allow-list authorizes it (`main` and `overlay`).
 - `reset-to-defaults`: builds the patch from each device's capability
   `default` values plus auto fan and the driver's stock VF curve, then applies
   it through the native FIFO.

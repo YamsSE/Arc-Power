@@ -889,11 +889,14 @@ read-back-verified native fan apply after sleep. Records stay in the native
 fallback.
 
 The native RTSS OSD publisher (`rtss_osd.rs`) owns the `RTSSSharedMemoryV2`
-slot, Classic text/color/position tags, foreground RTSS FPS/frametime and API
-rows, the embedded frametime graph, RTSS percentile rows, overlay
-visibility/toggle, and the `overlay:get-state`/`overlay:toggle` channels when
-the RTSS renderer is selected. Electron's publisher is created with
-`sharedMemory:false` in normal Tauri runs so it cannot clear the native slot.
+slot, Classic text/color/position tags, the foreground FPS/frametime and API
+slot text for the RTSS renderer, the embedded frametime graph, RTSS percentile
+rows, overlay visibility/toggle, and the `overlay:get-state`/`overlay:toggle`
+channels when the RTSS renderer is selected. The same RTSS reader answers
+`fps-poll` for every role whose channel allow-list authorizes it (`main` and
+`overlay`), which is what keeps the Arc Power Overlay's FPS rows live.
+Electron's publisher is created with `sharedMemory:false` in normal Tauri runs
+so it cannot clear the native slot.
 When a hide, disable, or renderer switch encounters the RTSS busy lock, the
 native publisher retains its slot and retries asynchronously while the host is
 running; it checks the mapping and owner before clearing. Shutdown does not
