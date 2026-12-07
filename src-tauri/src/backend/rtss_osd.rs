@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicU32, Ordering},
         Arc, Mutex,
     },
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 const MAPPING_NAME: &str = "RTSSSharedMemoryV2";
@@ -46,6 +46,9 @@ const APP_FRAME_TIME_BUFFER: usize = 924;
 const APP_FRAME_TIME_CAPACITY: usize = 1024;
 
 const DEFAULT_STATS: &[&str] = &["cpu-util", "cpu-temp", "cpu-power", "memory-util", "gpu-util", "gpu-temp", "gpu-power", "gpu-vram", "fps", "api", "frametime"];
+// Match Electron's src/main/fps-rtss.js: an unchanged RTSS token older than
+// this bound is stale; the FPS row shows "-" instead of a frozen number.
+const RTSS_STALE_AFTER_MS: u64 = 1_500;
 
 struct Header {
     signature: usize, version: usize, app_entry_size: usize, app_arr_offset: usize, app_arr_size: usize,
@@ -71,6 +74,15 @@ impl Default for FpsStats {
     fn default() -> Self {
         Self { fps: None, avg: None, low1: None, low01: None, p99: None, frame_time: None, api: None }
     }
+}
+
+/// One RTSS read plus the token that identifies the publisher's sample.
+/// Repeated tokens are the same sample; a new token means the application
+/// produced new frames.
+#[derive(Default)]
+struct FpsRead {
+    token: String,
+    stats: FpsStats,
 }
 
 fn frame_stats(times: &mut Vec<f64>) -> FpsStats {
@@ -313,24 +325,27 @@ impl Mapping {
         (pid != 0).then_some(pid)
     }
 
-    fn foreground_fps(&self) -> FpsStats {
-        let Some(pid) = self.foreground_pid() else { return FpsStats::default(); };
-        self.foreground_fps_for_pid(pid)
+    fn foreground_read(&self) -> (Option<u32>, FpsRead) {
+        let Some(pid) = self.foreground_pid() else { return (None, FpsRead::default()); };
+        (Some(pid), self.foreground_fps_for_pid(pid))
     }
 
-    fn foreground_fps_for_pid(&self, pid: u32) -> FpsStats {
+    fn foreground_fps_for_pid(&self, pid: u32) -> FpsRead {
         let app_entry_size = self.read_u32(HEADER.app_entry_size).unwrap_or(0) as usize;
         let app_offset = self.read_u32(HEADER.app_arr_offset).unwrap_or(0) as usize;
         let app_count = self.read_u32(HEADER.app_arr_size).unwrap_or(0) as usize;
-        if app_entry_size < 284 || app_entry_size > 64 * 1024 || app_offset < 40 || app_count == 0 || app_count > 256 { return FpsStats::default(); }
+        if app_entry_size < 284 || app_entry_size > 64 * 1024 || app_offset < 40 || app_count == 0 || app_count > 256 { return FpsRead::default(); }
         for index in 0..app_count {
             let base = app_offset + index * app_entry_size;
             if base + 284 > self.length { continue; }
             if self.read_u32(base + APP_PROCESS_ID) != Some(pid) { continue; }
             let time0 = self.read_u32(base + APP_TIME0).unwrap_or(0);
             let time1 = self.read_u32(base + APP_TIME1).unwrap_or(0);
-            let frames = self.read_u32(base + APP_FRAMES).unwrap_or(0) as f64;
-            let frame_us = self.read_u32(base + APP_FRAME_TIME_US).unwrap_or(0) as f64;
+            let frames_raw = self.read_u32(base + APP_FRAMES).unwrap_or(0);
+            let frame_us_raw = self.read_u32(base + APP_FRAME_TIME_US).unwrap_or(0);
+            let frames = f64::from(frames_raw);
+            let frame_us = f64::from(frame_us_raw);
+            let token = format!("{time0}:{time1}:{frames_raw}:{frame_us_raw}");
             let elapsed = time1.wrapping_sub(time0);
             let interval = if time0 != 0 && time1 != 0 && (1..=60_000).contains(&elapsed) && frames > 0.0 {
                 (frames * 1000.0) / f64::from(elapsed)
@@ -355,9 +370,9 @@ impl Mapping {
             stats.fps = fps;
             stats.frame_time = frame_time;
             stats.api = self.api_name(base);
-            return stats;
+            return FpsRead { token, stats };
         }
-        FpsStats::default()
+        FpsRead::default()
     }
 
     fn api_name(&self, base: usize) -> Option<String> {
@@ -662,6 +677,7 @@ struct Publisher {
     latest: BTreeMap<String, Value>,
     frame_history: Vec<f64>,
     cpu_name: Option<String>,
+    fps_seen: Option<(u32, String, Instant)>,
 }
 
 impl Publisher {
@@ -669,7 +685,7 @@ impl Publisher {
         Self {
             mapping: None, settings: load_settings(), last_mtime: None, visible: false, pending_clear: false, pending_publish: false, stopped: false,
             latest: BTreeMap::new(), frame_history: Vec::new(),
-            cpu_name: super::native_sysinfo::cpu_name(),
+            cpu_name: super::native_sysinfo::cpu_name(), fps_seen: None,
         }
     }
     fn refresh(&mut self) {
@@ -719,6 +735,32 @@ impl Publisher {
         if self.mapping.is_none() { self.mapping = Mapping::open(); }
         self.mapping.is_some()
     }
+    /// Blank the FPS fields once the same publisher token has been unchanged
+    /// past the stale bound. The window restarts on a foreground pid change or
+    /// a new token, so a revived row is live immediately.
+    fn fresh_fps(&mut self, pid: u32, read: &FpsRead, now: Instant) -> FpsStats {
+        let changed = self.fps_seen.as_ref().map_or(true, |(seen_pid, seen_token, _)| {
+            *seen_pid != pid || *seen_token != read.token
+        });
+        let changed_at = if changed {
+            self.fps_seen = Some((pid, read.token.clone(), now));
+            now
+        } else {
+            self.fps_seen.as_ref().expect("fps window is set").2
+        };
+        if now.duration_since(changed_at) > Duration::from_millis(RTSS_STALE_AFTER_MS) {
+            return FpsStats { api: read.stats.api.clone(), ..FpsStats::default() };
+        }
+        FpsStats {
+            fps: read.stats.fps,
+            avg: read.stats.avg,
+            low1: read.stats.low1,
+            low01: read.stats.low01,
+            p99: read.stats.p99,
+            frame_time: read.stats.frame_time,
+            api: read.stats.api.clone(),
+        }
+    }
     fn publish(&mut self, sample: Option<Value>) {
         if self.stopped { return; }
         self.refresh();
@@ -739,7 +781,11 @@ impl Publisher {
         if let Some(mapping) = self.mapping.as_mut() {
             if mapping.slot.is_none() && mapping.claim_slot().is_none() { return; }
         }
-        let stats = self.mapping.as_ref().map(|mapping| mapping.foreground_fps()).unwrap_or_default();
+        let (pid, read) = self.mapping.as_ref().map(Mapping::foreground_read).unwrap_or_default();
+        let stats = match pid {
+            Some(pid) => self.fresh_fps(pid, &read, Instant::now()),
+            None => FpsStats::default(),
+        };
         if let Some(frame_time) = stats.frame_time.filter(|value| *value > 0.0) {
             self.frame_history.push(frame_time);
             if self.frame_history.len() > 512 { self.frame_history.drain(0..self.frame_history.len() - 512); }
@@ -764,13 +810,13 @@ impl Publisher {
         if !self.ensure_mapping() {
             return foreground_sample(None, &FpsStats::default());
         }
-        let (pid, stats) = match self.mapping.as_ref() {
-            Some(mapping) => {
-                let pid = mapping.foreground_pid();
-                let stats = pid.map(|pid| mapping.foreground_fps_for_pid(pid)).unwrap_or_default();
-                (pid, stats)
-            }
-            None => (None, FpsStats::default()),
+        let (pid, read) = match self.mapping.as_ref() {
+            Some(mapping) => mapping.foreground_read(),
+            None => (None, FpsRead::default()),
+        };
+        let stats = match pid {
+            Some(pid) => self.fresh_fps(pid, &read, Instant::now()),
+            None => FpsStats::default(),
         };
         foreground_sample(pid, &stats)
     }
@@ -1040,7 +1086,7 @@ mod tests {
         let mtime = settings_path().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok());
         std::mem::ManuallyDrop::new(Publisher { mapping: Some(mapping),
             settings: Settings { enabled: true, ..Settings::default() }, last_mtime: mtime,
-            visible: true, pending_clear: false, pending_publish: false, stopped: false, latest: BTreeMap::new(), frame_history: Vec::new(), cpu_name: None })
+            visible: true, pending_clear: false, pending_publish: false, stopped: false, latest: BTreeMap::new(), frame_history: Vec::new(), cpu_name: None, fps_seen: None })
     }
 
     #[test]
@@ -1170,8 +1216,75 @@ mod tests {
         mapping.write_u32(base + APP_TIME0, u32::MAX - 499).unwrap();
         mapping.write_u32(base + APP_TIME1, 500).unwrap();
         mapping.write_u32(base + APP_FRAMES, 60).unwrap();
-        assert_eq!(mapping.foreground_fps_for_pid(42).fps, Some(60.0));
-        assert_eq!(mapping.foreground_fps_for_pid(43).fps, None);
+        assert_eq!(mapping.foreground_fps_for_pid(42).stats.fps, Some(60.0));
+        assert_eq!(mapping.foreground_fps_for_pid(43).stats.fps, None);
+    }
+
+    fn fps_read(token: &str) -> FpsRead {
+        FpsRead { token: token.into(), stats: FpsStats {
+            fps: Some(60.0), avg: Some(58.0), low1: Some(40.0), low01: Some(30.0),
+            p99: Some(42.0), frame_time: Some(16.7), api: None } }
+    }
+
+    #[test]
+    fn a_repeated_rtss_token_keeps_the_fps_row_live_until_the_stale_bound() {
+        let mut memory = vec![0u32; 2048];
+        let mut publisher = fake_publisher(&mut memory);
+        let read = fps_read("10:20:600:16666");
+        let start = Instant::now();
+        assert_eq!(publisher.fresh_fps(42, &read, start).fps, Some(60.0));
+        assert_eq!(publisher.fresh_fps(42, &read, start + Duration::from_millis(100)).fps, Some(60.0));
+        assert_eq!(publisher.fresh_fps(42, &read, start + Duration::from_millis(1400)).fps, Some(60.0));
+        assert_eq!(publisher.fresh_fps(42, &read, start + Duration::from_millis(1500)).fps, Some(60.0),
+            "the 1500 ms bound is exclusive");
+        let stale = publisher.fresh_fps(42, &read, start + Duration::from_millis(1600));
+        assert!(stale.fps.is_none() && stale.avg.is_none() && stale.low1.is_none()
+            && stale.low01.is_none() && stale.p99.is_none() && stale.frame_time.is_none(),
+            "an unchanged token past the bound must blank every FPS field");
+    }
+
+    #[test]
+    fn a_new_token_restarts_the_staleness_window() {
+        let mut memory = vec![0u32; 2048];
+        let mut publisher = fake_publisher(&mut memory);
+        let start = Instant::now();
+        let first = fps_read("a");
+        let second = fps_read("b");
+        assert_eq!(publisher.fresh_fps(42, &first, start).fps, Some(60.0));
+        assert_eq!(publisher.fresh_fps(42, &first, start + Duration::from_millis(1400)).fps, Some(60.0));
+        assert_eq!(publisher.fresh_fps(42, &second, start + Duration::from_millis(1450)).fps, Some(60.0),
+            "a new token revives the row immediately");
+        assert_eq!(publisher.fresh_fps(42, &second, start + Duration::from_millis(2900)).fps, Some(60.0),
+            "the window restarted at the token change");
+        assert!(publisher.fresh_fps(42, &second, start + Duration::from_millis(3000)).fps.is_none());
+    }
+
+    #[test]
+    fn a_foreground_pid_change_restarts_the_staleness_window() {
+        let mut memory = vec![0u32; 2048];
+        let mut publisher = fake_publisher(&mut memory);
+        let read = fps_read("same");
+        let start = Instant::now();
+        assert_eq!(publisher.fresh_fps(42, &read, start).fps, Some(60.0));
+        assert_eq!(publisher.fresh_fps(42, &read, start + Duration::from_millis(1400)).fps, Some(60.0));
+        assert_eq!(publisher.fresh_fps(43, &read, start + Duration::from_millis(1450)).fps, Some(60.0),
+            "a pid change starts a fresh window even with the same token");
+        assert_eq!(publisher.fresh_fps(43, &read, start + Duration::from_millis(2900)).fps, Some(60.0));
+        assert!(publisher.fresh_fps(43, &read, start + Duration::from_millis(3000)).fps.is_none());
+    }
+
+    #[test]
+    fn a_stale_read_returns_a_nulled_sample_not_a_null_reply() {
+        let mut memory = vec![0u32; 2048];
+        let mut publisher = fake_publisher(&mut memory);
+        let read = fps_read("token");
+        let start = Instant::now();
+        publisher.fresh_fps(42, &read, start);
+        let stale = publisher.fresh_fps(42, &read, start + Duration::from_millis(1600));
+        let reply = foreground_sample(Some(42), &stale);
+        assert!(reply.is_object(), "a stale read must keep the object reply, not null");
+        assert_eq!(reply["pid"], json!(42));
+        assert_eq!(reply["fps"], Value::Null);
     }
 
     #[test]
@@ -1200,6 +1313,7 @@ mod tests {
             latest: BTreeMap::new(),
             frame_history: Vec::new(),
             cpu_name: None,
+            fps_seen: None,
         };
         publisher.update_settings(Settings { enabled: true, ..Settings::default() });
         assert!(!publisher.visible, "enabling the master switch must not reveal the OSD");
