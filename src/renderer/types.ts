@@ -283,6 +283,9 @@ export interface DeviceInfo {
   deviceKey?: string;
   /** Optional adapter LUID used as an additional physical identity check. */
   luid?: string | null;
+  /** OS-only rows: DXGI-resolved LUID for utilization, without changing
+   *  `luid` (device selection/overlay/display semantics stay untouched). */
+  utilizationLuid?: string | null;
   /** Physical identity aliases retained across the initial/enriched inventory transition. */
   deviceKeys?: string[] | null;
   /** M4-B: VRAM in bytes for the display-name suffix. */

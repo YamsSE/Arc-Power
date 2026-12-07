@@ -757,12 +757,15 @@ mod tests {
     }
 
     fn os_adapter(pnp: &str, bdf: Option<(u32, u32, u32)>, subsys: Option<&str>) -> super::super::os_gpu_inventory::OsAdapter {
+        let (subsys_id, subsys_vendor_id) = super::super::os_gpu_inventory::split_subsys(subsys);
         super::super::os_gpu_inventory::OsAdapter {
             name: "Intel Arc B580".into(),
             pnp: pnp.into(),
             vendor_id: 0x8086,
             device_id: 0xe20b,
             subsys: subsys.map(str::to_owned),
+            subsys_id,
+            subsys_vendor_id,
             bdf,
             vram_bytes: None,
             gpu_vendor: "intel",

@@ -3,8 +3,9 @@
 //! after the caller supplies the trusted IntelControlLib.dll path.
 use super::igcl_read_only::{AdapterInfo, ReadOnlyIgcl};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 const GDDR6_TOKENS: &[&str] = &["a310", "a350", "a370", "a380", "a580", "a750", "a770", "b50", "b570", "b580", "b60"];
 
@@ -147,10 +148,19 @@ pub fn list_devices_merged() -> Value {
         add_unique_legacy_aliases(&mut rows, &alias_adapters);
     }
     let os_adapters = super::os_gpu_inventory::enumerate();
+    // One cached DXGI snapshot per inventory pass; every OS row selects from it.
+    let dxgi_adapters = super::adapter_luid::adapters_snapshot();
     for adapter in os_adapters {
         if !append_all && adapter.vendor_id == 0x8086 { continue; }
         if rows.iter().any(|row| os_matches_igcl(&adapter, row)) { continue; }
-        os_rows.push(os_row(&adapter, rows.len() + os_rows.len()));
+        let utilization_luid = super::adapter_luid::select_luid(
+            adapter.vendor_id,
+            adapter.device_id,
+            adapter.subsys_id,
+            adapter.subsys_vendor_id,
+            &dxgi_adapters,
+        ).map(super::adapter_luid::format_luid);
+        os_rows.push(os_row(&adapter, rows.len() + os_rows.len(), utilization_luid));
     }
     rows.extend(os_rows);
     let mut next_index: HashMap<String, u32> = HashMap::new();
@@ -251,7 +261,25 @@ fn strict_os_matches_igcl(adapter: &super::os_gpu_inventory::OsAdapter, row: &Va
     row_bdf == (Some(bus as u64), Some(device as u64), Some(function as u64))
 }
 
-fn os_row(adapter: &super::os_gpu_inventory::OsAdapter, id: usize) -> Value {
+/// Capture the user's raw SUBSYS token once per process. Board-partner decode
+/// happens in the renderer; this line keeps the hardware evidence visible when
+/// a subsystem vendor is not in the decode table.
+fn log_os_subsys_once(adapter: &super::os_gpu_inventory::OsAdapter) {
+    let Some(token) = adapter.subsys.as_deref().filter(|token| !token.is_empty()) else { return; };
+    let (Some(id), Some(vendor)) = (adapter.subsys_id, adapter.subsys_vendor_id) else { return; };
+    static LOGGED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let logged = LOGGED.get_or_init(|| Mutex::new(HashSet::new()));
+    let Ok(mut logged) = logged.lock() else { return; };
+    if !logged.insert(token.to_owned()) { return; }
+    eprintln!("[gpu] SUBSYS_{token} -> id=0x{id:04x}, vendor=0x{vendor:04x}");
+}
+
+fn os_row(
+    adapter: &super::os_gpu_inventory::OsAdapter,
+    id: usize,
+    utilization_luid: Option<String>,
+) -> Value {
+    log_os_subsys_once(adapter);
     let bdf = adapter.bdf.map(|(bus, device, function)| json!({
         "bus": bus, "device": device, "function": function,
     })).unwrap_or(Value::Null);
@@ -270,6 +298,7 @@ fn os_row(adapter: &super::os_gpu_inventory::OsAdapter, id: usize) -> Value {
         "revId": 0,
         "bdf": bdf,
         "luid": Value::Null,
+        "utilizationLuid": utilization_luid,
         "driverVersion": driver_version,
         "graphicsClockMHz": 0,
         "numXeCores": 0,
@@ -287,8 +316,8 @@ fn os_row(adapter: &super::os_gpu_inventory::OsAdapter, id: usize) -> Value {
         "sharedMemoryBytes": Value::Null,
         "sharedMemorySource": Value::Null,
         "memType": Value::Null,
-        "pciSubsysVendorId": Value::Null,
-        "pciSubsysId": Value::Null,
+        "pciSubsysVendorId": adapter.subsys_vendor_id.map_or(Value::Null, |value| json!(value)),
+        "pciSubsysId": adapter.subsys_id.map_or(Value::Null, |value| json!(value)),
         "displayActive": Value::Null,
         "osController": {
             "name": adapter.name,
@@ -355,10 +384,11 @@ mod tests {
             name: "NVIDIA GeForce RTX 4070".into(),
             pnp: "PCI\\VEN_10DE&DEV_2684&SUBSYS_146219DA".into(),
             vendor_id: 0x10de, device_id: 0x2684, subsys: Some("146219DA".into()),
+            subsys_id: Some(0x1462), subsys_vendor_id: Some(0x19da),
             bdf: Some((1, 0, 0)), vram_bytes: Some(12 * 1024 * 1024 * 1024),
             gpu_vendor: "nvidia", integrated: false, mobile: false,
         };
-        let row = os_row(&adapter, 3);
+        let row = os_row(&adapter, 3, None);
         assert_eq!(row["id"], 3);
         assert_eq!(row["synthetic"], true);
         assert_eq!(row["backendKind"], "os");
@@ -370,10 +400,29 @@ mod tests {
         assert_eq!(row["deviceKeys"].as_array().unwrap().len(), 2);
     }
     #[test]
+    fn os_row_exposes_subsys_split_and_utilization_luid_but_keeps_identity_luids_null() {
+        let adapter = crate::backend::os_gpu_inventory::OsAdapter {
+            name: "AMD Radeon RX 9070 XT".into(),
+            pnp: "PCI\\VEN_1002&DEV_7550&SUBSYS_88111EAE".into(),
+            vendor_id: 0x1002, device_id: 0x7550, subsys: Some("88111EAE".into()),
+            subsys_id: Some(0x8811), subsys_vendor_id: Some(0x1eae),
+            bdf: Some((3, 0, 0)), vram_bytes: Some(16 * 1024 * 1024 * 1024),
+            gpu_vendor: "amd", integrated: false, mobile: false,
+        };
+        let row = os_row(&adapter, 2, Some("0x00000000:0x0000adfb".into()));
+        assert_eq!(row["pciSubsysVendorId"], json!(0x1eae));
+        assert_eq!(row["pciSubsysId"], json!(0x8811));
+        assert_eq!(row["utilizationLuid"], json!("0x00000000:0x0000adfb"));
+        assert_eq!(row["luid"], Value::Null);
+        assert_eq!(row["osLuid"], Value::Null);
+        assert_eq!(row["osController"]["luid"], Value::Null);
+    }
+    #[test]
     fn os_rows_match_igcl_identity_by_pci_and_bdf() {
         let adapter = crate::backend::os_gpu_inventory::OsAdapter {
             name: "Intel Arc".into(), pnp: "PCI\\VEN_8086&DEV_56A0".into(),
-            vendor_id: 0x8086, device_id: 0x56a0, subsys: None, bdf: Some((3, 0, 0)),
+            vendor_id: 0x8086, device_id: 0x56a0, subsys: None,
+            subsys_id: None, subsys_vendor_id: None, bdf: Some((3, 0, 0)),
             vram_bytes: None, gpu_vendor: "intel", integrated: false, mobile: false,
         };
         assert!(os_matches_igcl(&adapter, &json!({"pciVendorId":"0x00008086","pciDeviceId":"0x000056a0","bdf":{"bus":3,"device":0,"function":0}})));
@@ -388,8 +437,8 @@ mod tests {
         let mut rows = map_adapters(&[first, second], |_| None).as_array().unwrap().clone();
         let os = |pnp: &str, bus| crate::backend::os_gpu_inventory::OsAdapter {
             name: "Intel Arc B580".into(), pnp: pnp.into(), vendor_id: 0x8086, device_id: 0xe20b,
-            subsys: None, bdf: Some((bus, 0, 0)), vram_bytes: None, gpu_vendor: "intel",
-            integrated: false, mobile: false,
+            subsys: None, subsys_id: None, subsys_vendor_id: None, bdf: Some((bus, 0, 0)),
+            vram_bytes: None, gpu_vendor: "intel", integrated: false, mobile: false,
         };
         add_unique_legacy_aliases(&mut rows, &[os("PCI\\VEN_8086&DEV_E20B&SUBSYS_A", 3), os("PCI\\VEN_8086&DEV_E20B&SUBSYS_B", 4)]);
         assert!(rows[0]["deviceKeys"].as_array().unwrap().iter().any(|key| key == "pnp:PCI\\VEN_8086&DEV_E20B&SUBSYS_A"));
