@@ -163,10 +163,10 @@ export function arcpowerPanelModel(input: ArcPowerPanelInput): ArcPowerPanelMode
   const cpu = input.cpuSample;
 
   const summaryItems: ArcPowerPanelSummaryItem[] = [
-    { id: 'fps-avg', label: 'Average', value: capValue(input.fps.avgFps, 'FPS'), enabled: enabled.has('fps-avg') },
-    { id: 'fps-1pct-low', label: '1% Low', value: capValue(input.fps.low1Pct, 'FPS'), enabled: enabled.has('fps-1pct-low') },
-    { id: 'fps-01pct-low', label: '0.1% Low', value: capValue(input.fps.low01Pct, 'FPS'), enabled: enabled.has('fps-01pct-low') },
-    { id: 'fps-99pct', label: '99%tile', value: capValue(input.fps.p99, 'FPS'), enabled: enabled.has('fps-99pct') },
+    { id: 'fps-avg', label: 'AVG FPS', value: capValue(input.fps.avgFps, 'FPS'), enabled: enabled.has('fps-avg') },
+    { id: 'fps-1pct-low', label: '1%', value: capValue(input.fps.low1Pct, 'FPS'), enabled: enabled.has('fps-1pct-low') },
+    { id: 'fps-01pct-low', label: '0.1%', value: capValue(input.fps.low01Pct, 'FPS'), enabled: enabled.has('fps-01pct-low') },
+    { id: 'fps-99pct', label: '99%', value: capValue(input.fps.p99, 'FPS'), enabled: enabled.has('fps-99pct') },
     { id: 'fps', label: 'FPS', value: capValue(input.fps.fps, 'FPS'), enabled: enabled.has('fps') },
   ];
   // The live panel keeps the FPS section when only the frametime card is on.
@@ -174,14 +174,14 @@ export function arcpowerPanelModel(input: ArcPowerPanelInput): ArcPowerPanelMode
   const fpsTitle = input.rowLabels?.fps ?? null;
 
   const cpuRows: ArcPowerPanelRow[] = [];
-  if (enabled.has('cpu-clock')) cpuRows.push({ label: 'CPU Clock', values: [capValue(cpu?.cpuFreqMhz, 'MHz')] });
-  if (enabled.has('cpu-util')) cpuRows.push({ label: 'CPU Load', values: [capValue(cpu?.cpuUtilPct, '%')] });
+  if (enabled.has('cpu-clock')) cpuRows.push({ label: 'CPU clock', values: [capValue(cpu?.cpuFreqMhz, 'MHz')] });
+  if (enabled.has('cpu-util')) cpuRows.push({ label: 'CPU util', values: [capValue(cpu?.cpuUtilPct, '%')] });
   if (enabled.has('cpu-power')) {
     const values = [capValue(cpu?.cpuPowerW, 'W', 1)];
     if (enabled.has('cpu-temp')) values.push(capTemperature(cpu?.cpuTempC, unit));
-    cpuRows.push({ label: 'CPU Package', values });
+    cpuRows.push({ label: 'CPU power', values });
   } else if (enabled.has('cpu-temp')) {
-    cpuRows.push({ label: 'CPU Temp', values: [capTemperature(cpu?.cpuTempC, unit)] });
+    cpuRows.push({ label: 'CPU temp', values: [capTemperature(cpu?.cpuTempC, unit)] });
   }
 
   const used = capGb(cpu?.memoryUsedBytes);
@@ -198,13 +198,13 @@ export function arcpowerPanelModel(input: ArcPowerPanelInput): ArcPowerPanelMode
     const rows: ArcPowerPanelRow[] = [];
     const load = [capValue(sample?.utilPct ?? sample?.gpuUtilPct, '%')];
     if (enabled.has('gpu-clock')) load.push(capValue(sample?.gpuClockMhz, 'MHz'));
-    if (enabled.has('gpu-util') || enabled.has('gpu-clock')) rows.push({ label: 'GPU Load', values: load });
-    if (enabled.has('gpu-temp')) rows.push({ label: 'GPU Temp', values: [capTemperature(sample?.tempC, unit)] });
+    if (enabled.has('gpu-util') || enabled.has('gpu-clock')) rows.push({ label: 'GPU util', values: load });
+    if (enabled.has('gpu-temp')) rows.push({ label: 'GPU temp', values: [capTemperature(sample?.tempC, unit)] });
     const power: string[] = [];
     if (enabled.has('gpu-voltage')) power.push(capValue(sample?.gpuVoltageV, 'V', 3));
     if (enabled.has('gpu-power')) power.push(capValue(sample?.powerW, 'W', 1));
-    if (power.length > 0) rows.push({ label: 'GPU Power', values: power });
-    if (enabled.has('gpu-fan')) rows.push({ label: 'GPU Fan', values: [capValue(sample?.fanRpm?.[0], 'RPM')] });
+    if (power.length > 0) rows.push({ label: 'GPU power', values: power });
+    if (enabled.has('gpu-fan')) rows.push({ label: 'GPU fan', values: [capValue(sample?.fanRpm?.[0], 'RPM')] });
 
     const vramValues: string[] = [];
     if (enabled.has('gpu-mem-clock')) vramValues.push(capValue(sample?.memClockMhz, 'MHz'));

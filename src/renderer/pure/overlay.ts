@@ -222,7 +222,10 @@ export const OVERLAY_STATS_DEFAULT: readonly string[] = [
   'fps', 'api', 'frametime',
 ];
 
-/** M6: the Overlay Settings page's tickbox labels (one per stat id). */
+// Metric-label convention: sentence case with acronyms preserved (CPU, GPU,
+// RAM, VRAM, API, FPS). The chip drops the repeated category prefix; the
+// picker keeps it. Every new stat follows this rule.
+/** M6: the full metric-picker labels (one per stat id). */
 export const OVERLAY_STAT_LABELS: Record<string, string> = {
   fps: 'FPS',
   'fps-avg': 'AVG FPS',
@@ -230,23 +233,23 @@ export const OVERLAY_STAT_LABELS: Record<string, string> = {
   'fps-1pct-low': '1%',
   'fps-99pct': '99%',
   api: 'Graphics API',
-  'cpu-util': 'CPU Util',
-  'cpu-clock': 'CPU Clock',
-  'cpu-temp': 'CPU Temp',
+  'cpu-util': 'CPU util',
+  'cpu-clock': 'CPU clock',
+  'cpu-temp': 'CPU temp',
   // M13: the CPU wattage stat (the CPU-row watt field after the temp).
-  'cpu-power': 'CPU Wattage',
+  'cpu-power': 'CPU power',
   // M13: the Memory row's label renames to RAM (the stat id stays
   // 'memory-util' - internal, zero churn).
   'memory-util': 'RAM',
-  'gpu-util': 'GPU Util',
-  'gpu-clock': 'GPU Core clock',
+  'gpu-util': 'GPU util',
+  'gpu-clock': 'GPU core clock',
   // M16: the GPU voltage stat - a FIELD INSIDE the GPU row (between the
   // temp and the power fields - the amended shape; the standalone Voltage
   // row is gone). This is the tickbox label.
-  'gpu-voltage': 'GPU Voltage',
-  'gpu-temp': 'GPU Temp',
-  'gpu-power': 'GPU Wattage',
-  'gpu-fan': 'GPU Fan',
+  'gpu-voltage': 'GPU voltage',
+  'gpu-temp': 'GPU temp',
+  'gpu-power': 'GPU power',
+  'gpu-fan': 'GPU fan',
   // M16: the mem-clock stat LEFT the GPU row - it now leads the VRAM row
   // ('MemClock;VRAM;VramTEMP' - the user's requested order).
   'gpu-mem-clock': 'Mem clock',
@@ -257,7 +260,9 @@ export const OVERLAY_STAT_LABELS: Record<string, string> = {
 
 /** Compact chip labels for the Overlay Editor section rows. The section
  *  label already names the category, so the chip drops the repeated prefix
- *  ("GPU Core clock" -> "Core clock"). Full labels stay in the picker menu. */
+ *  ("GPU core clock" -> "Core clock"). Full labels stay in the picker menu.
+ *  Convention: sentence case with acronyms preserved (CPU, GPU, RAM, VRAM,
+ *  API, FPS); see OVERLAY_STAT_LABELS. */
 export const OVERLAY_STAT_CHIP_LABELS: Record<string, string> = {
   'cpu-util': 'Util',
   'cpu-clock': 'Clock',
