@@ -55,6 +55,16 @@
   OS-only GPU inventory is merged from SetupAPI/registry.
   NVML/ADL select the provider instance by the target BDF, so secondary
   non-Intel overlay lanes resolve OS-only ids too.
+- Native non-Intel telemetry (`vendor_telemetry.rs`, `adapter_luid.rs`,
+  `gpu_memory.rs`, `cpu_frequency.rs`, `cpu_power_info.rs`) is
+  **unit-proven and hardware-unverified**. The Intel dev host has no AMD or
+  NVIDIA driver: the OD5 ABI, the DXGI `(VendorId, DeviceId, SubSysId)` LUID
+  match, the D3DKMT resident-VRAM sum and the CPU source chain are pinned by
+  unit tests and fixtures, not a live non-Intel GPU. Verified live on the B580:
+  D3DKMT node utilization, PDH GPU Engine, D3DKMT segment bytes and the CPU
+  lane. Unverified live: ADL clocks/temperature/fan, NVML reads, AMD `powerW`
+  (LHM-sourced) and NVML `memory.used` comparability with WDDM dedicated
+  usage. See `docs/non-intel-gpu-telemetry.md` and its manual verification.
 - Native sysinfo derives ReBAR from the OS-assigned BAR (`native_sysinfo.rs`,
   ConfigMgr `ALLOC_LOG_CONF`, unelevated), with WMI and the D3D12 full-VRAM
   probe as additional evidence and IGCL `resizable_bar_enabled` as
