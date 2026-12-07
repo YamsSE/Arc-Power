@@ -56,16 +56,18 @@ shipped file instead of trusting the build log:
 ```powershell
 $mt = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\mt.exe" |
   Sort-Object FullName -Descending | Select-Object -First 1
-Test-Path $mt.FullName -PathType Leaf   # must print True
+if ($mt) { Test-Path $mt.FullName -PathType Leaf } else { $false }   # must print True
 & $mt.FullName -inputresource:'C:\Program Files\Arc Power\Arc Power.exe;#1' -out:"$env:TEMP\arc-power-manifest.xml"
 Select-String -Path "$env:TEMP\arc-power-manifest.xml" -Pattern 'requestedExecutionLevel'
 ```
 
 The braces in `${env:ProgramFiles(x86)}` are required. Without them PowerShell
 expands `$env:ProgramFiles` and then appends the literal `(x86)`, so the search
-path becomes `C:\Program Files(x86)\Windows Kits\10\bin\...`, `$mt` comes back
-`$null` and the extract prints nothing. `Test-Path` printing `False` is a FAIL
-of the Manifest resource row, not a reason to skip the row.
+path becomes `C:\Program Files(x86)\Windows Kits\10\bin\...` and `$mt` comes back
+`$null`. `Test-Path $mt.FullName` then **throws** instead of answering, so the
+guard prints `$false` and the `mt.exe` line cannot run. That `False` is a FAIL
+of the Manifest resource row, not a reason to skip the row, and the `sigcheck`
+fallback below still applies when no Windows SDK is installed.
 
 The quotes around `-inputresource` keep PowerShell from reading `;#1` as a
 comment. `sigcheck -m 'C:\Program Files\Arc Power\Arc Power.exe'` from
@@ -202,9 +204,11 @@ report.
 
 ## 6. Installed - skip is legible, not silent
 
-Three observations, each requiring its own capture. For each one, capture
-`$env:APPDATA\ArcPower\BootApplyDiagnostics.json` after the reboot exactly as
-in section 5 and record `owner`, `ownerReason`, `status` and the phases.
+Three observations, each requiring its own capture. Capture
+`$env:APPDATA\ArcPower\BootApplyDiagnostics.json` after the launch each case
+mandates - case 1 may use a reboot or a relaunch, case 2 needs Start with Windows
+on at that launch, and case 3 uses the relaunch - and record `owner`,
+`ownerReason`, `status` and the phases exactly as in section 5.
 
 1. **Start with Windows on, Start at boot off.** Expect `owner: "native"`,
    `status: "disabled"`, an `intent-disabled` phase and a `report` event with
@@ -214,12 +218,13 @@ in section 5 and record `owner`, `ownerReason`, `status` and the phases.
 2. **Start at boot on with no active profile.** Expect
    `status: "no-active-entries"` and no setters. The card reads: "No active
    profile is selected, so there is nothing to apply when Arc Power launches."
-3. **No registration at all.** Turn Start with Windows off, remove the task with
-   the Settings action (section 9.1) and relaunch. Expect `status: "disabled"`,
-   an `intent-disabled` phase and the **disabled** note of case 1, not the
-   `unregistered` copy: the action saves **both** intents off, and `ocOnBoot` is
-   the first check in `bootApplyState`, so the card reads "Start at boot is off,
-   so no profile is applied when Arc Power launches. Start with Windows is a
+3. **No registration at all.** From the case-2 state, click **Remove start-up
+   registration** (section 9.1) - the task still exists at that point, so the
+   button is still shown - which saves **both** intents off and deletes the task,
+   then relaunch. Expect `status: "disabled"`, an `intent-disabled` phase and the
+   **disabled** note of case 1, not the `unregistered` copy: `ocOnBoot` is the
+   first intent check in `bootApplyState`, so the card reads "Start at boot is
+   off, so no profile is applied when Arc Power launches. Start with Windows is a
    separate setting that only launches Arc Power." Case 2's missing active
    profile would outrank `unregistered` as well.
 
@@ -253,16 +258,25 @@ Copy `Arc-Power_Portable.exe` into a fixed folder such as `D:\Arc Power\`
 Windows** on.
 
 ```powershell
-$task = (schtasks /query /tn ArcPowerStartup /xml | Out-String)
+$task = Export-ScheduledTask -TaskName ArcPowerStartup   # managed string, no console decoding
 $task.Length -gt 0   # must print True: an empty string would make the next line pass for the wrong reason
+$task
 $task -match '(?i)%TEMP%|\\Temp\\'   # must print False
 Get-ChildItem $env:TEMP -Filter 'ns*.tmp' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
 ```
 
+Record the task document that `$task` prints for the rows below.
+`Export-ScheduledTask` returns a managed string, so nothing is lost to console
+decoding, whereas `schtasks /query /xml` may write UTF-16, which reads back
+NUL-interleaved and makes the match pass for the wrong reason. It needs the
+`ScheduledTasks` module (Windows 8 / Server 2012 and later). If the command is
+unavailable, or it throws because there is no `ArcPowerStartup` task, record the
+Payload path row as FAIL and stop - do not carry on with an empty `$task`.
+
 | Check | Expected | Record | PASS/FAIL |
 | --- | --- | --- | --- |
 | `<Command>` | the wrapper path, `"D:\Arc Power\Arc-Power_Portable.exe"` | value | |
-| Payload path | the length check prints `True` (a task document was read) and the match prints `False`: the `<Command>` contains no `%TEMP%` and no `\Temp\` segment, so it never names the extraction folder | `True` / `False` | |
+| Payload path | the length check prints `True` (a task document was read) and the match prints `False`: the whole task document - `<Command>`, `<Arguments>` or `<WorkingDirectory>` - contains no `%TEMP%` and no `\Temp\` segment, so the registration never names the extraction folder | `True` / `False` | |
 | `<Arguments>` | empty | value | |
 | `<Enabled>` in `<Settings>` | `true` | value | |
 | `<RunLevel>` | `HighestAvailable` | value | |
