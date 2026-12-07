@@ -98,18 +98,19 @@ prompt. Then, in an elevated PowerShell:
 schtasks /query /tn ArcPowerStartup /xml
 ```
 
-The query must exit 0 and print one task document. Task Scheduler writes an
-`Enabled` element for the trigger and another inside `Settings`; only the
-one inside `Settings` decides whether the task runs.
+The query must exit 0 and print one task document. Task Scheduler may write an
+`Enabled` element for the trigger and another inside `Settings`; an absent
+element means enabled, and only the one inside `Settings` decides whether the
+task runs.
 
 | Check | Expected | Record | PASS/FAIL |
 | --- | --- | --- | --- |
 | Query | exits 0 and prints the task XML | exit code | |
 | `<Command>` | `"C:\Program Files\Arc Power\Arc Power.exe"` | value | |
-| `<Arguments>` | empty (the element may be empty or absent) | value | |
-| `<Enabled>` in `<Settings>` | `true` | value | |
+| `<Arguments>` | empty **or absent** (either one means no arguments) | value | |
+| `<Enabled>` in `<Settings>` | `true` or absent (absent means enabled) | value | |
 | `<RunLevel>` | `HighestAvailable` | value | |
-| Trigger | a `<LogonTrigger>` with its own `<Enabled>true</Enabled>` | present | |
+| Trigger | a `<LogonTrigger>` whose own `<Enabled>` is `true` or absent (absent means enabled) | present | |
 | `<UserId>` | names the signed-in account | value | |
 
 ## 3. Installed - Run key absence
@@ -273,12 +274,15 @@ NUL-interleaved and makes the match pass for the wrong reason. It needs the
 unavailable, or it throws because there is no `ArcPowerStartup` task, record the
 Payload path row as FAIL and stop - do not carry on with an empty `$task`.
 
+Absent optional elements in the exported XML are normal - `<Arguments>` absent
+means none, `<Enabled>` absent means enabled.
+
 | Check | Expected | Record | PASS/FAIL |
 | --- | --- | --- | --- |
 | `<Command>` | the wrapper path, `"D:\Arc Power\Arc-Power_Portable.exe"` | value | |
 | Payload path | the length check prints `True` (a task document was read) and the match prints `False`: the whole task document - `<Command>`, `<Arguments>` or `<WorkingDirectory>` - contains no `%TEMP%` and no `\Temp\` segment, so the registration never names the extraction folder | `True` / `False` | |
-| `<Arguments>` | empty | value | |
-| `<Enabled>` in `<Settings>` | `true` | value | |
+| `<Arguments>` | empty **or absent** (either one means no arguments) | value | |
+| `<Enabled>` in `<Settings>` | `true` or absent (absent means enabled) | value | |
 | `<RunLevel>` | `HighestAvailable` | value | |
 | Elevation in practice | the launched app is elevated: the `BootApplyDiagnostics.json` its own launch writes reports `owner: "native"` (an unelevated launch writes `owner: "none"`), and the Profiles boot card carries no administrator-rights sentence | yes/no | |
 
