@@ -112,8 +112,18 @@ pub fn launch(encoded_args: &Value) -> Result<Value, String> {
     let timeout_result = registry_catalog::helper_start_timeout_result(&entry_id, &action)?;
     #[cfg(windows)]
     {
-        let result = launch_helper(&entry_id, &action, timeout_result)?;
-        wire::encode_json(&result)
+        let result = launch_helper(&entry_id, &action, timeout_result);
+        // Keep the last attempt for the copyable diagnostics: the helper runs
+        // in its own process, so only the host can report what came back.
+        match &result {
+            Ok(value) => registry_catalog::record_last_apply(&entry_id, &action, value),
+            Err(error) => registry_catalog::record_last_apply(
+                &entry_id,
+                &action,
+                &json!({"ok": false, "canceled": false, "message": error, "perStep": []}),
+            ),
+        }
+        wire::encode_json(&result?)
     }
     #[cfg(not(windows))]
     {
@@ -437,7 +447,11 @@ fn validate_result(result: &Value, template: &Value) -> Result<(), String> {
     let mut failed_seen = false;
     let mut not_run_seen = false;
     for (index, (step, expected_step)) in actual.iter().zip(expected).enumerate() {
-        if !exact_keys(step, &["step", "ok", "status", "label"])
+        // A failed step carries its raw executor reason in `error`; no other
+        // status may add keys, and the reason is never optional for a failure.
+        let has_error = exact_keys(step, &["step", "ok", "status", "label", "error"]);
+        if (!exact_keys(step, &["step", "ok", "status", "label"]) && !has_error)
+            || (has_error && (!step["error"].is_string() || step["status"] != "failed"))
             || step["step"].as_u64() != Some(index as u64)
             || step["label"] != expected_step["label"]
             || !step["ok"].is_boolean()
@@ -954,6 +968,36 @@ mod tests {
         assert_eq!(result["message"], "timeout");
         assert_eq!(result["perStep"].as_array().unwrap().len(), 3);
         assert!(result["perStep"].as_array().unwrap().iter().all(|step| step["status"] == "not-run"));
+    }
+
+    #[test]
+    fn a_failed_step_may_carry_its_raw_reason() {
+        use serde_json::{json, Value};
+        let template = no_run_result("tdr-delay", "enable", "template").unwrap();
+        let labels = template["perStep"].as_array().unwrap().iter()
+            .map(|step| step["label"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        let mut per_step = vec![json!({
+            "step": 0,
+            "ok": false,
+            "status": "failed",
+            "label": labels[0],
+            "error": "Cannot read the snapshot marker for TdrDelay: Access is denied. (os error 5)",
+        })];
+        for (index, label) in labels.iter().enumerate().skip(1) {
+            per_step.push(json!({"step": index, "ok": false, "status": "not-run", "label": label}));
+        }
+        let result = json!({"ok": false, "canceled": false, "message": "partial", "perStep": per_step});
+        assert!(validate_result(&result, &template).is_ok());
+
+        let mut non_string = result.clone();
+        non_string["perStep"][0]["error"] = json!(5);
+        assert!(validate_result(&non_string, &template).is_err(), "the reason must stay text");
+
+        let mut error_on_done = result.clone();
+        error_on_done["perStep"][0]["status"] = Value::String("done".into());
+        error_on_done["perStep"][0]["ok"] = Value::Bool(true);
+        assert!(validate_result(&error_on_done, &template).is_err(), "only a failed step carries a reason");
     }
 
     #[test]

@@ -57,6 +57,100 @@ impl SettingsStore {
         self.write_locked(&mut cache, settings, None)
     }
 
+    /// Save a compatibility snapshot while merging only active-profile values
+    /// changed since the broker's read. The baseline is either the legacy map
+    /// shape or `[activeProfileIds, activeProfileId]`. Native tray activation
+    /// and the broker use this same settings lock, so an old whole snapshot
+    /// cannot erase another GPU's mapping or restore a stale legacy scalar.
+    pub fn save_settings_preserving_active_profile_ids(
+        &self,
+        settings: &Value,
+        baseline_active_profile_state: &Value,
+        arc_sleep_patch: Option<&Value>,
+    ) -> Result<(), String> {
+        let mut cache = self.cache_guard()?;
+        if cache.is_none() { *cache = Some(self.read()?); }
+        let current = cache.as_ref().cloned().ok_or("Settings cache must be an object")?;
+        let mut next = settings.as_object().cloned().ok_or("Settings must be an object")?;
+
+        let (baseline_active_profile_ids, baseline_active_profile_id) = match baseline_active_profile_state.as_array() {
+            Some(pair) if pair.len() == 2 => (&pair[0], Some(&pair[1])),
+            _ => (baseline_active_profile_state, None),
+        };
+
+        if let Some(requested) = next.get("activeProfileIds") {
+            let requested = super::profile_store::normalize_active_profile_ids(requested);
+            let current = super::profile_store::normalize_active_profile_ids(
+                current.get("activeProfileIds").unwrap_or(&Value::Null),
+            );
+            let merged = if baseline_active_profile_ids.is_null() {
+                requested
+            } else {
+                let baseline = super::profile_store::normalize_active_profile_ids(baseline_active_profile_ids);
+                let mut merged = current.as_object().cloned().unwrap_or_default();
+                let requested = requested.as_object().expect("normalized active profile map");
+                let baseline = baseline.as_object().expect("normalized active profile baseline");
+                let mut changed_keys = Vec::new();
+                for map in [baseline, requested] {
+                    for key in map.keys() {
+                        if !changed_keys.iter().any(|seen| seen == key) {
+                            changed_keys.push(key.clone());
+                        }
+                    }
+                }
+                for key in changed_keys {
+                    if baseline.get(&key) == requested.get(&key) { continue; }
+                    let current_value = merged.get(&key);
+                    let baseline_value = baseline.get(&key);
+                    // An activation changed this same GPU after the
+                    // compatibility snapshot was read. Keep that committed
+                    // value rather than replaying the stale row.
+                    if current_value != baseline_value
+                        && current_value != requested.get(&key) {
+                        continue;
+                    }
+                    if let Some(value) = requested.get(&key) {
+                        merged.insert(key, value.clone());
+                    } else {
+                        merged.remove(&key);
+                    }
+                }
+                Value::Object(merged)
+            };
+            next.insert("activeProfileIds".into(), merged);
+        } else if let Some(active) = current.get("activeProfileIds") {
+            next.insert("activeProfileIds".into(), active.clone());
+        }
+
+        if let Some(baseline) = baseline_active_profile_id {
+            if let Some(requested) = next.get("activeProfileId").cloned() {
+                let current_active = current.get("activeProfileId").filter(|value| !value.is_null());
+                let baseline_active = (!baseline.is_null()).then_some(baseline);
+                let requested_active = (!requested.is_null()).then_some(&requested);
+                // An unchanged snapshot is not a request to restore its old
+                // scalar. Likewise, a newer concurrent activation wins over
+                // a conflicting stale change from the compatibility writer.
+                if requested_active == baseline_active
+                    || (current_active != baseline_active && current_active != requested_active) {
+                    if let Some(active) = current_active {
+                        next.insert("activeProfileId".into(), active.clone());
+                    } else {
+                        next.remove("activeProfileId");
+                    }
+                }
+            } else if let Some(active) = current.get("activeProfileId") {
+                next.insert("activeProfileId".into(), active.clone());
+            }
+        } else if !next.contains_key("activeProfileId") {
+            if let Some(active) = current.get("activeProfileId") {
+                next.insert("activeProfileId".into(), active.clone());
+            }
+        }
+
+        let arc_sleep_patch = arc_sleep_patch.map(|patch| serde_json::json!({"arcSleep":patch}));
+        self.write_locked(&mut cache, &Value::Object(next), arc_sleep_patch.as_ref())
+    }
+
     /// Apply a field patch to the latest cached settings snapshot under the
     /// same lock as persistence. This is for compatibility-service background
     /// writers that cannot hold the host's higher-level save queue across
@@ -69,6 +163,37 @@ impl SettingsStore {
         let mut settings = cache.as_ref().and_then(Value::as_object).cloned()
             .ok_or("Settings cache must be an object")?;
         for (key, value) in patch { settings.insert(key.clone(), value.clone()); }
+        self.write_locked(&mut cache, &Value::Object(settings), None)
+    }
+
+    /// Compute and persist a settings update while holding the same lock used
+    /// by compatibility full-snapshot saves. Read-modify-write operations that
+    /// need the latest snapshot must use this instead of loading, preparing a
+    /// whole-object patch, and saving it in separate calls.
+    pub fn update_settings_atomically(
+        &self,
+        update: impl FnOnce(&Value) -> Result<Value, String>,
+    ) -> Result<Value, String> {
+        let mut cache = self.cache_guard()?;
+        if cache.is_none() { *cache = Some(self.read()?); }
+        let current = cache.as_ref().cloned().ok_or("Settings cache must be an object")?;
+        let next = update(&current)?;
+        self.write_locked(&mut cache, &next, None)?;
+        Ok(next)
+    }
+
+    /// Merge a tray activation into the latest per-GPU active map while holding
+    /// the same cache lock used by compatibility/native settings writers.
+    pub fn activate_profile(&self, profile_id: &str, device_key: &str) -> Result<(), String> {
+        let mut cache = self.cache_guard()?;
+        if cache.is_none() { *cache = Some(self.read()?); }
+        let current = cache.as_ref().cloned().ok_or("Settings cache must be an object")?;
+        let patch = super::profile_store::active_profile_settings_patch(&current, profile_id, device_key)
+            .ok_or_else(|| "tray profile activation has an invalid profile or GPU key".to_owned())?;
+        let mut settings = current.as_object().cloned().ok_or("Settings cache must be an object")?;
+        for (key, value) in patch.as_object().ok_or("Profile activation patch must be an object")? {
+            settings.insert(key.clone(), value.clone());
+        }
         self.write_locked(&mut cache, &Value::Object(settings), None)
     }
 
@@ -163,6 +288,23 @@ mod tests {
     impl Drop for Fixture { fn drop(&mut self) {
         if self.0.parent() == Some(std::env::temp_dir().as_path()) { let _ = fs::remove_dir_all(&self.0); }
     } }
+
+    #[test]
+    fn active_scalar_delta_accepts_null_baseline_but_preserves_newer_activation() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let mut before = store.load_settings().unwrap();
+        before["activeProfileId"] = Value::Null;
+        before["activeProfileIds"] = json!({});
+        store.save_settings(&before).unwrap();
+        let mut requested = before.clone();
+        requested["activeProfileId"] = json!("p-imported");
+        store.save_settings_preserving_active_profile_ids(&requested, &json!([{}, null]), None).unwrap();
+        assert_eq!(store.load_settings().unwrap()["activeProfileId"], "p-imported");
+        store.activate_profile("p-new", "gpu-new").unwrap();
+        store.save_settings_preserving_active_profile_ids(&before, &json!([{}, "p-imported"]), None).unwrap();
+        assert_eq!(store.load_settings().unwrap()["activeProfileId"], "p-new");
+    }
 
     #[test]
     fn cache_starts_empty_then_tracks_successful_persistence() {

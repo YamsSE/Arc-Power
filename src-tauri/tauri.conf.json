@@ -1,9 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Arc Power",
-  "version": "1.3.6",
+  "version": "1.4.0",
   "identifier": "com.rid.arcpower.tauri.development",
-  "build": { "frontendDist": "../tauri-dist" },
+  "build": { "frontendDist": "../tauri-dist/frontend" },
   "app": {
     "withGlobalTauri": true,
     "windows": [],

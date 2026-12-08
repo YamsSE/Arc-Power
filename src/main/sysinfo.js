@@ -51,11 +51,11 @@ let inFlight = null;
  * dashboard's DDR5-style label derives from), Win32_VideoController
  *  (Name/AdapterRAM/PNPDeviceID), the display class registry subkeys'
  *  HardwareInformation.qwMemorySize (UInt64 bytes, keyed by
- *  MatchingDeviceId). M17p removed OS BAR fallback after measuring one
- *  pnputil child process per GPU plus two CIM queries at ~1.5 s. The current
- *  fallback restores only those CIM queries, joined in-memory within this
- *  cached, one-shot collection. It does not spawn pnputil or add recurring
- *  polling; the driver's BAR verdict remains primary.
+ *  MatchingDeviceId). M17p removed the pnputil BAR fallback after measuring
+ *  one child process per GPU; the current path restores only the two CIM
+ *  queries, joined in-memory within this cached, one-shot collection. It does
+ *  not spawn pnputil or add recurring polling. The OS-assigned BAR is the
+ *  primary ReBAR source; the driver flag is corroboration only.
  *  M4-D2: the PCIe-link property queries are REMOVED (the row was removed -
  *  the unpopulated 1/1 pattern made it a permanent '-' on this machine).
  *  Serialized to JSON by PowerShell itself (the parse side stays dumb). A
@@ -837,18 +837,28 @@ function rebarTargetOf(target) {
 
 /**
  * M4-D2 ("read the driver's BAR state"): merge the driver's verdict onto the
- * controller that supplied the matching PCI/PNP identity.  The optional
- * target is the identity selected by the raw IGCL reader; with no target the
- * historical single-controller behavior remains for electron-free callers.
- * An identity mismatch or collision is fail-closed and leaves the OS payload
+ * controller that supplied the matching PCI/PNP identity. The optional target
+ * is the identity selected by the raw IGCL reader; with no target the
+ * historical single-controller behavior remains for electron-free callers. An
+ * identity mismatch or collision is fail-closed and leaves the OS payload
  * untouched.
+ *
+ * Precedence (mirrors `native_sysinfo.rs::resolve_rebar`):
+ * - a large BAR (>= 2 GiB) or the full-VRAM D3D12 probe is positive evidence;
+ * - the WMI join alone is NEVER proof of "off": a small range only becomes
+ *   "off" when the driver explicitly reports supported=1, enabled=0 and the
+ *   D3D12 probe is not positive (`force`);
+ * - a driver `true` promotes an unknown row unless a plausible small WMI
+ *   range contradicts it (that conflict stays unknown);
+ * - a driver `false` alone leaves the row unknown.
  * @param {object} sysinfo the cached sysinfo shape
  * @param {boolean|null} driverEnabled the driver's resizable_bar_enabled
  * @param {object|null} target raw backend identity selected for the verdict
- * @returns {object} a NEW sysinfo object with the driver verdict merged
+ * @param {{ requireBdf?: boolean, force?: boolean }} [options]
+ * @returns {object} the sysinfo object, possibly with a verdict merged
  */
-export function applyDriverReBar(sysinfo, driverEnabled, target = null, { requireBdf = false } = {}) {
-  if (driverEnabled === null || driverEnabled === undefined || typeof sysinfo !== 'object' || sysinfo === null) {
+export function applyDriverReBar(sysinfo, driverEnabled, target = null, { requireBdf = false, force = false } = {}) {
+  if ((driverEnabled !== true && driverEnabled !== false) || typeof sysinfo !== 'object' || sysinfo === null) {
     return sysinfo;
   }
   if (!Array.isArray(sysinfo.videoControllers) || sysinfo.videoControllers.length === 0) {
@@ -884,9 +894,32 @@ export function applyDriverReBar(sysinfo, driverEnabled, target = null, { requir
   }
   return {
     ...sysinfo,
-    videoControllers: controllers.map((controller, i) => (
-      i === index ? { ...controller, rebarActive: driverEnabled } : controller
-    )),
+    videoControllers: controllers.map((controller, i) => {
+      if (i !== index) return controller;
+      const smallBar = plausibleSmallWmiBar(controller);
+      let next;
+      if (force) {
+        // Direct positive evidence (full-VRAM CPU visibility) wins outright.
+        next = true;
+      } else if (controller.rebarActive === true) {
+        next = true;
+      } else if (controller.rebarActive === false) {
+        // A decided row (a fixture, or an earlier merge) stays decided.
+        next = false;
+      } else if (driverEnabled === false) {
+        // supported=1, enabled=0: "off" needs the independent small-BAR
+        // observation; the driver flag alone never proves it.
+        next = smallBar ? false : null;
+      } else {
+        // enabled=1: a plausible small BAR contradicts the claim, and a
+        // conflict stays unknown.
+        next = smallBar ? null : true;
+      }
+      if (next === controller.rebarActive) return controller;
+      const merged = { ...controller, rebarActive: next };
+      if (smallBar) attachWmiBarBytes(merged, wmiBarBytesOf(controller));
+      return merged;
+    }),
   };
 }
 
@@ -983,19 +1016,71 @@ export function createDriverReBar(backend, target = null) {
 }
 
 /**
- * M4-D: the ReBAR verdict - a functioning Resizable BAR shows a
- * multi-GiB memory BAR in the device resources. An exact-device range >=
- * 1 GiB positively indicates active ReBAR. Smaller observations are
- * inconclusive because WMI may omit a BAR; only the driver source can provide
- * a definitive false.
+ * A functioning Resizable BAR maps the card's VRAM into one PCI memory BAR.
+ * A legacy (non-resizable) BAR tops out at 256 MiB, while every shipping
+ * ReBAR-capable part (8/12/16 GiB) exposes a multi-GiB window, so 2 GiB
+ * separates the two with a wide margin. A fixed threshold is used instead of
+ * `VRAM / 2` because the VRAM Windows reports is routinely wrong (AdapterRAM
+ * is 32-bit and saturates, the registry value can be missing), and a wrong
+ * VRAM must never move the line under a real ReBAR window.
+ */
+export const REBAR_LARGE_BAR_THRESHOLD_BYTES = 2 * 1024 ** 3;
+
+/**
+ * The legacy (non-resizable) BAR ceiling, used as the WMI plausibility floor.
+ * The allocated-resource join is a string identity join between two CIM
+ * classes: a live B580 with ReBAR on reported 20 MiB here while the real
+ * window was 16 GiB. Below 256 MiB the value is a legacy subrange or a
+ * mis-join, so it is *no observation*, never a small-BAR sighting.
+ */
+export const REBAR_WMI_IMPLAUSIBLE_BAR_BYTES = 256 * 1024 ** 2;
+
+/**
+ * The raw joined WMI range, kept in-process only. Non-enumerable, so it never
+ * reaches the renderer through the sysinfo IPC payload; `applyDriverReBar`
+ * needs it because the driver verdict arrives after parsing.
+ * @param {object} controller
+ * @param {number} bytes
+ */
+function attachWmiBarBytes(controller, bytes) {
+  Object.defineProperty(controller, '_wmiBarBytes', {
+    value: bytes, enumerable: false, configurable: true, writable: true,
+  });
+  return controller;
+}
+
+/** @param {object|null|undefined} controller @returns {number} */
+function wmiBarBytesOf(controller) {
+  const bytes = controller?._wmiBarBytes;
+  return typeof bytes === 'number' && Number.isFinite(bytes) ? bytes : 0;
+}
+
+/**
+ * A small WMI range that is at least the legacy BAR ceiling: plausible enough
+ * to corroborate the driver, never enough to decide "off" on its own.
+ * @param {object|null|undefined} controller
+ * @returns {boolean}
+ */
+function plausibleSmallWmiBar(controller) {
+  const bytes = wmiBarBytesOf(controller);
+  return bytes >= REBAR_WMI_IMPLAUSIBLE_BAR_BYTES && bytes < REBAR_LARGE_BAR_THRESHOLD_BYTES;
+}
+
+/**
+ * M4-D: the ReBAR verdict from an OS-assigned WMI BAR observation.
+ * - `null` means no usable range was observed (read failure, ambiguity, or an
+ *   implausibly small join); it never means "observed as zero" and must never
+ *   become "off".
+ * - A range at/above {@link REBAR_LARGE_BAR_THRESHOLD_BYTES} proves ReBAR on.
+ * - A smaller range is NOT proof of "off" (see
+ *   {@link REBAR_WMI_IMPLAUSIBLE_BAR_BYTES}); it stays unknown until the
+ *   driver's explicit supported=1/enabled=0 answer agrees.
  * @param {unknown} maxBarBytes
  * @returns {boolean|null}
  */
 export function rebarFromMaxBarBytes(maxBarBytes) {
   if (typeof maxBarBytes !== 'number' || !Number.isFinite(maxBarBytes) || maxBarBytes <= 0) return null;
-  // A large exact-device BAR proves ReBAR is active. A smaller observed range
-  // is only a lower bound: WMI may omit a BAR, so it cannot prove disabled.
-  return maxBarBytes >= 1024 * 1024 * 1024 ? true : null;
+  return maxBarBytes >= REBAR_LARGE_BAR_THRESHOLD_BYTES ? true : null;
 }
 
 function cimReferenceField(value, className, fieldName) {
@@ -1045,25 +1130,33 @@ export function resolveAllocatedBarResources(videoControllers, sources) {
 
 /**
  * Merge allocated-resource rows into the controller list, matched by exact
- * PNPDeviceID. A >=1 GiB range proves active ReBAR; smaller observations
- * remain unknown because WMI may omit a BAR.
+ * PNPDeviceID. Only a multi-GiB BAR decides here: it is "on". A small range
+ * (or none) stays unknown, and the raw bytes are attached for
+ * `applyDriverReBar`, which needs the driver's explicit disabled answer
+ * before a small WMI range may become "off". A duplicated PNP identity cannot
+ * be attributed to one physical adapter, so it stays unknown instead of
+ * borrowing another row's verdict.
  * @param {Array<{ pnpDeviceId: string|null, rebarActive: boolean|null }>} controllers
  * @param {Array<{ PNPDeviceID?: unknown, MaxBarBytes?: unknown }>} allocatedBar
  *   the raw parsed cross-check rows
  */
 export function applyAllocatedBar(controllers, allocatedBar) {
   const rows = Array.isArray(allocatedBar) ? allocatedBar : [];
+  const pnpCounts = new Map();
+  for (const controller of controllers) {
+    const key = typeof controller?.pnpDeviceId === 'string' ? controller.pnpDeviceId.trim().toUpperCase() : '';
+    if (key) pnpCounts.set(key, (pnpCounts.get(key) ?? 0) + 1);
+  }
   return controllers.map((c) => {
     if (!c.pnpDeviceId) return c;
     const normalizedPnp = c.pnpDeviceId.trim().toUpperCase();
+    if ((pnpCounts.get(normalizedPnp) ?? 0) > 1) return { ...c, rebarActive: null };
     const row = rows.find((r) => typeof r?.PNPDeviceID === 'string'
       && r.PNPDeviceID.trim().toUpperCase() === normalizedPnp);
     const crossBytes = typeof row?.MaxBarBytes === 'number' && Number.isFinite(row.MaxBarBytes) ? row.MaxBarBytes : 0;
     const pnputilBytes = typeof c._pnputilBarBytes === 'number' && Number.isFinite(c._pnputilBarBytes) ? c._pnputilBarBytes : 0;
-    return {
-      ...c,
-      rebarActive: rebarFromMaxBarBytes(Math.max(pnputilBytes, crossBytes)),
-    };
+    const bytes = Math.max(pnputilBytes, crossBytes);
+    return attachWmiBarBytes({ ...c, rebarActive: rebarFromMaxBarBytes(bytes) }, bytes);
   });
 }
 
@@ -1185,7 +1278,14 @@ export function parseCimOutput(stdout) {
   // "Microsoft Basic Display Adapter" / DisplayLink controller must never
   // win the dashboard/health videoControllers[0] fallbacks).
   const videoControllers = controllers
-    .map(({ _pnputilBarBytes, ...rest }) => rest)
+    // Strip the legacy enumerable byte field, but carry the in-process WMI
+    // range across the copy (it is non-enumerable, so a spread would drop it
+    // and applyDriverReBar would lose the small-BAR corroboration).
+    .map((controller, index) => {
+      const { _pnputilBarBytes, ...rest } = controller;
+      const bytes = wmiBarBytesOf(controllers[index]);
+      return bytes > 0 ? attachWmiBarBytes(rest, bytes) : rest;
+    })
     .filter(isRealGpuController);
   return { cpu, ram, baseboard, laptop, videoControllers };
 }

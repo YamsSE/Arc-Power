@@ -20,7 +20,7 @@ import { el, clear } from '../dom.ts';
 import type { Page, PageContext } from '../router.ts';
 import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
-import type { RegistryApplyStep, RegistryCatalogResponse, RegistryEntry, RegistryEntryState, RegistryState } from '../types.ts';
+import type { RegistryApplyCapability, RegistryApplyStep, RegistryCatalogResponse, RegistryEntry, RegistryEntryState, RegistryState } from '../types.ts';
 
 const STATE_LABEL: Record<RegistryState, string> = {
   enabled: 'Active',
@@ -45,6 +45,7 @@ const TWEAK_META: Record<string, { category: string; risk: string }> = {
   hags: { category: 'Scheduling', risk: 'Restart required' },
   'game-dvr': { category: 'Recording', risk: 'System-wide' },
   'wu-driver-exclusion': { category: 'Drivers', risk: 'Policy' },
+  'tdr-delay': { category: 'Stability', risk: 'Restart required' },
 };
 
 /** One elevated apply is in flight - all apply buttons disable until it returns. */
@@ -54,6 +55,8 @@ let applyInFlight = false;
 function stepLabel(step: RegistryApplyStep): string {
   if (step.kind === 'add') return `${step.value}=${step.data} written to ${step.path}`;
   if (step.kind === 'powercfg') return `power plan set to ${step.scheme}`;
+  if (step.kind === 'snapshot') return `${step.value}: current value recorded before applying`;
+  if (step.kind === 'restore') return `${step.value}: previous value restored (deleted if it did not exist)`;
   return `${step.value} deleted from ${step.path}`;
 }
 
@@ -126,35 +129,51 @@ async function runApply(ctx: PageContext, entry: RegistryEntry, action: ApplyAct
   }
 }
 
-function actionButtons(entry: RegistryEntry, onApply: (action: ApplyAction) => void): HTMLElement {
+function actionButtons(
+  entry: RegistryEntry,
+  onApply: (action: ApplyAction) => void,
+  capability: RegistryApplyCapability | undefined,
+): HTMLElement {
   const descriptor = entry.apply;
   if (!descriptor?.applyable) {
     return el('p', { class: 'tweak-readonly-note', text: descriptor?.revertNote ?? 'Read-only info - no system-wide setting to apply.' });
   }
+  // Refuse before the first step when this host cannot apply at all: a
+  // four-step run that cannot land is worse than a disabled button that
+  // explains why.
+  const unavailable = capability?.available === false;
   const tooltip = (action: ApplyAction): string => {
+    if (unavailable) return capability?.reason ?? 'Changing this tweak is unavailable in this build.';
     const steps = descriptor.actions?.[action] ?? [];
     return `${ACTION_LABEL[action]} the tweak: ${steps.map(stepLabel).join('; ')}`;
   };
+  // Render only the actions the descriptor can honestly express: a tweak
+  // with no inactive value (e.g. the TDR delay) has no Disable command, and
+  // showing a dead button would imply one.
+  const available = (['enable', 'disable', 'revert'] as const)
+    .filter((action) => (descriptor.actions?.[action]?.length ?? 0) > 0);
   return el('div', { class: 'tweak-actions' }, [
-    ...(['enable', 'disable'] as const).map((action) =>
+    ...available.map((action) =>
       el('button', {
-        class: `btn btn-sm tweak-action tweak-${action}${action === 'enable' ? ' btn-primary' : ' btn-ghost'}`,
+        class: action === 'revert'
+          ? 'btn btn-sm btn-ghost btn-danger-text tweak-action tweak-revert'
+          : `btn btn-sm tweak-action tweak-${action}${action === 'enable' ? ' btn-primary' : ' btn-ghost'}`,
         dataset: { action },
-        disabled: applyInFlight,
+        disabled: applyInFlight || unavailable,
         title: tooltip(action),
         text: ACTION_LABEL[action],
         onClick: () => onApply(action),
       }),
     ),
-    el('button', {
-      class: 'btn btn-sm btn-ghost btn-danger-text tweak-action tweak-revert',
-      dataset: { action: 'revert' },
-      disabled: applyInFlight,
-      title: tooltip('revert'),
-      text: 'Revert',
-      onClick: () => onApply('revert'),
-    }),
     el('p', { class: 'tweak-revert-note', text: descriptor.revertNote }),
+    // Honest availability note: only rendered when this host needs to explain
+    // something (cannot apply at all, or will ask for approval).
+    capability && (unavailable || !capability.elevated)
+      ? el('p', {
+          class: unavailable ? 'tweak-apply-note text-error' : 'tweak-apply-note text-unknown',
+          text: capability.reason,
+        })
+      : null,
   ]);
 }
 
@@ -163,6 +182,13 @@ function tweakDescription(entry: RegistryEntry, state: RegistryEntryState | unde
     if (state?.state === 'enabled') return 'MPO suppression is enabled with MPOHack and DWM OverlayTestMode=5. Disable or Revert to restore the normal path.';
     if (state?.state === 'disabled') return 'MPO is active. Enable writes both the legacy MPOHack value and DWM OverlayTestMode=5 for compatibility testing.';
     return 'MPO follows the Windows default. Enable writes MPOHack plus DWM OverlayTestMode=5; validate behavior with PresentMon or GPUView.';
+  }
+  if (entry.id === 'tdr-delay') {
+    const actual = state?.reads?.map((r) => `${r.read.value ?? r.read.path}=${r.found ? (r.value ?? r.detail) : 'not set'}`).join(', ');
+    if (state?.state === 'enabled') return 'The TDR delay is raised to 60 s, so Windows will not reset the driver during a long compute run. Restart Windows for the change to take effect.';
+    if (state?.state === 'disabled') return 'Windows uses its default 2 s TDR delay and 5 s DDI delay. Enable raises both to 60 s; Revert restores whatever was set before Arc Power applied it.';
+    if (state?.state === 'unknown') return `A custom TDR delay is set (${actual ?? 'inspect the values below'}). Enable raises both values to 60 s; Revert restores these exact values.`;
+    return 'Windows uses its default 2 s TDR delay and 5 s DDI delay. Enable raises both to 60 s so long compute runs are not reset; a restart is required.';
   }
   if (entry.id === 'game-dvr') {
     if (state?.state === 'enabled') return 'The Windows policy disables Game Bar background recording. This setting may have been changed by another app. Disable or Revert the tweak to change the policy.';
@@ -173,7 +199,12 @@ function tweakDescription(entry: RegistryEntry, state: RegistryEntryState | unde
   return entry.description;
 }
 
-function tweakCard(entry: RegistryEntry, state: RegistryEntryState | undefined, onApply: (action: ApplyAction) => void): HTMLElement {
+function tweakCard(
+  entry: RegistryEntry,
+  state: RegistryEntryState | undefined,
+  capability: RegistryApplyCapability | undefined,
+  onApply: (action: ApplyAction) => void,
+): HTMLElement {
   const level = state ? STATE_LEVEL[state.state] : 'unknown';
   const label = state ? STATE_LABEL[state.state] : 'Unknown';
   const detail = state?.detail ?? 'State not read yet';
@@ -195,7 +226,7 @@ function tweakCard(entry: RegistryEntry, state: RegistryEntryState | undefined, 
             ))
           : null,
       ]),
-      el('div', { class: 'card-footer' }, [actionButtons(entry, onApply)]),
+      el('div', { class: 'card-footer' }, [actionButtons(entry, onApply, capability)]),
     ]),
   ]);
   const title = el('button', { class: 'card-title tweak-title', type: 'button', 'aria-expanded': 'false' }, [
@@ -241,16 +272,16 @@ export const tweaksPage: Page = {
           el('div', { class: 'arc-page-hero-copy' }, [
             el('span', { class: 'arc-section-kicker', text: 'SYSTEM ADJUSTMENTS' }),
             el('h1', { class: 'page-title', text: 'Tweaks' }),
-            el('p', { class: 'page-subtitle', text: 'Reversible GPU registry tweaks. Applying a change requests administrator approval.' }),
+            el('p', { class: 'page-subtitle', title: 'Reversible GPU registry tweaks. Applying a change requests administrator approval.', text: 'Reversible GPU registry tweaks. Applying a change requests administrator approval.' }),
           ]),
-          el('div', { class: 'arc-page-hero-side tweaks-page-actions' }, [refreshButton]),
         ]),
+        el('div', { class: 'arc-page-toolbar tweaks-page-toolbar' }, [refreshButton]),
         catalog === null
           ? el('p', { class: 'text-unknown', text: 'Loading registry state…' })
           : entries.length === 0
             ? el('p', { class: 'text-error', text: 'The registry catalog could not be read - no tweaks to show.' })
             : el('div', { class: 'card-stack tweaks-card-stack' }, entries.map((entry) =>
-                tweakCard(entry, states.find((s) => s.id === entry.id), (action) => {
+                tweakCard(entry, states.find((s) => s.id === entry.id), catalog.apply, (action) => {
                   void runApply(ctx, entry, action);
                 }),
               )),

@@ -1,6 +1,8 @@
 // Read-only metadata for Intel's fixed Arc driver download pages.
 // This service never downloads or launches a driver package.
 
+import { compareDriverVersions } from '../renderer/pure/intel-driver-updates.ts';
+
 export const INTEL_DRIVER_PAGES = Object.freeze({
   arc: Object.freeze({
     officialPageUrl: 'https://www.intel.com/content/www/us/en/download/785597/intel-arc-graphics-windows.html',
@@ -21,6 +23,21 @@ const MAX_CHANGELOG_LENGTH = 4000;
 const MAX_CATALOG_RELEASES = 100;
 const CATALOG_CACHE_TTL_MS = 15 * 60 * 1000;
 const PARTIAL_CATALOG_CACHE_TTL_MS = 60 * 1000;
+
+// Order the merged catalogue newest-first with the shared renderer comparator,
+// so the cap below truncates the oldest tail instead of whichever page position
+// Intel happened to list first. Values the comparator cannot order (a suffix, a
+// fifth segment, an unsafe integer) keep their page order at the end and are
+// only reached once every orderable release has already been kept.
+function orderCatalogueNewestFirst(options) {
+  return [...options].sort((left, right) => {
+    const ordering = compareDriverVersions(right.version, left.version);
+    if (ordering !== null) return ordering;
+    const leftOrdered = compareDriverVersions(left.version, left.version) !== null;
+    const rightOrdered = compareDriverVersions(right.version, right.version) !== null;
+    return leftOrdered === rightOrdered ? 0 : leftOrdered ? -1 : 1;
+  });
+}
 
 function validOfficialUrl(value, expectedUrl) {
   try {
@@ -442,7 +459,7 @@ export function createIntelDriverUpdateService({
         const latest = sources.find((source) => source.index === 0)?.latest ?? null;
         if (latest && !seen.has(latest.version)) options.unshift({ url: pages.officialPageUrl, version: latest.version });
         const partial = sources.some((source) => source.partial) || options.length > MAX_CATALOG_RELEASES;
-        const versions = options.slice(0, MAX_CATALOG_RELEASES).map((option) => option.version);
+        const versions = orderCatalogueNewestFirst(options).slice(0, MAX_CATALOG_RELEASES).map((option) => option.version);
         if (!versions.length) throw new Error('Intel driver catalog contains no readable versions');
         const value = { versions, partial };
         catalogCache.set(kind, {

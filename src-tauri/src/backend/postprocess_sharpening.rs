@@ -602,7 +602,7 @@ fn is_host_descendant(pid: u32, ancestors: &[u32]) -> bool {
 fn is_host_descendant(_pid: u32, _ancestors: &[u32]) -> bool { false }
 
 #[cfg(windows)]
-fn detect_foreground_identity(guard: &IdentityGuard) -> Result<ForegroundIdentity, String> {
+pub fn detect_foreground_identity(guard: &IdentityGuard) -> Result<ForegroundIdentity, String> {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,

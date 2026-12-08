@@ -103,7 +103,14 @@ fn apply_device_limits(ranges: &mut Map<String, Value>, limits: &DeviceLimits, a
         if range.get("units").and_then(Value::as_str) != expected_units { continue; }
         if let Some(max) = limit.max {
             let current = range.get("max").and_then(Value::as_f64);
-            let next = if key == "gpuVoltOffsetV" || advanced {
+            // Power is the DRIVER's ceiling. The table may document a higher
+            // KMD ceiling (A770 375 W), but a slider or an Auto Tuning plan
+            // must never request a value the driver clamps at apply time
+            // (this card: 247.4 W). Every other control keeps the table's
+            // advanced shape (TL 115 C, the volts window).
+            let next = if key == "powerLimitW" {
+                current.map_or(max, |current| current.min(max))
+            } else if key == "gpuVoltOffsetV" || advanced {
                 max
             } else {
                 current.map_or(max, |current| current.min(max))
@@ -514,10 +521,20 @@ pub fn current_settings(dll_path: &Path, device_id: u64) -> Result<Value, String
 /// percent-shaped Battlemage read-backs in the same display units as Tuning.
 pub fn current_settings_with_units(dll_path: &Path, device_id: u64) -> Result<(Value, Value), String> {
     let (snapshot, device, _) = load_snapshot(dll_path, device_id, ProbePolicy::Skip)?;
-    let units = json!({
+    let mut units = json!({
         "powerLimitW":canonical_unit(snapshot.oc.powerLimit.units),
         "tempLimitC":canonical_unit(snapshot.oc.temperatureLimit.units),
     });
+    // The control's own min/max/default/step let a consumer tell a
+    // percent-shaped drive (default 100) from a genuine watt range even when a
+    // driver build mislabels the unit. The raw string keys above are kept for
+    // existing callers.
+    if snapshot.oc.powerLimit.bSupported != 0 {
+        units["powerLimitRange"] = control_range(&snapshot.oc.powerLimit);
+    }
+    if snapshot.oc.temperatureLimit.bSupported != 0 {
+        units["temperatureLimitRange"] = control_range(&snapshot.oc.temperatureLimit);
+    }
     Ok((map_state(&snapshot, &device), units))
 }
 
@@ -659,22 +676,36 @@ mod tests {
         assert_eq!(ranges["tempLimitC"]["max"], 90.0);
         assert_eq!(ranges["gpuVoltOffsetV"]["min"], -0.5);
         assert_eq!(ranges["gpuVoltOffsetV"]["step"], 0.001);
-        apply_device_limits(&mut ranges, &device_limits_of(Some("0x000056a1"), Some("ASRock"), true), true);
-        assert_eq!(ranges["powerLimitW"]["max"], 270.0);
-        assert_eq!(ranges["tempLimitC"]["max"], 115.0);
-        assert_eq!(ranges["gpuVoltOffsetV"]["min"], -0.8);
+        // The advanced shape is finalized from the RAW driver ranges, exactly
+        // like production (finalize_ranges_with_witness clones the witness);
+        // re-finalizing an already device-limited map would keep the stock
+        // 216 W power clamp.
+        let mut advanced = Map::new();
+        advanced.insert("powerLimitW".into(), json!({"min":50,"max":300,"step":1,"default":200,"units":"W"}));
+        advanced.insert("tempLimitC".into(), json!({"min":50,"max":100,"step":1,"default":80,"units":"C"}));
+        advanced.insert("gpuVoltOffsetV".into(), json!({"min":0,"max":0.250,"step":0.005,"default":0,"units":"V"}));
+        apply_device_limits(&mut advanced, &device_limits_of(Some("0x000056a1"), Some("ASRock"), true), true);
+        assert_eq!(advanced["powerLimitW"]["max"], 270.0);
+        assert_eq!(advanced["tempLimitC"]["max"], 115.0);
+        assert_eq!(advanced["gpuVoltOffsetV"]["min"], -0.8);
     }
 
     #[test]
-    fn advanced_finalization_preserves_raw_driver_ranges() {
+    fn advanced_finalization_keeps_the_driver_power_ceiling_and_the_table_thermal_ceiling() {
         let mut ranges = Map::new();
-        ranges.insert("powerLimitW".into(), json!({"min":50,"max":247,"step":1,"units":"W"}));
+        ranges.insert("powerLimitW".into(), json!({"min":50,"max":247.4,"step":1,"units":"W","default":200}));
         ranges.insert("tempLimitC".into(), json!({"min":50,"max":90,"step":1,"units":"C"}));
         let raw = finalize_ranges_with_witness(&mut ranges, &device_limits_of(Some("0x000056a0"), Some("Acer"), true), true);
-        assert_eq!(raw["powerLimitW"]["max"], 247);
+        // The witness keeps exactly what the driver reported.
+        assert_eq!(raw["powerLimitW"]["max"], 247.4);
         assert_eq!(raw["tempLimitC"]["max"], 90);
-        assert!(ranges["powerLimitW"]["max"].as_f64().unwrap() > 247.0);
-        assert!(ranges["tempLimitC"]["max"].as_f64().unwrap() > 90.0);
+        // Power is the DRIVER's ceiling: the A770 advanced row documents
+        // 375 W, but this card clamps at 247.4 W, so the slider and every
+        // plan must expose 247.4 - never a value the driver rejects.
+        assert_eq!(ranges["powerLimitW"]["max"], 247.4);
+        assert!(ranges["powerLimitW"]["default"].as_f64().unwrap() <= 247.4);
+        // Thermal keeps the table's advanced shape (hardware-proven 115 C).
+        assert_eq!(ranges["tempLimitC"]["max"], 115.0);
     }
 
     #[test]

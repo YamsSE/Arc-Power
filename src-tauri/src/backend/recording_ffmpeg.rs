@@ -124,6 +124,11 @@ pub fn run(
             while let Ok(chunk) = receiver.try_recv() {
                 result.stdout.push_str(&String::from_utf8_lossy(&chunk));
                 if result.stdout.len() > 8192 { result.stdout = result.stdout[result.stdout.len() - 8192..].to_owned(); }
+                // `-progress pipe:1` writes machine-readable progress here,
+                // independent of the stderr log level.
+                if let Some(callback) = progress {
+                    if let Some(seconds) = progress_seconds(&result.stdout) { callback(seconds); }
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -134,11 +139,18 @@ pub fn run(
     if let Some(receiver) = stdout {
         while let Ok(chunk) = receiver.try_recv() { result.stdout.push_str(&String::from_utf8_lossy(&chunk)); }
     }
+    // Capture the last block that may have arrived between the polling loop
+    // and the process exit.
+    if let Some(callback) = progress {
+        if let Some(seconds) = progress_seconds(&result.stdout) { callback(seconds); }
+    }
     result
 }
 
 fn last_time_seconds(stderr: &str) -> Option<f64> {
-    let marker = stderr.rfind("time=")?;
+    // Match the stats field itself, not `out_time=` from machine progress.
+    let marker = stderr.rfind(" time=").map(|index| index + 1)
+        .or_else(|| stderr.starts_with("time=").then_some(0))?;
     let text = &stderr[marker + 5..];
     let end = text.find(|character: char| character.is_whitespace()).unwrap_or(text.len());
     let mut parts = text[..end].split(':');
@@ -146,6 +158,29 @@ fn last_time_seconds(stderr: &str) -> Option<f64> {
     let minutes: f64 = parts.next()?.parse().ok()?;
     let seconds: f64 = parts.next()?.parse().ok()?;
     Some(hours * 3600.0 + minutes * 60.0 + seconds)
+}
+
+/// FFmpeg progress in seconds from either the `-progress` machine output
+/// (`out_time_us`, or the historical `out_time_ms`, both microseconds) or
+/// the human `time=` stats line. `N/A` blocks (before the first frame) are
+/// ignored so callers never see NaN.
+pub(crate) fn progress_seconds(output: &str) -> Option<f64> {
+    last_progress_microseconds(output)
+        .map(|microseconds| microseconds / 1_000_000.0)
+        .or_else(|| last_time_seconds(output))
+}
+
+fn last_progress_microseconds(output: &str) -> Option<f64> {
+    for key in ["out_time_us=", "out_time_ms="] {
+        let Some(marker) = output.rfind(key) else { continue };
+        let text = &output[marker + key.len()..];
+        let end = text.find(|character: char| !(character.is_ascii_digit() || character == '.' || character == '-' || character == '+'))
+            .unwrap_or(text.len());
+        if let Ok(value) = text[..end].parse::<f64>() {
+            if value.is_finite() && value >= 0.0 { return Some(value); }
+        }
+    }
+    None
 }
 
 pub fn probe_duration(ffprobe: Option<&Path>, file_path: &Path) -> Option<f64> {
@@ -330,6 +365,24 @@ mod tests {
     fn progress_parser_reads_the_last_timestamp() {
         assert_eq!(last_time_seconds("frame=1 time=00:01:02.50 bitrate=x"), Some(62.5));
         assert_eq!(last_time_seconds("no timestamp"), None);
+    }
+
+    #[test]
+    fn progress_parser_reads_machine_progress_and_ignores_na() {
+        // The first `-progress` block reports N/A before a frame is encoded.
+        let fixture = "frame=0\nout_time_us=N/A\nout_time=N/A\nprogress=continue\n\
+            frame=45\nout_time_us=1400000\nout_time_ms=1400000\nout_time=00:00:01.400000\nprogress=continue\n";
+        assert_eq!(progress_seconds(fixture), Some(1.4));
+        assert_eq!(progress_seconds("out_time_us=N/A\nout_time=N/A\nprogress=end\n"), None);
+        // `out_time=00:00:00` must not be mistaken for the ` time=` stats field.
+        assert_eq!(progress_seconds("out_time_us=N/A\nout_time=00:00:00.000000\nprogress=continue\n"), None);
+        assert!(progress_seconds("no progress block").is_none());
+    }
+
+    #[test]
+    fn progress_parser_falls_back_to_the_stats_line() {
+        assert_eq!(progress_seconds("frame=9 time=00:00:02.25 bitrate=x"), Some(2.25));
+        assert_eq!(progress_seconds("out_time_us=2000000"), Some(2.0));
     }
 
     #[test]

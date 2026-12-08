@@ -1,0 +1,55 @@
+{
+  "uv1280": {
+    "claim": "Tuning Finished: Following Settings found as Stable: +0 MHz Core, 2375 MHz VRAM @ -54 mV",
+    "rows": [
+      "Baseline 1\t1890 MHz\t1910 MHz\t—\t61 °C\t✓",
+      "Baseline 2\t1890 MHz\t1910 MHz\t—\t61 °C\t✓",
+      "UV k*\t1890 MHz\t1910 MHz\t-44 mV (derived)\t61 °C\t✓",
+      "UV k*−1\t1890 MHz\t1910 MHz\t-48 mV (derived)\t61 °C\t✓",
+      "UV k*−2\t1890 MHz\t1910 MHz\t-52 mV (derived)\t61 °C\t✓",
+      "UV k*−3\t1890 MHz\t1910 MHz\t-54 mV (derived)\t61 °C\t✓",
+      "Validation 60 s\t1890 MHz\t1910 MHz\t—\t61 °C\t✓",
+      "Confirmation 60 s\t1890 MHz\t1910 MHz\t—\t61 °C\t✓"
+    ],
+    "hasLadder": false,
+    "height": 774,
+    "winnerNote": "Deepest tested: 4 candidates; the walk bound was reached."
+  },
+  "uv640": {
+    "claim": "Tuning Finished: Following Settings found as Stable: +0 MHz Core, 2375 MHz VRAM @ -54 mV",
+    "rows": 8,
+    "hasLadder": false,
+    "height": 774,
+    "winnerNote": "Deepest tested: 4 candidates; the walk bound was reached."
+  },
+  "legacy": {
+    "activation": "unsupported",
+    "committed": false,
+    "message": "Profile activation is not supported in mock mode."
+  },
+  "legacyLoad": {
+    "observedToasts": ["Administrator approval needed", "Voltage offset applied", "Custom VF curve applied", "Profile activation not updated (mock unsupported)"],
+    "customVfFailure": false
+  },
+  "profileInfo": {
+    "rows": [
+      "Profiles |  | Each profile shows the physical GPU it belongs to. |  | Add Profile + | Export | Import | Show | All Profiles | Sort | Alphabetically | Grid | List | Auto Tuning | GPU: B580 | 217W | +0mV | 2375MHz | VF Cur",
+      "Auto Tuning | GPU: B580 | 217W | +0mV | 2375MHz | VF Curve | Load | Save | Edit | Rename | Delete"
+    ],
+    "buttons": [
+      "Tuning Profile",
+      "Game Profile",
+      "Add Profile +",
+      "Export",
+      "Import",
+      "Grid",
+      "List",
+      "Load",
+      "Save",
+      "Edit",
+      "Rename",
+      "Delete"
+    ],
+    "toast": null
+  }
+}

@@ -117,12 +117,48 @@ export function formatLogLine(sample) {
 }
 
 /**
- * The writer: one line per append, the header on the first open of the
- * day's file. Never throws - every IO failure degrades to { ok: false }.
+ * Day-files kept for the Monitoring log. Only `monitor-YYYYMMDD.txt` files
+ * are candidates; anything else in the log directory is untouched.
+ */
+export const MONITOR_LOG_RETENTION_DAYS = 14;
+const FLUSH_INTERVAL_MS = 1000;
+const MAX_PENDING_BYTES = 4 * 1024 * 1024;
+
+function dayFileName(date) {
+  const yyyymmdd = `${date.getFullYear()}${String(date.getMonth() + 1).padStart(2, '0')}${String(date.getDate()).padStart(2, '0')}`;
+  return `monitor-${yyyymmdd}.txt`;
+}
+
+/** Delete day-files older than the retention window (best effort). */
+function pruneExpiredDayFiles(dir, date) {
+  let names;
+  try { names = fs.readdirSync(dir); } catch { return; }
+  const cutoff = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())
+    - (MONITOR_LOG_RETENTION_DAYS - 1) * 86400000;
+  for (const name of names) {
+    const match = /^monitor-(\d{4})(\d{2})(\d{2})\.txt$/.exec(name);
+    if (!match) continue;
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    if (month < 1 || month > 12 || day < 1 || day > 31) continue;
+    if (Date.UTC(Number(match[1]), month - 1, day) >= cutoff) continue;
+    const file = path.join(dir, name);
+    try {
+      if (fs.statSync(file).isFile()) fs.rmSync(file, { force: true });
+    } catch { /* retention is best effort; retried on the next open */ }
+  }
+}
+
+/**
+ * The writer: one open handle per day-file, sample lines buffered in memory
+ * and flushed on an interval (plus on close). The header is written when the
+ * file opens; a file removed under us is recreated with its header on the
+ * next flush. Never throws - every IO failure degrades to { ok: false }.
  * @param {{
  *   dir?: string,          // default: RID_MOCK_LOG_DIR ?? <Documents>\Arc Power
  *   getDocumentsDir?: () => string,  // injectable (tests/electron)
  *   now?: () => Date,      // injectable clock
+ *   flushIntervalMs?: number, // default 1000; 0 disables the timer (tests)
  * }} [deps]
  */
 export function createMonitorLog(deps = {}) {
@@ -131,7 +167,10 @@ export function createMonitorLog(deps = {}) {
   });
   const dir = deps.dir ?? null; // explicit dir wins (RID_MOCK_LOG_DIR / tests)
   const now = deps.now ?? (() => new Date());
-  let currentFile = null; // { path, headerWritten }
+  const flushIntervalMs = deps.flushIntervalMs ?? FLUSH_INTERVAL_MS;
+  let current = null; // { path, fd }
+  let pending = '';
+  let timer = null;
 
   const resolveDir = () => {
     if (dir) return dir;
@@ -140,37 +179,84 @@ export function createMonitorLog(deps = {}) {
     return path.join(getDocumentsDir(), 'Arc Power');
   };
 
+  const closeCurrent = () => {
+    if (current) {
+      try { fs.closeSync(current.fd); } catch { /* already closed */ }
+      current = null;
+    }
+  };
+
+  const openFile = (file, date) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const fd = fs.openSync(file, 'a');
+    current = { path: file, fd };
+    // M10b: the header must exist on every file this process opens, even a
+    // pre-existing one (an app restart same day keeps the one-header-per-
+    // process contract the log viewer expects).
+    fs.writeSync(fd, MONITOR_LOG_HEADER + '\n');
+    pruneExpiredDayFiles(path.dirname(file), date);
+  };
+
+  const ensureTimer = () => {
+    if (timer || flushIntervalMs <= 0) return;
+    timer = setInterval(() => { flush(); }, flushIntervalMs);
+    // Do not keep the process alive just for the flush timer.
+    timer.unref?.();
+  };
+
+  /** Write the buffered lines. M10b: recreate a removed file with its header. */
+  const flush = () => {
+    if (pending.length === 0) return { ok: true };
+    try {
+      if (!current) throw new Error('monitor log is not open');
+      if (!fs.existsSync(current.path)) {
+        const file = current.path;
+        closeCurrent();
+        openFile(file, now());
+      }
+      fs.writeSync(current.fd, pending);
+      pending = '';
+      return { ok: true, file: current.path };
+    } catch (err) {
+      if (pending.length > MAX_PENDING_BYTES) pending = '';
+      return { ok: false, error: err.message };
+    }
+  };
+
   return {
     /**
-     * Append one sample line. { ok: false, error } on IO failure - never
+     * Queue one sample line. { ok: false, error } on IO failure - never
      * throws.
      * @param {object} sample
      * @returns {Promise<{ ok: boolean, error?: string, file?: string }>}
      */
     async append(sample) {
       try {
-        const d = now();
-        const yyyymmdd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
-        const file = path.join(resolveDir(), `monitor-${yyyymmdd}.txt`);
-        if (!currentFile || currentFile.path !== file) {
-          fs.mkdirSync(path.dirname(file), { recursive: true });
-          currentFile = { path: file, headerWritten: false };
+        const date = now();
+        const file = path.join(resolveDir(), dayFileName(date));
+        if (current && current.path !== file) {
+          const flushed = flush();
+          if (!flushed.ok) return flushed;
+          closeCurrent();
         }
-        // M10b (ui-verify race fix): ALSO write the header when the file is
-        // MISSING - the verify's clean-slate deletion removes the day's file
-        // mid-session, and the in-memory headerWritten flag alone would then
-        // recreate the file WITHOUT its header (the header must never be
-        // lost on a recreated file - a log viewer needs it to read the
-        // columns).
-        if (!currentFile.headerWritten || !fs.existsSync(file)) {
-          fs.appendFileSync(file, MONITOR_LOG_HEADER + '\n');
-          currentFile.headerWritten = true;
+        if (!current) {
+          openFile(file, date);
+          ensureTimer();
         }
-        fs.appendFileSync(file, formatLogLine(sample) + '\n');
+        pending += formatLogLine(sample) + '\n';
         return { ok: true, file };
       } catch (err) {
         return { ok: false, error: err.message };
       }
+    },
+    /** Flush buffered lines without closing the day-file. */
+    flush,
+    /** Flush and close; the app calls this from its quit path. */
+    close() {
+      if (timer) { clearInterval(timer); timer = null; }
+      const result = flush();
+      closeCurrent();
+      return result;
     },
   };
 }

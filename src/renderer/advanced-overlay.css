@@ -29,8 +29,22 @@
   --warn: #fbbf24;
   --error: #f87171;
   --danger: #ef4444;
-  --radius: 10px;
-  --radius-sm: 6px;
+  /* Mirror of the main-window concentric radius scale (styles.css :root). */
+  --radius-min: 6px;
+  --radius-card: 10px;
+  --radius-inset-card: 16px;
+  --radius-inset-row: 8px;
+  --radius-inset-chip: 4px;
+  --radius-menu-gap: 4px;
+  --radius-row: max(var(--radius-min), calc(var(--radius-card) - var(--radius-inset-card)));
+  --radius-control: max(var(--radius-min), calc(var(--radius-row) - var(--radius-inset-row)));
+  --radius-chip: max(var(--radius-min), calc(var(--radius-control) - var(--radius-inset-chip)));
+  --radius-menu: max(var(--radius-min), calc(var(--radius-control) - var(--radius-menu-gap)));
+  --radius-menu-option: max(var(--radius-min), calc(var(--radius-menu) - var(--radius-inset-chip)));
+  --radius-popover: max(var(--radius-min), calc(var(--radius-row) - var(--radius-inset-chip)));
+  --radius-pill: 999px;
+  --radius: var(--radius-card);
+  --radius-sm: var(--radius-control);
   --shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
   --font: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-display: "Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
@@ -336,20 +350,6 @@ html, body {
   max-width: 220px;
   cursor: pointer;
 }
-.adv-accessible-select {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  user-select: none;
-}
-.adv-accessible-select::after {
-  flex: 0 0 auto;
-  color: var(--text-muted);
-  content: '▾';
-  font-size: 11px;
-}
-.adv-accessible-select-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .device-select:hover { border-color: var(--accent); }
 /* Match the main window's rounded GPU selector and remove the warm native
    focus ring on Windows. The option popup remains OS-owned, but the selected
@@ -551,7 +551,6 @@ html, body {
 .adv-recording-select-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .adv-recording-select:focus,
 .adv-recording-number:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px rgba(var(--accent-rgb), .16); }
-.adv-accessible-select-menu,
 .adv-recording-select-menu {
   position: fixed;
   z-index: 2147483647;
@@ -563,7 +562,6 @@ html, body {
   background: var(--bg-panel);
   box-shadow: 0 8px 24px rgba(0, 0, 0, .56);
 }
-.adv-accessible-select-option,
 .adv-recording-select-option {
   min-height: 28px;
   padding: 6px 8px;
@@ -574,12 +572,8 @@ html, body {
   line-height: 1.35;
   white-space: nowrap;
 }
-.adv-accessible-select-option.is-active,
-.adv-accessible-select-option:hover,
 .adv-recording-select-option.is-active,
 .adv-recording-select-option:hover { background: var(--accent); color: var(--on-accent); }
-.adv-accessible-select-option.is-disabled { color: var(--text-dim); cursor: not-allowed; }
-.adv-accessible-select-option.is-disabled:hover { background: transparent; color: var(--text-dim); }
 .adv-recording-number { font-family: var(--mono); }
 
 /* M180 shared renderer-owned dropdown surface. Menus remain inside this
@@ -689,8 +683,6 @@ html, body {
 }
 
 .adv-device { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-.adv-lock { color: var(--accent); white-space: nowrap; }
 
 /* ========================================================================
    The shared component rules (copied from styles.css - the surfaces the
@@ -993,10 +985,6 @@ html, body {
   color: var(--text-dim);
 }
 
-/* The panel's READ-ONLY power-limit card (PL1/PL2 readout - the panel NEVER
-   writes PL). */
-.adv-pl-card .oc-value { color: var(--text-muted); }
-
 /* ------------------------------------------------------- fan editor ------- */
 
 .fan-head {
@@ -1279,7 +1267,6 @@ html, body {
 /* ------------------------------------------------- Graphics cards ------- */
 
 .graphics-stack { gap: 8px; }
-.graphics-page-note { font-size: 12px; }
 .graphics-card { padding: 10px 14px; }
 .graphics-card .card-title { font-size: 13.5px; }
 .graphics-card .card-note { margin-top: 6px; }
@@ -1381,3 +1368,26 @@ select:focus-visible {
   .shared-dropdown-menu,
   .toast { animation: none; }
 }
+/* Concentric radius application (mirrors the main window): cards 10px,
+   nested rows/controls/menus derived from the shared insets; pills stay
+   true 999px capsules. A text segment inside the capsule track is inset
+   uniformly, so its concentric radius is its own half-height (999px clamp).
+   The tab strip (.adv-tab) keeps its underline treatment. */
+.card { border-radius: var(--radius-card); }
+.adv-recording-capture-panel { border-radius: var(--radius-row); }
+.adv-readout-cell,
+.adv-close,
+.adv-recording-select,
+.adv-recording-number,
+.btn,
+.shared-dropdown { border-radius: var(--radius-control); }
+/* A segment inside the capsule track is inset uniformly, so its concentric
+   radius is its own half-height (999px clamps to it). */
+.adv-oc-mode-btn:not(.adv-tab) { border-radius: var(--radius-pill); }
+.adv-recording-select-menu,
+.shared-dropdown-menu { border-radius: var(--radius-menu); }
+.adv-recording-select-option,
+.shared-dropdown-menu .shared-dropdown-option { border-radius: var(--radius-menu-option); }
+.chip,
+.device-select,
+.adv-oc-mode-toggle { border-radius: var(--radius-pill); }

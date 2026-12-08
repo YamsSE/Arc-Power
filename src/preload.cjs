@@ -132,6 +132,10 @@ contextBridge.exposeInMainWorld('arcPower', {
   intelDriverInstall: (kind, version) => ipcRenderer.invoke('intel-driver-install', kind, version),
   driverInfo: () => ipcRenderer.invoke('driver-info'),
   appVersion: () => ipcRenderer.invoke('app-version'),
+  /** Diagnostic snapshot for the error-toast "Copy diagnostics" action. */
+  diagnosticsText: () => ipcRenderer.invoke('diagnostics-text'),
+  /** Copy arbitrary text with the native clipboard writer. */
+  clipboardCopyText: (text) => ipcRenderer.invoke('clipboard-copy-text', text),
   // M4-E: distribution kind - 'installed' | 'portable' | 'dev'
   // (the Settings start-with-Windows hint differentiates by it).
   appBuildInfo: () => ipcRenderer.invoke('app:build-info'),
@@ -153,16 +157,25 @@ contextBridge.exposeInMainWorld('arcPower', {
   monitorLogAppend: (sample) => ipcRenderer.invoke('monitor-log-append', sample),
   profilesList: () => ipcRenderer.invoke('profiles-list'),
   profilesSave: (profile) => ipcRenderer.invoke('profiles-save', profile),
+  profilesUpdateSettings: (request) => ipcRenderer.invoke('profiles-update-settings', request),
+  profilesActivateSnapshot: (profile, deviceId, deviceKey) => ipcRenderer.invoke('profiles-activate-snapshot', profile, deviceId, deviceKey),
   profilesDelete: (id) => ipcRenderer.invoke('profiles-delete', id),
   profilesRename: (id, name) => ipcRenderer.invoke('profiles-rename', id, name),
   profilesSettingsSave: (patch) => ipcRenderer.invoke('profiles-settings-save', patch),
   arcSleepStateGet: () => ipcRenderer.invoke('arc-sleep-state-get'),
   profilesExport: () => ipcRenderer.invoke('profiles-export'),
   profilesImport: (payload) => ipcRenderer.invoke('profiles-import', payload),
+  // Developer-only Auto-OC gate and live-sweep journal (native host only).
+  autoOcGate: () => ipcRenderer.invoke('auto-oc-gate'),
+  autoOcJournalGet: () => ipcRenderer.invoke('auto-oc-journal-get'),
+  autoOcJournalWrite: (journal) => ipcRenderer.invoke('auto-oc-journal-write', journal),
+  autoOcJournalClear: () => ipcRenderer.invoke('auto-oc-journal-clear'),
   driverMonitorStatus: () => ipcRenderer.invoke('driver-monitor-status'),
   driverMonitorCheck: () => ipcRenderer.invoke('driver-monitor-check'),
   gamesScan: () => ipcRenderer.invoke('games-scan'),
   gameCatalogList: () => ipcRenderer.invoke('game-catalog-list'),
+  gameSessionList: () => ipcRenderer.invoke('game-session-list'),
+  gameSessionLatest: () => ipcRenderer.invoke('game-session-latest'),
   gameCatalogAdd: () => ipcRenderer.invoke('game-catalog-add'),
   gameProfileCapabilities: (deviceId, exePath) => ipcRenderer.invoke('game-profile-capabilities', deviceId, exePath),
   gameCatalogSync: (apps) => ipcRenderer.invoke('game-catalog-sync', apps),
@@ -328,6 +341,22 @@ contextBridge.exposeInMainWorld('arcPower', {
     const listener = (_event, settings) => cb(settings);
     ipcRenderer.on('advanced-overlay:settings', listener);
     return () => ipcRenderer.removeListener('advanced-overlay:settings', listener);
+  },
+  // Host-emitted notice that a WebView2 process (GPU/renderer) died and the
+  // view was rebuilt. Carries { reason, kind, process, recovery } so the UI can
+  // explain why the tuning panel closed instead of showing a silent blank page.
+  onRenderProcessRestarted: (cb) => {
+    const listener = (_event, payload) => cb(payload);
+    ipcRenderer.on('render-process-restarted', listener);
+    return () => ipcRenderer.removeListener('render-process-restarted', listener);
+  },
+  // Host-emitted notice that a WebView2 process (GPU/renderer) failed while the
+  // view survives. The host records the event against any active Stability run
+  // before sending this, so the UI can explain a failed window.
+  onRenderProcessFailed: (cb) => {
+    const listener = (_event, payload) => cb(payload);
+    ipcRenderer.on('render-process-gone', listener);
+    return () => ipcRenderer.removeListener('render-process-gone', listener);
   },
   advancedOverlayGetState: () => ipcRenderer.invoke('advanced-overlay:get-state'),
   advancedOverlayToggle: () => ipcRenderer.invoke('advanced-overlay:toggle'),

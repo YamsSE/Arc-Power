@@ -81,7 +81,10 @@ export const arcSleepPage: Page = {
     ]);
     updateFooter(selectedState);
     container.append(el('div', { class: 'arc-sleep-page', dataset: { control: 'arcSleep' } }, [
-      el('section', { class: 'arc-sleep-hero' }, [el('div', {}, [el('span', { class: 'arc-sleep-eyebrow', text: 'SMART FRAME CONTROL' }), el('h1', { class: 'page-title', text: 'Arc Sleep' }), el('p', { class: 'page-subtitle', text: 'Ease the frame cap when you step away. Balance GPU load while you play.' })]), saveState]),
+      el('section', { class: 'arc-sleep-hero' }, [
+        el('div', { class: 'arc-page-hero-copy' }, [el('span', { class: 'arc-sleep-eyebrow', text: 'SMART FRAME CONTROL' }), el('h1', { class: 'page-title', text: 'Arc Sleep' }), el('p', { class: 'page-subtitle', title: 'Ease the frame cap when you step away. Balance GPU load while you play.', text: 'Ease the frame cap when you step away. Balance GPU load while you play.' })]),
+        el('div', { class: 'arc-page-hero-side' }, [saveState]),
+      ]),
       el('section', { class: 'card arc-sleep-runtime' }, [el('div', { class: 'arc-sleep-summary', dataset: { arcSleepCaps: '' } }, [el('div', {}, [el('span', { text: 'FPS limiter' }), rtss]), el('div', {}, [el('span', { text: 'Base cap' }), base]), el('div', {}, [el('span', { text: 'Effective cap' }), effective])]), status, diagnostics]),
       panels,
       footer,

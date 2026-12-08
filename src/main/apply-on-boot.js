@@ -32,7 +32,8 @@
 // non-elevated instance fails honestly per control.
 
 import { TRAY_BALLOON_TITLE, trayBalloonForOutcome } from './tray.js';
-import { executeApply, withCapabilityFlags, ocModeRefusal, extendedUnavailableRefusal, extendedRangesFor, tempCapabilityRefusal, tempCapabilityPerControl, isSysmanPrimaryPowerRequest, wcUnitControls, EXTENDED_UNAVAILABLE_MSG, OC_MODE_ADVANCED } from './apply-routing.js';
+import { canonicalProfileById } from './store/profile-identity.js';
+import { executeApply, withCapabilityFlags, ocModeRefusal, extendedUnavailableRefusal, extendedRangesFor, tempCapabilityRefusal, tempCapabilityPerControl, isSysmanPrimaryPowerRequest, wcUnitControls, EXTENDED_UNAVAILABLE_MSG, OC_MODE_ADVANCED, applyStateMayHaveChanged } from './apply-routing.js';
 import { physicalTargetOf, pnpParts } from './gpu-inventory.js';
 import { readWindowsPnpLocationSnapshot, resolvePnpDeviceByLiveLocation } from './windows-pnp-location.js';
 // M17c (step-4 N2): the clamp helper for the REFUSAL RECORDING - the
@@ -118,7 +119,7 @@ function hasOnlyConfigurationRefusals(result) {
  * the normal honest notification/fallback path.
  */
 export function shouldRetryStartupApply(result) {
-  if (!result || result.ok === true || typeof result !== 'object') return false;
+  if (!result || result.ok === true || typeof result !== 'object' || applyStateMayHaveChanged(result)) return false;
   const failed = Object.values(result.perControl ?? {}).filter((per) => per?.ok !== true);
   if (failed.length === 0) return false;
   return failed.every((per) => {
@@ -178,6 +179,47 @@ function comparableProfileSettings(settings, state, deviceName = null) {
   return comparable;
 }
 
+/** True when every supported OC control already reads its stock default. */
+export function profileStateIsStock(state, caps) {
+  if (!state || typeof state !== 'object') return false;
+  for (const [key, range] of Object.entries(caps?.ranges ?? {})) {
+    const live = state[key];
+    if (live === null || live === undefined || !range) continue;
+    if (!Number.isFinite(Number(range.default))) continue; // ranges without a default are not checkable
+    if (!Number.isFinite(Number(live))) return false;
+    if (Math.abs(Number(live) - Number(range.default)) > 1e-6) return false;
+  }
+  if (state.gpuLock && (Math.abs(Number(state.gpuLock.voltageV ?? 0)) > 1e-9
+    || Math.abs(Number(state.gpuLock.freqMhz ?? 0)) > 1e-9)) return false;
+  const stock = state.vfCurveDefault;
+  const liveCurve = state.vfCurve;
+  if (Array.isArray(stock) && Array.isArray(liveCurve)) {
+    if (stock.length !== liveCurve.length) return false;
+    for (let index = 0; index < stock.length; index += 1) {
+      if (Number(stock[index]?.freqMhz) !== Number(liveCurve[index]?.freqMhz)) return false;
+    }
+  }
+  return true;
+}
+
+/** Read → skip when already stock → reset → verify. Never writes on a failed read. */
+export async function resetProfileToStock({ backend, deviceId, caps }) {
+  let live = null;
+  try { live = await backend.getCurrentSettings(deviceId); } catch { return { reset: false, verified: false, state: null }; }
+  // The mock/older compatibility backend has no reset primitive or no
+  // capability ranges; leave the mock path unchanged. The native/Tauri path
+  // always provides both.
+  if (typeof backend.resetToDefaults !== 'function' || !caps?.ranges
+    || Object.keys(caps.ranges).length === 0) {
+    return { reset: false, verified: true, state: live };
+  }
+  if (profileStateIsStock(live, caps)) return { reset: false, verified: true, state: live };
+  try { await backend.resetToDefaults(deviceId); } catch { return { reset: true, verified: false, state: null }; }
+  let after = null;
+  try { after = await backend.getCurrentSettings(deviceId); } catch { return { reset: true, verified: false, state: null }; }
+  return { reset: true, verified: profileStateIsStock(after, caps), state: after };
+}
+
 export function profileSettingsMatchCurrentState(settings, state, sysmanPowerLimits = null, deviceName = null) {
   if (!settings || typeof settings !== 'object' || !state || typeof state !== 'object') return false;
   settings = comparableProfileSettings(settings, state, deviceName);
@@ -200,7 +242,7 @@ export function profileSettingsMatchCurrentState(settings, state, sysmanPowerLim
  * success.
  */
 export function reconcileAppliedProfileResult(result, settings, state, { sysmanPowerLimits = null, deviceName = null } = {}) {
-  if (result?.ok === true || !result || typeof result !== 'object'
+  if (result?.ok === true || !result || typeof result !== 'object' || applyStateMayHaveChanged(result)
     || !settings || typeof settings !== 'object' || !state || typeof state !== 'object') return result;
   settings = comparableProfileSettings(settings, state, deviceName);
   if (!settings) return result;
@@ -335,7 +377,7 @@ async function applyProfileUnlocked({ backend, store, profileId, deviceId = null
   // override the legacy global device selection. This is identity-first: a
   // missing profile key is a stale target, never another GPU by ordinal.
   const profiles = await store.loadProfiles();
-  const profile = profiles.find((p) => p.id === profileId);
+  const profile = canonicalProfileById(profiles, profileId);
   if (!profile) {
     return { applied: false, reason: `profile '${profileId}' not found` };
   }
@@ -561,6 +603,7 @@ async function applyProfileUnlocked({ backend, store, profileId, deviceId = null
       applied: true,
       result: { ok: true, perControl, alreadyApplied: true },
       state: profileState,
+      deviceKey: targetDeviceKey,
     };
   }
   const withCapabilityRefusal = (out) => {
@@ -672,6 +715,12 @@ async function applyProfileUnlocked({ backend, store, profileId, deviceId = null
   let capabilityCeilingRefused = false;
   let capabilityCeilingPartial = false;
   try {
+    // A profile must start from a clean slate: reset/verify stock before any
+    // profile write so an old offset cannot conflict with a saved VF curve.
+    const stock = await resetProfileToStock({ backend, deviceId: deviceId_, caps });
+    if (!stock.verified) {
+      return { applied: false, resetFailed: true, reason: 'reset-to-defaults did not verify; the profile was not applied' };
+    }
     let effectiveWaiverAccepted = caps.waiverAccepted === true;
     let out = await attempt(effectiveWaiverAccepted);
     result = profileResultOf(out);
@@ -687,7 +736,7 @@ async function applyProfileUnlocked({ backend, store, profileId, deviceId = null
     // declined/unavailable re-set falls through to the honest failure path
     // (never a fake success). Exactly one retry - a second waiver-not-set
     // lands in the defaults restore below, never an endless loop.
-    if (!result.ok && hasWaiverNotSet(result) && settings.waiverAccepted === true) {
+    if (!result.ok && !applyStateMayHaveChanged(result) && hasWaiverNotSet(result) && settings.waiverAccepted === true) {
       if (!await rawPnpTargetIsCurrent()) {
         return { applied: false, reason: 'stale GPU target: the persisted device is no longer enumerated' };
       }
@@ -751,9 +800,21 @@ async function applyProfileUnlocked({ backend, store, profileId, deviceId = null
     result = reconciledResult;
   }
 
+  if (applyStateMayHaveChanged(result)) {
+    log('[apply-on-boot] uncertain driver state - no retry or defaults restore');
+    return {
+      applied: false,
+      reason: 'Driver state may have changed. Refresh before another apply.',
+      stateMayHaveChanged: true,
+      fallbackSkipped: true,
+      result,
+      state,
+    };
+  }
+
   if (result.ok === true) {
     log(`[apply-on-boot] applied and read-back verified: ${JSON.stringify(result.perControl)}`);
-    return { applied: true, result, state };
+    return { applied: true, result, state, deviceKey: targetDeviceKey };
   }
 
   // A per-control capability/range refusal is a configuration outcome, not
@@ -922,6 +983,7 @@ export async function applyProfileBoot({ backend, store, profileId, deviceId = n
 // eligible for one retry after the OS identity snapshot has settled. Check the
 // current boot intent again so a deferred lookup cannot revive an old profile.
 export async function retryBootAfterIdentity({ outcome, waitForIdentity, isStillActive, apply }) {
+  if (outcome?.stateMayHaveChanged === true || applyStateMayHaveChanged(outcome?.result)) return outcome;
   if (!['stale GPU target: the persisted device is no longer enumerated', 'no devices enumerated'].includes(outcome?.reason)) return outcome;
   try {
     if (!await waitForIdentity() || !await isStillActive()) return outcome;
@@ -974,7 +1036,7 @@ export async function runApplyOnStartup({ backend, store, profileId, deviceId = 
   // same reason-specific messages as the tray click path (main.js); the
   // balloon never claims "defaults restored" unless a restore actually ran.
   const profiles = await store.loadProfiles().catch(() => []);
-  const name = (profiles.find((p) => p.id === profileId) ?? {}).name ?? profileId;
+  const name = canonicalProfileById(profiles, profileId)?.name ?? profileId;
   const content = trayBalloonForOutcome(out, name);
   if (content) {
     try {

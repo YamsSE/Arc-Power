@@ -12,7 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Condvar, Mutex, OnceLock},
     time::Duration,
@@ -411,6 +411,88 @@ fn mark_installing(token: &str, enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Arc Power";
+
+/// Read one hive's `InstallLocation`. The standard NSIS setup registers per
+/// machine (HKLM); a 1.4.0 per-user install and older native setup registered
+/// under HKCU. Reading both lets a not-yet-migrated install update normally.
+#[cfg(windows)]
+fn read_install_location_from_hive(local_machine: bool) -> Option<String> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE};
+    let hive = if local_machine { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
+    let key = winreg::RegKey::predef(hive)
+        .open_subkey_with_flags(UNINSTALL_KEY, KEY_QUERY_VALUE).ok()?;
+    key.get_value::<String, _>("InstallLocation").ok()
+}
+
+#[cfg(windows)]
+fn registered_install_location() -> Result<PathBuf, String> {
+    select_registered_install_location(
+        read_install_location_from_hive(true),
+        read_install_location_from_hive(false),
+    )
+}
+
+/// HKLM is authoritative; HKCU is the migration fallback. An empty value is
+/// treated as absent. The chosen folder must be an absolute installed Arc
+/// Power folder, so a stale registration fails before any handoff is started.
+#[cfg(windows)]
+fn select_registered_install_location(hklm: Option<String>, hkcu: Option<String>) -> Result<PathBuf, String> {
+    let hklm = hklm.filter(|value| !value.trim().is_empty());
+    let hkcu = hkcu.filter(|value| !value.trim().is_empty());
+    let (hive, value) = match (hklm, hkcu) {
+        (Some(value), _) => ("HKLM", value),
+        (None, Some(value)) => ("HKCU", value),
+        (None, None) => return Err(
+            "Arc Power is not registered for updates: no InstallLocation under HKLM or HKCU. Reinstall Arc Power, then try again.".into()),
+    };
+    let value = value.trim();
+    if value.chars().any(|character| matches!(character, '\0' | '\r' | '\n' | '"')) {
+        return Err(format!("Arc Power's {hive} InstallLocation is not a valid folder path"));
+    }
+    let path = PathBuf::from(value);
+    if !path.is_absolute()
+        || !path.components().any(|part| matches!(part, std::path::Component::Normal(_)))
+        || path.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+        return Err(format!("Arc Power's {hive} InstallLocation must be an absolute install folder: {}", path.display()));
+    }
+    if !path.is_dir() {
+        return Err(format!("Arc Power's {hive} InstallLocation is not an existing folder: {}", path.display()));
+    }
+    if !path.join("Arc Power.exe").is_file() {
+        return Err(format!("Arc Power's {hive} InstallLocation does not contain Arc Power.exe: {}", path.display()));
+    }
+    Ok(path)
+}
+
+/// Copy this host into the update temp folder before spawning it as the setup
+/// supervisor. The installed `Arc Power.exe` must stay unlocked after this
+/// process exits so the NSIS setup can replace it.
+#[cfg(windows)]
+fn stage_update_runner(host: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let root = update_root();
+    fs::create_dir_all(&root).map_err(|error| format!("Cannot create update staging directory: {error}"))?;
+    let directory = root.join(format!("runner-{}", random_hex(16)));
+    fs::create_dir(&directory).map_err(|error| format!("Cannot create update supervisor directory: {error}"))?;
+    let runner = directory.join("ArcPower.UpdateRunner.exe");
+    if let Err(error) = fs::copy(host, &runner) {
+        let _ = fs::remove_dir_all(&directory);
+        return Err(format!("Cannot stage the update supervisor: {error}"));
+    }
+    Ok((runner, directory))
+}
+
+#[cfg(not(windows))]
+fn registered_install_location() -> Result<PathBuf, String> {
+    Err("Installed updates require Windows".into())
+}
+
+#[cfg(not(windows))]
+fn stage_update_runner(_host: &Path) -> Result<(PathBuf, PathBuf), String> {
+    Err("Installed updates require Windows".into())
+}
+
 fn install(app: &AppHandle, token: &str, kind: BuildKind) -> Result<Value, String> {
     let receipt = consume_receipt(token, kind)?;
     mark_installing(token, true)?;
@@ -419,12 +501,14 @@ fn install(app: &AppHandle, token: &str, kind: BuildKind) -> Result<Value, Strin
             .ok_or("Native update host state is unavailable")?;
         let host = std::env::current_exe().map_err(|error| error.to_string())?;
         let mut command;
+        let mut runner_directory = None;
         if kind == BuildKind::Installed {
-            let install_dir = host.parent().filter(|path| path.is_absolute()).ok_or("Cannot locate installed Arc Power directory")?;
-            command = Command::new(&receipt.path);
-            command.arg("--update")
-                .arg("--update-parent-pid").arg(std::process::id().to_string())
-                .arg("--update-install-dir").arg(install_dir);
+            let install_dir = registered_install_location()?;
+            let (runner, directory) = stage_update_runner(&host)?;
+            runner_directory = Some(directory);
+            command = Command::new(&runner);
+            command.arg("--apply-update").arg(std::process::id().to_string())
+                .arg(&receipt.path).arg(&install_dir);
             command.current_dir(std::env::temp_dir());
         } else if kind == BuildKind::Portable {
             let target = std::env::var_os("PORTABLE_EXECUTABLE_FILE").map(PathBuf::from)
@@ -439,7 +523,10 @@ fn install(app: &AppHandle, token: &str, kind: BuildKind) -> Result<Value, Strin
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x00000008 | 0x00000200); // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
         }
-        command.spawn().map_err(|error| format!("Could not start native update handoff: {error}"))?;
+        if let Err(error) = command.spawn() {
+            if let Some(directory) = runner_directory { let _ = fs::remove_dir_all(directory); }
+            return Err(format!("Could not start native update handoff: {error}"));
+        }
         state().lock().map_err(|_| "Native updater state lock was poisoned")?
             .receipts.remove(token);
         broker.allow_exit.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -476,3 +563,57 @@ pub fn handle(app: &AppHandle, target: &str, channel: &str, args_value: &Value, 
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    fn install_fixture(tag: &str, with_executable: bool) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("ArcPower-Update-{tag}-{}", rand::random::<u128>()));
+        fs::create_dir_all(&root).unwrap();
+        if with_executable {
+            fs::write(root.join("Arc Power.exe"), b"fixture").unwrap();
+        }
+        root
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registered_install_location_prefers_hklm_and_falls_back_to_hkcu() {
+        let hklm = install_fixture("Hklm", true);
+        let hkcu = install_fixture("Hkcu", true);
+        let hkcu_value = hkcu.to_string_lossy().into_owned();
+        assert_eq!(select_registered_install_location(
+            Some(hklm.to_string_lossy().into_owned()), Some(hkcu_value.clone())).unwrap(), hklm);
+        assert_eq!(select_registered_install_location(None, Some(hkcu_value.clone())).unwrap(), hkcu);
+        // An empty HKLM value is a missing registration, not an empty path.
+        assert_eq!(select_registered_install_location(Some("   ".into()), Some(hkcu_value)).unwrap(), hkcu);
+        let _ = fs::remove_dir_all(hklm);
+        let _ = fs::remove_dir_all(hkcu);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_registration_fails_before_any_update_handoff() {
+        let error = select_registered_install_location(None, None).unwrap_err();
+        assert!(error.contains("HKLM") && error.contains("HKCU"), "{error}");
+        assert!(error.contains("Reinstall Arc Power"), "{error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_or_incomplete_registration_is_rejected() {
+        let no_executable = install_fixture("NoExe", false);
+        let error = select_registered_install_location(
+            Some(no_executable.to_string_lossy().into_owned()), None).unwrap_err();
+        assert!(error.contains("does not contain Arc Power.exe"), "{error}");
+
+        let missing = std::env::temp_dir().join(format!("ArcPower-Update-Missing-{}", rand::random::<u128>()));
+        let error = select_registered_install_location(
+            Some(missing.to_string_lossy().into_owned()), None).unwrap_err();
+        assert!(error.contains("not an existing folder"), "{error}");
+
+        let _ = fs::remove_dir_all(no_executable);
+    }
+}

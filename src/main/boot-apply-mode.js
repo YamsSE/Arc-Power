@@ -20,6 +20,7 @@
 
 import { trayBalloonForOutcome } from './tray.js';
 import { activeProfileEntries } from './store/profile-store.js';
+import { autoOcJournalPending } from './auto-oc-journal.js';
 
 /** The failure balloon's visibility dwell before the process exits. */
 export const BOOT_APPLY_DWELL_MS = 10000;
@@ -33,13 +34,17 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  *   setupTray: () => Promise<{ displayBalloon: (o: { title: string, content: string }) => void }>,
  *   log?: (s: string) => void,
  *   dwellMs?: number,
+ *   journalPending?: (dir: string) => boolean,
  * }} ctx
  * @returns {Promise<{
- *   action: 'silent-exit' | 'applied' | 'failed',
+ *   action: 'silent-exit' | 'blocked' | 'applied' | 'failed',
  *   reason?: string,
  * }>}
  */
-export async function runBootApplyMode({ store, apply, setupTray, log = () => {}, dwellMs = BOOT_APPLY_DWELL_MS }) {
+export async function runBootApplyMode({
+  store, apply, setupTray, log = () => {}, dwellMs = BOOT_APPLY_DWELL_MS,
+  journalPending = autoOcJournalPending,
+}) {
   let settings;
   try {
     settings = await store.loadSettings();
@@ -57,6 +62,14 @@ export async function runBootApplyMode({ store, apply, setupTray, log = () => {}
     return { action: 'silent-exit' };
   }
 
+  // M1: an Auto-OC sweep journal must block EVERY boot apply path. Fail
+  // closed (unreadable counts as pending) and never delete the journal - the
+  // native recovery owns it, and the app startup surfaces the blocked state.
+  if (journalPending(store.dir)) {
+    log('Auto-OC journal is pending - refusing the boot profile apply (open Arc Power to finish the restore)');
+    return { action: 'blocked', reason: 'auto-oc-journal-pending' };
+  }
+
   const results = [];
   for (const entry of entries) {
     let out;
@@ -67,7 +80,8 @@ export async function runBootApplyMode({ store, apply, setupTray, log = () => {}
     }
     results.push({ entry, out });
   }
-  const failed = results.find((result) => result.out.applied !== true);
+  const failed = results.find((result) => result.out.applied !== true && result.out.stateMayHaveChanged === true)
+    ?? results.find((result) => result.out.applied !== true);
   if (!failed) {
     log(`applied ${results.length} active profile${results.length === 1 ? '' : 's'} - exiting`);
     return { action: 'applied' };

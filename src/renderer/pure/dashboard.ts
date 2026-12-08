@@ -1,7 +1,7 @@
 // M30: dashboard static data must follow the selected inventory record.
 
-import type { DeviceInfo } from '../types.ts';
-import { deviceHardwareKey } from './device.ts';
+import type { DeviceInfo, TelemetrySample } from '../types.ts';
+import { deviceHardwareKey, isIntegratedStyleDevice } from './device.ts';
 
 export interface DashboardController {
   name?: string | null;
@@ -11,11 +11,56 @@ export interface DashboardController {
   rebarActive?: boolean | null;
 }
 
-/** Put the adapter driving an explicitly active display first. The remaining
- * inventory keeps its existing order; stable PCI/device identity is used only
- * to break ties between multiple active display adapters. */
-export function dashboardGpuOrder<T extends Pick<DeviceInfo, 'id' | 'name' | 'pciVendorId' | 'pciDeviceId' | 'bdf'> & { displayActive?: boolean | null; deviceKey?: string }>(devices: T[]): T[] {
-  return devices
+/** The inventory fields the GPU order/selection reads. */
+type DashboardGpuDevice = Pick<DeviceInfo, 'id' | 'name' | 'pciVendorId' | 'pciDeviceId' | 'bdf'> & {
+  displayActive?: boolean | null;
+  deviceKey?: string;
+  integrated?: boolean | null;
+  mobile?: boolean | null;
+  synthetic?: boolean;
+  backendKind?: string;
+};
+
+/** TRUE when the inventory says this adapter is integrated.
+ *
+ *  `DeviceInfo.integrated` is the backend's own discriminator and is trusted
+ *  where it proves itself: any row reporting true, and a non-synthetic
+ *  (IGCL) row reporting false. OS-only rows (`synthetic`/`backendKind: 'os'`)
+ *  are classified by a name rule that only knows Intel styles, so an AMD
+ *  Radeon APU row (Raphael, VEN_1002&DEV_164E) arrives as `integrated: false`;
+ *  those rows fall back to the shared `isIntegratedStyleDevice` name rule -
+ *  the renderer mirror of the native focus check
+ *  (device_selection.rs::is_integrated_focus_device). */
+function dashboardDeviceIntegrated(device: DashboardGpuDevice): boolean {
+  if (device.integrated === true) return true;
+  if (device.synthetic !== true && device.integrated === false) return false;
+  return isIntegratedStyleDevice(device);
+}
+
+export interface DashboardGpuOrder<T> {
+  /** Display order: a display-active adapter first, then discrete before
+   *  integrated, then the backend's enumeration order. */
+  devices: T[];
+  /** How many adapters the inventory holds - the badge/count text. */
+  count: number;
+  /** The adapter the hero lane and the card numbering follow. */
+  selected: T | null;
+}
+
+/** The ONE enumeration behind the GPU count, the card/panel numbers and the
+ *  hero GPU. Put the adapter driving an explicitly active display first;
+ *  stable PCI/device identity breaks ties between multiple active display
+ *  adapters, and the remaining inventory keeps discrete before integrated in
+ *  its existing order. Selection is the display-active adapter when one is
+ *  known, else the focused `deviceId`, else the first DISCRETE adapter -
+ *  never the first enumeration row, so an iGPU cannot become the hero just
+ *  because SetupAPI listed it first. */
+export function dashboardGpuOrder<T extends DashboardGpuDevice>(
+  devices: T[],
+  deviceId?: number | null,
+  displayActiveId?: number | null,
+): DashboardGpuOrder<T> {
+  const ordered = (devices ?? [])
     .map((device, index) => ({ device, index }))
     .sort((left, right) => {
       const activeDiff = Number(right.device.displayActive === true) - Number(left.device.displayActive === true);
@@ -26,9 +71,36 @@ export function dashboardGpuOrder<T extends Pick<DeviceInfo, 'id' | 'name' | 'pc
         const keyDiff = leftKey.localeCompare(rightKey);
         if (keyDiff !== 0) return keyDiff;
       }
+      const classDiff = Number(dashboardDeviceIntegrated(left.device)) - Number(dashboardDeviceIntegrated(right.device));
+      if (classDiff !== 0) return classDiff;
       return left.index - right.index;
     })
     .map(({ device }) => device);
+  const byDisplayId = displayActiveId === null || displayActiveId === undefined
+    ? undefined
+    : ordered.find((device) => device.id === displayActiveId);
+  const byDeviceId = deviceId === null || deviceId === undefined
+    ? undefined
+    : ordered.find((device) => device.id === deviceId);
+  return {
+    devices: ordered,
+    count: ordered.length,
+    selected: byDisplayId
+      ?? ordered.find((device) => device.displayActive === true)
+      ?? byDeviceId
+      ?? ordered.find((device) => !dashboardDeviceIntegrated(device))
+      ?? ordered[0]
+      ?? null,
+  };
+}
+
+/** The Live Monitoring badge count. The inventory count normally drives it,
+ *  but the no-device fallback still DRAWS a GPU (the "Non supported GPU" card
+ *  built from `osGpu`), so an empty inventory with an OS GPU must read
+ *  "1 GPU" - never "0 GPUs" beside a GPU card. No OS GPU and no devices is
+ *  the only genuine zero. */
+export function dashboardGpuBadgeCount(order: Pick<DashboardGpuOrder<unknown>, 'count'>, hasOsGpu: boolean): number {
+  return order.count > 0 ? order.count : hasOsGpu ? 1 : 0;
 }
 
 export function dashboardDeviceStatusLabel(index: number, gpuCount: number): string {
@@ -49,4 +121,23 @@ export function selectedDashboardController(
   hasSelectedDevice: boolean,
 ): DashboardController | null {
   return (hasSelectedDevice ? selectedController : noDeviceController) ?? null;
+}
+
+/** One clock half. A GPU/Memory clock of 0 MHz or less is not a measurement
+ *  ("0 MHz Core" was the reported bug) and a non-number is not one either, so
+ *  every such half is the honest '--' - never a fabricated value. */
+function clockHalfText(value: unknown): number | '--' {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : '--';
+}
+
+/** T6: ONE Clocks-row format for every vendor and every card/row path. The
+ *  live telemetry sample is the only source - never the static inventory
+ *  graphicsClockMHz, whose synthetic OS rows hard-code 0. An absent,
+ *  non-finite or <= 0 half renders '--'; no value is fabricated. */
+export function dashboardGpuClocksText(
+  sample: Pick<TelemetrySample, 'gpuClockMhz' | 'memClockMhz'> | null | undefined,
+): string {
+  const coreText = clockHalfText(sample?.gpuClockMhz);
+  const memoryText = clockHalfText(sample?.memClockMhz);
+  return `${coreText} MHz Core / ${memoryText} MHz Memory`;
 }

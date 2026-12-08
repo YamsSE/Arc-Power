@@ -91,6 +91,12 @@ pub fn tagged(value: &WireValue) -> Value {
 /// Encodes only ordinary JSON results. Special values must remain WireValue.
 pub fn encode_json(value: &Value) -> Result<Value, String> { encode_json_at(value, 0) }
 
+/// Encode one already-composed value as a wire argument array (the `[value]`
+/// shape) without cloning the value into a temporary JSON array first.
+pub fn encode_args_with_one(value: &Value) -> Result<Value, String> {
+    Ok(json!({"t":"array","v":[encode_json_at(value, 1)?]}))
+}
+
 fn encode_json_at(value: &Value, depth: usize) -> Result<Value, String> {
     if depth > MAX_DEPTH { return Err("Wire nesting limit exceeded".into()); }
     Ok(match value {
@@ -155,6 +161,17 @@ mod tests {
         for value in ["0", "-0", "9007199254740993", "-123"] {
             assert!(matches!(decode(&json!({"t":"bigint","v":value})).unwrap(), WireValue::BigInt(_)));
         }
+    }
+    #[test]
+    fn one_value_args_encode_matches_the_array_form() {
+        let sample = json!({"t":1700000000,"tempC":61,"fanRpm":[1200,0],"deviceKey":"gpu-0","nested":{"x":null}});
+        assert_eq!(encode_args_with_one(&sample).unwrap(), encode_json(&json!([sample.clone()])).unwrap());
+        // The wire array is built without mutating or consuming its input.
+        assert_eq!(sample["deviceKey"], json!("gpu-0"));
+        let mut deep = json!({"t":"null"});
+        for _ in 0..MAX_DEPTH { deep = json!({"t":"array","v":[deep]}); }
+        // The argument wrapper adds one level, so the contract limit trips.
+        assert!(encode_args_with_one(&deep).is_err());
     }
     #[test]
     fn bounds_nesting_at_frontend_contract_limit() {

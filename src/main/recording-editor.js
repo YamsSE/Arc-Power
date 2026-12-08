@@ -110,7 +110,7 @@ export function recordingEditorTrimArguments(inputPath, outputPath, startMs, end
   const end = numberInRange(endMs, 1, RECORDING_EDITOR_TRIM_MAX_MS, true);
   if (start === null || end === null || start >= end || typeof inputPath !== 'string' || typeof outputPath !== 'string') return null;
   const args = [
-    '-hide_banner', '-loglevel', 'error', '-nostdin',
+    '-hide_banner', '-loglevel', 'error', '-nostdin', '-progress', 'pipe:1', '-nostats',
     '-ss', seconds(start), '-i', inputPath, '-t', seconds(end - start),
     ...(Array.isArray(audioStreamIndex) && audioStreamIndex.length === 2 && audioStreamIndex.every(Number.isInteger)
       ? ['-filter_complex', `[0:${audioStreamIndex[0]}][0:${audioStreamIndex[1]}]amix=inputs=2:duration=longest:normalize=0[clip_audio]`, '-map', '0:v:0', '-map', '[clip_audio]']
@@ -130,7 +130,7 @@ export function recordingEditorCopyArguments(inputPath, outputPath, startMs, end
   const end = numberInRange(endMs, 1, RECORDING_EDITOR_TRIM_MAX_MS, true);
   if (start === null || end === null || start >= end || typeof inputPath !== 'string' || typeof outputPath !== 'string') return null;
   return [
-    '-hide_banner', '-loglevel', 'error', '-nostdin',
+    '-hide_banner', '-loglevel', 'error', '-nostdin', '-progress', 'pipe:1', '-nostats',
     '-ss', seconds(start), '-i', inputPath, '-t', seconds(end - start),
     '-map', '0:v:0', '-map', '0:a?', '-c', 'copy',
     '-avoid_negative_ts', 'make_zero', '-movflags', '+faststart',
@@ -145,7 +145,7 @@ export function recordingEditorGifArguments(inputPath, outputPath, startMs, endM
   const maxWidth = numberInRange(width, 2, RECORDING_EDITOR_GIF_MAX_WIDTH, true);
   if (start === null || end === null || start >= end || end - start < RECORDING_EDITOR_GIF_MIN_MS || end - start > RECORDING_EDITOR_GIF_MAX_MS || frameRate === null || maxWidth === null || typeof inputPath !== 'string' || typeof outputPath !== 'string') return null;
   return [
-    '-hide_banner', '-loglevel', 'error', '-nostdin',
+    '-hide_banner', '-loglevel', 'error', '-nostdin', '-progress', 'pipe:1', '-nostats',
     '-ss', seconds(start), '-i', inputPath, '-t', seconds(end - start),
     '-vf', `fps=${frameRate},scale=${maxWidth}:-2:flags=lanczos`,
     '-loop', '0', '-f', 'gif', '-y', outputPath,
@@ -246,6 +246,34 @@ function publicJob(job) {
   return result;
 }
 
+/** FFmpeg progress in seconds from `-progress pipe:1` (`out_time_us`,
+ *  and the historical `out_time_ms`, both microseconds) or the human
+ *  `time=` stats line. `N/A` blocks are ignored so callers never see NaN. */
+export function ffmpegProgressSeconds(output) {
+  const text = String(output ?? '');
+  for (const key of ['out_time_us=', 'out_time_ms=']) {
+    const marker = text.lastIndexOf(key);
+    if (marker < 0) continue;
+    const value = Number.parseFloat(text.slice(marker + key.length));
+    if (Number.isFinite(value) && value >= 0) return value / 1_000_000;
+  }
+  // Match the stats field itself, not `out_time=` from machine progress.
+  const matches = [...text.matchAll(/(?:^|\s)time=(\d+):(\d+):(\d+(?:\.\d+)?)/g)];
+  const last = matches.at(-1);
+  if (!last) return null;
+  return Number(last[1]) * 3600 + Number(last[2]) * 60 + Number(last[3]);
+}
+
+/** Percentage for the clip dialog from encoded media time. Capped at 95 so
+ *  100 is only reported when the finished file is published; invalid totals
+ *  keep the initial 1 % instead of producing NaN. */
+export function recordingEditorProgressPercent(elapsedSeconds, selectedSeconds) {
+  const elapsed = Number(elapsedSeconds);
+  const selected = Number(selectedSeconds);
+  if (!Number.isFinite(elapsed) || !Number.isFinite(selected) || selected <= 0) return 1;
+  return Math.min(95, Math.max(1, Math.round((Math.max(0, elapsed) / selected) * 95)));
+}
+
 function spawnOnce(spawn, executable, args, timeoutMs, { onProgress, cancelled, onChild } = {}) {
   return new Promise((resolve) => {
     let child = null;
@@ -265,15 +293,18 @@ function spawnOnce(spawn, executable, args, timeoutMs, { onProgress, cancelled, 
     try {
       child = spawn(executable, args, { windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
       onChild?.(child);
+      const reportProgress = (text) => {
+        const seconds = ffmpegProgressSeconds(text);
+        if (seconds !== null) onProgress?.(seconds);
+      };
       const handleProgress = (chunk) => {
         stderr = `${stderr}${String(chunk)}`.slice(-8192);
-        const match = stderr.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g)?.at(-1);
-        if (match) {
-          const value = match.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/);
-          if (value) onProgress?.(Number(value[1]) * 3600 + Number(value[2]) * 60 + Number(value[3]));
-        }
+        reportProgress(stderr);
       };
-      child.stdout?.on?.('data', (chunk) => { stdout = `${stdout}${String(chunk)}`.slice(-8192); });
+      child.stdout?.on?.('data', (chunk) => {
+        stdout = `${stdout}${String(chunk)}`.slice(-8192);
+        reportProgress(stdout);
+      });
       child.stderr?.on?.('data', handleProgress);
       child.once('error', (error) => finish({ ok: false, error, stderr }));
       child.once('close', (code, signal) => finish({ ok: code === 0 && !cancelled?.(), code, signal, stderr }));
@@ -389,8 +420,8 @@ export function createRecordingEditorService({
       const progressOptions = {
         cancelled: () => job.cancelRequested,
         onProgress: (elapsedSec) => {
-          const selectedSec = Math.max(0.001, job.request.durationMs / 1000);
-          update(job, { progress: Math.min(95, Math.max(job.progress, Math.round((elapsedSec / selectedSec) * 95))) });
+          const progress = recordingEditorProgressPercent(elapsedSec, job.request.durationMs / 1000);
+          update(job, { progress: Math.max(job.progress, progress) });
         },
         onChild: (child) => { job.child = child; },
       };

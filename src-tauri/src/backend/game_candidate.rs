@@ -60,8 +60,29 @@ fn league_helper(text:&str)->bool {
     static RE:OnceLock<Regex>=OnceLock::new();
     cached_regex(&RE,r"^leagueclientux(?:render)?(?:\.exe)?$").is_match(&text.to_ascii_lowercase())
 }
+/// Installer, uninstaller, updater and redistributable binaries wrap a game's
+/// installation; they are never the game. Uninstall registry entries commonly
+/// point DisplayIcon at `unins000.exe`, and install folders ship
+/// `_CommonRedist\`, so reject both the file name and the containing path.
+fn installer_candidate(text:&str)->bool {
+    static RE:OnceLock<Regex>=OnceLock::new();
+    cached_regex(&RE,r"^(?:uninstall[a-z0-9_.-]*|uninst[a-z0-9_.-]*|unins[0-9][a-z0-9_.-]*|setup[a-z0-9_.-]*|install[a-z0-9_.-]*|[a-z0-9_.-]*installer[a-z0-9_.-]*|[a-z0-9_.-]*updater[a-z0-9_.-]*|[a-z0-9_.-]*crashreport[a-z0-9_.-]*|[a-z0-9_.-]*crashhandler[a-z0-9_.-]*|dxsetup|vcredist[a-z0-9_.-]*|[a-z0-9_.-]*redist[a-z0-9_.-]*|dotnet[a-z0-9_.-]*|directx[a-z0-9_.-]*)\.exe$").is_match(text)
+}
+fn installer_path(text:&str)->bool {
+    static RE:OnceLock<Regex>=OnceLock::new();
+    cached_regex(&RE,r"\\_*(?:redist|commonredist|installer|uninstall)\\").is_match(text)
+}
+/// True when a canonical path names an installer/updater/redistributable
+/// artifact or lives under one of their staging folders. Used by the store to
+/// flag already-persisted profiles without rewriting them.
+pub fn is_installer_like_executable(value:&Value)->bool {
+    canonical_exe_path(value).is_some_and(|p|installer_candidate(basename(&p))||installer_path(&p))
+}
 pub fn is_verified_executable_path(value:&Value)->bool {
-    canonical_exe_path(value).is_some_and(|p|!unsafe_candidate(basename(&p))&&!league_helper(basename(&p)))
+    canonical_exe_path(value).is_some_and(|p|{
+        let name=basename(&p);
+        !unsafe_candidate(name)&&!installer_candidate(name)&&!installer_path(&p)&&!league_helper(name)
+    })
 }
 fn title(text:&str)->bool {
     static RE:OnceLock<Regex>=OnceLock::new();
@@ -150,6 +171,41 @@ mod tests {
             let exists=|path:&str|fixture["files"].as_array().unwrap().iter().any(|v|v.as_str()==Some(path));
             let result=validate_safe_game_candidate_with_exists(&case["value"],&fixture["currentExe"],case["options"]["excludedPaths"].as_array().unwrap(),case["options"]["requireExists"].as_bool().unwrap(),exists);
             assert_eq!(result.map(Value::String).unwrap_or(Value::Null),case["result"],"validation case {index}");
+        }
+    }
+
+    #[test]
+    fn installer_uninstaller_updater_and_redistributables_are_never_candidates() {
+        for path in [
+            "C:/Games/Game/unins000.exe",
+            "C:/Games/Game/UNINS000.EXE",
+            "C:/Games/Game/uninstall.exe",
+            "C:/Games/Game/Uninstall_Game.exe",
+            "C:/Games/Game/uninst.exe",
+            "C:/Games/Game/setup.exe",
+            "C:/Games/Game/GameInstaller.exe",
+            "C:/Games/Game/Game_installer.exe",
+            "C:/Games/Game/GameUpdater.exe",
+            "C:/Games/Game/GAME_UPDATER.EXE",
+            "C:/Games/Game/CrashReporter.exe",
+            "C:/Games/Game/GameCrashHandler64.exe",
+            "C:/Games/Game/dxsetup.exe",
+            "C:/Games/Game/vcredist_x64.exe",
+            "C:/Games/Game/VC_redist.x64.exe",
+            "C:/Games/Game/dotnet-runtime-8.0.exe",
+            "C:/Games/Game/directx_Jun2010.exe",
+            "C:/Games/Game/_CommonRedist/vcredist_x64.exe",
+            "C:/Games/Game/redist/dotnetfx.exe",
+            "C:/Games/Game/Installer/setup.exe",
+            "C:/Games/Game/Uninstall/helper.exe",
+            "E:/SteamLibrary/steamapps/common/Need for Speed/__Installer/touchup.exe",
+        ] {
+            assert!(is_installer_like_executable(&json!(path)), "{path} is installer-like");
+            assert!(!is_verified_executable_path(&json!(path)), "{path} must be rejected");
+        }
+        for path in ["C:/Games/Game/Game.exe", "C:/Games/Game/game.EXE", "C:/Games/unins١.exe", "C:/Games/Game/Fixture Game.exe"] {
+            assert!(!is_installer_like_executable(&json!(path)), "{path} is a game path");
+            assert!(is_verified_executable_path(&json!(path)), "{path} stays verified");
         }
     }
 

@@ -43,7 +43,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 600,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "advancedOverlayEnabled": false,
       "advancedOverlayHotkeyLetter": "Alt+F9",
@@ -104,7 +104,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 600,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": false,
       "arcSleep": {
@@ -169,7 +169,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 400,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": true,
       "arcSleep": {
@@ -210,7 +210,7 @@
         "gpu1": "advanced"
       },
       "rtssOnBoot": true,
-      "overlayRenderer": "capframex"
+      "overlayRenderer": "arcpower"
     },
     null,
     {
@@ -236,7 +236,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -291,7 +291,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     [
@@ -366,7 +366,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -422,7 +422,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -521,7 +521,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 400,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": false,
       "arcSleep": {
@@ -638,7 +638,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 500.5,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": true,
       "arcSleep": {
@@ -679,7 +679,7 @@
         "gpu1": "advanced"
       },
       "rtssOnBoot": true,
-      "overlayRenderer": "capframex"
+      "overlayRenderer": "arcpower"
     },
     {
       "persisted": {
@@ -722,7 +722,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -795,7 +795,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -830,7 +830,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       },
       "cache": {
         "ocMode": "advanced",
@@ -862,7 +862,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -906,7 +906,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 500.5,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": true,
       "arcSleep": {
@@ -947,7 +947,7 @@
         "gpu1": "advanced"
       },
       "rtssOnBoot": true,
-      "overlayRenderer": "capframex"
+      "overlayRenderer": "arcpower"
     },
     {
       "persisted": {
@@ -992,7 +992,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -1065,7 +1065,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -1107,7 +1107,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 500.5,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": true,
       "arcSleep": {
@@ -1148,7 +1148,7 @@
         "gpu1": "advanced"
       },
       "rtssOnBoot": true,
-      "overlayRenderer": "capframex"
+      "overlayRenderer": "arcpower"
     },
     {
       "persisted": {
@@ -1191,7 +1191,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -1264,7 +1264,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -1297,7 +1297,7 @@
       "overlayBgOpacity": null,
       "overlayChipNames": null,
       "overlayPollMs": null,
-      "overlayTheme": null,
+      "overlayTheme": "classic",
       "overlayRecordingPill": null,
       "recordingToastsEnabled": null,
       "arcSleep": null,
@@ -1692,7 +1692,7 @@
       "overlayBgOpacity": false,
       "overlayChipNames": false,
       "overlayPollMs": false,
-      "overlayTheme": false,
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": false,
       "arcSleep": false,
@@ -2091,7 +2091,7 @@
       "overlayBgOpacity": true,
       "overlayChipNames": true,
       "overlayPollMs": true,
-      "overlayTheme": true,
+      "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
       "arcSleep": true,
@@ -2598,7 +2598,7 @@
       "overlayBgOpacity": -1,
       "overlayChipNames": -1,
       "overlayPollMs": -1,
-      "overlayTheme": -1,
+      "overlayTheme": "classic",
       "overlayRecordingPill": -1,
       "recordingToastsEnabled": -1,
       "arcSleep": -1,
@@ -3021,7 +3021,7 @@
       "overlayBgOpacity": 0,
       "overlayChipNames": 0,
       "overlayPollMs": 0,
-      "overlayTheme": 0,
+      "overlayTheme": "classic",
       "overlayRecordingPill": 0,
       "recordingToastsEnabled": 0,
       "arcSleep": 0,
@@ -3452,7 +3452,7 @@
       "overlayBgOpacity": 1,
       "overlayChipNames": 1,
       "overlayPollMs": 1,
-      "overlayTheme": 1,
+      "overlayTheme": "classic",
       "overlayRecordingPill": 1,
       "recordingToastsEnabled": 1,
       "arcSleep": 1,
@@ -3875,7 +3875,7 @@
       "overlayBgOpacity": 1.125,
       "overlayChipNames": 1.125,
       "overlayPollMs": 1.125,
-      "overlayTheme": 1.125,
+      "overlayTheme": "classic",
       "overlayRecordingPill": 1.125,
       "recordingToastsEnabled": 1.125,
       "arcSleep": 1.125,
@@ -4298,7 +4298,7 @@
       "overlayBgOpacity": 10000,
       "overlayChipNames": 10000,
       "overlayPollMs": 10000,
-      "overlayTheme": 10000,
+      "overlayTheme": "classic",
       "overlayRecordingPill": 10000,
       "recordingToastsEnabled": 10000,
       "arcSleep": 10000,
@@ -4729,7 +4729,7 @@
       "overlayBgOpacity": "",
       "overlayChipNames": "",
       "overlayPollMs": "",
-      "overlayTheme": "",
+      "overlayTheme": "classic",
       "overlayRecordingPill": "",
       "recordingToastsEnabled": "",
       "arcSleep": "",
@@ -5132,7 +5132,7 @@
       "overlayBgOpacity": "None",
       "overlayChipNames": "None",
       "overlayPollMs": "None",
-      "overlayTheme": "None",
+      "overlayTheme": "classic",
       "overlayRecordingPill": "None",
       "recordingToastsEnabled": "None",
       "arcSleep": "None",
@@ -5559,7 +5559,7 @@
       "overlayBgOpacity": "alt+f24",
       "overlayChipNames": "alt+f24",
       "overlayPollMs": "alt+f24",
-      "overlayTheme": "alt+f24",
+      "overlayTheme": "classic",
       "overlayRecordingPill": "alt+f24",
       "recordingToastsEnabled": "alt+f24",
       "arcSleep": "alt+f24",
@@ -5978,7 +5978,7 @@
       "overlayBgOpacity": "Alt+F24",
       "overlayChipNames": "Alt+F24",
       "overlayPollMs": "Alt+F24",
-      "overlayTheme": "Alt+F24",
+      "overlayTheme": "classic",
       "overlayRecordingPill": "Alt+F24",
       "recordingToastsEnabled": "Alt+F24",
       "arcSleep": "Alt+F24",
@@ -6413,7 +6413,7 @@
       "overlayBgOpacity": [],
       "overlayChipNames": [],
       "overlayPollMs": [],
-      "overlayTheme": [],
+      "overlayTheme": "classic",
       "overlayRecordingPill": [],
       "recordingToastsEnabled": [],
       "arcSleep": [],
@@ -6702,9 +6702,7 @@
       "overlayPollMs": [
         1
       ],
-      "overlayTheme": [
-        1
-      ],
+      "overlayTheme": "classic",
       "overlayRecordingPill": [
         1
       ],
@@ -6973,7 +6971,7 @@
       "overlayBgOpacity": {},
       "overlayChipNames": {},
       "overlayPollMs": {},
-      "overlayTheme": {},
+      "overlayTheme": "classic",
       "overlayRecordingPill": {},
       "recordingToastsEnabled": {},
       "arcSleep": {},
@@ -7430,9 +7428,7 @@
       "overlayPollMs": [
         "fps"
       ],
-      "overlayTheme": [
-        "fps"
-      ],
+      "overlayTheme": "classic",
       "overlayRecordingPill": [
         "fps"
       ],
@@ -7791,7 +7787,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -7864,7 +7860,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -7931,7 +7927,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepJournal": {
           "state": "latest",
           "nested": {
@@ -7996,7 +7992,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -8049,7 +8045,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": false,
           "value": 60
@@ -8122,7 +8118,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -8183,7 +8179,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 66
@@ -8256,7 +8252,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -8317,7 +8313,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -8378,7 +8374,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -8431,7 +8427,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -8494,7 +8490,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -8549,7 +8545,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -8622,7 +8618,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -8672,7 +8668,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -8741,7 +8737,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -8792,7 +8788,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -8863,7 +8859,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -8914,7 +8910,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -8985,7 +8981,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -9032,7 +9028,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -9093,7 +9089,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -9180,7 +9176,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -9243,7 +9239,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -9320,7 +9316,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -9393,7 +9389,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -9442,7 +9438,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 500.5,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": true,
       "arcSleep": {
@@ -9467,7 +9463,7 @@
         "gpu1": "advanced"
       },
       "rtssOnBoot": true,
-      "overlayRenderer": "capframex"
+      "overlayRenderer": "arcpower"
     },
     {
       "arcSleep": {
@@ -9498,7 +9494,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -9541,7 +9537,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -9568,7 +9564,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -9612,7 +9608,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -9642,7 +9638,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepPendingBaseDisable": true,
         "arcSleepPendingBaseDisableExpected": {
           "limit": 99,
@@ -9677,7 +9673,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -9704,7 +9700,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepPendingBaseDisable": true,
         "arcSleepPendingBaseDisableExpected": {
           "limit": 99,
@@ -9740,7 +9736,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -9774,7 +9770,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -9829,7 +9825,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -9856,7 +9852,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -9912,7 +9908,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -9946,7 +9942,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -9991,7 +9987,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -10018,7 +10014,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -10064,7 +10060,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -10109,7 +10105,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 400,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": true,
       "arcSleep": {
@@ -10318,7 +10314,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -10374,7 +10370,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {
@@ -10402,7 +10398,7 @@
         },
         "rtssOnBoot": true,
         "recordingToastsEnabled": true,
-        "overlayRenderer": "capframex",
+        "overlayRenderer": "arcpower",
         "arcSleepFrameLimitBase": {
           "enabled": true,
           "value": 70
@@ -10459,7 +10455,7 @@
           "fps"
         ],
         "rtssOnBoot": true,
-        "overlayRenderer": "capframex"
+        "overlayRenderer": "arcpower"
       }
     },
     {

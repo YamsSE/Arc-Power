@@ -1170,9 +1170,9 @@ export function createSysmanHelperProxy({
       if (Number.isInteger(deviceId) && deviceId >= 0) payload.deviceId = deviceId;
       if (physicalTarget && typeof physicalTarget === 'object' && !Array.isArray(physicalTarget)) payload.physicalTarget = physicalTarget;
       const { out, reason } = await enqueue({ op: 'set-voltage', payload });
-      if (!out) return { ok: false, errorCode: 'helper-failed', message: reason ?? 'the sysman helper produced no voltage result' };
+      if (!out) return { ok: false, errorCode: 'helper-failed', stateMayHaveChanged: true, message: `${reason ?? 'the sysman helper produced no voltage result'}. Driver state may have changed; refresh before another apply.` };
       const result = { ok: out.ok === true };
-      for (const key of ['targetV', 'offsetV', 'frequencyTargetMhz', 'errorCode', 'message']) {
+      for (const key of ['targetV', 'offsetV', 'frequencyTargetMhz', 'errorCode', 'message', 'stateMayHaveChanged']) {
         if (out[key] !== undefined) result[key] = out[key];
       }
       return result;

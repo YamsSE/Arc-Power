@@ -79,16 +79,33 @@ pub fn apply_extended_temp(
             "ok": true, "readBackEqual": true, "readBackValue": read_back,
         }),
         // The bundled Alchemist getter is not authoritative for the extended
-        // Celsius range: a successful write can read back 90/0/unavailable.
-        Ok(read_back) => json!({
-            "ok": true, "readBackEqual": true, "readBackUnavailable": true,
-            "readBackValue": target, "readBackSource": "accepted-write", "readBackSentinel": read_back,
-            "message": "extended temperature limit accepted; bundled driver read-back exposed a sentinel; showing the accepted setpoint",
-        }),
-        Err(_) => json!({
-            "ok": true, "readBackEqual": true, "readBackUnavailable": true,
-            "readBackValue": target, "readBackSource": "accepted-write",
-            "message": "extended temperature limit accepted; bundled driver read-back exposed a sentinel; showing the accepted setpoint",
+        // Celsius range: a successful write can read back its stock 90 C (or 0)
+        // sentinel. That is not a verified apply. Report the sentinel and mark
+        // the write unverified; never claim ok:true and never echo the
+        // requested setpoint as if the driver had returned it.
+        Ok(read_back) => {
+            let mut result = json!({
+                "ok": false, "errorCode": "readback-unverified", "readBackEqual": false,
+                "readBackUnavailable": true, "verification": "unverified",
+                "readBackSource": "driver-sentinel", "readBackSentinel": read_back,
+                "stateMayHaveChanged": true,
+                "message": format!(
+                    "extended temperature limit {} °C was accepted by the setter, but the bundled driver read-back reports {read_back} °C (its stock sentinel), so the limit could not be verified. It may or may not be applied; refresh after the driver settles.",
+                    target),
+            });
+            // A zero/negative sentinel is "unavailable", not a current limit.
+            if read_back.is_finite() && read_back > 0.0 {
+                result["readBackValue"] = json!(read_back);
+            }
+            result
+        }
+        Err(result) => json!({
+            "ok": false, "errorCode": "readback-unverified", "readBackEqual": false,
+            "readBackUnavailable": true, "verification": "unverified",
+            "readBackSource": "driver-read-failed", "stateMayHaveChanged": true,
+            "message": format!(
+                "extended temperature limit {} °C was accepted by the setter, but the driver read-back failed (0x{result:08x}), so the limit could not be verified. It may or may not be applied; refresh after the driver settles.",
+                target),
         }),
     }
 }
@@ -252,18 +269,51 @@ mod tests {
     }
 
     #[test]
-    fn extended_temp_treats_sentinel_readback_as_accepted() {
+    fn extended_temp_verifies_an_authoritative_read_back() {
         let mut mock = Mock::default();
         assert_eq!(apply_extended_temp(&mut mock, 0, 115.0, 0)["ok"], true);
         assert_eq!(mock.temp, 115.0);
-        let mut sentinel = Mock { temp_read_value: Some(90.0), ..Mock::default() };
-        let result = apply_extended_temp(&mut sentinel, 0, 110.0, 0);
-        assert_eq!(result["ok"], true);
-        assert_eq!(result["readBackUnavailable"], true);
-        assert_eq!(result["readBackValue"], 110.0);
-        let mut mismatch = Mock { temp_read_value: Some(90.0), temp_read: Some(0x4000_0006), ..Mock::default() };
-        assert_eq!(apply_extended_temp(&mut mismatch, 0, 100.0, 0)["readBackSource"], "accepted-write");
         let mut refused = Mock { temp_set: 0x4000_000b, ..Mock::default() };
         assert_eq!(apply_extended_temp(&mut refused, 0, 110.0, 0)["errorCode"], "out-of-range");
+    }
+
+    #[test]
+    fn extended_temp_sentinel_readback_is_unverified_not_accepted() {
+        // The bundled Alchemist getter reports the stock 90 C sentinel after an
+        // accepted extended write. That is not a verified apply: never report
+        // ok:true and never echo the requested degree value back as a read-back.
+        let mut sentinel = Mock { temp_read_value: Some(90.0), ..Mock::default() };
+        let result = apply_extended_temp(&mut sentinel, 0, 110.0, 0);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["errorCode"], "readback-unverified");
+        assert_eq!(result["readBackEqual"], false);
+        assert_eq!(result["readBackUnavailable"], true);
+        assert_eq!(result["verification"], "unverified");
+        assert_eq!(result["readBackSentinel"], 90.0);
+        assert_eq!(result["readBackValue"], 90.0);
+        assert_eq!(result["readBackSource"], "driver-sentinel");
+        assert_eq!(result["stateMayHaveChanged"], true);
+        assert!(result["message"].as_str().is_some_and(|message| message.contains("could not be verified")));
+    }
+
+    #[test]
+    fn extended_temp_zero_sentinel_does_not_surface_a_read_back_value() {
+        let mut zero = Mock { temp_read_value: Some(0.0), ..Mock::default() };
+        let result = apply_extended_temp(&mut zero, 0, 110.0, 0);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["readBackSentinel"], 0.0);
+        assert!(result.get("readBackValue").is_none(), "a zero sentinel must not become the current limit");
+    }
+
+    #[test]
+    fn extended_temp_failed_getter_is_unverified() {
+        let mut failure = Mock { temp_read: Some(0x4000_0006), ..Mock::default() };
+        let result = apply_extended_temp(&mut failure, 0, 100.0, 0);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["errorCode"], "readback-unverified");
+        assert_eq!(result["verification"], "unverified");
+        assert_eq!(result["readBackUnavailable"], true);
+        assert!(result.get("readBackValue").is_none());
+        assert!(result["message"].as_str().is_some_and(|message| message.contains("0x40000006")));
     }
 }

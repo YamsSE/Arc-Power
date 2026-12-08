@@ -219,20 +219,26 @@ const INITIAL: AppState = {
 
 export class Store {
   private data: AppState = { ...INITIAL };
-  private cbs = new Set<() => void>();
+  private cbs = new Set<(changed: ReadonlySet<keyof AppState>) => void>();
 
   get(): AppState {
     return this.data;
   }
 
   set(patch: Partial<AppState>): void {
+    // Report which slots actually changed so shell chrome (the GPU header)
+    // can skip a rebuild on high-frequency telemetry-only updates.
+    const changed = new Set<keyof AppState>();
+    for (const key of Object.keys(patch) as (keyof AppState)[]) {
+      if (!Object.is(this.data[key], patch[key])) changed.add(key);
+    }
     this.data = { ...this.data, ...patch };
     for (const cb of this.cbs) {
-      try { cb(); } catch { /* subscriber errors must not break the loop */ }
+      try { cb(changed); } catch { /* subscriber errors must not break the loop */ }
     }
   }
 
-  subscribe(cb: () => void): () => void {
+  subscribe(cb: (changed: ReadonlySet<keyof AppState>) => void): () => void {
     this.cbs.add(cb);
     return () => { this.cbs.delete(cb); };
   }

@@ -1,0 +1,466 @@
+## Migration status
+- Rust owns persistence (profiles, settings, layouts, stability, game/recording,
+  fan-resume, window-state) plus native build/driver info, open-external, native
+  file/folder dialogs, recording folder/storage/process inventory, clipboard
+  CF_HDROP, capture targets, DPAPI OBS credentials, monitoring log append,
+  read-only profile/catalog/stability/layout channels, read-only GPU device
+  enumeration (`list-devices`) merges IGCL rows with read-only Windows
+  display-class OS rows, GPU capabilities/state
+  (`get-capabilities`, `get-current-settings`) including listed/advanced
+  device-limits finalization, `power-limits:read`, `voltage-offset:read`,
+  `vendor-info:get`, the reversible fan probe and Electron's success-only probe
+  cache. All are parity-verified against Electron on a B580.
+  `oc-mode-get` / `oc-mode-set` persist the scalar and per-GPU mode map natively.
+  Read-only `waiver-get` uses the same eligibility, and advanced-mode acceptance
+  reads/writes through the native settings store.
+- Native profile documents (`profile_write.rs` / `profile_transfer.rs`) own
+  `profiles-save`, `profiles-delete`, `profiles-export` and `profiles-import`:
+  15-control settings sanitizer, profile/id/name identity, createdAt
+  preservation, transfer envelope/plan, and compensating three-sidecar import.
+  `profiles-settings-save` is native for Phase 2 (`settings_patch.rs`): all 35
+  keys are native; only unknown keys and values the tagged codec cannot reduce
+  to plain JSON still delegate. Successful non-mock native saves push
+  a whole `settings-cache` snapshot to the compatibility service, updating
+  `NativeProfileStore._settingsCache`; `next` uses patch-aware `=== true`
+  coercion for the four promoted flags, while an absent key keeps its stored
+  value. `startMinimized` has no save-time effect; its consumer reads settings
+  fresh at boot. Fake/fixture tested only (891 tests reported green; regenerated
+  253-case differential against the real Electron handler); the live Run-key /
+  logon-task write and close-to-tray behavior remain desktop gates. A dropped
+  push can leave the cache one save stale until `loadSettings()`, and native
+  saves skip the renderer broadcast of pill/toast preferences to the
+  advanced-overlay window.
+- Native driver management (`driver_monitor.rs`, `intel_driver_catalog.rs`,
+  `intel_driver_download.rs`) owns all twelve driver channels plus
+  `intel-driver-download:progress`: driver observations, Intel catalog/release
+  metadata, validated page-open, verified streaming download/cancel/delete,
+  maintenance quiesce, and detached install handoff with whole-app exit.
+  Downloads/installs are fixture/seam tested; live Intel download and installer
+  execution remain gated. No `runas` is used. Mock runs stay on Electron.
+- Native telemetry owns renderer sampling in the Tauri host: the LHM bridge
+  and mapper (`lhm_bridge.rs`), IGCL power telemetry, main and overlay lanes,
+  and `telemetry-start` / `telemetry-stop` / `telemetry-latest` /
+  `overlay-telemetry-start`. Samples are emitted directly to WebView windows and
+  feed the native RTSS OSD publisher; Electron is not the RTSS consumer in
+  normal Tauri runs. VRAM temperature is resolved as IGCL
+  `vramCurrentTemperature` first, then the LHM memory-junction sensor for the
+  matched adapter, and only then null. The resolved sample carries
+  `vramTempSource: "igcl" | "lhm" | null`, and the source is sticky per lane;
+  a null/unsupported item is logged with the structure size/version and raw
+  value instead of disappearing. `gpu_telemetry` shipped in the 1.4.0 package
+  as an orphaned module with no callers, so the native lane never issued the
+  IGCL query and VRAM temperature stayed absent there; the fixes wire it in.
+  Windows D3DKMT node utilization and the PDH GPU Engine fallback are native. Native NVML/ADL sampling covers the
+  no-device/fallback lane and `vendor-info:get` covers OS rows; native
+  OS-only GPU inventory is merged from SetupAPI/registry.
+  NVML/ADL select the provider instance by the target BDF, so secondary
+  non-Intel overlay lanes resolve OS-only ids too.
+- Native non-Intel telemetry (`vendor_telemetry.rs`, `adapter_luid.rs`,
+  `gpu_memory.rs`, `cpu_frequency.rs`, `cpu_power_info.rs`) is
+  **unit-proven and hardware-unverified**. The Intel dev host has no AMD or
+  NVIDIA driver: the OD5 ABI, the DXGI `(VendorId, DeviceId, SubSysId)` LUID
+  match, the D3DKMT resident-VRAM sum and the CPU source chain are pinned by
+  unit tests and fixtures, not a live non-Intel GPU. Verified live on the B580:
+  D3DKMT node utilization, PDH GPU Engine, D3DKMT segment bytes and the CPU
+  lane. Unverified live: ADL clocks/temperature/fan, NVML reads, AMD `powerW`
+  (LHM-sourced) and NVML `memory.used` comparability with WDDM dedicated
+  usage. See `docs/non-intel-gpu-telemetry.md` and its manual verification.
+- Native sysinfo derives ReBAR from the OS-assigned BAR (`native_sysinfo.rs`,
+  ConfigMgr `ALLOC_LOG_CONF`, unelevated), with WMI and the D3D12 full-VRAM
+  probe as additional evidence and IGCL `resizable_bar_enabled` as
+  corroboration only. The three-state truth table is: an assigned BAR of at
+  least 2 GiB is `on`; a successful ConfigMgr small range is `off`; a plausible
+  (at least 256 MiB) WMI range is `off` only with explicit
+  supported-but-disabled driver evidence; WMI below 256 MiB is no observation;
+  unreadable or conflicting stays `unknown` (never `off`). Rows carry
+  `rebarActive`, `rebarSource` (`configmgr`/`wmi`/`d3d12`/`igcl`/null),
+  `rebarBarBytes` and the raw driver answer, and each adapter appends one line
+  to `%APPDATA%\\ArcPower\\rebar-diagnostic.log` under one session header
+  (256 KiB rotation). The Electron `sysinfo.js` differential mirrors the same
+  precedence. Live evidence is the owner's B580 (ConfigMgr 16 GiB versus WMI
+  20 MiB); A-series and OEM-driver behaviour is unverified.
+- The native host owns the tray (show/hide, quit, apply-profile relay, rebuild,
+  recording badge), suspend/resume notifications, the
+  overlay/advanced-overlay/postprocess global shortcuts, and the recording
+  toggle/save/screenshot hotkeys. Fan-resume restore also runs natively after
+  suspend/resume. The apply-profile action is relayed to Electron; installation
+  and removal are owned by the standard NSIS setup (`build/setup.nsi`), and the
+  installed updater remains host-side. The setup is per machine
+  (`$PROGRAMFILES64\Arc Power`, HKLM registration, its own `uninstall.exe`,
+  Start Menu shortcut, opt-in Desktop shortcut) and keeps user data unless the
+  explicit cleanup is chosen; the updater exits, stages a supervisor and runs
+  `Arc-Power_Installer.exe /S /D=<install dir>` with `/D=` last. The Rust
+  `--install`/`--uninstall` executor, WebView setup window and uninstall-worker
+  scaffold are removed; `build/setup.nsi` compiles in packaging but has never
+  been executed, and the uninstaller still needs an elevated VM pass.
+- Native device selection (`device_selection.rs`) owns
+  `device-selection-request`, `device-selection-generation-get`,
+  `device-selection-push`, `device-preferred-get` and `device-set` in normal
+  Tauri runs, including role-targeted request/updated events, generation
+  ownership, lossless wire relay and QueryDisplayConfig active-display proof.
+- Native Advanced Overlay (`advanced_overlay.rs`) owns
+  `advanced-overlay:get-state/toggle/close` and the panel settings event,
+  including native window creation/lifecycle, DIP geometry, hotkey-registration
+  truth, broker-forward routing and post-settings-save refresh. The panel's
+  tuning/graphics/recording/OBS channels remain Electron-owned.
+- Native screen post-processing (`postprocess_sharpening.rs`) owns the
+  Sharpening/ASR channels, settings file, foreground identity, helper process
+  lifecycle/protocol, status/global events and the native `postprocess-scale`
+  shortcut in normal Tauri runs. Live helper capture remains a desktop gate.
+- Native Graphics (`graphics.rs`, `shared_memory_override.rs`) owns
+  `graphics:get`/`graphics:apply` and the `graphics:state-updated` push (main +
+  advanced-overlay) for elevated, non-mock Tauri runs: IGCL 3D features 1/2/7/9/
+  15-18, the fixed HKLM DxgKrnl shared-memory override, and an RTSS-first global
+  FPS limit with driver fallback, read-back verification and cleanup-pending
+  handling. A narrowed Arc Sleep gate delegates before any read/write only for a
+  journal record this build cannot parse (a foreign owner); Arc Sleep journals,
+  pending base changes and enabled Base Caps are handled natively, and Base Cap
+  writes go through the controller transaction. Sharpening is
+  in-process feature 7 (no child helper), so driver faults are no longer
+  isolated. Fake-seam tested; the live Graphics-tab pass and a real RTSS
+  limiter apply/restore remain desktop gates.
+- Native Display (`display.rs`, `display_apply.rs`, `display_wire_format_apply.rs`,
+  `display_scaling_apply.rs`, `display_scaling_state.rs`,
+  `display_retro_scaling_apply.rs`, `display_color_state.rs`,
+  `display_color_apply.rs`, `display_color_capabilities.rs`,
+  `display_color_projection.rs`, `display_global_vrr_apply.rs`,
+  `display_global_vrr_registry.rs`, `display_arc_sync_apply.rs`, `display_lock.rs`,
+  `display_igcl_dll.rs`, `windows_display_modes.rs`) owns `display:get`
+  for complete preflight-accepted candidates and the composed `display:apply`
+  order for elevated, non-mock Tauri runs: quantization, wire format,
+  `scalingMode` (identity/centered/stretched/aspect-ratio-centered-max, method
+  mirror and coupled Retro exit), standalone Retro Scaling, display colour plus
+  the `replaceExistingColorSettings` flag, Custom scaling, boolean
+  `variableRefreshRate` and `globalVrrMode`, under one `DisplayLockGuard` with
+  staged and final reads. `display:get` reconciliation is tri-state: a pre-write
+  decline writes nothing and delegates to the broker, a commit-loop failure
+  fails closed. All of this is fake-IGCL/seam tested and **no Display
+  transaction is live-verified**; Custom and display colour are the least proven.
+  Still broker-owned: entering Retro Scaling (the UI's two-control
+  `scalingMode:'identity'` + `scalingMethod.enabled:true` pair is declined by the
+  Scaling Mode shape gate, which accepts `scalingMethod` only as a disable
+  companion, so the plan never reaches the standalone Retro step), mock and
+  unelevated runs, dynamic preflight declines, and shape-gate declines
+  (pair without `scalingMode:'custom'`, custom mode without its pair,
+  `hardwareModeSet:false`, flag-only colour, unknown keys). A standalone
+  `scalingMethod` request is one control and IS native, enabling or disabling -
+  only the entry pair declines. A standalone *enabling* `scalingMethod` combined
+  with another control is a different refusal, made by the plan's
+  `enabled && !single_control` check at the standalone Retro step; the UI does
+  not produce that shape. Deliberate divergence: a Custom rollback requires a
+  present witness equalling the tuple this transaction wrote plus a matching
+  fresh GET, so a foreign or unwitnessed read-back is never rolled back where
+  Electron would roll back; the accepted residual is an external writer landing
+  on the exact neutral tuple (ABA). External writers (Windows, IGS, driver apps)
+  are still not excluded atomically.
+- Native Arc Sleep (`arc_sleep_system.rs` over the controller/policy/limiter
+  modules) owns the policy loop in elevated, non-mock Tauri runs: monotonic
+  clock, `GetLastInputInfo` idle time, the telemetry lane's `gpuUtilPct`, native
+  RTSS foreground FPS/process rows, RTSS via the single `RtssProfileController`,
+  and the IGCL feature-2 fallback. The controller is constructed once, ticks
+  from the host event loop, stops on suspend/shutdown and restarts on resume.
+  `arc-sleep-state-get` and `arc-sleep-base-cap-get` are native in an elevated
+  non-mock run. Electron starts its controller whenever the native host does not
+  own Arc Sleep (standalone, mock, or an unelevated Tauri run), so exactly one
+  controller always exists; the native `limiter-unavailable` snapshot is only a
+  defensive fallback. A native-owner run hands Electron a read-only controller
+  handle (`getSnapshot` only, no transaction seam) so a settings save, a
+  `game-settings-save` or a delegated graphics apply cannot write the shared
+  limiter/journal, and the controller adopts a saved `arcSleep` policy on its
+  next cadence from the store's cached snapshot. A live limiter apply/restore
+  remains an approval gate.
+- Native Stability runs (`stability_runtime.rs`, `stability_workload.rs`,
+  `stability_whea.rs`) own `stability-run-start/status/cancel` and the
+  main-only `stability:status` event: native D3D11 workload, WHEA polling,
+  telemetry/RTSS sampling, durable-key revalidation, reports and cleanup.
+  `stability-run-status` is total for a run id: the active run answers with its
+  live status, the run that just finished stays answerable by its id with the
+  terminal status (state `completed`/`aborted` plus outcome/reason) after it
+  leaves the active slot, and an untracked id answers an explicit
+  `state: "unknown"`, `known: false` record instead of null. Only "no run id
+  and no active run" is null. The Electron lifecycle service carries the same
+  contract for the mock/unelevated path.
+  Live GPU stress remains an explicit approval gate; reports list/latest were
+  already native.
+- Native tweak apply (`registry_catalog.rs`, `registry_apply_helper.rs`) owns
+  `registry-catalog` and `registry-apply` in every non-mock Tauri run. The
+  catalog response carries an `apply` capability block (available / elevated /
+  reason) that the Tweaks page uses to disable actions a host cannot perform;
+  an unelevated host keeps them enabled because the fixed helper elevates with
+  one UAC prompt (`main.rs` routes every non-mock apply there, never to the
+  compatibility path). The helper snapshots the prior values into
+  `HKLM\SOFTWARE\ArcPower\Tweaks\<entry>` before writing; a failing step's
+  result now carries its label, target and raw Win32 error, and a revert with
+  nothing recorded is a read-only no-op that says so. `diagnostics-text`
+  reports the elevation and the last apply with its resolved steps. The
+  snapshot store handle opens with `KEY_QUERY_VALUE` - without it the capture
+  path could not read its own marker and every TDR Enable failed at step 1
+  with "Access is denied. (os error 5)". Fake/fixture tested; a live
+  Enable+Revert remains the desktop gate (tests never write HKLM).
+- Native fan-resume owns `fan-resume:get`/`fan-resume:set`, saved physical-GPU
+  proof matching, and the read-back-verified fan restore after sleep. Records
+  stay in the native `FanResume.json` store; Electron is the mock/unelevated
+  fallback.
+- Native RTSS OSD owns the `RTSSSharedMemoryV2` slot, Classic text/color/
+  position tags, the foreground FPS/frametime/API slot text, the embedded
+  frametime graph, and the RTSS percentile rows for the RTSS renderer, plus the
+  `overlay:get-state`/`overlay:toggle` channels. The same RTSS reader backs
+  `fps-poll` for every role whose channel allow-list authorizes it (`main` and
+  `overlay`), which is what makes the Arc Power Overlay's FPS rows live. The
+  earlier native branch served only `main`, so the software HUD's request fell
+  through to the unavailable compatibility service and the row went dead; that
+  defect is fixed. Electron's RTSS publisher runs with `sharedMemory:false` in
+  normal Tauri runs.
+- Native RTSS startup (`rtss_startup.rs`) owns the independent `ArcPowerRTSS`
+  HKCU Run value and the persisted `rtssOnBoot` intent. Native RTSS profile/
+  frame-limit control (`rtss_profile.rs`) loads `RTSSHooks64.dll` and owns the
+  Vector2D OSD profile setup, global/per-game limits, ownership snapshots,
+  restore tokens, conditional expected-state checks, shared limiter flags and
+  read-back-verified rollback. Electron's `rtssFrameLimiter` uses
+  `rtss-native-profile.js` in normal Tauri runs; the helper child stays the
+  non-Tauri fallback. Externally edited profiles fail closed.
+- Native game discovery (`game_scan.rs`) owns `games-scan`: bounded uninstall
+  registry, Start Menu shortcut and running-process enumeration, the shared
+  candidate gate, shell icon extraction and local poster/Steam-cache banners.
+  The scan syncs the native game catalog authoritatively and is read-only.
+  Installer/uninstaller/updater/redistributable binaries are rejected by the
+  shared gate in both hosts: `unins*`, `uninstall*`, `uninst*`, `setup*`,
+  `install*`, `*installer*`, `*updater*`, `*crashreport*`, `*crashhandler*`,
+  `dxsetup`, `vcredist*`, `*redist*`, `dotnet*`, `directx*`, plus any path
+  under `\redist\`, `\_commonredist\`, `\installer\` or `\uninstall\`.
+  Candidate ranking (both hosts) is: non-`DisplayIcon` source, catalog
+  display-name match, shallowest path below the registry install root, no
+  `bin64\`/`support\`/`tools\` style folder, largest file, name resemblance,
+  then helper suffix. A `DisplayIcon` path is retained only when it is the
+  sole candidate. Stored associations whose executable is an installer are
+  kept but reported in `game-catalog-list.attention`; Game Profiles names them
+  instead of guessing, and the real executable must be added manually.
+  `game-catalog-sync`, `game-profile-save` and `game-profile-delete` are native
+  too. A live scan matched the Electron app/path output on the dev host;
+  artwork/banner visual parity is still a desktop gate.
+  `game-profile-capabilities` is native and reads the driver's 3D feature
+  details (integrated/mobile, XeFG classifier, sharpening range); the live B580
+  result matched Electron. `game-settings-save/delete` are native on the
+  `ctlGetSet3DFeature` scope/feature layer with read-back verification, native
+  RTSS ownership and compensating rollback. The write path is fake-driver
+  tested and passed an approved live low-risk PGR save/delete (`lowLatency:
+  off`) with scope/read-back verification; broader controls and rollback-under-
+  failure still need matched live coverage.
+- Native per-game session stats (`game_session_tracker.rs`,
+  `game_session_store.rs`, `game_session_hub.rs`) own `game-session-list` and
+  `game-session-latest`. The host tick enumerates running processes, matches
+  each executable against the native catalog, follows one pid/birth identity
+  for its whole process lifetime (backdated to `GetProcessTimes` creation,
+  capped at the host start) and samples RTSS FPS/telemetry only while that
+  process is foreground. It appends one summary per completed process
+  (30 days / 1000 rows; no pid on disk); `focusMs` is additive and old rows
+  without it keep their focused-duration meaning. Fake-seam tested; a live
+  foreground session remains a desktop gate.
+- Overlay layouts are version 2 per layout: `layoutVersion: 2` plus
+  `rows[]` (id, stats, align, gap, offset) in both normalizers, with the flat
+  `stats` mirror kept as the rows' union. Pre-v2 layouts migrate to the
+  historical six-line stack; the selected layout's rows ride the HUD settings
+  push and the HUD applies them as flex order/align/gap/translate, falling back
+  to the six-line stack on any malformed payload. The Arc Power Overlay panel
+  now consumes the same plan with six category blocks (FPS/chart, CPU, RAM, GPU,
+  VRAM, API); VRAM is its own per-GPU section and the window size derives from
+  the ordered section heights plus gaps and offset extents (336x426 default,
+  never clipping a reorder or translate). `pure/overlay-capabilities.ts` is the
+  renderer x capability matrix the settings page reads. Verified in the Electron
+  mock (list, migrated default, editor preview, row editors, Arc Power section
+  reorder and 336x681 -> 344x721 geometry growth); a live WebView2 HUD
+  drag/save pass remains a desktop gate.
+- Auto Tuning (formerly Auto-OC) for B-series ships as the renderer-run staged
+  sweep plus a pure planning layer (`auto_oc.rs`: preflight refusals, step
+  plan, journal validation, state machine), plus a durable
+  `auto-oc-journal.json` that blocks the boot profile apply while pending. The
+  first live pass on a B580 (2026-11-30, driver 32.0.101.9175) verified
+  +25..+150 MHz in 25 MHz steps with a 75 s Stability soak each, zero threshold
+  breaches/WHEA, and a verified restore to 0 MHz; the verified 150 MHz profile
+  was saved. A second pass on 2026-12-01 (Auto Tuning, B580) ran the full
+  envelope - max PL (raw 114 / 247.4 W), +30 mV voltage, core +25..+150 MHz -
+  with all six core steps passing real 75 s soaks at 67-72 °C and clean
+  WHEA/TDR/artifact; the **Auto Tuning** profile (core +150, PL 114,
+  voltage +30, fan Auto) saved, the journal cleared and the stock tuple
+  restored (offset 0, PL 100, voltage 0, mode stock). Its PL and voltage stages
+  were SKIPPED because the interrupted prior run had already left max PL and
+  +30 mV applied, so a clean staged run from stock remains the next live gate -
+  do not claim PL/voltage-stage validation. Step-back, kill-during-setter,
+  cancel and boot recovery remain unexercised live. The renderer is a Tuning
+  Controls header **Auto Tuning**
+  button that opens the compact `auto-oc-modal.ts` floating dialog (staged
+  plan: PL = device maximum with a **5 s** soak, +30 mV voltage or the
+  bounded negative sweep with a **5 s** soak, core +25 MHz steps with a
+  **20 s** window each and a **60 s** final validation; preflight chips, one
+  progress table, the saved **Auto Tuning** profile); the entry renders in
+  every build kind (release included) and its live run is gated by the native
+  `auto-oc-gate`, which needs only elevation on a real host. A mock host stays
+  a labelled, no-write preview. Live tuning in a release build is therefore
+  enabled by default, with the preflight refusals, journal-before-apply,
+  verified restore and bounded sweep unchanged. The runner treats any
+  Stability `state !== 'running'` as terminal and only passes a step when
+  `artifactChecks > 0`; a PL/voltage window that ends with zero artifact
+  checks is retested once before it counts as inconclusive. A **terminal**
+  artifact/WHEA/workload-hung - one whose window closed because the Stability
+  run ended (`sessionEnded === true`, the runner's `softStepEnd` case) -
+  inside a core-ramp window ends that step only: the last passing value goes
+  to the 60 s validation and the row whose window never saw a fresh sample is
+  marked "not tested". When the splice empties the passing list (the culprit
+  was the first step) stock core is validated for 60 s and then the sweep
+  **stops**: no VRAM or later stage runs, no profile is applied, the core stage
+  is `held` (never `passed`), the phase is `failed`, and the message states
+  that the device stopped reporting and that stock core was validated and the
+  pre-sweep settings restored. An
+  artifact/WHEA counter read while the session is still `running` is not
+  terminal evidence, so it aborts the sweep and restores the pre-sweep tuple,
+  as do thermal/TDR/aborted/timeout/unavailable/no-workload. Saved profiles
+  are named **Auto Tuning**, device-bound (`deviceKey`/`deviceName` + a
+  device/offset scoped id); the active
+  profile resolver and its deactivation patch live in
+  `pure/active-profile.ts` because native activation writes both
+  `activeProfileIds[deviceKey]` and the legacy scalar. A pending journal also
+  blocks the compatibility boot paths: `src/main/auto-oc-journal.js` is a
+  read-only sidecar probe (fail-closed) used by the window-path boot apply and
+  the `--boot-apply` logon mode, on top of the native `main.rs:1630` gate.
+- Debug builds accept `ARC_POWER_DEBUG_PORT=<port>` to open the main WebView2
+  debugging port for developer hardware runs; release builds ignore it.
+- Auto Tuning ships enabled. The Tuning Controls entry renders in release and
+  debug builds and the live staged sweep runs when the host is elevated; a mock
+  host offers a labelled no-write preview. The old `ARC_POWER_AUTO_OC_PREVIEW`
+  and `ARC_POWER_AUTO_OC_LIVE` build/runtime flags, the `option_env!` wiring
+  and the `AUTO_OC_LIVE_SWEEP_ENABLED = false` marker were removed on
+  2026-12-05. What still protects the user is unchanged: preflight refusals,
+  the durable journal written before each apply (and the boot apply blocked
+  while it is pending), read-back verification with fail-closed restore, a
+  bounded step/soak budget, and abort on thermal/TDR/WHEA/artifact evidence.
+- Native recording owns the Ascent engine (`recording_engine.rs`), capture
+  settings/runtime leases, video and Instant Replay lifecycle, replay save with
+  verified duration bounding, APM sampling, markers, editor jobs
+  (`recording_editor.rs`), recording hotkeys (`recording_hotkeys.rs`) and the
+  command hub (`recording_hub.rs`). It persists clip metadata through the
+  native recording store and pushes `recording:state`/`recording:settings`
+  directly to WebView windows. Screenshot capture is native too (GDI display /
+  PrintWindow window capture encoded by bundled FFmpeg); the recording hotkey
+  no longer relays through Electron. Native `startup-get`/`startup-set` own the
+  dev Run key and packaged logon task. Both kinds may register startup; a
+  disposable location (temp, build-artifact folder, removable or network drive)
+  is refused with a user-facing reason and a `warning` token, and launch-time
+  reconcile re-points a moved or dead registration at the running build and
+  reports a task taken over from a live copy as `repossessed`; the explicit
+  Settings removal action saves both startup intents off instead. The
+  startup guard, reconcile and unelevated diagnostic witness are fixture-tested;
+  a real logon/reboot pass and the NSIS cleanup of the stale HKCU key remain
+  owner-approved desktop checks, run per
+  `docs/manual-verification/startup-and-boot-apply.md`, which also covers the
+  launch-time retirement of the legacy `ArcPowerBootApply` task.
+- Native recording playback owns clip listing, opaque clip URLs, deletion,
+  range-capable streaming over `arc-power-media`, and cached FFmpeg thumbnails.
+- GPU apply is native for elevated applies: scalar V2 controls, fan
+  auto/curve/fixed, GPU lock, custom VF curves and waiver acceptance. Listed
+  cards use the native device-limits finalization; advanced PL/TL above the
+  stock DriverStore ceiling route through the bundled 2023 runtime when the
+  value is at most 315 W, and >315 W uses the native Sysman sustained/burst
+  pair. Negative Alchemist voltage is wired through the BDF-matched Sysman
+  frequency target sequence (mode -> frequency -> voltage, -200 mV write floor,
+  waiver required, read-back verified); it is mock-tested but not live-verified.
+  The exposed voltage floors follow the family split: Alchemist (A-series)
+  -200 mV in both Stock and Advanced (unstable beyond that; main clamps the
+  same value), Battlemage (B-series) -500 mV Stock / -800 mV Advanced.
+  Positive/zero Alchemist voltage clears a stale Sysman offset before the IGCL
+  write. Renderer profile applies and selected tray profile activations are
+  native in elevated non-mock runs (host_apply.rs + main.rs); a successful
+  activation persists the resolved physical GPU mapping and rebuilds the tray.
+  Tray apply-active compatibility requests still plan every active GPU profile
+  before any setter, and one unproven entry keeps the whole request broker-owned
+  so nothing is applied twice. Boot applies are now native in the
+  same way (`host_boot_apply` shares the tray coordinator and honours ocOnBoot);
+  the broker is launched with `ARC_POWER_NATIVE_BOOT_APPLY=1` and main.js skips
+  its window-path boot apply so no GPU is written twice. The legacy short-lived
+  `--boot-apply` process still delegates. Unelevated hosts and Electron-internal
+  applies also use the broker. The shared
+  `Local\ArcPower-GPU-Apply-v1` mutex serializes both writers; abandoned owners
+  are recovered.
+- OBS stream status/connect/scenes/start/stop/mic/ducking is native over
+  WebSocket, using the native DPAPI credential store.
+- The bundled 2023 runtime V1 power/temperature core and advanced/listed apply
+  routing are native and mock-tested (`legacy_igcl`).
+- Level Zero Sysman power-pair and voltage-target read/write are native
+  (`sysman`, `sysman_power`, `sysman_voltage`), BDF-matched and mock-tested.
+- Fan apply is mock-tested and uses the same table/fixed/default setters already
+  exercised by the approved reversible fan probe. VF is live-verified, including
+  driver-normalized read-back and restore.
+- GPU write safety (Tier A batch 2, fake/mock tested only): a VF write whose
+  post-write read-back is unstable, invalid, divergent or upward now writes the
+  captured LIVE curve back once and re-verifies it; when the compensation cannot
+  be proven the result is `cleanup-pending`, carries the curve the driver
+  reports (`residualCurve`) and marks `stateMayHaveChanged` so retry and fallback
+  paths stay gated, never a bare error. The legacy curve+offsets
+  bracket reports `cleanup-pending` naming the applied curve and unverified
+  offsets instead of a bare dependency error. Sysman voltage writes derive the
+  setter scale from the just-read target when frequency capabilities are absent
+  and refuse the write when neither signal establishes mV vs V, and any
+  mid-sequence setter/read-back failure now disables the OC mode it enabled
+  (`set_mode(0)`, verified by a clear offset read; `cleanup-pending` otherwise).
+  The IGCL fan table clamps to the ABI's 32 slots and the apply refuses a curve
+  that cannot fit instead of indexing past the array. The bundled 2023
+  temperature getter's 90/0/unavailable sentinel now returns
+  `ok:false, errorCode:"readback-unverified", verification:"unverified"` with
+  the actual sentinel in `readBackSentinel` (the requested value is never
+  echoed); the Tuning card renders it as "Unverified" with a warn toast. The
+  compensation writes themselves stay hardware-unverified, and the Electron
+  dev-path `old-igcl.js` still reports its legacy "accepted-write" shape until
+  mock parity is ported.
+- Do not run live Alchemist voltage writes without explicit approval and a
+  verified restore to the original offset.
+- Native capability reads consume Electron's successful fan-probe cache and
+  defer to the broker when it is missing, so the two hosts never probe the same
+  fan concurrently.
+- Stability Lab fault lanes (code-complete, mock/fixture-tested, hardware
+  unverified): `stability_whea` runs ONE PowerShell event-log query per poll
+  that returns WHEA records (filtered to this run's GPU by
+  `VEN_xxxx&DEV_xxxx` from `PrimaryDeviceName` — an unrelated root-port record
+  no longer aborts a GPU run) and Display driver-fault events (4101/4097/4113/
+  4115, plus 4109) newer than a Display `EventRecordID` baseline captured at
+  run start. 4106/4107 are recovery notices and never count. The report reason
+  tokens are `driver-fault` (Display evidence: id, recordId, time, raw
+  message) and `whea` (attributed WHEA records). `stability_sysman` polls
+  read-only `zesDeviceGetState` (reset bit 0 = wedged, bit 1 = repair,
+  `repaired`) and `zesMemoryGetState` at 1 s for the run's BDF; a reset
+  requirement aborts with `sysman-reset-required` and names the BDF. A lane
+  that cannot read reports `available:false` and makes the verdict
+  `unavailable` (never passed, never failed). An interface the driver does
+  not implement (`ZE_RESULT_ERROR_UNSUPPORTED_VERSION`/`..._FEATURE`,
+  unsupported size/enumeration, or Sysman not available) is classified as
+  `status:"unsupported"`, recorded in the report and degrades only the lane:
+  a clean workload/WHEA/artifact run can still pass. Degraded/critical
+  `zesMemoryGetState` health remains a genuine fault and aborts with
+  `sysman-memory-degraded`. The report also carries
+  `workloadFramesInFlight`, `workloadSweepPasses` and
+  `workloadBandwidthBytesPerSec` from the live workload.
+  `workloadBandwidthBytesPerSec` accumulates **issued** traffic (every blend
+  and sweep pass, L2 hits and re-reads included), so it is not DRAM throughput
+  and can read above the B580's ~456 GB/s peak; status and report make that
+  explicit with `workloadBandwidthBasis: "issued"`. The additive
+  `workloadUniqueBytes`/`workloadUniqueBytesPerSec` pair counts each
+  distinct target once per submission, derived from the plan rather than from
+  counters, which is the figure comparable to DRAM;
+  `workloadUniqueBytesExceedsPeak` flags a unique rate above the published
+  `workloadPeakBytesPerSec` instead of letting it read as a measurement.
+  Persisted reports aggregate `vramTempC` in `metricStats` alongside
+  `powerW`, `currentTempC`, the clocks and utilization (null samples are
+  skipped; an all-null aggregate is omitted), so VRAM thermals are reviewable
+  from the saved report alone. A DXGI TDR remains
+  the primary reason; Display evidence is corroboration. No reset/diagnostics
+  API and no ETW session is ever created. The read-only Sysman probe (`zesInit`, BDF
+  match, `zesDeviceGetState`, `zesMemoryGetState().health`) is DEFERRED with
+  all live-GPU work, so no probe values are recorded yet.
+- The Stability workload is saturated: three event queries in a ring replace
+  the single submission fence and a streaming sweep phase reads the whole
+  resident set, so the live B580 60 s stock run moved from 42% to ~96% mean
+  utilisation and from ~2.4 GB to ~11.6 GB of the 12 GB card. The power gate
+  compares 114% of the reported board power in watts (247.4 W on the B580's
+  217 W limit) instead of comparing watts with a percentage; with no watt base
+  the gate is skipped and the report states it. Mock mode and `--ui-verify`
+  still run under the Electron compatibility host; shipped Tauri builds do not,
+  and a native-only package cannot start `--mock` while mock forces
+  `headless = false`.

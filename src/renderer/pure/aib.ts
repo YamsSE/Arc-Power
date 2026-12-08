@@ -84,7 +84,8 @@ const SUBSYS_VENDOR: Record<number, string> = {
   0x19da: 'ZOTAC', // pci-ids.ucw.cz/read/PC/19da
   0x1acc: 'Palit', // pci-ids.ucw.cz/read/PC/1acc (Palit/POV)
   0x1da2: 'Sapphire', // pci-ids.ucw.cz/read/PC/1da2
-  0x1682: 'XFX', // pci-ids.ucw.cz/read/PC/1682
+  0x1682: 'XFX', // pci-ids.ucw.cz/read/PC/1682 (XFX Pine Group Inc.)
+  0x1eae: 'XFX', // pci-ids.ucw.cz/read/PC/1eae - pci.ids "1eae  XFX Limited"
   0x148c: 'PowerColor', // pci-ids.ucw.cz/read/PC/148c
 };
 

@@ -3,7 +3,7 @@ fn main() {
     // `generate_context!` embeds the built renderer at compile time. Without
     // this dependency a renderer-only change leaves the old frontend in the
     // binary and produces a distributable that looks new but is not.
-    println!("cargo:rerun-if-changed=../tauri-dist");
+    println!("cargo:rerun-if-changed=../tauri-dist/frontend");
     // The transitional distribution retains the existing application's admin
     // model. Debug mock development stays unelevated; production privilege
     // separation remains a separate migration gate.

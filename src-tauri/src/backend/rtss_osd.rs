@@ -8,9 +8,9 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicU32, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 const MAPPING_NAME: &str = "RTSSSharedMemoryV2";
@@ -46,6 +46,9 @@ const APP_FRAME_TIME_BUFFER: usize = 924;
 const APP_FRAME_TIME_CAPACITY: usize = 1024;
 
 const DEFAULT_STATS: &[&str] = &["cpu-util", "cpu-temp", "cpu-power", "memory-util", "gpu-util", "gpu-temp", "gpu-power", "gpu-vram", "fps", "api", "frametime"];
+// Match Electron's src/main/fps-rtss.js: an unchanged RTSS token older than
+// this bound is stale; the FPS row shows "-" instead of a frozen number.
+const RTSS_STALE_AFTER_MS: u64 = 1_500;
 
 struct Header {
     signature: usize, version: usize, app_entry_size: usize, app_arr_offset: usize, app_arr_size: usize,
@@ -71,6 +74,15 @@ impl Default for FpsStats {
     fn default() -> Self {
         Self { fps: None, avg: None, low1: None, low01: None, p99: None, frame_time: None, api: None }
     }
+}
+
+/// One RTSS read plus the token that identifies the publisher's sample.
+/// Repeated tokens are the same sample; a new token means the application
+/// produced new frames.
+#[derive(Default)]
+struct FpsRead {
+    token: String,
+    stats: FpsStats,
 }
 
 fn frame_stats(times: &mut Vec<f64>) -> FpsStats {
@@ -234,6 +246,13 @@ impl Mapping {
         let ansi = ansi_bytes(text);
         let lock = self.version >= BUSY_VERSION;
         if lock && !self.acquire_busy() { return None; }
+        if self.read_u32(HEADER.signature) != Some(SIGNATURE)
+            || self.read_u32(HEADER.version) != Some(self.version)
+            || self.read_text(base + ENTRY_OWNER, 256) != "ArcPower" {
+            if lock { self.release_busy(); }
+            self.slot = None;
+            return None;
+        }
         self.zero(base + offset, size)?;
         let count = ansi.len().min(size.saturating_sub(1));
         self.write_bytes(base + offset, &ansi[..count])?;
@@ -253,24 +272,51 @@ impl Mapping {
         let base = self.entry_offset + slot * self.entry_size;
         let lock = self.version >= BUSY_VERSION;
         if lock && !self.acquire_busy() { return None; }
+        if self.read_u32(HEADER.signature) != Some(SIGNATURE)
+            || self.read_u32(HEADER.version) != Some(self.version)
+            || self.read_text(base + ENTRY_OWNER, 256) != "ArcPower" {
+            if lock { self.release_busy(); }
+            self.slot = None;
+            return None;
+        }
         self.zero(base + ENTRY_BUFFER, BUFFER_SIZE)?;
         self.write_bytes(base + ENTRY_BUFFER, graph)?;
         if lock { self.release_busy(); }
         Some(())
     }
-    fn clear(&mut self) {
-        let Some(slot) = self.slot else { return; };
+    fn clear(&mut self) -> bool {
+        let Some(slot) = self.slot else { return true; };
         let base = self.entry_offset + slot * self.entry_size;
+        if self.read_u32(HEADER.signature) != Some(SIGNATURE)
+            || self.read_u32(HEADER.version) != Some(self.version) {
+            self.slot = None;
+            return true;
+        }
         let lock = self.version >= BUSY_VERSION;
-        if lock && !self.acquire_busy() { return; }
+        if lock && !self.acquire_busy() { return false; }
+        // An RTSS restart or another owner replacing this slot invalidates our
+        // claim. Never clear a slot whose current ownership we cannot prove.
+        if self.read_u32(HEADER.signature) != Some(SIGNATURE)
+            || self.read_u32(HEADER.version) != Some(self.version)
+            || self.read_text(base + ENTRY_OWNER, 256) != "ArcPower" {
+            if lock { self.release_busy(); }
+            self.slot = None;
+            return true;
+        }
         let (offset, size) = self.text_span();
         let _ = self.zero(base + offset, size);
         let _ = self.zero(base + ENTRY_OWNER, 256);
+        if let Some(frame) = self.read_u32(HEADER.frame) {
+            let _ = self.write_u32(HEADER.frame, frame.wrapping_add(1));
+        }
         if lock { self.release_busy(); }
         self.slot = None;
+        true
     }
 
     fn foreground_pid(&self) -> Option<u32> {
+        #[cfg(test)]
+        if self.handle.is_null() { return None; }
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
         let hwnd = unsafe { GetForegroundWindow() };
         if hwnd.is_null() { return None; }
@@ -279,25 +325,31 @@ impl Mapping {
         (pid != 0).then_some(pid)
     }
 
-    fn foreground_fps(&self) -> FpsStats {
-        let Some(pid) = self.foreground_pid() else { return FpsStats::default(); };
-        self.foreground_fps_for_pid(pid)
+    fn foreground_read(&self) -> (Option<u32>, FpsRead) {
+        let Some(pid) = self.foreground_pid() else { return (None, FpsRead::default()); };
+        (Some(pid), self.foreground_fps_for_pid(pid))
     }
 
-    fn foreground_fps_for_pid(&self, pid: u32) -> FpsStats {
+    fn foreground_fps_for_pid(&self, pid: u32) -> FpsRead {
         let app_entry_size = self.read_u32(HEADER.app_entry_size).unwrap_or(0) as usize;
         let app_offset = self.read_u32(HEADER.app_arr_offset).unwrap_or(0) as usize;
         let app_count = self.read_u32(HEADER.app_arr_size).unwrap_or(0) as usize;
-        if app_entry_size < 284 || app_entry_size > 64 * 1024 || app_offset < 40 || app_count == 0 || app_count > 256 { return FpsStats::default(); }
+        if app_entry_size < 284 || app_entry_size > 64 * 1024 || app_offset < 40 || app_count == 0 || app_count > 256 { return FpsRead::default(); }
         for index in 0..app_count {
             let base = app_offset + index * app_entry_size;
             if base + 284 > self.length { continue; }
             if self.read_u32(base + APP_PROCESS_ID) != Some(pid) { continue; }
-            let time0 = self.read_u32(base + APP_TIME0).unwrap_or(0) as f64;
-            let time1 = self.read_u32(base + APP_TIME1).unwrap_or(0) as f64;
-            let frames = self.read_u32(base + APP_FRAMES).unwrap_or(0) as f64;
-            let frame_us = self.read_u32(base + APP_FRAME_TIME_US).unwrap_or(0) as f64;
-            let interval = if time1 > time0 && frames > 0.0 { (frames * 1000.0) / (time1 - time0) } else { 0.0 };
+            let time0 = self.read_u32(base + APP_TIME0).unwrap_or(0);
+            let time1 = self.read_u32(base + APP_TIME1).unwrap_or(0);
+            let frames_raw = self.read_u32(base + APP_FRAMES).unwrap_or(0);
+            let frame_us_raw = self.read_u32(base + APP_FRAME_TIME_US).unwrap_or(0);
+            let frames = f64::from(frames_raw);
+            let frame_us = f64::from(frame_us_raw);
+            let token = format!("{time0}:{time1}:{frames_raw}:{frame_us_raw}");
+            let elapsed = time1.wrapping_sub(time0);
+            let interval = if time0 != 0 && time1 != 0 && (1..=60_000).contains(&elapsed) && frames > 0.0 {
+                (frames * 1000.0) / f64::from(elapsed)
+            } else { 0.0 };
             let instant = if frame_us > 0.0 { 1_000_000.0 / frame_us } else { 0.0 };
             let fps = if interval > 0.0 { interval } else { instant };
             let fps = (fps > 0.0 && fps <= 100_000.0).then_some(fps);
@@ -318,9 +370,9 @@ impl Mapping {
             stats.fps = fps;
             stats.frame_time = frame_time;
             stats.api = self.api_name(base);
-            return stats;
+            return FpsRead { token, stats };
         }
-        FpsStats::default()
+        FpsRead::default()
     }
 
     fn api_name(&self, base: usize) -> Option<String> {
@@ -368,7 +420,10 @@ struct Settings {
     stats: HashSet<String>,
     monitored_keys: Option<HashSet<String>>,
     hotkey_registered: bool,
+    #[allow(dead_code)]
     chip_names: bool,
+    /// The selected layout's v2 rows. Empty keeps the canonical stack.
+    rows: Vec<Value>,
 }
 
 impl Default for Settings {
@@ -377,7 +432,7 @@ impl Default for Settings {
             enabled: false, renderer: "rtss".into(), position: "top-left".into(), scale: 1.0,
             label_color: "#FFFFFF".into(), value_color: "#FFFFFF".into(), temperature_unit: "C".into(),
             stats: DEFAULT_STATS.iter().map(|value| (*value).to_owned()).collect(), monitored_keys: None, hotkey_registered: true,
-            chip_names: false,
+            chip_names: false, rows: Vec::new(),
         }
     }
 }
@@ -393,6 +448,12 @@ fn load_settings() -> Settings {
     settings_from_value(&value)
 }
 
+/// Whether a persisted renderer id selects the Arc Power Overlay, including
+/// the legacy `capframex` spelling from before the rename.
+fn is_arc_power_overlay(renderer: &str) -> bool {
+    matches!(renderer, "arcpower" | "capframex")
+}
+
 fn settings_from_value(value: &Value) -> Settings {
     let color = |key: &str, fallback: &str| value.get(key).and_then(Value::as_str)
         .filter(|value| value.len() == 7 && value.starts_with('#') && value[1..].bytes().all(|byte| byte.is_ascii_hexdigit()))
@@ -404,7 +465,12 @@ fn settings_from_value(value: &Value) -> Settings {
     let hotkey = value.get("overlayHotkeyLetter").and_then(Value::as_str).unwrap_or("O");
     Settings {
         enabled: value.get("overlayEnabled").and_then(Value::as_bool) == Some(true),
-        renderer: value.get("overlayRenderer").and_then(Value::as_str).unwrap_or("rtss").to_owned(),
+        renderer: {
+            let renderer = value.get("overlayRenderer").and_then(Value::as_str).unwrap_or("rtss");
+            // Normalize the legacy persisted id before settings are rewritten,
+            // so the RTSS lane stays hidden across the upgrade.
+            if is_arc_power_overlay(renderer) { "arcpower".to_owned() } else { renderer.to_owned() }
+        },
         position: value.get("overlayPosition").and_then(Value::as_str).unwrap_or("top-left").to_owned(),
         scale: value.get("overlayScale").and_then(Value::as_f64).unwrap_or(1.0),
         label_color: color("overlayLabelColor", &color("overlayColor", "#FFFFFF")),
@@ -415,6 +481,7 @@ fn settings_from_value(value: &Value) -> Settings {
             .map(|keys| keys.iter().filter_map(Value::as_str).map(str::to_owned).collect::<HashSet<_>>()),
         hotkey_registered: !hotkey.eq_ignore_ascii_case("none") && !hotkey.trim().is_empty(),
         chip_names: value.get("overlayChipNames").and_then(Value::as_bool) == Some(true),
+        rows: value.get("rows").and_then(Value::as_array).cloned().unwrap_or_default(),
     }
 }
 
@@ -604,40 +671,100 @@ struct Publisher {
     settings: Settings,
     last_mtime: Option<SystemTime>,
     visible: bool,
+    pending_clear: bool,
+    pending_publish: bool,
+    stopped: bool,
     latest: BTreeMap<String, Value>,
     frame_history: Vec<f64>,
     cpu_name: Option<String>,
+    fps_seen: Option<(u32, String, Instant)>,
 }
 
 impl Publisher {
     fn new() -> Self {
         Self {
-            mapping: None, settings: load_settings(), last_mtime: None, visible: false,
+            mapping: None, settings: load_settings(), last_mtime: None, visible: false, pending_clear: false, pending_publish: false, stopped: false,
             latest: BTreeMap::new(), frame_history: Vec::new(),
-            cpu_name: super::native_sysinfo::cpu_name(),
+            cpu_name: super::native_sysinfo::cpu_name(), fps_seen: None,
         }
     }
     fn refresh(&mut self) {
         let mtime = settings_path().and_then(|path| std::fs::metadata(path).ok()).and_then(|metadata| metadata.modified().ok());
         if mtime == self.last_mtime { return; }
         self.last_mtime = mtime;
-        self.update_settings(load_settings());
+        // Settings.json owns colours/scale/stats; the active layout rows arrive
+        // through apply_settings(). Preserve the last applied rows so a normal
+        // settings write cannot silently flatten the RTSS line order.
+        let mut next = load_settings();
+        next.rows = self.settings.rows.clone();
+        self.update_settings(next);
     }
     fn update_settings(&mut self, settings: Settings) {
         self.settings = settings;
-        if !self.settings.enabled || self.settings.renderer == "capframex" {
+        if !self.settings.enabled || self.settings.renderer == "arcpower" {
             self.visible = false;
-            if let Some(mapping) = self.mapping.as_mut() { mapping.clear(); }
-            self.mapping = None;
+            self.request_clear();
         }
     }
+    fn request_clear(&mut self) {
+        self.pending_publish = false;
+        self.pending_clear = self.mapping.as_ref().is_some_and(|mapping| mapping.slot.is_some());
+        self.retry_clear();
+    }
+    fn retry_clear(&mut self) {
+        if !self.pending_clear { return; }
+        if self.mapping.as_mut().map_or(true, |mapping| mapping.clear()) {
+            self.pending_clear = false;
+            if self.visible && !self.stopped && self.settings.enabled && self.settings.renderer != "arcpower" {
+                // Reuse the validated mapping; a failed claim/write is retried
+                // independently of telemetry by the same worker.
+                self.pending_publish = true;
+            } else {
+                self.mapping = None;
+            }
+        }
+    }
+    fn retry_work(&mut self) {
+        self.retry_clear();
+        if self.pending_publish { self.publish(None); }
+    }
     fn ensure_mapping(&mut self) -> bool {
-        if self.mapping.as_ref().is_some_and(|mapping| mapping.view.is_null()) { self.mapping = None; }
+        if self.mapping.as_ref().is_some_and(|mapping| mapping.view.is_null()
+            || mapping.read_u32(HEADER.signature) != Some(SIGNATURE)
+            || mapping.read_u32(HEADER.version) != Some(mapping.version)) { self.mapping = None; }
         if self.mapping.is_none() { self.mapping = Mapping::open(); }
         self.mapping.is_some()
     }
+    /// Blank the FPS fields once the same publisher token has been unchanged
+    /// past the stale bound. The window restarts on a foreground pid change or
+    /// a new token, so a revived row is live immediately.
+    fn fresh_fps(&mut self, pid: u32, read: &FpsRead, now: Instant) -> FpsStats {
+        let changed = self.fps_seen.as_ref().map_or(true, |(seen_pid, seen_token, _)| {
+            *seen_pid != pid || *seen_token != read.token
+        });
+        let changed_at = if changed {
+            self.fps_seen = Some((pid, read.token.clone(), now));
+            now
+        } else {
+            self.fps_seen.as_ref().expect("fps window is set").2
+        };
+        if now.duration_since(changed_at) > Duration::from_millis(RTSS_STALE_AFTER_MS) {
+            return FpsStats { api: read.stats.api.clone(), ..FpsStats::default() };
+        }
+        FpsStats {
+            fps: read.stats.fps,
+            avg: read.stats.avg,
+            low1: read.stats.low1,
+            low01: read.stats.low01,
+            p99: read.stats.p99,
+            frame_time: read.stats.frame_time,
+            api: read.stats.api.clone(),
+        }
+    }
     fn publish(&mut self, sample: Option<Value>) {
+        if self.stopped { return; }
         self.refresh();
+        self.retry_clear();
         if let Some(sample) = sample {
             let key = sample.get("deviceKey").and_then(Value::as_str).map(str::to_owned)
                 .or_else(|| sample.get("deviceKeys").and_then(Value::as_array).and_then(|keys| keys.iter().find_map(Value::as_str)).map(str::to_owned))
@@ -649,12 +776,16 @@ impl Publisher {
             }
             self.latest.insert(key, sample);
         }
-        if !self.settings.enabled || self.settings.renderer == "capframex" || !self.visible { return; }
+        if self.pending_clear || !self.settings.enabled || self.settings.renderer == "arcpower" || !self.visible { return; }
         if !self.ensure_mapping() { return; }
         if let Some(mapping) = self.mapping.as_mut() {
             if mapping.slot.is_none() && mapping.claim_slot().is_none() { return; }
         }
-        let stats = self.mapping.as_ref().map(|mapping| mapping.foreground_fps()).unwrap_or_default();
+        let (pid, read) = self.mapping.as_ref().map(Mapping::foreground_read).unwrap_or_default();
+        let stats = match pid {
+            Some(pid) => self.fresh_fps(pid, &read, Instant::now()),
+            None => FpsStats::default(),
+        };
         if let Some(frame_time) = stats.frame_time.filter(|value| *value > 0.0) {
             self.frame_history.push(frame_time);
             if self.frame_history.len() > 512 { self.frame_history.drain(0..self.frame_history.len() - 512); }
@@ -663,10 +794,11 @@ impl Publisher {
         let text = build_text(&self.settings, &self.latest, &stats, graph_supported, self.cpu_name.as_deref());
         if let Some(mapping) = self.mapping.as_mut() {
             if mapping.write_text(&text).is_none() {
-                // A stale/restarted RTSS mapping is reopened on the next tick.
-                self.mapping = None;
+                // Busy is transient: retaining the slot lets a later publish
+                // or hide retry without orphaning its visible contents.
                 return;
             }
+            self.pending_publish = false;
             if self.settings.stats.contains("frametime") && mapping.graph_supported() {
                 let graph = graph_bytes(&self.frame_history);
                 let _ = mapping.write_graph(&graph);
@@ -678,22 +810,23 @@ impl Publisher {
         if !self.ensure_mapping() {
             return foreground_sample(None, &FpsStats::default());
         }
-        let (pid, stats) = match self.mapping.as_ref() {
-            Some(mapping) => {
-                let pid = mapping.foreground_pid();
-                let stats = pid.map(|pid| mapping.foreground_fps_for_pid(pid)).unwrap_or_default();
-                (pid, stats)
-            }
-            None => (None, FpsStats::default()),
+        let (pid, read) = match self.mapping.as_ref() {
+            Some(mapping) => mapping.foreground_read(),
+            None => (None, FpsRead::default()),
+        };
+        let stats = match pid {
+            Some(pid) => self.fresh_fps(pid, &read, Instant::now()),
+            None => FpsStats::default(),
         };
         foreground_sample(pid, &stats)
     }
 
     fn toggle(&mut self) -> Value {
+        if self.stopped { return self.state(); }
         self.refresh();
         if let Some(visible) = toggled_visibility(self.visible, &self.settings) {
             self.visible = visible;
-            if self.visible { self.publish(None); } else if let Some(mapping) = self.mapping.as_mut() { mapping.clear(); self.mapping = None; }
+            if self.visible { self.publish(None); } else { self.request_clear(); }
         }
         self.state()
     }
@@ -706,60 +839,111 @@ impl Publisher {
             "bounds": Value::Null,
             "position": self.settings.position,
             "scale": self.settings.scale,
-            "enabled": self.settings.enabled && self.settings.renderer != "capframex",
+            "enabled": self.settings.enabled && self.settings.renderer != "arcpower",
             "hotkeyRegistered": self.settings.hotkey_registered,
         })
     }
     fn clear(&mut self) {
-        if let Some(mapping) = self.mapping.as_mut() { mapping.clear(); }
-        self.mapping = None;
+        self.stopped = true;
+        self.visible = false;
+        self.request_clear();
+        if self.pending_clear { eprintln!("[rtss-osd] shutdown left a busy OSD slot pending; cleanup is not guaranteed before exit"); }
     }
 }
 
+const ROW_CATEGORIES: [&str; 7] = ["fps", "frametime", "cpu", "ram", "gpu", "vram", "api"];
+
+fn stat_category(stat: &str) -> Option<&'static str> {
+    match stat {
+        "fps" | "fps-avg" | "fps-01pct-low" | "fps-1pct-low" | "fps-99pct" => Some("fps"),
+        "frametime" => Some("frametime"),
+        "cpu-util" | "cpu-clock" | "cpu-temp" | "cpu-power" => Some("cpu"),
+        "memory-util" => Some("ram"),
+        "gpu-util" | "gpu-clock" | "gpu-voltage" | "gpu-temp" | "gpu-power" | "gpu-fan" => Some("gpu"),
+        "gpu-mem-clock" | "gpu-vram" | "gpu-vram-temp" => Some("vram"),
+        "api" => Some("api"),
+        _ => None,
+    }
+}
+
+/// The emitted line-group order for a v2 row plan. A category belongs to the
+/// first row that names one of its stats; unclaimed categories keep their
+/// canonical slot after the plan.
+fn ordered_row_categories(rows: &[Value]) -> Vec<&'static str> {
+    if rows.is_empty() { return ROW_CATEGORIES.to_vec(); }
+    let mut claimed = HashSet::new();
+    let mut ordered = Vec::new();
+    for row in rows.iter().take(12) {
+        let Some(stats) = row.get("stats").and_then(Value::as_array) else { continue };
+        for stat in stats {
+            if let Some(category) = stat.as_str().and_then(stat_category) {
+                if claimed.insert(category) { ordered.push(category); }
+            }
+        }
+    }
+    for category in ROW_CATEGORIES { if !claimed.contains(category) { ordered.push(category); } }
+    ordered
+}
+
+fn push_group(groups: &mut BTreeMap<&'static str, Vec<String>>, category: &'static str, line: String) {
+    if !line.is_empty() { groups.entry(category).or_default().push(line); }
+}
+
 fn build_text(settings: &Settings, latest: &BTreeMap<String, Value>, stats: &FpsStats, graph_supported: bool, cpu_name: Option<&str>) -> String {
-    let enabled = |id: &str| settings.stats.contains(id);
-    let mut lines = Vec::new();
-    let mut push = |line: String| if !line.is_empty() { lines.push(line); };
+    // The layout rows are the truth for the stock plan; union their stats so
+    // a stale flat overlayStats default cannot hide a row's fields.
+    let enabled = |id: &str| settings.stats.contains(id) || settings.rows.iter().any(|row| {
+        row.get("stats").and_then(Value::as_array).is_some_and(|stats| stats.iter().any(|stat| stat.as_str() == Some(id)))
+    });
     let label = color(&settings.label_color, "FFFFFF");
     let value = color(&settings.value_color, "FFFFFF");
     let row = |name: &str, fields: Vec<String>| {
         if fields.is_empty() { return String::new(); }
         format!("<C0={label}><C0>{}<C1={value}><C1> {}<C>", escape(name), fields.into_iter().map(|field| escape(&field)).collect::<Vec<_>>().join(" "))
     };
+    let mut groups: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+
     let mut fps_fields = Vec::new();
     if enabled("fps") { fps_fields.push(number(stats.fps, 0, "-")); }
     if enabled("fps-avg") { fps_fields.push(format!("AVG {}", number(stats.avg, 0, "-"))); }
     if enabled("fps-1pct-low") { fps_fields.push(format!("1% {}", number(stats.low1, 0, "-"))); }
     if enabled("fps-01pct-low") { fps_fields.push(format!("0.1% {}", number(stats.low01, 0, "-"))); }
     if enabled("fps-99pct") { fps_fields.push(format!("99% {}", number(stats.p99, 0, "-"))); }
-    push(row("FPS", fps_fields));
+    push_group(&mut groups, "fps", row("FPS", fps_fields));
+
     let mut cpu_fields = Vec::new();
     if enabled("cpu-util") { cpu_fields.push(format!("{}%", number(latest.values().find_map(|sample| sample.get("cpuUtilPct").and_then(Value::as_f64)), 0, "-"))); }
     if enabled("cpu-clock") { cpu_fields.push(format!("{}GHz", number(latest.values().find_map(|sample| sample.get("cpuFreqMhz").and_then(Value::as_f64)).map(|value| value / 1000.0), 1, "-"))); }
     if enabled("cpu-temp") { cpu_fields.push(temperature(latest.values().find_map(|sample| sample.get("cpuTempC").and_then(Value::as_f64)), &settings.temperature_unit)); }
     if enabled("cpu-power") { cpu_fields.push(format!("{}W", number(latest.values().find_map(|sample| sample.get("cpuPowerW").and_then(Value::as_f64)), 1, "-"))); }
-    // The chip-name toggle replaces the stock "CPU" prefix with the cut-down
-    // model ("i7 5960X", "R5 3600"); a missing name keeps the stock prefix.
-    let cpu_label = if settings.chip_names {
-        cpu_name.and_then(chip_label_cpu).unwrap_or_else(|| "CPU".into())
-    } else { "CPU".to_owned() };
-    push(row(&cpu_label, cpu_fields));
+    // Row labels own naming now: the CPU heading is the compact model name
+    // when a name is known, and the stock "CPU" otherwise.
+    let cpu_label = cpu_name.and_then(chip_label_cpu).unwrap_or_else(|| "CPU".into());
+    push_group(&mut groups, "cpu", row(&cpu_label, cpu_fields));
+
     if enabled("memory-util") {
         let bytes = latest.values().find_map(|sample| sample.get("memoryUsedBytes").and_then(Value::as_f64));
-        push(row("RAM", vec![number(bytes.map(|value| value / 1_000_000_000.0), 1, "-") + "GB"]));
+        push_group(&mut groups, "ram", row("RAM", vec![number(bytes.map(|value| value / 1_000_000_000.0), 1, "-") + "GB"]));
     }
     let visible: Vec<(&String, &Value)> = latest.iter()
         .filter(|(key, _)| !settings.monitored_keys.as_ref()
             .is_some_and(|keys| !keys.is_empty() && !keys.contains(*key) && !key.starts_with("id:")))
         .collect();
     let multi = visible.len() > 1;
+    let mut seen_labels: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (index, (_key, sample)) in visible.into_iter().enumerate() {
         let ordinal = index + 1;
-        let chip = sample.get("deviceName").and_then(Value::as_str).map(short_gpu).unwrap_or_else(|| "GPU".into());
-        // The chip-name toggle only affects the GPU row label. The VRAM row is
-        // always "VRAM" (numbered only when several GPUs are shown), so the chip
-        // name never appears twice.
-        let gpu_label = if settings.chip_names { chip } else if multi { format!("GPU{ordinal}") } else { "GPU".into() };
+        let compact = sample.get("deviceName").and_then(Value::as_str).map(short_gpu)
+            .unwrap_or_else(|| if multi { format!("GPU{ordinal}") } else { "GPU".into() });
+        let occurrence = *seen_labels.get(&compact).unwrap_or(&0);
+        seen_labels.insert(compact.clone(), occurrence + 1);
+        let gpu_label = if occurrence == 0 || compact.to_ascii_lowercase().starts_with("gpu") {
+            compact
+        } else if occurrence == 1 {
+            format!("{compact} Secondary")
+        } else {
+            format!("{compact} {ordinal}")
+        };
         let mut fields = Vec::new();
         if enabled("gpu-util") { fields.push(format!("{}%", number(sample.get("gpuUtilPct").and_then(Value::as_f64), 0, "-"))); }
         if enabled("gpu-clock") { fields.push(format!("{}MHz", number(sample.get("gpuClockMhz").and_then(Value::as_f64), 0, "-"))); }
@@ -770,7 +954,7 @@ fn build_text(settings: &Settings, latest: &BTreeMap<String, Value>, stats: &Fps
             let rpm = sample.get("fanRpm").and_then(|value| value.as_f64().or_else(|| value.as_array().and_then(|items| items.first()).and_then(Value::as_f64)));
             fields.push(format!("{}RPM", number(rpm, 0, "-")));
         }
-        push(row(&gpu_label, fields));
+        push_group(&mut groups, "gpu", row(&gpu_label, fields));
         let mut fields = Vec::new();
         if enabled("gpu-mem-clock") { fields.push(format!("{}MHz", number(sample["memClockMhz"].as_f64(), 0, "-"))); }
         if enabled("gpu-vram") {
@@ -784,14 +968,30 @@ fn build_text(settings: &Settings, latest: &BTreeMap<String, Value>, stats: &Fps
         }
         if enabled("gpu-vram-temp") { fields.push(temperature(sample["vramTempC"].as_f64(), &settings.temperature_unit)); }
         let vram_label = if multi { format!("VRAM{ordinal}") } else { "VRAM".into() };
-        push(row(&vram_label, fields));
+        push_group(&mut groups, "vram", row(&vram_label, fields));
     }
-    if enabled("api") { if let Some(api) = stats.api.as_ref().filter(|api| !api.is_empty()) { push(row("API", vec![api.clone()])); } }
-    if enabled("frametime") { push(row("Frametime", vec![format!("{}ms", number(stats.frame_time, 2, "-"))])); }
+    if enabled("api") {
+        if let Some(api) = stats.api.as_ref().filter(|api| !api.is_empty()) {
+            push_group(&mut groups, "api", row("API", vec![api.clone()]));
+        }
+    }
+    if enabled("frametime") {
+        push_group(&mut groups, "frametime", row("Frametime", vec![format!("{}ms", number(stats.frame_time, 2, "-"))]));
+    }
+
+    // Emit the groups in the layout's row order. The graph object belongs to
+    // the Frametime row, so it follows that row instead of always sitting at
+    // the very end of the block.
+    let mut lines = Vec::new();
+    for category in ordered_row_categories(&settings.rows) {
+        if let Some(group) = groups.get(category) { lines.extend(group.iter().cloned()); }
+        if category == "frametime" && enabled("frametime") && graph_supported {
+            lines.push("<OBJ=00000000>".to_owned());
+        }
+    }
     let body = lines.join("\n");
-    let graph = if enabled("frametime") && graph_supported { "\n<OBJ=00000000>".to_owned() } else { String::new() };
     let font = (((settings.scale.clamp(0.5, 2.0)) * 14.0).round().max(8.0).min(28.0)) as u32;
-    format!("{}{}<FNT=Tahoma,{font},700,1><C0={label}><C0><C1={value}><C1>{body}{graph}",
+    format!("{}{}<FNT=Tahoma,{font},700,1><C0={label}><C0><C1={value}><C1>{body}",
         position_tag(&settings.position), "")
         .chars().take(MAX_TEXT).collect()
 }
@@ -800,15 +1000,26 @@ fn build_text(settings: &Settings, latest: &BTreeMap<String, Value>, stats: &Fps
 /// updates may hide an unavailable provider, but enabling or selecting a
 /// provider never reveals the overlay by itself.
 fn toggled_visibility(visible: bool, settings: &Settings) -> Option<bool> {
-    (settings.enabled && settings.renderer != "capframex").then_some(!visible)
+    (settings.enabled && settings.renderer != "arcpower").then_some(!visible)
 }
 
 pub struct RtssOsdHub {
-    publisher: Mutex<Publisher>,
+    publisher: Arc<Mutex<Publisher>>,
 }
 
 impl RtssOsdHub {
-    pub fn new() -> Self { Self { publisher: Mutex::new(Publisher::new()) } }
+    pub fn new() -> Self {
+        let publisher = Arc::new(Mutex::new(Publisher::new()));
+        let weak = Arc::downgrade(&publisher);
+        // One bounded-attempt worker per hub. It never holds a strong reference
+        // while sleeping, so dropping the hub cannot strand the process.
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let Some(publisher) = weak.upgrade() else { break; };
+            if let Ok(mut publisher) = publisher.lock() { publisher.retry_work(); };
+        });
+        Self { publisher }
+    }
     pub fn publish(&self, sample: &Value) {
         if let Ok(mut publisher) = self.publisher.lock() { publisher.publish(Some(sample.clone())); }
     }
@@ -822,13 +1033,19 @@ impl RtssOsdHub {
     pub fn state(&self) -> Value {
         self.publisher.lock().map(|mut publisher| {
             publisher.refresh();
-            publisher.ensure_mapping();
+            if !publisher.stopped && !publisher.pending_clear { publisher.ensure_mapping(); }
             publisher.state()
         }).unwrap_or_else(|_| json!({}))
     }
-    pub fn apply_settings(&self, value: &Value) {
+    pub fn apply_settings(&self, value: &Value, rows: Option<Value>) {
+        let mut merged = value.clone();
+        if let Some(rows) = rows {
+            if let Some(object) = merged.as_object_mut() {
+                object.insert("rows".to_owned(), rows);
+            }
+        }
         if let Ok(mut publisher) = self.publisher.lock() {
-            publisher.update_settings(settings_from_value(value));
+            publisher.update_settings(settings_from_value(&merged));
             publisher.publish(None);
         }
     }
@@ -840,7 +1057,7 @@ impl RtssOsdHub {
         store.invoke("load-settings", &args).ok()
             .and_then(|reply| super::wire::decode(&reply).ok())
             .and_then(|value| value.into_json().ok())
-            .map(|value| value.get("overlayRenderer").and_then(Value::as_str).unwrap_or("rtss") != "capframex")
+            .map(|value| !is_arc_power_overlay(value.get("overlayRenderer").and_then(Value::as_str).unwrap_or("rtss")))
             .unwrap_or(true)
     }
 }
@@ -848,6 +1065,227 @@ impl RtssOsdHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_overlay_renderer_keeps_the_rtss_lane_hidden() {
+        let legacy = settings_from_value(&json!({"overlayEnabled": true, "overlayRenderer": "capframex"}));
+        assert_eq!(legacy.renderer, "arcpower");
+        assert!(!is_arc_power_overlay("rtss"));
+        assert!(is_arc_power_overlay("arcpower"));
+        assert!(is_arc_power_overlay("capframex"));
+    }
+
+    fn fake_publisher(memory: &mut [u32]) -> std::mem::ManuallyDrop<Publisher> {
+        let mapping = Mapping { handle: std::ptr::null_mut(), view: memory.as_mut_ptr().cast(),
+            length: memory.len() * 4, version: BUSY_VERSION, entry_size: ENTRY_EX + EX_SIZE,
+            entry_offset: 40, count: 1, slot: Some(0) };
+        mapping.write_u32(HEADER.signature, SIGNATURE).unwrap();
+        mapping.write_u32(HEADER.version, BUSY_VERSION).unwrap();
+        mapping.write_bytes(40 + ENTRY_OWNER, OWNER).unwrap();
+        mapping.write_bytes(40 + ENTRY_EX, b"visible").unwrap();
+        let mtime = settings_path().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok());
+        std::mem::ManuallyDrop::new(Publisher { mapping: Some(mapping),
+            settings: Settings { enabled: true, ..Settings::default() }, last_mtime: mtime,
+            visible: true, pending_clear: false, pending_publish: false, stopped: false, latest: BTreeMap::new(), frame_history: Vec::new(), cpu_name: None, fps_seen: None })
+    }
+
+    #[test]
+    fn toggle_off_retains_busy_slot_until_a_retry_clears_it() {
+        let mut memory = vec![0u32; 2048];
+        let mut publisher = fake_publisher(&mut memory);
+        publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 1).unwrap();
+        publisher.toggle();
+        assert!(!publisher.visible);
+        assert!(publisher.mapping.is_some(), "busy slot must remain available for retry");
+        for _ in 0..100 { publisher.retry_clear(); }
+        assert!(publisher.pending_clear && !publisher.visible);
+        publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 0).unwrap();
+        publisher.publish(None);
+        assert!(!publisher.visible);
+        assert_eq!(memory[(40 + ENTRY_OWNER) / 4], 0);
+        assert_eq!(memory[(40 + ENTRY_EX) / 4], 0);
+    }
+
+    #[test]
+    fn explicit_reenable_waits_for_pending_clear_before_publishing() {
+        let mut memory = vec![0u32; 4096];
+        let mut publisher = fake_publisher(&mut memory);
+        let mapping = publisher.mapping.as_mut().unwrap();
+        mapping.zero(40 + ENTRY_OWNER, 256).unwrap();
+        mapping.zero(40 + ENTRY_EX, EX_SIZE).unwrap();
+        let base = 40 + mapping.entry_size;
+        mapping.count = 2;
+        mapping.slot = Some(1);
+        mapping.write_bytes(base + ENTRY_OWNER, OWNER).unwrap();
+        mapping.write_bytes(base + ENTRY_EX, b"visible").unwrap();
+        publisher.latest.insert("gpu".into(), json!({"gpuUtilPct":42}));
+        publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 1).unwrap();
+        publisher.toggle();
+        publisher.toggle();
+        assert!(publisher.visible && publisher.pending_clear);
+        assert_eq!(memory[(base + ENTRY_EX) / 4], u32::from_le_bytes(*b"visi"));
+        publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 0).unwrap();
+        publisher.retry_work();
+        assert!(publisher.visible && !publisher.pending_clear);
+        assert_ne!(memory[(base + ENTRY_EX) / 4], 0, "retry must republish without another telemetry sample");
+
+        // A slot can be taken between clearing and the republish attempt.
+        // Keep retrying instead of writing over the other owner or going blank.
+        publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 1).unwrap();
+        publisher.toggle();
+        publisher.toggle();
+        publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 0).unwrap();
+        publisher.retry_clear();
+        let mapping = publisher.mapping.as_ref().unwrap();
+        mapping.write_bytes(base + ENTRY_OWNER, b"Other").unwrap();
+        publisher.retry_work();
+        assert!(publisher.pending_publish);
+        assert_eq!(publisher.mapping.as_ref().unwrap().read_text(base + ENTRY_OWNER, 256), "Other");
+        publisher.mapping.as_ref().unwrap().zero(base + ENTRY_OWNER, 256).unwrap();
+        publisher.retry_work();
+        assert!(!publisher.pending_publish);
+        assert_ne!(memory[(base + ENTRY_EX) / 4], 0);
+    }
+
+    #[test]
+    fn hide_or_provider_switch_cancels_pending_republish() {
+        for provider_switch in [false, true] {
+            let mut memory = vec![0u32; 2048];
+            let mut publisher = fake_publisher(&mut memory);
+            publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 1).unwrap();
+            publisher.toggle();
+            publisher.toggle();
+            if provider_switch {
+                publisher.update_settings(Settings { enabled: true, renderer: "arcpower".into(), ..Settings::default() });
+            } else {
+                publisher.toggle();
+            }
+            publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 0).unwrap();
+            publisher.retry_work();
+            assert!(!publisher.visible && !publisher.pending_publish);
+            assert_eq!(memory[(40 + ENTRY_OWNER) / 4], 0);
+            assert_eq!(memory[(40 + ENTRY_EX) / 4], 0);
+        }
+    }
+
+    #[test]
+    fn pending_clear_does_not_touch_replaced_or_restarted_slots() {
+        for restart in [false, true] {
+            let mut memory = vec![0u32; 2048];
+            let mut publisher = fake_publisher(&mut memory);
+            publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 1).unwrap();
+            publisher.update_settings(Settings { enabled: false, ..Settings::default() });
+            assert!(publisher.pending_clear);
+            let mapping = publisher.mapping.as_ref().unwrap();
+            if restart { mapping.write_u32(HEADER.signature, 0xdead).unwrap(); }
+            else { mapping.zero(40 + ENTRY_OWNER, 256).unwrap(); mapping.write_bytes(40 + ENTRY_OWNER, b"Other").unwrap(); }
+            mapping.write_u32(HEADER.busy, 0).unwrap();
+            publisher.retry_clear();
+            assert!(!publisher.pending_clear);
+            assert_eq!(memory[(40 + ENTRY_EX) / 4], u32::from_le_bytes(*b"visi"));
+        }
+    }
+
+    #[test]
+    fn provider_switch_and_shutdown_keep_busy_cleanup_pending_without_revealing_overlay() {
+        let mut memory = vec![0u32; 2048];
+        let mut publisher = fake_publisher(&mut memory);
+        publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 1).unwrap();
+        publisher.update_settings(Settings { enabled: true, renderer: "arcpower".into(), ..Settings::default() });
+        publisher.clear();
+        assert!(publisher.pending_clear && !publisher.visible && publisher.stopped);
+        publisher.update_settings(Settings { enabled: true, ..Settings::default() });
+        publisher.toggle();
+        assert!(!publisher.visible);
+        publisher.mapping.as_ref().unwrap().write_u32(HEADER.busy, 0).unwrap();
+        publisher.retry_clear();
+        assert!(!publisher.pending_clear && !publisher.visible);
+        assert_eq!(memory[(40 + ENTRY_OWNER) / 4], 0);
+    }
+
+    #[test]
+    fn fps_interval_handles_tick_counter_wrap_without_instant_frametime() {
+        let mut memory = vec![0u32; 2048];
+        let publisher = fake_publisher(&mut memory);
+        let mapping = publisher.mapping.as_ref().unwrap();
+        let base = 5000;
+        mapping.write_u32(HEADER.app_entry_size, 312).unwrap();
+        mapping.write_u32(HEADER.app_arr_offset, base as u32).unwrap();
+        mapping.write_u32(HEADER.app_arr_size, 1).unwrap();
+        mapping.write_u32(base + APP_PROCESS_ID, 42).unwrap();
+        mapping.write_u32(base + APP_TIME0, u32::MAX - 499).unwrap();
+        mapping.write_u32(base + APP_TIME1, 500).unwrap();
+        mapping.write_u32(base + APP_FRAMES, 60).unwrap();
+        assert_eq!(mapping.foreground_fps_for_pid(42).stats.fps, Some(60.0));
+        assert_eq!(mapping.foreground_fps_for_pid(43).stats.fps, None);
+    }
+
+    fn fps_read(token: &str) -> FpsRead {
+        FpsRead { token: token.into(), stats: FpsStats {
+            fps: Some(60.0), avg: Some(58.0), low1: Some(40.0), low01: Some(30.0),
+            p99: Some(42.0), frame_time: Some(16.7), api: None } }
+    }
+
+    #[test]
+    fn a_repeated_rtss_token_keeps_the_fps_row_live_until_the_stale_bound() {
+        let mut memory = vec![0u32; 2048];
+        let mut publisher = fake_publisher(&mut memory);
+        let read = fps_read("10:20:600:16666");
+        let start = Instant::now();
+        assert_eq!(publisher.fresh_fps(42, &read, start).fps, Some(60.0));
+        assert_eq!(publisher.fresh_fps(42, &read, start + Duration::from_millis(100)).fps, Some(60.0));
+        assert_eq!(publisher.fresh_fps(42, &read, start + Duration::from_millis(1400)).fps, Some(60.0));
+        assert_eq!(publisher.fresh_fps(42, &read, start + Duration::from_millis(1500)).fps, Some(60.0),
+            "the 1500 ms bound is exclusive");
+        let stale = publisher.fresh_fps(42, &read, start + Duration::from_millis(1600));
+        assert!(stale.fps.is_none() && stale.avg.is_none() && stale.low1.is_none()
+            && stale.low01.is_none() && stale.p99.is_none() && stale.frame_time.is_none(),
+            "an unchanged token past the bound must blank every FPS field");
+    }
+
+    #[test]
+    fn a_new_token_restarts_the_staleness_window() {
+        let mut memory = vec![0u32; 2048];
+        let mut publisher = fake_publisher(&mut memory);
+        let start = Instant::now();
+        let first = fps_read("a");
+        let second = fps_read("b");
+        assert_eq!(publisher.fresh_fps(42, &first, start).fps, Some(60.0));
+        assert_eq!(publisher.fresh_fps(42, &first, start + Duration::from_millis(1400)).fps, Some(60.0));
+        assert_eq!(publisher.fresh_fps(42, &second, start + Duration::from_millis(1450)).fps, Some(60.0),
+            "a new token revives the row immediately");
+        assert_eq!(publisher.fresh_fps(42, &second, start + Duration::from_millis(2900)).fps, Some(60.0),
+            "the window restarted at the token change");
+        assert!(publisher.fresh_fps(42, &second, start + Duration::from_millis(3000)).fps.is_none());
+    }
+
+    #[test]
+    fn a_foreground_pid_change_restarts_the_staleness_window() {
+        let mut memory = vec![0u32; 2048];
+        let mut publisher = fake_publisher(&mut memory);
+        let read = fps_read("same");
+        let start = Instant::now();
+        assert_eq!(publisher.fresh_fps(42, &read, start).fps, Some(60.0));
+        assert_eq!(publisher.fresh_fps(42, &read, start + Duration::from_millis(1400)).fps, Some(60.0));
+        assert_eq!(publisher.fresh_fps(43, &read, start + Duration::from_millis(1450)).fps, Some(60.0),
+            "a pid change starts a fresh window even with the same token");
+        assert_eq!(publisher.fresh_fps(43, &read, start + Duration::from_millis(2900)).fps, Some(60.0));
+        assert!(publisher.fresh_fps(43, &read, start + Duration::from_millis(3000)).fps.is_none());
+    }
+
+    #[test]
+    fn a_stale_read_returns_a_nulled_sample_not_a_null_reply() {
+        let mut memory = vec![0u32; 2048];
+        let mut publisher = fake_publisher(&mut memory);
+        let read = fps_read("token");
+        let start = Instant::now();
+        publisher.fresh_fps(42, &read, start);
+        let stale = publisher.fresh_fps(42, &read, start + Duration::from_millis(1600));
+        let reply = foreground_sample(Some(42), &stale);
+        assert!(reply.is_object(), "a stale read must keep the object reply, not null");
+        assert_eq!(reply["pid"], json!(42));
+        assert_eq!(reply["fps"], Value::Null);
+    }
 
     #[test]
     fn foreground_sample_exposes_available_frame_pacing_metrics() {
@@ -869,9 +1307,13 @@ mod tests {
             settings: Settings::default(),
             last_mtime: None,
             visible: false,
+            pending_clear: false,
+            pending_publish: false,
+            stopped: false,
             latest: BTreeMap::new(),
             frame_history: Vec::new(),
             cpu_name: None,
+            fps_seen: None,
         };
         publisher.update_settings(Settings { enabled: true, ..Settings::default() });
         assert!(!publisher.visible, "enabling the master switch must not reveal the OSD");
@@ -899,6 +1341,7 @@ mod tests {
         assert!(text.contains("i7 5960X"), "chip names replace the CPU prefix: {text}");
         assert!(text.contains("B580"));
         assert!(text.contains("VRAM"));
+        assert!(!text.contains("VRAM1"), "a single adapter must not number its VRAM row: {text}");
         assert!(!text.contains("B580 VRAM"), "the VRAM row must not repeat the chip name");
         assert!(text.contains("DX12"));
         assert!(text.len() <= MAX_TEXT);
@@ -910,24 +1353,55 @@ mod tests {
         assert_eq!(short_gpu("Intel(R) Arc(TM) A770 Graphics"), "A770");
         assert_eq!(short_gpu("NVIDIA GeForce RTX 4070 12GB GDDR6X"), "RTX 4070");
 
-        let off = Settings { enabled: true, ..Settings::default() };
+        let settings = Settings { enabled: true, ..Settings::default() };
         let mut latest = BTreeMap::new();
         latest.insert("gpu".into(), json!({"deviceName":"Intel Arc B580 12GB GDDR6","vramTotalBytes":12.9e9,"gpuMemUsedBytes":3.2e9}));
-        let text = build_text(&off, &latest, &FpsStats::default(), false, None);
-        assert!(text.contains(">GPU<"), "chip names off must use the stock GPU label: {text}");
+        let text = build_text(&settings, &latest, &FpsStats::default(), false, None);
+        assert!(text.contains("B580"), "the compact model name is the default GPU label: {text}");
         assert!(text.contains(">VRAM<"), "the VRAM row is always plain: {text}");
-        assert!(text.contains(">CPU<"), "chip names off must use the stock CPU label: {text}");
-        assert!(!text.contains("B580") && !text.contains("12GB"), "chip names off must not leak the model or memory: {text}");
+        assert!(text.contains(">CPU<"), "an absent CPU name keeps the stock CPU label: {text}");
+        assert!(!text.contains("12GB") && !text.contains("GDDR6"), "the model label must not leak memory tokens: {text}");
     }
 
     #[test]
-    fn multiple_gpus_are_numbered_when_chip_names_are_off() {
+    fn single_gpu_keeps_plain_gpu_and_vram_labels() {
+        let settings = Settings {
+            enabled: true,
+            stats: ["gpu-util", "gpu-vram"].into_iter().map(str::to_owned).collect(),
+            ..Settings::default()
+        };
+        let mut latest = BTreeMap::new();
+        latest.insert("gpu".into(), json!({"gpuUtilPct": 42.0, "gpuMemUsedBytes": 3.2e9}));
+        let text = build_text(&settings, &latest, &FpsStats::default(), false, None);
+        assert!(text.contains(">GPU<"), "single adapter keeps the plain GPU heading: {text}");
+        assert!(text.contains(">VRAM<"), "single adapter keeps the plain VRAM heading: {text}");
+        assert!(!text.contains(">GPU1<") && !text.contains(">VRAM1<"), "single adapter must not gain an ordinal: {text}");
+    }
+
+    #[test]
+    fn multiple_gpus_without_names_keep_ordered_ordinals() {
+        let settings = Settings {
+            enabled: true,
+            stats: ["gpu-util", "gpu-vram"].into_iter().map(str::to_owned).collect(),
+            ..Settings::default()
+        };
+        let mut latest = BTreeMap::new();
+        latest.insert("gpu-a".into(), json!({"gpuUtilPct": 42.0, "gpuMemUsedBytes": 3.2e9}));
+        latest.insert("gpu-b".into(), json!({"gpuUtilPct": 30.0, "gpuMemUsedBytes": 4e9}));
+        let text = build_text(&settings, &latest, &FpsStats::default(), false, None);
+        assert!(text.contains(">GPU1<") && text.contains(">GPU2<"), "{text}");
+        assert!(text.contains(">VRAM1<") && text.contains(">VRAM2<"), "{text}");
+    }
+
+    #[test]
+    fn multiple_gpus_disambiguate_duplicate_model_names() {
         let settings = Settings { enabled: true, ..Settings::default() };
         let mut latest = BTreeMap::new();
         latest.insert("gpu-a".into(), json!({"deviceName":"Intel Arc B580"}));
         latest.insert("gpu-b".into(), json!({"deviceName":"Intel Arc B580"}));
         let text = build_text(&settings, &latest, &FpsStats::default(), false, None);
-        assert!(text.contains(">GPU1<") && text.contains(">GPU2<"), "{text}");
+        assert!(text.contains("B580"), "{text}");
+        assert!(text.contains("B580 Secondary"), "{text}");
         assert!(text.contains(">VRAM1<") && text.contains(">VRAM2<"), "{text}");
     }
 
@@ -942,6 +1416,66 @@ mod tests {
         let stats = FpsStats { fps: Some(60.0), frame_time: Some(16.67), ..FpsStats::default() };
         assert!(build_text(&settings, &latest, &stats, true, None).contains("<OBJ=00000000>"));
         assert!(!build_text(&settings, &latest, &stats, false, None).contains("<OBJ="));
+    }
+
+    #[test]
+    fn row_order_moves_line_groups_and_the_frametime_graph() {
+        let settings = Settings {
+            enabled: true,
+            stats: ["fps", "frametime", "gpu-util", "cpu-util"].into_iter().map(str::to_owned).collect(),
+            rows: vec![
+                json!({"id":"gpu","stats":["gpu-util"]}),
+                json!({"id":"fps","stats":["fps"]}),
+                json!({"id":"frametime","stats":["frametime"]}),
+                json!({"id":"cpu","stats":["cpu-util"]}),
+            ],
+            ..Settings::default()
+        };
+        let mut latest = BTreeMap::new();
+        latest.insert("gpu".into(), json!({"deviceName":"Intel Arc B580","gpuUtilPct":42.0}));
+        let stats = FpsStats { fps: Some(60.0), frame_time: Some(16.67), ..FpsStats::default() };
+        let text = build_text(&settings, &latest, &stats, true, Some("Intel Core i7-5960X"));
+        let gpu = text.find("B580").unwrap();
+        let fps = text.find(">FPS<").unwrap();
+        let frametime = text.find("Frametime").unwrap();
+        let graph = text.find("<OBJ=").unwrap();
+        let cpu = text.find("i7 5960X").unwrap();
+        assert!(gpu < fps && fps < frametime && frametime < graph && graph < cpu, "{text}");
+    }
+
+    #[test]
+    fn legacy_fps_plus_frametime_row_keeps_frametime_after_fps() {
+        let settings = Settings {
+            enabled: true,
+            stats: ["fps", "frametime"].into_iter().map(str::to_owned).collect(),
+            rows: vec![json!({"id":"fps","stats":["fps","frametime"]})],
+            ..Settings::default()
+        };
+        let stats = FpsStats { fps: Some(60.0), frame_time: Some(16.67), ..FpsStats::default() };
+        let text = build_text(&settings, &BTreeMap::new(), &stats, true, None);
+        let fps = text.find(">FPS<").unwrap();
+        let frametime = text.find("Frametime").unwrap();
+        let graph = text.find("<OBJ=").unwrap();
+        assert!(fps < frametime && frametime < graph, "{text}");
+    }
+
+    #[test]
+    fn frametime_row_at_top_puts_the_graph_before_fps() {
+        let settings = Settings {
+            enabled: true,
+            stats: ["fps", "frametime"].into_iter().map(str::to_owned).collect(),
+            rows: vec![
+                json!({"id":"frametime","stats":["frametime"]}),
+                json!({"id":"fps","stats":["fps"]}),
+            ],
+            ..Settings::default()
+        };
+        let stats = FpsStats { fps: Some(60.0), frame_time: Some(16.67), ..FpsStats::default() };
+        let text = build_text(&settings, &BTreeMap::new(), &stats, true, None);
+        let frametime = text.find("Frametime").unwrap();
+        let graph = text.find("<OBJ=").unwrap();
+        let fps = text.find(">FPS<").unwrap();
+        assert!(frametime < graph && graph < fps, "{text}");
     }
 
     #[test]
@@ -980,6 +1514,26 @@ mod tests {
         assert_eq!(color("#12abef", "FFFFFF"), "12ABEF");
         assert_eq!(color("bad", "abcdef"), "ABCDEF");
         assert_eq!(short_gpu("Intel(R) Arc(TM) B580 Graphics"), "B580");
+    }
+
+    #[test]
+    fn clearing_a_slot_notifies_rtss_of_the_changed_frame() {
+        let mut memory = vec![0u32; 2048];
+        let mut mapping = std::mem::ManuallyDrop::new(Mapping {
+            handle: std::ptr::null_mut(), view: memory.as_mut_ptr().cast(),
+            length: memory.len() * 4, version: EXT_VERSION,
+            entry_size: ENTRY_EX + EX_SIZE, entry_offset: 40, count: 1, slot: Some(0),
+        });
+        let base = mapping.entry_offset;
+        mapping.write_u32(HEADER.signature, SIGNATURE).unwrap();
+        mapping.write_u32(HEADER.version, EXT_VERSION).unwrap();
+        mapping.write_bytes(base + ENTRY_OWNER, OWNER).unwrap();
+        mapping.write_bytes(base + ENTRY_EX, b"visible").unwrap();
+        mapping.write_u32(HEADER.frame, 7).unwrap();
+        mapping.clear();
+        assert!(mapping.read_text(base + ENTRY_OWNER, 256).is_empty());
+        assert!(mapping.read_text(base + ENTRY_EX, EX_SIZE).is_empty());
+        assert_eq!(mapping.read_u32(HEADER.frame), Some(8));
     }
 
     #[test]

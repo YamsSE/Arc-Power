@@ -33,10 +33,12 @@ use super::{
     gpu_apply_identity::{identity_from_row, ApplyIdentity},
     gpu_devices,
     profile_apply_preflight::{ProfileApplyPlan, ProfileTempCeilings},
-    profile_store::ProfileStore,
+    profile_store::{profile_by_id, ProfileStore},
     services, wire,
 };
+use serde::Serialize;
 use serde_json::{json, Value};
+use std::sync::{Condvar, Mutex};
 
 /// Which host is asking. Only the elevated native host may apply natively;
 /// mock and unelevated runs always fall back to the compatibility broker.
@@ -57,8 +59,8 @@ pub struct HostTarget {
     pub physical_target: Value,
 }
 
-/// Typed failure for profile/device resolution. Every failure delegates; the
-/// variants exist so the caller can log or report the exact cause.
+/// Typed failure for profile/device resolution. Compatibility callers usually
+/// delegate; boot records a blocked preflight instead. Variants keep the cause.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostApplyFailure {
     ProfileNotFound { profile_id: String },
@@ -73,7 +75,9 @@ pub enum HostApplyFailure {
 }
 
 impl HostApplyFailure {
-    /// Electron's boot/tray reason vocabulary where it exists.
+    /// Electron's boot/tray reason vocabulary where it exists. The three
+    /// target-resolution messages are intentionally native-specific: more
+    /// precise and omitting persisted GPU keys.
     pub fn reason(&self) -> String {
         match self {
             Self::ProfileNotFound { profile_id } => format!("profile '{profile_id}' not found"),
@@ -81,10 +85,14 @@ impl HostApplyFailure {
             Self::ProfileInvalid { message } => format!("profile invalid: {message}"),
             Self::NoDevices => "no devices enumerated".into(),
             Self::NoPersistedDevice => "no persisted GPU selection".into(),
-            Self::DeviceNotEnumerated { .. }
-            | Self::DeviceAmbiguous { .. }
-            | Self::DeviceNotWritable { .. } => {
-                "stale GPU target: the persisted device is no longer enumerated".into()
+            Self::DeviceNotEnumerated { .. } => {
+                "GPU target key is not present in the current native inventory".into()
+            }
+            Self::DeviceAmbiguous { .. } => {
+                "GPU target key matches multiple native inventory rows".into()
+            }
+            Self::DeviceNotWritable { .. } => {
+                "GPU target matches a read-only or identity-ambiguous inventory row".into()
             }
             Self::DeviceIdentity { message } => {
                 format!("device target resolution failed: {message}")
@@ -113,6 +121,18 @@ pub enum HostRefusalKind {
 }
 
 impl HostRefusalKind {
+    pub fn category(self) -> &'static str {
+        match self {
+            Self::Ceiling => "ceiling-refused",
+            Self::ExtendedUnavailable => "extended-controls-unavailable",
+            Self::Waiver => "waiver-refused",
+            Self::CapabilityCeiling => "capability-ceiling-refused",
+            Self::RefusalCacheUnavailable => "refusal-cache-unavailable",
+            Self::Driver => "driver-refused",
+            Self::ExecutionFailed => "execution-failed",
+        }
+    }
+
     pub fn flags(self) -> Value {
         match self {
             Self::Ceiling => json!({ "ocModeRefused": true }),
@@ -165,6 +185,580 @@ impl HostApplyOutcome {
             _ => None,
         }
     }
+
+    pub fn category(&self) -> &'static str {
+        match self {
+            Self::Planned(_) => "planned",
+            Self::Applied { .. } => "applied",
+            Self::AlreadyApplied { .. } => "already-applied",
+            Self::Refused { kind, .. } => kind.category(),
+            Self::Delegate { .. } => "delegate",
+        }
+    }
+}
+
+/// Native boot-apply status. The legacy `ok`, `detail` and `at` fields remain
+/// present in the serialized report; these additive fields identify which
+/// startup stage completed without exposing profile settings or GPU state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BootApplyStatus {
+    Starting,
+    Disabled,
+    NoActiveEntries,
+    StoreFailure,
+    InventoryFailure,
+    PreflightBlocked,
+    Applying,
+    Partial,
+    Completed,
+    Failed,
+}
+
+impl BootApplyStatus {
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Starting | Self::Applying)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BootApplyEntryStatus {
+    Planned,
+    Blocked,
+    NotAttempted,
+    Applying,
+    Partial,
+    Completed,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootApplyBlocker {
+    pub profile_id: String,
+    pub category: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootApplyEntryReport {
+    pub profile_id: String,
+    pub status: BootApplyEntryStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Only populated from a successfully resolved native target.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused_controls: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootApplyReport {
+    pub ok: bool,
+    pub detail: String,
+    pub at: u64,
+    pub status: BootApplyStatus,
+    pub entries: Vec<BootApplyEntryReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<BootApplyBlocker>,
+}
+
+impl BootApplyReport {
+    pub fn cancelled() -> Self {
+        Self::new(BootApplyStatus::Failed, false, "Native boot apply cancelled during shutdown")
+    }
+
+    pub fn cancel(&mut self) {
+        self.status = BootApplyStatus::Failed;
+        self.ok = false;
+        self.detail = "Native boot apply cancelled during shutdown; earlier operations may have applied".into();
+        for entry in &mut self.entries {
+            if matches!(entry.status, BootApplyEntryStatus::Planned | BootApplyEntryStatus::Applying) {
+                entry.status = BootApplyEntryStatus::NotAttempted;
+                entry.category = None;
+                entry.reason = None;
+            }
+        }
+    }
+    pub fn new(status: BootApplyStatus, ok: bool, detail: impl Into<String>) -> Self {
+        Self {
+            ok,
+            detail: detail.into(),
+            at: unix_time_ms(),
+            status,
+            entries: Vec::new(),
+            blocker: None,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        self.status.is_terminal()
+    }
+
+    /// Finalize the diagnostic after every preflighted profile was passed
+    /// through the existing executor. A routed subset with preflight refusals
+    /// is never represented as a full success.
+    pub fn finish_execution(&mut self, all_planned: bool) {
+        let failure = self
+            .entries
+            .iter()
+            .find(|entry| entry.status == BootApplyEntryStatus::Failed);
+        let partial_count = self
+            .entries
+            .iter()
+            .filter(|entry| entry.status == BootApplyEntryStatus::Partial)
+            .count();
+        let all_succeeded = all_planned
+            && !self.entries.is_empty()
+            && self
+                .entries
+                .iter()
+                .all(|entry| entry.status == BootApplyEntryStatus::Completed);
+
+        self.ok = all_succeeded;
+        self.status = if all_succeeded {
+            BootApplyStatus::Completed
+        } else if all_planned && failure.is_none() && partial_count > 0 {
+            BootApplyStatus::Partial
+        } else {
+            BootApplyStatus::Failed
+        };
+        self.detail = if all_succeeded {
+            format!("Applied {} active profile(s)", self.entries.len())
+        } else if let Some(entry) = failure {
+            let reason = entry.reason.as_deref().unwrap_or("native apply did not complete");
+            if partial_count > 0 {
+                format!(
+                    "Profile '{}': {reason}; {partial_count} other profile(s) may have applied routed controls while refusing others",
+                    entry.profile_id
+                )
+            } else {
+                format!("Profile '{}': {reason}", entry.profile_id)
+            }
+        } else if partial_count > 0 {
+            format!(
+                "Partially applied {partial_count} profile(s); routed controls may have applied while refused controls were skipped"
+            )
+        } else {
+            "Native boot apply could not execute the planned batch".into()
+        };
+    }
+}
+
+/// The proof threshold for "the offset is at 0 V" (one product mV step).
+const VOLTAGE_RESTORED_EPSILON_V: f64 = 0.0005;
+
+fn finite_number(value: Option<&Value>) -> Option<f64> {
+    value.and_then(Value::as_f64).filter(|value| value.is_finite())
+}
+
+/// `Math.round`: JS rounds `-x.5` toward +infinity where `f64::round` rounds
+/// away from zero. The requested whole-mV value must render identically on
+/// both surfaces, so the JS rule is reproduced rather than assumed.
+fn round_like_js(value: f64) -> f64 {
+    (value + 0.5).floor()
+}
+
+/// The honest voltage-offset failure sentence for the NATIVE boot `detail`.
+///
+/// Mirrors `voltageNotRestoredText` (src/renderer/pure/errors.ts) and
+/// `voltageNotRestoredClause` (src/main/tray.js) exactly. Both sides pin the
+/// same literal: the Rust test `the_native_boot_detail_carries_the_identical_not_restored_clause`
+/// and the JS test `the strong sentence is the exact literal the native boot
+/// detail emits`. Strong only on proof - a
+/// post-rollback read proving the offset clear, or a pre-write Sysman baseline
+/// of 0 at a known scale with no rollback attempted. `igclOffsetCleared` alone
+/// is not proof: it only says the IGCL writer cleared its own offset before
+/// the Sysman writer ran.
+pub fn voltage_not_restored_clause(per: &Value) -> Option<String> {
+    if per.get("ok").and_then(Value::as_bool) == Some(true) { return None; }
+    let context = per.get("sysmanContext");
+    let requested = finite_number(context.and_then(|context| context.get("requestedOffsetV")))?;
+    let requested_mv = round_like_js(requested * 1000.0);
+    if requested_mv == 0.0 { return None; }
+    let rollback = per.get("rollback");
+    let read_back = finite_number(rollback.and_then(|rollback| rollback.get("readBack"))
+        .and_then(|read_back| read_back.get("offsetV")));
+    let rollback_proven_clear = rollback.and_then(|rollback| rollback.get("ok"))
+        .and_then(Value::as_bool) == Some(true)
+        && read_back.is_some_and(|offset| offset.abs() <= VOLTAGE_RESTORED_EPSILON_V);
+    let scale = finite_number(context.and_then(|context| context.get("scale")));
+    let baseline = finite_number(context.and_then(|context| context.get("baselineOffsetNative")));
+    let baseline_proven_clear = scale.is_some()
+        && baseline.is_some_and(|offset| offset.abs() <= VOLTAGE_RESTORED_EPSILON_V);
+    let rollback_attempted = rollback.and_then(|rollback| rollback.get("attempted"))
+        .and_then(Value::as_bool) == Some(true);
+    let strong = rollback_proven_clear
+        || (per.get("igclOffsetCleared").and_then(Value::as_bool) == Some(true)
+            && !rollback_attempted && baseline_proven_clear);
+    let requested_mv = requested_mv as i64;
+    if strong {
+        return Some(format!("Voltage offset is currently 0 mV (stock); the profile's {requested_mv} mV was not restored. The driver did not accept the write. Refresh, then apply again."));
+    }
+    if per.get("stateMayHaveChanged").and_then(Value::as_bool) == Some(true) {
+        return Some(format!("The voltage offset may now be 0 mV instead of the profile's {requested_mv} mV. Refresh before another apply."));
+    }
+    None
+}
+
+pub fn boot_apply_entry_report(
+    prepared: &HostApplyBatchPrepared,
+    outcome: &HostApplyOutcome,
+) -> BootApplyEntryReport {
+    let (target_key, refused_controls) = match &prepared.outcome {
+        HostApplyOutcome::Planned(plan) => (
+            Some(plan.target.device_key.clone()),
+            plan.refused_per_control
+                .as_object()
+                .map(|refusals| refusals.keys().cloned().collect::<Vec<_>>())
+                .filter(|controls| !controls.is_empty()),
+        ),
+        _ => (None, None),
+    };
+    let partial = refused_controls.is_some()
+        && matches!(
+            outcome,
+            HostApplyOutcome::Applied { .. } | HostApplyOutcome::AlreadyApplied { .. }
+        );
+
+    let status = if partial {
+        BootApplyEntryStatus::Partial
+    } else if matches!(
+        outcome,
+        HostApplyOutcome::Applied { .. } | HostApplyOutcome::AlreadyApplied { .. }
+    ) {
+        BootApplyEntryStatus::Completed
+    } else {
+        BootApplyEntryStatus::Failed
+    };
+    let reason = if partial {
+        Some(
+            "Some requested controls were refused during preflight; routed controls may have applied"
+                .into(),
+        )
+    } else {
+        outcome.reason().map(str::to_owned)
+    };
+    // A failed entry names the voltage state exactly like the renderer toast
+    // and the tray balloon: only the proof-carrying result produces a clause.
+    let voltage = if status == BootApplyEntryStatus::Failed {
+        let per_control = match outcome {
+            HostApplyOutcome::Refused { per_control, .. } => Some(per_control),
+            HostApplyOutcome::Applied { result, .. }
+            | HostApplyOutcome::AlreadyApplied { result, .. } => result.get("perControl"),
+            _ => None,
+        };
+        // The same key the renderer surfaces read: the canonical per-control
+        // result of the voltage lane.
+        per_control.and_then(|per_control| per_control.get("gpuVoltOffsetV"))
+            .and_then(voltage_not_restored_clause)
+    } else {
+        None
+    };
+    let reason = match (reason, voltage) {
+        (Some(reason), Some(clause)) => Some(format!("{reason} {clause}")),
+        (reason, _) => reason,
+    };
+
+    BootApplyEntryReport {
+        profile_id: prepared.profile_id.clone(),
+        status,
+        category: Some(if partial {
+            "partial-apply".into()
+        } else {
+            outcome.category().to_owned()
+        }),
+        reason,
+        target_key,
+        refused_controls,
+    }
+}
+
+fn unix_time_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
+/// Shared native-only report storage. The renderer's existing outcome query
+/// can wait for a terminal report without racing the detached apply worker.
+#[derive(Default)]
+pub struct BootApplyReportStore {
+    report: Mutex<Option<BootApplyReport>>,
+    changed: Condvar,
+}
+
+impl BootApplyReportStore {
+    pub fn begin(&self) {
+        self.set(BootApplyReport::new(
+            BootApplyStatus::Starting,
+            false,
+            "Native boot apply is starting",
+        ));
+    }
+
+    pub fn set(&self, mut report: BootApplyReport) {
+        report.at = unix_time_ms();
+        *self.report.lock().unwrap_or_else(|error| error.into_inner()) = Some(report);
+        self.changed.notify_all();
+    }
+
+    pub fn update(&self, update: impl FnOnce(&mut BootApplyReport)) {
+        let mut guard = self.report.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(report) = guard.as_mut() {
+            update(report);
+            report.at = unix_time_ms();
+            self.changed.notify_all();
+        }
+    }
+
+    pub fn snapshot(&self) -> Option<BootApplyReport> {
+        self.report
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    pub fn wait_for_terminal(&self) -> Option<BootApplyReport> {
+        let mut guard = self.report.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            match guard.as_ref() {
+                Some(report) if report.is_terminal() => return Some(report.clone()),
+                Some(_) => {
+                    guard = self
+                        .changed
+                        .wait(guard)
+                        .unwrap_or_else(|error| error.into_inner());
+                }
+                None => return None,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostApplyBatchRequest {
+    pub profile_id: String,
+    pub device_key: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostApplyBatchPrepared {
+    pub profile_id: String,
+    pub outcome: HostApplyOutcome,
+}
+
+/// A fully preflighted batch, or the first blocker and the entries that were
+/// deliberately not planned. A blocked batch is never eligible for execution.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostApplyBatchPlan {
+    pub prepared: Vec<HostApplyBatchPrepared>,
+    pub report: BootApplyReport,
+}
+
+/// Retry only inventory enumeration, before any capability read or apply can
+/// invoke a setter. A nonempty snapshot must still pass normal target proof.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BootInventoryFailure { Cancelled, Unavailable }
+
+pub fn boot_inventory_with_retry(
+    attempts: usize,
+    mut inventory: impl FnMut() -> Value,
+    mut sleep: impl FnMut(),
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<Value>, BootInventoryFailure> {
+    for attempt in 0..attempts {
+        if cancelled() { return Err(BootInventoryFailure::Cancelled); }
+        if let Some(rows) = inventory().as_array().filter(|rows| !rows.is_empty()) {
+            if cancelled() { return Err(BootInventoryFailure::Cancelled); }
+            return Ok(rows.clone());
+        }
+        if attempt + 1 < attempts {
+            sleep();
+        }
+    }
+    if cancelled() { Err(BootInventoryFailure::Cancelled) } else { Err(BootInventoryFailure::Unavailable) }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BootTargetReadinessFailure {
+    Cancelled,
+    Unavailable,
+    Target { index: usize, failure: HostApplyFailure },
+}
+
+/// Resolve every active target from the same fresh inventory before entering
+/// capability preflight. This stage calls no capability or apply functions.
+/// Compare the inputs used by boot planning after target readiness. Settings are
+/// compared in full because target resolution and planning consume more than the
+/// boot flag; active entries include the complete selected profile documents.
+pub fn boot_snapshot_unchanged(
+    settings: &Value, profiles: &[Value], current_settings: &Value, current_profiles: &[Value],
+) -> bool {
+    settings == current_settings
+        && crate::backend::profile_store::active_profile_entries(settings, profiles)
+            == crate::backend::profile_store::active_profile_entries(current_settings, current_profiles)
+}
+
+pub fn boot_targets_with_retry(
+    requests: &[HostApplyBatchRequest], settings: &Value, profiles: &[Value], attempts: usize,
+    mut inventory: impl FnMut() -> Value, mut sleep: impl FnMut(), cancelled: impl Fn() -> bool,
+) -> Result<Vec<Value>, BootTargetReadinessFailure> {
+    let mut last = BootTargetReadinessFailure::Unavailable;
+    for attempt in 0..attempts {
+        if cancelled() { return Err(BootTargetReadinessFailure::Cancelled); }
+        let snapshot = inventory();
+        if cancelled() { return Err(BootTargetReadinessFailure::Cancelled); }
+        if let Some(rows) = snapshot.as_array().filter(|rows| !rows.is_empty()) {
+            let mut blocker = None;
+            for (index, request) in requests.iter().enumerate() {
+                let resolved = resolve_profile_in(profiles, &request.profile_id)
+                    .and_then(|profile| resolve_host_target(rows, settings, &profile, request.device_key.as_deref()));
+                if let Err(failure) = resolved {
+                    blocker = Some(BootTargetReadinessFailure::Target { index, failure });
+                    break;
+                }
+            }
+            match blocker {
+                None => return Ok(rows.clone()),
+                Some(failure) => last = failure,
+            }
+        } else {
+            last = BootTargetReadinessFailure::Unavailable;
+        }
+        if attempt + 1 < attempts { sleep(); }
+    }
+    if cancelled() { Err(BootTargetReadinessFailure::Cancelled) } else { Err(last) }
+}
+
+pub fn boot_target_failure_report(requests: &[HostApplyBatchRequest], index: usize, failure: &HostApplyFailure) -> BootApplyReport {
+    let request = &requests[index];
+    let reason = failure.reason();
+    let mut report = BootApplyReport::new(BootApplyStatus::PreflightBlocked, false,
+        format!("Native boot apply was blocked by profile '{}': {reason}", request.profile_id));
+    report.blocker = Some(BootApplyBlocker { profile_id: request.profile_id.clone(), category: "delegate".into(), reason: reason.clone() });
+    report.entries = requests.iter().enumerate().map(|(i, entry)| BootApplyEntryReport {
+        profile_id: entry.profile_id.clone(),
+        status: if i == index { BootApplyEntryStatus::Blocked } else { BootApplyEntryStatus::NotAttempted },
+        category: (i == index).then(|| "delegate".into()),
+        reason: (i == index).then(|| reason.clone()),
+        target_key: None, refused_controls: None,
+    }).collect();
+    report
+}
+
+pub fn plan_host_apply_batch(
+    requests: &[HostApplyBatchRequest],
+    mut plan: impl FnMut(&HostApplyBatchRequest) -> HostApplyOutcome,
+) -> HostApplyBatchPlan {
+    if requests.is_empty() {
+        return HostApplyBatchPlan {
+            prepared: Vec::new(),
+            report: BootApplyReport::new(
+                BootApplyStatus::NoActiveEntries,
+                true,
+                "No active profiles are configured for boot apply",
+            ),
+        };
+    }
+
+    let mut prepared = Vec::with_capacity(requests.len());
+    let mut report = BootApplyReport::new(
+        BootApplyStatus::Applying,
+        false,
+        "Native boot apply preflight is in progress",
+    );
+    for (index, request) in requests.iter().enumerate() {
+        let outcome = plan(request);
+        if let HostApplyOutcome::Planned(ref plan) = outcome {
+            report.entries.push(BootApplyEntryReport {
+                profile_id: request.profile_id.clone(),
+                status: BootApplyEntryStatus::Planned,
+                category: Some(outcome.category().into()),
+                reason: None,
+                target_key: Some(plan.target.device_key.clone()),
+                refused_controls: plan
+                    .refused_per_control
+                    .as_object()
+                    .map(|refusals| refusals.keys().cloned().collect::<Vec<_>>())
+                    .filter(|controls| !controls.is_empty()),
+            });
+            prepared.push(HostApplyBatchPrepared {
+                profile_id: request.profile_id.clone(),
+                outcome,
+            });
+            continue;
+        }
+
+        let category = outcome.category().to_owned();
+        let reason = outcome
+            .reason()
+            .unwrap_or("profile could not be preflighted")
+            .to_owned();
+        report.entries.push(BootApplyEntryReport {
+            profile_id: request.profile_id.clone(),
+            status: BootApplyEntryStatus::Blocked,
+            category: Some(category.clone()),
+            reason: Some(reason.clone()),
+            target_key: None,
+            refused_controls: None,
+        });
+        report.blocker = Some(BootApplyBlocker {
+            profile_id: request.profile_id.clone(),
+            category,
+            reason: reason.clone(),
+        });
+        for later in requests.iter().skip(index + 1) {
+            report.entries.push(BootApplyEntryReport {
+                profile_id: later.profile_id.clone(),
+                status: BootApplyEntryStatus::NotAttempted,
+                category: None,
+                reason: None,
+                target_key: None,
+                refused_controls: None,
+            });
+        }
+        report.status = BootApplyStatus::PreflightBlocked;
+        report.detail = format!(
+            "Native boot apply was blocked by profile '{}': {reason}",
+            request.profile_id
+        );
+        return HostApplyBatchPlan { prepared, report };
+    }
+
+    report.detail = format!(
+        "Preflight passed for {} active profile(s); native apply is starting",
+        requests.len()
+    );
+    HostApplyBatchPlan { prepared, report }
+}
+
+/// Execute only a completely planned batch, preserving the shared per-profile
+/// execution route and order. The callbacks let the host keep its existing
+/// post-apply notifications while tests can inject a no-hardware executor.
+pub fn execute_host_apply_batch(
+    batch: &HostApplyBatchPlan,
+    mut execute: impl FnMut(usize, &HostApplyBatchPrepared) -> HostApplyOutcome,
+    mut after: impl FnMut(usize, &HostApplyBatchPrepared, &HostApplyOutcome),
+) -> bool {
+    if batch.report.status != BootApplyStatus::Applying
+        || batch.prepared.len() != batch.report.entries.len()
+    {
+        return false;
+    }
+    for (index, entry) in batch.prepared.iter().enumerate() {
+        let outcome = execute(index, entry);
+        after(index, entry, &outcome);
+    }
+    true
 }
 
 /// The host inputs that come from the caller (slice 2) rather than a renderer.
@@ -212,9 +806,7 @@ pub fn resolve_profile_in(
     profiles: &[Value],
     profile_id: &str,
 ) -> Result<Value, HostApplyFailure> {
-    let profile = profiles
-        .iter()
-        .find(|profile| profile.get("id").and_then(Value::as_str) == Some(profile_id))
+    let profile = profile_by_id(profiles, profile_id)
         .ok_or_else(|| HostApplyFailure::ProfileNotFound { profile_id: profile_id.to_owned() })?;
     if !profile.get("settings").is_some_and(Value::is_object) {
         return Err(HostApplyFailure::ProfileInvalid {
@@ -275,12 +867,13 @@ pub fn resolve_host_target(
         _ => return Err(HostApplyFailure::DeviceAmbiguous { device_key: key.into() }),
     };
     if !writable_row(row) {
-        // Intentional slice-2 coverage gap: a `pnp:`-keyed selection only
-        // ever matches an OS identity row, which is non-writable here, so
-        // PNP-bound profiles always delegate. Electron bridges the key with a
-        // live PNP-location snapshot (`src/main/apply-on-boot.js:281-286`)
-        // after one re-enumeration on a key miss (`:262-271`). That is safe
-        // because the compatibility broker performs the actual apply.
+        // `list_devices_merged` adds a PNP alias to an IGCL row only when a
+        // complete SetupAPI snapshot proves a unique PCI/BDF match. If that
+        // proof is unavailable, a PNP key may match only the read-only OS row
+        // and is refused here. Compatibility profile-load paths may delegate to
+        // Electron, which bridges PNP identity through a live location snapshot
+        // (`src/main/apply-on-boot.js:262-286`); native boot is fail-closed and
+        // reports this as a blocked preflight.
         return Err(HostApplyFailure::DeviceNotWritable { device_key: key.into() });
     }
     let identity = identity_from_row(row)
@@ -816,6 +1409,17 @@ mod tests {
     }
 
     #[test]
+    fn profile_resolution_uses_the_last_duplicate_id() {
+        let profiles = vec![
+            json!({"id":"same","deviceKey":"gpu-a","settings":null}),
+            json!({"id":"same","deviceKey":"gpu-b","settings":{"powerLimitW":220}}),
+        ];
+        let resolved = resolve_profile_in(&profiles, "same").unwrap();
+        assert_eq!(resolved["deviceKey"], "gpu-b");
+        assert_eq!(resolved["settings"]["powerLimitW"], 220);
+    }
+
+    #[test]
     fn host_target_resolution_pins_the_persisted_key_without_ordinal_fallback() {
         let inventory = vec![row(4, 0), row(3, 1)];
         // The profile's per-GPU key wins over the persisted selection.
@@ -841,23 +1445,37 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             stale.reason(),
-            "stale GPU target: the persisted device is no longer enumerated"
+            "GPU target key is not present in the current native inventory"
         );
         assert!(matches!(stale, HostApplyFailure::DeviceNotEnumerated { .. }));
 
         let ambiguous = vec![row(3, 0), row(3, 1)];
-        assert!(matches!(
-            resolve_host_target(&ambiguous, &json!({"deviceKey": key(3)}), &json!({}), None).unwrap_err(),
-            HostApplyFailure::DeviceAmbiguous { .. }
-        ));
+        let ambiguous = resolve_host_target(
+            &ambiguous,
+            &json!({"deviceKey": key(3)}),
+            &json!({}),
+            None,
+        ).unwrap_err();
+        assert_eq!(
+            ambiguous.reason(),
+            "GPU target key matches multiple native inventory rows"
+        );
+        assert!(matches!(ambiguous, HostApplyFailure::DeviceAmbiguous { .. }));
 
         let mut os = row(3, 0);
         os["synthetic"] = json!(true);
         os["backendKind"] = json!("os");
-        assert!(matches!(
-            resolve_host_target(&[os], &json!({"deviceKey": key(3)}), &json!({}), None).unwrap_err(),
-            HostApplyFailure::DeviceNotWritable { .. }
-        ));
+        let not_writable = resolve_host_target(
+            &[os],
+            &json!({"deviceKey": key(3)}),
+            &json!({}),
+            None,
+        ).unwrap_err();
+        assert_eq!(
+            not_writable.reason(),
+            "GPU target matches a read-only or identity-ambiguous inventory row"
+        );
+        assert!(matches!(not_writable, HostApplyFailure::DeviceNotWritable { .. }));
 
         assert!(matches!(
             resolve_host_target(&inventory, &json!({}), &json!({}), None).unwrap_err(),
@@ -1567,5 +2185,448 @@ mod tests {
         );
         assert_eq!(executions.get(), 0, "Delegate performs zero executions");
         assert!(matches!(outcome, HostApplyOutcome::Delegate { .. }));
+    }
+
+    fn batch_request(profile_id: &str) -> HostApplyBatchRequest {
+        HostApplyBatchRequest {
+            profile_id: profile_id.to_owned(),
+            device_key: None,
+        }
+    }
+
+    #[test]
+    fn boot_inventory_retries_are_bounded_and_stop_on_first_available_snapshot() {
+        let calls = std::cell::Cell::new(0);
+        let sleeps = std::cell::Cell::new(0);
+        let result = boot_inventory_with_retry(3, || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 { json!([]) } else { json!([{"id": 1}]) }
+        }, || sleeps.set(sleeps.get() + 1), || false);
+        assert_eq!(result, Ok(vec![json!({"id": 1})]));
+        assert_eq!((calls.get(), sleeps.get()), (2, 1));
+
+        calls.set(0);
+        sleeps.set(0);
+        let exhausted = boot_inventory_with_retry(3, || {
+            calls.set(calls.get() + 1);
+            Value::Null
+        }, || sleeps.set(sleeps.get() + 1), || false);
+        assert_eq!(exhausted, Err(BootInventoryFailure::Unavailable));
+        assert_eq!((calls.get(), sleeps.get()), (3, 2));
+    }
+
+    #[test]
+    fn boot_shutdown_during_retry_sleep_stops_before_preflight_and_apply() {
+        let closing = std::cell::Cell::new(false);
+        let reads = std::cell::Cell::new(0);
+        let capability_reads = std::cell::Cell::new(0);
+        let writes = std::cell::Cell::new(0);
+        let result = boot_inventory_with_retry(3, || {
+            reads.set(reads.get() + 1);
+            json!([])
+        }, || closing.set(true), || closing.get());
+        let report = match result {
+            Err(BootInventoryFailure::Cancelled) => BootApplyReport::cancelled(),
+            Ok(_) => {
+                capability_reads.set(capability_reads.get() + 1);
+                writes.set(writes.get() + 1);
+                panic!("cancelled inventory must not reach preflight")
+            }
+            Err(_) => panic!("expected cancellation"),
+        };
+        assert_eq!((reads.get(), capability_reads.get(), writes.get()), (1, 0, 0));
+        assert!(report.is_terminal());
+        assert!(!report.ok);
+        assert!(report.detail.contains("cancelled"));
+    }
+
+    #[test]
+    fn boot_target_readiness_waits_for_all_writable_targets() {
+        let profiles = vec![json!({"id":"a","deviceKey":key(3),"settings":{}}), json!({"id":"b","settings":{}})];
+        let requests = vec![batch_request("a"), HostApplyBatchRequest { profile_id: "b".into(), device_key: Some(key(4)) }];
+        let mut os = row(3, 0);
+        os["synthetic"] = json!(true);
+        let snapshots = [json!([os]), json!([row(3, 0)]), json!([row(3, 0),row(4, 1)])];
+        let calls = std::cell::Cell::new(0);
+        let result = boot_targets_with_retry(&requests, &json!({"deviceKey":key(9)}), &profiles, 3, || {
+            let i = calls.get(); calls.set(i + 1); snapshots[i].clone()
+        }, || {}, || false);
+        assert_eq!(result.unwrap().len(), 2);
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn boot_readiness_keeps_actual_target_failure_and_requires_proven_alias() {
+        let requests = vec![HostApplyBatchRequest { profile_id: "a".into(), device_key: Some("pnp:gpu".into()) }];
+        let profiles = vec![json!({"id":"a","settings":{}})];
+        let settings = json!({"deviceKey":key(9)});
+        let calls = std::cell::Cell::new(0);
+        let mut os = row(3, 1); os["deviceKey"] = json!("pnp:gpu"); os["backendKind"] = json!("os");
+        let snapshots = [json!([row(3, 0), os]), json!([row(3, 0)])];
+        let result = boot_targets_with_retry(&requests, &settings, &profiles, 2, || {
+            let n = calls.get(); calls.set(n + 1); snapshots[n].clone()
+        }, || {}, || false);
+        assert!(matches!(result, Err(BootTargetReadinessFailure::Target { failure: HostApplyFailure::DeviceNotEnumerated { .. }, .. })));
+        let mut proven = row(3, 0); proven["deviceKeys"] = json!(["pnp:gpu"]);
+        let mut duplicate = row(4, 1); duplicate["deviceKeys"] = json!(["pnp:gpu"]);
+        let failure = boot_targets_with_retry(&requests, &settings, &profiles, 1, || json!([proven.clone(), duplicate.clone()]), || {}, || false).unwrap_err();
+        match failure {
+            BootTargetReadinessFailure::Target { index, failure } => {
+                assert!(matches!(failure, HostApplyFailure::DeviceAmbiguous { .. }));
+                let report = boot_target_failure_report(&requests, index, &failure);
+                assert_eq!(report.status, BootApplyStatus::PreflightBlocked);
+                assert!(report.detail.contains("multiple"));
+            }
+            _ => panic!("expected ambiguous target"),
+        }
+        assert!(boot_targets_with_retry(&requests, &settings, &profiles, 1, || json!([proven.clone()]), || {}, || false).is_ok());
+    }
+
+    #[test]
+    fn boot_readiness_rejects_snapshots_changed_during_wait() {
+        let settings = json!({"ocOnBoot":true,"activeProfileIds":{key(3):"a"}});
+        let profiles = vec![json!({"id":"a","deviceKey":key(3),"settings":{"powerLimitW":100},"note":"original"})];
+        let requests = vec![HostApplyBatchRequest { profile_id: "a".into(), device_key: Some(key(3)) }];
+        for change in 0..5 {
+            let current = std::cell::RefCell::new((settings.clone(), profiles.clone()));
+            let calls = std::cell::Cell::new(0);
+            let ready = boot_targets_with_retry(&requests, &settings, &profiles, 2, || {
+                let n = calls.get(); calls.set(n + 1);
+                if n == 0 { json!([]) } else { json!([row(3, 0)]) }
+            }, || {
+                let mut data = current.borrow_mut();
+                match change {
+                    0 => data.0["ocOnBoot"] = json!(false),
+                    1 => data.0["activeProfileIds"] = json!({}),
+                    2 => data.1.clear(),
+                    3 => data.1[0]["settings"]["powerLimitW"] = json!(120),
+                    _ => data.1[0]["note"] = json!("edited"),
+                }
+            }, || false);
+            assert!(ready.is_ok());
+            let data = current.borrow();
+            assert!(!boot_snapshot_unchanged(&settings, &profiles, &data.0, &data.1));
+        }
+        assert!(boot_snapshot_unchanged(&settings, &profiles, &settings, &profiles));
+    }
+
+    #[test]
+    fn boot_target_readiness_cancelled_during_sleep_does_not_read_again() {
+        let requests = vec![batch_request("a")];
+        let profiles = vec![json!({"id":"a","deviceKey":key(3),"settings":{}})];
+        let closing = std::cell::Cell::new(false);
+        let reads = std::cell::Cell::new(0);
+        let result = boot_targets_with_retry(&requests, &json!({}), &profiles, 3, || {
+            reads.set(reads.get() + 1); json!([row(4, 0)])
+        }, || closing.set(true), || closing.get());
+        assert_eq!(result, Err(BootTargetReadinessFailure::Cancelled));
+        assert_eq!(reads.get(), 1);
+        assert!(BootApplyReport::cancelled().is_terminal());
+    }
+
+    fn fake_planned_outcome() -> HostApplyOutcome {
+        HostApplyOutcome::Planned(HostApplyPlan {
+            payload: json!([]),
+            target: target(),
+            routed_settings: json!({}),
+            refused_per_control: json!({}),
+        })
+    }
+
+    fn fake_partially_planned_outcome() -> HostApplyOutcome {
+        HostApplyOutcome::Planned(HostApplyPlan {
+            payload: json!([]),
+            target: target(),
+            routed_settings: json!({"powerLimitW": 200}),
+            refused_per_control: json!({
+                "gpuVoltOffsetV": {"ok": false, "message": "voltage gate"}
+            }),
+        })
+    }
+
+    #[test]
+    fn routed_subset_with_preflight_refusals_is_reported_partial_not_successful() {
+        let requests = [batch_request("mixed")];
+        let batch = plan_host_apply_batch(&requests, |_| fake_partially_planned_outcome());
+        assert_eq!(batch.report.status, BootApplyStatus::Applying);
+        assert_eq!(
+            batch.report.entries[0].refused_controls.as_deref(),
+            Some(&["gpuVoltOffsetV".to_owned()][..])
+        );
+        let mut report = batch.report.clone();
+        let executions = std::cell::Cell::new(0u32);
+        let routed = execute_host_apply_batch(
+            &batch,
+            |_, entry| execute_host_profile_apply(entry.outcome.clone(), |_plan| {
+                executions.set(executions.get() + 1);
+                Ok(HostApplyExecution::Replied(json!({
+                    "result": {"ok": true, "perControl": {}},
+                    "state": {"powerLimitW": 200},
+                })))
+            }),
+            |index, entry, outcome| {
+                report.entries[index] = boot_apply_entry_report(entry, outcome);
+            },
+        );
+        report.finish_execution(routed);
+
+        assert_eq!(executions.get(), 1, "the routed subset still uses one shared execution");
+        assert_eq!(report.status, BootApplyStatus::Partial);
+        assert!(!report.ok);
+        assert!(report.detail.contains("Partially applied"));
+        assert_eq!(report.entries[0].status, BootApplyEntryStatus::Partial);
+        assert_eq!(
+            report.entries[0].category.as_deref(),
+            Some("partial-apply")
+        );
+        assert!(report.entries[0]
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("routed controls may have applied")));
+        assert_eq!(
+            report.entries[0].refused_controls.as_deref(),
+            Some(&["gpuVoltOffsetV".to_owned()][..])
+        );
+        let serialized = serde_json::to_value(&report).unwrap();
+        assert_eq!(serialized["status"], json!("partial"));
+        assert_eq!(serialized["ok"], json!(false));
+        assert_eq!(
+            serialized["entries"][0]["refusedControls"],
+            json!(["gpuVoltOffsetV"])
+        );
+    }
+
+    #[test]
+    fn empty_active_batch_is_a_terminal_no_active_entries_report() {
+        let batch = plan_host_apply_batch(&[], |_| {
+            panic!("an empty active batch must not invoke the planner")
+        });
+        assert_eq!(batch.report.status, BootApplyStatus::NoActiveEntries);
+        assert!(batch.report.ok);
+        assert!(batch.report.is_terminal());
+        assert!(batch.report.entries.is_empty());
+    }
+
+    #[test]
+    fn blocked_batch_reports_first_blocker_and_never_plans_or_executes_later_entries() {
+        let requests = [
+            batch_request("first"),
+            batch_request("blocked"),
+            batch_request("not-attempted"),
+        ];
+        let planned_ids = std::cell::RefCell::new(Vec::new());
+        let batch = plan_host_apply_batch(&requests, |request| {
+            planned_ids.borrow_mut().push(request.profile_id.clone());
+            if request.profile_id == "blocked" {
+                HostApplyOutcome::Refused {
+                    reason: "waiver not accepted".into(),
+                    per_control: json!({}),
+                    kind: HostRefusalKind::Waiver,
+                }
+            } else {
+                fake_planned_outcome()
+            }
+        });
+
+        assert_eq!(*planned_ids.borrow(), ["first", "blocked"]);
+        assert_eq!(batch.report.status, BootApplyStatus::PreflightBlocked);
+        assert_eq!(
+            batch.report.blocker,
+            Some(BootApplyBlocker {
+                profile_id: "blocked".into(),
+                category: "waiver-refused".into(),
+                reason: "waiver not accepted".into(),
+            })
+        );
+        assert_eq!(
+            batch.report.entries.iter().map(|entry| entry.status).collect::<Vec<_>>(),
+            [
+                BootApplyEntryStatus::Planned,
+                BootApplyEntryStatus::Blocked,
+                BootApplyEntryStatus::NotAttempted,
+            ]
+        );
+        assert_eq!(
+            batch.report.entries[0].target_key.as_deref(),
+            Some(target().device_key.as_str()),
+            "only a resolved target is eligible for a report key"
+        );
+        assert!(batch.report.entries[1].target_key.is_none());
+
+        let executions = std::cell::Cell::new(0u32);
+        let routed = execute_host_apply_batch(
+            &batch,
+            |_, entry| execute_host_profile_apply(entry.outcome.clone(), |_| {
+                executions.set(executions.get() + 1);
+                Ok(HostApplyExecution::Replied(json!({
+                    "result": {"ok": true, "perControl": {}},
+                    "state": {},
+                })))
+            }),
+            |_, _, _| {},
+        );
+        assert!(!routed, "a blocked batch must not enter the native executor");
+        assert_eq!(executions.get(), 0);
+    }
+
+    #[test]
+    fn all_planned_batch_uses_the_existing_exactly_once_execution_route() {
+        let requests = [batch_request("one"), batch_request("two")];
+        let batch = plan_host_apply_batch(&requests, |_| fake_planned_outcome());
+        assert_eq!(batch.report.status, BootApplyStatus::Applying);
+        assert_eq!(batch.prepared.len(), 2);
+
+        let executions = std::cell::Cell::new(0u32);
+        let applied = std::cell::Cell::new(0u32);
+        let routed = execute_host_apply_batch(
+            &batch,
+            |_, entry| execute_host_profile_apply(entry.outcome.clone(), |_| {
+                executions.set(executions.get() + 1);
+                Ok(HostApplyExecution::Replied(json!({
+                    "result": {"ok": true, "perControl": {}},
+                    "state": {},
+                })))
+            }),
+            |_, _, outcome| {
+                if matches!(outcome, HostApplyOutcome::Applied { .. }) {
+                    applied.set(applied.get() + 1);
+                }
+            },
+        );
+
+        assert!(routed);
+        assert_eq!(executions.get(), 2);
+        assert_eq!(applied.get(), 2);
+    }
+
+    #[test]
+    fn execution_failure_after_inventory_read_is_not_retried() {
+        let reads = std::cell::Cell::new(0);
+        let writes = std::cell::Cell::new(0);
+        let inventory = boot_inventory_with_retry(3, || {
+            reads.set(reads.get() + 1);
+            json!([{"id": 1}])
+        }, || panic!("available inventory must not sleep"), || false);
+        assert!(inventory.is_ok());
+        let batch = plan_host_apply_batch(&[batch_request("one")], |_| fake_planned_outcome());
+        let mut report = batch.report.clone();
+        let executed = execute_host_apply_batch(&batch, |_, entry| {
+            execute_host_profile_apply(entry.outcome.clone(), |_| {
+                writes.set(writes.get() + 1);
+                Err("setter failed".into())
+            })
+        }, |index, entry, outcome| {
+            report.entries[index] = boot_apply_entry_report(entry, outcome);
+        });
+        report.finish_execution(executed);
+        assert_eq!((reads.get(), writes.get()), (1, 1));
+        assert!(report.is_terminal());
+        assert!(!report.ok);
+    }
+
+    #[test]
+    fn boot_apply_report_keeps_legacy_fields_and_serializes_only_diagnostic_metadata() {
+        let mut report = BootApplyReport::new(
+            BootApplyStatus::PreflightBlocked,
+            false,
+            "Native boot apply was blocked",
+        );
+        report.blocker = Some(BootApplyBlocker {
+            profile_id: "p1".into(),
+            category: "delegate".into(),
+            reason: "GPU capabilities are unavailable".into(),
+        });
+        report.entries.push(BootApplyEntryReport {
+            profile_id: "p1".into(),
+            status: BootApplyEntryStatus::Blocked,
+            category: Some("delegate".into()),
+            reason: Some("GPU capabilities are unavailable".into()),
+            target_key: None,
+            refused_controls: None,
+        });
+
+        let serialized = serde_json::to_value(report).unwrap();
+        assert_eq!(serialized["ok"], json!(false));
+        assert_eq!(serialized["detail"], json!("Native boot apply was blocked"));
+        assert!(serialized["at"].as_u64().is_some());
+        assert_eq!(serialized["status"], json!("preflight-blocked"));
+        assert_eq!(serialized["blocker"]["profileId"], json!("p1"));
+        assert_eq!(serialized["blocker"]["category"], json!("delegate"));
+        assert_eq!(serialized["entries"][0]["status"], json!("blocked"));
+        assert!(serialized.get("settings").is_none());
+        assert!(serialized.get("caps").is_none());
+        assert!(serialized.get("telemetry").is_none());
+        assert!(serialized.get("gpuState").is_none());
+        assert!(serialized["entries"][0].get("targetKey").is_none());
+
+        let encoded = wire::encode_json(&serialized).unwrap();
+        let decoded = wire::decode(&encoded).unwrap().into_json().unwrap();
+        assert_eq!(decoded["ok"], json!(false));
+        assert_eq!(decoded["detail"], json!("Native boot apply was blocked"));
+        assert_eq!(decoded["at"], serialized["at"]);
+        assert_eq!(decoded["blocker"], serialized["blocker"]);
+    }
+
+    #[test]
+    fn boot_apply_report_query_returns_the_terminal_snapshot() {
+        let store = std::sync::Arc::new(BootApplyReportStore::default());
+        store.begin();
+        assert_eq!(
+            store.snapshot().unwrap().status,
+            BootApplyStatus::Starting,
+            "a begun report must be observable before command handling begins"
+        );
+
+        let waiting_store = store.clone();
+        let (sent, received) = std::sync::mpsc::sync_channel(1);
+        let waiter = std::thread::spawn(move || {
+            sent.send(waiting_store.wait_for_terminal()).unwrap();
+        });
+
+        store.set(BootApplyReport::new(
+            BootApplyStatus::Completed,
+            true,
+            "Applied 1 active profile(s)",
+        ));
+        let report = received.recv().unwrap().unwrap();
+        waiter.join().unwrap();
+        assert_eq!(report.status, BootApplyStatus::Completed);
+        assert_eq!(report.detail, "Applied 1 active profile(s)");
+    }
+
+    /// TWIN: `test/voltage-not-restored.test.js` pins this same literal on the
+    /// JS side. Packaged builds are Electron-free, so the native `detail` is
+    /// the only boot surface in the product; it must say exactly what the
+    /// renderer toast says. Change one, change both.
+    const NOT_RESTORED_STRONG: &str = "Voltage offset is currently 0 mV (stock); the profile's -100 mV was not restored. The driver did not accept the write. Refresh, then apply again.";
+
+    #[test]
+    fn the_native_boot_detail_carries_the_identical_not_restored_clause() {
+        let entry = json!({
+            "ok": false, "stateMayHaveChanged": true, "igclOffsetCleared": true,
+            "sysmanContext": {"requestedOffsetV": -0.1, "scale": 1000.0, "baselineOffsetNative": 0.0},
+        });
+        assert_eq!(voltage_not_restored_clause(&entry).as_deref(), Some(NOT_RESTORED_STRONG));
+        // The clause reaches the persisted detail through the entry reason.
+        let outcome = HostApplyOutcome::Refused {
+            reason: "zesFrequencyOcSetVoltageTarget failed".into(),
+            per_control: json!({"gpuVoltOffsetV": entry}),
+            kind: HostRefusalKind::Driver,
+        };
+        let prepared = HostApplyBatchPrepared { profile_id: "p1".into(), outcome };
+        let mut report = BootApplyReport::new(BootApplyStatus::Applying, false, "");
+        report.entries.push(boot_apply_entry_report(&prepared, &prepared.outcome));
+        report.finish_execution(true);
+        assert_eq!(report.status, BootApplyStatus::Failed);
+        assert_eq!(report.detail.matches(NOT_RESTORED_STRONG).count(), 1, "detail: {}", report.detail);
+        assert!(report.detail.ends_with(NOT_RESTORED_STRONG), "detail: {}", report.detail);
+        // IGCL cleared alone stays the weak sentence here too: the JS rule and
+        // this helper must never drift apart.
+        let weak = json!({"ok": false, "stateMayHaveChanged": true,
+            "igclOffsetCleared": true, "sysmanContext": {"requestedOffsetV": -0.1}});
+        assert_eq!(voltage_not_restored_clause(&weak).as_deref(), Some(
+            "The voltage offset may now be 0 mV instead of the profile's -100 mV. Refresh before another apply."));
+        // No sentence without voltage evidence.
+        assert_eq!(voltage_not_restored_clause(&json!({"ok": false})), None);
     }
 }

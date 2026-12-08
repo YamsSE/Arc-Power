@@ -1,0 +1,71 @@
+{
+  "note": "Shared refusal-message oracle: Rust finalize_apply_result (src-tauri/src/backend/gpu_apply.rs) and Electron applyOnce (src/main/apply-once.js) must keep or strip each per-control message identically. Sysman strings are copied verbatim from src-tauri/src/backend/sysman_voltage.rs (partial_failure/setter_failure, restore_oc_mode); the legacy string is copied from src-tauri/src/backend/legacy_igcl.rs. expectMessage null means finalize/applyOnce removed the message.",
+  "cases": [
+    {
+      "name": "sysman_voltage_setter_refusal",
+      "control": "gpuVoltOffsetV",
+      "input": {
+        "ok": false,
+        "errorCode": "ERROR_INVALID_ARGUMENT",
+        "message": "zesFrequencyOcSetVoltageTarget failed: ERROR_INVALID_ARGUMENT (0x78000003) Driver state may have changed; refresh before another apply.",
+        "stateMayHaveChanged": true
+      },
+      "expectMessage": "zesFrequencyOcSetVoltageTarget failed: ERROR_INVALID_ARGUMENT (0x78000003) Driver state may have changed; refresh before another apply."
+    },
+    {
+      "name": "sysman_mode_refusal",
+      "control": "gpuVoltOffsetV",
+      "input": {
+        "ok": false,
+        "errorCode": "ERROR_INVALID_ARGUMENT",
+        "message": "zesFrequencyOcSetMode failed: ERROR_INVALID_ARGUMENT (0x78000003) Driver state may have changed; refresh before another apply.",
+        "stateMayHaveChanged": true
+      },
+      "expectMessage": "zesFrequencyOcSetMode failed: ERROR_INVALID_ARGUMENT (0x78000003) Driver state may have changed; refresh before another apply."
+    },
+    {
+      "name": "sysman_cleanup_pending",
+      "control": "gpuVoltOffsetV",
+      "input": {
+        "ok": false,
+        "errorCode": "cleanup-pending",
+        "message": "zesFrequencyOcSetVoltageTarget failed: ERROR_OVERCLOCK_FAILURE (0x78000032) The overclock mode could not be verified off (zesFrequencyOcSetMode(0) result 0x78000009); the previous OC mode, frequency and voltage target may still be applied. Refresh before another apply.",
+        "stateMayHaveChanged": true,
+        "rollback": {
+          "attempted": true,
+          "ok": false,
+          "mode": 0,
+          "setResult": 2013265929
+        }
+      },
+      "expectMessage": "zesFrequencyOcSetVoltageTarget failed: ERROR_OVERCLOCK_FAILURE (0x78000032) The overclock mode could not be verified off (zesFrequencyOcSetMode(0) result 0x78000009); the previous OC mode, frequency and voltage target may still be applied. Refresh before another apply."
+    },
+    {
+      "name": "legacy_readback_unverified",
+      "control": "tempLimitC",
+      "input": {
+        "ok": false,
+        "errorCode": "readback-unverified",
+        "message": "extended temperature limit 95 °C was accepted by the setter, but the bundled driver read-back reports 90 °C (its stock sentinel), so the limit could not be verified. It may or may not be applied; refresh after the driver settles.",
+        "readBackEqual": false,
+        "readBackUnavailable": true,
+        "verification": "unverified",
+        "readBackSource": "driver-sentinel",
+        "readBackSentinel": 90,
+        "readBackValue": 90,
+        "stateMayHaveChanged": true
+      },
+      "expectMessage": "extended temperature limit 95 °C was accepted by the setter, but the bundled driver read-back reports 90 °C (its stock sentinel), so the limit could not be verified. It may or may not be applied; refresh after the driver settles."
+    },
+    {
+      "name": "canonical_waiver_not_set",
+      "control": "gpuVoltOffsetV",
+      "input": {
+        "ok": false,
+        "errorCode": "waiver-not-set",
+        "message": "the Sysman voltage write requires an accepted overclock waiver"
+      },
+      "expectMessage": null
+    }
+  ]
+}
