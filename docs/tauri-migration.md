@@ -89,11 +89,30 @@ the setup removes a legacy 1.4.0 per-user registration
 other location is left alone.
 
 User data is preserved by default. The uninstaller's opt-in "remove my settings
-and profiles" path deletes only direct profile children outside the keep-list,
-never follows reparse points, and refuses the whole cleanup when
-`recording.json` configures a recordings folder inside `%APPDATA%\ArcPower`
-(the NSIS guard is a deliberately one-sided substring check that can only
-over-keep).
+and profiles" path deletes only direct profile children outside the keep-list and
+never removes the profile root. The delete/keep decision is not made by the
+script: the uninstaller runs the installed host as
+`"Arc Power.exe" --plan-profile-cleanup "<profile folder>"` and reads one
+newline-free token from stdout. Only `DELETE` with exit 0 allows the cleanup; `KEEP`, empty or
+unexpected output, a non-zero exit, a missing image and the nsExec timeout all
+keep the settings. The folder is passed explicitly because the uninstaller is
+elevated, so the child runs as the elevating account and must not resolve
+`%APPDATA%` for itself. That mode scans argv (with `args_os`, so a non-Unicode
+argument cannot panic) at the top of `main`, installs the panic hook so a failure
+still leaves `panic.log`, and returns before the boot-diagnostics write, the
+portable-update handoff and any Tauri/WebView2/GPU initialisation. It answers from
+`plan_profile_cleanup` in `src-tauri/src/native_uninstall_policy.rs`, so malformed
+`recording.json`, `\uXXXX` escapes, 8.3 aliases, forward slashes, relative paths
+and a recordings folder inside the profile are all decided by that one authority,
+and an unprotected direct child that is a reparse point refuses the whole
+cleanup (a protected child is kept before its kind is considered).
+
+The files are then removed by a checked recursive walk that reads
+`GetFileAttributesW & 0x400` for every entry at every depth and stops at depth
+32, instead of a `RMDir /r` that would follow a junction planted at any depth.
+Residual limit: the attribute is read immediately before the delete, so a
+reparse point swapped in between the check and the delete is still followed;
+NSIS has no handle-based delete that closes that window.
 
 ### Uninstall ownership
 
@@ -105,9 +124,13 @@ install directory and that registration, and supports the in-place
 `_?=<install dir>` mode for repair/repeat runs. It stops the product processes
 first, removes the logon tasks, Run values, shortcuts, disposable cache and
 install tree, and deletes the registration last so a failed run can be repeated
-from Apps & features. Only the explicit checkbox enables profile cleanup, and
-the keep-list is generated from `PROTECTED_PROFILE_CHILDREN` in
-`src-tauri/src/native_uninstall_policy.rs` by `scripts/build-nsis-setup.mjs`.
+from Apps & features. Only the explicit checkbox enables profile cleanup, the
+keep-list is generated from `PROTECTED_PROFILE_CHILDREN` in
+`src-tauri/src/native_uninstall_policy.rs` by `scripts/build-nsis-setup.mjs`, and
+the delete/keep decision comes from the app's `--plan-profile-cleanup` mode
+(`src-tauri/src/native_uninstall_policy_cli.rs`) rather than from script-side
+JSON parsing. That headless mode is part of the uninstaller contract: `KEEP` with
+any exit code, or no answer at all, means the settings stay.
 
 The withdrawn elevated temporary-script handoff (`cleanup_script` +
 `start_cleanup_helper`) stays rejected: it ran elevated from user-writable data,
@@ -1180,7 +1203,9 @@ sampling are fixture-tested. In the native LHM lane, `memoryUsedBytes` keeps
 Electron's hybrid precedence: a non-null LHM memory sensor wins, otherwise
 Windows `GlobalMemoryStatusEx` supplies total physical bytes minus available
 physical bytes; if both sources fail the sample contains `null`. If native LHM
-is unavailable, telemetry still defers to Electron. The null-device request
+is unavailable, the native hub still owns `telemetry-start`/`stop`/`latest` and
+`overlay-telemetry-start`; only dev/mock sessions with the compatibility broker
+retain the legacy path. The null-device request
 can also run natively when LHM is available; that lane merges vendor readings
 under their `gpu*` fields while keeping `memoryUsedBytes` on the LHM/system
 memory source. Electron's separate non-LHM null-device fallback retains its
@@ -1229,14 +1254,15 @@ The native host now owns the tray icon/menu (including the recording/replay/
 saving/error badge and tooltip), suspend/resume notifications, the overlay,
 advanced-overlay and postprocess-scale global shortcuts, and the recording
 toggle/save/screenshot hotkeys. The tray lists every unique eligible saved OC
-profile as `Activate Profile: <name>`, marks persisted active profiles with a
-check, and also offers recording, Instant Replay and overlay toggles. Duplicate
-IDs consistently resolve to the last saved row across menu, native apply and
-compatibility apply; an invalid earlier duplicate cannot hide a later eligible
-row. Saved IDs use a 256 UTF-16-unit limit and reject ECMAScript whitespace;
-names use JavaScript `trim()` semantics without a length cap. A selected profile
-is planned before any setter and applied to its resolved physical GPU; only
-full success updates the active-profile settings and rebuilds the tray.
+profile by its name and marks persisted active profiles with a native menu
+check; it also offers recording, Instant Replay and overlay toggles in
+separated groups. Duplicate IDs consistently resolve to the last saved row
+across menu, native apply and compatibility apply; an invalid earlier duplicate
+cannot hide a later eligible row. Saved IDs use a 256 UTF-16-unit limit and
+reject ECMAScript whitespace; names use JavaScript `trim()` semantics without
+a length cap. A selected profile is planned before any setter and applied to
+its resolved physical GPU; only full success updates the active-profile
+settings and rebuilds the tray.
 Activation merges the per-GPU map under the shared native settings-store lock.
 Compatibility broker snapshots carry their read-time map as a baseline and
 merge only changed GPU entries, so a stale save cannot erase another GPU's
