@@ -194,11 +194,38 @@ fn unique_device_index(devices: &[Device], bdf: Bdf) -> Option<usize> {
 }
 
 impl SysmanSession {
+    /// Load Level Zero Sysman.
+    ///
+    /// Gated inside the module (never at the call site): when the SetupAPI
+    /// display inventory is non-empty and proves there is no Intel adapter,
+    /// `zesInit` can never succeed here, so nothing may be located or loaded.
+    /// `Allowed` and `PerAdapter` (including a hybrid Intel+AMD box) keep the
+    /// historical behaviour, so the Intel stability lane is untouched.
     pub fn load() -> Result<Self, String> {
-        let path = locate_loader().ok_or("ze_loader.dll was not found")?;
-        Self::load_from(&path)
+        Self::load_with(super::gpu_devices::os_display_vendors().as_deref(), locate_loader, Self::load_from)
     }
-    pub fn load_from(path: &Path) -> Result<Self, String> {
+
+    /// Injectable form of [`load`] so the vendor gate is pinned without a
+    /// loader DLL on disk: the tests count `locate` and `load`.
+    pub(crate) fn load_with(
+        vendors: Option<&[u16]>,
+        locate: impl FnOnce() -> Option<PathBuf>,
+        load: impl FnOnce(&Path) -> Result<Self, String>,
+    ) -> Result<Self, String> {
+        if super::gpu_devices::read_gate(vendors) == super::gpu_devices::IgclReadGate::NoIntelAdapter {
+            return Err("Level Zero Sysman is not initialised on a display inventory with no Intel adapter".into());
+        }
+        let path = locate().ok_or("ze_loader.dll was not found")?;
+        load(&path)
+    }
+
+    /// Raw loader for an explicit DLL path. Prefer [`load`], which applies the
+    /// process-wide vendor gate before anything here runs.
+    ///
+    /// Private on purpose: this is the only path to `zesInit` that bypasses
+    /// the vendor gate, so nothing outside this module (including the
+    /// injectable `load_with` tests) may call or name it.
+    fn load_from(path: &Path) -> Result<Self, String> {
         let library = Library::load(path)?;
         let functions = unsafe { Functions {
             init: library.symbol("zesInit").ok_or("missing zesInit")?,
@@ -509,6 +536,49 @@ pub fn locate_loader() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    /// The AMD/IGCL review finding: `host_profile_apply` called
+    /// `SysmanSession::load()` unconditionally, so `zesInit` still ran on a
+    /// machine whose display inventory proves there is no Intel adapter.
+    #[test]
+    fn a_proven_non_intel_inventory_never_initialises_sysman() {
+        for vendor in [0x1002u16, 0x10de] {
+            let locates = Cell::new(0);
+            let loads = Cell::new(0);
+            let error = SysmanSession::load_with(
+                Some(&[vendor]),
+                || { locates.set(locates.get() + 1); Some(PathBuf::from("fixture-ze-loader.dll")) },
+                |_| { loads.set(loads.get() + 1); Err("zesInit must not be reached".to_owned()) },
+            ).err().expect("a non-Intel inventory must refuse Sysman");
+            assert!(error.contains("no Intel adapter"), "unexpected refusal: {error}");
+            assert_eq!(locates.get(), 0, "ze_loader.dll must not even be located on vendor 0x{vendor:04x}");
+            assert_eq!(loads.get(), 0, "zesInit must never run on vendor 0x{vendor:04x}");
+        }
+    }
+
+    /// `Allowed` and `PerAdapter` keep the historical behaviour: the Intel
+    /// stability lane still loads Sysman on a hybrid box.
+    #[test]
+    fn an_intel_or_unproven_inventory_still_reaches_the_loader_exactly_once() {
+        for vendors in [Some(&[0x8086u16][..]), Some(&[0x8086u16, 0x1002][..]), None] {
+            let locates = Cell::new(0);
+            let loads = Cell::new(0);
+            let error = SysmanSession::load_with(
+                vendors,
+                || { locates.set(locates.get() + 1); Some(PathBuf::from("fixture-ze-loader.dll")) },
+                |path| {
+                    loads.set(loads.get() + 1);
+                    assert_eq!(path.to_string_lossy(), "fixture-ze-loader.dll");
+                    Err("fixture loader".to_owned())
+                },
+            ).err().expect("the fixture loader always fails");
+            assert_eq!(error, "fixture loader");
+            assert_eq!(locates.get(), 1);
+            assert_eq!(loads.get(), 1);
+        }
+    }
+
     fn device(bdf: Option<Bdf>) -> Device {
         Device { handle: std::ptr::null_mut(), bdf, power: None, freq: None, freq_max: 0.0 }
     }

@@ -135,6 +135,29 @@ are identity claims. The D3DKMT/PDH key rides separately as `utilizationLuid`.
 
 `luid_from_target` prefers `luid` and falls back to `utilizationLuid`.
 
+## Intel-runtime gate on a proven non-Intel inventory
+
+`gpu_devices::read_gate(os_display_vendors())` turns the cached SetupAPI
+display inventory into one decision: `Allowed` (an Intel adapter is present, or
+the inventory cannot prove otherwise), `PerAdapter` (hybrid), or
+`NoIntelAdapter` (non-empty and no `0x8086`). The last one must suppress every
+Intel runtime initialisation, not just the native read arms:
+
+- `gpu_devices::locate_dll()` returns `None` and the five native read arms
+  return synthetic non-Intel documents instead of errors.
+- `legacy_igcl::capability()` returns `(false, false)` before it touches the
+  filesystem, and its public `locate_dll()` returns `None` (so the legacy apply
+  path in `services.rs` inherits the same gate). `Allowed`/`PerAdapter` keep the
+  historical locate-then-load behaviour.
+- `sysman::SysmanSession::load()` returns `Err` before `ze_loader.dll` is even
+  located. It is gated **inside** the module because `main.rs` boot-apply, the
+  `health` read arm and the Intel stability lane all call it directly; a hybrid
+  box still loads it for the Intel adapter.
+
+Both seams are injectable (`capability_with`, `locate_dll_with` and
+`load_with` take the vendor list plus `locate`/`load` closures) so the gate is
+unit-proven without SetupAPI or a driver. Empty-inventory fail-open is
+deliberate: an enumeration miss must never cost Intel users their tuning.
 ## Electron/native merge precedence
 
 - **Utilization is OS-first.** Native applies D3DKMT/PDH after the vendor

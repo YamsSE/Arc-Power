@@ -8,7 +8,7 @@
 // fields, exact per device; NO CIM/name-match dependency) - AND, on the
 // no-Intel branch, the OS controller's PNPDeviceID SUBSYS decode through
 // the SAME table (Run B - works for ANY GPU). The decode table carries
-// DOCUMENTED entries only:
+// DOCUMENTED or USER-OBSERVED entries only:
 //
 //   - 0x1849 -> 'ASRock'            (pci-ids.ucw.cz/read/PC/1849: ASRock
 //                                    Incorporation - the documented vendor);
@@ -32,6 +32,12 @@
 //                                    probe - 0xB102 under 0x1025 = 'Predator
 //                                    BiFrost', the Acer A750 the user probed,
 //                                    pciSubsysId 45314);
+//   - 0x6021 -> 'Challenger'        (the user-confirmed ASRock Arc B580
+//                                    Challenger: SUBSYS_60211849 under vendor
+//                                    0x1849 = the user's own B580 - user-
+//                                    observed, NOT in any public DB -
+//                                    recorded as an observation; the model
+//                                    fires only under the ASRock pairing);
 //   - the NVIDIA/AMD AIB subsystem vendors (pci-ids verified - the M17d
 //     context table): 0x1043 ASUS (pci-ids.ucw.cz/read/PC/1043), 0x1458
 //     Gigabyte (pci-ids.ucw.cz/read/PC/1458), 0x1462 MSI
@@ -106,6 +112,13 @@ const SUBSYS_MODEL: Record<number, { vendorId: number; model: string }> = {
   // the source of truth; the model 'Predator BiFrost' carries no VRAM-
   // amount token (the strip rule leaves it untouched).
   0xB102: { vendorId: 0x1025, model: 'Predator BiFrost' },
+  // User-confirmed board (the user's own B580): the ASRock Arc B580
+  // Challenger carries PCI SUBSYS_60211849 (vendor 0x1849, this table's
+  // vendor pairing). NOT in any public DB (pci-ids has no Arc subsystem
+  // rows) - recorded as an observation. 'Challenger' is ASRock's board brand
+  // and the positive identity the dashboard B580 portrait route requires
+  // (src/renderer/pure/dashboard-retail-assets.ts).
+  0x6021: { vendorId: 0x1849, model: 'Challenger' },
 };
 
 /**
@@ -128,11 +141,12 @@ export function aibModelStripped(model: unknown): string {
  * M17c: decode the AIB from the IGCL subsystem fields. The subsystem
  * vendor table (documented entries only: ASRock 0x1849, Intel LE 0x8086,
  * Acer 0x1025 + the NVIDIA/AMD AIB vendors); the subsys-id variant
- * (0x6001 -> 'Phantom Gaming', 0xB102 -> 'Predator BiFrost') fires ONLY
- * under its observed vendor pairing (the 0xB102 entry is the 2026-08-12
- * live probe pin - the Acer A750 the user probed). M17d: the decoded
- * model runs through aibModelStripped (the trailing VRAM-amount token is
- * never part of the Board-partner model).
+ * (0x6001 -> 'Phantom Gaming', 0xB102 -> 'Predator BiFrost', 0x6021 ->
+ * 'Challenger') fires ONLY under its observed vendor pairing (the 0xB102
+ * entry is the 2026-08-12 live probe pin - the Acer A750 the user probed;
+ * the 0x6021 entry is the user-confirmed ASRock B580 Challenger). M17d: the
+ * decoded model runs through aibModelStripped (the trailing VRAM-amount
+ * token is never part of the Board-partner model).
  * Unknown vendor / garbage input -> null (the honest '-' - never an
  * invented partner).
  * @param {unknown} pciSubsysVendorId the ctl_device_adapter_properties_t

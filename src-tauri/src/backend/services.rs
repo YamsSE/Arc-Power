@@ -663,6 +663,11 @@ fn invoke_inner<'a>(
                 Ok(device_id) => device_id,
                 Err(error) => return Some(Err(error)),
             };
+            // No IGCL adapter, no OC waiver: answer successfully without
+            // touching the runtime so the read surface is not an error.
+            if super::gpu_devices::denied_igcl_row(device_id).is_some() {
+                return Some(encode_json(&json!({"accepted": false, "required": false})));
+            }
             let path = match super::gpu_devices::locate_dll() {
                 Some(path) => path,
                 None => return waiver_read_failure(context.build_kind, "Intel graphics runtime was not found"),
@@ -690,6 +695,9 @@ fn invoke_inner<'a>(
                 Ok(value) => value,
                 Err(error) => return Some(Err(error)),
             };
+            if super::gpu_devices::denied_igcl_row(device_id).is_some() {
+                return Some(encode_json(&json!({"accepted": false, "required": false})));
+            }
             let path = match super::gpu_devices::locate_dll() { Some(path) => path, None => return waiver_read_failure(context.build_kind, "Intel graphics runtime was not found") };
             let identity = match refusal_cache_identity_for_device_id(&path, device_id) {
                 Ok(identity) => identity,
@@ -1632,6 +1640,12 @@ fn invoke_inner<'a>(
                 Ok(device_id) => device_id,
                 Err(error) => return Some(Err(error)),
             };
+            // IGCL can only own an Intel adapter. A proven non-Intel row gets
+            // its own read-only capability document instead of a driver load
+            // that can only fail (ctlInit on an AMD adapter).
+            if let Some(row) = super::gpu_devices::denied_igcl_row(device_id) {
+                return Some(encode_json(&unsupported_vendor_capabilities(row.as_ref())));
+            }
             let Some(path) = super::gpu_devices::locate_dll() else {
                 return gpu_read_failure(context.build_kind, channel, "Intel graphics runtime was not found");
             };
@@ -1673,6 +1687,9 @@ fn invoke_inner<'a>(
                 Ok(device_id) => device_id,
                 Err(error) => return Some(Err(error)),
             };
+            if let Some(row) = super::gpu_devices::denied_igcl_row(device_id) {
+                return Some(encode_json(&unsupported_vendor_state(row.as_ref())));
+            }
             let Some(path) = super::gpu_devices::locate_dll() else {
                 return gpu_read_failure(context.build_kind, channel, "Intel graphics runtime was not found");
             };
@@ -1828,6 +1845,9 @@ fn invoke_inner<'a>(
                 Err(error) => return Some(Err(error)),
             };
             let null = Value::Null;
+            if super::gpu_devices::denied_igcl_row(device_id).is_some() {
+                return Some(encode_json(&null));
+            }
             let value = match super::gpu_devices::locate_dll().and_then(|path| current_bdf(&path, device_id)) {
                 Some((bus, device, function)) => match super::sysman::SysmanSession::load() {
                     Ok(mut session) => match session.device(super::sysman::Bdf { domain: 0, bus, device, function }) {
@@ -4384,6 +4404,56 @@ fn gpu_read_failure(build_kind: BuildKind, channel: &str, error: &str) -> Option
     else { Some(Err(format!("{channel}: unable to read GPU: {error}"))) }
 }
 
+/// Capabilities for an adapter IGCL cannot own (a non-Intel vendor).
+///
+/// This is a SUCCESSFUL reply, not an error: a device switch must be able to
+/// land on an AMD/NVIDIA adapter, and the Tuning/Graphics surfaces already
+/// degrade through the existing `overclockingSupported === false` gate. The
+/// IGCL runtime is never located, loaded or queried for this document.
+fn unsupported_vendor_capabilities(row: Option<&Value>) -> Value {
+    let oem = match row.and_then(|row| row["gpuVendor"].as_str()) {
+        Some("amd") => "AMD",
+        Some("nvidia") => "NVIDIA",
+        _ => "Unknown",
+    };
+    json!({
+        "oemName": oem,
+        "deviceName": row.and_then(|row| row.get("name").cloned()).unwrap_or(Value::Null),
+        "deviceKey": row.and_then(|row| row.get("deviceKey").cloned()).unwrap_or(Value::Null),
+        "deviceKeys": row.and_then(|row| row.get("deviceKeys").cloned()).unwrap_or(Value::Null),
+        "memType": row.and_then(|row| row.get("memType").cloned()).unwrap_or(Value::Null),
+        "pciDeviceId": row.and_then(|row| row.get("pciDeviceId").cloned()).unwrap_or(Value::Null),
+        "waiverAccepted": false,
+        "overclockingSupported": false,
+        "unsupportedVendor": true,
+        "ocMode": "stock",
+        "controls": {},
+        "ranges": {},
+        "fan": {"canControl": false, "modes": [], "maxRpm": 0, "maxCurvePoints": 0},
+    })
+}
+
+/// The matching minimal read-back state. Every control is an honest null -
+/// the vendor exposes no IGCL control surface for this adapter.
+fn unsupported_vendor_state(row: Option<&Value>) -> Value {
+    json!({
+        "deviceKey": row.and_then(|row| row.get("deviceKey").cloned()).unwrap_or(Value::Null),
+        "powerLimitW": Value::Null,
+        "gpuVoltOffsetV": Value::Null,
+        "gpuFreqOffsetMhz": Value::Null,
+        "tempLimitC": Value::Null,
+        "vramFreqOffsetGts": Value::Null,
+        "vramVoltOffsetV": Value::Null,
+        "gpuLock": Value::Null,
+        "vfCurve": Value::Null,
+        "vfCurveDefault": Value::Null,
+        "vfCurveUnits": Value::Null,
+        "fanMode": Value::Null,
+        "fanCurve": Value::Null,
+        "fixedFanPct": Value::Null,
+    })
+}
+
 fn native_only_capabilities_fallback_allowed(build_kind: BuildKind, error: &str) -> bool {
     !matches!(build_kind, BuildKind::Dev) && native_capability_error_deferable(error)
 }
@@ -4534,6 +4604,9 @@ fn current_bdf(dll_path: &std::path::Path, device_id: u64) -> Option<(u32, u32, 
 /// `power-limits:read` channel. Read-only callers such as Stability use this
 /// shared path so their threshold source matches Tuning's PL1 readout.
 pub fn read_power_limits_for_device(device_id: u64) -> Value {
+    // A non-Intel adapter has no Sysman/IGCL power limits; do not initialise
+    // either runtime just to answer with null.
+    if super::gpu_devices::denied_igcl_row(device_id).is_some() { return Value::Null; }
     let Some(path) = super::gpu_devices::locate_dll() else { return Value::Null; };
     let Some((bus, device, function)) = current_bdf(&path, device_id) else { return Value::Null; };
     let Ok(mut session) = super::sysman::SysmanSession::load() else { return Value::Null; };
@@ -5905,6 +5978,39 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
             }
         }
     }
+    #[test]
+    fn a_non_intel_adapter_gets_a_successful_read_only_caps_and_state_document() {
+        let row = json!({
+            "name": "AMD Radeon RX 9070 XT",
+            "deviceKey": "pnp:PCI\\VEN_1002&DEV_7550&SUBSYS_88111EAE",
+            "deviceKeys": ["pnp:PCI\\VEN_1002&DEV_7550&SUBSYS_88111EAE"],
+            "pciDeviceId": "0x00007550",
+            "gpuVendor": "amd",
+            "memType": Value::Null,
+        });
+        let caps = unsupported_vendor_capabilities(Some(&row));
+        assert_eq!(caps["deviceKey"], row["deviceKey"], "the boot target check needs the row key");
+        assert_eq!(caps["deviceName"], "AMD Radeon RX 9070 XT");
+        assert_eq!(caps["oemName"], "AMD");
+        assert_eq!(caps["overclockingSupported"], false);
+        assert_eq!(caps["waiverAccepted"], false);
+        assert_eq!(caps["unsupportedVendor"], true);
+        assert_eq!(caps["ocMode"], "stock");
+        assert_eq!(caps["controls"], json!({}));
+        assert_eq!(caps["fan"]["canControl"], false);
+
+        let state = unsupported_vendor_state(Some(&row));
+        assert_eq!(state["deviceKey"], row["deviceKey"]);
+        for key in ["powerLimitW", "gpuVoltOffsetV", "tempLimitC", "fanMode", "vfCurve"] {
+            assert_eq!(state[key], Value::Null, "{key} must stay an honest null");
+        }
+
+        // A missing row still answers instead of surfacing a driver error.
+        let fallback = unsupported_vendor_capabilities(None);
+        assert_eq!(fallback["unsupportedVendor"], true);
+        assert_eq!(fallback["deviceKey"], Value::Null);
+    }
+
     #[test]
     fn monitor_log_rejects_malformed_payloads() {
         let (root, store) = fixture();

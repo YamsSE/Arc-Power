@@ -9,6 +9,13 @@ use std::sync::{Mutex, OnceLock};
 
 const GDDR6_TOKENS: &[&str] = &["a310", "a350", "a370", "a380", "a580", "a750", "a770", "b50", "b570", "b580", "b60"];
 
+/// Intel is the only vendor IGCL can own. Every read path must check this
+/// before it loads a driver library.
+pub(crate) const INTEL_VENDOR_ID: u16 = 0x8086;
+/// AMD display adapters can be APUs. The vendor-neutral name classifier below
+/// is Intel-only for historical reasons, so AMD gets its own rule.
+const AMD_VENDOR_ID: u16 = 0x1002;
+
 #[cfg(windows)]
 pub(crate) fn registry_vram_bytes(adapter: &AdapterInfo) -> Option<u64> {
     let subsys = (adapter.pci_subsys_id != 0 && adapter.pci_subsys_vendor_id != 0)
@@ -34,6 +41,27 @@ pub(crate) fn is_integrated_style(name: &str) -> bool {
 
 pub(crate) fn is_mobile(name: &str) -> bool {
     regex::Regex::new(r"(?i)\b(?:[ab]\d{3,4}m|b(?:370|390)|mobile)\b").unwrap().is_match(name)
+}
+
+/// AMD APU/IGP name rule. Mirrors `device_selection::is_integrated_focus_device`
+/// and the renderer's `isIntegratedStyleDevice` so every layer agrees on the
+/// same OS row. A discrete Radeon name (for example "AMD Radeon RX 9070 XT")
+/// never matches these patterns.
+pub(crate) fn is_amd_integrated_style(name: &str) -> bool {
+    let name = strip_vram_suffix(name);
+    let has = |pattern: &str| regex::Regex::new(pattern).unwrap().is_match(&name);
+    has(r"(?i)\b(?:igpu|integrated)\b")
+        || has(r"(?i)\b(?:amd\s+)?radeon(?:\s*\([^)]*\))?\s+graphics\b")
+        || has(r"(?i)\b(?:radeon|vega)(?:\s*\([^)]*\))?\s+\d{3,4}m\b")
+}
+
+/// The `integrated` flag the OS inventory reports for one adapter.
+///
+/// `is_integrated_style` stays the Intel-only building block (its pins must
+/// not change), and AMD display rows add the APU rule above. Every other
+/// vendor keeps today's classification byte-for-byte.
+pub(crate) fn is_integrated_for_vendor(name: &str, vendor_id: u16) -> bool {
+    is_integrated_style(name) || (vendor_id == AMD_VENDOR_ID && is_amd_integrated_style(name))
 }
 
 fn mem_type(name: &str) -> Value {
@@ -133,12 +161,92 @@ pub fn list_devices(dll_path: &Path) -> Result<Value, String> {
     Ok(map_adapters(&adapters, registry_vram_bytes))
 }
 
+/// Which IGCL decision the process-wide OS display inventory proves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IgclReadGate {
+    /// An Intel adapter is present (or the inventory cannot prove otherwise):
+    /// the historical Intel path is untouched.
+    Allowed,
+    /// A non-empty display inventory contains no Intel adapter. IGCL can never
+    /// succeed here, so it must not even be initialised.
+    NoIntelAdapter,
+    /// Hybrid inventory: the vendor of the requested row decides.
+    PerAdapter,
+}
+
+/// The cached vendor list of the OS display-class inventory. `None` means the
+/// enumeration produced nothing, so no gate can be proven and every caller
+/// keeps its previous behaviour. Read-only SetupAPI/registry, no driver call.
+pub(crate) fn os_display_vendors() -> Option<Vec<u16>> {
+    static CACHED: OnceLock<Option<Vec<u16>>> = OnceLock::new();
+    CACHED.get_or_init(|| {
+        let adapters = super::os_gpu_inventory::enumerate();
+        (!adapters.is_empty()).then(|| adapters.iter().map(|adapter| adapter.vendor_id).collect())
+    }).clone()
+}
+
+/// Pure decision over a proven vendor list. Extracted so the gate can be
+/// pinned without touching SetupAPI or a driver library.
+pub(crate) fn read_gate(vendors: Option<&[u16]>) -> IgclReadGate {
+    let Some(vendors) = vendors.filter(|vendors| !vendors.is_empty()) else {
+        return IgclReadGate::Allowed;
+    };
+    if !vendors.contains(&INTEL_VENDOR_ID) { return IgclReadGate::NoIntelAdapter; }
+    if vendors.iter().all(|vendor| *vendor == INTEL_VENDOR_ID) { return IgclReadGate::Allowed; }
+    IgclReadGate::PerAdapter
+}
+
+/// Enumerate IGCL rows only when the inventory allows it. The enumerator is a
+/// parameter so a test can prove it is never invoked for a non-Intel machine
+/// (no ctlInit, no DLL load).
+fn igcl_rows_for_inventory(
+    vendors: Option<&[u16]>,
+    enumerate: impl FnOnce() -> Option<Value>,
+) -> Vec<Value> {
+    if read_gate(vendors) == IgclReadGate::NoIntelAdapter { return Vec::new(); }
+    enumerate().and_then(|devices| devices.as_array().cloned()).unwrap_or_default()
+}
+
+fn merged_row(device_id: u64) -> Option<Value> {
+    let index = usize::try_from(device_id).ok()?;
+    list_devices_merged().as_array()?.get(index).cloned()
+}
+
+/// `Some(row)` when IGCL must not be touched for this device ordinal.
+///
+/// The row is the merged inventory row (when resolvable) so a caller can build
+/// the non-Intel read surface without a second enumeration. `None` keeps the
+/// historical Intel path.
+pub(crate) fn denied_igcl_row(device_id: u64) -> Option<Option<Value>> {
+    denied_igcl_row_with(device_id, os_display_vendors().as_deref(), merged_row)
+}
+
+/// Pure form of the per-device gate: the vendor list and the row lookup are
+/// parameters so the predicate can be pinned without SetupAPI or a driver.
+fn denied_igcl_row_with(
+    device_id: u64,
+    vendors: Option<&[u16]>,
+    row_for: impl FnOnce(u64) -> Option<Value>,
+) -> Option<Option<Value>> {
+    match read_gate(vendors) {
+        IgclReadGate::Allowed => None,
+        IgclReadGate::NoIntelAdapter => Some(row_for(device_id)),
+        IgclReadGate::PerAdapter => {
+            let row = row_for(device_id);
+            let non_intel = row.as_ref()
+                .is_some_and(|row| vendor_id_of(row) != INTEL_VENDOR_ID);
+            non_intel.then_some(row)
+        }
+    }
+}
+
 /// IGCL rows keep their existing ids; OS-only rows are appended afterwards.
 /// This preserves native control/capability routing for Intel adapters while
 /// making non-Intel and hybrid inventory visible to the renderer.
 pub fn list_devices_merged() -> Value {
-    let mut rows: Vec<Value> = locate_dll().and_then(|path| list_devices(&path).ok())
-        .and_then(|devices| devices.as_array().cloned()).unwrap_or_default();
+    let mut rows: Vec<Value> = igcl_rows_for_inventory(os_display_vendors().as_deref(), || {
+        locate_dll().and_then(|path| list_devices(&path).ok())
+    });
     let append_all = rows.is_empty();
     let mut os_rows = Vec::new();
     // This complete snapshot is used only to prove backwards-compatible
@@ -302,7 +410,10 @@ fn os_row(
         "driverVersion": driver_version,
         "graphicsClockMHz": 0,
         "numXeCores": 0,
-        "integrated": adapter.integrated,
+        // Recomputed so an OS row is self-consistent even when its adapter
+        // snapshot predates the vendor-aware classifier.
+        "integrated": adapter.integrated
+            || is_integrated_for_vendor(&adapter.name, adapter.vendor_id),
         "mobile": adapter.mobile,
         "synthetic": true,
         "backendKind": "os",
@@ -352,7 +463,18 @@ fn driver_store_dll() -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
+/// Locate the trusted IGCL runtime.
+///
+/// The bundled 2023 `IntelControlLib.dll` is present in every packaged build,
+/// so path presence alone used to make every read channel call `ctlInit` on a
+/// machine with no Intel adapter (status 0x40000009 on AMD). When the OS
+/// display inventory is non-empty and proves there is no Intel adapter, IGCL
+/// cannot succeed: report the runtime as absent instead of loading it. An
+/// empty/unavailable inventory keeps the historical behaviour.
 pub fn locate_dll() -> Option<PathBuf> {
+    if read_gate(os_display_vendors().as_deref()) == IgclReadGate::NoIntelAdapter {
+        return None;
+    }
     let mut candidates = Vec::new();
     if let Some(path) = std::env::var_os("ARC_POWER_IGCL_DLL") { candidates.push(PathBuf::from(path)); }
     if let Some(path) = driver_store_dll() { candidates.push(path); }
@@ -457,6 +579,116 @@ mod tests {
         add_unique_legacy_aliases(&mut duplicated_os, &[exact, duplicate]);
         assert_eq!(duplicated_os[0].get("deviceKeys"), None);
     }
+    #[test]
+    fn the_read_gate_only_denies_a_proven_non_intel_inventory() {
+        assert_eq!(read_gate(Some(&[0x8086])), IgclReadGate::Allowed);
+        assert_eq!(read_gate(Some(&[0x8086, 0x8086])), IgclReadGate::Allowed);
+        assert_eq!(read_gate(Some(&[0x1002, 0x1002])), IgclReadGate::NoIntelAdapter);
+        assert_eq!(read_gate(Some(&[0x10de])), IgclReadGate::NoIntelAdapter);
+        assert_eq!(read_gate(Some(&[0x8086, 0x1002])), IgclReadGate::PerAdapter);
+        // An empty or unavailable enumeration proves nothing: keep the
+        // historical Intel path rather than suppressing IGCL on a transient
+        // SetupAPI miss.
+        assert_eq!(read_gate(Some(&[])), IgclReadGate::Allowed);
+        assert_eq!(read_gate(None), IgclReadGate::Allowed);
+    }
+
+    #[test]
+    fn the_per_device_gate_denies_only_proven_non_intel_rows() {
+        let intel = json!({"pciVendorId":"0x00008086","name":"Intel Arc B580"});
+        let amd = json!({"pciVendorId":"0x00001002","name":"AMD Radeon RX 9070 XT"});
+
+        // No Intel adapter at all: every ordinal is denied, and the row is
+        // still returned so the caller can build the read-only surface.
+        let denied = denied_igcl_row_with(7, Some(&[0x1002, 0x1002]), |_| Some(amd.clone()));
+        assert_eq!(denied, Some(Some(amd.clone())));
+        // Missing row is still a denial (never an IGCL attempt).
+        assert_eq!(denied_igcl_row_with(7, Some(&[0x1002]), |_| None), Some(None));
+
+        // A pure Intel machine keeps the exact historical path and never even
+        // looks up a merged row.
+        let seen = std::cell::Cell::new(false);
+        let allowed = denied_igcl_row_with(0, Some(&[0x8086]), |_| {
+            seen.set(true);
+            Some(intel.clone())
+        });
+        assert_eq!(allowed, None);
+        assert!(!seen.get(), "the Intel path must not pay for a row lookup");
+
+        // Hybrid: the row's own vendor decides.
+        assert_eq!(denied_igcl_row_with(0, Some(&[0x8086, 0x1002]), |_| Some(intel.clone())), None);
+        assert_eq!(denied_igcl_row_with(1, Some(&[0x8086, 0x1002]), |_| Some(amd.clone())),
+            Some(Some(amd)));
+
+        // An unprovable inventory keeps the historical path.
+        assert_eq!(denied_igcl_row_with(0, None, |_| Some(intel)), None);
+    }
+
+    #[test]
+    fn a_non_intel_machine_never_reaches_the_igcl_enumerator() {
+        // The seam is the single path from an inventory pass to ctlInit.
+        let calls = std::cell::Cell::new(0);
+        let rows = igcl_rows_for_inventory(Some(&[0x1002, 0x1002]), || {
+            calls.set(calls.get() + 1);
+            Some(json!([{"id":0,"name":"Intel Arc B580"}]))
+        });
+        assert!(rows.is_empty(), "no IGCL row may be surfaced");
+        assert_eq!(calls.get(), 0, "IGCL initialization must not be attempted");
+
+        // An Intel machine keeps the exact historical enumeration.
+        let rows = igcl_rows_for_inventory(Some(&[0x8086]), || {
+            calls.set(calls.get() + 1);
+            Some(json!([{"id":0,"name":"Intel Arc B580"}]))
+        });
+        assert_eq!(rows.len(), 1);
+        assert_eq!(calls.get(), 1);
+
+        // An unprovable inventory also keeps the historical path.
+        let rows = igcl_rows_for_inventory(None, || {
+            calls.set(calls.get() + 1);
+            Some(json!([{"id":0,"name":"Intel Arc B580"}]))
+        });
+        assert_eq!(rows.len(), 1);
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn the_reported_integrated_flag_is_vendor_aware_for_amd_apus() {
+        // The Intel building block keeps its exact pins.
+        assert!(is_integrated_style("Intel(R) UHD Graphics 770"));
+        assert!(!is_integrated_style("Intel(R) Arc(TM) B580 Graphics"));
+        assert!(!is_integrated_style("AMD Radeon(TM) Graphics"), "the Intel-only rule is unchanged");
+        // The reported flag adds the AMD APU rule.
+        assert!(is_integrated_for_vendor("AMD Radeon(TM) Graphics", 0x1002));
+        assert!(is_integrated_for_vendor("AMD Radeon 780M Graphics", 0x1002));
+        assert!(!is_integrated_for_vendor("AMD Radeon RX 9070 XT", 0x1002));
+        assert!(!is_integrated_for_vendor("AMD Radeon RX 9070 XT 16GB GDDR6", 0x1002));
+        // Non-AMD vendors are untouched.
+        assert!(!is_integrated_for_vendor("AMD Radeon(TM) Graphics", 0x10de));
+        assert!(is_integrated_for_vendor("Intel(R) UHD Graphics 770", 0x8086));
+    }
+
+    #[test]
+    fn an_amd_apu_os_row_reports_integrated_and_a_discrete_radeon_does_not() {
+        let apu = crate::backend::os_gpu_inventory::OsAdapter {
+            name: "AMD Radeon(TM) Graphics".into(),
+            pnp: "PCI\\VEN_1002&DEV_164E&SUBSYS_00000000".into(),
+            vendor_id: 0x1002, device_id: 0x164e, subsys: None, subsys_id: None,
+            subsys_vendor_id: None, bdf: Some((9, 0, 0)), vram_bytes: None,
+            gpu_vendor: "amd", integrated: false, mobile: false,
+        };
+        let dgpu = crate::backend::os_gpu_inventory::OsAdapter {
+            name: "AMD Radeon RX 9070 XT".into(),
+            pnp: "PCI\\VEN_1002&DEV_7550&SUBSYS_88111EAE".into(),
+            vendor_id: 0x1002, device_id: 0x7550, subsys: Some("88111EAE".into()),
+            subsys_id: Some(0x8811), subsys_vendor_id: Some(0x1eae),
+            bdf: Some((3, 0, 0)), vram_bytes: None, gpu_vendor: "amd",
+            integrated: false, mobile: false,
+        };
+        assert_eq!(os_row(&apu, 0, None)["integrated"], json!(true));
+        assert_eq!(os_row(&dgpu, 1, None)["integrated"], json!(false));
+    }
+
     #[test]
     #[ignore = "live read-only IGCL + SetupAPI inventory"]
     fn live_merged_inventory_when_requested() {

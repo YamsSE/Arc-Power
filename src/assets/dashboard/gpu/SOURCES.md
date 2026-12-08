@@ -41,15 +41,33 @@ ratio of each model instead of stretching a card to fit.
 - `intel-igpu-chip.png` — Intel processor-package portrait used for integrated
   graphics; it is intentionally not a discrete Arc retail card.
 
-Known B570 AIBs use real vendor product imagery and are selected from the
-subsystem vendor in the dashboard-only mapper:
+Known Arc B570 AIB boards use real vendor product imagery, selected from the
+subsystem vendor in the dashboard-only mapper. The ASRock entry additionally
+covers an ASRock B580 that is positively identified as a Challenger, because
+ASRock ships the identical shroud on both cards:
 
 - `intel-arc-b570-acer.png` — Acer Nitro Intel Arc B570 OC product identity:
   <https://www.acer.com/us-en/desktops-and-all-in-ones/components/nitro-intel-arc-b570-oc-10gb/pdp/DP.Z4CWW.P01>.
   Image gallery source:
   <https://www.overclockers.co.uk/dw/image/v2/BLRM_PRD/on/demandware.static/-/Sites-master-catalog-ocuk/default/dwbfaa4e5e/images/data/product/47/580174/f6412f5daa282749bcffd1fa8916a2a55040eba7.png?sw=672>.
-- `intel-arc-b570-asrock.png` — ASRock Intel Arc B570 Challenger 10GB OC:
+- `intel-arc-b570-asrock.png` — the portrait of the dual-fan, 2 × 100 mm
+  ASRock Intel Arc **Challenger** shroud. ASRock ships this shroud on both the
+  Arc **B570 Challenger** (10GB OC) and the Arc **B580 Challenger**, so one
+  portrait represents both — but the B580 reuse is gated on positive identity.
+  The dashboard uses this portrait for ASRock B570 cards (the unchanged
+  vendor-only route) and for an ASRock B580 only when the adapter name or the
+  decoded subsystem model says `Challenger` (regex `/\bchallenger\b/i`); the
+  user's board reports `SUBSYS_60211849`, which `src/renderer/pure/aib.ts`
+  decodes to the ASRock `Challenger` model. An ASRock B580 that cannot be
+  identified stays on the neutral illustration: the normal IGCL adapter name
+  does not identify the board SKU (`Intel(R) Arc(TM) B580 Graphics 12GB`) and
+  a bare ASRock subsystem vendor decodes no model, so the **Steel Legend**
+  (a triple-fan board) is never assumed, and neither is any other
+  unidentified ASRock shroud.
+  B570 product page (the source of this image):
   <https://www.asrock.com/Graphics-Card/Intel/Intel%20Arc%20B570%20Challenger%2010GB%20OC/index.us.asp>.
+  B580 Challenger product page (the same-shroud premise on the B580):
+  <https://www.asrock.com/Graphics-Card/Intel/Intel%20Arc%20B580%20Challenger%2012GB%20OC/index.us.asp>.
   Image source:
   <https://www.asrock.com/Graphics-Card/photo/Intel%20Arc%20B570%20Challenger%2010GB%20OC%28L2%29.png>.
 - `intel-arc-b570-sparkle.png` — SPARKLE Intel Arc B570 Guardian OC:
@@ -73,6 +91,20 @@ the dashboard does not use the surrounding review page):
 - `amd-radeon-rx-7000-9000-reference.png` — Radeon RX 9070 XT partner-board
   product image, used as the current RDNA4 representative:
   <https://www.techpowerup.com/review/sapphire-radeon-rx-9070-xt-pulse/>.
+- `amd-radeon-rx-9070-xt-xfx.png` — XFX Radeon RX 9070 XT MERCURY (ARGB)
+  board: the black MERCURY shroud with its ARGB light strip, three-quarter
+  view. Converted to 32-bit RGBA and trimmed (the supplied PNG is 8-bit
+  palette + `tRNS`; its transparency is preserved exactly, with an even 4 px
+  transparent margin and no recolour, sharpening or added background). This is
+  the XFX MERCURY board for the RX 9070 XT, not a claim about the user's exact
+  SKU, and it is the only RDNA4 portrait the dashboard maps (subsystem vendor
+  0x1EAE / 0x1682 -> `xfx` in `aib.ts`); every other RDNA4 partner board keeps
+  the neutral illustration.
+  Product page: <https://www.xfxforce.com/gpu/amd-radeon-rx-9000-series>.
+  Image source:
+  <https://cdn.prod.website-files.com/5cfd6904982a74dce7f1d35c/67a689c1e34281e5578bfa04_RGB.png>.
+  Provenance: vendor product imagery, copyright XFX, used here as
+  representative product art (not a redistribution licence).
 - `amd-radeon-vega-reference.png` — Radeon RX Vega 64 reference:
   <https://www.techpowerup.com/review/amd-radeon-rx-vega-64/>.
 - `amd-radeon-igpu-chip.png` — AMD iGPU chip portrait supplied in the user's
