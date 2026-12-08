@@ -39,6 +39,8 @@ native-1.3-dist/
 /tauri-dist-progress-*/
 /tauri-compat-build-*/
 /tauri-compat-repaired-*/
+# Stale native staging pointer (preview builds, not shipped).
+/preview-dist/
 /target-astra-*/
 /AGENTS.ASTRA.md
 /_debug-apply.mjs

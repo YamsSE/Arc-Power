@@ -178,6 +178,16 @@ expected counts during the build. The enforced gate in
 `scripts/build-tauri-frontend.mjs` is the authority for these counts (167
 invokes, 23 preload event subscriptions); the numbers here only mirror it.
 
+That build also refuses to stage windows a capability does not cover.
+`scripts/capability-coverage.mjs` unions the `windows` globs across
+`src-tauri/capabilities/*.json` and compares them with every label the host
+creates: `roles.rs`'s `AUXILIARY` roles (plus the fixed `main` label),
+`tray_menu.rs`'s `LABEL`, and the creation sites in `main.rs`. An unmatched
+label fails `scripts/build-tauri-frontend.mjs` before any staging, without a
+skip flag. This is the defect that shipped an inert custom tray menu: the
+window opened, `plugin:event|listen` was denied, and the renderer fell back
+silently while every test passed.
+
 The adapter registers the native event listener before loading the preload and
 existing `app.ts`. It announces renderer readiness only after the application's
 synchronous event subscriptions exist. Original page code continues to use

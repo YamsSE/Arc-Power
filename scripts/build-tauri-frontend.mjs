@@ -3,8 +3,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { TAURI_ROLE_CHANNELS, TAURI_ROLE_EVENTS } from '../src/shared/tauri-roles.js';
+import { assertCapabilityCoverage } from './capability-coverage.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// Every window the host creates needs a capability glob, or its renderer loses
+// event subscriptions and commands at runtime while every test still passes.
+// There is no skip switch: packaging cannot produce a binary that would ship an
+// inert auxiliary window.
+assertCapabilityCoverage({ root });
 // Keep package outputs (which live directly under tauri-dist) outside the
 // frontend tree: generate_context! embeds everything under frontendDist.
 const output = path.join(root, 'tauri-dist/frontend');
