@@ -427,10 +427,115 @@ code reading into a PASS.
 | Row | Sections | PASS condition | Evidence (capture / command output) | Step-1 elevation caveat | PASS/FAIL |
 | --- | --- | --- | --- | --- | --- |
 | `installed-logon` | 2-5 | task XML matches section 2, no Run value and no legacy task, and the logon capture reports `owner: "native"` with a terminal `status` while the profile's offset is applied | `$env:TEMP\arc-boot-installed.json`; the section 2 XML; the section 4 exit codes | n/a | |
-| `portable-logon` | 7-10 | the task names the wrapper and its `<Command>` matches neither `%TEMP%` nor `\Temp\`, refusals leave no task, the removal action clears it, and deletion/relocation behave as recorded | a portable capture taken as in section 5; the section 7 XML; the section 8-10 exit codes | n/a | |
+| `portable-logon` | 7-10 | the task names the wrapper and its `<Command>` matches neither `%TEMP%` nor `\Temp\`, refusals leave no task, the removal action clears it, and deletion/relocation behave as recorded | a portable capture taken as in section 5; the section 7 XML; the section 8-10 exit codes | n/a | PASS - sections 7 and the logon apply only; 8-10 not exercised (13.4) |
 | `skip-legible` | 6 | `disabled` and `no-active-entries` captures are recorded - including the removal action's `disabled` capture - and their cards name the skip without mentioning administrator rights | `$env:TEMP\arc-boot-disabled.json`, the no-profile capture and the removal capture; the two card screenshots (disabled, no profile) | n/a | |
 | `elevation` | 1, plus one unelevated launch | an unelevated packaged run is reachable, its capture reports `owner: "none"` / `ownerReason: "unelevated"`, and the card names administrator rights | the unelevated capture; the Profiles boot card note that names administrator rights | **applies** if that run is not reachable: the row stays `needs_manual_reboot_verification` (fixture-proven only) | |
 
 Overall: **PASS** only when every executed row passes. Record the failing row,
 the section, the observed value and the capture path - and never mark a row PASS
 from a code reading.
+
+## 13. Executed observations
+
+This section records one sitting that was executed by hand, after a reboot, on
+the build the four rows are waiting for. It adds evidence the procedure asks
+for, and it closes nothing that was not run: a row without an observation
+recorded below keeps whatever status it already had, and no PASS here comes
+from a fixture, a code reading or a review.
+
+### 13.1 Machine and build
+
+| Item | Observed |
+| --- | --- |
+| Date | 2026-12-08, logon at 04:14 local time |
+| Machine | Windows 11 IoT Enterprise, build 26300 (26H2); account `desktop-6ck5asu\yams`, an administrator account |
+| Edition | portable, wrapper at `C:\Users\Yams\Downloads\Arc-Power_Portable.exe` |
+| Build | commit `746551d` (`fix(boot-apply): read the persisted ocOnBoot intent from decoded settings`) |
+| Host executable | `Arc Power.exe`, SHA-256 `B3E0FF68C667B9AB9A10419C88166F597CFCE294AEF75B1EB5362BDAD2E52458` |
+| Wrapper | `Arc-Power_Portable.exe`, SHA-256 `82B5C56239B7C5408FDA908DFA3AA2CE238748A878852263533E9FC169BFC37C` |
+| Capture | `%APPDATA%\ArcPower\BootApplyDiagnostics.json`, last written 04:14:15 |
+
+### 13.2 Task shape the portable wrapper registered
+
+`schtasks /query /tn ArcPowerStartup /xml` returned one task document; a
+read-only re-query while this record was written returned the same document.
+
+| Check | Observed | Verdict |
+| --- | --- | --- |
+| `<Command>` | `"C:\Users\Yams\Downloads\Arc-Power_Portable.exe"` - the wrapper itself, not an extraction folder | PASS |
+| Payload path | no `%TEMP%` and no `\Temp\` segment anywhere in the document: it carries no `<Arguments>` and no `<WorkingDirectory>` either | PASS |
+| `<Arguments>` | absent | PASS |
+| `<Enabled>` | absent inside `<Settings>` and absent on the logon trigger; absent means enabled | PASS |
+| `<RunLevel>` | `HighestAvailable` | PASS |
+| Trigger | one `<LogonTrigger>`, with no `<Enabled>` child | PASS |
+| `<UserId>` | `S-1-5-21-3784800082-4250537198-3738741313-1000`, the signed-in account | PASS |
+| Run key | `HKCU:\Software\Microsoft\Windows\CurrentVersion\Run` holds neither `ArcPower` nor `Arc Power` | PASS |
+| Legacy task | `schtasks /query /tn ArcPowerBootApply` exits 1: there is no legacy task on this machine to retire | not applicable |
+
+The wrapper sits in `%USERPROFILE%\Downloads` - not `%TEMP%` and not the
+build's `dist\` - so the disposable-folder refusal of section 8 does not apply
+to this copy, and nothing in the registration names an `ns*.tmp` folder.
+
+### 13.3 The logon apply itself
+
+`LastTaskResult` read `267009` (`0x41301`, still running) while the app was up:
+that code is "not finished", never "failed". The capture:
+
+| Field | Value |
+| --- | --- |
+| `schemaVersion` | `3` |
+| `appVersion` | `1.4.0` |
+| `buildKind` | `portable` |
+| `owner` | `native` |
+| `ownerReason` | null |
+| `status` | `completed` |
+| `registration` | `not-observed` |
+| `entryCount` on the terminal report | `1` |
+| `truncated` / `eventsDropped` | `false` / `0` |
+
+Phase chain, in order, with the status each `report` event carried:
+
+```text
+startup-entered -> report(starting) -> broker-ready -> intent-enabled
+-> active-targets-found -> targets-ready -> preflight-started
+-> report(applying) -> report(applying) -> execution-result(ok: true)
+-> report(applying) -> report(completed)
+```
+
+No `boot-apply-skipped` phase appears and `intent-enabled` does: the process
+owned the apply, and it read the persisted `ocOnBoot` intent as enabled.
+
+Control summaries, one entry, every control `ok: true` with `errorCode: null`
+and `stage: null`:
+
+| Control | ok | errorCode | stage |
+| --- | --- | --- | --- |
+| `powerLimitW` | true | null | null |
+| `tempLimitC` | true | null | null |
+| `vramFreqOffsetGts` | true | null | null |
+| `gpuFreqOffsetMhz` | true | null | null |
+| `gpuVoltOffsetV` | true | null | null |
+| `fanMode` | true | null | null |
+
+### 13.4 What this run closes, and what it does not
+
+| Row | Observation | Outcome |
+| --- | --- | --- |
+| `portable-logon` | the task names the wrapper (13.2), and at logon that wrapper started elevated and applied the one active profile: `owner: "native"`, terminal `status: "completed"`, one entry, six `ok` controls (13.3) | **PASS** for sections 7 and the logon apply. Sections 8 (disposable refusal), 9.1 (removal action), 9.2 and 9.3 (deletion) and 10 (relocation) were not exercised in this sitting and are not covered by it |
+| `elevation` | the launch that owned the apply was elevated, so its capture reads `owner: "native"` - the branch section 7 records as "Elevation in practice" | **not closed.** Section 1 reserves this row's PASS for an *unelevated* packaged launch that writes `owner: "none"`, and states that when an unelevated packaged run is not reachable the row stays `needs_manual_reboot_verification` and no PASS may be written for it. No unelevated launch was attempted in this sitting |
+| `installed-logon` | not exercised: this machine ran the portable edition and holds no installation | no outcome recorded here |
+| `skip-legible` | not exercised: no disabled and no no-active-profile capture was taken in this sitting | no outcome recorded here |
+
+The registration shape, the Run-key absence and the schema-3 capture are
+recorded as PASS in 13.2 and 13.3. They are the checks the rows above build
+on, not the rows themselves, so they move no row by their own weight.
+
+### 13.5 Why this run is a change and not a repeat
+
+Before `746551d` this machine recorded `intent-disabled` with `entryCount: 0`
+reproducibly across two reboots while `settings.json` held `ocOnBoot: true`:
+the native boot coordinator read the wire-tagged envelope instead of the
+decoded document, so `settings.get("ocOnBoot")` was always `None` and every
+native boot apply reported `Disabled`. The observation above is post-fix, and
+the `intent-enabled` phase in 13.3 is the phase those earlier runs never
+reached.
