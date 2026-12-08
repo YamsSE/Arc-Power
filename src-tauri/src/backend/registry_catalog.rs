@@ -6,7 +6,7 @@
 //! catalog's fixed add/delete steps without a shell.
 
 use serde_json::{json, Value};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 #[cfg(windows)]
 use std::time::{Duration, Instant};
 
@@ -324,7 +324,12 @@ fn path_for_user_hive(path: &str, user_sid: &str) -> Result<String, String> {
 enum RegistryRoot { AuthenticatedUser, LocalMachine }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RegistryWrite { AddDword(u32), DeleteValue, PowerScheme }
+enum RegistryWrite { AddDword(u32), DeleteValue, PowerScheme, Snapshot, Restore }
+
+/// Suffixes of the two app-owned DWORDs kept per tracked value in the
+/// snapshot key: whether a value was captured, and the data it held.
+const SNAPSHOT_CAPTURED_SUFFIX: &str = ".arcpower-captured";
+const SNAPSHOT_DATA_SUFFIX: &str = ".arcpower-data";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PreparedStep {
@@ -334,11 +339,23 @@ struct PreparedStep {
     write: RegistryWrite,
     /// Set only for a `powercfg` step: the validated scheme GUID to activate.
     power_scheme: Option<String>,
+    /// Set only for snapshot/restore steps: the app-owned key (relative to
+    /// HKLM) that holds the pre-apply values for this value name.
+    snapshot_key: Option<String>,
     label: String,
 }
 
+/// What one executed step proved about the registry. A restore with nothing
+/// recorded is a legitimate no-op: the run must say so instead of claiming a
+/// value was written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepOutcome {
+    Changed,
+    NoOp,
+}
+
 trait RegistryExecutor {
-    fn execute(&mut self, step: &PreparedStep) -> Result<(), String>;
+    fn execute(&mut self, step: &PreparedStep) -> Result<StepOutcome, String>;
 }
 
 fn required_step_text<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -396,6 +413,7 @@ fn prepare_step(step: &Value, user_sid: Option<&str>) -> Result<PreparedStep, St
             value_name: String::new(),
             write: RegistryWrite::PowerScheme,
             power_scheme: Some(scheme.to_owned()),
+            snapshot_key: None,
             label: format!("power plan set to {scheme}"),
         });
     }
@@ -405,6 +423,7 @@ fn prepare_step(step: &Value, user_sid: Option<&str>) -> Result<PreparedStep, St
     if value_name.is_empty() || value_name.contains('\\') || value_name.contains('/') || value_name.contains('\0') {
         return Err("registry-apply: invalid embedded registry value name".into());
     }
+    let mut snapshot_key = None;
     let write = match kind {
         "add" => {
             if !required_step_text(step, "type")?.eq_ignore_ascii_case("REG_DWORD") {
@@ -417,14 +436,34 @@ fn prepare_step(step: &Value, user_sid: Option<&str>) -> Result<PreparedStep, St
             RegistryWrite::AddDword(data.parse::<u32>().map_err(|_| "registry-apply: embedded DWORD data is out of range")?)
         }
         "delete" => RegistryWrite::DeleteValue,
+        // Snapshot and restore never accept caller-supplied data: they read the
+        // live value on capture and the app-owned snapshot key on restore. The
+        // store is constrained to the app's own HKLM root so a descriptor
+        // cannot redirect writes into another vendor's or Windows' key.
+        "snapshot" | "restore" => {
+            let (store_root, store_path) = parse_registry_path(required_step_text(step, "store")?, user_sid)?;
+            if store_root != RegistryRoot::LocalMachine
+                || !store_path.to_ascii_lowercase().starts_with("software\\arcpower\\") {
+                return Err("registry-apply: snapshot store must be under the app-owned HKLM\\SOFTWARE\\ArcPower root".into());
+            }
+            // The executor writes the store through the source value's hive, so
+            // a current-user source with a machine store is not supported yet.
+            if root != RegistryRoot::LocalMachine {
+                return Err("registry-apply: snapshot steps currently support machine values only".into());
+            }
+            snapshot_key = Some(store_path);
+            if kind == "snapshot" { RegistryWrite::Snapshot } else { RegistryWrite::Restore }
+        }
         _ => return Err(format!("registry-apply: unknown step kind '{kind}'")),
     };
     let label = match &write {
         RegistryWrite::AddDword(data) => format!("{value_name}={data} written to {original_path}"),
         RegistryWrite::DeleteValue => format!("{value_name} deleted from {original_path}"),
+        RegistryWrite::Snapshot => format!("{value_name}: current value recorded before applying"),
+        RegistryWrite::Restore => format!("{value_name}: previous value restored (deleted if it did not exist)"),
         RegistryWrite::PowerScheme => unreachable!("power steps return before the registry parse"),
     };
-    Ok(PreparedStep { root, key_path, value_name: value_name.to_owned(), write, power_scheme: None, label })
+    Ok(PreparedStep { root, key_path, value_name: value_name.to_owned(), write, power_scheme: None, snapshot_key, label })
 }
 
 /// Canonical `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX` GUID as emitted by
@@ -508,12 +547,28 @@ pub fn stopped_apply_result(entry_id: &str, action: &str, message: &str) -> Resu
     Ok(not_run_result(&prepared, message))
 }
 
-fn execute_prepared_plan<F, E>(name: &str, prepared: &[PreparedStep], lease: &mut F, executor: &mut E) -> Value
+/// The failure text for one failed step: the step's identity (index + label),
+/// the executor's raw reason (Win32 text and code) and what the user can do
+/// next. "Step 1 failed" alone is never a diagnosis.
+fn partial_failure_message(done: usize, total: usize, index: usize, label: &str, error: &str, not_run: usize) -> String {
+    let next = if done == 0 {
+        "Nothing was written, so Revert is a no-op."
+    } else {
+        "Nothing was rolled back automatically - use Revert to restore the previous state."
+    };
+    format!("Partial apply: {done} of {total} step(s) landed; step {} \"{label}\" failed: {error}. {not_run} step(s) not run. {next}", index + 1)
+}
+
+const REVERT_NOTHING_RECORDED: &str = "Revert had nothing to restore: no previous value was recorded for this tweak, so no registry value was changed.";
+
+fn execute_prepared_plan<F, E>(name: &str, action: &str, prepared: &[PreparedStep], lease: &mut F, executor: &mut E) -> Value
 where F: FnMut() -> ApplyLease, E: RegistryExecutor {
     let mut per_step = Vec::with_capacity(prepared.len());
     let mut done = 0usize;
+    // Restores that found nothing recorded: a legitimate no-op, never a write.
+    let mut no_ops = 0usize;
     let mut not_run = 0usize;
-    let mut failed_at = None;
+    let mut failed_at: Option<(usize, String, String)> = None;
     let mut stopped = false;
     for (index, step) in prepared.iter().enumerate() {
         if lease() == ApplyLease::Stop {
@@ -524,29 +579,50 @@ where F: FnMut() -> ApplyLease, E: RegistryExecutor {
             not_run = prepared.len() - index;
             break;
         }
-        let ok = executor.execute(step).is_ok();
-        if ok { done += 1; } else { failed_at = Some(index + 1); }
-        per_step.push(json!({
-            "step": index,
-            "ok": ok,
-            "status": if ok { "done" } else { "failed" },
-            "label": step.label,
-        }));
-        if !ok {
-            per_step.extend(prepared.iter().enumerate().skip(index + 1).map(|(remaining, step)| json!({
-                "step": remaining, "ok": false, "status": "not-run", "label": step.label,
-            })));
-            not_run = prepared.len().saturating_sub(index + 1);
-            break;
+        match executor.execute(step) {
+            Ok(outcome) => {
+                done += 1;
+                if outcome == StepOutcome::NoOp { no_ops += 1; }
+                per_step.push(json!({
+                    "step": index,
+                    "ok": true,
+                    "status": "done",
+                    "label": step.label,
+                }));
+            }
+            Err(error) => {
+                failed_at = Some((index, step.label.clone(), error.clone()));
+                per_step.push(json!({
+                    "step": index,
+                    "ok": false,
+                    "status": "failed",
+                    "label": step.label,
+                    // The raw executor reason - the diagnosis the toast and the
+                    // copyable diagnostics carry instead of a bare step index.
+                    "error": error,
+                }));
+                per_step.extend(prepared.iter().enumerate().skip(index + 1).map(|(remaining, step)| json!({
+                    "step": remaining, "ok": false, "status": "not-run", "label": step.label,
+                })));
+                not_run = prepared.len().saturating_sub(index + 1);
+                break;
+            }
         }
     }
     let message = if stopped {
         REG_APPLY_TIMEOUT_ERROR.to_owned()
     } else if done == prepared.len() {
-        let labels = prepared.iter().map(|step| step.label.as_str()).collect::<Vec<_>>().join("; ");
-        format!("{name}: {labels}")
-    } else if failed_at.is_some() {
-        format!("Partial apply: {done} of {} step(s) landed, step {} failed, {not_run} not run. Nothing was rolled back automatically - use Revert to restore the previous state.", prepared.len(), failed_at.unwrap_or(1))
+        if action == "revert" && no_ops == prepared.len() {
+            REVERT_NOTHING_RECORDED.to_owned()
+        } else if no_ops > 0 {
+            let labels = prepared.iter().map(|step| step.label.as_str()).collect::<Vec<_>>().join("; ");
+            format!("{name}: {labels} ({no_ops} of {} step(s) had nothing to restore)", prepared.len())
+        } else {
+            let labels = prepared.iter().map(|step| step.label.as_str()).collect::<Vec<_>>().join("; ");
+            format!("{name}: {labels}")
+        }
+    } else if let Some((index, label, error)) = &failed_at {
+        partial_failure_message(done, prepared.len(), *index, label, error, not_run)
     } else {
         "No steps landed - the apply failed before writing anything.".to_owned()
     };
@@ -557,20 +633,138 @@ where F: FnMut() -> ApplyLease, E: RegistryExecutor {
 struct WinregExecutor { authenticated_user_hive: Option<winreg::RegKey> }
 
 #[cfg(windows)]
-fn apply_step_to_hive(hive: &winreg::RegKey, step: &PreparedStep) -> Result<(), String> {
+fn snapshot_marker_name(value_name: &str, suffix: &str) -> String { format!("{value_name}{suffix}") }
+
+/// Access rights for the ONE app-owned snapshot store handle.
+///
+/// KEY_QUERY_VALUE is mandatory: `capture_value` reads the
+/// `.arcpower-captured` marker back through this handle before it records
+/// anything. Opening the store with only KEY_CREATE_SUB_KEY | KEY_SET_VALUE
+/// made every snapshot fail with "Access is denied. (os error 5)" - the
+/// store key was created (and left empty) while step 1 was reported failed.
+#[cfg(windows)]
+fn snapshot_store_rights() -> u32 {
+    use winreg::enums::{KEY_CREATE_SUB_KEY, KEY_QUERY_VALUE, KEY_SET_VALUE};
+    KEY_CREATE_SUB_KEY | KEY_SET_VALUE | KEY_QUERY_VALUE
+}
+
+#[cfg(windows)]
+fn snapshot_captured(store: &winreg::RegKey, value_name: &str, store_path: &str) -> Result<bool, String> {
+    match store.get_value::<u32, _>(snapshot_marker_name(value_name, SNAPSHOT_CAPTURED_SUFFIX)) {
+        Ok(1) => Ok(true),
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("Cannot read the snapshot marker for {value_name} in HKLM\\{store_path}: {error}")),
+    }
+}
+
+/// Record the live value ONCE per store key. A second Enable (e.g. after a
+/// reboot) must not overwrite the pre-tweak snapshot with the 60 s values.
+#[cfg(windows)]
+fn capture_value(hive: &winreg::RegKey, source_path: &str, value_name: &str, store_path: &str, store: &winreg::RegKey) -> Result<(), String> {
+    use winreg::enums::KEY_QUERY_VALUE;
+    if snapshot_captured(store, value_name, store_path)? { return Ok(()); }
+    let current = match hive.open_subkey_with_flags(source_path, KEY_QUERY_VALUE) {
+        Ok(key) => match key.get_value::<u32, _>(value_name) {
+            Ok(data) => Some(data),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            // Wrong type or no read access: fail the step instead of silently
+            // recording "did not exist" and losing the user's value on revert.
+            Err(error) => return Err(format!("Cannot read the current {value_name} value: {error}")),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("Cannot open {source_path} to read {value_name}: {error}")),
+    };
+    match current {
+        Some(data) => store.set_value(snapshot_marker_name(value_name, SNAPSHOT_DATA_SUFFIX), &data)
+            .map_err(|error| format!("Cannot record the previous {value_name} value in HKLM\\{store_path}: {error}"))?,
+        None => {
+            // Absent before the tweak - absence itself is the recorded state.
+            let _ = store.delete_value(snapshot_marker_name(value_name, SNAPSHOT_DATA_SUFFIX));
+        }
+    }
+    store.set_value(snapshot_marker_name(value_name, SNAPSHOT_CAPTURED_SUFFIX), &1u32)
+        .map_err(|error| format!("Cannot record the {value_name} snapshot marker in HKLM\\{store_path}: {error}"))
+}
+
+/// Restore exactly what capture_value recorded: the previous data, or the
+/// absence of the value. A missing snapshot key is a no-op (nothing was
+/// recorded), never a blind delete of the user's value. A successful restore
+/// also clears the recording, so a later Revert cannot overwrite a value the
+/// user changed after this revert.
+#[cfg(windows)]
+fn restore_value(hive: &winreg::RegKey, source_path: &str, value_name: &str, store_path: &str) -> Result<bool, String> {
+    use winreg::enums::{KEY_QUERY_VALUE, KEY_SET_VALUE};
+    // READ-ONLY first: a revert with nothing recorded (e.g. after an enable
+    // that failed on its first step) must be a pure no-op - it never needs
+    // write access and never touches the user's live value.
+    let readable = match hive.open_subkey_with_flags(store_path, KEY_QUERY_VALUE) {
+        Ok(store) => store,
+        // No store key at all: nothing was ever recorded.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("Cannot open the snapshot key HKLM\\{store_path}: {error}")),
+    };
+    if !snapshot_captured(&readable, value_name, store_path)? { return Ok(false); }
+    let previous = match readable.get_value::<u32, _>(snapshot_marker_name(value_name, SNAPSHOT_DATA_SUFFIX)) {
+        Ok(data) => Some(data),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("Cannot read the recorded {value_name} value: {error}")),
+    };
+    // Something WAS recorded: only now open the writable handles.
+    let store = hive.open_subkey_with_flags(store_path, KEY_QUERY_VALUE | KEY_SET_VALUE)
+        .map_err(|error| format!("Cannot open the snapshot key HKLM\\{store_path} for writing: {error}"))?;
+    let target = hive.open_subkey_with_flags(source_path, KEY_SET_VALUE)
+        .map_err(|error| format!("Cannot open {source_path} to restore {value_name}: {error}"))?;
+    match previous {
+        Some(data) => target.set_value(value_name, &data)
+            .map_err(|error| format!("Cannot restore {value_name}: {error}"))?,
+        None => match target.delete_value(value_name) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Cannot remove {value_name}: {error}")),
+        },
+    }
+    let _ = store.delete_value(snapshot_marker_name(value_name, SNAPSHOT_DATA_SUFFIX));
+    match store.delete_value(snapshot_marker_name(value_name, SNAPSHOT_CAPTURED_SUFFIX)) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(format!("Cannot clear the {value_name} snapshot marker in HKLM\\{store_path}: {error}")),
+    }
+}
+
+#[cfg(windows)]
+fn apply_step_to_hive(hive: &winreg::RegKey, step: &PreparedStep) -> Result<StepOutcome, String> {
     use winreg::enums::{KEY_CREATE_SUB_KEY, KEY_SET_VALUE};
     match step.write {
         RegistryWrite::AddDword(data) => {
             let (key, _) = hive.create_subkey_with_flags(&step.key_path, KEY_CREATE_SUB_KEY | KEY_SET_VALUE)
-                .map_err(|error| format!("Cannot open embedded registry key: {error}"))?;
+                .map_err(|error| format!("Cannot open HKLM\\{} to write {}: {error}", step.key_path, step.value_name))?;
             key.set_value(&step.value_name, &data)
-                .map_err(|error| format!("Cannot write embedded REG_DWORD value: {error}"))
+                .map_err(|error| format!("Cannot write {}={data} to HKLM\\{}: {error}", step.value_name, step.key_path))?;
+            Ok(StepOutcome::Changed)
         }
         RegistryWrite::DeleteValue => {
             let key = hive.open_subkey_with_flags(&step.key_path, KEY_SET_VALUE)
-                .map_err(|error| format!("Cannot open embedded registry key: {error}"))?;
+                .map_err(|error| format!("Cannot open HKLM\\{} to delete {}: {error}", step.key_path, step.value_name))?;
             key.delete_value(&step.value_name)
-                .map_err(|error| format!("Cannot delete embedded registry value: {error}"))
+                .map_err(|error| format!("Cannot delete {} from HKLM\\{}: {error}", step.value_name, step.key_path))?;
+            Ok(StepOutcome::Changed)
+        }
+        RegistryWrite::Snapshot => {
+            let store_path = step.snapshot_key.as_deref()
+                .ok_or("registry-apply: snapshot step has no store key")?;
+            // Snapshot store: created when missing, and opened with the read
+            // rights the capture path needs (see snapshot_store_rights).
+            let (store, _) = hive.create_subkey_with_flags(store_path, snapshot_store_rights())
+                .map_err(|error| format!("Cannot open the snapshot store HKLM\\{store_path} to record {}: {error}", step.value_name))?;
+            capture_value(hive, &step.key_path, &step.value_name, store_path, &store)?;
+            Ok(StepOutcome::Changed)
+        }
+        RegistryWrite::Restore => {
+            let store_path = step.snapshot_key.as_deref()
+                .ok_or("registry-apply: restore step has no store key")?;
+            restore_value(hive, &step.key_path, &step.value_name, store_path)
+                .map(|changed| if changed { StepOutcome::Changed } else { StepOutcome::NoOp })
         }
         RegistryWrite::PowerScheme => Err("registry-apply: power steps are not registry writes".into()),
     }
@@ -578,10 +772,10 @@ fn apply_step_to_hive(hive: &winreg::RegKey, step: &PreparedStep) -> Result<(), 
 
 #[cfg(windows)]
 impl RegistryExecutor for WinregExecutor {
-    fn execute(&mut self, step: &PreparedStep) -> Result<(), String> {
+    fn execute(&mut self, step: &PreparedStep) -> Result<StepOutcome, String> {
         use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
         if let Some(scheme) = step.power_scheme.as_deref() {
-            return activate_power_scheme(scheme);
+            return activate_power_scheme(scheme).map(|()| StepOutcome::Changed);
         }
         match step.root {
             RegistryRoot::AuthenticatedUser => apply_step_to_hive(
@@ -630,6 +824,7 @@ fn execute_plan<F>(plan: &Value, lease: &mut F, user_sid: Option<&str>) -> Resul
 where F: FnMut() -> ApplyLease {
     let entry = plan.get("entry").filter(|entry| entry.is_object()).ok_or("registry-apply: invalid embedded plan")?;
     let name = entry.get("name").and_then(Value::as_str).ok_or("registry-apply: invalid embedded plan")?;
+    let action = plan.get("action").and_then(Value::as_str).ok_or("registry-apply: invalid embedded plan")?;
     let steps = plan.get("steps").and_then(Value::as_array).ok_or("registry-apply: invalid embedded plan")?;
     // Validate every embedded operation and translate all user-hive paths
     // before the first write, so bad metadata cannot cause a partial apply.
@@ -644,11 +839,11 @@ where F: FnMut() -> ApplyLease {
             _ => None,
         };
         let mut executor = WinregExecutor { authenticated_user_hive };
-        Ok(execute_prepared_plan(name, &prepared, lease, &mut executor))
+        Ok(execute_prepared_plan(name, action, &prepared, lease, &mut executor))
     }
     #[cfg(not(windows))]
     {
-        let _ = (name, prepared, lease);
+        let _ = (name, action, prepared, lease);
         Err("registry-apply is only available on Windows".into())
     }
 }
@@ -656,22 +851,30 @@ where F: FnMut() -> ApplyLease {
 #[cfg(test)]
 mod user_hive_path_tests {
     use super::{
-        apply_plan_uses_authenticated_user_hive, execute_prepared_plan, helper_start_timeout_result,
-        indeterminate_apply_result, is_valid_user_sid,
+        apply_capability, apply_plan_uses_authenticated_user_hive, execute_prepared_plan,
+        helper_start_timeout_result, indeterminate_apply_result, is_valid_user_sid,
         path_for_user_hive, prepare_step, plan_apply, prepared_steps, stopped_apply_result,
-        ApplyLease, PreparedStep, RegistryExecutor,
-        RegistryRoot, RegistryWrite,
+        ApplyCapability, ApplyLease, PreparedStep, RegistryExecutor,
+        RegistryRoot, RegistryWrite, StepOutcome,
     };
     use serde_json::{json, Value};
 
     #[derive(Default)]
-    struct FakeExecutor { calls: Vec<String>, fail_on: Option<usize> }
+    struct FakeExecutor {
+        calls: Vec<String>,
+        fail_on: Option<usize>,
+        fail_reason: Option<String>,
+        no_op: bool,
+    }
 
     impl RegistryExecutor for FakeExecutor {
-        fn execute(&mut self, step: &PreparedStep) -> Result<(), String> {
+        fn execute(&mut self, step: &PreparedStep) -> Result<StepOutcome, String> {
             let index = self.calls.len();
             self.calls.push(step.value_name.clone());
-            if self.fail_on == Some(index) { Err("fake write failure".into()) } else { Ok(()) }
+            if self.fail_on == Some(index) {
+                return Err(self.fail_reason.clone().unwrap_or_else(|| "fake write failure".into()));
+            }
+            if self.no_op { Ok(StepOutcome::NoOp) } else { Ok(StepOutcome::Changed) }
         }
     }
 
@@ -778,8 +981,8 @@ mod user_hive_path_tests {
             json!({"kind":"delete","path":r"HKLM\Software\Example","value":"Two"}),
         ];
         let prepared = prepared_steps(&steps, None).unwrap();
-        let mut executor = FakeExecutor { calls: Vec::new(), fail_on: Some(0) };
-        let result = execute_prepared_plan("Example", &prepared, &mut || ApplyLease::Continue, &mut executor);
+        let mut executor = FakeExecutor { calls: Vec::new(), fail_on: Some(0), ..Default::default() };
+        let result = execute_prepared_plan("Example", "enable", &prepared, &mut || ApplyLease::Continue, &mut executor);
         assert_eq!(executor.calls, vec!["One"]);
         assert_eq!(result["ok"], Value::Bool(false));
         assert_eq!(result["perStep"][0]["status"], "failed");
@@ -796,7 +999,7 @@ mod user_hive_path_tests {
         let prepared = prepared_steps(&steps, None).unwrap();
         let mut executor = FakeExecutor::default();
         let mut lease = || ApplyLease::Continue;
-        let result = execute_prepared_plan("Example", &prepared, &mut lease, &mut executor);
+        let result = execute_prepared_plan("Example", "enable", &prepared, &mut lease, &mut executor);
         assert_eq!(executor.calls, vec!["One", "Two"]);
         assert_eq!(result["ok"], Value::Bool(true));
         assert_eq!(result["perStep"][0]["status"], "done");
@@ -811,7 +1014,7 @@ mod user_hive_path_tests {
         ];
         let prepared = prepared_steps(&steps, None).unwrap();
         let mut executor = FakeExecutor::default();
-        let result = execute_prepared_plan("Example", &prepared, &mut || ApplyLease::Stop, &mut executor);
+        let result = execute_prepared_plan("Example", "enable", &prepared, &mut || ApplyLease::Stop, &mut executor);
         assert!(executor.calls.is_empty());
         assert_eq!(result["ok"], Value::Bool(false));
         assert_eq!(result["canceled"], Value::Bool(true));
@@ -823,7 +1026,7 @@ mod user_hive_path_tests {
             checks += 1;
             if checks == 1 { ApplyLease::Continue } else { ApplyLease::Stop }
         };
-        let result = execute_prepared_plan("Example", &prepared, &mut lease, &mut executor);
+        let result = execute_prepared_plan("Example", "enable", &prepared, &mut lease, &mut executor);
         assert_eq!(executor.calls, vec!["One"]);
         assert_eq!(result["canceled"], Value::Bool(true));
         assert_eq!(result["perStep"][0]["status"], "done");
@@ -835,7 +1038,231 @@ mod user_hive_path_tests {
         assert_eq!(timeout["perStep"].as_array().unwrap().len(), 3);
         assert_eq!(timeout["perStep"][1]["label"], "MPOHack=1 written to HKCU\\SOFTWARE\\Microsoft\\DirectX\\UserGpuPreferences");
     }
+
+    #[test]
+    fn tdr_plan_snapshots_before_writing_and_restores_from_the_app_store() {
+        let plan = plan_apply(&json!("tdr-delay"), &json!("enable")).unwrap();
+        let prepared = prepared_steps(plan["steps"].as_array().unwrap(), None).unwrap();
+        assert_eq!(prepared.len(), 4);
+        assert_eq!(prepared[0].write, RegistryWrite::Snapshot);
+        assert_eq!(prepared[1].write, RegistryWrite::Snapshot);
+        assert_eq!(prepared[0].snapshot_key.as_deref(), Some(r"SOFTWARE\ArcPower\Tweaks\tdr-delay"));
+        assert_eq!(prepared[0].label, "TdrDelay: current value recorded before applying");
+        assert_eq!(prepared[0].key_path, r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers");
+        assert_eq!(prepared[2].write, RegistryWrite::AddDword(60));
+        assert_eq!(prepared[3].value_name, "TdrDdiDelay");
+
+        let revert = plan_apply(&json!("tdr-delay"), &json!("revert")).unwrap();
+        let revert_steps = prepared_steps(revert["steps"].as_array().unwrap(), None).unwrap();
+        assert_eq!(revert_steps.len(), 2);
+        assert_eq!(revert_steps[0].write, RegistryWrite::Restore);
+        assert_eq!(revert_steps[1].value_name, "TdrDdiDelay");
+        assert_eq!(revert_steps[1].label, "TdrDdiDelay: previous value restored (deleted if it did not exist)");
+        // Machine-only: no parent hive is required to apply or restore.
+        assert!(!apply_plan_uses_authenticated_user_hive("tdr-delay", "enable", "S-1-5-21-100-200-300-1001").unwrap());
+        assert!(!apply_plan_uses_authenticated_user_hive("tdr-delay", "revert", "S-1-5-21-100-200-300-1001").unwrap());
+    }
+
+    #[test]
+    fn tdr_enable_records_every_value_before_the_first_write() {
+        let plan = plan_apply(&json!("tdr-delay"), &json!("enable")).unwrap();
+        let prepared = prepared_steps(plan["steps"].as_array().unwrap(), None).unwrap();
+        let mut executor = FakeExecutor::default();
+        let result = execute_prepared_plan("Long computation stability (TDR delay)", "enable", &prepared,
+            &mut || ApplyLease::Continue, &mut executor);
+        assert_eq!(executor.calls, vec!["TdrDelay", "TdrDdiDelay", "TdrDelay", "TdrDdiDelay"]);
+        assert_eq!(result["ok"], Value::Bool(true));
+        assert_eq!(result["perStep"][0]["label"], "TdrDelay: current value recorded before applying");
+    }
+
+    #[test]
+    fn tdr_timeout_template_keeps_static_step_labels_and_not_run_status() {
+        let timeout = helper_start_timeout_result("tdr-delay", "enable").unwrap();
+        let steps = timeout["perStep"].as_array().unwrap();
+        assert_eq!(steps.len(), 4);
+        assert!(steps.iter().all(|step| step["status"] == "not-run"));
+        assert_eq!(steps[2]["label"], "TdrDelay=60 written to HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers");
+
+        let revert = stopped_apply_result("tdr-delay", "revert", "timeout").unwrap();
+        let steps = revert["perStep"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["label"], "TdrDelay: previous value restored (deleted if it did not exist)");
+    }
+
+    #[test]
+    fn snapshot_steps_must_store_under_the_app_owned_hklm_root() {
+        let valid = json!({
+            "kind": "snapshot",
+            "path": r"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
+            "value": "TdrDelay",
+            "store": r"HKLM\SOFTWARE\ArcPower\Tweaks\tdr-delay"
+        });
+        let prepared = prepare_step(&valid, None).unwrap();
+        assert_eq!(prepared.write, RegistryWrite::Snapshot);
+        assert_eq!(prepared.snapshot_key.as_deref(), Some(r"SOFTWARE\ArcPower\Tweaks\tdr-delay"));
+
+        for store in [
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            r"HKCU\SOFTWARE\ArcPower\Tweaks\tdr-delay",
+            r"HKLM\SOFTWARE\ArcPowerEvil\Tweaks\tdr-delay",
+            r"HKLM\Software\ArcPower",
+        ] {
+            let step = json!({
+                "kind": "restore",
+                "path": r"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
+                "value": "TdrDelay",
+                "store": store
+            });
+            assert!(prepare_step(&step, None).is_err(), "store {store} must be rejected");
+        }
+        let missing_store = json!({
+            "kind": "snapshot",
+            "path": r"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
+            "value": "TdrDelay"
+        });
+        assert!(prepare_step(&missing_store, None).is_err());
+
+        let current_user_source = json!({
+            "kind": "snapshot",
+            "path": r"HKCU\SOFTWARE\Example",
+            "value": "TdrDelay",
+            "store": r"HKLM\SOFTWARE\ArcPower\Tweaks\tdr-delay"
+        });
+        assert!(prepare_step(&current_user_source, Some("S-1-5-21-1")).is_err());
+    }
+
+    /// The regression that made every Enable of the TDR delay fail at step 1:
+    /// the snapshot store handle was opened without KEY_QUERY_VALUE, so the
+    /// capture path could not read its own marker back.
+    #[cfg(windows)]
+    #[test]
+    fn snapshot_store_rights_include_the_read_they_need() {
+        use winreg::enums::{KEY_CREATE_SUB_KEY, KEY_QUERY_VALUE, KEY_SET_VALUE};
+        let rights = super::snapshot_store_rights();
+        assert_ne!(rights & KEY_QUERY_VALUE, 0, "the capture path reads its marker through this handle");
+        assert_ne!(rights & KEY_SET_VALUE, 0, "the capture path writes the marker");
+        assert_ne!(rights & KEY_CREATE_SUB_KEY, 0, "a missing store key is created");
+    }
+
+    /// Proves the Win32 rule behind that fix without writing anything: a
+    /// handle opened for writing cannot read a value, and adding
+    /// KEY_QUERY_VALUE makes the same read succeed.
+    #[cfg(windows)]
+    #[test]
+    fn a_value_read_needs_the_query_right() {
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_CREATE_SUB_KEY, KEY_QUERY_VALUE, KEY_SET_VALUE};
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let readable = hkcu.open_subkey_with_flags("Environment", KEY_QUERY_VALUE).unwrap();
+        assert!(readable.get_raw_value("Path").is_ok(), "HKCU\\Environment\\Path is the sample value");
+        let write_only = hkcu
+            .open_subkey_with_flags("Environment", KEY_CREATE_SUB_KEY | KEY_SET_VALUE)
+            .unwrap();
+        let error = write_only
+            .get_raw_value("Path")
+            .expect_err("a write-only handle must not read a value");
+        assert_eq!(error.raw_os_error(), Some(5), "expected ERROR_ACCESS_DENIED, got {error}");
+    }
+
+    fn tdr_enable_plan() -> Vec<PreparedStep> {
+        let plan = plan_apply(&json!("tdr-delay"), &json!("enable")).unwrap();
+        prepared_steps(plan["steps"].as_array().unwrap(), None).unwrap()
+    }
+
+    #[test]
+    fn failing_step_reports_its_identity_and_the_underlying_reason() {
+        let prepared = tdr_enable_plan();
+        let mut executor = FakeExecutor {
+            fail_on: Some(0),
+            fail_reason: Some(
+                "Cannot read the snapshot marker for TdrDelay in HKLM\\SOFTWARE\\ArcPower\\Tweaks\\tdr-delay: Access is denied. (os error 5)".into(),
+            ),
+            ..Default::default()
+        };
+        let result = execute_prepared_plan("Long computation stability (TDR delay)", "enable", &prepared,
+            &mut || ApplyLease::Continue, &mut executor);
+        let message = result["message"].as_str().unwrap();
+        assert!(message.contains("step 1"), "the failing step index is named: {message}");
+        assert!(message.contains("TdrDelay: current value recorded before applying"), "the failing step is named: {message}");
+        assert!(message.contains("Access is denied. (os error 5)"), "the raw reason is carried: {message}");
+        assert!(message.contains("Nothing was written, so Revert is a no-op."), "a zero-step failure says Revert is a no-op: {message}");
+        assert!(message.contains("3 step(s) not run"), "the not-run steps stay counted: {message}");
+        assert_eq!(result["perStep"][0]["status"], "failed");
+        assert_eq!(result["perStep"][0]["error"].as_str(), executor.fail_reason.as_deref());
+        assert_eq!(result["perStep"][1]["status"], "not-run");
+        assert_eq!(result["ok"], Value::Bool(false));
+    }
+
+    #[test]
+    fn a_step_is_stopped_at_the_first_failure_and_names_the_raw_error() {
+        let prepared = tdr_enable_plan();
+        let mut executor = FakeExecutor {
+            fail_on: Some(2),
+            fail_reason: Some("Cannot write TdrDelay=60 to HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers: Access is denied. (os error 5)".into()),
+            ..Default::default()
+        };
+        let result = execute_prepared_plan("Long computation stability (TDR delay)", "enable", &prepared,
+            &mut || ApplyLease::Continue, &mut executor);
+        assert_eq!(executor.calls, vec!["TdrDelay", "TdrDdiDelay", "TdrDelay"], "the fourth step never runs");
+        let message = result["message"].as_str().unwrap();
+        assert!(message.contains("2 of 4 step(s) landed"), "{message}");
+        assert!(message.contains("step 3"), "{message}");
+        assert!(message.contains("TdrDelay=60 written to HKLM\\SYSTEM"), "{message}");
+        assert!(message.contains("use Revert to restore"), "a partial apply keeps the revert guidance: {message}");
+    }
+
+    #[test]
+    fn revert_without_a_recorded_snapshot_is_a_no_op_and_says_so() {
+        let plan = plan_apply(&json!("tdr-delay"), &json!("revert")).unwrap();
+        let prepared = prepared_steps(plan["steps"].as_array().unwrap(), None).unwrap();
+        let mut executor = FakeExecutor { no_op: true, ..Default::default() };
+        let result = execute_prepared_plan("Long computation stability (TDR delay)", "revert", &prepared,
+            &mut || ApplyLease::Continue, &mut executor);
+        assert_eq!(result["ok"], Value::Bool(true));
+        assert_eq!(result["message"], super::REVERT_NOTHING_RECORDED);
+        assert!(super::REVERT_NOTHING_RECORDED.contains("no registry value was changed"));
+        assert!(result["perStep"].as_array().unwrap().iter().all(|step| step["status"] == "done"));
+    }
+
+    #[test]
+    fn a_partly_empty_revert_counts_the_steps_it_could_not_restore() {
+        struct HalfNoOp { seen: usize }
+        impl RegistryExecutor for HalfNoOp {
+            fn execute(&mut self, _step: &PreparedStep) -> Result<StepOutcome, String> {
+                self.seen += 1;
+                if self.seen == 1 { Ok(StepOutcome::Changed) } else { Ok(StepOutcome::NoOp) }
+            }
+        }
+        let plan = plan_apply(&json!("tdr-delay"), &json!("revert")).unwrap();
+        let prepared = prepared_steps(plan["steps"].as_array().unwrap(), None).unwrap();
+        let mut executor = HalfNoOp { seen: 0 };
+        let result = execute_prepared_plan("Long computation stability (TDR delay)", "revert", &prepared,
+            &mut || ApplyLease::Continue, &mut executor);
+        let message = result["message"].as_str().unwrap();
+        assert!(message.contains("1 of 2 step(s) had nothing to restore"), "{message}");
+        assert_eq!(result["ok"], Value::Bool(true));
+    }
+
+    #[test]
+    fn capability_disables_apply_only_when_the_helper_is_missing() {
+        let missing = apply_capability(ApplyCapability { available: false, elevated: false });
+        assert_eq!(missing["available"], Value::Bool(false));
+        assert!(missing["reason"].as_str().unwrap().contains("Nothing can be applied"));
+
+        let elevated = apply_capability(ApplyCapability { available: true, elevated: true });
+        assert_eq!(elevated["available"], Value::Bool(true));
+        assert_eq!(elevated["elevated"], Value::Bool(true));
+
+        // Unelevated hosts keep the action available: the helper elevates with
+        // one UAC prompt, and the reason says so instead of pretending it is
+        // impossible.
+        let prompted = apply_capability(ApplyCapability { available: true, elevated: false });
+        assert_eq!(prompted["available"], Value::Bool(true));
+        assert_eq!(prompted["elevated"], Value::Bool(false));
+        assert!(prompted["reason"].as_str().unwrap().contains("approval prompt"));
+    }
 }
+
 
 fn is_js_whitespace(character: char) -> bool {
     matches!(character,
@@ -890,10 +1317,66 @@ fn interpret_entry(entry: &Value, reads: &[(ReadState, String)]) -> (ReadState, 
     (state, detail)
 }
 
+/// What this host can honestly promise about applying a catalog action. The
+/// renderer disables the apply buttons when `available` is false instead of
+/// starting a four-step run that cannot land.
+#[derive(Clone, Copy)]
+pub struct ApplyCapability {
+    /// A native elevated apply path exists in this build.
+    pub available: bool,
+    /// This process already holds administrator rights.
+    pub elevated: bool,
+}
+
+/// The capability block the Tweaks page shows next to the action buttons.
+pub fn apply_capability(capability: ApplyCapability) -> Value {
+    if !capability.available {
+        return json!({
+            "available": false,
+            "elevated": capability.elevated,
+            "reason": "Changing system tweaks requires the native Arc Power registry helper, which this build does not include. Nothing can be applied from here.",
+        });
+    }
+    if capability.elevated {
+        json!({
+            "available": true,
+            "elevated": true,
+            "reason": "Arc Power runs as administrator: applies are written directly by the registry helper.",
+        })
+    } else {
+        json!({
+            "available": true,
+            "elevated": false,
+            "reason": "Applies run through the administrator helper: Windows shows one approval prompt per action.",
+        })
+    }
+}
+
+/// The most recent apply, kept for the copyable diagnostics. The helper runs
+/// in its own process, so the host records the result it received here.
+static LAST_APPLY: OnceLock<Mutex<Option<Value>>> = OnceLock::new();
+
+fn last_apply_slot() -> &'static Mutex<Option<Value>> {
+    LAST_APPLY.get_or_init(|| Mutex::new(None))
+}
+
+/// Record the outcome of one apply attempt (success, partial failure, cancel
+/// or timeout) together with the entry/action it belonged to.
+pub fn record_last_apply(entry_id: &str, action: &str, result: &Value) {
+    let record = json!({"entryId": entry_id, "action": action, "result": result});
+    if let Ok(mut slot) = last_apply_slot().lock() { *slot = Some(record); }
+}
+
+/// The recorded apply attempt, if any. Reads never block on a writer long
+/// enough to matter: the lock holds one small JSON clone.
+pub fn last_apply() -> Option<Value> {
+    last_apply_slot().lock().ok().and_then(|slot| slot.clone())
+}
+
 /// Return the fixed catalog descriptors and the current read-only state.
 /// Query and parse failures deliberately degrade to the existing default
 /// state; this path never writes registry values.
-pub fn read_catalog() -> Result<Value, String> {
+pub fn read_catalog(capability: ApplyCapability) -> Result<Value, String> {
     let entries = embedded_catalog()?;
     let mut states = Vec::with_capacity(entries.len());
     for entry in &entries {
@@ -925,5 +1408,5 @@ pub fn read_catalog() -> Result<Value, String> {
             "reads": read_descriptors,
         }));
     }
-    Ok(json!({"entries": entries, "states": states}))
+    Ok(json!({"entries": entries, "states": states, "apply": apply_capability(capability)}))
 }

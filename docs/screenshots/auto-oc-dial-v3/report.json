@@ -1,0 +1,1115 @@
+{
+  "shots": {
+    "idle880": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\auto-oc-dial-v3\\01-idle-880.png",
+    "preflight880": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\auto-oc-dial-v3\\06-preflight-880.png",
+    "running880": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\auto-oc-dial-v3\\02-running-880.png",
+    "validation880": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\auto-oc-dial-v3\\03-validation-880.png",
+    "success880": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\auto-oc-dial-v3\\04-success-880.png",
+    "details880": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\auto-oc-dial-v3\\05-details-880.png",
+    "blocked880": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\auto-oc-dial-v3\\13-preflight-blocked-880.png",
+    "blockedExpanded880": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\auto-oc-dial-v3\\14-preflight-blocked-expanded-880.png",
+    "idle640": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\auto-oc-dial-v3\\07-idle-640.png",
+    "preflight640": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\auto-oc-dial-v3\\12-preflight-640.png",
+    "running640": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\auto-oc-dial-v3\\08-running-640.png",
+    "validation640": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\auto-oc-dial-v3\\09-validation-640.png",
+    "success640": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\auto-oc-dial-v3\\10-success-640.png",
+    "details640": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\auto-oc-dial-v3\\11-details-640.png"
+  },
+  "states": {
+    "idle880": {
+      "open": true,
+      "viewport": {
+        "w": 880,
+        "h": 900
+      },
+      "modal": {
+        "top": 159,
+        "bottom": 741,
+        "height": 581.55
+      },
+      "actionsBottom": 740,
+      "scope": "5 s PL+voltage · 20 s per core step · 60 s validation · VRAM 25 MHz → 2500",
+      "summary": "Preflight ✓ All checks passed",
+      "summaryState": "ok",
+      "expanded": "false",
+      "controls": "auto-oc-preflight-9zieorz",
+      "listHidden": true,
+      "listDisplay": "none",
+      "listHeight": 0,
+      "listId": "auto-oc-preflight-9zieorz",
+      "checks": [
+        {
+          "ok": "true",
+          "text": "✓B-series GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Discrete GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Core offset"
+        },
+        {
+          "ok": "true",
+          "text": "✓Power limit"
+        },
+        {
+          "ok": "true",
+          "text": "✓Voltage"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stock core"
+        },
+        {
+          "ok": "true",
+          "text": "✓Fan Auto"
+        },
+        {
+          "ok": "true",
+          "text": "✓No active profile"
+        },
+        {
+          "ok": "true",
+          "text": "✓Arc Sleep idle"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stability Lab idle"
+        }
+      ],
+      "refusal": null,
+      "runLabel": "Run preview",
+      "runDisabled": false,
+      "head": "Ready",
+      "chip": "",
+      "percent": "0",
+      "detailsOpen": false,
+      "rowCount": 0,
+      "passGlyphs": 0,
+      "failGlyphs": 0
+    },
+    "preflight880": {
+      "open": true,
+      "viewport": {
+        "w": 880,
+        "h": 900
+      },
+      "modal": {
+        "top": 139,
+        "bottom": 761,
+        "height": 621.7
+      },
+      "actionsBottom": 760,
+      "scope": "5 s PL+voltage · 20 s per core step · 60 s validation · VRAM 25 MHz → 2500",
+      "summary": "Preflight ✓ All checks passed",
+      "summaryState": "ok",
+      "expanded": "true",
+      "controls": "auto-oc-preflight-9zieorz",
+      "listHidden": false,
+      "listDisplay": "grid",
+      "listHeight": 35.27,
+      "listId": "auto-oc-preflight-9zieorz",
+      "checks": [
+        {
+          "ok": "true",
+          "text": "✓B-series GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Discrete GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Core offset"
+        },
+        {
+          "ok": "true",
+          "text": "✓Power limit"
+        },
+        {
+          "ok": "true",
+          "text": "✓Voltage"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stock core"
+        },
+        {
+          "ok": "true",
+          "text": "✓Fan Auto"
+        },
+        {
+          "ok": "true",
+          "text": "✓No active profile"
+        },
+        {
+          "ok": "true",
+          "text": "✓Arc Sleep idle"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stability Lab idle"
+        }
+      ],
+      "refusal": null,
+      "runLabel": "Run preview",
+      "runDisabled": false,
+      "head": "Ready",
+      "chip": "",
+      "percent": "0",
+      "detailsOpen": false,
+      "rowCount": 0,
+      "passGlyphs": 0,
+      "failGlyphs": 0
+    },
+    "running880": {
+      "open": true,
+      "viewport": {
+        "w": 880,
+        "h": 900
+      },
+      "modal": {
+        "top": 159,
+        "bottom": 741,
+        "height": 581.55
+      },
+      "actionsBottom": 740,
+      "scope": "5 s PL+voltage · 20 s per core step · 60 s validation · VRAM 25 MHz → 2500",
+      "summary": "Preflight ✓ All checks passed",
+      "summaryState": "ok",
+      "expanded": "false",
+      "controls": "auto-oc-preflight-vxlf14s",
+      "listHidden": true,
+      "listDisplay": "none",
+      "listHeight": 0,
+      "listId": "auto-oc-preflight-vxlf14s",
+      "checks": [
+        {
+          "ok": "true",
+          "text": "✓B-series GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Discrete GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Core offset"
+        },
+        {
+          "ok": "true",
+          "text": "✓Power limit"
+        },
+        {
+          "ok": "true",
+          "text": "✓Voltage"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stock core"
+        },
+        {
+          "ok": "true",
+          "text": "✓Fan Auto"
+        },
+        {
+          "ok": "true",
+          "text": "✓No active profile"
+        },
+        {
+          "ok": "true",
+          "text": "✓Arc Sleep idle"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stability Lab idle"
+        }
+      ],
+      "refusal": null,
+      "runLabel": null,
+      "runDisabled": null,
+      "head": "Testing core offset +25 MHz",
+      "chip": "CORE OFFSET · +25 MHz",
+      "percent": "0",
+      "detailsOpen": false,
+      "rowCount": 13,
+      "passGlyphs": 2,
+      "failGlyphs": 0
+    },
+    "validation880": {
+      "open": true,
+      "viewport": {
+        "w": 880,
+        "h": 900
+      },
+      "modal": {
+        "top": 159,
+        "bottom": 741,
+        "height": 581.55
+      },
+      "actionsBottom": 740,
+      "scope": "5 s PL+voltage · 20 s per core step · 60 s validation · VRAM 25 MHz → 2500",
+      "summary": "Preflight ✓ All checks passed",
+      "summaryState": "ok",
+      "expanded": "false",
+      "controls": "auto-oc-preflight-vxlf14s",
+      "listHidden": true,
+      "listDisplay": "none",
+      "listHeight": 0,
+      "listId": "auto-oc-preflight-vxlf14s",
+      "checks": [
+        {
+          "ok": "true",
+          "text": "✓B-series GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Discrete GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Core offset"
+        },
+        {
+          "ok": "true",
+          "text": "✓Power limit"
+        },
+        {
+          "ok": "true",
+          "text": "✓Voltage"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stock core"
+        },
+        {
+          "ok": "true",
+          "text": "✓Fan Auto"
+        },
+        {
+          "ok": "true",
+          "text": "✓No active profile"
+        },
+        {
+          "ok": "true",
+          "text": "✓Arc Sleep idle"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stability Lab idle"
+        }
+      ],
+      "refusal": null,
+      "runLabel": null,
+      "runDisabled": null,
+      "head": "Validating +150 MHz",
+      "chip": "FINAL VALIDATION · +150 MHz",
+      "percent": "64",
+      "detailsOpen": false,
+      "rowCount": 14,
+      "passGlyphs": 13,
+      "failGlyphs": 0
+    },
+    "success880": {
+      "open": true,
+      "viewport": {
+        "w": 880,
+        "h": 900
+      },
+      "modal": {
+        "top": 133,
+        "bottom": 767,
+        "height": 633.52
+      },
+      "actionsBottom": 766,
+      "scope": "5 s PL+voltage · 20 s per core step · 60 s validation · VRAM 25 MHz → 2500",
+      "summary": "Preflight ✓ All checks passed",
+      "summaryState": "ok",
+      "expanded": "false",
+      "controls": "auto-oc-preflight-2qwh7d1",
+      "listHidden": true,
+      "listDisplay": "none",
+      "listHeight": 0,
+      "listId": "auto-oc-preflight-2qwh7d1",
+      "checks": [
+        {
+          "ok": "true",
+          "text": "✓B-series GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Discrete GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Core offset"
+        },
+        {
+          "ok": "true",
+          "text": "✓Power limit"
+        },
+        {
+          "ok": "true",
+          "text": "✓Voltage"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stock core"
+        },
+        {
+          "ok": "true",
+          "text": "✓Fan Auto"
+        },
+        {
+          "ok": "true",
+          "text": "✓No active profile"
+        },
+        {
+          "ok": "true",
+          "text": "✓Arc Sleep idle"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stability Lab idle"
+        }
+      ],
+      "refusal": null,
+      "runLabel": "Run preview",
+      "runDisabled": false,
+      "head": "Complete",
+      "chip": "",
+      "percent": "100",
+      "detailsOpen": false,
+      "rowCount": 14,
+      "passGlyphs": 14,
+      "failGlyphs": 0
+    },
+    "details880": {
+      "open": true,
+      "viewport": {
+        "w": 880,
+        "h": 900
+      },
+      "modal": {
+        "top": 63,
+        "bottom": 837,
+        "height": 774
+      },
+      "actionsBottom": 836,
+      "scope": "5 s PL+voltage · 20 s per core step · 60 s validation · VRAM 25 MHz → 2500",
+      "summary": "Preflight ✓ All checks passed",
+      "summaryState": "ok",
+      "expanded": "false",
+      "controls": "auto-oc-preflight-2qwh7d1",
+      "listHidden": true,
+      "listDisplay": "none",
+      "listHeight": 0,
+      "listId": "auto-oc-preflight-2qwh7d1",
+      "checks": [
+        {
+          "ok": "true",
+          "text": "✓B-series GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Discrete GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Core offset"
+        },
+        {
+          "ok": "true",
+          "text": "✓Power limit"
+        },
+        {
+          "ok": "true",
+          "text": "✓Voltage"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stock core"
+        },
+        {
+          "ok": "true",
+          "text": "✓Fan Auto"
+        },
+        {
+          "ok": "true",
+          "text": "✓No active profile"
+        },
+        {
+          "ok": "true",
+          "text": "✓Arc Sleep idle"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stability Lab idle"
+        }
+      ],
+      "refusal": null,
+      "runLabel": "Run preview",
+      "runDisabled": false,
+      "head": "Complete",
+      "chip": "",
+      "percent": "100",
+      "detailsOpen": true,
+      "rowCount": 14,
+      "passGlyphs": 14,
+      "failGlyphs": 0
+    },
+    "blocked880": {
+      "open": true,
+      "viewport": {
+        "w": 880,
+        "h": 900
+      },
+      "modal": {
+        "top": 159,
+        "bottom": 741,
+        "height": 581.55
+      },
+      "actionsBottom": 740,
+      "scope": "5 s PL+voltage · 20 s per core step · 60 s validation · VRAM 25 MHz → 2500",
+      "summary": "Preflight ⚠ 1 blocking check · Fan Auto",
+      "summaryState": "blocking",
+      "expanded": "false",
+      "controls": "auto-oc-preflight-rl3mahw",
+      "listHidden": true,
+      "listDisplay": "none",
+      "listHeight": 0,
+      "listId": "auto-oc-preflight-rl3mahw",
+      "checks": [
+        {
+          "ok": "true",
+          "text": "✓B-series GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Discrete GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Core offset"
+        },
+        {
+          "ok": "true",
+          "text": "✓Power limit"
+        },
+        {
+          "ok": "true",
+          "text": "✓Voltage"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stock core"
+        },
+        {
+          "ok": "false",
+          "text": "✗Fan Auto"
+        },
+        {
+          "ok": "true",
+          "text": "✓No active profile"
+        },
+        {
+          "ok": "true",
+          "text": "✓Arc Sleep idle"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stability Lab idle"
+        }
+      ],
+      "refusal": null,
+      "runLabel": "Run preview",
+      "runDisabled": true,
+      "head": "Blocked",
+      "chip": "",
+      "percent": "0",
+      "detailsOpen": false,
+      "rowCount": 0,
+      "passGlyphs": 0,
+      "failGlyphs": 0
+    },
+    "blockedExpanded880": {
+      "open": true,
+      "viewport": {
+        "w": 880,
+        "h": 900
+      },
+      "modal": {
+        "top": 139,
+        "bottom": 761,
+        "height": 621.7
+      },
+      "actionsBottom": 760,
+      "scope": "5 s PL+voltage · 20 s per core step · 60 s validation · VRAM 25 MHz → 2500",
+      "summary": "Preflight ⚠ 1 blocking check · Fan Auto",
+      "summaryState": "blocking",
+      "expanded": "true",
+      "controls": "auto-oc-preflight-rl3mahw",
+      "listHidden": false,
+      "listDisplay": "grid",
+      "listHeight": 35.27,
+      "listId": "auto-oc-preflight-rl3mahw",
+      "checks": [
+        {
+          "ok": "true",
+          "text": "✓B-series GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Discrete GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Core offset"
+        },
+        {
+          "ok": "true",
+          "text": "✓Power limit"
+        },
+        {
+          "ok": "true",
+          "text": "✓Voltage"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stock core"
+        },
+        {
+          "ok": "false",
+          "text": "✗Fan Auto"
+        },
+        {
+          "ok": "true",
+          "text": "✓No active profile"
+        },
+        {
+          "ok": "true",
+          "text": "✓Arc Sleep idle"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stability Lab idle"
+        }
+      ],
+      "refusal": null,
+      "runLabel": "Run preview",
+      "runDisabled": true,
+      "head": "Blocked",
+      "chip": "",
+      "percent": "0",
+      "detailsOpen": false,
+      "rowCount": 0,
+      "passGlyphs": 0,
+      "failGlyphs": 0
+    },
+    "idle640": {
+      "open": true,
+      "viewport": {
+        "w": 640,
+        "h": 900
+      },
+      "modal": {
+        "top": 107,
+        "bottom": 793,
+        "height": 686.36
+      },
+      "actionsBottom": 792,
+      "scope": "5 s PL+voltage · 20 s per core step · 60 s validation · VRAM 25 MHz → 2500",
+      "summary": "Preflight ✓ All checks passed",
+      "summaryState": "ok",
+      "expanded": "false",
+      "controls": "auto-oc-preflight-61wqfc4",
+      "listHidden": true,
+      "listDisplay": "none",
+      "listHeight": 0,
+      "listId": "auto-oc-preflight-61wqfc4",
+      "checks": [
+        {
+          "ok": "true",
+          "text": "✓B-series GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Discrete GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Core offset"
+        },
+        {
+          "ok": "true",
+          "text": "✓Power limit"
+        },
+        {
+          "ok": "true",
+          "text": "✓Voltage"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stock core"
+        },
+        {
+          "ok": "true",
+          "text": "✓Fan Auto"
+        },
+        {
+          "ok": "true",
+          "text": "✓No active profile"
+        },
+        {
+          "ok": "true",
+          "text": "✓Arc Sleep idle"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stability Lab idle"
+        }
+      ],
+      "refusal": null,
+      "runLabel": "Run preview",
+      "runDisabled": false,
+      "head": "Ready",
+      "chip": "",
+      "percent": "0",
+      "detailsOpen": false,
+      "rowCount": 0,
+      "passGlyphs": 0,
+      "failGlyphs": 0
+    },
+    "preflight640": {
+      "open": true,
+      "viewport": {
+        "w": 640,
+        "h": 900
+      },
+      "modal": {
+        "top": 68,
+        "bottom": 832,
+        "height": 764.58
+      },
+      "actionsBottom": 831,
+      "scope": "5 s PL+voltage · 20 s per core step · 60 s validation · VRAM 25 MHz → 2500",
+      "summary": "Preflight ✓ All checks passed",
+      "summaryState": "ok",
+      "expanded": "true",
+      "controls": "auto-oc-preflight-61wqfc4",
+      "listHidden": false,
+      "listDisplay": "grid",
+      "listHeight": 73.33,
+      "listId": "auto-oc-preflight-61wqfc4",
+      "checks": [
+        {
+          "ok": "true",
+          "text": "✓B-series GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Discrete GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Core offset"
+        },
+        {
+          "ok": "true",
+          "text": "✓Power limit"
+        },
+        {
+          "ok": "true",
+          "text": "✓Voltage"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stock core"
+        },
+        {
+          "ok": "true",
+          "text": "✓Fan Auto"
+        },
+        {
+          "ok": "true",
+          "text": "✓No active profile"
+        },
+        {
+          "ok": "true",
+          "text": "✓Arc Sleep idle"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stability Lab idle"
+        }
+      ],
+      "refusal": null,
+      "runLabel": "Run preview",
+      "runDisabled": false,
+      "head": "Ready",
+      "chip": "",
+      "percent": "0",
+      "detailsOpen": false,
+      "rowCount": 0,
+      "passGlyphs": 0,
+      "failGlyphs": 0
+    },
+    "running640": {
+      "open": true,
+      "viewport": {
+        "w": 640,
+        "h": 900
+      },
+      "modal": {
+        "top": 95,
+        "bottom": 805,
+        "height": 709.97
+      },
+      "actionsBottom": 804,
+      "scope": "5 s PL+voltage · 20 s per core step · 60 s validation · VRAM 25 MHz → 2500",
+      "summary": "Preflight ✓ All checks passed",
+      "summaryState": "ok",
+      "expanded": "false",
+      "controls": "auto-oc-preflight-9wr4d55",
+      "listHidden": true,
+      "listDisplay": "none",
+      "listHeight": 0,
+      "listId": "auto-oc-preflight-9wr4d55",
+      "checks": [
+        {
+          "ok": "true",
+          "text": "✓B-series GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Discrete GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Core offset"
+        },
+        {
+          "ok": "true",
+          "text": "✓Power limit"
+        },
+        {
+          "ok": "true",
+          "text": "✓Voltage"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stock core"
+        },
+        {
+          "ok": "true",
+          "text": "✓Fan Auto"
+        },
+        {
+          "ok": "true",
+          "text": "✓No active profile"
+        },
+        {
+          "ok": "true",
+          "text": "✓Arc Sleep idle"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stability Lab idle"
+        }
+      ],
+      "refusal": null,
+      "runLabel": null,
+      "runDisabled": null,
+      "head": "Testing core offset +25 MHz",
+      "chip": "CORE OFFSET · +25 MHz",
+      "percent": "0",
+      "detailsOpen": false,
+      "rowCount": 13,
+      "passGlyphs": 2,
+      "failGlyphs": 0
+    },
+    "validation640": {
+      "open": true,
+      "viewport": {
+        "w": 640,
+        "h": 900
+      },
+      "modal": {
+        "top": 95,
+        "bottom": 805,
+        "height": 709.97
+      },
+      "actionsBottom": 804,
+      "scope": "5 s PL+voltage · 20 s per core step · 60 s validation · VRAM 25 MHz → 2500",
+      "summary": "Preflight ✓ All checks passed",
+      "summaryState": "ok",
+      "expanded": "false",
+      "controls": "auto-oc-preflight-9wr4d55",
+      "listHidden": true,
+      "listDisplay": "none",
+      "listHeight": 0,
+      "listId": "auto-oc-preflight-9wr4d55",
+      "checks": [
+        {
+          "ok": "true",
+          "text": "✓B-series GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Discrete GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Core offset"
+        },
+        {
+          "ok": "true",
+          "text": "✓Power limit"
+        },
+        {
+          "ok": "true",
+          "text": "✓Voltage"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stock core"
+        },
+        {
+          "ok": "true",
+          "text": "✓Fan Auto"
+        },
+        {
+          "ok": "true",
+          "text": "✓No active profile"
+        },
+        {
+          "ok": "true",
+          "text": "✓Arc Sleep idle"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stability Lab idle"
+        }
+      ],
+      "refusal": null,
+      "runLabel": null,
+      "runDisabled": null,
+      "head": "Validating +150 MHz",
+      "chip": "FINAL VALIDATION · +150 MHz",
+      "percent": "64",
+      "detailsOpen": false,
+      "rowCount": 14,
+      "passGlyphs": 13,
+      "failGlyphs": 0
+    },
+    "success640": {
+      "open": true,
+      "viewport": {
+        "w": 640,
+        "h": 900
+      },
+      "modal": {
+        "top": 81,
+        "bottom": 819,
+        "height": 738.33
+      },
+      "actionsBottom": 818,
+      "scope": "5 s PL+voltage · 20 s per core step · 60 s validation · VRAM 25 MHz → 2500",
+      "summary": "Preflight ✓ All checks passed",
+      "summaryState": "ok",
+      "expanded": "false",
+      "controls": "auto-oc-preflight-qb636iv",
+      "listHidden": true,
+      "listDisplay": "none",
+      "listHeight": 0,
+      "listId": "auto-oc-preflight-qb636iv",
+      "checks": [
+        {
+          "ok": "true",
+          "text": "✓B-series GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Discrete GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Core offset"
+        },
+        {
+          "ok": "true",
+          "text": "✓Power limit"
+        },
+        {
+          "ok": "true",
+          "text": "✓Voltage"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stock core"
+        },
+        {
+          "ok": "true",
+          "text": "✓Fan Auto"
+        },
+        {
+          "ok": "true",
+          "text": "✓No active profile"
+        },
+        {
+          "ok": "true",
+          "text": "✓Arc Sleep idle"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stability Lab idle"
+        }
+      ],
+      "refusal": null,
+      "runLabel": "Run preview",
+      "runDisabled": false,
+      "head": "Complete",
+      "chip": "",
+      "percent": "100",
+      "detailsOpen": false,
+      "rowCount": 14,
+      "passGlyphs": 14,
+      "failGlyphs": 0
+    },
+    "details640": {
+      "open": true,
+      "viewport": {
+        "w": 640,
+        "h": 900
+      },
+      "modal": {
+        "top": 63,
+        "bottom": 837,
+        "height": 774
+      },
+      "actionsBottom": 836,
+      "scope": "5 s PL+voltage · 20 s per core step · 60 s validation · VRAM 25 MHz → 2500",
+      "summary": "Preflight ✓ All checks passed",
+      "summaryState": "ok",
+      "expanded": "false",
+      "controls": "auto-oc-preflight-qb636iv",
+      "listHidden": true,
+      "listDisplay": "none",
+      "listHeight": 0,
+      "listId": "auto-oc-preflight-qb636iv",
+      "checks": [
+        {
+          "ok": "true",
+          "text": "✓B-series GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Discrete GPU"
+        },
+        {
+          "ok": "true",
+          "text": "✓Core offset"
+        },
+        {
+          "ok": "true",
+          "text": "✓Power limit"
+        },
+        {
+          "ok": "true",
+          "text": "✓Voltage"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stock core"
+        },
+        {
+          "ok": "true",
+          "text": "✓Fan Auto"
+        },
+        {
+          "ok": "true",
+          "text": "✓No active profile"
+        },
+        {
+          "ok": "true",
+          "text": "✓Arc Sleep idle"
+        },
+        {
+          "ok": "true",
+          "text": "✓Stability Lab idle"
+        }
+      ],
+      "refusal": null,
+      "runLabel": "Run preview",
+      "runDisabled": false,
+      "head": "Complete",
+      "chip": "",
+      "percent": "100",
+      "detailsOpen": true,
+      "rowCount": 14,
+      "passGlyphs": 14,
+      "failGlyphs": 0
+    }
+  },
+  "checks": {
+    "scopeCompact": true,
+    "scopeOverclock": true,
+    "scopeUndervolt": true,
+    "scopeSearch": true,
+    "collapsedByDefault": true,
+    "collapsedListHidden": true,
+    "summaryAllPass": true,
+    "noDuplicateRefusal": true,
+    "checkCount": true,
+    "ariaControls": true,
+    "readyToRun": true,
+    "shorterAt880": true,
+    "heightBefore880": 620.265625,
+    "heightAfter880": 581.55,
+    "heightDelta880": 38.72,
+    "expandedListVisible": true,
+    "expandedAllReachable": true,
+    "sawRunning880": true,
+    "sawValidation880": true,
+    "complete880": true,
+    "complete100": true,
+    "chipRunning": true,
+    "detailsOpen": true,
+    "detailsRows": true,
+    "detailsPass": true,
+    "blockedSummary": true,
+    "blockedRunDisabled": true,
+    "blockedReveals": true,
+    "fitsAt640": true,
+    "complete640": true,
+    "detailsOpen640": true,
+    "noUncaughtExceptions": true
+  },
+  "modes": {
+    "overclock": "VF points 3 s settle + 8 s window · 60 s validation · VRAM 25 MHz → 2500",
+    "undervolt": "UV anchor lift · 8 s windows · 60 s validation",
+    "search": "14-row search · 8 s windows · 60 s validation",
+    "core": "5 s PL+voltage · 20 s per core step · 60 s validation · VRAM 25 MHz → 2500"
+  },
+  "fanAuto": {
+    "ok": true,
+    "fanMode": "auto",
+    "applied": "{\"result\":{\"ok\":true,\"perControl\":{\"fanMode\":{\"ok\":true,\"readBackEqual\":true}},\"pl2Note\":null},\"state\":{\"powerLimitW\":100,\"gpuVoltOffsetV\":0,\"gpuFreqOffsetMhz\":"
+  },
+  "runStarted880": true,
+  "fanCurve": {
+    "ok": true,
+    "fanMode": "curve",
+    "applied": "{\"result\":{\"ok\":true,\"perControl\":{\"fanCurve\":{\"ok\":true,\"readBackEqual\":true},\"fanMode\":{\"ok\":true,\"readBackEqual\":true}},\"pl2Note\":null},\"state\":{\"powerLimitW"
+  },
+  "fanRestored": {
+    "ok": true,
+    "fanMode": "auto",
+    "applied": "{\"result\":{\"ok\":true,\"perControl\":{\"fanMode\":{\"ok\":true,\"readBackEqual\":true}},\"pl2Note\":null},\"state\":{\"powerLimitW\":100,\"gpuVoltOffsetV\":0,\"gpuFreqOffsetMhz\":"
+  },
+  "runStarted640": true,
+  "exceptions": [],
+  "shotsDir": "C:\\Users\\Yams\\Documents\\Arc Power\\docs\\screenshots\\auto-oc-dial-v3"
+}

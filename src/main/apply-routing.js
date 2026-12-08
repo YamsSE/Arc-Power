@@ -34,6 +34,11 @@ export const STD_TL_MAX_C = 90;
 // Battlemage percent units remain on IGCL.
 export const ALCHEMIST_NEGATIVE_VOLT_OFFSET_MIN_V = -0.200;
 
+export function applyStateMayHaveChanged(result) {
+  return result?.stateMayHaveChanged === true
+    || Object.values(result?.perControl ?? {}).some((per) => per?.stateMayHaveChanged === true);
+}
+
 function isNegativeAlchemistVoltage(settings, ranges) {
   return (ranges?.gpuVoltOffsetV?.units === 'V' || ranges?.gpuVoltOffsetV?.units === undefined)
     && typeof settings?.gpuVoltOffsetV === 'number'
@@ -113,25 +118,41 @@ async function ensureSysmanVoltageOffsetZero(sysmanPowerLimits, deviceId, physic
       ok: false,
       errorCode: result?.errorCode ?? 'io-failed',
       message: result?.message ?? 'the Sysman voltage offset could not be cleared to 0 V',
+      ...(result?.stateMayHaveChanged === true ? { stateMayHaveChanged: true } : {}),
     };
 }
 
 async function clearIgclVoltageOffset(backend, deviceId, opts, log) {
+  let backendInvoked = false;
   try {
-    const out = await applyOnce({ backend, deviceId, settings: { gpuVoltOffsetV: 0 }, opts, log });
+    // applyOnce can also throw before dispatch (for example from logging).
+    // Once the backend is invoked, however, a rejection cannot prove that a
+    // driver write did not happen, including through the inventory wrapper.
+    const trackedBackend = {
+      applySettings(...args) {
+        backendInvoked = true;
+        return backend.applySettings(...args);
+      },
+    };
+    const out = await applyOnce({ backend: trackedBackend, deviceId, settings: { gpuVoltOffsetV: 0 }, opts, log });
     const result = out.result.perControl.gpuVoltOffsetV;
+    const message = result?.message ?? 'the IGCL voltage offset could not be verified at 0 V';
     return result?.ok === true && result.readBackEqual === true
       ? { ok: true }
       : {
         ok: false,
         errorCode: result?.errorCode ?? 'io-failed',
-        message: result?.message ?? 'the IGCL voltage offset could not be verified at 0 V',
+        message: result?.stateMayHaveChanged === true && !/state may have changed.*refresh/i.test(message)
+          ? `${message} Driver state may have changed; refresh before another apply.` : message,
+        ...(result?.stateMayHaveChanged === true ? { stateMayHaveChanged: true } : {}),
       };
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
     return {
       ok: false,
       errorCode: 'io-failed',
-      message: err instanceof Error ? err.message : String(err),
+      message: backendInvoked ? `${message} Driver state may have changed; refresh before another apply.` : message,
+      ...(backendInvoked ? { stateMayHaveChanged: true } : {}),
     };
   }
 }
@@ -643,7 +664,7 @@ async function setSysmanVoltageOffsetWithRetry(
   { sleep = defaultSleep, log = () => {} } = {},
 ) {
   let result = await setSysmanVoltageOffset(sysmanPowerLimits, offsetV, deviceId, physicalTarget, waiverAccepted);
-  if (result?.errorCode !== 'not-ready' || typeof sysmanPowerLimits?.warm !== 'function') return result;
+  if (result?.errorCode !== 'not-ready' || result?.stateMayHaveChanged === true || typeof sysmanPowerLimits?.warm !== 'function') return result;
 
   try {
     void Promise.resolve(sysmanPowerLimits.warm()).catch(() => { /* the bounded retries carry the honest verdict */ });
@@ -652,7 +673,7 @@ async function setSysmanVoltageOffsetWithRetry(
   while (Date.now() < deadline) {
     await sleep(NOT_READY_RETRY_POLL_MS);
     result = await setSysmanVoltageOffset(sysmanPowerLimits, offsetV, deviceId, physicalTarget, waiverAccepted);
-    if (result?.errorCode !== 'not-ready') {
+    if (result?.errorCode !== 'not-ready' || result?.stateMayHaveChanged === true) {
       log(result?.ok === true
         ? `[apply] Sysman voltage offset: helper became ready and landed ${offsetV.toFixed(3)} V`
         : `[apply] Sysman voltage offset: helper became ready but returned ${result?.errorCode ?? 'unknown'}`);
@@ -1092,6 +1113,7 @@ export async function runV2Companion({ backend, deviceId, requestedW, opts = {},
  */
 export function isMomentaryLieCandidate(per) {
   if (!per || per.ok !== false) return false;
+  if (per.stateMayHaveChanged === true) return false;
   if (per.readBackEqual === true) return false;
   if (per.errorCode && per.errorCode !== 'io-failed') return false;
   return per.silentNoop === true || per.errorCode === 'io-failed';
@@ -1253,7 +1275,9 @@ export async function applySettingsRouted({ backend, oldIgcl, deviceId, deviceKe
   // the Sysman clear is attempted; either failure remains visible to callers.
   if (zeroAlchemistVoltage) {
     const igclClear = await clearIgclVoltageOffset(backend, deviceId, opts, log);
-    const sysmanClear = await ensureSysmanVoltageOffsetZero(sysmanPowerLimits, deviceId, physicalTarget, opts, { sleep, log });
+    const sysmanClear = igclClear.stateMayHaveChanged === true
+      ? { ok: false, errorCode: 'dependency-failed', message: 'Sysman voltage clear skipped because the IGCL clear left uncertain state.' }
+      : await ensureSysmanVoltageOffsetZero(sysmanPowerLimits, deviceId, physicalTarget, opts, { sleep, log });
     if (igclClear.ok && sysmanClear.ok) {
       perControl.gpuVoltOffsetV = { ok: true, readBackEqual: true };
     } else {
@@ -1261,7 +1285,8 @@ export async function applySettingsRouted({ backend, oldIgcl, deviceId, deviceKe
       perControl.gpuVoltOffsetV = {
         ok: false,
         errorCode: failures[0].errorCode,
-        message: failures.map((result) => result.message).join('; '),
+        message: `${failures.map((result) => result.message).join('; ')}${igclClear.ok ? ' The IGCL voltage offset was cleared first; driver state may have changed. Refresh before another apply.' : ''}`,
+        ...(igclClear.ok || failures.some((result) => result.stateMayHaveChanged === true) ? { stateMayHaveChanged: true } : {}),
       };
     }
   }
@@ -1305,7 +1330,7 @@ export async function applySettingsRouted({ backend, oldIgcl, deviceId, deviceKe
         { sleep, log },
       );
       if (!verifiedVoltageResult(clear, 0)) {
-        perControl.gpuLock = { ok: false, errorCode: clear.errorCode ?? 'io-failed', message: clear.message ?? 'the Sysman voltage offset could not be cleared while GPU lock is active' };
+        perControl.gpuLock = { ok: false, errorCode: clear.errorCode ?? 'io-failed', message: clear.message ?? 'the Sysman voltage offset could not be cleared while GPU lock is active', ...(clear.stateMayHaveChanged === true ? { stateMayHaveChanged: true } : {}) };
       }
     }
   } else if (negativeAlchemistVoltage) {
@@ -1326,7 +1351,7 @@ export async function applySettingsRouted({ backend, oldIgcl, deviceId, deviceKe
         { sleep, log },
       );
       if (clear.ok !== true || (clear.offsetV !== undefined && !verifiedVoltageResult(clear, 0))) {
-        perControl.gpuVoltOffsetV = { ok: false, errorCode: clear.errorCode ?? 'io-failed', message: clear.message ?? 'the Sysman voltage offset could not be cleared while GPU lock is active' };
+        perControl.gpuVoltOffsetV = { ok: false, errorCode: clear.errorCode ?? 'io-failed', message: clear.message ?? 'the Sysman voltage offset could not be cleared while GPU lock is active', ...(clear.stateMayHaveChanged === true ? { stateMayHaveChanged: true } : {}) };
       } else {
         perControl.gpuVoltOffsetV = { ok: true, readBackEqual: true };
       }
@@ -1355,10 +1380,17 @@ export async function applySettingsRouted({ backend, oldIgcl, deviceId, deviceKe
             log(`[apply] negative Alchemist voltage was capped at ${wantedOffsetV.toFixed(3)} V (the requested value was ${settings.gpuVoltOffsetV.toFixed(3)} V)`);
           }
         } else {
+          // The Sysman setter may already carry the driver-uncertain warning
+          // (sysman_voltage partial_failure). Append only the cleared-first
+          // fact in that case so "state may have changed" appears once; the
+          // native twin is services.rs::igcl_cleared_note.
+          const detail = result?.message ?? 'the Sysman voltage offset setter did not return an exact finite read-back';
+          const cleared = typeof sysmanPowerLimits?.setVoltageOffset === 'function';
           perControl.gpuVoltOffsetV = {
             ok: false,
             errorCode: result?.errorCode ?? 'io-failed',
-            message: result?.message ?? 'the Sysman voltage offset setter did not return an exact finite read-back',
+            message: `${detail}${cleared ? (/state may have changed.*refresh/i.test(detail) ? ' The IGCL voltage offset was cleared first.' : ' The IGCL voltage offset was cleared first; driver state may have changed. Refresh before another apply.') : ''}`,
+            ...(result?.stateMayHaveChanged === true || cleared ? { stateMayHaveChanged: true } : {}),
           };
         }
       }

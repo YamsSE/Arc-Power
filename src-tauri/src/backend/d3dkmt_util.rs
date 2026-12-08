@@ -7,13 +7,33 @@ use std::time::Instant;
 
 pub const QUERY_STATISTICS_SIZE: usize = 0x328;
 const QUERY_STATISTICS_ADAPTER: u32 = 0;
+const QUERY_STATISTICS_SEGMENT: u32 = 3;
 const QUERY_STATISTICS_NODE: u32 = 5;
 const OFFSET_TYPE: usize = 0x00;
 const OFFSET_LUID_LOW: usize = 0x04;
 const OFFSET_LUID_HIGH: usize = 0x08;
 const OFFSET_QUERY_RESULT: usize = 0x18;
 const OFFSET_ADAPTER_NODE_COUNT: usize = 0x1c;
+/// Shared input-union offset: the node id and the segment id both live here
+/// (d3dkmthk.h `D3DKMT_QUERYSTATISTICS_QUERY_NODE` / `_QUERY_SEGMENT`).
 const OFFSET_QUERY_NODE: usize = 0x320;
+/// `D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION.NbSegments` starts the query
+/// result union, so it has the same offset as the adapter query row.
+const OFFSET_ADAPTER_SEGMENT_COUNT: usize = OFFSET_QUERY_RESULT;
+/// `...SEGMENT_INFORMATION.CommitLimit` (ULONGLONG).
+const OFFSET_SEGMENT_COMMIT_LIMIT: usize = OFFSET_QUERY_RESULT;
+/// `...SEGMENT_INFORMATION.BytesCommitted` (ULONGLONG) - commit charge.
+const OFFSET_SEGMENT_BYTES_COMMITTED: usize = OFFSET_QUERY_RESULT + 0x08;
+/// `...SEGMENT_INFORMATION.BytesResident` (ULONGLONG) - resident bytes, the
+/// quantity `gpuMemUsedBytes` means (matches PDH Dedicated Usage).
+const OFFSET_SEGMENT_BYTES_RESIDENT: usize = OFFSET_QUERY_RESULT + 0x10;
+/// `...SEGMENT_INFORMATION.Aperture` (ULONG boolean).
+const OFFSET_SEGMENT_APERTURE: usize = OFFSET_QUERY_RESULT + 0x28;
+/// `...SEGMENT_INFORMATION.SegmentProperties` (UINT64 bitfield).
+const OFFSET_SEGMENT_PROPERTIES: usize = OFFSET_QUERY_RESULT + 0x68;
+const MAX_SEGMENT_COUNT: u32 = 32; // D3DKMT_MAX_SEGMENT_COUNT
+const SEGMENT_TYPE_MEMORY: u32 = 1;
+const SEGMENT_GROUP_LOCAL: u32 = 0;
 const TICKS_PER_MILLISECOND: f64 = 10_000.0;
 const MAX_NODE_COUNT: u32 = 256;
 /// A lane polls faster than the counters meaningfully move; reuse a reading
@@ -173,12 +193,13 @@ impl Default for D3dkmtGpuUtil { fn default() -> Self { Self::new() } }
 struct QueryBuffer([u8; QUERY_STATISTICS_SIZE]);
 
 #[cfg(windows)]
-fn query_buffer(kind: u32, luid: Luid, node: u32) -> QueryBuffer {
+fn query_buffer(kind: u32, luid: Luid, query_id: u32) -> QueryBuffer {
     let mut buffer = QueryBuffer([0u8; QUERY_STATISTICS_SIZE]);
     write_u32(&mut buffer.0, OFFSET_TYPE, kind);
     write_u32(&mut buffer.0, OFFSET_LUID_LOW, luid.low);
     write_u32(&mut buffer.0, OFFSET_LUID_HIGH, luid.high);
-    write_u32(&mut buffer.0, OFFSET_QUERY_NODE, node);
+    // Node and segment ids share this input-union slot.
+    write_u32(&mut buffer.0, OFFSET_QUERY_NODE, query_id);
     buffer
 }
 
@@ -187,6 +208,85 @@ fn adapter_node_count(luid: Luid) -> Option<u32> {
     let mut buffer = query_buffer(QUERY_STATISTICS_ADAPTER, luid, 0);
     if query_statistics(&mut buffer) != 0 { return None; }
     Some(read_u32(&buffer.0, OFFSET_ADAPTER_NODE_COUNT))
+}
+
+/// One adapter segment's statistics. `bytes_resident` is the published
+/// quantity; `commit_limit` and `bytes_committed` are retained for the ignored
+/// live diagnostic so a field mix-up is visible at a glance, and are never
+/// published.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentStat {
+    #[allow(dead_code)] // Diagnostic-only; read by the ignored live test.
+    pub commit_limit: u64,
+    #[allow(dead_code)] // Diagnostic-only; read by the ignored live test.
+    pub bytes_committed: u64,
+    pub bytes_resident: u64,
+    pub aperture: u32,
+    pub properties: u64,
+}
+
+/// A segment counts toward "used VRAM" only when the driver marks it as a
+/// MEMORY segment in the LOCAL budget group with neither the aperture nor the
+/// system-memory flag set. An unpopulated `SegmentProperties` word (0) fails
+/// closed: shared memory must never be added to the dedicated total.
+pub fn is_local_memory_segment(aperture: u32, properties: u64) -> bool {
+    if aperture != 0 { return false; }
+    if properties & 0x1 != 0 { return false; } // SystemMemory bit
+    let segment_type = ((properties >> 2) & 0xF) as u32;
+    let segment_group = ((properties >> 6) & 0x3) as u32;
+    segment_type == SEGMENT_TYPE_MEMORY && segment_group == SEGMENT_GROUP_LOCAL
+}
+
+/// Sum of the local memory segments' resident bytes. `None` when no local
+/// segment contributed or the sum is 0, so a successful-but-empty query is an
+/// absence rather than a false "0 bytes in use".
+pub fn local_resident_bytes_of(segments: &[SegmentStat]) -> Option<u64> {
+    let total: u64 = segments.iter()
+        .filter(|segment| is_local_memory_segment(segment.aperture, segment.properties))
+        .map(|segment| segment.bytes_resident)
+        .sum();
+    (total > 0).then_some(total)
+}
+
+/// The adapter's system-wide resident bytes in its local (dedicated) memory
+/// segments. `None` on any failed `D3DKMTQueryStatistics` call, an
+/// implausible segment count, or a zero total.
+#[cfg(windows)]
+pub fn local_resident_bytes(luid: Luid) -> Option<u64> {
+    local_resident_bytes_of(&segment_stats(luid)?)
+}
+
+/// One adapter query for `NbSegments`, then one segment query per index. Any
+/// failed call is an honest absence for the whole adapter.
+#[cfg(windows)]
+fn segment_stats(luid: Luid) -> Option<Vec<SegmentStat>> {
+    let count = adapter_segment_count(luid)?;
+    if count == 0 || count > MAX_SEGMENT_COUNT { return None; }
+    let mut segments = Vec::with_capacity(count as usize);
+    for id in 0..count {
+        segments.push(segment_stat(luid, id)?);
+    }
+    Some(segments)
+}
+
+#[cfg(windows)]
+fn adapter_segment_count(luid: Luid) -> Option<u32> {
+    let mut buffer = query_buffer(QUERY_STATISTICS_ADAPTER, luid, 0);
+    if query_statistics(&mut buffer) != 0 { return None; }
+    Some(read_u32(&buffer.0, OFFSET_ADAPTER_SEGMENT_COUNT))
+}
+
+#[cfg(windows)]
+fn segment_stat(luid: Luid, segment: u32) -> Option<SegmentStat> {
+    let mut buffer = query_buffer(QUERY_STATISTICS_SEGMENT, luid, segment);
+    if query_statistics(&mut buffer) != 0 { return None; }
+    Some(SegmentStat {
+        commit_limit: read_u64(&buffer.0, OFFSET_SEGMENT_COMMIT_LIMIT),
+        bytes_committed: read_u64(&buffer.0, OFFSET_SEGMENT_BYTES_COMMITTED),
+        bytes_resident: read_u64(&buffer.0, OFFSET_SEGMENT_BYTES_RESIDENT),
+        aperture: read_u32(&buffer.0, OFFSET_SEGMENT_APERTURE),
+        properties: read_u64(&buffer.0, OFFSET_SEGMENT_PROPERTIES),
+    })
 }
 
 #[cfg(windows)]
@@ -336,5 +436,110 @@ mod tests {
     fn counter_resets_are_ignored() {
         let previous = [(0, 100)];
         assert_eq!(utilization_pct(&previous, &[(0, 50)], 1000.0), None);
+    }
+
+    fn segment_properties(segment_type: u32, segment_group: u32, system_memory: bool) -> u64 {
+        u64::from(system_memory)
+            | (u64::from(segment_type) << 2)
+            | (u64::from(segment_group) << 6)
+    }
+
+    fn segment(
+        commit_limit: u64,
+        bytes_committed: u64,
+        bytes_resident: u64,
+        aperture: u32,
+        properties: u64,
+    ) -> SegmentStat {
+        SegmentStat { commit_limit, bytes_committed, bytes_resident, aperture, properties }
+    }
+
+    #[test]
+    fn segment_offsets_follow_the_d3dkmthk_x64_layout() {
+        // d3dkmthk.h SEGMENT_INFORMATION: CommitLimit, BytesCommitted,
+        // BytesResident, Memory, Aperture, TotalBytesEvictedByPriority[5],
+        // SystemMemoryEndAddress, PowerFlags, SegmentProperties.
+        assert_eq!(OFFSET_SEGMENT_COMMIT_LIMIT, OFFSET_QUERY_RESULT);
+        assert_eq!(OFFSET_ADAPTER_SEGMENT_COUNT, OFFSET_QUERY_RESULT);
+        assert_eq!(OFFSET_SEGMENT_BYTES_COMMITTED, OFFSET_QUERY_RESULT + 0x08);
+        assert_eq!(OFFSET_SEGMENT_BYTES_RESIDENT, OFFSET_QUERY_RESULT + 0x10);
+        assert_eq!(OFFSET_SEGMENT_APERTURE, OFFSET_QUERY_RESULT + 0x28);
+        assert_eq!(OFFSET_SEGMENT_PROPERTIES, OFFSET_QUERY_RESULT + 0x68);
+        assert_eq!(QUERY_STATISTICS_SIZE, 0x328);
+    }
+
+    #[test]
+    fn local_resident_segments_are_summed_and_non_local_segments_are_skipped() {
+        let local = segment_properties(SEGMENT_TYPE_MEMORY, SEGMENT_GROUP_LOCAL, false);
+        let segments = [
+            // Committed differs from resident on purpose: only resident may be summed.
+            segment(10_000, 1_000, 4_000, 0, local),
+            segment(10_000, 2_000, 8_000, 0, local),
+            // Aperture segment.
+            segment(10_000, 9_999, 9_999, 1, local),
+            // System-memory flag on an otherwise MEMORY/LOCAL segment.
+            segment(10_000, 9_999, 9_999, 0, segment_properties(SEGMENT_TYPE_MEMORY, SEGMENT_GROUP_LOCAL, true)),
+            // SYSMEM segment type.
+            segment(10_000, 9_999, 9_999, 0, segment_properties(2, SEGMENT_GROUP_LOCAL, false)),
+            // MEMORY segment in the non-local budget group.
+            segment(10_000, 9_999, 9_999, 0, segment_properties(SEGMENT_TYPE_MEMORY, 1, false)),
+            // Unpopulated properties word: fail closed.
+            segment(10_000, 9_999, 9_999, 0, 0),
+        ];
+        assert_eq!(local_resident_bytes_of(&segments), Some(12_000));
+        assert_ne!(local_resident_bytes_of(&segments), Some(3_000),
+            "commit charge is not the published metric");
+    }
+
+    #[test]
+    fn a_zero_or_missing_local_total_is_absence() {
+        let local = segment_properties(SEGMENT_TYPE_MEMORY, SEGMENT_GROUP_LOCAL, false);
+        assert_eq!(local_resident_bytes_of(&[]), None);
+        assert_eq!(local_resident_bytes_of(&[segment(10_000, 1_000, 0, 0, local)]), None);
+        assert_eq!(local_resident_bytes_of(&[segment(10_000, 1_000, 1_000, 1, local)]), None,
+            "an aperture-only adapter has no dedicated VRAM");
+        assert_eq!(local_resident_bytes_of(&[segment(10_000, 1_000, 1_000, 0, 0)]), None,
+            "unpopulated properties fail closed");
+    }
+
+    /// Live, read-only evidence for the D3DKMT segment path. Enumerates every
+    /// DXGI adapter and prints `commitLimit`, `committed`, `resident`,
+    /// `aperture`, `properties` and the local flag per segment plus the summed
+    /// local **resident** total, so a field mix-up is visible at a glance.
+    /// Never runs in CI. It was authored and verified on the Intel Arc B580
+    /// host (vendor 0x8086, device 0xe20b):
+    /// `cargo test --lib d3dkmt_segment_bytes_live -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn d3dkmt_segment_bytes_live() {
+        let adapters = crate::backend::adapter_luid::adapters_snapshot();
+        assert!(!adapters.is_empty(), "DXGI must enumerate at least one adapter");
+        for adapter in adapters {
+            let luid = adapter.luid;
+            println!(
+                "adapter luid={} vendor=0x{:04x} device=0x{:04x}",
+                crate::backend::adapter_luid::format_luid(luid),
+                adapter.vendor_id,
+                adapter.device_id
+            );
+            match segment_stats(luid) {
+                Some(stats) => {
+                    for (id, stat) in stats.iter().enumerate() {
+                        println!(
+                            "  segment {id}: commitLimit={} committed={} resident={} aperture={} properties=0x{:016x} local={}",
+                            stat.commit_limit,
+                            stat.bytes_committed,
+                            stat.bytes_resident,
+                            stat.aperture,
+                            stat.properties,
+                            is_local_memory_segment(stat.aperture, stat.properties)
+                        );
+                    }
+                    println!("  summed local resident bytes = {:?}", local_resident_bytes_of(&stats));
+                }
+                None => println!("  segment statistics unavailable"),
+            }
+        }
     }
 }

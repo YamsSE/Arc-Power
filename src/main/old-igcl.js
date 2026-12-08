@@ -628,6 +628,10 @@ export class OldIgcl {
     // the missing verification explicitly instead of turning it into an
     // io-failed error. Native setter refusals above remain hard failures.
     const extendedTemperatureReadBackUnavailable = control === 'tempLimitC';
+    // Mock divergence, not parity: the native legacy-IGCL path
+    // (src-tauri/src/backend/legacy_igcl.rs) answers this sentinel read-back
+    // with ok:false, errorCode 'readback-unverified', verification:'unverified',
+    // stateMayHaveChanged:true; this Electron mock still answers ok:true.
     if (extendedTemperatureReadBackUnavailable) {
       this._acceptedTemperatureLimits.set(this._temperatureKey(deviceId, deviceKey, physicalTarget), target);
       return {

@@ -6,6 +6,19 @@
 // separate Electron surface and is intentionally not routed through here.
 
 import koffi from 'koffi';
+import {
+  buildRtssTelemetryText,
+  finite,
+  gpuEntries,
+  gpuLike,
+  safeRtssText,
+  statEnabled,
+  statsOf,
+} from '../shared/rtss-osd-format.js';
+
+// The pure text surface is shared with the Overlay Editor preview; re-export
+// it so existing consumers of this module keep one import path.
+export { RTSS_OSD_MAX_TEXT, buildRtssTelemetryText, shortGpuLabel } from '../shared/rtss-osd-format.js';
 
 export const RTSS_OSD_MAPPING_NAME = 'RTSSSharedMemoryV2';
 export const RTSS_FILE_MAP_ALL_ACCESS = 0xF001F;
@@ -35,224 +48,13 @@ export const RTSS_OSD_ENTRY_MIN = 512;
 export const RTSS_OSD_EX_SIZE = 4096;
 export const RTSS_OSD_BUFFER_SIZE = 262144;
 export const RTSS_OSD_EX2_SIZE = 32768;
-export const RTSS_OSD_MAX_TEXT = 4095;
 export const RTSS_OSD_MAX_MAPPING_BYTES = 64 * 1024 * 1024;
 
-const DEFAULT_STATS = Object.freeze([
-  'cpu-util', 'cpu-temp', 'cpu-power',
-  'memory-util',
-  'gpu-util', 'gpu-temp', 'gpu-power', 'gpu-vram',
-  'fps', 'api', 'frametime',
-]);
-
-const finite = (value) => typeof value === 'number' && Number.isFinite(value);
-const rounded = (value, digits = 0) => {
-  if (!finite(value)) return null;
-  const factor = 10 ** digits;
-  return Math.round(value * factor) / factor;
-};
-const numberText = (value, digits = 0, fallback = '-') => {
-  const out = rounded(value, digits);
-  return out === null ? fallback : String(out);
-};
-function temperatureText(value, settings) {
-  const unit = settings?.temperatureUnit === 'F' ? 'F' : 'C';
-  const celsius = finite(value) ? value : null;
-  const displayed = unit === 'F' && celsius !== null ? (celsius * 9) / 5 + 32 : celsius;
-  return `${numberText(displayed)}°${unit}`;
-}
 const has = (value, key) => Object.prototype.hasOwnProperty.call(value ?? {}, key);
 
-// Keep RTSS CPU labels aligned with the overlay's chipLabelCpu cut-down.
-function chipLabelCpu(name) {
-  const source = typeof name === 'string' ? name.trim() : '';
-  if (!source) return null;
-  const ryzen = source.match(/\bRyzen\s+([3579])\s+(\S+)/i);
-  if (ryzen) return `R${ryzen[1]} ${ryzen[2]}`;
-  const threadripper = source.match(/\bRyzen\s+Threadripper\b/i);
-  if (threadripper) {
-    const model = source.slice(threadripper.index + threadripper[0].length).split(/[^A-Za-z0-9]+/).filter(Boolean).join(' ');
-    return model ? `TR ${model}` : 'TR';
-  }
-  const xeon = /\bXeon\b/i.test(source) ? source.replace(/\bE5-([A-Za-z0-9]+)\b/i, '$1') : source;
-  const kept = xeon.split(/\s+/)
-    .filter((token) => !/^\d+(?:\.\d+)?(?:ghz|mhz|khz)$/i.test(token))
-    .join(' ').split(/[^A-Za-z0-9]+/).filter(Boolean)
-    .filter((token) => !new Set(['intel', 'amd', 'core', 'r', 'tm', 'cpu']).has(token.toLowerCase()));
-  while (kept.length && new Set(['eight', 'quad', 'dual', 'six', 'twelve', 'core', 'processor']).has(kept.at(-1).toLowerCase())) kept.pop();
-  return kept.length ? kept.join(' ') : null;
-}
-
-// RTSS consumes ANSI hypertext. Keep line breaks/tabs, drop all other control
-// and non-ASCII characters, and never allow a user-provided value to become a
-// format tag. Format tags emitted by this module are added after escaping.
-function safeRtssText(value, { lineBreaks = true, backspace = false } = {}) {
-  const source = String(value ?? '');
-  let out = '';
-  for (const char of source) {
-    const code = char.charCodeAt(0);
-    if ((code >= 0x20 && code <= 0x7E) || char === '°') out += char;
-    else if (backspace && char === '\b') out += char;
-    else if (lineBreaks && (char === '\n' || char === '\r' || char === '\t')) out += char;
-  }
-  return out;
-}
-
-const SHORT_GPU_DROP_TOKENS = new Set([
-  'nvidia', 'geforce', 'intel', 'arc', 'amd', 'ati', 'radeon',
-  'graphics', 'gpu', 'laptop', 'mobile', 'display', 'adapter', 'controller', 'video',
-  'corporation', 'inc', 'r', 'tm',
-  'mock', 'fixture', 'fixtures', 'test', 'testing', 'sample',
-]);
-
-export function shortGpuLabel(value, fallback = 'GPU') {
-  const source = safeRtssText(value, { lineBreaks: false })
-    .replace(/\((?:r|tm)\)/gi, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!source) return fallback;
-  // Keep generic fallback names intact; dropping the word GPU from "GPU 2"
-  // would otherwise leave the misleading model label "2".
-  if (/^gpu\s*\d+$/i.test(source)) return fallback;
-
-  // Intel Arc names are commonly decorated with a trailing "Graphics"
-  // token. Prefer the stable model token so the same physical adapter is
-  // shown as A770/B580 regardless of the vendor string or suffix wording.
-  const arcModel = source.match(/\bArc\b[\s\S]*?\b([AB]\d{3,4})\b/i);
-  if (arcModel) return arcModel[1].toUpperCase();
-
-  const kept = [];
-  const tokens = source.split(/[^A-Za-z0-9]+/).filter(Boolean);
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    if (/^\d+(?:gb|gib|mb|mib)$/i.test(token) || /^gddr\d+$/i.test(token)) break;
-    if (SHORT_GPU_DROP_TOKENS.has(token.toLowerCase())) continue;
-    if (/^rx$/i.test(token) && /^\d+$/.test(tokens[index + 1] ?? '')) {
-      kept.push(`RX${tokens[index + 1]}`);
-      index += 1;
-      continue;
-    }
-    kept.push(token);
-  }
-  return kept.length > 0 ? kept.join(' ') : fallback;
-}
-
-function canonicalizeRtssApi(value) {
-  const api = safeRtssText(value, { lineBreaks: false }).trim();
-  if (!api) return '';
-  const normalized = api.toLowerCase().replace(/[^a-z0-9]+/g, '');
-  const aliases = {
-    vulkan: 'VULKAN',
-    vk: 'VULKAN',
-    opengl: 'OGL',
-    ogl: 'OGL',
-    dx9: 'DX9',
-    directx9: 'DX9',
-    dx10: 'DX10',
-    d3d10: 'DX10',
-    directx10: 'DX10',
-    dx11: 'DX11',
-    d3d11: 'DX11',
-    directx11: 'DX11',
-    dx12: 'DX12',
-    d3d12: 'DX12',
-    directx12: 'DX12',
-    dxgi: 'DXGI',
-    d3d9: 'DX9',
-    other: 'OTHER',
-  };
-  return aliases[normalized] ?? '';
-}
-
-function cleanOwner(value) {
-  return safeRtssText(value, { lineBreaks: false }).replace(/\0/g, '');
-}
-
-function escapeRtssValue(value) {
-  return safeRtssText(value).replaceAll('\\', '\\\\').replaceAll('<', '\\<').replaceAll('>', '\\>');
-}
-
-function clamp(value, min, max, fallback) {
-  return finite(value) ? Math.min(max, Math.max(min, value)) : fallback;
-}
-
-function statsOf(settings) {
-  if (!Array.isArray(settings?.stats)) return new Set(DEFAULT_STATS);
-  return new Set(settings.stats.filter((value) => typeof value === 'string'));
-}
-
-function statEnabled(stats, id) {
-  return stats.has(id);
-}
-
-function colorHex(value, fallback = '#ffffff') {
-  return typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value.slice(1).toUpperCase() : fallback.slice(1).toUpperCase();
-}
-
-function coloredRow(label, fields, settings) {
-  if (!fields.length) return '';
-  if (settings?.formatTagsSupported === false) return `${escapeRtssValue(label)} ${fields.map(escapeRtssValue).join(' ')}`;
-  const left = colorHex(settings?.labelColor ?? settings?.color);
-  const right = colorHex(settings?.valueColor ?? settings?.color);
-  return `<C0=${left}><C0>${escapeRtssValue(label)}<C1=${right}><C1> ${fields.map(escapeRtssValue).join(' ')}<C>`;
-}
-
-function positionTag(position) {
-  switch (position) {
-    case 'top-right': return '<P2>';
-    case 'bottom-left': return '<P6>';
-    case 'bottom-right': return '<P8>';
-    case 'top-left':
-    default: return '<P0>';
-  }
-}
-
-function scaleTag(scale, theme = 'arc') {
-  // RTSS's hypertext FNT tag is the per-layer size control. The application
-  // slider is 0.5..2.0 in quarter-size steps. RTSS accepts an explicit font
-  // size, so use 4/6/8/10/12/14/16px equivalents instead of rounding adjacent
-  // quarter steps onto the same native zoom level.
-  const fontSize = Math.max(8, Math.min(28, Math.round(clamp(scale, 0.5, 2, 1) * 14)));
-  // Raster3D supports the FNT face/weight/zoom tag. Use a distinct face for
-  // the two persisted themes so switching themes remains visible on RTSS,
-  // whose native surface cannot consume Arc Power's HTML/CSS theme tokens.
-  const face = theme === 'classic' ? 'Tahoma' : 'Consolas';
-  const weight = theme === 'classic' ? 700 : 400;
-  return `<FNT=${face},${fontSize},${weight},1>`;
-}
-
-function valueOrNull(...values) {
-  for (const value of values) if (finite(value)) return value;
-  return null;
-}
-
-function byteSizeToGb(value) {
-  return finite(value) && value >= 0 ? `${Math.round(value / 1_000_000_000)}GB` : '-';
-}
-
-function ramSizeToGb(value) {
-  return finite(value) && value >= 0 ? `${(value / 1_000_000_000).toFixed(1)}GB` : '-';
-}
-
-function gpuLike(value) {
-  if (!value || typeof value !== 'object') return false;
-  return [
-    'gpuClockMhz', 'memClockMhz', 'tempC', 'gpuVoltageV', 'fanRpm',
-    'utilPct', 'gpuUtilPct', 'powerW', 'gpuMemUsedBytes',
-    'utilization', 'temperatureC', 'vramUsedMb',
-  ].some((key) => has(value, key));
-}
-
-function gpuEntries(telemetry) {
-  if (Array.isArray(telemetry?.gpus)) return telemetry.gpus.filter(gpuLike);
-  if (gpuLike(telemetry?.gpu)) return [telemetry.gpu];
-  return gpuLike(telemetry) ? [telemetry] : [];
-}
-
-// A flat lane sample carries both system fields and one GPU's fields. When
-// samples from multiple adapters are composed, only the GPU fields may be
-// copied from the current lane; copying the whole object would make CPU/RAM
-// values jump to whichever GPU happened to publish last.
+// Only the GPU fields may be copied from the current telemetry lane when the
+// publisher composes multiple adapters; copying the whole sample would make
+// CPU/RAM values jump to whichever GPU happened to publish last.
 const GPU_TELEMETRY_KEYS = [
   'deviceKey', 'deviceKeys', 'deviceId', 'deviceName', 'name', 'label',
   'gpuClockMhz', 'memClockMhz', 'tempC', 'temperatureC', 'vramTempC', 'memTempC',
@@ -260,99 +62,8 @@ const GPU_TELEMETRY_KEYS = [
   'gpuMemUsedBytes', 'vramUsedMb', 'gpuMemorySource',
 ];
 
-function normalizeGpu(gpu, index) {
-  const aliases = [
-    gpu?.deviceKey,
-    ...(Array.isArray(gpu?.deviceKeys) ? gpu.deviceKeys : []),
-    Number.isInteger(gpu?.deviceId) ? `id:${gpu.deviceId}` : null,
-  ].filter((value) => typeof value === 'string' && value.length > 0);
-  return {
-    key: aliases[0] ?? null,
-    aliases,
-    name: gpu?.deviceName ?? gpu?.name ?? gpu?.label ?? `GPU ${index + 1}`,
-    // The telemetry sample already carries the Task Manager-aligned Windows
-    // GPU Engine value, with the LHM Intel sensor as its guarded fallback.
-    util: valueOrNull(gpu?.utilPct, gpu?.gpuUtilPct, gpu?.utilization),
-    clock: valueOrNull(gpu?.gpuClockMhz),
-    memClock: valueOrNull(gpu?.memClockMhz),
-    temp: valueOrNull(gpu?.tempC, gpu?.temperatureC),
-    vramTemp: valueOrNull(gpu?.vramTempC, gpu?.memTempC),
-    voltage: valueOrNull(gpu?.gpuVoltageV),
-    power: valueOrNull(gpu?.powerW),
-    fan: Array.isArray(gpu?.fanRpm) ? valueOrNull(gpu.fanRpm[0]) : null,
-    vram: valueOrNull(
-      gpu?.gpuMemUsedBytes,
-      gpu?.memoryUsedBytes,
-      finite(gpu?.vramUsedMb) ? gpu.vramUsedMb * 1_000_000 : null,
-    ),
-  };
-}
-
-function gpuOrdinalOf(gpu, fallbackIndex, deviceOrdinals) {
-  if (deviceOrdinals instanceof Map) {
-    for (const alias of gpu.aliases) {
-      const ordinal = deviceOrdinals.get(alias);
-      if (Number.isInteger(ordinal) && ordinal > 0) return ordinal;
-    }
-  }
-  return fallbackIndex + 1;
-}
-
-function disambiguateGpuLabel(label, ordinal, seenLabels) {
-  const occurrence = seenLabels.get(label) ?? 0;
-  seenLabels.set(label, occurrence + 1);
-  if (occurrence === 0 || /^GPU\d*$/i.test(label)) return label;
-  // Two physical adapters can legitimately share the same model name. Keep
-  // the short model label for the display-driving GPU and add a readable
-  // suffix to later occurrences so RTSS never makes identical rows look like
-  // one lane. The ordinal remains the durable identity used by the VRAM row.
-  return `${label} ${occurrence === 1 ? 'Secondary' : ordinal}`;
-}
-
-function formatGpuRows(telemetry, settings, stats, deviceOrdinals = null) {
-  const selected = Array.isArray(settings?.monitoredDeviceKeys)
-    ? settings.monitoredDeviceKeys.filter((value) => typeof value === 'string' && value.length > 0)
-    : null;
-  const source = gpuEntries(telemetry).map(normalizeGpu);
-  const selectedRows = selected && selected.length > 0
-    ? source.filter((gpu) => gpu.aliases.some((alias) => selected.includes(alias)))
-    : source;
-  // Persisted physical identities can outlive a driver replacement or a
-  // device re-enumeration. Match IPC's stale-selection behavior and render
-  // the currently available adapters instead of silently producing no GPU
-  // rows when none of the saved aliases still match.
-  const filtered = selected && selected.length > 0 && selectedRows.length > 0
-    ? selectedRows
-    : source;
-  const rows = [];
-  const seenLabels = new Map();
-  filtered.forEach((gpu, index) => {
-    const ordinal = gpuOrdinalOf(gpu, index, deviceOrdinals);
-    // The RTSS HUD keeps the existing setting semantics: chip-name mode uses
-    // a compact physical model label, while the stock mode keeps GPU1/GPU2
-    // ordinals. In neither mode can the full CIM/IGCL adapter name leak out.
-    const compactLabel = shortGpuLabel(gpu.name, `GPU${ordinal}`).slice(0, 24);
-    const label = settings?.overlayChipNames === true
-      ? disambiguateGpuLabel(compactLabel, ordinal, seenLabels).slice(0, 24)
-      : `GPU${ordinal}`;
-    const gpuFields = [];
-    if (statEnabled(stats, 'gpu-util')) gpuFields.push(`${numberText(gpu.util)}%`);
-    if (statEnabled(stats, 'gpu-clock')) gpuFields.push(`${numberText(gpu.clock)}MHz`);
-    if (statEnabled(stats, 'gpu-voltage')) gpuFields.push(`${numberText(gpu.voltage, 3)}V`);
-    if (statEnabled(stats, 'gpu-temp')) gpuFields.push(temperatureText(gpu.temp, settings));
-    if (statEnabled(stats, 'gpu-power')) gpuFields.push(`${numberText(gpu.power, 1)}W`);
-    if (statEnabled(stats, 'gpu-fan')) gpuFields.push(`${numberText(gpu.fan)}RPM`);
-    const gpuRow = coloredRow(label, gpuFields, settings);
-    if (gpuRow) rows.push(gpuRow);
-
-    const vramFields = [];
-    if (statEnabled(stats, 'gpu-mem-clock')) vramFields.push(`${numberText(gpu.memClock)}MHz`);
-    if (statEnabled(stats, 'gpu-vram')) vramFields.push(byteSizeToGb(gpu.vram));
-    if (statEnabled(stats, 'gpu-vram-temp')) vramFields.push(temperatureText(gpu.vramTemp, settings));
-    const vramRow = coloredRow(`VRAM${ordinal}`, vramFields, settings);
-    if (vramRow) rows.push(vramRow);
-  });
-  return rows;
+function cleanOwner(value) {
+  return safeRtssText(value, { lineBreaks: false }).replace(/\0/g, '');
 }
 
 export function encodeRtssGraphObject({ values = [], width = -32, height = -5, margin = 1, min = 0, max = 50, flags = 0 } = {}) {
@@ -371,75 +82,6 @@ export function encodeRtssGraphObject({ values = [], width = -32, height = -5, m
   actual.writeUInt32LE(samples.length, 32);
   samples.forEach((value, index) => actual.writeFloatLE(value, 36 + index * 4));
   return actual;
-}
-
-/**
- * Build RTSS-safe hypertext for the normal telemetry surface.
- *
- * The function intentionally accepts the flat TelemetrySample shape used by
- * ipc-core as well as a `gpus` aggregate, which keeps it independently
- * testable and makes the publisher resilient to future telemetry batching.
- */
-export function buildRtssTelemetryText({
-  telemetry = {},
-  cpuName = null,
-  fps = {},
-  settings = {},
-  graphObjectTagsSupported = false,
-  formatTagsSupported = true,
-  graphObjectOffset = 0,
-  deviceOrdinals = null,
-} = {}) {
-  const stats = statsOf(settings);
-  const rowSettings = { ...settings, formatTagsSupported };
-  const lines = [];
-  const addRow = (line) => { if (line) lines.push(line); };
-
-  const fpsFields = [];
-  if (statEnabled(stats, 'fps')) fpsFields.push(fps?.fps > 0 ? numberText(fps.fps) : '-');
-  if (statEnabled(stats, 'fps-avg')) fpsFields.push(`AVG ${numberText(fps?.avgFps)}`);
-  if (statEnabled(stats, 'fps-1pct-low')) fpsFields.push(`1% ${numberText(fps?.low1Pct)}`);
-  if (statEnabled(stats, 'fps-01pct-low')) fpsFields.push(`0.1% ${numberText(fps?.low01Pct)}`);
-  if (statEnabled(stats, 'fps-99pct')) fpsFields.push(`99% ${numberText(fps?.p99)}`);
-  addRow(coloredRow('FPS', fpsFields, rowSettings));
-
-  const cpuFields = [];
-  if (statEnabled(stats, 'cpu-util')) cpuFields.push(`${numberText(telemetry.cpuUtilPct ?? telemetry.cpuUsage ?? telemetry.cpuPercent)}%`);
-  if (statEnabled(stats, 'cpu-clock')) cpuFields.push(`${numberText(finite(telemetry.cpuFreqMhz) ? telemetry.cpuFreqMhz / 1000 : null, 1)}GHz`);
-  if (statEnabled(stats, 'cpu-temp')) cpuFields.push(temperatureText(telemetry.cpuTempC ?? telemetry.cpuTemperatureC, settings));
-  if (statEnabled(stats, 'cpu-power')) cpuFields.push(`${numberText(telemetry.cpuPowerW, 1)}W`);
-  const cpuLabel = settings?.overlayChipNames === true ? chipLabelCpu(cpuName) : null;
-  addRow(coloredRow(cpuLabel ?? 'CPU', cpuFields, rowSettings));
-
-  if (statEnabled(stats, 'memory-util')) {
-    const ramBytes = finite(telemetry.memoryUsedBytes)
-      ? telemetry.memoryUsedBytes
-      : finite(telemetry.memoryUsedMb) ? telemetry.memoryUsedMb * 1_000_000 : finite(telemetry.ramUsedMb) ? telemetry.ramUsedMb * 1_000_000 : null;
-    addRow(coloredRow('RAM', [ramSizeToGb(ramBytes)], rowSettings));
-  }
-
-  formatGpuRows(telemetry, rowSettings, stats, deviceOrdinals).forEach(addRow);
-
-  if (statEnabled(stats, 'api')) {
-    const api = canonicalizeRtssApi(fps?.api ?? telemetry.api ?? '');
-    if (api) addRow(formatTagsSupported ? coloredRow('API', [api], rowSettings) : api);
-  }
-  if (statEnabled(stats, 'frametime')) {
-    addRow(coloredRow('Frametime', [`${numberText(fps?.frameTimeMs ?? telemetry.frameTimeMs, 2)}ms`], rowSettings));
-  }
-
-  const body = lines.join('\n');
-  const graph = formatTagsSupported && graphObjectTagsSupported && statEnabled(stats, 'frametime')
-    ? `\n<OBJ=${Math.max(0, graphObjectOffset >>> 0).toString(16).padStart(8, '0').toUpperCase()}>`
-    : '';
-  if (!formatTagsSupported) return safeRtssText(`${body}${graph}`, { lineBreaks: true }).slice(0, RTSS_OSD_MAX_TEXT);
-
-  const prefix = [
-    positionTag(settings.position),
-    scaleTag(settings.scale, 'classic'),
-    `<C0=${colorHex(settings.labelColor ?? settings.color)}><C0><C1=${colorHex(settings.valueColor ?? settings.color)}><C1>`,
-  ].join('');
-  return `${prefix}${body}${graph}`.slice(0, RTSS_OSD_MAX_TEXT);
 }
 
 function validHandle(value) {
@@ -957,7 +599,9 @@ export function createRtssOsdPublisher(deps = {}) {
   const publish = (payload = {}) => {
     if (stopped) return false;
     const needsFps = typeof payload !== 'string' && payload.fps === undefined && getFpsSample;
-    const needsCpuName = typeof payload !== 'string' && settings.overlayChipNames === true && getCpuName;
+    // The chip-name opt-in is gone: the CPU heading always uses the model
+    // name when one can be read.
+    const needsCpuName = typeof payload !== 'string' && getCpuName;
     const needsSample = needsFps || needsCpuName;
     const task = async () => {
       let fps = payload?.fps;

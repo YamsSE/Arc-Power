@@ -1,6 +1,6 @@
 {
   "provenance": "Original src/main/game-candidate.js; filesystem/current-exe inputs injected only",
-  "sourceSha256": "785a7b0a28fbd67697a6f1ef31abc562bd4b1b80f9577c730946e86fb7833bbd",
+  "sourceSha256": "31cf14615e80215100945484a3300ef56cccabaf2f3750a7dcf057b0cb5d668e",
   "currentExe": "C:/Codex/native.exe",
   "files": [
     "c:\\games\\a.exe",
@@ -3960,6 +3960,162 @@
       "canonical": "c:\\game.exe",
       "verified": true,
       "known": false
+    },
+    {
+      "value": "C:/Games/Game/unins000.exe",
+      "canonical": "c:\\games\\game\\unins000.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/GAMES/GAME/UNINS000.EXE",
+      "canonical": "c:\\games\\game\\unins000.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/uninstall.exe",
+      "canonical": "c:\\games\\game\\uninstall.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/Uninstall_Game.exe",
+      "canonical": "c:\\games\\game\\uninstall_game.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/uninst.exe",
+      "canonical": "c:\\games\\game\\uninst.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/setup.exe",
+      "canonical": "c:\\games\\game\\setup.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/GameInstaller.exe",
+      "canonical": "c:\\games\\game\\gameinstaller.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/Game_installer.exe",
+      "canonical": "c:\\games\\game\\game_installer.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/GameUpdater.exe",
+      "canonical": "c:\\games\\game\\gameupdater.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/GAME_UPDATER.EXE",
+      "canonical": "c:\\games\\game\\game_updater.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/CrashReporter.exe",
+      "canonical": "c:\\games\\game\\crashreporter.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/GameCrashHandler64.exe",
+      "canonical": "c:\\games\\game\\gamecrashhandler64.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/dxsetup.exe",
+      "canonical": "c:\\games\\game\\dxsetup.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/vcredist_x64.exe",
+      "canonical": "c:\\games\\game\\vcredist_x64.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/VC_redist.x64.exe",
+      "canonical": "c:\\games\\game\\vc_redist.x64.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/dotnet-runtime-8.0.exe",
+      "canonical": "c:\\games\\game\\dotnet-runtime-8.0.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/directx_Jun2010.exe",
+      "canonical": "c:\\games\\game\\directx_jun2010.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/_CommonRedist/vcredist_x64.exe",
+      "canonical": "c:\\games\\game\\_commonredist\\vcredist_x64.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/redist/dotnetfx.exe",
+      "canonical": "c:\\games\\game\\redist\\dotnetfx.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/Installer/setup.exe",
+      "canonical": "c:\\games\\game\\installer\\setup.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/Uninstall/helper.exe",
+      "canonical": "c:\\games\\game\\uninstall\\helper.exe",
+      "verified": false,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/Game.exe",
+      "canonical": "c:\\games\\game\\game.exe",
+      "verified": true,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/Game.EXE",
+      "canonical": "c:\\games\\game\\game.exe",
+      "verified": true,
+      "known": false
+    },
+    {
+      "value": "C:/Games/Game/Fixture Game.exe",
+      "canonical": "c:\\games\\game\\fixture game.exe",
+      "verified": true,
+      "known": false
+    },
+    {
+      "value": "C:/Games/unins١.exe",
+      "canonical": "c:\\games\\unins١.exe",
+      "verified": true,
+      "known": false
+    },
+    {
+      "value": "E:/SteamLibrary/steamapps/common/Need for Speed/__Installer/touchup.exe",
+      "canonical": "e:\\steamlibrary\\steamapps\\common\\need for speed\\__installer\\touchup.exe",
+      "verified": false,
+      "known": false
     }
   ],
   "likely": [
@@ -4926,6 +5082,46 @@
         "displayName": "_PEAK_"
       },
       "result": false
+    },
+    {
+      "raw": {
+        "exePath": "C:/Games/Game/unins000.exe",
+        "displayName": "Game",
+        "processName": "unins000.exe"
+      },
+      "result": false
+    },
+    {
+      "raw": {
+        "exePath": "C:/Games/Game/GameUpdater.exe",
+        "displayName": "Game",
+        "processName": "GameUpdater.exe"
+      },
+      "result": false
+    },
+    {
+      "raw": {
+        "exePath": "C:/Games/Game/_CommonRedist/vcredist_x64.exe",
+        "displayName": "Game",
+        "processName": "vcredist_x64.exe"
+      },
+      "result": false
+    },
+    {
+      "raw": {
+        "exePath": "C:/Games/Game/CrashReporter.exe",
+        "displayName": "Game",
+        "processName": "CrashReporter.exe"
+      },
+      "result": false
+    },
+    {
+      "raw": {
+        "exePath": "C:/Games/Game/Game.exe",
+        "displayName": "Game",
+        "processName": "Game.exe"
+      },
+      "result": false
     }
   ],
   "validations": [
@@ -5450,6 +5646,30 @@
         ]
       },
       "result": "\\\\server\\share\\a.exe"
+    },
+    {
+      "value": "C:/Games/Game/unins000.exe",
+      "options": {
+        "requireExists": false,
+        "excludedPaths": []
+      },
+      "result": null
+    },
+    {
+      "value": "C:/Games/Game/_CommonRedist/vcredist_x64.exe",
+      "options": {
+        "requireExists": false,
+        "excludedPaths": []
+      },
+      "result": null
+    },
+    {
+      "value": "C:/Games/Game/GameUpdater.exe",
+      "options": {
+        "requireExists": false,
+        "excludedPaths": []
+      },
+      "result": null
     }
   ]
 }

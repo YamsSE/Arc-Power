@@ -263,6 +263,29 @@ fn ambiguous_indices(rows: &[Value]) -> HashSet<usize> {
     ambiguous_ref_indices(&refs)
 }
 
+/// The applied adapter must still be uniquely identified by its own canonical
+/// key, not merely by an alias or a colliding identity token.
+pub fn exact_canonical_target(rows: &[Value], id: u64, key: &str) -> bool {
+    if key.trim().is_empty() { return false; }
+    let matches: Vec<_> = rows.iter().enumerate().filter(|(_, row)| row.get("id").and_then(Value::as_u64) == Some(id)).collect();
+    if matches.len() != 1 { return false; }
+    let (index, row) = matches[0];
+    row.get("deviceKey").and_then(Value::as_str) == Some(key)
+        && !ambiguous_indices(rows).contains(&index)
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_activation_target_requires_unique_canonical_identity() {
+    let row = json!({"id":1,"deviceKey":"gpu-a","deviceKeys":["gpu-a","alias-a"]});
+    assert!(exact_canonical_target(&[row.clone()], 1, "gpu-a"));
+    assert!(!exact_canonical_target(&[row.clone()], 1, "alias-a"));
+    assert!(!exact_canonical_target(&[row.clone()], 2, "gpu-a"));
+    assert!(!exact_canonical_target(&[row.clone(), json!({"id":2,"deviceKey":"gpu-b","deviceKeys":["alias-a"]})], 1, "gpu-a"));
+    assert!(!exact_canonical_target(&[row.clone(), row], 1, "gpu-a"));
+    assert!(!exact_canonical_target(&[json!({"id":1,"deviceKey":"gpu-a","identityAmbiguous":true})], 1, "gpu-a"));
+}
+
 fn is_integrated_focus_device(device: &Value) -> bool {
     if device.get("integrated").and_then(Value::as_bool) == Some(true) { return true; }
     if device.get("synthetic").and_then(Value::as_bool) != Some(true)
@@ -291,7 +314,10 @@ fn display_hint(device: &Value) -> Option<bool> {
 }
 
 fn device_luids(device: &Value) -> Vec<String> {
-    let mut luids: Vec<String> = ["luid", "osLuid", "adapterLuid"].iter()
+    // `utilizationLuid` is the DXGI-resolved adapter LUID an OS-only row
+    // carries (it has no IGCL identity LUID). Without it every OS row lacked
+    // display-active proof and `device-preferred-get` silently delegated.
+    let mut luids: Vec<String> = ["luid", "osLuid", "adapterLuid", "utilizationLuid"].iter()
         .filter_map(|key| device.get(*key).and_then(Value::as_str))
         .filter(|luid| !luid.is_empty())
         .map(str::to_ascii_lowercase)
@@ -785,6 +811,46 @@ mod tests {
         os_only["backendKind"] = json!("os");
         let active: HashSet<String> = ["0x00000000:0x00000001".to_owned()].into_iter().collect();
         assert!(preferred_from_rows(&[igcl, os_only], Some(&active)).is_none());
+    }
+
+    fn amd_os_row(id: u64, name: &str, integrated: bool, key: &str, luid: &str) -> Value {
+        json!({
+            "id": id, "name": name, "integrated": integrated, "synthetic": true,
+            "backendKind": "os", "displayActive": Value::Null,
+            "utilizationLuid": luid, "deviceKey": key,
+            "pciVendorId": "0x00001002",
+            "pciDeviceId": if integrated { "0x0000164e" } else { "0x00007550" },
+            "bdf": {"bus": if integrated { 9 } else { 3 }, "device": 0, "function": 0},
+        })
+    }
+
+    #[test]
+    fn preferred_picks_the_discrete_amd_card_from_an_apu_plus_dgpu_inventory() {
+        let apu = amd_os_row(0, "AMD Radeon(TM) Graphics", true, "pnp:APU", "0x00000000:0x0000adfa");
+        let dgpu = amd_os_row(1, "AMD Radeon RX 9070 XT", false, "pnp:DGPU", "0x00000000:0x0000adfb");
+        // The APU owns the desktop output: the discrete card must still be
+        // the automatic focus, while never winning by enumeration order.
+        let apu_display: HashSet<String> = ["0x00000000:0x0000adfa".to_owned()].into_iter().collect();
+        assert_eq!(preferred_from_rows(&[apu.clone(), dgpu.clone()], Some(&apu_display)).unwrap(),
+            json!({"deviceId": 1, "deviceKey": "pnp:DGPU"}));
+        // The dGPU drives the display: same target.
+        let dgpu_display: HashSet<String> = ["0x00000000:0x0000adfb".to_owned()].into_iter().collect();
+        assert_eq!(preferred_from_rows(&[apu, dgpu.clone()], Some(&dgpu_display)).unwrap(),
+            json!({"deviceId": 1, "deviceKey": "pnp:DGPU"}));
+        // Proof established but no active path recorded yet: still the dGPU.
+        assert_eq!(preferred_from_rows(&[dgpu], Some(&HashSet::new())).unwrap(),
+            json!({"deviceId": 1, "deviceKey": "pnp:DGPU"}),
+            "an OS row's utilizationLuid is display proof");
+    }
+
+    #[test]
+    fn preferred_still_never_promotes_an_amd_apu_over_a_discrete_card() {
+        let apu = amd_os_row(0, "AMD Radeon(TM) Graphics", true, "pnp:APU", "0x00000000:0x0000adfa");
+        let dgpu = amd_os_row(1, "AMD Radeon RX 9070 XT", false, "pnp:DGPU", "0x00000000:0x0000adfb");
+        let active: HashSet<String> = ["0x00000000:0x0000adfa".to_owned()].into_iter().collect();
+        // Reversed enumeration order must not change the answer.
+        let selected = preferred_from_rows(&[dgpu, apu], Some(&active)).unwrap();
+        assert_eq!(selected["deviceKey"], "pnp:DGPU");
     }
 
     #[test]

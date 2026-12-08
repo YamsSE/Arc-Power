@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
 import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
@@ -171,16 +172,75 @@ async function steamGridCandidates(root, appId) {
   return candidates;
 }
 
-function candidateScore(item, row) {
+// A registry DisplayIcon is weak evidence: it frequently points at an
+// installer/uninstaller. Ranking is ordered, documented in candidateRank:
+// source strength, display-name match, depth below the install root, plain
+// location (no bin64/support/tools folder), size, name resemblance, helper.
+const DISTRUSTED_SEGMENTS = new Set(['bin', 'bin32', 'bin64', 'support', 'tools', 'engine', 'extras', 'redist', '_commonredist', 'installer', 'uninstall']);
+const HELPER_SUFFIX_RE = /(?:client|ux|render|service|helper|tray|runtime|bootstrap|launcher|crash|report|setup|assistant|updater|installer|uninstaller)$/i;
+
+function words(text) {
+  return String(text ?? '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+}
+
+function pathBelowRoot(exePath, installRoot) {
+  const lower = exePath.toLowerCase();
+  if (typeof installRoot !== 'string' || !installRoot) return lower;
+  const root = installRoot.replace(/[\\/]+$/, '').toLowerCase();
+  if (!lower.startsWith(root)) return lower;
+  const rest = lower.slice(root.length);
+  if (!rest || rest.startsWith('\\') || rest.startsWith('/')) return rest;
+  return lower;
+}
+
+function relativeDepth(exePath, installRoot) {
+  return pathBelowRoot(exePath, installRoot).split(/[\\/]+/).filter(Boolean).length;
+}
+
+function plainLocation(exePath, installRoot) {
+  const segments = pathBelowRoot(exePath, installRoot).split(/[\\/]+/).filter(Boolean);
+  return !segments.slice(0, Math.max(0, segments.length - 1))
+    .some((segment) => DISTRUSTED_SEGMENTS.has(segment));
+}
+
+function fileSize(exePath) {
+  try { return fs.statSync(exePath).size; } catch { return 0; }
+}
+
+// Group registry aliases such as "Game" and "Game™" so their candidates
+// compete. Non-ASCII-only names keep their exact lowercase spelling so
+// unrelated localised titles cannot collapse into one group.
+function displayKey(displayName) {
+  const tokens = words(displayName);
+  return tokens.length > 0 ? tokens.join(' ') : String(displayName ?? '').toLowerCase();
+}
+
+function candidateRank(item, row) {
   const base = path.win32.basename(item.exePath, '.exe').toLowerCase();
-  const display = item.displayName.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-  const baseWords = base.replace(/[^a-z0-9]+/g, ' ').trim();
-  let score = row?.source === 'registry' ? 20 : 0;
-  if (baseWords === display || display.startsWith(`${baseWords} `)) score += 1000;
-  if (/\\game\\/i.test(item.exePath)) score += 100;
-  if (/\\bin\\(?:x64|win64)\\/i.test(item.exePath)) score += 40;
-  if (/(?:client|ux|render|service|helper|tray|runtime|bootstrap|launcher|crash|report|setup|assistant)$/i.test(base)) score -= 300;
-  return score;
+  const displayWords = words(item.displayName);
+  const baseWords = words(base);
+  const display = displayWords.join(' ');
+  const baseText = baseWords.join(' ');
+  return {
+    strongSource: row?.source !== 'registry-icon',
+    displayMatch: baseText.length > 0 && (baseText === display || display.startsWith(`${baseText} `)),
+    depth: relativeDepth(item.exePath, row?.installRoot),
+    plainLocation: plainLocation(item.exePath, row?.installRoot),
+    size: fileSize(item.exePath),
+    resemblance: baseWords.filter((token) => token.length >= 3 && displayWords.includes(token)).length,
+    helper: HELPER_SUFFIX_RE.test(base),
+  };
+}
+
+function prefersCandidate(candidate, incumbent) {
+  if (candidate.strongSource !== incumbent.strongSource) return candidate.strongSource;
+  if (candidate.displayMatch !== incumbent.displayMatch) return candidate.displayMatch;
+  if (candidate.depth !== incumbent.depth) return candidate.depth < incumbent.depth;
+  if (candidate.plainLocation !== incumbent.plainLocation) return candidate.plainLocation;
+  if (candidate.size !== incumbent.size) return candidate.size > incumbent.size;
+  if (candidate.resemblance !== incumbent.resemblance) return candidate.resemblance > incumbent.resemblance;
+  if (candidate.helper !== incumbent.helper) return !candidate.helper;
+  return false;
 }
 
 export function normalizeScannedApps(rows, excludedPaths = [], opts = {}) {
@@ -225,15 +285,15 @@ export function normalizeScannedApps(rows, excludedPaths = [], opts = {}) {
         banner: isValidBanner(existing.banner) ? existing.banner : normalized.banner,
       });
     } else {
-      const displayKey = normalized.displayName.toLocaleLowerCase();
-      const sameDisplay = byDisplay.get(displayKey);
-      if (sameDisplay && candidateScore(normalized, row) <= candidateScore(sameDisplay, sameDisplay.__sourceRow)) continue;
+      const key = displayKey(normalized.displayName);
+      const sameDisplay = byDisplay.get(key);
+      if (sameDisplay && !prefersCandidate(candidateRank(normalized, row), candidateRank(sameDisplay, sameDisplay.__sourceRow))) continue;
       if (sameDisplay) {
         const index = apps.indexOf(sameDisplay);
         if (index >= 0) apps.splice(index, 1);
       }
       Object.defineProperty(normalized, '__sourceRow', { value: row, enumerable: false });
-      byDisplay.set(displayKey, normalized);
+      byDisplay.set(key, normalized);
       apps.push(normalized);
     }
   }
@@ -362,15 +422,20 @@ export function createGameScanAdapter(opts = {}) {
       // UninstallString, and no discovered path is executed.
       const script = `
 $ErrorActionPreference = 'SilentlyContinue'
+# Windows PowerShell writes redirected stdout in the console code page by
+# default, which folds Unicode titles (for example the trademark sign) into
+# ASCII lookalikes. Force UTF-8 so the Electron host and the native scanner
+# group and display the same names.
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $rows = [System.Collections.Generic.List[object]]::new()
-function Add-VerifiedRow([string]$path, [string]$name, [string]$source) {
+function Add-VerifiedRow([string]$path, [string]$name, [string]$source, [string]$installRoot) {
   if (-not $path) { return }
   $expanded = [Environment]::ExpandEnvironmentVariables($path.Trim().Trim('"'))
   if (-not [IO.Path]::IsPathFullyQualified($expanded) -or [IO.Path]::GetExtension($expanded) -ne '.exe') { return }
   if (-not (Test-Path -LiteralPath $expanded -PathType Leaf)) { return }
   $item = Get-Item -LiteralPath $expanded
   if (-not $item -or $item.Extension -ne '.exe') { return }
-  $rows.Add([pscustomobject]@{ exePath=$item.FullName; displayName=$name; processName=$item.Name; source=$source })
+  $rows.Add([pscustomobject]@{ exePath=$item.FullName; displayName=$name; processName=$item.Name; source=$source; installRoot=$installRoot })
 }
 
 # Installed applications from the two standard uninstall hives. Only
@@ -387,12 +452,14 @@ foreach ($root in $uninstallRoots) {
     $registryCount++
     $display = [string]$app.DisplayName
     if (-not $display) { continue }
-    $icon = [string]$app.DisplayIcon
-    if ($icon) { Add-VerifiedRow (($icon -split ',')[0]) $display 'registry' }
     $install = [Environment]::ExpandEnvironmentVariables(([string]$app.InstallLocation).Trim('"'))
+    $icon = [string]$app.DisplayIcon
+    # DisplayIcon is weak evidence (often unins000.exe); the install root is
+    # passed so a real install-folder binary can outrank it.
+    if ($icon) { Add-VerifiedRow (($icon -split ',')[0]) $display 'registry-icon' $install }
     if ($install -and (Test-Path -LiteralPath $install -PathType Container)) {
       foreach ($candidate in @(Get-ChildItem -LiteralPath $install -Filter '*.exe' -File -Recurse -Depth 2 | Select-Object -First ${SCAN_MAX_INSTALL_CANDIDATES})) {
-        Add-VerifiedRow $candidate.FullName $display 'registry'
+        Add-VerifiedRow $candidate.FullName $display 'registry' $install
       }
     }
   }

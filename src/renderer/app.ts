@@ -3,13 +3,13 @@
 // hash routing.
 
 import { api } from './ipc.ts';
-import { stopTelemetry, startTelemetry } from './device.ts';
+import { bootFocusedDevice, createDeviceSwitcher, stopTelemetry, startTelemetry } from './device.ts';
 import { el, svgEl, clear, preserveScrollPositions, resetScrollPositions } from './dom.ts';
 import { Store, currentPage, NAV_LABELS, PAGE_IDS } from './router.ts';
 import type { Page, PageId } from './router.ts';
 import { displayVersion, GpuHeader } from './components/header.ts';
 import { setErrorDiagnosticsHandler, toast } from './components/toast.ts';
-import { applyUiPreferences, readUiPreferences } from './pure/ui-preferences.ts';
+import { headerNeedsRender } from './pure/header-slots.ts';
 import { initTitlebar, initUpdaterControl, startupUpdateCheck } from './components/titlebar.ts';
 import { promptWaiverAtBoot } from './components/waiver-dialog.ts';
 import { dashboardPage } from './pages/dashboard.ts';
@@ -23,7 +23,6 @@ import { tweaksPage } from './pages/tweaks.ts';
 import { settingsPage } from './pages/settings.ts';
 import { driverLibraryPage } from './pages/driver-library.ts';
 import { getLatestFpsSample, getMonitorLogToFile, filterMonitorLogSample, setMonitorLogMetrics, setMonitorLogToFile } from './log-state.ts';
-import { createDeviceSwitcher } from './device.ts';
 import { deviceHardwareKey, resolveBootDevice, resolveFeaturesetSwapSelection } from './pure/device.ts';
 import { mergeRebarByStableIdentity } from './pure/rebar-refresh.ts';
 import { HIDDEN_TABS_EVENT, isTabHidden, readHiddenTabs } from './pure/hidden-tabs.ts';
@@ -266,7 +265,7 @@ export const selectDevice = createDeviceSwitcher({
     renderPage(currentPage());
     void configureDashboardTelemetry(id, store.get().devices);
     void mainSelectionGenerationReady.then((ready) => {
-      if (!ready) return;
+      if (!ready || id === null) return;
       const live = store.get();
       // A newer local switch may have completed while the reload handshake
       // was pending; never publish the superseded device pair.
@@ -547,9 +546,18 @@ function createUpdaterControl(): HTMLButtonElement {
   return button;
 }
 
+// Driver Library is a contextual page reached from the Dashboard's Intel
+// GPU card, not a sidebar tab. When it is active, softly mark its parent
+// (Dashboard) so the sidebar still answers "where am I?" - without claiming
+// that Dashboard is the current page (no aria-current, no .active class).
+const DERIVED_NAV_PARENT: Partial<Record<PageId, PageId>> = {
+  'driver-library': 'dashboard',
+};
+
 function renderSidebar() {
   const nav = document.getElementById('sidebar') as HTMLElement;
   const active = currentPage();
+  const parent = DERIVED_NAV_PARENT[active] ?? null;
   sidebarUpdateButton ??= createUpdaterControl();
   clear(nav);
   // Settings stays at the foot of the navigation. Tweaks and the Driver
@@ -565,10 +573,12 @@ function renderSidebar() {
     ]),
     el('nav', { class: 'sidebar-nav' }, navIds.map((id) =>
       el('a', {
-        class: `sidebar-link${id === active ? ' active' : ''}`,
+        class: `sidebar-link${id === active ? ' active' : ''}${id === parent ? ' active-parent' : ''}`,
         href: `#/${id}`,
-      'aria-label': NAV_LABELS[id],
-      title: NAV_LABELS[id],
+        'aria-label': NAV_LABELS[id],
+        title: NAV_LABELS[id],
+        'aria-current': id === active ? 'page' : undefined,
+        'data-nav-parent': id === parent ? 'true' : undefined,
       }, [
         // M4-D: one fitting icon per tab, left of the name.
         el('span', { class: `sidebar-icon sidebar-icon-${id}` }),
@@ -628,8 +638,10 @@ async function boot() {
     // The initial store status keeps capture actions available to the page.
   });
 
-  store.subscribe(() => {
-    header.render();
+  store.subscribe((changed) => {
+    // Telemetry samples arrive ~1.7 Hz x lanes and never feed the GPU header;
+    // only rebuild it when one of its own slots changed.
+    if (headerNeedsRender(changed)) header.render();
     if (current?.onUpdate) {
       const container = document.getElementById('page') as HTMLElement;
       const page = current;
@@ -743,9 +755,6 @@ async function boot() {
   };
   if (!noDevice) await resolveFocusedDevice(devices);
 
-  // Display-only UI preferences (density/scale) apply before the first paint.
-  applyUiPreferences(readUiPreferences());
-
   // Every error toast offers "Copy diagnostics": version, platform, GPU,
   // startup state and the log tails, with the toast text at the top.
   setErrorDiagnosticsHandler(async ({ kind, title, message }) => {
@@ -774,17 +783,20 @@ async function boot() {
     store.set({ buildKind: 'dev' });
   }
 
-  // M4N (A.1): the window-path boot apply's outcome record (kept for the
-  // boot-apply verification contract). M16: the dashboard OC status row no
-  // longer displays it - the row derives its stock-state verdict from the
-  // driver read-back `state` (a status slot in the dashboard render
-  // signature, so the row flips when the read-back lands/changes).
-  try {
-    const o = await api.bootApplyOutcome();
-    if (o) store.set({ lastApply: { ok: o.ok === true, at: o.at, detail: o.detail } });
-  } catch {
-    // degraded: the row stays on its pre-fetch state (the OC row is honest)
-  }
+  // M4N (A.1): keep the boot result query out of the critical renderer boot
+  // sequence. Native-only hosts wait for the detached apply worker to publish
+  // a terminal report; Electron continues returning its legacy record.
+  void api.bootApplyOutcome().then((o) => {
+    if (!o) return;
+    store.set({ lastApply: { ok: o.ok === true, at: o.at, detail: o.detail } });
+    if (o.status === 'no-active-entries' || o.status === 'preflight-blocked'
+      || o.status === 'store-failure' || o.status === 'inventory-failure'
+      || o.status === 'partial' || o.status === 'failed') {
+      toast('warn', 'Boot profile apply', o.detail);
+    }
+  }).catch(() => {
+    // Degraded: keep the renderer boot sequence alive without a report.
+  });
 
   // Display-driver registry date (M2b-B, read-only): a lookup failure
   // degrades to null and the dashboard card shows the driver version alone.
@@ -910,58 +922,17 @@ async function boot() {
     store.set({ ocMode: 'stock' });
   }
 
-  if (noDevice || focusUnavailable || deviceId === null) {
-    // 1.0.1 no-Intel round: caps/state are SKIPPED on the no-device path
-    // (they stay null - there is no IGCL device to read, and the waiver
-    // prompt + the OC surface must never render). An all-ambiguous inventory
-    // also stays un-focused rather than binding by ordinal.
-  } else {
-    try {
-      pb('pre-caps');
-      const waiverDevice = store.get().devices.find(device => device.id === deviceId);
-      const caps = await api.getCapabilities(deviceId as number);
-      const state = await api.getCurrentSettings(deviceId as number);
-      const liveDevice = store.get().devices.find(device => device.id === deviceId);
-      const currentTarget = store.get().deviceId === deviceId && !!waiverDevice?.deviceKey
-        && liveDevice?.deviceKey === waiverDevice.deviceKey && caps.deviceKey === waiverDevice.deviceKey;
-      if (currentTarget) store.set({ caps, state });
-      pb('post-caps');
-      // M4-B: the OC waiver prompt shows at EVERY startup while the waiver is
-      // NOT accepted ("please prompt it when the Program opens").
-      // M4-D (PERMANENT acceptance): a PERSISTED acceptance is the
-      // user's permanent consent - the boot prompt is SKIPPED entirely then
-      // (the accepted-state reminder dialog is REMOVED; the dashboard health
-      // row remains the status display). The driver-side waiver state cannot
-      // be probed from the renderer (IGCL exposes only ctlOverclockWaiverSet
-      // - no getter), so the dialog at open is the only reliable visibility
-      // for never-accepted sessions. NON-BLOCKING: the boot sequence
-      // continues; a declined prompt must not break it. Accept patches the
-      // store caps so the dashboard GPU Health card row flips to Accepted in
-      // place.
-      // M17 (B50-class): OC-locked devices (overclockingSupported === false)
-      // have NO waiver - the driver refuses ctlOverclockWaiverSet with
-      // ERROR_UNSUPPORTED_FEATURE. The prompt is skipped entirely there (a
-      // prompt the user can never satisfy would toast on every boot).
-      if (currentTarget && caps.waiverAccepted !== true && caps.overclockingSupported !== false
-        && waiverDevice?.deviceKey && caps.deviceKey === waiverDevice.deviceKey
-        && store.get().deviceId === deviceId
-        && store.get().devices.find(device => device.id === deviceId)?.deviceKey === waiverDevice.deviceKey) {
-        void (async () => {
-          const decision = await promptWaiverAtBoot(deviceId as number, caps.deviceName || 'this GPU', waiverDevice);
-          if (decision !== 'accepted') return;
-          const live = store.get();
-          if (live.deviceId === deviceId && live.devices.find(device => device.id === deviceId)?.deviceKey === waiverDevice.deviceKey
-            && live.caps && live.caps.deviceKey === waiverDevice.deviceKey && live.caps.waiverAccepted !== true) {
-            store.set({ caps: { ...live.caps, waiverAccepted: true } });
-          }
-        })();
-      }
-    } catch (err) {
-      store.set({ bootError: `Could not read device state: ${err instanceof Error ? err.message : String(err)}` });
-      toast('error', 'Device state failed', err instanceof Error ? err.message : String(err));
-      return;
-    }
-  }
+  // 1.0.1 no-Intel round: caps/state are SKIPPED on the no-device path
+  // (they stay null - there is no IGCL device to read, and the waiver prompt +
+  // the OC surface must never render). An all-ambiguous inventory also stays
+  // un-focused rather than binding by ordinal. The focused path reads them in
+  // the boot sequence below.
+
+  // M4-F (M5): the caps/state read, the OC waiver prompt and the telemetry
+  // start are one sequence, and it runs AFTER the boot telemetry subscription
+  // below. A caps read failure is recorded, never fatal: the generic telemetry
+  // lane (CPU clock, D3DKMT VRAM/utilization, ADL/NVML) and the dashboard do
+  // not depend on the tuning surface (see bootFocusedDevice).
 
   // M4-D2 (§10): the Monitoring "Log to file" + the 1.0.1 theme are read
   // ONCE at boot from the hoisted profiles envelope (right after health -
@@ -1024,6 +995,30 @@ async function boot() {
     }
   };
   api.onTelemetrySample(acceptTelemetrySample);
+  // A rebuilt view after a WebView2 process death must explain itself: the
+  // tuning panel closed because the GPU/renderer process restarted, and the
+  // journal recovery says whether the pre-sweep settings came back.
+  api.onRenderProcessRestarted?.((payload) => {
+    const process = payload?.process && payload.process !== 'unknown' ? payload.process : payload?.kind ?? 'WebView2 process';
+    const recovery = payload?.recovery === 'restored'
+      ? ' The pre-sweep GPU settings were restored.'
+      : payload?.recovery && payload.recovery.startsWith('failed:')
+        ? ' The pre-sweep restore could not be verified; it will be retried.'
+        : '';
+    toast('warn', 'Renderer restarted', process + ' stopped responding and the window was rebuilt.' + recovery);
+  });
+
+  // A GPU-process exit / unresponsive renderer can leave the window up while
+  // the active Stability window is failed as `driver-fault`. The host has
+  // already attached the evidence to the run; this is the human notice.
+  api.onRenderProcessFailed?.((payload) => {
+    const kind = payload?.kind ?? 'process';
+    if (payload?.fatal === true) return;
+    if (!/gpu-process-exited|render-process-unresponsive/.test(kind)) return;
+    toast('warn', 'WebView2 process fault',
+      kind + ' was reported. An active stability window is failed as a driver fault and stepped back.');
+  });
+
   api.onStabilityStatus((status) => {
     if (!status) return;
     store.set({ stabilityRun: status });
@@ -1089,36 +1084,63 @@ async function boot() {
     console.log('[renderer] boot complete - no safe automatic GPU focus');
     pb('boot-complete');
   } else {
-    try {
-      await api.telemetryStart(deviceId as number);
-      await configureDashboardTelemetry(deviceId, store.get().devices);
-      // M151: hydrate from main's latest per-device snapshot as well as the
-      // push. This closes the startup window where another renderer created
-      // the lane before this listener was registered.
-      try {
-        const initialSample = await api.telemetryLatest(deviceId as number);
-        if (initialSample) acceptTelemetrySample(initialSample);
-      } catch {
-        // The live push remains the normal path; a snapshot failure is honest
-        // and must not make the whole boot fail.
-      }
-    } catch (err) {
-      toast('warn', 'Telemetry unavailable', err instanceof Error ? err.message : String(err));
-    }
-
+    pb('pre-caps');
+    const bootDevice = await bootFocusedDevice({
+      deviceId: deviceId as number,
+      devices: store.get().devices,
+      api,
+      configureTelemetry: async (id, devices) => { await configureDashboardTelemetry(id, devices); },
+      acceptSample: acceptTelemetrySample,
+      onCaps: (caps, state) => {
+        const live = store.get();
+        const waiverDevice = live.devices.find((device) => device.id === deviceId);
+        const liveDevice = live.devices.find((device) => device.id === deviceId);
+        const currentTarget = live.deviceId === deviceId && !!waiverDevice?.deviceKey
+          && liveDevice?.deviceKey === waiverDevice.deviceKey && caps.deviceKey === waiverDevice.deviceKey;
+        if (currentTarget) store.set({ caps, state });
+        pb('post-caps');
+        // M4-B: the OC waiver prompt shows at EVERY startup while the waiver
+        // is NOT accepted ("please prompt it when the Program opens").
+        // M4-D (PERMANENT acceptance): a PERSISTED acceptance is the user's
+        // permanent consent - the boot prompt is SKIPPED entirely then (the
+        // accepted-state reminder dialog is REMOVED; the dashboard health row
+        // remains the status display). The driver-side waiver state cannot be
+        // probed from the renderer (IGCL exposes only ctlOverclockWaiverSet -
+        // no getter), so the dialog at open is the only reliable visibility
+        // for never-accepted sessions. NON-BLOCKING: the boot sequence
+        // continues; a declined prompt must not break it. Accept patches the
+        // store caps so the dashboard GPU Health card row flips to Accepted in
+        // place.
+        // M17 (B50-class): OC-locked devices (overclockingSupported === false)
+        // and non-Intel adapters (the synthetic unsupported-vendor document)
+        // have NO waiver - the driver would refuse the write. The prompt is
+        // skipped entirely there.
+        if (currentTarget && caps.waiverAccepted !== true && caps.overclockingSupported !== false
+          && waiverDevice?.deviceKey && caps.deviceKey === waiverDevice.deviceKey
+          && store.get().deviceId === deviceId
+          && store.get().devices.find((device) => device.id === deviceId)?.deviceKey === waiverDevice.deviceKey) {
+          void (async () => {
+            const decision = await promptWaiverAtBoot(deviceId as number, caps.deviceName || 'this GPU', waiverDevice);
+            if (decision !== 'accepted') return;
+            const after = store.get();
+            if (after.deviceId === deviceId && after.devices.find((device) => device.id === deviceId)?.deviceKey === waiverDevice.deviceKey
+              && after.caps && after.caps.deviceKey === waiverDevice.deviceKey && after.caps.waiverAccepted !== true) {
+              store.set({ caps: { ...after.caps, waiverAccepted: true } });
+            }
+          })();
+        }
+      },
+      onBootError: (message) => {
+        store.set({ bootError: `Could not read device state: ${message}` });
+        toast('error', 'Device state failed', message);
+      },
+      onTelemetryError: (message) => toast('warn', 'Telemetry unavailable', message),
+    });
     const selected = store.get().devices.find((d) => d.id === deviceId) ?? null;
     // M30: `noIntel` is the machine-level empty-inventory mode, not a
     // selected-device capability. An OS-only AMD/NVIDIA row beside an IGCL
     // adapter remains a normal selected GPU with unsupported controls.
-    store.set({ noIntel: false, osGpu: selected?.osController ?? null });
-    // M30: static vendor info is selected-device scoped. It is useful for an
-    // OS-only NVIDIA/AMD row and harmlessly returns null for IGCL rows.
-    try {
-      const info = await api.vendorInfo(deviceId as number);
-      store.set({ vendorInfo: info ?? null });
-    } catch {
-      store.set({ vendorInfo: null });
-    }
+    store.set({ noIntel: false, osGpu: selected?.osController ?? null, vendorInfo: bootDevice.vendorInfo });
     console.log(`[renderer] boot complete - device ${deviceId}${health?.backend === 'mock' ? ' (mock)' : ''}`);
     pb('boot-complete');
   }

@@ -152,7 +152,7 @@ fn invoke_inner<'a>(
         })()),
         "diagnostics-text" => Some((|| {
             no_payload(channel, args)?;
-            encode_json(&json!(super::diagnostics::text(context.build_kind, context.store.root())))
+            encode_json(&json!(super::diagnostics::text(context.build_kind, context.store.root(), process_is_elevated())))
         })()),
         "clipboard-copy-text" => Some((|| {
             let WireValue::Array(items) = decode(args)? else { return Err("clipboard-copy-text expects one string".into()); };
@@ -466,9 +466,20 @@ fn invoke_inner<'a>(
             })
         })()),
         "profiles-save" if !context.mock_mode => Some((|| {
-            let WireValue::Array(items) = decode(args)? else { return Err("Expected argument array".into()); };
-            let payload = items.first().cloned().unwrap_or(WireValue::Undefined);
-            encode_json(&super::profile_write::save_profile(context.store, &WireValue::Array(vec![payload]), None)?)
+            super::settings_patch::with_save_queue(|| {
+                let WireValue::Array(items) = decode(args)? else { return Err("Expected argument array".into()); };
+                let payload = items.first().cloned().unwrap_or(WireValue::Undefined);
+                encode_json(&super::profile_write::save_profile(context.store, &WireValue::Array(vec![payload]), None)?)
+            })
+        })()),
+        "profiles-update-settings" if !context.mock_mode => Some((|| {
+            super::settings_patch::with_save_queue(|| {
+                let WireValue::Array(items) = decode(args)? else { return Err("Expected argument array".into()); };
+                let payload = items.first().cloned().unwrap_or(WireValue::Undefined);
+                encode_json(&super::profile_write::update_profile_settings(
+                    context.store, &WireValue::Array(vec![payload]),
+                )?)
+            })
         })()),
         "profiles-delete" if !context.mock_mode => Some((|| {
             super::settings_patch::with_save_queue(|| {
@@ -524,7 +535,7 @@ fn invoke_inner<'a>(
                 encode_json(&state)
             })
         })()),
-        "profiles-rename" => Some((|| {
+        "profiles-rename" => Some(super::settings_patch::with_save_queue(|| {
             let WireValue::Array(items) = decode(args)? else { return Err("profiles-rename expects two arguments".into()); };
             if items.len() != 2 { return Err("profiles-rename expects two arguments".into()); }
             let WireValue::String(id) = &items[0] else { return Err("profiles-rename: id must be a non-empty string".into()); };
@@ -542,7 +553,7 @@ fn invoke_inner<'a>(
             let profiles = native_json(context.store, "load-profiles", json!([]))?;
             let settings = native_json(context.store, "load-settings", json!([]))?;
             encode_json(&json!({"profiles": profiles, "settings": settings}))
-        })()),
+        })),
         "device-get" => Some((|| {
             no_payload(channel, args)?;
             let settings = native_json(context.store, "load-settings", json!([]))?;
@@ -652,6 +663,11 @@ fn invoke_inner<'a>(
                 Ok(device_id) => device_id,
                 Err(error) => return Some(Err(error)),
             };
+            // No IGCL adapter, no OC waiver: answer successfully without
+            // touching the runtime so the read surface is not an error.
+            if super::gpu_devices::denied_igcl_row(device_id).is_some() {
+                return Some(encode_json(&json!({"accepted": false, "required": false})));
+            }
             let path = match super::gpu_devices::locate_dll() {
                 Some(path) => path,
                 None => return waiver_read_failure(context.build_kind, "Intel graphics runtime was not found"),
@@ -679,6 +695,9 @@ fn invoke_inner<'a>(
                 Ok(value) => value,
                 Err(error) => return Some(Err(error)),
             };
+            if super::gpu_devices::denied_igcl_row(device_id).is_some() {
+                return Some(encode_json(&json!({"accepted": false, "required": false})));
+            }
             let path = match super::gpu_devices::locate_dll() { Some(path) => path, None => return waiver_read_failure(context.build_kind, "Intel graphics runtime was not found") };
             let identity = match refusal_cache_identity_for_device_id(&path, device_id) {
                 Ok(identity) => identity,
@@ -919,14 +938,16 @@ fn invoke_inner<'a>(
             // Keep the requested controls unchanged here. The scalar IGCL
             // backend performs its own range clamp at the setter boundary.
             let mut settings = requested_settings.clone();
+            let mut profile_vf_bracket = false;
             let mut stock_vf_profile = profile_apply
                 && settings.get("vfCurveProfileStock") == Some(&Value::Bool(true));
             let profile_has_vf = profile_apply && settings.get("vfCurve").is_some();
             if stock_vf_profile || profile_has_vf {
                 match resolve_profile_vf_settings(&settings, &caps, &path, &expected_identity) {
-                    Ok((resolved, is_stock)) => {
+                    Ok((resolved, is_stock, bracketed)) => {
                         settings = resolved;
                         stock_vf_profile = is_stock;
+                        profile_vf_bracket = bracketed;
                     }
                     Err(reply) => return Some(encode_json(&reply)),
                 }
@@ -939,9 +960,11 @@ fn invoke_inner<'a>(
                 .and_then(|ranges| ranges.get("gpuVoltOffsetV"))
                 .and_then(|range| range.get("units"))
                 .and_then(Value::as_str) == Some("V");
-            let voltage_request = voltage_units_v
-                .then(|| settings.get("gpuVoltOffsetV").and_then(Value::as_f64))
-                .flatten();
+            let voltage_request = if profile_vf_bracket { None } else {
+                voltage_units_v
+                    .then(|| settings.get("gpuVoltOffsetV").and_then(Value::as_f64))
+                    .flatten()
+            };
             let negative_voltage = voltage_request.is_some_and(|value| value < -0.0005);
             let zero_voltage = voltage_request.is_some_and(|value| value.abs() <= 0.0005);
             let positive_voltage = voltage_request.is_some_and(|value| value > 0.0005);
@@ -1169,6 +1192,15 @@ fn invoke_inner<'a>(
                 }
             }
             let mut scalar_settings = settings.clone();
+            if profile_vf_bracket {
+                // The legacy VF bracket owns both offset writes. Keep them out
+                // of the normal scalar pass so the order is zero -> curve ->
+                // restore offsets.
+                if let Some(map) = scalar_settings.as_object_mut() {
+                    map.remove("gpuFreqOffsetMhz");
+                    map.remove("gpuVoltOffsetV");
+                }
+            }
             if lock_nonzero {
                 scalar_settings["gpuFreqOffsetMhz"] = json!(0);
                 scalar_settings["gpuVoltOffsetV"] = json!(0);
@@ -1228,9 +1260,7 @@ fn invoke_inner<'a>(
                             result["stateMayHaveChanged"] = json!(true);
                             result["igclOffsetCleared"] = json!(true);
                             let detail = result["message"].as_str().unwrap_or("Sysman voltage offset was not applied.");
-                            result["message"] = json!(format!(
-                                "{detail} The IGCL voltage offset was cleared first; driver state may have changed. Refresh before another apply."
-                            ));
+                            result["message"] = json!(format!("{detail}{}", igcl_cleared_note(detail)));
                         }
                         applied["perControl"]["gpuVoltOffsetV"] = result;
                     }
@@ -1307,13 +1337,36 @@ fn invoke_inner<'a>(
             if has_vf {
                 let options = super::vf_apply::VfVerifyOptions {
                     driver_authoritative: super::vf_apply::is_battlemage(&caps),
+                    search_admission: settings.get("vfCurveSearchAdmission") == Some(&Value::Bool(true))
+                        || settings.get("vfCurveAutoTuned") == Some(&Value::Bool(true)),
                     ..Default::default()
                 };
-                let mut vf = match igcl.vf_backend(raw_index, units) {
-                    Some(mut backend) => super::vf_apply::apply_vf_curve(&settings, &caps, &mut backend, &options),
-                    None => json!({"ok": false, "perControl": {"vfCurve": {
-                        "ok": false, "errorCode": "unsupported", "message": "VF backend unavailable",
-                    }}}),
+                let backend_unavailable = || json!({"ok": false, "perControl": {"vfCurve": {
+                    "ok": false, "errorCode": "unsupported", "message": "VF backend unavailable",
+                }}});
+                let mut vf = if profile_vf_bracket {
+                    match igcl.vf_backend(raw_index, units) {
+                        Some(mut backend) => {
+                            let mut apply_offsets = |frequency: f64, voltage: f64| {
+                                match igcl.scalar_backend(raw_index) {
+                                    Some(mut scalar) => super::gpu_apply::apply_scalars(
+                                        &json!({"gpuFreqOffsetMhz": frequency, "gpuVoltOffsetV": voltage}),
+                                        &caps, &units, &mut scalar, true,
+                                    ),
+                                    None => json!({"ok": false, "perControl": {}}),
+                                }
+                            };
+                            super::vf_apply::apply_vf_curve_with_offsets(
+                                &settings, &caps, &mut backend, &mut apply_offsets, &options,
+                            )
+                        }
+                        None => backend_unavailable(),
+                    }
+                } else {
+                    match igcl.vf_backend(raw_index, units) {
+                        Some(mut backend) => super::vf_apply::apply_vf_curve(&settings, &caps, &mut backend, &options),
+                        None => backend_unavailable(),
+                    }
                 };
                 if stock_vf_profile && vf["ok"] == Value::Bool(true)
                     && !stock_vf_readback_matches(&settings, &vf) {
@@ -1498,6 +1551,50 @@ fn invoke_inner<'a>(
                 json!([profile_id, object.get("exePath").cloned().unwrap_or(Value::Null), ids]))?;
             encode_json(&json!({"associations": associations}))
         })()),
+        "game-session-list" if !context.mock_mode => Some((|| {
+            no_payload(channel, args)?;
+            encode_json(&native_json(context.store, "game-session-load", json!([]))?)
+        })()),
+        "game-session-latest" if !context.mock_mode => Some((|| {
+            no_payload(channel, args)?;
+            encode_json(&native_json(context.store, "game-session-latest", json!([]))?)
+        })()),
+        // Auto Tuning is native in every host, including the mock harness: the
+        // product has no Electron surface. The entry point is always visible;
+        // the live gate is elevation on a real host (no build-kind or
+        // environment-variable request). Mock mode only reports a preview.
+        "auto-oc-gate" => Some((|| {
+            no_payload(channel, args)?;
+            let mock = context.mock_mode;
+            let dev = cfg!(debug_assertions);
+            let elevated = process_is_elevated();
+            let enabled = super::auto_oc::auto_oc_live_enabled(mock, elevated);
+            let preview = mock;
+            let build = if dev { "dev" } else { "release" };
+            let reason = if mock {
+                "Mock host: Auto Tuning preview only (no GPU writes)."
+            } else if !elevated {
+                "Restart Arc Power as administrator to enable the Auto Tuning live sweep."
+            } else {
+                "Auto Tuning live sweep is enabled."
+            };
+            encode_json(&json!({ "enabled": enabled, "build": build, "elevated": elevated, "reason": reason, "scope": "staged-pl-voltage-core+vf-curve", "preview": preview }))
+        })()),
+        "auto-oc-journal-get" => Some((|| {
+            no_payload(channel, args)?;
+            encode_json(&context.store.auto_oc_journal().get()?)
+        })()),
+        "auto-oc-journal-write" => Some((|| {
+            let WireValue::Array(items) = decode(args)? else { return Err("Expected argument array".into()); };
+            if items.len() != 1 { return Err("auto-oc-journal-write expects one journal record".into()); }
+            let value = items[0].clone().into_json()?;
+            encode_json(&context.store.auto_oc_journal().write(&value)?)
+        })()),
+        "auto-oc-journal-clear" => Some((|| {
+            no_payload(channel, args)?;
+            context.store.auto_oc_journal().clear()?;
+            encode_json(&Value::Null)
+        })()),
         "stability-reports-list" => Some((|| {
             no_payload(channel, args)?;
             encode_json(&native_json(context.store, "stability-list", json!([]))?)
@@ -1508,7 +1605,10 @@ fn invoke_inner<'a>(
         })()),
         "registry-catalog" if !context.mock_mode => Some((|| {
             no_payload_exact(channel, args)?;
-            encode_json(&super::registry_catalog::read_catalog()?)
+            encode_json(&super::registry_catalog::read_catalog(super::registry_catalog::ApplyCapability {
+                available: cfg!(windows),
+                elevated: process_is_elevated(),
+            })?)
         })()),
         // One native dispatcher serializes layout snapshots, mutations, cache
         // publication and the apply reaction. The store side is a single
@@ -1540,6 +1640,12 @@ fn invoke_inner<'a>(
                 Ok(device_id) => device_id,
                 Err(error) => return Some(Err(error)),
             };
+            // IGCL can only own an Intel adapter. A proven non-Intel row gets
+            // its own read-only capability document instead of a driver load
+            // that can only fail (ctlInit on an AMD adapter).
+            if let Some(row) = super::gpu_devices::denied_igcl_row(device_id) {
+                return Some(encode_json(&unsupported_vendor_capabilities(row.as_ref())));
+            }
             let Some(path) = super::gpu_devices::locate_dll() else {
                 return gpu_read_failure(context.build_kind, channel, "Intel graphics runtime was not found");
             };
@@ -1581,6 +1687,9 @@ fn invoke_inner<'a>(
                 Ok(device_id) => device_id,
                 Err(error) => return Some(Err(error)),
             };
+            if let Some(row) = super::gpu_devices::denied_igcl_row(device_id) {
+                return Some(encode_json(&unsupported_vendor_state(row.as_ref())));
+            }
             let Some(path) = super::gpu_devices::locate_dll() else {
                 return gpu_read_failure(context.build_kind, channel, "Intel graphics runtime was not found");
             };
@@ -1736,6 +1845,9 @@ fn invoke_inner<'a>(
                 Err(error) => return Some(Err(error)),
             };
             let null = Value::Null;
+            if super::gpu_devices::denied_igcl_row(device_id).is_some() {
+                return Some(encode_json(&null));
+            }
             let value = match super::gpu_devices::locate_dll().and_then(|path| current_bdf(&path, device_id)) {
                 Some((bus, device, function)) => match super::sysman::SysmanSession::load() {
                     Ok(mut session) => match session.device(super::sysman::Bdf { domain: 0, bus, device, function }) {
@@ -3626,6 +3738,32 @@ fn resolve_device_key(device_id: u64, channel: &str) -> Result<Option<String>, S
         .ok_or_else(|| format!("{channel}: device has no stable identity"))
 }
 
+/// Read-only live curve plus the selected device's VF frequency step for the
+/// activation divergence guard. The step comes from the same
+/// `vfCurveRange.frequencyStepMhz` caps source the apply classifier uses;
+/// the caller falls back to 10 MHz only when it is absent or invalid.
+pub struct VfActivationSnapshot {
+    pub live: Value,
+    pub step_mhz: Option<f64>,
+}
+
+pub fn vf_activation_snapshot_for_key(device_key: &str) -> Option<VfActivationSnapshot> {
+    let devices = super::gpu_devices::list_devices_merged();
+    let row = devices.as_array()?.iter().find(|row| {
+        row.get("deviceKey").and_then(Value::as_str) == Some(device_key)
+    })?;
+    let identity = super::gpu_apply_identity::identity_from_row(row).ok()?;
+    let path = super::gpu_devices::locate_dll()?;
+    let live = super::gpu_capabilities::current_settings_for_identity(&path, &identity)
+        .unwrap_or(Value::Null);
+    let step_mhz = super::gpu_capabilities::capabilities_for_identity(&path, &identity, "stock", true)
+        .ok()
+        .and_then(|caps| caps.get("vfCurveRange").and_then(|range| range.get("frequencyStepMhz"))
+            .and_then(Value::as_f64))
+        .filter(|step| step.is_finite() && *step > 0.0);
+    Some(VfActivationSnapshot { live, step_mhz })
+}
+
 fn valid_oc_mode(value: Option<&str>) -> Option<&str> {
     value.filter(|mode| matches!(*mode, "stock" | "advanced"))
 }
@@ -3810,7 +3948,18 @@ fn native_apply_payload_of_shape(args: &Value, shape: NativeApplyShape) -> Resul
     let has_temperature = entries.iter().any(|(key, _)| key == "tempLimitC");
     if shape == NativeApplyShape::Direct
         && entries.iter().any(|(key, _)| key == "vfCurveBaseline" || key == "vfCurveResetToDefault")
-        && (entries.len() != 2 || !entries.iter().any(|(key, _)| key == "vfCurve")) {
+        && (!entries.iter().any(|(key, _)| key == "vfCurve")
+            || entries.iter().any(|(key, _)| ![
+                "vfCurve", "vfCurveBaseline", "vfCurveResetToDefault", "vfCurveSearchAdmission",
+            ].contains(&key.as_str()))) {
+        return Ok(None);
+    }
+    // O3: the search admission flag is only valid together with the search's
+    // baseline combination (vfCurve + vfCurveBaseline). A bare flag is refused.
+    if shape == NativeApplyShape::Direct
+        && entries.iter().any(|(key, _)| key == "vfCurveSearchAdmission")
+        && (!entries.iter().any(|(key, _)| key == "vfCurve")
+            || !entries.iter().any(|(key, _)| key == "vfCurveBaseline")) {
         return Ok(None);
     }
     let temperature_allowed = shape != NativeApplyShape::Direct;
@@ -3839,6 +3988,13 @@ fn native_apply_payload_of_shape(args: &Value, shape: NativeApplyShape) -> Resul
         } else if key == "vfCurveBaseline" && matches!(shape, NativeApplyShape::Profile | NativeApplyShape::Direct) {
             if !value.is_array() { return Ok(None); }
         } else if key == "vfCurveResetToDefault" && matches!(shape, NativeApplyShape::Profile | NativeApplyShape::Direct) {
+            if value != Value::Bool(true) { return Ok(None); }
+        } else if key == "vfCurveSearchAdmission" && shape == NativeApplyShape::Direct {
+            // Tuner admission: never accepted on a saved profile as a loose flag.
+            if value != Value::Bool(true) { return Ok(None); }
+        } else if key == "vfCurveAutoTuned" && shape == NativeApplyShape::Profile {
+            // Marks a saved curve produced by Auto Tuning so apply/activation
+            // use the same ±50 MHz adoption allowance as the tuner writes.
             if value != Value::Bool(true) { return Ok(None); }
         } else if key == "fanMode" {
             if !value.as_str().is_some_and(|mode| ["auto", "curve", "fixed"].contains(&mode)) { return Ok(None); }
@@ -3916,7 +4072,7 @@ fn resolve_profile_vf_settings(
     caps: &Value,
     path: &std::path::Path,
     identity: &super::gpu_apply_identity::ApplyIdentity,
-) -> Result<(Value, bool), Value> {
+) -> Result<(Value, bool, bool), Value> {
     if !super::vf_apply::is_battlemage(caps) {
         return Err(profile_vf_failure(settings, "unsupported", "This profile requests a Battlemage VF curve, which this GPU does not support.", Value::Null));
     }
@@ -3942,7 +4098,7 @@ fn resolve_profile_vf_settings(
         map.remove("vfCurveProfileStock");
         map.insert("vfCurve".into(), serde_json::to_value(stock.unwrap()).unwrap_or(Value::Null));
         map.insert("vfCurveResetToDefault".into(), Value::Bool(true));
-        return Ok((resolved, true));
+        return Ok((resolved, true, false));
     }
     if map.contains_key("vfCurveBaseline") {
         return Err(profile_vf_failure(settings, "unsupported",
@@ -3957,11 +4113,11 @@ fn resolve_profile_vf_settings(
         .and_then(|points| serde_json::from_value::<Vec<super::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
     if map.contains_key("vfCurveStockReference") {
         if !super::vf_curve::is_valid_native_vf_curve(reference.as_deref(), &range)
-            || !super::vf_curve::same_vf_curve(reference.as_deref(), stock.as_deref(), 0.0, 0.0) {
+            || !super::vf_curve::matches_vf_profile_reference(reference.as_deref(), stock.as_deref()) {
             return Err(profile_vf_failure(settings, "readback-unverified", "The saved STOCK reference no longer matches this device. No curve write was sent.", state));
         }
     }
-    let explicit_stock_curve = super::vf_curve::same_vf_curve(requested.as_deref(), stock.as_deref(), 0.0, 0.0);
+    let explicit_stock_curve = super::vf_curve::matches_vf_profile_reference(requested.as_deref(), stock.as_deref());
     let frequency_offset = map.get("gpuFreqOffsetMhz").and_then(Value::as_f64);
     let voltage_offset = map.get("gpuVoltOffsetV").and_then(Value::as_f64);
     let has_nonzero_core_offset = frequency_offset.is_some_and(|value| value.abs() > 0.0005)
@@ -3978,20 +4134,38 @@ fn resolve_profile_vf_settings(
             map.remove("vfCurve");
             map.remove("vfCurveStockReference");
             map.remove("vfCurveResetToDefault");
-            return Ok((resolved, false));
+            return Ok((resolved, false, false));
         }
-        let message = if explicit_stock_curve {
-            "The stock VF reset cannot be safely combined with nonzero core offsets in one profile. No settings were written."
-        } else {
-            "The profile combines nonzero core offsets with a custom VF curve. No settings were written."
-        };
-        return Err(profile_vf_failure(settings, "dependency-failed", message, state));
+        // Legacy curve + offsets: keep both and let the apply path bracket
+        // them (zero offsets -> curve -> re-apply offsets). This is the
+        // compatibility path only; new VF profiles are curve-only.
     }
+    // The saved reference may differ from fresh STOCK by the documented
+    // common-origin drift. Rebase the requested curve onto the fresh STOCK
+    // before writing; never apply the unrebased absolute coordinates.
+    let requested_curve = requested.as_ref().expect("validated requested curve");
+    let stock_curve = stock.as_deref().expect("validated STOCK curve");
+    let applied_curve = if let Some(reference_curve) = reference.as_ref() {
+        match super::vf_curve::rebase_vf_curve_to_reference(
+            requested_curve, reference_curve, stock_curve, &range,
+        ) {
+            Some(curve) => curve,
+            None => return Err(profile_vf_failure(
+                settings,
+                "readback-unverified",
+                "The saved VF reference could not be rebased onto the current STOCK curve. No settings were written.",
+                state,
+            )),
+        }
+    } else {
+        requested_curve.clone()
+    };
+    map.insert("vfCurve".into(), serde_json::to_value(applied_curve).unwrap_or(Value::Null));
     // Profile reset intent is one-shot UI metadata. The curve itself has
     // already been validated and the native VF writer handles its reset path.
     map.remove("vfCurveStockReference");
     map.remove("vfCurveResetToDefault");
-    Ok((resolved, explicit_stock_curve))
+    Ok((resolved, explicit_stock_curve, has_nonzero_core_offset))
 }
 
 fn profile_vf_failure(settings: &Value, code: &str, message: &str, state: Value) -> Value {
@@ -4230,6 +4404,56 @@ fn gpu_read_failure(build_kind: BuildKind, channel: &str, error: &str) -> Option
     else { Some(Err(format!("{channel}: unable to read GPU: {error}"))) }
 }
 
+/// Capabilities for an adapter IGCL cannot own (a non-Intel vendor).
+///
+/// This is a SUCCESSFUL reply, not an error: a device switch must be able to
+/// land on an AMD/NVIDIA adapter, and the Tuning/Graphics surfaces already
+/// degrade through the existing `overclockingSupported === false` gate. The
+/// IGCL runtime is never located, loaded or queried for this document.
+fn unsupported_vendor_capabilities(row: Option<&Value>) -> Value {
+    let oem = match row.and_then(|row| row["gpuVendor"].as_str()) {
+        Some("amd") => "AMD",
+        Some("nvidia") => "NVIDIA",
+        _ => "Unknown",
+    };
+    json!({
+        "oemName": oem,
+        "deviceName": row.and_then(|row| row.get("name").cloned()).unwrap_or(Value::Null),
+        "deviceKey": row.and_then(|row| row.get("deviceKey").cloned()).unwrap_or(Value::Null),
+        "deviceKeys": row.and_then(|row| row.get("deviceKeys").cloned()).unwrap_or(Value::Null),
+        "memType": row.and_then(|row| row.get("memType").cloned()).unwrap_or(Value::Null),
+        "pciDeviceId": row.and_then(|row| row.get("pciDeviceId").cloned()).unwrap_or(Value::Null),
+        "waiverAccepted": false,
+        "overclockingSupported": false,
+        "unsupportedVendor": true,
+        "ocMode": "stock",
+        "controls": {},
+        "ranges": {},
+        "fan": {"canControl": false, "modes": [], "maxRpm": 0, "maxCurvePoints": 0},
+    })
+}
+
+/// The matching minimal read-back state. Every control is an honest null -
+/// the vendor exposes no IGCL control surface for this adapter.
+fn unsupported_vendor_state(row: Option<&Value>) -> Value {
+    json!({
+        "deviceKey": row.and_then(|row| row.get("deviceKey").cloned()).unwrap_or(Value::Null),
+        "powerLimitW": Value::Null,
+        "gpuVoltOffsetV": Value::Null,
+        "gpuFreqOffsetMhz": Value::Null,
+        "tempLimitC": Value::Null,
+        "vramFreqOffsetGts": Value::Null,
+        "vramVoltOffsetV": Value::Null,
+        "gpuLock": Value::Null,
+        "vfCurve": Value::Null,
+        "vfCurveDefault": Value::Null,
+        "vfCurveUnits": Value::Null,
+        "fanMode": Value::Null,
+        "fanCurve": Value::Null,
+        "fixedFanPct": Value::Null,
+    })
+}
+
 fn native_only_capabilities_fallback_allowed(build_kind: BuildKind, error: &str) -> bool {
     !matches!(build_kind, BuildKind::Dev) && native_capability_error_deferable(error)
 }
@@ -4380,6 +4604,9 @@ fn current_bdf(dll_path: &std::path::Path, device_id: u64) -> Option<(u32, u32, 
 /// `power-limits:read` channel. Read-only callers such as Stability use this
 /// shared path so their threshold source matches Tuning's PL1 readout.
 pub fn read_power_limits_for_device(device_id: u64) -> Value {
+    // A non-Intel adapter has no Sysman/IGCL power limits; do not initialise
+    // either runtime just to answer with null.
+    if super::gpu_devices::denied_igcl_row(device_id).is_some() { return Value::Null; }
     let Some(path) = super::gpu_devices::locate_dll() else { return Value::Null; };
     let Some((bus, device, function)) = current_bdf(&path, device_id) else { return Value::Null; };
     let Ok(mut session) = super::sysman::SysmanSession::load() else { return Value::Null; };
@@ -4411,6 +4638,18 @@ fn sysman_voltage_apply(
             "ok": false, "errorCode": "unsupported",
             "message": "the requested GPU has no unique Sysman frequency-domain match",
         }),
+    }
+}
+
+/// Suffix appended to a failed Sysman voltage apply after the IGCL offset was
+/// already cleared and verified. A detail that already carries the
+/// "driver state may have changed" warning keeps a single copy (the same
+/// once-only idiom as the IGCL-clear note in src/main/apply-routing.js).
+fn igcl_cleared_note(detail: &str) -> &'static str {
+    if detail.to_ascii_lowercase().contains("state may have changed") {
+        " The IGCL voltage offset was cleared first."
+    } else {
+        " The IGCL voltage offset was cleared first; driver state may have changed. Refresh before another apply."
     }
 }
 
@@ -4538,7 +4777,7 @@ pub(super) fn overlay_defaults(settings: &Value) -> Value {
     json!({
         "position": get("overlayPosition", json!("top-left")),
         "scale": get("overlayScale", json!(1)),
-        "theme": get("overlayTheme", json!("arc")),
+        "theme": json!("classic"),
         "stats": get("overlayStats", json!([])),
         "deviceKeys": get("overlayDeviceKeys", Value::Null),
         "background": {
@@ -4682,6 +4921,45 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let result = invoke(channel, &encode_json(&json!([payload])).unwrap(), context(store)).unwrap().unwrap();
         decode(&result).unwrap().into_json().unwrap()
     }
+    #[test]
+    fn igcl_cleared_note_adds_the_warning_once() {
+        let detail = "zesFrequencyOcSetVoltageTarget failed: ERROR_INVALID_ARGUMENT (0x78000003)";
+        let note = igcl_cleared_note(detail);
+        assert_eq!(note, " The IGCL voltage offset was cleared first; driver state may have changed. Refresh before another apply.");
+        let combined = format!("{detail}{note}");
+        assert_eq!(combined.to_ascii_lowercase().matches("state may have changed").count(), 1);
+        // A message-less failure falls back to the generic detail and still
+        // gains exactly one warning.
+        let fallback = format!("{}{}", "Sysman voltage offset was not applied.", igcl_cleared_note("Sysman voltage offset was not applied."));
+        assert_eq!(fallback.to_ascii_lowercase().matches("state may have changed").count(), 1);
+    }
+
+    #[test]
+    fn igcl_cleared_note_keeps_an_existing_warning() {
+        let detail = "zesFrequencyOcSetMode failed: ERROR_INVALID_ARGUMENT (0x78000003) Driver state may have changed; refresh before another apply.";
+        assert_eq!(igcl_cleared_note(detail), " The IGCL voltage offset was cleared first.");
+        let combined = format!("{detail}{}", igcl_cleared_note(detail));
+        assert_eq!(combined.to_ascii_lowercase().matches("state may have changed").count(), 1);
+        assert!(combined.ends_with(" The IGCL voltage offset was cleared first."));
+    }
+
+    #[test]
+    fn the_auto_oc_gate_follows_mock_and_elevation_only() {
+        let (_root, store) = fixture();
+        let live = decode(&invoke("auto-oc-gate", &encode_json(&json!([])).unwrap(), context(&store))
+            .unwrap().unwrap()).unwrap().into_json().unwrap();
+        assert_eq!(live["preview"], json!(false));
+        assert_eq!(live["enabled"], json!(live["elevated"].as_bool().unwrap()),
+            "a real host is live exactly when elevated, with no build-kind or env-var request");
+
+        let mock = decode(&invoke("auto-oc-gate", &encode_json(&json!([])).unwrap(),
+            ServiceContext { mock_mode: true, ..context(&store) }).unwrap().unwrap())
+            .unwrap().into_json().unwrap();
+        assert_eq!(mock["preview"], json!(true));
+        assert_eq!(mock["enabled"], json!(false));
+        assert!(mock["reason"].as_str().unwrap().contains("Mock host"));
+    }
+
     #[test]
     fn negative_voltage_keeps_the_requested_frequency_offset() {
         let mut derived = Some(json!({"gpuFreqOffsetMhz": 172.0, "gpuVoltOffsetV": -0.075}));
@@ -5051,6 +5329,26 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn game_session_channels_are_native_and_delegate_in_mock_mode() {
+        let (root, store) = fixture();
+        let session = json!({
+            "id": "a", "catalogPath": "c:\\games\\game.exe",
+            "endMs": 1_700_000_000_000_u64, "durationMs": 1000,
+            "fpsSampleCount": 0, "sampledMeanFps": null,
+        });
+        native_json(&store, "game-session-append", json!([session])).unwrap();
+        let list = decode(&invoke("game-session-list", &json!({"t":"array","v":[]}), context(&store)).unwrap().unwrap()).unwrap().into_json().unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["id"], "a");
+        let latest = decode(&invoke("game-session-latest", &json!({"t":"array","v":[]}), context(&store)).unwrap().unwrap()).unwrap().into_json().unwrap();
+        assert_eq!(latest["c:\\games\\game.exe"]["id"], "a");
+        let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
+        for channel in ["game-session-list", "game-session-latest"] {
+            assert!(invoke(channel, &json!({"t":"array","v":[]}), mock).is_none(), "{channel} delegates in mock mode");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn overlay_layout_channels_are_native_and_delegate_only_for_mock_or_unsafe_payloads() {
         use super::super::overlay_layout_channels::CHANNELS;
         let (root, store) = fixture();
@@ -5192,10 +5490,13 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let save_args = encode_json(&json!([{
             "id": "p1", "name": "  Native  ", "ocOnBoot": true,
             "createdAt": "2026-01-01T00:00:00.000Z",
+            "deviceKey": "gpu-a", "deviceName": "B580",
+            "extension": {"keep": true},
             "settings": {"powerLimitW": 210},
         }]))
         .unwrap();
         let delete_args = encode_json(&json!(["p1"])).unwrap();
+        let update_mock_args = encode_json(&json!([{}])).unwrap();
         let import_args = encode_json(&json!([{
             "format": "arc-power-profile-transfer", "schemaVersion": 1, "profiles": [],
         }]))
@@ -5203,6 +5504,7 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         for (channel, args) in [
             ("profiles-export", &export_args),
             ("profiles-save", &save_args),
+            ("profiles-update-settings", &update_mock_args),
             ("profiles-delete", &delete_args),
             ("profiles-import", &import_args),
         ] {
@@ -5214,16 +5516,269 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let saved = decode(&saved).unwrap().into_json().unwrap();
         assert_eq!(saved["profiles"][0]["name"], "Native");
         assert_eq!(saved["profiles"][0]["settings"]["powerLimitW"], 210);
+        native_json(&store, "save-profile", json!([{
+            "id":"p1","name":"Native","createdAt":"2026-01-01T00:00:00.000Z",
+            "schemaVersion":7,"deviceKey":"gpu-a","deviceName":"B580","ocOnBoot":true,
+            "extension":{"keep":true},"settings":{"powerLimitW":210},
+        }])).unwrap();
+        let expected = native_json(&store, "load-profiles", json!([])).unwrap()
+            .as_array().unwrap()[0].clone();
+        let update = |device_key: &str, snapshot: &Value, settings: Value| {
+            invoke("profiles-update-settings", &encode_json(&json!([{
+                "id":"p1","deviceKey":device_key,"expectedProfile":snapshot,"settings":settings,
+            }])).unwrap(), context(&store))
+                .unwrap().unwrap()
+        };
+        let updated = decode(&update("gpu-a", &expected, json!({"powerLimitW":220})))
+            .unwrap().into_json().unwrap();
+        assert_eq!(updated["status"], "updated");
+        assert_eq!(updated["profiles"][0]["extension"], json!({"keep":true}));
+        assert_eq!(updated["profiles"][0]["settings"]["powerLimitW"], 220);
+        let stale = decode(&update("gpu-a", &expected, json!({"powerLimitW":230})))
+            .unwrap().into_json().unwrap();
+        assert_eq!(stale, json!({"status":"conflict","reason":"stale"}));
+        let wrong_owner = decode(&update("gpu-b", &expected, json!({"powerLimitW":230})))
+            .unwrap().into_json().unwrap();
+        assert_eq!(wrong_owner, json!({"status":"conflict","reason":"owner-mismatch"}));
         let deleted = invoke("profiles-delete", &delete_args, context(&store))
             .unwrap()
             .unwrap();
         let deleted = decode(&deleted).unwrap().into_json().unwrap();
         assert_eq!(deleted["profiles"], json!([]));
+        let after_delete = decode(&update("gpu-a", &expected, json!({"powerLimitW":230})))
+            .unwrap().into_json().unwrap();
+        assert_eq!(after_delete, json!({"status":"conflict","reason":"not-found"}));
+        assert!(native_json(&store, "load-profiles", json!([])).unwrap().as_array().unwrap().is_empty());
         assert!(invoke("profiles-delete", &json!({"t":"array","v":[]}), context(&store))
             .unwrap()
             .is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn profile_settings_update_waits_for_import_mutation_gate_and_rechecks_snapshot() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _scenario = super::super::settings_patch::PROFILE_QUEUE_INTERLEAVING_TEST_LOCK.lock().unwrap();
+        let (root, store) = fixture();
+        native_json(&store, "save-profile", json!([{
+            "id": "p1", "name": "Native",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "deviceKey": "gpu-a", "deviceName": "B580",
+            "settings": {"powerLimitW": 210},
+        }])).unwrap();
+        let expected = native_json(&store, "load-profiles", json!([])).unwrap()
+            .as_array().unwrap()[0].clone();
+        let update_args = encode_json(&json!([{
+            "id": "p1", "deviceKey": "gpu-a", "expectedProfile": expected,
+            "settings": {"powerLimitW": 220},
+        }])).unwrap();
+
+        std::thread::scope(|scope| {
+            let (import_snapshot_tx, import_snapshot_rx) = mpsc::channel();
+            let (release_import_tx, release_import_rx) = mpsc::channel();
+            let import_store = &store;
+            scope.spawn(move || {
+                super::super::settings_patch::with_save_queue(|| {
+                    // This is the import transaction's pre-image. It must
+                    // remain protected until its replacement is committed.
+                    let mut imported = native_json(import_store, "load-profiles", json!([]))?;
+                    imported[0]["settings"]["powerLimitW"] = json!(230);
+                    import_snapshot_tx.send(()).unwrap();
+                    release_import_rx.recv().unwrap();
+                    native_json(import_store, "save-profiles", json!([imported]))?;
+                    Ok(())
+                }).unwrap();
+            });
+            import_snapshot_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+            let (update_started_tx, update_started_rx) = mpsc::channel();
+            let (update_done_tx, update_done_rx) = mpsc::channel();
+            let update_store = &store;
+            scope.spawn(move || {
+                update_started_tx.send(()).unwrap();
+                let reply = invoke("profiles-update-settings", &update_args, context(update_store))
+                    .unwrap().unwrap();
+                update_done_tx.send(decode(&reply).unwrap().into_json().unwrap()).unwrap();
+            });
+            update_started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+            // If the editor update does not take the same operation-level
+            // queue, it can succeed against this pre-import snapshot.
+            let early_update = match update_done_rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(update) => Some(update),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(error) => panic!("update worker disconnected: {error}"),
+            };
+            release_import_tx.send(()).unwrap();
+            let update = early_update.unwrap_or_else(|| {
+                update_done_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+            });
+            assert_eq!(
+                update["status"], "conflict",
+                "an editor opened before the import must not report a successful stale write"
+            );
+            assert_eq!(update["reason"], "stale");
+        });
+
+        let profiles = native_json(&store, "load-profiles", json!([])).unwrap();
+        assert_eq!(profiles[0]["settings"]["powerLimitW"], 230);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn profile_save_waits_for_import_preimage_commit_and_preserves_new_row() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _scenario = super::super::settings_patch::PROFILE_QUEUE_INTERLEAVING_TEST_LOCK.lock().unwrap();
+        let (root, store) = fixture();
+        let save_args = encode_json(&json!([{
+            "id": "concurrent-save",
+            "name": "Saved after import",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "deviceKey": "gpu-b",
+            "ocOnBoot": false,
+            "settings": {"powerLimitW": 210},
+        }])).unwrap();
+
+        std::thread::scope(|scope| {
+            let (import_snapshot_tx, import_snapshot_rx) = mpsc::channel();
+            let (release_import_tx, release_import_rx) = mpsc::channel();
+            let import_store = &store;
+            scope.spawn(move || {
+                super::super::settings_patch::with_save_queue(|| {
+                    // Model the import's full-document replacement from the
+                    // pre-image it read while owning the shared operation gate.
+                    let mut imported = native_json(import_store, "load-profiles", json!([]))?;
+                    imported.as_array_mut().unwrap().push(json!({
+                        "id": "imported-profile",
+                        "name": "Imported",
+                        "createdAt": "2026-01-01T00:00:00.000Z",
+                        "deviceKey": "gpu-a",
+                        "settings": {"powerLimitW": 180},
+                    }));
+                    import_snapshot_tx.send(()).unwrap();
+                    release_import_rx.recv().unwrap();
+                    native_json(import_store, "save-profiles", json!([imported]))?;
+                    Ok(())
+                }).unwrap();
+            });
+            import_snapshot_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+            let (save_started_tx, save_started_rx) = mpsc::channel();
+            let (save_done_tx, save_done_rx) = mpsc::channel();
+            let save_store = &store;
+            scope.spawn(move || {
+                save_started_tx.send(()).unwrap();
+                let reply = invoke("profiles-save", &save_args, context(save_store))
+                    .unwrap().unwrap();
+                save_done_tx.send(decode(&reply).unwrap().into_json().unwrap()).unwrap();
+            });
+            save_started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+            let early_save = match save_done_rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(result) => Some(result),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(error) => panic!("save worker disconnected: {error}"),
+            };
+            release_import_tx.send(()).unwrap();
+            let save_result = early_save.clone().unwrap_or_else(|| {
+                save_done_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+            });
+
+            assert!(
+                early_save.is_none(),
+                "profiles-save must wait until the import commits its pre-image"
+            );
+            assert!(save_result["profiles"].as_array().unwrap()
+                .iter().any(|profile| profile["id"] == "concurrent-save"));
+        });
+
+        let profiles = native_json(&store, "load-profiles", json!([])).unwrap();
+        assert!(profiles.as_array().unwrap()
+            .iter().any(|profile| profile["id"] == "concurrent-save"));
+        assert!(profiles.as_array().unwrap()
+            .iter().any(|profile| profile["id"] == "imported-profile"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn profile_rename_waits_for_import_preimage_commit_and_preserves_both_changes() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _scenario = super::super::settings_patch::PROFILE_QUEUE_INTERLEAVING_TEST_LOCK.lock().unwrap();
+        let (root, store) = fixture();
+        native_json(&store, "save-profile", json!([{
+            "id": "p1",
+            "name": "Before",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "deviceKey": "gpu-a",
+            "settings": {"powerLimitW": 210},
+        }])).unwrap();
+        let rename_args = encode_json(&json!(["p1", "Renamed"])).unwrap();
+
+        std::thread::scope(|scope| {
+            let (import_snapshot_tx, import_snapshot_rx) = mpsc::channel();
+            let (release_import_tx, release_import_rx) = mpsc::channel();
+            let import_store = &store;
+            scope.spawn(move || {
+                super::super::settings_patch::with_save_queue(|| {
+                    let mut imported = native_json(import_store, "load-profiles", json!([]))?;
+                    imported[0]["settings"]["powerLimitW"] = json!(230);
+                    imported.as_array_mut().unwrap().push(json!({
+                        "id": "imported-profile",
+                        "name": "Imported",
+                        "createdAt": "2026-01-01T00:00:00.000Z",
+                        "deviceKey": "gpu-b",
+                        "settings": {"powerLimitW": 180},
+                    }));
+                    import_snapshot_tx.send(()).unwrap();
+                    release_import_rx.recv().unwrap();
+                    native_json(import_store, "save-profiles", json!([imported]))?;
+                    Ok(())
+                }).unwrap();
+            });
+            import_snapshot_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+            let (rename_started_tx, rename_started_rx) = mpsc::channel();
+            let (rename_done_tx, rename_done_rx) = mpsc::channel();
+            let rename_store = &store;
+            scope.spawn(move || {
+                rename_started_tx.send(()).unwrap();
+                let result = invoke("profiles-rename", &rename_args, context(rename_store))
+                    .unwrap().map(|reply| decode(&reply).unwrap().into_json().unwrap());
+                rename_done_tx.send(result).unwrap();
+            });
+            rename_started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+            let early_rename = match rename_done_rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(result) => Some(result),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(error) => panic!("rename worker disconnected: {error}"),
+            };
+            release_import_tx.send(()).unwrap();
+            let rename_result = early_rename.clone().unwrap_or_else(|| {
+                rename_done_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+            });
+
+            assert!(
+                early_rename.is_none(),
+                "profiles-rename must wait until the import commits its pre-image"
+            );
+            assert!(rename_result.is_ok());
+        });
+
+        let profiles = native_json(&store, "load-profiles", json!([])).unwrap();
+        assert_eq!(profiles[0]["name"], "Renamed");
+        assert_eq!(profiles[0]["settings"]["powerLimitW"], 230);
+        assert!(profiles.as_array().unwrap().iter()
+            .any(|profile| profile["id"] == "imported-profile"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn profile_delete_cleans_native_game_associations() {
         let (root, store) = fixture();
@@ -5423,6 +5978,39 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
             }
         }
     }
+    #[test]
+    fn a_non_intel_adapter_gets_a_successful_read_only_caps_and_state_document() {
+        let row = json!({
+            "name": "AMD Radeon RX 9070 XT",
+            "deviceKey": "pnp:PCI\\VEN_1002&DEV_7550&SUBSYS_88111EAE",
+            "deviceKeys": ["pnp:PCI\\VEN_1002&DEV_7550&SUBSYS_88111EAE"],
+            "pciDeviceId": "0x00007550",
+            "gpuVendor": "amd",
+            "memType": Value::Null,
+        });
+        let caps = unsupported_vendor_capabilities(Some(&row));
+        assert_eq!(caps["deviceKey"], row["deviceKey"], "the boot target check needs the row key");
+        assert_eq!(caps["deviceName"], "AMD Radeon RX 9070 XT");
+        assert_eq!(caps["oemName"], "AMD");
+        assert_eq!(caps["overclockingSupported"], false);
+        assert_eq!(caps["waiverAccepted"], false);
+        assert_eq!(caps["unsupportedVendor"], true);
+        assert_eq!(caps["ocMode"], "stock");
+        assert_eq!(caps["controls"], json!({}));
+        assert_eq!(caps["fan"]["canControl"], false);
+
+        let state = unsupported_vendor_state(Some(&row));
+        assert_eq!(state["deviceKey"], row["deviceKey"]);
+        for key in ["powerLimitW", "gpuVoltOffsetV", "tempLimitC", "fanMode", "vfCurve"] {
+            assert_eq!(state[key], Value::Null, "{key} must stay an honest null");
+        }
+
+        // A missing row still answers instead of surfacing a driver error.
+        let fallback = unsupported_vendor_capabilities(None);
+        assert_eq!(fallback["unsupportedVendor"], true);
+        assert_eq!(fallback["deviceKey"], Value::Null);
+    }
+
     #[test]
     fn monitor_log_rejects_malformed_payloads() {
         let (root, store) = fixture();

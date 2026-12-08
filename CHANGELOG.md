@@ -1,9 +1,355 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Stability Lab driver-fault lanes (code-complete, hardware-unverified).**
+  One event-log query now returns WHEA records attributed to this run's GPU
+  (`VEN_&DEV_` from `PrimaryDeviceName` — unrelated root-port records no longer
+  abort a GPU run) plus Display driver-fault events (4101/4097/4113/4115/4109)
+  newer than a run-start `EventRecordID` baseline; 4106/4107 are recovery
+  notices and never fault a run. A new read-only Sysman lane polls
+  `zesDeviceGetState` / `zesMemoryGetState` at 1 s; reset bit 0/1 or
+  `repaired` aborts with `sysman-reset-required` (BDF named), a Display fault
+  with `driver-fault`. A lane that cannot read reports `available:false`;
+  an interface the driver does not implement is classified
+  `status:"unsupported"`, recorded in the report and degrades only that lane,
+  so a clean workload/WHEA/artifact run can still pass. A lane that should be
+  readable but returns nothing still leaves the window unverified. **No live
+  GPU verification of these lanes has been performed**: the Level Zero
+  structure-type constants and the Display event ids are code-complete but
+  hardware-unverified, and the read-only Sysman probe is deferred with all
+  live-GPU work.
+- **Report diagnostics.** `finishCleanupMs`, `deviceLostDuringApply`,
+  `exitReason`, `driverFaultCount`, `driverFaults[]` and `sysman{}` now
+  survive the report whitelist.
+- **Probe coverage.** Passing rows report `(N checks, X/s)`; the session that
+  hosts the VRAM steps probes on **every submission** (interval 1, standalone
+  windows keep 8), and a window-end probe checks the last-drawn band before the
+  report. The persisted report carries `probeCoverage` (`checks`,
+  `checksPerSec`, `windowSec`). The probe is a rotating 64-row band of its own
+  stress target; a full 3072-row readback was rejected because it would
+  perturb the memory-bound load. Copy states that visually observed corruption
+  and video/decode surfaces are outside its coverage.
+- **WebView2 process faults are run evidence.** While a Stability run is
+  active, a `gpu-process-exited` or `render-process-unresponsive` event is
+  recorded as `renderFaults: [{ kind, at, runId }]`, the run is aborted as
+  `driver-fault` even with clean workload counters, and the Auto-OC runner
+  fails that row (or the previous row when the timestamp predates the window),
+  steps the axis back and retests for 60 s. With no run active it stays a host
+  notice.
+- **TDR delay tweak.** **Tweaks > Long computation stability (TDR delay)**
+  raises `TdrDelay` / `TdrDdiDelay` to 60 s for long compute runs and carries a
+  **Restart required** chip. The native helper snapshots each value (app-owned
+  `HKLM\SOFTWARE\ArcPower\Tweaks\tdr-delay`) before writing, so Revert
+  restores a user's exact custom value or removes a value that did not exist;
+  the card reports the live default / applied / custom values. Standalone
+  Electron (dev) refuses the action instead of writing without a snapshot.
+
+### Changed
+
+- **The app's own overlay is named Arc Power Overlay.** The hook-free renderer
+  and its persisted provider id (`arcpower`) now use the product's own name
+  everywhere. A settings file that still stores the former `capframex` id is
+  read as the same overlay and rewritten to `arcpower`, so an existing HUD
+  stays selected across the update.
+- **Auto Tuning ships enabled.** The Tuning Controls entry and the live staged
+  sweep are no longer preview- or debug-gated: a packaged release run as
+  administrator is live-enabled by default. The `ARC_POWER_AUTO_OC_PREVIEW` and
+  `ARC_POWER_AUTO_OC_LIVE` flags, their `option_env!` build wiring and the
+  `AUTO_OC_LIVE_SWEEP_ENABLED = false` marker were removed. Every
+  non-build-kind rail is unchanged: preflight refusals (B-series, AC power, fan
+  Auto, stock core, idle Stability Lab, no active profile, no other sweep), the
+  journal written before each apply (and the boot apply blocked while pending),
+  read-back verification with fail-closed restore, the bounded step/soak
+  budget, and abort on thermal/TDR/WHEA/artifact evidence.
+- **Auto Tuning reconciliation.** One-step-back + 60 s retest is now
+  Auto-Tuning-wide (core ramp, VF points, UV candidates and VRAM); the VF OC
+  cap is **3350 MHz** with the +30 mV lift expressed **per point in the curve**;
+  **no point is ever skipped** — plateau rungs lift together toward 3350 and are
+  measured; a lift that cannot be represented runs clamped and says so.
+  **`workload-hung` is soft** — one-step revert, 60 s retest, then continue —
+  while **TDR/device-removed/driver-fault stay fatal**. UV holds the **stock
+  clock**, applies a whole-curve voltage reduction as a **−20 → −100 mV ladder**
+  and then runs VRAM OC; core PL and voltage each get their **own short window**;
+  both OC paths take the **driver-accepted PL maximum** first. Restore verifies
+  the **curve, offsets, PL, VRAM and OC mode**, naming any field that fails.
+  Profile apply now **resets to stock and verifies** before writing the profile
+  (Profiles page, tray and boot). Profile names stay **`Auto OC`**,
+  **`Auto OC VFCurve`** and **`Auto UV VFCurve`**.
+- **Global Apply is back on Tuning.** The bar sits on the right, directly
+  above the **Arc Hibernation Fix** card, with one primary **Apply** that sends
+  only the dirty scalar controls (plus the active VF curve) in one
+  `applySettings` transaction. It is hidden when clean and in Lock mode, shows
+  `N pending changes`, keeps fan / GPU Lock / Auto Tuning out of its payload,
+  and emits one honest aggregate toast for multi-control batches
+  (`3 of 5 applied` on a partial). Per-card Apply remains the precise path.
+- **Auto Tuning dial and card rework.** The modal now uses a header band with
+  the mode chip and one-line spec, a 200x200 dial with bezel/tip/window rings,
+  four telemetry tiles, a footer tally/elapsed/estimate tray, a single rAF
+  spring, and a collapsed preflight summary with the full check list behind a
+  disclosure.
+- **Type-scale revert.** The +1 px typography pass was reverted in full:
+  body text is 15px, the rem reference is 14px, every px role/`font:` size
+  token/clamp bound is back to the 2026-12-02 frozen mapping, and the Auto
+  Tuning modal, overlay HUD, RTSS base and adapter error screen are back to
+  their pre-pass sizes. Typography-only container enlargements were reverted;
+  the Apply bar stays relocated above Arc Hibernation Fix and the smaller VRAM
+  driver text no longer needs the widened column.
+- **Auto Tuning consumer overhaul.** Target Mode is **Overclock | Undervolt**
+  only (the experimental Search mode, plan, runner and tests are removed).
+  Undervolt walks `k*`, `k*−1`, … (max 4/rung floor); every passing candidate
+  replaces the previous one, so the **deepest passing candidate wins** (not the
+  shallowest), a deeper failure stops the walk and keeps the deepest passing
+  candidate, and an all-pass walk is labelled **deepest tested**. The winner
+  runs one 60 s validation and one confirmation and is saved/activated as
+  **Auto UV VFCurve**.
+  Core ramp is **+200 MHz** in 25 MHz steps. Every mode has **Restore Default
+  Settings** (works while preflight is failing). Result copy is the exact
+  `Tuning Finished: Following Settings found as Stable: …` line plus one
+  ceiling line. Profile names are **Auto OC**, **Auto OC VFCurve** and
+  **Auto UV VFCurve**, reusing the existing row on a re-run.
+- **One combined validation.** The Auto Tuning VRAM path ends in a single 60 s
+  validation of the full tuple, with **14 plan rows** and a **245 s (4:05)**
+  estimate; per-candidate VRAM confirmations are removed from the model, dial
+  and UI.
+- **Stability hardening.** The run adds a workload-band integrity probe and
+  gates on WHEA, telemetry freshness and VRAM evidence, plus a hung-device
+  watchdog for a stalled window.
+- **Stability soak saturation.** The workload keeps several submissions in
+  flight (a ring of three event queries instead of one fence) and adds a
+  streaming sweep phase that reads the whole resident set, so a live 60 s
+  stock soak on the owner's B580 reaches ~96% mean utilisation instead of the
+  42% recorded before the change, and the resident set grows from ~2.4 GB to
+  ~11.6 GB of the card's 12 GB. The report exposes
+  `workloadFramesInFlight`, `workloadSweepPasses` and two bandwidth figures:
+  `workloadBandwidthBytesPerSec` counts **issued** traffic (L2 hits and
+  re-reads included, so it can exceed the ~456 GB/s peak and is labelled
+  `"issued"`), while `workloadUniqueBytesPerSec` counts each distinct target
+  once per submission and is the figure comparable to DRAM.
+- **Stability power threshold is derived in watts.** The gate compared the
+  measured wattage with the literal percentage, which counted 113 breaches on
+  a healthy 147 W run. It now compares against 114% of the reported board
+  power (247.4 W on the B580's 217 W limit); when no watt base exists the gate
+  is skipped and the report says so.
+- **The standard NSIS setup owns install and removal.** `build/setup.nsi`
+  installs per machine into `%ProgramFiles%\Arc Power` with an HKLM
+  registration, its own `uninstall.exe`, a Start Menu shortcut and an opt-in
+  Desktop shortcut, and preserves user data unless the explicit cleanup is
+  chosen. This replaces the bespoke Rust `--install`/`--uninstall` executor
+  and the WebView setup window; the installed updater runs the same setup
+  silently with `/S` and `/D=<install dir>` last.
+- **The last native selects use the shared dropdown.** Driver Library's rollback
+  version, both Stability Lab selectors and the Recording GIF preset now use the
+  same animated, keyboard-navigable menu as Overlay/Settings (`Space`/`Enter`
+  to open, arrows to move, `Enter` to commit, `Esc` to cancel, typeahead on
+  long catalogues). The controls are 28 px with 13 px text, and the Stability
+  Lab row wraps its actions below 1100 px so Cancel is no longer clipped at
+  1000/900 px.
+
+### Known limits
+
+- **VF profiles are curve-only with a ±50 MHz adoption allowance.** The scalar
+  `gpuVoltOffsetV` is no longer written in VF Overclock/Undervolt; +30 mV is a
+  monotone curve lift derived from the STOCK mapping. Every Auto Tuning curve
+  write adopts the driver's own re-solve when count/order/range are valid and
+  the resolved top stays within ±50 MHz, recording the deltas. Auto Tuning
+  profiles carry `vfCurveAutoTuned: true`, so apply and activation use the same
+  allowance and report `adopted-upward` with the drift; manual profiles keep
+  the strict upward rule and a >50 MHz drift still refuses. Old curve+offset
+  profiles load through the native bracket (zero offsets → curve → re-apply
+  offsets). The mock host reports profile activation as unsupported, so the
+  mock probe proves the apply path and toast but not activation.
+- **Partial Apply is unit-tested only.** The mock host has no per-control
+  refusal fixture, so the `N of M applied` aggregate and draft-retention path
+  are covered by the pure outcome tests; the per-control failure path is the
+  existing apply machinery.
+- **Two ASR tests fail pre-existing.** `asr-game-overrides.test.js` has two
+  known failures unrelated to this release; the rest of the suite is green.
+- **Live GPU runs remain deferred by the user.** The driver-fault/WHEA lanes
+  are code-complete but hardware-unverified, and no live Auto Tuning sweep was
+  run for this package. The 42% -> ~96% soak figures above are one live 60 s
+  stock run on the owner's B580, not a step-by-step stability sweep.
+
+### Added
+
+- **Auto Tuning overhaul (consumer).** Three modes: Core offset (**Auto OC**),
+  VF Overclock (**Auto OC VFCurve**) and VF Undervolt (**Auto UV VFCurve**).
+  VF profiles are curve-only plus PL/VRAM/fan, express the +30 mV intent as a
+  frequency lift, and report measured or derived voltage deltas. Undervolt
+  walks four bounded candidates, keeps the **deepest passing** candidate and
+  saves/activates its validated tuple. The exact result line is
+  `Tuning Finished: Following Settings found as Stable: …` with one ceiling
+  line. Toasts are 1 px smaller; all other typography stays at the reverted
+  scale.
+- **Auto Tuning in Tuning.** An **Auto Tuning** button opens
+  a compact floating dialog with the preflight chips, the staged plan, live
+  soak progress and the saved **Auto Tuning** profile. Stages: power limit to
+  the device maximum, voltage +30 mV when the range allows positive offsets
+  (a negative-only range keeps a bounded -10 mV sweep), and core offset in
+  25 MHz steps to **+200 MHz**. Core steps use 20 s windows and the final
+  validation runs 60 s. The button renders in every build kind. The live run
+  starts in a release or debug build whenever Arc Power is elevated and the
+  preflight passes; there is no environment variable or special build. A mock
+  host offers a clearly labelled, no-write preview.
+- **Per-game session summaries.** While a catalogued game is in the foreground,
+  the native host now records one completed session: duration, sampled average
+  and min/max FPS, sampled 1% low, GPU temperature, power, utilization and VRAM
+  peak. The Dashboard's bottom card shows the most recent session resolved
+  against the game catalog (display name plus banner/artwork, with an
+  executable-name fallback and a "Not in catalog" chip), displays FPS as
+  mean/min-max or "Not captured" when unsampled, and skips a zero-sample
+  focus-loss tail in favour of that game's last measured session. Each Game
+  Profile shows its game's most recent session, and Monitoring keeps no
+  orphaned copy. The sidecar keeps 30 days or 1000 sessions and stores no
+  process identifiers.
+- **Overlay layouts.** Overlay Settings gains named layouts built from rows:
+  reorder the six HUD lines, group stats into rows, set per-row alignment, gap
+  and an 8 px-snapped offset, and drag rows in a live preview that uses the same
+  formatter and markup as the HUD. Layouts saved before this release open as the
+  existing six-line stack and migrate when saved; an invalid layout always falls
+  back to that stack at render time.
+- **Driver rollback from the Driver Library.** When Arc Power has observed a
+  previous driver version on the selected GPU, the Driver Library offers a
+  one-click rollback that resolves that older official Intel release, downloads
+  and verifies it, then hands off to the normal interactive installer. When no
+  previous version was observed, an explicit "Choose a previous version" picker
+  lists older catalogue versions. This is a normal installer downgrade, not a
+  Windows Device Manager rollback; compatibility is not guaranteed and Intel
+  must still list the version.
+
+### Fixed
+
+- **Installed auto-update now drives the NSIS setup.** The updater reads
+  `InstallLocation` from the HKLM uninstall registration (HKCU fallback),
+  stages a host copy as a supervisor, exits, then runs
+  `Arc-Power_Installer.exe /S /D=<install-dir>` with `/D=` last and unquoted.
+  A non-zero setup exit is reported and the app is not relaunched; the old
+  `--update --update-parent-pid` worker and the broken `--legacy-wrapper`
+  installer path were removed.
+- **A soft session end inside a VRAM/core window now steps back and
+  validates.** An `artifact-error` (or WHEA) that ends the shared Stability
+  session is classified from the abort reason even when the terminal counter
+  snapshot is still zero, so it is a **step-local** failure: the runner
+  reverts to the last passing value, runs the combined 60 s validation, and
+  saves the profile. The row now reads `Artifact spotted at 2500 MHz — going
+  back to 2475 MHz and retesting for 60 s.` TDR/device-removed,
+  driver-fault, a refused session start and a failed restore stay **fatal**
+  and restore the tuple.
+- **Auto Tuning curve writes and activation adopt the driver's own re-solve.**
+  The ±50 MHz top allowance (same count, ordered grid, integer frequencies)
+  now covers the VF lift, per-point steps, UV candidates and post-step
+  re-applies, and the saved `vfCurveAutoTuned` profile activates with the same
+  allowance and reports `adopted-upward` plus the drift. Manual profiles keep
+  the strict upward/one-step refusal; a drift beyond ±50 MHz or a changed
+  count/order still refuses with a re-run prompt.
+- **Overlay settings could stay on "Loading settings…".** The Overlay view waited
+  without a bound for two optional monitor channels; a host that does not answer
+  them (the mock compatibility broker) left the whole view blank. The optional
+  lookup now falls back after 1.5 seconds and the view renders with every other
+  control intact.
+- **Saved-profile tuning controls.** The editor now matches Tuning's scalar,
+  VF-curve and fan-curve controls without applying changes to the GPU. Copying
+  a Tuning VF curve is explicit and uses only cached state; rounded scalar
+  fields no longer fail browser step validation before profile validation.
+- **Native telemetry reads VRAM temperature again.** `gpu_telemetry` shipped
+  in 1.4.0 as an orphaned module with no callers, so the native lane never
+  queried IGCL. VRAM temperature now resolves from IGCL
+  `vramCurrentTemperature` with the matched LHM memory-junction sensor as the
+  fallback, and the sample records `vramTempSource` (`igcl` / `lhm` /
+  `null`, sticky per lane). A null/unsupported read is logged with the
+  structure size/version and raw value instead of disappearing. The Metrics
+  tile, overlay rows, layout rows, monitor log and Stability report share it.
+- **An unsupported Sysman interface degrades its lane, not the run.** A driver
+  that does not implement `zesDeviceGetState` / `zesMemoryGetState`
+  (`ZE_RESULT_ERROR_UNSUPPORTED_VERSION`/`..._FEATURE`, unsupported size or
+  enumeration, Sysman unavailable) is recorded as `status:"unsupported"` and
+  no longer forces the run verdict to `unavailable`; a clean
+  workload/WHEA/artifact run can still pass. A degraded/critical
+  `zesMemoryGetState` health remains a genuine fault and aborts with
+  `sysman-memory-degraded`.
+- **Clip export progress is real.** The editor ran FFmpeg with
+  `-loglevel error`, which suppresses the `time=` stats the progress parser
+  reads, so a job reported 1% and then jumped to 100%. It now runs
+  `-progress pipe:1 -nostats`, parses the progress blocks on both the native
+  and Electron paths, and maps them monotonically onto 1-95 with 100 only
+  after the clip is published.
+- **The Profiles device-state guard recovers after boot.** `mount()` returned
+  permanently when capabilities were absent, leaving a dead sentence with no
+  retry and no subscription. It now subscribes for device state, clears itself
+  when the caps/settings pair arrives, offers a Retry that performs a real
+  re-read and reports the failure reason, and drops the read on a stale visit
+  or a device switch instead of writing a mixed pair.
+- **ReBAR is derived from the OS-assigned BAR, not the driver flag.** Detection
+  now reads the ConfigMgr allocated log config (unelevated), with WMI and the
+  D3D12 full-VRAM probe as additional evidence and the IGCL
+  `resizable_bar_enabled` bytes as corroboration only. An assigned memory BAR
+  at or above 2 GiB is `on`; ConfigMgr's own small range is `off`; a
+  plausible (>=256 MiB) WMI range is `off` only with an explicit
+  supported-but-disabled driver flag; a sub-256 MiB WMI figure is treated as
+  no observation; unreadable or conflicting evidence stays `unknown` and is
+  never reported as `off`. Every adapter appends one line to
+  `%APPDATA%\ArcPower\rebar-diagnostic.log` under one session header, with
+  the verdict, source, BAR bytes and raw driver answer, rotating at 256 KiB.
+  **The 1.3.5 -> 1.4 release contained no ReBAR fix**; the detection shipped
+  with the 1.3 native migration and had only been verified on one B580.
+- **UI consistency pass.** The Tweaks category/tag pills share one fixed
+  two-column table (all twelve size identically, labels centred, one row
+  min-height), Settings pairs the Hotkeys card with Sidebar tabs in one shared
+  row, the Driver Library hero no longer clips its title, and Dashboard,
+  Graphics, Tuning and the Overlay sub-view use one hero/toolbar grammar with
+  the frozen page-title and body type scale. Unavailable telemetry fields
+  render as "-" instead of a real 0 A / 0 C reading, while a genuine zero is
+  preserved.
+
+### Known issues
+
+- **The 1.4 installer has never been executed.** `build/setup.nsi` compiles
+  and its source is fixture-checked, but no install, upgrade, silent update or
+  uninstall has been run on a machine or VM. An elevated VM pass (install,
+  uninstall with data preserved, opt-in cleanup, silent update) is still
+  required before shipping the setup.
+- **ReBAR is unverified on A-series and OEM-driver hardware.** The new
+  ConfigMgr rule is live-verified on the owner's B580 (16 GiB assigned window
+  versus a 20 MiB WMI join); no A-series or OEM machine has reported a
+  `configmgr` verdict, a genuine `off`, or a multi-adapter log yet.
+- **Boot stock-restore is still unwired.** The Auto-OC journal blocks a boot
+  profile apply while a run is pending, but the host does not apply the stock
+  tuple after a crash mid-sweep; `auto_oc.rs` holds policy only.
+- **`--mock` and `--ui-verify` still run under Electron.** Shipped builds are
+  Electron-free, but mock mode and the UI verification harness need the
+  Electron compatibility host; a native-only package cannot start `--mock`
+  while mock forces `headless = false`.
+- **The stability bandwidth counter is issued-vs-unique, not DRAM-metered.**
+  `workloadBandwidthBytesPerSec` counts issued traffic and is labelled
+  `"issued"`; it can read above the card's peak. The unique figure is derived
+  from the plan, and `workloadUniqueBytesExceedsPeak` flags an implausible
+  rate instead of presenting it as a measurement.
+- **Global Apply partial results are unit-tested only.** The multi-control
+  batch's partial path has fixtures, not a live hardware run.
+- **Two ASR tests are pre-existing failures**
+  (`per-game ASR On works with global Off…`, `an ASR override cannot make an
+  unknown desktop executable eligible`), and `mock-featureset-degrade` depends
+  on the workspace's ignored mock fixtures (it fails here because
+  `mock/featuresets` contains variants the distribution does not ship).
+- **The new fault lanes have no live GPU evidence** (Sysman constants, Display
+  event ids); see the Added section above.
+- **Live GPU runs remain deferred by the user.** No live Auto Tuning,
+  VF-overclock or step-by-step Stability sweep was run for this package; the
+  soak figures above come from one 60 s stock run. The VF adoption allowance
+  and the soft-session-end step-back are fixture/unit-proven only. The
+  driver-fault/WHEA lanes remain hardware-unverified.
+
 ## 1.4.0 — 2026-11-27
 
 ### Added
 
+- **Direct tuning-profile editing.** Saved tuning profiles can be edited on
+  their uniquely identified owning GPU without reading or changing live driver
+  settings. Saves update only stored values and reject profiles changed or
+  deleted while the editor was open; active mappings and profile metadata stay
+  intact.
 - **Copy diagnostics on every error toast.** Each error toast now offers a
   one-click copy of the app version, Windows build, GPU and driver rows,
   startup registration state and the tails of the operational logs, with the
@@ -12,6 +358,12 @@
   Scale (90/100/110/125%) control for the whole window. Stored per PC.
 - **Consistent temperature colours.** CPU, GPU and VRAM temperatures share one
   advisory scale (warm/hot/critical) on the monitoring page.
+- **Tray quick actions.** The native tray lists every unique saved OC profile
+  as an activation action and marks persisted active profiles with a check,
+  alongside recording, Instant Replay and overlay toggles. A selected profile
+  is applied to its resolved physical GPU, with broker fallback when the
+  native host cannot safely own the apply; native-only runs fail closed when
+  no compatibility broker is available.
 
 ### Changed
 

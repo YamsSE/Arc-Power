@@ -36,6 +36,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { applyWindowIconLifecycle, resolveWindowIconPath } from './window-icon.js';
 import { TELEMETRY_POLL_MS_DEFAULT } from './telemetry/constants.js';
+import { arcpowerLayout } from './overlay-sizing.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -51,24 +52,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
  *  M16 200px bump is rolled back. */
 const OVERLAY_BASE_WIDTH = 460;
 const OVERLAY_BASE_HEIGHT = 170;
-// The hook-free renderer follows the compact 336px reference surface: a
-// grouped telemetry stack, three-line FPS summary, and two chart cards.
-// Keep this as the CSS-pixel contract at scale 1.0; the renderer's rem sizes
-// and the native window geometry both scale from the same value.
-const CAPFRAMEX_BASE_WIDTH = 336;
-const CAPFRAMEX_BASE_HEIGHT = 426;
-// The base height includes one GPU section with the default four visible GPU
-// rows. Keep the per-section estimate in CSS pixels and scale it together
-// with the rest of the window so enabling more telemetry cannot clip the HUD.
-const CAPFRAMEX_GPU_SECTION_OVERHEAD = 24;
-const CAPFRAMEX_GPU_ROW_HEIGHT = 21;
-const CAPFRAMEX_DEFAULT_GPU_ROWS = 4;
-const CAPFRAMEX_DEFAULT_CPU_ROWS = 3;
-const CAPFRAMEX_DEFAULT_SUMMARY_ROWS = 5;
-const CAPFRAMEX_GPU_ROW_STATS = [
-  'gpu-util', 'gpu-temp', 'gpu-voltage', 'gpu-power', 'gpu-fan', 'gpu-vram', 'gpu-vram-temp',
-];
-const CAPFRAMEX_SUMMARY_STATS = ['fps-avg', 'fps-1pct-low', 'fps-01pct-low', 'fps-99pct', 'fps'];
+// The hook-free renderer follows the compact 336px reference surface. Its
+// window size is computed by overlay-sizing.js (the main mirror of the
+// renderer's pure/overlay-sizing.ts) from the row plan, enabled stats, GPU
+// count, gaps, and offsets - never a fixed grid.
 /** The margin from the display edge (every corner). */
 const OVERLAY_MARGIN = 8;
 
@@ -117,9 +104,8 @@ const OVERLAY_BG_OPACITY_DEFAULT = 0.5;
 // the renderer mirror is pure/overlay.ts - keep the three in lockstep).
 // 'arc' is the PRODUCT default (the Intel-Arc harness redesign; 'classic'
 // stays one click away via the Overlay Settings Theme row).
-const OVERLAY_THEMES = ['classic', 'arc'];
-const OVERLAY_THEME_DEFAULT = 'arc';
-const OVERLAY_RENDERERS = ['rtss', 'capframex'];
+const OVERLAY_THEME_DEFAULT = 'classic';
+const OVERLAY_RENDERERS = ['rtss', 'arcpower'];
 
 /**
  * Normalize a raw settings object into the overlay's applied shape (the
@@ -138,7 +124,11 @@ function normalizeSettings(raw = {}) {
     && (raw.hotkeyLetter === 'None' || /^[A-Za-z]$/.test(raw.hotkeyLetter) || /^(?:Control|Alt|Shift)(?:\+(?:Control|Alt|Shift)){0,2}\+(?:[A-Za-z0-9]|F(?:[1-9]|1[0-9]|2[0-4]))$/i.test(raw.hotkeyLetter))
     ? (/^[A-Za-z]$/.test(raw.hotkeyLetter) ? `Control+${raw.hotkeyLetter.toUpperCase()}` : raw.hotkeyLetter)
     : 'Control+O';
-  const renderer = OVERLAY_RENDERERS.includes(raw.renderer) ? raw.renderer : 'rtss';
+  // 'capframex' is the legacy persisted Arc Power Overlay id; normalize it so
+  // a settings.json written before the rename never falls back to RTSS.
+  const renderer = raw.renderer === 'capframex'
+    ? 'arcpower'
+    : OVERLAY_RENDERERS.includes(raw.renderer) ? raw.renderer : 'rtss';
   // M6: the text color (a /^#[0-9a-fA-F]{6}$/ hex - the stock white
   // default) + the enabled stats (known ids, deduped; absent/garbage ->
   // the DEFAULT set - M17g: the user's 11 ON / the others OFF, the same
@@ -173,6 +163,10 @@ function normalizeSettings(raw = {}) {
   const deviceKeys = Array.isArray(raw.deviceKeys)
     ? [...new Set(raw.deviceKeys.filter((key) => typeof key === 'string' && key.length > 0 && key.length <= 256))]
     : null;
+  // Layout v2: the selected layout's rows ride the same push. This is the
+  // final gate - the renderer's row plan tolerates garbage, but the payload
+  // should carry only normalized rows (ids/stats/align/gap/offset).
+  const rows = Array.isArray(raw.rows) ? normalizeRows(raw.rows) : null;
   return {
     enabled: raw.enabled === true,
     renderer,
@@ -205,12 +199,51 @@ function normalizeSettings(raw = {}) {
       && Number.isFinite(raw.overlayPollMs)
       ? Math.min(2000, Math.max(100, Math.round(raw.overlayPollMs)))
       : TELEMETRY_POLL_MS_DEFAULT,
-    // M24: the overlay theme - 'arc' when absent/garbage (the redesign IS
-    // the product default; 'classic' stays one click away). The payload
-    // carries the theme so the renderer applies it from the push (the
-    // single-source-of-truth rule).
-    theme: OVERLAY_THEMES.includes(raw.theme) ? raw.theme : OVERLAY_THEME_DEFAULT,
+    // M24: the overlay theme - classic is the stock theme. A stored 'arc'
+    // is ignored at read time; the payload always carries classic so the
+    // renderer and the RTSS/native paths agree.
+    theme: OVERLAY_THEME_DEFAULT,
+    rows,
   };
+}
+
+const MAX_ROW_LABEL = 24;
+
+/** Custom row label, plain text only (same gate as the layout store). */
+function rowLabel(value) {
+  if (typeof value !== 'string') return null;
+  const cleaned = value
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, ' ')
+    .replace(/[<>{}]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+  return Array.from(cleaned).slice(0, MAX_ROW_LABEL).join('');
+}
+
+/** Normalize the v2 rows pushed with the settings (the HUD keeps the flat
+ *  stack when this returns null). */
+function normalizeRows(value) {
+  const rows = [];
+  for (const item of value.slice(0, 12)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const stats = Array.isArray(item.stats)
+      ? [...new Set(item.stats.filter((id) => typeof id === 'string' && OVERLAY_STAT_IDS.includes(id)))].slice(0, 32)
+      : [];
+    const offset = item.offset && typeof item.offset === 'object' && !Array.isArray(item.offset) ? item.offset : null;
+    const clamp = (n, min, max) => (typeof n === 'number' && Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : 0);
+    const row = {
+      id: typeof item.id === 'string' && item.id ? item.id : 'row' + (rows.length + 1),
+      stats,
+      align: item.align === 'center' || item.align === 'right' ? item.align : 'left',
+      gap: clamp(item.gap, 0, 64),
+      offset: { x: clamp(offset?.x, -2048, 2048), y: clamp(offset?.y, -2048, 2048) },
+    };
+    const label = rowLabel(item.label);
+    if (label !== null) row.label = label;
+    rows.push(row);
+  }
+  return rows;
 }
 
 /**
@@ -336,38 +369,22 @@ export function createOverlayWindow({ getOverlaySettings, deferBuild = false, cr
       ? measuredDeviceCount
       : Math.max(1, configuredCount);
     const secondaryCount = Math.max(0, deviceCount - 1);
-    const capframex = applied.renderer === 'capframex';
-    const capframexGpuRows = CAPFRAMEX_GPU_ROW_STATS.reduce(
-      (count, statId) => count + (applied.stats.includes(statId) ? 1 : 0),
-      0,
-    );
-    const capframexGpuTitleRows = (applied.stats.includes('gpu-clock') || applied.stats.includes('gpu-mem-clock')) ? 1 : 0;
-    const capframexGpuSectionHeight = CAPFRAMEX_GPU_SECTION_OVERHEAD
-      + (capframexGpuRows + capframexGpuTitleRows) * CAPFRAMEX_GPU_ROW_HEIGHT;
-    const capframexDefaultGpuSectionHeight = CAPFRAMEX_GPU_SECTION_OVERHEAD
-      + CAPFRAMEX_DEFAULT_GPU_ROWS * CAPFRAMEX_GPU_ROW_HEIGHT;
-    const capframexCpuRows = (applied.stats.includes('cpu-clock') ? 1 : 0)
-      + (applied.stats.includes('cpu-util') ? 1 : 0)
-      + (applied.stats.includes('cpu-power') || applied.stats.includes('cpu-temp') ? 1 : 0);
-    const capframexCpuHeight = CAPFRAMEX_GPU_SECTION_OVERHEAD
-      + capframexCpuRows * CAPFRAMEX_GPU_ROW_HEIGHT;
-    const capframexDefaultCpuHeight = CAPFRAMEX_GPU_SECTION_OVERHEAD
-      + CAPFRAMEX_DEFAULT_CPU_ROWS * CAPFRAMEX_GPU_ROW_HEIGHT;
-    const capframexSummaryRows = CAPFRAMEX_SUMMARY_STATS.reduce(
-      (count, statId) => count + (applied.stats.includes(statId) ? 1 : 0),
-      0,
-    );
-    const capframexApiRows = applied.stats.includes('api') ? 1 : 0;
+    const arcpower = applied.renderer === 'arcpower';
+    // The Arc Power window sizes from the ordered section stack: section
+    // heights (enabled stats + live GPU count) plus the plan's gaps and
+    // offsets. The renderer applies the same insets, so a reorder or a
+    // translated row cannot clip.
+    const arcpowerSize = arcpower
+      ? arcpowerLayout({
+        stats: applied.stats,
+        gpuCount: deviceCount,
+        rows: applied.rows,
+        scale,
+      })
+      : null;
     return {
-      width: Math.round((capframex ? CAPFRAMEX_BASE_WIDTH : OVERLAY_BASE_WIDTH) * scale),
-      height: Math.round((capframex
-        ? CAPFRAMEX_BASE_HEIGHT
-          + Math.max(0, capframexGpuSectionHeight - capframexDefaultGpuSectionHeight)
-          + Math.max(0, capframexCpuHeight - capframexDefaultCpuHeight)
-          + Math.max(0, capframexSummaryRows - CAPFRAMEX_DEFAULT_SUMMARY_ROWS) * CAPFRAMEX_GPU_ROW_HEIGHT
-          + capframexApiRows * CAPFRAMEX_GPU_ROW_HEIGHT
-          + secondaryCount * capframexGpuSectionHeight
-        : OVERLAY_BASE_HEIGHT + secondaryCount * 28) * scale),
+      width: Math.round(arcpower ? arcpowerSize.width : OVERLAY_BASE_WIDTH * scale),
+      height: Math.round(arcpower ? arcpowerSize.height : (OVERLAY_BASE_HEIGHT + secondaryCount * 28) * scale),
     };
   };
 
@@ -419,7 +436,9 @@ export function createOverlayWindow({ getOverlaySettings, deferBuild = false, cr
     // never know when to flip the arc harness / the classic HUD (the
     // main.js applyOverlaySettings MUST forward it; the normalize is the
     // final gate).
-    theme: applied.theme,
+    theme: OVERLAY_THEME_DEFAULT,
+    // Layout v2: the selected layout's row plan (null keeps the flat stack).
+    rows: applied.rows,
   });
 
   return {

@@ -37,6 +37,10 @@ fn ordered(previous: &VfCurvePoint, point: &VfCurvePoint) -> bool {
     point.voltage_v > previous.voltage_v && point.freq_mhz >= previous.freq_mhz
 }
 
+/// The documented B580 profile/restore origin drift. Relative voltage shape
+/// and every integer MHz must still match exactly.
+pub const VF_PROFILE_REFERENCE_ORIGIN_TOLERANCE_V: f64 = 0.150;
+
 /// A saved reference may move only by one common voltage translation.
 pub fn matches_vf_curve_reference(saved: &[VfCurvePoint], fresh: &[VfCurvePoint]) -> bool {
     if saved.len() < VF_MIN_POINTS || saved.len() != fresh.len() {
@@ -51,6 +55,20 @@ pub fn matches_vf_curve_reference(saved: &[VfCurvePoint], fresh: &[VfCurvePoint]
                 && (index == 0 || ordered(&saved[index - 1], point))
                 && (other.voltage_v - point.voltage_v - shift).abs() <= 1e-9
         })
+}
+
+/// Profile activation accepts the same documented common-origin drift as
+/// restore verification while keeping frequencies and relative shape exact.
+pub fn matches_vf_profile_reference(
+    saved: Option<&[VfCurvePoint]>,
+    fresh: Option<&[VfCurvePoint]>,
+) -> bool {
+    let (Some(saved), Some(fresh)) = (saved, fresh) else { return false; };
+    if !matches_vf_curve_reference(saved, fresh) {
+        return false;
+    }
+    let shift = fresh[0].voltage_v - saved[0].voltage_v;
+    shift.is_finite() && shift.abs() <= VF_PROFILE_REFERENCE_ORIGIN_TOLERANCE_V + 1e-9
 }
 
 fn is_on_grid(value: f64, origin: f64, step: f64) -> bool {
@@ -352,6 +370,39 @@ mod tests {
         assert!(rebase_vf_curve_to_reference(&requested, &saved, &changed, &range()).is_none());
         assert!(rebase_vf_curve_to_reference(&requested[..2], &saved, &fresh, &range()).is_none());
         assert!(rebase_vf_curve_to_reference(&shifted(&saved, 0.4), &saved, &fresh, &range()).is_none());
+    }
+
+    #[test]
+    fn profile_reference_accepts_documented_common_origin_drift() {
+        let saved = curve();
+        for shift in [0.075, 0.150] {
+            let fresh = shifted(&saved, shift);
+            assert!(matches_vf_profile_reference(Some(&saved), Some(&fresh)), "shift {shift} must match");
+        }
+        let too_far = shifted(&saved, 0.151);
+        assert!(!matches_vf_profile_reference(Some(&saved), Some(&too_far)));
+        let mut changed_shape = shifted(&saved, 0.075);
+        changed_shape[1].voltage_v += 0.005;
+        assert!(!matches_vf_profile_reference(Some(&saved), Some(&changed_shape)));
+        let mut changed_freq = shifted(&saved, 0.075);
+        changed_freq[1].freq_mhz -= 1.0;
+        assert!(!matches_vf_profile_reference(Some(&saved), Some(&changed_freq)));
+    }
+
+    #[test]
+    fn profile_reference_rebase_moves_the_requested_curve_to_fresh_stock() {
+        let saved = curve();
+        let fresh = shifted(&saved, 0.075);
+        let mut requested = shifted(&saved, 0.075);
+        requested[1].freq_mhz -= 50.0;
+        let rebased = rebase_vf_curve_to_reference(&requested, &saved, &fresh, &range())
+            .expect("profile reference must rebase");
+        for (index, point) in rebased.iter().enumerate() {
+            assert!((point.voltage_v - fresh[index].voltage_v
+                - (requested[index].voltage_v - saved[index].voltage_v)).abs() <= 1e-9,
+                "written voltage must carry the fresh STOCK origin");
+            assert_eq!(point.freq_mhz, requested[index].freq_mhz);
+        }
     }
 
     #[test]

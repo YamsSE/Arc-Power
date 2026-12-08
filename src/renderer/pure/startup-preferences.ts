@@ -1,0 +1,109 @@
+import type { StartupGetState } from '../types.ts';
+import { el } from '../dom.ts';
+
+export type StartupWarning = NonNullable<StartupGetState['warning']>;
+
+/**
+ * Why Windows startup is unavailable or unreliable, in the user's terms. Kept
+ * next to the derivation so the Settings copy cannot drift from the backend
+ * tokens.
+ */
+export function startupWarningText(warning: StartupWarning): string {
+  switch (warning) {
+    case 'temp':
+    case 'build-folder':
+      return 'Arc Power is running from a temporary or build folder, so it cannot register to start with Windows. Move it to a permanent folder, or install Arc Power.';
+    case 'removable-drive':
+    case 'network-drive':
+      return 'Arc Power is running from a removable or network drive, so it cannot register to start with Windows. Copy it to a local drive, or install Arc Power.';
+    case 'missing-target':
+      return 'The saved startup entry points at a file that no longer exists. Toggle Start with Windows to repair it.';
+  }
+}
+
+/**
+ * A disposable running location blocks the toggle outright: no registration
+ * can survive there. A stale entry only needs a hint, because toggling repairs
+ * it and launch-time reconcile does the same on its own.
+ */
+export function startupBlocked(registration: StartupGetState | null): boolean {
+  return !!registration?.warning && registration.warning !== 'missing-target';
+}
+
+/**
+ * The checkbox is the saved launch intent; startup-get reports verified
+ * ownership. A blocked location wins over the intent: the box is shown off and
+ * disabled rather than claiming a startup that cannot exist.
+ */
+export function launchPreferenceState(
+  intent: boolean, registration: StartupGetState | null, profileIntent = false,
+): {
+  checked: boolean;
+  status: 'unknown' | 'unverified' | 'profile-unverified' | 'launch' | 'profile' | 'none' | 'blocked' | 'stale';
+} {
+  if (!registration) return { checked: intent, status: 'unknown' };
+  if (startupBlocked(registration)) return { checked: false, status: 'blocked' };
+  if (registration.warning === 'missing-target') return { checked: intent, status: 'stale' };
+  if (intent) return { checked: true, status: registration.startWithWindows ? 'launch' : 'unverified' };
+  return { checked: false, status: registration.applyOnBoot ? 'profile' : profileIntent ? 'profile-unverified' : 'none' };
+}
+
+export function launchPreferenceCheckbox(checked: boolean, known: boolean, pending: boolean,
+  onChange: (checked: boolean) => void, disabled = false): HTMLInputElement {
+  const input = el('input', {
+    type: 'checkbox', class: 'settings-checkbox', dataset: { setting: 'startWithWindows' },
+    checked, disabled: !known || pending || disabled,
+    onchange: (event: Event) => onChange((event.target as HTMLInputElement).checked),
+  });
+  input.indeterminate = !known;
+  return input;
+}
+
+/** The settings-save handler is the sole registration writer for this toggle. */
+export async function saveLaunchPreference(
+  save: (patch: { startWithWindows: boolean }) => Promise<unknown>, enabled: boolean,
+): Promise<void> {
+  await save({ startWithWindows: enabled });
+}
+
+export interface BootApplyInput {
+  ocOnBoot: boolean;
+  activeProfileNames: string[];
+  waiverAccepted: boolean;
+  /** The running copy cannot register itself to start with Windows. */
+  blocked: boolean;
+}
+
+export type BootApplyReason = 'waiver' | 'disabled' | 'no-active-profile' | 'blocked' | 'ready';
+
+/**
+ * Why start-at-boot will or will not apply a profile. The two toggles are
+ * independent: Start with Windows only launches Arc Power, while start-at-boot
+ * only applies the active profile when Arc Power starts. Neither replaces the
+ * other, so the copy has to name the actual reason instead of a bare "off".
+ */
+export function bootApplyState(input: BootApplyInput): { reason: BootApplyReason; note: string } {
+  if (!input.waiverAccepted) {
+    return { reason: 'waiver', note: 'Accept the warranty waiver to enable start-at-boot.' };
+  }
+  if (!input.ocOnBoot) {
+    return {
+      reason: 'disabled',
+      note: 'Start at boot is off, so no profile is applied when Arc Power launches. Start with Windows is a separate setting that only launches Arc Power.',
+    };
+  }
+  if (input.activeProfileNames.length === 0) {
+    return {
+      reason: 'no-active-profile',
+      note: 'No active profile is selected, so there is nothing to apply when Arc Power launches.',
+    };
+  }
+  const names = input.activeProfileNames.map((name) => `"${name}"`).join(' and ');
+  if (input.blocked) {
+    return {
+      reason: 'blocked',
+      note: `Applies ${names} whenever Arc Power starts. This copy cannot start with Windows from its current folder, so it applies on your next manual launch.`,
+    };
+  }
+  return { reason: 'ready', note: `Applies ${names} when Arc Power starts.` };
+}

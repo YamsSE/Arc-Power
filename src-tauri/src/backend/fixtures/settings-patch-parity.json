@@ -77,7 +77,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -208,7 +208,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -319,7 +319,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 600,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": false,
       "memorySavingMode": false,
@@ -408,7 +408,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 600,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "advancedOverlayEnabled": false,
       "advancedOverlayHotkeyLetter": "Alt+F9",
@@ -509,7 +509,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -597,7 +597,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -646,7 +646,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -734,7 +734,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -783,7 +783,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -871,7 +871,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -920,7 +920,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -1008,7 +1008,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -1057,7 +1057,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -1145,7 +1145,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -1194,7 +1194,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -1282,7 +1282,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -1331,7 +1331,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -1419,7 +1419,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -1466,7 +1466,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -1552,7 +1552,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -1603,7 +1603,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -1680,7 +1680,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 600,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": false,
       "memorySavingMode": false,
@@ -1770,7 +1770,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 600,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "advancedOverlayEnabled": false,
       "advancedOverlayHotkeyLetter": "Alt+F9",
@@ -1872,7 +1872,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -1960,7 +1960,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -2009,7 +2009,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -2097,7 +2097,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -2145,7 +2145,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -2232,7 +2232,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -2278,7 +2278,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -2363,7 +2363,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -2431,7 +2431,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -2538,7 +2538,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -2603,7 +2603,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 600,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": false,
       "memorySavingMode": false,
@@ -2693,7 +2693,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 600,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "advancedOverlayEnabled": false,
       "advancedOverlayHotkeyLetter": "Alt+F9",
@@ -2797,7 +2797,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -2885,7 +2885,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -2934,7 +2934,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -3022,7 +3022,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -3071,7 +3071,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -3159,7 +3159,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -3208,7 +3208,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -3296,7 +3296,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -3358,7 +3358,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 600,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": false,
       "memorySavingMode": false,
@@ -3409,7 +3409,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 600,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "advancedOverlayEnabled": false,
       "advancedOverlayHotkeyLetter": "Alt+F9",
@@ -3466,7 +3466,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -3554,7 +3554,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -3603,7 +3603,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -3691,7 +3691,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -3741,7 +3741,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -3829,7 +3829,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -3879,7 +3879,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -3967,7 +3967,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -4017,7 +4017,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -4105,7 +4105,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": false,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -4155,7 +4155,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -4243,7 +4243,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -4293,7 +4293,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -4381,7 +4381,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -4430,7 +4430,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -4518,7 +4518,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -4566,7 +4566,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -4653,7 +4653,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -4718,7 +4718,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 600,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": false,
       "memorySavingMode": false,
@@ -4769,7 +4769,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 600,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "advancedOverlayEnabled": false,
       "advancedOverlayHotkeyLetter": "Alt+F9",
@@ -4831,7 +4831,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -4919,7 +4919,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -4969,7 +4969,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -5057,7 +5057,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -5107,7 +5107,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -5195,7 +5195,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -5244,7 +5244,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -5332,7 +5332,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -5382,7 +5382,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -5470,7 +5470,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -5519,7 +5519,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -5607,7 +5607,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -5657,7 +5657,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -5745,7 +5745,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -5794,7 +5794,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -5882,7 +5882,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75
@@ -5945,7 +5945,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 600,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": false,
       "memorySavingMode": false,
@@ -5996,7 +5996,7 @@
       "overlayBgOpacity": 0.5,
       "overlayChipNames": false,
       "overlayPollMs": 600,
-      "overlayTheme": "arc",
+      "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "advancedOverlayEnabled": false,
       "advancedOverlayHotkeyLetter": "Alt+F9",
@@ -6053,7 +6053,7 @@
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
       "overlayPosition": "top-right",
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "overlayScale": 1.5,
       "overlayColor": "#123456",
       "overlayLabelColor": "#abcdef",
@@ -6141,7 +6141,7 @@
       },
       "rtssOnBoot": true,
       "recordingToastsEnabled": true,
-      "overlayRenderer": "capframex",
+      "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
         "enabled": true,
         "value": 75

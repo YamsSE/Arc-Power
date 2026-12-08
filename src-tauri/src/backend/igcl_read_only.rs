@@ -5,7 +5,7 @@
 //! Local parity: src/main/backend/igcl-bindings.js and igcl-backend.js.
 //! Enumeration symbols are mandatory; control/fan/VF/display getters bind
 //! optionally.
-use super::fan_apply::{FanBackend, FanConfig};
+use super::fan_apply::{FanBackend, FanConfig, FAN_TABLE_MAX_POINTS};
 use super::gpu_apply::{ScalarBackend, ScalarControl, ScalarUnits};
 use super::gpu_units::igcl_to_canonical;
 use super::lock_apply::LockBackend;
@@ -744,8 +744,16 @@ fn fan_speed(percent: i32) -> ctl_fan_speed_t {    ctl_fan_speed_t {
 fn fan_table(points: &[(u32, i32)]) -> ctl_fan_speed_table_t {
     let mut table: ctl_fan_speed_table_t = unsafe { std::mem::zeroed() };
     table.Size = std::mem::size_of::<ctl_fan_speed_table_t>() as u32;
-    table.numPoints = points.len() as i32;
-    for (index, (temperature, percent)) in points.iter().enumerate() {
+    // The ABI table has exactly FAN_TABLE_MAX_POINTS slots and the driver's
+    // reported maxCurvePoints is not bounded by it. Never index past the end:
+    // the apply core refuses an over-long curve, and any other caller is
+    // clamped here with the reason logged rather than panicking.
+    let count = points.len().min(FAN_TABLE_MAX_POINTS);
+    if points.len() > count {
+        eprintln!("[igcl] fan table truncated: {} points supplied, {} slots available", points.len(), count);
+    }
+    table.numPoints = count as i32;
+    for (index, (temperature, percent)) in points.iter().take(count).enumerate() {
         table.table[index] = ctl_fan_temp_speed_t {
             Size: std::mem::size_of::<ctl_fan_temp_speed_t>() as u32,
             Version: 0,
@@ -1015,18 +1023,19 @@ impl ReadOnlyIgcl {
         self.handles.get(index).copied().filter(|handle| !handle.is_null())
     }
 
-    /// The driver's own Resizable-BAR verdict (`ctlPciGetProperties`).
+    /// The driver's own Resizable-BAR verdict (`ctlPciGetProperties`) plus
+    /// the raw flag bytes for the one-line sysinfo diagnostic.
     /// The 64-byte layout and the sentinel-initialised flags at offsets 56/57
     /// match the verified Electron binding; a call that leaves a sentinel or
     /// fails degrades to None rather than claiming ReBAR is off.
-    pub(crate) fn rebar_enabled(&self, index: usize) -> Option<bool> {
+    pub(crate) fn rebar_flags(&self, index: usize) -> (Option<bool>, String) {
         let Some(function) = self.functions.pci_properties else {
             eprintln!("[rebar] ctlPciGetProperties is not exported by this driver");
-            return None;
+            return (None, "unavailable reason=pci-properties-not-exported".into());
         };
         let Some(handle) = self.display_adapter_handle(index) else {
             eprintln!("[rebar] no IGCL adapter handle for index {index}");
-            return None;
+            return (None, "unavailable reason=no-adapter-handle".into());
         };
         #[repr(align(8))]
         struct PciPropertiesBuffer([u8; 64]);
@@ -1037,7 +1046,7 @@ impl ReadOnlyIgcl {
         let status = unsafe { function(handle as *mut std::ffi::c_void, buffer.0.as_mut_ptr() as *mut std::ffi::c_void) };
         if status != SUCCESS {
             eprintln!("[rebar] ctlPciGetProperties failed with status 0x{status:x}");
-            return None;
+            return (None, format!("unavailable reason=call-failed status=0x{status:x}"));
         }
         let supported = buffer.0[56];
         let enabled = buffer.0[57];
@@ -1045,9 +1054,9 @@ impl ReadOnlyIgcl {
             || (enabled == 1 && supported != 1)
         {
             eprintln!("[rebar] invalid BAR flags (supported=0x{supported:02x} enabled=0x{enabled:02x})");
-            return None;
+            return (None, format!("unavailable reason=flags-invalid supported=0x{supported:02x} enabled=0x{enabled:02x}"));
         }
-        Some(enabled == 1)
+        (Some(enabled == 1), format!("supported={supported} enabled={enabled}"))
     }
 
     /// `ctlGetSetWireFormat` GET (`Operation = 0`). Every nested
@@ -3375,6 +3384,17 @@ mod tests {
             session.display_color_capabilities(2 as Handle).unwrap_err(),
             "Pixel transformation returned an invalid block size for block 0",
         );
+    }
+
+    #[test]
+    fn fan_table_never_indexes_past_its_fixed_array() {
+        // The driver's reported maxCurvePoints is not bounded by the ABI's
+        // fixed 32-slot table, so a longer curve must be clamped here too.
+        let points: Vec<(u32, i32)> = (0..40).map(|index| (20 + index, 30)).collect();
+        let table = fan_table(&points);
+        assert_eq!(table.numPoints, 32);
+        assert_eq!(table.table[31].temperature, 20 + 31);
+        assert_eq!(table.table[0].speed.speed, 30);
     }
 
     #[test]

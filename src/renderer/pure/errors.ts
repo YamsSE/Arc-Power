@@ -3,6 +3,14 @@
 
 import type { OcErrorCode } from '../types.ts';
 
+/** Only retry a waiver refusal when no control reports an uncertain write. */
+export function shouldRetryWaiverApply(result: import('../types.ts').ApplyResult, retryCount: number): boolean {
+  const controls = Object.values(result.perControl);
+  return !result.ok && retryCount === 0 && result.stateMayHaveChanged !== true
+    && !controls.some((control) => control?.stateMayHaveChanged === true)
+    && controls.some((control) => control?.errorCode === 'waiver-not-set');
+}
+
 export const CONTROL_LABELS: Record<string, string> = {
   powerLimitW: 'Power limit',
   gpuVoltOffsetV: 'Voltage offset',
@@ -47,7 +55,10 @@ const ERROR_MESSAGES: Record<OcErrorCode, string> = {
   'io-failed': 'The GPU driver did not accept the value (read-back mismatch).',
   'driver-adjusted': 'The GPU driver returned a VF curve beyond one reported driver step. The apply was not accepted, and the requested draft remains available for editing.',
   'readback-unverified': 'The current LIVE VF curve could not be verified before the write, so no curve write was sent.',
+  'readback-unstable': 'The LIVE VF curve could not be read consistently, so the write could not be verified. Wait for the driver to settle, then read the curve again before another apply.',
+  'readback-upward': 'The driver returned a point above the requested curve, so the apply was not accepted. The previous LIVE curve was restored; re-apply within the supported curve.',
   'driver-invalid-readback': 'The driver returned an invalid LIVE VF curve.',
+  'cleanup-pending': 'The previous state could not be fully verified after the apply. Refresh, then re-check this setting before applying again.',
   'dependency-failed': 'This control was skipped because a required tuning change did not verify.',
 };
 
@@ -81,4 +92,33 @@ export function errorMessage(errorCode: OcErrorCode | undefined, control?: strin
 export function applyFailureText(per: import('../types.ts').PerControlResult | null | undefined, control?: string): string {
   if (typeof per?.message === 'string' && per.message.length > 0) return per.message;
   return errorMessage(per?.errorCode, control);
+}
+
+/**
+ * The message for a write the driver accepted but could not verify.
+ *
+ * finalize() rewrites an unverified thermal result's message to the generic
+ * "the driver refused the change" line, which is both wrong (nothing was
+ * refused) and unactionable. Prefer a composed diagnostic when one survived;
+ * otherwise state the one useful action: refresh once the driver settles.
+ */
+export function unverifiedApplyText(per: import('../types.ts').PerControlResult | null | undefined): string {
+  const message = typeof per?.message === 'string' ? per.message.trim() : '';
+  if (message && !/^The GPU driver refused the change/.test(message)) return message;
+  return 'The driver accepted the change, but its read-back could not confirm it. '
+    + 'The value may or may not be applied; refresh after the driver settles, then re-check this setting.';
+}
+
+/** Prefer a possibly changed voltage state over a simultaneous clock refusal. */
+export function offsetResetFailureText(
+  frequency: import('../types.ts').PerControlResult | undefined,
+  voltage: import('../types.ts').PerControlResult | undefined,
+): string {
+  const voltageUncertain = voltage?.ok === false && voltage.stateMayHaveChanged === true;
+  const failing = voltageUncertain ? voltage : frequency?.ok === false ? frequency : voltage?.ok === false
+    ? voltage : { ok: false, errorCode: 'locked-mode' as const };
+  const control = voltageUncertain || failing === voltage ? 'gpuVoltOffsetV' : 'gpuFreqOffsetMhz';
+  const message = applyFailureText(failing, control);
+  return failing.stateMayHaveChanged === true && !/state may have changed.*refresh/i.test(message)
+    ? `${message} Driver state may have changed; refresh before another apply.` : message;
 }

@@ -176,11 +176,29 @@ impl Drop for PdhGpuEngine {
 // PDH query handles are only touched through the owning telemetry mutex.
 unsafe impl Send for PdhGpuEngine {}
 
-pub fn luid_from_target(target: &Value) -> Option<Luid> { super::d3dkmt_util::parse_luid(&target["luid"]) }
+/// The adapter LUID for a telemetry/apply target. IGCL rows keep `luid`;
+/// OS-only rows carry the DXGI-resolved `utilizationLuid` instead. One
+/// parser handles both spellings, and `luid` stays the primary identity.
+pub fn luid_from_target(target: &Value) -> Option<Luid> {
+    super::d3dkmt_util::parse_luid(&target["luid"])
+        .or_else(|| super::d3dkmt_util::parse_luid(&target["utilizationLuid"]))
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_os_row_utilization_luid_resolves_and_luid_wins_when_both_exist() {
+        assert_eq!(luid_from_target(&serde_json::json!({"utilizationLuid": "0x00000000:0x0000adfb"})),
+            Some(Luid { high: 0, low: 0xadfb }));
+        assert_eq!(luid_from_target(&serde_json::json!({
+            "luid": "0x00000001:0x00000002",
+            "utilizationLuid": "0x00000003:0x00000004",
+        })), Some(Luid { high: 1, low: 2 }), "the primary identity wins");
+        assert_eq!(luid_from_target(&serde_json::json!({})), None);
+        assert_eq!(luid_from_target(&serde_json::json!({"luid": null, "utilizationLuid": null})), None);
+    }
 
     #[test]
     fn engine_keys_and_luid_matching_follow_the_pdh_name_layout() {

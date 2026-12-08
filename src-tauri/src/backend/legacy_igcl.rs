@@ -1,6 +1,7 @@
 //! Bundled 2023 IGCL runtime core (V1 extended power/temperature).
 //! Setters are isolated behind a trait so unit tests never touch hardware.
 use super::gpu_apply::igcl_error_code;
+use super::gpu_devices;
 use super::gpu_units::{clamp_and_snap, nearly_equal, Range};
 use super::igcl_read_only::{AdapterInfo, ReadOnlyIgcl};
 use serde_json::{json, Value};
@@ -79,16 +80,33 @@ pub fn apply_extended_temp(
             "ok": true, "readBackEqual": true, "readBackValue": read_back,
         }),
         // The bundled Alchemist getter is not authoritative for the extended
-        // Celsius range: a successful write can read back 90/0/unavailable.
-        Ok(read_back) => json!({
-            "ok": true, "readBackEqual": true, "readBackUnavailable": true,
-            "readBackValue": target, "readBackSource": "accepted-write", "readBackSentinel": read_back,
-            "message": "extended temperature limit accepted; bundled driver read-back exposed a sentinel; showing the accepted setpoint",
-        }),
-        Err(_) => json!({
-            "ok": true, "readBackEqual": true, "readBackUnavailable": true,
-            "readBackValue": target, "readBackSource": "accepted-write",
-            "message": "extended temperature limit accepted; bundled driver read-back exposed a sentinel; showing the accepted setpoint",
+        // Celsius range: a successful write can read back its stock 90 C (or 0)
+        // sentinel. That is not a verified apply. Report the sentinel and mark
+        // the write unverified; never claim ok:true and never echo the
+        // requested setpoint as if the driver had returned it.
+        Ok(read_back) => {
+            let mut result = json!({
+                "ok": false, "errorCode": "readback-unverified", "readBackEqual": false,
+                "readBackUnavailable": true, "verification": "unverified",
+                "readBackSource": "driver-sentinel", "readBackSentinel": read_back,
+                "stateMayHaveChanged": true,
+                "message": format!(
+                    "extended temperature limit {} °C was accepted by the setter, but the bundled driver read-back reports {read_back} °C (its stock sentinel), so the limit could not be verified. It may or may not be applied; refresh after the driver settles.",
+                    target),
+            });
+            // A zero/negative sentinel is "unavailable", not a current limit.
+            if read_back.is_finite() && read_back > 0.0 {
+                result["readBackValue"] = json!(read_back);
+            }
+            result
+        }
+        Err(result) => json!({
+            "ok": false, "errorCode": "readback-unverified", "readBackEqual": false,
+            "readBackUnavailable": true, "verification": "unverified",
+            "readBackSource": "driver-read-failed", "stateMayHaveChanged": true,
+            "message": format!(
+                "extended temperature limit {} °C was accepted by the setter, but the driver read-back failed (0x{result:08x}), so the limit could not be verified. It may or may not be applied; refresh after the driver settles.",
+                target),
         }),
     }
 }
@@ -170,23 +188,68 @@ impl LegacyBackend for LegacyIgcl {
     }
 }
 
+/// The process-wide vendor gate shared with the native IGCL read arms.
+///
+/// A display inventory that is non-empty and proves there is no Intel adapter
+/// can never initialize the bundled 2023 runtime, so the legacy module must not
+/// locate, load or `ctlInit` anything there. `Allowed` and `PerAdapter` keep
+/// the historical behaviour byte for byte.
+fn proven_non_intel(vendors: Option<&[u16]>) -> bool {
+    gpu_devices::read_gate(vendors) == gpu_devices::IgclReadGate::NoIntelAdapter
+}
+
 pub fn capability() -> (bool, bool) {
     static CACHE: OnceLock<Mutex<Option<(bool, bool)>>> = OnceLock::new();
+    let vendors = gpu_devices::os_display_vendors();
+    // Checked before the cache: a proven non-Intel machine never reaches the
+    // loader and never depends on a previously cached answer.
+    if proven_non_intel(vendors.as_deref()) { return (false, false); }
     if let Some(value) = CACHE.get().and_then(|cache| cache.lock().ok().and_then(|cache| *cache)) {
         return value;
     }
-    let value = locate_dll().and_then(|path| LegacyIgcl::load(&path).ok()).map(|legacy| {
-        // Capability reporting must stay read-only. Applying a waiver here
-        // mutates ordinal zero, which may be a different GPU from the target
-        // and can run before apply preflight. The selected-target apply path
-        // performs its own consent-gated waiver call after identity checks.
-        (legacy.supports_power(), legacy.supports_temp())
-    }).unwrap_or((false, false));
+    let value = capability_with(vendors.as_deref(), locate_dll, |path| {
+        LegacyIgcl::load(path).ok().map(|legacy| {
+            // Capability reporting must stay read-only. Applying a waiver here
+            // mutates ordinal zero, which may be a different GPU from the target
+            // and can run before apply preflight. The selected-target apply path
+            // performs its own consent-gated waiver call after identity checks.
+            (legacy.supports_power(), legacy.supports_temp())
+        })
+    });
     if let Ok(mut cache) = CACHE.get_or_init(|| Mutex::new(None)).lock() { *cache = Some(value); }
     value
 }
 
+/// Injectable form of [`capability`] so the vendor gate is pinned without
+/// SetupAPI, a bundled DLL or a driver: the tests count `locate` and `load`.
+///
+/// `load` yields the capability pair instead of a `LegacyIgcl` because a
+/// `LegacyIgcl` can only exist after `ctlInit` has already run.
+pub(crate) fn capability_with(
+    vendors: Option<&[u16]>,
+    locate: impl FnOnce() -> Option<PathBuf>,
+    load: impl FnOnce(&Path) -> Option<(bool, bool)>,
+) -> (bool, bool) {
+    if proven_non_intel(vendors) { return (false, false); }
+    locate().and_then(|path| load(&path)).unwrap_or((false, false))
+}
+
 pub fn locate_dll() -> Option<PathBuf> {
+    locate_dll_with(gpu_devices::os_display_vendors().as_deref(), dll_candidates)
+}
+
+/// Injectable form of [`locate_dll`]: `candidates` is only invoked when the
+/// inventory does not prove the machine is non-Intel.
+pub(crate) fn locate_dll_with(
+    vendors: Option<&[u16]>,
+    candidates: impl FnOnce() -> Vec<PathBuf>,
+) -> Option<PathBuf> {
+    if proven_non_intel(vendors) { return None; }
+    candidates().into_iter().find(|path| path.is_file())
+}
+
+/// Every candidate path the bundled runtime can live at, in priority order.
+fn dll_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(path) = std::env::var_os("ARC_POWER_OLD_IGCL_DLL") { candidates.push(PathBuf::from(path)); }
     if let Ok(exe) = std::env::current_exe() {
@@ -198,12 +261,78 @@ pub fn locate_dll() -> Option<PathBuf> {
     }
     candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
         .join("src/main/backend/igcl2023/IntelControlLib.dll"));
-    candidates.into_iter().find(|path| path.is_file())
+    candidates
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    /// The AMD/IGCL review finding: `host_profile_apply` called
+    /// `legacy_igcl::capability()` unconditionally, so the bundled 2023
+    /// ControlLib reached `ctlInit` on a machine whose display inventory proves
+    /// there is no Intel adapter. The loader closure stands in for `ctlInit`.
+    #[test]
+    fn a_proven_non_intel_inventory_never_initialises_the_bundled_igcl() {
+        for vendor in [0x1002u16, 0x10de] {
+            let locates = Cell::new(0);
+            let loads = Cell::new(0);
+            let capabilities = capability_with(
+                Some(&[vendor]),
+                || { locates.set(locates.get() + 1); Some(PathBuf::from("fixture-igcl.dll")) },
+                |_| { loads.set(loads.get() + 1); Some((true, true)) },
+            );
+            assert_eq!(capabilities, (false, false), "vendor 0x{vendor:04x} has no legacy IGCL capability");
+            assert_eq!(loads.get(), 0, "ctlInit must never run on vendor 0x{vendor:04x}");
+            assert_eq!(locates.get(), 0, "the bundled DLL must not even be located on vendor 0x{vendor:04x}");
+        }
+    }
+
+    /// `Allowed` and `PerAdapter` keep the historical behaviour: locate once,
+    /// load at most once, and report the runtime's own capability probe.
+    #[test]
+    fn an_intel_or_unproven_inventory_still_reaches_the_loader_exactly_once() {
+        for vendors in [Some(&[0x8086u16][..]), Some(&[0x8086u16, 0x1002][..]), None] {
+            let locates = Cell::new(0);
+            let loads = Cell::new(0);
+            let capabilities = capability_with(
+                vendors,
+                || { locates.set(locates.get() + 1); Some(PathBuf::from("fixture-igcl.dll")) },
+                |path| {
+                    loads.set(loads.get() + 1);
+                    assert_eq!(path.to_string_lossy(), "fixture-igcl.dll");
+                    Some((true, false))
+                },
+            );
+            assert_eq!(capabilities, (true, false));
+            assert_eq!(locates.get(), 1);
+            assert_eq!(loads.get(), 1);
+        }
+        // A runtime that fails to load stays an honest "no capability".
+        assert_eq!(
+            capability_with(Some(&[0x8086]), || Some(PathBuf::from("fixture-igcl.dll")), |_| None),
+            (false, false),
+        );
+    }
+
+    /// Every caller of the public `locate_dll` (the legacy apply path in
+    /// `services.rs` included) inherits the same gate.
+    #[test]
+    fn locating_the_bundled_dll_is_skipped_on_a_proven_non_intel_inventory() {
+        let enumerations = Cell::new(0);
+        let probe = |vendors: Option<&[u16]>| locate_dll_with(vendors, || {
+            enumerations.set(enumerations.get() + 1);
+            Vec::new()
+        });
+        assert_eq!(probe(Some(&[0x1002])), None);
+        assert_eq!(probe(Some(&[0x10de])), None);
+        assert_eq!(enumerations.get(), 0, "no candidate list is built without an Intel adapter");
+        assert_eq!(probe(Some(&[0x8086])), None);
+        assert_eq!(enumerations.get(), 1);
+        assert_eq!(probe(None), None);
+        assert_eq!(enumerations.get(), 2, "an unproven inventory keeps the historical probe");
+    }
 
     #[test]
     fn identity_selection_requires_exact_or_unique_pci_when_all_bdfs_missing() {
@@ -252,18 +381,51 @@ mod tests {
     }
 
     #[test]
-    fn extended_temp_treats_sentinel_readback_as_accepted() {
+    fn extended_temp_verifies_an_authoritative_read_back() {
         let mut mock = Mock::default();
         assert_eq!(apply_extended_temp(&mut mock, 0, 115.0, 0)["ok"], true);
         assert_eq!(mock.temp, 115.0);
-        let mut sentinel = Mock { temp_read_value: Some(90.0), ..Mock::default() };
-        let result = apply_extended_temp(&mut sentinel, 0, 110.0, 0);
-        assert_eq!(result["ok"], true);
-        assert_eq!(result["readBackUnavailable"], true);
-        assert_eq!(result["readBackValue"], 110.0);
-        let mut mismatch = Mock { temp_read_value: Some(90.0), temp_read: Some(0x4000_0006), ..Mock::default() };
-        assert_eq!(apply_extended_temp(&mut mismatch, 0, 100.0, 0)["readBackSource"], "accepted-write");
         let mut refused = Mock { temp_set: 0x4000_000b, ..Mock::default() };
         assert_eq!(apply_extended_temp(&mut refused, 0, 110.0, 0)["errorCode"], "out-of-range");
+    }
+
+    #[test]
+    fn extended_temp_sentinel_readback_is_unverified_not_accepted() {
+        // The bundled Alchemist getter reports the stock 90 C sentinel after an
+        // accepted extended write. That is not a verified apply: never report
+        // ok:true and never echo the requested degree value back as a read-back.
+        let mut sentinel = Mock { temp_read_value: Some(90.0), ..Mock::default() };
+        let result = apply_extended_temp(&mut sentinel, 0, 110.0, 0);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["errorCode"], "readback-unverified");
+        assert_eq!(result["readBackEqual"], false);
+        assert_eq!(result["readBackUnavailable"], true);
+        assert_eq!(result["verification"], "unverified");
+        assert_eq!(result["readBackSentinel"], 90.0);
+        assert_eq!(result["readBackValue"], 90.0);
+        assert_eq!(result["readBackSource"], "driver-sentinel");
+        assert_eq!(result["stateMayHaveChanged"], true);
+        assert!(result["message"].as_str().is_some_and(|message| message.contains("could not be verified")));
+    }
+
+    #[test]
+    fn extended_temp_zero_sentinel_does_not_surface_a_read_back_value() {
+        let mut zero = Mock { temp_read_value: Some(0.0), ..Mock::default() };
+        let result = apply_extended_temp(&mut zero, 0, 110.0, 0);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["readBackSentinel"], 0.0);
+        assert!(result.get("readBackValue").is_none(), "a zero sentinel must not become the current limit");
+    }
+
+    #[test]
+    fn extended_temp_failed_getter_is_unverified() {
+        let mut failure = Mock { temp_read: Some(0x4000_0006), ..Mock::default() };
+        let result = apply_extended_temp(&mut failure, 0, 100.0, 0);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["errorCode"], "readback-unverified");
+        assert_eq!(result["verification"], "unverified");
+        assert_eq!(result["readBackUnavailable"], true);
+        assert!(result.get("readBackValue").is_none());
+        assert!(result["message"].as_str().is_some_and(|message| message.contains("0x40000006")));
     }
 }

@@ -15,9 +15,40 @@ Capability-gated and hidden when the GPU does not expose them:
 
 These controls only appear on hardware that reports support for them.
 
-Alchemist also supports a driver-backed negative voltage offset for
-undervolting. Arc Power bounds that control to **-200 mV** and verifies the
-driver read-back after every apply.
+Alchemist (A-series) also supports a driver-backed negative voltage offset
+for undervolting. Arc Power bounds that control to **-200 mV in both Stock
+and Advanced** - A-series cards are unstable beyond that, so the UI never
+offers more. Battlemage (B-series) exposes the documented **-500 mV Stock /
+-800 mV Advanced** floors. Every apply verifies the driver read-back.
+
+### Applying changes
+
+Each dirty control keeps its own per-card **Apply** (the precise single-control
+path). The Tuning footer also has one global **Apply**: it sends only the
+controls whose chip state is dirty, plus the active VF curve, in one
+`applySettings` transaction. Fan, GPU Lock and Auto Tuning are not part of
+that payload - they keep their own controls. The footer summary reads
+`N pending changes` (or `No pending changes`), the button is hidden when clean
+and in Lock mode, and a multi-control result is one aggregate toast. A partial
+batch reads `N of M applied` and names the refused controls; the refused
+control keeps its draft and its own error toast.
+
+## Tuning profiles
+
+Saved tuning profiles can be edited directly from their profile cards. The
+editor opens from the stored profile values (not the live driver state), is
+available only on the profile's uniquely identified owning GPU, and validates
+against that GPU's already-loaded capabilities. Saving changes the saved
+profile only; it does not apply settings or change which profile is active.
+The edited values take effect on a later explicit Load or enabled boot apply.
+Legacy profiles without a saved physical-GPU owner remain non-editable. The
+editor reuses Tuning's supported scalar sliders, fan graph, fan modes, curve
+presets and point editing. VF curves remain available in Tuning but are not
+viewable or editable in the profile editor. Existing saved VF curves and their
+metadata remain unchanged when other profile controls are saved. Unsupported
+controls stay hidden and their saved values are preserved unchanged. Scalar ranges still use capability-aware step validation;
+rounded number-field display does not let browser form validation reject a
+valid value before the editor's validator runs.
 
 ## Extended range
 
@@ -45,6 +76,23 @@ requests above the ceiling are refused honestly, never clamped.
 - **Honest refusals** - when the driver refuses, you get a truthful per-control
   error with a message you can act on, never a silent failure or a fake success
   state.
+
+## Stability Lab
+
+A Stability run drives a native D3D11 workload that keeps several submissions
+in flight and adds a streaming sweep over the whole resident set. On the
+owner's B580 a 60 s stock run moved from 42% mean utilisation and ~2.4 GB
+touched to ~96% and ~11.6 GB of the card's 12 GB, so the soak exercises the
+memory system instead of idling between submissions. The run gates on WHEA,
+Display driver-fault events, WebView2 process faults, telemetry freshness, a
+rotating band integrity probe and VRAM evidence; the power threshold is 114%
+of the reported board power (skipped, and stated, when no watt base exists).
+A Sysman interface the driver does not implement degrades only that lane and
+is recorded, so a run with clean workload/WHEA/artifact evidence can still
+pass. A pass means no crash, TDR, artifact or WHEA in the window - a starting
+point, not a guarantee. Reports carry the workload counters, both bandwidth
+bases (issued traffic and unique per-submission traffic) and the VRAM
+temperature source.
 
 ## Runtime capability detection
 
@@ -88,8 +136,22 @@ Quick access and apply-on-startup controls without opening the window.
   loaded modules: Vulkan and OpenGL-with-a-vendor-ICD rank above DirectX, a
   bare system OpenGL falls through to DirectX, and launcher-owned windows
   fall back to the child process that renders.
-- **Chip-name labels** - an overlay toggle shows the CPU/GPU row labels as
-  the chip names (for example "A770" or "i7 5775C") instead of "GPU"/"CPU".
+- **Classic stock theme** - the overlay renders the flat Classic surface by
+  default. The former Arc theme is retired; a stored `arc` resolves to Classic
+  at read time and the theme control is gone.
+- **Stock HUD plan** - a fresh install and the editor's `New layout` start from
+  CPU (Util, Temp, Power), GPU (Util, Core clock, Temp, Power), VRAM (VRAM,
+  VRAM temp), RAM, FPS, Frametime, API - all centered with zero gap/offset.
+  Existing saved layouts are never rewritten.
+- **Single-adapter labels** - one GPU shows `GPU` / `VRAM` with no ordinal;
+  two or more show `GPU1`/`GPU2` and `VRAM1`/`VRAM2` (custom labels get the
+  `1`/`2` suffix only on multi-adapter plans).
+- **Model-name headings** - CPU/GPU headings show the compact chip model
+  (for example "A770" or "i7 5775C") by default. A custom row label overrides
+  it; the old chip-name toggle was removed.
+- **Frametime as a row** - the frametime graph is its own add/remove/reorder
+  row in both renderers. RTSS emits its "<OBJ=...>" graph tag at that row's
+  position; the Arc Power panel draws the chart where the row sits.
 - **Glued units + a header divider** - every overlay value-unit pair is one
   token ("50W", "16.67ms" - never "50 W"), and a single aligned vertical
   divider line separates the FPS/CPU/RAM/GPU/VRAM row headers from their
@@ -119,3 +181,113 @@ Quick access and apply-on-startup controls without opening the window.
   fill no longer crosses the dark-blue thumb.
 
 - **Alchemist fan Fixed mode** - on the Alchemist line (the dedicated fixed-speed API refuses with ERROR_UNSUPPORTED_FEATURE on the current driver), Fixed mode works through the flat-table mechanism: the fan-capability probe falls back to a flat 2-point speed table, the Fixed apply writes the flat table and verifies by read-back, and the editor's Fixed chip enables with the fixed % slider (a flat table reads back as the honest 'fixed' mode while the Curve chip still shows the table points).
+
+## Game session summaries
+
+Arc Power follows each catalogued game **process** and records one summary when
+that process exits (or the host exits): process lifetime, focused time,
+sampled average/minimum/maximum FPS, the sampled 1% low, GPU temperature,
+board power, GPU utilization and the VRAM peak. Duration is the process
+lifetime, backdated to the process creation time so a game already running
+when Arc Power launches is not reset to zero; the backdate is capped at Arc
+Power's own start, so time before the app was watching is never claimed.
+Alt-tabbing, another monitor or a loading screen does not pause it. "In
+focus" is stored separately and is the time the game owned the foreground.
+FPS and telemetry are still sampled only while the game is in focus, so a
+long background stretch lowers the sample count relative to duration; the
+card labels FPS "Frame rate (in focus)" and no verified sample reads
+"Not captured". Rows written before process-lifetime duration have no
+focusMs and are labelled "Duration (focused)" instead of being presented as a
+whole-session lifetime. The Dashboard's bottom card shows the most recent
+session resolved against the game catalog (catalog display name plus
+banner/artwork), falling back to the executable name with a "Not in catalog"
+chip and a neutral cover when there is no catalog match. When the newest row
+has no verified FPS sample, the card shows the same game's last measured
+session within five minutes instead. Each Game Profile shows its own game's
+last session. The store keeps at most 1000 sessions for 30 days, and no
+process id or other process identifier is written to disk. "Sampled" means
+the value comes from the telemetry poll cadence, not from a per-frame capture.
+
+## Recording and clip export
+
+Clip export in the recording editor reports real progress. FFmpeg runs with
+`-progress pipe:1 -nostats`, and the parsed progress blocks move
+monotonically through 1-95% while the clip is written; 100% appears only after
+the file is published. A rejected encoder is pushed back to the page as
+Automatic with an explicit error, and a stop that times out reconciles the
+engine instead of reporting success over a recorder that is still running.
+
+## Resizable BAR (ReBAR)
+
+The ReBAR pill is decided from the BAR the OS assigned (Windows ConfigMgr's
+allocated log config, readable without elevation), not from the driver's
+`resizable_bar_enabled` flag. An assigned memory window of at least 2 GiB
+reads "on"; a small ConfigMgr window reads "off"; a WMI-only small range needs
+an explicit supported-but-disabled driver answer before it can say "off"; a
+sub-256 MiB WMI figure is ignored as a mis-join; unreadable or conflicting
+evidence stays unknown rather than claiming "off". The driver flag is
+corroboration, not the verdict. Each adapter's evidence is appended to
+`%APPDATA%\ArcPower\rebar-diagnostic.log` under one session header.
+
+## Overlay layouts
+
+Overlay Settings can keep several named layouts. A layout is a list of rows;
+each row groups HUD stats, and carries an alignment, a gap and a pixel offset.
+The preview renders the same formatter output and the same markup as the HUD,
+and rows drag on an 8 px grid inside a safe-margin guide. Layouts saved before
+rows existed open as the historical six-line stack and migrate on save. The
+renderer validates every payload and falls back to the six-line stack rather
+than showing a malformed HUD.
+
+## Tweaks
+
+Each Tweaks card is a fixed two-column status table: the category pill and the
+state pill share one width, with centred labels and one row height, so all
+twelve pills align at every window width. The **Long computation stability
+(TDR delay)** card raises `TdrDelay`/`TdrDdiDelay` to 60 s for long compute
+runs and carries a **Restart required** chip; the app snapshots each prior
+value before writing, so Revert restores an exact custom value or removes a
+value that did not exist, and the card reports the live default, applied and
+custom values. The other cards (MPO, HAGS, Game DVR, Windows Update driver
+exclusion, power plan) report their live state the same way and revert to the
+OS default rather than a guessed value. An apply reports each step; a failing
+step names what it tried to write and why it failed (for example
+`access denied (0x5)`), a run that landed nothing says Revert is a no-op, and
+a host that cannot apply at all disables the buttons with the reason instead
+of starting a run that cannot land.
+
+## Auto Tuning
+
+The Tuning Controls header has an **Auto Tuning** button that opens a compact
+floating dialog. It stages three controls: the **power limit to the device
+maximum**, the **voltage offset to +30 mV** (when the range allows positive
+offsets; a negative-only range keeps a bounded -10 mV sweep), and the **core
+offset in 25 MHz steps to 150 MHz**. PL and voltage are applied together and
+share **one 5 s window**; each core step runs a **20 s** window and the last
+passing step a **60 s** final validation; VRAM then walks **25 MHz steps to
+2500 MHz** with an **8 s** window and a **60 s** confirmation. Every window
+requires fresh samples and a positive artifact-check delta and checks WHEA,
+TDR, artifact readbacks, thresholds and temperature. The dialog shows
+a collapsed preflight summary (the full check list expands in place), the dial with
+live progress per step and the saved profile
+(named **Auto Tuning**). A pass means no crash, TDR, artifact or WHEA in the
+soak window - a starting point, not a guarantee. The live run is available in
+every build, release included, whenever Arc Power is running elevated and the
+GPU passes the preflight; no environment variable or special build is needed. A
+mock host offers a labelled no-write preview. Before every apply the sweep
+writes the durable `auto-oc-journal.json`, which blocks the boot profile apply
+while it is pending; stock is restored and read back on abort, cancel or crash,
+and the step/soak budget is bounded. Thermal, TDR, WHEA and artifact evidence
+abort the run.
+
+The dialog also has a **VF curve** mode. It applies the power limit to the
+driver's reported maximum (a driver clamp is reported as the actual max),
+captures an 8 s STOCK clock baseline, then raises up to four VF points in at
+most four steps each. Every step records the observed clock and delta versus
+the stock baseline; the clock is informational and never fails a point. A step
+passes on an accepted read-back with no new TDR/artifact/WHEA/threshold and
+<=85 °C. Driver-remapped step-backs are adopted when they are a proven
+step-back, the final 60 s validation requires sample and artifact-check
+evidence, and the final restore is an origin-independent reset to STOCK. The
+saved **Auto Tuning** profile carries the VF curve, its STOCK reference, the
+raw power-limit value, fan Auto and `ocOnBoot:false`.

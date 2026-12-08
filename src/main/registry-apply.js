@@ -60,6 +60,12 @@ export const REG_APPLY_CANCELED_ERROR = 'Applying this tweak requires administra
 // approval may have been granted just too late, so the write may still land.
 export const REG_APPLY_TIMEOUT_ERROR = `The elevated apply timed out after ${REG_APPLY_TIMEOUT_MS / 60000} minutes - no administrator approval completed in time (or the elevated process hung). If approval was granted after this message, the registry write may still have landed - refresh the state and use Revert if needed.`;
 export const REG_ACTIONS = ['enable', 'disable', 'revert'];
+// Snapshot/restore steps need the native helper that opens the app-owned
+// snapshot key directly. The standalone Electron adapter has no original data
+// to restore, so it REFUSES these actions instead of writing 60 s over a
+// user's custom values (see createRegistryApply.apply).
+export const NATIVE_ONLY_STEP_KINDS = Object.freeze(['snapshot', 'restore']);
+export const NATIVE_SNAPSHOT_REQUIRED_ERROR = 'This tweak keeps a snapshot of the previous registry values, which only the native Arc Power helper can do. Nothing was written - apply it from the installed Arc Power build.';
 
 // ---------------------------------------------------------------------------
 // Pure builders (unit-testable, no process calls)
@@ -88,7 +94,23 @@ export function buildRegArgs(step) {
  */
 export function stepCommand(step) {
   if (step.kind === 'powercfg') return { program: 'powercfg', args: ['/setactive', step.scheme] };
+  if (NATIVE_ONLY_STEP_KINDS.includes(step.kind)) {
+    throw new Error(`registry-apply: '${step.kind}' steps require the native registry helper`);
+  }
   return { program: 'reg', args: buildRegArgs(step) };
+}
+
+/**
+ * The exact target of one step (path + value, or the snapshot store). The
+ * failure text carries it so "step 1 failed" becomes a diagnosis.
+ * @param {import('./registry-catalog.js').RegistryApplyStep} step
+ * @returns {string}
+ */
+export function stepTarget(step) {
+  if (step.kind === 'powercfg') return `power scheme ${step.scheme}`;
+  if (step.kind === 'snapshot') return `${step.path}\\${step.value} (snapshot store ${step.store})`;
+  if (step.kind === 'restore') return `${step.path}\\${step.value} (snapshot store ${step.store})`;
+  return `${step.path}\\${step.value}`;
 }
 
 /**
@@ -99,6 +121,8 @@ export function stepCommand(step) {
 export function stepLabel(step) {
   if (step.kind === 'add') return `${step.value}=${step.data} written to ${step.path}`;
   if (step.kind === 'powercfg') return `power plan set to ${step.scheme}`;
+  if (step.kind === 'snapshot') return `${step.value}: current value recorded before applying`;
+  if (step.kind === 'restore') return `${step.value}: previous value restored (deleted if it did not exist)`;
   return `${step.value} deleted from ${step.path}`;
 }
 
@@ -187,6 +211,36 @@ export function parseApplyOutcome(raw) {
 // Result assembly (per-step honesty - no silent partial state)
 // ---------------------------------------------------------------------------
 
+/** Revert with nothing recorded - a no-op, and the message says so. */
+export const REVERT_NOTHING_RECORDED = 'Revert had nothing to restore: no previous value was recorded for this tweak, so no registry value was changed.';
+
+/**
+ * The partial-apply text: landed count, the failing step's index AND label,
+ * the underlying command failure, the not-run count and the user's next step.
+ * A bare "step 1 failed" is never a diagnosis.
+ */
+export function partialFailureMessage({ done, total, index, label, error, notRun }) {
+  const next = done === 0
+    ? 'Nothing was written, so Revert is a no-op.'
+    : 'Nothing was rolled back automatically - use Revert to restore the previous state.';
+  return `Partial apply: ${done} of ${total} step(s) landed; step ${index + 1} "${label}" failed: ${error}. ${notRun} step(s) not run. ${next}`;
+}
+
+/**
+ * Readable reason for a failed reg.exe/powercfg command: the stderr text when
+ * reg.exe printed one, the access-denied code spelled out, else the spawn
+ * error. Never a bare exit code.
+ */
+export function describeCommandError(err) {
+  const stderr = typeof err?.stderr === 'string' ? err.stderr.trim() : '';
+  const message = stderr || (err?.message ? String(err.message) : 'the command failed without output');
+  const code = err?.code;
+  if (code === 5 || code === 'EACCES' || /access is denied|access denied|ERROR_ACCESS_DENIED/i.test(message)) {
+    return message.includes('0x5') ? message : `access denied (0x5): ${message}`;
+  }
+  return code === undefined ? message : `${message} (code ${code})`;
+}
+
 /**
  * Assemble the full per-step report from the executed steps + the expected
  * step list: executed steps are 'done'/'failed', steps the script never
@@ -198,7 +252,9 @@ function assembleResult(entry, action, steps, executed, canceled, cancelMessage 
     const rec = executed?.find((r) => r.step === i);
     const label = stepLabel(s);
     if (!rec) return { step: i, ok: false, status: 'not-run', label };
-    return { step: i, ok: rec.ok === true, status: rec.ok ? 'done' : 'failed', label };
+    const step = { step: i, ok: rec.ok === true, status: rec.ok ? 'done' : 'failed', label };
+    if (!rec.ok && typeof rec.error === 'string' && rec.error) step.error = rec.error;
+    return step;
   });
   const done = perStep.filter((p) => p.status === 'done').length;
   const failed = perStep.filter((p) => p.status === 'failed').length;
@@ -210,11 +266,40 @@ function assembleResult(entry, action, steps, executed, canceled, cancelMessage 
     message = `${entry.name}: ${perStep.map((p) => p.label).join('; ')}`;
   } else if (failed > 0) {
     const failedAt = perStep.find((p) => p.status === 'failed');
-    message = `Partial apply: ${done} of ${steps.length} step(s) landed, step ${failedAt.step + 1} failed, ${notRun} not run. Nothing was rolled back automatically - use Revert to restore the previous state.`;
+    message = partialFailureMessage({
+      done,
+      total: steps.length,
+      index: failedAt.step,
+      label: failedAt.label,
+      error: failedAt.error ?? 'the command failed without a reported reason',
+      notRun,
+    });
   } else {
     message = `No steps landed - the apply failed before writing anything.`;
   }
   return { ok: done === steps.length, canceled, message, perStep };
+}
+
+/**
+ * The full-success envelope. A revert whose steps found nothing recorded is a
+ * no-op and says so, instead of implying a value was written back.
+ * @param {import('./registry-catalog.js').RegistryEntry} entry
+ * @param {'enable'|'disable'|'revert'} action
+ * @param {import('./registry-catalog.js').RegistryApplyStep[]} steps
+ * @param {boolean[]} changed one flag per step (false = legitimate no-op)
+ */
+function successResult(entry, action, steps, changed) {
+  const perStep = steps.map((s, i) => ({ step: i, ok: true, status: 'done', label: stepLabel(s) }));
+  const noOps = changed.filter((flag) => flag === false).length;
+  let message;
+  if (action === 'revert' && noOps === steps.length) {
+    message = REVERT_NOTHING_RECORDED;
+  } else if (noOps > 0) {
+    message = `${entry.name}: ${perStep.map((p) => p.label).join('; ')} (${noOps} of ${steps.length} step(s) had nothing to restore)`;
+  } else {
+    message = `${entry.name}: ${perStep.map((p) => p.label).join('; ')}`;
+  }
+  return { ok: true, canceled: false, message, perStep };
 }
 
 // ---------------------------------------------------------------------------
@@ -323,8 +408,12 @@ export function createRegistryApply(catalog = REGISTRY_CATALOG, deps = {}) {
         await exec(program, args, { windowsHide: true, timeout: timeoutMs });
         executed.push({ step: i, ok: true });
       } catch (err) {
-        log(`[registry-apply] ${entry.id} ${action}: step ${i + 1} failed (${err?.code ?? err?.message ?? 'command error'})`);
-        executed.push({ step: i, ok: false });
+        // Carry the command's own failure (stderr / Win32 text) plus the exact
+        // target, so the toast and the diagnostics name what could not be
+        // written instead of only the step index.
+        const reason = `${describeCommandError(err)} (target: ${stepTarget(step)})`;
+        log(`[registry-apply] ${entry.id} ${action}: step ${i + 1} failed - ${reason}`);
+        executed.push({ step: i, ok: false, error: reason });
         break;
       }
     }
@@ -361,6 +450,18 @@ export function createRegistryApply(catalog = REGISTRY_CATALOG, deps = {}) {
         // errors propagate without falling back to a local write plan.
         const plan = await planApply(entryId, action);
         ({ entry: selectedEntry, steps } = resolveNativePlan(plan, entry, action, steps));
+      }
+      // Snapshot/restore steps are executed by the native helper only. Fail
+      // closed here (Electron dev shell) - never run the add steps without the
+      // snapshot, because Revert would then have nothing to restore.
+      if (steps.some((step) => NATIVE_ONLY_STEP_KINDS.includes(step.kind))) {
+        log(`[registry-apply] ${entryId} ${action}: snapshot steps require the native helper - refusing to write`);
+        return {
+          ok: false,
+          canceled: false,
+          message: NATIVE_SNAPSHOT_REQUIRED_ERROR,
+          perStep: steps.map((s, i) => ({ step: i, ok: false, status: 'not-run', label: stepLabel(s) })),
+        };
       }
       if (isElevated()) return applyDirect(selectedEntry, action, steps);
       const outPath = path.join(tmpdir(), `arcpower-reg-${randomUUID()}.json`);
@@ -427,7 +528,7 @@ export function createRegistryApply(catalog = REGISTRY_CATALOG, deps = {}) {
  * @param {import('./registry-catalog.js').RegistryEntry[]} [catalog]
  * @param {{
  *   state?: ReturnType<typeof createMockRegistryState>,
- *   failAt?: { entryId: string, action: 'enable'|'disable'|'revert', step: number },  // mock a mid-way reg failure
+ *   failAt?: { entryId: string, action: 'enable'|'disable'|'revert', step: number, error?: string },  // mock a mid-way reg failure (with the command reason)
  *   canceledActions?: Set<string>,  // entryIds whose applies are UAC-canceled (mock only)
  *   delayMs?: number,               // simulated elevation latency (ui-verify in-flight knob)
  * }} [deps]
@@ -458,12 +559,14 @@ export function createMockRegistryApply(catalog = REGISTRY_CATALOG, { state = cr
         // Simulate the elevated script failing mid-way: steps before the
         // failing one landed, the failing step + the rest did not run.
         for (const step of steps.slice(0, failStep)) state.applyStep(step);
-        const executed = steps.slice(0, failStep + 1).map((_, i) => ({ step: i, ok: i < failStep }));
+        const reason = failAt.error ?? 'access denied (0x5): the command failed without output';
+        const executed = steps.slice(0, failStep + 1).map((_, i) => (i < failStep
+          ? { step: i, ok: true }
+          : { step: i, ok: false, error: `${reason} (target: ${stepTarget(steps[i])})` }));
         return assembleResult(entry, action, steps, executed, false);
       }
-      for (const step of steps) state.applyStep(step);
-      const perStep = steps.map((s, i) => ({ step: i, ok: true, status: 'done', label: stepLabel(s) }));
-      return { ok: true, canceled: false, message: `${entry.name}: ${perStep.map((p) => p.label).join('; ')}`, perStep };
+      const changed = steps.map((step) => state.applyStep(step));
+      return successResult(entry, action, steps, changed);
     },
   };
 }

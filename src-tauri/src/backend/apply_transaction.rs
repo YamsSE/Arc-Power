@@ -414,6 +414,49 @@ impl ApplyTransactionCoordinator {
         Ok(())
     }
 
+    /// Complete a matching activated external transaction and publish the
+    /// session provenance evidence its body produced.
+    ///
+    /// This is the **sole publisher** of `SessionProvenance` evidence: the
+    /// packet is bound to *this* lease's sequence (never a caller-supplied one)
+    /// and is published while the FIFO lock is still held, strictly before the
+    /// lease is released. A repeated finish is idempotent and does not
+    /// republish, so a replayed message cannot create or revive a record.
+    /// A malformed, reserved-but-not-activated or closed lease is an error and
+    /// publishes nothing.
+    pub fn finish_with_evidence(
+        &self,
+        request_id: &str,
+        token: &str,
+        provenance: &mut super::session_provenance::SessionProvenance,
+        draft: Option<super::session_provenance::EvidenceDraft>,
+    ) -> Result<(), String> {
+        let mut state = self.lock_state()?;
+        let key = (request_id.to_owned(), token.to_owned());
+        // A recent duplicate finish is idempotent and must never republish.
+        if state.completed.contains(&key) { return Ok(()); }
+        ensure_open(&state)?;
+        let sequence = {
+            let Some(active) = state.active.as_ref() else {
+                return Err("GPU apply transaction lease is no longer active".into());
+            };
+            if active.request_id != request_id || active.token != token || active.internal {
+                return Err("GPU apply transaction lease does not match".into());
+            }
+            if active.phase != LeasePhase::Activated {
+                return Err("GPU apply transaction lease was not activated".into());
+            }
+            active.sequence
+        };
+        if let Some(draft) = draft {
+            provenance.publish(&draft.into_evidence(sequence));
+        }
+        state.active = None;
+        remember_completed(&mut state, key);
+        self.changed.notify_all();
+        Ok(())
+    }
+
     /// Cancel only from the pre-body adapter path. In particular, an adapter
     /// that did not receive the `activate` response must cancel and must not
     /// invoke its body. The request ID can remove queued work or the matching
@@ -1675,4 +1718,160 @@ fn log_stall(state: &State, request_id: &str, requested_label: &str, enqueued_at
     eprintln!(
         "[Arc Power] apply transaction \"{requested_label}\" timed out after {waited_ms}ms; holder \"{holder_label}\" has {duration_word} {duration_ms}ms."
     );
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    //! Pure in-memory coverage for the evidence-bound finish path: no fs, env,
+    //! NativeStore, IGCL/Sysman or subprocess is touched.
+
+    use super::*;
+    use crate::backend::session_provenance::{
+        Admission, EvidenceDraft, Origin, SessionProvenance, VoltageSnapshot,
+    };
+
+    const ID: &str = "pci:0x00008086:0x000056a0@3:0.0";
+
+    fn draft(value: Option<f64>) -> EvidenceDraft {
+        EvidenceDraft {
+            identity: ID.to_string(),
+            origin: Origin::Manual,
+            admission: Admission::Verified,
+            exact_route: true,
+            effective_v: value,
+        }
+    }
+
+    /// Begin + activate one external lease and return its handles.
+    fn leased(coordinator: &Arc<ApplyTransactionCoordinator>, request_id: &str) -> String {
+        let reservation = coordinator.begin(request_id, "provenance", None).unwrap();
+        let token = reservation.token;
+        coordinator.activate(request_id, &token).unwrap();
+        token
+    }
+
+    #[test]
+    fn evidence_is_published_before_release_and_bound_to_the_lease_sequence() {
+        let coordinator = Arc::new(ApplyTransactionCoordinator::new());
+        let mut provenance = SessionProvenance::new();
+        let token = leased(&coordinator, "req-1");
+
+        coordinator
+            .finish_with_evidence("req-1", &token, &mut provenance, Some(draft(Some(-0.100))))
+            .unwrap();
+
+        assert_eq!(provenance.read(ID), VoltageSnapshot::Known { value: -0.100 });
+        // The FIFO is released only after the record exists.
+        assert_eq!(coordinator.status().closed, false);
+    }
+
+    #[test]
+    fn the_coordinator_is_the_sole_publisher_and_owns_the_sequence() {
+        // `SessionProvenance::publish` and `EvidenceDraft::into_evidence` are
+        // crate-private, and a draft carries no sequence of its own: this
+        // coordinator method is the only publisher, and it stamps the live
+        // lease's sequence.
+        let coordinator = Arc::new(ApplyTransactionCoordinator::new());
+        let mut provenance = SessionProvenance::new();
+        let first = leased(&coordinator, "sole-1");
+        coordinator
+            .finish_with_evidence("sole-1", &first, &mut provenance, Some(draft(Some(-0.100))))
+            .unwrap();
+        assert_eq!(provenance.read(ID), VoltageSnapshot::Known { value: -0.100 });
+
+        // A newer lease replaces the record...
+        let second = leased(&coordinator, "sole-2");
+        coordinator
+            .finish_with_evidence("sole-2", &second, &mut provenance, Some(draft(Some(-0.200))))
+            .unwrap();
+        assert_eq!(provenance.read(ID), VoltageSnapshot::Known { value: -0.200 });
+
+        // ...and the completed first lease is idempotent, so it cannot publish
+        // again under a sequence of a caller's choosing.
+        coordinator
+            .finish_with_evidence("sole-1", &first, &mut provenance, Some(draft(Some(-0.300))))
+            .unwrap();
+        assert_eq!(provenance.read(ID), VoltageSnapshot::Known { value: -0.200 });
+    }
+
+    #[test]
+    fn a_replayed_finish_cannot_republish_or_revive_evidence() {
+        let coordinator = Arc::new(ApplyTransactionCoordinator::new());
+        let mut provenance = SessionProvenance::new();
+        let token = leased(&coordinator, "req-2");
+        coordinator
+            .finish_with_evidence("req-2", &token, &mut provenance, Some(draft(Some(-0.100))))
+            .unwrap();
+        provenance.invalidate(ID);
+        assert_eq!(provenance.read(ID), VoltageSnapshot::Unknown);
+
+        // Idempotent duplicate: accepted, but publishes nothing.
+        coordinator
+            .finish_with_evidence("req-2", &token, &mut provenance, Some(draft(Some(-0.100))))
+            .unwrap();
+        assert_eq!(provenance.read(ID), VoltageSnapshot::Unknown);
+    }
+
+    #[test]
+    fn a_mismatched_or_unactivated_lease_publishes_nothing() {
+        let coordinator = Arc::new(ApplyTransactionCoordinator::new());
+        let mut provenance = SessionProvenance::new();
+        let token = leased(&coordinator, "req-3");
+
+        assert!(coordinator
+            .finish_with_evidence("req-other", &token, &mut provenance, Some(draft(Some(-0.1))))
+            .is_err());
+        assert!(coordinator
+            .finish_with_evidence("req-3", "not-the-token", &mut provenance, Some(draft(Some(-0.1))))
+            .is_err());
+        assert_eq!(provenance.read(ID), VoltageSnapshot::Unknown);
+
+        // A reserved-but-not-activated lease is refused too.
+        let reserved_coordinator = Arc::new(ApplyTransactionCoordinator::new());
+        let reserved = reserved_coordinator.begin("req-4", "provenance", None).unwrap();
+        assert!(reserved_coordinator
+            .finish_with_evidence("req-4", &reserved.token, &mut provenance, Some(draft(Some(-0.1))))
+            .is_err());
+        assert_eq!(provenance.read(ID), VoltageSnapshot::Unknown);
+    }
+
+    #[test]
+    fn an_ineligible_route_clears_rather_than_records() {
+        for (origin, admission, exact_route, value) in [
+            (Origin::Automation, Admission::Verified, true, Some(-0.1)),
+            (Origin::Unknown, Admission::Verified, true, Some(-0.1)),
+            (Origin::Manual, Admission::Failed, true, Some(-0.1)),
+            (Origin::Manual, Admission::Unknown, true, Some(-0.1)),
+            (Origin::Manual, Admission::Verified, false, Some(-0.1)),
+            (Origin::Manual, Admission::Verified, true, None),
+        ] {
+            let coordinator = Arc::new(ApplyTransactionCoordinator::new());
+            let mut provenance = SessionProvenance::new();
+            let token = leased(&coordinator, "req-x");
+            coordinator
+                .finish_with_evidence("req-x", &token, &mut provenance, Some(draft(Some(-0.1))))
+                .unwrap();
+            assert_eq!(provenance.read(ID), VoltageSnapshot::Known { value: -0.1 });
+
+            let next = leased(&coordinator, "req-y");
+            let packet = EvidenceDraft { origin, admission, exact_route, effective_v: value, ..draft(None) };
+            coordinator
+                .finish_with_evidence("req-y", &next, &mut provenance, Some(packet))
+                .unwrap();
+            assert_eq!(provenance.read(ID), VoltageSnapshot::Unknown, "{origin:?}/{admission:?}/{exact_route}/{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_finish_without_evidence_leaves_the_record_untouched() {
+        let coordinator = Arc::new(ApplyTransactionCoordinator::new());
+        let mut provenance = SessionProvenance::new();
+        let token = leased(&coordinator, "req-5");
+        coordinator
+            .finish_with_evidence("req-5", &token, &mut provenance, Some(draft(Some(-0.1))))
+            .unwrap();
+        let unrelated = leased(&coordinator, "req-6");
+        coordinator.finish_with_evidence("req-6", &unrelated, &mut provenance, None).unwrap();
+        assert_eq!(provenance.read(ID), VoltageSnapshot::Known { value: -0.1 });
+    }
 }

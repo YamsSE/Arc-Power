@@ -14,6 +14,7 @@
 
 import { applyProfile, resolveApplyDeviceId } from './apply-on-boot.js';
 import { activeProfileEntries } from './store/profile-store.js';
+import { canonicalProfileById } from './store/profile-identity.js';
 import { TRAY_BALLOON_TITLE, trayBalloonForOutcome } from './tray.js';
 // M24 (Part B): the channel vocabulary is HOISTED into ipc-core.js (the
 // owner of the channel names); this module re-exports the constant
@@ -43,6 +44,9 @@ export { DEVICE_STATE_UPDATED_CHANNEL };
  * @param {{
  *   backend: import('./backend/backend.interface.js').IOCBackend,
  *   store: import('./store/profile-store.js').ProfileStore,
+ *   profileId?: string | null, // optional single-profile quick action
+ *   applyProfileFn?: typeof applyProfile, // injectable apply seam for tests
+ *   onProfileActivated?: ((activation: { profileId: string, deviceKey: string }) => Promise<void>) | null,
  *   oldIgcl?: object | null,
  *   applyRunner?: object | null,
  *   sysmanPowerLimits?: object | null,  // M17i: the sysman PL2 companion
@@ -56,14 +60,29 @@ export { DEVICE_STATE_UPDATED_CHANNEL };
  * }} deps
  * @returns {Promise<void>}
  */
-export async function trayApplyActiveProfile({ backend, store, oldIgcl = null, applyRunner = null, sysmanPowerLimits = null, getWindow = () => null, getTray = () => null, log = console.error }) {
+export async function trayApplyActiveProfile({ backend, store, profileId = null, applyProfileFn = applyProfile, onProfileActivated = null, oldIgcl = null, applyRunner = null, sysmanPowerLimits = null, getWindow = () => null, getTray = () => null, log = console.error }) {
   try {
     const settings = await store.loadSettings();
     const profiles = await store.loadProfiles();
-    const entries = activeProfileEntries(settings, profiles);
-    // M152: tray apply is per physical GPU. A multi-GPU session may have one
-    // active profile for each adapter; applying only the legacy scalar would
-    // silently leave the other tuned GPU untouched.
+    let entries;
+    if (profileId) {
+      const profile = canonicalProfileById(profiles, profileId);
+      if (!profile) {
+        log(`[tray] selected profile '${profileId}' is no longer available`);
+        return;
+      }
+      entries = [{
+        profileId,
+        deviceKey: profile.deviceKey ?? settings.deviceKey ?? null,
+        profile,
+      }];
+    } else {
+      entries = activeProfileEntries(settings, profiles);
+    }
+    // M152: the active-profile action is per physical GPU. A multi-GPU
+    // session may have one active profile for each adapter; applying only the
+    // legacy scalar would silently leave another tuned GPU untouched. The
+    // optional profileId path intentionally applies only the selected entry.
     const results = [];
     for (const entry of entries) {
       let entryDeviceId = null;
@@ -72,7 +91,7 @@ export async function trayApplyActiveProfile({ backend, store, oldIgcl = null, a
         // Resolve each profile independently. A stale/missing adapter for one
         // map entry must not prevent the other physical GPUs from applying.
         entryDeviceId = await resolveApplyDeviceId(backend, store, null, entry.deviceKey ?? undefined);
-        out = await applyProfile({
+        out = await applyProfileFn({
           backend,
           store,
           profileId: entry.profileId,
@@ -93,6 +112,19 @@ export async function trayApplyActiveProfile({ backend, store, oldIgcl = null, a
         const win = getWindow();
         if (win && !win.isDestroyed()) {
           win.webContents.send(DEVICE_STATE_UPDATED_CHANNEL, { deviceId: entryDeviceId, deviceKey: entry.deviceKey ?? null, state: out.state });
+        }
+      }
+    }
+    if (profileId) {
+      for (const { entry, out } of results) {
+        // Persist selection only after the complete single-profile apply has
+        // succeeded, and use the identity resolved by applyProfile rather
+        // than the possibly stale key stored on the profile.
+        if (out.applied !== true || typeof out.deviceKey !== 'string' || !out.deviceKey) continue;
+        try {
+          await onProfileActivated?.({ profileId: entry.profileId, deviceKey: out.deviceKey });
+        } catch (err) {
+          log(`[tray] profile '${entry.profileId}' applied but active status could not be saved: ${err.message}`);
         }
       }
     }

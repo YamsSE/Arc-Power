@@ -47,14 +47,13 @@ export const OVERLAY_POSITION_LABELS: Record<OverlayPosition, string> = {
 
 /** M24: the overlay THEME ids - the persisted-truth owner is
  *  profile-store.js; this is the renderer mirror (keep both in lockstep).
- *  'classic' is the original RTSS-style HUD; 'arc' is the redesigned
- *  Intel-Arc-tinted harness (the PRODUCT default - the redesign IS the
- *  product; 'classic' stays one click away via the Overlay Settings Theme
- *  row). Absent/garbage -> 'arc' (the store's absent-field default). */
+ *  'classic' is the stock product theme. A persisted 'arc' is a retired
+ *  compatibility value; the resolver ignores it and renders classic. Absent/
+ *  garbage -> 'classic' (the store's default). */
 export const OVERLAY_THEMES: readonly string[] = ['classic', 'arc'];
 /** M24: the product-default overlay theme ('arc' - the redesign; the
  *  persisted-truth owner is profile-store.js, keep both in lockstep). */
-export const OVERLAY_THEME_DEFAULT = 'arc';
+export const OVERLAY_THEME_DEFAULT = 'classic';
 export type OverlayTemperatureUnit = 'C' | 'F';
 export const OVERLAY_TEMPERATURE_UNIT_DEFAULT: OverlayTemperatureUnit = 'C';
 
@@ -123,9 +122,18 @@ export function formatOverlayTemperature(valueC: number | null, preferredUnit: u
 }
 
 /** Optional overlay presentation providers. RTSS remains the default; the
- * CapFrameX-style provider is Arc Power's independent hook-free renderer. */
-export const OVERLAY_RENDERERS = ['rtss', 'capframex'] as const;
+ * Arc Power Overlay is Arc Power's independent hook-free renderer. The legacy
+ * persisted spelling `capframex` is read as `arcpower`. */
+export const OVERLAY_RENDERERS = ['rtss', 'arcpower'] as const;
 export type OverlayRenderer = typeof OVERLAY_RENDERERS[number];
+
+/** Canonical overlay provider id, or null for an unknown value. */
+export function normalizeOverlayRenderer(v: unknown): OverlayRenderer | null {
+  if (v === 'capframex') return 'arcpower';
+  return typeof v === 'string' && (OVERLAY_RENDERERS as readonly string[]).includes(v)
+    ? v as OverlayRenderer
+    : null;
+}
 
 export function isValidOverlayRenderer(v: unknown): v is OverlayRenderer {
   return typeof v === 'string' && (OVERLAY_RENDERERS as readonly string[]).includes(v);
@@ -214,7 +222,10 @@ export const OVERLAY_STATS_DEFAULT: readonly string[] = [
   'fps', 'api', 'frametime',
 ];
 
-/** M6: the Overlay Settings page's tickbox labels (one per stat id). */
+// Metric-label convention: sentence case with acronyms preserved (CPU, GPU,
+// RAM, VRAM, API, FPS). The chip drops the repeated category prefix; the
+// picker keeps it. Every new stat follows this rule.
+/** M6: the full metric-picker labels (one per stat id). */
 export const OVERLAY_STAT_LABELS: Record<string, string> = {
   fps: 'FPS',
   'fps-avg': 'AVG FPS',
@@ -222,30 +233,63 @@ export const OVERLAY_STAT_LABELS: Record<string, string> = {
   'fps-1pct-low': '1%',
   'fps-99pct': '99%',
   api: 'Graphics API',
-  'cpu-util': 'CPU Util',
-  'cpu-clock': 'CPU Clock',
-  'cpu-temp': 'CPU Temp',
+  'cpu-util': 'CPU util',
+  'cpu-clock': 'CPU clock',
+  'cpu-temp': 'CPU temp',
   // M13: the CPU wattage stat (the CPU-row watt field after the temp).
-  'cpu-power': 'CPU Wattage',
+  'cpu-power': 'CPU power',
   // M13: the Memory row's label renames to RAM (the stat id stays
   // 'memory-util' - internal, zero churn).
   'memory-util': 'RAM',
-  'gpu-util': 'GPU Util',
-  'gpu-clock': 'GPU Core clock',
+  'gpu-util': 'GPU util',
+  'gpu-clock': 'GPU core clock',
   // M16: the GPU voltage stat - a FIELD INSIDE the GPU row (between the
   // temp and the power fields - the amended shape; the standalone Voltage
   // row is gone). This is the tickbox label.
-  'gpu-voltage': 'GPU Voltage',
-  'gpu-temp': 'GPU Temp',
-  'gpu-power': 'GPU Wattage',
-  'gpu-fan': 'GPU Fan',
+  'gpu-voltage': 'GPU voltage',
+  'gpu-temp': 'GPU temp',
+  'gpu-power': 'GPU power',
+  'gpu-fan': 'GPU fan',
   // M16: the mem-clock stat LEFT the GPU row - it now leads the VRAM row
   // ('MemClock;VRAM;VramTEMP' - the user's requested order).
   'gpu-mem-clock': 'Mem clock',
   'gpu-vram': 'VRAM',
   'gpu-vram-temp': 'VRAM temp',
-  frametime: 'Frametime graph',
+  frametime: 'Frametime',
 };
+
+/** Compact chip labels for the Overlay Editor section rows. The section
+ *  label already names the category, so the chip drops the repeated prefix
+ *  ("GPU core clock" -> "Core clock"). Full labels stay in the picker menu.
+ *  Convention: sentence case with acronyms preserved (CPU, GPU, RAM, VRAM,
+ *  API, FPS); see OVERLAY_STAT_LABELS. */
+export const OVERLAY_STAT_CHIP_LABELS: Record<string, string> = {
+  'cpu-util': 'Util',
+  'cpu-clock': 'Clock',
+  'cpu-temp': 'Temp',
+  'cpu-power': 'Power',
+  'memory-util': 'RAM',
+  'gpu-util': 'Util',
+  'gpu-clock': 'Core clock',
+  'gpu-voltage': 'Voltage',
+  'gpu-temp': 'Temp',
+  'gpu-power': 'Power',
+  'gpu-fan': 'Fan',
+  'gpu-mem-clock': 'Mem clock',
+  'gpu-vram': 'VRAM',
+  'gpu-vram-temp': 'VRAM temp',
+  'fps': 'FPS',
+  'fps-avg': 'AVG FPS',
+  'fps-01pct-low': '0.1%',
+  'fps-1pct-low': '1%',
+  'fps-99pct': '99%',
+  api: 'Graphics API',
+  frametime: 'Frametime',
+};
+
+export function overlayStatChipLabel(stat: string): string {
+  return OVERLAY_STAT_CHIP_LABELS[stat] ?? OVERLAY_STAT_LABELS[stat] ?? stat;
+}
 
 /** M6: the overlay text color presets (white = the stock color; the custom
  *  hex input accepts any /^#[0-9a-fA-F]{6}$/ value). */
@@ -412,6 +456,203 @@ export function normalizeOverlayStats(v: unknown): string[] {
     }
   }
   return out;
+}
+
+/** Layout v2: the HUD categories, in their historical order. */
+export const OVERLAY_ROW_CATEGORIES = ['fps', 'frametime', 'cpu', 'ram', 'gpu', 'vram', 'api'] as const;
+export type OverlayRowCategory = (typeof OVERLAY_ROW_CATEGORIES)[number];
+export type OverlayRowAlign = 'left' | 'center' | 'right';
+
+/**
+ * The maximum custom row label, in Unicode code points. 24 characters fits
+ * the 336 px Arc Power panel heading at scale 1 with the stock 0.94 rem type
+ * and leaves room for the renderer's own suffix (multi-GPU ordinal).
+ */
+export const OVERLAY_ROW_LABEL_MAX = 24;
+
+/** One user-defined block of the HUD (normalized by overlay-layout-store.js). */
+export interface OverlayRow {
+  id: string;
+  stats: string[];
+  align: OverlayRowAlign;
+  gap: number;
+  offset: { x: number; y: number };
+  /** Optional custom heading. Absent means the renderer's stock heading. */
+  label?: string;
+}
+
+/**
+ * Normalize a custom row label. Plain text only: control characters and the
+ * RTSS/format reserved characters (<>{} and zero-width marks) become spaces,
+ * internal whitespace collapses, the value trims, and the result is capped at
+ * OVERLAY_ROW_LABEL_MAX code points. Blank input returns null (use stock).
+ */
+export function normalizeOverlayRowLabel(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const cleaned = value
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, ' ')
+    .replace(/[<>{}]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+  return Array.from(cleaned).slice(0, OVERLAY_ROW_LABEL_MAX).join('');
+}
+
+/** The single stat -> HUD line mapping shared by the HUD and the editor. */
+const OVERLAY_STAT_CATEGORY: Record<string, OverlayRowCategory> = {
+  'fps': 'fps', 'fps-avg': 'fps', 'fps-01pct-low': 'fps', 'fps-1pct-low': 'fps', 'fps-99pct': 'fps', frametime: 'frametime',
+  'cpu-util': 'cpu', 'cpu-clock': 'cpu', 'cpu-temp': 'cpu', 'cpu-power': 'cpu',
+  'memory-util': 'ram',
+  'gpu-util': 'gpu', 'gpu-clock': 'gpu', 'gpu-voltage': 'gpu', 'gpu-temp': 'gpu', 'gpu-power': 'gpu', 'gpu-fan': 'gpu',
+  'gpu-mem-clock': 'vram', 'gpu-vram': 'vram', 'gpu-vram-temp': 'vram',
+  api: 'api',
+};
+
+/** The first custom label each HUD category owns (undefined = stock). */
+export function overlayRowLabels(value: unknown): Partial<Record<OverlayRowCategory, string>> {
+  const labels: Partial<Record<OverlayRowCategory, string>> = {};
+  const claimed = new Set<OverlayRowCategory>();
+  for (const row of normalizeOverlayRows(value)) {
+    const categories: OverlayRowCategory[] = [];
+    for (const stat of row.stats) {
+      const category = overlayCategoryOfStat(stat);
+      if (category && !claimed.has(category) && !categories.includes(category)) categories.push(category);
+    }
+    if (categories.length === 0) continue;
+    for (const category of categories) {
+      claimed.add(category);
+      if (row.label) labels[category] = row.label;
+    }
+  }
+  return labels;
+}
+
+/** The HUD line a stat renders in, or null for an unknown id. */
+export function overlayCategoryOfStat(stat: string): OverlayRowCategory | null {
+  return typeof stat === 'string' ? OVERLAY_STAT_CATEGORY[stat] ?? null : null;
+}
+
+/** Tolerant reader for the pushed rows field (a malformed layout never
+ *  reaches the HUD: the push normalizes it, and this gate must not throw). */
+export function normalizeOverlayRows(value: unknown): OverlayRow[] {
+  if (!Array.isArray(value)) return [];
+  const rows: OverlayRow[] = [];
+  for (const item of value.slice(0, 12)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const row = item as Record<string, unknown>;
+    if (!Array.isArray(row.stats)) continue;
+    const stats: string[] = [];
+    for (const stat of row.stats) {
+      if (typeof stat === 'string' && overlayCategoryOfStat(stat) && !stats.includes(stat)) stats.push(stat);
+      if (stats.length >= 32) break;
+    }
+    const offset = row.offset && typeof row.offset === 'object' && !Array.isArray(row.offset)
+      ? row.offset as Record<string, unknown>
+      : null;
+    const clamp = (n: unknown, min: number, max: number): number => {
+      const number = typeof n === 'number' && Number.isFinite(n) ? n : 0;
+      return Math.min(max, Math.max(min, number));
+    };
+    const label = normalizeOverlayRowLabel(row.label);
+    const normalized: OverlayRow = {
+      id: typeof row.id === 'string' && row.id ? row.id : 'row' + (rows.length + 1),
+      stats,
+      align: row.align === 'center' || row.align === 'right' ? row.align : 'left',
+      gap: clamp(row.gap, 0, 64),
+      offset: { x: clamp(offset?.x, -2048, 2048), y: clamp(offset?.y, -2048, 2048) },
+    };
+    if (label !== null) normalized.label = label;
+    rows.push(normalized);
+  }
+  // Frametime is its own row category now. Older layouts carried it inside
+  // the FPS row; split it out once so the chart has a real, reorderable row
+  // instead of riding inside FPS.
+  if (rows.some((row) => row.stats.includes('frametime') && row.stats.length > 1)) {
+    const cleaned: OverlayRow[] = [];
+    let insertAt = -1;
+    for (const row of rows) {
+      const hadFrametime = row.stats.includes('frametime');
+      if (hadFrametime && insertAt < 0) insertAt = cleaned.length;
+      const stats = row.stats.filter((stat) => stat !== 'frametime');
+      if (stats.length > 0) cleaned.push({ ...row, stats });
+    }
+    if (insertAt < 0) insertAt = cleaned.length;
+    let id = 'frametime';
+    let suffix = 2;
+    while (cleaned.some((row) => row.id === id)) {
+      id = 'frametime-' + suffix;
+      suffix += 1;
+    }
+    cleaned.splice(insertAt, 0, { id, stats: ['frametime'], align: 'left', gap: 0, offset: { x: 0, y: 0 } });
+    return cleaned;
+  }
+  return rows;
+}
+
+export interface OverlayRowPlacement {
+  order: number;
+  align: OverlayRowAlign;
+  gap: number;
+  offset: { x: number; y: number };
+}
+
+export interface OverlayRowPlan {
+  /** False for a v1/flat payload: the HUD keeps its untouched layout. */
+  active: boolean;
+  /** True when the plan differs from the canonical stack (divider off). */
+  custom: boolean;
+  placements: Record<OverlayRowCategory, OverlayRowPlacement>;
+}
+
+function canonicalPlacements(): Record<OverlayRowCategory, OverlayRowPlacement> {
+  return Object.fromEntries(OVERLAY_ROW_CATEGORIES.map((category, index) => [category, {
+    order: index, align: 'left' as const, gap: 0, offset: { x: 0, y: 0 },
+  }])) as Record<OverlayRowCategory, OverlayRowPlacement>;
+}
+
+/**
+ * Map the rows onto the six HUD lines. A category belongs to the first row
+ * that names one of its stats; a row's gap applies once, before its first
+ * line. Unknown/duplicate categories are ignored.
+ */
+export function overlayRowPlan(value: unknown): OverlayRowPlan {
+  const rows = normalizeOverlayRows(value);
+  const placements = canonicalPlacements();
+  if (rows.length === 0) return { active: false, custom: false, placements };
+  const claimed = new Set<OverlayRowCategory>();
+  let order = 0;
+  for (const row of rows) {
+    const categories: OverlayRowCategory[] = [];
+    for (const stat of row.stats) {
+      const category = overlayCategoryOfStat(stat);
+      if (category && !claimed.has(category) && !categories.includes(category)) categories.push(category);
+    }
+    if (categories.length === 0) continue;
+    categories.forEach((category, index) => {
+      claimed.add(category);
+      placements[category] = {
+        order,
+        align: row.align,
+        gap: index === 0 ? row.gap : 0,
+        offset: { ...row.offset },
+      };
+    });
+    order += 1;
+  }
+  // Categories no row names keep their canonical slot after the plan.
+  let fallbackOrder = order;
+  OVERLAY_ROW_CATEGORIES.forEach((category) => {
+    if (!claimed.has(category)) {
+      placements[category] = { order: fallbackOrder, align: 'left', gap: 0, offset: { x: 0, y: 0 } };
+      fallbackOrder += 1;
+    }
+  });
+  const custom = OVERLAY_ROW_CATEGORIES.some((category, index) => {
+    const placement = placements[category];
+    return placement.order !== index || placement.align !== 'left' || placement.gap !== 0
+      || placement.offset.x !== 0 || placement.offset.y !== 0;
+  });
+  return { active: true, custom, placements };
 }
 
 /** M6: whether v is a valid 6-digit hex color (the ipc-core + store

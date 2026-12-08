@@ -49,7 +49,10 @@ use super::{
     arc_sleep_policy::normalize_arc_sleep_settings,
     native_store::NativeStore,
     native_system::BuildKind,
-    profile_store::active_profile_entries,
+    profile_store::{
+        active_profile_entries, active_profile_settings_patch, normalize_profile_gpu_key,
+        profile_by_id,
+    },
     settings::THEMES,
     settings_write::normalized_field,
     wire::{decode, WireValue},
@@ -64,7 +67,7 @@ const PATCH_ERROR: &str = "profiles-settings-save: patch must be an object";
 // can be promoted to the native settings writer without changing the saved
 // envelope by even one field.
 const OVERLAY_POSITIONS: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
-const OVERLAY_RENDERERS: [&str; 2] = ["rtss", "capframex"];
+const OVERLAY_RENDERERS: [&str; 2] = ["rtss", "arcpower"];
 const OVERLAY_THEMES: [&str; 2] = ["classic", "arc"];
 const OVERLAY_STAT_IDS: [&str; 21] = [
     "fps", "fps-avg", "fps-01pct-low", "fps-1pct-low", "fps-99pct", "api",
@@ -87,6 +90,17 @@ fn overlay_choice(key: &str, value: &Value, allowed: &[&str]) -> Result<String, 
     let error = format!("{key} must be one of: {}", allowed.join(", "));
     match value.as_str() {
         Some(text) if allowed.contains(&text) => Ok(text.to_owned()),
+        _ => Err(error),
+    }
+}
+
+/// `capframex` is the legacy persisted spelling of the Arc Power Overlay
+/// provider; accept it from an old renderer and persist the canonical id.
+fn overlay_renderer(value: &Value) -> Result<String, String> {
+    let error = format!("overlayRenderer must be one of: {}", OVERLAY_RENDERERS.join(", "));
+    match value.as_str() {
+        Some("capframex") => Ok("arcpower".to_owned()),
+        Some(text) if OVERLAY_RENDERERS.contains(&text) => Ok(text.to_owned()),
         _ => Err(error),
     }
 }
@@ -219,6 +233,12 @@ const STARTUP_INTENT_KEYS: [&str; 4] =
 /// snapshot would otherwise lose one of the two patches.
 static SAVE_QUEUE: Mutex<()> = Mutex::new(());
 
+// The integration-style concurrency tests intentionally pause while holding
+// SAVE_QUEUE. Serialize those scenarios so independent tests cannot consume
+// each other's bounded rendezvous windows or poison the shared queue.
+#[cfg(test)]
+pub(crate) static PROFILE_QUEUE_INTERLEAVING_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 enum Patch {
     /// An Electron-owned patch: the compatibility service keeps the channel.
     Delegate,
@@ -280,9 +300,344 @@ fn save(store: &NativeStore, patch: &Value, kind: BuildKind) -> Result<Value, St
     with_save_queue(|| apply(store, patch, kind, |enabled| super::startup::set_registration(kind, enabled)))
 }
 
-/// Serialize every native read-modify-write over the shared settings file,
-/// including the separate RTSS startup setting path. This mirrors the
-/// compatibility service's single `queueSettingsSave` for both channels.
+/// Atomically merge a successful tray activation into the latest active-map
+/// snapshot. The queue spans the read through persistence, so another GPU's
+/// profile save cannot be overwritten by an activation built from stale data.
+#[derive(Debug)]
+pub struct ProfileActivationSaveError {
+    pub message: String,
+    pub conflict: bool,
+    /// False only when the settings file did not commit. Registration and tray
+    /// rebuild failures happen after persistence and must not trigger rollback.
+    pub settings_committed: bool,
+}
+
+pub fn save_profile_activation(
+    store: &NativeStore,
+    profile_id: &str,
+    device_key: &str,
+    kind: BuildKind,
+    mock_mode: bool,
+) -> Result<(), String> {
+    save_profile_activation_with_status(store, profile_id, device_key, kind, mock_mode)
+        .map_err(|error| error.message)
+}
+
+pub fn save_profile_activation_with_status(
+    store: &NativeStore,
+    profile_id: &str,
+    device_key: &str,
+    kind: BuildKind,
+    mock_mode: bool,
+) -> Result<(), ProfileActivationSaveError> {
+    save_profile_activation_with_registration(
+        store, profile_id, device_key, kind, mock_mode,
+        |enabled| super::startup::set_registration(kind, enabled),
+    )
+}
+
+/// Persist a tray activation when the caller already owns `SAVE_QUEUE`, for
+/// example while canonicalizing the profile's GPU key and committing its
+/// active-profile mapping as one operation. Calling this without the queue is
+/// only safe when the caller provides equivalent serialization.
+pub fn save_profile_activation_with_status_under_save_queue(
+    store: &NativeStore,
+    profile_id: &str,
+    device_key: &str,
+    kind: BuildKind,
+    mock_mode: bool,
+) -> Result<(), ProfileActivationSaveError> {
+    save_profile_activation_with_registration_and_hooks_under_save_queue(
+        store,
+        profile_id,
+        device_key,
+        kind,
+        mock_mode,
+        |enabled| super::startup::set_registration(kind, enabled),
+        || {},
+        || {},
+        || {},
+    )
+}
+
+fn save_profile_activation_with_registration(
+    store: &NativeStore,
+    profile_id: &str,
+    device_key: &str,
+    kind: BuildKind,
+    mock_mode: bool,
+    register: impl FnMut(bool) -> Result<(), String>,
+) -> Result<(), ProfileActivationSaveError> {
+    save_profile_activation_with_registration_and_hook(
+        store, profile_id, device_key, kind, mock_mode, register, || {},
+    )
+}
+
+fn save_profile_activation_with_registration_and_hook(
+    store: &NativeStore,
+    profile_id: &str,
+    device_key: &str,
+    kind: BuildKind,
+    mock_mode: bool,
+    register: impl FnMut(bool) -> Result<(), String>,
+    before_atomic_merge: impl FnOnce(),
+) -> Result<(), ProfileActivationSaveError> {
+    save_profile_activation_with_registration_and_hooks(
+        store,
+        profile_id,
+        device_key,
+        kind,
+        mock_mode,
+        register,
+        before_atomic_merge,
+        || {},
+        || {},
+    )
+}
+
+fn save_profile_activation_with_registration_and_hooks(
+    store: &NativeStore,
+    profile_id: &str,
+    device_key: &str,
+    kind: BuildKind,
+    mock_mode: bool,
+    register: impl FnMut(bool) -> Result<(), String>,
+    before_atomic_merge: impl FnOnce(),
+    after_profile_validation: impl FnOnce(),
+    after_settings_commit: impl FnOnce(),
+) -> Result<(), ProfileActivationSaveError> {
+    match with_save_queue(|| {
+        Ok(save_profile_activation_with_registration_and_hooks_under_save_queue(
+            store,
+            profile_id,
+            device_key,
+            kind,
+            mock_mode,
+            register,
+            before_atomic_merge,
+            after_profile_validation,
+            after_settings_commit,
+        ))
+    }) {
+        Ok(result) => result,
+        Err(message) => Err(ProfileActivationSaveError {
+            message,
+            conflict: false,
+            settings_committed: false,
+        }),
+    }
+}
+
+fn save_profile_activation_with_registration_and_hooks_under_save_queue(
+    store: &NativeStore,
+    profile_id: &str,
+    device_key: &str,
+    kind: BuildKind,
+    mock_mode: bool,
+    register: impl FnMut(bool) -> Result<(), String>,
+    before_atomic_merge: impl FnOnce(),
+    after_profile_validation: impl FnOnce(),
+    after_settings_commit: impl FnOnce(),
+) -> Result<(), ProfileActivationSaveError> {
+    save_profile_activation_checked_under_save_queue(store, profile_id, device_key, kind, mock_mode,
+        None, register, before_atomic_merge, after_profile_validation, after_settings_commit)
+}
+
+/// The snapshot is the full row applied by the renderer, not a partial patch.
+/// This only serializes writers in this host; it is not a cross-process lock.
+/// The caller must first prove that `device_key` is the unique canonical key
+/// of the applied target and must refuse mock or otherwise unsupported paths.
+pub fn save_snapshot_activation(
+    store: &NativeStore, expected: &Value, device_key: &str, kind: BuildKind,
+) -> Result<(), ProfileActivationSaveError> {
+    save_snapshot_activation_with_registration(store, expected, device_key, kind,
+        |enabled| super::startup::set_registration(kind, enabled))
+}
+
+/// Inventory is supplied by the host; no setter or broker IPC runs here.
+pub fn snapshot_activation_reply(
+    store: &NativeStore, expected: &Value, device_id: u64, key: &str,
+    kind: BuildKind, mock_mode: bool, inventory: &[Value],
+    live: &Value, vf_step_mhz: f64,
+) -> Value {
+    snapshot_activation_reply_with(expected, device_id, key, mock_mode, inventory, live, vf_step_mhz,
+        || save_snapshot_activation(store, expected, key, kind))
+}
+
+fn snapshot_activation_reply_with(
+    expected: &Value, device_id: u64, key: &str,
+    mock_mode: bool, inventory: &[Value], live: &Value, vf_step_mhz: f64,
+    save: impl FnOnce() -> Result<(), ProfileActivationSaveError>,
+) -> Value {
+    if mock_mode || expected.get("deviceKey").and_then(Value::as_str) != Some(key)
+        || !super::device_selection::exact_canonical_target(inventory, device_id, key)
+    {
+        let message = if mock_mode {
+            "Profile activation is not supported in mock mode."
+        } else if expected.get("deviceKey").and_then(Value::as_str) != Some(key) {
+            "The profile snapshot targets a different GPU."
+        } else {
+            "The selected GPU identity could not be verified for profile activation."
+        };
+        return json!({"status":"unsupported", "committed":false, "message":message});
+    }
+    let allow_adoption = super::vf_apply::is_auto_tuned_profile(expected);
+    let adoption = if allow_adoption {
+        super::vf_apply::vf_profile_activation_adoption(expected, live, vf_step_mhz)
+    } else { None };
+    if let Some(gate) = super::vf_apply::vf_profile_activation_gate_with_adoption(
+        expected, live, vf_step_mhz, allow_adoption,
+    ) {
+        return gate;
+    }
+    match save() {
+        Ok(()) => {
+            let mut reply = json!({"status":"success", "committed":true});
+            if let Some(adoption) = adoption {
+                reply["status"] = json!("adopted-upward");
+                reply["message"] = adoption["message"].clone();
+                reply["adoption"] = adoption;
+            }
+            reply
+        },
+        Err(error) => json!({"status": if error.conflict { "conflict" } else { "error" },
+            "committed": error.settings_committed, "message": error.message}),
+    }
+}
+
+/// Called only after the activation locks have been released.
+pub fn publish_snapshot_activation_commit(reply: &Value, push: impl FnOnce(), rebuild: impl FnOnce()) {
+    if reply.get("committed").and_then(Value::as_bool) == Some(true) {
+        push();
+        rebuild();
+    }
+}
+
+fn save_snapshot_activation_with_registration(
+    store: &NativeStore, expected: &Value, device_key: &str, kind: BuildKind,
+    register: impl FnMut(bool) -> Result<(), String>,
+) -> Result<(), ProfileActivationSaveError> {
+    let id = expected.get("id").and_then(Value::as_str)
+        .filter(|id| super::profile_store::is_valid_profile_id(id))
+        .ok_or_else(|| ProfileActivationSaveError { message: "invalid profile snapshot".into(), conflict: true, settings_committed: false })?;
+    if expected.get("deviceKey").and_then(Value::as_str) != Some(device_key)
+        || device_key.trim().is_empty()
+        || normalize_profile_gpu_key(&json!(device_key)).is_none()
+    {
+        return Err(ProfileActivationSaveError { message: "profile target is not exactly bound".into(), conflict: true, settings_committed: false });
+    }
+    with_save_queue(|| Ok(save_profile_activation_checked_under_save_queue(
+        store, id, device_key, kind, false, Some(expected), register, || {}, || {}, || {},
+    ))).map_err(|message| ProfileActivationSaveError { message, conflict: false, settings_committed: false })?
+}
+
+fn save_profile_activation_checked_under_save_queue(
+    store: &NativeStore,
+    profile_id: &str,
+    device_key: &str,
+    kind: BuildKind,
+    mock_mode: bool,
+    expected: Option<&Value>,
+    mut register: impl FnMut(bool) -> Result<(), String>,
+    before_atomic_merge: impl FnOnce(),
+    after_profile_validation: impl FnOnce(),
+    after_settings_commit: impl FnOnce(),
+) -> Result<(), ProfileActivationSaveError> {
+    let mut post_commit_error = None;
+    let mut conflict = false;
+    let mut has_startup_intent = false;
+    let mut after_profile_validation = Some(after_profile_validation);
+    let mut after_settings_commit = Some(after_settings_commit);
+    // Test seam models a compatibility snapshot committing after the
+    // activation request is selected but before its active map is merged.
+    // The non-mock path below reads and writes under SettingsStore's lock.
+    before_atomic_merge();
+    // Settings-changing activation/import uses SAVE_QUEUE -> profile mutation
+    // -> SettingsStore cache. Profile rename also acquires the queue before
+    // loading or writing the row. No path waits for SAVE_QUEUE while holding
+    // the profile lock.
+    let result = store.with_profile_mutation(|| {
+        // Canonicalization or a compatibility save may finish before
+        // activation starts. Revalidate both row existence and its
+        // resolved GPU key under the same lock that excludes every row
+        // writer through the active-map commit.
+        let profiles = super::services::native_json(store, "load-profiles", json!([]))?;
+        if let Some(expected) = expected {
+            let rows = profiles.as_array().ok_or("profile list is invalid")?;
+            let mut matches = rows.iter().filter(|row| row.get("id").and_then(Value::as_str) == Some(profile_id));
+            if matches.next() != Some(expected) || matches.next().is_some() {
+                conflict = true;
+                return Err("profile snapshot changed, was deleted, or has duplicate IDs".into());
+            }
+        }
+        let profile = profiles.as_array()
+            .and_then(|rows| profile_by_id(rows, profile_id))
+            .ok_or_else(|| format!("saved profile '{profile_id}' is no longer available"))?;
+        if normalize_profile_gpu_key(profile.get("deviceKey").unwrap_or(&Value::Null))
+            .as_deref() != Some(device_key)
+        {
+            return Err(format!(
+                "saved profile '{profile_id}' no longer targets GPU '{device_key}'"
+            ));
+        }
+        after_profile_validation.take().expect("profile validation hook runs once")();
+
+        if mock_mode {
+            store.settings_store().activate_profile(profile_id, device_key)?;
+        } else {
+            store.settings_store().update_settings_atomically(|current| {
+                let patch = active_profile_settings_patch(current, profile_id, device_key)
+                    .ok_or_else(|| "tray profile activation has an invalid profile or GPU key".to_owned())?;
+                let fields = patch.as_object().ok_or("Profile activation patch must be an object")?;
+                has_startup_intent = STARTUP_INTENT_KEYS.iter().any(|key| fields.contains_key(*key));
+                let mut next = current.as_object().cloned()
+                    .ok_or("Settings cache must be an object")?;
+                for (key, value) in fields {
+                    next.insert(key.clone(), value.clone());
+                }
+                let next = Value::Object(next);
+
+                // Match `apply`'s startup registration decision from this
+                // exact committed candidate. The patch always includes both
+                // active-profile intent keys, so a packaged registration
+                // failure is reported after the settings commit. Dev builds
+                // retain the existing best-effort registration behavior.
+                let mut has_active_profile = next["activeProfileId"].as_str()
+                    .is_some_and(|id| !id.is_empty());
+                if let Ok(profiles) = super::services::native_json(store, "load-profiles", json!([])) {
+                    let rows = profiles.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                    has_active_profile = !active_profile_entries(&next, rows).is_empty()
+                        || has_active_profile;
+                }
+                let wanted = super::startup::registration_wanted(
+                    next["startWithWindows"] == Value::Bool(true),
+                    next["ocOnBoot"] == Value::Bool(true),
+                    has_active_profile,
+                );
+                post_commit_error = register(wanted).err();
+                Ok(next)
+            })?;
+        }
+        after_settings_commit.take().expect("settings commit hook runs once")();
+        Ok(())
+    });
+    if let Err(message) = result {
+        return Err(ProfileActivationSaveError { message, conflict, settings_committed: false });
+    }
+    if kind != BuildKind::Dev && has_startup_intent {
+        if let Some(message) = post_commit_error {
+            return Err(ProfileActivationSaveError { message, conflict: false, settings_committed: true });
+        }
+    }
+    Ok(())
+}
+
+/// Serialize native settings read-modify-writes, profile save/update/rename/
+/// delete/import mutations, and compound tray key/activation updates. Their
+/// full transactions must not overlap. Compatibility broker saves also use
+/// their JS queue; mock Tauri full snapshots additionally merge active-profile
+/// map deltas under the shared SettingsStore lock so the two queues cannot lose
+/// a concurrent GPU activation.
 pub fn with_save_queue<T>(operation: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let _queued = SAVE_QUEUE.lock()
         .map_err(|_| "profiles-settings-save: the settings save queue was poisoned".to_owned())?;
@@ -310,8 +665,13 @@ fn apply(store: &NativeStore, patch: &Value, kind: BuildKind,
         let rows = profiles.as_array().map(Vec::as_slice).unwrap_or(&[]);
         has_active_profile = !active_profile_entries(&next, rows).is_empty() || has_active_profile;
     }
-    let wanted = next["startWithWindows"] == Value::Bool(true)
-        || (next["ocOnBoot"] == Value::Bool(true) && has_active_profile);
+    // One registration serves both toggles, so either intent asks for it. The
+    // registration itself refuses a disposable location at write time.
+    let wanted = super::startup::registration_wanted(
+        next["startWithWindows"] == Value::Bool(true),
+        next["ocOnBoot"] == Value::Bool(true),
+        has_active_profile,
+    );
     // The registration write lands BEFORE the settings write, so a partial
     // failure leaves the registration ahead of the intent and the renderer's
     // startup mismatch hint explains the disagreement honestly.
@@ -351,7 +711,7 @@ fn apply_advanced_overlay_patch(next: &mut Value, current: &Value, patch: &Map<S
         next["overlayPosition"] = json!(overlay_choice("overlayPosition", value, &OVERLAY_POSITIONS)?);
     }
     if let Some(value) = patch.get("overlayRenderer") {
-        next["overlayRenderer"] = json!(overlay_choice("overlayRenderer", value, &OVERLAY_RENDERERS)?);
+        next["overlayRenderer"] = json!(overlay_renderer(value)?);
     }
     if let Some(value) = patch.get("overlayScale") {
         next["overlayScale"] = json!(overlay_scale(Some(value)));
@@ -813,6 +1173,32 @@ mod tests {
                 }
             }
         }
+
+        // Both enable orders and independent disables use the same shared
+        // registration, without touching Windows Task Scheduler or the Run key.
+        for launch_first in [true, false] {
+            let fixture = Fixture::new(None, "{\"schemaVersion\":3,\"profiles\":[]}");
+            let store = fixture.store("advanced");
+            store.settings_store().save_settings(&json!({"activeProfileId":"p1"})).unwrap();
+            let mut registered = false;
+            let mut save = |patch: Value| {
+                apply(&store, &patch, BuildKind::Installed, |wanted| {
+                    registered = wanted;
+                    Ok(())
+                }).unwrap();
+                registered
+            };
+            let first = if launch_first { json!({"startWithWindows":true}) } else { json!({"ocOnBoot":true}) };
+            let second = if launch_first { json!({"ocOnBoot":true}) } else { json!({"startWithWindows":true}) };
+            assert!(save(first));
+            assert!(save(second));
+            assert!(save(json!({"startWithWindows":false})));
+            assert_eq!(store.settings_store().load_settings().unwrap()["ocOnBoot"], true);
+            assert!(save(json!({"startWithWindows":true})));
+            assert!(save(json!({"ocOnBoot":false})));
+            assert_eq!(store.settings_store().load_settings().unwrap()["startWithWindows"], true);
+            assert!(!save(json!({"startWithWindows":false})));
+        }
     }
 
     /// R4: an Arc Sleep patch merges into the cached policy through the Arc
@@ -899,9 +1285,445 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_activation_rejects_stale_deleted_duplicate_and_preserves_current_settings() {
+        let original = json!({"id":"p-a","deviceKey":"gpu-a","settings":{"power":1},"name":"Original"});
+        for rows in [
+            json!([{"id":"p-a","deviceKey":"gpu-a","settings":{"power":2},"name":"Original"}]),
+            json!([]),
+            json!([original.clone(), original.clone()]),
+        ] {
+            let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"activeProfileIds":{"gpu-b":"p-b"},"theme":"red"}"#),
+                &json!({"schemaVersion":3,"profiles":rows}).to_string());
+            let store = fixture.store("advanced");
+            let before = store.settings_store().load_settings().unwrap();
+            let mut calls = 0;
+            assert!(save_snapshot_activation_with_registration(&store, &original, "gpu-a", BuildKind::Dev,
+                |_| { calls += 1; Ok(()) }).is_err());
+            assert_eq!(store.settings_store().load_settings().unwrap(), before);
+            assert_eq!(calls, 0);
+        }
+        let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"ocOnBoot":true,"activeProfileIds":{"gpu-b":"p-b"},"theme":"red"}"#),
+            &json!({"schemaVersion":3,"profiles":[original.clone()]}).to_string());
+        let store = fixture.store("advanced");
+        let mut registered = Vec::new();
+        save_snapshot_activation_with_registration(&store, &original, "gpu-a", BuildKind::Dev,
+            |enabled| { registered.push(enabled); Ok(()) }).unwrap();
+        let settings = store.settings_store().load_settings().unwrap();
+        assert_eq!(settings["activeProfileIds"], json!({"gpu-a":"p-a","gpu-b":"p-b"}));
+        assert_eq!(settings["activeProfileId"], "p-a");
+        assert_eq!(settings["theme"], "red");
+        assert_eq!(registered, [true]);
+        assert_eq!(store.settings_store().load_settings_sync().unwrap().unwrap()["activeProfileIds"], settings["activeProfileIds"]);
+        assert!(save_snapshot_activation_with_registration(&store, &original, "gpu-alias", BuildKind::Dev, |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn snapshot_activation_reports_registration_failure_after_commit() {
+        let original = json!({"id":"p-a","deviceKey":"gpu-a","settings":{}});
+        let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"activeProfileIds":{}}"#),
+            &json!({"schemaVersion":3,"profiles":[original.clone()]}).to_string());
+        let store = fixture.store("advanced");
+        let error = save_snapshot_activation_with_registration(&store, &original, "gpu-a", BuildKind::Installed,
+            |_| Err("registration failed".into())).unwrap_err();
+        assert!(error.settings_committed);
+        assert_eq!(error.message, "registration failed");
+        assert_eq!(store.settings_store().load_settings().unwrap()["activeProfileIds"]["gpu-a"], "p-a");
+    }
+
+    #[test]
+    fn snapshot_activation_accepts_a_valid_vf_profile() {
+        let profile = json!({"id":"p-vf","deviceKey":"gpu-a","settings":{
+            "vfCurve":[{"voltageV":0.8,"freqMhz":2000},{"voltageV":1.0,"freqMhz":2500}],
+            "vfCurveStockReference":[{"voltageV":0.8,"freqMhz":2000},{"voltageV":1.0,"freqMhz":2500}],
+            "powerLimitW":114, "fanMode":"auto",
+        }});
+        let inventory = [json!({"id":1,"deviceKey":"gpu-a","deviceKeys":["alias"]})];
+        let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"activeProfileIds":{}}"#),
+            &json!({"schemaVersion":3,"profiles":[profile.clone()]}).to_string());
+        let store = fixture.store("advanced");
+        let live = json!({"vfCurve": [
+            {"voltageV":0.8,"freqMhz":2000},{"voltageV":1.0,"freqMhz":2500}
+        ]});
+        let reply = snapshot_activation_reply_with(&profile, 1, "gpu-a", false, &inventory, &live, 10.0,
+            || save_snapshot_activation_with_registration(
+                &store, &profile, "gpu-a", BuildKind::Dev, |_| Ok(())));
+        assert_eq!(reply, json!({"status":"success","committed":true}));
+        assert_eq!(store.settings_store().load_settings().unwrap()["activeProfileIds"]["gpu-a"], "p-vf");
+    }
+
+    fn vf_profile_10() -> Value {
+        let freqs = [1020_i64, 1730, 2090, 2440, 2820, 2950, 3050, 3130, 3220, 3220];
+        let points = (0..10).map(|index| json!({
+            "voltageV": 0.745 + 0.05 * index as f64,
+            "freqMhz": freqs[index],
+        })).collect::<Vec<_>>();
+        json!({"id":"p-vf","deviceKey":"gpu-a","settings":{
+            "vfCurve": points.clone(),
+            "vfCurveStockReference": points,
+            "powerLimitW":114, "fanMode":"auto",
+        }})
+    }
+
+    fn vf_live(freqs: [i64; 10]) -> Value {
+        json!({"vfCurve": (0..10).map(|index| json!({
+            "voltageV": 0.745 + 0.05 * index as f64,
+            "freqMhz": freqs[index],
+        })).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    fn snapshot_activation_commits_a_small_normalized_vf_profile() {
+        let profile = vf_profile_10();
+        let live = vf_live([1020, 1730, 2090, 2440, 2810, 2950, 3050, 3130, 3220, 3220]);
+        let inventory = [json!({"id":1,"deviceKey":"gpu-a","deviceKeys":["alias"]})];
+        let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"activeProfileIds":{}}"#),
+            &json!({"schemaVersion":3,"profiles":[profile.clone()]}).to_string());
+        let store = fixture.store("advanced");
+        let reply = snapshot_activation_reply_with(&profile, 1, "gpu-a", false, &inventory, &live, 10.0,
+            || save_snapshot_activation_with_registration(
+                &store, &profile, "gpu-a", BuildKind::Dev, |_| Ok(())));
+        assert_eq!(reply, json!({"status":"success","committed":true}));
+        assert_eq!(store.settings_store().load_settings().unwrap()["activeProfileIds"]["gpu-a"], "p-vf");
+    }
+
+    #[test]
+    fn snapshot_activation_refuses_a_divergent_normalized_vf_profile() {
+        let profile = vf_profile_10();
+        let live = vf_live([1000, 1030, 1380, 1910, 2270, 2630, 2890, 3000, 3090, 3180]);
+        let inventory = [json!({"id":1,"deviceKey":"gpu-a","deviceKeys":["alias"]})];
+        let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"activeProfileIds":{}}"#),
+            &json!({"schemaVersion":3,"profiles":[profile.clone()]}).to_string());
+        let store = fixture.store("advanced");
+        let before = fixture.bytes("profiles.json");
+        let reply = snapshot_activation_reply_with(&profile, 1, "gpu-a", false, &inventory, &live, 10.0,
+            || panic!("a divergent activation must not save"));
+        assert_eq!(reply["status"], "normalized-divergent");
+        assert_eq!(reply["committed"], false);
+        assert_eq!(reply["frequencyDeltas"].as_array().unwrap().len(), 10);
+        assert!(reply["message"].as_str().unwrap().contains("Re-run Auto Tuning"));
+        assert_eq!(store.settings_store().load_settings().unwrap()["activeProfileIds"].as_object().unwrap().len(), 0);
+        assert_eq!(fixture.bytes("profiles.json"), before);
+    }
+
+    #[test]
+    fn snapshot_activation_refuses_an_upward_normalized_vf_profile() {
+        let profile = vf_profile_10();
+        let live = vf_live([1020, 1730, 2090, 2440, 2820, 2950, 3050, 3130, 3230, 3220]);
+        let inventory = [json!({"id":1,"deviceKey":"gpu-a","deviceKeys":["alias"]})];
+        let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"activeProfileIds":{}}"#),
+            &json!({"schemaVersion":3,"profiles":[profile.clone()]}).to_string());
+        let store = fixture.store("advanced");
+        let before = fixture.bytes("profiles.json");
+        let reply = snapshot_activation_reply_with(&profile, 1, "gpu-a", false, &inventory, &live, 10.0,
+            || panic!("an upward activation must not save"));
+        assert_eq!(reply["status"], "refused-upward");
+        assert_eq!(reply["committed"], false);
+        assert_eq!(reply["frequencyDeltas"].as_array().unwrap()[8], json!(10));
+        assert_eq!(store.settings_store().load_settings().unwrap()["activeProfileIds"].as_object().unwrap().len(), 0);
+        assert_eq!(fixture.bytes("profiles.json"), before);
+    }
+
+    #[test]
+    fn snapshot_activation_refuses_a_vf_profile_when_live_curve_is_unverifiable() {
+        let profile = vf_profile_10();
+        let inventory = [json!({"id":1,"deviceKey":"gpu-a","deviceKeys":["alias"]})];
+        let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"activeProfileIds":{}}"#),
+            &json!({"schemaVersion":3,"profiles":[profile.clone()]}).to_string());
+        let store = fixture.store("advanced");
+        let before = fixture.bytes("profiles.json");
+        let reply = snapshot_activation_reply_with(&profile, 1, "gpu-a", false, &inventory, &Value::Null, 10.0,
+            || panic!("an unverifiable VF activation must not save"));
+        assert_eq!(reply["status"], "error");
+        assert_eq!(reply["committed"], false);
+        assert!(reply["message"].as_str().unwrap().contains("could not be verified"));
+        assert_eq!(store.settings_store().load_settings().unwrap()["activeProfileIds"].as_object().unwrap().len(), 0);
+        assert_eq!(fixture.bytes("profiles.json"), before);
+    }
+
+    #[test]
+    fn snapshot_activation_refuses_a_vf_profile_with_a_point_count_mismatch() {
+        let profile = vf_profile_10();
+        let freqs = [1020_i64, 1730, 2090, 2440, 2820, 2950, 3050, 3130, 3220];
+        let live = json!({"vfCurve": (0..9).map(|index| json!({
+            "voltageV": 0.745 + 0.05 * index as f64,
+            "freqMhz": freqs[index],
+        })).collect::<Vec<_>>()});
+        let inventory = [json!({"id":1,"deviceKey":"gpu-a","deviceKeys":["alias"]})];
+        let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"activeProfileIds":{}}"#),
+            &json!({"schemaVersion":3,"profiles":[profile.clone()]}).to_string());
+        let store = fixture.store("advanced");
+        let before = fixture.bytes("profiles.json");
+        let reply = snapshot_activation_reply_with(&profile, 1, "gpu-a", false, &inventory, &live, 10.0,
+            || panic!("a point-count mismatch must not save"));
+        assert_eq!(reply["status"], "normalized-divergent");
+        assert_eq!(reply["committed"], false);
+        assert!(reply["message"].as_str().unwrap().contains("point count"));
+        assert_eq!(store.settings_store().load_settings().unwrap()["activeProfileIds"].as_object().unwrap().len(), 0);
+        assert_eq!(fixture.bytes("profiles.json"), before);
+    }
+
+    #[test]
+    fn snapshot_activation_refuses_an_unparseable_saved_vf_curve() {
+        let mut profile = vf_profile_10();
+        profile["settings"]["vfCurve"] = json!("not-a-curve");
+        let inventory = [json!({"id":1,"deviceKey":"gpu-a","deviceKeys":["alias"]})];
+        let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"activeProfileIds":{}}"#),
+            &json!({"schemaVersion":3,"profiles":[profile.clone()]}).to_string());
+        let store = fixture.store("advanced");
+        let before = fixture.bytes("profiles.json");
+        let reply = snapshot_activation_reply_with(&profile, 1, "gpu-a", false, &inventory, &Value::Null, 10.0,
+            || panic!("an unparseable saved curve must not save"));
+        assert_eq!(reply["status"], "error");
+        assert_eq!(reply["committed"], false);
+        assert!(reply["message"].as_str().unwrap().contains("not a valid native curve"));
+        assert_eq!(store.settings_store().load_settings().unwrap()["activeProfileIds"].as_object().unwrap().len(), 0);
+        assert_eq!(fixture.bytes("profiles.json"), before);
+    }
+
+    #[test]
+    fn snapshot_bridge_fails_closed_and_reports_commit_state() {
+        let profile = json!({"id":"p-a","deviceKey":"gpu-a","settings":{}});
+        let inventory = [json!({"id":1,"deviceKey":"gpu-a","deviceKeys":["alias"]})];
+        let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"activeProfileIds":{}}"#),
+            &json!({"schemaVersion":3,"profiles":[profile.clone()]}).to_string());
+        let store = fixture.store("advanced");
+        let run = |mock, key: &str, rows: &[Value], snapshot: &Value| snapshot_activation_reply_with(
+            snapshot, 1, key, mock, rows, &Value::Null, 10.0, || save_snapshot_activation_with_registration(
+                &store, snapshot, key, BuildKind::Dev, |_| Ok(())));
+        assert_eq!(run(true, "gpu-a", &inventory, &profile)["status"], "unsupported");
+        assert_eq!(run(false, "alias", &inventory, &profile)["status"], "unsupported");
+        assert_eq!(run(false, "gpu-a", &[], &profile)["status"], "unsupported");
+        let mut stale = profile.clone(); stale["settings"]["power"] = json!(1);
+        assert_eq!(run(false, "gpu-a", &inventory, &stale)["status"], "conflict");
+        assert_eq!(run(false, "gpu-a", &inventory, &profile), json!({"status":"success","committed":true}));
+        let failure_fixture = Fixture::new(Some(r#"{"schemaVersion":3,"activeProfileIds":{}}"#),
+            &json!({"schemaVersion":3,"profiles":[profile.clone()]}).to_string());
+        let failure_store = failure_fixture.store("advanced");
+        let failure = snapshot_activation_reply_with(&profile, 1, "gpu-a", false, &inventory, &Value::Null, 10.0,
+            || save_snapshot_activation_with_registration(&failure_store, &profile, "gpu-a", BuildKind::Installed,
+                |_| Err("registration".into())));
+        assert_eq!(failure, json!({"status":"error","committed":true,"message":"registration"}));
+        assert_eq!(failure_store.settings_store().load_settings().unwrap()["activeProfileIds"]["gpu-a"], "p-a");
+        let calls = std::cell::Cell::new(0);
+        publish_snapshot_activation_commit(&failure, || calls.set(calls.get() + 1), || calls.set(calls.get() + 1));
+        assert_eq!(calls.get(), 2);
+        publish_snapshot_activation_commit(&json!({"status":"conflict","committed":false}),
+            || calls.set(calls.get() + 1), || calls.set(calls.get() + 1));
+        assert_eq!(calls.get(), 2);
+    }
+    #[test]
+    fn tray_activation_merges_the_latest_other_gpu_mapping_inside_the_save_queue() {
+        let fixture = Fixture::new(
+            Some(r#"{"schemaVersion":3,"ocOnBoot":true,"activeProfileId":"p-a","activeProfileIds":{"gpu-a":"p-a"}}"#),
+            r#"{"schemaVersion":3,"profiles":[{"id":"p-a","deviceKey":"gpu-a","settings":{}},{"id":"p-b","deviceKey":"gpu-b","settings":{}},{"id":"p-c","deviceKey":"gpu-c","settings":{}}]}"#,
+        );
+        let store = NativeStore::new(fixture.0.clone(), "advanced").unwrap();
+        with_save_queue(|| {
+            let mut settings = store.settings_store().load_settings()?;
+            settings["activeProfileIds"]["gpu-b"] = json!("p-b");
+            store.settings_store().save_settings(&settings)
+        }).unwrap();
+
+        let mut startup_calls = Vec::new();
+        save_profile_activation_with_registration(
+            &store, "p-c", "gpu-c", BuildKind::Installed, false,
+            |enabled| { startup_calls.push(enabled); Ok(()) },
+        ).unwrap();
+
+        let persisted = store.settings_store().load_settings().unwrap();
+        assert_eq!(persisted["activeProfileIds"], json!({
+            "gpu-a":"p-a","gpu-b":"p-b","gpu-c":"p-c"
+        }));
+        assert_eq!(persisted["activeProfileId"], "p-c");
+        assert_eq!(startup_calls, [true]);
+        assert_eq!(store.settings_store().load_settings_sync().unwrap().unwrap()["activeProfileIds"],
+            persisted["activeProfileIds"]);
+    }
+
+    #[test]
+    fn activation_does_not_erase_compatibility_mapping_committed_after_activation_preparation() {
+        let fixture = Fixture::new(
+            Some(r#"{"schemaVersion":3,"ocOnBoot":true,"activeProfileId":"p-a","activeProfileIds":{"gpu-a":"p-a"}}"#),
+            r#"{"schemaVersion":3,"profiles":[{"id":"p-a","deviceKey":"gpu-a","settings":{}},{"id":"p-b","deviceKey":"gpu-b","settings":{}},{"id":"p-c","deviceKey":"gpu-c","settings":{}}]}"#,
+        );
+        let store = fixture.store("advanced");
+        let mut compatibility_snapshot = store.settings_store().load_settings().unwrap();
+        let baseline = compatibility_snapshot["activeProfileIds"].clone();
+        compatibility_snapshot["activeProfileIds"]["gpu-c"] = json!("p-c");
+        let compatibility_args = encode_json(&json!([compatibility_snapshot, baseline])).unwrap();
+
+        let mut startup_calls = Vec::new();
+        save_profile_activation_with_registration_and_hook(
+            &store, "p-b", "gpu-b", BuildKind::Installed, false,
+            |enabled| { startup_calls.push(enabled); Ok(()) },
+            || {
+                // A compatibility/native full-snapshot writer commits after
+                // the activation request is selected but before its atomic
+                // active-map merge.
+                store.invoke("save-settings-preserving-active-profiles", &compatibility_args).unwrap();
+            },
+        ).unwrap();
+
+        let final_settings = store.settings_store().load_settings().unwrap();
+        assert_eq!(
+            final_settings["activeProfileIds"],
+            json!({"gpu-a":"p-a","gpu-b":"p-b","gpu-c":"p-c"}),
+            "activation must merge against the compatibility writer's committed map"
+        );
+        assert_eq!(final_settings["activeProfileId"], "p-b");
+        assert_eq!(startup_calls, [true], "startup registration still reflects the committed activation");
+    }
+
+    #[test]
+    fn profile_identity_rebind_waits_until_activation_commits_its_validated_mapping() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let _scenario = PROFILE_QUEUE_INTERLEAVING_TEST_LOCK.lock().unwrap();
+        let fixture = Fixture::new(
+            Some(r#"{"schemaVersion":3,"ocOnBoot":false,"activeProfileId":null,"activeProfileIds":{}}"#),
+            r#"{"schemaVersion":3,"profiles":[{"id":"p-a","name":"Before","createdAt":"2026-01-01T00:00:00.000Z","deviceKey":"gpu-a","settings":{},"ocOnBoot":false}]}"#,
+        );
+        let store = std::sync::Arc::new(fixture.store("advanced"));
+        let (validated_tx, validated_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let (rebind_started_tx, rebind_started_rx) = mpsc::channel();
+        let (events_tx, events_rx) = mpsc::channel::<(&'static str, Result<(), String>)>();
+
+        // Pause the real activation after it has revalidated the row, while it
+        // still owns the profile-mutation lock and before the settings commit.
+        let activation = {
+            let store = store.clone();
+            let events_tx = events_tx.clone();
+            thread::spawn(move || {
+                save_profile_activation_with_registration_and_hooks(
+                    &store,
+                    "p-a",
+                    "gpu-a",
+                    BuildKind::Dev,
+                    false,
+                    |_| Ok(()),
+                    || {},
+                    || {
+                        validated_tx.send(()).unwrap();
+                        resume_rx.recv().unwrap();
+                    },
+                    || {
+                        let rows = super::super::services::native_json(
+                            &store,
+                            "load-profiles",
+                            json!([]),
+                        ).unwrap();
+                        assert_eq!(
+                            rows[0]["deviceKey"],
+                            "gpu-a",
+                            "the validated row identity must remain unchanged through settings commit",
+                        );
+                        events_tx.send(("commit", Ok(()))).unwrap();
+                    },
+                )
+                .map_err(|error| error.message)
+            })
+        };
+        validated_rx.recv_timeout(Duration::from_secs(2))
+            .expect("activation should reach the post-validation pause");
+
+        // Exercise the actual native `profiles-save` service path: it reads
+        // the current row then reaches NativeStore's upsert writer.
+        let rebind_args = encode_json(&json!([{
+            "id":"p-a","name":"After","createdAt":"2026-01-01T00:00:00.000Z",
+            "deviceKey":"gpu-b","settings":{},"ocOnBoot":false
+        }])).unwrap();
+        let rebind = {
+            let store = store.clone();
+            let events_tx = events_tx.clone();
+            thread::spawn(move || {
+                rebind_started_tx.send(()).unwrap();
+                let result = super::super::services::invoke(
+                    "profiles-save",
+                    &rebind_args,
+                    super::super::services::ServiceContext {
+                        build_kind: BuildKind::Dev,
+                        mock_mode: false,
+                        store: &store,
+                    },
+                )
+                .ok_or_else(|| "profiles-save was not handled natively".to_owned())
+                .and_then(|result| result.map(|_| ()));
+                events_tx.send(("rebind", result)).unwrap();
+            })
+        };
+        rebind_started_rx.recv_timeout(Duration::from_secs(2))
+            .expect("profile-save worker should enter the native service call");
+
+        // A completion here means the writer crossed the validation/commit
+        // boundary. The timeout is only an observation window; the channels
+        // gate both operations without sleeps or timing-dependent state edits.
+        let early_event = events_rx.recv_timeout(Duration::from_millis(250)).ok();
+        resume_tx.send(()).unwrap();
+        activation.join().unwrap().unwrap();
+        rebind.join().unwrap();
+
+        let mut events = Vec::new();
+        if let Some(event) = early_event {
+            events.push(event);
+        }
+        while events.len() < 2 {
+            events.push(events_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        }
+        assert_eq!(
+            events.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            ["commit", "rebind"],
+            "the identity writer must linearize after activation's settings commit",
+        );
+        for (_, result) in events {
+            result.unwrap();
+        }
+
+        let settings = store.settings_store().load_settings().unwrap();
+        assert_eq!(settings["activeProfileIds"], json!({"gpu-a":"p-a"}));
+        let profiles = super::super::services::native_json(&store, "load-profiles", json!([])).unwrap();
+        assert_eq!(profiles[0]["deviceKey"], "gpu-b");
+        // Preserve the existing sequential-save behavior: a later identity
+        // rebind does not rewrite the active map, and scalar fallback resolves
+        // the active profile against its new bound key.
+        let entries = super::super::profile_store::active_profile_entries(
+            &settings,
+            profiles.as_array().unwrap(),
+        );
+        assert_eq!(entries[0]["deviceKey"], "gpu-b");
+    }
+
+    #[test]
+    fn mock_tray_activation_persists_without_startup_side_effects_and_keeps_other_gpus() {
+        let fixture = Fixture::new(
+            Some(r#"{"schemaVersion":3,"activeProfileId":"p-a","activeProfileIds":{"gpu-a":"p-a"}}"#),
+            r#"{"schemaVersion":3,"profiles":[{"id":"p-a","deviceKey":"gpu-a","settings":{}},{"id":"p-b","deviceKey":"gpu-b","settings":{}}]}"#,
+        );
+        let store = NativeStore::new(fixture.0.clone(), "advanced").unwrap();
+        store.settings_store().load_settings().unwrap();
+        store.settings_store().patch_settings(&json!({
+            "activeProfileIds":{"gpu-a":"p-a","gpu-b":"p-b"}
+        })).unwrap();
+
+        save_profile_activation(&store, "p-b", "gpu-b", BuildKind::Dev, true).unwrap();
+
+        let persisted = store.settings_store().load_settings().unwrap();
+        assert_eq!(persisted["activeProfileIds"], json!({"gpu-a":"p-a","gpu-b":"p-b"}));
+        assert_eq!(persisted["activeProfileId"], "p-b");
+    }
+
+    #[test]
     fn phase1_and_delegated_key_lists_cover_the_handler_patch_keys() {
         assert_eq!(PHASE1_KEYS.iter().filter(|key| DELEGATED_KEYS.contains(key)).count(), 0);
         assert_eq!(PHASE1_KEYS.len() + DELEGATED_KEYS.len(), 35);
         for key in DELEGATED_KEYS { assert!(!PHASE1_KEYS.contains(&key)); }
+    }
+
+    #[test]
+    fn legacy_overlay_renderer_patch_id_is_canonicalized() {
+        assert_eq!(overlay_renderer(&json!("capframex")).unwrap(), "arcpower");
+        assert_eq!(overlay_renderer(&json!("arcpower")).unwrap(), "arcpower");
+        assert_eq!(overlay_renderer(&json!("rtss")).unwrap(), "rtss");
+        assert!(overlay_renderer(&json!("bogus")).is_err());
     }
 }

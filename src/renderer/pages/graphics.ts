@@ -65,6 +65,7 @@ import {
   buildGraphicsSettings,
   isGraphicsControlSupported,
   isGraphicsControlDirtyVsApplied,
+  shouldRenderSettingsCardsFromPush,
 } from '../pure/graphics.ts';
 import {
   DISPLAY_BPC_OPTIONS,
@@ -321,7 +322,12 @@ api.onGraphicsStateUpdated((payload) => {
     if (key in applied) continue;
     if (key in pushedDraft) (draft as Record<string, unknown>)[key] = (pushedDraft as Record<string, unknown>)[key];
   }
-  if (viewContainer && viewContainer.isConnected) {
+  // Only the Graphics (settings) sub-view owns the card list this push
+  // refreshes. A push arriving while the Display sub-view is active must not
+  // fall through to renderCards: that would clear the Display content while
+  // the toggle still reads "Display". The Display view does not consume the
+  // graphics-state push; its own apply/read-back paths re-render it.
+  if (viewContainer && shouldRenderSettingsCardsFromPush(graphicsView, viewContainer.isConnected)) {
     renderCards(viewContainer, currentCtx);
   }
 });
@@ -353,6 +359,9 @@ function resetPageState() {
   applyScreenSharpening = null;
   globalSharpeningCard = null;
   displayApplyPending = false;
+  // A queued apply belongs to the previous visit/render generation; firing it
+  // against a later render would apply a stale intent.
+  queuedDisplayApply = null;
   applyBtn = null;
   displayApplyBtn = null;
   displayResetBtn = null;
@@ -724,10 +733,10 @@ export const graphicsPage: Page = {
       el('div', { class: 'arc-page-hero-copy' }, [
         el('span', { class: 'arc-section-kicker', text: graphicsView === 'display' ? 'DISPLAY CONTROL' : 'GRAPHICS CONTROL' }),
         el('h1', { class: 'page-title', text: graphicsView === 'display' ? 'Display' : 'Graphics' }),
-        el('p', { class: 'page-subtitle', text: graphicsSubtitle }),
+        el('p', { class: 'page-subtitle', title: graphicsSubtitle, text: graphicsSubtitle }),
       ]),
-      el('div', { class: 'arc-page-hero-side' }, [
-        el('span', { class: 'arc-hero-label', text: 'ACTIVE GPU' }),
+      el('div', { class: 'arc-page-hero-side arc-gpu-focus' }, [
+        el('span', { class: 'arc-hero-label arc-gpu-focus-label', text: 'ACTIVE GPU' }),
         ...(deviceSelect ? [deviceSelect] : [el('span', { class: 'arc-hero-value', text: activeDeviceLabel(s.devices) })]),
       ]),
     ]);
@@ -788,9 +797,13 @@ export const graphicsPage: Page = {
       const kicker = title.querySelector<HTMLElement>('.arc-section-kicker');
       if (kicker) kicker.textContent = graphicsView === 'display' ? 'DISPLAY CONTROL' : 'GRAPHICS CONTROL';
       const subtitle = container.querySelector<HTMLElement>('.page-subtitle');
-      if (subtitle) subtitle.textContent = graphicsView === 'display'
+      const subtitleText = graphicsView === 'display'
         ? 'Display settings and capabilities reported by the graphics driver.'
         : 'Driver-level graphics settings (the same state the Intel Graphics Software app manages). Changes apply on demand - nothing is applied until you press Apply.';
+      if (subtitle) {
+        subtitle.textContent = subtitleText;
+        subtitle.title = subtitleText;
+      }
       viewToggle.querySelectorAll<HTMLButtonElement>('.graphics-view-btn').forEach((b) => {
         b.classList.toggle('active', b.dataset.view === graphicsView);
       });

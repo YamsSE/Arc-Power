@@ -187,3 +187,23 @@ those unintended VF fields let the frequency/voltage offsets, 114% power and
 2400 MHz VRAM settings read back over three applies. The card was reset and
 verified at STOCK before patching. The post-patch physical route could not be
 re-run because Windows canceled its UAC approval prompt; it remains unverified.
+
+## Auto Tuning VF restore tolerance
+
+Auto Tuning takes VF voltage from the scalar `gpuVoltOffsetV`, because this
+driver ignores/projects curve-anchor voltage writes. Custom curve writes may
+be re-solved by the driver; Auto Tuning adopts a valid read-back when its
+effective top is within the 50 MHz (or one device step) normalization
+allowance, reports requested → effective MHz, and treats a no-gain point as
+held. The verified top remains the higher of the two for later comparisons. The native VF writer requires zero core
+offsets, so each curve write is ordered offset 0 → curve → re-apply the
+intended offset → verify both before the window.
+
+The Auto Tuning VF scan restores the captured STOCK curve with the native
+reset-to-default intent, so the setter resolves the driver's fresh STOCK and
+does not write an origin-bound absolute curve. Restore verification accepts a
+common voltage-origin shift up to **150 mV** (the documented 670-795 mV B580
+origin range) while requiring exact integer MHz and the same relative voltage
+shape. The native journal recovery uses the same tolerance. A first live B580
+run observed a 75 mV common shift; a second observed -7 mV after the
+reset-to-default restore.

@@ -75,7 +75,9 @@ interface HeaderGpuBadge {
 /** M162: show every detected GPU in the global shell context without making
  * any one adapter look globally focused. Tuning and Graphics own focus. */
 function headerGpuBadges(devices: DeviceInfo[]): HeaderGpuBadge[] {
-  return dashboardGpuOrder(devices).map((device, index) => {
+  // The same enumeration (and therefore the same GPU numbers) the Dashboard
+  // cards and Monitoring panels use.
+  return dashboardGpuOrder(devices).devices.map((device, index) => {
     const chip = chipLabelGpu(device.name);
     return { index: index + 1, label: chip?.match(/\b[AB]\d{3,4}\b/i)?.[0] ?? chip ?? 'GPU' };
   });

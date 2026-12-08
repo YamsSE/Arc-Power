@@ -313,7 +313,7 @@ async function dispatchRequest(req, consumer, log) {
         : { ok: false, errorCode: 'unsupported', message: 'the sysman voltage offset setter is unavailable' };
     } catch (err) {
       log(`setVoltageOffset failed: ${err.message}`);
-      result = { ok: false, errorCode: 'io-failed', message: err.message };
+      result = { ok: false, errorCode: 'io-failed', stateMayHaveChanged: true, message: `${err instanceof Error ? err.message : String(err)}. Driver state may have changed; refresh before another apply.` };
     }
     if (!result || typeof result !== 'object') result = { ok: false, errorCode: 'io-failed', message: 'the setVoltageOffset call returned no result' };
     return { payload: result, exitCode: 0 };

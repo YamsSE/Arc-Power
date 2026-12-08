@@ -3,9 +3,13 @@
 //! relayed to the compatibility broker so the RTSS OSD publisher stays live
 //! until it is ported.
 use arc_power_tauri::backend::{
-    cpu_frequency::CpuFrequency,
+    cpu_frequency::{CpuFreqSource, CpuFrequency},
     d3dkmt_util::D3dkmtGpuUtil,
+    driver_package,
     gpu_devices,
+    gpu_memory,
+    gpu_telemetry::VramTempResolver,
+    igcl_runtime::{IgclRuntime, VramTempReading, VramTempStatus},
     lhm_bridge::{self, LhmTelemetry},
     memory,
     native_store::NativeStore,
@@ -25,11 +29,18 @@ use std::{
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Runtime};
 
 const DEFAULT_POLL_MS: u64 = TELEMETRY_POLL_MS_DEFAULT;
 const MIN_POLL_MS: u64 = 100;
 const MAX_POLL_MS: u64 = 2000;
+
+/// Mock runs must not initialize IGCL (a live hardware read) just because a
+/// fixture names an Intel adapter. The host sets this once at startup.
+static IGCL_TELEMETRY_ENABLED: AtomicBool = AtomicBool::new(true);
+pub fn set_igcl_telemetry_enabled(enabled: bool) {
+    IGCL_TELEMETRY_ENABLED.store(enabled, Ordering::Release);
+}
 
 #[derive(Clone, Copy)]
 enum VendorChoice { Disabled, Auto, Nvidia, Amd }
@@ -45,6 +56,28 @@ fn vendor_choice(target: Option<&Value>) -> VendorChoice {
     }
 }
 
+/// The native action a telemetry channel selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChannelRoute { Start, Stop, Latest, OverlayStart }
+
+/// Pure routing for a telemetry channel.
+///
+/// Ownership is a property of the channel alone: the composed sample's CPU
+/// clock (PDH -> NtPowerInformation -> registry), D3DKMT used-VRAM/utilization
+/// and the ADL/NVML vendor lane never touch LibreHardwareMonitor, so a missing
+/// bridge must keep the channel on the native hub instead of handing it to the
+/// compatibility broker. Routed here without any bridge input, so no caller
+/// can turn bridge availability back into an ownership gate.
+fn route_channel(channel: &str) -> Option<ChannelRoute> {
+    match channel {
+        "telemetry-start" => Some(ChannelRoute::Start),
+        "telemetry-stop" => Some(ChannelRoute::Stop),
+        "telemetry-latest" => Some(ChannelRoute::Latest),
+        "overlay-telemetry-start" => Some(ChannelRoute::OverlayStart),
+        _ => None,
+    }
+}
+
 struct Lane {
     latest: Arc<Mutex<Option<Value>>>,
     stop: Arc<AtomicBool>,
@@ -52,10 +85,12 @@ struct Lane {
 }
 
 pub struct TelemetryHub {
-    available: bool,
     lhm: Arc<Mutex<LhmTelemetry>>,
     d3dkmt: Arc<Mutex<D3dkmtGpuUtil>>,
     pdh: Arc<Mutex<Option<PdhGpuEngine>>>,
+    /// Read-only system-wide used-VRAM fallback (D3DKMT segment bytes),
+    /// shared by every lane; the kernel call takes the adapter LUID directly.
+    gpu_memory: Arc<Mutex<gpu_memory::D3dkmtVideoMemory>>,
     host_events: mpsc::SyncSender<(String, String, Value)>,
     main: Mutex<HashMap<Option<u64>, Lane>>,
     overlay: Mutex<HashMap<u64, Lane>>,
@@ -66,12 +101,11 @@ pub struct TelemetryHub {
 impl TelemetryHub {
     pub fn new(host_events: mpsc::SyncSender<(String, String, Value)>) -> Self {
         let lhm = LhmTelemetry::new();
-        let available = lhm.available();
         Self {
-            available,
             lhm: Arc::new(Mutex::new(lhm)),
             d3dkmt: Arc::new(Mutex::new(D3dkmtGpuUtil::new())),
             pdh: Arc::new(Mutex::new(PdhGpuEngine::new())),
+            gpu_memory: Arc::new(Mutex::new(gpu_memory::D3dkmtVideoMemory::new())),
             host_events,
             main: Mutex::new(HashMap::new()),
             overlay: Mutex::new(HashMap::new()),
@@ -91,8 +125,9 @@ impl TelemetryHub {
     /// Ensure the selected device has a live main telemetry lane. Stability
     /// Lab uses this before sampling instead of silently treating a cold lane
     /// as zero utilization.
-    pub fn ensure_for_device(&self, device_id: u64, app: &AppHandle, store: &NativeStore) -> Result<(), String> {
-        if !self.available { return Err("main telemetry bridge is unavailable".into()); }
+    pub fn ensure_for_device<R: Runtime>(&self, device_id: u64, app: &AppHandle<R>, store: &NativeStore) -> Result<(), String> {
+        // The lane is not gated on the optional LHM bridge: CPU frequency,
+        // D3DKMT VRAM/utilization and the vendor lanes do not need it.
         let mut lanes = self.main.lock().map_err(|_| "telemetry lane lock failed")?;
         if lanes.get(&Some(device_id)).is_some_and(|lane| lane.started) { return Ok(()); }
         if let Some(lane) = lanes.remove(&Some(device_id)) { lane.stop.store(true, Ordering::Release); }
@@ -101,25 +136,32 @@ impl TelemetryHub {
         let choice = vendor_choice(Some(&target));
         let generation = self.next_generation();
         let lane = spawn_lane(app.clone(), self.lhm.clone(), self.d3dkmt.clone(), self.pdh.clone(),
-            self.host_events.clone(), Some(device_id), Some(target), device_key, choice,
+            self.gpu_memory.clone(), self.host_events.clone(), Some(device_id), Some(target), device_key, choice,
             poll_ms(store), generation);
         if !lane.started { return Err("main telemetry lane thread could not start".into()); }
         lanes.insert(Some(device_id), lane);
         Ok(())
     }
 
-    pub fn handle(&self, channel: &str, args: &Value, app: &AppHandle, store: &NativeStore) -> Option<Result<Value, String>> {
-        if !self.available { return None; }
-        match channel {
-            "telemetry-start" => Some(self.telemetry_start(args, app, store)),
-            "telemetry-stop" => Some(self.telemetry_stop(args)),
-            "telemetry-latest" => Some(self.telemetry_latest(args, app, store)),
-            "overlay-telemetry-start" => Some(self.overlay_start(args, app, store)),
-            _ => None,
+    /// Telemetry channels belong to the native hub even when the optional
+    /// LibreHardwareMonitor bridge is missing.
+    ///
+    /// The composed sample's CPU clock (PDH -> NtPowerInformation ->
+    /// registry), D3DKMT used-VRAM/utilization and the ADL/NVML vendor lane do
+    /// not touch LHM at all. Delegating these channels to the compatibility
+    /// broker on an LHM-locate failure left every generic metric dead on a
+    /// native-only install, so the bridge is an optional input, never an
+    /// ownership gate: `self.lhm.available()` must not short-circuit here.
+    pub fn handle<R: Runtime>(&self, channel: &str, args: &Value, app: &AppHandle<R>, store: &NativeStore) -> Option<Result<Value, String>> {
+        match route_channel(channel)? {
+            ChannelRoute::Start => Some(self.telemetry_start(args, app, store)),
+            ChannelRoute::Stop => Some(self.telemetry_stop(args)),
+            ChannelRoute::Latest => Some(self.telemetry_latest(args, app, store)),
+            ChannelRoute::OverlayStart => Some(self.overlay_start(args, app, store)),
         }
     }
 
-    fn telemetry_start(&self, args: &Value, app: &AppHandle, store: &NativeStore) -> Result<Value, String> {
+    fn telemetry_start<R: Runtime>(&self, args: &Value, app: &AppHandle<R>, store: &NativeStore) -> Result<Value, String> {
         let items = args_array(args)?;
         if items.len() > 2 { return Err("telemetry-start expects a device id and optional options".into()); }
         let device_id = match items.first() {
@@ -135,7 +177,7 @@ impl TelemetryHub {
             json!({"target": target.clone().unwrap_or(Value::Null)})));
         self.stop_main(device_id);
         let generation = self.next_generation();
-        let lane = spawn_lane(app.clone(), self.lhm.clone(), self.d3dkmt.clone(), self.pdh.clone(), self.host_events.clone(), device_id,
+        let lane = spawn_lane(app.clone(), self.lhm.clone(), self.d3dkmt.clone(), self.pdh.clone(), self.gpu_memory.clone(), self.host_events.clone(), device_id,
             target, device_key, choice, poll_ms, generation);
         self.main.lock().map_err(|_| "telemetry lane lock failed")?.insert(device_id, lane);
         Ok(undefined())
@@ -153,7 +195,7 @@ impl TelemetryHub {
         Ok(undefined())
     }
 
-    fn telemetry_latest(&self, args: &Value, app: &AppHandle, store: &NativeStore) -> Result<Value, String> {
+    fn telemetry_latest<R: Runtime>(&self, args: &Value, app: &AppHandle<R>, store: &NativeStore) -> Result<Value, String> {
         let items = args_array(args)?;
         if items.len() != 1 { return Err("telemetry-latest expects one device id".into()); }
         let WireValue::Number(number) = &items[0] else { return Err("telemetry-latest: invalid device id".into()); };
@@ -169,13 +211,13 @@ impl TelemetryHub {
         let device_key = target.as_ref().and_then(|target| target["deviceKey"].as_str().map(str::to_owned));
         let choice = vendor_choice(target.as_ref());
         let generation = self.next_generation();
-        let lane = spawn_lane(app.clone(), self.lhm.clone(), self.d3dkmt.clone(), self.pdh.clone(), self.host_events.clone(), Some(device_id),
+        let lane = spawn_lane(app.clone(), self.lhm.clone(), self.d3dkmt.clone(), self.pdh.clone(), self.gpu_memory.clone(), self.host_events.clone(), Some(device_id),
             target, device_key, choice, poll_ms, generation);
         self.main.lock().map_err(|_| "telemetry lane lock failed")?.insert(Some(device_id), lane);
         wire::encode_json(&Value::Null)
     }
 
-    pub fn set_rtss_overlay_targets(&self, app: &AppHandle, store: &NativeStore, device_keys: Vec<Value>, force: bool) {
+    pub fn set_rtss_overlay_targets<R: Runtime>(&self, app: &AppHandle<R>, store: &NativeStore, device_keys: Vec<Value>, force: bool) {
         const OWNER: &str = "native-rtss";
         let unchanged = self.owners.lock().map(|owners| {
             owners.get(OWNER).map_or(device_keys.is_empty(), |previous| *previous == device_keys)
@@ -188,7 +230,7 @@ impl TelemetryHub {
         }
     }
 
-    fn overlay_start(&self, args: &Value, app: &AppHandle, store: &NativeStore) -> Result<Value, String> {
+    fn overlay_start<R: Runtime>(&self, args: &Value, app: &AppHandle<R>, store: &NativeStore) -> Result<Value, String> {
         let items = args_array(args)?;
         if items.len() != 1 { return Err("overlay-telemetry-start expects one request".into()); }
         let request = items[0].clone().into_json()?;
@@ -239,7 +281,7 @@ impl TelemetryHub {
             let device_key = device["deviceKey"].as_str().map(str::to_owned);
             let choice = vendor_choice(Some(device));
             let generation = self.next_generation();
-            let lane = spawn_lane(app.clone(), self.lhm.clone(), self.d3dkmt.clone(), self.pdh.clone(), self.host_events.clone(), Some(device_id),
+            let lane = spawn_lane(app.clone(), self.lhm.clone(), self.d3dkmt.clone(), self.pdh.clone(), self.gpu_memory.clone(), self.host_events.clone(), Some(device_id),
                 Some(device.clone()), device_key, choice, poll_ms, generation);
             lanes.insert(device_id, lane);
         }
@@ -255,11 +297,170 @@ impl TelemetryHub {
     fn next_generation(&self) -> u64 { self.generation.fetch_add(1, Ordering::SeqCst) + 1 }
 }
 
-fn spawn_lane(
-    app: AppHandle,
+/// One shared IGCL worker for the whole process. IGCL initialization is
+/// process-global, so the main and overlay lanes sample the same adapter
+/// through one runtime instead of racing a second `ctlInit`.
+#[derive(Default)]
+struct IgclVramState {
+    key: Option<String>,
+    source: Option<(IgclRuntime, usize)>,
+    last_attempt_ms: u128,
+    last_used_ms: u128,
+    last_error: Option<String>,
+}
+static IGCL_VRAM: std::sync::OnceLock<Mutex<IgclVramState>> = std::sync::OnceLock::new();
+const IGCL_RETRY_MS: u128 = 30_000;
+/// A second lane for a different Intel adapter must not tear down the active
+/// process-global IGCL runtime every poll. After this idle window a genuine
+/// device switch can take it over.
+const IGCL_OTHER_ADAPTER_MS: u128 = 5_000;
+
+fn igcl_vram_state() -> &'static Mutex<IgclVramState> {
+    IGCL_VRAM.get_or_init(|| Mutex::new(IgclVramState::default()))
+}
+
+fn is_intel_target(target: &Value) -> bool {
+    target.get("pciVendorId").and_then(Value::as_str)
+        .map(|value| value.trim().trim_start_matches("0x"))
+        .and_then(|value| u32::from_str_radix(value, 16).ok())
+        == Some(0x8086)
+}
+
+fn target_bdf(target: &Value) -> Option<(u8, u8, u8)> {
+    let bdf = target.get("bdf")?;
+    Some((bdf.get("bus")?.as_u64()?.try_into().ok()?,
+        bdf.get("device")?.as_u64()?.try_into().ok()?,
+        bdf.get("function").and_then(Value::as_u64).unwrap_or(0).try_into().ok()?))
+}
+
+/// Rebuild IGCL's raw LUID hex from the renderer spelling
+/// `0x{high:08x}:0x{low:08x}` (see gpu_devices::luid_parts).
+fn luid_native_hex(text: &str) -> Option<String> {
+    let (high, low) = text.split_once(':')?;
+    let high = u32::from_str_radix(high.trim().trim_start_matches("0x"), 16).ok()? as u64;
+    let low = u32::from_str_radix(low.trim().trim_start_matches("0x"), 16).ok()? as u64;
+    let value = (high << 32) | low;
+    Some(value.to_le_bytes().iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn adapter_index(runtime: &IgclRuntime, target: &Value) -> Option<usize> {
+    let adapters = &runtime.info().adapters;
+    if let Some((bus, device, function)) = target_bdf(target) {
+        if let Some(adapter) = adapters.iter().find(|adapter|
+            adapter.bus == bus && adapter.device == device && adapter.function == function) {
+            return Some(adapter.index);
+        }
+    }
+    if let Some(luid) = target.get("luid").and_then(Value::as_str).and_then(luid_native_hex) {
+        if let Some(adapter) = adapters.iter().find(|adapter| adapter.luid.as_deref() == Some(luid.as_str())) {
+            return Some(adapter.index);
+        }
+    }
+    // Only a single-adapter package is unambiguous without a physical match.
+    (adapters.len() == 1).then(|| adapters[0].index)
+}
+
+fn start_igcl_source(target: &Value) -> Result<(IgclRuntime, usize), String> {
+    let discovery = driver_package::discover_active_intel_display_packages()
+        .map_err(|error| error.to_string())?;
+    if discovery.packages.is_empty() {
+        return Err(format!("no active Intel display package ({:?})", discovery.status));
+    }
+    let mut errors = Vec::new();
+    for package in discovery.packages {
+        match IgclRuntime::start(&package.instance_id) {
+            Ok(runtime) => match adapter_index(&runtime, target) {
+                Some(index) => return Ok((runtime, index)),
+                None => errors.push(format!("{}: adapter not present in the package", package.instance_id)),
+            },
+            Err(error) => errors.push(format!("{}: {error}", package.instance_id)),
+        }
+    }
+    Err(errors.join("; "))
+}
+
+fn now_ms_u128() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_millis()).unwrap_or(0)
+}
+
+/// Sample the shared IGCL VRAM-temperature read. A start/sample failure is a
+/// classified read failure, never a silent null; it is retried after a bounded
+/// backoff so a transient driver conflict does not hide the lane forever.
+fn igcl_vram_reading(target: &Value) -> VramTempReading {
+    let key = target.get("deviceKey").and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| Some(format!("{}:{}", target.get("pciVendorId").and_then(Value::as_str).unwrap_or(""),
+            target.get("pciDeviceId").and_then(Value::as_str).unwrap_or(""))))
+        .unwrap_or_default();
+    let Ok(mut state) = igcl_vram_state().lock() else {
+        return VramTempReading::read_failed("igcl", 0, 0, "IGCL telemetry lock failed");
+    };
+    let now = now_ms_u128();
+    if state.key.as_deref() != Some(key.as_str()) {
+        if state.source.is_some() && now.saturating_sub(state.last_used_ms) < IGCL_OTHER_ADAPTER_MS {
+            return VramTempReading::read_failed("igcl", 0, 0,
+                "IGCL telemetry is already active for another adapter; this lane uses the LHM fallback");
+        }
+        state.source = None;
+        state.last_error = None;
+        state.last_attempt_ms = 0;
+        state.last_used_ms = 0;
+        state.key = Some(key);
+    }
+    if let Some((runtime, index)) = state.source.as_ref() {
+        let reading = match runtime.sample(*index) {
+            Ok(raw) => raw.vram_temp,
+            Err(error) => {
+                state.source = None;
+                state.last_attempt_ms = now;
+                state.last_error = Some(error.to_string());
+                return VramTempReading::read_failed("igcl", 0, 0, error.to_string());
+            }
+        };
+        if reading.status != VramTempStatus::ReadFailed { state.last_used_ms = now; }
+        return reading;
+    }
+    if let Some(error) = state.last_error.as_ref() {
+        if now.saturating_sub(state.last_attempt_ms) < IGCL_RETRY_MS {
+            return VramTempReading::read_failed("igcl", 0, 0, error.clone());
+        }
+    }
+    state.last_attempt_ms = now;
+    match start_igcl_source(target) {
+        Ok((runtime, index)) => {
+            state.last_error = None;
+            let reading = runtime.sample(index).map(|raw| raw.vram_temp)
+                .unwrap_or_else(|error| {
+                    state.last_error = Some(error.to_string());
+                    VramTempReading::read_failed("igcl", 0, 0, error.to_string())
+                });
+            if reading.status == VramTempStatus::ReadFailed {
+                state.source = None;
+            } else {
+                state.source = Some((runtime, index));
+                state.last_used_ms = now;
+            }
+            reading
+        }
+        Err(error) => {
+            state.last_error = Some(error.clone());
+            VramTempReading::read_failed("igcl", 0, 0, error)
+        }
+    }
+}
+
+fn vram_diagnostic(reading: &VramTempReading, lhm: Option<f64>) -> String {
+    format!("igcl status={} api={} size={} version={} supported={} type={:?} raw={:?} detail={:?} lhm={lhm:?}",
+        reading.status.as_str(), reading.api, reading.struct_size, reading.struct_version,
+        reading.raw_supported, reading.raw_type, reading.raw_value, reading.detail)
+}
+
+fn spawn_lane<R: Runtime>(
+    app: AppHandle<R>,
     lhm: Arc<Mutex<LhmTelemetry>>,
     d3dkmt: Arc<Mutex<D3dkmtGpuUtil>>,
     pdh: Arc<Mutex<Option<PdhGpuEngine>>>,
+    gpu_memory: Arc<Mutex<gpu_memory::D3dkmtVideoMemory>>,
     host_events: mpsc::SyncSender<(String, String, Value)>,
     device_id: Option<u64>,
     target: Option<Value>,
@@ -283,15 +484,70 @@ fn spawn_lane(
         // One estimator per lane: each PDH read then spans this lane's own poll
         // interval instead of racing another lane's collect.
         let mut cpu_frequency = CpuFrequency::new();
+        // Per-lane source stickiness: the shared IGCL worker is process-wide,
+        // but each lane keeps its own resolved VRAM source.
+        let mut vram_resolver = VramTempResolver::default();
+        let mut vram_note: Option<String> = None;
+        // The CPU-frequency source label is a host diagnostic, not a sample
+        // key; log it when it changes instead of once per tick.
+        let mut cpu_freq_note: Option<CpuFreqSource> = None;
         while !thread_stop.load(Ordering::Acquire) {
-            let mut sample = compose_sample(&lhm, &mut cpu_frequency, target.as_ref(), device_id, device_key.as_deref(), generation);
+            let (mut sample, cpu_freq_source) = compose_sample(&lhm, &mut cpu_frequency, target.as_ref(), device_id, device_key.as_deref(), generation);
+            if cpu_freq_source != cpu_freq_note {
+                match cpu_freq_source {
+                    Some(source) => eprintln!("[telemetry] cpu_freq_source={} (device={})",
+                        source.label(), device_key.as_deref().unwrap_or("system")),
+                    None => eprintln!("[telemetry] cpu_freq_source=none (all sources absent; device={})",
+                        device_key.as_deref().unwrap_or("system")),
+                }
+                cpu_freq_note = cpu_freq_source;
+            }
             if let Some(vendor) = vendor.as_ref() { merge_vendor(&mut sample, &vendor.sample()); }
+            // D3DKMT segment bytes are the non-PDH used-VRAM fallback: they
+            // fill only after LHM and the vendor merge left gpuMemUsedBytes
+            // absent or null.
+            apply_gpu_memory(&mut sample, target.as_ref(), &gpu_memory);
             apply_gpu_utilization(&mut sample, target.as_ref(), &d3dkmt, &pdh);
-            if let Ok(mut slot) = thread_latest.lock() { *slot = Some(sample.clone()); }
-            if let Ok(args) = wire::encode_json(&json!([sample.clone()])) {
+            // IGCL is the primary VRAM source; the LHM mapper already ran and
+            // only contributes its adapter-matched memory-junction sensor when
+            // the IGCL item is absent. The resolved value is written back so
+            // the Monitoring tile, overlay and monitor log all see it.
+            if IGCL_TELEMETRY_ENABLED.load(Ordering::Acquire) {
+                if let Some(target) = target.as_ref().filter(|target| is_intel_target(target)) {
+                    let igcl = igcl_vram_reading(target);
+                    let lhm_vram = sample.get("vramTempC").and_then(Value::as_f64)
+                        .filter(|value| value.is_finite());
+                    let resolved = vram_resolver.resolve(Some(&igcl), lhm_vram);
+                    if let Some(object) = sample.as_object_mut() {
+                        object.insert("vramTempC".into(), resolved.value.map_or(Value::Null, |value| json!(value)));
+                        object.insert("vramTempSource".into(), resolved.source.map_or(Value::Null, |source| json!(source)));
+                        object.insert("vramTempStatus".into(), json!(resolved.status.as_str()));
+                        object.insert("vramTempDetail".into(), resolved.value.is_none()
+                            .then(|| resolved.detail.clone().unwrap_or_else(|| "no IGCL or LHM VRAM temperature".into()))
+                            .map_or(Value::Null, Value::String));
+                    }
+                    let note = match (resolved.value, resolved.source) {
+                        (Some(_), Some(source)) => format!("source={source}"),
+                        _ => format!("unresolved: {}", vram_diagnostic(&igcl, lhm_vram)),
+                    };
+                    if vram_note.as_deref() != Some(note.as_str()) {
+                        eprintln!("[telemetry] VRAM temperature {note} (device={})",
+                            target.get("name").and_then(Value::as_str).unwrap_or("Intel GPU"));
+                        vram_note = Some(note);
+                    }
+                }
+            }
+            // Compose once, then publish the same sample to three sinks. The
+            // wire form is built from a borrow (no temporary [sample] clone);
+            // the host event queue owns a plain Value, so it takes the single
+            // remaining clone, and the composed sample moves into the latest
+            // slot afterwards.
+            let wire_args = wire::encode_args_with_one(&sample).ok();
+            if let Some(args) = wire_args {
                 let _ = app.emit("arc-power:broker-event", json!({"channel":"telemetry:sample","args":args}));
             }
-            let _ = host_events.try_send(("main".to_owned(), "telemetry-sample".to_owned(), sample));
+            let _ = host_events.try_send(("main".to_owned(), "telemetry-sample".to_owned(), sample.clone()));
+            if let Ok(mut slot) = thread_latest.lock() { *slot = Some(sample); }
             let mut remaining = poll_ms;
             while remaining > 0 && !thread_stop.load(Ordering::Acquire) {
                 let step = remaining.min(50);
@@ -303,7 +559,7 @@ fn spawn_lane(
     Lane { latest, stop, started }
 }
 
-fn compose_sample(lhm: &Arc<Mutex<LhmTelemetry>>, cpu_frequency: &mut CpuFrequency, target: Option<&Value>, device_id: Option<u64>, device_key: Option<&str>, generation: u64) -> Value {
+fn compose_sample(lhm: &Arc<Mutex<LhmTelemetry>>, cpu_frequency: &mut CpuFrequency, target: Option<&Value>, device_id: Option<u64>, device_key: Option<&str>, generation: u64) -> (Value, Option<CpuFreqSource>) {
     // LHM opens its hardware once at bridge startup. Wait to start that bridge
     // until the one-time PawnIO ensure attempt completes, without holding up
     // GPU/PDH sampling or blocking the telemetry-start RPC.
@@ -312,20 +568,37 @@ fn compose_sample(lhm: &Arc<Mutex<LhmTelemetry>>, cpu_frequency: &mut CpuFrequen
         .flatten();
     let mut sample = compose_from_payload_with_memory(payload.as_ref(), target, device_id, device_key, generation,
         memory::detect_used_physical_bytes());
-    apply_cpu_frequency(&mut sample, cpu_frequency);
-    sample
+    let source = apply_cpu_frequency(&mut sample, cpu_frequency);
+    (sample, source)
 }
 
-/// Fill a missing CPU clock from the PDH estimate. LHM wins whenever it
-/// reports a positive core clock; on a machine without the PawnIO driver the
-/// estimate keeps `cpuFreqMhz` live and, when even that is unavailable, the
-/// field stays absent rather than becoming a fabricated zero.
-fn apply_cpu_frequency(sample: &mut Value, cpu_frequency: &mut CpuFrequency) {
+/// Fill a missing CPU clock from the ordered source chain. LHM's MSR average
+/// wins whenever the sample already carries a positive `cpuFreqMhz`; otherwise
+/// the PDH estimate, `NtPowerInformation` and finally the labelled registry
+/// base clock are tried in that order. When every source is absent the field
+/// stays absent rather than becoming a fabricated zero.
+///
+/// Returns the source that supplied the value for the host log. This is a
+/// diagnostic only: no extra key is added to the telemetry sample.
+fn apply_cpu_frequency(sample: &mut Value, cpu_frequency: &mut CpuFrequency) -> Option<CpuFreqSource> {
     let measured = sample.get("cpuFreqMhz").and_then(Value::as_f64).is_some_and(|mhz| mhz > 0.0);
-    if measured { return; }
-    let Some(mhz) = cpu_frequency.sample() else { return; };
-    let Some(sample) = sample.as_object_mut() else { return; };
-    sample.insert("cpuFreqMhz".into(), json!(mhz));
+    if measured { return Some(CpuFreqSource::LhmMsr); }
+    let reading = cpu_frequency.sample_reading()?;
+    let sample = sample.as_object_mut()?;
+    sample.insert("cpuFreqMhz".into(), json!(reading.mhz));
+    Some(reading.source)
+}
+
+/// Fill `gpuMemUsedBytes` from the D3DKMT segment reader when the field is
+/// still absent after the LHM and vendor merges. A missing LUID, a failed
+/// query or a zero total is an honest null, never a zero.
+fn apply_gpu_memory(
+    sample: &mut Value,
+    target: Option<&Value>,
+    gpu_memory: &Arc<Mutex<gpu_memory::D3dkmtVideoMemory>>,
+) {
+    let Ok(mut reader) = gpu_memory.lock() else { return; };
+    gpu_memory::apply_gpu_memory(sample, target, &mut *reader);
 }
 
 #[cfg(test)]
@@ -443,6 +716,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn intel_target_and_luid_conversion_match_the_renderer_contract() {
+        assert!(is_intel_target(&json!({"pciVendorId":"0x00008086"})));
+        assert!(is_intel_target(&json!({"pciVendorId":"0x8086"})));
+        assert!(!is_intel_target(&json!({"pciVendorId":"0x000010de"})));
+        assert!(!is_intel_target(&json!({})));
+        // gpu_devices::luid_parts formats value = (high << 32) | low and then
+        // writes its little-endian bytes, so this is the inverse spelling.
+        assert_eq!(luid_native_hex("0x00000001:0x00000002").as_deref(), Some("0200000001000000"));
+        assert_eq!(luid_native_hex("0x0:0x0").as_deref(), Some("0000000000000000"));
+        assert_eq!(target_bdf(&json!({"bdf":{"bus":3,"device":0,"function":0}})), Some((3, 0, 0)));
+        assert_eq!(target_bdf(&json!({"bdf":null})), None);
+    }
+
+    #[test]
     fn poll_cadence_is_bounded() {
         // Pure clamp check without a store.
         assert_eq!(DEFAULT_POLL_MS, 600);
@@ -549,34 +836,194 @@ mod tests {
     }
 
     #[test]
-    fn missing_lhm_clock_falls_back_to_the_pdh_estimate_but_never_to_zero() {
+    fn cpu_frequency_precedence_is_msr_then_pdh_then_power_info_then_registry() {
         use arc_power_tauri::backend::cpu_frequency::PerformancePercent;
-        struct Fixed(Option<f64>);
-        impl PerformancePercent for Fixed {
+        use arc_power_tauri::backend::cpu_power_info::{ProcessorMhz, ProcessorPower};
+        struct FixedPercent(Option<f64>);
+        impl PerformancePercent for FixedPercent {
             fn read_percent(&mut self) -> Option<f64> { self.0 }
         }
-        let reader = || CpuFrequency::with_percent(Some(3301), Some(Box::new(Fixed(Some(130.0)))));
+        struct FixedPower(Option<Vec<ProcessorMhz>>);
+        impl ProcessorPower for FixedPower {
+            fn read(&mut self) -> Option<Vec<ProcessorMhz>> { self.0.clone() }
+        }
+        let rows = || Some(vec![ProcessorMhz { number: 0, current_mhz: 4200, max_mhz: 4200 }]);
 
-        // No PawnIO driver: LHM reports no CPU clock, so the estimate fills in.
-        let mut sample = json!({"cpuUtilPct": 18.0, "cpuTempC": Value::Null});
-        apply_cpu_frequency(&mut sample, &mut reader());
-        assert_eq!(sample["cpuFreqMhz"], 4291.0);
-        assert!(sample["cpuTempC"].is_null(), "temperature keeps degrading to null");
+        // 1. All four present: the LHM MSR average already in the sample wins.
+        let mut sample = json!({"cpuFreqMhz": 4000.0});
+        let mut freq = CpuFrequency::with_sources(
+            Some(4192),
+            Some(Box::new(FixedPercent(Some(130.0)))),
+            Some(Box::new(FixedPower(rows()))),
+        );
+        assert_eq!(apply_cpu_frequency(&mut sample, &mut freq), Some(CpuFreqSource::LhmMsr));
+        assert_eq!(sample["cpuFreqMhz"], 4000.0);
 
-        // An LHM zero is not a measurement: replace it with the estimate.
+        // 2. MSR absent and PDH absent: power-info supplies the clock.
+        let mut sample = json!({});
+        let mut freq = CpuFrequency::with_sources(
+            Some(4192),
+            Some(Box::new(FixedPercent(None))),
+            Some(Box::new(FixedPower(rows()))),
+        );
+        assert_eq!(apply_cpu_frequency(&mut sample, &mut freq), Some(CpuFreqSource::PowerInformation));
+        assert_eq!(sample["cpuFreqMhz"], 4200.0);
+
+        // 3. MSR, PDH and power-info absent: the labelled base clock.
+        let mut sample = json!({});
+        let mut freq = CpuFrequency::with_sources(
+            Some(4192),
+            Some(Box::new(FixedPercent(None))),
+            Some(Box::new(FixedPower(None))),
+        );
+        assert_eq!(apply_cpu_frequency(&mut sample, &mut freq), Some(CpuFreqSource::RegistryBase));
+        assert_eq!(sample["cpuFreqMhz"], 4192.0);
+
+        // 4. All four absent: the field is omitted, never 0.
+        let mut sample = json!({});
+        let mut freq = CpuFrequency::with_sources(None, None, None);
+        assert_eq!(apply_cpu_frequency(&mut sample, &mut freq), None);
+        assert!(sample.get("cpuFreqMhz").is_none());
+
+        // An LHM zero is not a measurement: the chain replaces it.
         let mut zeroed = json!({"cpuFreqMhz": 0.0});
-        apply_cpu_frequency(&mut zeroed, &mut reader());
-        assert_eq!(zeroed["cpuFreqMhz"], 4291.0);
+        let mut freq = CpuFrequency::with_sources(
+            Some(4192),
+            Some(Box::new(FixedPercent(Some(100.0)))),
+            None,
+        );
+        assert_eq!(apply_cpu_frequency(&mut zeroed, &mut freq), Some(CpuFreqSource::PdhEstimate));
+        assert_eq!(zeroed["cpuFreqMhz"], 4192.0);
+    }
 
-        // A positive LHM core clock always wins.
-        let mut measured = json!({"cpuFreqMhz": 4000.0});
-        apply_cpu_frequency(&mut measured, &mut reader());
-        assert_eq!(measured["cpuFreqMhz"], 4000.0);
+    #[test]
+    fn telemetry_routing_and_sampling_survive_a_missing_lhm_bridge() {
+        // Routing takes no bridge input at all, so a bridge-less install
+        // routes exactly like a bridged one. Ownership through `handle` is
+        // pinned separately by
+        // `handle_serves_telemetry_start_without_the_lhm_bridge`.
+        for (channel, route) in [
+            ("telemetry-start", ChannelRoute::Start),
+            ("telemetry-stop", ChannelRoute::Stop),
+            ("telemetry-latest", ChannelRoute::Latest),
+            ("overlay-telemetry-start", ChannelRoute::OverlayStart),
+        ] {
+            assert_eq!(route_channel(channel), Some(route),
+                "{channel} must stay native when the LHM bridge is unavailable");
+        }
+        assert_eq!(route_channel("get-capabilities"), None);
+        assert_eq!(route_channel("device-get"), None);
 
-        // Without a counter or base clock the field is omitted, never 0.0.
-        let mut absent = json!({});
-        let mut unavailable = CpuFrequency::with_percent(Some(3301), None);
-        apply_cpu_frequency(&mut absent, &mut unavailable);
-        assert!(absent.get("cpuFreqMhz").is_none(), "an unavailable estimate is omitted, not zeroed");
+        // What a lane composes on an LHM-less machine: no payload at all, and
+        // still a published sample with the selected device attached.
+        let target = json!({"name":"AMD Radeon 780M","pciVendorId":"0x1002","pciDeviceId":"0x73ff"});
+        let sample = compose_from_payload(None, Some(&target), Some(3), Some("pci:0x1002:0x73ff@3:0.0"), 77);
+        assert_eq!(sample["deviceId"], 3);
+        assert_eq!(sample["deviceKey"], "pci:0x1002:0x73ff@3:0.0");
+        assert_eq!(sample["deviceName"], "AMD Radeon 780M");
+        assert_eq!(sample["sessionGeneration"], 77);
+    }
+
+    #[test]
+    fn handle_serves_telemetry_start_without_the_lhm_bridge() {
+        // The regression this pins: re-adding
+        // `if !self.lhm.lock().unwrap().available() { return None; }` to
+        // `handle` once left all thirteen telemetry tests green while a
+        // native install silently handed every channel to the compatibility
+        // broker. Only a call through `handle` with an unavailable bridge
+        // sees that gate; the routing tests above cannot.
+        let app = tauri::test::mock_app();
+        let root = std::env::temp_dir().join(format!("arc-telemetry-handle-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = NativeStore::new(root.clone(), "advanced").unwrap();
+        let mut hub = TelemetryHub::new(mpsc::sync_channel(1).0);
+        hub.lhm = Arc::new(Mutex::new(LhmTelemetry::without_bridge()));
+        assert!(!hub.lhm.lock().unwrap().available(), "the fixture bridge must report unavailable");
+
+        // Three arguments are rejected by shape *after* routing, so this
+        // proves ownership without starting a lane or reading hardware.
+        let args = json!({"t":"array","v":[
+            {"t":"number","v":1}, {"t":"number","v":2}, {"t":"number","v":3}
+        ]});
+        let served = hub.handle("telemetry-start", &args, app.handle(), &store)
+            .expect("telemetry-start must stay on the native hub without an LHM bridge");
+        let error = served.expect_err("a three-argument telemetry-start request is rejected");
+        assert!(error.contains("telemetry-start expects a device id"), "unexpected rejection: {error}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_lhm_less_amd_lane_still_publishes_the_cpu_clock_and_d3dkmt_vram() {
+        use arc_power_tauri::backend::cpu_frequency::PerformancePercent;
+        use arc_power_tauri::backend::cpu_power_info::{ProcessorMhz, ProcessorPower};
+        use arc_power_tauri::backend::gpu_memory::VideoMemoryQuery;
+        use arc_power_tauri::backend::d3dkmt_util::Luid;
+
+        struct NoPdh;
+        impl PerformancePercent for NoPdh {
+            // The target host's counter registry is broken (0xc0000bc4).
+            fn read_percent(&mut self) -> Option<f64> { None }
+        }
+        struct NtRows;
+        impl ProcessorPower for NtRows {
+            fn read(&mut self) -> Option<Vec<ProcessorMhz>> {
+                Some(vec![
+                    ProcessorMhz { number: 0, current_mhz: 800, max_mhz: 4200 },
+                    ProcessorMhz { number: 1, current_mhz: 4200, max_mhz: 4200 },
+                ])
+            }
+        }
+        struct Resident;
+        impl VideoMemoryQuery for Resident {
+            fn current_usage(&mut self, luid: Luid) -> Option<u64> {
+                (luid.low == 0xadfb).then_some(6_442_450_944)
+            }
+        }
+
+        let target = json!({
+            "id": 1, "name": "AMD Radeon RX 9070 XT", "pciVendorId": "0x00001002",
+            "pciDeviceId": "0x00007550", "utilizationLuid": "0x00000000:0x0000adfb",
+            "deviceKey": "pnp:PCI\\VEN_1002&DEV_7550",
+        });
+        // LHM absent (payload None) and PawnIO absent (no MSR clock).
+        let mut sample = compose_from_payload_with_memory(None, Some(&target), Some(1),
+            Some("pnp:PCI\\VEN_1002&DEV_7550"), 4, None);
+        assert!(sample.get("cpuFreqMhz").is_none(), "no LHM MSR clock is present");
+
+        let mut frequency = CpuFrequency::with_sources(
+            Some(4192),
+            Some(Box::new(NoPdh)),
+            Some(Box::new(NtRows)),
+        );
+        let source = apply_cpu_frequency(&mut sample, &mut frequency);
+        assert_eq!(source, Some(CpuFreqSource::PowerInformation));
+        assert_eq!(sample["cpuFreqMhz"], 4200.0,
+            "PDH failure falls through to NtPowerInformation");
+
+        assert!(sample.get("gpuMemUsedBytes").is_none(), "no LHM/NVML memory value");
+        let mut reader = Resident;
+        gpu_memory::apply_gpu_memory(&mut sample, Some(&target), &mut reader);
+        assert_eq!(sample["gpuMemUsedBytes"], 6_442_450_944_u64,
+            "the D3DKMT segment reader fills the missing VRAM value");
+    }
+
+    #[test]
+    fn a_target_without_a_luid_never_publishes_zero_utilization() {
+        // luid_from_target returns None before either reader is touched, so
+        // these empty readers cannot make a live call.
+        let d3dkmt = Arc::new(Mutex::new(D3dkmtGpuUtil::new()));
+        let pdh: Arc<Mutex<Option<PdhGpuEngine>>> = Arc::new(Mutex::new(None));
+        for target in [
+            None,
+            Some(json!({})),
+            Some(json!({"luid": null, "utilizationLuid": null})),
+        ] {
+            let mut sample = json!({"t": 1.0});
+            apply_gpu_utilization(&mut sample, target.as_ref(), &d3dkmt, &pdh);
+            assert!(sample.get("gpuUtilPct").is_none(), "no utilization key is inserted");
+            assert!(sample.get("utilPct").is_none(), "no zero is fabricated");
+            assert!(sample.get("gpuUtilSource").is_none());
+        }
     }
 }

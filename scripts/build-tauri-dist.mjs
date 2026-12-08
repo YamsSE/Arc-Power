@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { compileSetup, locateNsisCompiler } from './build-nsis-setup.mjs';
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sha256 = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
@@ -95,6 +96,14 @@ export function stageNativeDistribution({ nativeExecutable, compatibilityDirecto
   }
   }
   const nativeManifest = assertAdministratorExecutable(nativeExecutable);
+  // Run the host-freshness gate here, in the shared staging path, so
+  // buildNativePortable and a direct stageNativeDistribution cannot skip it.
+  // A stale staged bundle and a stale host are different failures: the first
+  // means the bundle predates the sources, the second means the executable
+  // embeds older content than the staged copy even though the bundle is
+  // current. Only the CLI entry checks the staged bundle; this check covers
+  // every caller.
+  assertNativeHostFresh(nativeExecutable, runtimeRoot);
   let compatibilityManifest = null;
   const rootIcons = ['app-icon.ico', 'ArcPowerTaskbar-blue-gradient.ico'];
   for (const icon of rootIcons) {
@@ -191,7 +200,7 @@ export function stageNativeDistribution({ nativeExecutable, compatibilityDirecto
     nativeManifest,
     ...(compatibilityManifest ? { compatibilityManifest } : {}),
     packaging: 'standalone native Tauri host folder and ZIP archive; no Electron Builder wrapper',
-    installer: 'native Rust setup entry point (Arc-Power_Installer.exe)',
+    installer: 'standard per-machine NSIS setup (Arc-Power_Installer.exe)',
     portable: 'native Tauri application entry point (Arc-Power_Portable.exe)',
     testMockFixturesIncluded: Boolean(testMockFixturesDirectory),
   };
@@ -203,6 +212,7 @@ export function buildNativePortable(options, { runBuilder = spawnSync } = {}) {
   if (process.platform !== 'win32') throw new Error('Windows is required to build the native distribution wrappers');
   const { unpacked, provenance } = stageNativeDistribution(options);
   const output = path.resolve(options.outputDirectory);
+  const packageVersion = JSON.parse(readFileSync(path.join(projectRoot, 'package.json'), 'utf8')).version;
   const changelog = path.join(projectRoot, 'CHANGELOG.md');
   if (existsSync(changelog)) {
     cpSync(changelog, path.join(output, 'CHANGELOG.md'));
@@ -212,15 +222,23 @@ export function buildNativePortable(options, { runBuilder = spawnSync } = {}) {
   const withInstaller = options.withInstaller === true;
   const installer = path.join(output, 'Arc-Power_Installer.exe');
   const portable = path.join(output, 'Arc-Power_Portable.exe');
-  if (withInstaller) buildNativeWrapper({ makensis, payload: unpacked, output: installer, kind: 'installer', runBuilder });
-  buildNativeWrapper({ makensis, payload: unpacked, output: portable, kind: 'portable', runBuilder });
+  if (withInstaller) {
+    // One compile path with scripts/build-nsis-setup.mjs: keep-list
+    // generation, payload validation and the NSIS setup source cannot drift
+    // between the two entry points.
+    compileSetup({ payload: unpacked, version: packageVersion, output: installer, makensis, runBuilder });
+  }
+  buildNativeWrapper({ makensis, payload: unpacked, output: portable, runBuilder });
   provenance.portableManifest = assertAdministratorExecutable(portable);
   provenance.portableSha256 = sha256(portable);
   if (withInstaller) {
+    provenance.installer = 'standard per-machine NSIS setup compiled from build/setup.nsi, with its own WriteUninstaller';
     provenance.installerManifest = assertAdministratorExecutable(installer);
     provenance.installerSha256 = sha256(installer);
   }
-  provenance.wrapperTechnology = 'NSIS native self-extracting wrappers; no Electron runtime';
+  provenance.wrapperTechnology = withInstaller
+    ? 'standard NSIS per-machine setup plus NSIS portable self-extractor; no Electron runtime'
+    : 'NSIS portable self-extractor; no Electron runtime';
   writeFileSync(path.join(output, 'native-distribution.json'), JSON.stringify(provenance, null, 2) + '\n');
   const archive = path.join(output, 'Arc-Power_Tauri.zip');
   const archiveFiles = ['Arc-Power_Portable.exe', 'native-distribution.json'];
@@ -230,39 +248,38 @@ export function buildNativePortable(options, { runBuilder = spawnSync } = {}) {
     { cwd: projectRoot, stdio: 'inherit', windowsHide: true });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`Tauri wrapper archive failed with exit ${result.status}`);
+  // One index for the dist root so a newer build is never confused with a
+  // stale sibling folder.
+  const latest = {
+    version: packageVersion,
+    builtAt: new Date().toISOString(),
+    folder: path.basename(output),
+    portable: { file: 'Arc-Power_Portable.exe', sha256: provenance.portableSha256 },
+    installer: withInstaller ? {
+      file: 'Arc-Power_Installer.exe',
+      sha256: provenance.installerSha256,
+      kind: 'nsis-setup',
+    } : null,
+    archive: existsSync(archive) ? 'Arc-Power_Tauri.zip' : null,
+    note: 'Supersedes every other folder in this directory. Build a new version here instead of guessing.',
+  };
+  writeFileSync(path.join(path.dirname(output), 'latest.json'), JSON.stringify(latest, null, 2) + '\n');
   return portable;
-}
-
-function locateNsisCompiler() {
-  const explicit = process.env.MAKENSIS_PATH;
-  if (explicit && existsSync(explicit)) return path.resolve(explicit);
-  const cache = process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'electron-builder', 'Cache');
-  if (cache && existsSync(cache)) {
-    for (const entry of readdirSync(cache).filter((name) => /^nsis-\d/i.test(name)).sort().reverse()) {
-      const root = path.join(cache, entry);
-      for (const suffix of [path.join('Bin', 'makensis.exe'), path.join(entry, 'Bin', 'makensis.exe')]) {
-        const candidate = path.join(root, suffix);
-        if (existsSync(candidate)) return candidate;
-      }
-    }
-  }
-  return 'makensis.exe';
 }
 
 function nsisLiteral(value) {
   return `"${path.resolve(value).replaceAll('$', '$$').replaceAll('"', '$\\"')}"`;
 }
 
-function buildNativeWrapper({ makensis, payload, output, kind, runBuilder }) {
-  const source = path.join(path.dirname(output), `native-${kind}.nsi`);
+function buildNativeWrapper({ makensis, payload, output, runBuilder }) {
+  const source = path.join(path.dirname(output), 'native-portable.nsi');
   // The staged payload carries the real application icon. Without an explicit
-  // Icon directive NSIS brands both wrappers with its own default icon.
+  // Icon directive NSIS brands the portable wrapper with its own default icon.
   const icon = path.join(payload, 'resources', 'app-icon.ico');
   if (!existsSync(icon)) throw new Error(`Missing wrapper icon: ${icon}`);
   const packageVersion = JSON.parse(readFileSync(path.join(projectRoot, 'package.json'), 'utf8')).version;
   const fileVersion = packageVersion.split('.').map((part) => Number.parseInt(part, 10) || 0)
     .concat([0, 0, 0, 0]).slice(0, 4).join('.');
-  const setPortableMarker = kind === 'portable';
   const sourceText = [
     'Unicode true',
     'Name "Arc Power"',
@@ -276,7 +293,7 @@ function buildNativeWrapper({ makensis, payload, output, kind, runBuilder }) {
     'VIAddVersionKey "ProductName" "Arc Power"',
     `VIAddVersionKey "FileVersion" "${packageVersion}"`,
     `VIAddVersionKey "ProductVersion" "${packageVersion}"`,
-    `VIAddVersionKey "FileDescription" "Arc Power ${kind === 'installer' ? 'Setup' : 'Portable'}"`,
+    'VIAddVersionKey "FileDescription" "Arc Power Portable"',
     'VIAddVersionKey "LegalCopyright" "R.ID"',
     'Var payloadRoot',
     'Var childExit',
@@ -289,22 +306,12 @@ function buildNativeWrapper({ makensis, payload, output, kind, runBuilder }) {
     '  CreateDirectory "$payloadRoot"',
     '  SetOutPath "$payloadRoot"',
     `  File /r ${nsisLiteral(path.join(payload, '*'))}`,
-    ...(setPortableMarker ? [
-      '  System::Call \'kernel32::SetEnvironmentVariableW(w "PORTABLE_EXECUTABLE_FILE", w "$EXEPATH") i .r0\'',
-      '  System::Call \'kernel32::SetEnvironmentVariableW(w "PORTABLE_EXECUTABLE_DIR", w "$EXEDIR") i .r0\'',
-      '  System::Call \'kernel32::GetCurrentProcessId() i .r0\'',
-      '  IntFmt $wrapperPid "%u" $0',
-      '  System::Call \'kernel32::SetEnvironmentVariableW(w "ARC_POWER_PORTABLE_WRAPPER_PID", w "$wrapperPid") i .r1\'',
-    ] : []),
-    ...(kind === 'installer' ? [
-      '  StrCmp $cmdArgs "" setup_launch',
-      '  ExecWait \'"$payloadRoot\\Arc Power.exe" $cmdArgs\' $childExit',
-      '  Goto cleanup',
-      'setup_launch:',
-      '  ExecWait \'"$payloadRoot\\Arc Power.exe" --install\' $childExit',
-    ] : [
-      '  ExecWait \'"$payloadRoot\\Arc Power.exe" $cmdArgs\' $childExit',
-    ]),
+    '  System::Call \'kernel32::SetEnvironmentVariableW(w "PORTABLE_EXECUTABLE_FILE", w "$EXEPATH") i .r0\'',
+    '  System::Call \'kernel32::SetEnvironmentVariableW(w "PORTABLE_EXECUTABLE_DIR", w "$EXEDIR") i .r0\'',
+    '  System::Call \'kernel32::GetCurrentProcessId() i .r0\'',
+    '  IntFmt $wrapperPid "%u" $0',
+    '  System::Call \'kernel32::SetEnvironmentVariableW(w "ARC_POWER_PORTABLE_WRAPPER_PID", w "$wrapperPid") i .r1\'',
+    '  ExecWait \'"$payloadRoot\\Arc Power.exe" $cmdArgs\' $childExit',
     'cleanup:',
     '  SetOutPath "$TEMP"',
     '  RMDir /r "$payloadRoot"',
@@ -315,17 +322,24 @@ function buildNativeWrapper({ makensis, payload, output, kind, runBuilder }) {
   writeFileSync(source, sourceText);
   const result = runBuilder(makensis, ['/V2', source], { cwd: path.dirname(source), stdio: 'inherit', windowsHide: true });
   if (result.error) throw result.error;
-  if (result.status !== 0) throw new Error(`${kind} NSIS packaging failed with exit ${result.status}; set MAKENSIS_PATH if NSIS is not on the build host`);
+  if (result.status !== 0) throw new Error(`portable NSIS packaging failed with exit ${result.status}; set MAKENSIS_PATH if NSIS is not on the build host`);
 }
 
 export function parseNativeDistributionArgs(args) {
-  if (args.length >= 2 && args.slice(2).every((flag) => ['--with-installer', '--native-only'].includes(flag))) {
+  const nativeOnlyFlags = ['--with-installer', '--native-only'];
+  if (args.length >= 2 && args.slice(2).every((flag) => nativeOnlyFlags.includes(flag))) {
     const [nativeExecutable, outputDirectory, ...flags] = args;
-    return { nativeExecutable, outputDirectory, nativeOnly: true, withInstaller: flags.includes('--with-installer') };
+    return {
+      nativeExecutable,
+      outputDirectory,
+      nativeOnly: true,
+      withInstaller: flags.includes('--with-installer'),
+    };
   }
   const [nativeExecutable, compatibilityDirectory, outputDirectory, ...flags] = args;
+  const allowed = ['--test-mock-fixtures', ...nativeOnlyFlags];
   if (!nativeExecutable || !compatibilityDirectory || !outputDirectory ||
-      flags.some((flag) => !['--test-mock-fixtures', '--with-installer', '--native-only'].includes(flag)) || new Set(flags).size !== flags.length) {
+      flags.some((flag) => !allowed.includes(flag)) || new Set(flags).size !== flags.length) {
     throw new Error('Usage: node scripts/build-tauri-dist.mjs <release-host.exe> <compatibility-win-unpacked> <new-output-directory> [--test-mock-fixtures] [--with-installer] [--native-only]');
   }
   return { nativeExecutable, compatibilityDirectory, outputDirectory, withInstaller: flags.includes('--with-installer'),
@@ -349,23 +363,80 @@ function newestMtimeMs(root) {
 /// Refuse to package a renderer bundle that predates the current frontend
 /// sources. The 1.3.4 settings fix was once absent from the staged bundle
 /// even though the version string was correct; this gate makes that loud.
-export function assertFrontendFresh() {
-  const bundle = path.join(projectRoot, 'tauri-dist/renderer/out/tauri-main.js');
+export function assertFrontendFresh(projectRootOverride) {
+  const root = projectRootOverride ? path.resolve(projectRootOverride) : projectRoot;
+  const bundle = path.join(root, 'tauri-dist/frontend/renderer/out/tauri-main.js');
   if (!existsSync(bundle)) throw new Error('Renderer bundle is missing; run node scripts/build-tauri-frontend.mjs');
   const source = Math.max(
-    newestMtimeMs(path.join(projectRoot, 'src/renderer')),
-    statSync(path.join(projectRoot, 'src/preload.cjs')).mtimeMs,
+    newestMtimeMs(path.join(root, 'src/renderer')),
+    statSync(path.join(root, 'src/preload.cjs')).mtimeMs,
   );
   if (source > statSync(bundle).mtimeMs) {
     throw new Error('Renderer bundle is stale; run node scripts/build-tauri-frontend.mjs before packaging');
   }
 }
 
+/// Every local input the native host embeds at cargo-build time. `generate_context!`
+/// bakes in `frontendDist`, the Rust sources are compiled, and the remaining
+/// entries are include_str! files or the embedded Tauri configuration.
+const FRESHNESS_INPUTS = [
+  ['tauri-dist/frontend', 'staged frontend embedded by generate_context!'],
+  ['src/renderer', 'renderer sources that feed the staged frontend'],
+  ['src/preload.cjs', 'public preload bridge'],
+  ['src-tauri/src', 'native host sources'],
+  ['src-tauri/generated', 'generated bridge contract (include_str!)'],
+  ['src-tauri/Cargo.toml', 'crate manifest and version'],
+  ['src-tauri/tauri.conf.json', 'embedded Tauri configuration'],
+  ['build/icon.ico', 'embedded window icon (bundle.icon)'],
+  ['src/main/registry-catalog.json', 'embedded registry catalog (include_str!)'],
+];
+
+function newestInputMtimeMs(root, relative) {
+  const full = path.join(root, relative);
+  if (!existsSync(full)) return null;
+  const stats = statSync(full);
+  return stats.isDirectory() ? newestMtimeMs(full) : stats.mtimeMs;
+}
+
+/// Refuse to package a native executable older than the frontend/source inputs
+/// it embeds. Nothing ages or verifies the executable after `cargo build`:
+/// editing the renderer, rebuilding only `tauri-dist/frontend`, then packaging
+/// (skipping cargo) passes the staged-bundle gate while the shipped binary
+/// still contains the previous frontend. Tauri brotli-bundles the assets into
+/// the PE with no readable manifest, so a cheap reliable embedded-asset hash is
+/// not available without instrumenting the Rust build; mtimes are the honest
+/// signal here, and they fail closed for every embedded input.
+export function assertNativeHostFresh(nativeExecutable, projectRootOverride) {
+  nativeExecutable = path.resolve(nativeExecutable);
+  if (!existsSync(nativeExecutable)) throw new Error(`Native executable is missing: ${nativeExecutable}`);
+  const root = projectRootOverride ? path.resolve(projectRootOverride) : projectRoot;
+  const executableMtime = statSync(nativeExecutable).mtimeMs;
+  const stale = [];
+  for (const [relative, label] of FRESHNESS_INPUTS) {
+    const mtimeMs = newestInputMtimeMs(root, relative);
+    if (mtimeMs !== null && mtimeMs > executableMtime) stale.push({ relative, label, mtimeMs });
+  }
+  if (stale.length === 0) return;
+  stale.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const listed = stale.slice(0, 5).map(({ relative, label, mtimeMs }) =>
+    `  ${relative} (${label}) is newer: ${new Date(mtimeMs).toISOString()}`);
+  if (stale.length > listed.length) listed.push(`  ...and ${stale.length - listed.length} more newer input(s)`);
+  throw new Error([
+    `The native executable predates the frontend/source inputs it embeds: ${nativeExecutable}`,
+    `  executable mtime: ${new Date(executableMtime).toISOString()}`,
+    ...listed,
+    'The executable embeds its frontend and sources at compile time; rebuilding only the staged bundle does not update it.',
+    'Rebuild the host, then package again: node scripts/build-tauri-frontend.mjs, then cargo build --locked (add --release for the release host) in src-tauri, or ./scripts/run-tauri.ps1 -BuildOnly -Release on this host.',
+  ].join('\n'));
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   assertFrontendFresh();
   const options = parseNativeDistributionArgs(process.argv.slice(2));
   buildNativePortable(options);
-  console.log(`Created native setup entry: ${path.resolve(options.outputDirectory, 'Arc-Power_Installer.exe')}`);
+  if (options.withInstaller) {
+    console.log(`Created installer (standard per-machine NSIS setup): ${path.resolve(options.outputDirectory, 'Arc-Power_Installer.exe')}`);
+  }
   console.log(`Created native portable entry: ${path.resolve(options.outputDirectory, 'Arc-Power_Portable.exe')}`);
   console.log(`Created Tauri distribution archive: ${path.resolve(options.outputDirectory, 'Arc-Power_Tauri.zip')}`);
 }

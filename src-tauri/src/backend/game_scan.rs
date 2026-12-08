@@ -42,9 +42,17 @@ const STEAM_GRID_ARTWORK_FILES: &[&str] =
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowSource {
+    /// Uninstall-registry `DisplayIcon`. Frequently an installer/uninstaller
+    /// path, so it is weak evidence and never outranks a real install folder.
+    RegistryIcon,
+    /// Executable found inside the registry entry's `InstallLocation`.
     Registry,
     StartMenu,
     Process,
+}
+
+impl RowSource {
+    fn strong(self) -> bool { !matches!(self, RowSource::RegistryIcon) }
 }
 
 struct ScanRow {
@@ -54,6 +62,42 @@ struct ScanRow {
     artwork: Option<String>,
     banner: Option<String>,
     source: RowSource,
+    /// Registry install folder, when the row came from one. Ranking measures
+    /// depth below this root so a nested tool does not beat the root binary.
+    install_root: Option<String>,
+}
+
+/// Ranking key for choosing one executable per display name. Field order is
+/// the documented preference order; `prefers` applies it in sequence.
+#[derive(Clone, Copy)]
+struct CandidateRank {
+    /// Install folder, Start Menu or running process beat `DisplayIcon`.
+    strong_source: bool,
+    /// Executable stem matches the catalog display name.
+    display_match: bool,
+    /// Path components below the install root (fewer is better).
+    depth: usize,
+    /// Not inside `bin64\`/`support\`/`tools\` style subfolders.
+    plain_location: bool,
+    /// Larger binaries are usually the game, not a helper.
+    size: u64,
+    /// Shared meaningful tokens between the stem and display name.
+    resemblance: u32,
+    /// Helper/launcher/crash suffix demotion.
+    helper: bool,
+}
+
+impl CandidateRank {
+    fn prefers(&self, other: &Self) -> bool {
+        if self.strong_source != other.strong_source { return self.strong_source; }
+        if self.display_match != other.display_match { return self.display_match; }
+        if self.depth != other.depth { return self.depth < other.depth; }
+        if self.plain_location != other.plain_location { return self.plain_location; }
+        if self.size != other.size { return self.size > other.size; }
+        if self.resemblance != other.resemblance { return self.resemblance > other.resemblance; }
+        if self.helper != other.helper { return !self.helper; }
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -63,6 +107,7 @@ struct GameApp {
     display_name: String,
     artwork: String,
     banner: Option<String>,
+    rank: CandidateRank,
 }
 
 struct ArtworkCandidate {
@@ -102,7 +147,7 @@ fn clean_path(value: &str) -> String {
     expand_env(value.trim())
 }
 
-fn add_row(rows: &mut Vec<ScanRow>, path: &str, display: Option<&str>, source: RowSource) {
+fn add_row(rows: &mut Vec<ScanRow>, path: &str, display: Option<&str>, source: RowSource, install_root: Option<&str>) {
     let path = clean_path(path);
     if path.is_empty() { return; }
     let Some(canonical) = canonical_exe_path(&json!(path)) else { return; };
@@ -114,6 +159,7 @@ fn add_row(rows: &mut Vec<ScanRow>, path: &str, display: Option<&str>, source: R
         artwork: None,
         banner: None,
         source,
+        install_root: install_root.map(str::to_owned),
     });
 }
 
@@ -181,16 +227,19 @@ fn registry_rows(rows: &mut Vec<ScanRow>) {
             let display = app.get_value::<String, _>("DisplayName").ok()
                 .map(|value| value.trim().to_owned()).filter(|value| !value.is_empty());
             let Some(display) = display else { continue; };
+            let location = app.get_value::<String, _>("InstallLocation").ok()
+                .map(|value| clean_path(&value)).filter(|value| !value.is_empty());
             if let Ok(icon) = app.get_value::<String, _>("DisplayIcon") {
-                add_row(rows, &icon, Some(&display), RowSource::Registry);
+                // DisplayIcon is weak evidence: keep the install root so a
+                // real install-folder binary can outrank it during ranking.
+                add_row(rows, &icon, Some(&display), RowSource::RegistryIcon, location.as_deref());
             }
-            let Ok(location) = app.get_value::<String, _>("InstallLocation") else { continue; };
-            let location = clean_path(&location);
-            if location.is_empty() || !Path::new(&location).is_dir() { continue; }
+            let Some(location) = location else { continue; };
+            if !Path::new(&location).is_dir() { continue; }
             let mut executables = Vec::new();
             collect_files(Path::new(&location), "exe", 2, MAX_INSTALL_CANDIDATES, &mut executables);
             for executable in executables {
-                add_row(rows, &executable.to_string_lossy(), Some(&display), RowSource::Registry);
+                add_row(rows, &executable.to_string_lossy(), Some(&display), RowSource::Registry, Some(&location));
             }
         }
     }
@@ -211,7 +260,7 @@ fn shortcut_rows(rows: &mut Vec<ScanRow>) {
     for shortcut in shortcuts.into_iter().take(MAX_START_MENU_ITEMS) {
         let display = shortcut.file_stem().and_then(|value| value.to_str()).map(str::to_owned);
         if let Some(target) = shortcut_target(&shortcut) {
-            add_row(rows, &target, display.as_deref(), RowSource::StartMenu);
+            add_row(rows, &target, display.as_deref(), RowSource::StartMenu, None);
         }
     }
 }
@@ -242,7 +291,7 @@ fn process_rows(rows: &mut Vec<ScanRow>) {
         if ok == 0 { continue; }
         let path = String::from_utf16_lossy(&buffer[..length as usize]);
         let display = Path::new(&path).file_stem().and_then(|value| value.to_str()).map(str::to_owned);
-        add_row(rows, &path, display.as_deref(), RowSource::Process);
+        add_row(rows, &path, display.as_deref(), RowSource::Process, None);
         added += 1;
     }
 }
@@ -262,18 +311,84 @@ fn strip_exe_suffix(display: &str) -> String {
     }
 }
 
-fn candidate_score(item: &GameApp, source: RowSource) -> i32 {
-    let base = Path::new(&item.exe_path).file_stem().and_then(|value| value.to_str()).unwrap_or("").to_ascii_lowercase();
-    let display = item.display_name.to_ascii_lowercase().split(|character: char| !character.is_ascii_alphanumeric()).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
-    let base_words = base.split(|character: char| !character.is_ascii_alphanumeric()).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
-    let mut score = if source == RowSource::Registry { 20 } else { 0 };
-    if base_words == display || display.starts_with(&format!("{base_words} ")) { score += 1000; }
-    let lower = item.exe_path.to_ascii_lowercase();
-    if lower.contains("\\game\\") { score += 100; }
-    if lower.contains("\\bin\\x64\\") || lower.contains("\\bin\\win64\\") { score += 40; }
-    if ["client", "ux", "render", "service", "helper", "tray", "runtime", "bootstrap", "launcher", "crash", "report", "setup", "assistant"]
-        .iter().any(|suffix| base.ends_with(suffix)) { score -= 300; }
-    score
+fn normalized_words(text: &str) -> Vec<String> {
+    text.to_ascii_lowercase()
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+const DISTRUSTED_SEGMENTS: &[&str] =
+    &["bin", "bin32", "bin64", "support", "tools", "engine", "extras", "redist", "_commonredist", "installer", "uninstall"];
+const HELPER_SUFFIXES: &[&str] = &[
+    "client", "ux", "render", "service", "helper", "tray", "runtime", "bootstrap",
+    "launcher", "crash", "report", "setup", "assistant", "updater", "installer", "uninstaller",
+];
+
+/// Path tail below the registry install root, or the whole path when the row
+/// has no root. Callers pass lowercase values.
+fn path_below_root<'a>(path: &'a str, root: Option<&str>) -> &'a str {
+    let Some(root) = root else { return path; };
+    let root = root.trim_end_matches(['\\', '/']);
+    let rest = match path.strip_prefix(root) { Some(rest) => rest, None => return path };
+    if rest.is_empty() || rest.starts_with('\\') || rest.starts_with('/') { rest } else { path }
+}
+
+fn relative_depth(path: &str, root: Option<&str>) -> usize {
+    let lower = path.to_ascii_lowercase();
+    let root = root.map(|value| value.trim_end_matches(['\\', '/']).to_ascii_lowercase());
+    path_below_root(&lower, root.as_deref())
+        .split(['\\', '/'])
+        .filter(|part| !part.is_empty())
+        .count()
+}
+
+fn plain_location(path: &str, root: Option<&str>) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let root = root.map(|value| value.trim_end_matches(['\\', '/']).to_ascii_lowercase());
+    let segments = path_below_root(&lower, root.as_deref())
+        .split(['\\', '/'])
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    // Ignore the executable file name itself; only directories can make the
+    // location a helper/tooling subfolder.
+    !segments.iter().take(segments.len().saturating_sub(1))
+        .any(|segment| DISTRUSTED_SEGMENTS.iter().any(|distrusted| segment.eq_ignore_ascii_case(distrusted)))
+}
+
+fn candidate_rank(exe_path: &str, display_name: &str, source: RowSource, install_root: Option<&str>, size: u64) -> CandidateRank {
+    let base = Path::new(exe_path).file_stem().and_then(|value| value.to_str()).unwrap_or("").to_ascii_lowercase();
+    let display_words = normalized_words(display_name);
+    let base_words = normalized_words(&base);
+    let display = display_words.join(" ");
+    let base_text = base_words.join(" ");
+    let display_match = !base_text.is_empty()
+        && (base_text == display || display.starts_with(&format!("{base_text} ")));
+    let resemblance = base_words.iter()
+        .filter(|token| token.len() >= 3 && display_words.iter().any(|word| word == *token))
+        .count() as u32;
+    CandidateRank {
+        strong_source: source.strong(),
+        display_match,
+        depth: relative_depth(exe_path, install_root),
+        plain_location: plain_location(exe_path, install_root),
+        size,
+        resemblance,
+        helper: HELPER_SUFFIXES.iter().any(|suffix| base.ends_with(suffix)),
+    }
+}
+
+fn file_size(exe_path: &str) -> u64 {
+    std::fs::metadata(exe_path).map(|metadata| metadata.len()).unwrap_or(0)
+}
+
+/// Group registry aliases such as "Game" and "Game™" so their candidates
+/// compete. Non-ASCII-only names keep their exact lowercase spelling: mapping
+/// them all to the empty word list would collapse unrelated games.
+fn display_key(display: &str) -> String {
+    let words = normalized_words(display);
+    if words.is_empty() { display.to_lowercase() } else { words.join(" ") }
 }
 
 fn normalize_rows(rows: Vec<ScanRow>, current_exe: &Value, excluded: &[Value], only_games: bool) -> Vec<GameApp> {
@@ -290,12 +405,15 @@ fn normalize_rows(rows: Vec<ScanRow>, current_exe: &Value, excluded: &[Value], o
         let explicit_display = row.display_name.as_deref().map(str::trim).filter(|value| !value.is_empty());
         let display_raw = explicit_display.unwrap_or(&process_name).to_owned();
         let display_name = strip_exe_suffix(&display_raw);
-        if only_games && !is_likely_game_candidate(&json!({"exePath": exe_path, "displayName": display_name, "processName": process_name})) { continue; }        let app = GameApp {
+        if only_games && !is_likely_game_candidate(&json!({"exePath": exe_path, "displayName": display_name, "processName": process_name})) { continue; }
+        let rank = candidate_rank(&exe_path, &display_name, row.source, row.install_root.as_deref(), file_size(&exe_path));
+        let app = GameApp {
             artwork: row.artwork.clone().unwrap_or_else(|| deterministic_artwork_key(&json!(exe_path))),
             exe_path: exe_path.clone(),
             process_name: if process_name.is_empty() { basename } else { process_name },
             display_name,
             banner: row.banner.clone(),
+            rank,
         };
         if let Some(index) = by_path.get(&exe_path).copied() {
             let existing = &mut apps[index];
@@ -305,9 +423,9 @@ fn normalize_rows(rows: Vec<ScanRow>, current_exe: &Value, excluded: &[Value], o
             if existing.banner.is_none() { existing.banner = app.banner; }
             continue;
         }
-        let display_key = app.display_name.to_lowercase();
+        let display_key = display_key(&app.display_name);
         if let Some(index) = by_display.get(&display_key).copied() {
-            if candidate_score(&app, row.source) <= candidate_score(&apps[index], row.source) { continue; }
+            if !app.rank.prefers(&apps[index].rank) { continue; }
             by_display.remove(&display_key);
             by_path.remove(&apps[index].exe_path);
             apps.remove(index);
@@ -351,11 +469,13 @@ fn row_from_value(row: &Value) -> Option<ScanRow> {
     let artwork = row.get("artwork").filter(|value| is_valid_artwork(value)).and_then(Value::as_str).map(str::to_owned);
     let banner = row.get("banner").filter(|value| is_valid_banner(value)).and_then(Value::as_str).map(str::to_owned);
     let source = match row.get("source").and_then(Value::as_str).map(str::to_ascii_lowercase).as_deref() {
+        Some("registry-icon") => RowSource::RegistryIcon,
         Some("registry") => RowSource::Registry,
         Some("start-menu") => RowSource::StartMenu,
         _ => RowSource::Process,
     };
-    Some(ScanRow { exe_path: path.replace('/', "\\"), display_name: display, process_name: process, artwork, banner, source })
+    let install_root = row.get("installRoot").and_then(Value::as_str).map(str::to_owned);
+    Some(ScanRow { exe_path: path.replace('/', "\\"), display_name: display, process_name: process, artwork, banner, source, install_root })
 }
 
 /// Normalize scan-shaped rows supplied by an existing caller (catalog sync).
@@ -761,8 +881,8 @@ mod tests {
         let game = game_dir.join("Cyberpunk2077.exe");
         std::fs::write(&game, b"fixture only").unwrap();
         let rows = vec![
-            ScanRow { exe_path: game.to_string_lossy().into_owned(), display_name: Some("Cyberpunk 2077".into()), process_name: Some("Cyberpunk2077.exe".into()), artwork: None, banner: None, source: RowSource::Registry },
-            ScanRow { exe_path: root.join("missing.exe").to_string_lossy().into_owned(), display_name: Some("Missing Game".into()), process_name: None, artwork: None, banner: None, source: RowSource::Process },
+            ScanRow { exe_path: game.to_string_lossy().into_owned(), display_name: Some("Cyberpunk 2077".into()), process_name: Some("Cyberpunk2077.exe".into()), artwork: None, banner: None, source: RowSource::Registry, install_root: None },
+            ScanRow { exe_path: root.join("missing.exe").to_string_lossy().into_owned(), display_name: Some("Missing Game".into()), process_name: None, artwork: None, banner: None, source: RowSource::Process, install_root: None },
         ];
         let apps = normalize_rows(rows, &Value::Null, &[], true);
         assert_eq!(apps.len(), 1);
@@ -770,6 +890,219 @@ mod tests {
         assert!(apps[0].exe_path.ends_with("cyberpunk2077.exe"));
         assert!(apps[0].artwork.starts_with("fallback-"));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn scan_fixture(tag: &str) -> (PathBuf, PathBuf) {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("arc-game-scan-{tag}-{}-{nonce}", std::process::id()));
+        let game_dir = root.join("SteamLibrary").join("steamapps").join("common").join("Fixture Game");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        (root, game_dir)
+    }
+
+    #[cfg(windows)]
+    fn fixture_row(path: &Path, display: &str, source: RowSource, install_root: Option<&Path>) -> ScanRow {
+        let path = path.to_string_lossy().into_owned();
+        ScanRow {
+            exe_path: path.clone(),
+            display_name: Some(display.to_owned()),
+            process_name: Path::new(&path).file_name().and_then(|name| name.to_str()).map(str::to_owned),
+            artwork: None,
+            banner: None,
+            source,
+            install_root: install_root.map(|root| root.to_string_lossy().into_owned()),
+        }
+    }
+
+    #[cfg(windows)]
+    fn write_fixture(path: &Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).unwrap(); }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uninstall_registry_icon_never_beats_the_install_folder_game() {
+        let (root, game_dir) = scan_fixture("installer-icon");
+        let installer = game_dir.join("unins000.exe");
+        let game = game_dir.join("Fixture Game.exe");
+        write_fixture(&installer, b"installer fixture");
+        write_fixture(&game, b"game fixture");
+        let rows = vec![
+            fixture_row(&installer, "Fixture Game", RowSource::RegistryIcon, Some(&game_dir)),
+            fixture_row(&game, "Fixture Game", RowSource::Registry, Some(&game_dir)),
+        ];
+        let apps = normalize_rows(rows, &Value::Null, &[], true);
+        assert_eq!(apps.len(), 1, "only the game binary survives");
+        assert_eq!(apps[0].exe_path, game.to_string_lossy().to_lowercase());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registry_only_installer_entry_reports_no_executable() {
+        let (root, game_dir) = scan_fixture("installer-only");
+        let installer = game_dir.join("setup.exe");
+        write_fixture(&installer, b"installer fixture");
+        let rows = vec![fixture_row(&installer, "Fixture Game", RowSource::RegistryIcon, Some(&game_dir))];
+        assert!(normalize_rows(rows, &Value::Null, &[], true).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn weak_registry_icon_remains_when_it_is_the_only_candidate() {
+        let (root, game_dir) = scan_fixture("installer-fallback");
+        let game = game_dir.join("Fixture Game.exe");
+        write_fixture(&game, b"game fixture");
+        let rows = vec![fixture_row(&game, "Fixture Game", RowSource::RegistryIcon, Some(&game_dir))];
+        let apps = normalize_rows(rows, &Value::Null, &[], true);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].exe_path, game.to_string_lossy().to_lowercase());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn root_crash_reporter_loses_to_the_bin64_game_binary() {
+        let (root, game_dir) = scan_fixture("crash-reporter");
+        let crash = game_dir.join("CrashReporter.exe");
+        let game = game_dir.join("bin64").join("Game.exe");
+        write_fixture(&crash, b"crash fixture");
+        write_fixture(&game, b"game fixture");
+        let rows = vec![
+            fixture_row(&crash, "Fixture Game", RowSource::Process, Some(&game_dir)),
+            fixture_row(&game, "Fixture Game", RowSource::Process, Some(&game_dir)),
+        ];
+        let apps = normalize_rows(rows, &Value::Null, &[], true);
+        assert_eq!(apps.len(), 1, "crash reporters are rejected outright");
+        assert!(apps[0].exe_path.ends_with("game.exe"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn common_redistributable_is_never_selected() {
+        let (root, game_dir) = scan_fixture("common-redist");
+        let redist = game_dir.join("_CommonRedist").join("vcredist_x64.exe");
+        let game = game_dir.join("Fixture Game.exe");
+        write_fixture(&redist, b"redist fixture");
+        write_fixture(&game, b"game fixture");
+        let rows = vec![
+            fixture_row(&redist, "Fixture Game", RowSource::RegistryIcon, Some(&game_dir)),
+            fixture_row(&game, "Fixture Game", RowSource::Registry, Some(&game_dir)),
+        ];
+        let apps = normalize_rows(rows, &Value::Null, &[], true);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].exe_path, game.to_string_lossy().to_lowercase());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shallow_root_binary_beats_a_nested_subfolder_binary() {
+        let (root, game_dir) = scan_fixture("depth-rank");
+        let nested = game_dir.join("bin64").join("Game.exe");
+        let game = game_dir.join("Fixture Game.exe");
+        write_fixture(&nested, b"nested fixture");
+        write_fixture(&game, b"game fixture");
+        let rows = vec![
+            fixture_row(&nested, "Fixture Game", RowSource::Process, Some(&game_dir)),
+            fixture_row(&game, "fixture game", RowSource::Process, Some(&game_dir)),
+        ];
+        let apps = normalize_rows(rows, &Value::Null, &[], true);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].exe_path, game.to_string_lossy().to_lowercase());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn larger_binary_wins_when_identity_signals_tie() {
+        let (root, game_dir) = scan_fixture("size-rank");
+        let small = game_dir.join("Alpha.exe");
+        let large = game_dir.join("Beta.exe");
+        write_fixture(&small, b"small");
+        write_fixture(&large, &[b'x'; 4096]);
+        let rows = vec![
+            fixture_row(&small, "Fixture Game", RowSource::Process, Some(&game_dir)),
+            fixture_row(&large, "Fixture Game", RowSource::Process, Some(&game_dir)),
+        ];
+        let apps = normalize_rows(rows, &Value::Null, &[], true);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].exe_path, large.to_string_lossy().to_lowercase());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scanned_rows_are_case_insensitive_and_accept_forward_slashes() {
+        let (root, game_dir) = scan_fixture("row-case");
+        let game = game_dir.join("Fixture Game.exe");
+        write_fixture(&game, b"game fixture");
+        let forward = game.to_string_lossy().replace('\\', "/").to_uppercase();
+        let apps = normalize_scanned_apps(&json!([{
+            "exePath": forward,
+            "displayName": "FIXTURE GAME",
+            "processName": "Fixture Game.exe",
+            "source": "registry",
+        }]), true);
+        let apps = apps.as_array().unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0]["exePath"], json!(game.to_string_lossy().to_lowercase()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn display_aliases_compete_so_an_overlay_helper_cannot_shadow_the_real_game() {
+        let (root, game_dir) = scan_fixture("display-alias");
+        let helper = game_dir.join("__overlay").join("overlayinjector.exe");
+        let game = game_dir.join("nfs11remastered.exe");
+        write_fixture(&helper, b"overlay fixture");
+        write_fixture(&game, &[b'x'; 4096]);
+        let rows = vec![
+            fixture_row(&helper, "Need For Speed Hot Pursuit Remastered", RowSource::Registry, Some(&game_dir)),
+            // The same game registered under a trademarked alias must still
+            // compete with the alias above instead of creating a second entry.
+            fixture_row(&game, "Need For Speed™ Hot Pursuit Remastered", RowSource::Registry, Some(&game_dir)),
+        ];
+        let apps = normalize_rows(rows, &Value::Null, &[], true);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].exe_path, game.to_string_lossy().to_lowercase());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn non_ascii_display_names_do_not_collapse_into_one_group() {
+        assert_eq!(display_key("日本語"), "日本語");
+        assert_eq!(display_key("Grüße"), "gr e");
+        assert_eq!(display_key("Game™"), display_key("game"));
+    }
+
+    #[test]
+    fn ranking_orders_weak_source_below_a_real_install_folder() {
+        let strong = candidate_rank(r"c:\games\fixture\tool.exe", "Fixture Game", RowSource::Registry, Some(r"c:\games\fixture"), 8);
+        let weak = candidate_rank(r"c:\games\fixture\tool.exe", "Fixture Game", RowSource::RegistryIcon, Some(r"c:\games\fixture"), 4096);
+        assert!(strong.prefers(&weak));
+        assert!(!weak.prefers(&strong));
+    }
+
+    #[test]
+    fn ranking_prefers_the_display_name_match_over_size_and_depth() {
+        let named = candidate_rank(r"c:\games\fixture\fixture game.exe", "Fixture Game", RowSource::Process, Some(r"c:\games\fixture"), 1);
+        let bigger = candidate_rank(r"c:\games\fixture\other.exe", "Fixture Game", RowSource::Process, Some(r"c:\games\fixture"), 1_000_000);
+        assert!(named.prefers(&bigger));
+        assert!(!bigger.prefers(&named));
+    }
+
+    #[test]
+    fn ranking_deprioritises_tooling_subfolders() {
+        let root = candidate_rank(r"c:\games\fixture\tool.exe", "Fixture Game", RowSource::Process, Some(r"c:\games\fixture"), 8);
+        let nested = candidate_rank(r"c:\games\fixture\tools\tool.exe", "Fixture Game", RowSource::Process, Some(r"c:\games\fixture"), 8192);
+        assert!(root.prefers(&nested), "a shallower root binary wins over a tools folder");
+        assert!(!nested.plain_location);
     }
 
     #[cfg(windows)]

@@ -19,7 +19,10 @@ export type OcErrorCode =
   | 'io-failed'
   | 'driver-adjusted'
   | 'readback-unverified'
+  | 'readback-unstable'
+  | 'readback-upward'
   | 'driver-invalid-readback'
+  | 'cleanup-pending'
   | 'dependency-failed';
 
 export type FanMode = 'auto' | 'curve' | 'fixed';
@@ -44,6 +47,12 @@ export interface Settings {
    *  runtime control routing. */
   vfCurveProfileStock?: boolean;
   vfCurveBaseline?: Array<{ voltageV: number; freqMhz: number }>;
+  /** Direct-apply only: the SEARCH admission (accept a shape-valid upward
+   *  re-solve within the adoption allowance). Never valid on a saved profile. */
+  vfCurveSearchAdmission?: boolean;
+  /** Marks a curve produced by Auto Tuning so apply/activation use the
+   *  same ±50 MHz adoption allowance as the tuner writes. */
+  vfCurveAutoTuned?: boolean;
   vfCurveStockReference?: Array<{ voltageV: number; freqMhz: number }>;
   fanMode?: FanMode;
   fanCurve?: Array<{ t: number; speedPct: number }>;
@@ -177,6 +186,8 @@ export interface Capabilities {
 export interface PerControlResult {
   ok: boolean;
   errorCode?: OcErrorCode;
+  /** A setter may have changed driver state; do not automatically repeat the apply. */
+  stateMayHaveChanged?: boolean;
   /** Composed failure text (F3 instant apply: refusals get the actionable
    *  message here; hard errors are mapped via pure/errors.ts errorMessage). */
   message?: string;
@@ -191,6 +202,12 @@ export interface PerControlResult {
   alreadyActive?: boolean;
   /** The authoritative live VF points reported after a verified apply. */
   readBackCurve?: Array<{ voltageV: number; freqMhz: number }>;
+  /** Native VF profile activation verdict for this apply. */
+  activationVerdict?: 'exact' | 'normalized-small' | 'adopted-upward' | 'normalized-divergent' | 'refused-upward';
+  /** Per-point read-back minus requested frequency (MHz). */
+  frequencyDeltas?: number[];
+  /** Largest absolute frequency divergence from the requested curve (MHz). */
+  maxFrequencyDeltaMhz?: number;
   /** F3: the driver returned SUCCESS but the read-back did not change (silent no-op - must NOT be reported as applied). */
   silentNoop?: boolean;
   /** The driver saved the requested GPU scaler preference while the active
@@ -214,6 +231,7 @@ export interface PerControlResult {
 export interface ApplyResult {
   ok: boolean;
   perControl: Record<string, PerControlResult>;
+  stateMayHaveChanged?: boolean;
   /** M17g: the PL2 note - the apply's burst-domain verdict riding the
    *  envelope next to perControl. Emitted (non-null) on EVERY W-unit
    *  powerLimitW apply in BOTH modes:
@@ -265,6 +283,9 @@ export interface DeviceInfo {
   deviceKey?: string;
   /** Optional adapter LUID used as an additional physical identity check. */
   luid?: string | null;
+  /** OS-only rows: DXGI-resolved LUID for utilization, without changing
+   *  `luid` (device selection/overlay/display semantics stay untouched). */
+  utilizationLuid?: string | null;
   /** Physical identity aliases retained across the initial/enriched inventory transition. */
   deviceKeys?: string[] | null;
   /** M4-B: VRAM in bytes for the display-name suffix. */
@@ -386,10 +407,10 @@ export interface RegistryEntry {
  * for honest display (tooltips, revert notes).
  */
 export interface RegistryApplyStep {
-  kind: 'add' | 'delete' | 'powercfg';
-  /** Registry path (add/delete steps). */
+  kind: 'add' | 'delete' | 'powercfg' | 'snapshot' | 'restore';
+  /** Registry path (add/delete/snapshot/restore steps). */
   path?: string;
-  /** Registry value name (add/delete steps). */
+  /** Registry value name (add/delete/snapshot/restore steps). */
   value?: string;
   /** REG_DWORD etc. (add steps only). */
   type?: string;
@@ -397,6 +418,8 @@ export interface RegistryApplyStep {
   data?: string;
   /** The power scheme GUID (powercfg steps only). */
   scheme?: string;
+  /** App-owned snapshot key (snapshot/restore steps; native helper only). */
+  store?: string;
 }
 
 /** The M3-B apply surface of one catalog entry. */
@@ -405,8 +428,10 @@ export interface RegistryApplyDescriptor {
   applyable: boolean;
   /** What the revert restores - shown on the card. */
   revertNote: string;
-  /** The exact command lists per action (present iff applyable). */
-  actions?: Record<'enable' | 'disable' | 'revert', RegistryApplyStep[]>;
+  /** The exact command lists per action (present iff applyable). An action
+   *  the tweak cannot express honestly (e.g. Disable for a delay value) is
+   *  omitted, and the card renders no button for it. */
+  actions?: Partial<Record<'enable' | 'disable' | 'revert', RegistryApplyStep[]>>;
 }
 
 /** One step's outcome in an apply result (per-step honesty, no silent partial state). */
@@ -416,6 +441,19 @@ export interface RegistryApplyStepResult {
   status: 'done' | 'failed' | 'not-run' | 'unknown';
   /** Human description of the command ("MPOHack=1 written to HKLM\..."). */
   label: string;
+  /** Present only on a failed step: the raw command failure (stderr / Win32
+   *  text, e.g. "access denied (0x5): ...") plus the exact target. */
+  error?: string;
+}
+
+/** What this host can honestly promise about applying a catalog action. */
+export interface RegistryApplyCapability {
+  /** False = this build cannot apply at all (no native registry helper). */
+  available: boolean;
+  /** The process runs as administrator (otherwise the helper asks once). */
+  elevated: boolean;
+  /** Why - shown on the card and disabled with the apply buttons. */
+  reason: string;
 }
 
 /** The registry-apply IPC envelope. */
@@ -455,6 +493,9 @@ export interface RegistryEntryState {
 export interface RegistryCatalogResponse {
   entries: RegistryEntry[];
   states: RegistryEntryState[];
+  /** Native hosts report whether an apply can succeed here; absent = unknown
+   *  (the compatibility host), where the buttons keep working as before. */
+  apply?: RegistryApplyCapability;
 }
 
 /**
@@ -469,6 +510,12 @@ export interface StartupGetState {
   applyOnBoot: boolean;
   /** Packaged Windows builds report the verified elevated task path. */
   registration?: 'task' | 'run';
+  /**
+   * Present when the saved startup entry will not survive. A disposable running
+   * location (temp, build folder, removable or network drive) blocks the toggle;
+   * `missing-target` only hints, because launch-time reconcile repairs it.
+   */
+  warning?: 'temp' | 'build-folder' | 'removable-drive' | 'network-drive' | 'missing-target';
 }
 
 /** Independent RTSS per-user startup registration state. */
@@ -617,7 +664,9 @@ export interface TelemetrySample {
 }
 
 export type StabilityOutcome = 'completed' | 'passed' | 'warning' | 'no-workload' | 'unavailable' | 'cancelled' | 'aborted' | 'failed';
-export type StabilityRunState = 'running' | 'completed';
+/** `unknown` is the host's explicit answer for a run id it does not track:
+ *  a stale id, never "no data" (which is the null reply without an id). */
+export type StabilityRunState = 'running' | 'completed' | 'aborted' | 'unknown';
 export interface StabilityThreshold {
   metric: string;
   value: number;
@@ -647,12 +696,23 @@ export interface StabilityWheaStatus {
   available: boolean;
   checked: boolean;
   errorCount: number;
+  /** The monitor's lifetime total when the run started; a delta of zero means
+   *  every recorded WHEA event predates this run. */
+  baselineErrorCount?: number | null;
   error: string | null;
   lastCheckedAt: number | null;
 }
+export interface StabilityRenderFault {
+  kind: string;
+  at: number | null;
+  runId: string | null;
+}
+
 export interface StabilityRunStatus {
   runId: string;
   state: StabilityRunState;
+  /** False on the explicit `unknown` reply; absent on a real run status. */
+  known?: boolean;
   target: { id: number | null; deviceKey: string; name: string | null } | null;
   effectiveCadenceMs: number;
   effectiveDurationSec: number;
@@ -671,6 +731,21 @@ export interface StabilityRunStatus {
   workloadError?: string | null;
   workloadThreadFinished?: boolean;
   workloadAdapterLuid?: string | null;
+  tdrCount?: number;
+  artifactErrorCount?: number;
+  artifactChecks?: number;
+  /** Read-only fault lanes; an unavailable lane is "not verified", never a pass. */
+  sysman?: {
+    available?: boolean | null;
+    checked?: boolean | null;
+    bdf?: string | null;
+    reset?: number | null;
+    repaired?: boolean | null;
+    requiresReset?: boolean | null;
+    error?: string | null;
+  } | null;
+  driverFaultCount?: number | null;
+  displayFaults?: Array<{ id: number; recordId: number; time: string; message: string }> | null;
   telemetryStatus?: 'starting' | 'running' | 'unavailable';
   telemetryReason?: string | null;
   vramTargetBytes?: number | null;
@@ -681,7 +756,15 @@ export interface StabilityRunStatus {
     temperatureC?: number | null;
     wheaErrorCount?: number;
     wheaDelta?: number;
+    /** WebView2 process-failure evidence attached by the host. */
+    source?: string | null;
+    kind?: string | null;
+    at?: number | null;
+    runId?: string | null;
+    renderFaults?: StabilityRenderFault[] | null;
   } | null;
+  /** WebView2 process failures recorded while this run was active. */
+  renderFaults?: StabilityRenderFault[] | null;
   thresholdBreaches?: number;
   thresholds?: StabilityThreshold[];
   thresholdLimits?: { powerW?: number; currentTempC?: number };
@@ -693,7 +776,8 @@ export interface StabilityRunStatus {
   whea?: StabilityWheaStatus;
   outcome: StabilityOutcome | null;
   reason: string | null;
-  startedAt: string;
+  /** Null only on the explicit `unknown` reply (there is no run behind it). */
+  startedAt: string | null;
   endedAt: string | null;
 }
 export interface StabilityReport {
@@ -718,15 +802,49 @@ export interface StabilityReport {
   thresholdFallbacks?: string[];
   driverErrorCount?: number;
   wheaErrorCount?: number;
+  /** NEW WHEA records during the run (wheaErrorCount minus any baseline). */
+  wheaDelta?: number;
+  /** The run's abort reason ('gpu-temperature' | 'whea' | 'tdr' |
+   *  'artifact-error' | 'workload-error'), when it aborted. */
+  abortReason?: string | null;
+  tdrCount?: number;
+  artifactErrorCount?: number;
+  artifactChecks?: number;
+  /** WebView2 process failures recorded while this run was active. */
+  renderFaults?: StabilityRenderFault[] | null;
+  /** Effective probe coverage for the session (completed readbacks only). */
+  probeCoverage?: { checks?: number; checksPerSec?: number; windowSec?: number } | null;
+  workloadThreadFinished?: boolean;
 }
 
+export interface AutoOcGate {
+  enabled: boolean;
+  build: 'dev' | 'release' | 'mock';
+  elevated: boolean;
+  reason: string;
+  /** The staged sweep scope: power limit + scalar voltage + core offset + VF curve. */
+  scope: 'staged-pl-voltage-core+vf-curve';
+  /** Mock host: the dialog runs a labelled, write-free preview. */
+  preview: boolean;
+}
+export interface OverlayLayoutRow {
+  id: string;
+  stats: string[];
+  align: 'left' | 'center' | 'right';
+  gap: number;
+  offset: { x: number; y: number };
+}
 export interface OverlayLayout {
   id: string;
   name: string;
+  /** 2 = row-based layout; older files are migrated on load. */
+  layoutVersion: number;
   position: OverlayPosition;
   scale: number;
   theme: 'classic' | 'arc';
+  /** The flat mirror of rows[].stats (kept for RTSS/advanced/size). */
   stats: string[];
+  rows: OverlayLayoutRow[];
   deviceKeys: string[] | null;
   background: { enabled: boolean; color: string; opacity: number };
   advancedPosition: 'left' | 'right';
@@ -748,14 +866,29 @@ export interface Profile {
   deviceKey?: string | null;
   /** Human-readable adapter label captured when the profile was saved. */
   deviceName?: string | null;
+  /** Forward-compatible profile metadata remains opaque to the editor. */
+  [extension: string]: unknown;
 }
+
+export interface ProfileSettingsUpdateRequest {
+  id: string;
+  deviceKey: string;
+  /** Exact profile row returned when the editor opened; all fields participate in conflict detection. */
+  expectedProfile: Profile;
+  /** Complete set of supported tuning controls; omitted controls are explicitly unset. */
+  settings: Settings;
+}
+
+export type ProfileSettingsUpdateResult =
+  | { status: 'updated'; profiles: Profile[]; settings: ProfileSettingsState }
+  | { status: 'conflict'; reason: 'not-found' | 'stale' | 'owner-mismatch' | 'ambiguous' };
 
 /** M5: the 4 overlay corners (mirrors profile-store.js + pure/overlay.ts). */
 export type OverlayPosition = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
 
 /** Optional overlay presentation provider. Missing persisted values resolve to
  * the native RTSS path for backwards compatibility. */
-export type OverlayRenderer = 'rtss' | 'capframex';
+export type OverlayRenderer = 'rtss' | 'arcpower';
 
 /** M5: the persisted overlay settings (absent on old files -> the defaults). */
 export interface OverlaySettings {
@@ -988,7 +1121,7 @@ export interface FpsSample {
   fps: number | null;
   frameTimeMs: number | null;
   gpuBusy: number | null;
-  /** M12: the window AVERAGE fps - the CapFrameX harmonic mean (the
+  /** M12: the window AVERAGE fps - the harmonic mean (the
    *  frame-weighted mean of the frame times over the 30 s ring, converted);
    *  the same 60-frame floor as the percentiles. The overlay FPS-row AVG
    *  field. */
@@ -1245,8 +1378,19 @@ export interface GameAssociation {
   updatedAt: string;
 }
 
+/** A stored association that points at a non-game binary and needs the user's attention. */
+export interface GameCatalogAttention {
+  exePath: string;
+  displayName: string;
+  profileId: string;
+  reason: 'installer-executable';
+}
+
 export interface GameProfilesEnvelope { associations: GameAssociation[]; }
-export interface GameCatalogEnvelope { catalog: GameCatalogEntry[]; settings: GameSettingsRecord[]; }
+export interface GameCatalogEnvelope { catalog: GameCatalogEntry[]; settings: GameSettingsRecord[]; attention?: GameCatalogAttention[]; }
+
+/** Phase 3B: per-game completed-session summaries (native sidecar rows). */
+export type { GameSession, GameSessionMetric } from './pure/game-session.ts';
 
 /** A capability/value pair used for Display rows that may be exposed by one
  * driver family but not another. `controllable` is never inferred from a

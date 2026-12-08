@@ -23,6 +23,13 @@ const KNOWN_NON_GAME_EXECUTABLES = new Set([
 ]);
 const LEAGUE_CLIENT_HELPER_RE = /^leagueclientux(?:render)?(?:\.exe)?$/i;
 
+// Installer/uninstaller/updater/redistributable binaries wrap a game's
+// installation; they are never the game. The uninstall registry's
+// DisplayIcon frequently points at unins000.exe, and install folders ship
+// _CommonRedist, so both the file name and the containing path are rejected.
+const INSTALLER_CANDIDATE_RE = /^(?:uninstall[a-z0-9_.-]*|uninst[a-z0-9_.-]*|unins[0-9][a-z0-9_.-]*|setup[a-z0-9_.-]*|install[a-z0-9_.-]*|[a-z0-9_.-]*installer[a-z0-9_.-]*|[a-z0-9_.-]*updater[a-z0-9_.-]*|[a-z0-9_.-]*crashreport[a-z0-9_.-]*|[a-z0-9_.-]*crashhandler[a-z0-9_.-]*|dxsetup|vcredist[a-z0-9_.-]*|[a-z0-9_.-]*redist[a-z0-9_.-]*|dotnet[a-z0-9_.-]*|directx[a-z0-9_.-]*)\.exe$/i;
+const INSTALLER_PATH_RE = /\\_*(?:redist|commonredist|installer|uninstall)\\/i;
+
 export function canonicalExePath(value) {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
@@ -37,11 +44,23 @@ export function canonicalExePath(value) {
   return normalized.toLowerCase();
 }
 
+/** True for an installer/updater/redistributable name or staging folder. */
+export function isInstallerLikeExecutable(value) {
+  const canonical = canonicalExePath(value);
+  if (!canonical) return false;
+  return INSTALLER_CANDIDATE_RE.test(path.win32.basename(canonical))
+    || INSTALLER_PATH_RE.test(canonical);
+}
+
 export function isVerifiedExecutablePath(value) {
   const canonical = canonicalExePath(value);
   const basename = canonical ? path.win32.basename(canonical) : '';
   return !!canonical
     && !UNSAFE_CANDIDATE_RE.test(basename)
+    // Installer/uninstaller/updater/redistributable binaries are never the
+    // game itself, whatever the uninstall registry's DisplayIcon says.
+    && !INSTALLER_CANDIDATE_RE.test(basename)
+    && !INSTALLER_PATH_RE.test(canonical)
     // LeagueClientUX.exe and LeagueClientUxRender.exe are helper processes,
     // not game executables. Keep this exclusion in the shared ingress gate
     // so catalog sync and persisted-catalog sanitization cannot re-admit them

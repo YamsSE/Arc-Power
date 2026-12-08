@@ -383,9 +383,9 @@ fn run_job_inner(store: &NativeStore, job: &Arc<Job>) -> Result<(), String> {
         }
     }
     let progress_job = job.clone();
-    let selected_seconds = (job.request.duration_ms as f64 / 1000.0).max(0.001);
+    let selected_seconds = job.request.duration_ms as f64 / 1000.0;
     let progress = move |elapsed: f64| {
-        let value = ((elapsed / selected_seconds) * 95.0).round().clamp(0.0, 95.0) as u32;
+        let value = editor_progress_percent(elapsed, selected_seconds);
         let _ = progress_job.progress.fetch_max(value, Ordering::SeqCst);
         if let Ok(mut status) = progress_job.status.lock() { status.progress = status.progress.max(value); }
     };
@@ -508,6 +508,17 @@ fn duration_matches(ffprobe: Option<&Path>, path: &Path, expected_ms: i64) -> bo
     probe_duration(ffprobe, path).is_some_and(|actual| actual > 0.0 && (actual - expected_ms as f64).abs() <= 250.0)
 }
 
+/// Percentage for the progress dialog from encoded media time. Capped at 95
+/// so 100 is only reported once the finished file has been published, and an
+/// invalid or non-positive selection keeps the initial 1 % instead of NaN.
+fn editor_progress_percent(elapsed_seconds: f64, selected_seconds: f64) -> u32 {
+    if !elapsed_seconds.is_finite() || !selected_seconds.is_finite() || selected_seconds <= 0.0 {
+        return 1;
+    }
+    let ratio = (elapsed_seconds.max(0.0) / selected_seconds).clamp(0.0, 1.0);
+    (ratio * 95.0).round().clamp(1.0, 95.0) as u32
+}
+
 fn operation_timeout(duration_ms: i64) -> u64 {
     let budget = if duration_ms > 0 { ((duration_ms as u64).div_ceil(1_000)) * OPERATION_TIMEOUT_PER_SECOND_MS + OPERATION_TIMEOUT_HEADROOM_MS } else { DEFAULT_TIMEOUT_MS };
     budget.max(DEFAULT_TIMEOUT_MS).min(MAX_OPERATION_TIMEOUT_MS)
@@ -518,6 +529,7 @@ fn seconds(ms: i64) -> String { format!("{:.3}", ms.max(1) as f64 / 1000.0) }
 fn trim_arguments(input: &Path, output: &Path, start_ms: i64, end_ms: i64, audio: &str, audio_index: Option<&[u64]>) -> Option<Vec<String>> {
     if start_ms < 0 || end_ms <= start_ms || end_ms > EDITOR_TRIM_MAX_MS { return None; }
     let mut args = vec!["-hide_banner".into(), "-loglevel".into(), "error".into(), "-nostdin".into(),
+        "-progress".into(), "pipe:1".into(), "-nostats".into(),
         "-ss".into(), seconds(start_ms), "-i".into(), input.to_string_lossy().into_owned(),
         "-t".into(), seconds(end_ms - start_ms)];
     match audio_index {
@@ -543,6 +555,7 @@ fn trim_arguments(input: &Path, output: &Path, start_ms: i64, end_ms: i64, audio
 
 fn copy_arguments(input: &Path, output: &Path, start_ms: i64, end_ms: i64) -> Vec<String> {
     vec!["-hide_banner".into(), "-loglevel".into(), "error".into(), "-nostdin".into(),
+        "-progress".into(), "pipe:1".into(), "-nostats".into(),
         "-ss".into(), seconds(start_ms), "-i".into(), input.to_string_lossy().into_owned(),
         "-t".into(), seconds(end_ms - start_ms), "-map".into(), "0:v:0".into(),
         "-map".into(), "0:a?".into(), "-c".into(), "copy".into(),
@@ -553,6 +566,7 @@ fn copy_arguments(input: &Path, output: &Path, start_ms: i64, end_ms: i64) -> Ve
 fn gif_arguments(input: &Path, output: &Path, start_ms: i64, end_ms: i64, fps: u64, width: u64) -> Option<Vec<String>> {
     if end_ms <= start_ms || end_ms - start_ms < GIF_MIN_MS || end_ms - start_ms > GIF_MAX_MS { return None; }
     Some(vec!["-hide_banner".into(), "-loglevel".into(), "error".into(), "-nostdin".into(),
+        "-progress".into(), "pipe:1".into(), "-nostats".into(),
         "-ss".into(), seconds(start_ms), "-i".into(), input.to_string_lossy().into_owned(),
         "-t".into(), seconds(end_ms - start_ms), "-vf".into(), format!("fps={fps},scale={width}:-2:flags=lanczos"),
         "-loop".into(), "0".into(), "-f".into(), "gif".into(), "-y".into(), output.to_string_lossy().into_owned()])
@@ -615,6 +629,34 @@ mod tests {
         assert!(normalize_request(&json!({"sourceId":"abcdefgh","operation":"gif","startMs":0,"endMs":16000})).is_err());
         assert!(normalize_output_name(Some(&json!("..\\escape"))).is_none());
         assert_eq!(normalize_output_name(Some(&json!("Clip.mp4"))), Some("Clip".into()));
+    }
+
+    #[test]
+    fn editor_progress_is_monotonic_and_never_reports_completion_early() {
+        let total = 4.0;
+        let values: Vec<u32> = [0.0, 0.5, 1.0, 2.0, 3.9, 4.0, 10.0]
+            .iter().map(|elapsed| editor_progress_percent(*elapsed, total)).collect();
+        assert!(values.windows(2).all(|pair| pair[0] <= pair[1]), "{values:?}");
+        assert!(values.iter().all(|value| *value <= 100), "{values:?}");
+        assert!(values.iter().all(|value| *value < 100), "{values:?}");
+        assert_eq!(values.last(), Some(&95));
+        assert_eq!(editor_progress_percent(f64::NAN, total), 1);
+        assert_eq!(editor_progress_percent(1.0, 0.0), 1);
+        assert_eq!(editor_progress_percent(1.0, f64::NAN), 1);
+        assert_eq!(editor_progress_percent(-2.0, total), 1);
+    }
+
+    #[test]
+    fn editor_ffmpeg_arguments_request_machine_progress() {
+        let jobs = [
+            trim_arguments(Path::new("in.mp4"), Path::new("out.mp4"), 0, 2000, "mute", None).unwrap(),
+            copy_arguments(Path::new("in.mp4"), Path::new("out.mp4"), 0, 2000),
+            gif_arguments(Path::new("in.mp4"), Path::new("out.gif"), 0, 2000, 15, 640).unwrap(),
+        ];
+        for args in jobs {
+            assert!(args.windows(2).any(|pair| pair == ["-progress", "pipe:1"]), "{args:?}");
+            assert!(args.iter().any(|arg| arg == "-nostats"), "{args:?}");
+        }
     }
 
     #[test]

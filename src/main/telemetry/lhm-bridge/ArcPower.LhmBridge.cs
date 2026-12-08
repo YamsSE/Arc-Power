@@ -115,19 +115,23 @@ namespace ArcPower.LhmBridge
 
         private static void AppendHardware(IHardware hardware, List<object> output)
         {
-            var clearedIntelGpuCoreLoadIdentifiers = new List<string>();
-            if (hardware.HardwareType == HardwareType.GpuIntel)
+            // Only Intel GPU rows track freshness: the load sensor plus the two
+            // clock sensors the Tauri mapper publishes. Other vendors keep
+            // emitting no `fresh` key so their clocks stay publishable.
+            var isIntelGpu = hardware.HardwareType == HardwareType.GpuIntel;
+            var clearedIntelGpuFreshnessIdentifiers = new List<string>();
+            if (isIntelGpu)
             {
                 foreach (var sensor in hardware.Sensors)
                 {
-                    if (!IsIntelGpuCoreLoadSensor(sensor)) continue;
+                    if (!IsFreshnessTrackedSensor(sensor, isIntelGpu)) continue;
                     // ISensor intentionally exposes Value as read-only, but
                     // the concrete LHM Sensor owns the writable current value.
                     // Clearing it before Update prevents IntelDiscreteGpu's
                     // early-return path from leaking the previous poll.
                     if (TryClearSensorValue(sensor) && sensor.Identifier != null)
                     {
-                        clearedIntelGpuCoreLoadIdentifiers.Add(sensor.Identifier.ToString());
+                        clearedIntelGpuFreshnessIdentifiers.Add(sensor.Identifier.ToString());
                     }
                 }
             }
@@ -152,15 +156,17 @@ namespace ArcPower.LhmBridge
                 sensorValue.Add("name", sensor.Name);
                 sensorValue.Add("type", sensor.SensorType.ToString());
                 sensorValue.Add("value", value);
-                if (IsIntelGpuCoreLoadSensor(sensor))
+                if (IsFreshnessTrackedSensor(sensor, isIntelGpu))
                 {
                     // A value is fresh only when this bridge could clear the
                     // concrete sensor before this poll and the post-update
                     // value is finite. A current sample timestamp alone is
                     // not sufficient because LHM can retain Sensor.Value.
+                    // The clocks reuse the same contract so a stale clock is
+                    // marked explicitly instead of silently repeating.
                     sensorValue.Add(
                         "fresh",
-                        WasCleared(clearedIntelGpuCoreLoadIdentifiers, sensor.Identifier) && value.HasValue);
+                        WasCleared(clearedIntelGpuFreshnessIdentifiers, sensor.Identifier) && value.HasValue);
                 }
                 sensors.Add(sensorValue);
             }
@@ -183,6 +189,21 @@ namespace ArcPower.LhmBridge
             return sensor != null
                 && sensor.SensorType == SensorType.Load
                 && string.Equals(sensor.Name, "GPU Core", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsIntelGpuClockSensor(ISensor sensor)
+        {
+            // These are the two Intel clock sensor names LHM emits and the Tauri
+            // mapper selects for gpuClockMhz and memClockMhz.
+            return sensor != null
+                && sensor.SensorType == SensorType.Clock
+                && (string.Equals(sensor.Name, "GPU Core", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(sensor.Name, "GPU Memory", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool IsFreshnessTrackedSensor(ISensor sensor, bool isIntelGpu)
+        {
+            return IsIntelGpuCoreLoadSensor(sensor) || (isIntelGpu && IsIntelGpuClockSensor(sensor));
         }
 
         private static bool WasCleared(List<string> clearedIdentifiers, Identifier sensorIdentifier)

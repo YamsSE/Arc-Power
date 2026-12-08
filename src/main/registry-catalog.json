@@ -269,5 +269,76 @@
         ]
       }
     }
+  },
+  {
+    "id": "tdr-delay",
+    "name": "Long computation stability (TDR delay)",
+    "description": "Stops Windows from resetting the GPU driver during long GPU workloads by raising the TDR delay to 60 seconds. Requires a restart.",
+    "requiresElevation": true,
+    "absentLabel": "Not set - Windows uses its default 2 s TDR delay and 5 s DDI delay",
+    "reads": [
+      {
+        "path": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
+        "value": "TdrDelay",
+        "type": "DWORD",
+        "on": "0x3c",
+        "off": "2"
+      },
+      {
+        "path": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
+        "value": "TdrDdiDelay",
+        "type": "DWORD",
+        "on": "0x3c",
+        "off": "5"
+      }
+    ],
+    "apply": {
+      "applyable": true,
+      "revertNote": "Revert restores the exact TdrDelay and TdrDdiDelay values that were present before Arc Power applied this tweak, and deletes a value that did not exist. Restart Windows for the restore to take effect.",
+      "actions": {
+        "enable": [
+          {
+            "kind": "snapshot",
+            "path": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
+            "value": "TdrDelay",
+            "store": "HKLM\\SOFTWARE\\ArcPower\\Tweaks\\tdr-delay"
+          },
+          {
+            "kind": "snapshot",
+            "path": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
+            "value": "TdrDdiDelay",
+            "store": "HKLM\\SOFTWARE\\ArcPower\\Tweaks\\tdr-delay"
+          },
+          {
+            "kind": "add",
+            "path": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
+            "value": "TdrDelay",
+            "type": "REG_DWORD",
+            "data": "60"
+          },
+          {
+            "kind": "add",
+            "path": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
+            "value": "TdrDdiDelay",
+            "type": "REG_DWORD",
+            "data": "60"
+          }
+        ],
+        "revert": [
+          {
+            "kind": "restore",
+            "path": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
+            "value": "TdrDelay",
+            "store": "HKLM\\SOFTWARE\\ArcPower\\Tweaks\\tdr-delay"
+          },
+          {
+            "kind": "restore",
+            "path": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
+            "value": "TdrDdiDelay",
+            "store": "HKLM\\SOFTWARE\\ArcPower\\Tweaks\\tdr-delay"
+          }
+        ]
+      }
+    }
   }
 ]

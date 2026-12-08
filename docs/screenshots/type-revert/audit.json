@@ -1,0 +1,390 @@
+{
+  "tuning1280": {
+    "rootFont": "14px",
+    "bodyFont": "15px",
+    "titlebar": 44,
+    "sliderRow": 0,
+    "valueInput": 27,
+    "cardAction": 22,
+    "generalActions": 38,
+    "fanChip": 26,
+    "fanApply": 38,
+    "vramDriver": {
+      "sw": 120,
+      "cw": 120,
+      "fs": "11px"
+    },
+    "bar": {
+      "top": 475,
+      "bottom": 513,
+      "left": 938,
+      "right": 1248,
+      "width": 310,
+      "height": 38,
+      "display": "flex"
+    },
+    "hibernation": {
+      "top": 539,
+      "bottom": 615,
+      "left": 227,
+      "right": 1235,
+      "width": 1008,
+      "height": 77,
+      "display": "grid"
+    },
+    "modal": null,
+    "modalTitle": null,
+    "modalScope": null,
+    "toast": null,
+    "bad": [
+      {
+        "tag": "SECTION",
+        "cls": "",
+        "text": "GPU CONTROLTuningAdjust GPU limits and fan behav",
+        "sw": 1078,
+        "cw": 1078,
+        "sh": 1360,
+        "ch": 814,
+        "fs": "15px"
+      },
+      {
+        "tag": "SPAN",
+        "cls": "shared-dropdown-value",
+        "text": "Mock Arc B580 Graphics (fixture) 12GB GDDR6",
+        "sw": 305,
+        "cw": 207,
+        "sh": 22,
+        "ch": 22,
+        "fs": "15px"
+      }
+    ]
+  },
+  "modal1280": {
+    "rootFont": "14px",
+    "bodyFont": "15px",
+    "titlebar": 44,
+    "sliderRow": 0,
+    "valueInput": 27,
+    "cardAction": 22,
+    "generalActions": 38,
+    "fanChip": 26,
+    "fanApply": 38,
+    "vramDriver": {
+      "sw": 120,
+      "cw": 120,
+      "fs": "11px"
+    },
+    "bar": {
+      "top": 475,
+      "bottom": 513,
+      "left": 938,
+      "right": 1248,
+      "width": 310,
+      "height": 38,
+      "display": "flex"
+    },
+    "hibernation": {
+      "top": 539,
+      "bottom": 615,
+      "left": 227,
+      "right": 1235,
+      "width": 1008,
+      "height": 77,
+      "display": "grid"
+    },
+    "modal": {
+      "top": 161,
+      "bottom": 739,
+      "left": 200,
+      "right": 1080,
+      "width": 880,
+      "height": 577,
+      "display": "grid"
+    },
+    "modalTitle": "17px",
+    "modalScope": null,
+    "toast": null,
+    "bad": [
+      {
+        "tag": "SECTION",
+        "cls": "",
+        "text": "GPU CONTROLTuningAdjust GPU limits and fan behav",
+        "sw": 1078,
+        "cw": 1078,
+        "sh": 1360,
+        "ch": 814,
+        "fs": "15px"
+      },
+      {
+        "tag": "SPAN",
+        "cls": "shared-dropdown-value",
+        "text": "Mock Arc B580 Graphics (fixture) 12GB GDDR6",
+        "sw": 305,
+        "cw": 207,
+        "sh": 22,
+        "ch": 22,
+        "fs": "15px"
+      }
+    ]
+  },
+  "profiles1280": {
+    "rootFont": "14px",
+    "bodyFont": "15px",
+    "titlebar": 44,
+    "sliderRow": null,
+    "valueInput": null,
+    "cardAction": null,
+    "generalActions": null,
+    "fanChip": null,
+    "fanApply": null,
+    "vramDriver": null,
+    "bar": null,
+    "hibernation": null,
+    "modal": null,
+    "modalTitle": null,
+    "modalScope": null,
+    "toast": null,
+    "bad": []
+  },
+  "toast1280": {
+    "rootFont": "14px",
+    "bodyFont": "15px",
+    "titlebar": 44,
+    "sliderRow": 0,
+    "valueInput": 27,
+    "cardAction": 22,
+    "generalActions": 0,
+    "fanChip": 26,
+    "fanApply": 38,
+    "vramDriver": {
+      "sw": 120,
+      "cw": 120,
+      "fs": "11px"
+    },
+    "bar": {
+      "top": 0,
+      "bottom": 0,
+      "left": 0,
+      "right": 0,
+      "width": 0,
+      "height": 0,
+      "display": "none"
+    },
+    "hibernation": {
+      "top": 777,
+      "bottom": 853,
+      "left": 227,
+      "right": 1235,
+      "width": 1008,
+      "height": 77,
+      "display": "grid"
+    },
+    "modal": null,
+    "modalTitle": null,
+    "modalScope": null,
+    "toast": 66.58,
+    "bad": [
+      {
+        "tag": "SECTION",
+        "cls": "",
+        "text": "GPU CONTROLTuningAdjust GPU limits and fan behav",
+        "sw": 1078,
+        "cw": 1078,
+        "sh": 1312,
+        "ch": 814,
+        "fs": "15px"
+      },
+      {
+        "tag": "SPAN",
+        "cls": "shared-dropdown-value",
+        "text": "Mock Arc B580 Graphics (fixture) 12GB GDDR6",
+        "sw": 305,
+        "cw": 207,
+        "sh": 22,
+        "ch": 22,
+        "fs": "15px"
+      }
+    ]
+  },
+  "overlay1280": null,
+  "tuning640": {
+    "rootFont": "14px",
+    "bodyFont": "15px",
+    "titlebar": 44,
+    "sliderRow": 0,
+    "valueInput": 27,
+    "cardAction": 22,
+    "generalActions": 38,
+    "fanChip": 26,
+    "fanApply": 38,
+    "vramDriver": {
+      "sw": 105,
+      "cw": 105,
+      "fs": "11px"
+    },
+    "bar": {
+      "top": 474,
+      "bottom": 512,
+      "left": 206,
+      "right": 616,
+      "width": 410,
+      "height": 38,
+      "display": "flex"
+    },
+    "hibernation": {
+      "top": 538,
+      "bottom": 646,
+      "left": 219,
+      "right": 603,
+      "width": 384,
+      "height": 107,
+      "display": "grid"
+    },
+    "modal": null,
+    "modalTitle": null,
+    "modalScope": null,
+    "toast": 66.58,
+    "bad": [
+      {
+        "tag": "SECTION",
+        "cls": "",
+        "text": "GPU CONTROLTuningAdjust GPU limits and fan behav",
+        "sw": 438,
+        "cw": 438,
+        "sh": 1661,
+        "ch": 814,
+        "fs": "15px"
+      }
+    ]
+  },
+  "modal640": {
+    "rootFont": "14px",
+    "bodyFont": "15px",
+    "titlebar": 44,
+    "sliderRow": 0,
+    "valueInput": 27,
+    "cardAction": 22,
+    "generalActions": 38,
+    "fanChip": 26,
+    "fanApply": 38,
+    "vramDriver": {
+      "sw": 105,
+      "cw": 105,
+      "fs": "11px"
+    },
+    "bar": {
+      "top": 474,
+      "bottom": 512,
+      "left": 206,
+      "right": 616,
+      "width": 410,
+      "height": 38,
+      "display": "flex"
+    },
+    "hibernation": {
+      "top": 538,
+      "bottom": 646,
+      "left": 219,
+      "right": 603,
+      "width": 384,
+      "height": 107,
+      "display": "grid"
+    },
+    "modal": {
+      "top": 101,
+      "bottom": 799,
+      "left": 24,
+      "right": 616,
+      "width": 592,
+      "height": 698,
+      "display": "grid"
+    },
+    "modalTitle": "17px",
+    "modalScope": null,
+    "toast": null,
+    "bad": [
+      {
+        "tag": "SECTION",
+        "cls": "",
+        "text": "GPU CONTROLTuningAdjust GPU limits and fan behav",
+        "sw": 438,
+        "cw": 438,
+        "sh": 1661,
+        "ch": 814,
+        "fs": "15px"
+      }
+    ]
+  },
+  "profiles640": {
+    "rootFont": "14px",
+    "bodyFont": "15px",
+    "titlebar": 44,
+    "sliderRow": null,
+    "valueInput": null,
+    "cardAction": null,
+    "generalActions": null,
+    "fanChip": null,
+    "fanApply": null,
+    "vramDriver": null,
+    "bar": null,
+    "hibernation": null,
+    "modal": null,
+    "modalTitle": null,
+    "modalScope": null,
+    "toast": null,
+    "bad": []
+  },
+  "toast640": {
+    "rootFont": "14px",
+    "bodyFont": "15px",
+    "titlebar": 44,
+    "sliderRow": 0,
+    "valueInput": 27,
+    "cardAction": 22,
+    "generalActions": 0,
+    "fanChip": 26,
+    "fanApply": 38,
+    "vramDriver": {
+      "sw": 105,
+      "cw": 105,
+      "fs": "11px"
+    },
+    "bar": {
+      "top": 0,
+      "bottom": 0,
+      "left": 0,
+      "right": 0,
+      "width": 0,
+      "height": 0,
+      "display": "none"
+    },
+    "hibernation": {
+      "top": 1090,
+      "bottom": 1198,
+      "left": 219,
+      "right": 603,
+      "width": 384,
+      "height": 107,
+      "display": "grid"
+    },
+    "modal": null,
+    "modalTitle": null,
+    "modalScope": null,
+    "toast": 66.58,
+    "bad": [
+      {
+        "tag": "SECTION",
+        "cls": "",
+        "text": "GPU CONTROLTuningAdjust GPU limits and fan behav",
+        "sw": 438,
+        "cw": 438,
+        "sh": 1615,
+        "ch": 814,
+        "fs": "15px"
+      }
+    ]
+  },
+  "overlay640": null,
+  "panelOpen1280": true,
+  "panelOpen640": true
+}

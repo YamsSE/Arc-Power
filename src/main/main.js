@@ -60,7 +60,7 @@ import { collectHealth } from './health.js';
 import { registerIpc } from './ipc.js';
 import { guardMainFrameIpcHandler } from './restricted-renderer-ipc.js';
 import { seedWaiverState, probeWaiverState, seedOcMode, resolveBootDeviceId, resolvePreferredDevice, clampOverlayScale, overlayHotkeysCollide, validateOverlayHotkeyLetter, validatePostprocessScaleHotkey, waiverProbeDue, pushRecordingActionResult } from './ipc-core.js';
-import { ProfileStore, activeProfileEntries, OVERLAY_POSITIONS, OVERLAY_STAT_IDS, OVERLAY_STATS_DEFAULT, OVERLAY_THEMES, OVERLAY_THEME_DEFAULT, OVERLAY_RENDERERS } from './store/profile-store.js';
+import { ProfileStore, activeProfileEntries, OVERLAY_POSITIONS, OVERLAY_STAT_IDS, OVERLAY_STATS_DEFAULT, normalizeOverlayRenderer } from './store/profile-store.js';
 import { setBrokerApplyTransactionDelegate } from './apply-lock.js';
 import { NativeProfileStore } from './store/tauri-native-store.js';
 import { NativeOverlayLayoutStore } from './store/tauri-native-layout-store.js';
@@ -107,8 +107,6 @@ import { createRtssProfileHelperProxy } from './rtss-profile-helper-proxy.js';
 import { createNativeRtssProfileProxy } from './rtss-native-profile.js';
 import { createQuitTeardownGate } from './quit-teardown-gate.js';
 import { attachStartupUpdateStatus, createStartupSplash } from './splash.js';
-import { runInstallerMode } from './installer.js';
-import { INSTALLED_EXECUTABLE_NAME, INSTALLED_LAUNCH_ENV, installerModeFromEnvironment, resolveNewerInstalledExecutable } from './installer-pure.js';
 import { checkForUpdates } from './auto-update.js';
 import { createStartupUpdateCoordinator, shouldBlockStartupSplashClose } from './startup-update.js';
 import { createStartupUpdateHandoff } from './startup-update-handoff.js';
@@ -132,6 +130,7 @@ import { trustedCpuRamSnapshotOf } from './backend/shared-memory-override.js';
 import { applyProfile, runApplyOnStartup, applyProfileBoot, retryBootAfterIdentity, resolveApplyDeviceId } from './apply-on-boot.js';
 import { waitForWritableGpuIdentity } from './wait-gpu-identity.js';
 import { runBootApplyMode } from './boot-apply-mode.js';
+import { readAutoOcJournal } from './auto-oc-journal.js';
 import { shouldUseInstanceLock, acquireInstanceLock, focusExistingWindow } from './single-instance.js';
 import { createBootSetup, taskActionMatches } from './setup-boot.js';
 import { deriveBuildKind, resolvePortableStartupPath, resolvePortableWrapperPath } from './build-kind.js';
@@ -377,53 +376,7 @@ function readInstalledRegistryRegistration() {
   }
 }
 
-function redirectStaleInstalledLaunch() {
-  if (!app.isPackaged || process.platform !== 'win32' || portableWrapperPath
-    || headless || uiVerify || profileBoot || bootApply
-    || applyProfileId || workerReqFile || sysmanHelperIdx >= 0 || sysmanHelperPipeIdx >= 0) return false;
-  const registration = readInstalledRegistryRegistration();
-  const registeredExecutable = typeof registration?.InstallLocation === 'string' && path.isAbsolute(registration.InstallLocation)
-    ? path.join(path.resolve(registration.InstallLocation), INSTALLED_EXECUTABLE_NAME)
-    : null;
-  const target = resolveNewerInstalledExecutable({
-    currentExecutable: process.execPath,
-    currentVersion: app.getVersion(),
-    registration,
-    executableExists: registeredExecutable ? fs.existsSync(registeredExecutable) : false,
-  });
-  if (!target) return false;
-  const environment = { ...process.env };
-  delete environment.PORTABLE_EXECUTABLE_FILE;
-  delete environment.PORTABLE_EXECUTABLE_DIR;
-  delete environment.PORTABLE_EXECUTABLE_APP_FILENAME;
-  try {
-    const child = spawn(target, [], {
-      cwd: path.dirname(target),
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: false,
-      env: environment,
-    });
-    return new Promise((resolve) => {
-      child.once('error', (error) => {
-        console.error(`[boot] unable to redirect stale Arc Power launch: ${error.message}`);
-        resolve(false);
-      });
-      child.once('spawn', () => {
-        child.unref();
-        console.log(`[boot] redirected stale Arc Power ${app.getVersion()} launch to ${target}`);
-        void app.whenReady().then(() => app.quit());
-        resolve(true);
-      });
-    });
-  } catch (error) {
-    console.error(`[boot] unable to redirect stale Arc Power launch: ${error.message}`);
-    return false;
-  }
-}
-
-const installedLaunchHandoff = process.env[INSTALLED_LAUNCH_ENV] === '1';
-const parentExecutableFile = (process.env.PORTABLE_EXECUTABLE_FILE || installedLaunchHandoff)
+const parentExecutableFile = process.env.PORTABLE_EXECUTABLE_FILE
   ? null
   : portableParentExecutableFile();
 const portableStartupPath = resolvePortableStartupPath({
@@ -440,11 +393,6 @@ const portableWrapperPath = resolvePortableWrapperPath({
 // including duplicate-download suffixes, for launches and maintenance proofs.
 const tauriLaunchPath = tauriHostExecutable ? portableStartupPath ?? tauriHostExecutable : null;
 
-const installerMode = installerModeFromEnvironment({
-  argv: process.argv,
-  portableExecutableFile: process.env.PORTABLE_EXECUTABLE_FILE ?? null,
-  parentExecutableFile,
-});
 const applyProfileIdx = process.argv.indexOf('--apply-profile');
 const applyProfileId = applyProfileIdx >= 0 ? process.argv[applyProfileIdx + 1] : null;
 // M2C-C apply-worker mode: `--apply-worker <reqFile> <outFile>`.
@@ -862,15 +810,6 @@ async function main() {
     app.exit(exitCode);
     return;
   }
-  if (installerMode) {
-    await runInstallerMode(installerMode);
-    return;
-  }
-  // An older shortcut or pinned taskbar entry may still launch a previous
-  // copy after an update. Check the registered installed target before the
-  // startup splash and instance lock so the stale copy never becomes the
-  // process the user sees again.
-  if (await redirectStaleInstalledLaunch()) return;
   const installedBuild = app.isPackaged && !portableWrapperPath && installedRegistryMatchesExecutable();
   // Set the Windows identity before any window is created so taskbar grouping
   // resolves to the Arc Power app and not a stale/default Electron identity.
@@ -1730,12 +1669,13 @@ async function main() {
     // query RESULT here, so the handler threw and the renderer degraded to
     // null (empty card; the mock adapter masked it in tests/ui-verify). Wrap
     // the cached result in the SAME adapter shape the mock uses.
-    // M4-D2 (ReBAR): the driver's BAR state (ctlPciGetProperties -
-    // resizable_bar_enabled) is the PRIMARY ReBAR source - the same driver
-    // state IGS + GPU-Z report (live-verified: this A770's driver reports
-    // resizable_bar_enabled=1 while the OS resource map shows no large BAR
-    // window on this Z97 platform). The OS-resource check stays as the
-    // fallback when the driver cannot report (unbound symbol / ctl error).
+    // M4-D2 (ReBAR): the OS-assigned BAR is the PRIMARY source (ConfigMgr in
+    // the native path, the exact-PNP WMI allocation join here). The driver's
+    // ctlPciGetProperties flag is corroboration only: it is unpopulated on
+    // many drivers, so a positive value is merged and it never turns an
+    // observed large BAR off. A small WMI range is never authoritative "off":
+    // it needs the driver's supported=1/enabled=0 answer, and an implausibly
+    // small join is no evidence at all.
     // The driver query runs ONCE, LAZILY at the first sysinfo:get (the
     // renderer asks after boot - the backend exists by then; no boot
     // latency added).
@@ -1876,9 +1816,10 @@ async function main() {
             result = applyDriverReBar(result, verdict, resolvedReader?.target ?? reader.target ?? target);
           }
           // Per the user's display policy, full discrete VRAM CPU access is
-          // a positive fallback and wins over a disabled driver report.
+          // direct positive evidence: it wins over a disabled driver report
+          // and over an observed small BAR (which WMI may have truncated).
           if (fullVramEvidence.get(rebarD3dTarget(target)) === true) {
-            result = applyDriverReBar(result, true, target, { requireBdf: true });
+            result = applyDriverReBar(result, true, target, { requireBdf: true, force: true });
           }
         }
         return result;
@@ -2113,7 +2054,7 @@ async function main() {
     const current = store.loadSettingsSync() ?? {};
     return {
       position: current.overlayPosition ?? 'top-left', scale: current.overlayScale ?? 1,
-      theme: current.overlayTheme ?? 'arc', stats: current.overlayStats ?? [],
+      theme: 'classic', stats: current.overlayStats ?? [],
       deviceKeys: current.overlayDeviceKeys ?? null,
       background: { enabled: current.overlayBgEnabled === true, color: current.overlayBgColor ?? '#000000', opacity: current.overlayBgOpacity ?? .5 },
       advancedPosition: current.advancedOverlayPosition ?? 'right',
@@ -2485,7 +2426,7 @@ async function main() {
       await store.saveSettings({
         ...cur,
         theme: ['light', 'red', 'yellow'].includes(process.env.RID_MOCK_THEME) ? process.env.RID_MOCK_THEME : 'dark',
-        overlayTheme: 'arc',
+        overlayTheme: 'classic',
       });
     } catch (err) {
       console.log(`[boot] theme session seed skipped: ${err.message}`);
@@ -2540,7 +2481,7 @@ async function main() {
         overlayBgEnabled: overlayOn ? false : cur.overlayBgEnabled,
         overlayBgColor: overlayOn ? '#000000' : cur.overlayBgColor,
         overlayBgOpacity: overlayOn ? 0.5 : cur.overlayBgOpacity,
-        overlayTheme: overlayOn ? 'classic' : cur.overlayTheme,
+        overlayTheme: 'classic',
         // M145: the status-pill verifier starts from the product default OFF;
         // keep the isolated mock store deterministic between variants.
         overlayRecordingPill: overlayOn ? false : cur.overlayRecordingPill,
@@ -2634,7 +2575,7 @@ async function main() {
         activeProfileId: seedOn ? 'boot-apply-probe' : null,
         activeProfileIds: {},
         waiverAccepted: seedOn ? true : cur.waiverAccepted,
-      });
+      }, cur.activeProfileIds ?? {});
       if (seedOn) {
         await store.saveProfile({
           id: 'boot-apply-probe',
@@ -2866,7 +2807,7 @@ async function main() {
     try {
       const initialOverlaySettings = store.loadSettingsSync() ?? {};      rtssOverlay.updateSettings({
         enabled: initialOverlaySettings.overlayEnabled === true
-          && initialOverlaySettings.overlayRenderer !== 'capframex',
+          && initialOverlaySettings.overlayRenderer !== 'arcpower',
         position: initialOverlaySettings.overlayPosition,
         scale: initialOverlaySettings.overlayScale,
         color: initialOverlaySettings.overlayColor,
@@ -2883,8 +2824,20 @@ async function main() {
         overlayBgOpacity: 0.5,
         overlayChipNames: initialOverlaySettings.overlayChipNames === true,
         pollMs: initialOverlaySettings.overlayPollMs,
+        // The initial push precedes the later activeOverlayRows declaration;
+        // read the selected layout directly so RTSS boots with its order.
+        rows: (() => {
+          try {
+            const doc = overlayLayoutStore?.load?.();
+            if (!doc || typeof doc.then === 'function' || !Array.isArray(doc.layouts)) return null;
+            const layout = doc.layouts.find((item) => item.id === doc.activeId) ?? doc.layouts[0];
+            return Array.isArray(layout?.rows) ? layout.rows : null;
+          } catch {
+            return null;
+          }
+        })(),
       });
-      const rtssSelected = initialOverlaySettings.overlayRenderer !== 'capframex';
+      const rtssSelected = initialOverlaySettings.overlayRenderer !== 'arcpower';
       rtssOverlay.setVisible(initialOverlaySettings.overlayEnabled === true && rtssSelected);
       void rtssProfile?.apply({ enabled: initialOverlaySettings.overlayEnabled === true && rtssSelected });
     } catch {
@@ -2924,7 +2877,9 @@ async function main() {
         failAt: regApplyFail
           ? (() => {
               const [entryId, action] = regApplyFail.split(':');
-              return { entryId, action, step: 1 };
+              // The reason the toast must carry: a bare step index is never a
+              // diagnosis (this is exactly what the TDR Enable reported live).
+              return { entryId, action, step: 1, error: 'access denied (0x5)' };
             })()
           : null,
         canceledActions: process.env.RID_MOCK_REGAPPLY_CANCEL === '1' ? new Set(['mpo']) : new Set(),
@@ -3051,6 +3006,9 @@ async function main() {
   const monitorLog = createMonitorLog({
     getDocumentsDir: () => app.getPath('documents'),
   });
+  // The writer buffers at most one flush interval of samples; quit must land
+  // them before the process exits.
+  app.on('will-quit', () => { try { monitorLog.close(); } catch { /* best effort */ } });
 
   let teardown = null;
   let maintenanceQuiesced = false;
@@ -3268,17 +3226,42 @@ async function main() {
     trayProbe.applyHandler = apply && typeof apply.click === 'function' ? apply.click : null;
     return trayProbe.probe;
   };
+  let recordingActionHandler = async () => {};
+  let trayReplayActionHandler = async () => {};
+  let trayOverlayActionHandler = async () => {};
   // M4J (G/S2): setupTray runs BEFORE createWindow - the tray exists from
   // the FIRST moment (a start-hidden (tray) session is never stranded without
   // it); getWindow: () => win resolves lazily. --ui-verify injects the
   // counting probe. In the Tauri host the native tray owns this surface.
   if (tauriService) {
     tauriService.setTrayActionHandler?.((payload) => {
-      if (payload?.action !== 'apply-profile') return;
-      void trayApplyActiveProfile({
-        backend, store, oldIgcl, applyRunner, sysmanPowerLimits,
-        getWindow: () => win, getTray: () => null,
-      });
+      switch (payload?.action) {
+        case 'apply-profile':
+        case 'apply-profile-id':
+          void trayApplyActiveProfile({
+            backend,
+            store,
+            profileId: payload.action === 'apply-profile-id' && typeof payload.profileId === 'string'
+              ? payload.profileId : null,
+            oldIgcl, applyRunner, sysmanPowerLimits,
+            onProfileActivated: ({ profileId, deviceKey }) => tauriService.hostOperation(
+              'tray-profile-activated', { profileId, deviceKey },
+            ),
+            getWindow: () => win, getTray: () => null,
+          });
+          break;
+        case 'record-toggle':
+          void recordingActionHandler('toggle').catch((error) => console.error(`[tray] recording toggle failed: ${error?.message ?? error}`));
+          break;
+        case 'replay-toggle':
+          void trayReplayActionHandler().catch((error) => console.error(`[tray] Instant Replay toggle failed: ${error?.message ?? error}`));
+          break;
+        case 'overlay-toggle':
+          void trayOverlayActionHandler().catch((error) => console.error(`[tray] overlay toggle failed: ${error?.message ?? error}`));
+          break;
+        default:
+          break;
+      }
     });
   } else {
     await setupTray({
@@ -3353,8 +3336,25 @@ async function main() {
     // In an elevated Tauri run the native host owns this apply (it sets the
     // flag on the broker process). Skipping here prevents a second, racing
     // apply; mock/unelevated runs keep this broker path.
-    if (process.env.ARC_POWER_NATIVE_BOOT_APPLY !== '1'
-      && bootSettings.ocOnBoot === true && activeEntries.length > 0) {
+    //
+    // M1: a pending Auto-OC sweep journal must block THIS compatibility boot
+    // apply too (the native gate only covers the elevated native owner). Fail
+    // closed on an unreadable journal and never delete it - the native
+    // recovery owns the file.
+    const bootApplyByCompatibility = process.env.ARC_POWER_NATIVE_BOOT_APPLY !== '1'
+      && bootSettings.ocOnBoot === true && activeEntries.length > 0;
+    const bootAutoOcJournal = bootApplyByCompatibility ? readAutoOcJournal(store.dir) : null;
+    if (bootApplyByCompatibility && bootAutoOcJournal
+      && (bootAutoOcJournal.state === 'pending' || bootAutoOcJournal.state === 'invalid')) {
+      console.log(`[boot] Auto-OC journal ${bootAutoOcJournal.state === 'pending'
+        ? 'is pending'
+        : `could not be read (${bootAutoOcJournal.error ?? 'unknown error'})`} - skipping the boot profile apply`);
+      bootApplyOutcome = {
+        ok: false,
+        at: Date.now(),
+        detail: 'Boot apply blocked: an Auto-OC sweep journal is pending.',
+      };
+    } else if (bootApplyByCompatibility) {
       // M152: apply every active profile to its own physical adapter. The
       // legacy scalar is only one fallback entry for pre-M152 stores.
       const outcomes = [];
@@ -3397,7 +3397,8 @@ async function main() {
       }
       // M4N (A.1): retain one compact aggregate outcome for the renderer's
       // boot fetch while the mock log records each physical adapter.
-      const failed = outcomes.find(({ out }) => out.applied !== true);
+      const failed = outcomes.find(({ out }) => out.applied !== true && out.stateMayHaveChanged === true)
+        ?? outcomes.find(({ out }) => out.applied !== true);
       const names = outcomes.map(({ entry }) => entry.profile?.name ?? entry.profileId);
       bootApplyOutcome = {
         ok: !failed,
@@ -3417,7 +3418,7 @@ async function main() {
       if (notifyBootApplyFailure && trayRef && !trayRef.isDestroyed()) {
         for (const { entry, out } of outcomes) {
           if (out.applied) continue;
-          const content = isElevated()
+          const content = isElevated() || out.stateMayHaveChanged === true
             ? trayBalloonForOutcome(out, entry.profile?.name ?? entry.profileId)
             : 'Profile apply needs administrator approval - the elevated logon apply is not set up.';
           if (content) trayRef.displayBalloon({ title: 'Arc Power', content });
@@ -3590,7 +3591,7 @@ async function main() {
 
   // --- M5: the software overlay / RTSS telemetry HUD ----------------------
   // The product path can publish the native RTSS HUD or the independent,
-  // hook-free CapFrameX-style renderer. The optional Chromium renderer is
+  // hook-free Arc Power Overlay renderer. The optional Chromium renderer is
   // created only by its shortcut (and released again when hidden).
   // M7b (fix 5): the hotkey/shortcut NEVER shows the HUD while the master
   // overlayEnabled is OFF.
@@ -3601,9 +3602,8 @@ async function main() {
   let recordingToastHandle = null;
   let nativeRecordingState = null;
   let overlayHotkeyAccelerator = null;
-  const overlayRendererOf = (settings = {}) => OVERLAY_RENDERERS.includes(settings.overlayRenderer)
-    ? settings.overlayRenderer
-    : 'rtss';
+  const overlayRendererOf = (settings = {}) => normalizeOverlayRenderer(settings.overlayRenderer)
+    ?? 'rtss';
   const currentOverlayRenderer = () => {
     try { return overlayRendererOf(store.loadSettingsSync() ?? {}); } catch { return 'rtss'; }
   };
@@ -3640,6 +3640,13 @@ async function main() {
     rtssOverlayVisible = !rtssOverlayVisible;
     rtssOverlay.setVisible(rtssOverlayVisible);
   };
+  trayOverlayActionHandler = async () => {
+    if (currentOverlayRenderer() === 'arcpower') {
+      if (overlayHandle) await overlayHandle.toggle();
+    } else {
+      await toggleRtssOverlay();
+    }
+  };
   const overlayAcceleratorOf = (value, fallback) => {
     if (value === 'None') return 'None';
     try { return validateOverlayHotkeyLetter(value); } catch { return validateOverlayHotkeyLetter(fallback); }
@@ -3672,7 +3679,7 @@ async function main() {
     let ok = false;
     try {
       ok = globalShortcut.register(accel, () => {
-        if (currentOverlayRenderer() === 'capframex' && overlayHandle) void overlayHandle.toggle();
+        if (currentOverlayRenderer() === 'arcpower' && overlayHandle) void overlayHandle.toggle();
         else void toggleRtssOverlay();
       });
     } catch {
@@ -3708,7 +3715,7 @@ async function main() {
     const rendererChanged = patch
       && typeof patch === 'object'
       && Object.prototype.hasOwnProperty.call(patch, 'overlayRenderer');
-    const electronSelected = renderer === 'capframex' || uiVerify;
+    const electronSelected = renderer === 'arcpower' || uiVerify;
     if (overlayHandle && electronSelected) {
       applyOverlaySettings({ preserveVisibility: !masterChanged && !rendererChanged });
       // The software HUD is an optional Chromium renderer.  Release it when
@@ -3716,7 +3723,7 @@ async function main() {
       // off, immediately gives the memory back to Windows.  ui-verify keeps
       // its real sibling window alive because the verifier exercises the
       // disable/re-enable lifecycle in one session.
-      if (!uiVerify && !(renderer === 'capframex' && settings.overlayEnabled === true)) {
+      if (!uiVerify && !(renderer === 'arcpower' && settings.overlayEnabled === true)) {
         overlayHandle.destroy();
       }
     } else if (overlayHandle && (rendererChanged || masterChanged)) {
@@ -3736,7 +3743,7 @@ async function main() {
         deviceKeys: settings.overlayDeviceKeys,
         overlayChipNames: settings.overlayChipNames === true,
         overlayPollMs: settings.overlayPollMs,
-        theme: settings.overlayTheme,
+        theme: 'classic',
       }, { preserveVisibility: false });
       if (!uiVerify) overlayHandle.destroy();
     }
@@ -3762,6 +3769,7 @@ async function main() {
         overlayBgOpacity: 0.5,
         overlayChipNames: settings.overlayChipNames === true,
         pollMs: settings.overlayPollMs,
+        rows: activeOverlayRows,
       });
       void rtssProfile?.apply({ enabled: settings.overlayEnabled === true && renderer === 'rtss' });
       if (masterChanged || rendererChanged) rtssOverlayVisible = settings.overlayEnabled === true;
@@ -3771,8 +3779,27 @@ async function main() {
     // master toggle; the pill is a separate desktop-level overlay surface.
     applyRecordingStatusPillSettings();
   };
+  // Layout v2: the selected layout's rows for the software-HUD push. The
+  // Tauri-native push owns this in normal runs; the Electron/sync store is
+  // the standalone/mock owner. A promise-returning store (the native
+  // adapter) leaves it null so the HUD keeps its flat stack.
+  let activeOverlayRows = null;
+  const readActiveOverlayRows = () => {
+    try {
+      const doc = overlayLayoutStore?.load?.();
+      if (!doc || typeof doc.then === 'function') return null;
+      const layout = Array.isArray(doc.layouts)
+        ? doc.layouts.find((item) => item.id === doc.activeId) ?? doc.layouts[0]
+        : null;
+      return Array.isArray(layout?.rows) ? layout.rows : null;
+    } catch {
+      return null;
+    }
+  };
   const applyOverlaySettings = ({ preserveVisibility = false } = {}) => {
     if (!overlayHandle) return;
+    // The first call can precede the explicit boot read below.
+    if (activeOverlayRows === null) activeOverlayRows = readActiveOverlayRows();
     let settings = {};
     try {
       settings = store.loadSettingsSync() ?? {};
@@ -3834,14 +3861,12 @@ async function main() {
         && Number.isFinite(settings.overlayPollMs)
         ? Math.min(2000, Math.max(100, Math.round(settings.overlayPollMs)))
         : TELEMETRY_POLL_MS_DEFAULT,
+      // Layout v2: the selected layout's rows (null keeps the flat stack).
+      rows: activeOverlayRows,
       // M24: the overlay THEME - forwarded like the rest (the payload
-      // shortens to 'theme'; the renderer applies it from the push -
-      // dataset.overlayTheme + the arc canvas gradient). Garbage degrades
-      // to the 'arc' product default (the overlay.js normalize is the
-      // final gate).
-      theme: OVERLAY_THEMES.includes(settings.overlayTheme)
-        ? settings.overlayTheme
-        : OVERLAY_THEME_DEFAULT,
+      // shortens to 'theme'; classic is the stock theme. A stored 'arc' is
+      // ignored at read time; the push always carries classic.
+      theme: 'classic',
     }, { preserveVisibility });
   };
   if (!uiVerify
@@ -3865,6 +3890,7 @@ async function main() {
     });
     // M23: the harness must not flash the HUD overlay on the user's screen.
     if (uiVerify) stealthVerifyWindow(overlayHandle.getWindow?.() ?? null);
+    activeOverlayRows = readActiveOverlayRows();
     applyOverlaySettings();
     // Boot the hotkey with the persisted letter (default 'O').
     let bootLetter = 'O';
@@ -4147,7 +4173,6 @@ async function main() {
   // M99: the Recording shortcuts are owned by main and are reconciled after
   // every settings save. They never compete silently with the two existing
   // Control+letter overlay shortcuts.
-  let recordingActionHandler = async () => {};
   let postprocessScaleHotkeyAccelerator = null;
   let postprocessScaleHotkeyRegistered = false;
   let postprocessScaleHotkeyReason = null;
@@ -4592,6 +4617,39 @@ async function main() {
       });
     }
   };
+  trayReplayActionHandler = async () => {
+    const before = recordingEngine.getState?.() ?? null;
+    const activeModes = before?.activeModes;
+    const replayActive = typeof activeModes?.replay === 'boolean'
+      ? activeModes.replay
+      : before?.running === true && before?.mode === 'replay';
+    const action = replayActive ? 'stop' : 'start';
+    let error = null;
+    try {
+      if (replayActive) {
+        await recordingEngine.stop('replay');
+        await shutdownRecordingRuntimeIfIdle();
+      } else {
+        const settings = await recordingStore.settings();
+        const location = recordingAbsolutePath(settings.location, 'location');
+        fs.mkdirSync(location, { recursive: true });
+        await recordingEngine.startReplay({ ...settings });
+      }
+    } catch (failure) {
+      error = failure instanceof Error ? failure.message : String(failure);
+      await Promise.resolve(shutdownRecordingRuntimeIfIdle()).catch(() => {});
+    }
+    const result = {
+      action,
+      requestedMode: 'replay',
+      preActionMode: before?.mode ?? null,
+      ok: error === null,
+      error,
+      state: recordingEngine.getState?.() ?? null,
+    };
+    pushRecordingActionResult({ getWindow: () => win, result });
+    void showRecordingActionToast(result).catch(() => {});
+  };
   const showRecordingStateToast = async (state, previous) => {
     if (nativeRecordingToast) return;
     // The tray icon is a second, desktop-wide status surface. Update it from
@@ -4618,20 +4676,20 @@ async function main() {
   };
   const overlayOps = (overlayHandle || rtssOverlay) ? {
     getState: async () => {
-      if (currentOverlayRenderer() === 'capframex' && overlayHandle) {
-        return { ...overlayHandle.getState(), provider: 'electron', renderer: 'capframex' };
+      if (currentOverlayRenderer() === 'arcpower' && overlayHandle) {
+        return { ...overlayHandle.getState(), provider: 'electron', renderer: 'arcpower' };
       }
       if (rtssOverlay) return { ...getRtssOverlayState(), provider: 'rtss', renderer: 'rtss' };
       if (overlayHandle) return { ...overlayHandle.getState(), provider: 'electron', renderer: currentOverlayRenderer() };
       return { exists: false, visible: false, bounds: null, position: 'top-left', scale: 1, enabled: false, hotkeyRegistered: false };
     },
     toggle: async () => {
-      if (currentOverlayRenderer() === 'capframex' && overlayHandle) await overlayHandle.toggle();
+      if (currentOverlayRenderer() === 'arcpower' && overlayHandle) await overlayHandle.toggle();
       else if (!rtssOverlay && overlayHandle) await overlayHandle.toggle();
       else await toggleRtssOverlay();
     },
     resize: async (deviceCount) => {
-      if (overlayHandle && (currentOverlayRenderer() === 'capframex' || !rtssOverlay)) await overlayHandle.resize(deviceCount);
+      if (overlayHandle && (currentOverlayRenderer() === 'arcpower' || !rtssOverlay)) await overlayHandle.resize(deviceCount);
     },
   } : undefined;
   tauriService?.setRecordingStateHandler?.((state) => {
@@ -4647,7 +4705,7 @@ async function main() {
   tauriService?.setShortcutHandler?.((payload) => {
     const action = payload?.action;
     if (action === 'overlay') {
-      if (currentOverlayRenderer() === 'capframex' && overlayHandle) void overlayHandle.toggle();
+      if (currentOverlayRenderer() === 'arcpower' && overlayHandle) void overlayHandle.toggle();
       else void toggleRtssOverlay();
     } else if (action === 'advanced-overlay') {
       void advancedOverlayHandle?.toggle();
@@ -4667,10 +4725,10 @@ async function main() {
     getWindow: () => win,
     // M5: the RTSS publisher consumes telemetry directly through rtssOverlay
     // in the normal product path. The Electron renderer is also a real
-    // telemetry consumer when CapFrameX mode is selected, and remains exposed
+    // telemetry consumer when the Arc Power Overlay is selected, and stays exposed
     // to the ui-verify seam regardless of the provider default.
     getOverlayWindow: () => (overlayHandle
-      && (currentOverlayRenderer() === 'capframex' || uiVerify)
+      && (currentOverlayRenderer() === 'arcpower' || uiVerify)
       ? overlayHandle.getWindow()
       : null),
     // M23 (Part B): the ADVANCED overlay window - the telemetry push's THIRD
@@ -4793,6 +4851,7 @@ async function main() {
     overlayLayoutStore,
     obsStream,
     applyOverlayLayout: async (layout, { alreadyPersisted = false } = {}) => {
+      activeOverlayRows = Array.isArray(layout?.rows) ? layout.rows : null;
       if (!alreadyPersisted && typeof store.applyOverlayLayout === 'function') {
         await store.applyOverlayLayout(layout);
       } else if (!alreadyPersisted) {
@@ -4801,7 +4860,7 @@ async function main() {
           ...current,
           overlayPosition: layout.position,
           overlayScale: layout.scale,
-          overlayTheme: layout.theme,
+          overlayTheme: 'classic',
           overlayStats: layout.stats,
           overlayDeviceKeys: layout.deviceKeys,
           overlayBgEnabled: layout.background?.enabled === true,

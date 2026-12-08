@@ -485,9 +485,16 @@ function renderRecordingHeadingActions(): HTMLElement {
   ]);
 }
 
+// The tab strip is the shared segmented control: .oc-mode-toggle + .oc-mode-btn
+// are the exact classes the Monitoring view toggle uses, so track, segment
+// radius, height, padding and type come from one CSS block.
+// It deliberately keeps its bespoke <nav>/role=tab/aria-selected/title markup
+// instead of createSegmentedControl(): that helper is a role=group,
+// aria-pressed control, and the tablist semantics (plus the per-tab title note)
+// must not change. The hook classes stay for the narrow-screen rules.
 function renderTabs(): HTMLElement {
-  return el('nav', { class: 'recording-tabs', 'aria-label': 'Recording sections' }, TABS.map(([tab, label, note]) => el('button', {
-    class: `recording-tab${activeTab === tab ? ' active' : ''}`,
+  return el('nav', { class: 'oc-mode-toggle recording-tabs', 'aria-label': 'Recording sections' }, TABS.map(([tab, label, note]) => el('button', {
+    class: `oc-mode-btn recording-tab${activeTab === tab ? ' active' : ''}`,
     type: 'button',
     role: 'tab',
     'aria-selected': String(activeTab === tab),
@@ -1622,12 +1629,15 @@ function renderRecordingEditor(clip: RecordingClip, getVideo: () => HTMLVideoEle
   const gifButton = button('Export GIF', () => void startJob('gif'), 'btn btn-secondary');
   const fps = el('input', { class: 'recording-editor-number', type: 'number', min: 5, max: 30, step: 1, value: 15, 'aria-label': 'GIF frames per second' }) as HTMLInputElement;
   const width = el('input', { class: 'recording-editor-number', type: 'number', min: 2, max: 1920, step: 2, value: 640, 'aria-label': 'GIF width' }) as HTMLInputElement;
-  const gifPreset = el('select', { class: 'recording-editor-preset', 'aria-label': 'GIF size and smoothness' }, [
-    el('option', { value: 'compact', text: 'Small file · 10 fps, 480 px' }),
-    el('option', { value: 'balanced', text: 'Balanced · 15 fps, 640 px', selected: true }),
-    el('option', { value: 'smooth', text: 'Smoother · 20 fps, 960 px' }),
-    el('option', { value: 'custom', text: 'Custom settings' }),
-  ]) as HTMLSelectElement;
+  const gifPreset = buildDropdown('balanced', [
+    { value: 'compact', label: 'Small file · 10 fps, 480 px' },
+    { value: 'balanced', label: 'Balanced · 15 fps, 640 px' },
+    { value: 'smooth', label: 'Smoother · 20 fps, 960 px' },
+    { value: 'custom', label: 'Custom settings' },
+  ], {
+    className: 'recording-editor-preset',
+    ariaLabel: 'GIF size and smoothness',
+  });
   gifPreset.addEventListener('change', () => {
     if (gifPreset.value === 'custom') return;
     const preset = gifPreset.value === 'compact' ? [10, 480] : gifPreset.value === 'smooth' ? [20, 960] : [15, 640];
@@ -2320,13 +2330,15 @@ function render(): void {
       el('div', { class: 'arc-page-hero-copy' }, [
         el('span', { class: 'arc-section-kicker', text: 'ARC CAPTURE' }),
         el('h1', { class: 'page-title', text: 'Recording' }),
-        el('p', { class: 'page-subtitle', text: 'Capture gameplay, manage saved clips, and configure audio.' }),
+        el('p', { class: 'page-subtitle', title: 'Capture gameplay, manage saved clips, and configure audio.', text: 'Capture gameplay, manage saved clips, and configure audio.' }),
       ]),
+    ]),
+    el('div', { class: 'arc-page-toolbar recording-tabs-toolbar' }, [
+      renderTabs(),
       activeTab === 'manual' || activeTab === 'audio'
-        ? el('div', { class: 'arc-page-hero-side recording-heading-actions' }, [renderRecordingHeadingActions()])
+        ? el('div', { class: 'recording-heading-actions' }, [renderRecordingHeadingActions()])
         : null,
     ]),
-    el('div', { class: 'arc-page-toolbar recording-tabs-toolbar' }, [renderTabs()]),
     activeTab === 'manual' ? renderManualView() : activeTab === 'clips' ? renderClipsView() : renderAudioView(),
   ]));
 }

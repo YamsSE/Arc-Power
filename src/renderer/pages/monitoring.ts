@@ -23,14 +23,15 @@ import { temperatureSeverity, type ThermalSeverity } from '../pure/thermal.ts';
 import type { AppState, Page, PageContext } from '../router.ts';
 import { consumeOverlayViewRequest } from '../router.ts';
 import { api } from '../ipc.ts';
-import type { DeviceInfo, FpsSample, StabilityThreshold, TelemetrySample } from '../types.ts';
+import type { DeviceInfo, FpsSample, StabilityRunStatus, StabilityThreshold, TelemetrySample } from '../types.ts';
 import { getMonitorLogMetrics, getMonitorLogToFile, setLatestFpsSample, setMonitorLogMetrics, setMonitorLogToFile } from '../log-state.ts';
 import { ghzFreq } from '../pure/sysinfo.ts';
 import { formatGpuMemoryGb, gpuMemoryLabel } from '../pure/gpu-memory.ts';
 import { chipLabelGpu } from '../pure/chip-label.ts';
 import { deviceHardwareKey, stripVramSuffix } from '../pure/device.ts';
 import { dashboardGpuOrder, gpuSectionLabel } from '../pure/dashboard.ts';
-import { renderOverlaySettings } from './overlay-settings.ts';
+import { clearOverlayHeroStatus, renderOverlaySettings } from './overlay-settings.ts';
+import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
 import {
   upsertSeriesPoint,
   trimSeriesWindow,
@@ -54,7 +55,8 @@ import {
   TELEMETRY_POLL_MS_DEFAULT,
   TELEMETRY_PULSE_COLORS,
 } from '../pure/telemetry-visuals.ts';
-import { STABILITY_CADENCE_DEFAULT_MS, stabilityDialogOutcome } from '../pure/stability-outcome.ts';
+import { STABILITY_CADENCE_DEFAULT_MS, stabilityDialogOutcome, stabilityLabStatusView } from '../pure/stability-outcome.ts';
+import { formatTelemetryValue } from '../pure/telemetry-value.ts';
 
 const FPS_POLL_MS = 1000;
 // M4-D2 (plan-review M5): the PresentMon mention is gone - the FPS source is
@@ -151,11 +153,6 @@ function clearMonitoringGraphBindings(): void {
 
 function cssVar(name: string): string {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || '#4cc2ff';
-}
-
-/** The same value formatting as the dashboard readout ('-' for null). */
-function statValue(v: number | null | undefined, decimals = 0): string {
-  return v === undefined || v === null || !Number.isFinite(v) ? '-' : decimals > 0 ? v.toFixed(decimals) : String(Math.round(v));
 }
 
 function memoryGb(bytes: number | null | undefined): string {
@@ -334,10 +331,10 @@ function metricNode(
 
 function cpuMetricNodes(state: AppState): HTMLElement[] {
   return [
-    metricNode('Util', (s) => ({ value: statValue(systemSample(s)?.cpuUtilPct), unit: '%' }), state, '', 'cpu', systemGraphKey('cpu-util'), 'cpu-util'),
+    metricNode('Util', (s) => ({ value: formatTelemetryValue(systemSample(s)?.cpuUtilPct), unit: '%' }), state, '', 'cpu', systemGraphKey('cpu-util'), 'cpu-util'),
     metricNode('Core Frequency', (s) => ({ value: ghzFreq(systemSample(s)?.cpuFreqMhz), unit: 'GHz' }), state, '', 'cpu', systemGraphKey('cpu-clock'), 'cpu-clock'),
-    metricNode('Temperature', (s) => { const value = systemSample(s)?.cpuTempC; return { value: statValue(value), unit: '°C', severity: temperatureSeverity(value, 'cpu') }; }, state, '', 'cpu', systemGraphKey('cpu-temp'), 'cpu-temp'),
-    metricNode('Power', (s) => ({ value: statValue(systemSample(s)?.cpuPowerW, 1), unit: 'W' }), state, '', 'cpu', systemGraphKey('cpu-power'), 'cpu-power'),
+    metricNode('Temperature', (s) => { const value = systemSample(s)?.cpuTempC; return { value: formatTelemetryValue(value), unit: '°C', severity: temperatureSeverity(value, 'cpu') }; }, state, '', 'cpu', systemGraphKey('cpu-temp'), 'cpu-temp'),
+    metricNode('Power', (s) => ({ value: formatTelemetryValue(systemSample(s)?.cpuPowerW, 1), unit: 'W' }), state, '', 'cpu', systemGraphKey('cpu-power'), 'cpu-power'),
   ];
 }
 
@@ -360,15 +357,15 @@ function gpuMetricNodes(device: DeviceInfo | null, state: AppState): HTMLElement
   const nodes = [
     metricNode('Util', (s) => {
       const v = readSample(s);
-      return { value: statValue(v?.utilPct ?? v?.gpuUtilPct), unit: '%' };
+      return { value: formatTelemetryValue(v?.utilPct ?? v?.gpuUtilPct), unit: '%' };
     }, state, '', category, series('util'), 'gpu-util'),
-    metricNode('Core clock', (s) => ({ value: statValue(readSample(s)?.gpuClockMhz), unit: 'MHz' }), state, '', category, series('clock'), 'gpu-clock'),
-    metricNode('Voltage', (s) => ({ value: statValue(readSample(s)?.gpuVoltageV, 3), unit: 'V' }), state, '', category, series('voltage'), 'gpu-voltage'),
-    metricNode('Temperature', (s) => { const value = readSample(s)?.tempC; return { value: statValue(value), unit: '°C', severity: temperatureSeverity(value, 'gpu') }; }, state, '', category, series('temp'), 'gpu-temperature'),
-    metricNode('Power', (s) => ({ value: statValue(readSample(s)?.powerW, 1), unit: 'W' }), state, '', category, series('power'), 'gpu-power'),
+    metricNode('Core clock', (s) => ({ value: formatTelemetryValue(readSample(s)?.gpuClockMhz), unit: 'MHz' }), state, '', category, series('clock'), 'gpu-clock'),
+    metricNode('Voltage', (s) => ({ value: formatTelemetryValue(readSample(s)?.gpuVoltageV, 3), unit: 'V' }), state, '', category, series('voltage'), 'gpu-voltage'),
+    metricNode('Temperature', (s) => { const value = readSample(s)?.tempC; return { value: formatTelemetryValue(value), unit: '°C', severity: temperatureSeverity(value, 'gpu') }; }, state, '', category, series('temp'), 'gpu-temperature'),
+    metricNode('Power', (s) => ({ value: formatTelemetryValue(readSample(s)?.powerW, 1), unit: 'W' }), state, '', category, series('power'), 'gpu-power'),
   ];
   for (let fan = 0; fan < fanCount; fan++) {
-    nodes.push(metricNode(`Fan ${fan + 1}`, (s) => ({ value: statValue(readSample(s)?.fanRpm?.[fan]), unit: 'RPM' }), state, '', category, fan === 0 ? series('fan') : undefined, fan === 0 ? 'gpu-fan' : `gpu-fan-${fan + 1}`));
+    nodes.push(metricNode(`Fan ${fan + 1}`, (s) => ({ value: formatTelemetryValue(readSample(s)?.fanRpm?.[fan]), unit: 'RPM' }), state, '', category, fan === 0 ? series('fan') : undefined, fan === 0 ? 'gpu-fan' : `gpu-fan-${fan + 1}`));
   }
   return nodes;
 }
@@ -390,8 +387,8 @@ function gpuMemoryMetricNodes(device: DeviceInfo | null, state: AppState): HTMLE
       const v = readSample(s);
       return { value: formatGpuMemoryGb(v?.gpuMemUsedBytes), unit: gpuMemoryLabel(v?.gpuMemorySource) === 'VRAM' ? 'GB' : 'GB shared' };
     }, state, '', category, gpuGraphKey(device ? deviceKeyOf(device) : 'vendor', 'vram'), 'gpu-vram'),
-    metricNode('Memory clock', (s) => ({ value: statValue(readSample(s)?.memClockMhz), unit: 'MHz' }), state, '', category, gpuGraphKey(device ? deviceKeyOf(device) : 'vendor', 'mem-clock'), 'gpu-memory-clock'),
-    metricNode('VramTemp', (s) => { const value = readSample(s)?.vramTempC; return { value: statValue(value), unit: '°C', severity: temperatureSeverity(value, 'vram') }; }, state, '', category, gpuGraphKey(device ? deviceKeyOf(device) : 'vendor', 'vram-temp'), 'gpu-vram-temperature'),
+    metricNode('Memory clock', (s) => ({ value: formatTelemetryValue(readSample(s)?.memClockMhz), unit: 'MHz' }), state, '', category, gpuGraphKey(device ? deviceKeyOf(device) : 'vendor', 'mem-clock'), 'gpu-memory-clock'),
+    metricNode('VramTemp', (s) => { const value = readSample(s)?.vramTempC; return { value: formatTelemetryValue(value), unit: '°C', severity: temperatureSeverity(value, 'vram') }; }, state, '', category, gpuGraphKey(device ? deviceKeyOf(device) : 'vendor', 'vram-temp'), 'gpu-vram-temperature'),
   ];
 }
 
@@ -427,12 +424,12 @@ function fpsMetricNode(label: string, id: FpsBinding['id'], unit: string): HTMLE
 function refreshFpsMetrics(sample: FpsSample | null): void {
   if (!mon) return;
   const values: Record<FpsBinding['id'], { value: string; unit: string }> = {
-    fps: { value: statValue(sample?.fps), unit: 'FPS' },
-    'frame-time': { value: statValue(sample?.frameTimeMs, 1), unit: 'ms' },
-    average: { value: statValue(sample?.avgFps), unit: 'FPS' },
-    'low-1': { value: statValue(sample?.low1Pct), unit: 'FPS' },
-    'low-01': { value: statValue(sample?.low01Pct), unit: 'FPS' },
-    p99: { value: statValue(sample?.p99), unit: 'FPS' },
+    fps: { value: formatTelemetryValue(sample?.fps), unit: 'FPS' },
+    'frame-time': { value: formatTelemetryValue(sample?.frameTimeMs, 1), unit: 'ms' },
+    average: { value: formatTelemetryValue(sample?.avgFps), unit: 'FPS' },
+    'low-1': { value: formatTelemetryValue(sample?.low1Pct), unit: 'FPS' },
+    'low-01': { value: formatTelemetryValue(sample?.low01Pct), unit: 'FPS' },
+    p99: { value: formatTelemetryValue(sample?.p99), unit: 'FPS' },
   };
   const rawValue = (id: FpsBinding['id']): number | undefined => {
     if (!sample) return undefined;
@@ -722,12 +719,17 @@ export const monitoringPage: Page = {
     const pageTitle = el('h1', { class: 'page-title', text: monView === 'overlay' ? 'Overlay' : 'Monitoring' });
     const heroLabel = el('span', { class: 'arc-hero-label', text: monView === 'overlay' ? 'IN-GAME HUD' : 'LIVE TELEMETRY' });
     const heroValue = el('span', { class: 'arc-hero-value', text: monView === 'overlay' ? 'Display and appearance' : 'System and GPU metrics' });
+    const monitoringSubtitle = monView === 'overlay'
+      ? 'The in-game HUD - enable it, pick the stats, colors, size, position and hotkey.'
+      : `Live values and ${TELEMETRY_HISTORY_WINDOW_LABEL} rolling graphs from the GPU.`;
     const pageSubtitle = el('p', {
       class: 'page-subtitle',
-      text: monView === 'overlay'
-        ? 'The in-game HUD - enable it, pick the stats, colors, size, position and hotkey.'
-        : `Live values and ${TELEMETRY_HISTORY_WINDOW_LABEL} rolling graphs from the GPU.`,
+      title: monitoringSubtitle,
+      text: monitoringSubtitle,
     });
+    // UI package 2: the Overlay sub-view no longer renders a second hero;
+    // its live HUD status pill mounts into this hero-side slot instead.
+    const overlayStatusHost = el('div', { class: 'overlay-status-host' });
     const pageShell = el('div', { class: 'arc-page-shell monitoring-page-shell' }, [
       el('header', { class: 'arc-page-hero monitoring-page-hero' }, [
         el('div', { class: 'arc-page-hero-copy' }, [
@@ -738,6 +740,7 @@ export const monitoringPage: Page = {
         el('div', { class: 'arc-page-hero-side' }, [
           heroLabel,
           heroValue,
+          overlayStatusHost,
         ]),
       ]),
       el('div', { class: 'arc-page-toolbar' }, [viewToggle]),
@@ -753,9 +756,10 @@ export const monitoringPage: Page = {
       if (!viewContainer) return;
       if (monView === 'overlay') {
         clearMonitoringGraphBindings();
-        renderOverlaySettings(viewContainer, ctx);
+        renderOverlaySettings(viewContainer, ctx, overlayStatusHost);
         return;
       }
+      clearOverlayHeroStatus();
       renderMonitoringView(viewContainer, ctx);
     };
     const setMonView = (v: 'monitoring' | 'overlay'): void => {
@@ -765,9 +769,11 @@ export const monitoringPage: Page = {
       pageTitle.textContent = monView === 'overlay' ? 'Overlay' : 'Monitoring';
       heroLabel.textContent = monView === 'overlay' ? 'IN-GAME HUD' : 'LIVE TELEMETRY';
       heroValue.textContent = monView === 'overlay' ? 'Display and appearance' : 'System and GPU metrics';
-      pageSubtitle.textContent = monView === 'overlay'
+      const monitoringSubtitleText = monView === 'overlay'
         ? 'The in-game HUD - enable it, pick the stats, colors, size, position and hotkey.'
         : `Live values and ${TELEMETRY_HISTORY_WINDOW_LABEL} rolling graphs from the GPU.`;
+      pageSubtitle.textContent = monitoringSubtitleText;
+      pageSubtitle.title = monitoringSubtitleText;
       renderMonView();
       viewToggle.querySelectorAll<HTMLButtonElement>('.mon-view-btn').forEach((b) => {
         b.classList.toggle('active', b.dataset.view === monView);
@@ -788,6 +794,7 @@ export const monitoringPage: Page = {
       fpsTimer = null;
     }
     clearMonitoringGraphBindings();
+    clearOverlayHeroStatus();
     viewContainer = null;
     mon = null;
   },
@@ -946,13 +953,14 @@ function renderTrackingPanel(state: AppState): HTMLElement {
     { key: 'cpu', title: 'CPU', subtitle: 'Processor' },
     { key: 'system-memory', title: 'System Memory', subtitle: 'RAM' },
   ];
-  dashboardGpuOrder(state.devices).forEach((device, index) => {
-    const label = gpuSectionLabel(index, state.devices.length);
+  const gpuOrder = dashboardGpuOrder(state.devices, state.deviceId);
+  gpuOrder.devices.forEach((device, index) => {
+    const label = gpuSectionLabel(index, gpuOrder.count);
     const badge = shortGpuName(device);
     groups.push({ key: `gpu-${device.id}`, title: label, subtitle: badge });
     groups.push({ key: `gpu-memory-${device.id}`, title: `${label} Memory`, subtitle: badge });
   });
-  if (state.devices.length === 0 && state.osGpu) {
+  if (gpuOrder.count === 0 && state.osGpu) {
     const badge = shortGpuNameFromName(state.osGpu.name);
     groups.push({ key: 'gpu-vendor', title: 'GPU', subtitle: badge });
     groups.push({ key: 'gpu-memory-vendor', title: 'GPU Memory', subtitle: badge });
@@ -996,19 +1004,6 @@ function renderTrackingPanel(state: AppState): HTMLElement {
   ]);
 }
 
-function stabilityOutcomeLabel(outcome: string | null | undefined, sampleCount = 0, thresholdBreaches = 0): string {
-  if (!outcome) return 'Ready';
-  const mapped = stabilityDialogOutcome(outcome, sampleCount, thresholdBreaches);
-  if (mapped === 'passed') return 'Passed';
-  if (mapped === 'warning') return 'Warning';
-  if (mapped === 'failed') return 'Failed';
-  if (mapped === 'aborted') return 'Aborted';
-  if (mapped === 'cancelled') return 'Cancelled';
-  if (mapped === 'no-workload') return 'No workload detected';
-  if (mapped === 'unavailable') return 'Unavailable';
-  return 'Ready';
-}
-
 function stabilityThresholdText(thresholds: StabilityThreshold[] | null | undefined): string {
   return (thresholds ?? []).map(({ metric, value, limit }) => {
     const label = metric === 'tempC' ? 'GPU temp' : metric === 'powerW' ? 'Power' : metric;
@@ -1032,6 +1027,44 @@ function stabilityThresholdFallbackText(
 
 function stressMetricText(value: number | null | undefined): string {
   return Number.isFinite(value) ? Math.round(Number(value)).toLocaleString('en-US') : '—';
+}
+
+/**
+ * NEW WHEA records during this run. The status carries the monitor's lifetime
+ * total; only the delta since the run started is evidence.
+ */
+function stabilityWheaDelta(run: StabilityRunStatus | null | undefined): number {
+  const total = Number(run?.whea?.errorCount ?? 0);
+  const baseline = Number(run?.whea?.baselineErrorCount ?? 0);
+  if (!Number.isFinite(total)) return 0;
+  if (!Number.isFinite(baseline)) return total;
+  return Math.max(0, total - baseline);
+}
+
+/**
+ * The verdict for an aborted Stability run. A bare "Aborted" hid which safety
+ * check fired, so every native abort reason gets explicit text.
+ */
+function stabilityAbortVerdict(run: StabilityRunStatus | null | undefined): string {
+  const reason = run?.abortReason ?? null;
+  if (reason === 'gpu-temperature') return `Aborted — GPU ${stressMetricText(run?.abortDetails?.temperatureC)} °C`;
+  if (reason === 'whea') {
+    // The run delta, never the monitor's lifetime total.
+    const delta = Number(run?.abortDetails?.wheaDelta ?? stabilityWheaDelta(run));
+    return `Aborted — WHEA error (${stressMetricText(Number.isFinite(delta) ? delta : stabilityWheaDelta(run))} during the run)`;
+  }
+  if (reason === 'tdr') {
+    const count = Number(run?.tdrCount ?? 0);
+    return `Aborted — GPU hang/TDR (${count > 0 ? `${count} event${count === 1 ? '' : 's'}` : 'device removed'})`;
+  }
+  if (reason === 'artifact-error') {
+    const errors = Number(run?.artifactErrorCount ?? 0);
+    const checks = Number(run?.artifactChecks ?? 0);
+    const mismatch = `${errors} mismatch${errors === 1 ? '' : 'es'}`;
+    return `Aborted — Artifact readback ${mismatch}${checks > 0 ? ` of ${checks} check${checks === 1 ? '' : 's'}` : ''}`;
+  }
+  if (reason === 'workload-error') return 'Aborted — Stress workload error';
+  return 'Aborted';
 }
 
 function stressVramText(bytes: number | null | undefined): string {
@@ -1125,12 +1158,16 @@ function renderStabilityStressDialog(): HTMLElement {
       el('div', { class: 'sd-foot-info', dataset: { stabilityStressFootInfo: 'true' } }, [
         el('label', { class: 'sd-field', dataset: { stabilityStressDurationField: 'true' } }, [
           el('span', { class: 'sd-field-label', text: 'Duration' }),
-          el('select', { class: 'sd-select', 'aria-label': 'Test duration', dataset: { stabilityStressDuration: 'true' } }, [
-            el('option', { value: '30', text: '0:30' }),
-            el('option', { value: '60', text: '1:00' }),
-            el('option', { value: '300', text: '5:00' }),
-            el('option', { value: '600', text: '10:00' }),
-          ]),
+          buildDropdown('30', [
+            { value: '30', label: '0:30' },
+            { value: '60', label: '1:00' },
+            { value: '300', label: '5:00' },
+            { value: '600', label: '10:00' },
+          ], {
+            className: 'sd-select',
+            ariaLabel: 'Test duration',
+            dataset: { stabilityStressDuration: 'true' },
+          }),
         ]),
         el('span', { class: 'sd-foot-text', dataset: { stabilityStressFootText: 'true' }, hidden: true }),
       ]),
@@ -1164,7 +1201,7 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
   const action = dialog.querySelector<HTMLButtonElement>('[data-stability-stress-action]');
   const close = dialog.querySelector<HTMLButtonElement>('[data-stability-stress-close]');
   const durationField = dialog.querySelector<HTMLElement>('[data-stability-stress-duration-field]');
-  const durationSelect = dialog.querySelector<HTMLSelectElement>('[data-stability-stress-duration]');
+  const durationSelect = dialog.querySelector<DropdownElement>('[data-stability-stress-duration]');
   const footText = dialog.querySelector<HTMLElement>('[data-stability-stress-foot-text]');
   const status = dialog.querySelector<HTMLElement>('[data-stability-stress-status]');
   const dot = dialog.querySelector<HTMLElement>('[data-stability-stress-dot]');
@@ -1173,7 +1210,7 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
   const timeNode = dialog.querySelector<HTMLElement>('[data-stability-stress-time]');
   const note = dialog.querySelector<HTMLElement>('[data-stability-stress-note]');
   const statusSeparator = dialog.querySelector<HTMLElement>('.sd-status-sep');
-  const select = root.querySelector<HTMLSelectElement>('.stability-lab-controls select');
+  const select = root.querySelector<DropdownElement>('.stability-lab-device');
   const durationInput = root.querySelector<HTMLInputElement>('.stability-lab-duration');
   const selectedDevice = state.devices.find((device) => (device.deviceKey ?? deviceHardwareKey(device)) === select?.value)
     ?? state.devices.find((device) => device.id === state.deviceId)
@@ -1212,20 +1249,27 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
   };
   const limits: Record<string, number> = { ...fallbackLimits, ...(run?.limits ?? {}) };
   const duration = run?.effectiveDurationSec ?? Number(durationInput?.value ?? 30);
-  const startMs = run ? Date.parse(run.startedAt) : NaN;
+  const startMs = run?.startedAt ? Date.parse(run.startedAt) : NaN;
   const endMs = run?.endedAt ? Date.parse(run.endedAt) : Date.now();
   const elapsed = run && Number.isFinite(startMs) ? Math.max(0, Math.floor((endMs - startMs) / 1000)) : 0;
   const remaining = Math.max(0, duration - elapsed);
   const whea = run?.whea;
-  const wheaCount = Number(whea?.errorCount ?? 0);
+  // NEW records during this run: the monitor total alone would fail every
+  // test on a machine with a pre-existing WHEA record.
+  const wheaCount = stabilityWheaDelta(run);
   const outcome = run?.outcome;
-  const mappedOutcome = run
+  // A run id the host no longer tracks has no verdict to show: without this
+  // branch the dialog rendered the last report's outcome as if it were this
+  // run's result.
+  const unknownRun = run?.state === 'unknown';
+  const mappedOutcome = run && !unknownRun
     ? stabilityDialogOutcome(outcome, run.sampleCount, run.thresholdBreaches ?? 0)
     : 'unavailable';
   const breachOrder = ['vramTempC', 'currentTempC', 'powerW'];
   const breachedKey = breachOrder.find((key) => Number.isFinite(rawValues[key]) && Number(rawValues[key]) > limits[key]);
   const displayOutcome = !run ? 'ready'
     : active ? 'running'
+      : unknownRun ? 'unknown'
       : outcome === 'aborted' ? 'aborted'
         : outcome === 'cancelled' ? 'cancelled'
           : wheaCount > 0 && mappedOutcome !== 'unavailable' ? 'failed'
@@ -1240,12 +1284,9 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
   }
   if (verdictNode) verdictNode.textContent = displayOutcome === 'ready' ? 'Ready'
     : displayOutcome === 'running' ? 'Running'
+      : displayOutcome === 'unknown' ? 'Run unavailable'
       : displayOutcome === 'passed' ? 'Passed'
-      : displayOutcome === 'aborted' ? (run?.abortReason === 'gpu-temperature'
-        ? `Aborted — GPU ${stressMetricText(run.abortDetails?.temperatureC)} °C`
-        : run?.abortReason === 'whea'
-          ? `Aborted — WHEA error (${stressMetricText(run.abortDetails?.wheaDelta ?? run.abortDetails?.wheaErrorCount)})`
-          : 'Aborted')
+      : displayOutcome === 'aborted' ? stabilityAbortVerdict(run)
       : displayOutcome === 'failed' ? 'Failed'
             : displayOutcome === 'cancelled' ? 'Cancelled by user'
               : displayOutcome === 'no-workload' ? 'No workload detected'
@@ -1253,9 +1294,16 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
   if (detailNode) {
     const detail = displayOutcome === 'ready' ? 'WHEA: not started'
       : displayOutcome === 'running' ? 'WHEA: monitoring'
-        : displayOutcome === 'failed' ? `WHEA reported ${wheaCount} error${wheaCount === 1 ? '' : 's'}`
+        : displayOutcome === 'unknown' ? 'This run is no longer tracked by the host'
+        : displayOutcome === 'failed' ? `WHEA reported ${wheaCount} new error${wheaCount === 1 ? '' : 's'} during the run`
           : displayOutcome === 'aborted' || displayOutcome === 'cancelled' ? ''
-            : displayOutcome === 'passed' ? (whea?.available ? 'WHEA: no errors found' : `WHEA: ${whea?.error ?? 'check unavailable'}`)
+            : displayOutcome === 'passed' ? (whea?.available
+              // Producers count WHEA since the run started; only a reported
+              // baseline may label a count "pre-existing".
+              ? (Number(whea?.baselineErrorCount ?? 0) > 0
+                ? `WHEA: no new errors (${Number(whea?.errorCount ?? 0)} pre-existing)`
+                : 'WHEA: no errors during the run')
+              : `WHEA: ${whea?.error ?? 'check unavailable'}`)
               : displayOutcome === 'warning' ? run?.reason ?? 'Stability checks reported an issue'
                 : run?.reason ?? (displayOutcome === 'no-workload' ? 'No GPU workload was detected' : 'Stability test unavailable');
     const thresholdDetail = stabilityThresholdText(run?.thresholds);
@@ -1271,8 +1319,8 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
   if (close) close.hidden = Boolean(active);
   if (durationField) durationField.hidden = Boolean(run);
   if (durationSelect) {
-    const option = Array.from(durationSelect.options).find((item) => Number(item.value) === duration);
-    durationSelect.value = option?.value ?? '30';
+    const option = Array.from(durationSelect.options).find((item) => Number(item.dataset.value) === duration);
+    durationSelect.value = option?.dataset.value ?? '30';
   }
   if (action) {
     action.disabled = false;
@@ -1357,18 +1405,19 @@ function updateStabilityLabPanel(root: HTMLElement, state: AppState): void {
   const start = root.querySelector<HTMLButtonElement>('[data-stability-start]');
   const cancel = root.querySelector<HTMLButtonElement>('[data-stability-cancel]');
   const active = run?.state === 'running';
+  const sampleCount = run?.sampleCount ?? report?.sampleCount ?? 0;
+  const thresholdBreaches = run?.thresholdBreaches ?? report?.thresholdBreaches ?? 0;
+  // The badge is a pure function of the run the store holds: a run id the host
+  // no longer tracks (state 'unknown') must never read as this report's
+  // verdict, and a finished run keeps its terminal status instead of "Ready".
+  const view = stabilityLabStatusView(run, report?.outcome, sampleCount, thresholdBreaches);
   if (status) {
-    const statusOutcome = run?.outcome ?? report?.outcome ?? null;
-    const sampleCount = run?.sampleCount ?? report?.sampleCount ?? 0;
-    const thresholdBreaches = run?.thresholdBreaches ?? report?.thresholdBreaches ?? 0;
-    status.textContent = active ? 'Running' : stabilityOutcomeLabel(statusOutcome, sampleCount, thresholdBreaches);
-    status.dataset.outcome = active ? 'running' : statusOutcome
-      ? stabilityDialogOutcome(statusOutcome, sampleCount, thresholdBreaches)
-      : 'ready';
+    status.textContent = view.text;
+    status.dataset.outcome = view.tone;
   }
-  if (counters) counters.textContent = run ? `${run.sampleCount} samples · ${run.freshSampleCount} fresh · ${run.workloadEvidence ? 'GPU workload active' : run.workloadStatus === 'unavailable' ? 'workload unavailable' : run.workloadStatus === 'monitor-only' ? 'monitoring only' : run.workloadStatus === 'running' ? 'workload started · waiting for GPU utilization' : 'starting GPU workload'}` : report ? `${report.sampleCount} samples · ${report.workloadEvidence ? 'workload evidence' : 'no workload evidence'}` : 'No run yet';
+  if (counters) counters.textContent = run ? (run.state === 'unknown' ? 'No live data for this run' : `${run.sampleCount} samples · ${run.freshSampleCount} fresh · ${run.workloadEvidence ? 'GPU workload active' : run.workloadStatus === 'unavailable' ? 'workload unavailable' : run.workloadStatus === 'monitor-only' ? 'monitoring only' : run.workloadStatus === 'running' ? 'workload started · waiting for GPU utilization' : 'starting GPU workload'}`) : report ? `${report.sampleCount} samples · ${report.workloadEvidence ? 'workload evidence' : 'no workload evidence'}` : 'No run yet';
   if (note) {
-    note.textContent = run?.reason
+    note.textContent = view.note ?? run?.reason
       ?? (run?.workloadStatus === 'unavailable' ? `GPU workload unavailable: ${run.workloadReason ?? 'the selected adapter could not be opened'}`
         : run?.workloadStatus === 'monitor-only' ? 'Monitoring the selected GPU without a built-in workload.'
           : run?.workloadStatus === 'running' ? (run.workloadEvidence ? `GPU workload active on ${run.target?.name ?? 'the selected GPU'}.` : `Workload started on ${run.target?.name ?? 'the selected GPU'}; waiting for utilization telemetry.`)
@@ -1381,7 +1430,13 @@ function updateStabilityLabPanel(root: HTMLElement, state: AppState): void {
 
 function renderStabilityLabPanel(state: AppState, ctx: PageContext): HTMLElement {
   const selected = state.devices.find((device) => device.id === state.deviceId) ?? state.devices[0] ?? null;
-  const select = el('select', { class: 'stability-lab-device', 'aria-label': 'Stability Lab GPU' }, state.devices.map((device) => el('option', { value: device.deviceKey ?? deviceHardwareKey(device), text: shortGpuName(device) })));
+  const select = buildDropdown('', state.devices.map((device) => ({
+    value: device.deviceKey ?? deviceHardwareKey(device),
+    label: shortGpuName(device),
+  })), {
+    className: 'stability-lab-device',
+    ariaLabel: 'Stability Lab GPU',
+  });
   if (selected) select.value = selected.deviceKey ?? deviceHardwareKey(selected);
   const cadence = el('input', { class: 'stability-lab-cadence', type: 'number', min: '250', max: '2000', step: '50', value: String(STABILITY_CADENCE_DEFAULT_MS), 'aria-label': 'Sampling interval in milliseconds' }) as HTMLInputElement;
   const duration = el('input', { class: 'stability-lab-duration', type: 'number', min: '10', max: '900', step: '10', value: '30', 'aria-label': 'Run duration in seconds' }) as HTMLInputElement;
@@ -1425,15 +1480,15 @@ function renderStabilityLabPanel(state: AppState, ctx: PageContext): HTMLElement
     try { await api.stabilityRunCancel(runId); }
     catch (error) { const node = root.querySelector<HTMLElement>('[data-stability-note]'); if (node) node.textContent = error instanceof Error ? error.message : String(error); }
   });
-  stressDialog.querySelector<HTMLSelectElement>('[data-stability-stress-duration]')?.addEventListener('change', (event) => {
-    const target = event.currentTarget as HTMLSelectElement;
+  stressDialog.querySelector<DropdownElement>('[data-stability-stress-duration]')?.addEventListener('change', (event) => {
+    const target = event.currentTarget as DropdownElement;
     duration.value = target.value;
   });
   stressDialog.querySelector<HTMLButtonElement>('[data-stability-stress-action]')?.addEventListener('click', async () => {
     const current = ctx.store.get().stabilityRun;
     const runId = current?.runId;
     if (!runId) {
-      const selectedDuration = stressDialog.querySelector<HTMLSelectElement>('[data-stability-stress-duration]');
+      const selectedDuration = stressDialog.querySelector<DropdownElement>('[data-stability-stress-duration]');
       if (selectedDuration) duration.value = selectedDuration.value;
       await startRun();
       return;
@@ -1458,6 +1513,16 @@ function renderStabilityLabPanel(state: AppState, ctx: PageContext): HTMLElement
     stressDialog.dataset.requested = 'false';
     stressDialog.hidden = true;
   });
+  // Verify the run this panel inherited once, by id. The host answers live,
+  // terminal or explicit "unknown", so a run this window can no longer ask
+  // about surfaces as "Run unavailable" instead of frozen progress. One
+  // request per render (never a timer), and only for a run still marked live.
+  const retained = state.stabilityRun;
+  if (retained?.state === 'running') {
+    void api.stabilityRunStatus(retained.runId)
+      .then((status) => { if (status) ctx.store.set({ stabilityRun: status }); })
+      .catch(() => { /* the panel keeps the pushed status on a transport failure */ });
+  }
   updateStabilityLabPanel(root, state);
   return root;
 }
@@ -1487,16 +1552,17 @@ function renderMonitoringView(container: HTMLElement, ctx: PageContext): void {
     telemetryPanel('cpu', 'CPU', 'System', cpuMetricNodes(s), true, 'mon-readout-cpu'),
     telemetryPanel('system-memory', 'System memory', 'System', systemMetricNodes(s), true, 'mon-readout-system-memory'),
   );
+  const gpuOrder = dashboardGpuOrder(s.devices, s.deviceId);
   const appendGpuPair = (device: DeviceInfo | null, index: number, badge: string): void => {
-    const label = gpuSectionLabel(index, s.devices.length);
+    const label = gpuSectionLabel(index, gpuOrder.count);
     const gpuPanel = telemetryPanel(`gpu-${device?.id ?? 'vendor'}`, label, badge, gpuMetricNodes(device, s), true, index === 0 ? 'mon-readout-gpu' : `mon-readout-gpu-${index + 1}`);
     const memoryPanel = telemetryPanel(`gpu-memory-${device?.id ?? 'vendor'}`, `${label} memory`, badge, gpuMemoryMetricNodes(device, s), true, index === 0 ? 'mon-readout-gpu-memory' : `mon-readout-gpu-memory-${index + 1}`);
     panels.append(el('div', { class: 'telemetry-gpu-pair', dataset: { telemetryGpuPair: String(device?.id ?? 'vendor') } }, [gpuPanel, memoryPanel]));
   };
-  dashboardGpuOrder(s.devices).forEach((device, index) => {
+  gpuOrder.devices.forEach((device, index) => {
     appendGpuPair(device, index, shortGpuName(device));
   });
-  if (s.devices.length === 0 && s.osGpu) {
+  if (gpuOrder.count === 0 && s.osGpu) {
     const badge = shortGpuNameFromName(s.osGpu.name);
     appendGpuPair(null, 0, badge);
   }
@@ -1515,7 +1581,7 @@ function renderMonitoringView(container: HTMLElement, ctx: PageContext): void {
   const readout = el('section', { class: 'card arc-surface-card telemetry-metrics-card' }, [
     el('div', { class: 'telemetry-section-heading' }, [
       el('div', {}, [el('h2', { class: 'card-title', text: 'Metrics' }), el('p', { class: 'card-note', text: 'Choose a section to expand its complete live readout.' })]),
-      el('span', { class: 'telemetry-live-badge', text: `${s.devices.length} GPU${s.devices.length === 1 ? '' : 's'}` }),
+      el('span', { class: 'telemetry-live-badge', text: `${gpuOrder.count} GPU${gpuOrder.count === 1 ? '' : 's'}` }),
     ]),
     panels,
     fpsNote,

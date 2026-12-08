@@ -1,0 +1,2241 @@
+// Auto Tuning runner (DOM-free orchestration).
+//
+// The modal supplies the native calls; this module owns the stage sequence
+// (PL -> voltage -> core -> VRAM), the journal-before-apply rule, per-stage
+// step-back, the 20 s step windows, the 60 s final core validation with
+// bounded step-down, the 8 s VRAM steps on the same continuous session as the
+// final validation, and the success/failure finalization (success keeps the
+// tuned result applied and activates the profile; failure restores the
+// pre-sweep tuple).
+//
+// Stage plan values are DISPLAY units (W, V, MHz). AutoOcRunApi.applyControl
+// takes those values and converts them to the raw settings payload itself.
+
+import {
+  AUTO_OC_FINAL_VALIDATION_SEC, AUTO_OC_FINAL_VALIDATION_STEP_DOWNS, AUTO_OC_PL_VOLT_SOAK_SEC,
+  AUTO_OC_VRAM_SETTLE_SEC, AUTO_OC_VRAM_SOAK_SEC,
+  classifyAutoOcSoak, isAutoOcAbortOutcome, renderFaultEvidence, vramSessionSeconds, vramValidationAttempts, vramValidationSessionSeconds,
+  type AutoOcRenderFault, type AutoOcSoakOutcome, type AutoOcSoakStatus, type AutoOcStageName, type AutoOcStagePlan,
+  type AutoOcStagedPlan,
+} from './pure/auto-oc.ts';
+import { tuningFinishedCore } from './pure/auto-tuning-copy.ts';
+import {
+  vramNoStepHeadline, vramRowDetail, vramSessionEndedMessage,
+  vramStepBackHeadline, type VramStepBackCause,
+} from './pure/vram-copy.ts';
+
+export type AutoOcPhase = 'idle' | 'running' | 'restoring' | 'completed' | 'failed' | 'cancelled';
+export type AutoOcStepState = 'pending' | 'applying' | 'soaking' | 'passed' | 'failed' | 'skipped';
+export type AutoOcStageState = 'pending' | 'running' | 'passed' | 'held' | 'failed' | 'skipped';
+
+/** The tuple captured before the first write; every exit path restores it. */
+export interface AutoOcBaseline {
+  gpuFreqOffsetMhz: number | null;
+  gpuVoltOffsetV: number | null;
+  powerLimitW: number | null;
+  /** Raw VRAM clock value (whole MHz on Battlemage). */
+  vramFreqOffsetGts?: number | null;
+  /** The raw VF curve APPLIED when the sweep started.
+   *
+   * A core/core-offset sweep never writes a curve, so its restore must return
+   * this curve exactly. The VF scan path leaves it unset because it has its own
+   * stock-curve restore. */
+  vfCurve?: Array<{ voltageV: number; freqMhz: number }> | null;
+}
+
+/** The verified profile in DISPLAY units; the modal converts to raw settings. */
+export interface AutoOcProfile {
+  gpuFreqOffsetMhz: number;
+  gpuVoltOffsetV?: number;
+  powerLimitW?: number;
+  /** Display MHz, written back through the capability unit conversion. */
+  vramFreqOffsetGts?: number;
+  fanMode: 'auto';
+}
+
+export interface AutoOcRunStep {
+  stage: AutoOcStageName;
+  value: number;
+  state: AutoOcStepState;
+  /** A row-specific caption (the VF search/VF overclock plans use it). */
+  label?: string;
+  /** Optional chip override for the shared progress band (VF plans). */
+  chip?: string;
+  /** Optional chip value when the label is a full caption. */
+  chipValue?: string;
+  /** Optional audit-table label for the shared core step table. */
+  tableLabel?: string;
+  outcome?: AutoOcSoakOutcome;
+  detail?: string;
+  tempC?: number | null;
+  /** NEW WHEA records during this step (errorCount - baselineErrorCount). */
+  wheaCount?: number;
+  tdrCount?: number;
+  artifactCount?: number;
+  /** WebView2 process-failure evidence for this row (driver-fault). */
+  renderFault?: AutoOcRenderFault;
+  /** Informational VRAM clock observed in the window and its stock delta. */
+  observedMemMhz?: number | null;
+  deltaMemMhz?: number | null;
+  /** This row is a 60 s final-validation attempt, not a 20 s step. */
+  finalValidation?: boolean;
+}
+
+export interface AutoOcStageResult {
+  stage: AutoOcStageName;
+  state: AutoOcStageState;
+  /** Display-unit value kept for the profile (null when skipped). */
+  winner: number | null;
+  detail: string | null;
+}
+
+export interface AutoOcFailure {
+  stage: AutoOcStageName;
+  at: number;
+  outcome: string;
+  detail: string;
+}
+
+export interface AutoOcStatus {
+  phase: AutoOcPhase;
+  steps: AutoOcRunStep[];
+  stages: AutoOcStageResult[];
+  activeIndex: number;
+  activeStage: AutoOcStageName | null;
+  lastVerifiedMhz: number;
+  failure: AutoOcFailure | null;
+  /** Set when a thermal/TDR/artifact result aborted the whole sweep. */
+  abortReason: string | null;
+  restored: boolean;
+  /** The final core validation passed. */
+  validated: boolean;
+  /** The validated core offset (MHz), when validated. */
+  finalValidatedMhz: number | null;
+  /** The effective VRAM clock kept by the stage (display MHz). */
+  vramEffectiveMhz: number | null;
+  /** The stock VRAM clock captured before the stage. */
+  vramStockMhz: number | null;
+  /** At least one VRAM step passed. */
+  vramValidated: boolean;
+  /** The tuned settings were kept applied and the profile activated. */
+  applied: boolean;
+  /** The exact kept-tuple message from the validation isolation search. */
+  keptMessage?: string | null;
+  /** The final OC mode. */
+  ocMode: 'stock' | 'advanced' | null;
+  profileSaved: boolean;
+  profileActivated: boolean;
+  activationStatus: string | null;
+  activationMessage: string | null;
+  /** The restore write/verify threw (null when it completed or merely failed to match). */
+  restoreError: string | null;
+  /** The journal file was removed after a verified restore. */
+  journalCleared: boolean;
+  /** The original OC mode was re-applied (true when there was nothing to do). */
+  modeRestored: boolean;
+  profile: AutoOcProfile | null;
+  message: string;
+  startedAt: number;
+  endedAt: number | null;
+}
+
+export interface AutoOcJournalEntry {
+  phase: 'applying' | 'soaking' | 'step-back' | 'restoring';
+  /** The stage whose control is being written (null on the restore write). */
+  stage: AutoOcStageName | null;
+  /** The display-unit control value being written. */
+  target: number | null;
+  lastVerifiedMhz: number;
+}
+
+export interface AutoOcRunApi {
+  journal(entry: AutoOcJournalEntry): Promise<void>;
+  clearJournal(): Promise<void>;
+  /** Apply ONE control (display units) and require read-back verification. */
+  applyControl(stage: AutoOcStageName, value: number): Promise<void>;
+  /** The live VRAM clock in display MHz (null when unavailable). */
+  readVram?(): Promise<number | null>;
+  /** True when a foreign Stability run is already active before the sweep. */
+  stabilityActive?(): Promise<boolean>;
+  /** The user-facing reason the live VF curve blocks a core sweep, or null.
+   *  A core sweep must start from the driver STOCK curve: the driver shares
+   *  one tuning surface, so a nonzero core offset re-solves the curve. */
+  curveRefusal?(): Promise<string | null>;
+  /** Start one Stability run with THIS stage's soak window. */
+  /**
+   * Start a Stability run. `probeInterval` is the workload's per-run probe
+   * cadence (submissions between render-integrity checks); omitted = native
+   * default.
+   */
+  startSoak(seconds: number, options?: { probeInterval?: number }): Promise<string>;
+  /** The modal merges the polled status with the pushed terminal event and
+   *  never lets a null poll erase the last known status. */
+  pollSoak(runId: string): Promise<(AutoOcSoakStatus & { state?: 'running' | 'completed' | 'aborted' }) | null>;
+  cancelSoak(runId: string): Promise<void>;
+  /** Apply the captured pre-sweep tuple (not zeros). */
+  restoreBaseline(baseline: AutoOcBaseline): Promise<void>;
+  /** True when the live read-back equals the captured pre-sweep tuple. */
+  verifyBaseline(baseline: AutoOcBaseline): Promise<boolean>;
+  /** Best-effort re-apply of the captured pre-run VF curve.
+   *
+   *  A core sweep never writes a curve, so it must never send the driver's
+   *  reset-to-default. It CANNOT guarantee a byte-identical curve: the core
+   *  offset and the curve share one tuning surface, so the driver re-solves
+   *  the curve for the applied offset even after an exact re-apply. */
+  preserveCurve?(): Promise<void>;
+  restoreMode(): Promise<'stock' | 'advanced'>;
+  /** Set the OC mode and return the driver's mode. */
+  setMode(mode: 'stock' | 'advanced'): Promise<'stock' | 'advanced'>;
+  /** Save the profile and activate its mapping; returns both outcomes. */
+  saveProfile(profile: AutoOcProfile): Promise<{ saved: boolean; activated: boolean; status: string; message?: string }>;
+  now(): number;
+}
+
+export interface AutoOcRunOptions {
+  isCancelled(): boolean;
+  onStatus(status: AutoOcStatus): void;
+  sleep(ms: number): Promise<void>;
+  pollMs?: number;
+}
+
+function snapshot(status: AutoOcStatus): AutoOcStatus {
+  return {
+    ...status,
+    steps: status.steps.map((step) => ({ ...step })),
+    stages: status.stages.map((stage) => ({ ...stage })),
+    profile: status.profile ? { ...status.profile } : null,
+    failure: status.failure ? { ...status.failure } : null,
+  };
+}
+
+/** Build the verified profile from the stage winners. */
+export function buildAutoOcProfile(
+  plan: AutoOcStagedPlan,
+  winners: Partial<Record<AutoOcStageName, number | null>>,
+): AutoOcProfile {
+  const core = winners.core;
+  const profile: AutoOcProfile = {
+    gpuFreqOffsetMhz: typeof core === 'number' && Number.isFinite(core) ? core : 0,
+    fanMode: 'auto',
+  };
+  const pl = winners.pl;
+  if (typeof pl === 'number' && Number.isFinite(pl)) profile.powerLimitW = pl;
+  // The voltage value rides the profile at its live value when the stage is
+  // supported; only an unsupported stage is omitted.
+  const voltageStage = plan.stages.find((stage) => stage.stage === 'voltage');
+  const voltage = winners.voltage;
+  if (voltageStage?.supported === true && typeof voltage === 'number' && Number.isFinite(voltage)) {
+    profile.gpuVoltOffsetV = voltage;
+  }
+  const vramStage = plan.stages.find((stage) => stage.stage === 'vram');
+  const vram = winners.vram;
+  if (vramStage?.supported === true && typeof vram === 'number' && Number.isFinite(vram)) {
+    profile.vramFreqOffsetGts = vram;
+  }
+  return profile;
+}
+
+export async function runAutoOc(
+  plan: AutoOcStagedPlan,
+  baseline: AutoOcBaseline,
+  api: AutoOcRunApi,
+  options: AutoOcRunOptions,
+): Promise<AutoOcStatus> {
+  const planned = plan.stages.filter((stage) => stage.steps.length > 0 || stage.skipReason !== null);
+  const status: AutoOcStatus = {
+    phase: 'running',
+    steps: planned.flatMap((stage) => stage.steps.map((value) => ({
+      stage: stage.stage, value, state: 'pending' as const,
+    }))),
+    stages: planned.map((stage) => ({
+      stage: stage.stage,
+      state: stage.skipReason ? 'skipped' as const : 'pending' as const,
+      winner: stage.skipReason ? null : (stage.current ?? (stage.stage === 'core' ? 0 : null)),
+      detail: stage.skipDetail,
+    })),
+    activeIndex: -1,
+    activeStage: null,
+    lastVerifiedMhz: 0,
+    failure: null,
+    abortReason: null,
+    restored: false,
+    validated: false,
+    finalValidatedMhz: null,
+    vramEffectiveMhz: null,
+    vramStockMhz: null,
+    vramValidated: false,
+    applied: false,
+    keptMessage: null,
+    ocMode: null,
+    profileSaved: false,
+    profileActivated: false,
+    activationStatus: null,
+    activationMessage: null,
+    restoreError: null,
+    journalCleared: false,
+    modeRestored: false,
+    profile: null,
+    message: 'Checking the sweep plan…',
+    startedAt: api.now(),
+    endedAt: null,
+  };
+  const emit = (): void => options.onStatus(snapshot(status));
+  const pollMs = options.pollMs ?? 2000;
+  const cancelled = (): boolean => options.isCancelled();
+  let cancelledByUser = false;
+  let aborted = false;
+  let endedEarly = false;
+  let fatalError = false;
+  const winners: Partial<Record<AutoOcStageName, number | null>> = {};
+  // Every stage starts at its live value IN DISPLAY UNITS (the plan's own unit
+  // space). The raw baseline is only used to restore/verify the pre-sweep
+  // tuple; seeding a winner from it would write percent/mV as watts/volts.
+  for (const stagePlan of plan.stages) {
+    const current = stagePlan.stage === 'core' ? 0 : stagePlan.current;
+    winners[stagePlan.stage] = typeof current === 'number' && Number.isFinite(current) ? current : null;
+  }
+  const stepIndex = (stage: AutoOcStageName, value: number): number =>
+    status.steps.findIndex((step) => step.stage === stage && step.value === value);
+  const setStep = (index: number, patch: Partial<AutoOcRunStep>): void => {
+    if (index < 0) return;
+    status.steps[index] = { ...status.steps[index], ...patch };
+    emit();
+  };
+  const setStage = (stage: AutoOcStageName, patch: Partial<AutoOcStageResult>): void => {
+    const index = status.stages.findIndex((result) => result.stage === stage);
+    if (index < 0) return;
+    status.stages[index] = { ...status.stages[index], ...patch };
+    emit();
+  };
+
+  const curveRefusal = api.curveRefusal ? await api.curveRefusal() : null;
+  if (curveRefusal) {
+    status.phase = 'failed';
+    status.failure = { stage: 'core', at: 0, outcome: 'vf-curve-custom', detail: curveRefusal };
+    status.message = curveRefusal;
+    status.endedAt = api.now();
+    emit();
+    return snapshot(status);
+  }
+
+  if (api.stabilityActive && await api.stabilityActive()) {
+    status.phase = 'failed';
+    status.failure = {
+      stage: 'pl', at: 0, outcome: 'stability-active',
+      detail: 'A Stability Lab run is already active. Stop it before running Auto Tuning.',
+    };
+    status.message = 'A Stability Lab run is already active. Stop it before running Auto Tuning.';
+    status.endedAt = api.now();
+    emit();
+    return snapshot(status);
+  }
+
+  /**
+   * Start a Stability run, retrying briefly while the previous run's native
+   * slot is still busy. A terminal status can be published just BEFORE the
+   * slot is released, so `start` may still answer "already active" for a
+   * moment after the run reports completion. Only that busy answer is retried;
+   * every other start error surfaces immediately.
+   */
+  const startSession = async (seconds: number, label: string, probeInterval?: number): Promise<string> => {
+    let lastDetail = '';
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        return await api.startSoak(seconds, probeInterval === undefined ? undefined : { probeInterval });
+      } catch (error) {
+        lastDetail = error instanceof Error ? error.message : String(error);
+        if (!/already active|already running|already started/i.test(lastDetail)) {
+          throw new Error(label + ' could not start: ' + lastDetail);
+        }
+        if (attempt === 3) break;
+        await options.sleep(pollMs);
+      }
+    }
+    throw new Error(label + ' could not start: the previous Stability Lab session is still active ('
+      + lastDetail + ').');
+  };
+
+  const soak = async (stageSoakSeconds: number, label = 'The Stability soak'): Promise<SoakWindowResult> => {
+    const soakSeconds = Number.isFinite(stageSoakSeconds) && stageSoakSeconds > 0
+      ? stageSoakSeconds
+      : plan.soakSeconds;
+    const runId = await startSession(soakSeconds, label);
+    const deadline = api.now() + (soakSeconds + 120) * 1000;
+    let latest: (AutoOcSoakStatus & { state?: 'running' | 'completed' | 'aborted' }) | null = null;
+    // Every soak is evidence by DELTA, exactly like a continuous-session
+    // window: the status carries lifetime counters, so the counts at the
+    // start of this window are the baseline.
+    let base: AutoOcSoakStatus | null = null;
+    try { base = await api.pollSoak(runId); } catch { base = null; }
+    if (!base) {
+      try { await api.cancelSoak(runId); } catch { /* already final */ }
+      return {
+        outcome: 'unavailable',
+        detail: 'The Stability run did not report a baseline, so the window is not verified.',
+        tempC: null, whea: 0, tdr: 0, artifact: 0, samples: 0, checks: 0,
+      };
+    }
+    const num = (value: unknown): number => {
+      const parsed = Number(value ?? 0);
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
+    const deltas = () => ({
+      samples: Math.max(0, num(latest?.sampleCount) - num(base?.sampleCount)),
+      checks: Math.max(0, num(latest?.artifactChecks) - num(base?.artifactChecks)),
+      artifacts: Math.max(0, num(latest?.artifactErrorCount) - num(base?.artifactErrorCount)),
+      tdr: Math.max(0, num(latest?.tdrCount) - num(base?.tdrCount)),
+      whea: Math.max(0, num(latest?.whea?.errorCount) - num(base?.whea?.errorCount)),
+    });
+    const counts = () => {
+      const delta = deltas();
+      return { whea: delta.whea, tdr: delta.tdr, artifact: delta.artifacts, samples: delta.samples, checks: delta.checks };
+    };
+    let lastFreshAt = api.now();
+    let lastFreshCount = num(base.sampleCount);
+    while (api.now() < deadline) {
+      await options.sleep(pollMs);
+      if (cancelled()) {
+        await api.cancelSoak(runId);
+        return {
+          outcome: 'cancelled', detail: 'Cancelled by the user.', tempC: latest?.metrics?.currentTempC ?? null,
+          ...counts(),
+        };
+      }
+      // A null poll (the status channel finalises to null) must never erase
+      // the last known status - the pushed terminal event is the only proof.
+      const polled = await api.pollSoak(runId);
+      if (polled) latest = polled;
+      if (latest && latest.state === 'running') {
+        const now = api.now();
+        const count = num(latest.sampleCount);
+        if (count > lastFreshCount) {
+          if (lastFreshCount > 0 && now - lastFreshAt > 5000) {
+            try { await api.cancelSoak(runId); } catch { /* already final */ }
+            return {
+              outcome: 'workload-hung',
+              detail: 'No fresh sample for ' + Math.max(0, now - lastFreshAt) + ' ms; the device stopped reporting.',
+              tempC: latest?.metrics?.currentTempC ?? null,
+              ...counts(),
+            };
+          }
+          lastFreshAt = now;
+          lastFreshCount = count;
+        } else if (lastFreshCount > 0 && now - lastFreshAt > 5000) {
+          try { await api.cancelSoak(runId); } catch { /* already final */ }
+          return {
+            outcome: 'workload-hung',
+            detail: 'No fresh sample for ' + Math.max(0, now - lastFreshAt) + ' ms; the device stopped reporting.',
+            tempC: latest?.metrics?.currentTempC ?? null,
+            ...counts(),
+          };
+        }
+      }
+      const temperature = typeof latest?.metrics?.currentTempC === 'number'
+        && Number.isFinite(latest.metrics.currentTempC) ? latest.metrics.currentTempC : null;
+      if (temperature !== null && temperature > plan.abortTemperatureC) {
+        await api.cancelSoak(runId);
+        return {
+          outcome: 'thermal-abort',
+          detail: 'GPU reached ' + temperature + ' °C (limit ' + plan.abortTemperatureC + ' °C).',
+          tempC: temperature,
+          ...counts(),
+        };
+      }
+      // Any state other than 'running' is terminal (completed | aborted).
+      if (latest && latest.state !== 'running') break;
+    }
+    if (!latest || latest.state === 'running') {
+      // The soak never reported a terminal state: cancel the orphaned run and
+      // refuse to treat the partial window as evidence. A timeout aborts the
+      // whole sweep (no stage step-back on absent proof).
+      try { await api.cancelSoak(runId); } catch { /* already finalised */ }
+      return {
+        outcome: 'timeout',
+        detail: 'The Stability run did not report a terminal state within the soak window.',
+        tempC: latest?.metrics?.currentTempC ?? null,
+        ...counts(),
+      };
+    }
+    // Classify the WINDOW, not the lifetime totals.
+    const delta = deltas();
+    const windowView: AutoOcSoakStatus = {
+      ...latest,
+      sampleCount: delta.samples,
+      artifactChecks: delta.checks,
+      artifactErrorCount: delta.artifacts,
+      tdrCount: delta.tdr,
+      whea: {
+        ...(latest?.whea ?? {}),
+        errorCount: delta.whea,
+        baselineErrorCount: 0,
+      },
+    };
+    const classified = classifyAutoOcSoak(windowView, plan.abortTemperatureC, stageSoakSeconds);
+    // The device-health lane is advisory here too: a clean window passes and
+    // names the lane instead of failing on an unreadable monitor.
+    const laneUnavailable = !!latest?.sysman
+      && (latest.sysman.available === false
+        || (typeof latest.sysman.error === 'string' && latest.sysman.error.length > 0));
+    // A terminal status can be visible while the native slot is still active.
+    // Join it before a later stage starts another run.
+    try { await api.cancelSoak(runId); } catch { /* already finalised */ }
+    return {
+      ...classified,
+      detail: classified.outcome === 'passed' && laneUnavailable
+        ? classified.detail + ' ' + SYS_LANE_ADVISORY
+        : classified.detail,
+      tempC: latest?.metrics?.currentTempC ?? null,
+      renderFault: renderFaultEvidence(latest),
+      ...counts(),
+    };
+  };
+
+  type CoreWindowOutcome = 'passed' | 'failed' | 'thermal' | 'health' | 'hung' | 'aborted' | 'cancelled' | 'driver-fault';
+
+  /** One terminal Stability window's verdict and in-window evidence deltas. */
+  interface SoakWindowResult {
+    outcome: AutoOcSoakOutcome;
+    detail: string;
+    tempC: number | null;
+    whea: number;
+    tdr: number;
+    artifact: number;
+    samples: number;
+    checks: number;
+    renderFault?: AutoOcRenderFault | null;
+  }
+
+  /**
+   * Probe cadence for the session that hosts the VRAM steps: one
+   * render-integrity check on EVERY workload submission (interval 1). A VRAM
+   * step is the window where corruption is most likely, and the readback is a
+   * 64-row band of a 3072-row target, so it stays a small fraction of the
+   * submission. Standalone windows (PL soak, 60 s validation) keep the native
+   * default of 8, which is cheaper over a long window.
+   *
+   * A FULL-target probe was considered and rejected: the target is 3072x3072
+   * RGBA (36 MiB), so every submission would add a 36 MiB GPU->CPU readback plus
+   * a 36 MiB compare while the workload itself is memory-bandwidth bound. That
+   * disturbs the load the VRAM window is supposed to measure. The rotating
+   * 64-row band is the honest compromise; its coverage is reported per row.
+   */
+  const AUTO_OC_VRAM_PROBE_INTERVAL = 1;
+
+  /**
+   * A row whose sample feed stopped reporting owns the hang. The next row must
+   * consume this instead of starting a fresh window on a setting that inherits
+   * an unresolved hang.
+   */
+  interface HangCarry {
+    index: number;
+    value: number;
+    /**
+     * The row closed on a stale tail, so a stall in the next window is the
+     * previous row's unresolved hang rather than the new setting's fault.
+     */
+    suspect: boolean;
+    samples: number;
+    checks: number;
+    tempC: number | null;
+    observedMhz: number | null;
+    /** Real window duration, so the row can report checks/second. */
+    elapsedMs?: number;
+  }
+
+  /** A window whose last sample predates its close by this much is suspect. */
+  const TAIL_SUSPECT_MS = 2000;
+
+  /** The advisory copy for an unreadable read-only device-health lane. */
+  const SYS_LANE_ADVISORY = 'Device-health lane unavailable (advisory); WHEA/TDR/artifact checks still gate this window.';
+
+  /** Render-integrity checks per second over the window's real duration. */
+  const checkRate = (
+    checks: number | null | undefined,
+    elapsedMs: number | null | undefined,
+  ): number | null => {
+    const count = Number(checks ?? 0);
+    const ms = Number(elapsedMs ?? 0);
+    if (!Number.isFinite(count) || !Number.isFinite(ms) || ms <= 0) return null;
+    return count / (ms / 1000);
+  };
+
+  /** " (14 samples, 14 checks, 60 °C)" — the evidence the blamed row measured. */
+  const hangFacts = (facts: HangCarry | null | undefined): string => {
+    if (!facts) return '';
+    const parts = [
+      facts.samples + (facts.samples === 1 ? ' sample' : ' samples'),
+      facts.checks + (facts.checks === 1 ? ' check' : ' checks'),
+    ];
+    if (typeof facts.tempC === 'number' && Number.isFinite(facts.tempC)) parts.push(facts.tempC + ' °C');
+    return ' (' + parts.join(', ') + ')';
+  };
+
+  /** "8 checks, 1.0/s" — the coverage a row actually measured. */
+  const windowCoverage = (checks: number, elapsedMs: number | null | undefined): string => {
+    const rate = checkRate(checks, elapsedMs);
+    return checks + (checks === 1 ? ' check' : ' checks') + ', '
+      + (rate === null ? '—' : rate.toFixed(1)) + '/s';
+  };
+
+  interface CoreWindowResult {
+    outcome: CoreWindowOutcome;
+    detail: string;
+    tempC: number | null;
+    memMhz: number | null;
+    samples: number;
+    artifacts: number;
+    whea: number;
+    tdr: number;
+    artifactErrors: number;
+    thresholds: number;
+    /** The WHEA monitor could not be read, so the window proves nothing. */
+    wheaUnavailable: boolean;
+    /** The Sysman device-health lane could not be read. ADVISORY only: it is
+     *  recorded on the row and never turns a window into "not verified". */
+    sysmanUnavailable?: boolean;
+    /** The VRAM workload's allocation state during the window. */
+    allocationComplete: boolean | null;
+    /** The host ended the continuous session while this window was running. */
+    sessionEnded?: boolean;
+    /** Wall time the window actually covered (an abort can end it early). */
+    elapsedMs?: number;
+    /** Absolute time of the last fresh sample this window observed. */
+    lastFreshAt?: number;
+    /** The session's lifetime sample count at that moment. */
+    lastFreshCount?: number;
+    /** How stale the feed was when the window closed. */
+    staleMsAtEnd?: number;
+    /** Row whose setting the feed stopped under, when the hang is inherited. */
+    inheritedFrom?: number;
+    /** WebView2 process-failure evidence that failed this window. */
+    renderFault?: AutoOcRenderFault | null;
+    /** The evidence timestamp predates this window, so it belongs to the row
+     *  that was active when the event landed (the previous row). */
+    faultBeforeWindow?: boolean;
+  }
+
+  const waitForRunning = async (runId: string, timeoutMs: number, label: string): Promise<CoreWindowResult | null> => {
+    const deadline = api.now() + timeoutMs;
+    while (api.now() < deadline) {
+      if (cancelled()) {
+        cancelledByUser = true;
+        return null;
+      }
+      const sample = await api.pollSoak(runId);
+      if (sample?.state === 'running') {
+        return {
+          outcome: 'passed', detail: '', tempC: null, memMhz: null,
+          samples: 0, artifacts: 0, whea: 0, tdr: 0, artifactErrors: 0, thresholds: 0, wheaUnavailable: false, allocationComplete: null,
+        };
+      }
+      if (sample) {
+        // The session already ended. If a WebView2 process fault is what
+        // ended it, the evidence belongs to the row that was active when it
+        // landed (the previous row), not to the setting just applied.
+        const renderFault = renderFaultEvidence(sample);
+        if (renderFault || sample.abortReason === 'driver-fault') {
+          return {
+            outcome: 'driver-fault',
+            detail: renderFault
+              ? 'WebView2 ' + renderFault.kind + ' was reported before the ' + label
+                + ' window could start (driver-fault); the previous row is failed and stepped back.'
+              : 'A Display driver fault ended the ' + label + ' session before its window could start.',
+            tempC: null, memMhz: null, samples: 0, artifacts: 0, whea: 0, tdr: 0, artifactErrors: 0, thresholds: 0, wheaUnavailable: false, allocationComplete: null,
+            renderFault, faultBeforeWindow: true,
+          };
+        }
+        return {
+          outcome: 'aborted', detail: label + ' session ended before the window could start.',
+          tempC: null, memMhz: null, samples: 0, artifacts: 0, whea: 0, tdr: 0, artifactErrors: 0, thresholds: 0, wheaUnavailable: false, allocationComplete: null,
+        };
+      }
+      await options.sleep(pollMs);
+    }
+    return {
+      outcome: 'aborted', detail: label + ' session did not report a running state.',
+      tempC: null, memMhz: null, samples: 0, artifacts: 0, whea: 0, tdr: 0, artifactErrors: 0, thresholds: 0, wheaUnavailable: false, allocationComplete: null,
+    };
+  };
+
+  /**
+   * Poll a bounded window on an already-running continuous session. The
+   * window is evidence by deltas; a still-running session is valid (unlike a
+   * terminal soak, which ends the run). Thermal/health events are reported to
+   * the caller so VRAM can step down instead of aborting the sweep.
+   */
+  const runWindow = async (
+    runId: string,
+    seconds: number,
+    label: string,
+    carried?: HangCarry,
+  ): Promise<CoreWindowResult> => {
+    const started = await waitForRunning(runId, 30_000, label);
+    if (!started) {
+      return {
+        outcome: cancelledByUser ? 'cancelled' : 'aborted',
+        detail: cancelledByUser ? 'Cancelled.' : label + ' session did not start.',
+        tempC: null, memMhz: null, samples: 0, artifacts: 0, whea: 0, tdr: 0, artifactErrors: 0, thresholds: 0, wheaUnavailable: false, allocationComplete: null,
+      };
+    }
+    let latest = await api.pollSoak(runId);
+    const base = latest;
+    const number = (value: number | null | undefined): number => {
+      const parsed = Number(value ?? 0);
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
+    const baseSamples = number(base?.sampleCount);
+    const baseArtifacts = number(base?.artifactChecks);
+    const baseWhea = number(base?.whea?.errorCount);
+    const baseTdr = number(base?.tdrCount);
+    const baseArtifactErrors = number(base?.artifactErrorCount);
+    const baseThresholds = number(base?.thresholdBreaches);
+    let maxTemp: number | null = null;
+    let maxMem: number | null = null;
+    const windowStart = api.now();
+    let terminal = false;
+    let terminalSample: typeof latest = null;
+    // Freshness is measured inside THIS window. The carry only decides who owns
+    // a stall: a window that never sees a fresh sample inherits the previous
+    // row's unresolved hang, but only when that row ended on a stale tail.
+    let lastFreshAt = windowStart;
+    let lastFreshCount = baseSamples;
+    let freshSeen = false;
+    let hangInherited = false;
+    let hangAt = 0;
+    const deadline = windowStart + seconds * 1000;
+    while (api.now() < deadline) {
+      if (cancelled()) {
+        cancelledByUser = true;
+        try { await api.cancelSoak(runId); } catch { /* already final */ }
+        return {
+          outcome: 'cancelled', detail: 'Cancelled by the user.',
+          tempC: maxTemp, memMhz: maxMem, samples: 0, artifacts: 0, whea: 0, tdr: 0, artifactErrors: 0, thresholds: 0, wheaUnavailable: false, allocationComplete: null,
+        };
+      }
+      await options.sleep(pollMs);
+      const sample = await api.pollSoak(runId);
+      if (sample) latest = sample;
+      if (latest && latest.state === 'running') {
+        const now = api.now();
+        const count = number(latest.sampleCount);
+        if (count > lastFreshCount) {
+          // A feed that recovers is not a hang; only a feed that keeps
+          // failing to advance past the 5 s threshold is.
+          freshSeen = true;
+          lastFreshAt = now;
+          lastFreshCount = count;
+        } else if (lastFreshCount > 0 && now - lastFreshAt > 5000) {
+          hangAt = now;
+          hangInherited = carried?.suspect === true && !freshSeen;
+          break;
+        }
+      }
+      if (latest && latest.state !== 'running') {
+        // The host ended the continuous session. Finish the window's delta
+        // accounting first: a normal failed step must remain a step failure,
+        // not become a fatal "session ended" before the revert/validation.
+        terminal = true;
+        terminalSample = latest;
+        break;
+      }
+      // A missing metric must stay missing: Number(null) is 0, which would
+      // read as a real 0 °C and defeat the thermal gate.
+      const temperature = typeof latest?.metrics?.currentTempC === 'number'
+        && Number.isFinite(latest.metrics.currentTempC) ? latest.metrics.currentTempC : null;
+      if (temperature !== null) maxTemp = maxTemp === null ? temperature : Math.max(maxTemp, temperature);
+      const memory = typeof latest?.metrics?.vramClockMhz === 'number'
+        && Number.isFinite(latest.metrics.vramClockMhz) ? latest.metrics.vramClockMhz : null;
+      if (memory !== null) maxMem = maxMem === null ? memory : Math.max(maxMem, memory);
+    }
+    const samples = Math.max(0, number(latest?.sampleCount) - baseSamples);
+    const artifacts = Math.max(0, number(latest?.artifactChecks) - baseArtifacts);
+    const whea = Math.max(0, number(latest?.whea?.errorCount) - baseWhea);
+    const tdr = Math.max(0, number(latest?.tdrCount) - baseTdr);
+    const artifactErrors = Math.max(0, number(latest?.artifactErrorCount) - baseArtifactErrors);
+    const thresholds = Math.max(0, number(latest?.thresholdBreaches) - baseThresholds);
+    const wheaUnavailable = latest?.whea?.available === false
+      || (typeof latest?.whea?.error === 'string' && latest.whea.error.length > 0);
+    const allocationComplete = typeof latest?.vramAllocationComplete === 'boolean'
+      ? latest.vramAllocationComplete
+      : null;
+    // The Sysman device-health lane is ADVISORY. On cards whose Level Zero
+    // `stype` constants are unverified the lane is permanently unavailable;
+    // gating every window on it made live Auto Tuning unrunnable. The lane is
+    // still read and recorded on the row, and a lane that IS available still
+    // aborts a step through the session's `sysman-reset-required` reason.
+    // WHEA keeps its hard gate below - that lane is hardware-proven.
+    const sysmanUnavailable = !!latest?.sysman
+      && (latest.sysman.available === false
+        || (typeof latest.sysman.error === 'string' && latest.sysman.error.length > 0));
+    const closedAt = api.now();
+    // A tail that stopped reporting must not close the row green: the deadline
+    // can arrive before the timeout does. The row still owns the hang.
+    const staleMsAtEnd = Math.max(0, closedAt - lastFreshAt);
+    if (!terminal && hangAt === 0 && lastFreshCount > 0 && staleMsAtEnd > 5000) {
+      hangAt = closedAt;
+      hangInherited = carried?.suspect === true && !freshSeen;
+    }
+    const elapsedMs = Math.max(0, closedAt - windowStart);
+    const result = (outcome: CoreWindowOutcome, detail: string, extra?: Partial<CoreWindowResult>): CoreWindowResult => ({
+      outcome,
+      detail: sysmanUnavailable && outcome === 'passed'
+        ? (detail.length > 0 ? detail + ' ' : '') + SYS_LANE_ADVISORY
+        : detail,
+      tempC: maxTemp, memMhz: maxMem,
+      samples, artifacts, whea, tdr, artifactErrors, thresholds, wheaUnavailable, allocationComplete,
+      sysmanUnavailable,
+      sessionEnded: terminal, lastFreshAt, lastFreshCount, staleMsAtEnd, elapsedMs,
+      ...extra,
+    });
+    if (hangAt > 0) {
+      const hung = result('hung', 'No fresh sample for ' + Math.max(0, hangAt - lastFreshAt)
+        + ' ms; the device stopped reporting. Timeout: 5000 ms.', { sessionEnded: true });
+      // The feed died before this window's setting was ever exercised.
+      if (hangInherited && carried) hung.inheritedFrom = carried.index;
+      return hung;
+    }
+    if (terminal && terminalSample) {
+      const endedOutcome = String(terminalSample.outcome ?? '');
+      if (endedOutcome === 'cancelled') {
+        // The end-of-window probe runs while the workload stops, so a cancelled
+        // terminal can still carry a fresh artifact/TDR. Evidence wins: a window
+        // must never pass on corruption just because the runner cancelled it.
+        if (tdr > 0 || artifactErrors > 0 || whea > 0) {
+          return result('health', (tdr + artifactErrors + whea) + ' new hardware event(s) in the ' + label + ' window.');
+        }
+        return result('cancelled', 'Cancelled.');
+      }
+      if (endedOutcome === 'failed' || endedOutcome === 'warning') {
+        return result('failed', label + ' reported ' + endedOutcome + ' before the window completed.');
+      }
+      if (String(terminalSample.state) === 'aborted') {
+        if (terminalSample.abortReason === 'sysman-reset-required') {
+          return result('health', 'Sysman required a device reset in the ' + label + ' window, so it is not verified.');
+        }
+        const renderFault = renderFaultEvidence(terminalSample);
+        if (renderFault || terminalSample.abortReason === 'driver-fault') {
+          // A WebView2 process failure is evidence that the workload counters
+          // cannot clear. If it landed before this window opened it belongs to
+          // the previous row; either way the window fails.
+          const beforeWindow = renderFault?.at != null && renderFault.at < windowStart;
+          return result('driver-fault',
+            renderFault
+              ? 'WebView2 ' + renderFault.kind + ' was reported during the ' + label
+                + ' window (driver-fault); the row is failed and stepped back.'
+              : 'A Display driver fault occurred in the ' + label + ' window.',
+            { renderFault, faultBeforeWindow: beforeWindow });
+        }
+        if (typeof maxTemp === 'number' && maxTemp > plan.abortTemperatureC) {
+          return result('thermal', 'GPU reached ' + maxTemp + ' °C (limit ' + plan.abortTemperatureC + ' °C).');
+        }
+        if (tdr > 0 || artifactErrors > 0 || whea > 0) {
+          return result('health', (tdr + artifactErrors + whea) + ' new hardware event(s) in the ' + label + ' window.');
+        }
+        // A workload/render-integrity stop is a failed STEP, not a dead host:
+        // the session ended because the setting failed, so the row is stepped
+        // back and the last-good tuple is validated. The abort reason is the
+        // evidence even when the counters snapshot before the increment.
+        const softEnd = String(terminalSample.abortReason ?? '');
+        if (softEnd === 'artifact-error') {
+          return result('health', 'The stability workload stopped on a render-integrity mismatch in the '
+            + label + ' window; the step is not verified.', { artifactErrors: Math.max(artifactErrors, 1) });
+        }
+        if (softEnd === 'whea') {
+          return result('health', 'A WHEA error ended the ' + label + ' window; the step is not verified.',
+            { whea: Math.max(whea, 1) });
+        }
+        if (softEnd === 'workload-hung') {
+          return result('hung', 'The stability workload stopped retiring work in the ' + label
+            + ' window; the step is not verified.');
+        }
+        if (softEnd === 'artifact-progress' || softEnd === 'workload-error') {
+          return result('failed', 'The stability workload stopped before the ' + label
+            + ' window completed; the step is not verified.');
+        }
+        return result('aborted', vramSessionEndedMessage(
+          label, elapsedMs, seconds * 1000,
+          terminalSample.abortReason ?? 'the host aborted the session',
+        ));
+      }
+      if (endedOutcome === 'passed' || endedOutcome === 'completed' || endedOutcome === '') {
+        if (elapsedMs < seconds * 1000 - Math.max(pollMs, 50)) {
+          return result('aborted', vramSessionEndedMessage(label, elapsedMs, seconds * 1000));
+        }
+      }
+    }
+    // A WHEA monitor that cannot be read is NOT a clean zero: the window has
+    // no hardware-error evidence at all.
+    if (wheaUnavailable) {
+      return result('health', 'The WHEA monitor was unavailable, so the ' + label + ' window is not verified.');
+    }
+    if (maxTemp === null) {
+      return result('failed', 'No temperature sample in the ' + label + ' window, so the thermal gate could not run.');
+    }
+    if (Number.isFinite(Number(maxTemp)) && (maxTemp as number) > plan.abortTemperatureC) {
+      return result('thermal', 'GPU reached ' + maxTemp + ' °C (limit ' + plan.abortTemperatureC + ' °C).');
+    }
+    if (tdr > 0 || artifactErrors > 0 || whea > 0) {
+      return result('health', (tdr + artifactErrors + whea) + ' new hardware event(s) in the ' + label + ' window.');
+    }
+    if (samples <= 0 || artifacts <= 0) {
+      return result('failed', 'No usable sample/artifact-check proof in the ' + label + ' window.');
+    }
+    if (thresholds > 0) {
+      return result('failed', thresholds + ' threshold breach(es) in the ' + label + ' window.');
+    }
+    return result('passed', 'No new error or temperature event in the ' + label
+      + ' window; no artifact was observed by the stress probe ('
+      + windowCoverage(artifacts, elapsedMs) + '). Visually observed corruption is outside this probe\'s coverage.');
+  };
+
+  const corePassing: number[] = [];
+  let coreSessionId: string | null = null;
+  let finalValidationFailed = false;
+  /**
+   * Set when the inherited-hang splice empties `corePassing`: the culprit was
+   * the first ramp step, so stock core is the only value left to validate.
+   * That validation still runs (it proves the device recovered), then the
+   * sweep stops: no VRAM stage and no later stage may build a profile from a
+   * sweep the device already hung in.
+   */
+  let firstStepHangMhz: number | null = null;
+  const vramStagePlan = plan.stages.find((stage) => stage.stage === 'vram') ?? null;
+  const vramSteps = vramStagePlan && vramStagePlan.skipReason === null ? vramStagePlan.steps : [];
+  const hasVramStage = vramSteps.length > 0;
+  const validationRowBudget = vramValidationAttempts(vramSteps.length);
+
+  const runCoreFinalValidation = async (retest = false): Promise<{
+    verdict: 'passed' | 'failed' | 'aborted' | 'cancelled';
+    runId: string | null;
+  }> => {
+    if (corePassing.length === 0) return { verdict: 'failed', runId: null };
+    // Highest passing step first, then up to two bounded step-downs.
+    const candidates = [...corePassing].reverse().slice(0, 1 + AUTO_OC_FINAL_VALIDATION_STEP_DOWNS);
+    for (const value of candidates) {
+      if (cancelled()) return { verdict: 'cancelled', runId: null };
+      const row = status.steps.length;
+      status.steps.push({
+        stage: 'core', value, state: 'pending', finalValidation: true,
+        label: retest ? 'Retest 60 s · core ' + formatStageValue('core', value) : undefined,
+        tableLabel: retest ? 'Retest 60 s · core ' + formatStageValue('core', value) : undefined,
+        chip: retest ? 'retest' : 'validation',
+        chipValue: retest ? 'core ' + formatStageValue('core', value) : undefined,
+      });
+      status.activeIndex = row;
+      setStep(row, { state: 'applying' });
+      status.message = 'Applying core offset ' + formatStageValue('core', value) + ' for final validation…';
+      emit();
+      try {
+        await api.journal({ phase: 'applying', stage: 'core', target: value, lastVerifiedMhz: status.lastVerifiedMhz });
+        await api.applyControl('core', value);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        status.failure = { stage: 'core', at: value, outcome: 'apply', detail };
+        setStep(row, { state: 'failed', outcome: 'failed', detail });
+        fatalError = true;
+        return { verdict: 'aborted', runId: null };
+      }
+      setStep(row, { state: 'soaking' });
+      status.message = 'Testing final validation ' + formatStageValue('core', value)
+        + ' for ' + AUTO_OC_FINAL_VALIDATION_SEC + ' s…';
+      emit();
+      await api.journal({ phase: 'soaking', stage: 'core', target: value, lastVerifiedMhz: status.lastVerifiedMhz });
+
+      if (hasVramStage) {
+        // The final validation and the VRAM stage share ONE continuous
+        // Stability session: reserve the VRAM steps + the one combined 60 s
+        // validation up front, then window the same run.
+        let sessionId: string | null = null;
+        try {
+          sessionId = await startSession(
+            Math.min(900, AUTO_OC_FINAL_VALIDATION_SEC + vramSessionSeconds(vramSteps.length)),
+            'The final validation',
+            // A tight probe cadence: this one session also hosts the VRAM steps.
+            AUTO_OC_VRAM_PROBE_INTERVAL,
+          );
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          status.failure = { stage: 'core', at: value, outcome: 'session-start', detail };
+          setStep(row, { state: 'failed', outcome: 'failed', detail });
+          fatalError = true;
+          // Not a safety abort: the validation never ran. Report it as a
+          // stopped sweep with the start detail, never as a passed/held result.
+          return { verdict: 'failed', runId: null };
+        }
+        const result = await runWindow(sessionId, AUTO_OC_FINAL_VALIDATION_SEC, 'final validation');
+        setStep(row, {
+          tempC: result.tempC, outcome: result.outcome === 'passed' ? 'passed'
+            : result.outcome === 'driver-fault' ? 'driver-fault' : 'failed',
+          detail: result.detail, wheaCount: result.whea, tdrCount: result.tdr,
+          artifactCount: result.artifactErrors,
+          renderFault: result.renderFault ?? undefined,
+          state: result.outcome === 'passed' ? 'passed' : 'failed',
+        });
+        if (result.outcome === 'passed') {
+          winners.core = value;
+          status.lastVerifiedMhz = value;
+          status.validated = true;
+          status.finalValidatedMhz = value;
+          return { verdict: 'passed', runId: sessionId };
+        }
+        try { await api.cancelSoak(sessionId); } catch { /* already final */ }
+        if (result.outcome === 'cancelled') return { verdict: 'cancelled', runId: null };
+        if (result.outcome === 'aborted') {
+          status.failure = { stage: 'core', at: value, outcome: 'aborted', detail: result.detail };
+          return { verdict: 'aborted', runId: null };
+        }
+        if (result.outcome === 'thermal' || result.outcome === 'health') {
+          status.abortReason = result.outcome + ': ' + result.detail;
+          status.failure = { stage: 'core', at: value, outcome: result.outcome, detail: result.detail };
+          return { verdict: 'aborted', runId: null };
+        }
+        status.failure = { stage: 'core', at: value, outcome: 'validation-failed', detail: result.detail };
+        // A non-abort final failure steps down to the next previous passing step.
+        continue;
+      }
+
+      let result: {
+        outcome: AutoOcSoakOutcome; detail: string; tempC: number | null;
+        whea: number; tdr: number; artifact: number;
+        renderFault?: AutoOcRenderFault | null;
+      };
+      try {
+        result = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The final validation');
+      } catch (error) {
+        // A busy/refused session start is not a failed step: it is an absent
+        // validation, and the sweep must restore rather than claim a result.
+        const detail = error instanceof Error ? error.message : String(error);
+        status.failure = { stage: 'core', at: value, outcome: 'session-start', detail };
+        setStep(row, { state: 'failed', outcome: 'failed', detail });
+        fatalError = true;
+        return { verdict: 'failed', runId: null };
+      }
+      setStep(row, {
+        tempC: result.tempC, outcome: result.outcome, detail: result.detail,
+        wheaCount: result.whea, tdrCount: result.tdr, artifactCount: result.artifact,
+        renderFault: result.renderFault ?? undefined,
+        state: result.outcome === 'passed' ? 'passed' : 'failed',
+      });
+      if (result.outcome === 'passed') {
+        winners.core = value;
+        status.lastVerifiedMhz = value;
+        status.validated = true;
+        status.finalValidatedMhz = value;
+        return { verdict: 'passed', runId: null };
+      }
+      if (result.outcome === 'cancelled') return { verdict: 'cancelled', runId: null };
+      if (isAutoOcAbortOutcome(result.outcome)) {
+        status.abortReason = result.outcome + ': ' + result.detail;
+        status.failure = { stage: 'core', at: value, outcome: result.outcome, detail: result.detail };
+        return { verdict: 'aborted', runId: null };
+      }
+      status.failure = { stage: 'core', at: value, outcome: 'validation-failed', detail: result.detail };
+      // A non-abort final failure steps down to the next previous passing step.
+    }
+    return { verdict: 'failed', runId: null };
+  };
+
+  const applyVram = async (value: number): Promise<number> => {
+    await api.journal({ phase: 'applying', stage: 'vram', target: value, lastVerifiedMhz: status.lastVerifiedMhz });
+    await api.applyControl('vram', value);
+    const live = await api.readVram?.().catch(() => null) ?? null;
+    return typeof live === 'number' && Number.isFinite(live) ? live : value;
+  };
+
+  /** Start the VRAM + combined-validation session from the planned windows. */
+  const startVramSession = async (): Promise<string | null> => {
+    const seconds = vramSessionSeconds(vramSteps.length, validationRowBudget);
+    try {
+      return await startSession(seconds, 'The stability session', AUTO_OC_VRAM_PROBE_INTERVAL);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      status.failure = { stage: 'vram', at: vramSteps[0] ?? 0, outcome: 'session-start', detail };
+      status.message = detail;
+      fatalError = true;
+      return null;
+    }
+  };
+
+  /**
+   * VRAM steps, then the LAST GOOD value re-applied and ONE 60 s validation of
+   * the whole tuple (PL + voltage + core + VRAM). No per-candidate 60 s
+   * confirmations, so the last-good step is always re-tested.
+   */
+  const runVramStage = async (runId: string): Promise<boolean> => {
+    if (!vramStagePlan) return true;
+    if (vramStagePlan.skipReason) {
+      status.vramStockMhz = vramStagePlan.current;
+      status.vramEffectiveMhz = vramStagePlan.current;
+      return true;
+    }
+    const stock = vramStagePlan.current;
+    status.vramStockMhz = stock;
+    status.vramEffectiveMhz = stock;
+    if (!hasVramStage) {
+      setStage('vram', {
+        state: 'skipped',
+        winner: stock,
+        detail: vramStagePlan.skipDetail ?? 'No validated core step to extend.',
+      });
+      return true;
+    }
+    let winner = stock;
+    let anyPassed = false;
+    let vramSessionEnded = false;
+    const vramStep = Number(vramStagePlan.stepSize ?? 0);
+    let previousMem = typeof stock === 'number' && Number.isFinite(stock) ? stock : null;
+    const vramCause = (window: CoreWindowResult): VramStepBackCause => {
+      if (window.outcome === 'hung') return 'workload-hung';
+      if (typeof window.tempC === 'number' && window.tempC > plan.abortTemperatureC) return 'thermal';
+      if (window.artifactErrors > 0) return 'artifact';
+      if (window.tdr > 0) return 'tdr';
+      if (window.whea > 0) return 'whea';
+      if (window.samples <= 0) return 'no-samples';
+      if (window.thresholds > 0 || window.artifacts <= 0) return 'health';
+      return 'failed';
+    };
+    const allocationFailure = (window: { allocationComplete: boolean | null }): string | null =>
+      window.allocationComplete === false
+        ? 'The VRAM workload did not reach its allocation target, so the clock is not verified.'
+        : null;
+
+    /** Put the chosen VRAM value back; the final validation runs on it. */
+    const applyVramValue = async (value: number): Promise<boolean> => {
+      try {
+        await api.journal({ phase: 'step-back', stage: 'vram', target: value, lastVerifiedMhz: status.lastVerifiedMhz });
+        await api.applyControl('vram', value);
+        const live = api.readVram ? await api.readVram().catch(() => null) : null;
+        if (typeof live === 'number' && Number.isFinite(live) && Math.abs(live - value) > 0.5) {
+          throw new Error('the VRAM read-back was ' + live + ' MHz, not ' + value + ' MHz');
+        }
+        return true;
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        status.failure = { stage: 'vram', at: value, outcome: 'step-back', detail };
+        fatalError = true;
+        return false;
+      }
+    };
+
+    const applyCoreValue = async (value: number): Promise<boolean> => {
+      try {
+        await api.journal({ phase: 'step-back', stage: 'core', target: value, lastVerifiedMhz: status.lastVerifiedMhz });
+        await api.applyControl('core', value);
+        return true;
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        status.failure = { stage: 'core', at: value, outcome: 'step-back', detail };
+        status.message = 'The core step-back to ' + value + ' MHz did not verify: ' + detail;
+        fatalError = true;
+        return false;
+      }
+    };
+
+    setStage('vram', { state: 'running', winner: stock, detail: null });
+    let vramStopped: string | null = null;
+    const passing: number[] = [];
+    /**
+     * Attribute a tail hang to the row that was applied when the feed died.
+     * The hung row leaves the good list, so the step-back target is the value
+     * below it, never the hung setting itself.
+     */
+    const hangRow = (
+      index: number,
+      value: number,
+      facts: {
+        samples?: number | null; checks?: number | null; tempC?: number | null;
+        observedMhz?: number | null; elapsedMs?: number | null;
+      },
+    ): string => {
+      const position = passing.indexOf(value);
+      if (position >= 0) passing.splice(position, 1);
+      const lastGood = passing.length > 0 ? passing[passing.length - 1] : (stock ?? 0);
+      const headline = vramStepBackHeadline('workload-hung', value, lastGood, Number(facts.samples ?? 0), Number(facts.checks ?? 0));
+      status.message = headline;
+      setStep(index, {
+        state: 'failed',
+        detail: vramRowDetail(headline, { ...facts, checksPerSecond: checkRate(facts.checks, facts.elapsedMs) }),
+        observedMemMhz: facts.observedMhz ?? null,
+      });
+      anyPassed = passing.length > 0;
+      winner = anyPassed ? passing[passing.length - 1] : (stock ?? 0);
+      return headline;
+    };
+    let carried: HangCarry | null = null;
+    // The row whose window closed before the current one: a process fault that
+    // landed between rows belongs to it, not to the setting just applied.
+    let previousRow = -1;
+    for (const value of vramSteps) {
+      if (cancelled()) { cancelledByUser = true; return false; }
+      const index = stepIndex('vram', value);
+      status.activeIndex = index;
+      setStep(index, { state: 'applying' });
+      status.message = 'Applying VRAM ' + value + ' MHz…';
+      emit();
+      let effective = value;
+      try {
+        effective = await applyVram(value);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        status.failure = { stage: 'vram', at: value, outcome: 'apply', detail };
+        setStep(index, { state: 'failed', detail });
+        fatalError = true;
+        return false;
+      }
+      if (previousMem !== null && vramStep > 0 && Math.abs(effective - previousMem) < vramStep / 2) {
+        const detail = 'VRAM ' + value + ' MHz did not move the memory clock (still '
+          + effective + ' MHz), so the step is not verified.';
+        status.failure = { stage: 'vram', at: value, outcome: 'no-move', detail };
+        setStep(index, { state: 'failed', detail, observedMemMhz: effective });
+        vramStopped = detail;
+        break;
+      }
+      setStep(index, { state: 'soaking', outcome: 'passed' });
+      status.message = 'Testing VRAM ' + effective + ' MHz for ' + AUTO_OC_VRAM_SOAK_SEC + ' s…';
+      emit();
+      await api.journal({ phase: 'soaking', stage: 'vram', target: effective, lastVerifiedMhz: status.lastVerifiedMhz });
+      await options.sleep(AUTO_OC_VRAM_SETTLE_SEC * 1000);
+      const window = await runWindow(runId, AUTO_OC_VRAM_SOAK_SEC, 'VRAM', carried ?? undefined);
+      if (window.sessionEnded === true) vramSessionEnded = true;
+      if (window.inheritedFrom !== undefined) {
+        const priorValue = carried ? carried.value : value;
+        vramStopped = hangRow(window.inheritedFrom, priorValue, {
+          samples: carried?.samples, checks: carried?.checks,
+          tempC: carried?.tempC, observedMhz: carried?.observedMhz,
+          elapsedMs: carried?.elapsedMs,
+        });
+        setStep(index, {
+          state: 'skipped',
+          detail: 'Not tested — the device stopped reporting under VRAM ' + priorValue + ' MHz.',
+        });
+        emit();
+        break;
+      }
+      setStep(index, {
+        tempC: window.tempC, observedMemMhz: window.memMhz,
+        deltaMemMhz: window.memMhz !== null && stock !== null ? Math.round(window.memMhz - stock) : null,
+        outcome: window.outcome === 'passed' ? 'passed' : 'failed',
+        detail: window.detail, wheaCount: window.whea, tdrCount: window.tdr,
+        artifactCount: window.artifactErrors,
+        state: window.outcome === 'passed' ? 'passed' : 'failed',
+      });
+      if (window.outcome === 'driver-fault') {
+        const blame = window.faultBeforeWindow && previousRow >= 0 ? previousRow : index;
+        const blamedValue = Number(status.steps[blame]?.value ?? value);
+        const position = passing.indexOf(blamedValue);
+        if (position >= 0) passing.splice(position, 1);
+        anyPassed = passing.length > 0;
+        winner = anyPassed ? passing[passing.length - 1] : (stock ?? 0);
+        if (blame !== index) {
+          setStep(blame, {
+            state: 'failed', outcome: 'driver-fault', detail: window.detail,
+            renderFault: window.renderFault ?? undefined,
+          });
+          setStep(index, {
+            state: 'skipped',
+            detail: 'Not tested — the WebView2 GPU/render process failed under VRAM '
+              + blamedValue + ' MHz.',
+          });
+        } else {
+          setStep(index, {
+            state: 'failed', outcome: 'driver-fault', detail: window.detail,
+            renderFault: window.renderFault ?? undefined,
+          });
+        }
+        status.failure = { stage: 'vram', at: blamedValue, outcome: 'driver-fault', detail: window.detail };
+        status.message = window.detail;
+        vramStopped = window.detail;
+        emit();
+        break;
+      }
+      if (window.outcome === 'cancelled') { cancelledByUser = true; return false; }
+      if (window.outcome === 'aborted') {
+        const detail = window.detail || 'The stability session could not start the VRAM window.';
+        status.abortReason = detail;
+        status.failure = { stage: 'vram', at: value, outcome: window.outcome, detail };
+        status.message = detail;
+        setStep(index, { state: 'failed', detail });
+        fatalError = true;
+        return false;
+      }
+      if (window.wheaUnavailable) {
+        const detail = 'The WHEA monitor was unavailable, so the VRAM window is not verified.';
+        status.abortReason = detail;
+        status.failure = { stage: 'vram', at: value, outcome: 'whea', detail };
+        status.message = detail;
+        setStep(index, { state: 'failed', detail });
+        fatalError = true;
+        return false;
+      }
+      const allocation = allocationFailure(window);
+      if (allocation) {
+        const lastGood = (anyPassed ? winner : stock) ?? 0;
+        const headline = vramStepBackHeadline('allocation', value, lastGood);
+        status.failure = { stage: 'vram', at: value, outcome: 'allocation', detail: allocation };
+        status.message = headline;
+        setStep(index, {
+          state: 'failed',
+          detail: vramRowDetail(headline, {
+            samples: window.samples, checks: window.artifacts,
+            tempC: window.tempC, observedMhz: window.memMhz,
+            checksPerSecond: checkRate(window.artifacts, window.elapsedMs),
+          }),
+          observedMemMhz: window.memMhz,
+        });
+        vramStopped = headline;
+        emit();
+        break;
+      }
+      previousRow = index;
+      if (window.outcome === 'passed') {
+        winner = effective;
+        anyPassed = true;
+        previousMem = effective;
+        passing.push(effective);
+        carried = {
+          index, value: effective,
+          suspect: Number(window.staleMsAtEnd ?? 0) > TAIL_SUSPECT_MS,
+          samples: window.samples, checks: window.artifacts,
+          tempC: window.tempC, observedMhz: window.memMhz,
+          elapsedMs: window.elapsedMs,
+        };
+        setStep(index, {
+        state: 'passed',
+        detail: 'VRAM ' + effective + ' MHz passed the 8 s window; no artifact was observed by the stress probe ('
+          + windowCoverage(window.artifacts, window.elapsedMs) + '). Visually observed corruption is outside this probe\'s coverage.'
+          + (window.sysmanUnavailable ? ' ' + SYS_LANE_ADVISORY : ''),
+      });
+        status.message = 'VRAM ' + effective + ' MHz passed.';
+        emit();
+        continue;
+      }
+      const cause = vramCause(window);
+      const lastGood = (anyPassed ? winner : stock) ?? 0;
+      const headline = vramStepBackHeadline(cause, value, lastGood, window.samples, window.artifacts);
+      // Name the lane when the window's evidence came from a monitor, so the
+      // row itself explains which lane was missing or faulted.
+      const laneEvidence = /Sysman|WHEA|Display driver/.test(window.detail) ? window.detail + ' ' : '';
+      status.message = headline;
+      setStep(index, {
+        state: 'failed',
+        detail: vramRowDetail(laneEvidence + headline, {
+          samples: window.samples, checks: window.artifacts,
+          tempC: window.tempC, observedMhz: window.memMhz,
+          checksPerSecond: checkRate(window.artifacts, window.elapsedMs),
+        }),
+        observedMemMhz: window.memMhz,
+      });
+      vramStopped = headline;
+      emit();
+      break;
+    }
+
+    // A user cancel unwinds; every other end reverts to the last good value.
+    if (cancelledByUser) return false;
+    const lastGood = typeof winner === 'number' && Number.isFinite(winner) ? winner : null;
+    if (lastGood === null) {
+      status.failure = { stage: 'vram', at: 0, outcome: 'unknown-value', detail: 'The live VRAM value is unknown, so no last-good value can be validated.' };
+      fatalError = true;
+      return false;
+    }
+    if (!await applyVramValue(lastGood)) return false;
+    status.vramEffectiveMhz = lastGood;
+    winners.vram = lastGood;
+    status.vramValidated = typeof stock === 'number' && lastGood > stock + 1e-9;
+    if (!anyPassed) status.message = vramNoStepHeadline(stock ?? 0);
+    setStage('vram', {
+      state: lastGood !== null && stock !== null && lastGood > stock + 1e-9 ? 'passed' : 'held',
+      winner: lastGood,
+      detail: vramStopped ?? (lastGood === stock ? 'Stock VRAM kept.' : 'VRAM ' + lastGood + ' MHz kept.'),
+    });
+
+    // Up to five 60 s validation rows: top, VRAM step-down, core step-down,
+    // both step-down, and the confirmation of whichever candidate passes.
+    // Each candidate and the confirmation is a full 60 s window.
+    const core = typeof winners.core === 'number' ? winners.core : 0;
+    const coreStagePlan = plan.stages.find((stage) => stage.stage === 'core') ?? null;
+    const coreStep = Math.max(1, Number(coreStagePlan?.stepSize ?? 25) || 25);
+    const coreFloor = typeof coreStagePlan?.steps?.[0] === 'number' ? coreStagePlan.steps[0] : 0;
+    const vramStepSize = Math.max(1, Number(vramStagePlan?.stepSize ?? 25) || 25);
+    const vramFloor = typeof stock === 'number' ? stock : 0;
+    const canStepVram = lastGood > vramFloor + 0.5;
+    const canStepCore = core - coreStep >= coreFloor - 0.5;
+    const candidates: Array<{ c: number; v: number; cause: 'top' | 'vram' | 'core' | 'both' }> = [
+      { c: core, v: lastGood, cause: 'top' },
+    ];
+    if (canStepVram) {
+      candidates.push({ c: core, v: lastGood - vramStepSize, cause: 'vram' });
+      if (canStepCore) {
+        candidates.push({ c: core - coreStep, v: lastGood, cause: 'core' });
+        candidates.push({ c: core - coreStep, v: lastGood - vramStepSize, cause: 'both' });
+      }
+    }
+    const candidateLimit = Math.max(1, Math.min(4, validationRowBudget - 1));
+    const list = candidates.slice(0, candidateLimit);
+    let rowsLeft = validationRowBudget;
+    let lastDetail = '';
+    let currentCore = core;
+    let currentVram = lastGood;
+    let validationRunId: string | null = null;
+    let freshValidation = false;
+
+    // The VRAM session belongs to the stage. Cancel it and give every
+    // validation row its own live 60 s + margin session; a terminal stage run
+    // must never be polled for the combined window.
+    try { await api.cancelSoak(runId); } catch { /* already final */ }
+
+    const ensureValidationSession = async (): Promise<string | null> => {
+      if (validationRunId) {
+        try { await api.cancelSoak(validationRunId); } catch { /* already final */ }
+      }
+      try {
+        validationRunId = await startSession(vramValidationSessionSeconds(), 'The stability session');
+        freshValidation = true;
+        return validationRunId;
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        status.failure = { stage: 'core', at: currentCore, outcome: 'session-start', detail };
+        status.keptMessage = detail;
+        status.message = detail;
+        fatalError = true;
+        return null;
+      }
+    };
+
+    const applyCandidate = async (candidateCore: number, candidateVram: number): Promise<boolean> => {
+      if (candidateCore !== currentCore) {
+        if (!await applyCoreValue(candidateCore)) return false;
+        currentCore = candidateCore;
+      }
+      if (candidateVram !== currentVram) {
+        if (!await applyVramValue(candidateVram)) return false;
+        currentVram = candidateVram;
+      }
+      return true;
+    };
+
+    const fmtCore = (value: number): string => (value > 0 ? '+' : '') + value + ' MHz';
+    const runValidationRow = async (
+      candidateCore: number, candidateVram: number, first: boolean,
+    ): Promise<CoreWindowResult | null> => {
+      const session = await ensureValidationSession();
+      if (!session) return null;
+      const tuple = 'core ' + fmtCore(candidateCore) + ' / VRAM ' + candidateVram + ' MHz';
+      const row = status.steps.length;
+      status.steps.push({
+        stage: 'core', value: candidateCore, state: 'pending', finalValidation: true,
+        label: tuple,
+        tableLabel: 'Validation 60 s · (' + tuple + ')',
+        chip: 'validation',
+        chipValue: tuple,
+      });
+      status.activeStage = 'core';
+      status.activeIndex = row;
+      setStep(row, { state: 'soaking' });
+      status.message = first
+        ? 'Testing the full tuning (' + tuple + ') for 60 s…'
+        : 'Retesting ' + candidateVram + ' MHz with the full tuning for 60 s.';
+      emit();
+      await api.journal({ phase: 'soaking', stage: 'core', target: candidateCore, lastVerifiedMhz: status.lastVerifiedMhz });
+      const result = await runWindow(session, AUTO_OC_FINAL_VALIDATION_SEC, 'final validation');
+      setStep(row, {
+        tempC: result.tempC, outcome: result.outcome === 'passed' ? 'passed'
+          : result.outcome === 'driver-fault' ? 'driver-fault' : 'failed',
+        detail: result.detail, wheaCount: result.whea, tdrCount: result.tdr,
+        artifactCount: result.artifactErrors,
+        renderFault: result.renderFault ?? undefined,
+        state: result.outcome === 'passed' ? 'passed' : 'failed',
+      });
+      return result;
+    };
+
+    try {
+      for (let index = 0; index < list.length; index += 1) {
+        if (rowsLeft <= 0) break;
+        if (index > 0 && rowsLeft < 2) break;
+        const candidate = list[index];
+        if (!await applyCandidate(candidate.c, candidate.v)) return false;
+        const result = await runValidationRow(candidate.c, candidate.v, index === 0);
+        if (!result) return false;
+        rowsLeft -= 1;
+        if (result.outcome === 'cancelled') { cancelledByUser = true; return false; }
+        if (result.outcome === 'driver-fault' && result.faultBeforeWindow) {
+          const failedRow = status.steps.length - 1;
+          const blamed = status.steps[failedRow - 1];
+          if (failedRow > 0) setStep(failedRow - 1, {
+            state: 'failed', outcome: 'driver-fault', detail: result.detail,
+            renderFault: result.renderFault ?? undefined,
+          });
+          setStep(failedRow, {
+            state: 'skipped',
+            detail: 'Not tested — the WebView2 GPU/render process failed under '
+              + (blamed?.label ?? 'the previous row') + '.',
+          });
+        }
+        if (result.outcome !== 'passed') {
+          lastDetail = result.detail;
+          const infrastructure = result.samples <= 0
+            || /No usable|session|could not start/i.test(result.detail);
+          if (infrastructure) {
+            status.keptMessage = 'The 60 s validation could not run — ' + result.detail
+              + ' Restoring the pre-sweep settings; no profile saved.';
+            status.message = status.keptMessage;
+            fatalError = true;
+            return false;
+          }
+          status.message = 'Validation failed at core ' + fmtCore(candidate.c)
+            + ' / VRAM ' + candidate.v + ' MHz — stepping back.';
+          emit();
+          continue;
+        }
+        if (index === 0) {
+          winners.core = candidate.c;
+          winners.vram = candidate.v;
+          status.vramEffectiveMhz = candidate.v;
+          status.validated = true;
+          status.finalValidatedMhz = candidate.c;
+          status.keptMessage = 'Kept: core ' + fmtCore(candidate.c) + ', VRAM ' + candidate.v
+            + ' MHz — validated 60 s.';
+          status.message = status.keptMessage;
+          setStage('vram', { state: candidate.v > vramFloor ? 'passed' : 'held', winner: candidate.v, detail: status.message });
+          emit();
+          return true;
+        }
+        // A step-down candidate that survived its single 60 s validation is
+        // the kept tuple. There is no second window on the same tuple.
+        winners.core = candidate.c;
+        winners.vram = candidate.v;
+        status.vramEffectiveMhz = candidate.v;
+        status.validated = true;
+        status.finalValidatedMhz = candidate.c;
+        const kept = 'core ' + fmtCore(candidate.c) + ', VRAM ' + candidate.v + ' MHz';
+        status.keptMessage = 'Kept: ' + kept + ' — validated 60 s.';
+        status.message = status.keptMessage;
+        setStage('vram', { state: candidate.v > vramFloor ? 'passed' : 'held', winner: candidate.v, detail: status.message });
+        emit();
+        return true;
+      }
+      status.failure = {
+        stage: 'core', at: currentCore, outcome: 'validation-failed',
+        detail: lastDetail || 'No tuning tuple held for 60 s.',
+      };
+      status.keptMessage = 'No tuning tuple held for 60 s — restoring the pre-sweep settings; no profile saved.';
+      status.message = status.keptMessage;
+      fatalError = true;
+      return false;
+    } finally {
+      if (freshValidation && validationRunId) {
+        try { await api.cancelSoak(validationRunId); } catch { /* already final */ }
+      }
+    }
+
+  };
+
+  // PL and voltage share ONE short window (product decision: <=5 s total,
+  // not 15 s each). They are applied back to back, then the single window
+  // covers both; a failure steps both back to their pre-sweep live values and
+  // the sweep continues to core.
+  const plPlan = plan.stages.find((entry) => entry.stage === 'pl') ?? null;
+  const voltPlan = plan.stages.find((entry) => entry.stage === 'voltage') ?? null;
+  const combinedHandled = new Set<AutoOcStageName>();
+  const runPlVoltageBlock = async (): Promise<boolean> => {
+    /** Stages that already spent their single zero-check retest. */
+    const retestedStages = new Set<AutoOcStageName>();
+    /**
+     * One retest of a window that completed with samples but ZERO artifact
+     * checks. That window measured nothing, so it is the one inconclusive
+     * outcome a single retest can resolve; the retest is its own visible row
+     * and the first row keeps its verdict. The retest verdict only counts when
+     * its own window advanced sampleCount (fresh evidence, not a stale
+     * snapshot), and any second zero-check falls through to the normal
+     * inconclusive -> abort path.
+     *
+     * A retest is a NEW bounded run of the same stage/value, not a window on
+     * the previous run: a PL/voltage window is a standalone terminal Stability
+     * run, so it has no samples left to window once it has completed. Do not
+     * "fix" this into a shared session.
+     */
+    const retestZeroCheckWindow = async (
+      stage: AutoOcStageName, value: number, soakSeconds: number,
+    ): Promise<SoakWindowResult> => {
+      const index = status.steps.length;
+      // The audit table falls back to STAGE_LABEL[stage] (plus "· final"), so
+      // without its own tableLabel the retest shares the caption of the row it
+      // retests: two identical "Power limit / 150 W" lines, one Failed and one
+      // Passed. The caption is the row's label verbatim.
+      const label = 'Retest ' + soakSeconds + ' s · ' + stageLabel(stage) + ' ' + formatStageValue(stage, value);
+      status.steps.push({
+        stage, value, state: 'pending',
+        label,
+        tableLabel: label,
+        chip: 'retest',
+        chipValue: stageLabel(stage) + ' ' + formatStageValue(stage, value),
+      });
+      status.activeIndex = index;
+      setStep(index, { state: 'soaking' });
+      status.message = 'Retesting ' + stageLabel(stage) + ' ' + formatStageValue(stage, value)
+        + ' for ' + soakSeconds + ' s — the first window produced no artifact check.';
+      emit();
+      // The pause only lets the previous run's native slot settle. The
+      // retest's freshness comes from the NEW run's own counters (checked
+      // below with samples/checks), never from this sleep.
+      await options.sleep(pollMs);
+      await api.journal({ phase: 'soaking', stage, target: value, lastVerifiedMhz: status.lastVerifiedMhz });
+      const retest = await soak(soakSeconds, 'The ' + stageLabel(stage) + ' retest window');
+      const passed = retest.outcome === 'passed' && retest.samples > 0 && retest.checks > 0;
+      const outcome: AutoOcSoakOutcome = passed ? 'passed'
+        : retest.outcome === 'passed' ? 'unavailable' : retest.outcome;
+      setStep(index, {
+        tempC: retest.tempC,
+        outcome,
+        detail: outcome === retest.outcome ? retest.detail
+          : retest.detail + ' The retest produced no fresh sample/artifact-check evidence.',
+        wheaCount: retest.whea, tdrCount: retest.tdr, artifactCount: retest.artifact,
+        renderFault: retest.renderFault ?? undefined,
+        state: passed ? 'passed' : 'failed',
+      });
+      return outcome === retest.outcome ? retest : { ...retest, outcome };
+    };
+
+    // PL and voltage each get their OWN short window. PL runs first to the
+    // driver-accepted maximum; voltage follows and can never share its soak.
+    for (const stage of ['pl', 'voltage'] as const) {
+      const stagePlan = stage === 'pl' ? plPlan : voltPlan;
+      if (!stagePlan || stagePlan.skipReason !== null || stagePlan.steps.length === 0) continue;
+      const value = stagePlan.steps[0];
+      const index = stepIndex(stage, value);
+      combinedHandled.add(stage);
+      status.activeStage = stage;
+      status.activeIndex = index;
+      setStage(stage, { state: 'running', winner: stagePlan.current ?? null, detail: null });
+      setStep(index, { state: 'applying' });
+      status.message = 'Applying ' + stageLabel(stage) + ' ' + formatStageValue(stage, value) + '…';
+      emit();
+      try {
+        await api.journal({ phase: 'applying', stage, target: value, lastVerifiedMhz: status.lastVerifiedMhz });
+        await api.applyControl(stage, value);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        status.failure = { stage, at: value, outcome: 'apply', detail };
+        setStep(index, { state: 'failed', outcome: 'failed', detail });
+        winners[stage] = stagePlan.current;
+        setStage(stage, { state: 'held', winner: stagePlan.current ?? null, detail: 'Apply failed; the live value was kept.' });
+        continue;
+      }
+      setStep(index, { state: 'soaking' });
+      const soakSeconds = Math.min(5, Math.max(1, Number(stagePlan.soakSeconds) || AUTO_OC_PL_VOLT_SOAK_SEC));
+      status.message = 'Testing ' + stageLabel(stage) + ' ' + formatStageValue(stage, value)
+        + ' for ' + soakSeconds + ' s…';
+      emit();
+      await api.journal({ phase: 'soaking', stage, target: value, lastVerifiedMhz: status.lastVerifiedMhz });
+      const first = await soak(soakSeconds, 'The ' + stageLabel(stage) + ' window');
+      setStep(index, {
+        tempC: first.tempC, outcome: first.outcome, detail: first.detail,
+        wheaCount: first.whea, tdrCount: first.tdr, artifactCount: first.artifact,
+        renderFault: first.renderFault ?? undefined,
+        state: first.outcome === 'passed' ? 'passed' : 'failed',
+      });
+      // Zero artifact checks is "not measured", not "failed": retry the same
+      // window once. thermal / tdr / whea / artifact / aborted / timeout /
+      // no-workload / cancelled are final and never retried. A driver-fault is
+      // never retried either, but it stays step-local for the sweep: the stage
+      // steps back and the sweep continues.
+      let result = first;
+      if (first.outcome === 'unavailable' && first.samples > 0 && first.checks <= 0
+        && !retestedStages.has(stage)) {
+        retestedStages.add(stage);
+        result = await retestZeroCheckWindow(stage, value, soakSeconds);
+      }
+      if (result.outcome === 'passed') {
+        winners[stage] = value;
+        setStage(stage, { state: 'passed', winner: value });
+        status.message = stageLabel(stage) + ' ' + formatStageValue(stage, value) + ' passed.';
+        emit();
+        continue;
+      }
+      if (result.outcome === 'cancelled') {
+        cancelledByUser = true;
+        setStage(stage, { state: 'held', winner: stagePlan.current ?? null });
+        return false;
+      }
+      if (isAutoOcAbortOutcome(result.outcome)) {
+        status.abortReason = result.outcome + ': ' + result.detail;
+        status.failure = { stage, at: value, outcome: result.outcome, detail: result.detail };
+        aborted = true;
+        setStage(stage, { state: 'failed', winner: stagePlan.current ?? null });
+        return false;
+      }
+      status.failure = { stage, at: value, outcome: result.outcome, detail: result.detail };
+      if (stagePlan.current !== null && Number.isFinite(stagePlan.current)) {
+        try {
+          await api.journal({ phase: 'step-back', stage, target: stagePlan.current, lastVerifiedMhz: status.lastVerifiedMhz });
+          await api.applyControl(stage, stagePlan.current);
+          winners[stage] = stagePlan.current;
+        } catch (error) {
+          fatalError = true;
+          status.failure = { stage, at: value, outcome: 'step-back', detail: error instanceof Error ? error.message : String(error) };
+          setStage(stage, { state: 'failed', winner: stagePlan.current });
+          return false;
+        }
+      }
+      setStage(stage, { state: 'held', winner: stagePlan.current ?? null, detail: result.detail });
+    }
+    return !fatalError;
+  };
+
+  /**
+   * The first ramp step was the culprit and the 60 s stock-core validation
+   * just passed. End the sweep honestly: the core axis is held at stock, the
+   * VRAM stage is skipped, and no later stage or profile may run. The stage is
+   * `held` (the axis was reverted to its pre-sweep value, like a PL/voltage
+   * step-back), not `passed` — a device hang must not read as a normal finish.
+   * The `workload-hung` row and the final `failed` phase/message carry the
+   * hang itself.
+   */
+  const stopAfterFirstStepHang = (hangAt: number): void => {
+    const blamed = stageLabel('core') + ' ' + formatStageValue('core', hangAt);
+    setStage('core', {
+      state: 'held',
+      winner: 0,
+      detail: 'Stock core was validated for ' + AUTO_OC_FINAL_VALIDATION_SEC
+        + ' s after the device stopped reporting under ' + blamed + '.',
+    });
+    setStage('vram', {
+      state: 'skipped',
+      winner: null,
+      detail: 'Not run — the device stopped reporting under ' + blamed
+        + ', so the sweep ended after the stock-core validation.',
+    });
+    endedEarly = true;
+  };
+
+  try {
+    const plVoltBlocked = !(await runPlVoltageBlock());
+    if (!plVoltBlocked) for (const stagePlan of plan.stages) {
+      const stage = stagePlan.stage;
+      if (stagePlan.skipReason) { setStage(stage, { state: 'skipped', detail: stagePlan.skipDetail }); continue; }
+      if (combinedHandled.has(stage)) continue;
+      // VRAM runs only after a passing core final validation, on the same
+      // continuous session as that validation.
+      if (stage === 'vram') continue;
+      status.activeStage = stage;
+      const seeded = winners[stage];
+      // Display-unit last-good value; null when the live value is unknown (the
+      // profile then omits the control instead of writing a guess).
+      let winner: number | null = typeof seeded === 'number' && Number.isFinite(seeded) ? seeded : null;
+      setStage(stage, { state: 'running', winner: stage === 'core' ? 0 : winner, detail: null });
+      let stageFailed = false;
+      if (stage === 'core') {
+        // ONE continuous session for the whole ramp: every step windows the
+        // same run, so no step can start a second Stability run while the
+        // previous terminal status is still occupying the native slot.
+        const seconds = Math.min(
+          900,
+          stagePlan.steps.length * (stagePlan.soakSeconds + 10) + 60,
+        );
+        try {
+          coreSessionId = await startSession(seconds, 'The core ramp');
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          status.failure = { stage, at: stagePlan.steps[0] ?? 0, outcome: 'session-start', detail };
+          setStage(stage, { state: 'failed', winner });
+          fatalError = true;
+          break;
+        }
+      }
+
+      let carried: HangCarry | null = null;
+      let previousRow = -1;
+      for (const value of stagePlan.steps) {
+        if (cancelled()) { cancelledByUser = true; break; }
+        const index = stepIndex(stage, value);
+        status.activeIndex = index;
+        setStep(index, { state: 'applying' });
+        status.message = 'Applying ' + stageLabel(stage) + ' ' + formatStageValue(stage, value) + '…';
+        emit();
+        try {
+          await api.journal({ phase: 'applying', stage, target: value, lastVerifiedMhz: status.lastVerifiedMhz });
+          await api.applyControl(stage, value);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          status.failure = { stage, at: value, outcome: 'apply', detail };
+          setStep(index, { state: 'failed', outcome: 'failed', detail });
+          stageFailed = true;
+          break;
+        }
+        setStep(index, { state: 'soaking' });
+        status.message = 'Testing ' + stageLabel(stage) + ' ' + formatStageValue(stage, value)
+          + ' for ' + stagePlan.soakSeconds + ' s…';
+        emit();
+        await api.journal({ phase: 'soaking', stage, target: value, lastVerifiedMhz: status.lastVerifiedMhz });
+        const windowResult: CoreWindowResult | null = stage === 'core' && coreSessionId
+          ? await runWindow(coreSessionId, stagePlan.soakSeconds, 'core ' + value, carried ?? undefined)
+          : null;
+        const result = windowResult ?? await soak(stagePlan.soakSeconds);
+        // The feed died under the value that was live when it stalled. THIS
+        // window never saw a fresh sample, so it cannot own the hang: the row
+        // that was applied when the device stopped reporting is the culprit,
+        // exactly like the VRAM stage's inherited hang.
+        if (stage === 'core' && windowResult && windowResult.inheritedFrom !== undefined) {
+          const blamedIndex = windowResult.inheritedFrom;
+          const blamedValue = Number(status.steps[blamedIndex]?.value ?? value);
+          const blamed = stageLabel(stage) + ' ' + formatStageValue(stage, blamedValue);
+          // A value the device stopped reporting under is not a proven-good
+          // value: it leaves the passing list (exactly like the VRAM stage's
+          // hangRow), so the step-back target is the value BELOW it.
+          const position = corePassing.indexOf(blamedValue);
+          if (position >= 0) corePassing.splice(position, 1);
+          if (corePassing.length === 0) {
+            // The culprit was the first step, so the target is stock core; it
+            // still gets the 60 s validation (the VRAM stage's stock fallback),
+            // but the sweep ends there instead of continuing into VRAM.
+            firstStepHangMhz = blamedValue;
+            corePassing.push(0);
+          }
+          winner = corePassing[corePassing.length - 1];
+          const detail = 'Device hang suspected at ' + blamed
+            + ' — the device stopped reporting under it' + hangFacts(carried) + '.';
+          status.failure = { stage, at: blamedValue, outcome: 'workload-hung', detail };
+          status.message = detail;
+          setStep(blamedIndex, { state: 'failed', outcome: 'workload-hung', detail });
+          setStep(index, {
+            state: 'skipped',
+            detail: 'Not tested — the device stopped reporting under ' + blamed + '.',
+          });
+          stageFailed = true;
+          emit();
+          break;
+        }
+        // Window results map onto the soak vocabulary so the abort rule
+        // (TDR/WHEA/artifact/thermal) applies to the ramp too.
+        const raw = String(result.outcome);
+        let outcome: AutoOcSoakOutcome;
+        if (stage !== 'core') {
+          outcome = raw as AutoOcSoakOutcome;
+        } else if (raw === 'hung') {
+          outcome = 'workload-hung';
+        } else if (raw === 'thermal') {
+          outcome = 'thermal-abort';
+        } else if (raw === 'health') {
+          const wheaUnavailable = 'wheaUnavailable' in result && result.wheaUnavailable === true;
+          outcome = wheaUnavailable
+            ? 'whea'
+            : Number(result.tdr ?? 0) > 0
+              ? 'tdr'
+              : Number(result.whea ?? 0) > 0 ? 'whea' : 'artifact';
+        } else {
+          outcome = raw as AutoOcSoakOutcome;
+        }
+        setStep(index, {
+          tempC: result.tempC, outcome,
+          detail: result.detail,
+          wheaCount: result.whea,
+          tdrCount: result.tdr,
+          artifactCount: 'artifactErrors' in result ? result.artifactErrors : result.artifact,
+          state: outcome === 'passed' ? 'passed' : 'failed',
+        });
+        if (outcome === 'driver-fault' && windowResult) {
+          // Step the axis back to the last verified value, then the normal
+          // 60 s validation (or the VRAM stage) proves the kept tuple.
+          const blame = windowResult.faultBeforeWindow && previousRow >= 0 ? previousRow : index;
+          const blamedValue = Number(status.steps[blame]?.value ?? value);
+          const position = corePassing.indexOf(blamedValue);
+          if (position >= 0) corePassing.splice(position, 1);
+          winner = corePassing.length > 0 ? corePassing[corePassing.length - 1] : null;
+          if (blame !== index) {
+            setStep(blame, {
+              state: 'failed', outcome: 'driver-fault', detail: result.detail,
+              renderFault: windowResult.renderFault ?? undefined,
+            });
+            setStep(index, {
+              state: 'skipped',
+              detail: 'Not tested — the WebView2 GPU/render process failed under '
+                + stageLabel(stage) + ' ' + formatStageValue(stage, blamedValue) + '.',
+            });
+          } else {
+            setStep(index, {
+              state: 'failed', outcome: 'driver-fault', detail: result.detail,
+              renderFault: windowResult.renderFault ?? undefined,
+            });
+          }
+          status.failure = { stage, at: blamedValue, outcome: 'driver-fault', detail: result.detail };
+          status.message = result.detail;
+          stageFailed = true;
+          emit();
+          break;
+        }
+        if (outcome === 'passed') {
+          winner = value;
+          winners[stage] = value;
+          if (windowResult) {
+            carried = {
+              index, value,
+              suspect: Number(windowResult.staleMsAtEnd ?? 0) > TAIL_SUSPECT_MS,
+              samples: windowResult.samples,
+              checks: windowResult.artifacts,
+              tempC: windowResult.tempC,
+              observedMhz: windowResult.memMhz,
+            };
+          }
+          if (stage === 'core') {
+            status.lastVerifiedMhz = value;
+            corePassing.push(value);
+          }
+          previousRow = index;
+          setStage(stage, { winner: stage === 'core' ? value : winner });
+          status.message = stageLabel(stage) + ' ' + formatStageValue(stage, value) + ' passed.';
+          emit();
+          continue;
+        }
+        if (outcome === 'cancelled') { cancelledByUser = true; break; }
+        status.failure = { stage, at: value, outcome, detail: result.detail };
+        if (isAutoOcAbortOutcome(outcome)) {
+          // A soft health stop ends THIS step, not the sweep: the last passing
+          // value goes to the 60 s validation. Hard ends (driver-fault, a
+          // refused session start, a failed restore) still abort and restore.
+          // TDR/device-removed stays fatal; artifact and WHEA are step-local.
+          const softStepEnd = windowResult?.sessionEnded === true
+            && (outcome === 'artifact' || outcome === 'whea' || outcome === 'workload-hung');
+          if (!softStepEnd) {
+            status.abortReason = result.outcome + ': ' + result.detail;
+            aborted = true;
+          }
+        }
+        stageFailed = true;
+        break;
+      }
+      if (coreSessionId) {
+        try { await api.cancelSoak(coreSessionId); } catch { /* already final */ }
+        coreSessionId = null;
+      }
+      if (cancelledByUser || aborted) {
+        // The stage row must leave "Running" before the sweep unwinds.
+        setStage(stage, { state: cancelledByUser ? 'held' : 'failed', winner });
+        break;
+      }
+
+      if (stage === 'core') {
+        if (corePassing.length === 0) {
+          setStage(stage, { state: 'failed', winner });
+          status.message = 'No core step passed; no final validation is possible.';
+          endedEarly = true;
+          break;
+        }
+        // A failed core step retests the reverted core value for 60 s before
+        // the VRAM stage continues. The final combined validation still runs
+        // after VRAM, so this is one retest per distinct core tuple.
+        if (stageFailed && hasVramStage) {
+          const retest = await runCoreFinalValidation(true);
+          if (retest.verdict === 'cancelled') {
+            cancelledByUser = true;
+            setStage(stage, { state: 'held', winner });
+            break;
+          }
+          if (retest.verdict === 'aborted') {
+            aborted = true;
+            setStage(stage, { state: 'failed', winner });
+            break;
+          }
+          if (retest.verdict === 'failed') {
+            finalValidationFailed = true;
+            setStage(stage, { state: 'failed', winner });
+            break;
+          }
+          // The retest reserved a shared retest/validation session and handed
+          // back its run id. Both hosts refuse a second active run, so it must
+          // be released HERE, before the VRAM stage starts a session of its own
+          // - otherwise the VRAM start fails with "already active" and the
+          // sweep dies for no visible reason. cancelSoak is idempotent on an
+          // already-final run, so the first-step-hang stop below is covered too.
+          if (retest.runId) {
+            try { await api.cancelSoak(retest.runId); } catch { /* already final */ }
+          }
+          if (firstStepHangMhz !== null) {
+            // The stock-core retest passed, so the device recovered under
+            // stock. End the sweep: the shared retest session was released
+            // above, and the VRAM stage must not run off a sweep that already hung.
+            stopAfterFirstStepHang(firstStepHangMhz);
+            break;
+          }
+        }
+        // With a VRAM stage, the run ends with ONE 60 s validation of the
+        // whole tuple after the VRAM steps; there is no separate core 60 s.
+        if (hasVramStage) {
+          const session = await startVramSession();
+          if (!session) break;
+          const vramOk = await runVramStage(session);
+          try { await api.cancelSoak(session); } catch { /* already final */ }
+          if (!vramOk) {
+            setStage(stage, { state: 'failed', winner });
+            break;
+          }
+          setStage(stage, { state: 'passed', winner: winners.core ?? winner });
+          continue;
+        }
+        const validation = await runCoreFinalValidation();
+        if (validation.verdict === 'cancelled') {
+          cancelledByUser = true;
+          setStage(stage, { state: 'held', winner });
+          break;
+        }
+        if (validation.verdict === 'aborted') {
+          aborted = true;
+          setStage(stage, { state: 'failed', winner });
+          break;
+        }
+        if (validation.verdict === 'failed') {
+          finalValidationFailed = true;
+          setStage(stage, { state: 'failed', winner });
+          break;
+        }
+        if (firstStepHangMhz !== null) {
+          // Stock core was validated on its own 60 s run; stop here.
+          stopAfterFirstStepHang(firstStepHangMhz);
+          break;
+        }
+        setStage(stage, { state: 'passed', winner: winners.core ?? winner });
+        continue;
+      }
+
+      if (stageFailed) {
+        // Step back to the last verified value of THIS stage, then continue to
+        // the next stage (PL, voltage) or end the sweep (core).
+        status.message = winner === null
+          ? 'No verified ' + stageLabel(stage) + ' value to step back to.'
+          : 'Stepping back ' + stageLabel(stage) + ' to ' + formatStageValue(stage, winner) + '…';
+        emit();
+        let stepBackDetail: string | null = null;
+        let stepBackFailed = false;
+        if (winner === null) {
+          stepBackDetail = 'The live ' + stageLabel(stage) + ' value is unknown; nothing was re-applied.';
+        } else {
+          try {
+            await api.journal({ phase: 'step-back', stage, target: winner, lastVerifiedMhz: status.lastVerifiedMhz });
+            await api.applyControl(stage, winner);
+          } catch (error) {
+            // Fail closed: the GPU may still hold the failed value, so the
+            // sweep cannot continue (or save a "verified" profile) from here.
+            stepBackFailed = true;
+            fatalError = true;
+            stepBackDetail = 'Step-back failed: ' + (error instanceof Error ? error.message : String(error));
+            status.failure = {
+              stage, at: status.failure?.at ?? winner, outcome: status.failure?.outcome ?? 'apply',
+              detail: status.failure?.detail ?? stepBackDetail,
+            };
+          }
+        }
+        const endsSweep = stepBackFailed;
+        if (endsSweep) endedEarly = true;
+        setStage(stage, {
+          state: endsSweep ? 'failed' : 'held',
+          winner,
+          detail: stepBackDetail ?? status.stages.find((result) => result.stage === stage)?.detail ?? null,
+        });
+        if (endsSweep) break;
+        continue;
+      }
+      setStage(stage, { state: 'passed', winner });
+    }
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    const failedStage = status.activeStage;
+    status.failure = {
+      stage: failedStage ?? 'core',
+      at: status.steps[status.activeIndex]?.value ?? 0,
+      outcome: 'error',
+      detail,
+    };
+    fatalError = true;
+    // The active row must leave "Running" before the sweep unwinds.
+    if (failedStage) setStage(failedStage, { state: 'failed' });
+    if (status.activeIndex >= 0) setStep(status.activeIndex, { state: 'failed', detail });
+    if (status.phase === 'running') status.phase = 'failed';
+  } finally {
+    const pendingVram = status.stages.find((stage) => stage.stage === 'vram' && stage.state === 'pending');
+    if (pendingVram) {
+      pendingVram.state = 'skipped';
+      pendingVram.detail = 'No validated core step was available for the VRAM stage.';
+    }
+    const improved = plan.stages.some((stagePlan) => {
+      const winner = winners[stagePlan.stage];
+      const seeded = stagePlan.stage === 'core' ? 0 : stagePlan.current;
+      return typeof winner === 'number' && Number.isFinite(winner)
+        && typeof seeded === 'number' && Number.isFinite(seeded)
+        && Math.abs(winner - seeded) > 1e-9;
+    });
+    const vramChanged = hasVramStage && typeof winners.vram === 'number'
+      && typeof vramStagePlan?.current === 'number'
+      && Math.abs(winners.vram - vramStagePlan.current) > 1e-9;
+    const tuned = improved || vramChanged;
+    const coreHasSteps = plan.stages.some((stagePlan) => stagePlan.stage === 'core'
+      && stagePlan.skipReason === null && stagePlan.steps.length > 0);
+    const success = !cancelledByUser && !aborted && !fatalError && !finalValidationFailed && !endedEarly
+      && tuned && (!coreHasSteps || status.validated);
+    let finalized = false;
+    let applied = false;
+
+    if (success) {
+      status.phase = 'completed';
+      status.message = 'Verifying the applied profile…';
+      emit();
+      let mode: 'stock' | 'advanced' | null = null;
+      try { mode = await api.setMode('advanced'); } catch { mode = null; }
+      const profile = buildAutoOcProfile(plan, winners);
+      status.profile = profile;
+      let save: { saved: boolean; activated: boolean; status: string; message?: string } = {
+        saved: false, activated: false, status: 'error',
+      };
+      try {
+        save = await api.saveProfile(profile);
+      } catch (error) {
+        save = {
+          saved: false, activated: false, status: 'error',
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+      status.profileSaved = save.saved;
+      status.profileActivated = save.activated;
+      status.activationStatus = save.status;
+      status.activationMessage = save.message ?? null;
+      // Best effort: the sweep never wrote a curve, so it must not send the
+      // reset-to-default. Activation re-writes the scalar controls, so the
+      // captured curve is re-applied last; the driver may still re-solve it
+      // for the applied core offset (one shared tuning surface).
+      let curveKept = true;
+      if (save.saved && save.activated && api.preserveCurve) {
+        try {
+          await api.preserveCurve();
+        } catch (error) {
+          curveKept = false;
+          const detail = error instanceof Error ? error.message : String(error);
+          status.activationMessage = (status.activationMessage ? status.activationMessage + ' ' : '')
+            + 'The pre-run VF curve was not restored: ' + detail;
+        }
+      }
+      if (mode === 'advanced' && save.saved && save.activated && curveKept) {
+        status.applied = true;
+        status.ocMode = 'advanced';
+        status.validated = true;
+        status.finalValidatedMhz = typeof winners.core === 'number' ? winners.core : null;
+        try {
+          await api.clearJournal();
+          status.journalCleared = true;
+        } catch {
+          status.journalCleared = false;
+        }
+        status.phase = 'completed';
+        status.message = tuningFinishedCore(
+          status.profile?.gpuFreqOffsetMhz ?? 0,
+          status.profile?.vramFreqOffsetGts ?? null,
+          status.profile?.gpuVoltOffsetV !== undefined
+            ? Math.round(status.profile.gpuVoltOffsetV * 1000)
+            : 30,
+        );
+        finalized = true;
+        applied = true;
+      } else {
+        status.message = curveKept
+          ? 'The Auto Tuning profile could not be activated; restoring the pre-sweep settings…'
+          : 'The pre-run VF curve could not be kept; restoring the pre-sweep settings…';
+        emit();
+      }
+    }
+
+    if (!applied) {
+      status.phase = 'restoring';
+      if (!finalized) status.message = 'Restoring the pre-sweep settings…';
+      emit();
+      try {
+        await api.journal({ phase: 'restoring', stage: null, target: null, lastVerifiedMhz: status.lastVerifiedMhz });
+      } catch { /* the restore below is the safety-critical step */ }
+      try {
+        await api.restoreBaseline(baseline);
+        status.restored = await api.verifyBaseline(baseline);
+      } catch (error) {
+        status.restored = false;
+        status.restoreError = error instanceof Error ? error.message : String(error);
+      }
+      if (status.restored) {
+        try {
+          await api.clearJournal();
+          status.journalCleared = true;
+        } catch {
+          status.journalCleared = false;
+        }
+      }
+      try {
+        status.ocMode = await api.restoreMode();
+        status.modeRestored = true;
+      } catch {
+        status.modeRestored = false;
+        status.ocMode = 'stock';
+      }
+      status.applied = false;
+      if (success) {
+        status.phase = 'failed';
+        status.message = 'The Auto Tuning profile was not activated; the pre-sweep settings were restored.'
+          + (status.activationMessage ? ' (' + status.activationMessage + ')' : '');
+        finalized = true;
+      }
+    }
+
+    status.activeIndex = -1;
+    status.activeStage = null;
+    status.endedAt = api.now();
+
+    if (!finalized) {
+      status.phase = !status.restored
+        ? 'failed'
+        : cancelledByUser
+          ? 'cancelled'
+          : (aborted || endedEarly || fatalError || finalValidationFailed) ? 'failed' : 'completed';
+      const restoreText = status.restored
+        ? 'the pre-sweep settings were restored.'
+        : 'the pre-sweep settings could NOT be verified as restored'
+          + (status.restoreError ? ' (' + status.restoreError + ')' : '') + '.';
+      status.message = status.keptMessage ?? (cancelledByUser
+        ? 'Cancelled; ' + restoreText
+        : aborted
+          ? 'Aborted (' + (status.abortReason ?? 'safety event') + '); ' + restoreText
+          : endedEarly && firstStepHangMhz !== null && status.validated
+            ? 'Stopped: the device stopped reporting at '
+              + stageLabel('core') + ' ' + formatStageValue('core', firstStepHangMhz)
+              + '. Stock core was validated for ' + AUTO_OC_FINAL_VALIDATION_SEC
+              + ' s and ' + restoreText
+            : endedEarly || fatalError || finalValidationFailed
+              ? 'Stopped (' + (status.failure
+                ? stageLabel(status.failure.stage) + ' ' + formatStageValue(status.failure.stage, status.failure.at)
+                  + ': ' + (status.failure.outcome === 'session-start'
+                    ? status.failure.detail
+                    : status.failure.outcome)
+                : 'the sweep could not finish') + '); ' + restoreText
+              : (status.restored ? 'Sweep complete' : 'Sweep finished but the restore failed')
+                + heldSuffix(status) + '; ' + restoreText);
+    }
+    emit();
+  }
+  return snapshot(status);
+}
+
+function stageLabel(stage: AutoOcStageName): string {
+  if (stage === 'pl') return 'power limit';
+  if (stage === 'voltage') return 'voltage offset';
+  if (stage === 'vram') return 'VRAM clock';
+  return 'core offset';
+}
+
+function formatStageValue(stage: AutoOcStageName, value: number): string {
+  if (stage === 'pl') return value + ' W';
+  if (stage === 'voltage') return (value > 0 ? '+' : '') + value.toFixed(3) + ' V';
+  if (stage === 'vram') return value + ' MHz';
+  return (value > 0 ? '+' : '') + value + ' MHz';
+}
+
+function heldSuffix(status: AutoOcStatus): string {
+  const held = status.stages.filter((stage) => stage.state === 'held');
+  if (held.length === 0) return '';
+  return ' (' + held.map((stage) => stageLabel(stage.stage) + ' held at '
+    + formatStageValue(stage.stage, stage.winner ?? 0)).join(', ') + ')';
+}
+
+

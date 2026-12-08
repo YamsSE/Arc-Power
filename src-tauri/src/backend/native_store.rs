@@ -9,6 +9,10 @@ pub struct NativeStore {
     root: PathBuf,
     profiles: ProfileStore,
     settings: SettingsStore,
+    // Profile row writers share this short lock with activation's in-lock
+    // validation + settings commit. Do not hold it across compatibility
+    // deletion's later settings cleanup.
+    profile_mutation: Mutex<()>,
     layouts: OverlayLayoutStore,
     layout_operation: Mutex<()>,
     stability: super::stability_store::StabilityStore,
@@ -17,6 +21,7 @@ pub struct NativeStore {
     credentials: super::credentials::CredentialStore,
     domains: super::domain_store::DomainStore,
     rtss_profile: super::rtss_profile::RtssProfileController,
+    auto_oc: super::auto_oc_journal::AutoOcJournalStore,
 }
 
 // JSON-only storage inputs retain missing settings fields. An explicitly
@@ -113,12 +118,14 @@ impl NativeStore {
             root: root.clone(),
             profiles: ProfileStore::new(files.clone()),
             settings: SettingsStore::new(files, mode_default),
+            profile_mutation: Mutex::new(()),
             layouts: OverlayLayoutStore::new(root.clone())?,
             layout_operation: Mutex::new(()),
             stability: super::stability_store::StabilityStore::new(root.clone(), &Value::Null)?,
             fan_resume: super::fan_resume_store::FanResumeStore::new(root.clone())?,
             window_state: super::window_state::WindowStateStore::new(root.clone())?,
             credentials: super::credentials::CredentialStore::new(root.clone())?,
+            auto_oc: super::auto_oc_journal::AutoOcJournalStore::new(root.clone())?,
             domains: super::domain_store::DomainStore::new(root)?,
             rtss_profile: super::rtss_profile::RtssProfileController::new(),
         })
@@ -132,8 +139,50 @@ impl NativeStore {
     /// The settings owner (Arc Sleep persistence and the selected GPU target).
     pub fn settings_store(&self) -> &SettingsStore { &self.settings }
 
+    /// Serialize profile-row mutations with activation's row revalidation and
+    /// active settings commit. Callers must not re-enter this method while the
+    /// closure is running.
+    pub(crate) fn with_profile_mutation<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _guard = self.profile_mutation.lock()
+            .map_err(|_| "Profile mutation mutex was poisoned".to_owned())?;
+        operation()
+    }
+
+    /// Update the current profile's physical GPU key and retain the exact prior
+    /// field for a conditional rollback if the companion active-map save fails.
+    pub fn canonicalize_profile_device_key(
+        &self,
+        profile_id:&str,
+        device_key:&str,
+    ) -> Result<Option<Value>,String> {
+        self.with_profile_mutation(|| {
+            self.profiles.update_existing_profile_device_key_and_get_previous(profile_id, device_key)
+        })
+    }
+
+    /// Compensate a failed tray activation without resurrecting a deleted
+    /// profile or overwriting a newer device-key edit.
+    pub fn restore_profile_device_key_if_current(
+        &self,
+        profile_id:&str,
+        expected_current:&str,
+        previous:Option<&Value>,
+    ) -> Result<bool,String> {
+        self.with_profile_mutation(|| {
+            self.profiles.restore_existing_profile_device_key_if_current(
+                profile_id, expected_current, previous,
+            )
+        })
+    }
+
     /// The single RTSS profile writer.
     pub fn rtss_profile(&self) -> &super::rtss_profile::RtssProfileController { &self.rtss_profile }
+
+    /// Durable Auto-OC sweep journal (written before every live apply).
+    pub fn auto_oc_journal(&self) -> &super::auto_oc_journal::AutoOcJournalStore { &self.auto_oc }
 
     /// Serialize a sidecar mutation with applying its selected layout, while
     /// holding the shared SettingsStore cache lock across both steps. Renderer
@@ -179,11 +228,33 @@ impl NativeStore {
         })
     }
 
+    /// The selected layout's v2 rows for the HUD push. Read-only and best
+    /// effort: a layout mutation in flight, a missing settings cache or a
+    /// malformed sidecar keeps the HUD on its flat stack instead of stalling
+    /// the settings push thread.
+    pub fn active_overlay_rows(&self) -> Option<Value> {
+        let _guard = self.layout_operation.try_lock().ok()?;
+        let settings = self.settings.try_load_settings_sync()?;
+        let defaults = super::services::overlay_defaults(&settings);
+        let data = self.layouts.load(&defaults).ok()?;
+        let layouts = data.get("layouts")?.as_array()?;
+        let layout = data.get("activeId").and_then(Value::as_str)
+            .and_then(|id| layouts.iter().find(|item| item.get("id").and_then(Value::as_str) == Some(id)))
+            .or_else(|| layouts.first())?;
+        match layout.get("rows") {
+            Some(rows @ Value::Array(_)) => Some(rows.clone()),
+            _ => None,
+        }
+    }
+
     pub fn invoke(&self, method: &str, encoded_args: &Value) -> Result<Value, String> {
         let expected = match method {
             "load-profiles" | "load-settings" | "stability-load" | "stability-list" | "stability-latest" | "fan-resume-list" | "window-state-load" | "obs-credential-load" | "overlay-layout-list-snapshot" => 0,
             "save-profiles" | "save-profile" | "delete-profile" | "save-settings" | "patch-settings" | "save-arc-sleep-state" | "apply-overlay-layout" | "fan-resume-get" | "fan-resume-set" | "fan-resume-remove" | "window-state-save" | "obs-credential-save" => 1,
+            "update-profile-existing" | "update-profile-device-key-existing" => 2,
             "save-settings-with-arc-sleep" => 2,
+            "save-settings-preserving-active-profiles" => 2,
+            "save-settings-with-arc-sleep-preserving-active-profiles" => 3,
             "update-release-select" => 3,
             "registry-apply-plan" => 2,
             "window-state-restore" => 1,
@@ -192,6 +263,7 @@ impl NativeStore {
             "overlay-layout-mutate-and-apply"=>2,
             "overlay-layout-save"|"overlay-layout-select"|"overlay-layout-delete"=>2,
             "overlay-layout-rename"=>3,
+            "update-profile-settings-if-unchanged"=>4,
             "stability-append"=>1,
             "rtss-profile-state"|"rtss-frame-limit-ownership"|"rtss-sharpening-compatibility"=>0,
             "rtss-profile-apply"|"rtss-frame-limit-get"|"rtss-frame-limit-apply"|"rtss-frame-limit-restore"|"rtss-frame-limit-restore-state"=>1,
@@ -206,7 +278,7 @@ impl NativeStore {
             }
         } else { None };
         let args = args.into_iter().enumerate().map(|(index, value)| {
-            if method == "save-settings-with-arc-sleep" && index == 1 { policy_argument(value) }
+            if matches!(method, "save-settings-with-arc-sleep" | "save-settings-with-arc-sleep-preserving-active-profiles") && index == 1 { policy_argument(value) }
             else if method == "overlay-layout-mutate-and-apply" && index == 1 {
                 if matches!(value, WireValue::Undefined) && layout_mutation.as_deref() == Some("save") {
                     Ok(json!({}))
@@ -225,14 +297,52 @@ impl NativeStore {
         let result = match method {
             "load-profiles" => Value::Array(self.profiles.load_profiles()?),
             "load-settings" => self.settings.load_settings()?,
-            "save-profiles" => {
+            // Native service handlers and NativeProfileStore compatibility
+            // requests converge here. Bulk import/rollback, upsert/rename, and
+            // both update forms must all serialize with activation too.
+            "save-profiles" => self.with_profile_mutation(|| {
                 self.profiles.save_profiles(args[0].as_array().ok_or("Profiles must be an array")?)?;
-                Value::Null
-            }
-            "save-profile" => { self.profiles.save_profile(&args[0])?; Value::Null }
-            "delete-profile" => self.profiles.delete_profile(args[0].as_str().ok_or("Profile id must be a string")?)?.into(),
+                Ok(Value::Null)
+            })?,
+            "save-profile" => self.with_profile_mutation(|| {
+                self.profiles.save_profile(&args[0])?;
+                Ok(Value::Null)
+            })?,
+            "update-profile-existing" => self.with_profile_mutation(|| {
+                let id = args[0].as_str().ok_or("Profile id must be a string")?;
+                self.profiles.update_existing_profile(id, &args[1])?;
+                Ok(Value::Null)
+            })?,
+            "update-profile-settings-if-unchanged" => self.with_profile_mutation(|| {
+                let id = args[0].as_str().ok_or("Profile id must be a string")?;
+                let device_key = args[1].as_str().ok_or("Profile GPU key must be a string")?;
+                let status = self.profiles.update_profile_settings_if_unchanged(
+                    id, device_key, &args[2], &args[3],
+                )?;
+                Ok(json!(status))
+            })?,
+            "update-profile-device-key-existing" => self.with_profile_mutation(|| {
+                let id = args[0].as_str().ok_or("Profile id must be a string")?;
+                let device_key = args[1].as_str().ok_or("Profile GPU key must be a string")?;
+                self.profiles.update_existing_profile_device_key(id, device_key)?;
+                Ok(Value::Null)
+            })?,
+            // Both the native `profiles-delete` service and compatibility
+            // `NativeProfileStore.deleteProfile` terminate at this writer.
+            "delete-profile" => self.with_profile_mutation(|| {
+                self.profiles.delete_profile(args[0].as_str().ok_or("Profile id must be a string")?)
+                    .map(Value::Bool)
+            })?,
             "save-settings" => {
                 self.settings.save_settings(&args[0])?;
+                json!({"cache":self.settings.load_settings_sync()?})
+            }
+            "save-settings-preserving-active-profiles" => {
+                self.settings.save_settings_preserving_active_profile_ids(&args[0], &args[1], None)?;
+                json!({"cache":self.settings.load_settings_sync()?})
+            }
+            "save-settings-with-arc-sleep-preserving-active-profiles" => {
+                self.settings.save_settings_preserving_active_profile_ids(&args[0], &args[2], Some(&args[1]))?;
                 json!({"cache":self.settings.load_settings_sync()?})
             }
             "patch-settings" => {
@@ -315,6 +425,104 @@ mod tests {
         assert_eq!(call(&store,"load-profiles",json!([])).unwrap()[0]["deviceKey"],"gpu-a");
         assert_eq!(call(&store,"delete-profile",json!(["p1"])).unwrap(),true);
         assert_eq!(call(&store,"delete-profile",json!(["p1"])).unwrap(),false);
+    }
+    #[test]
+    fn stale_compatibility_settings_save_preserves_concurrent_other_gpu_activation() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let mut initial = call(&store, "load-settings", json!([])).unwrap();
+        initial["activeProfileIds"] = json!({"gpu-a":"p-a"});
+        call(&store, "save-settings", json!([initial])).unwrap();
+
+        // The compatibility broker reads a whole snapshot, then another GPU's
+        // tray activation lands before the broker submits that stale snapshot.
+        let stale = call(&store, "load-settings", json!([])).unwrap();
+        let baseline_state = json!([stale["activeProfileIds"].clone(), stale["activeProfileId"].clone()]);
+        store.settings.activate_profile("p-b", "gpu-b").unwrap();
+        let mut stale_save = stale;
+        stale_save["theme"] = json!("light");
+        call(&store, "save-settings-preserving-active-profiles", json!([
+            stale_save, baseline_state
+        ])).unwrap();
+
+        let final_settings = call(&store, "load-settings", json!([])).unwrap();
+        assert_eq!(final_settings["theme"], "light");
+        assert_eq!(
+            final_settings["activeProfileIds"],
+            json!({"gpu-a":"p-a","gpu-b":"p-b"}),
+            "a stale whole settings snapshot must not erase the concurrent GPU activation"
+        );
+
+        let stale_arc_save = call(&store, "load-settings", json!([])).unwrap();
+        let arc_baseline = stale_arc_save["activeProfileIds"].clone();
+        store.settings.activate_profile("p-c", "gpu-c").unwrap();
+        let mut stale_arc_save = stale_arc_save;
+        stale_arc_save["arcSleep"]["idleEnabled"] = json!(true);
+        let policy = stale_arc_save["arcSleep"].clone();
+        call(&store, "save-settings-with-arc-sleep-preserving-active-profiles", json!([
+            stale_arc_save, policy, arc_baseline
+        ])).unwrap();
+        let final_settings = call(&store, "load-settings", json!([])).unwrap();
+        assert_eq!(final_settings["arcSleep"]["idleEnabled"], true);
+        assert_eq!(
+            final_settings["activeProfileIds"],
+            json!({"gpu-a":"p-a","gpu-b":"p-b","gpu-c":"p-c"})
+        );
+    }
+
+    #[test]
+    fn stale_compatibility_save_cannot_reactivate_legacy_profile_after_tray_activation() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        call(&store, "save-profile", json!([{"id":"legacy","deviceKey":"gpu-a","settings":{}}])).unwrap();
+        call(&store, "save-profile", json!([{"id":"new","deviceKey":"gpu-b","settings":{}}])).unwrap();
+
+        let mut initial = call(&store, "load-settings", json!([])).unwrap();
+        initial["activeProfileId"] = json!("legacy");
+        initial["activeProfileIds"] = json!({});
+        call(&store, "save-settings", json!([initial])).unwrap();
+
+        let stale = call(&store, "load-settings", json!([])).unwrap();
+        let baseline_state = json!([stale["activeProfileIds"].clone(), stale["activeProfileId"].clone()]);
+        store.settings.activate_profile("new", "gpu-b").unwrap();
+        let mut stale_save = stale;
+        stale_save["theme"] = json!("light");
+        call(&store, "save-settings-preserving-active-profiles", json!([
+            stale_save, baseline_state
+        ])).unwrap();
+
+        let final_settings = call(&store, "load-settings", json!([])).unwrap();
+        assert_eq!(final_settings["activeProfileId"], "new");
+        let profiles = call(&store, "load-profiles", json!([])).unwrap();
+        let entries = super::super::profile_store::active_profile_entries(
+            &final_settings,
+            profiles.as_array().unwrap(),
+        );
+        assert_eq!(entries.len(), 1, "the stale legacy scalar must not add a second GPU apply");
+        assert_eq!(entries[0]["profileId"], "new");
+    }
+    #[test]
+    fn native_profile_device_key_update_preserves_the_current_profile_row() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        call(&store, "save-profile", json!([{
+            "id":"p1","name":"Original","deviceKey":"gpu-old",
+            "settings":{"powerLimitW":180}
+        }])).unwrap();
+        let stale = call(&store, "load-profiles", json!([])).unwrap();
+        call(&store, "save-profile", json!([{
+            "id":"p1","name":"Renamed","deviceKey":"gpu-old",
+            "settings":{"powerLimitW":220}
+        }])).unwrap();
+
+        call(&store, "update-profile-device-key-existing", json!(["p1", "gpu-current"])).unwrap();
+        let current = call(&store, "load-profiles", json!([])).unwrap();
+        assert_eq!(current[0]["deviceKey"], "gpu-current");
+        assert_eq!(current[0]["name"], "Renamed");
+        assert_eq!(current[0]["settings"]["powerLimitW"], 220);
+        assert_ne!(stale[0], current[0]);
+        call(&store, "delete-profile", json!(["p1"])).unwrap();
+        assert!(call(&store, "update-profile-device-key-existing", json!(["p1", "gpu-current"])).is_err());
     }
     #[test]
     fn service_owns_overlay_layouts_and_stability_history() {

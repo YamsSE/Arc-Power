@@ -64,11 +64,33 @@ function isIntelD270(input: DashboardRetailAssetInput): boolean {
     && (numberOf(input.pciDeviceId) === 0x674c || /\b(?:d270|crescent island)\b/.test(name));
 }
 
+/** RDNA4 RX 9070 XT detection: the Navi 48 XT device id or the driver model string. */
+function isAmdRx9070Xt(input: DashboardRetailAssetInput): boolean {
+  if (numberOf(input.pciDeviceId) === 0x7550) return true;
+  const model = textOf(input.name).replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+  return /\brx\s*9070\s*xt\b/.test(model);
+}
+
 /** Resolve the D270 label when a driver reports only a generic Intel name. */
 export function dashboardGpuDisplayName(input: DashboardRetailAssetInput): string {
   const name = typeof input.name === 'string' ? input.name.trim() : '';
   if (isExplicitIntelV70(input)) return name || 'GPU';
   return isIntelD270(input) ? 'Intel GPU D270' : name || 'GPU';
+}
+
+/**
+ * ASRock reuses one dual-fan 2x100 mm shroud across the Arc B570 Challenger and
+ * the Arc B580 Challenger, so a single portrait represents both. The Steel
+ * Legend is a different (triple-fan) board and the normal IGCL adapter name
+ * (`Intel(R) Arc(TM) B580 Graphics 12GB`) names no SKU, so the B580 reuse
+ * requires POSITIVE Challenger evidence instead of assuming the shroud: the
+ * adapter name or the decoded subsystem model must say "Challenger" (the
+ * user's B580 is SUBSYS_60211849 -> aib.ts 0x6021 -> 'Challenger'). An ASRock
+ * B580 that cannot be identified stays on the neutral illustration; the Steel
+ * Legend is therefore never assumed (see assets/dashboard/gpu/SOURCES.md).
+ */
+function isAsrockChallenger(model: string, aibModel: unknown): boolean {
+  return /\bchallenger\b/i.test(`${model} ${textOf(aibModel)}`);
 }
 
 /** Pure dashboard-only retail portrait selection. It has no Apply or device-routing side effects. */
@@ -119,7 +141,19 @@ export function dashboardRetailAssetPath(input: DashboardRetailAssetInput): stri
       // presenting an unverified reference design as the detected hardware.
       return null;
     }
-    if (hasModel('b580', model)) return `${ASSET_ROOT}intel-arc-b580.png`;
+    if (hasModel('b580', model)) {
+      // The B580 Challenger uses the same ASRock shroud as the B570 Challenger,
+      // so it reuses that portrait - but only on positive evidence that the
+      // card IS a Challenger (the name or the decoded subsystem model). An
+      // unidentified ASRock B580 keeps the neutral illustration rather than
+      // assuming the shroud (see SOURCES.md).
+      if (aibVendor === 'asrock') {
+        return isAsrockChallenger(model, input.aibModel)
+          ? `${ASSET_ROOT}intel-arc-b570-asrock.png`
+          : null;
+      }
+      return `${ASSET_ROOT}intel-arc-b580.png`;
+    }
     if (/\barc\b/.test(model)) return `${ASSET_ROOT}intel-arc-a770.png`;
   }
 
@@ -131,6 +165,14 @@ export function dashboardRetailAssetPath(input: DashboardRetailAssetInput): stri
   }
 
   if (/\bvega\b/.test(model)) return `${ASSET_ROOT}amd-radeon-vega-reference.png`;
+  // RDNA4: only the XFX subsystem-vendor decode (SUBSYS_88111EAE -> 0x1EAE ->
+  // aibVendor 'xfx') has verified board art, the XFX MERCURY RX 9070 XT
+  // portrait (see assets/dashboard/gpu/SOURCES.md). Every other partner board
+  // keeps the neutral illustration instead of borrowing another vendor's image.
+  if (isAmdRx9070Xt(input)) {
+    if (aibVendor === 'xfx') return `${ASSET_ROOT}amd-radeon-rx-9070-xt-xfx.png`;
+    return null;
+  }
   // The former RX 7000/9000 image depicts a Sapphire partner board. Use the
   // neutral GPU illustration until a verified reference image is available.
   if (/\brx\s*?(?:7|9)\d{3}\b/.test(model)) return null;

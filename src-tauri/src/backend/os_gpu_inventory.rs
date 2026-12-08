@@ -11,6 +11,10 @@ pub struct OsAdapter {
     pub vendor_id: u16,
     pub device_id: u16,
     pub subsys: Option<String>,
+    /// The device-specific high half of `SUBSYS_<device><vendor>`.
+    pub subsys_id: Option<u16>,
+    /// The subsystem-vendor low half of `SUBSYS_<device><vendor>`.
+    pub subsys_vendor_id: Option<u16>,
     pub bdf: Option<(u32, u32, u32)>,
     pub vram_bytes: Option<u64>,
     pub gpu_vendor: &'static str,
@@ -39,11 +43,14 @@ pub fn enumerate() -> Vec<OsAdapter> {
         let bdf = registry_string(handle, &info, SPDRP_LOCATION_INFORMATION).and_then(|value| parse_location(&value));
         let vram_bytes = registry_memory(vendor_id, device_id, subsys.as_deref());
         let gpu_vendor = vendor_name(vendor_id);
-        let integrated = super::gpu_devices::is_integrated_style(&name);
+        // Vendor-aware so an AMD APU row reports integrated (the Intel-only
+        // name rule is kept inside the helper).
+        let integrated = super::gpu_devices::is_integrated_for_vendor(&name, vendor_id);
         let mobile = super::gpu_devices::is_mobile(&name);
+        let (subsys_id, subsys_vendor_id) = split_subsys(subsys.as_deref());
         result.push(OsAdapter {
-            name, pnp: normalize_pnp(&pnp), vendor_id, device_id, subsys, bdf, vram_bytes, gpu_vendor,
-            integrated, mobile,
+            name, pnp: normalize_pnp(&pnp), vendor_id, device_id, subsys, subsys_id, subsys_vendor_id,
+            bdf, vram_bytes, gpu_vendor, integrated, mobile,
         });
     }
     unsafe { SetupDiDestroyDeviceInfoList(handle); }
@@ -107,16 +114,19 @@ pub(crate) fn enumerate_for_alias_validation() -> Result<Vec<OsAdapter>, String>
                     && (*bus, *device, *function) != (0, 0, 0))
                 .ok_or_else(|| format!("SetupAPI returned an incomplete PCI location for {pnp}"))?;
             let gpu_vendor = vendor_name(vendor_id);
+            let (subsys_id, subsys_vendor_id) = split_subsys(subsys.as_deref());
             adapters.push(OsAdapter {
                 name: name.clone(),
                 pnp: normalize_pnp(&pnp),
                 vendor_id,
                 device_id,
                 subsys,
+                subsys_id,
+                subsys_vendor_id,
                 bdf: Some(bdf),
                 vram_bytes: None,
                 gpu_vendor,
-                integrated: super::gpu_devices::is_integrated_style(&name),
+                integrated: super::gpu_devices::is_integrated_for_vendor(&name, vendor_id),
                 mobile: super::gpu_devices::is_mobile(&name),
             });
         }
@@ -244,6 +254,25 @@ fn parse_hardware_id(value: &str) -> Option<(u16, u16, Option<String>)> {
     Some((vendor, device, subsys))
 }
 
+/// Split `SUBSYS_<device><vendor>` into `(subsys_id, subsys_vendor_id)`.
+/// The whole token is absent, malformed, or zeroed -> both ids are None.
+pub(crate) fn split_subsys(value: Option<&str>) -> (Option<u16>, Option<u16>) {
+    let Some(value) = value.map(str::trim) else { return (None, None); };
+    // Require ASCII hex before slicing so a malformed multi-byte string can
+    // never panic on a char boundary.
+    if value.len() != 8 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return (None, None);
+    }
+    let (Some(id), Some(vendor)) = (
+        u16::from_str_radix(&value[..4], 16).ok(),
+        u16::from_str_radix(&value[4..], 16).ok(),
+    ) else {
+        return (None, None);
+    };
+    if id == 0 || vendor == 0 { return (None, None); }
+    (Some(id), Some(vendor))
+}
+
 fn parse_location(value: &str) -> Option<(u32, u32, u32)> {
     static LOCATION: OnceLock<regex::Regex> = OnceLock::new();
     let regex = LOCATION.get_or_init(|| regex::Regex::new(r"(?i)bus\s*(\d+)\s*,?\s*device\s*(\d+)\s*,?\s*function\s*(\d+)").unwrap());
@@ -327,6 +356,18 @@ mod tests {
         assert_eq!(parse_location("PCI bus 1, device 0, function 0"), Some((1, 0, 0)));
         assert_eq!(parse_location("bus 3 device 2 function 1"), Some((3, 2, 1)));
         assert!(parse_hardware_id("not a pci id").is_none());
+    }
+    #[test]
+    fn subsystem_tokens_split_into_device_and_vendor_ids() {
+        assert_eq!(split_subsys(Some("60011849")), (Some(0x6001), Some(0x1849)));
+        assert_eq!(split_subsys(Some("0E3A1DA2")), (Some(0x0E3A), Some(0x1DA2)));
+        assert_eq!(split_subsys(Some("88111EAE")), (Some(0x8811), Some(0x1EAE)));
+        assert_eq!(split_subsys(Some("88111eae")), (Some(0x8811), Some(0x1EAE)));
+        assert_eq!(split_subsys(Some("00000000")), (None, None));
+        assert_eq!(split_subsys(None), (None, None));
+        assert_eq!(split_subsys(Some("1234")), (None, None));
+        assert_eq!(split_subsys(Some("zzzzzzzz")), (None, None));
+        assert_eq!(split_subsys(Some("éééé")), (None, None));
     }
     #[test]
     fn vendor_and_filter_helpers_match_the_sysinfo_rules() {

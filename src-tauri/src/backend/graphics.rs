@@ -157,7 +157,7 @@ pub(crate) trait GraphicsFeatureIo {
 }
 
 impl GraphicsFeatureIo for ReadOnlyIgcl {
-    fn rebar_enabled(&self, index: usize) -> Option<bool> { self.rebar_enabled(index) }
+    fn rebar_enabled(&self, index: usize) -> Option<bool> { self.rebar_flags(index).0 }
     fn features(&mut self, index: usize) -> Result<Vec<ctl_3d_feature_details_t>, IgclError> {
         self.supported_3d_features(index)
     }
@@ -1833,42 +1833,115 @@ fn open_sleep_session(store: &NativeStore, supplied_key: Option<&str>) -> Result
     Ok((session, target))
 }
 
-fn log_rebar_diagnostic(line: &str) {
+/// The support bundle tails exactly this file name
+/// (`diagnostics.rs::LOG_FILES`), so one file per adapter instance id was
+/// rejected: it would scatter the evidence and the snapshot would keep
+/// reading only the un-suffixed name. Every adapter's line is appended to one
+/// file instead, each process writes a single session header, and the live
+/// file rotates to `.1` once it passes the cap (total bounded at 2x the cap).
+const REBAR_DIAGNOSTIC_FILE: &str = "rebar-diagnostic.log";
+const REBAR_DIAGNOSTIC_MAX_BYTES: u64 = 256 * 1024;
+static REBAR_DIAGNOSTIC_HEADER: OnceLock<Mutex<bool>> = OnceLock::new();
+
+/// Append one adapter line. `std::fs::write` truncated per call, so a
+/// multi-GPU host kept only the last adapter's line - the hybrid iGPU+dGPU
+/// machines this diagnostic exists for lost the dGPU row.
+pub(crate) fn log_rebar_diagnostic(line: &str) {
     let Some(appdata) = std::env::var_os("APPDATA") else { return; };
-    let path = std::path::PathBuf::from(appdata).join("ArcPower").join("rebar-diagnostic.log");
-    let _ = std::fs::write(path, format!("{line}\n"));
+    let root = std::path::PathBuf::from(appdata).join("ArcPower");
+    let header = REBAR_DIAGNOSTIC_HEADER.get_or_init(|| Mutex::new(false));
+    let Ok(mut header) = header.lock() else { return; };
+    let _ = append_rebar_diagnostic(&root, line, &mut header);
 }
 
-/// Driver-owned Resizable-BAR verdict for the selected adapter.
+/// Append one line, writing the session header once per process and again
+/// after a rotation. Callers hold the process-wide mutex, so lines from
+/// concurrent sysinfo reads cannot interleave inside a write.
+fn append_rebar_diagnostic(
+    root: &std::path::Path,
+    line: &str,
+    header_written: &mut bool,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(root)?;
+    let path = root.join(REBAR_DIAGNOSTIC_FILE);
+    let length = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    if length >= REBAR_DIAGNOSTIC_MAX_BYTES {
+        // Keep the immediately previous session readable, but only one backup,
+        // so repeated long-running sessions cannot grow without bound.
+        let backup = root.join(format!("{REBAR_DIAGNOSTIC_FILE}.1"));
+        let _ = std::fs::remove_file(&backup);
+        std::fs::rename(&path, &backup)?;
+        *header_written = false;
+    }
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    if !*header_written {
+        let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs()).unwrap_or(0);
+        writeln!(file, "=== ReBAR diagnostic session unix={seconds} app={} ===",
+            env!("CARGO_PKG_VERSION"))?;
+        *header_written = true;
+    }
+    writeln!(file, "{line}")
+}
+
+/// The driver's raw `ctlPciGetProperties` answer plus a one-line description
+/// for `rebar-diagnostic.log`. `verdict` participates in the sync
+/// resolution only as corroboration; `detail` carries the raw
+/// supported/enabled bytes or the exact failure reason.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RebarDriverEvidence {
+    pub verdict: Option<bool>,
+    pub detail: String,
+}
+
+impl RebarDriverEvidence {
+    pub(crate) fn unavailable(reason: &str) -> Self {
+        Self { verdict: None, detail: format!("unavailable reason={reason}") }
+    }
+}
+
+/// Driver-owned Resizable-BAR reading for the selected adapter.
 ///
 /// This deliberately opens a plain IGCL session by physical identity rather
 /// than reusing the Arc Sleep frame-limit session: that session rejects
 /// synthetic targets and requires frame-limit capabilities, neither of which
-/// has anything to do with a PCI BAR. That gate was why some real B580s
-/// reported gray despite the driver exposing `resizableBarEnabled = true`.
-pub(crate) fn rebar_enabled(_store: &NativeStore, supplied_key: Option<&str>) -> Option<bool> {
-    let key = supplied_key.filter(|key| !key.trim().is_empty())?;
+/// has anything to do with a PCI BAR.
+pub(crate) fn rebar_driver_evidence(_store: &NativeStore, supplied_key: Option<&str>) -> RebarDriverEvidence {
+    let Some(key) = supplied_key.filter(|key| !key.trim().is_empty()) else {
+        return RebarDriverEvidence::unavailable("no-device-key");
+    };
     let rows = super::gpu_devices::list_devices_merged();
-    let row = rows.as_array()
-        .and_then(|rows| rows.iter().find(|row| row["deviceKey"].as_str() == Some(key)))?;
+    let Some(row) = rows.as_array()
+        .and_then(|rows| rows.iter().find(|row| row["deviceKey"].as_str() == Some(key))) else {
+        return RebarDriverEvidence::unavailable("no-matching-device-row");
+    };
     let identity = match super::gpu_apply_identity::identity_from_row(row) {
         Ok(identity) => identity,
         Err(error) => {
             log_rebar_diagnostic(&format!("identity for {key} is unusable: {error}"));
-            return None;
+            return RebarDriverEvidence::unavailable("identity-unusable");
         }
     };
-    let dll = super::gpu_devices::locate_dll()?;
+    let Some(dll) = super::gpu_devices::locate_dll() else {
+        return RebarDriverEvidence::unavailable("driver-dll-not-found");
+    };
     let (igcl, index, _device) = match super::gpu_capabilities::open_for_identity(&dll, &identity) {
         Ok(parts) => parts,
         Err(error) => {
             log_rebar_diagnostic(&format!("cannot open IGCL for {key}: {error}"));
-            return None;
+            return RebarDriverEvidence::unavailable("igcl-open-failed");
         }
     };
-    let verdict = igcl.rebar_enabled(index);
-    log_rebar_diagnostic(&format!("key={key} index={index} verdict={verdict:?}"));
-    verdict
+    let (verdict, detail) = igcl.rebar_flags(index);
+    log_rebar_diagnostic(&format!("key={key} index={index} verdict={verdict:?} {detail}"));
+    RebarDriverEvidence { verdict, detail }
+}
+
+/// Verdict-only driver seam for callers that do not need diagnostics.
+#[allow(dead_code)]
+pub(crate) fn rebar_enabled(store: &NativeStore, supplied_key: Option<&str>) -> Option<bool> {
+    rebar_driver_evidence(store, supplied_key).verdict
 }
 
 /// Exact selected-adapter frame-limit read for the Arc Sleep controller.
@@ -3057,5 +3130,61 @@ mod tests {
             &["main", "advanced-overlay"][..]
         );
         assert!(super::super::device_selection::target_roles("graphics:other").is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // ReBAR diagnostic log
+    // -----------------------------------------------------------------------
+
+    fn diagnostic_root(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("arcpower-rebar-log-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn the_rebar_diagnostic_keeps_every_adapter_under_one_session_header() {
+        let root = diagnostic_root("multi");
+        let mut header = false;
+        append_rebar_diagnostic(&root, "adapter=igpu verdict=unknown", &mut header).unwrap();
+        append_rebar_diagnostic(&root, "adapter=dgpu verdict=on", &mut header).unwrap();
+        let text = std::fs::read_to_string(root.join(REBAR_DIAGNOSTIC_FILE)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "one header plus one line per adapter: {text}");
+        assert!(lines[0].starts_with("=== ReBAR diagnostic session unix="));
+        assert!(lines[0].contains(env!("CARGO_PKG_VERSION")));
+        assert_eq!(&lines[1..], ["adapter=igpu verdict=unknown", "adapter=dgpu verdict=on"]);
+        // The header is written once per process, never per line.
+        assert_eq!(text.matches("=== ReBAR diagnostic session").count(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_rebar_diagnostic_rotates_at_the_cap_and_stays_bounded() {
+        let root = diagnostic_root("rotate");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(REBAR_DIAGNOSTIC_FILE),
+            vec![b'x'; REBAR_DIAGNOSTIC_MAX_BYTES as usize + 1],
+        ).unwrap();
+        // A process that already wrote its header must write a fresh one for
+        // the rotated file.
+        let mut header = true;
+        append_rebar_diagnostic(&root, "adapter=dgpu verdict=on", &mut header).unwrap();
+        let backup = std::fs::read(root.join(format!("{REBAR_DIAGNOSTIC_FILE}.1"))).unwrap();
+        assert_eq!(backup.len() as u64, REBAR_DIAGNOSTIC_MAX_BYTES + 1, "the previous file is kept once");
+        let live = std::fs::read_to_string(root.join(REBAR_DIAGNOSTIC_FILE)).unwrap();
+        assert!(live.starts_with("=== ReBAR diagnostic session unix="));
+        assert!(live.ends_with("adapter=dgpu verdict=on
+"));
+        assert!(live.len() as u64 <= 1024, "rotation restarts the live file small");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_rebar_diagnostic_cap_stays_far_above_the_support_bundle_tail() {
+        // diagnostics.rs tails the last 8 KiB, so the cap must not shrink
+        // below a readable session.
+        assert!(REBAR_DIAGNOSTIC_MAX_BYTES >= 64 * 1024);
     }
 }
