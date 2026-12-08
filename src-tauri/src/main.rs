@@ -4,6 +4,7 @@ mod protocol;
 mod transport;
 mod lifecycle;
 mod runtime;
+mod native_uninstall_policy_cli;
 mod overlay_monitors;
 mod registry_apply_helper;
 mod roles;
@@ -5986,14 +5987,45 @@ fn acquire_single_instance() -> Option<windows_sys::Win32::Foundation::HANDLE> {
 fn acquire_single_instance() -> Option<()> { None }
 
 fn main() {
-    install_panic_hook();
+    // The standard setup's uninstaller asks this binary for the profile-cleanup
+    // decision. Answer argv after the panic hook (so a failure in this mode still
+    // leaves panic.log) but before the boot-diagnostics write, the
+    // portable-update handoff and every Tauri/WebView2/GPU initialisation: this
+    // mode must never start the GUI.
+    //
+    // The early scan reads OsStrings: std::env::args() panics on a non-Unicode
+    // argument, and a GUI launch that hit that here would die before the hook
+    // was installed and leave no panic.log. Once the hook is in place the String
+    // handlers below can keep using args().
+    let cleanup_requested = std::env::args_os()
+        .skip(1)
+        .any(|argument| argument.to_string_lossy().starts_with(native_uninstall_policy_cli::SWITCH));
+    if cleanup_requested {
+        install_panic_hook();
+        let cleanup_args: Vec<String> = std::env::args_os()
+            .skip(1)
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        // The scan above matched, so this always answers. If those two
+        // predicates ever diverge, exit here instead of falling through: the
+        // code below treats the arguments as an ordinary launch and starts the
+        // GUI, the one outcome this mode must never produce. 2 is the same
+        // indeterminate code the query uses, which the setup refuses to read as
+        // DELETE.
+        if let Some(code) = native_uninstall_policy_cli::run_if_requested(&cleanup_args) {
+            std::process::exit(code);
+        }
+        std::process::exit(2);
+    } else {
+        install_panic_hook();
+    }
+    let launch_args: Vec<String> = std::env::args().skip(1).collect();
     // Boot attribution: the first line in host.log proves the diagnostics path
     // works and dates the process, which a release build has no stderr for.
     append_diagnostic("host.log", &format!(
         "{} pid={} event=boot",
         wall_clock_ms(), std::process::id(),
     ));
-    let launch_args: Vec<String> = std::env::args().skip(1).collect();
     match runtime::run_portable_update_if_requested(&launch_args) {
         Ok(Some(code)) => std::process::exit(code),
         Err(error) => {
