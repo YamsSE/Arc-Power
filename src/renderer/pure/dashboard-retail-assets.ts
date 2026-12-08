@@ -79,10 +79,11 @@ export function dashboardGpuDisplayName(input: DashboardRetailAssetInput): strin
 }
 
 /**
- * ASRock reuses one dual-fan 2x100 mm shroud across the Arc B570 Challenger and
- * the Arc B580 Challenger, so a single portrait represents both. The Steel
- * Legend is a different (triple-fan) board and the normal IGCL adapter name
- * (`Intel(R) Arc(TM) B580 Graphics 12GB`) names no SKU, so the B580 reuse
+ * ASRock ships one dual-fan 2x100 mm shroud across the Arc B570 Challenger and
+ * the Arc B580 Challenger, but each card now has its own vendor portrait, so
+ * the B580 never borrows the B570 file. The Steel Legend is a different
+ * (triple-fan) board and the normal IGCL adapter name
+ * (`Intel(R) Arc(TM) B580 Graphics 12GB`) names no SKU, so the B580 portrait
  * requires POSITIVE Challenger evidence instead of assuming the shroud: the
  * adapter name or the decoded subsystem model must say "Challenger" (the
  * user's B580 is SUBSYS_60211849 -> aib.ts 0x6021 -> 'Challenger'). An ASRock
@@ -142,14 +143,13 @@ export function dashboardRetailAssetPath(input: DashboardRetailAssetInput): stri
       return null;
     }
     if (hasModel('b580', model)) {
-      // The B580 Challenger uses the same ASRock shroud as the B570 Challenger,
-      // so it reuses that portrait - but only on positive evidence that the
-      // card IS a Challenger (the name or the decoded subsystem model). An
-      // unidentified ASRock B580 keeps the neutral illustration rather than
-      // assuming the shroud (see SOURCES.md).
+      // The B580 Challenger has its own vendor portrait; it is used only on
+      // positive evidence that the card IS a Challenger (the name or the
+      // decoded subsystem model). An unidentified ASRock B580 keeps the
+      // neutral illustration rather than assuming the shroud (see SOURCES.md).
       if (aibVendor === 'asrock') {
         return isAsrockChallenger(model, input.aibModel)
-          ? `${ASSET_ROOT}intel-arc-b570-asrock.png`
+          ? `${ASSET_ROOT}intel-arc-b580-asrock.png`
           : null;
       }
       return `${ASSET_ROOT}intel-arc-b580.png`;

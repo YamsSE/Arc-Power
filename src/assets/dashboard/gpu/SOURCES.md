@@ -42,34 +42,46 @@ ratio of each model instead of stretching a card to fit.
   graphics; it is intentionally not a discrete Arc retail card.
 
 Known Arc B570 AIB boards use real vendor product imagery, selected from the
-subsystem vendor in the dashboard-only mapper. The ASRock entry additionally
-covers an ASRock B580 that is positively identified as a Challenger, because
-ASRock ships the identical shroud on both cards:
+subsystem vendor in the dashboard-only mapper. ASRock ships the same dual-fan
+Challenger shroud on the B570 and the B580, but each card has its own portrait
+from ASRock's photo set, so the B580 never borrows the B570 file:
 
 - `intel-arc-b570-acer.png` — Acer Nitro Intel Arc B570 OC product identity:
   <https://www.acer.com/us-en/desktops-and-all-in-ones/components/nitro-intel-arc-b570-oc-10gb/pdp/DP.Z4CWW.P01>.
   Image gallery source:
   <https://www.overclockers.co.uk/dw/image/v2/BLRM_PRD/on/demandware.static/-/Sites-master-catalog-ocuk/default/dwbfaa4e5e/images/data/product/47/580174/f6412f5daa282749bcffd1fa8916a2a55040eba7.png?sw=672>.
-- `intel-arc-b570-asrock.png` — the portrait of the dual-fan, 2 × 100 mm
-  ASRock Intel Arc **Challenger** shroud. ASRock ships this shroud on both the
-  Arc **B570 Challenger** (10GB OC) and the Arc **B580 Challenger**, so one
-  portrait represents both — but the B580 reuse is gated on positive identity.
-  The dashboard uses this portrait for ASRock B570 cards (the unchanged
-  vendor-only route) and for an ASRock B580 only when the adapter name or the
-  decoded subsystem model says `Challenger` (regex `/\bchallenger\b/i`); the
-  user's board reports `SUBSYS_60211849`, which `src/renderer/pure/aib.ts`
-  decodes to the ASRock `Challenger` model. An ASRock B580 that cannot be
-  identified stays on the neutral illustration: the normal IGCL adapter name
-  does not identify the board SKU (`Intel(R) Arc(TM) B580 Graphics 12GB`) and
-  a bare ASRock subsystem vendor decodes no model, so the **Steel Legend**
-  (a triple-fan board) is never assumed, and neither is any other
-  unidentified ASRock shroud.
-  B570 product page (the source of this image):
+- `intel-arc-b570-asrock.png` — ASRock Intel Arc **B570 Challenger
+  10GB OC** (dual-fan, 2 × 100 mm shroud). The dashboard uses this portrait for
+  ASRock B570 cards only; the Arc B580 Challenger has its own portrait below,
+  so the B580 never borrows this file. The artwork is a cut-out of ASRock's
+  straight-on product photograph: the board itself is unchanged, but removing
+  the white studio backdrop left a thin light matte fringe along the top/right
+  contour, so it renders softer than the CG-style portraits. That is the reason
+  the B580 gets ASRock's cleaner three-quarter render instead of this reuse.
+  Product page:
   <https://www.asrock.com/Graphics-Card/Intel/Intel%20Arc%20B570%20Challenger%2010GB%20OC/index.us.asp>.
-  B580 Challenger product page (the same-shroud premise on the B580):
-  <https://www.asrock.com/Graphics-Card/Intel/Intel%20Arc%20B580%20Challenger%2012GB%20OC/index.us.asp>.
   Image source:
   <https://www.asrock.com/Graphics-Card/photo/Intel%20Arc%20B570%20Challenger%2010GB%20OC%28L2%29.png>.
+- `intel-arc-b580-asrock.png` — ASRock Intel Arc **B580 Challenger 12GB OC**
+  board on the same dual-fan shroud, three-quarter view, board only: no text
+  overlay, watermark, cables or box. ASRock's photo directory serves it as
+  8-bit palette + `tRNS`; it is converted here to 32-bit RGBA with the
+  palette's transparency preserved exactly, cropped to the alpha bounding box
+  with an even 4 px transparent margin, and not resized, recoloured or
+  sharpened (every output pixel is byte-identical to the source crop). The
+  dashboard uses it only when the adapter name or the decoded subsystem model
+  says `Challenger` (the user's board reports `SUBSYS_60211849`, which
+  `src/renderer/pure/aib.ts` decodes to ASRock `Challenger`); an ASRock B580
+  that cannot be identified - including the triple-fan Steel Legend and the
+  other ASRock board brands - keeps the neutral illustration. ASRock serves
+  this same card render on the B570 Challenger page too, which matches the
+  shared shroud; the two files stay separate so B570 owners see the B570 art.
+  Product page:
+  <https://www.asrock.com/Graphics-Card/Intel/Intel%20Arc%20B580%20Challenger%2012GB%20OC/index.us.asp>.
+  Image source:
+  <https://www.asrock.com/Graphics-Card/photo/Intel%20Arc%20B580%20Challenger%2012GB%20OC%28L4%29.png>.
+  Provenance: vendor product imagery, copyright ASRock, used here as
+  representative product art (not a redistribution licence).
 - `intel-arc-b570-sparkle.png` — SPARKLE Intel Arc B570 Guardian OC:
   <https://www.sparkle.com.tw/en/B570-GUARDIAN>.
   Image source:
