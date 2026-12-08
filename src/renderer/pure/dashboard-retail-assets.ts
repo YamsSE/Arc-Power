@@ -64,6 +64,13 @@ function isIntelD270(input: DashboardRetailAssetInput): boolean {
     && (numberOf(input.pciDeviceId) === 0x674c || /\b(?:d270|crescent island)\b/.test(name));
 }
 
+/** RDNA4 RX 9070 XT detection: the Navi 48 XT device id or the driver model string. */
+function isAmdRx9070Xt(input: DashboardRetailAssetInput): boolean {
+  if (numberOf(input.pciDeviceId) === 0x7550) return true;
+  const model = textOf(input.name).replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+  return /\brx\s*9070\s*xt\b/.test(model);
+}
+
 /** Resolve the D270 label when a driver reports only a generic Intel name. */
 export function dashboardGpuDisplayName(input: DashboardRetailAssetInput): string {
   const name = typeof input.name === 'string' ? input.name.trim() : '';
@@ -131,6 +138,14 @@ export function dashboardRetailAssetPath(input: DashboardRetailAssetInput): stri
   }
 
   if (/\bvega\b/.test(model)) return `${ASSET_ROOT}amd-radeon-vega-reference.png`;
+  // RDNA4: only the XFX subsystem-vendor decode (SUBSYS_88111EAE -> 0x1EAE ->
+  // aibVendor 'xfx') has verified board art, the XFX MERCURY RX 9070 XT
+  // portrait (see assets/dashboard/gpu/SOURCES.md). Every other partner board
+  // keeps the neutral illustration instead of borrowing another vendor's image.
+  if (isAmdRx9070Xt(input)) {
+    if (aibVendor === 'xfx') return `${ASSET_ROOT}amd-radeon-rx-9070-xt-xfx.png`;
+    return null;
+  }
   // The former RX 7000/9000 image depicts a Sapphire partner board. Use the
   // neutral GPU illustration until a verified reference image is available.
   if (/\brx\s*?(?:7|9)\d{3}\b/.test(model)) return null;

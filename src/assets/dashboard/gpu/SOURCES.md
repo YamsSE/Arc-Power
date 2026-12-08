@@ -73,6 +73,20 @@ the dashboard does not use the surrounding review page):
 - `amd-radeon-rx-7000-9000-reference.png` — Radeon RX 9070 XT partner-board
   product image, used as the current RDNA4 representative:
   <https://www.techpowerup.com/review/sapphire-radeon-rx-9070-xt-pulse/>.
+- `amd-radeon-rx-9070-xt-xfx.png` — XFX Radeon RX 9070 XT MERCURY (ARGB)
+  board: the black MERCURY shroud with its ARGB light strip, three-quarter
+  view. Converted to 32-bit RGBA and trimmed (the supplied PNG is 8-bit
+  palette + `tRNS`; its transparency is preserved exactly, with an even 4 px
+  transparent margin and no recolour, sharpening or added background). This is
+  the XFX MERCURY board for the RX 9070 XT, not a claim about the user's exact
+  SKU, and it is the only RDNA4 portrait the dashboard maps (subsystem vendor
+  0x1EAE / 0x1682 -> `xfx` in `aib.ts`); every other RDNA4 partner board keeps
+  the neutral illustration.
+  Product page: <https://www.xfxforce.com/gpu/amd-radeon-rx-9000-series>.
+  Image source:
+  <https://cdn.prod.website-files.com/5cfd6904982a74dce7f1d35c/67a689c1e34281e5578bfa04_RGB.png>.
+  Provenance: vendor product imagery, copyright XFX, used here as
+  representative product art (not a redistribution licence).
 - `amd-radeon-vega-reference.png` — Radeon RX Vega 64 reference:
   <https://www.techpowerup.com/review/amd-radeon-rx-vega-64/>.
 - `amd-radeon-igpu-chip.png` — AMD iGPU chip portrait supplied in the user's
