@@ -287,6 +287,10 @@ function buildNativeWrapper({ makensis, payload, output, runBuilder }) {
     'SetCompressor /SOLID lzma',
     '!include "FileFunc.nsh"',
     'RequestExecutionLevel admin',
+    // Same system-DPI awareness the setup declares (build/setup.nsi), so the
+    // portable wrapper's wizard-free Properties/dialog behaviour matches it
+    // instead of falling back to bitmap-stretched or virtualized scaling.
+    'ManifestDPIAware true',
     'SilentInstall silent',
     `OutFile ${nsisLiteral(output)}`,
     `VIProductVersion "${fileVersion}"`,
@@ -294,7 +298,8 @@ function buildNativeWrapper({ makensis, payload, output, runBuilder }) {
     `VIAddVersionKey "FileVersion" "${packageVersion}"`,
     `VIAddVersionKey "ProductVersion" "${packageVersion}"`,
     'VIAddVersionKey "FileDescription" "Arc Power Portable"',
-    'VIAddVersionKey "LegalCopyright" "R.ID"',
+    'VIAddVersionKey "CompanyName" "Arc Power ~ Yams"',
+    'VIAddVersionKey "LegalCopyright" "Arc Power ~ Yams"',
     'Var payloadRoot',
     'Var childExit',
     'Var cmdArgs',

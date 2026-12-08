@@ -67,6 +67,79 @@ export function renderKeepInclude(names) {
   return lines.join('\n');
 }
 
+/// SetShellVarContext changes what the shell folder variables point at: under
+/// `all`, $APPDATA is C:\ProgramData (NSIS documentation section 4.2.3) and
+/// $LOCALAPPDATA is not the user's profile either. A filesystem directive or a
+/// string operation that names either variable while `all` is active therefore
+/// acts on the wrong root: the per-user cache purge deletes nothing, and a
+/// comparison against the 1.4.0 per-user install spelling never matches. Both
+/// are defects this guard exists to prevent.
+///
+/// The scan is lexical and per executable block. NSIS runs a section or function
+/// top to bottom, but one block cannot see the context another block left
+/// behind, so each function, section and macro starts as `unknown`. A directive
+/// that mutates or enumerates a path is a violation unless the same block
+/// selected `current` first; that makes an implicit context (the shape of the
+/// original defect) fail instead of passing on a guess.
+///
+/// String work is included because a shell path can be compared without any
+/// filesystem directive: the legacy-cleanup block staged
+/// `Push "$LOCALAPPDATA\Programs\Arc Power"` and compared the normalized value
+/// with `StrCmp`. Under `all` that stages a different root, the per-user
+/// spelling never matches, and a stale HKCU registration survives. Lines that
+/// stage, copy, measure or compare a context-sensitive shell path therefore
+/// require `current` too. Reads through a register remain out of scope: the
+/// guard cannot follow a value from a variable it never saw, and macro/LogicLib
+/// expansions are not followed either - only the source text is scanned.
+const USER_PATH_DIRECTIVES = /^(?:RMDir|Delete|Rename|CopyFiles|CreateDirectory|SetOutPath|FindFirst|FindNext|FileOpen|File|System::Call)\b/i;
+const USER_STRING_DIRECTIVES = /^(?:StrCmp|StrCmpS|StrCpy|StrLen|StrStr|StrRep|StrCase|Push)\b/i;
+
+// Each of these starts a separate execution block whose context is not
+// inherited from the lines above it.
+const BLOCK_BOUNDARY = /^(?:Function|FunctionEnd|Section|SectionEnd|!macro|!macroend)\b/i;
+
+/// Strip a trailing NSIS comment without cutting through a quoted string.
+function stripNsisComment(line) {
+  let quoted = false;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index];
+    if (char === '"') {
+      // NSIS spells an embedded quote as $\" ; it does not close the string.
+      if (line[index - 1] !== '\\' || line[index - 2] !== '$') quoted = !quoted;
+    } else if (char === ';' && !quoted) {
+      return line.slice(0, index);
+    }
+  }
+  return line;
+}
+
+/// Return every $APPDATA/$LOCALAPPDATA filesystem or string directive that
+/// executes in a non-current-user context. An empty array is the only buildable
+/// state.
+export function findShellVarContextViolations(source) {
+  const violations = [];
+  let context = 'unknown';
+  source.split(/\r?\n/).forEach((raw, index) => {
+    const line = stripNsisComment(raw).trim();
+    if (!line) return;
+    if (BLOCK_BOUNDARY.test(line)) {
+      context = 'unknown';
+      return;
+    }
+    const directive = line.match(/^SetShellVarContext\s+(all|current)\b/i);
+    if (directive) {
+      context = directive[1].toLowerCase();
+      return;
+    }
+    if (!USER_PATH_DIRECTIVES.test(line) && !USER_STRING_DIRECTIVES.test(line)) return;
+    if (!/\$(?:APPDATA|LOCALAPPDATA)\b/i.test(line)) return;
+    if (context !== 'current') {
+      violations.push({ line: index + 1, context, text: line });
+    }
+  });
+  return violations;
+}
+
 /// Write the keep-list include and return the names it contains.
 export function writeKeepInclude() {
   const names = readProtectedProfileChildren();
@@ -152,6 +225,14 @@ export function compileSetup({
   const relativeOutput = path.relative(payload, output);
   if (relativeOutput && !relativeOutput.startsWith('..') && !path.isAbsolute(relativeOutput)) {
     throw new Error('The output installer must not be written inside the payload directory');
+  }
+
+  const contextViolations = findShellVarContextViolations(readFileSync(setupScript, 'utf8'));
+  if (contextViolations.length > 0) {
+    const detail = contextViolations
+      .map((violation) => `  ${path.relative(projectRoot, setupScript)}:${violation.line} (${violation.context}): ${violation.text}`)
+      .join('\n');
+    throw new Error(`Refusing to build: a user-profile directive runs outside the current-user context.\n${detail}`);
   }
 
   const names = writeKeepInclude();
