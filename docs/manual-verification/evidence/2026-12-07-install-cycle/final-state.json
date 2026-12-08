@@ -1,0 +1,25 @@
+﻿{
+    "capturedAt":  "2026-12-07T23:31:23.0932909+01:00",
+    "installDirExists":  false,
+    "hklmKey":  false,
+    "hkcuKey":  false,
+    "startMenuShortcut":  false,
+    "publicDesktopShortcut":  false,
+    "userDesktopShortcutPreExisting":  true,
+    "scheduledTasks":  [
+
+                       ],
+    "arcPowerProcesses":  [
+
+                          ],
+    "profileExists":  true,
+    "profileChildren":  [
+                            "TuningQuarantine",
+                            "recording.json",
+                            "runtime-version.json"
+                        ],
+    "cacheExists":  false,
+    "junctionTargetExists":  false,
+    "tempCleanupCmd":  false,
+    "nsuTempPreExisting":  true
+}

@@ -1,0 +1,14 @@
+23:29:50.006 spawned 10164 C:\Program Files\Arc Power\uninstall.exe
+23:29:50.342 PAGE ids: 1200:Static 1201:Static 1202:Static
+23:29:50.469 ENTER posted to 10161626
+23:29:50.827 PAGE ids: 1200:Static 1201:Button
+23:29:50.829 checkbox id=1201 state=0
+23:29:51.195 checkbox id=1201 after click state=1
+23:29:51.533 checkbox id=1201 state=1
+23:29:51.646 ENTER posted to 10227162
+23:29:52.025 PAGE ids: 1027:Button 1004:msctls_progress32 1006:Static 1016:SysListView32
+23:29:52.144 ENTER posted to 10292698
+23:29:54.383 PAGE ids: 1200:Static 1201:Static 1202:Static
+23:29:54.501 ENTER posted to 14878668
+23:30:07.065 wizard gone
+23:30:07.900 driver end

@@ -1,0 +1,35 @@
+﻿{
+    "pages":  [
+                  "1200:Static 1201:Static 1202:Static",
+                  "1200:Static 1201:Button",
+                  "1027:Button 1004:msctls_progress32 1006:Static 1016:SysListView32",
+                  "1200:Static 1201:Static 1202:Static"
+              ],
+    "messageBoxes":  [
+
+                     ],
+    "checkboxStates":  [
+                           {
+                               "id":  1201,
+                               "state":  0
+                           },
+                           {
+                               "id":  1201,
+                               "state":  1,
+                               "afterClick":  true
+                           },
+                           {
+                               "id":  1201,
+                               "state":  1
+                           }
+                       ],
+    "finished":  true,
+    "timedOut":  false,
+    "appGuiLaunches":  [
+
+                       ],
+    "sawOptionsPage":  true,
+    "arcPowerGuiAfter":  [
+
+                         ]
+}
