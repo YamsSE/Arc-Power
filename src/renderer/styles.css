@@ -1378,34 +1378,6 @@ input[type="number"] {
 .toast-action:hover { border-color: var(--accent); }
 .toast-action:disabled { color: var(--text-muted); cursor: default; border-color: var(--border); }
 
-/* ------------------------------------------------------- density & scale */
-
-/* Display preferences are applied as data attributes (CSP-safe): scale zooms
-   the whole interface. Compact targets Settings and profiles, not every page. */
-html[data-scale="0.9"] { zoom: 0.9; }
-html[data-scale="1.1"] { zoom: 1.1; }
-html[data-scale="1.25"] { zoom: 1.25; }
-
-html[data-density="compact"] .settings-root { gap: 8px; }
-html[data-density="compact"] .profile-browser { gap: 8px; }
-html[data-density="compact"] .profile-list { gap: 5px; }
-html[data-density="compact"] .profile-cards { gap: 6px; }
-html[data-density="compact"] .profile-row { gap: 6px; padding: 7px 10px; }
-html[data-density="compact"] .profile-grid .profile-row { min-height: 148px; gap: 6px; padding: 10px; }
-html[data-density="compact"] .profile-list-mode .profile-row { min-height: 92px; }
-html[data-density="compact"] .profile-list-card .profile-browser-toolbar { padding: 6px 8px; }
-html[data-density="compact"] .settings-preferences-grid,
-html[data-density="compact"] .settings-interface-grid,
-html[data-density="compact"] .settings-maintenance-grid { gap: 6px; }
-html[data-density="compact"] .settings-group { gap: 6px; }
-html[data-density="compact"] .settings-root .settings-group .settings-card { padding: 8px 10px; }
-html[data-density="compact"] .settings-root .settings-group .settings-card .settings-row { padding: 2px 5px; }
-
-.settings-density-row,
-.settings-scale-row { flex-wrap: wrap; gap: 6px; align-items: center; }
-.settings-density-option.active,
-.settings-scale-option.active { border-color: var(--accent); color: var(--accent); }
-
 /* Thermal semantics: one scale everywhere a temperature is shown. */
 .telemetry-metric-value[data-severity="warm"] { color: var(--warn); }
 .telemetry-metric-value[data-severity="hot"] { color: var(--error); }
@@ -5835,7 +5807,6 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .settings-group-heading p { margin: 3px 0 0; color: var(--text-dim); font-size: 11px; line-height: 1.35; }
 .settings-group-index { flex: 0 0 auto; color: var(--text-dim); font: 600 11px var(--mono); }
 .settings-preferences-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; align-items: stretch; }
-.settings-interface-grid { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(280px, .9fr); gap: 9px; align-items: stretch; }
 .settings-maintenance-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(240px, .75fr); gap: 9px; align-items: start; }
 .settings-hotkeys-group { margin-top: 4px; }
 .settings-hotkeys-card.recording-panel { width: 100%; }
@@ -5870,12 +5841,10 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 @media (max-width: 900px) {
   .settings-preferences-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .settings-root .settings-group .settings-memory-card { grid-column: auto; }
-  .settings-interface-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .settings-maintenance-grid { grid-template-columns: minmax(0, 1.5fr) minmax(190px, .8fr); }
 }
 @media (max-width: 640px) {
   .settings-preferences-grid,
-  .settings-interface-grid,
   .settings-maintenance-grid { grid-template-columns: minmax(0, 1fr); }
   .settings-root .settings-group .settings-memory-card { grid-column: auto; }
 }
@@ -5981,7 +5950,6 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 
 @media (max-width: 640px) {
   .settings-root .settings-preferences-grid,
-  .settings-root .settings-interface-grid,
   .settings-root .settings-maintenance-grid { grid-template-columns: minmax(0, 1fr); }
   .settings-root .settings-group .settings-memory-card { grid-column: 1; }
   .overlay-settings-workspace { grid-template-columns: minmax(0, 1fr); }

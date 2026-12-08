@@ -8,12 +8,11 @@
 
 # Arc Power Ver. 1.4.0
 
-Arc Power is an open source Windows application for Intel Arc GPU tuning, monitoring, and control. Version 1.4.0 adds one-click diagnostic copying from error messages, configurable interface density and scale, consistent temperature severity colors, and quick profile/recording/overlay actions in the native tray.
+Arc Power is an open source Windows application for Intel Arc GPU tuning, monitoring, and control. Version 1.4.0 adds one-click diagnostic copying from error messages, consistent temperature severity colors, and quick profile/recording/overlay actions in the native tray.
 
 ## Version 1.4.0 highlights
 
 - **Copy diagnostics from errors.** Error toasts include a one-click copy of app, Windows, GPU/driver, startup, and bounded log-tail details.
-- **Density and scale.** Choose comfortable or compact spacing and 90–125% interface scale; preferences stay on this PC.
 - **Consistent temperature cues.** CPU, GPU, and VRAM temperatures use shared advisory severity colors.
 - **Tray quick actions.** Activate any unique saved OC profile (the current profile is checked), toggle recording or Instant Replay, and show/hide the overlay.
 - **Also includes the 1.3.6 fixes:** resilient sensor startup, localized Windows startup/reset handling, RTSS startup registration, and Unicode-safe game scanning.
