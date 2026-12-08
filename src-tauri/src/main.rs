@@ -3514,7 +3514,13 @@ fn native_store_json(
     store: &arc_power_tauri::backend::native_store::NativeStore,
     method: &str,
 ) -> Result<Value, String> {
-    store.invoke(method, &json!({"t":"array","v":[]}))
+    use arc_power_tauri::backend::wire;
+    // `NativeStore::invoke` answers with a wire-tagged document. Decoding it
+    // here keeps callers on plain JSON: the boot intent and the profile array
+    // were invisible on the tagged envelope (`settings.get("ocOnBoot")` was
+    // always `None`), which made every native boot apply report `Disabled`.
+    let encoded = store.invoke(method, &wire::encode_json(&json!([]))?)?;
+    wire::decode(&encoded)?.into_json()
 }
 
 /// Build the active-profile patch only for a complete native apply. A
@@ -4170,6 +4176,70 @@ fn native_recording_toast(app: &tauri::AppHandle, broker: &Arc<Broker>, notifica
     });
 }
 
+/// The persisted start-at-boot intent of a decoded settings document. Absent
+/// or non-boolean values are "not enabled"; the boot path never applies on a
+/// missing key.
+fn boot_intent_enabled(settings: &Value) -> bool {
+    settings.get("ocOnBoot").and_then(Value::as_bool) == Some(true)
+}
+
+/// The documents the native apply coordinator reads before it plans anything.
+enum BootApplyDocuments {
+    Ready { settings: Value, profiles: Vec<Value> },
+    /// Boot intent forbids the apply; the `Disabled` report is published.
+    Disabled,
+    /// A document could not be read; the failure report is published.
+    Failed,
+}
+
+/// Read the settings and profiles the coordinator applies from, and honour the
+/// persisted `ocOnBoot` intent on the boot path. Both reads decode through
+/// `native_store_json`; reading the wire envelope instead made the intent
+/// invisible and every native boot apply report `Disabled`.
+fn boot_apply_documents(
+    store: &arc_power_tauri::backend::native_store::NativeStore,
+    label: &str,
+    require_oc_on_boot: bool,
+) -> BootApplyDocuments {
+    use arc_power_tauri::backend::host_apply::{BootApplyReport, BootApplyStatus};
+    let settings = match native_store_json(store, "load-settings") {
+        Ok(settings) => settings,
+        Err(error) => {
+            eprintln!("[{label}] settings unavailable: {error}");
+            if require_oc_on_boot {
+                set_boot_apply_failure(BootApplyStatus::StoreFailure, error);
+            }
+            return BootApplyDocuments::Failed;
+        }
+    };
+    // The boot path only applies when the user configured start-at-boot. With
+    // no intent there is nothing to write and the broker applies nothing either.
+    if require_oc_on_boot && !boot_intent_enabled(&settings) {
+        boot_diagnostic_phase("intent-disabled");
+        set_boot_apply_report(BootApplyReport::new(
+            BootApplyStatus::Disabled,
+            true,
+            "Overclocking on boot is disabled",
+        ));
+        return BootApplyDocuments::Disabled;
+    }
+    if require_oc_on_boot { boot_diagnostic_phase("intent-enabled"); }
+    let profiles = match native_store_json(store, "load-profiles")
+        .and_then(|value| value.as_array().cloned()
+            .ok_or_else(|| "Profiles document is not an array".to_owned()))
+    {
+        Ok(profiles) => profiles,
+        Err(error) => {
+            eprintln!("[{label}] {error}");
+            if require_oc_on_boot {
+                set_boot_apply_failure(BootApplyStatus::StoreFailure, error);
+            }
+            return BootApplyDocuments::Failed;
+        }
+    };
+    BootApplyDocuments::Ready { settings, profiles }
+}
+
 /// Native "Apply active profile" coordinator shared by the tray and boot paths.
 /// Planning every entry before any setter is crucial: if one active GPU cannot
 /// be proved natively, the WHOLE action stays broker-owned instead of applying
@@ -4216,40 +4286,10 @@ fn host_profile_apply(
         return false;
     }
     let store = broker.native_store.clone();
-    let settings = match native_store_json(&store, "load-settings") {
-        Ok(settings) => settings,
-        Err(error) => {
-            eprintln!("[{label}] settings unavailable: {error}");
-            if require_oc_on_boot {
-                set_boot_apply_failure(BootApplyStatus::StoreFailure, error);
-            }
-            return false;
-        }
-    };
-    // The boot path only applies when the user configured start-at-boot. With
-    // no intent there is nothing to write and the broker applies nothing either.
-    if require_oc_on_boot && settings.get("ocOnBoot").and_then(Value::as_bool) != Some(true) {
-        boot_diagnostic_phase("intent-disabled");
-        set_boot_apply_report(arc_power_tauri::backend::host_apply::BootApplyReport::new(
-            BootApplyStatus::Disabled,
-            true,
-            "Overclocking on boot is disabled",
-        ));
-        return true;
-    }
-    if require_oc_on_boot { boot_diagnostic_phase("intent-enabled"); }
-    let profiles = match native_store_json(&store, "load-profiles")
-        .and_then(|value| value.as_array().cloned()
-            .ok_or_else(|| "Profiles document is not an array".to_owned()))
-    {
-        Ok(profiles) => profiles,
-        Err(error) => {
-            eprintln!("[{label}] {error}");
-            if require_oc_on_boot {
-                set_boot_apply_failure(BootApplyStatus::StoreFailure, error);
-            }
-            return false;
-        }
+    let (settings, profiles) = match boot_apply_documents(&store, label, require_oc_on_boot) {
+        BootApplyDocuments::Ready { settings, profiles } => (settings, profiles),
+        BootApplyDocuments::Disabled => return true,
+        BootApplyDocuments::Failed => return false,
     };
     let entries: Vec<Value> = match only {
         Some(id) => match arc_power_tauri::backend::profile_store::profile_apply_entry(&settings, &profiles, id) {
@@ -6287,6 +6327,142 @@ mod tests {
         arc_power_tauri::backend::wire::decode(&result).unwrap().into_json().unwrap()
     }
 
+    /// Seed the persisted documents the boot coordinator reads: one saved
+    /// profile row plus a settings document carrying the start-at-boot intent.
+    fn seed_boot_documents(
+        store: &arc_power_tauri::backend::native_store::NativeStore,
+        oc_on_boot: Option<bool>,
+    ) {
+        native_store_call(store, "save-profile", json!([{
+            "id": "profile-1",
+            "name": "Boot",
+            "deviceKey": "pci:test",
+            "settings": {},
+        }]));
+        let mut settings = native_store_call(store, "load-settings", json!([]));
+        match oc_on_boot {
+            Some(value) => settings["ocOnBoot"] = json!(value),
+            None => { settings.as_object_mut().unwrap().remove("ocOnBoot"); }
+        }
+        settings["activeProfileIds"] = json!({"pci:test": "profile-1"});
+        native_store_call(store, "save-settings", json!([settings]));
+    }
+
+    #[test]
+    fn native_store_json_decodes_the_persisted_boot_documents() {
+        let fixture = TrayActivationFixture::new();
+        let store = fixture.store();
+        seed_boot_documents(&store, Some(true));
+        let settings = native_store_json(&store, "load-settings").unwrap();
+        assert_eq!(
+            settings["ocOnBoot"], json!(true),
+            "boot intent must read as a plain boolean, got {settings}"
+        );
+        assert_eq!(settings["activeProfileIds"]["pci:test"], json!("profile-1"));
+        let profiles = native_store_json(&store, "load-profiles").unwrap();
+        assert_eq!(
+            profiles.as_array().map(Vec::len), Some(1),
+            "profiles must decode to an array, got {profiles}"
+        );
+        assert_eq!(profiles[0]["id"], json!("profile-1"));
+    }
+
+    #[test]
+    fn native_store_json_reads_stored_false_and_absent_boot_intent_as_data() {
+        let fixture = TrayActivationFixture::new();
+        let store = fixture.store();
+        seed_boot_documents(&store, Some(false));
+        let settings = native_store_json(&store, "load-settings").unwrap();
+        assert_eq!(settings["ocOnBoot"], json!(false));
+        assert_eq!(
+            settings.get("ocOnBoot").and_then(Value::as_bool), Some(false),
+            "a stored false must read as false rather than as a missing key"
+        );
+
+        // A document written before the intent key existed has no key at all.
+        assert!(!boot_intent_enabled(&json!({})), "an absent intent is not enabled");
+        // The settings schema seeds the default, so a re-read never leaves the
+        // boot gate dependent on a missing key.
+        seed_boot_documents(&store, None);
+        let settings = native_store_json(&store, "load-settings").unwrap();
+        assert_eq!(settings["ocOnBoot"], json!(false));
+        assert!(!boot_intent_enabled(&settings));
+    }
+
+    static BOOT_DIAGNOSTIC_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Capture the phases the boot coordinator records while `run` executes.
+    /// Diagnostics tests serialize on the module lock because the writer is a
+    /// process-global.
+    fn capture_boot_diagnostics<T>(run: impl FnOnce() -> T) -> (T, Vec<&'static str>) {
+        let _serial = BOOT_DIAGNOSTIC_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let (sender, receiver) = mpsc::sync_channel(64);
+        *BOOT_DIAGNOSTIC.lock().unwrap_or_else(|error| error.into_inner()) = Some(sender);
+        let value = run();
+        *BOOT_DIAGNOSTIC.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        let mut phases = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            if let BootDiagnosticEvent::Phase(phase, _) = event { phases.push(phase); }
+        }
+        (value, phases)
+    }
+
+    #[test]
+    fn boot_apply_reads_the_persisted_intent_instead_of_reporting_disabled() {
+        use arc_power_tauri::backend::host_apply::BootApplyStatus;
+        let fixture = TrayActivationFixture::new();
+        let store = fixture.store();
+
+        seed_boot_documents(&store, Some(true));
+        let (documents, phases) = capture_boot_diagnostics(|| {
+            boot_apply_documents(&store, "boot-apply", true)
+        });
+        match documents {
+            BootApplyDocuments::Ready { settings, profiles } => {
+                assert_eq!(settings["ocOnBoot"], json!(true));
+                assert_eq!(settings["activeProfileIds"]["pci:test"], json!("profile-1"));
+                assert_eq!(profiles.len(), 1);
+                assert_eq!(profiles[0]["id"], json!("profile-1"));
+            }
+            BootApplyDocuments::Disabled => {
+                panic!("a stored ocOnBoot=true intent must not disable the boot apply")
+            }
+            BootApplyDocuments::Failed => panic!("seeded boot documents must be readable"),
+        }
+        assert!(phases.contains(&"intent-enabled"), "phases: {phases:?}");
+        assert!(!phases.contains(&"intent-disabled"), "phases: {phases:?}");
+
+        // Negative control: the same read decides the branch from the data.
+        seed_boot_documents(&store, Some(false));
+        let (documents, phases) = capture_boot_diagnostics(|| {
+            boot_apply_documents(&store, "boot-apply", true)
+        });
+        assert!(matches!(documents, BootApplyDocuments::Disabled));
+        assert!(phases.contains(&"intent-disabled"), "phases: {phases:?}");
+        assert!(!phases.contains(&"intent-enabled"), "phases: {phases:?}");
+        let report = boot_apply_report_store().snapshot().expect("Disabled report");
+        assert_eq!(report.status, BootApplyStatus::Disabled);
+        assert!(report.ok, "a disabled intent is a deliberate no-op, not a failure");
+    }
+
+    #[test]
+    fn tray_apply_reads_the_same_documents_without_the_boot_intent_gate() {
+        let fixture = TrayActivationFixture::new();
+        let store = fixture.store();
+        seed_boot_documents(&store, Some(false));
+        let (documents, phases) = capture_boot_diagnostics(|| {
+            boot_apply_documents(&store, "tray-apply", false)
+        });
+        match documents {
+            BootApplyDocuments::Ready { settings, profiles } => {
+                assert_eq!(settings["ocOnBoot"], json!(false));
+                assert_eq!(profiles.len(), 1, "the profile array must decode for the tray too");
+            }
+            BootApplyDocuments::Disabled => panic!("the tray path never gates on ocOnBoot"),
+            BootApplyDocuments::Failed => panic!("seeded tray documents must be readable"),
+        }
+        assert!(phases.is_empty(), "the tray path records no boot phases: {phases:?}");
+    }
     #[test]
     fn boot_report_route_uses_native_owner_even_when_compatibility_writer_exists() {
         // Elevated non-mock dev can have both an Electron writer and a native
