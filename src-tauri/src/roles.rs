@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-pub const AUXILIARY: &[&str] = &["overlay", "advanced-overlay", "recording-toast", "recording-status-pill", "splash"];
+pub const AUXILIARY: &[&str] = &["overlay", "advanced-overlay", "recording-toast", "recording-status-pill", "tray-menu", "splash"];
 
 pub fn role(label: &str) -> Option<&str> {
     if label == "main" { return Some("main"); }
@@ -66,6 +66,18 @@ mod tests {
         assert!(bounds("recording-status-pill", &value).is_ok());
         assert!(bounds("main", &value).is_err());
         assert!(bounds("overlay", &serde_json::json!({"x":0,"y":0,"width":0,"height":1})).is_err());
+    }
+
+    #[test]
+    fn tray_menu_is_interactive_and_owns_its_document() {
+        // A passive window ignores cursor events, so the tray menu must never
+        // join the overlay/toast/pill set: it needs clicks, focus and blur.
+        assert!(!passive("tray-menu"));
+        assert_eq!(document("tray-menu").as_deref(), Some("renderer/tray-menu.html"));
+        assert!(trusted_url("tray-menu-1000000",
+            &url::Url::parse("http://tauri.localhost/renderer/tray-menu.html").unwrap()));
+        assert!(!trusted_url("tray-menu-1000000",
+            &url::Url::parse("http://tauri.localhost/renderer/overlay.html").unwrap()));
     }
 
     #[test]

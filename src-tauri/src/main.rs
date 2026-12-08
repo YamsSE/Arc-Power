@@ -12,6 +12,7 @@ mod readiness;
 mod telemetry;
 mod host_shell;
 mod tray;
+mod tray_menu;
 mod recording_status_pill;
 mod update_hub;
 mod startup_update;
@@ -868,7 +869,11 @@ fn publish_recording_pill_settings_snapshot(app: &tauri::AppHandle, broker: &Bro
 }
 
 fn wait_for_device_manifest_before_renderer_ready(role: Option<&str>, native_pill_owner: bool) -> bool {
-    role != Some("splash") && !(role == Some("recording-status-pill") && native_pill_owner)
+    // The tray menu needs no device inventory and must not wait for one; a
+    // slow GPU manifest would otherwise keep the menu invisible and force the
+    // native fallback on every open.
+    role != Some("splash") && role != Some("tray-menu")
+        && !(role == Some("recording-status-pill") && native_pill_owner)
 }
 
 fn startup_splash_dismissal_ready(mock_mode: bool, main_ready: bool, splash_ready: bool) -> bool {
@@ -1965,7 +1970,11 @@ impl Broker {
                     Some("apply-profile") => { if host_tray_apply(&broker, &tray_app) { continue; } }
                     Some("apply-profile-id") => {
                         if let Some(id) = payload["profileId"].as_str().filter(|id| !id.is_empty()) {
-                            if host_tray_apply_profile_id(&broker, &tray_app, id) { continue; }
+                            if dispatch_tray_profile_apply(
+                                id,
+                                |profile_id| host_tray_apply_profile_id(&broker, &tray_app, profile_id),
+                                || { let _ = tray::rebuild(&tray_app, &broker.native_store); },
+                            ) { continue; }
                         }
                     }
                     Some("record-toggle") => { tray_toggle_recording(&broker, "video"); continue; }
@@ -4540,6 +4549,28 @@ fn host_profile_apply(
     }
 }
 
+/// Run one tray profile-apply dispatch and always re-derive the tray from the
+/// persisted store afterwards, whichever way the dispatch ended: applied,
+/// refused, ignored while another apply owns the route, or delegated to the
+/// broker. Windows `CheckMenuItem` flips its own check when the item is
+/// activated - `muda` toggles the state before it emits `MenuEvent` - so the
+/// gutter is optimistic and cannot be trusted after a click. Rebuilding from
+/// settings is what makes a refused apply restore the checkmark: none of the
+/// synchronous refusal paths persist a new active set, so they leave the store
+/// describing the previous state. The apply itself may finish later on its
+/// worker thread, which rebuilds again after it persists.
+fn dispatch_tray_profile_apply(
+    profile_id: &str,
+    apply: impl FnOnce(&str) -> bool,
+    refresh: impl FnOnce(),
+) -> bool {
+    let owned = apply(profile_id);
+    // Refresh after the dispatch returns, so the rebuild observes whatever the
+    // apply persisted rather than the widget's click-time guess.
+    refresh();
+    owned
+}
+
 /// Tray "Apply active profile" - always applies every active entry.
 fn host_tray_apply(broker: &Arc<Broker>, app: &tauri::AppHandle) -> bool {
     host_profile_apply(broker, app, "tray-apply", false, None)
@@ -4618,6 +4649,21 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
     let allowed = if role == "main" { broker.permitted.contains(&channel) }
         else { broker.role_channels.get(role).is_some_and(|channels| channels.contains(&channel)) };
     if !allowed { return Err("Channel is not authorized for this window role".into()); }
+    if channel == "tray-menu-command" {
+        // Role channels already forbid main window access in practice; this
+        // explicit guard keeps the menu's private surface private even if a
+        // future role gains the channel name.
+        if role != "tray-menu" {
+            return Err("Tray menu commands are restricted to the tray menu window".into());
+        }
+        let payload = match arc_power_tauri::backend::wire::decode(&args)? {
+            arc_power_tauri::backend::wire::WireValue::Array(mut items) => items.drain(..)
+                .next().ok_or("tray-menu-command expects one payload")?.into_json()?,
+            _ => return Err("tray-menu-command expects one payload".into()),
+        };
+        return tray_menu::command(window.app_handle(), &broker, &payload)
+            .and_then(|value| arc_power_tauri::backend::wire::encode_json(&value));
+    }
     if role == "main" && channel == "profiles-activate-snapshot" {
         // This channel is always native-owned, including refusal. Never hand an
         // unchecked activation to the compatibility broker.
@@ -5132,6 +5178,9 @@ async fn renderer_ready(window: tauri::WebviewWindow, state: tauri::State<'_, Ar
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let role = roles::role(&target);
+        if role == Some("tray-menu") {
+            crate::tray_menu::renderer_ready(&app, &target);
+        }
         let native_recording_pill = role == Some("recording-status-pill")
             && broker.recording_status_pill.is_some();
         if role == Some("splash") && broker.mock_mode { broker.wait_channel_ready("splash:update-choice")?; }
@@ -5188,6 +5237,10 @@ async fn renderer_ready(window: tauri::WebviewWindow, state: tauri::State<'_, Ar
 async fn renderer_failed(window: tauri::WebviewWindow, state: tauri::State<'_, Arc<Broker>>) -> Result<(), String> {
     authorize(&window)?;
     if window.label() != "main" {
+        if roles::role(window.label()) == Some("tray-menu") {
+            crate::tray_menu::renderer_failed(window.app_handle());
+            return window.destroy().map_err(|e| e.to_string());
+        }
         if roles::role(window.label()) == Some("splash") && !state.mock_mode {
             let transition = state.startup_update.fatal();
             publish_startup_update_transition(&window.app_handle(), state.inner().as_ref(), transition);
@@ -5228,7 +5281,7 @@ async fn renderer_log(window: tauri::WebviewWindow, state: tauri::State<'_, Arc<
     Ok(())
 }
 
-fn create_auxiliary_window(app: &tauri::AppHandle, target: &str, role: &str,
+pub(crate) fn create_auxiliary_window(app: &tauri::AppHandle, target: &str, role: &str,
     x: f64, y: f64, width: f64, height: f64, theme: Option<&str>) -> Result<tauri::WebviewWindow, String> {
     if role == "main" || roles::role(target) != Some(role) { return Err("Invalid auxiliary role label".into()); }
     if app.get_webview_window(target).is_some() { return Err("Auxiliary target already exists".into()); }
@@ -5242,10 +5295,13 @@ fn create_auxiliary_window(app: &tauri::AppHandle, target: &str, role: &str,
     let navigation_target = target.to_owned();
     let passive = roles::passive(role);
     let splash = role == "splash";
+    // The tray menu is a clickable, focusable transparent popup: CSS owns the
+    // rounded panel and the window area outside the panels stays clear.
+    let transparent_window = passive || role == "tray-menu";
     let mut builder = tauri::WebviewWindowBuilder::new(app, target, tauri::WebviewUrl::CustomProtocol(url))
         .title("Arc Power").position(x, y).inner_size(if splash { 500.0 } else { width }, if splash { 500.0 } else { height })
         .decorations(false).visible(false).resizable(false).minimizable(false).maximizable(false)
-        .transparent(passive).background_color(if passive { tauri::webview::Color(0, 0, 0, 0) }
+        .transparent(transparent_window).background_color(if transparent_window { tauri::webview::Color(0, 0, 0, 0) }
             else if splash { tauri::webview::Color(9, 11, 18, 255) } else { tauri::webview::Color(red, green, blue, 255) })
         .always_on_top(!splash).skip_taskbar(true).shadow(role == "advanced-overlay").focused(false).focusable(!passive)
         .on_navigation(move |url| {
@@ -6201,6 +6257,10 @@ fn main() {
                         api.prevent_close();
                         if target == "main" && state.failed.load(std::sync::atomic::Ordering::SeqCst) {
                             state.inner().close_failed(window.app_handle().clone());
+                        } else if roles::role(target) == Some("tray-menu") {
+                            // The menu is a reusable hidden surface, never a
+                            // closing window; CloseRequested only dismisses it.
+                            crate::tray_menu::hide(window.app_handle(), false, false);
                         } else if roles::role(target) == Some("splash") && !state.mock_mode {
                             let (allowed, transition) = state.startup_update.close();
                             publish_startup_update_transition(window.app_handle(), state.inner().as_ref(), transition);
@@ -6216,6 +6276,13 @@ fn main() {
                 tauri::WindowEvent::Focused(focused) => {
                     if let Ok(minimized) = window.is_minimized() { state.host_event_to(target, if minimized { "minimize" } else { "restore" }, json!({})); }
                     state.host_event_to(target, if *focused { "focus" } else { "blur" }, json!({}));
+                    if !*focused && roles::role(target) == Some("tray-menu") {
+                        // Clicking anywhere outside the popup (including the
+                        // taskbar) dismisses it. Focus is not stolen back: the
+                        // user's new click target owns it. This is the closing
+                        // click's own blur, so it arms the tray-click swallow.
+                        crate::tray_menu::hide(window.app_handle(), false, true);
+                    }
                 }
                 tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
                     if target == "main" {
@@ -6239,6 +6306,9 @@ fn main() {
                     }
                 }
                 tauri::WindowEvent::Destroyed => {
+                    if roles::role(target) == Some("tray-menu") {
+                        crate::tray_menu::window_destroyed(window.app_handle());
+                    }
                     if roles::role(target) == Some("recording-status-pill") {
                         if let Some(pill) = state.recording_status_pill.as_ref() { pill.window_destroyed(target); }
                     } else if roles::role(target) == Some("splash") && !state.mock_mode {
@@ -6460,6 +6530,33 @@ mod tests {
             activation_error.contains("no longer available"),
             "the deleted profile should fail commit-time validation: {activation_error}"
         );
+    }
+
+    #[test]
+    fn tray_profile_dispatch_rebuilds_the_gutter_after_every_outcome() {
+        use std::cell::RefCell;
+        // A refused or ignored click returns `true` without persisting an
+        // activation; a delegated click returns `false` and falls through to the
+        // broker. In every case the window `CheckMenuItem` has already flipped
+        // itself (muda toggles the state before emitting `MenuEvent`), so the
+        // tray must be re-derived from settings after the dispatch or it keeps a
+        // profile marked active that the store never accepted.
+        let stages = RefCell::new(Vec::new());
+        for owned in [true, false] {
+            stages.borrow_mut().clear();
+            let result = dispatch_tray_profile_apply(
+                "p1",
+                |profile_id| {
+                    assert_eq!(profile_id, "p1");
+                    stages.borrow_mut().push("apply");
+                    owned
+                },
+                || stages.borrow_mut().push("refresh"),
+            );
+            assert_eq!(result, owned, "the dispatch result still reaches the caller");
+            assert_eq!(*stages.borrow(), ["apply", "refresh"],
+                "the tray rebuild must run after every dispatch outcome");
+        }
     }
 
     #[test]
@@ -6848,6 +6945,7 @@ mod tests {
     fn native_pill_readiness_does_not_wait_on_unrelated_device_manifest() {
         assert!(!wait_for_device_manifest_before_renderer_ready(Some("recording-status-pill"), true));
         assert!(wait_for_device_manifest_before_renderer_ready(Some("recording-status-pill"), false));
+        assert!(!wait_for_device_manifest_before_renderer_ready(Some("tray-menu"), false));
         assert!(wait_for_device_manifest_before_renderer_ready(Some("advanced-overlay"), true));
         assert!(wait_for_device_manifest_before_renderer_ready(Some("main"), false));
         assert!(!wait_for_device_manifest_before_renderer_ready(Some("splash"), false));

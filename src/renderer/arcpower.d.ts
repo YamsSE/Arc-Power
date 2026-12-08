@@ -181,6 +181,39 @@ export interface IntelDriverLibraryRelease {
   officialPageUrl: string;
 }
 
+/** Physical-pixel rect converted to CSS pixels by the native host. */
+export interface TrayMenuRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface TrayMenuProfile {
+  id: string;
+  label: string;
+  checked: boolean;
+}
+
+export interface TrayMenuOpenPayload {
+  theme: string;
+  profiles: TrayMenuProfile[];
+  anchor: TrayMenuRect;
+  workArea: TrayMenuRect;
+  monitorArea?: TrayMenuRect;
+}
+
+export type TrayMenuCommand =
+  /**
+   * `panels` are the visible panel rectangles inside `bounds` (window-relative
+   * CSS px). The host clips the hit region to them so the transparent area
+   * between and beside the panels stays click-through.
+   */
+  | { op: 'bounds'; bounds: TrayMenuRect; panels?: TrayMenuRect[] }
+  | { op: 'shown' }
+  | { op: 'action'; id: string }
+  | { op: 'dismiss' };
+
 export interface ArcPowerApi {
   health(): Promise<HealthReport>;
   listDevices(): Promise<DeviceInfo[]>;
@@ -554,6 +587,10 @@ export interface ArcPowerApi {
   /** M23: the ADVANCED-overlay's custom close button - a SESSION hide (the
    *  dedicated channel; the main window is never closed by the panel). */
   advancedOverlayClose(): Promise<void>;
+  /** Custom tray menu: host-pushed content + physical anchor converted to CSS px. */
+  onTrayMenuOpen(cb: (payload: TrayMenuOpenPayload) => void): () => void;
+  /** Custom tray menu: role-authorized layout/show/action/dismiss operations. */
+  trayMenuCommand(command: TrayMenuCommand): Promise<void>;
   /** M25: check GitHub Releases for a newer version. */
   updateCheck(intent?: 'startup' | 'manual'): Promise<{ available: boolean; version?: string; assetUrl?: string; assetName?: string; assetSize?: number | null }>;
   /** M25: download a release asset to temp. */
