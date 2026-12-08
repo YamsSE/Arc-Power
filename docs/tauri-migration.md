@@ -180,13 +180,31 @@ invokes, 23 preload event subscriptions); the numbers here only mirror it.
 
 That build also refuses to stage windows a capability does not cover.
 `scripts/capability-coverage.mjs` unions the `windows` globs across
-`src-tauri/capabilities/*.json` and compares them with every label the host
-creates: `roles.rs`'s `AUXILIARY` roles (plus the fixed `main` label),
-`tray_menu.rs`'s `LABEL`, and the creation sites in `main.rs`. An unmatched
-label fails `scripts/build-tauri-frontend.mjs` before any staging, without a
-skip flag. This is the defect that shipped an inert custom tray menu: the
+`src-tauri/capabilities/*.json` and compares them with the labels the host
+really creates. It scans every `src-tauri/src/**/*.rs` for the two creation
+seams (`WebviewWindowBuilder::new` and the role-validating
+`create_auxiliary_window`) and takes the label from each call: a string literal,
+a `*_LABEL` constant, or a `format!` template whose generation placeholder is
+fed by an `Atomic*::new(<number>)` seed. A generated family therefore yields its
+real first label and the next generation (an exact glob on one id is not
+coverage for a counter), never a synthetic sample. Anything the parser cannot
+resolve - an unreadable label constant, a renamed or aliased creator,
+`WebviewWindowBuilder::from_config`, a macro-built window, an unresolvable
+generation base, a role missing from `roles::AUXILIARY` - fails the build
+instead of shrinking the required set. An unmatched label fails
+`scripts/build-tauri-frontend.mjs` before any staging, and the dist CLI
+(`scripts/build-tauri-dist.mjs`, through `runNativeDistributionCli`) runs the
+same guard before it packages anything. `src-tauri/capabilities` is also a
+native-host freshness input, so a capability-only edit cannot ship beside an
+older host. This is the defect that shipped an inert custom tray menu: the
 window opened, `plugin:event|listen` was denied, and the renderer fell back
 silently while every test passed.
+
+Residual, not addressed here: the guard checks the union of the declared globs,
+not a per-window permission table, so a glob that covers one window of a role
+also counts for every other window of that role, and labels built from runtime
+strings (the compatibility `create-auxiliary` bridge) are covered only through
+the role family their declaring creation sites establish.
 
 The adapter registers the native event listener before loading the preload and
 existing `app.ts`. It announces renderer readiness only after the application's

@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { compileSetup, locateNsisCompiler } from './build-nsis-setup.mjs';
+import { assertCapabilityCoverage } from './capability-coverage.mjs';
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sha256 = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
@@ -389,6 +390,7 @@ const FRESHNESS_INPUTS = [
   ['src/renderer', 'renderer sources that feed the staged frontend'],
   ['src/preload.cjs', 'public preload bridge'],
   ['src-tauri/src', 'native host sources'],
+  ['src-tauri/capabilities', 'declared window capability globs'],
   ['src-tauri/generated', 'generated bridge contract (include_str!)'],
   ['src-tauri/Cargo.toml', 'crate manifest and version'],
   ['src-tauri/tauri.conf.json', 'embedded Tauri configuration'],
@@ -435,10 +437,20 @@ export function assertNativeHostFresh(nativeExecutable, projectRootOverride) {
   ].join('\n'));
 }
 
+/// The packaging CLI is the path that produced the shipped 1.4.0 binary, so it
+/// runs every pre-build gate itself. The capability guard comes first: it is
+/// the only check that knows what the packaged window set actually needs, and a
+/// capability-only edit must fail here instead of shipping an inert window.
+export function runNativeDistributionCli(argv, { root = projectRoot, build = buildNativePortable } = {}) {
+  assertCapabilityCoverage({ root });
+  assertFrontendFresh(root);
+  const options = parseNativeDistributionArgs(argv);
+  build(options);
+  return options;
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  assertFrontendFresh();
-  const options = parseNativeDistributionArgs(process.argv.slice(2));
-  buildNativePortable(options);
+  const options = runNativeDistributionCli(process.argv.slice(2));
   if (options.withInstaller) {
     console.log(`Created installer (standard per-machine NSIS setup): ${path.resolve(options.outputDirectory, 'Arc-Power_Installer.exe')}`);
   }
