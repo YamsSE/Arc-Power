@@ -21,7 +21,7 @@
                     "dist":  "node scripts/build-tauri-dist.mjs"
                 },
     "build":  {
-                  "appId":  "com.rid.arcpower.desktop.v5",
+                  "appId":  "com.yams.arcpower.desktop.v5",
                   "productName":  "Arc Power",
                   "icon":  "build/icon.ico",
                   "files":  [

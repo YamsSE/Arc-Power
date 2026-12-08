@@ -1,8 +1,8 @@
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 
-export const ARC_POWER_APP_USER_MODEL_ID = 'com.rid.arcpower.desktop.v5';
-export const ARC_POWER_DEVELOPMENT_APP_USER_MODEL_ID = 'com.rid.arcpower.development';
+export const ARC_POWER_APP_USER_MODEL_ID = 'com.yams.arcpower.desktop.v5';
+export const ARC_POWER_DEVELOPMENT_APP_USER_MODEL_ID = 'com.yams.arcpower.development';
 
 const PREVIOUS_ARC_POWER_APP_IDS = new Set([
   'com.rid.arcpower',
