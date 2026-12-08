@@ -169,12 +169,14 @@ through a fresh portable extraction. It cannot be enabled without `--mock`.
 `scripts/build-tauri-frontend.mjs` compiles the actual `src/preload.cjs` with an
 esbuild alias from `electron` to
 `src/renderer/platform/tauri-electron-adapter.ts`. It does not reimplement public
-methods or substitute mock return values. The source preload's 166 invokes, 22
+methods or substitute mock return values. The source preload's 167 invokes, 23
 subscriptions, defaults, argument ordering and unsubscribe behavior remain
-unchanged. A generated native allowlist is derived from that same source and
-checked against expected counts during the build. The enforced gate in
-`scripts/build-tauri-frontend.mjs` is the authority for these counts (166
-invokes, 22 preload event subscriptions); the numbers here only mirror it.
+unchanged. (The custom tray menu adds one private native command channel and
+one host push; both are role-authorized to the `tray-menu` window only.) A
+generated native allowlist is derived from that same source and checked against
+expected counts during the build. The enforced gate in
+`scripts/build-tauri-frontend.mjs` is the authority for these counts (167
+invokes, 23 preload event subscriptions); the numbers here only mirror it.
 
 The adapter registers the native event listener before loading the preload and
 existing `app.ts`. It announces renderer readiness only after the application's
@@ -1256,7 +1258,13 @@ advanced-overlay and postprocess-scale global shortcuts, and the recording
 toggle/save/screenshot hotkeys. The tray lists every unique eligible saved OC
 profile by its name and marks persisted active profiles with a native menu
 check; it also offers recording, Instant Replay and overlay toggles in
-separated groups. Duplicate IDs consistently resolve to the last saved row
+separated groups. The right-click surface is the custom `tray-menu` WebView
+(Active Profile chevron flyout, roving-tabindex keyboard model, ARIA menu
+roles, forced-colors/prefers-contrast support, checkbox semantics for the
+multi-active profile list and a hit region shaped to the two panels); the same
+native `HMENU` remains the cold-start fallback as the hidden renderer warms up,
+and both dispatch identical menu ids and `tray-action` payloads. Mock sessions
+create no tray, so neither the native nor the custom menu exists there. Duplicate IDs consistently resolve to the last saved row
 across menu, native apply and compatibility apply; an invalid earlier duplicate
 cannot hide a later eligible row. Saved IDs use a 256 UTF-16-unit limit and
 reject ECMAScript whitespace; names use JavaScript `trim()` semantics without

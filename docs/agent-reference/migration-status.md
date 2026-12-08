@@ -79,6 +79,26 @@
   (256 KiB rotation). The Electron `sysinfo.js` differential mirrors the same
   precedence. Live evidence is the owner's B580 (ConfigMgr 16 GiB versus WMI
   20 MiB); A-series and OEM-driver behaviour is unverified.
+- The tray right-click surface is a host-owned borderless WebView
+  (`tray-menu` role) with the Active Profile chevron flyout, roving-tabindex
+  keyboard model, `role=menu`/`menuitem`/`menuitemcheckbox` semantics (several
+  profiles can be active at once, one per GPU) and a forced-colors/
+  prefers-contrast pass. It reuses the native menu ids
+  (`toggle`, `apply-profile:<id>`, `record`, `replay`, `overlay`, `quit`)
+  and therefore the existing `tray-action` dispatch and tray rebuild. The
+  window is created lazily after the first right-click and kept hidden; until
+  that hidden renderer is ready the native Win32 `HMENU` is shown. Mock
+  sessions create no tray at all (`tray::create` is skipped), so neither menu
+  exists in mock and the custom menu can only be exercised on a live desktop.
+  The popup window is one transparent rectangle, so the host clips its hit
+  region (`SetWindowRgn`) to the menu and flyout panels plus the gap between
+  them: the blank area beside the shorter flyout stays click-through instead of
+  swallowing clicks meant for the window underneath. Host timings are logged to
+  `%APPDATA%\ArcPower\webview.log` as `[tray-menu] renderer ready in N ms`
+  and `[tray-menu] warm open in N ms`. The renderer pipeline was measured in
+  an Electron harness (document load ~100-125 ms, first open pipeline
+  ~20-50 ms, warm open ~20-35 ms); end-to-end WebView2 window creation and
+  focus return are not yet measured interactively.
 - The native host owns the tray (show/hide, quit, apply-profile relay, rebuild,
   recording badge), suspend/resume notifications, the
   overlay/advanced-overlay/postprocess global shortcuts, and the recording
@@ -91,8 +111,14 @@
   explicit cleanup is chosen; the updater exits, stages a supervisor and runs
   `Arc-Power_Installer.exe /S /D=<install dir>` with `/D=` last. The Rust
   `--install`/`--uninstall` executor, WebView setup window and uninstall-worker
-  scaffold are removed; `build/setup.nsi` compiles in packaging but has never
-  been executed, and the uninstaller still needs an elevated VM pass.
+  scaffold are removed. One interactive install/uninstall cycle ran on the
+  dev machine on 2026-12-07 against a pre-final artifact (captures in
+  `dist/installer-live/`, not in git) and exposed the `$APPDATA` cleanup defects; the
+  current `build/setup.nsi` still needs the elevated VM pass
+  ([manual checklist](../manual-verification/installer.md)) before shipping; a
+  scrubbed copy of those captures is committed in
+  [install-cycle evidence](../manual-verification/evidence/2026-12-07-install-cycle/README.md)
+  and is diagnostic, not the gate.
 - Native device selection (`device_selection.rs`) owns
   `device-selection-request`, `device-selection-generation-get`,
   `device-selection-push`, `device-preferred-get` and `device-set` in normal

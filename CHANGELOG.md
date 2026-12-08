@@ -305,11 +305,17 @@
 
 ### Known issues
 
-- **The 1.4 installer has never been executed.** `build/setup.nsi` compiles
-  and its source is fixture-checked, but no install, upgrade, silent update or
-  uninstall has been run on a machine or VM. An elevated VM pass (install,
-  uninstall with data preserved, opt-in cleanup, silent update) is still
-  required before shipping the setup.
+- **The 1.4 setup has one dev-machine cycle, not a release gate.** On
+  2026-12-07 one interactive install and uninstall cycle ran on the developer's
+  Windows machine against a **pre-final** artifact; the captures (report, JSON
+  records, screenshots) are kept with the development evidence and are not
+  shipped. It found the `$APPDATA` cleanup defects. The purge fix lives only in
+  the current `build/setup.nsi`, and the opt-in cleanup decision now runs in the
+  app via the new Rust CLI; neither surface has been exercised by a cycle. The
+  current source still needs the elevated VM pass in
+  `docs/manual-verification/installer.md` before shipping. Silent update is
+  unexercised; code signing is not implemented, so the live update round trip is
+  blocked on it.
 - **ReBAR is unverified on A-series and OEM-driver hardware.** The new
   ConfigMgr rule is live-verified on the owner's B580 (16 GiB assigned window
   versus a 20 MiB WMI join); no A-series or OEM machine has reported a
@@ -354,8 +360,6 @@
   one-click copy of the app version, Windows build, GPU and driver rows,
   startup registration state and the tails of the operational logs, with the
   toast text at the top. No profile contents or credentials are included.
-- **Density and scale.** Settings gains a Density (Comfortable/Compact) and
-  Scale (90/100/110/125%) control for the whole window. Stored per PC.
 - **Consistent temperature colours.** CPU, GPU and VRAM temperatures share one
   advisory scale (warm/hot/critical) on the monitoring page.
 - **Tray quick actions.** The native tray lists every unique saved OC profile
