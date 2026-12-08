@@ -23,6 +23,12 @@ sha2 = "0.11.1"
 winreg = "0.56"
 png = "0.18"
 
+# `tauri::test::mock_app` lets the bin's telemetry tests call `handle` with a
+# MockRuntime AppHandle. Same crate and lockfile: the `test` feature pulls in
+# no dependencies and is never enabled for a product build.
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Power", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 webview2-com = "0.39"

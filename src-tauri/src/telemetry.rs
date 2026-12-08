@@ -29,7 +29,7 @@ use std::{
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Runtime};
 
 const DEFAULT_POLL_MS: u64 = TELEMETRY_POLL_MS_DEFAULT;
 const MIN_POLL_MS: u64 = 100;
@@ -56,6 +56,28 @@ fn vendor_choice(target: Option<&Value>) -> VendorChoice {
     }
 }
 
+/// The native action a telemetry channel selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChannelRoute { Start, Stop, Latest, OverlayStart }
+
+/// Pure routing for a telemetry channel.
+///
+/// Ownership is a property of the channel alone: the composed sample's CPU
+/// clock (PDH -> NtPowerInformation -> registry), D3DKMT used-VRAM/utilization
+/// and the ADL/NVML vendor lane never touch LibreHardwareMonitor, so a missing
+/// bridge must keep the channel on the native hub instead of handing it to the
+/// compatibility broker. Routed here without any bridge input, so no caller
+/// can turn bridge availability back into an ownership gate.
+fn route_channel(channel: &str) -> Option<ChannelRoute> {
+    match channel {
+        "telemetry-start" => Some(ChannelRoute::Start),
+        "telemetry-stop" => Some(ChannelRoute::Stop),
+        "telemetry-latest" => Some(ChannelRoute::Latest),
+        "overlay-telemetry-start" => Some(ChannelRoute::OverlayStart),
+        _ => None,
+    }
+}
+
 struct Lane {
     latest: Arc<Mutex<Option<Value>>>,
     stop: Arc<AtomicBool>,
@@ -63,7 +85,6 @@ struct Lane {
 }
 
 pub struct TelemetryHub {
-    available: bool,
     lhm: Arc<Mutex<LhmTelemetry>>,
     d3dkmt: Arc<Mutex<D3dkmtGpuUtil>>,
     pdh: Arc<Mutex<Option<PdhGpuEngine>>>,
@@ -80,9 +101,7 @@ pub struct TelemetryHub {
 impl TelemetryHub {
     pub fn new(host_events: mpsc::SyncSender<(String, String, Value)>) -> Self {
         let lhm = LhmTelemetry::new();
-        let available = lhm.available();
         Self {
-            available,
             lhm: Arc::new(Mutex::new(lhm)),
             d3dkmt: Arc::new(Mutex::new(D3dkmtGpuUtil::new())),
             pdh: Arc::new(Mutex::new(PdhGpuEngine::new())),
@@ -106,8 +125,9 @@ impl TelemetryHub {
     /// Ensure the selected device has a live main telemetry lane. Stability
     /// Lab uses this before sampling instead of silently treating a cold lane
     /// as zero utilization.
-    pub fn ensure_for_device(&self, device_id: u64, app: &AppHandle, store: &NativeStore) -> Result<(), String> {
-        if !self.available { return Err("main telemetry bridge is unavailable".into()); }
+    pub fn ensure_for_device<R: Runtime>(&self, device_id: u64, app: &AppHandle<R>, store: &NativeStore) -> Result<(), String> {
+        // The lane is not gated on the optional LHM bridge: CPU frequency,
+        // D3DKMT VRAM/utilization and the vendor lanes do not need it.
         let mut lanes = self.main.lock().map_err(|_| "telemetry lane lock failed")?;
         if lanes.get(&Some(device_id)).is_some_and(|lane| lane.started) { return Ok(()); }
         if let Some(lane) = lanes.remove(&Some(device_id)) { lane.stop.store(true, Ordering::Release); }
@@ -123,18 +143,25 @@ impl TelemetryHub {
         Ok(())
     }
 
-    pub fn handle(&self, channel: &str, args: &Value, app: &AppHandle, store: &NativeStore) -> Option<Result<Value, String>> {
-        if !self.available { return None; }
-        match channel {
-            "telemetry-start" => Some(self.telemetry_start(args, app, store)),
-            "telemetry-stop" => Some(self.telemetry_stop(args)),
-            "telemetry-latest" => Some(self.telemetry_latest(args, app, store)),
-            "overlay-telemetry-start" => Some(self.overlay_start(args, app, store)),
-            _ => None,
+    /// Telemetry channels belong to the native hub even when the optional
+    /// LibreHardwareMonitor bridge is missing.
+    ///
+    /// The composed sample's CPU clock (PDH -> NtPowerInformation ->
+    /// registry), D3DKMT used-VRAM/utilization and the ADL/NVML vendor lane do
+    /// not touch LHM at all. Delegating these channels to the compatibility
+    /// broker on an LHM-locate failure left every generic metric dead on a
+    /// native-only install, so the bridge is an optional input, never an
+    /// ownership gate: `self.lhm.available()` must not short-circuit here.
+    pub fn handle<R: Runtime>(&self, channel: &str, args: &Value, app: &AppHandle<R>, store: &NativeStore) -> Option<Result<Value, String>> {
+        match route_channel(channel)? {
+            ChannelRoute::Start => Some(self.telemetry_start(args, app, store)),
+            ChannelRoute::Stop => Some(self.telemetry_stop(args)),
+            ChannelRoute::Latest => Some(self.telemetry_latest(args, app, store)),
+            ChannelRoute::OverlayStart => Some(self.overlay_start(args, app, store)),
         }
     }
 
-    fn telemetry_start(&self, args: &Value, app: &AppHandle, store: &NativeStore) -> Result<Value, String> {
+    fn telemetry_start<R: Runtime>(&self, args: &Value, app: &AppHandle<R>, store: &NativeStore) -> Result<Value, String> {
         let items = args_array(args)?;
         if items.len() > 2 { return Err("telemetry-start expects a device id and optional options".into()); }
         let device_id = match items.first() {
@@ -168,7 +195,7 @@ impl TelemetryHub {
         Ok(undefined())
     }
 
-    fn telemetry_latest(&self, args: &Value, app: &AppHandle, store: &NativeStore) -> Result<Value, String> {
+    fn telemetry_latest<R: Runtime>(&self, args: &Value, app: &AppHandle<R>, store: &NativeStore) -> Result<Value, String> {
         let items = args_array(args)?;
         if items.len() != 1 { return Err("telemetry-latest expects one device id".into()); }
         let WireValue::Number(number) = &items[0] else { return Err("telemetry-latest: invalid device id".into()); };
@@ -190,7 +217,7 @@ impl TelemetryHub {
         wire::encode_json(&Value::Null)
     }
 
-    pub fn set_rtss_overlay_targets(&self, app: &AppHandle, store: &NativeStore, device_keys: Vec<Value>, force: bool) {
+    pub fn set_rtss_overlay_targets<R: Runtime>(&self, app: &AppHandle<R>, store: &NativeStore, device_keys: Vec<Value>, force: bool) {
         const OWNER: &str = "native-rtss";
         let unchanged = self.owners.lock().map(|owners| {
             owners.get(OWNER).map_or(device_keys.is_empty(), |previous| *previous == device_keys)
@@ -203,7 +230,7 @@ impl TelemetryHub {
         }
     }
 
-    fn overlay_start(&self, args: &Value, app: &AppHandle, store: &NativeStore) -> Result<Value, String> {
+    fn overlay_start<R: Runtime>(&self, args: &Value, app: &AppHandle<R>, store: &NativeStore) -> Result<Value, String> {
         let items = args_array(args)?;
         if items.len() != 1 { return Err("overlay-telemetry-start expects one request".into()); }
         let request = items[0].clone().into_json()?;
@@ -428,8 +455,8 @@ fn vram_diagnostic(reading: &VramTempReading, lhm: Option<f64>) -> String {
         reading.raw_supported, reading.raw_type, reading.raw_value, reading.detail)
 }
 
-fn spawn_lane(
-    app: AppHandle,
+fn spawn_lane<R: Runtime>(
+    app: AppHandle<R>,
     lhm: Arc<Mutex<LhmTelemetry>>,
     d3dkmt: Arc<Mutex<D3dkmtGpuUtil>>,
     pdh: Arc<Mutex<Option<PdhGpuEngine>>>,
@@ -867,6 +894,118 @@ mod tests {
         );
         assert_eq!(apply_cpu_frequency(&mut zeroed, &mut freq), Some(CpuFreqSource::PdhEstimate));
         assert_eq!(zeroed["cpuFreqMhz"], 4192.0);
+    }
+
+    #[test]
+    fn telemetry_routing_and_sampling_survive_a_missing_lhm_bridge() {
+        // Routing takes no bridge input at all, so a bridge-less install
+        // routes exactly like a bridged one. Ownership through `handle` is
+        // pinned separately by
+        // `handle_serves_telemetry_start_without_the_lhm_bridge`.
+        for (channel, route) in [
+            ("telemetry-start", ChannelRoute::Start),
+            ("telemetry-stop", ChannelRoute::Stop),
+            ("telemetry-latest", ChannelRoute::Latest),
+            ("overlay-telemetry-start", ChannelRoute::OverlayStart),
+        ] {
+            assert_eq!(route_channel(channel), Some(route),
+                "{channel} must stay native when the LHM bridge is unavailable");
+        }
+        assert_eq!(route_channel("get-capabilities"), None);
+        assert_eq!(route_channel("device-get"), None);
+
+        // What a lane composes on an LHM-less machine: no payload at all, and
+        // still a published sample with the selected device attached.
+        let target = json!({"name":"AMD Radeon 780M","pciVendorId":"0x1002","pciDeviceId":"0x73ff"});
+        let sample = compose_from_payload(None, Some(&target), Some(3), Some("pci:0x1002:0x73ff@3:0.0"), 77);
+        assert_eq!(sample["deviceId"], 3);
+        assert_eq!(sample["deviceKey"], "pci:0x1002:0x73ff@3:0.0");
+        assert_eq!(sample["deviceName"], "AMD Radeon 780M");
+        assert_eq!(sample["sessionGeneration"], 77);
+    }
+
+    #[test]
+    fn handle_serves_telemetry_start_without_the_lhm_bridge() {
+        // The regression this pins: re-adding
+        // `if !self.lhm.lock().unwrap().available() { return None; }` to
+        // `handle` once left all thirteen telemetry tests green while a
+        // native install silently handed every channel to the compatibility
+        // broker. Only a call through `handle` with an unavailable bridge
+        // sees that gate; the routing tests above cannot.
+        let app = tauri::test::mock_app();
+        let root = std::env::temp_dir().join(format!("arc-telemetry-handle-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = NativeStore::new(root.clone(), "advanced").unwrap();
+        let mut hub = TelemetryHub::new(mpsc::sync_channel(1).0);
+        hub.lhm = Arc::new(Mutex::new(LhmTelemetry::without_bridge()));
+        assert!(!hub.lhm.lock().unwrap().available(), "the fixture bridge must report unavailable");
+
+        // Three arguments are rejected by shape *after* routing, so this
+        // proves ownership without starting a lane or reading hardware.
+        let args = json!({"t":"array","v":[
+            {"t":"number","v":1}, {"t":"number","v":2}, {"t":"number","v":3}
+        ]});
+        let served = hub.handle("telemetry-start", &args, app.handle(), &store)
+            .expect("telemetry-start must stay on the native hub without an LHM bridge");
+        let error = served.expect_err("a three-argument telemetry-start request is rejected");
+        assert!(error.contains("telemetry-start expects a device id"), "unexpected rejection: {error}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_lhm_less_amd_lane_still_publishes_the_cpu_clock_and_d3dkmt_vram() {
+        use arc_power_tauri::backend::cpu_frequency::PerformancePercent;
+        use arc_power_tauri::backend::cpu_power_info::{ProcessorMhz, ProcessorPower};
+        use arc_power_tauri::backend::gpu_memory::VideoMemoryQuery;
+        use arc_power_tauri::backend::d3dkmt_util::Luid;
+
+        struct NoPdh;
+        impl PerformancePercent for NoPdh {
+            // The target host's counter registry is broken (0xc0000bc4).
+            fn read_percent(&mut self) -> Option<f64> { None }
+        }
+        struct NtRows;
+        impl ProcessorPower for NtRows {
+            fn read(&mut self) -> Option<Vec<ProcessorMhz>> {
+                Some(vec![
+                    ProcessorMhz { number: 0, current_mhz: 800, max_mhz: 4200 },
+                    ProcessorMhz { number: 1, current_mhz: 4200, max_mhz: 4200 },
+                ])
+            }
+        }
+        struct Resident;
+        impl VideoMemoryQuery for Resident {
+            fn current_usage(&mut self, luid: Luid) -> Option<u64> {
+                (luid.low == 0xadfb).then_some(6_442_450_944)
+            }
+        }
+
+        let target = json!({
+            "id": 1, "name": "AMD Radeon RX 9070 XT", "pciVendorId": "0x00001002",
+            "pciDeviceId": "0x00007550", "utilizationLuid": "0x00000000:0x0000adfb",
+            "deviceKey": "pnp:PCI\\VEN_1002&DEV_7550",
+        });
+        // LHM absent (payload None) and PawnIO absent (no MSR clock).
+        let mut sample = compose_from_payload_with_memory(None, Some(&target), Some(1),
+            Some("pnp:PCI\\VEN_1002&DEV_7550"), 4, None);
+        assert!(sample.get("cpuFreqMhz").is_none(), "no LHM MSR clock is present");
+
+        let mut frequency = CpuFrequency::with_sources(
+            Some(4192),
+            Some(Box::new(NoPdh)),
+            Some(Box::new(NtRows)),
+        );
+        let source = apply_cpu_frequency(&mut sample, &mut frequency);
+        assert_eq!(source, Some(CpuFreqSource::PowerInformation));
+        assert_eq!(sample["cpuFreqMhz"], 4200.0,
+            "PDH failure falls through to NtPowerInformation");
+
+        assert!(sample.get("gpuMemUsedBytes").is_none(), "no LHM/NVML memory value");
+        let mut reader = Resident;
+        gpu_memory::apply_gpu_memory(&mut sample, Some(&target), &mut reader);
+        assert_eq!(sample["gpuMemUsedBytes"], 6_442_450_944_u64,
+            "the D3DKMT segment reader fills the missing VRAM value");
     }
 
     #[test]

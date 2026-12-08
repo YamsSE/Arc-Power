@@ -43,7 +43,9 @@ pub fn enumerate() -> Vec<OsAdapter> {
         let bdf = registry_string(handle, &info, SPDRP_LOCATION_INFORMATION).and_then(|value| parse_location(&value));
         let vram_bytes = registry_memory(vendor_id, device_id, subsys.as_deref());
         let gpu_vendor = vendor_name(vendor_id);
-        let integrated = super::gpu_devices::is_integrated_style(&name);
+        // Vendor-aware so an AMD APU row reports integrated (the Intel-only
+        // name rule is kept inside the helper).
+        let integrated = super::gpu_devices::is_integrated_for_vendor(&name, vendor_id);
         let mobile = super::gpu_devices::is_mobile(&name);
         let (subsys_id, subsys_vendor_id) = split_subsys(subsys.as_deref());
         result.push(OsAdapter {
@@ -124,7 +126,7 @@ pub(crate) fn enumerate_for_alias_validation() -> Result<Vec<OsAdapter>, String>
                 bdf: Some(bdf),
                 vram_bytes: None,
                 gpu_vendor,
-                integrated: super::gpu_devices::is_integrated_style(&name),
+                integrated: super::gpu_devices::is_integrated_for_vendor(&name, vendor_id),
                 mobile: super::gpu_devices::is_mobile(&name),
             });
         }

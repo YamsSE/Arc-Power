@@ -132,7 +132,13 @@ pub struct LhmTelemetry {
     cold: bool,
 }
 impl LhmTelemetry {
-    pub fn new() -> Self { Self { executable: locate_bridge(), bridge: None, latest: None, cold: true } }
+    pub fn new() -> Self { Self::with_executable(locate_bridge()) }
+    /// A native-only install with no LibreHardwareMonitor payload. The
+    /// telemetry lanes still run; only the LHM-derived fields stay absent.
+    pub fn without_bridge() -> Self { Self::with_executable(None) }
+    fn with_executable(executable: Option<PathBuf>) -> Self {
+        Self { executable, bridge: None, latest: None, cold: true }
+    }
     pub fn available(&self) -> bool { self.executable.is_some() }
     pub fn sample(&mut self) -> Result<Value, String> {
         if let Some((at, value)) = &self.latest {
