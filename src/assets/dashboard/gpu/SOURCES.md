@@ -41,14 +41,29 @@ ratio of each model instead of stretching a card to fit.
 - `intel-igpu-chip.png` — Intel processor-package portrait used for integrated
   graphics; it is intentionally not a discrete Arc retail card.
 
-Known B570 AIBs use real vendor product imagery and are selected from the
-subsystem vendor in the dashboard-only mapper:
+Known Arc B570 AIB boards use real vendor product imagery, selected from the
+subsystem vendor in the dashboard-only mapper. The ASRock entry additionally
+covers the B580, because ASRock ships the identical shroud on both cards:
 
 - `intel-arc-b570-acer.png` — Acer Nitro Intel Arc B570 OC product identity:
   <https://www.acer.com/us-en/desktops-and-all-in-ones/components/nitro-intel-arc-b570-oc-10gb/pdp/DP.Z4CWW.P01>.
   Image gallery source:
   <https://www.overclockers.co.uk/dw/image/v2/BLRM_PRD/on/demandware.static/-/Sites-master-catalog-ocuk/default/dwbfaa4e5e/images/data/product/47/580174/f6412f5daa282749bcffd1fa8916a2a55040eba7.png?sw=672>.
-- `intel-arc-b570-asrock.png` — ASRock Intel Arc B570 Challenger 10GB OC:
+- `intel-arc-b570-asrock.png` — the portrait of the dual-fan, 2 × 100 mm
+  ASRock Intel Arc **Challenger** shroud, which ASRock ships on both the Arc
+  **B570 Challenger** (10GB OC) and the Arc **B580 Challenger**; the dashboard
+  therefore uses this portrait for ASRock B570 and B580 cards. The normal IGCL
+  adapter name does not identify the board SKU: a driver reports a generic
+  `Intel(R) Arc(TM) B580 Graphics 12GB` and the subsystem decode adds only the
+  vendor (`ASRock`), no model. An ASRock B580 is therefore mapped to this
+  portrait unless its name/model explicitly names another ASRock shroud. As a
+  consequence a **B580 Steel Legend** — or any other ASRock board whose name
+  does not say so — will also show the Challenger portrait. That is a known
+  attribution residual accepted by the product owner, not an exact per-SKU
+  claim. The triple-fan Steel Legend is excluded only when the name/model
+  identifies it (`steel legend`, `taichi`, `phantom gaming`, and the
+  `Steel-Legend`/`SteelLegend` spellings).
+  B570 product page (the source of this image):
   <https://www.asrock.com/Graphics-Card/Intel/Intel%20Arc%20B570%20Challenger%2010GB%20OC/index.us.asp>.
   Image source:
   <https://www.asrock.com/Graphics-Card/photo/Intel%20Arc%20B570%20Challenger%2010GB%20OC%28L2%29.png>.

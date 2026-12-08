@@ -78,6 +78,25 @@ export function dashboardGpuDisplayName(input: DashboardRetailAssetInput): strin
   return isIntelD270(input) ? 'Intel GPU D270' : name || 'GPU';
 }
 
+/**
+ * ASRock reuses one dual-fan 2x100 mm shroud across the Arc B570 Challenger and
+ * the Arc B580 Challenger, so a single portrait represents both. The triple-fan
+ * Steel Legend and the Taichi / Phantom Gaming board brands are different
+ * shrouds, but the mapper only ever sees the adapter name and the decoded
+ * subsystem model - neither identifies the SKU on a normal IGCL report
+ * (`Intel(R) Arc(TM) B580 Graphics 12GB` plus a bare ASRock subsystem vendor).
+ * So an ASRock B580 is treated as a Challenger unless the name/model explicitly
+ * names one of those other shrouds; a Steel Legend whose name does not say so
+ * still gets the Challenger portrait. That residual is accepted by the product
+ * owner and documented in assets/dashboard/gpu/SOURCES.md rather than presented
+ * as an exact per-SKU claim.
+ */
+function isAsrockChallengerShroud(model: string, aibModel: unknown): boolean {
+  // Accept spaces, hyphens or nothing between the words ("Steel Legend",
+  // "Steel-Legend", "SteelLegend").
+  return !/\b(?:steel[\s-]*legend|taichi|phantom[\s-]*gaming)\b/.test(`${model} ${textOf(aibModel)}`);
+}
+
 /** Pure dashboard-only retail portrait selection. It has no Apply or device-routing side effects. */
 export function dashboardRetailAssetPath(input: DashboardRetailAssetInput): string | null {
   const model = textOf(input.name);
@@ -126,7 +145,18 @@ export function dashboardRetailAssetPath(input: DashboardRetailAssetInput): stri
       // presenting an unverified reference design as the detected hardware.
       return null;
     }
-    if (hasModel('b580', model)) return `${ASSET_ROOT}intel-arc-b580.png`;
+    if (hasModel('b580', model)) {
+      // The B580 Challenger uses the same ASRock shroud as the B570 Challenger,
+      // so it reuses that portrait. Only a name/model that identifies another
+      // ASRock shroud (Steel Legend, Taichi, Phantom Gaming) opts out; the
+      // unidentifiable default is the Challenger portrait (see SOURCES.md).
+      if (aibVendor === 'asrock') {
+        return isAsrockChallengerShroud(model, input.aibModel)
+          ? `${ASSET_ROOT}intel-arc-b570-asrock.png`
+          : null;
+      }
+      return `${ASSET_ROOT}intel-arc-b580.png`;
+    }
     if (/\barc\b/.test(model)) return `${ASSET_ROOT}intel-arc-a770.png`;
   }
 
