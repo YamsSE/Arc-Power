@@ -3707,7 +3707,8 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .tweak-collapse-inner {
   min-height: 0;
   overflow: hidden;
-  padding: 10px 14px 12px;
+  /* Expanded body uses the same 14px / 16px card frame as every other card. */
+  padding: 14px 16px;
 }
 .tweak-collapse-body.is-collapsed .tweak-collapse-inner { padding-top: 0; padding-bottom: 0; }
 .tweak-collapse-inner > .card-body, .tweak-collapse-inner > .card-footer { min-height: 0; overflow: hidden; }
@@ -8438,11 +8439,24 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
   padding: var(--card-pad-y) var(--card-pad-x);
 }
 
-/* Tweaks keep their 68px disclosure header band (centred title), but the
-   horizontal frame and the expanded body now use 16px / 14px. */
+/* Tweaks keep their 68px disclosure header band (centred title) and the
+   expanded body uses the standard 14px / 16px frame. The collapsed body MUST
+   zero its vertical padding with higher specificity than the base 14/16 rule;
+   the previous 10px/14px override kept a faint slice of the description visible
+   under the 0fr grid row and made every collapsed row taller. */
 #page .tweak-card { padding: 0; }
 #page .tweak-title { padding-inline: var(--card-pad-x); }
-#page .tweak-collapse-inner { padding: 10px var(--card-pad-x) var(--card-pad-y); }
+#page .tweak-collapse-body.is-collapsed .tweak-collapse-inner {
+  padding-top: 0;
+  padding-bottom: 0;
+}
+/* The 0fr row alone leaves the hidden copy with a clipped layout rect. Hide the
+   two body children outright while collapsed so the description, paths and
+   actions have a truly empty rect (and stay out of find-in-page/a11y). */
+#page .tweak-collapse-body.is-collapsed .tweak-collapse-inner > .card-body,
+#page .tweak-collapse-body.is-collapsed .tweak-collapse-inner > .card-footer {
+  display: none;
+}
 
 /* The Arc Sleep stat strip previously added 7px top/bottom inside each tile on
    top of the card's own 14px frame, so the first text sat 22px from the wall
