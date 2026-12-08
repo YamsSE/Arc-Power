@@ -362,7 +362,11 @@ of this fix, and must be recorded separately.
 | Orphan remains | the task still exists and still names the deleted path | present | |
 
 Manual fallback, only when the Settings action cannot run and an orphan has to be
-cleared by hand. It is quoted text, not a step of this pass:
+cleared by hand. It is quoted text, not a step of this pass. Run it from an
+**elevated** prompt (Run as administrator): the task is registered at `<RunLevel>`
+`HighestAvailable`, so a normal shell fails with `Access is denied`. The in-app
+**Remove start-up registration** action (section 9.1) has no such problem because
+the app already runs elevated.
 
 ```text
 schtasks /delete /tn ArcPowerStartup /f
