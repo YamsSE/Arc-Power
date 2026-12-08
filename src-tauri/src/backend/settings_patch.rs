@@ -443,14 +443,72 @@ fn save_profile_activation_with_registration_and_hooks_under_save_queue(
         None, register, before_atomic_merge, after_profile_validation, after_settings_commit)
 }
 
+/// How the snapshot's stored key relates to the requested canonical key.
+///
+/// A profile saved under an older PNP identity still carries that alias. The
+/// alias is accepted only as a proven resolution of the requested canonical
+/// key; activation then rekeys the row so the row and the active map agree.
+#[derive(Clone, Copy)]
+enum SnapshotKeyMatch<'a> {
+    /// The snapshot already carries the requested canonical key.
+    Exact,
+    /// The snapshot carries an alias the inventory records for that adapter.
+    Alias(&'a str),
+}
+
+/// The stored key is an alias the row itself records beside the requested
+/// canonical key. This is membership in the row's own `deviceKeys` list - the
+/// alternative half of `device_selection::identity_tokens` - and deliberately
+/// says nothing about uniqueness, so a caller can tell "not this adapter's
+/// alias" (a different GPU) from "an alias whose identity is ambiguous".
+fn snapshot_alias_ownership(inventory: &[Value], device_id: u64, key: &str, stored: &str) -> bool {
+    stored != key
+        && inventory.iter()
+            .filter(|row| row.get("id").and_then(Value::as_u64) == Some(device_id))
+            .any(|row| row.get("deviceKey").and_then(Value::as_str) == Some(key)
+                && row.get("deviceKeys").and_then(Value::as_array)
+                    .is_some_and(|aliases| aliases.iter().any(|alias| alias.as_str() == Some(stored))))
+}
+
+/// The stored alias provably resolves to the requested canonical key, using the
+/// host's existing identity notion rather than a second one.
+///
+/// `exact_canonical_target` proves the requested `key` is the unique canonical
+/// `deviceKey` of exactly one row with `device_id`, and that no row shares an
+/// identity token with it (`ambiguous_indices`). The alias half is the same
+/// row's own `deviceKeys` membership. A key recorded by no row, by a second
+/// row, or on a row the inventory flags `identityAmbiguous` therefore fails, so
+/// an unrelated snapshot key can never be canonicalised onto this adapter.
+fn snapshot_alias_target(inventory: &[Value], device_id: u64, key: &str, stored: &str) -> bool {
+    snapshot_alias_ownership(inventory, device_id, key, stored)
+        && super::device_selection::exact_canonical_target(inventory, device_id, key)
+}
+
+/// Classify the snapshot's stored key against the requested canonical key.
+/// `None` means the request is not proven to target this adapter and must be
+/// refused by the calling gate.
+fn snapshot_key_match<'a>(
+    stored: Option<&'a str>, inventory: &[Value], device_id: u64, key: &str,
+) -> Option<SnapshotKeyMatch<'a>> {
+    let stored = stored?;
+    if stored == key {
+        return super::device_selection::exact_canonical_target(inventory, device_id, key)
+            .then_some(SnapshotKeyMatch::Exact);
+    }
+    snapshot_alias_target(inventory, device_id, key, stored).then_some(SnapshotKeyMatch::Alias(stored))
+}
+
 /// The snapshot is the full row applied by the renderer, not a partial patch.
 /// This only serializes writers in this host; it is not a cross-process lock.
 /// The caller must first prove that `device_key` is the unique canonical key
-/// of the applied target and must refuse mock or otherwise unsupported paths.
+/// of the applied target - directly, or as the canonical resolution of the
+/// alias the profile row still carries - and must refuse mock or otherwise
+/// unsupported paths.
 pub fn save_snapshot_activation(
-    store: &NativeStore, expected: &Value, device_key: &str, kind: BuildKind,
+    store: &NativeStore, expected: &Value, device_id: u64, device_key: &str, kind: BuildKind,
+    inventory: &[Value],
 ) -> Result<(), ProfileActivationSaveError> {
-    save_snapshot_activation_with_registration(store, expected, device_key, kind,
+    save_snapshot_activation_with_registration(store, expected, device_id, device_key, kind, inventory,
         |enabled| super::startup::set_registration(kind, enabled))
 }
 
@@ -461,7 +519,7 @@ pub fn snapshot_activation_reply(
     live: &Value, vf_step_mhz: f64,
 ) -> Value {
     snapshot_activation_reply_with(expected, device_id, key, mock_mode, inventory, live, vf_step_mhz,
-        || save_snapshot_activation(store, expected, key, kind))
+        || save_snapshot_activation(store, expected, device_id, key, kind, inventory))
 }
 
 fn snapshot_activation_reply_with(
@@ -469,12 +527,16 @@ fn snapshot_activation_reply_with(
     mock_mode: bool, inventory: &[Value], live: &Value, vf_step_mhz: f64,
     save: impl FnOnce() -> Result<(), ProfileActivationSaveError>,
 ) -> Value {
-    if mock_mode || expected.get("deviceKey").and_then(Value::as_str) != Some(key)
-        || !super::device_selection::exact_canonical_target(inventory, device_id, key)
-    {
+    // Gate 1: the snapshot's stored key must already be the requested key, or
+    // the alias that uniquely resolves to it. An alias is only accepted while
+    // the requested key is the unique canonical key of that adapter.
+    let stored_key = expected.get("deviceKey").and_then(Value::as_str);
+    if mock_mode || snapshot_key_match(stored_key, inventory, device_id, key).is_none() {
         let message = if mock_mode {
             "Profile activation is not supported in mock mode."
-        } else if expected.get("deviceKey").and_then(Value::as_str) != Some(key) {
+        } else if stored_key != Some(key)
+            && !stored_key.is_some_and(|stored| snapshot_alias_ownership(inventory, device_id, key, stored))
+        {
             "The profile snapshot targets a different GPU."
         } else {
             "The selected GPU identity could not be verified for profile activation."
@@ -514,21 +576,119 @@ pub fn publish_snapshot_activation_commit(reply: &Value, push: impl FnOnce(), re
 }
 
 fn save_snapshot_activation_with_registration(
-    store: &NativeStore, expected: &Value, device_key: &str, kind: BuildKind,
+    store: &NativeStore, expected: &Value, device_id: u64, device_key: &str, kind: BuildKind,
+    inventory: &[Value],
     register: impl FnMut(bool) -> Result<(), String>,
 ) -> Result<(), ProfileActivationSaveError> {
+    let conflict = |message: &str| ProfileActivationSaveError {
+        message: message.to_owned(), conflict: true, settings_committed: false,
+    };
     let id = expected.get("id").and_then(Value::as_str)
         .filter(|id| super::profile_store::is_valid_profile_id(id))
-        .ok_or_else(|| ProfileActivationSaveError { message: "invalid profile snapshot".into(), conflict: true, settings_committed: false })?;
-    if expected.get("deviceKey").and_then(Value::as_str) != Some(device_key)
-        || device_key.trim().is_empty()
-        || normalize_profile_gpu_key(&json!(device_key)).is_none()
-    {
-        return Err(ProfileActivationSaveError { message: "profile target is not exactly bound".into(), conflict: true, settings_committed: false });
+        .ok_or_else(|| conflict("invalid profile snapshot"))?;
+    // Gate 3: the save-time binding check, compared canonicalised-to-
+    // canonicalised. A legacy alias is accepted only when the requested key is
+    // the unique canonical key of that same adapter; that proof is what allows
+    // the row to be rekeyed before the activation commits.
+    let alias = match snapshot_key_match(
+        expected.get("deviceKey").and_then(Value::as_str), inventory, device_id, device_key,
+    ) {
+        Some(SnapshotKeyMatch::Exact) => None,
+        Some(SnapshotKeyMatch::Alias(alias)) => Some(alias.to_owned()),
+        None => return Err(conflict("profile target is not exactly bound")),
+    };
+    if device_key.trim().is_empty() || normalize_profile_gpu_key(&json!(device_key)).is_none() {
+        return Err(conflict("profile target is not exactly bound"));
     }
-    with_save_queue(|| Ok(save_profile_activation_checked_under_save_queue(
-        store, id, device_key, kind, false, Some(expected), register, || {}, || {}, || {},
+    with_save_queue(|| Ok(save_snapshot_activation_under_save_queue(
+        store, id, alias.as_deref(), device_key, expected, kind, register,
     ))).map_err(|message| ProfileActivationSaveError { message, conflict: false, settings_committed: false })?
+}
+
+/// Gate 4 and the stored-alias proof, run under the profile-mutation lock
+/// before the row is rewritten. `expected` is the renderer's snapshot exactly
+/// as the profile row was persisted, alias included.
+fn verify_snapshot_alias_before_rekey(
+    store: &NativeStore, expected: &Value, profile_id: &str, stored_key: &str,
+) -> Result<(), ProfileActivationSaveError> {
+    const CONFLICT: &str = "profile snapshot changed, was deleted, or has duplicate IDs";
+    store.with_profile_mutation(|| {
+        let profiles = super::services::native_json(store, "load-profiles", json!([]))?;
+        let rows = profiles.as_array().ok_or("profile list is invalid")?;
+        let mut matches = rows.iter().filter(|row| row.get("id").and_then(Value::as_str) == Some(profile_id));
+        let Some(row) = matches.next() else { return Err(CONFLICT.to_owned()); };
+        if row != expected || matches.next().is_some() { return Err(CONFLICT.to_owned()); }
+        // A rebind since the renderer loaded the row makes this snapshot stale.
+        if row.get("deviceKey").and_then(Value::as_str) != Some(stored_key) {
+            return Err(CONFLICT.to_owned());
+        }
+        Ok(())
+    }).map_err(|message| ProfileActivationSaveError {
+        conflict: message == CONFLICT,
+        message,
+        settings_committed: false,
+    })
+}
+
+/// Runs with `SAVE_QUEUE` held. Mirrors the tray path
+/// (`canonicalize_and_persist_tray_profile_activation_without_save_queue`):
+/// verify, canonicalise the row, commit the activation, and compensate with the
+/// exact prior field when the commit never lands. The rewrite is what lets the
+/// active map and the profile row agree on one key, which is the shape
+/// `active_profile_entries` resolves.
+fn save_snapshot_activation_under_save_queue(
+    store: &NativeStore, profile_id: &str, alias: Option<&str>, device_key: &str,
+    expected: &Value, kind: BuildKind,
+    register: impl FnMut(bool) -> Result<(), String>,
+) -> Result<(), ProfileActivationSaveError> {
+    let mut previous = None;
+    let mut did_rekey = false;
+    let rekeyed;
+    let expected = match alias {
+        Some(alias) => {
+            // Verify before rewriting: a stale or duplicate snapshot conflicts
+            // here with nothing written.
+            verify_snapshot_alias_before_rekey(store, expected, profile_id, alias)?;
+            previous = store.canonicalize_profile_device_key(profile_id, device_key)
+                .map_err(|message| ProfileActivationSaveError {
+                    message, conflict: false, settings_committed: false,
+                })?;
+            did_rekey = true;
+            // The row now names the canonical key, so the revalidated snapshot
+            // must name it too; every other field is unchanged.
+            rekeyed = { let mut snapshot = expected.clone(); snapshot["deviceKey"] = json!(device_key); snapshot };
+            &rekeyed
+        }
+        // An exact request needs no rewrite; gate 4 still runs inside the
+        // activation before any settings write.
+        None => expected,
+    };
+    match save_profile_activation_checked_under_save_queue(
+        store, profile_id, device_key, kind, false, Some(expected), register, || {}, || {}, || {},
+    ) {
+        Ok(()) => Ok(()),
+        // A committed activation owns its mapping: the canonical key stays.
+        Err(error) if error.settings_committed => Err(error),
+        Err(error) => {
+            if !did_rekey { return Err(error); }
+            // Avoid a needless rewrite when the row was already canonical.
+            if previous.as_ref().and_then(Value::as_str) == Some(device_key) { return Err(error); }
+            let detail = match store.restore_profile_device_key_if_current(
+                profile_id, device_key, previous.as_ref(),
+            ) {
+                Ok(true) => return Err(error),
+                Ok(false) => format!(
+                    "profile key compensation skipped because '{profile_id}' changed or was deleted"
+                ),
+                Err(compensation_error) => format!("profile key compensation failed: {compensation_error}"),
+            };
+            Err(ProfileActivationSaveError {
+                message: format!("{}; {detail}", error.message),
+                conflict: error.conflict,
+                settings_committed: false,
+            })
+        }
+    }
 }
 
 fn save_profile_activation_checked_under_save_queue(
@@ -1297,8 +1457,8 @@ mod tests {
             let store = fixture.store("advanced");
             let before = store.settings_store().load_settings().unwrap();
             let mut calls = 0;
-            assert!(save_snapshot_activation_with_registration(&store, &original, "gpu-a", BuildKind::Dev,
-                |_| { calls += 1; Ok(()) }).is_err());
+            assert!(save_snapshot_activation_with_registration(&store, &original, 1, "gpu-a", BuildKind::Dev,
+                &[json!({"id":1,"deviceKey":"gpu-a"})], |_| { calls += 1; Ok(()) }).is_err());
             assert_eq!(store.settings_store().load_settings().unwrap(), before);
             assert_eq!(calls, 0);
         }
@@ -1306,7 +1466,8 @@ mod tests {
             &json!({"schemaVersion":3,"profiles":[original.clone()]}).to_string());
         let store = fixture.store("advanced");
         let mut registered = Vec::new();
-        save_snapshot_activation_with_registration(&store, &original, "gpu-a", BuildKind::Dev,
+        save_snapshot_activation_with_registration(&store, &original, 1, "gpu-a", BuildKind::Dev,
+            &[json!({"id":1,"deviceKey":"gpu-a"})],
             |enabled| { registered.push(enabled); Ok(()) }).unwrap();
         let settings = store.settings_store().load_settings().unwrap();
         assert_eq!(settings["activeProfileIds"], json!({"gpu-a":"p-a","gpu-b":"p-b"}));
@@ -1314,7 +1475,8 @@ mod tests {
         assert_eq!(settings["theme"], "red");
         assert_eq!(registered, [true]);
         assert_eq!(store.settings_store().load_settings_sync().unwrap().unwrap()["activeProfileIds"], settings["activeProfileIds"]);
-        assert!(save_snapshot_activation_with_registration(&store, &original, "gpu-alias", BuildKind::Dev, |_| Ok(())).is_err());
+        assert!(save_snapshot_activation_with_registration(&store, &original, 1, "gpu-alias", BuildKind::Dev,
+            &[json!({"id":1,"deviceKey":"gpu-a"})], |_| Ok(())).is_err());
     }
 
     #[test]
@@ -1323,11 +1485,195 @@ mod tests {
         let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"activeProfileIds":{}}"#),
             &json!({"schemaVersion":3,"profiles":[original.clone()]}).to_string());
         let store = fixture.store("advanced");
-        let error = save_snapshot_activation_with_registration(&store, &original, "gpu-a", BuildKind::Installed,
-            |_| Err("registration failed".into())).unwrap_err();
+        let error = save_snapshot_activation_with_registration(&store, &original, 1, "gpu-a", BuildKind::Installed,
+            &[json!({"id":1,"deviceKey":"gpu-a"})], |_| Err("registration failed".into())).unwrap_err();
         assert!(error.settings_committed);
         assert_eq!(error.message, "registration failed");
         assert_eq!(store.settings_store().load_settings().unwrap()["activeProfileIds"]["gpu-a"], "p-a");
+    }
+
+    /// A persisted profile bound under an older PNP identity, and the inventory
+    /// row that still records that alias beside its canonical key.
+    const LEGACY_ALIAS: &str = "pnp:PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000";
+    const CANONICAL_KEY: &str = "pci:0x00008086:0x0000e20b@3:0.0";
+
+    fn alias_inventory() -> Value {
+        json!([{"id":1,"deviceKey":CANONICAL_KEY,"deviceKeys":[CANONICAL_KEY,LEGACY_ALIAS]}])
+    }
+
+    fn alias_profile() -> Value {
+        json!({"id":"p-a","name":"Legacy","deviceKey":LEGACY_ALIAS,"settings":{"powerLimitW":114}})
+    }
+
+    fn persisted_device_key(store: &NativeStore) -> Value {
+        super::super::services::native_json(store, "load-profiles", json!([])).unwrap()[0]["deviceKey"].clone()
+    }
+
+    /// A profile saved under an older PNP identity activates when the renderer
+    /// requests its canonical key: the row is rekeyed to that canonical key and
+    /// the active map is keyed the same way, which is the only shape
+    /// `active_profile_entries` accepts.
+    #[test]
+    fn snapshot_activation_rekeys_a_legacy_alias_profile_to_the_canonical_key() {
+        let profile = alias_profile();
+        let inventory = alias_inventory();
+        let rows = inventory.as_array().unwrap();
+        let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"activeProfileIds":{}}"#),
+            &json!({"schemaVersion":3,"profiles":[profile.clone()]}).to_string());
+        let store = fixture.store("advanced");
+        let before = fixture.bytes("profiles.json");
+        let reply = snapshot_activation_reply_with(&profile, 1, CANONICAL_KEY, false, rows, &Value::Null, 10.0,
+            || save_snapshot_activation_with_registration(
+                &store, &profile, 1, CANONICAL_KEY, BuildKind::Dev, rows, |_| Ok(())));
+        assert_eq!(reply, json!({"status":"success","committed":true}));
+        let settings = store.settings_store().load_settings().unwrap();
+        assert_eq!(settings["activeProfileIds"][CANONICAL_KEY], "p-a");
+        assert_eq!(settings["activeProfileIds"].as_object().unwrap().len(), 1,
+            "an alias must never enter the active map");
+        assert!(settings["activeProfileIds"].get(LEGACY_ALIAS).is_none());
+        assert_eq!(settings["activeProfileId"], "p-a");
+        assert_eq!(store.settings_store().load_settings_sync().unwrap().unwrap()["activeProfileIds"],
+            settings["activeProfileIds"]);
+        let persisted = super::super::services::native_json(&store, "load-profiles", json!([])).unwrap();
+        let mut rekeyed = profile.clone();
+        rekeyed["deviceKey"] = json!(CANONICAL_KEY);
+        assert_eq!(persisted[0], rekeyed,
+            "the persisted row is rekeyed to the canonical key with the commit");
+        assert_ne!(fixture.bytes("profiles.json"), before);
+        // The store's resolver drops a mapping whose key disagrees with the
+        // profile row, so the canonical-keyed entry only survives once the row
+        // itself is canonical.
+        let entries = super::super::profile_store::active_profile_entries(
+            &settings, persisted.as_array().unwrap());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["deviceKey"], CANONICAL_KEY);
+        assert_eq!(entries[0]["profileId"], "p-a");
+    }
+
+    /// The rekey is compensated when the settings commit never lands, mirroring
+    /// the tray path's conditional restore.
+    #[test]
+    fn snapshot_activation_restores_the_alias_when_the_settings_commit_fails() {
+        let profile = alias_profile();
+        let inventory = alias_inventory();
+        let rows = inventory.as_array().unwrap();
+        let fixture = Fixture::new(None, &json!({"schemaVersion":3,"profiles":[profile.clone()]}).to_string());
+        // A directory where the settings sidecar belongs makes the activation's
+        // settings read fail, so the commit cannot land.
+        fs::create_dir(fixture.0.join("settings.json")).unwrap();
+        let store = fixture.store("advanced");
+        let before = fixture.bytes("profiles.json");
+        let error = save_snapshot_activation_with_registration(
+            &store, &profile, 1, CANONICAL_KEY, BuildKind::Dev, rows, |_| Ok(())).unwrap_err();
+        assert!(!error.conflict, "the proven alias request must reach the settings commit: {}", error.message);
+        assert!(!error.settings_committed, "nothing may be committed");
+        assert!(store.settings_store().load_settings_sync().unwrap().is_none(),
+            "a failed commit publishes no cache");
+        assert_ne!(fixture.bytes("profiles.json"), before,
+            "the failed activation rekeyed and then restored the row");
+        let persisted = super::super::services::native_json(&store, "load-profiles", json!([])).unwrap();
+        assert_eq!(persisted[0], profile, "the rekey is rolled back to the alias");
+        assert_eq!(persisted_device_key(&store), LEGACY_ALIAS);
+    }
+
+    /// A shared or declared-ambiguous alias keeps failing: only a uniquely owned
+    /// alias resolves to the requested canonical adapter.
+    #[test]
+    fn snapshot_activation_still_refuses_a_shared_or_declared_ambiguous_alias() {
+        let profile = alias_profile();
+        let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"activeProfileIds":{}}"#),
+            &json!({"schemaVersion":3,"profiles":[profile.clone()]}).to_string());
+        let store = fixture.store("advanced");
+        let before = fixture.bytes("profiles.json");
+        let ambiguous = json!([
+            {"id":1,"deviceKey":CANONICAL_KEY,"deviceKeys":[CANONICAL_KEY,LEGACY_ALIAS]},
+            {"id":2,"deviceKey":"pci:0x00008086:0x0000e20b@4:0.0","deviceKeys":[LEGACY_ALIAS]},
+        ]);
+        for inventory in [ambiguous, json!([
+            {"id":1,"deviceKey":CANONICAL_KEY,"deviceKeys":[CANONICAL_KEY,LEGACY_ALIAS],"identityAmbiguous":true},
+        ])] {
+            let rows = inventory.as_array().unwrap();
+            let reply = snapshot_activation_reply_with(&profile, 1, CANONICAL_KEY, false, rows, &Value::Null, 10.0,
+                || panic!("an ambiguous alias must not save"));
+            assert_eq!(reply["status"], "unsupported", "{inventory}");
+            assert_eq!(reply["committed"], false);
+            assert_eq!(reply["message"], "The selected GPU identity could not be verified for profile activation.");
+            let error = save_snapshot_activation_with_registration(
+                &store, &profile, 1, CANONICAL_KEY, BuildKind::Dev, rows, |_| Ok(())).unwrap_err();
+            assert!(error.conflict, "{inventory}");
+            assert_eq!(error.message, "profile target is not exactly bound");
+            assert_eq!(fixture.bytes("profiles.json"), before, "an ambiguous alias writes nothing");
+        }
+        assert!(store.settings_store().load_settings_sync().unwrap().is_none());
+        // Control: the same request commits once the alias is uniquely owned.
+        let inventory = alias_inventory();
+        let reply = snapshot_activation_reply_with(&profile, 1, CANONICAL_KEY, false, inventory.as_array().unwrap(),
+            &Value::Null, 10.0, || save_snapshot_activation_with_registration(
+                &store, &profile, 1, CANONICAL_KEY, BuildKind::Dev, inventory.as_array().unwrap(), |_| Ok(())));
+        assert_eq!(reply, json!({"status":"success","committed":true}));
+        assert_eq!(persisted_device_key(&store), CANONICAL_KEY);
+    }
+
+    /// Gate 4 keeps its exact semantics and runs before any rewrite: snapshot
+    /// and persisted row both still carry the alias, so a stale, deleted or
+    /// duplicated snapshot conflicts with the snapshot message and writes
+    /// nothing.
+    #[test]
+    fn snapshot_activation_still_conflicts_a_stale_legacy_alias_snapshot() {
+        let profile = alias_profile();
+        let inventory = alias_inventory();
+        let rows = inventory.as_array().unwrap();
+        let mut stale = profile.clone();
+        stale["settings"]["powerLimitW"] = json!(90);
+        for (label, snapshot, stored) in [
+            ("stale", stale.clone(), json!([profile.clone()])),
+            ("deleted", profile.clone(), json!([])),
+            ("duplicate", profile.clone(), json!([profile.clone(), profile.clone()])),
+        ] {
+            let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"activeProfileIds":{"gpu-b":"p-b"}}"#),
+                &json!({"schemaVersion":3,"profiles":stored}).to_string());
+            let store = fixture.store("advanced");
+            let before = fixture.bytes("profiles.json");
+            let error = save_snapshot_activation_with_registration(
+                &store, &snapshot, 1, CANONICAL_KEY, BuildKind::Dev, rows, |_| Ok(())).unwrap_err();
+            assert!(error.conflict, "{label}: {}", error.message);
+            assert_eq!(error.message, "profile snapshot changed, was deleted, or has duplicate IDs", "{label}");
+            assert_eq!(fixture.bytes("profiles.json"), before, "{label}: nothing may be written");
+            assert!(store.settings_store().load_settings_sync().unwrap().is_none(), "{label}: nothing committed");
+        }
+    }
+
+    /// A snapshot key the inventory never records for the resolved row is still
+    /// refused; only the row's own alias makes the canonical request valid.
+    #[test]
+    fn snapshot_activation_refuses_a_snapshot_key_unrelated_to_the_resolved_row() {
+        let inventory = alias_inventory();
+        let rows = inventory.as_array().unwrap();
+        let mut profile = alias_profile();
+        profile["deviceKey"] = json!("pnp:PCI\\VEN_8086&DEV_E20B&SUBSYS_FFFFFFFF");
+        let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"activeProfileIds":{}}"#),
+            &json!({"schemaVersion":3,"profiles":[profile.clone()]}).to_string());
+        let store = fixture.store("advanced");
+        let before = fixture.bytes("profiles.json");
+        let reply = snapshot_activation_reply_with(&profile, 1, CANONICAL_KEY, false, rows, &Value::Null, 10.0,
+            || panic!("an unrelated snapshot key must not save"));
+        assert_eq!(reply["status"], "unsupported");
+        assert_eq!(reply["message"], "The profile snapshot targets a different GPU.");
+        let error = save_snapshot_activation_with_registration(
+            &store, &profile, 1, CANONICAL_KEY, BuildKind::Dev, rows, |_| Ok(())).unwrap_err();
+        assert!(error.conflict);
+        assert_eq!(error.message, "profile target is not exactly bound");
+        assert_eq!(fixture.bytes("profiles.json"), before, "an unrelated snapshot key writes nothing");
+        // Control: the row-owned alias in the same slot commits.
+        let profile = alias_profile();
+        let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"activeProfileIds":{}}"#),
+            &json!({"schemaVersion":3,"profiles":[profile.clone()]}).to_string());
+        let store = fixture.store("advanced");
+        let reply = snapshot_activation_reply_with(&profile, 1, CANONICAL_KEY, false, rows, &Value::Null, 10.0,
+            || save_snapshot_activation_with_registration(
+                &store, &profile, 1, CANONICAL_KEY, BuildKind::Dev, rows, |_| Ok(())));
+        assert_eq!(reply, json!({"status":"success","committed":true}));
+        assert_eq!(persisted_device_key(&store), CANONICAL_KEY);
     }
 
     #[test]
@@ -1346,7 +1692,7 @@ mod tests {
         ]});
         let reply = snapshot_activation_reply_with(&profile, 1, "gpu-a", false, &inventory, &live, 10.0,
             || save_snapshot_activation_with_registration(
-                &store, &profile, "gpu-a", BuildKind::Dev, |_| Ok(())));
+                &store, &profile, 1, "gpu-a", BuildKind::Dev, &inventory, |_| Ok(())));
         assert_eq!(reply, json!({"status":"success","committed":true}));
         assert_eq!(store.settings_store().load_settings().unwrap()["activeProfileIds"]["gpu-a"], "p-vf");
     }
@@ -1381,7 +1727,7 @@ mod tests {
         let store = fixture.store("advanced");
         let reply = snapshot_activation_reply_with(&profile, 1, "gpu-a", false, &inventory, &live, 10.0,
             || save_snapshot_activation_with_registration(
-                &store, &profile, "gpu-a", BuildKind::Dev, |_| Ok(())));
+                &store, &profile, 1, "gpu-a", BuildKind::Dev, &inventory, |_| Ok(())));
         assert_eq!(reply, json!({"status":"success","committed":true}));
         assert_eq!(store.settings_store().load_settings().unwrap()["activeProfileIds"]["gpu-a"], "p-vf");
     }
@@ -1489,7 +1835,7 @@ mod tests {
         let store = fixture.store("advanced");
         let run = |mock, key: &str, rows: &[Value], snapshot: &Value| snapshot_activation_reply_with(
             snapshot, 1, key, mock, rows, &Value::Null, 10.0, || save_snapshot_activation_with_registration(
-                &store, snapshot, key, BuildKind::Dev, |_| Ok(())));
+                &store, snapshot, 1, key, BuildKind::Dev, rows, |_| Ok(())));
         assert_eq!(run(true, "gpu-a", &inventory, &profile)["status"], "unsupported");
         assert_eq!(run(false, "alias", &inventory, &profile)["status"], "unsupported");
         assert_eq!(run(false, "gpu-a", &[], &profile)["status"], "unsupported");
@@ -1500,8 +1846,8 @@ mod tests {
             &json!({"schemaVersion":3,"profiles":[profile.clone()]}).to_string());
         let failure_store = failure_fixture.store("advanced");
         let failure = snapshot_activation_reply_with(&profile, 1, "gpu-a", false, &inventory, &Value::Null, 10.0,
-            || save_snapshot_activation_with_registration(&failure_store, &profile, "gpu-a", BuildKind::Installed,
-                |_| Err("registration".into())));
+            || save_snapshot_activation_with_registration(&failure_store, &profile, 1, "gpu-a", BuildKind::Installed,
+                &inventory, |_| Err("registration".into())));
         assert_eq!(failure, json!({"status":"error","committed":true,"message":"registration"}));
         assert_eq!(failure_store.settings_store().load_settings().unwrap()["activeProfileIds"]["gpu-a"], "p-a");
         let calls = std::cell::Cell::new(0);

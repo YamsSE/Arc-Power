@@ -2,6 +2,7 @@ import { api } from '../ipc.ts';
 import { el } from '../dom.ts';
 import { toast } from './toast.ts';
 import { showRecordingHotkeyDialog } from './recording-hotkey-dialog.ts';
+import { postprocessScaleAvailabilityUntilKnown, postprocessScaleNoteVisible, type PostprocessScaleAvailability } from './sharpening-status.ts';
 import { buildDropdown, type DropdownElement } from './dropdown.ts';
 import type { ArcSuperResolutionState, ArcSuperResolutionValue, PostprocessScaleHotkeyState, PostprocessSharpeningGlobal, PostprocessSharpeningValue, PostprocessWindowSelection } from '../types.ts';
 
@@ -29,6 +30,11 @@ export function renderPostprocessWindowSelector(): HTMLElement {
   let runtimeWarning = '';
   let selectionRevision = 0;
   let selectionOperation = 0;
+  // B5: the backend's stable capture flag (absent = capture is included) plus
+  // this surface's own "the flag has arrived" bit. Until the first payload
+  // lands an absent member means "not yet known", never "available".
+  let capturePaused = false;
+  let captureKnown = false;
   const selectionText = (): string => {
     if (selection.phase === 'countdown') return selection.secondsRemaining > 0
       ? `Switch to your game · ${selection.secondsRemaining}s.`
@@ -37,8 +43,27 @@ export function renderPostprocessWindowSelector(): HTMLElement {
     return 'Effects start on the selected game and pause when you switch away.';
   };
   const statusText = (): string => error || runtimeWarning || selectionText();
+  // B5: the one availability reading both the render pass and the status push
+  // use. The gate is the backend boolean - never the reason copy - and it is
+  // closed until that boolean has actually arrived.
+  const scaleAvailability = (): PostprocessScaleAvailability =>
+    postprocessScaleAvailabilityUntilKnown({ known: captureKnown, status: { capturePaused } });
+  // B5: the paused runtime publishes the pause sentence as status.reason and
+  // the status line above renders it, so the standalone note must not repeat
+  // it. A different status line (the idle hint, an error) still needs the note.
+  const syncPausedNote = (availability: PostprocessScaleAvailability): void => {
+    const existing = root.querySelector<HTMLElement>('.postprocess-scale-paused');
+    if (!postprocessScaleNoteVisible(availability, statusText())) { existing?.remove(); return; }
+    if (existing) return;
+    const status = root.querySelector<HTMLElement>('.postprocess-window-status');
+    status?.insertAdjacentElement('afterend', el('p', { class: 'card-note postprocess-scale-paused', text: availability.note }));
+  };
   const render = (): void => {
-    const select = el('button', { class: 'btn btn-primary btn-sm postprocess-scale', text: busy || selection.phase === 'countdown' ? 'Selecting…' : 'Scale', disabled: busy || stopping || selection.phase === 'countdown', title: 'Switch to your game within five seconds after pressing Scale', onclick: () => void selectWindow() });
+    // B5: Scale must not be pressable into a guaranteed failure. The gate is
+    // the backend boolean - never a comparison against the reason copy.
+    const availability = scaleAvailability();
+    const scaleTitle = availability.note || 'Switch to your game within five seconds after pressing Scale';
+    const select = el('button', { class: 'btn btn-primary btn-sm postprocess-scale', text: busy || selection.phase === 'countdown' ? 'Selecting…' : 'Scale', disabled: busy || stopping || selection.phase === 'countdown' || !availability.enabled, title: scaleTitle, onclick: () => void selectWindow() });
     const stop = el('button', { class: 'btn btn-ghost btn-sm postprocess-stop', text: stopping ? 'Stopping…' : 'Stop', disabled: stopping || (selection.phase === 'idle' && !busy), 'aria-label': 'Stop scaling and sharpening', title: 'Stop the active scaling session or cancel selection', onclick: () => void stopWindow() });
     const setHotkey = el('button', { class: 'btn btn-ghost btn-sm', text: hotkeyBusy ? 'Saving…' : `Hotkey: ${hotkey?.accelerator ?? 'Alt+F10'}`, disabled: hotkeyBusy, title: 'Set the global shortcut for starting and stopping Scale', onclick: () => void editHotkey() });
     const clearHotkey = el('button', {
@@ -55,6 +80,7 @@ export function renderPostprocessWindowSelector(): HTMLElement {
         ]),
       ]),
       el('p', { class: 'sharpening-runtime-status postprocess-window-status', text: statusText() }),
+      ...(postprocessScaleNoteVisible(availability, statusText()) ? [el('p', { class: 'card-note postprocess-scale-paused', text: availability.note })] : []),
       el('div', { class: 'graphics-card-actions' }, [select, stop, setHotkey, clearHotkey]),
       ...(hotkey && !hotkey.registered ? [el('p', { class: 'postprocess-hotkey-warning', text: hotkey.reason || `Scale shortcut ${hotkey.accelerator} could not be registered.` })] : []),
     );
@@ -127,7 +153,14 @@ export function renderPostprocessWindowSelector(): HTMLElement {
   render();
   const initialRevision = selectionRevision;
   void api.postprocessSharpeningGet().then((state) => {
-    if (!root.isConnected || initialRevision !== selectionRevision || !state.selection) return;
+    if (!root.isConnected) return;
+    // B5: capture availability lands with the first read (it is a build
+    // constant, not a sample), so the button is gated before any interaction.
+    // A payload without the member still means available - it is this surface
+    // that stops treating "not read yet" as "available".
+    const paused = state.capturePaused === true;
+    if (!captureKnown || paused !== capturePaused) { capturePaused = paused; captureKnown = true; render(); }
+    if (initialRevision !== selectionRevision || !state.selection) return;
     selection = state.selection;
     render();
   }).catch(() => {});
@@ -146,11 +179,14 @@ export function renderPostprocessWindowSelector(): HTMLElement {
     runtimeWarning = typeof status.reason === 'string' && status.reason.trim() ? status.reason : '';
     const text = root.querySelector<HTMLElement>('.postprocess-window-status');
     if (text) text.textContent = statusText();
+    const availability = scaleAvailability();
+    syncPausedNote(availability);
     const stop = root.querySelector<HTMLButtonElement>('.postprocess-stop');
     if (stop) stop.disabled = stopping || (selection.phase === 'idle' && !busy);
     const scale = root.querySelector<HTMLButtonElement>('.postprocess-scale');
     if (scale) {
-      scale.disabled = busy || stopping || selection.phase === 'countdown';
+      // B5: a status push must never re-enable Scale while capture is absent.
+      scale.disabled = busy || stopping || selection.phase === 'countdown' || !availability.enabled;
       scale.textContent = busy || selection.phase === 'countdown' ? 'Selecting…' : 'Scale';
     }
   });

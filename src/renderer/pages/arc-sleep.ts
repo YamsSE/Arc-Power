@@ -120,6 +120,10 @@ export const arcSleepPage: Page = {
       const dirty = (): boolean => enabled.checked !== original.enabled || Number(value.value) !== original.value;
       const updateBaseCapUi = (): void => {
         enabled.disabled = !supported || applyingBaseCap;
+        // A2/A-D2: only the in-flight apply is a busy control. A merely
+        // unsupported toggle stays `default` - the old CSS put a wait cursor
+        // on every disabled switch, which read as a probe in flight.
+        enabled.classList.toggle('is-loading', applyingBaseCap);
         value.disabled = !supported || applyingBaseCap || !enabled.checked;
         valueText.textContent = `${Number(value.value)} FPS`;
         apply.disabled = !supported || applyingBaseCap || !dirty();

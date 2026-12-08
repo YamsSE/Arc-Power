@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-const LOG_FILES: &[&str] = &["webview.log", "dialog.log", "recording.log", "rebar-diagnostic.log"];
+const LOG_FILES: &[&str] = &["webview.log", "dialog.log", "recording.log", "rebar-diagnostic.log", "graphics-diagnostic.log"];
 const TAIL_LINES: usize = 40;
 const TAIL_BYTES: u64 = 8192;
 
@@ -178,6 +178,17 @@ mod tests {
         assert!(text.contains("error: Cannot read the snapshot marker for TdrDelay"), "{text}");
         assert!(text.contains("Access is denied. (os error 5)"), "{text}");
         assert!(text.contains("step 2 not-run - TdrDdiDelay"), "{text}");
+    }
+
+    #[test]
+    fn the_support_bundle_tails_the_graphics_diagnostic_log() {
+        // B4: a graphics failure filed only in memory is invisible to support;
+        // the snapshot must read the dedicated file, and the ReBAR log stays.
+        assert!(
+            LOG_FILES.contains(&"graphics-diagnostic.log"),
+            "graphics-diagnostic.log must ride the support bundle: {LOG_FILES:?}"
+        );
+        assert!(LOG_FILES.contains(&"rebar-diagnostic.log"));
     }
 
     #[test]

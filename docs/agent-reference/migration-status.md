@@ -130,9 +130,18 @@
   truth, broker-forward routing and post-settings-save refresh. The panel's
   tuning/graphics/recording/OBS channels remain Electron-owned.
 - Native screen post-processing (`postprocess_sharpening.rs`) owns the
-  Sharpening/ASR channels, settings file, foreground identity, helper process
-  lifecycle/protocol, status/global events and the native `postprocess-scale`
-  shortcut in normal Tauri runs. Live helper capture remains a desktop gate.
+  Sharpening/ASR channels, settings file, foreground identity, the separate
+  `ArcPower.ScreenSharpen.exe` helper's lifecycle/protocol, status/global
+  events and the native `postprocess-scale` shortcut in normal Tauri runs.
+  A production native Tauri build gates both screen effects off
+  (`allow_capture_overlay: false`, `allow_asr_capture: false`; commit
+  `731f8f7`, 2026-11-26), so it keeps stored preferences, rejects new enables
+  with a paused reason and never launches the helper; the non-mock Electron
+  entry still constructs the runtime with both flags true and can launch it.
+  That is a flag flip and the rejection path predates it; live helper capture
+  stays gated until a non-intrusive (no second presentation) path exists, and
+  its composition/VRR/frame-pacing impact is unconfirmed (no PresentMon
+  `PresentMode` rows were collected).
 - Native Graphics (`graphics.rs`, `shared_memory_override.rs`) owns
   `graphics:get`/`graphics:apply` and the `graphics:state-updated` push (main +
   advanced-overlay) for elevated, non-mock Tauri runs: IGCL 3D features 1/2/7/9/
@@ -141,10 +150,14 @@
   handling. A narrowed Arc Sleep gate delegates before any read/write only for a
   journal record this build cannot parse (a foreign owner); Arc Sleep journals,
   pending base changes and enabled Base Caps are handled natively, and Base Cap
-  writes go through the controller transaction. Sharpening is
-  in-process feature 7 (no child helper), so driver faults are no longer
-  isolated. Fake-seam tested; the live Graphics-tab pass and a real RTSS
-  limiter apply/restore remain desktop gates.
+  writes go through the controller transaction. The legacy IGCL 3D feature-7
+  sharpening setter (`set_sharpening`) is in-process with no child helper, so
+  driver faults there are not isolated. It is not the screen overlay, which is
+  the separate `ArcPower.ScreenSharpen.exe` helper above; the Graphics page
+  strips the driver setter from its editable draft (`delete draft.sharpening`
+  in `pages/graphics.ts`), so persisted values stay readable but are not
+  applied from that page. Fake-seam tested; the live Graphics-tab pass and a
+  real RTSS limiter apply/restore remain desktop gates.
 - Native Display (`display.rs`, `display_apply.rs`, `display_wire_format_apply.rs`,
   `display_scaling_apply.rs`, `display_scaling_state.rs`,
   `display_retro_scaling_apply.rs`, `display_color_state.rs`,
@@ -486,3 +499,12 @@
   still run under the Electron compatibility host; shipped Tauri builds do not,
   and a native-only package cannot start `--mock` while mock forces
   `headless = false`.
+- Documentation correction, 2026-12-08: the screen post-processing and Graphics
+  bullets above contradicted each other about sharpening. They describe two
+  different surfaces �?" `postprocess_sharpening.rs` owns the separate
+  `ArcPower.ScreenSharpen.exe` overlay/ASR helper, while `graphics.rs` owns the
+  IGCL 3D feature-7 driver setter (in-process, de-wired from the Graphics page).
+  Both screen effects are gated off in the production native Tauri build since
+  commit `731f8f7` (2026-11-26, flag flip only; the non-mock Electron entry
+  still enables them); the overlay's composition/VRR/frame-pacing impact
+  remains unconfirmed.

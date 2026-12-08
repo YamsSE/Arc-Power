@@ -1249,6 +1249,10 @@ export interface GraphicsState {
   sharpeningReason?: string | null;
   sharpeningPerAppSupport?: boolean;
   sharpeningLiveChange?: boolean;
+  /** B3: why this adapter's driver controls are unavailable. The member is
+   *  ABSENT when the driver genuinely reports zero 3D features - absence keeps
+   *  the four "Not supported on this GPU." cards. */
+  unavailable?: { code: string; message: string } | null;
 }
 
 /** M8: the graphics:apply envelope - the FRESH read-back (graphicsState)
@@ -1727,6 +1731,9 @@ export interface PostprocessSharpeningGlobal {
   value: PostprocessSharpeningValue;
   overrideCount: number;
   runtimeReady: boolean;
+  /** B5: true when this build carries no screen capture, so Scale cannot run.
+   *  Absent (older payloads, the Electron dev provider) means "not paused". */
+  capturePaused?: boolean;
   provider: 'screen' | 'managed';
   requiresRestart: boolean;
   launchSupported?: boolean;

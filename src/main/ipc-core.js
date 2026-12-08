@@ -50,7 +50,7 @@ import { amdComputeUnitsOf } from '../shared/amd-static-info.ts';
 import { normalizeArcSleepSettings } from './arc-sleep-policy.js';
 import { executeApply, withCapabilityFlags, createNullOldIgcl, ocModeRefusal, refusalPerControl, extendedUnavailableRefusal, extendedUnavailablePerControl, extendedRangesFor, tempCapabilityRefusal, tempCapabilityPerControl, isSysmanPrimaryPowerRequest, wcUnitControls, EXTENDED_UNAVAILABLE_MSG, OC_MODES, OC_MODE_ADVANCED, ALCHEMIST_NEGATIVE_VOLT_OFFSET_MIN_V, applyStateMayHaveChanged } from './apply-routing.js';
 import { isElevated as detectElevated } from './elevation.js';
-import { THEMES, OVERLAY_POSITIONS, OVERLAY_STAT_IDS, OVERLAY_STATS_DEFAULT, OVERLAY_POLL_MS_DEFAULT, OVERLAY_RENDERERS, normalizeOverlayRenderer, normalizeMonitorLogMetrics, activeProfileEntries } from './store/profile-store.js';
+import { THEMES, OVERLAY_POSITIONS, OVERLAY_STAT_IDS, OVERLAY_STATS_DEFAULT, OVERLAY_POLL_MS_DEFAULT, OVERLAY_RENDERERS, normalizeOverlayRenderer, normalizeMonitorLogMetrics, activeProfileEntries, normalizeActiveProfileIds, normalizeProfileGpuKey } from './store/profile-store.js';
 // M17c: the vendor-telemetry lane (non-Intel GPU readouts - NVML/ADL via
 // koffi, hook = the no-device telemetry path, mock fixtures under
 // RID_MOCK_VENDOR).
@@ -1093,6 +1093,73 @@ export function assertNoPayload(args, channel) {
   if (args.length > 0) {
     throw new Error(`${channel} takes no payload`);
   }
+}
+
+/**
+ * Native `device_selection::exact_canonical_target`: the applied adapter must
+ * still be uniquely identified by its own canonical key, not by an alias or a
+ * colliding identity token. Mirrored here so the compatibility host refuses
+ * exactly what the shipped host refuses.
+ */
+function exactCanonicalDeviceTarget(devices, deviceId, deviceKey) {
+  if (typeof deviceKey !== 'string' || deviceKey.trim().length === 0) return false;
+  const rows = Array.isArray(devices) ? devices : [];
+  const matches = rows
+    .map((row, index) => ({ row, index }))
+    .filter(({ row }) => row?.id === deviceId);
+  if (matches.length !== 1) return false;
+  const [{ row, index }] = matches;
+  if (row?.deviceKey !== deviceKey) return false;
+  return !ambiguousDeviceIndices(rows).has(index);
+}
+
+function deviceIdentityTokens(device) {
+  const stable = typeof device?.deviceKey === 'string' && device.deviceKey.length > 0
+    ? device.deviceKey
+    : deviceHardwareKey(device);
+  const tokens = [stable];
+  if (Array.isArray(device?.deviceKeys)) {
+    for (const key of device.deviceKeys) {
+      if (typeof key === 'string' && key.length > 0) tokens.push(key);
+    }
+  }
+  return [...new Set(tokens)];
+}
+
+function ambiguousDeviceIndices(rows) {
+  const owners = new Map();
+  rows.forEach((device, index) => {
+    for (const token of deviceIdentityTokens(device)) {
+      if (!owners.has(token)) owners.set(token, new Set());
+      owners.get(token).add(index);
+    }
+  });
+  const result = new Set();
+  rows.forEach((device, index) => {
+    if (device?.identityAmbiguous === true) result.add(index);
+  });
+  for (const indexes of owners.values()) {
+    if (indexes.size > 1) for (const index of indexes) result.add(index);
+  }
+  return result;
+}
+
+/**
+ * Native parity for the snapshot activation's alias canonicalisation: a profile
+ * saved under an older PNP identity keeps that alias in its stored row, while
+ * the renderer requests activation with the adapter's resolved canonical key.
+ * When `deviceKey` is that adapter's unique canonical key and `storedKey` is
+ * one of the same adapter's retained aliases, the stored key canonicalises to
+ * `deviceKey` and the activation proceeds. Every other mismatch stays null, so
+ * the caller keeps its existing refusal.
+ */
+function canonicalSnapshotProfileKey(devices, deviceId, deviceKey, storedKey) {
+  if (typeof storedKey !== 'string' || storedKey.length === 0) return null;
+  if (storedKey === deviceKey) return deviceKey;
+  if (!exactCanonicalDeviceTarget(devices, deviceId, deviceKey)) return null;
+  const rows = Array.isArray(devices) ? devices : [];
+  const target = rows.find((row) => row?.id === deviceId);
+  return target && deviceIdentityTokens(target).includes(storedKey) ? deviceKey : null;
 }
 
 function finiteSessionNumber(value) {
@@ -6038,6 +6105,146 @@ export function createIpcHandlers({
         return { profiles: await store.loadProfiles(), settings: await store.loadSettings() };
         });
       },
+
+      // Compatibility-host parity for the native snapshot activation. Native
+      // shipped builds own this channel outright; the Electron/mock host must
+      // still commit it so the differential harness exercises the same
+      // per-GPU map entry + legacy scalar write instead of a refusal. The
+      // native mock-mode refusal deliberately does not apply here: this host
+      // IS the compatibility host. The write goes through the existing
+      // profiles-settings-save envelope so there is exactly one notion of
+      // "active" and one settings store path. A legacy alias activation also
+      // rebinds the stored row to the canonical key (with rollback) because the
+      // store's resolver requires the row key and map key to be identical.
+      'profiles-activate-snapshot': async (...args) => serializeGameProfileMutation(async () => {
+        if (args.length !== 3) throw new Error('profiles-activate-snapshot expects snapshot, device id and key');
+        const [snapshot, deviceId, deviceKey] = args;
+        if (!Number.isInteger(deviceId) || deviceId < 0) throw new Error('invalid device id');
+        if (typeof deviceKey !== 'string') throw new Error('invalid device key');
+        const snapshotKey = snapshot && typeof snapshot === 'object' ? snapshot.deviceKey : undefined;
+        let inventory = [];
+        try {
+          inventory = await backend.listDevices();
+        } catch {
+          inventory = [];
+        }
+        // Mirror the native gate order: canonicalise the snapshot's STORED key
+        // before refusing the mismatch. An alias-bound profile from an older
+        // build is still this adapter's profile, and its canonical key is what
+        // the renderer requested.
+        const boundKey = canonicalSnapshotProfileKey(inventory, deviceId, deviceKey, snapshotKey);
+        if (boundKey === null) {
+          return { status: 'unsupported', committed: false, message: 'The profile snapshot targets a different GPU.' };
+        }
+        if (!exactCanonicalDeviceTarget(inventory, deviceId, deviceKey)) {
+          return {
+            status: 'unsupported',
+            committed: false,
+            message: 'The selected GPU identity could not be verified for profile activation.',
+          };
+        }
+        if (!snapshot || typeof snapshot.id !== 'string' || !isValidProfileId(snapshot.id)) {
+          return { status: 'conflict', committed: false, message: 'invalid profile snapshot' };
+        }
+        const normalizedKey = normalizeProfileGpuKey(deviceKey);
+        if (!normalizedKey || normalizeProfileGpuKey(boundKey) !== normalizedKey) {
+          return { status: 'conflict', committed: false, message: 'profile target is not exactly bound' };
+        }
+        // The snapshot is the full row the renderer applied. Re-prove it is
+        // still the one stored row, matching the native lock-scoped check.
+        const profiles = await store.loadProfiles();
+        const matches = (Array.isArray(profiles) ? profiles : [])
+          .filter((row) => row?.id === snapshot.id);
+        if (matches.length !== 1 || !isDeepStrictEqual(matches[0], snapshot)) {
+          return {
+            status: 'conflict',
+            committed: false,
+            message: 'profile snapshot changed, was deleted, or has duplicate IDs',
+          };
+        }
+        // The stored row still holds its old alias; re-prove it canonicalises
+        // to this same adapter, exactly like the missing/foreign-row refusal.
+        const storedCanonicalKey = canonicalSnapshotProfileKey(
+          inventory, deviceId, deviceKey, matches[0].deviceKey,
+        );
+        if (storedCanonicalKey === null || normalizeProfileGpuKey(storedCanonicalKey) !== normalizedKey) {
+          return {
+            status: 'error',
+            committed: false,
+            message: `saved profile '${snapshot.id}' no longer targets GPU '${deviceKey}'`,
+          };
+        }
+        // The persisted row must carry the SAME canonical key as the active
+        // map: the store's active-profile resolver drops a map entry whose
+        // profile row key differs (active_profile_entries), and the legacy
+        // scalar fallback would then re-add the profile under the alias. Mirror
+        // the native canonicalisation by rebinding the row, but only after the
+        // snapshot above is proven current, so a conflict mutates nothing.
+        const rewriteNeeded = matches[0].deviceKey !== deviceKey;
+        const restoreRows = async () => {
+          if (!rewriteNeeded) return true;
+          try { await store.saveProfiles(profiles); return true; }
+          catch { return false; }
+        };
+        if (rewriteNeeded) {
+          try {
+            await store.saveProfiles(profiles.map((row) => (
+              row?.id === snapshot.id ? { ...matches[0], deviceKey } : row
+            )));
+          } catch (error) {
+            return {
+              status: 'error', committed: false,
+              message: error instanceof Error ? error.message : String(error),
+            };
+          }
+        }
+        const settingsCommitProven = async () => {
+          const after = await store.loadSettings();
+          return after?.activeProfileId === snapshot.id
+            && normalizeActiveProfileIds(after?.activeProfileIds)[normalizedKey] === snapshot.id;
+        };
+        // Mirror native active_profile_settings_patch: retain every other
+        // valid GPU mapping and set both keys for this adapter.
+        const current = await store.loadSettings();
+        const activeProfileIds = {
+          ...normalizeActiveProfileIds(current?.activeProfileIds),
+          [normalizedKey]: snapshot.id,
+        };
+        try {
+          const saved = await handlers['profiles-settings-save']({ activeProfileIds, activeProfileId: snapshot.id });
+          const committed = saved?.activeProfileId === snapshot.id
+            && normalizeActiveProfileIds(saved?.activeProfileIds)[normalizedKey] === snapshot.id;
+          if (committed) return { status: 'success', committed: true };
+          // The handler answered without proving the write; prove it from the
+          // store before deciding the row rewrite has to be undone.
+          let proven = false;
+          try { proven = await settingsCommitProven(); } catch { /* unreadable store cannot prove a commit */ }
+          if (proven) return { status: 'success', committed: true };
+          const restored = await restoreRows();
+          return {
+            status: 'error', committed: false,
+            message: restored
+              ? 'profile activation did not persist'
+              : 'profile activation did not persist, and the saved profile could not be rebound to its alias',
+          };
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          // A packaged registration failure is reported AFTER the settings
+          // commit; prove the write instead of guessing from the throw. A
+          // committed activation keeps the canonical row: the profile IS
+          // active, and the map key matches it.
+          let committed = false;
+          try { committed = await settingsCommitProven(); } catch { /* unreadable store cannot prove a commit */ }
+          if (committed) return { status: 'error', committed, message };
+          const restored = await restoreRows();
+          return {
+            status: 'error', committed: false,
+            message: restored
+              ? message
+              : `${message}; the saved profile could not be rebound to its alias`,
+          };
+        }
+      }),
 
       // Persisted-settings patch (activeProfileId / ocOnBoot + M4-D the
       // Settings-tab fields). Read-modify-write in main so the renderer can

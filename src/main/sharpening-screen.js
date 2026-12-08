@@ -12,8 +12,13 @@ const SETTINGS = 'postprocess-sharpening.json';
 const WINDOW_SELECT_SECONDS = 5;
 const IDLE_SCALE_COMMAND = 'SCALE 0 0 0 0';
 const SOURCE_HELPER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'sharpening-runtime', 'ArcPower.ScreenSharpen.exe');
-export const SCREEN_SHARPENING_PAUSED_REASON = 'Arc Image Sharpening capture is unavailable on this system.';
-export const SCREEN_ASR_PAUSED_REASON = 'Arc Super Resolution capture is unavailable on this system.';
+// B5: the pause is a BUILD statement, never a per-system finding. These two
+// sentences must stay identical to the native host's SHARPENING_PAUSED_REASON /
+// ASR_PAUSED_REASON (src-tauri/src/backend/postprocess_sharpening.rs): the
+// renderer suppresses its duplicate note by comparing the status line against
+// the sharpening sentence, and a dev run must behave like a native one.
+export const SCREEN_SHARPENING_PAUSED_REASON = "Screen capture isn't included in this build, so Scale is unavailable.";
+export const SCREEN_ASR_PAUSED_REASON = "Screen capture isn't included in this build, so Arc Super Resolution is unavailable.";
 // Pin the bundled native executable before spawning it from an elevated Portable.
 const HELPER_SHA256 = 'B3A0252FB839013AF2D4BC7C884A1D79E2A67405F3131E61CB1DD5D12038709C';
 const FSR_ASSETS = Object.freeze({
@@ -185,6 +190,10 @@ export function createScreenPostprocessSharpening({ dir, detector, helperPath = 
       value: { ...settings.global },
       overrideCount: Object.keys(settings.games).length,
       runtimeReady: captureOverlayAllowed && helperIntegrity(helperPath),
+      // B5: the same stable boolean the native host publishes. The renderer
+      // gates Scale on THIS, not on the reason copy - without it a capture-less
+      // dev run would treat capture as available.
+      capturePaused: !captureOverlayAllowed && !asrCaptureAllowed,
       provider: 'screen',
       requiresRestart: false,
       active: runtimeStatus().sharpeningActive === true,

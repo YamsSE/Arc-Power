@@ -208,6 +208,15 @@ const profileBoot = bootProfilingEnabled();
 const headless = process.argv.includes('--headless');
 const gpuDiagnostics = process.argv.includes('--gpu-diagnostics');
 const uiVerify = process.argv.includes('--ui-verify');
+// 45386b0 flipped the SHIPPED mock default a770 -> b580 (so a bare `--mock`
+// boots the only fixture a fresh clone tracks), but the full --ui-verify flow
+// is pinned to A770 values end to end (see the M2D routing comment below: the
+// default flow is pinned to A770, and every other featureset gets its own
+// reduced runFeaturesetVerify flow). A bare `electron . --ui-verify` must
+// therefore select its contract device explicitly; an explicit
+// RID_MOCK_FEATURESET (the variant runs) still wins. runUiVerify fails fast
+// with the actionable reason when the a770 fixture is missing.
+if (uiVerify && !process.env.RID_MOCK_FEATURESET) process.env.RID_MOCK_FEATURESET = 'a770';
 // M4-E: the ArcPowerBootApply logon task's action (`"<exe>" --boot-apply`).
 // No id argument - reads the ACTIVE profile from the store like the
 // window-path boot apply; exits silently when the boot setting is off and
@@ -1576,6 +1585,18 @@ async function main() {
   if (uiVerify && process.env.RID_MOCK_GRAPHICS_UNSUPPORTED === '1') {
     mockOpts.graphicsUnsupported = true;
   }
+  // B3: RID_MOCK_GRAPHICS_UNAVAILABLE=1 adds the P2 'unavailable' member (an
+  // Intel-runtime-missing reason) ON TOP of the degraded surface - the single
+  // banner path ui-verify's m8-unavailable pin drives. It deliberately does not
+  // touch the RID_MOCK_GRAPHICS_UNSUPPORTED four-card pin above.
+  //
+  // Gated on MOCK, not on --ui-verify: the mock constructor itself honors the
+  // variable in any mock run (the dev-only scripts/graphics-unavailable-cdp-probe.mjs
+  // launches 'electron . --mock' with it and never passes --ui-verify). The knob
+  // is mock-only and cannot reach the real or packaged path either way.
+  if (mock && process.env.RID_MOCK_GRAPHICS_UNAVAILABLE === '1') {
+    mockOpts.graphicsUnavailable = true;
+  }
   if (uiVerify && process.env.RID_MOCK_OFFGRID_FREQ_MHZ !== undefined) {
     mockOpts.offGridFreqMhz = Number(process.env.RID_MOCK_OFFGRID_FREQ_MHZ);
   }
@@ -1875,6 +1896,19 @@ async function main() {
   // post-paint refresh. This removes the multi-second CIM wait from the
   // first interactive window without changing write-target identity rules.
   backend = createUnifiedGpuBackend({ backend, sysinfo, deferInitialSysinfo: !mock });
+  // 1.4.0 (A3): RID_MOCK_FAN_RESUME_DELAY_MS (--ui-verify only) widens the
+  // fan-resume status read - fan-resume:get awaits listDevices through this
+  // inventory - so the renderer's honest loading state is observable. The
+  // inventory caches its refresh, so the delay belongs here, not in the mock;
+  // it is inert unless the knob is set.
+  if (uiVerify && mock && process.env.RID_MOCK_FAN_RESUME_DELAY_MS !== undefined) {
+    const readInventory = backend.listDevices.bind(backend);
+    const resumeDelayMs = Math.max(0, Number(process.env.RID_MOCK_FAN_RESUME_DELAY_MS) || 0);
+    backend.listDevices = async () => {
+      if (resumeDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, resumeDelayMs));
+      return readInventory();
+    };
+  }
   // M2C-C: the bundled 2023 IGCL runtime adapter (extended-range writes).
   // Mock mode (incl. --ui-verify) uses the mock adapter - the real DLL is
   // never loaded there. In the real path the OLD runtime is probed lazily

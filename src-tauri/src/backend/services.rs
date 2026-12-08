@@ -1718,7 +1718,14 @@ fn invoke_inner<'a>(
                 Ok(parsed) => parsed,
                 Err(error) => return Some(Err(error)),
             };
-            match super::graphics::get(context.store, device_id, key.as_deref()) {
+            // IGCL can only own an Intel adapter. A resolved non-Intel row
+            // gets a successful state document (with `unavailable`) instead of
+            // entering the graphics read path, which would open that adapter
+            // only to fail.
+            let denied = super::gpu_devices::denied_igcl_row(device_id);
+            match graphics_read_or_deny(denied, device_id, key.as_deref(), || {
+                super::graphics::get(context.store, device_id, key.as_deref())
+            }) {
                 Ok(Some(state)) => Some(encode_json(&state)),
                 Ok(None) => None,
                 Err(error) => Some(Err(error)),
@@ -1729,7 +1736,10 @@ fn invoke_inner<'a>(
                 Ok(parsed) => parsed,
                 Err(error) => return Some(Err(error)),
             };
-            match super::graphics::apply(context.store, device_id, &payload, key.as_deref()) {
+            let denied = super::gpu_devices::denied_igcl_row(device_id);
+            match graphics_apply_or_deny(denied, device_id, &payload, key.as_deref(), || {
+                super::graphics::apply(context.store, device_id, &payload, key.as_deref())
+            }) {
                 Ok(Some(reply)) => {
                     // Exactly one post-apply read-back push (even when the
                     // apply reported ok:false) - never for a delegated call.
@@ -3662,6 +3672,103 @@ fn graphics_apply_args(channel: &str, args: &Value) -> Result<(u64, Value, Optio
     let payload = items[1].clone().into_json()?;
     let key = graphics_expected_key(items.get(2))?;
     Ok((device_id, payload, key))
+}
+
+/// The Graphics state for an adapter IGCL cannot own. This is a successful
+/// reply, not an error: the renderer needs the state (with `unavailable`)
+/// rather than a driver-load failure, exactly like
+/// `unsupported_vendor_capabilities`.
+fn unsupported_vendor_graphics_state(row: Option<&Value>) -> Value {
+    let code = "unsupported-vendor";
+    let message = graphics_unsupported_message(row);
+    // B4: a denied adapter never opens a session, so this is the only place
+    // its identity is in hand. The once-per-(device, code) writer makes the
+    // get + apply pair a single line.
+    let device = row.and_then(|row| row.get("deviceKey")).and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| row.and_then(|row| row.get("id")).and_then(Value::as_u64).map(|id| id.to_string()))
+        .unwrap_or_else(|| "unknown".to_owned());
+    super::graphics::log_graphics_unavailable(
+        code,
+        &device,
+        row.and_then(|row| row.get("name")).and_then(Value::as_str).unwrap_or("unknown adapter"),
+        row.and_then(|row| row.get("driverVersion")).and_then(Value::as_str).unwrap_or("unknown"),
+        message,
+    );
+    super::graphics::unavailable_graphics_state(code, message)
+}
+
+fn graphics_unsupported_message(row: Option<&Value>) -> &'static str {
+    match row.and_then(|row| row["gpuVendor"].as_str()) {
+        Some("amd") => "graphics features are not supported on this AMD adapter",
+        Some("nvidia") => "graphics features are not supported on this NVIDIA adapter",
+        _ => "graphics features are not supported on this non-Intel adapter",
+    }
+}
+
+/// The `graphics:apply` reply for a denied adapter. No control can be written,
+/// so every requested control is reported unsupported and the state carries
+/// `unavailable`. The reply stays `Ok`, mirroring the synthetic-target path in
+/// `graphics::apply_with`. The caller has already run
+/// `sanitize_graphics_settings`, so `payload` is the validated copy.
+fn unsupported_vendor_graphics_apply(row: Option<&Value>, payload: &Value) -> Value {
+    let mut per_control = Map::new();
+    for key in payload.as_object().map(|object| object.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() {
+        per_control.insert(key, json!({
+            "ok": false,
+            "errorCode": "unsupported",
+            "message": graphics_unsupported_message(row),
+        }));
+    }
+    json!({
+        "ok": per_control.is_empty(),
+        "perControl": Value::Object(per_control),
+        "graphicsState": unsupported_vendor_graphics_state(row),
+    })
+}
+
+/// Route a graphics read through the non-Intel denial first. `denied` is the
+/// result of `denied_igcl_row`: a resolved non-Intel row means the graphics
+/// read path is never entered, so `read` (which opens the adapter) is not
+/// called at all. An unresolved ordinal proves nothing about the requested
+/// target, so the denial stands aside and `read` owns the identity answer.
+/// Extracted so the precedence is testable without elevation or a real adapter.
+fn graphics_read_or_deny(
+    denied: Option<Option<Value>>,
+    device_id: u64,
+    expected_key: Option<&str>,
+    read: impl FnOnce() -> Result<Option<Value>, String>,
+) -> Result<Option<Value>, String> {
+    let Some(row) = denied.flatten() else { return read(); };
+    // A supplied key the denied row cannot verify is the Intel path's
+    // stale-target error, not a successful "unsupported" surface.
+    if let Some(error) = super::graphics::denied_identity_error(&row, device_id, expected_key) {
+        return Err(error);
+    }
+    Ok(Some(unsupported_vendor_graphics_state(Some(&row))))
+}
+
+/// The apply twin of `graphics_read_or_deny`.
+fn graphics_apply_or_deny(
+    denied: Option<Option<Value>>,
+    device_id: u64,
+    payload: &Value,
+    expected_key: Option<&str>,
+    apply: impl FnOnce() -> Result<Option<Value>, String>,
+) -> Result<Option<Value>, String> {
+    let Some(row) = denied.flatten() else { return apply(); };
+    // Identity comes first, matching `graphics::apply_with`: it resolves the
+    // target before it validates the settings.
+    if let Some(error) = super::graphics::denied_identity_error(&row, device_id, expected_key) {
+        return Err(error);
+    }
+    // Argument parity: the Intel path validates through
+    // `graphics::sanitize_graphics_settings` before any write, so a malformed
+    // setting stays that exact error here instead of becoming a quiet
+    // per-control "unsupported" success. The denial has no live range to clamp
+    // against, so the fallback range applies; only `Err` matters here.
+    let settings = super::graphics::sanitize_graphics_settings(payload, None)?;
+    Ok(Some(unsupported_vendor_graphics_apply(Some(&row), &settings)))
 }
 
 /// `graphicsExpectedDeviceKey`'s supplied-key branch: an absent argument is
@@ -6009,6 +6116,143 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let fallback = unsupported_vendor_capabilities(None);
         assert_eq!(fallback["unsupportedVendor"], true);
         assert_eq!(fallback["deviceKey"], Value::Null);
+    }
+
+    #[test]
+    fn a_non_intel_adapter_gets_a_successful_graphics_state_with_unavailable() {
+        let row = json!({
+            "name": "AMD Radeon RX 9070 XT",
+            "deviceKey": "pnp:PCI\\VEN_1002&DEV_7550&SUBSYS_88111EAE",
+            "gpuVendor": "amd",
+        });
+        let state = unsupported_vendor_graphics_state(Some(&row));
+        assert_eq!(state["unavailable"]["code"], json!("unsupported-vendor"));
+        assert!(state["unavailable"]["message"].as_str().unwrap().contains("AMD"));
+        assert_eq!(state["supported"]["frameGen"], json!(false));
+        assert_eq!(state["supported"]["flipModes"], json!(false));
+        assert_eq!(state["supported"]["frameLimit"], json!(false));
+        assert_eq!(state["supported"]["lowLatency"], json!(false));
+        assert_eq!(state["frameLimitSource"], json!("igcl"));
+
+        // A missing row still answers rather than surfacing a driver error.
+        let fallback = unsupported_vendor_graphics_state(None);
+        assert_eq!(fallback["unavailable"]["code"], json!("unsupported-vendor"));
+        assert!(fallback["unavailable"]["message"].as_str().unwrap().contains("non-Intel"));
+    }
+
+    #[test]
+    fn a_denied_graphics_read_never_enters_the_graphics_read_path() {
+        let row = json!({"id": 7, "gpuVendor": "nvidia", "deviceKey": "pnp:PCI\\VEN_10DE&DEV_2684"});
+        let panic_read = || panic!("the graphics read path must not be entered for a denied adapter");
+
+        // The denial closure proves precedence: it panics if the graphics read
+        // path is entered at all for a resolved non-Intel row. Row resolution
+        // already happened in `denied_igcl_row` and may itself have enumerated
+        // (a hybrid inventory reaches `locate_dll`/`ctlInit`); what is proven
+        // here is that the read closure never runs, so the denied adapter is
+        // never opened or written.
+        let reply = graphics_read_or_deny(Some(Some(row.clone())), 7, None, panic_read)
+            .expect("the denial is a successful reply, not an error")
+            .expect("the denial produces a state");
+        assert_eq!(reply["unavailable"]["code"], json!("unsupported-vendor"));
+        assert!(reply["unavailable"]["message"].as_str().unwrap().contains("NVIDIA"));
+
+        // A supplied key the denied row cannot verify is the Intel path's
+        // stale-target error, so a renderer targeting bug is not reported as a
+        // successful "unsupported" surface.
+        assert_eq!(
+            graphics_read_or_deny(Some(Some(row.clone())), 7, Some("pnp:PCI\\VEN_10DE&DEV_0000"), panic_read)
+                .unwrap_err(),
+            "stale GPU target: device id 7 could not verify pnp:PCI\\VEN_10DE&DEV_0000"
+        );
+        // The verifying key still answers normally.
+        let matched = graphics_read_or_deny(Some(Some(row)), 7, Some("pnp:PCI\\VEN_10DE&DEV_2684"), panic_read)
+            .unwrap()
+            .unwrap();
+        assert_eq!(matched["unavailable"]["code"], json!("unsupported-vendor"));
+
+        // A proven non-Intel machine whose ordinal resolves to no row cannot
+        // prove which adapter was asked for, so the denial stands aside and the
+        // ordinary path reports the identity/stale-target error. The inventory
+        // gate still keeps IGCL out of that path.
+        let fell_through = graphics_read_or_deny(Some(None), 0, None, || Ok(Some(json!({"fromRead": true}))))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fell_through["fromRead"], json!(true));
+
+        // `None` keeps the historical Intel path, including delegation.
+        let delegated = graphics_read_or_deny(None, 0, None, || Ok(None)).unwrap();
+        assert!(delegated.is_none());
+    }
+
+    #[test]
+    fn a_denied_graphics_apply_never_enters_the_graphics_apply_path() {
+        let row = json!({"id": 3, "gpuVendor": "amd", "deviceKey": "pnp:PCI\\VEN_1002&DEV_7550"});
+        let payload = json!({"flipMode": "vsync-on", "frameLimit": {"enabled": true, "value": 60}});
+        let panic_apply = || panic!("the graphics apply path must not be entered for a denied adapter");
+        let reply = graphics_apply_or_deny(Some(Some(row.clone())), 3, &payload, None, panic_apply)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["ok"], json!(false));
+        assert_eq!(reply["perControl"]["flipMode"]["errorCode"], json!("unsupported"));
+        assert_eq!(reply["perControl"]["frameLimit"]["errorCode"], json!("unsupported"));
+        assert_eq!(reply["graphicsState"]["unavailable"]["code"], json!("unsupported-vendor"));
+        assert!(reply["graphicsState"]["unavailable"]["message"].as_str().unwrap().contains("AMD"));
+
+        // A stale supplied key keeps its expression before any payload work.
+        assert_eq!(
+            graphics_apply_or_deny(Some(Some(row.clone())), 3, &payload, Some("pnp:PCI\\VEN_1002&DEV_0000"), panic_apply)
+                .unwrap_err(),
+            "stale GPU target: device id 3 could not verify pnp:PCI\\VEN_1002&DEV_0000"
+        );
+
+        // An unresolvable ordinal stands the denial aside; the ordinary path
+        // owns the stale-target answer.
+        let fell_through = graphics_apply_or_deny(Some(None), 0, &json!({}), None, || {
+            Ok(Some(json!({"fromApply": true})))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(fell_through["fromApply"], json!(true));
+
+        // A malformed payload is still an argument error, exactly like the
+        // Intel path: the denial must not turn it into an empty success.
+        let malformed = graphics_apply_or_deny(Some(Some(row)), 3, &json!([1]), None, panic_apply);
+        assert_eq!(
+            malformed.unwrap_err(),
+            "graphics-settings payload must be a plain object"
+        );
+    }
+
+    #[test]
+    fn a_denied_graphics_apply_keeps_the_intel_argument_errors() {
+        let row = json!({"id": 0, "gpuVendor": "amd", "deviceKey": "pnp:PCI\\VEN_1002&DEV_7550"});
+        let panic_apply = || panic!("the graphics apply path must not be entered for a denied adapter");
+        // Same texts `graphics::sanitize_graphics_settings` returns for the
+        // Intel path; a denial must not swallow a renderer argument bug into a
+        // per-control "unsupported" report.
+        let bogus = graphics_apply_or_deny(Some(Some(row.clone())), 0, &json!({"flipMode": "bogus"}), None, panic_apply);
+        assert!(
+            bogus.unwrap_err().starts_with("flipMode must be one of: "),
+            "the value error must survive the denial unchanged"
+        );
+        let unknown = graphics_apply_or_deny(Some(Some(row.clone())), 0, &json!({"nope": 1}), None, panic_apply);
+        assert_eq!(unknown.unwrap_err(), "unknown graphics setting: nope");
+        let bad_limit = graphics_apply_or_deny(Some(Some(row.clone())), 0, &json!({"frameLimit": {"enabled": true}}), None, panic_apply);
+        assert_eq!(
+            bad_limit.unwrap_err(),
+            "frameLimit must be { enabled: boolean, value: number }"
+        );
+        // A valid payload is untouched by that parity: still a successful,
+        // per-control "unsupported" reply.
+        let valid = graphics_apply_or_deny(
+            Some(Some(row)), 0, &json!({"flipMode": "vsync-on", "frameLimit": {"enabled": true, "value": 5}}), None, panic_apply,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(valid["graphicsState"]["unavailable"]["code"], json!("unsupported-vendor"));
+        assert_eq!(valid["perControl"]["frameLimit"]["errorCode"], json!("unsupported"));
+        assert_eq!(valid["ok"], json!(false));
     }
 
     #[test]
