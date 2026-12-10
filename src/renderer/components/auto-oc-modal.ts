@@ -18,7 +18,7 @@ import { gpuApplyTargetOptions, type ExpectedGpuApplyTarget } from '../pure/gpu-
 import {
   AUTO_OC_CADENCE_MS, AUTO_OC_FINAL_VALIDATION_SEC,
   autoOcPreflight, autoOcStageRange, autoOcStageSupported, autoOcStageUnits,
-  buildAutoOcStagedPlan, coreRunStart, preferSettledSoak,
+  buildAutoOcStagedPlan, coreRunStart, preferSettledSoak, normalizeWheaRecords,
   type AutoOcFacts, type AutoOcRefusal, type AutoOcSoakStatus, type AutoOcStageName,
   type AutoOcStagePlan, type AutoOcStagedPlan, type AutoOcUnitConversion,
 } from '../pure/auto-oc.ts';
@@ -1448,7 +1448,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       gateEnabled: gate?.enabled === true,
       gateReason: gate?.reason ?? '',
       refusal: null,
-      message: undervoltStatus?.message ?? '',
+      message: [undervoltStatus?.message, undervoltStatus?.wheaWarningText].filter(Boolean).join(' '),
       totalRows: uvPlanRows().length,
       windowSeconds,
     }, { suppressTransitions: true });
@@ -1459,6 +1459,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     body.append(el('div', { class: 'auto-oc-modal-section auto-oc-progress-section' }, [view.root]));
     syncUndervoltProgress();
     body.append(el('p', { class: 'auto-oc-modal-note', text: 'Power limit: stock (not raised in Undervolt).' }));
+    if (undervoltStatus?.wheaWarningText) body.append(el('p', { class: 'auto-oc-refusal', role: 'status', text: undervoltStatus.wheaWarningText }));
 
     const { table, tbody } = buildStepTable('auto-oc-table auto-oc-uv-table');
     const results = undervoltStatus?.rows ?? uvPlanRows().map((row) => ({
@@ -1681,7 +1682,14 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
           artifactErrorCount: latest.artifactErrorCount,
           vramAllocationComplete: latest.vramAllocationComplete ?? null,
           wheaErrorCount: Math.max(0, total - base),
-          wheaAvailable: latest.whea?.available !== false && !latest.whea?.error,
+          wheaRecords: normalizeWheaRecords(latest.wheaRecords),
+          wheaAvailable: latest.whea?.available ?? null,
+          wheaChecked: latest.whea?.checked ?? null,
+          wheaStage: latest.whea?.stage ?? null,
+          wheaReasonCode: latest.whea?.reasonCode ?? null,
+          wheaError: latest.whea?.error ?? null,
+          wheaCoverage: latest.whea?.coverage ?? null,
+          wheaWarning: latest.wheaWarning ?? null,
           sysmanAvailable: latest.sysman?.available !== false && !latest.sysman?.error,
           sysmanError: latest.sysman?.error ?? null,
           driverFaultCount: latest.driverFaultCount ?? 0,
@@ -2248,6 +2256,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     body.append(el('div', { class: 'auto-oc-modal-section auto-oc-progress-section' }, [progress.root]));
     renderStepRows(status?.steps ?? []);
     syncProgress(status, { suppressTransitions: true });
+    if (status?.wheaWarningText) body.append(el('p', { class: 'auto-oc-refusal', role: 'status', text: status.wheaWarningText }));
 
     // 4. Result: one exact Tuning Finished line + one ceiling line.
     if (status?.applied) {
@@ -2459,7 +2468,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       gateEnabled: gate?.enabled === true,
       gateReason: gate?.reason ?? '',
       refusal: refusal?.message ?? null,
-      message: lastMessage || run?.message || '',
+      message: [lastMessage || run?.message || '', run?.wheaWarningText].filter(Boolean).join(' '),
       // Validation isolation rows are emitted dynamically; never let the dial
       // denominator lag behind the audit rows.
       totalRows: Math.max(autoOcPlannedRows(progressPlan ?? plan).total, run?.steps.length ?? 0),

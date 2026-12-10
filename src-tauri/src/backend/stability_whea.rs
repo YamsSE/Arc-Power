@@ -25,43 +25,81 @@ const ERROR_LIMIT: usize = 240;
 /// they are recovery notices, not faults.
 pub const DISPLAY_FAULT_IDS: [u64; 5] = [4101, 4097, 4113, 4115, 4109];
 
-const QUERY: &str = concat!(
-    "$ErrorActionPreference = \"SilentlyContinue\"; ",
-    "__START__; ",
-    "$ids = @(4101,4097,4113,4115,4109); ",
-    "$ok = $true; $errorText = $null; ",
-    "$baseline = __BASELINE__; ",
-    "if ($null -eq $baseline) { ",
-    "  $errs = @(); ",
-    "  $newest = @(Get-WinEvent -FilterHashtable @{ LogName = \"System\"; ProviderName = \"Display\" } -MaxEvents 1 -ErrorAction SilentlyContinue -ErrorVariable +errs); ",
-    "  $real = @($errs | Where-Object { $_.Exception.Message -notmatch \"No events were found\" }); ",
-    "  if ($real.Count -gt 0) { $ok = $false; $errorText = \"the Display log could not be read: \" + $real[0].Exception.Message } ",
-    "  elseif ($newest.Count -gt 0) { $baseline = [int64]$newest[0].RecordId } else { $baseline = [int64]0 }; ",
-    "} ",
-    "$whea = @(); ",
-    "if ($ok) { ",
-    "  $errs = @(); ",
-    "  $whea = @(Get-WinEvent -FilterHashtable @{ LogName = \"System\"; ProviderName = \"Microsoft-Windows-WHEA-Logger\"; StartTime = $start } -ErrorAction SilentlyContinue -ErrorVariable +errs | ",
-    "    Where-Object { $_.TimeCreated.ToUniversalTime() -gt $start } | ",
-    "    ForEach-Object { $xml = [xml]$_.ToXml(); ",
-    "      $device = (@($xml.Event.EventData.Data) | Where-Object { $_.Name -eq \"PrimaryDeviceName\" } | Select-Object -First 1).\"#text\"; ",
-    "      [pscustomobject]@{ recordId = [int64]$_.RecordId; id = [int]$_.Id; ",
-    "        time = $_.TimeCreated.ToUniversalTime().ToString(\"o\"); device = $device; message = $_.Message } }); ",
-    "  $real = @($errs | Where-Object { $_.Exception.Message -notmatch \"No events were found\" }); ",
-    "  if ($real.Count -gt 0) { $ok = $false; $errorText = \"the WHEA log could not be read: \" + $real[0].Exception.Message; $whea = @() }; ",
-    "} ",
-    "$display = @(); ",
-    "if ($ok) { ",
-    "  $errs = @(); ",
-    "  $display = @(Get-WinEvent -FilterHashtable @{ LogName = \"System\"; ProviderName = \"Display\"; StartTime = $start } -ErrorAction SilentlyContinue -ErrorVariable +errs | ",
-    "    Where-Object { ($ids -contains $_.Id) -and ([int64]$_.RecordId -gt [int64]$baseline) } | ",
-    "    ForEach-Object { [pscustomobject]@{ recordId = [int64]$_.RecordId; id = [int]$_.Id; ",
-    "      time = $_.TimeCreated.ToUniversalTime().ToString(\"o\"); message = $_.Message } }); ",
-    "  $real = @($errs | Where-Object { $_.Exception.Message -notmatch \"No events were found\" }); ",
-    "  if ($real.Count -gt 0) { $ok = $false; $errorText = \"the Display fault query could not be read: \" + $real[0].Exception.Message; $display = @() }; ",
-    "} ",
-    "[pscustomobject]@{ ok = $ok; error = $errorText; baseline = $baseline; whea = $whea; display = $display } | ConvertTo-Json -Depth 4 -Compress",
-);
+const QUERY: &str = r#"
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2.0
+__START__
+$baseline = __BASELINE__
+$ids = @(4101,4097,4113,4115,4109)
+$stage = 'ok'; $reasonCode = $null; $errorText = $null
+$wheaOk = $true; $displayOk = $true; $baselineOk = $true
+function Read-Events($filter, $max) {
+    try {
+        if ($max) { Get-WinEvent -FilterHashtable $filter -MaxEvents $max -ErrorAction Stop }
+        else { Get-WinEvent -FilterHashtable $filter -ErrorAction Stop }
+    } catch {
+        if ($_.FullyQualifiedErrorId -notmatch '^NoMatchingEventsFound(?:,|$)') { throw }
+    }
+}
+function Mark-Failure($which, $reason, $detail) {
+    if ($script:stage -eq 'ok') {
+        $script:stage = $which; $script:reasonCode = $reason; $script:errorText = [string]$detail
+    }
+}
+function Query-Reason($err) {
+    if ($err.Exception -is [System.UnauthorizedAccessException] -or $err.CategoryInfo.Category -eq 'PermissionDenied') { return 'access-denied' }
+    if ($err.FullyQualifiedErrorId -match 'NoMatchingProvidersFound') { return 'provider-missing' }
+    return 'channel-unreadable'
+}
+if ($null -eq $baseline) {
+    try {
+        $newest = @(Read-Events @{ LogName='System'; ProviderName='Display' } 1)
+        if ($newest.Count -gt 0) { $baseline = [int64]$newest[0].RecordId } else { $baseline = [int64]0 }
+    } catch {
+        $baselineOk = $false
+        Mark-Failure 'display-baseline' (Query-Reason $_) ("Display baseline: " + $_.Exception.Message)
+    }
+}
+$whea = @(); $display = @()
+try {
+    $rawWhea = @(Read-Events @{ LogName='System'; ProviderName='Microsoft-Windows-WHEA-Logger'; StartTime=$start } 0)
+} catch {
+    $wheaOk = $false
+    Mark-Failure 'whea-query' (Query-Reason $_) ("WHEA query: " + $_.Exception.Message)
+}
+if ($wheaOk) {
+    try {
+        $whea = @($rawWhea | Where-Object { $_.TimeCreated.ToUniversalTime() -gt $start } | ForEach-Object {
+            $xml = [xml]$_.ToXml()
+            $deviceNode = @($xml.Event.EventData.Data | Where-Object { $_.Name -eq 'PrimaryDeviceName' } | Select-Object -First 1)
+            $device = if ($deviceNode.Count) { $deviceNode[0].'#text' } else { $null }
+            [pscustomobject]@{ recordId=[int64]$_.RecordId; id=[int]$_.Id; time=$_.TimeCreated.ToUniversalTime().ToString('o'); device=$device; message=$_.Message }
+        })
+    } catch {
+        $wheaOk = $false; $whea = @()
+        Mark-Failure 'parse' 'malformed-output' ("WHEA transformation: " + $_.Exception.Message)
+    }
+}
+if ($baselineOk) {
+    try {
+        $rawDisplay = @(Read-Events @{ LogName='System'; ProviderName='Display'; StartTime=$start } 0)
+    } catch {
+        $displayOk = $false
+        Mark-Failure 'display-fault' (Query-Reason $_) ("Display fault query: " + $_.Exception.Message)
+    }
+    if ($displayOk) {
+        try {
+            $display = @($rawDisplay | Where-Object { ($ids -contains $_.Id) -and ([int64]$_.RecordId -gt [int64]$baseline) } | ForEach-Object {
+                [pscustomobject]@{ recordId=[int64]$_.RecordId; id=[int]$_.Id; time=$_.TimeCreated.ToUniversalTime().ToString('o'); message=$_.Message }
+            })
+        } catch {
+            $displayOk = $false; $display = @()
+            Mark-Failure 'parse' 'malformed-output' ("Display transformation: " + $_.Exception.Message)
+        }
+    }
+} else { $displayOk = $false }
+[pscustomobject]@{ ok=($stage -eq 'ok'); stage=$stage; reasonCode=$reasonCode; error=$errorText; baseline=$baseline; baselineOk=$baselineOk; wheaOk=$wheaOk; displayOk=$displayOk; whea=$whea; display=$display } | ConvertTo-Json -Depth 4 -Compress
+"#;
 
 pub trait WheaReader: Send + Sync {
     /// `baseline` is the Display EventRecordID captured at run start; `None`
@@ -127,6 +165,11 @@ pub struct EventLogSnapshot {
     /// A failure is NEVER an empty log.
     pub ok: bool,
     pub error: Option<String>,
+    pub stage: String,
+    pub reason_code: Option<String>,
+    pub baseline_ok: bool,
+    pub whea_ok: bool,
+    pub display_ok: bool,
     pub baseline_record_id: u64,
     pub whea: Vec<FaultRecord>,
     pub display: Vec<FaultRecord>,
@@ -136,22 +179,60 @@ pub struct EventLogSnapshot {
 /// clean zero: the caller reports `available:false`.
 pub fn parse_snapshot(stdout: &str) -> Option<EventLogSnapshot> {
     let value: Value = serde_json::from_str(stdout.trim()).ok()?;
-    let records = |key: &str| -> Vec<FaultRecord> {
-        value.get(key).and_then(Value::as_array).map(|rows| rows.iter().map(|row| FaultRecord {
-            record_id: row.get("recordId").and_then(Value::as_u64).unwrap_or(0),
-            id: row.get("id").and_then(Value::as_u64).unwrap_or(0),
-            time: row.get("time").and_then(Value::as_str).unwrap_or_default().to_owned(),
-            device: row.get("device").and_then(Value::as_str).unwrap_or_default().to_owned(),
-            message: row.get("message").and_then(Value::as_str).unwrap_or_default().to_owned(),
-        }).collect()).unwrap_or_default()
+    let records = |key: &str| -> Option<Vec<FaultRecord>> {
+        value.get(key)?.as_array()?.iter().map(|row| {
+            let optional_text = |name: &str, required: bool| -> Option<String> {
+                match row.get(name) {
+                    None if !required => Some(String::new()),
+                    Some(Value::Null) => Some(String::new()),
+                    Some(Value::String(text)) => Some(text.clone()),
+                    _ => None,
+                }
+            };
+            Some(FaultRecord {
+                record_id: row.get("recordId")?.as_u64()?,
+                id: row.get("id")?.as_u64()?,
+                time: row.get("time")?.as_str()?.to_owned(),
+                device: optional_text("device", key == "whea")?,
+                message: optional_text("message", true)?,
+            })
+        }).collect()
+    };
+    let ok = value.get("ok").and_then(Value::as_bool)?;
+    let stage = value.get("stage")?.as_str()?;
+    if !matches!(stage, "ok"|"display-baseline"|"whea-query"|"display-fault"|"parse") || ok != (stage == "ok") { return None; }
+    let reason_code = match value.get("reasonCode")? {
+        Value::Null if ok => None,
+        Value::String(s) if !ok && matches!(s.as_str(), "channel-unreadable"|"provider-missing"|"access-denied"|"command-failed"|"malformed-output") => Some(s.clone()),
+        _ => return None,
+    };
+    match value.get("error")? { Value::Null if ok => (), Value::String(_) if !ok => (), _ => return None }
+    let baseline_ok = value.get("baselineOk")?.as_bool()?;
+    let whea_ok = value.get("wheaOk")?.as_bool()?;
+    let display_ok = value.get("displayOk")?.as_bool()?;
+    if ok && !(baseline_ok && whea_ok && display_ok) { return None; }
+    if (!baseline_ok && display_ok)
+        || (stage == "display-baseline" && baseline_ok)
+        || (stage == "whea-query" && whea_ok)
+        || (stage == "display-fault" && display_ok)
+        || (stage == "parse" && baseline_ok && whea_ok && display_ok) { return None; }
+    let baseline_record_id = match value.get("baseline") {
+        Some(Value::Null) if !baseline_ok => 0,
+        Some(value) => value.as_u64()?,
+        None => return None,
     };
     Some(EventLogSnapshot {
-        ok: value.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        ok,
+        stage: stage.to_owned(),
+        reason_code,
+        baseline_ok,
+        whea_ok,
+        display_ok,
         error: value.get("error").and_then(Value::as_str)
             .filter(|text| !text.is_empty()).map(str::to_owned),
-        baseline_record_id: value.get("baseline").and_then(Value::as_u64).unwrap_or(0),
-        whea: records("whea"),
-        display: records("display"),
+        baseline_record_id,
+        whea: records("whea")?,
+        display: records("display")?,
     })
 }
 
@@ -269,72 +350,109 @@ impl WheaInner {
     fn refresh(&self) {
         let started = self.started_at_ms.lock().ok().and_then(|value| *value);
         let Some(started) = started else { return; };
-        if !cfg!(windows) { return; }
+        if !cfg!(windows) {
+            if let Ok(mut state) = self.state.lock() {
+                state["stage"] = json!("unsupported");
+                state["reasonCode"] = json!("unsupported-host");
+                state["wheaWarning"] = json!({"code":"whea-unreadable","stage":"unsupported",
+                    "reasonCode":"unsupported-host","message":"Use Windows to enable Event Log monitoring."});
+            }
+            return;
+        }
         let baseline = self.baseline.lock().ok().and_then(|value| *value);
         let token = self.token.lock().ok().and_then(|value| value.clone());
         let iso = super::platform_context::ClockSnapshot::from_system_time(
             UNIX_EPOCH + Duration::from_millis(started.max(0.0).round() as u64))
             .map(|clock| clock.now_iso)
             .unwrap_or_else(|_| "1970-01-01T00:00:00.000Z".into());
-        let update = match self.reader.read(&iso, baseline) {
+        let now = now_ms();
+        let mut stage = "ok".to_owned();
+        let mut reason: Option<String> = None;
+        let mut error: Option<String> = None;
+        let mut update = json!({"available":true,"checked":true,"lastCheckedAt":now});
+        match self.reader.read(&iso, baseline) {
             Ok(stdout) => match parse_snapshot(&stdout) {
-                Some(snapshot) if snapshot.ok => {
-                    if let Ok(mut slot) = self.baseline.lock() {
-                        if slot.is_none() { *slot = Some(snapshot.baseline_record_id); }
+                Some(snapshot) => {
+                    if snapshot.baseline_ok {
+                        if let Ok(mut slot) = self.baseline.lock() {
+                            if slot.is_none() { *slot = Some(snapshot.baseline_record_id); }
+                        }
                     }
-                    let Some(token) = token else {
-                        let state = json!({
-                            "available":false,"checked":true,
-                            "error":"the run's GPU identity is unavailable for WHEA attribution",
-                            "lastCheckedAt":now_ms(),
-                        });
-                        if let Ok(mut current) = self.state.lock() { merge_object(&mut current, &state); }
-                        return;
-                    };
-                    let whea = attributable_whea(&snapshot.whea, &token);
-                    // Defence in depth: the query already filters, but the lane
-                    // re-checks the id and the baseline so a reader that
-                    // returns extra records cannot fault a run.
-                    let display: Vec<FaultRecord> = snapshot.display.iter()
-                        .filter(|record| DISPLAY_FAULT_IDS.contains(&record.id)
-                            && record.record_id > snapshot.baseline_record_id)
-                        .cloned().collect();
-                    json!({
-                        "available":true,"checked":true,
-                        "errorCount":whea.len() as u64,
-                        "records":summary(&whea),
-                        "displayFaultCount":display.len() as u64,
-                        "displayFaults":summary(&display),
-                        "baselineRecordId":snapshot.baseline_record_id,
-                        "error":Value::Null,"lastCheckedAt":now_ms(),
-                    })
+                    if snapshot.display_ok {
+                        let display: Vec<FaultRecord> = snapshot.display.iter()
+                            .filter(|record| DISPLAY_FAULT_IDS.contains(&record.id)
+                                && record.record_id > snapshot.baseline_record_id)
+                            .cloned().collect();
+                        update["displayFaultCount"] = json!(display.len());
+                        update["displayFaults"] = json!(summary(&display));
+                        update["baselineRecordId"] = json!(snapshot.baseline_record_id);
+                    }
+                    if snapshot.whea_ok {
+                        if let Some(token) = token {
+                            let whea = attributable_whea(&snapshot.whea, &token);
+                            update["errorCount"] = json!(whea.len());
+                            update["records"] = json!(summary(&whea));
+                        } else if snapshot.ok {
+                            stage = "identity".into();
+                            reason = Some("identity-unavailable".into());
+                            error = Some("The GPU identity is unavailable for WHEA attribution.".into());
+                        }
+                    }
+                    if !snapshot.ok {
+                        stage = snapshot.stage;
+                        reason = Some(snapshot.reason_code.unwrap_or_else(|| "channel-unreadable".into()));
+                        error = Some(snapshot.error.unwrap_or_else(|| "Event Log query failed".into()));
+                    }
                 }
-                // The query ran but reported its own failure: the log is
-                // unreadable, not an empty log.
-                Some(snapshot) => json!({
-                    "available":false,"checked":true,
-                    "error":truncate(snapshot.error.as_deref()
-                        .unwrap_or("the Event Log query did not succeed"), ERROR_LIMIT),
-                    "lastCheckedAt":now_ms(),
-                }),
-                None => json!({
-                    "available":false,"checked":true,
-                    "error":"Event Log query returned an unreadable document",
-                    "lastCheckedAt":now_ms(),
-                }),
+                None => {
+                    stage = "parse".into(); reason = Some("malformed-output".into());
+                    error = Some("Event Log query returned an unreadable document".into());
+                }
             },
-            Err(error) => json!({
-                "available":false,"checked":true,
-                "error":truncate(&error, ERROR_LIMIT),"lastCheckedAt":now_ms(),
-            }),
-        };
-        if let Ok(mut state) = self.state.lock() { merge_object(&mut state, &update); }
+            Err(detail) => {
+                stage = "process".into(); reason = Some("command-failed".into()); error = Some(detail);
+            }
+        }
+        let failed = stage != "ok";
+        update["available"] = json!(!failed);
+        update["stage"] = json!(stage);
+        update["reasonCode"] = json!(reason);
+        update["error"] = json!(error.as_deref().map(|text| truncate(text, ERROR_LIMIT)));
+        if let Ok(mut state) = self.state.lock() {
+            // Preserve the most recent raw failure detail even after recovery;
+            // availability and stage describe the latest attempt, while the
+            // warning and coverage describe the whole run.
+            if !failed && !state["error"].is_null() {
+                update["error"] = state["error"].clone();
+            }
+            let samples = state["coverage"]["samples"].as_u64().unwrap_or(0) + 1;
+            let failures = state["coverage"]["failures"].as_u64().unwrap_or(0) + u64::from(failed);
+            let first = state["coverage"]["firstFailureAtUnix"].as_u64()
+                .or_else(|| if failed { Some((now / 1000.0) as u64) } else { None });
+            let last = if failed { Some((now / 1000.0) as u64) }
+                else { state["coverage"]["lastFailureAtUnix"].as_u64() };
+            update["coverage"] = json!({"samples":samples,"failures":failures,
+                "firstFailureAtUnix":first,"lastFailureAtUnix":last,"continuous":failures == 0});
+            if failed && state["wheaWarning"].is_null() {
+                let message = match stage.as_str() {
+                    "display-baseline" | "display-fault" => "Check access to the Windows Display event log.",
+                    "identity" => "Refresh the GPU identity to enable WHEA attribution.",
+                    _ => "Check Windows Event Log access and retry the stability run.",
+                };
+                update["wheaWarning"] = json!({"code":"whea-unreadable","stage":stage,
+                    "reasonCode":reason,"message":message});
+            }
+            merge_object(&mut state, &update);
+        }
     }
 }
 
 fn initial_state() -> Value {
     json!({
-        "available":cfg!(windows),"checked":false,"errorCount":0,"records":[],
+        "available":false,"checked":false,"errorCount":0,"records":[],
+        "stage":"unchecked","reasonCode":"unchecked",
+        "coverage":{"samples":0,"failures":0,"firstFailureAtUnix":null,"lastFailureAtUnix":null,"continuous":false},
+        "wheaWarning":null,
         "displayFaultCount":0,"displayFaults":[],"baselineRecordId":Value::Null,
         "error":if cfg!(windows) { Value::Null } else { json!("Event Log check unavailable") },
         "lastCheckedAt":Value::Null,
@@ -354,14 +472,128 @@ fn merge_object(target: &mut Value, update: &Value) {
 }
 
 fn truncate(text: &str, max: usize) -> String {
-    String::from_utf16(&text.encode_utf16().take(max).collect::<Vec<_>>())
-        .unwrap_or_else(|_| String::new())
+    let mut used = 0;
+    text.chars().take_while(|ch| { used += ch.len_utf16(); used <= max }).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn incomplete_snapshot_is_not_success() {
+        assert!(parse_snapshot(r#"{"baseline":0,"whea":[],"display":[]}"#).is_none());
+        assert!(parse_snapshot(r#"{"ok":"true","baseline":0,"whea":[],"display":[]}"#).is_none());
+    }
+
+    #[test]
+    fn identity_failure_keeps_display_evidence_and_coverage_is_sticky() {
+        let reader = FakeReader::new(Ok(snapshot(0, json!([]), json!([
+            {"recordId":1,"id":4101,"time":"t","message":"fault"}
+        ]))));
+        let monitor = lane(reader.clone());
+        monitor.start(1_800_000_000_000.0, &json!({})).unwrap();
+        let failed = monitor.snapshot();
+        assert_eq!(failed["stage"], "identity");
+        assert_eq!(failed["displayFaultCount"], 1);
+        let first = failed["coverage"]["firstFailureAtUnix"].clone();
+        *monitor.inner.token.lock().unwrap() = device_token(&target());
+        monitor.inner.refresh();
+        let recovered = monitor.snapshot();
+        assert_eq!(recovered["available"], true);
+        assert_eq!(recovered["coverage"]["continuous"], false);
+        assert_eq!(recovered["coverage"]["firstFailureAtUnix"], first);
+        assert_eq!(recovered["wheaWarning"]["stage"], "identity");
+        monitor.stop().unwrap();
+    }
+
+    #[test]
+    fn query_empty_and_localized_no_matching_events_are_clean_without_event_log() {
+        for stub in [
+            "function Get-WinEvent { param($FilterHashtable,$MaxEvents,$ErrorAction) }",
+            "function Get-WinEvent { param($FilterHashtable,$MaxEvents,$ErrorAction) $e = [System.Management.Automation.ErrorRecord]::new([Exception]::new('Keine Ereignisse gefunden'), 'NoMatchingEventsFound', [System.Management.Automation.ErrorCategory]::ObjectNotFound, $null); throw $e }",
+        ] {
+            let query = QUERY.replace("__START__", "$start = [DateTime]::UtcNow").replace("__BASELINE__", "$null");
+            let output = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &format!("{stub}; {query}")]).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let parsed = parse_snapshot(&String::from_utf8_lossy(&output.stdout)).unwrap();
+            assert!(parsed.ok, "{parsed:?}");
+            assert!(parsed.whea.is_empty() && parsed.display.is_empty());
+        }
+    }
+
+    #[test]
+    fn query_catches_bad_xml_without_event_log() {
+        let stub = r#"function Get-WinEvent { param($FilterHashtable,$MaxEvents,$ErrorAction)
+            $row = [pscustomobject]@{ TimeCreated=[DateTime]::UtcNow.AddSeconds(1); RecordId=1; Id=17; Message='x' }
+            $row | Add-Member -MemberType ScriptMethod -Name ToXml -Value { '<broken' }
+            $row
+        }"#;
+        let query = QUERY.replace("__START__", "$start = [DateTime]::UtcNow").replace("__BASELINE__", "0");
+        let output = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &format!("{stub}; {query}")]).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let parsed = parse_snapshot(&String::from_utf8_lossy(&output.stdout)).unwrap();
+        assert!(!parsed.ok);
+        assert_eq!(parsed.stage, "parse");
+        assert_eq!(parsed.reason_code.as_deref(), Some("malformed-output"));
+    }
+
+    #[test]
+    fn query_transforms_valid_event_without_event_log() {
+        let stub = r#"function Get-WinEvent { param($FilterHashtable,$MaxEvents,$ErrorAction)
+            $row = [pscustomobject]@{ TimeCreated=[DateTime]::UtcNow.AddSeconds(1); RecordId=1; Id=17; Message='x' }
+            $row | Add-Member -MemberType ScriptMethod -Name ToXml -Value { '<Event><EventData><Data Name="PrimaryDeviceName">PCI\VEN_8086&amp;DEV_E20B</Data></EventData></Event>' }
+            $row
+        }"#;
+        let query = QUERY.replace("__START__", "$start = [DateTime]::UtcNow").replace("__BASELINE__", "0");
+        let output = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &format!("{stub}; {query}")]).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let parsed = parse_snapshot(&String::from_utf8_lossy(&output.stdout)).unwrap();
+        assert!(parsed.ok, "{parsed:?}");
+        assert_eq!(parsed.whea[0].device, "PCI\\VEN_8086&DEV_E20B");
+    }
+
+    #[test]
+    fn query_reports_the_failing_stage_without_event_log() {
+        for (stage, baseline, condition) in [
+            ("display-baseline", "$null", "$MaxEvents -eq 1"),
+            ("whea-query", "0", "$FilterHashtable.ProviderName -eq 'Microsoft-Windows-WHEA-Logger'"),
+            ("display-fault", "0", "$FilterHashtable.ProviderName -eq 'Display'"),
+        ] {
+            let stub = format!("function Get-WinEvent {{ param($FilterHashtable,$MaxEvents,$ErrorAction) if ({condition}) {{ throw 'fixture read failure' }} }}");
+            let query = QUERY.replace("__START__", "$start = [DateTime]::UtcNow").replace("__BASELINE__", baseline);
+            let output = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &format!("{stub}; {query}")]).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let parsed = parse_snapshot(&String::from_utf8_lossy(&output.stdout)).unwrap();
+            assert!(!parsed.ok);
+            assert_eq!(parsed.stage, stage);
+            assert_eq!(parsed.reason_code.as_deref(), Some("channel-unreadable"));
+        }
+    }
+
+    #[test]
+    fn staged_failures_keep_display_results_and_recovery_warning() {
+        for stage in ["display-baseline", "whea-query", "display-fault", "parse"] {
+            let response = json!({"ok":false,"stage":stage,"reasonCode":if stage == "parse" {"malformed-output"} else {"channel-unreadable"},
+                "error":"failure","baseline":0,"baselineOk":stage != "display-baseline","wheaOk":false,"displayOk":stage == "whea-query" || stage == "parse",
+                "whea":[],"display":[{"recordId":1,"id":4101,"time":"t","message":"m"}]}).to_string();
+            let reader = FakeReader::new(Ok(response));
+            let monitor = lane(reader.clone());
+            monitor.start(1_800_000_000_000.0, &target()).unwrap();
+            let failed = monitor.snapshot();
+            assert_eq!(failed["stage"], stage);
+            if stage == "whea-query" || stage == "parse" { assert_eq!(failed["displayFaultCount"], 1); }
+            let first = failed["coverage"]["firstFailureAtUnix"].clone();
+            *reader.response.lock().unwrap() = Ok(snapshot(0,json!([]),json!([])));
+            let stopped = monitor.stop().unwrap();
+            assert_eq!(stopped["available"], true);
+            assert_eq!(stopped["coverage"]["continuous"], false);
+            assert_eq!(stopped["coverage"]["firstFailureAtUnix"], first);
+            assert_eq!(stopped["wheaWarning"]["stage"], stage);
+            assert_eq!(stopped["error"], "failure");
+        }
+    }
 
     struct FakeReader {
         response: Mutex<Result<String, String>>,
@@ -397,7 +629,7 @@ mod tests {
     }
 
     fn snapshot(baseline: u64, whea: Value, display: Value) -> String {
-        json!({"baseline": baseline, "whea": whea, "display": display}).to_string()
+        json!({"ok":true,"stage":"ok","reasonCode":null,"error":null,"baselineOk":true,"wheaOk":true,"displayOk":true,"baseline": baseline, "whea": whea, "display": display}).to_string()
     }
 
     #[test]
@@ -463,7 +695,7 @@ mod tests {
     #[test]
     fn a_query_that_reports_its_own_failure_is_not_clean() {
         let reader = FakeReader::new(Ok(json!({
-            "ok":false,"error":"the WHEA log could not be read: access denied",
+            "ok":false,"stage":"whea-query","reasonCode":"access-denied","baselineOk":true,"wheaOk":false,"displayOk":true,"error":"the WHEA log could not be read: access denied",
             "baseline":0,"whea":[],"display":[]
         }).to_string()));
         let monitor = lane(reader);
@@ -477,7 +709,7 @@ mod tests {
     #[test]
     fn a_failed_baseline_capture_is_not_verified() {
         let reader = FakeReader::new(Ok(json!({
-            "ok":false,"error":"the Display log could not be read: the service is not running",
+            "ok":false,"stage":"display-baseline","reasonCode":"channel-unreadable","baselineOk":false,"wheaOk":true,"displayOk":false,"error":"the Display log could not be read: the service is not running",
             "baseline":0,"whea":[],"display":[]
         }).to_string()));
         let monitor = lane(reader);
@@ -491,7 +723,7 @@ mod tests {
     #[test]
     fn a_successful_empty_log_is_legitimately_clean() {
         let reader = FakeReader::new(Ok(json!({
-            "ok":true,"error":null,"baseline":12,"whea":[],"display":[]
+            "ok":true,"stage":"ok","reasonCode":null,"baselineOk":true,"wheaOk":true,"displayOk":true,"error":null,"baseline":12,"whea":[],"display":[]
         }).to_string()));
         let monitor = lane(reader);
         monitor.start(1_800_000_000_000.0, &target()).unwrap();
@@ -500,6 +732,9 @@ mod tests {
         assert_eq!(state["error"], Value::Null);
         assert_eq!(state["errorCount"], json!(0));
         assert_eq!(state["displayFaultCount"], json!(0));
+        assert_eq!(state["wheaWarning"], Value::Null);
+        assert_eq!(state["coverage"]["continuous"], true);
+        assert_eq!(state["coverage"]["samples"], 1);
         monitor.stop().unwrap();
     }
 

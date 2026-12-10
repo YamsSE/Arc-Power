@@ -196,9 +196,6 @@ pub fn classify_stability_run(input:&Value)->Value {
         else if input.get("aborted")==Some(&Value::Bool(true))||hint==Some("aborted"){"aborted"}
         else if input.get("unavailable")==Some(&Value::Bool(true))||hint==Some("unavailable")||count==0.0{"unavailable"}
         else if !evidence{"no-workload"}
-        // A WHEA monitor that could not be read is NOT a clean zero: the run
-        // has no hardware-error evidence, so it can never be "passed".
-        else if input.get("wheaAvailable")==Some(&Value::Bool(false))||input.get("wheaError").is_some_and(|v|!v.is_null()){"unavailable"}
         // A lane that ran but could not read is "not verified", never passed.
         // The ONE exception is an interface the driver does not implement:
         // that is a lane status ("unsupported"), not missing evidence.
@@ -256,6 +253,49 @@ fn clean_tdr_policy(value:&Value)->Result<Option<Value>,String> {
         .map(|detail|slice(detail,240)).transpose()?.unwrap_or_default();
     Ok(Some(json!({"state":state,"code":code,"rebootPending":reboot_pending,
         "effective":effective,"observed":observed,"reasons":reasons,"detail":detail})))
+}
+
+fn whea_stage(value: Option<&Value>) -> &str {
+    match value.and_then(Value::as_str) {
+        Some(s @ ("ok"|"display-baseline"|"whea-query"|"display-fault"|"identity"|"process"|"parse"|"unsupported"|"unchecked")) => s,
+        _ => "unchecked",
+    }
+}
+fn whea_reason(value: Option<&Value>) -> Value {
+    match value.and_then(Value::as_str) {
+        Some(s @ ("channel-unreadable"|"provider-missing"|"access-denied"|"command-failed"|"malformed-output"|"identity-unavailable"|"unsupported-host"|"unchecked")) => json!(s),
+        _ => Value::Null,
+    }
+}
+fn bounded_whea_text(value: Option<&Value>, max: usize) -> Value {
+    let Some(text) = value.and_then(Value::as_str) else { return Value::Null; };
+    let mut used = 0;
+    let clean: String = text.chars().filter(|c| !c.is_control()).take_while(|c| {
+        used += c.len_utf16(); used <= max
+    }).collect();
+    json!(clean)
+}
+fn normalize_whea(whea: &Value) -> Value {
+    let n = |value: Option<&Value>| value.and_then(Value::as_u64).unwrap_or(0);
+    let coverage = &whea["coverage"];
+    json!({
+        "available":whea.get("available").and_then(Value::as_bool).unwrap_or(false),
+        "checked":whea.get("checked").and_then(Value::as_bool).unwrap_or(false),
+        "stage":whea_stage(whea.get("stage")),
+        "reasonCode":whea_reason(whea.get("reasonCode")),
+        "error":bounded_whea_text(whea.get("error"),240),
+        "records":n(whea.get("records")),
+        "coverage":{"samples":n(coverage.get("samples")), "failures":n(coverage.get("failures")),
+            "firstFailureAtUnix":coverage.get("firstFailureAtUnix").and_then(Value::as_u64),
+            "lastFailureAtUnix":coverage.get("lastFailureAtUnix").and_then(Value::as_u64),
+            "continuous":coverage.get("continuous").and_then(Value::as_bool).unwrap_or(false)}
+    })
+}
+fn normalize_whea_warning(warning: &Value) -> Value {
+    if !warning.is_object() { return Value::Null; }
+    json!({"code":"whea-unreadable","stage":whea_stage(warning.get("stage")),
+        "reasonCode":whea_reason(warning.get("reasonCode")),
+        "message":bounded_whea_text(warning.get("message"),200).as_str().unwrap_or_default()})
 }
 
 pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Result<Option<Value>,String> {
@@ -605,8 +645,34 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
     if let Some(value)=finite(report.get("wheaDelta")).filter(|value|*value>=0.0) {
         normalized["wheaDelta"]=json!(js_round(value));
     }
-    if let Some(value)=report.get("wheaAvailable").and_then(Value::as_bool) {
-        normalized["wheaAvailable"]=json!(value);
+    if let Some(whea)=report.get("whea").filter(|value|value.is_object()) {
+        let clean=normalize_whea(whea);
+        normalized["wheaAvailable"]=clean["available"].clone();
+        normalized["wheaRecords"]=clean["records"].clone();
+        normalized["whea"]=clean;
+        if let Some(warning)=report.get("wheaWarning") {
+            normalized["wheaWarning"]=normalize_whea_warning(warning);
+        }
+    }
+    if report.get("whea").is_none() {
+        if let Some(value)=report.get("wheaAvailable").and_then(Value::as_bool) {
+            normalized["wheaAvailable"]=json!(value);
+        }
+    }
+    // wheaRecords was an array; it is now a count. Convert legacy arrays on read.
+    if let Some(value)=report.get("wheaRecords") {
+        let count = if let Some(rows)=value.as_array() {
+            Some(rows.len() as u64)
+        } else {
+            value.as_u64().or_else(|| value.as_f64()
+                .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n < u64::MAX as f64)
+                .map(|n| n as u64))
+        };
+        if let Some(count)=count {
+            normalized["wheaRecords"]=json!(count);
+        } else if let Some(object)=normalized.as_object_mut() {
+            object.remove("wheaRecords");
+        }
     }
     // Driver-fault evidence: the Display record ids, their time and the raw
     // message, capped like the other evidence arrays.
@@ -868,6 +934,28 @@ mod tests {
     }
 
     #[test]
+    fn legacy_whea_record_arrays_normalize_to_counts_without_other_changes() {
+        let fixture:Value=serde_json::from_str(include_str!("fixtures/stability-contract.json")).unwrap();
+        let clock=Clock{ms:fixture["nowMs"].as_f64().unwrap(),iso:fixture["nowIso"].as_str().unwrap().into()};
+        let case=fixture["cases"].as_array().unwrap().iter().find(|case|
+            case["op"]=="normalizeStabilityReport" && case["args"][0]["runId"]=="stress-report"
+                && case["args"][0]["tdrCount"]==0).unwrap();
+        let mut legacy=case["args"][0].clone();
+        let baseline=normalize_stability_report(&legacy,&clock).unwrap().unwrap();
+        legacy["wheaRecords"]=json!([{"id":17},{"id":18}]);
+        let mut converted=normalize_stability_report(&legacy,&clock).unwrap().unwrap();
+        assert_eq!(converted["wheaRecords"],2);
+        converted.as_object_mut().unwrap().remove("wheaRecords");
+        assert_eq!(converted,baseline);
+        for (input,expected) in [(json!([]),Some(0)),(json!(3),Some(3)),(json!(3.0),Some(3)),
+            (json!(-1),None),(json!(2.5),None),(json!("2"),None),(json!({}),None),(Value::Null,None)] {
+            legacy["wheaRecords"]=input;
+            let report=normalize_stability_report(&legacy,&clock).unwrap().unwrap();
+            assert_eq!(report.get("wheaRecords").and_then(Value::as_u64),expected);
+        }
+    }
+
+    #[test]
     fn original_js_differential_normalization_classification_evidence_and_reports() {
         assert_eq!(STABILITY_CADENCE_DEFAULT_MS, 600);
         let fixture:Value=serde_json::from_str(include_str!("fixtures/stability-contract.json")).unwrap();
@@ -901,7 +989,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_artifact_checks_can_never_pass_and_whea_unavailable_cannot_pass() {
+    fn zero_artifact_checks_warn_and_whea_unavailability_is_nonfatal() {
         // A completed, evidence-backed run with zero integrity checks did not
         // measure render integrity: "not measured" is never a pass.
         assert_eq!(classify_stability_run(&json!({
@@ -910,14 +998,35 @@ mod tests {
         assert_eq!(classify_stability_run(&json!({
             "sampleCount":10,"workloadEvidence":true,"artifactChecks":12,
             "wheaAvailable":true,"wheaError":null}))["outcome"],json!("passed"));
-        // An unreadable WHEA monitor is missing evidence, not a clean zero.
+        // Missing WHEA coverage is reported separately and does not decide the outcome.
         assert_eq!(classify_stability_run(&json!({
             "sampleCount":10,"workloadEvidence":true,"artifactChecks":12,
-            "wheaAvailable":false,"wheaError":"access denied"}))["outcome"],json!("unavailable"));
+            "wheaAvailable":false,"wheaError":"access denied"}))["outcome"],json!("passed"));
         // Explicit healthy WHEA keeps the normal path.
         assert_eq!(classify_stability_run(&json!({
             "sampleCount":10,"workloadEvidence":true,"artifactChecks":12,
             "wheaAvailable":true,"wheaError":null,"wheaErrorCount":0}))["outcome"],json!("passed"));
+    }
+
+    #[test]
+    fn whea_warning_and_coverage_round_trip_without_changing_old_reports() {
+        let clock=Clock{ms:1000.25,iso:"fixed".into()};
+        let raw=json!({"target":{"deviceKey":"gpu-a"},"whea":{
+            "available":false,"checked":true,"stage":"display-baseline","reasonCode":"channel-unreadable",
+            "error":"x".repeat(300),"records":0,"ignored":"secret",
+            "coverage":{"samples":2,"failures":1,"firstFailureAtUnix":1,"lastFailureAtUnix":2,"continuous":false}},
+            "wheaWarning":{"code":"whea-unreadable","stage":"display-baseline","reasonCode":"channel-unreadable","message":"y".repeat(300),"ignored":1}});
+        let report=normalize_stability_report(&raw,&clock).unwrap().unwrap();
+        assert_eq!(report["whea"]["stage"],"display-baseline");
+        assert_eq!(report["whea"]["error"].as_str().unwrap().len(),240);
+        assert_eq!(report["wheaWarning"]["message"].as_str().unwrap().len(),200);
+        assert!(report["whea"].get("ignored").is_none());
+        assert!(report["wheaWarning"].get("ignored").is_none());
+        assert_eq!(report["wheaAvailable"],false);
+        assert_eq!(report["wheaRecords"],0);
+        assert_eq!(normalize_stability_report(&report,&clock).unwrap().unwrap(),report);
+        let old=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"}}),&clock).unwrap().unwrap();
+        assert!(old.get("whea").is_none() && old.get("wheaWarning").is_none());
     }
 
     #[test]

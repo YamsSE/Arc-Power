@@ -14,7 +14,7 @@
 import {
   AUTO_OC_FINAL_VALIDATION_SEC, AUTO_OC_FINAL_VALIDATION_STEP_DOWNS, AUTO_OC_PL_VOLT_SOAK_SEC, AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC,
   AUTO_OC_VRAM_SETTLE_SEC, AUTO_OC_VRAM_SOAK_SEC,
-  autoOcStressEvidence, classifyAutoOcSoak, isAutoOcAbortOutcome, isAutoOcSlowWindowOutcome,
+  autoOcStressEvidence, classifyAutoOcSoak, isAutoOcAbortOutcome, isAutoOcSlowWindowOutcome, wheaCoverageWarning, normalizeWheaRecords,
   isAutoOcSoftStepOutcome,
   renderFaultEvidence, vramSessionSeconds, vramValidationAttempts, vramValidationSessionSeconds,
   type AutoOcRenderFault, type AutoOcSoakOutcome, type AutoOcSoakStatus, type AutoOcStageName, type AutoOcStagePlan,
@@ -169,6 +169,8 @@ export interface AutoOcProfile {
 }
 
 export interface AutoOcRunStep {
+  /** Host-reported record count; absent when the host did not report it. */
+  wheaRecords?: number;
   stage: AutoOcStageName;
   value: number;
   state: AutoOcStepState;
@@ -218,6 +220,8 @@ export interface AutoOcFailure {
 }
 
 export interface AutoOcStatus {
+  wheaWarningText?: string | null;
+  wheaWarning?: import('./types.ts').WheaWarning | null;
   phase: AutoOcPhase;
   steps: AutoOcRunStep[];
   stages: AutoOcStageResult[];
@@ -416,6 +420,23 @@ export async function runAutoOc(
     endedAt: null,
   };
   const emit = (): void => options.onStatus(snapshot(status));
+  const noWheaRows = new Set<number>();
+  const pollTracked = async (id: string) => {
+    const raw = await api.pollSoak(id);
+    const sample = raw ? { ...raw, wheaRecords: normalizeWheaRecords(raw.wheaRecords) } : null;
+    if (sample) {
+      const records = sample.wheaRecords;
+      const activeStep = status.steps[status.activeIndex];
+      if (activeStep && records !== undefined) activeStep.wheaRecords = records;
+      const warning = wheaCoverageWarning(sample.whea, sample.wheaWarning);
+      if (warning) {
+        if (!status.wheaWarningText || (status.wheaWarningText.includes('(unchecked)') && !warning.includes('(unchecked)'))) status.wheaWarningText = warning;
+        if (status.activeIndex >= 0) noWheaRows.add(status.activeIndex);
+      }
+      if (sample.wheaWarning) status.wheaWarning ??= sample.wheaWarning;
+    }
+    return sample;
+  };
   const pollMs = options.pollMs ?? 2000;
   const cancelled = (): boolean => options.isCancelled();
   let cancelledByUser = false;
@@ -439,6 +460,7 @@ export async function runAutoOc(
     status.steps.findIndex((step) => step.stage === stage && step.value === value);
   const setStep = (index: number, patch: Partial<AutoOcRunStep>): void => {
     if (index < 0) return;
+    if (noWheaRows.has(index) && patch.detail && !patch.detail.includes('no WHEA coverage')) patch = { ...patch, detail: patch.detail + ' · no WHEA coverage' };
     status.steps[index] = { ...status.steps[index], ...patch,
       ...((patch.state === 'failed' || patch.state === 'unverified') && !patch.causes ? { causes: [{ kind: 'other' }] } : {}) };
     if (patch.state === 'passed') status.steps[index].causes = [];
@@ -523,7 +545,7 @@ export async function runAutoOc(
     seed: (AutoOcSoakStatus & { state?: 'running' | 'completed' | 'aborted' }) | null,
   ): Promise<(AutoOcSoakStatus & { state?: 'running' | 'completed' | 'aborted' }) | null> => {
     const settled = await settleAutoOcRecovery(runId, seed, {
-      pollSoak: (id) => api.pollSoak(id),
+      pollSoak: (id) => pollTracked(id),
       now: () => api.now(),
       sleep: (ms) => options.sleep(ms),
     }, options.onAbort, pollMs);
@@ -549,7 +571,7 @@ export async function runAutoOc(
     // window: the status carries lifetime counters, so the counts at the
     // start of this window are the baseline.
     let base: AutoOcSoakStatus | null = null;
-    try { base = await api.pollSoak(runId); } catch { base = null; }
+    try { base = await pollTracked(runId); } catch { base = null; }
     if (!base) {
       try { await api.cancelSoak(runId); } catch { /* already final */ }
       await settleRecovery(runId, null);
@@ -590,7 +612,7 @@ export async function runAutoOc(
       }
       // A null poll (the status channel finalises to null) must never erase
       // the last known status - the pushed terminal event is the only proof.
-      const polled = await api.pollSoak(runId);
+      const polled = await pollTracked(runId);
       if (polled) latest = polled;
       if (latest && latest.state === 'running') {
         const now = api.now();
@@ -782,7 +804,7 @@ export async function runAutoOc(
   const TAIL_SUSPECT_MS = 2000;
 
   /** The advisory copy for an unreadable read-only device-health lane. */
-  const SYS_LANE_ADVISORY = 'Device-health lane unavailable (advisory); WHEA/TDR/artifact checks still gate this window.';
+  const SYS_LANE_ADVISORY = 'Device-health lane unavailable (advisory); observed WHEA/TDR/artifact faults still gate this window.';
 
   /** Render-integrity checks per second over the window's real duration. */
   const checkRate = (
@@ -861,7 +883,7 @@ export async function runAutoOc(
     tdr: number;
     artifactErrors: number;
     thresholds: number;
-    /** The WHEA monitor could not be read, so the window proves nothing. */
+    /** The WHEA monitor could not prove continuous coverage (advisory). */
     wheaUnavailable: boolean;
     /** The Sysman device-health lane could not be read. ADVISORY only: it is
      *  recorded on the row and never turns a window into "not verified". */
@@ -899,7 +921,7 @@ export async function runAutoOc(
         cancelledByUser = true;
         return null;
       }
-      const sample = await api.pollSoak(runId);
+      const sample = await pollTracked(runId);
       if (sample?.state === 'running') {
         return {
           outcome: 'passed', detail: '', tempC: null, memMhz: null,
@@ -956,7 +978,7 @@ export async function runAutoOc(
         tempC: null, memMhz: null, samples: 0, artifacts: 0, whea: 0, tdr: 0, artifactErrors: 0, thresholds: 0, wheaUnavailable: false, allocationComplete: null,
       };
     }
-    let latest = await api.pollSoak(runId);
+    let latest = await pollTracked(runId);
     const base = latest;
     const number = (value: number | null | undefined): number => {
       const parsed = Number(value ?? 0);
@@ -994,7 +1016,7 @@ export async function runAutoOc(
         };
       }
       await options.sleep(pollMs);
-      const sample = await api.pollSoak(runId);
+      const sample = await pollTracked(runId);
       if (sample) latest = sample;
       if (latest && latest.state === 'running') {
         const now = api.now();
@@ -1035,7 +1057,7 @@ export async function runAutoOc(
     }
     if (terminal && terminalSample) {
       const settledTerminal = await settleRecovery(runId, terminalSample);
-      if (settledTerminal) terminalSample = settledTerminal;
+      if (settledTerminal) terminalSample = { ...settledTerminal, wheaRecords: normalizeWheaRecords(settledTerminal.wheaRecords) };
       lastTerminalRevert = revertFields(terminalSample) ?? lastTerminalRevert;
     }
     const samples = Math.max(0, number(latest?.sampleCount) - baseSamples);
@@ -1044,8 +1066,7 @@ export async function runAutoOc(
     const tdr = Math.max(0, number(latest?.tdrCount) - baseTdr);
     const artifactErrors = Math.max(0, number(latest?.artifactErrorCount) - baseArtifactErrors);
     const thresholds = Math.max(0, number(latest?.thresholdBreaches) - baseThresholds);
-    const wheaUnavailable = latest?.whea?.available === false
-      || (typeof latest?.whea?.error === 'string' && latest.whea.error.length > 0);
+    const wheaUnavailable = wheaCoverageWarning(latest?.whea, latest?.wheaWarning) !== null;
     const allocationComplete = typeof latest?.vramAllocationComplete === 'boolean'
       ? latest.vramAllocationComplete
       : null;
@@ -1054,7 +1075,7 @@ export async function runAutoOc(
     // gating every window on it made live Auto Tuning unrunnable. The lane is
     // still read and recorded on the row, and a lane that IS available still
     // aborts a step through the session's `sysman-reset-required` reason.
-    // WHEA keeps its hard gate below - that lane is hardware-proven.
+    // WHEA coverage gaps are advisory; actual WHEA events still gate.
     const sysmanUnavailable = !!latest?.sysman
       && (latest.sysman.available === false
         || (typeof latest.sysman.error === 'string' && latest.sysman.error.length > 0));
@@ -1188,11 +1209,6 @@ export async function runAutoOc(
         }
       }
     }
-    // A WHEA monitor that cannot be read is NOT a clean zero: the window has
-    // no hardware-error evidence at all.
-    if (wheaUnavailable) {
-      return result('health', 'The WHEA monitor was unavailable, so the ' + label + ' window is not verified.');
-    }
     if (sharedVerdict.cause === 'thermal-missing') {
       return result('failed', 'No temperature sample in the ' + label + ' window, so the thermal gate could not run.');
     }
@@ -1219,7 +1235,7 @@ export async function runAutoOc(
       return result('failed', 'unmeasured-throughput: No workload throughput evidence in the '
         + label + ' window; the step is not verified.', { causes: [{ kind: 'unmeasured-throughput' }] });
     }
-    return result('passed', 'No new error or temperature event in the ' + label
+    return result('passed', 'No new observed error or temperature event in the ' + label
       + ' window; no artifact was observed by the stress probe ('
       + windowCoverage(artifacts, elapsedMs) + ')'
       + (stress.measured ? ' · ' + stress.summary : '')
@@ -1615,15 +1631,6 @@ export async function runAutoOc(
         const detail = window.detail || 'The stability session could not start the VRAM window.';
         status.abortReason = detail;
         status.failure = { stage: 'vram', at: value, outcome: window.outcome, detail };
-        status.message = detail;
-        setStep(index, { state: 'failed', detail });
-        fatalError = true;
-        return false;
-      }
-      if (window.wheaUnavailable) {
-        const detail = 'The WHEA monitor was unavailable, so the VRAM window is not verified.';
-        status.abortReason = detail;
-        status.failure = { stage: 'vram', at: value, outcome: 'whea', detail };
         status.message = detail;
         setStep(index, { state: 'failed', detail });
         fatalError = true;
@@ -2212,10 +2219,7 @@ export async function runAutoOc(
         } else if (raw === 'thermal') {
           outcome = 'thermal-abort';
         } else if (raw === 'health') {
-          const wheaUnavailable = 'wheaUnavailable' in result && result.wheaUnavailable === true;
-          outcome = wheaUnavailable
-            ? 'whea'
-            : Number(result.tdr ?? 0) > 0
+          outcome = Number(result.tdr ?? 0) > 0
               ? 'tdr'
               : Number(result.whea ?? 0) > 0 ? 'whea' : 'artifact';
         } else {

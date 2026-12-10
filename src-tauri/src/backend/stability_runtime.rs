@@ -1194,11 +1194,11 @@ impl StabilityRuntime {
         if let Some(whea) = self.inner.whea.as_ref() {
             let update = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| whea.start(started_ms, &target))) {
                 Ok(Ok(value)) => value,
-                Ok(Err(error)) => json!({"available":false,"checked":true,"error":error_limit(&error)}),
-                Err(_) => json!({"available":false,"checked":true,"error":"WHEA monitor failed"}),
+                Ok(Err(error)) => whea_process_failure(&error),
+                Err(_) => whea_process_failure("WHEA monitor failed"),
             };
             if let Ok(mut state) = run.state.lock() {
-                state.whea = merge_objects(&state.whea, &update);
+                state.whea = merge_whea(&state.whea, &update);
                 let count = whea_error_count(&state.whea);
                 state.whea_baseline_count = update.get("baselineErrorCount")
                     .and_then(Value::as_f64).filter(|value| value.is_finite()).unwrap_or(0.0).max(0.0);
@@ -1549,7 +1549,7 @@ impl RuntimeInner {
             "abortDetails":state.abort_details.clone(),
             "metrics":state.metrics.clone(),
             "limits":state.limits.clone(),
-            "whea":state.whea.clone(),
+            "whea":whea_wire(&state.whea),
             "outcome":state.outcome,
             "reason":state.reason.clone(),
             "startedAt":state.started_at.clone(),
@@ -1557,6 +1557,9 @@ impl RuntimeInner {
         });
         // Appended outside the literal: two more keys inside it exceed the
         // crate's `json!` macro recursion budget.
+        status["wheaWarning"] = whea_warning(&state.whea);
+        status["wheaAvailable"] = whea_wire(&state.whea)["available"].clone();
+        status["wheaRecords"] = whea_wire(&state.whea)["records"].clone();
         add_curve_evidence(&mut status, &state, &workload);
         status["tdrCount"] = json!(tdr_count);
         status["artifactErrorCount"] = json!(artifact_error_count);
@@ -1584,8 +1587,7 @@ impl RuntimeInner {
         status["workloadProbeBandsPerCheck"] = json!(workload_probe_bands);
         status["workloadProbeVerificationTargets"] = json!(workload_probe_targets);
         status["workloadProbeComputeOracle"] = json!(workload_probe_compute_oracle);
-        // Read-only fault lanes are part of the live status so every runner can
-        // gate on them (an unavailable lane is "not verified", never a pass).
+        // Publish Sysman and Display evidence; WHEA read failures warn separately.
         status["sysman"] = state.sysman.clone();
         status["driverFaultCount"] = json!(state.whea.get("displayFaultCount")
             .and_then(Value::as_f64).unwrap_or(0.0));
@@ -1832,7 +1834,7 @@ impl RuntimeInner {
         if now - started_ms >= duration_sec as f64 * 1000.0 {
             let whea = self.whea.as_ref().map(|whea| whea.snapshot()).unwrap_or_else(|| json!({}));
             let abort = if let Ok(mut state) = run.state.lock() {
-                state.whea = merge_objects(&state.whea, &whea);
+                state.whea = merge_whea(&state.whea, &whea);
                 let count = whea_error_count(&state.whea);
                 let delta = (count - state.whea_baseline_count).max(0.0);
                 let abort = abort_reason_for(None, delta);
@@ -1901,7 +1903,7 @@ impl RuntimeInner {
                 record_metric_aggregates(metric_stats, &metrics);
             }
             record_util_diagnostics(&mut state, &data, &normalized);
-            state.whea = merge_objects(&state.whea, &whea);
+            state.whea = merge_whea(&state.whea, &whea);
             state.sample_count += 1;
             let read_error = normalized.get("readError").and_then(Value::as_str).filter(|text| !text.is_empty());
             let received = normalized.get("sampledAtMs").and_then(Value::as_f64).unwrap_or(received_ms);
@@ -2073,8 +2075,8 @@ impl RuntimeInner {
         let whea_stop = match self.whea.as_ref() {
             Some(whea) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| whea.stop())) {
                 Ok(Ok(value)) => value,
-                Ok(Err(error)) => json!({"available":false,"checked":true,"error":error_limit(&error)}),
-                Err(_) => json!({"available":false,"checked":true,"error":"WHEA monitor failed"}),
+                Ok(Err(error)) => whea_process_failure(&error),
+                Err(_) => whea_process_failure("WHEA monitor failed"),
             },
             None => json!({}),
         };
@@ -2156,13 +2158,13 @@ impl RuntimeInner {
         {
             let Ok(mut state) = run.state.lock() else { return Value::Null; };
             if state.finished { return state.report.clone().unwrap_or(Value::Null); }
-            state.whea = merge_objects(&state.whea, &latest_whea);
+            state.whea = merge_whea(&state.whea, &latest_whea);
             if !sysman_stop.as_object().is_some_and(|object| object.is_empty()) {
                 state.sysman = merge_objects(&state.sysman, &sysman_stop);
             }
             // The stop-time refresh is the LAST observation: a WHEA record
             // raised while the workload stopped must reach the verdict.
-            state.whea = merge_objects(&state.whea, &whea_stop);
+            state.whea = merge_whea(&state.whea, &whea_stop);
             state.finished = true;
             state.state = if outcome == "aborted" { "aborted" } else { "completed" };
             state.outcome = Some(outcome);
@@ -2243,10 +2245,6 @@ impl RuntimeInner {
                 // record (baseline == lifetime total) must not turn a clean run
                 // into a warning; only new entries during this run can.
                 "wheaErrorCount":whea_delta,
-                // Availability is part of the verdict: an unreadable WHEA
-                // monitor cannot be reported as a clean zero.
-                "wheaAvailable":state.whea.get("available")!=Some(&Value::Bool(false)),
-                "wheaError":state.whea.get("error").cloned().unwrap_or(Value::Null),
                 // The Sysman lane is absent in some hosts; absence is not a
                 // failure. A lane that ran but could not read is "not verified".
                 // An interface the driver does not implement is explicitly
@@ -2537,8 +2535,11 @@ impl RuntimeInner {
                 // watts or was skipped, and which unit each limit used.
                 map.insert("thresholdUnits".into(), state.threshold_units.clone());
                 map.insert("powerThreshold".into(), state.threshold_power_gate.clone());
-                map.insert("wheaAvailable".into(), json!(state.whea.get("available")!=Some(&Value::Bool(false))));
-                map.insert("wheaRecords".into(), state.whea.get("records").cloned().unwrap_or(Value::Null));
+                let whea = whea_wire(&state.whea);
+                map.insert("wheaAvailable".into(), whea["available"].clone());
+                map.insert("wheaRecords".into(), whea["records"].clone());
+                map.insert("whea".into(), whea);
+                map.insert("wheaWarning".into(), whea_warning(&state.whea));
                 map.insert("driverFaultCount".into(), json!(display_faults));
                 map.insert("driverFaults".into(), state.whea.get("displayFaults").cloned().unwrap_or(Value::Null));
                 // WebView2 process-failure evidence survives the run: the kind,
@@ -3218,6 +3219,67 @@ fn new_run_id() -> String {
     format!("{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15])
+}
+
+fn whea_process_failure(error: &str) -> Value {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    json!({"available":false,"checked":true,"stage":"process","reasonCode":"command-failed",
+        "_processFailure":true,
+        "error":error_limit(error),
+        "coverage":{"samples":1,"failures":1,"firstFailureAtUnix":now,"lastFailureAtUnix":now,"continuous":false},
+        "wheaWarning":{"code":"whea-unreadable","stage":"process","reasonCode":"command-failed",
+            "message":"Check Windows Event Log access and retry the stability run."}})
+}
+fn merge_whea(old: &Value, update: &Value) -> Value {
+    let mut result = merge_objects(old, update);
+    if update.get("_processFailure") == Some(&Value::Bool(true)) {
+        let previous = &old["coverage"];
+        let latest = &update["coverage"];
+        let samples = previous["samples"].as_u64().unwrap_or(0);
+        let failures = previous["failures"].as_u64().unwrap_or(0);
+        result["coverage"] = json!({"samples":samples.saturating_add(1),"failures":failures.saturating_add(1),
+            "firstFailureAtUnix":previous["firstFailureAtUnix"].as_u64().or_else(|| latest["firstFailureAtUnix"].as_u64()),
+            "lastFailureAtUnix":latest["lastFailureAtUnix"],"continuous":false});
+        result.as_object_mut().unwrap().remove("_processFailure");
+    }
+    if !old["wheaWarning"].is_null() && result["wheaWarning"].is_null() {
+        result["wheaWarning"] = old["wheaWarning"].clone();
+    }
+    let old_failures = old["coverage"]["failures"].as_u64().unwrap_or(0);
+    if old_failures > 0 && result["coverage"]["failures"].as_u64().unwrap_or(0) == 0 {
+        result["coverage"] = old["coverage"].clone();
+    }
+    result
+}
+fn whea_warning(state: &Value) -> Value {
+    if !state["wheaWarning"].is_null() { return state["wheaWarning"].clone(); }
+    let wire = whea_wire(state);
+    if wire["available"] == true { return Value::Null; }
+    json!({"code":"whea-unreadable","stage":wire["stage"],"reasonCode":wire["reasonCode"],
+        "message":"Check Windows Event Log access and retry the stability run."})
+}
+
+fn whea_wire(state: &Value) -> Value {
+    let checked = state.get("checked").and_then(Value::as_bool).unwrap_or(false);
+    let available = checked && state.get("available").and_then(Value::as_bool).unwrap_or(false);
+    let count = whea_error_count(state) as u64;
+    let mut result = state.clone();
+    if !result.is_object() { result = json!({}); }
+    result["available"] = json!(available);
+    result["checked"] = json!(checked);
+    result["records"] = json!(count);
+    if result.get("stage").is_none() {
+        result["stage"] = json!(if !checked { "unchecked" } else if available { "ok" } else { "process" });
+    }
+    if result.get("reasonCode").is_none() {
+        result["reasonCode"] = if !checked { json!("unchecked") } else if available { Value::Null } else { json!("command-failed") };
+    }
+    if result.get("coverage").is_none() {
+        result["coverage"] = json!({"samples":0,"failures":0,"firstFailureAtUnix":null,
+            "lastFailureAtUnix":null,"continuous":false});
+    }
+    result.as_object_mut().unwrap().remove("wheaWarning");
+    result
 }
 
 fn initial_whea(available: bool) -> Value {
@@ -4172,6 +4234,35 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_whea_warns_on_status_and_report_without_failing_run() {
+        let h = default_harness();
+        *h.whea.state.lock().unwrap() = json!({"available":false,"checked":true,"errorCount":0,
+            "stage":"display-baseline","reasonCode":"channel-unreadable","error":"Display unavailable",
+            "coverage":{"samples":1,"failures":1,"firstFailureAtUnix":10,"lastFailureAtUnix":10,"continuous":false},
+            "wheaWarning":{"code":"whea-unreadable","stage":"display-baseline","reasonCode":"channel-unreadable","message":"Check Display log access."}});
+        let status=h.runtime.start(&start_payload(500, 30)).unwrap();
+        assert_eq!(status["whea"]["stage"],"display-baseline");
+        assert_eq!(status["wheaWarning"]["stage"],"display-baseline");
+        h.spawner.run_all();
+        let report=h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_ne!(report["outcome"],"unavailable");
+        assert_eq!(report["wheaWarning"]["stage"],"display-baseline");
+        assert_eq!(report["whea"]["coverage"]["firstFailureAtUnix"],10);
+        assert_eq!(report["whea"]["coverage"]["continuous"],false);
+    }
+
+    #[test]
+    fn stop_process_failure_preserves_earlier_coverage() {
+        let previous=json!({"coverage":{"samples":3,"failures":1,"firstFailureAtUnix":10,
+            "lastFailureAtUnix":10,"continuous":false}});
+        let merged=merge_whea(&previous,&whea_process_failure("failed"));
+        assert_eq!(merged["coverage"]["firstFailureAtUnix"],10);
+        assert_eq!(merged["coverage"]["samples"],4);
+        assert_eq!(merged["coverage"]["failures"],2);
+        assert_eq!(merged["coverage"]["continuous"],false);
+    }
+
+    #[test]
     fn active_whea_error_aborts_once_and_preserves_the_latest_metrics() {
         let h = default_harness();
         h.runtime.start(&start_payload(500, 30)).unwrap();
@@ -4405,7 +4496,7 @@ mod tests {
             "thresholdFallback", "thresholdFallbacks", "thresholdUnits", "powerThreshold",
             "telemetryStatus", "telemetryReason",
             "vramTargetBytes", "vramAllocatedBytes", "vramAllocationComplete",
-            "abortReason", "abortDetails", "metrics", "limits", "whea", "outcome",
+            "abortReason", "abortDetails", "metrics", "limits", "whea", "wheaWarning", "wheaAvailable", "wheaRecords", "outcome",
             "reason", "startedAt", "endedAt",
             "tdrPolicy", "tdrPolicyState", "tdrPolicyCode", "tdrRebootPending", "tdrPolicyWarning",
             "revertState", "reverted", "revertTarget", "revertError",
