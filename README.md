@@ -12,6 +12,8 @@ Arc Power is an open source Windows application for Intel Arc GPU tuning, monito
 
 ## Version 1.4.0 highlights
 
+- **Auto Tuning, for B570 and B580.** Finds a stable overclock and undervolt in one 60 s run: power limit, a +30 mV offset, core in 25 MHz steps to +175 MHz, then VRAM to 2500 MHz. Needs an elevated packaged build, and every apply is journalled and verified by read-back.
+- **New Overlay Editor.** One editor holds the renderer picker, saved layouts, a searchable metric picker and the visual options, with row-based layouts and a live preview that uses the HUD's own formatter. Layouts saved before this release open as the old six-line stack and migrate on the first save.
 - **Copy diagnostics from errors.** Error toasts include a one-click copy of app, Windows, GPU/driver, startup, and bounded log-tail details.
 - **Consistent temperature cues.** CPU, GPU, and VRAM temperatures use shared advisory severity colors.
 - **Tray quick actions.** Activate any unique saved OC profile (the current profile is checked), toggle recording or Instant Replay, and show/hide the overlay.
