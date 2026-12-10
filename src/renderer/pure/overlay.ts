@@ -683,6 +683,7 @@ export interface OverlaySample {
   fanRpm?: number[] | null;
   cpuUtilPct?: number | null;
   cpuFreqMhz?: number | null;
+  cpuFreqSource?: import('../types.ts').TelemetrySample['cpuFreqSource'];
   cpuTempC?: number | null;
   /** M13: the CPU package wattage (watts - the PowerMeter / MSR RAPL
    *  source, already carried by the telemetry; the CPU-row watt field
@@ -737,6 +738,12 @@ export interface OverlayLines {
 /** A finite number or null (the honest degrade for every field). */
 function numOrNull(v: unknown): number | null {
   return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+/** Compact estimate indicator, only for a valid positive clock. */
+export function cpuClockEstimateMarker(value: number | null | undefined, source: import('../types.ts').TelemetrySample['cpuFreqSource']): string {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    && (source === 'pdh-estimate' || source === 'power-information' || source === 'registry-base') ? '~' : '';
 }
 
 /** One field: '42%' / '4.3GHz' / '-'. Null drops the unit with the value. */
@@ -883,7 +890,7 @@ export function overlayLines(sample: OverlaySample | null | undefined, fps: numb
   // label can never ride away with the util stat again).
   const cpuFields: string[] = [];
   if (enabled.has('cpu-util')) cpuFields.push(pct(cpuUtil));
-  if (enabled.has('cpu-clock')) cpuFields.push(unit(cpuFreqMhz, (n) => ghzFreq(n), 'GHz'));
+  if (enabled.has('cpu-clock')) cpuFields.push(cpuClockEstimateMarker(cpuFreqMhz, s.cpuFreqSource) + unit(cpuFreqMhz, (n) => ghzFreq(n), 'GHz'));
   // M17b: the temp fields round to whole degrees (Math.round - the AMD
   // SMN die temp is 0.125 °C/LSB, so 60.5 renders '61°C', never '60.5°C').
   if (enabled.has('cpu-temp')) cpuFields.push(formatOverlayTemperature(cpuTemp, opts?.temperatureUnit));
