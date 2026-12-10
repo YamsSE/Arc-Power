@@ -30,6 +30,50 @@ export function trayBalloonProfileFailed(name) {
   return `Arc Power: profile '${name}' failed to apply - defaults restored`;
 }
 
+/** The proof threshold for "the offset is at 0 V" (one product mV step). */
+const VOLTAGE_RESTORED_EPSILON_V = 0.0005;
+
+/**
+ * The honest voltage-offset failure sentence, mirroring
+ * renderer/pure/errors.ts:voltageNotRestoredText (the wording-parity test
+ * pins both). Strong only when a read PROVED the live offset clear - a
+ * post-rollback read, or a clear pre-write Sysman baseline with no rollback
+ * attempted; `igclOffsetCleared` alone is not proof. Weak when a Sysman
+ * writer ran but nothing proved it; null otherwise.
+ * @param {{ ok?: boolean, stateMayHaveChanged?: boolean, igclOffsetCleared?: boolean,
+ *   rollback?: { attempted?: boolean, ok?: boolean,
+ *     readBack?: { offsetV?: number | null } | null },
+ *   sysmanContext?: { requestedOffsetV?: number | null, scale?: number | null,
+ *     baselineOffsetNative?: number | null } } | null | undefined} per
+ * @returns {string | null}
+ */
+export function voltageNotRestoredClause(per) {
+  if (!per || per.ok === true) return null;
+  const requested = per.sysmanContext?.requestedOffsetV;
+  if (typeof requested !== 'number' || !Number.isFinite(requested)) return null;
+  const requestedMv = Math.round(requested * 1000);
+  if (requestedMv === 0) return null;
+  const readBackOffsetV = per.rollback?.readBack?.offsetV;
+  const rollbackProvenClear = per.rollback?.ok === true
+    && typeof readBackOffsetV === 'number' && Number.isFinite(readBackOffsetV)
+    && Math.abs(readBackOffsetV) <= VOLTAGE_RESTORED_EPSILON_V;
+  const baselineOffsetNative = per.sysmanContext?.baselineOffsetNative;
+  const baselineScale = per.sysmanContext?.scale;
+  const baselineProvenClear = typeof baselineScale === 'number' && Number.isFinite(baselineScale)
+    && typeof baselineOffsetNative === 'number' && Number.isFinite(baselineOffsetNative)
+    && Math.abs(baselineOffsetNative) <= VOLTAGE_RESTORED_EPSILON_V;
+  const strong = rollbackProvenClear
+    || (per.igclOffsetCleared === true && per.rollback?.attempted !== true && baselineProvenClear);
+  if (strong) {
+    return `Voltage offset is currently 0 mV (stock); the profile's ${requestedMv} mV was not restored. `
+      + 'The driver did not accept the write. Refresh, then apply again.';
+  }
+  if (per.stateMayHaveChanged === true) {
+    return `The voltage offset may now be 0 mV instead of the profile's ${requestedMv} mV. Refresh before another apply.`;
+  }
+  return null;
+}
+
 /**
  * M4-D Round-1 F5: the tray toggle's window action. A MINIMIZED window
  * reports isVisible() === true - the old visibility-only toggle would HIDE
@@ -210,15 +254,20 @@ export function trayBalloonProfileRefused(reason) {
  * Balloon content for an apply outcome (M2b review F1). The failure balloon
  * claims "defaults restored" ONLY when a restore actually ran
  * (`fallbackApplied !== undefined`); gate refusals get a reason-specific
- * message; a successful apply balloons nothing (returns null).
+ * message; a successful apply balloons nothing (returns null). Either base
+ * gains the voltage not-restored sentence when the result proves - or merely
+ * leaves possible - a 0 mV offset.
  * @param {{ applied: boolean, reason: string, fallbackApplied?: boolean }} out
  * @param {string} name
  * @returns {string | null}
  */
 export function trayBalloonForOutcome(out, name) {
   if (out.applied) return null;
-  if (out.fallbackApplied !== undefined) return trayBalloonProfileFailed(name);
-  return trayBalloonProfileRefused(out.reason);
+  const base = out.fallbackApplied !== undefined
+    ? trayBalloonProfileFailed(name)
+    : trayBalloonProfileRefused(out.reason);
+  const clause = voltageNotRestoredClause(out?.result?.perControl?.gpuVoltOffsetV);
+  return clause ? `${base} ${clause}` : base;
 }
 
 /**

@@ -18,16 +18,21 @@ export function startupWarningText(warning: StartupWarning): string {
       return 'Arc Power is running from a removable or network drive, so it cannot register to start with Windows. Copy it to a local drive, or install Arc Power.';
     case 'missing-target':
       return 'The saved startup entry points at a file that no longer exists. Toggle Start with Windows to repair it.';
+    case 'legacy-task':
+      return 'An old Arc Power start-up task (ArcPowerBootApply) could not be removed. Run Arc Power as administrator once, or delete that task in Task Scheduler.';
   }
 }
 
 /**
  * A disposable running location blocks the toggle outright: no registration
  * can survive there. A stale entry only needs a hint, because toggling repairs
- * it and launch-time reconcile does the same on its own.
+ * it and launch-time reconcile does the same on its own, and a legacy task that
+ * outlived its retirement only needs the one administrator action its copy
+ * names.
  */
 export function startupBlocked(registration: StartupGetState | null): boolean {
-  return !!registration?.warning && registration.warning !== 'missing-target';
+  const warning = registration?.warning;
+  return !!warning && warning !== 'missing-target' && warning !== 'legacy-task';
 }
 
 /**
@@ -66,21 +71,49 @@ export async function saveLaunchPreference(
   await save({ startWithWindows: enabled });
 }
 
+/**
+ * The explicit removal action releases the shared registration through the
+ * settings save. Turning the task off directly would not last: the next
+ * launch's reconcile recreates it while either intent stays persisted, and the
+ * save writes the registration before the intent, so both agree afterwards.
+ */
+export function startupRemovalPatch(): { startWithWindows: false; ocOnBoot: false } {
+  return { startWithWindows: false, ocOnBoot: false };
+}
+
+/**
+ * The action is meaningful only where the shared Windows task exists: a
+ * packaged copy that owns one. Dev uses the Run value, and nothing is offered
+ * when no registration is present.
+ */
+export function startupRemovalVisible(
+  buildKind: string, registration: StartupGetState | null,
+): boolean {
+  return (buildKind === 'installed' || buildKind === 'portable') && registration?.registered === true;
+}
+
 export interface BootApplyInput {
   ocOnBoot: boolean;
   activeProfileNames: string[];
   waiverAccepted: boolean;
   /** The running copy cannot register itself to start with Windows. */
   blocked: boolean;
+  /** Windows really has a start-up task, so logon would run this apply. */
+  applyOnBoot: boolean;
+  /** Who may write it; `null` when startup-get could not say. */
+  elevated: boolean | null;
 }
 
-export type BootApplyReason = 'waiver' | 'disabled' | 'no-active-profile' | 'blocked' | 'ready';
+export type BootApplyReason =
+  | 'waiver' | 'disabled' | 'no-active-profile' | 'blocked' | 'unregistered' | 'elevation' | 'ready';
 
 /**
  * Why start-at-boot will or will not apply a profile. The two toggles are
  * independent: Start with Windows only launches Arc Power, while start-at-boot
  * only applies the active profile when Arc Power starts. Neither replaces the
  * other, so the copy has to name the actual reason instead of a bare "off".
+ * The order below is the precedence: an earlier reason always wins, and an
+ * unknown elevation never warns.
  */
 export function bootApplyState(input: BootApplyInput): { reason: BootApplyReason; note: string } {
   if (!input.waiverAccepted) {
@@ -103,6 +136,18 @@ export function bootApplyState(input: BootApplyInput): { reason: BootApplyReason
     return {
       reason: 'blocked',
       note: `Applies ${names} whenever Arc Power starts. This copy cannot start with Windows from its current folder, so it applies on your next manual launch.`,
+    };
+  }
+  if (!input.applyOnBoot) {
+    return {
+      reason: 'unregistered',
+      note: 'Applies nothing yet: Windows has no working Arc Power start-up task. Turn on Start with Windows in Settings to create the shared start-up task.',
+    };
+  }
+  if (input.elevated === false) {
+    return {
+      reason: 'elevation',
+      note: `Applies ${names} when Windows starts Arc Power. Arc Power is not running with administrator rights, so this launch cannot apply the profile; open Arc Power from the Start menu and approve the prompt to apply it now.`,
     };
   }
   return { reason: 'ready', note: `Applies ${names} when Arc Power starts.` };

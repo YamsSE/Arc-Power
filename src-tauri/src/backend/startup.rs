@@ -2,9 +2,10 @@
 //! packaged builds use the explicitly elevated per-user logon task so Windows
 //! can launch the administrator-manifest host reliably at logon.
 use super::{native_store::NativeStore, native_system::BuildKind};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::{io::Write, path::{Path, PathBuf}};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
 use winreg::{
     enums::{HKEY_CURRENT_USER, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ},
     RegKey, RegValue,
@@ -636,6 +637,45 @@ pub fn restore_boot_apply_task(previous: Option<&[u8]>) -> Result<(), String> {
     restore_legacy_task(BOOT_APPLY_TASK_NAME, previous)
 }
 
+/// Whether this launch must retire the Electron-era boot-apply task. Only a
+/// packaged logon path needs it: an Electron-era install leaves
+/// `ArcPowerBootApply` behind, the uninstaller was the only thing that deleted
+/// it, and a native-only build cannot discover a compatibility backend, so it
+/// would fail at every logon with no apply and no explanation. Dev keeps the
+/// Run value and a mock run has no Windows startup path at all.
+pub fn legacy_retirement_required(kind: BuildKind, mock_mode: bool) -> bool {
+    !mock_mode && kind != BuildKind::Dev
+}
+
+static LEGACY_RETIREMENT_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Record the one-shot retirement outcome so `startup-get` can hint at it.
+/// A failure never blocks startup: the flag only decorates later replies.
+pub fn note_legacy_retirement(outcome: &Result<(), String>) {
+    if outcome.is_err() { LEGACY_RETIREMENT_FAILED.store(true, Ordering::SeqCst); }
+}
+
+pub fn legacy_retirement_failed() -> bool { LEGACY_RETIREMENT_FAILED.load(Ordering::SeqCst) }
+
+/// Remove the legacy boot-apply task before anything else can fail. Reuses
+/// `remove_boot_apply_task`, which queries first, verifies absence and never
+/// prompts, so this is idempotent: an absent task is already the wanted state.
+/// `cleanup_legacy` then drops the older names it has always covered.
+pub fn retire_legacy_registrations() -> Result<(), String> {
+    retire_legacy_registrations_with(remove_boot_apply_task, cleanup_legacy)
+}
+
+/// Task removal needs elevation; the Run-value cleanup does not. Attempt the
+/// cleanup even when task removal fails so an unelevated launch still retires
+/// the legacy names it can, then report the removal error.
+fn retire_legacy_registrations_with(
+    remove_task: impl FnOnce() -> Result<(), String>, cleanup: impl FnOnce(),
+) -> Result<(), String> {
+    let removed = remove_task();
+    cleanup();
+    removed
+}
+
 /// What launch-time reconcile must do about the shared registration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReconcilePlan {
@@ -651,23 +691,90 @@ enum ReconcilePlan {
     Remove,
 }
 
+/// What launch-time reconcile did. `Repaired { live_other }` records whether
+/// the entry it replaced still named a file that exists, because then another
+/// copy of Arc Power just lost the shared task and the launch must say so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    /// The entry already names this build, or nothing was registered and
+    /// nothing asked for it.
+    Settled,
+    /// The entry now points at this build. `live_other` is true when it was
+    /// taken from a copy whose target file still exists.
+    Repaired { live_other: bool },
+    /// A dead entry that this build cannot replace was dropped.
+    Removed,
+}
+
+static REPOSSESSED: AtomicBool = AtomicBool::new(false);
+
+/// Record a repair that displaced a live copy so `startup-get` can name it.
+/// A relocation or a settled session must never reach this notice.
+pub fn note_registration_repossessed(outcome: &ReconcileOutcome) {
+    if matches!(outcome, ReconcileOutcome::Repaired { live_other: true }) {
+        REPOSSESSED.store(true, Ordering::SeqCst);
+    }
+}
+
+pub fn registration_repossessed() -> bool { REPOSSESSED.load(Ordering::SeqCst) }
+
+/// True when the entry a repair replaces still names a live file that is not
+/// this executable: another copy of Arc Power is about to lose the shared task.
+/// A missing target is a relocation. A task that names this very executable but
+/// does not match it - disabled, or carrying arguments - is our own broken
+/// registration, so repairing it displaces nobody and must stay silent.
+fn displaced_live_copy(registration: &Registration, exec: &Path) -> bool {
+    registration.entry_exists
+        && !registration.value_exists
+        && registration.target.as_deref().is_some_and(|target| {
+            let target = normalized_path(target);
+            !target.eq_ignore_ascii_case(&normalized_path(&exec.to_string_lossy()))
+                && Path::new(&target).is_file()
+        })
+}
+
+/// What a saved target path proves. Only a definite absence may authorize
+/// deleting a registration: a permission error, an unreachable share or a
+/// transient IO failure says nothing about the file, so deleting on it would
+/// remove another copy's working task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetState { Present, Missing, Unknown }
+
+fn target_state(target: &str) -> TargetState {
+    match std::fs::metadata(normalized_path(target)) {
+        Ok(_) => TargetState::Present,
+        Err(error) => match error.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => TargetState::Missing,
+            _ => TargetState::Unknown,
+        },
+    }
+}
+
+/// The saved target's state; an entry that names nothing has no known target.
+fn saved_target_state(target: Option<&str>) -> TargetState {
+    target.map_or(TargetState::Unknown, target_state)
+}
+
 /// The reconcile decision, kept pure so the repair rules are testable without
 /// touching schtasks.
 ///
 /// `entry_exists` means an entry exists in this kind's location, whatever it
-/// names. `matches` means it already names this build. `target_missing` means
-/// the saved target file is gone. `intended` means this build's persisted
-/// preference (or the existing entry itself) asks for launch. `can_register`
-/// is false when this build runs from a disposable folder.
+/// names. `matches` means it already names this build. `target_state` says
+/// whether the saved target is present, definitely gone, or could not be
+/// probed at all; only a definite absence authorizes a deletion. `intended`
+/// means this build's persisted preference (or the existing entry itself) asks
+/// for launch. `can_register` is false when this build runs from a disposable
+/// folder.
 fn reconcile_plan(
-    entry_exists: bool, matches: bool, target_missing: bool, intended: bool, can_register: bool,
+    entry_exists: bool, matches: bool, target_state: TargetState, intended: bool, can_register: bool,
 ) -> ReconcilePlan {
     if matches { return ReconcilePlan::Settled; }
     if !entry_exists && !intended { return ReconcilePlan::Settled; }
     if !can_register {
         // Never point logon at a folder that the next build or a cleanup
-        // deletes. A dead entry is removed; a live one is left alone.
-        return if target_missing { ReconcilePlan::Remove } else { ReconcilePlan::Settled };
+        // deletes. A dead entry is removed; a live or unreadable one is left
+        // alone: an unknown target is not evidence of death.
+        return if target_state == TargetState::Missing { ReconcilePlan::Remove } else { ReconcilePlan::Settled };
     }
     ReconcilePlan::Repair
 }
@@ -688,13 +795,15 @@ fn startup_intent(settings: &Value) -> bool {
 /// Accepted tradeoff: two legitimately registered copies of Arc Power on one
 /// account both want the single registration, so the copy launched most
 /// recently owns it. That is the same rule that repairs a move, and it can
-/// never point at a disposable folder.
-pub fn reconcile(store: &NativeStore, kind: BuildKind) -> Result<bool, String> {
+/// never point at a disposable folder. When the repair displaces a live copy,
+/// the outcome says `Repaired { live_other: true }` and
+/// `note_registration_repossessed` records the notice Settings shows, so the
+/// takeover is never silent.
+pub fn reconcile(store: &NativeStore, kind: BuildKind) -> Result<ReconcileOutcome, String> {
     let plan = logon_plan(kind)?;
     let registration = read_registration(kind, &plan.executable)?;
-    if registration.value_exists { return Ok(false); }
-    let target_missing = registration.target.as_deref()
-        .is_some_and(|target| !Path::new(&normalized_path(target)).is_file());
+    if registration.value_exists { return Ok(ReconcileOutcome::Settled); }
+    let target_state = saved_target_state(registration.target.as_deref());
     // An existing entry already asks for launch, whatever this settings file
     // says, so the settings read is only needed when nothing is registered.
     let intended = registration.entry_exists
@@ -702,13 +811,17 @@ pub fn reconcile(store: &NativeStore, kind: BuildKind) -> Result<bool, String> {
     match reconcile_plan(
         registration.entry_exists,
         registration.value_exists,
-        target_missing,
+        target_state,
         intended,
         plan.refusal.is_none(),
     ) {
-        ReconcilePlan::Settled => Ok(false),
-        ReconcilePlan::Repair => { set_registration(kind, true)?; Ok(true) }
-        ReconcilePlan::Remove => { set_registration(kind, false)?; Ok(true) }
+        ReconcilePlan::Settled => Ok(ReconcileOutcome::Settled),
+        ReconcilePlan::Repair => {
+            let live_other = displaced_live_copy(&registration, &plan.executable);
+            set_registration(kind, true)?;
+            Ok(ReconcileOutcome::Repaired { live_other })
+        }
+        ReconcilePlan::Remove => { set_registration(kind, false)?; Ok(ReconcileOutcome::Removed) }
     }
 }
 
@@ -729,6 +842,45 @@ fn native_json(store: &NativeStore, method: &str) -> Result<Value, String> {
     super::wire::decode(&reply)?.into_json()
 }
 
+/// The one startup hint this launch reports, in precedence order: a disposable
+/// running location, then a dead target, then a legacy task that outlived its
+/// retirement. The first two are actionable, so the new token must never mask
+/// them.
+fn compose_warning(
+    refusal: Option<DisposableLocation>, target_missing: bool, legacy_failed: bool,
+) -> Option<&'static str> {
+    if let Some(reason) = refusal { return Some(reason.as_str()); }
+    if target_missing { return Some("missing-target"); }
+    if legacy_failed { return Some("legacy-task"); }
+    None
+}
+
+/// Additive `startup-get` truth like `bootApply`: dev has no boot path, so it
+/// never reports a repossession. Mock mode never runs a launch-time reconcile,
+/// so the flag cannot be set there either.
+fn repossession_field(kind: BuildKind, repossessed: bool) -> Option<Value> {
+    (kind != BuildKind::Dev && repossessed).then(|| json!(true))
+}
+
+/// Who owns the boot apply for this process. An unelevated packaged launch
+/// cannot write a profile, so it reports nobody with the reason instead of
+/// claiming the native owner. This is the same predicate that gates
+/// `native_boot_apply_owner` in main.rs.
+fn boot_apply_field(elevated: bool) -> Value {
+    if elevated { json!({ "owner": "native" }) } else { json!({ "owner": "none", "reason": "unelevated" }) }
+}
+
+/// Additive `startup-get` fields: whether a registration entry really exists,
+/// whatever it names, and who owns the boot apply. Dev has no boot path -
+/// matching `boot_diagnostic_owner` in main.rs - so that field is omitted
+/// rather than reported as `none`.
+fn startup_fields(kind: BuildKind, entry_exists: bool, elevated: bool) -> Map<String, Value> {
+    let mut fields = Map::new();
+    fields.insert("registered".to_owned(), json!(entry_exists));
+    if kind != BuildKind::Dev { fields.insert("bootApply".to_owned(), boot_apply_field(elevated)); }
+    fields
+}
+
 /// Compose the public toggle state from registration truth and persisted
 /// startup/profile intent, matching the Electron handler.
 pub fn state(store: &NativeStore, kind: BuildKind) -> Result<Value, String> {
@@ -740,18 +892,28 @@ pub fn state(store: &NativeStore, kind: BuildKind) -> Result<Value, String> {
         || settings.get("activeProfileIds").and_then(Value::as_object).is_some_and(|values| values.values().any(|value| value.as_str().is_some_and(|value| !value.trim().is_empty())));
     let intended = settings.get("startWithWindows").and_then(Value::as_bool) == Some(true);
     let boot = settings.get("ocOnBoot").and_then(Value::as_bool) == Some(true);
+    // Only a definite absence is a hint; an unreadable target proves nothing.
+    let target_missing = saved_target_state(registration.target.as_deref()) == TargetState::Missing;
     let mut output = json!({
         "startWithWindows": registration.value_exists && intended,
         "applyOnBoot": registration.value_exists && boot && has_active_profile,
     });
     if kind != BuildKind::Dev { output["registration"] = json!("task"); }
+    // Additive truth for the Profiles card: whether an entry really exists,
+    // and which process owns the boot apply. Dev has no boot path, so it
+    // omits the owner instead of claiming `none`.
+    if let Some(fields) = output.as_object_mut() {
+        fields.extend(startup_fields(kind, registration.entry_exists, super::arc_sleep_system::host_elevated()));
+    }
+    if let Some(repossessed) = repossession_field(kind, registration_repossessed()) {
+        output["repossessed"] = repossessed;
+    }
     // The hint is not a per-launch nag: it appears only when this build cannot
-    // register from where it runs, or when the saved entry names a file that no
-    // longer exists. A legitimate fixed-path portable copy never sees it.
-    if let Some(reason) = plan.refusal {
-        output["warning"] = json!(reason.as_str());
-    } else if registration.target.as_deref().is_some_and(|target| !Path::new(&normalized_path(target)).is_file()) {
-        output["warning"] = json!("missing-target");
+    // register from where it runs, when the saved entry names a file that no
+    // longer exists, or when the legacy boot task outlived its retirement. A
+    // legitimate fixed-path portable copy never sees it.
+    if let Some(warning) = compose_warning(plan.refusal, target_missing, legacy_retirement_failed()) {
+        output["warning"] = json!(warning);
     }
     Ok(output)
 }
@@ -759,6 +921,9 @@ pub fn state(store: &NativeStore, kind: BuildKind) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serializes the tests that touch the process-wide repossession flag.
+    static REPOSSESSION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     const INSTALLED: &str = r"C:\Program Files\Arc Power\Arc Power.exe";
     /// The self-extractor stages the real binary here, so this must never be
@@ -918,22 +1083,174 @@ mod tests {
     #[test]
     fn reconcile_repairs_a_missing_or_moved_registration() {
         // Already pointing at this build: nothing to do.
-        assert_eq!(reconcile_plan(true, true, false, true, true), ReconcilePlan::Settled);
+        assert_eq!(reconcile_plan(true, true, TargetState::Present, true, true), ReconcilePlan::Settled);
         // Missing registration plus intent: create it at this build.
-        assert_eq!(reconcile_plan(false, false, false, true, true), ReconcilePlan::Repair);
+        assert_eq!(reconcile_plan(false, false, TargetState::Present, true, true), ReconcilePlan::Repair);
         // Nothing registered and no intent: leave the machine alone.
-        assert_eq!(reconcile_plan(false, false, false, false, true), ReconcilePlan::Settled);
+        assert_eq!(reconcile_plan(false, false, TargetState::Present, false, true), ReconcilePlan::Settled);
         // A moved install or a previous dist folder: re-point it at this build.
-        assert_eq!(reconcile_plan(true, false, false, true, true), ReconcilePlan::Repair);
+        assert_eq!(reconcile_plan(true, false, TargetState::Present, true, true), ReconcilePlan::Repair);
         // A live entry that names another executable is re-pointed too, which is
         // what repairs a replaced per-release folder.
-        assert_eq!(reconcile_plan(true, false, false, false, true), ReconcilePlan::Repair);
+        assert_eq!(reconcile_plan(true, false, TargetState::Present, false, true), ReconcilePlan::Repair);
         // The registered file is gone and this build cannot register from where
         // it runs: remove the dead entry rather than copy a disposable path.
-        assert_eq!(reconcile_plan(true, false, true, true, false), ReconcilePlan::Remove);
+        assert_eq!(reconcile_plan(true, false, TargetState::Missing, true, false), ReconcilePlan::Remove);
         // A live entry owned elsewhere is left alone when this build cannot
         // register and does not want to.
-        assert_eq!(reconcile_plan(true, false, false, false, false), ReconcilePlan::Settled);
+        assert_eq!(reconcile_plan(true, false, TargetState::Present, false, false), ReconcilePlan::Settled);
+    }
+
+    #[test]
+    fn reconcile_never_removes_a_live_registration() {
+        // Sweep every input combination. `Removed` may only describe a saved
+        // target whose file is gone; a live registration is never deleted,
+        // least of all one this build cannot replace from a disposable folder.
+        for bits in 0u8..32 {
+            let entry_exists = bits & 1 != 0;
+            let matches = bits & 2 != 0;
+            let target_state = if bits & 4 != 0 { TargetState::Missing } else { TargetState::Present };
+            let target_missing = target_state == TargetState::Missing;
+            let intended = bits & 8 != 0;
+            let can_register = bits & 16 != 0;
+            let plan = reconcile_plan(entry_exists, matches, target_state, intended, can_register);
+            assert!(!(plan == ReconcilePlan::Remove && !target_missing),
+                "removed a live registration: entry={entry_exists} matches={matches} missing={target_missing} intended={intended} can_register={can_register}");
+            assert_eq!(plan == ReconcilePlan::Remove,
+                !matches && (entry_exists || intended) && !can_register && target_missing,
+                "Removed is exactly the dead-target refusal: entry={entry_exists} matches={matches} missing={target_missing} intended={intended} can_register={can_register}");
+        }
+        // The third state is never "dead": an unreadable target is unknown
+        // evidence, so the sweep above must not extend to it.
+        for bits in 0u8..16 {
+            let entry_exists = bits & 1 != 0;
+            let matches = bits & 2 != 0;
+            let intended = bits & 4 != 0;
+            let can_register = bits & 8 != 0;
+            let plan = reconcile_plan(entry_exists, matches, TargetState::Unknown, intended, can_register);
+            assert_ne!(plan, ReconcilePlan::Remove,
+                "removed a registration whose target could not be probed: entry={entry_exists} matches={matches} intended={intended} can_register={can_register}");
+            if !can_register {
+                assert_eq!(plan, ReconcilePlan::Settled,
+                    "an unknown target settles the refusal: entry={entry_exists} matches={matches} intended={intended}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_proven_missing_target_authorizes_removal() {
+        // Present and missing are definite answers; a permission error, an
+        // unreachable share or a transient IO failure is UNKNOWN, and an
+        // unknown target is never deleted.
+        let present = target_file("state-present", true);
+        let missing = target_file("state-missing", false);
+        assert_eq!(saved_target_state(Some(present.trim_matches('"'))), TargetState::Present);
+        assert_eq!(saved_target_state(Some(missing.trim_matches('"'))), TargetState::Missing);
+        let _ = std::fs::remove_file(present.trim_matches('"'));
+        // A NUL byte makes fs::metadata fail with InvalidInput, not NotFound:
+        // indeterminate, never "the file is gone".
+        assert_eq!(target_state("unreadable\0target"), TargetState::Unknown);
+        assert_eq!(saved_target_state(None), TargetState::Unknown);
+        // The planner removes only the proven-missing case it always removed.
+        assert_eq!(reconcile_plan(true, false, TargetState::Missing, true, false), ReconcilePlan::Remove);
+        assert_eq!(reconcile_plan(true, false, TargetState::Unknown, true, false), ReconcilePlan::Settled);
+        assert_eq!(reconcile_plan(true, false, TargetState::Unknown, false, false), ReconcilePlan::Settled);
+    }
+
+    fn target_file(name: &str, exists: bool) -> String {
+        let path = std::env::temp_dir().join(format!("arc-startup-{name}-{:032x}.exe", rand::random::<u128>()));
+        if exists { std::fs::write(&path, b"stub").unwrap(); }
+        format!("\"{}\"", path.to_string_lossy())
+    }
+
+    fn registration(entry_exists: bool, value_exists: bool, target: Option<String>) -> Registration {
+        Registration { entry_exists, value_exists, target }
+    }
+
+    #[test]
+    fn reconcile_reports_a_live_previous_owner_only() {
+        let exec = Path::new(INSTALLED);
+        // The saved entry still names a file that exists: this repair takes the
+        // shared task from another live copy of Arc Power.
+        let live = target_file("live", true);
+        assert!(displaced_live_copy(&registration(true, false, Some(live.clone())), exec));
+        // A relocation leaves a dead path behind; repairing it displaces
+        // nobody and must never be reported as a repossession.
+        let missing = target_file("missing", false);
+        assert!(!displaced_live_copy(&registration(true, false, Some(missing)), exec));
+        // Nothing to displace: the entry already names us, no entry exists, or
+        // there is no target text at all.
+        assert!(!displaced_live_copy(&registration(true, true, Some(live.clone())), exec));
+        assert!(!displaced_live_copy(&registration(false, false, Some(live.clone())), exec));
+        assert!(!displaced_live_copy(&registration(true, false, None), exec));
+        let _ = std::fs::remove_file(live.trim_matches('"'));
+    }
+
+    #[test]
+    fn repairing_our_own_registration_displaces_nobody() {
+        // A task that names this executable but does not match it - disabled,
+        // or carrying arguments - is our own broken registration. Repairing it
+        // takes the shared task from nobody, so the notice must stay silent:
+        // "another copy of Arc Power owned the task" would be false.
+        let ours = target_file("ours", true);
+        let bare = ours.trim_matches('"').to_owned();
+        let exec = Path::new(&bare);
+        for spelling in [
+            ours.clone(),
+            bare.to_ascii_lowercase(),
+            format!(r"\\?\{bare}"),
+            format!("{bare}\\"),
+        ] {
+            assert!(!displaced_live_copy(&registration(true, false, Some(spelling.clone())), exec),
+                "our own registration was reported as another copy: {spelling}");
+        }
+        // A different live copy is still one; a dead or absent target is not.
+        let other = target_file("other", true);
+        assert!(displaced_live_copy(&registration(true, false, Some(other.clone())), exec));
+        let missing = target_file("missing", false);
+        assert!(!displaced_live_copy(&registration(true, false, Some(missing.clone())), exec));
+        assert!(!displaced_live_copy(&registration(true, false, None), exec));
+        for file in [ours, other, missing] { let _ = std::fs::remove_file(file.trim_matches('"')); }
+    }
+
+    #[test]
+    fn settled_and_moved_repairs_are_not_repossessions() {
+        let _guard = REPOSSESSION_TEST_LOCK.lock().unwrap();
+        REPOSSESSED.store(false, Ordering::SeqCst);
+        note_registration_repossessed(&ReconcileOutcome::Settled);
+        assert!(!registration_repossessed(), "a settled session notices nothing");
+        note_registration_repossessed(&ReconcileOutcome::Repaired { live_other: false });
+        assert!(!registration_repossessed(), "a moved install displaces nobody");
+        note_registration_repossessed(&ReconcileOutcome::Removed);
+        assert!(!registration_repossessed(), "removing a dead entry displaces nobody");
+        // Dev has no boot path, exactly like bootApply, so the field is absent.
+        assert_eq!(repossession_field(BuildKind::Dev, true), None);
+        assert_eq!(repossession_field(BuildKind::Portable, false), None);
+        assert_eq!(repossession_field(BuildKind::Installed, true), Some(json!(true)));
+        note_registration_repossessed(&ReconcileOutcome::Repaired { live_other: true });
+        assert!(registration_repossessed(), "a displaced live copy is a repossession");
+        // Leave the process-wide flag clean for the rest of the suite.
+        REPOSSESSED.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn legacy_cleanup_is_attempted_even_when_task_removal_fails() {
+        // Removing ArcPowerBootApply needs elevation; the Run-value cleanup
+        // does not, so an unelevated failure must not skip it.
+        let mut cleaned = 0;
+        let failure = retire_legacy_registrations_with(
+            || Err("boot-setup: administrator privileges are required to remove ArcPowerBootApply".into()),
+            || cleaned += 1,
+        );
+        assert_eq!(cleaned, 1, "cleanup runs even when task removal fails");
+        assert!(failure.unwrap_err().contains("administrator privileges"));
+        // Success keeps the original order: task first, then the older names.
+        let order = std::cell::RefCell::new(Vec::new());
+        assert_eq!(retire_legacy_registrations_with(
+            || { order.borrow_mut().push("remove"); Ok(()) },
+            || order.borrow_mut().push("cleanup"),
+        ), Ok(()));
+        assert_eq!(*order.borrow(), vec!["remove", "cleanup"]);
     }
 
     #[test]
@@ -1032,5 +1349,54 @@ mod tests {
         let registration = read_task(Path::new(r"C:\nonexistent\Arc Power.exe"))
             .expect("querying the startup task must not fail");
         let _ = registration.entry_exists;
+    }
+
+    #[test]
+    fn retire_legacy_registrations_is_a_packaged_only_step() {
+        // Only a real packaged logon path may touch the legacy task. Dev keeps
+        // the HKCU Run value, and a mock run has no Windows startup path at
+        // all, so neither may reach Task Scheduler from here.
+        assert!(!legacy_retirement_required(BuildKind::Dev, false));
+        assert!(!legacy_retirement_required(BuildKind::Dev, true));
+        assert!(!legacy_retirement_required(BuildKind::Installed, true));
+        assert!(!legacy_retirement_required(BuildKind::Portable, true));
+        assert!(legacy_retirement_required(BuildKind::Installed, false));
+        assert!(legacy_retirement_required(BuildKind::Portable, false));
+    }
+
+    #[test]
+    fn startup_warning_precedence_is_ordered() {
+        // A disposable running location and a dead target are both actionable
+        // and both outrank a legacy task that could not be retired, so the new
+        // token must never mask them.
+        assert_eq!(compose_warning(Some(DisposableLocation::BuildArtifact), true, true), Some("build-folder"));
+        assert_eq!(compose_warning(None, true, true), Some("missing-target"));
+        assert_eq!(compose_warning(None, false, true), Some("legacy-task"));
+        assert_eq!(compose_warning(None, false, false), None);
+        assert_eq!(compose_warning(None, true, false), Some("missing-target"));
+        assert_eq!(compose_warning(Some(DisposableLocation::Temp), false, false), Some("temp"));
+        assert_eq!(compose_warning(Some(DisposableLocation::Network), false, true), Some("network-drive"));
+    }
+
+    #[test]
+    fn boot_apply_owner_reports_unelevated_without_claiming_an_apply() {
+        // The Profiles card may only claim an apply the running process can
+        // perform: an unelevated packaged launch writes nothing, so it reports
+        // `none` with the reason instead of `native`.
+        assert_eq!(boot_apply_field(true), json!({"owner": "native"}));
+        assert_eq!(boot_apply_field(false), json!({"owner": "none", "reason": "unelevated"}));
+        // Dev has no boot path at all, matching boot_diagnostic_owner in
+        // main.rs, so the field is omitted; `registered` still tells the truth
+        // about the Run value.
+        let dev = startup_fields(BuildKind::Dev, true, true);
+        assert!(!dev.contains_key("bootApply"));
+        assert_eq!(dev.get("registered"), Some(&json!(true)));
+        // A packaged build always reports the owner, elevated or not.
+        let packaged = startup_fields(BuildKind::Portable, false, false);
+        assert_eq!(packaged.get("bootApply"), Some(&json!({"owner": "none", "reason": "unelevated"})));
+        assert_eq!(packaged.get("registered"), Some(&json!(false)));
+        let elevated = startup_fields(BuildKind::Installed, true, true);
+        assert_eq!(elevated.get("bootApply"), Some(&json!({"owner": "native"})));
+        assert_eq!(elevated.get("registered"), Some(&json!(true)));
     }
 }

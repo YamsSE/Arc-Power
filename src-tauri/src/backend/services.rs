@@ -10192,4 +10192,13 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         );
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn the_elevation_predicates_stay_identical() {
+        // The boot-apply owner (arc_sleep_system::host_elevated) decides what
+        // startup-get may claim, and the service gate (process_is_elevated)
+        // decides whether the native seam writes at all. Both must stay
+        // IsUserAnAdmin, or the Profiles card claims an apply the seam refuses.
+        assert_eq!(process_is_elevated(), crate::backend::arc_sleep_system::host_elevated());
+    }
 }

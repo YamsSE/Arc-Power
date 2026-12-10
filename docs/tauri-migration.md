@@ -466,9 +466,10 @@ rejected; a proven request may delegate before mutation when the fan-probe cache
 is missing. Renderer profile applies and native tray applies use that same proof.
 The elevated, non-mock boot coordinator is also native-owned; if batch preflight
 cannot prove an entry, it reports `preflight-blocked` and performs no setter or
-broker fallback. Mock/unelevated and legacy short-lived `--boot-apply` modes
-remain broker-owned. The boot identity route still needs its own cross-host
-audit.
+broker fallback. Mock and dev runs keep the compatibility broker's boot path.
+`--boot-apply` has no native backend: a native-only package cannot serve it, and
+the launch-time legacy-task cleanup retires the `ArcPowerBootApply` task that
+used to invoke it. The boot identity route still needs its own cross-host audit.
 Legacy runtime capability discovery checks exported setter availability only;
 it does not set a waiver or prove that the target driver will accept a write.
 The selected-target apply path checks consent and the required per-control
@@ -942,6 +943,15 @@ own location is disposable, the guard wins: a dead entry is removed instead of
 being copied, and a live entry is left alone. Accepted tradeoff: two
 legitimately registered copies on one account share a single registration, so
 the copy launched most recently owns it — the same rule that repairs a move.
+
+Settings offers an explicit "Remove start-up registration" action to packaged
+builds that own one. It saves both startup intents off through the settings
+save instead of calling `startup-set false`, because the next launch's
+reconcile would recreate a task removed while either intent stays persisted.
+Reconcile answers `ReconcileOutcome`; when a repair takes the shared task from
+a live copy, the launch records it and `startup-get` adds `repossessed: true`
+(packaged only), so Settings names the takeover instead of it happening
+silently. A relocation repairs without that notice.
 
 Native fan-resume (`fan_resume.rs`) owns `fan-resume:get`/`fan-resume:set`,
 power suspend/resume handling, saved physical-GPU proof matching, and the

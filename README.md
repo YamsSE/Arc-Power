@@ -41,7 +41,7 @@ Controls depend on the capabilities reported by the selected device and its driv
 | Arc A3 / A5 / A7 series | Alchemist | **Verified - Working** |
 | Arc B580 / B570 | Battlemage | **Verified - Working** |
 | Arc Pro Series| Alchemist & Battlemage & Crescent Island | **Verified - Tweaks & Telemetry only** |
-| Arc iGPU | Alchemist & Battlemage | **Verified - Tweaks & Telemetry only** |
+| Arc iGPU | Alchemist & Battlemage & Crescent Island | **Verified - Tweaks & Telemetry only** |
 
 ### Support status
 

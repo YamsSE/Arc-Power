@@ -188,6 +188,25 @@ export interface PerControlResult {
   errorCode?: OcErrorCode;
   /** A setter may have changed driver state; do not automatically repeat the apply. */
   stateMayHaveChanged?: boolean;
+  /** Native Sysman failure site + numeric request context. Declared here so
+   *  the honest not-restored copy can name the requested offset; the native
+   *  apply already emits it (schema v3), this file adds no producer. */
+  sysmanContext?: {
+    requestedOffsetV?: number | null;
+    /** The native units-per-volt scale the writer used. Absent or null means
+     *  the units could not be established, so a baseline is uninterpretable. */
+    scale?: number | null;
+    /** The pre-write Sysman offset in NATIVE units; a finite value within one
+     *  product step of 0 proves the offset was already clear. */
+    baselineOffsetNative?: number | null;
+  } | null;
+  /** The IGCL voltage offset was cleared and verified at 0 V before the
+   *  Sysman writer ran (native voltage failures only). */
+  igclOffsetCleared?: boolean;
+  /** The post-failure rollback attempt; `ok` means a fresh read proved the
+   *  voltage offset clear. `attempted` separates "no rollback ran" from "a
+   *  rollback ran and failed". */
+  rollback?: { attempted?: boolean; ok?: boolean; readBack?: { offsetV?: number | null } | null };
   /** Composed failure text (F3 instant apply: refusals get the actionable
    *  message here; hard errors are mapped via pure/errors.ts errorMessage). */
   message?: string;
@@ -516,12 +535,23 @@ export interface StartupGetState {
   applyOnBoot: boolean;
   /** Packaged Windows builds report the verified elevated task path. */
   registration?: 'task' | 'run';
+  /** Whether an entry really exists in this build's startup location. */
+  registered?: boolean;
+  /** Set when launch-time reconcile took the shared task from another live copy. */
+  repossessed?: boolean;
+  /**
+   * Who owns the boot apply, when this build has a boot path at all; dev omits
+   * it. Only `native` may claim an apply, because an unelevated launch writes
+   * nothing.
+   */
+  bootApply?: { owner: 'native' | 'none'; reason?: 'unelevated' };
   /**
    * Present when the saved startup entry will not survive. A disposable running
    * location (temp, build folder, removable or network drive) blocks the toggle;
-   * `missing-target` only hints, because launch-time reconcile repairs it.
+   * `missing-target` only hints, because launch-time reconcile repairs it, and
+   * `legacy-task` only hints, because its copy names the administrator action.
    */
-  warning?: 'temp' | 'build-folder' | 'removable-drive' | 'network-drive' | 'missing-target';
+  warning?: 'temp' | 'build-folder' | 'removable-drive' | 'network-drive' | 'missing-target' | 'legacy-task';
 }
 
 /** Independent RTSS per-user startup registration state. */

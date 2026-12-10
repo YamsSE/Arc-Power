@@ -1,6 +1,6 @@
 //! Best-effort, privacy-filtered record of the native boot coordinator.
 //! No profile, path, device identity, free-form message or settings value is stored.
-use super::{host_apply::BootApplyReport, store_file};
+use super::{host_apply::BootApplyReport, store_file, sysman_voltage::FAILURE_SITES};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{fs::{self, File, OpenOptions}, io::Write, path::{Path, PathBuf}};
@@ -10,6 +10,7 @@ const MAX_BYTES: usize = 65536;
 const MAX_EVENTS: usize = 24;
 const MAX_CONTROLS: usize = 16;
 const MAX_SUMMARIES: usize = 128;
+const MAX_SYSMAN_CONTEXTS: usize = 8;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,6 +22,15 @@ struct ControlSummary {
     error_code: Option<&'static str>,
     stage: Option<&'static str>,
     state_may_have_changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sysman_stage: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sysman_context: Option<super::sysman_voltage::SysmanContext>,
+    /// Monotonic write order. Two summaries can share one millisecond, and an
+    /// in-place update keeps its vector position, so neither timestamp nor
+    /// position alone can identify the pair that is oldest.
+    #[serde(skip)]
+    written_seq: u64,
 }
 
 // Keep this in sync with gpu_apply, VF, Sysman and preflight producers. Only
@@ -48,6 +58,52 @@ fn known_code(code: &str) -> Option<&'static str> {
                 super::sysman_voltage::describe_ze_result(0x7fff_fffe)])
             .find(|known| *known == code),
     }
+}
+
+/// Coarse stage per fixed Sysman site, parallel to FAILURE_SITES. The
+/// compile-time assertion below rejects a site added without a mapping.
+const SYSMAN_COARSE: [&str; 9] = [
+    "read", "preflight", "preflight", "preflight", "write", "write", "write", "readback", "verify",
+];
+const _: () = assert!(SYSMAN_COARSE.len() == FAILURE_SITES.len());
+
+/// The nine fixed Sysman failure sites, allowlisted from the producer table.
+/// Anything else is an arbitrary string and is dropped, exactly like an
+/// unknown error code.
+fn known_sysman_stage(stage: &str) -> Option<&'static str> {
+    FAILURE_SITES.iter().copied().find(|site| *site == stage)
+}
+
+/// Map the promoted Sysman site into the coarse stage vocabulary the summary
+/// already publishes. Sysman failures previously left it null because the
+/// setter names could not be expressed by that allowlist. There is deliberately
+/// no catch-all: an unmapped site is `None` and fails
+/// `the_coarse_stage_table_covers_every_producer_literal` instead of being
+/// silently published as `verify`.
+fn coarse_stage_for_sysman(stage: &'static str) -> Option<&'static str> {
+    FAILURE_SITES.iter().position(|site| *site == stage).map(|index| SYSMAN_COARSE[index])
+}
+
+fn context_number(context: &serde_json::Map<String, Value>, key: &str) -> Option<f64> {
+    context.get(key).and_then(Value::as_f64).filter(|value| value.is_finite())
+}
+
+/// Read only the ten fixed numeric slots. A string (or any non-number) becomes
+/// null; the hostile value itself never crosses into the summary.
+fn sysman_context_from(item: &Value) -> Option<super::sysman_voltage::SysmanContext> {
+    let context = item.get("sysmanContext")?.as_object()?;
+    Some(super::sysman_voltage::SysmanContext {
+        scale: context_number(context, "scale"),
+        requested_offset_v: context_number(context, "requestedOffsetV"),
+        offset_v: context_number(context, "offsetV"),
+        target_v: context_number(context, "targetV"),
+        target_native: context_number(context, "targetNative"),
+        offset_native: context_number(context, "offsetNative"),
+        frequency_target_mhz: context_number(context, "frequencyTargetMhz"),
+        baseline_target_native: context_number(context, "baselineTargetNative"),
+        baseline_offset_native: context_number(context, "baselineOffsetNative"),
+        baseline_frequency_mhz: context_number(context, "baselineFrequencyMhz"),
+    })
 }
 
 /// Who performs the boot apply in this process. The installed logon task runs
@@ -85,12 +141,25 @@ struct Snapshot {
     events: Vec<Value>,
     control_summaries: Vec<ControlSummary>,
     control_summaries_truncated: usize,
+    /// True when a write evicted the oldest observations to fit MAX_BYTES. The
+    /// newest summary and its context always survive, so a support reader can
+    /// tell a complete file from a trimmed one.
+    truncated: bool,
+    #[serde(skip)]
+    sysman_context_ring: Vec<(usize, &'static str)>,
+    /// The write counter for `ControlSummary::written_seq`.
+    #[serde(skip)]
+    summary_seq: u64,
+    /// The summary written last. It is exempt from eviction: the failure being
+    /// persisted must survive the trim, whatever its timestamp or position.
+    #[serde(skip)]
+    last_summary: Option<(usize, &'static str)>,
 }
 
 impl Snapshot {
     fn new(build: &str, owner: Owner, now: u64) -> Self {
         let mut snapshot = Self {
-            schema_version: 2, app_version: env!("CARGO_PKG_VERSION"),
+            schema_version: 3, app_version: env!("CARGO_PKG_VERSION"),
             build_kind: match build { "portable" => "portable", "installed" => "installed", "dev" => "dev", _ => "unknown" },
             owner: owner.kind, owner_reason: owner.reason,
             started_at_ms: now,
@@ -98,7 +167,9 @@ impl Snapshot {
             // publish a report, and that must be readable, not ambiguous.
             status: if owner.kind == "native" { "starting" } else { "not-run" }.into(),
             registration: "not-observed",
-            events_dropped: 0, events: Vec::new(), control_summaries: Vec::new(), control_summaries_truncated: 0,
+            events_dropped: 0, events: Vec::new(), control_summaries: Vec::new(),
+            control_summaries_truncated: 0, truncated: false, sysman_context_ring: Vec::new(),
+            summary_seq: 0, last_summary: None,
         };
         snapshot.phase("startup-entered", now);
         if let Some(reason) = owner.reason { snapshot.skipped(reason, now); }
@@ -154,16 +225,107 @@ impl Snapshot {
                 Some("rollback") => Some("rollback"),
                 _ => None,
             };
+            let ok = item.get("ok").and_then(Value::as_bool);
+            let is_voltage = matches!(name, "gpuVoltOffsetV" | "gpuVoltageOffsetV");
+            // Failure-only and voltage-only: a successful write or a
+            // non-voltage control never carries the Sysman diagnostic.
+            let (sysman_stage, sysman_context) = if is_voltage && ok != Some(true) {
+                let site = item.get("sysmanStage").and_then(Value::as_str).and_then(known_sysman_stage);
+                (site, sysman_context_from(item))
+            } else {
+                (None, None)
+            };
+            // Promote the precise Sysman site into the coarse stage slot the
+            // summary already publishes, so controlSummaries[].stage is no
+            // longer null for a Sysman voltage failure.
+            let stage = stage.or_else(|| sysman_stage.and_then(coarse_stage_for_sysman));
+            let context_present = sysman_context.is_some();
+            self.summary_seq = self.summary_seq.saturating_add(1);
             let summary = ControlSummary { entry_index: index, control: name, at_ms: at,
-                ok: item.get("ok").and_then(Value::as_bool), error_code: code, stage,
-                state_may_have_changed: item.get("stateMayHaveChanged").and_then(Value::as_bool) };
+                ok, error_code: code, stage,
+                state_may_have_changed: item.get("stateMayHaveChanged").and_then(Value::as_bool),
+                sysman_stage, sysman_context, written_seq: self.summary_seq };
             if let Some(existing) = self.control_summaries.iter_mut().find(|s| s.entry_index == index && s.control == name) {
                 *existing = summary;
             } else if self.control_summaries.len() < MAX_SUMMARIES {
                 self.control_summaries.push(summary);
             } else {
                 self.control_summaries_truncated = self.control_summaries_truncated.saturating_add(1);
+                continue;
             }
+            // Recorded only for a pair that really landed: this is the entry
+            // the caller is writing and the one eviction must never drop.
+            self.last_summary = Some((index, name));
+            self.track_sysman_context(index, name, context_present);
+        }
+    }
+
+    /// Keep at most MAX_SYSMAN_CONTEXTS contexts, dropping the oldest summary's
+    /// context as a new one arrives (the same bounded-ring idea as events).
+    fn track_sysman_context(&mut self, index: usize, control: &'static str, present: bool) {
+        let key = (index, control);
+        self.sysman_context_ring.retain(|existing| *existing != key);
+        if !present { return; }
+        self.sysman_context_ring.push(key);
+        while self.sysman_context_ring.len() > MAX_SYSMAN_CONTEXTS {
+            let evicted = self.sysman_context_ring.remove(0);
+            if let Some(summary) = self.control_summaries.iter_mut()
+                .find(|summary| (summary.entry_index, summary.control) == evicted) {
+                summary.sysman_context = None;
+            }
+        }
+    }
+    /// Drop the oldest observation, in this order: a Sysman context first
+    /// (never the newest), then the oldest event after the startup witness, then
+    /// the oldest summary pair (never the newest). Returns false when only the
+    /// newest of everything is left.
+    fn evict_oldest(&mut self) -> bool {
+        if self.sysman_context_ring.len() > 1 {
+            let evicted = self.sysman_context_ring.remove(0);
+            if let Some(summary) = self.control_summaries.iter_mut()
+                .find(|summary| (summary.entry_index, summary.control) == evicted) {
+                summary.sysman_context = None;
+            }
+            return true;
+        }
+        if self.events.len() > 2 {
+            self.events.remove(1);
+            self.events_dropped += 1;
+            return true;
+        }
+        if self.control_summaries.len() > 1 {
+            // Oldest by (observation time, write order) with the pair just
+            // written exempted. Equal `at_ms` values are normal - one apply
+            // writes all of its per-control results in the same millisecond -
+            // and an in-place update keeps the pair wherever it already sits,
+            // so neither timestamp nor position alone identifies the oldest.
+            let oldest = self.control_summaries.iter().enumerate()
+                .filter(|(_, summary)|
+                    Some((summary.entry_index, summary.control)) != self.last_summary)
+                .min_by_key(|(_, summary)| (summary.at_ms, summary.written_seq))
+                .map(|(index, _)| index);
+            let Some(oldest) = oldest else { return false; };
+            self.control_summaries.remove(oldest);
+            let retained: Vec<(usize, &'static str)> = self.sysman_context_ring.iter().copied()
+                .filter(|key| self.control_summaries.iter().any(|summary|
+                    (summary.entry_index, summary.control) == *key))
+                .collect();
+            self.sysman_context_ring = retained;
+            return true;
+        }
+        false
+    }
+    /// Serialize the document within `limit`, evicting the oldest observations
+    /// until it fits. The newest summary and every field on it are never
+    /// rewritten, so the failure being written always survives; `truncated`
+    /// records that older ones were dropped. Returns the error only if a
+    /// document holding a single summary still cannot fit.
+    fn fit_within(&mut self, limit: usize) -> Result<Vec<u8>, String> {
+        loop {
+            let bytes = serde_json::to_vec_pretty(self).map_err(|_| "diagnostic serialization failed")?;
+            if bytes.len() <= limit { return Ok(bytes); }
+            if !self.evict_oldest() { return Err("diagnostic exceeds size limit".into()); }
+            self.truncated = true;
         }
     }
 }
@@ -196,13 +358,12 @@ impl Diagnostic {
         #[cfg(windows)]
         { use std::os::windows::fs::OpenOptionsExt; options.share_mode(0); }
         let lock = options.open(lock_path).map_err(|_| "diagnostic already in use or unavailable")?;
-        let writer = Self { root: root.to_owned(), _lock: lock, snapshot: Snapshot::new(build, owner, now) };
+        let mut writer = Self { root: root.to_owned(), _lock: lock, snapshot: Snapshot::new(build, owner, now) };
         writer.persist()?;
         Ok(writer)
     }
-    fn persist(&self) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(&self.snapshot).map_err(|_| "diagnostic serialization failed")?;
-        if bytes.len() > MAX_BYTES { return Err("diagnostic exceeds size limit".into()); }
+    fn persist(&mut self) -> Result<(), String> {
+        let bytes = self.snapshot.fit_within(MAX_BYTES)?;
         let destination = self.root.join(FILE_NAME);
         store_file::reject_reparse_components(&self.root)?;
         store_file::reject_reparse_components(&destination)?;
@@ -347,7 +508,10 @@ mod tests {
                 "errorCode":"waiver-not-set","message":"C:\\Users\\secret"}}), 3)).unwrap();
             sender.try_send(WorkerEvent::Result(0, json!({"ok":false,"stateMayHaveChanged":true,
                 "perControl":{"gpuVoltOffsetV":{"ok":false,"errorCode":"locked-mode",
-                    "stage":"write","stateMayHaveChanged":true}}}), 3)).unwrap();
+                    "stage":"write","stateMayHaveChanged":true,
+                    "sysmanStage":"set-voltage-target",
+                    "sysmanContext":{"scale":"C:\\Users\\secret","targetV":0.883,
+                        "requestedOffsetV":-0.075}}}}), 3)).unwrap();
             sender.try_send(WorkerEvent::Report(BootApplyReport::new(status, false, "secret"), 4)).unwrap();
             drop(sender);
             deliver_events(receiver, |event| writer.deliver(event));
@@ -356,6 +520,11 @@ mod tests {
             assert_eq!(saved["status"], serde_json::to_value(status).unwrap());
             assert_eq!(saved["controlSummaries"][0]["errorCode"], "locked-mode");
             assert_eq!(saved["controlSummaries"][0]["stateMayHaveChanged"], true);
+            // A populated context never admits a string: the hostile scale
+            // degrades to null while the numeric fields survive.
+            assert_eq!(saved["controlSummaries"][0]["sysmanStage"], "set-voltage-target");
+            assert!(saved["controlSummaries"][0]["sysmanContext"]["scale"].is_null());
+            assert_eq!(saved["controlSummaries"][0]["sysmanContext"]["targetV"], 0.883);
             assert!(!String::from_utf8(bytes).unwrap().contains("secret"));
         }
         std::fs::remove_dir_all(root).unwrap();
@@ -399,12 +568,19 @@ mod tests {
         diagnostic.phase("targets-ready", 12);
         diagnostic.controls(0, &json!({
             "powerLimitW": {"ok":false,"errorCode":"io-failed","stage":"write", "stateMayHaveChanged":true, "message":"C:\\Users\\secret"},
+            "gpuVoltOffsetV": {"ok":false,"errorCode":"io-failed","sysmanStage":"set-voltage-target",
+                "sysmanContext":{"scale":"C:\\Users\\secret","targetV":0.883,"requestedOffsetV":-0.075}},
             "C:\\secret": {"errorCode":"secret"}
         }), 13);
         diagnostic.report(&super::super::host_apply::BootApplyReport::new(super::super::host_apply::BootApplyStatus::Partial, false, "private"), 14);
         let text = serde_json::to_string(&diagnostic).unwrap();
         assert!(text.contains("targets-ready") && text.contains("io-failed") && text.contains("stateMayHaveChanged"));
         assert!(!text.contains("secret") && !text.contains("private"));
+        let value = serde_json::to_value(&diagnostic).unwrap();
+        let voltage_summary = value["controlSummaries"].as_array().unwrap().iter()
+            .find(|summary| summary["control"] == "gpuVoltOffsetV").unwrap();
+        assert!(voltage_summary["sysmanContext"]["scale"].is_null());
+        assert_eq!(voltage_summary["sysmanContext"]["targetV"], 0.883);
         assert_eq!(diagnostic.status, "partial");
         diagnostic.report(&super::super::host_apply::BootApplyReport::new(super::super::host_apply::BootApplyStatus::Completed, true, ""), 15);
         assert_eq!(diagnostic.status, "completed");
@@ -412,12 +588,18 @@ mod tests {
         assert_eq!(diagnostic.status, "failed");
         for i in 0..1000 { diagnostic.phase("targets-ready", i); }
         assert!(serde_json::to_vec(&diagnostic).unwrap().len() < MAX_BYTES);
+        // Populate the context ring at its cap so the size bound includes it.
+        let context = json!({
+            "scale":1000.0,"requestedOffsetV":-0.075,"offsetV":-0.075,"targetV":0.883,
+            "targetNative":883.0,"offsetNative":-75.0,"frequencyTargetMhz":2400.0,
+            "baselineTargetNative":883.0,"baselineOffsetNative":0.0,"baselineFrequencyMhz":2400.0
+        });
         for i in 0..100 {
             diagnostic.controls(i, &json!({
                 "powerLimitW":{"ok":false,"errorCode":"driver-invalid-readback","stage":"rollback","stateMayHaveChanged":true},
                 "tempLimitC":{"ok":false,"errorCode":"driver-invalid-readback","stage":"rollback","stateMayHaveChanged":true},
                 "gpuFreqOffsetMhz":{"ok":false,"errorCode":"driver-invalid-readback","stage":"rollback","stateMayHaveChanged":true},
-                "gpuVoltOffsetV":{"ok":false,"errorCode":"driver-invalid-readback","stage":"rollback","stateMayHaveChanged":true},
+                "gpuVoltOffsetV":{"ok":false,"errorCode":"driver-invalid-readback","stage":"rollback","stateMayHaveChanged":true,"sysmanStage":"verify","sysmanContext":context.clone()},
                 "vramFreqOffsetGts":{"ok":false,"errorCode":"driver-invalid-readback","stage":"rollback","stateMayHaveChanged":true},
                 "fanMode":{"ok":false,"errorCode":"driver-invalid-readback","stage":"rollback","stateMayHaveChanged":true},
                 "fanCurve":{"ok":false,"errorCode":"driver-invalid-readback","stage":"rollback","stateMayHaveChanged":true},
@@ -460,5 +642,339 @@ mod tests {
         assert!(Diagnostic::start(&bad, "portable", Owner::NATIVE, 1).is_err());
         assert_eq!(std::fs::read(&bad).unwrap(), b"witness");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_coarse_stage_table_covers_every_producer_literal() {
+        // The producers (sysman_voltage) and the allowlist (here) are one list;
+        // a new literal without a coarse mapping is a test failure, never a
+        // silent "verify".
+        let sites = super::super::sysman_voltage::FAILURE_SITES;
+        assert_eq!(sites.len(), SYSMAN_COARSE.len());
+        for (index, site) in sites.iter().enumerate() {
+            assert_eq!(known_sysman_stage(site), Some(*site), "{site}");
+            assert_eq!(coarse_stage_for_sysman(site), Some(SYSMAN_COARSE[index]), "{site}");
+            assert!(matches!(SYSMAN_COARSE[index], "read" | "preflight" | "write" | "readback" | "verify"),
+                "{site} maps outside the published vocabulary");
+        }
+        assert_eq!(known_sysman_stage("future-site"), None);
+        assert_eq!(coarse_stage_for_sysman("future-site"), None);
+    }
+
+    fn sysman_context_json() -> Value {
+        json!({
+            "scale": 1000.0,
+            "requestedOffsetV": -0.075,
+            "offsetV": -0.075,
+            "targetV": 0.883,
+            "targetNative": 883.0,
+            "offsetNative": -75.0,
+            "frequencyTargetMhz": 2400.0,
+            "baselineTargetNative": 883.0,
+            "baselineOffsetNative": 0.0,
+            "baselineFrequencyMhz": 2400.0,
+        })
+    }
+
+    #[test]
+    fn a_sysman_voltage_failure_promotes_its_stage_into_the_summary() {
+        // The exact gap T1/T2 close: the coarse stage must no longer be null
+        // for a Sysman voltage failure, and the precise site rides beside it.
+        // All nine sites, because the mapping is the contract.
+        for (site, coarse) in [
+            ("read-before", "read"), ("scale", "preflight"), ("target", "preflight"),
+            ("frequency", "preflight"), ("set-mode", "write"),
+            ("set-frequency-target", "write"), ("set-voltage-target", "write"),
+            ("read-after", "readback"), ("verify", "verify"),
+        ] {
+            let mut diagnostic = Snapshot::new("portable", Owner::NATIVE, 1);
+            diagnostic.controls(0, &json!({"gpuVoltOffsetV": {
+                "ok": false, "errorCode": "ERROR_INVALID_OVERCLOCK_VOLTAGE",
+                "sysmanStage": site, "sysmanContext": sysman_context_json(),
+            }}), 2);
+            let value = serde_json::to_value(&diagnostic).unwrap();
+            assert_eq!(value["controlSummaries"][0]["stage"], coarse, "{site}");
+            assert_eq!(value["controlSummaries"][0]["sysmanStage"], site, "{site}");
+            assert_eq!(value["schemaVersion"], 3);
+        }
+        let mut diagnostic = Snapshot::new("portable", Owner::NATIVE, 1);
+        diagnostic.controls(0, &json!({"gpuVoltOffsetV": {
+            "ok": false, "errorCode": "ERROR_INVALID_OVERCLOCK_VOLTAGE",
+            "sysmanStage": "set-frequency-target", "sysmanContext": sysman_context_json(),
+        }}), 2);
+        let value = serde_json::to_value(&diagnostic).unwrap();
+        let summary = &value["controlSummaries"][0];
+        assert_eq!(summary["sysmanContext"]["scale"], 1000.0);
+        assert_eq!(summary["sysmanContext"]["baselineFrequencyMhz"], 2400.0);
+    }
+
+    #[test]
+    fn sysman_stage_literals_are_allowlisted_and_unknown_values_are_dropped() {
+        let stages = ["read-before", "scale", "set-mode", "set-frequency-target",
+            "set-voltage-target", "read-after", "verify"];
+        let mut diagnostic = Snapshot::new("portable", Owner::NATIVE, 1);
+        for (index, stage) in stages.iter().enumerate() {
+            diagnostic.controls(index, &json!({"gpuVoltOffsetV": {
+                "ok": false, "sysmanStage": stage,
+            }}), 2);
+        }
+        diagnostic.controls(50, &json!({"gpuVoltOffsetV": {
+            "ok": false, "sysmanStage": "C:\\Users\\private",
+        }}), 3);
+        let value = serde_json::to_value(&diagnostic).unwrap();
+        for (index, stage) in stages.iter().enumerate() {
+            assert_eq!(value["controlSummaries"][index]["sysmanStage"], *stage);
+        }
+        let rejected = value["controlSummaries"].as_array().unwrap().iter()
+            .find(|summary| summary["entryIndex"] == 50).unwrap();
+        assert!(rejected["sysmanStage"].is_null());
+        assert!(!value.to_string().contains("private"));
+    }
+
+    #[test]
+    fn sysman_context_only_rides_failed_voltage_controls_and_never_a_string() {
+        let mut diagnostic = Snapshot::new("portable", Owner::NATIVE, 1);
+        // A successful voltage write must not carry the failure-only context.
+        diagnostic.controls(0, &json!({"gpuVoltOffsetV": {
+            "ok": true, "sysmanStage": "verify", "sysmanContext": sysman_context_json(),
+        }}), 2);
+        // A non-voltage control never carries it.
+        diagnostic.controls(1, &json!({"powerLimitW": {
+            "ok": false, "sysmanStage": "set-mode", "sysmanContext": sysman_context_json(),
+        }}), 2);
+        let value = serde_json::to_value(&diagnostic).unwrap();
+        for summary in value["controlSummaries"].as_array().unwrap() {
+            // Absence, not an explicit null: the two fields are skipped, so a
+            // consumer can tell "not a Sysman failure" from "null reading".
+            assert!(summary.get("sysmanStage").is_none(), "{summary}");
+            assert!(summary.get("sysmanContext").is_none(), "{summary}");
+        }
+        // A hostile string in every numeric slot degrades to null; the encoded
+        // document keeps no trace of it.
+        let mut hostile = sysman_context_json();
+        for key in hostile.as_object().unwrap().keys().cloned().collect::<Vec<_>>() {
+            hostile[&key] = json!("C:\\Users\\private");
+        }
+        let mut diagnostic = Snapshot::new("portable", Owner::NATIVE, 1);
+        diagnostic.controls(0, &json!({"gpuVoltOffsetV": {
+            "ok": false, "sysmanStage": "set-voltage-target", "sysmanContext": hostile,
+        }}), 2);
+        let encoded = serde_json::to_string(&diagnostic).unwrap();
+        assert!(!encoded.contains("private"));
+        let value = serde_json::to_value(&diagnostic).unwrap();
+        for (key, slot) in value["controlSummaries"][0]["sysmanContext"].as_object().unwrap() {
+            assert!(slot.is_null(), "{key} must degrade to null, got {slot}");
+        }
+    }
+
+    #[test]
+    fn sysman_context_ring_keeps_only_the_most_recent_eight() {
+        let mut diagnostic = Snapshot::new("portable", Owner::NATIVE, 1);
+        for index in 0..12 {
+            diagnostic.controls(index, &json!({"gpuVoltOffsetV": {
+                "ok": false, "sysmanStage": "verify", "sysmanContext": sysman_context_json(),
+            }}), index as u64);
+        }
+        let value = serde_json::to_value(&diagnostic).unwrap();
+        let summaries = value["controlSummaries"].as_array().unwrap();
+        assert_eq!(summaries.iter().filter(|summary| summary["sysmanContext"].is_object()).count(), 8);
+        // The four oldest summaries lost their context; the newest eight kept it.
+        for index in 0..4 {
+            assert!(summaries[index]["sysmanContext"].is_null(), "summary {index}");
+        }
+        for index in 4..12 {
+            assert!(summaries[index]["sysmanContext"].is_object(), "summary {index}");
+        }
+    }
+
+    #[test]
+    fn a_v2_json_document_remains_valid_and_v3_is_additive() {
+        // Nothing here reads an older file back, but a stored v2 document must
+        // stay valid JSON for whatever inspects it.
+        let v2 = r#"{"schemaVersion":2,"controlSummaries":[{"entryIndex":0,"control":"gpuVoltOffsetV","atMs":5,"ok":false,"errorCode":"io-failed","stage":"write","stateMayHaveChanged":null}]}"#;
+        let parsed: Value = serde_json::from_str(v2).expect("a v2 document must still parse");
+        assert_eq!(parsed["schemaVersion"], 2);
+        assert!(parsed["controlSummaries"][0].get("sysmanStage").is_none());
+        // v3 is a superset: every v2 summary field keeps its name, and the two
+        // additive fields appear only where Sysman reported them.
+        let mut diagnostic = Snapshot::new("portable", Owner::NATIVE, 1);
+        assert_eq!(serde_json::to_value(&diagnostic).unwrap()["schemaVersion"], 3);
+        diagnostic.controls(0, &json!({"gpuVoltOffsetV": {
+            "ok": false, "errorCode": "io-failed", "stage": "write",
+            "sysmanStage": "verify", "sysmanContext": sysman_context_json(),
+        }}), 2);
+        let value = serde_json::to_value(&diagnostic).unwrap();
+        assert_eq!(value["schemaVersion"], 3);
+        let summary = &value["controlSummaries"][0];
+        for key in ["entryIndex", "control", "atMs", "ok", "errorCode", "stage", "stateMayHaveChanged"] {
+            assert!(summary.get(key).is_some(), "the v2 field {key} must survive in v3");
+        }
+        assert_eq!(summary["stage"], "write");
+        assert_eq!(summary["sysmanStage"], "verify");
+        assert_eq!(summary["sysmanContext"]["targetV"], 0.883);
+        assert_eq!(summary["sysmanContext"].as_object().unwrap().len(), 10);
+    }
+
+    #[test]
+    fn the_context_cap_keeps_128_summary_pairs_under_the_size_limit() {
+        let mut diagnostic = Snapshot::new("portable", Owner::NATIVE, 1);
+        for index in 0..MAX_SUMMARIES {
+            diagnostic.controls(index, &json!({"gpuVoltOffsetV": {
+                "ok": false, "errorCode": "io-failed",
+                "sysmanStage": "verify", "sysmanContext": sysman_context_json(),
+            }}), index as u64);
+        }
+        let value = serde_json::to_value(&diagnostic).unwrap();
+        let summaries = value["controlSummaries"].as_array().unwrap();
+        assert_eq!(summaries.len(), MAX_SUMMARIES);
+        assert_eq!(summaries.iter().filter(|summary| summary["sysmanContext"].is_object()).count(), 8);
+        assert!(serde_json::to_vec(&diagnostic).unwrap().len() < MAX_BYTES);
+        assert!(serde_json::to_vec_pretty(&diagnostic).unwrap().len() < MAX_BYTES);
+    }
+
+    /// Several boot entries can finish inside one millisecond, and an in-place
+    /// update keeps its original vector position. Recency must come from the
+    /// write order, never from where the pair happens to sit.
+    #[test]
+    fn an_equal_timestamp_update_keeps_the_entry_that_was_just_written() {
+        let mut diagnostic = Snapshot::new("portable", Owner::NATIVE, 1);
+        let failure = json!({"gpuVoltOffsetV": {"ok": false, "errorCode": "io-failed",
+            "sysmanStage": "verify", "sysmanContext": sysman_context_json()}});
+        for index in 0..4 { diagnostic.controls(index, &failure, 9); }
+        // The newest failure updates the FIRST vector position in place.
+        diagnostic.controls(0, &failure, 9);
+        while diagnostic.control_summaries.len() > 1 {
+            assert!(diagnostic.evict_oldest(), "every trim but the last must make progress");
+        }
+        let value = serde_json::to_value(&diagnostic).unwrap();
+        let summaries = value["controlSummaries"].as_array().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0]["entryIndex"], 0, "the entry just written must survive");
+        assert_eq!(summaries[0]["atMs"], 9);
+        assert_eq!(summaries[0]["sysmanContext"]["targetV"], 0.883,
+            "and its context must survive with it");
+    }
+
+    /// The composed maximum the field machine can reach: 16 boot entries x the
+    /// eight observed controls fill the 128-pair summary cap, the report ring is
+    /// full, and the newest eight voltage failures hold contexts. Measured well
+    /// over MAX_BYTES, which is exactly when the current write drops the run.
+    fn compose_maximum(diagnostic: &mut Snapshot) {
+        // Longest allowlisted code and coarse-stage values: this fixture is the
+        // size bound, not a typical run.
+        let controls = json!({
+            "fanCurve":{"ok":false,"errorCode":"driver-adjustment-out-of-range","stage":"readback","stateMayHaveChanged":true},
+            "fanMode":{"ok":false,"errorCode":"driver-adjustment-out-of-range","stage":"readback","stateMayHaveChanged":true},
+            "fixedFanPct":{"ok":false,"errorCode":"driver-adjustment-out-of-range","stage":"readback","stateMayHaveChanged":true},
+            "gpuFreqOffsetMhz":{"ok":false,"errorCode":"driver-adjustment-out-of-range","stage":"readback","stateMayHaveChanged":true},
+            "gpuVoltOffsetV":{"ok":false,"errorCode":"driver-adjustment-out-of-range","stage":"readback",
+                "stateMayHaveChanged":true,"sysmanStage":"verify","sysmanContext":sysman_context_json()},
+            "powerLimitW":{"ok":false,"errorCode":"driver-adjustment-out-of-range","stage":"readback","stateMayHaveChanged":true},
+            "tempLimitC":{"ok":false,"errorCode":"driver-adjustment-out-of-range","stage":"readback","stateMayHaveChanged":true},
+            "vramFreqOffsetGts":{"ok":false,"errorCode":"driver-adjustment-out-of-range","stage":"readback","stateMayHaveChanged":true},
+        });
+        let mut report = super::super::host_apply::BootApplyReport::new(
+            super::super::host_apply::BootApplyStatus::Partial, false, "");
+        report.entries = (0..MAX_CONTROLS).map(|_| super::super::host_apply::BootApplyEntryReport {
+            profile_id: "private".into(), status: super::super::host_apply::BootApplyEntryStatus::NotAttempted,
+            category: None, reason: None, target_key: Some("private".into()), refused_controls: None,
+        }).collect();
+        for index in 0..MAX_SUMMARIES / 8 { diagnostic.controls(index, &controls, u64::MAX); }
+        for _ in 0..MAX_EVENTS * 2 { diagnostic.report(&report, u64::MAX); }
+    }
+
+    #[test]
+    fn a_composed_maximum_state_is_trimmed_to_the_limit_and_keeps_the_newest_context() {
+        let root = std::env::temp_dir().join(format!("arc-boot-composed-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir(&root).unwrap();
+        let mut diagnostic = Diagnostic::start(&root, "portable", Owner::NATIVE, 1).unwrap();
+        compose_maximum(&mut diagnostic.snapshot);
+        let composed = serde_json::to_vec_pretty(&diagnostic.snapshot).unwrap();
+        println!("composed={} limit={}", composed.len(), MAX_BYTES);
+        assert!(composed.len() > MAX_BYTES,
+            "the fixture must actually exceed the limit, got {}", composed.len());
+        let newest_event = serde_json::to_value(&diagnostic.snapshot).unwrap()["events"]
+            .as_array().unwrap().last().cloned().unwrap();
+        diagnostic.persist().expect("the composed maximum must be trimmed, not rejected");
+        let bytes = std::fs::read(root.join(FILE_NAME)).unwrap();
+        assert!(bytes.len() <= MAX_BYTES, "persisted {} bytes", bytes.len());
+        let saved: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(saved["truncated"], true, "an eviction must be signalled, never silent");
+        let newest = saved["controlSummaries"].as_array().unwrap().iter()
+            .find(|summary| summary["entryIndex"] == 15 && summary["control"] == "gpuVoltOffsetV")
+            .expect("the newest summary must survive the eviction");
+        assert_eq!(newest["sysmanContext"]["targetV"], 0.883, "the newest context must survive");
+        assert_eq!(newest["ok"], false);
+        assert_eq!(newest["errorCode"], "driver-adjustment-out-of-range");
+        assert_eq!(newest["stage"], "readback");
+        assert_eq!(newest["stateMayHaveChanged"], true);
+        assert_eq!(saved["schemaVersion"], 3);
+        // Retained entries are never rewritten: the newest event is identical.
+        assert_eq!(saved["events"].as_array().unwrap().last().unwrap(), &newest_event);
+        drop(diagnostic);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn voltage_failure_state() -> Snapshot {
+        let mut snapshot = Snapshot::new("portable", Owner::NATIVE, 1);
+        for index in 0..3 {
+            snapshot.controls(index, &json!({"gpuVoltOffsetV": {"ok": false, "errorCode": "io-failed",
+                "sysmanStage": "verify", "sysmanContext": sysman_context_json()}}), index as u64);
+        }
+        snapshot
+    }
+
+    #[test]
+    fn an_exact_fit_is_written_untouched_and_one_byte_tighter_evicts_the_oldest_context() {
+        let mut exact = voltage_failure_state();
+        let exact_len = serde_json::to_vec_pretty(&exact).unwrap().len();
+        let written = exact.fit_within(exact_len).unwrap();
+        assert_eq!(written.len(), exact_len);
+        assert_eq!(serde_json::to_value(&exact).unwrap()["truncated"], false,
+            "an exact fit is complete, not trimmed");
+        let mut tighter = voltage_failure_state();
+        let written = tighter.fit_within(exact_len - 1).unwrap();
+        assert!(written.len() <= exact_len - 1, "wrote {} bytes", written.len());
+        let saved: Value = serde_json::from_slice(&written).unwrap();
+        assert_eq!(saved["truncated"], true);
+        let summaries = saved["controlSummaries"].as_array().unwrap();
+        assert!(summaries.last().unwrap()["sysmanContext"].is_object(),
+            "the newest context must survive even the tightest bound");
+    }
+
+    #[test]
+    fn summaries_alone_over_the_limit_evict_the_oldest_pairs_and_leave_a_valid_document() {
+        let mut snapshot = Snapshot::new("portable", Owner::NATIVE, 1);
+        for index in 0..MAX_SUMMARIES {
+            snapshot.controls(index, &json!({"gpuVoltOffsetV": {"ok": false, "errorCode": "io-failed",
+                "sysmanStage": "verify", "sysmanContext": sysman_context_json()}}), index as u64);
+        }
+        let bytes = snapshot.fit_within(4_096).unwrap();
+        assert!(bytes.len() <= 4_096);
+        let saved: Value = serde_json::from_slice(&bytes).unwrap();
+        let summaries = saved["controlSummaries"].as_array().unwrap();
+        assert!(summaries.len() < MAX_SUMMARIES);
+        assert_eq!(saved["truncated"], true);
+        assert_eq!(summaries.last().unwrap()["entryIndex"], (MAX_SUMMARIES - 1) as u64);
+        assert!(summaries.last().unwrap()["sysmanContext"].is_object());
+        assert!(saved["events"].is_array());
+    }
+
+    #[test]
+    fn eviction_never_drops_an_in_place_updated_summary() {
+        let mut snapshot = Snapshot::new("portable", Owner::NATIVE, 1);
+        for index in 0..MAX_SUMMARIES {
+            snapshot.controls(index, &json!({"gpuVoltOffsetV": {"ok": false, "errorCode": "io-failed",
+                "sysmanStage": "verify", "sysmanContext": sysman_context_json()}}), index as u64);
+        }
+        // Re-observe entry 0 last: it updates in place at position 0, so
+        // position alone cannot identify the failure being written.
+        snapshot.controls(0, &json!({"gpuVoltOffsetV": {"ok": false, "errorCode": "locked-mode",
+            "sysmanStage": "verify", "sysmanContext": sysman_context_json()}}), 1_000);
+        let bytes = snapshot.fit_within(4_096).unwrap();
+        let saved: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(saved["controlSummaries"].as_array().unwrap().iter().any(|summary|
+            summary["entryIndex"] == 0 && summary["errorCode"] == "locked-mode"),
+            "the entry being written must survive the eviction");
     }
 }

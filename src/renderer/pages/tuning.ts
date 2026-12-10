@@ -56,7 +56,7 @@ import { api } from '../ipc.ts';
 import { snapToRange, normalizedPosition, formatControlValue, formatControlDriverValue, controlDisplay, controlDisplayRange, controlValueFromDisplay, controlValueToDisplay, isOffGrid } from '../pure/slider.ts';
 import { chipState } from '../pure/chip.ts';
 import { FLOATING_APPLY_TEXT, FLOATING_APPLY_BUSY_TEXT, buildFloatingApplySettings, floatingApplyKeys, floatingApplyOutcome, floatingApplySummary } from '../pure/floating-apply.ts';
-import { applyFailureText, CONTROL_LABELS, shouldRetryWaiverApply, offsetResetFailureText, unverifiedApplyText } from '../pure/errors.ts';
+import { applyFailureText, CONTROL_LABELS, shouldRetryWaiverApply, offsetResetFailureText, unverifiedApplyText, voltageNotRestoredText } from '../pure/errors.ts';
 import { buildScalarSettings, validateSettingsPayload, isNoopApply, isControlDirtyVsApplied, isScalarDirtyVsApplied, driverSyncState, ocStateChanged, ocCapsChanged, cardSliderRange, parseGpuLockInput, formatLockPair, gpuLockToastPair, clampGpuLock, formatLockRange, fanStateSignature, tuningStateIsStock, GPU_LOCK_VOLT_MAX_V, GPU_LOCK_FREQ_MAX_MHZ } from '../pure/settings.ts';
 import { resetStockIsProven } from '../pure/auto-tuning-reset.ts';
 import { formatPlReadout } from '../pure/pl-readout.ts';
@@ -592,7 +592,7 @@ function buildStressTestOptInToggle(): HTMLElement {
   ]);
 }
 
-function setCardResult(key: string, ok: boolean, text: string, warning: boolean | 'neutral' = false, explanation?: string): void {
+function setCardResult(key: string, ok: boolean, text: string, warning: boolean | 'neutral' = false, explanation?: string, explanationLabel = 'Explain Intel curve result'): void {
   const node = resultNodes.get(key);
   if (!node) return;
   dismissResultExplanation?.();
@@ -606,7 +606,7 @@ function setCardResult(key: string, ok: boolean, text: string, warning: boolean 
   }
   if (!explanation) return;
   const id = `tuning-result-explanation-${++resultExplanationId}`;
-  const info = el('button', { class: 'tuning-result-info', type: 'button', text: 'ⓘ', 'aria-label': 'Explain Intel curve result', 'aria-describedby': id });
+  const info = el('button', { class: 'tuning-result-info', type: 'button', text: 'ⓘ', 'aria-label': explanationLabel, 'aria-describedby': id });
   // A top-layer app popover avoids the control surface's clipping and stays
   // readable when the card sits at either edge of a narrow viewport.
   const tooltip = el('span', { class: 'tuning-result-tooltip', id, role: 'tooltip', popover: 'manual', text: explanation });
@@ -3509,6 +3509,11 @@ export const tuningPage: Page = {
             // useful action (refresh once the driver settles) - never as a
             // hard failure the user cannot act on.
             const unverified = per.verification === 'unverified';
+            // A voltage failure that proves (or leaves possible) a 0 mV
+            // offset must never keep a stale green 'Applied' chip: the
+            // applied reference is no longer what the driver reports.
+            const notRestoredVoltage = key === 'gpuVoltOffsetV' ? voltageNotRestoredText(per) : null;
+            if (notRestoredVoltage) delete applied[key];
             if (unverified) {
               toast('warn', `${CONTROL_LABELS[key] ?? key} unverified`, unverifiedApplyText(per));
             } else if (!driverKeptCurve) {
@@ -3523,9 +3528,10 @@ export const tuningPage: Page = {
               false,
               unverified ? 'Unverified' : driverKeptCurve ? keptNotice : driverAdjustedCurve ? 'Draft kept; LIVE differs' : 'Not applied',
               unverified ? 'neutral' : driverKeptCurve ? 'neutral' : driverAdjustedCurve,
-              unverified
+              notRestoredVoltage ?? (unverified
                 ? 'The driver accepted the write but its read-back could not confirm it. The value may or may not be applied; refresh after the driver settles and re-check this card.'
-                : driverKeptCurve ? 'Intel’s driver kept the current LIVE curve. Your requested draft is still editable; it has not been confirmed as applied.' : undefined,
+                : driverKeptCurve ? 'Intel’s driver kept the current LIVE curve. Your requested draft is still editable; it has not been confirmed as applied.' : undefined),
+              notRestoredVoltage ? 'Explain voltage result' : 'Explain Intel curve result',
             );
           } else {
             // B5(a): a control that applied becomes the APPLIED reference -

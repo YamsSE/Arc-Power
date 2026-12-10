@@ -134,7 +134,7 @@ import { readAutoOcJournal } from './auto-oc-journal.js';
 import { shouldUseInstanceLock, acquireInstanceLock, focusExistingWindow } from './single-instance.js';
 import { createBootSetup, taskActionMatches } from './setup-boot.js';
 import { deriveBuildKind, resolvePortableStartupPath, resolvePortableWrapperPath } from './build-kind.js';
-import { createTray, buildTrayMenuTemplate, trayToggleAction, TRAY_LABEL_TOGGLE, TRAY_LABEL_APPLY_PROFILE, trayBalloonForOutcome } from './tray.js';
+import { createTray, buildTrayMenuTemplate, trayToggleAction, TRAY_LABEL_TOGGLE, TRAY_LABEL_APPLY_PROFILE, trayBalloonForOutcome, voltageNotRestoredClause } from './tray.js';
 import { trayApplyActiveProfile } from './tray-apply.js';
 import { isElevated as isElevatedReal } from './elevation.js';
 import { OldIgcl } from './old-igcl.js';
@@ -3435,11 +3435,16 @@ async function main() {
       const failed = outcomes.find(({ out }) => out.applied !== true && out.stateMayHaveChanged === true)
         ?? outcomes.find(({ out }) => out.applied !== true);
       const names = outcomes.map(({ entry }) => entry.profile?.name ?? entry.profileId);
+      // The reason alone never claims a value: name the voltage state only
+      // when the result proves it, or leaves it possible.
+      const failedVoltage = failed
+        ? voltageNotRestoredClause(failed.out.result?.perControl?.gpuVoltOffsetV)
+        : null;
       bootApplyOutcome = {
         ok: !failed,
         at: Date.now(),
         detail: failed
-          ? `Profile apply failed: ${failed.out.reason}`
+          ? `Profile apply failed: ${failed.out.reason}${failedVoltage ? ` ${failedVoltage}` : ''}`
           : names.length === 1
             ? `Profile '${names[0]}' applied`
             : `Profiles '${names.join("', '")}' applied`,

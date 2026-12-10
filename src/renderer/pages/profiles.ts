@@ -1287,6 +1287,11 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       activeProfileNames: activeProfiles.map((profile) => profile.name),
       waiverAccepted,
       blocked: startupBlocked(bootState),
+      applyOnBoot,
+      // Only the process that owns the boot apply can perform it: an
+      // unelevated packaged launch reports `none`, and a missing reply leaves
+      // the elevation unknown so the copy never guesses.
+      elevated: bootState?.bootApply ? bootState.bootApply.owner === 'native' : null,
     });
     const packagedStartup = ctx.store.get().buildKind === 'installed' || ctx.store.get().buildKind === 'portable';
     const startupTaskMissing = packagedStartup && bootState?.registration !== 'task';

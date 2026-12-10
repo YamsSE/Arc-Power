@@ -84,9 +84,18 @@ pub trait ScalarBackend {
     fn get_scalar(&mut self, control: ScalarControl) -> Result<f64, u32>;
 }
 
+/// A momentary IGCL read glitch can be re-read and cleared. A Sysman voltage
+/// failure never can: the IGCL getter cannot see the negative Sysman offset, so
+/// it reads 0 V after a failed Sysman write too. Upgrading such an entry to
+/// `{ok:true, readBackEqual:true}` would also wipe its sysmanStage,
+/// sysmanContext and rollback - a green Applied chip over a failed write.
 pub fn is_momentary_lie_candidate(per: &Value) -> bool {
     if per.get("ok") != Some(&Value::Bool(false)) { return false; }
     if per.get("readBackEqual") == Some(&Value::Bool(true)) { return false; }
+    if per.get("sysmanStage").is_some() || per.get("sysmanContext").is_some()
+        || per.get("rollback").is_some() {
+        return false;
+    }
     let code = per.get("errorCode").and_then(Value::as_str);
     if code.is_some_and(|code| code != "io-failed") { return false; }
     per.get("silentNoop") == Some(&Value::Bool(true)) || code == Some("io-failed")
@@ -472,6 +481,25 @@ mod tests {
         let out = finalize_apply_result(json!({"ok": true, "perControl": {"gpuVoltOffsetV": entry.clone()}}));
         assert_eq!(out["perControl"]["gpuVoltOffsetV"], entry);
         assert_eq!(out["ok"], false);
+    }
+
+    #[test]
+    fn a_sysman_voltage_failure_is_never_upgraded_by_an_igcl_re_read() {
+        // The IGCL getter cannot see a negative Sysman offset: it reads 0 V
+        // after a FAILED Sysman write too. Upgrading that entry would wipe
+        // sysmanStage/sysmanContext/rollback and show a green Applied chip.
+        assert!(is_momentary_lie_candidate(&json!({"ok": false, "errorCode": "io-failed"})),
+            "a plain scalar io-failed is still retried");
+        assert!(is_momentary_lie_candidate(&json!({"ok": false, "silentNoop": true})));
+        for evidence in [
+            json!({"ok": false, "errorCode": "io-failed", "sysmanStage": "set-voltage-target"}),
+            json!({"ok": false, "errorCode": "io-failed", "sysmanStage": "verify",
+                "sysmanContext": {"targetV": 0.883}}),
+            json!({"ok": false, "errorCode": "io-failed",
+                "rollback": {"attempted": true, "ok": false, "readBack": Value::Null}}),
+        ] {
+            assert!(!is_momentary_lie_candidate(&evidence), "{evidence}");
+        }
     }
 
     #[test]

@@ -626,10 +626,14 @@
   dev Run key and packaged logon task. Both kinds may register startup; a
   disposable location (temp, build-artifact folder, removable or network drive)
   is refused with a user-facing reason and a `warning` token, and launch-time
-  reconcile re-points a moved or dead registration at the running build. The
+  reconcile re-points a moved or dead registration at the running build and
+  reports a task taken over from a live copy as `repossessed`; the explicit
+  Settings removal action saves both startup intents off instead. The
   startup guard, reconcile and unelevated diagnostic witness are fixture-tested;
   a real logon/reboot pass and the NSIS cleanup of the stale HKCU key remain
-  owner-approved desktop checks.
+  owner-approved desktop checks, run per
+  `docs/manual-verification/startup-and-boot-apply.md`, which also covers the
+  launch-time retirement of the legacy `ArcPowerBootApply` task.
 - Native recording playback owns clip listing, opaque clip URLs, deletion,
   range-capable streaming over `arc-power-media`, and cached FFmpeg thumbnails.
 - GPU apply is native for elevated applies: scalar V2 controls, fan
