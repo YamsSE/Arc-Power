@@ -66,7 +66,8 @@ function bdfIdentity(value: unknown): string | null {
  * Apply a late sysinfo ReBAR verdict to the existing inventory when the
  * backend inventory refresh cannot carry it.
  *
- * Two exact identities are accepted, both requiring a UNIQUE row on each side:
+ * Three exact identities are accepted, each requiring a UNIQUE row on each side:
+ *  - resolved device key or alias;
  *  - PNP device id, when the inventory row already carries one (Electron's
  *    unified inventory);
  *  - PCI vendor:device pair plus the exact PCI location, for native host rows
@@ -84,83 +85,76 @@ export function mergeRebarByStableIdentity(
 ): DeviceInfo[] {
   if (!controllers?.length || !devices.length) return devices;
 
-  const controllerByPnp = new Map<string, VideoControllerInfo>();
-  const duplicateControllers = new Set<string>();
-  const controllerByLocation = new Map<string, VideoControllerInfo>();
-  const duplicateControllerLocations = new Set<string>();
-  for (const controller of controllers) {
-    const pnp = exactPnpIdentity(controller.pnpDeviceId);
-    if (pnp) {
-      if (controllerByPnp.has(pnp)) duplicateControllers.add(pnp);
-      else controllerByPnp.set(pnp, controller);
+  // A strategy only applies when both rows and their shared key are unique.
+  // Mark matched rows so weaker fallback identities cannot override a match.
+  let merged: DeviceInfo[] | null = null;
+  const matchedDevices = new Set<number>();
+  const matchedControllers = new Set<number>();
+  const join = (deviceKeys: (device: DeviceInfo) => string[], controllerKeys: (controller: VideoControllerInfo) => string[]): void => {
+    const index = (rows: string[][]): Map<string, number[]> => {
+      const result = new Map<string, number[]>();
+      rows.forEach((keys, row) => {
+        for (const key of new Set(keys)) result.set(key, [...(result.get(key) ?? []), row]);
+      });
+      return result;
+    };
+    const left = index(devices.map(deviceKeys));
+    const right = index(controllers.map(controllerKeys));
+    const candidates: Array<[number, number]> = [];
+    for (const [key, ds] of left) {
+      const cs = right.get(key);
+      if (ds.length === 1 && cs?.length === 1 && !matchedDevices.has(ds[0]) && !matchedControllers.has(cs[0])) {
+        if (!candidates.some(([d, c]) => d === ds[0] && c === cs[0])) candidates.push([ds[0], cs[0]]);
+      }
     }
-    const pair = pciPairIdentity(controller);
-    const bdf = bdfIdentity(controller.locationInfo);
-    const key = pair && bdf ? `${pair}@${bdf}` : null;
-    if (key) {
-      if (controllerByLocation.has(key)) duplicateControllerLocations.add(key);
-      else controllerByLocation.set(key, controller);
+    for (const [di, ci] of candidates) {
+      if (candidates.filter(([d]) => d === di).length !== 1 || candidates.filter(([, c]) => c === ci).length !== 1) continue;
+      const device = devices[di];
+      const controller = controllers[ci];
+      matchedDevices.add(di);
+      matchedControllers.add(ci);
+      const hasDiagnostics = controller.rebarSource != null || controller.rebarBarBytes != null || controller.rebarDriver != null;
+      const verdict = controller.rebarActive;
+      if (typeof verdict !== 'boolean' && (!hasDiagnostics || typeof device.osController?.rebarActive === 'boolean')) continue;
+      const existing = device.osController;
+      const updated = {
+        ...(existing ?? {
+          name: controller.name ?? device.name,
+          vramBytes: controller.vramBytes ?? device.vramBytes ?? null,
+          pnpDeviceId: controller.pnpDeviceId ?? null,
+          sharedMemoryBytes: controller.sharedMemoryBytes ?? null,
+          sharedMemorySource: controller.sharedMemorySource ?? null,
+          driverVersion: controller.driverVersion ?? null,
+          displayActive: controller.displayActive ?? null,
+          rebarActive: null,
+        }),
+        rebarActive: typeof verdict === 'boolean' ? verdict : null,
+        ...(controller.rebarSource !== undefined ? { rebarSource: controller.rebarSource } : {}),
+        ...(controller.rebarBarBytes !== undefined ? { rebarBarBytes: controller.rebarBarBytes } : {}),
+        ...(controller.rebarDriver !== undefined ? { rebarDriver: controller.rebarDriver } : {}),
+      };
+      if (existing && existing.rebarActive === updated.rebarActive &&
+          existing.rebarSource === updated.rebarSource && existing.rebarBarBytes === updated.rebarBarBytes &&
+          existing.rebarDriver === updated.rebarDriver) continue;
+      merged ??= devices.slice();
+      merged[di] = { ...device, osController: updated };
     }
-  }
-
-  const deviceByPnp = new Map<string, number>();
-  const duplicateDevices = new Set<string>();
-  const deviceByLocation = new Map<string, number>();
-  const duplicateDeviceLocations = new Set<string>();
-  devices.forEach((device, index) => {
-    const pnp = exactPnpIdentity(device.osController?.pnpDeviceId);
-    if (pnp) {
-      if (deviceByPnp.has(pnp)) duplicateDevices.add(pnp);
-      else deviceByPnp.set(pnp, index);
-    }
-    // Do NOT return after a PNP match. Native inventory rows and WMI rows can
-    // carry different PNP instance suffixes for the same adapter; the BDF
-    // location is the other half of the identity and must stay indexed too.
-    // Both join loops below already refuse ambiguous duplicate keys.
+  };
+  const keys = (values: Array<string | null | undefined>): string[] =>
+    values.map(exactPnpIdentity).filter((value): value is string => value !== null);
+  join(
+    device => keys([device.deviceKey, ...(device.deviceKeys ?? [])]),
+    controller => keys([controller.deviceKey]),
+  );
+  join(device => keys([device.osController?.pnpDeviceId]), controller => keys([controller.pnpDeviceId]));
+  join(device => {
     const pair = pciPairIdentity(device);
     const bdf = bdfIdentity(device.bdf);
-    const key = pair && bdf ? `${pair}@${bdf}` : null;
-    if (key) {
-      if (deviceByLocation.has(key)) duplicateDeviceLocations.add(key);
-      else deviceByLocation.set(key, index);
-    }
+    return pair && bdf ? [`${pair}@${bdf}`] : [];
+  }, controller => {
+    const pair = pciPairIdentity(controller);
+    const bdf = bdfIdentity(controller.locationInfo);
+    return pair && bdf ? [`${pair}@${bdf}`] : [];
   });
-
-  let merged: DeviceInfo[] | null = null;
-  const write = (index: number, osController: NonNullable<DeviceInfo['osController']>): void => {
-    merged ??= devices.slice();
-    merged[index] = { ...devices[index], osController };
-  };
-
-  for (const [pnp, index] of deviceByPnp) {
-    if (duplicateDevices.has(pnp) || duplicateControllers.has(pnp)) continue;
-    const controller = controllerByPnp.get(pnp);
-    const device = devices[index];
-    if (!controller || typeof controller.rebarActive !== 'boolean' || !device?.osController) continue;
-    if (device.osController.rebarActive === controller.rebarActive) continue;
-    write(index, { ...device.osController, rebarActive: controller.rebarActive });
-  }
-
-  for (const [key, index] of deviceByLocation) {
-    if (duplicateDeviceLocations.has(key) || duplicateControllerLocations.has(key)) continue;
-    const controller = controllerByLocation.get(key);
-    const device = devices[index];
-    if (!controller || typeof controller.rebarActive !== 'boolean' || !device) continue;
-    if (device.osController) {
-      if (device.osController.rebarActive === controller.rebarActive) continue;
-      write(index, { ...device.osController, rebarActive: controller.rebarActive });
-      continue;
-    }
-    write(index, {
-      name: controller.name ?? device.name,
-      vramBytes: controller.vramBytes ?? device.vramBytes ?? null,
-      pnpDeviceId: controller.pnpDeviceId ?? null,
-      sharedMemoryBytes: controller.sharedMemoryBytes ?? null,
-      sharedMemorySource: controller.sharedMemorySource ?? null,
-      driverVersion: controller.driverVersion ?? null,
-      displayActive: controller.displayActive ?? null,
-      rebarActive: controller.rebarActive,
-    });
-  }
   return merged ?? devices;
 }
