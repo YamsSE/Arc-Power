@@ -6135,14 +6135,10 @@ mod tests {
                 "workloadUniqueBytesPerSec":20_000_000_000u64,"workloadProbeInterval":1,
                 "workloadProbeWaitMsMax":2_100u64,
                 "workloadPlanUniqueBytesPerSec":plan})),
-            // The measured-load floor: a window that delivers a quarter of the
-            // plan at a quarter of the applied power limit (~112 GB/s / ~52 W on
-            // a ~217 W limit) used to pass the absolute byte floor and be
-            // recorded as LKG while the card idled.
-            ("meanPowerW", json!({"started":true,"artifactChecks":240,
-                "workloadFramesInFlight":3,
-                "workloadUniqueBytesPerSec":112_000_000_000u64,
-                "workloadPlanUniqueBytesPerSec":plan * 4.0})),
+            // A status that never publishes a plan cannot meet one: the ratio
+            // floor fails closed instead of reading as "no plan, no problem".
+            ("workloadUniqueBytesPerSec", json!({"started":true,"artifactChecks":240,
+                "workloadFramesInFlight":3,"workloadUniqueBytesPerSec":262_000_000_000u64})),
         ];
         for (name, result) in cases {
             let tuning = FakeTuningSafety::new();
@@ -6162,9 +6158,11 @@ mod tests {
             assert_eq!(status["abortDetails"]["kind"], json!("not-stressing"), "{name}");
             assert!(status["abortDetails"]["failedFloor"].is_string(), "{name}: {status}");
             assert_eq!(status["abortDetails"]["required"]["checksPerSec"], json!(4.0), "{name}");
-            assert_eq!(status["abortDetails"]["required"]["workloadUniqueBytesPerSec"],
-                json!(50_000_000_000.0), "{name}");
+            assert_eq!(status["abortDetails"]["required"]["workloadUniqueBytesRatioToPlan"],
+                json!(0.60), "{name}");
             assert_eq!(status["abortDetails"]["required"]["workloadFramesInFlight"], json!(2.0), "{name}");
+            assert_eq!(status["abortDetails"]["required"]["meanPowerFraction"], json!(0.65), "{name}");
+            assert_eq!(status["abortDetails"]["required"]["meanUtilPct"], json!(60.0), "{name}");
             // Promotion holes closed: no LKG tuple, no lease completion, and the
             // lease is still held for the shutdown/boot owner.
             assert!(tuning.recorded().is_empty(), "{name}: {:?}", tuning.calls());
@@ -6176,6 +6174,55 @@ mod tests {
         }
     }
 
+    /// D7: the measured-load floor. A window can clear the check rate, the ring
+    /// depth and the plan ratio and still be padding: the card drew ~52 W on a
+    /// ~217 W limit at ~42 % utilization while delivering ~112 GB/s. That window
+    /// used to be promoted - an LKG recorded and the lease completed - while the
+    /// GPU idled. It is `not-stressing` now, and retryable: nothing was recorded
+    /// and nothing was cleared.
+    #[test]
+    fn an_idle_power_window_above_the_byte_floor_is_not_stressing() {
+        let tuning = FakeTuningSafety::new();
+        tuning.hold_manual_lease("gpu-a");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), json!({
+            "started":true,"artifactChecks":240,"workloadFramesInFlight":3,
+            "workloadUniqueBytesPerSec":112_000_000_000u64,
+            // The plan is 1.25x the delivered rate and not a 112 GB/s absolute
+            // floor, so the byte ratio clears and the measured load decides.
+            "workloadPlanUniqueBytesPerSec":plan_unique_bytes_per_sec() * 1.25,
+        }));
+        let idle = |_: &Value| json!({
+            "sample":{"gpuClockMhz":2400,"memClockMhz":9500,"gpuUtilPct":42,"tempC":60,
+                "powerW":52,"fanRpm":[1800],"vramTempC":65,"gpuMemUsedBytes":1234},
+            "fpsSample":{"fps":60},"foregroundProcess":{"pid":42},
+        });
+        let h = harness_build(static_resolver(Some(target("gpu-a"))), idle,
+            json!({"stabilityThresholdInputs":{
+                "power":{"thresholdWatts":217.0,"source":"device-limit"}}}),
+            Some(workload), log,
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}), None, Value::Null,
+            None, Some(Box::new(fake_tdr(verdict(TdrState::Safe, None, false)))),
+            Some(tuning.clone()));
+        let run_id = h.runtime.start(&abort_payload("reset-default", true)).unwrap()["runId"]
+            .as_str().unwrap().to_owned();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"), "{report}");
+        assert_eq!(report["reason"], json!("not-stressing"));
+        assert_eq!(report["thresholdLimits"]["powerW"], json!(217.0));
+        let status = h.runtime.status(Some(&run_id)).unwrap();
+        assert_eq!(status["abortDetails"]["failedFloor"], json!("meanPowerW"), "{status}");
+        assert_eq!(status["abortDetails"]["meanPowerW"], json!(52.0));
+        assert_eq!(status["abortDetails"]["powerLimitW"], json!(217.0));
+        assert_eq!(status["abortDetails"]["meanUtilPct"], json!(42.0));
+        // Retryable and safe: no tuple, no completion, lease still held.
+        assert!(tuning.recorded().is_empty(), "{:?}", tuning.calls());
+        assert_eq!(tuning.validation_clears(), 0);
+        assert!(tuning.lease_pending(), "an unvalidated lease stays for the next attempt");
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
     /// AC1/AC7: an interval-1 window that keeps the ring loaded and probes at a
     /// bounded cost passes, and the report carries the cadence and the worst
     /// probe wait so that claim is auditable offline. The gate is exactly a set
@@ -6187,6 +6234,7 @@ mod tests {
         let h = harness_with_validation_workload(json!({
             "started":true,"artifactChecks":240,"workloadFramesInFlight":3,
             "workloadUniqueBytesPerSec":262_000_000_000u64,
+            "workloadPlanUniqueBytesPerSec":plan_unique_bytes_per_sec(),
             "workloadProbeInterval":1,"workloadProbeWaitMsMax":180u64,
         }), Some(tuning.clone()));
         h.runtime.start(&abort_payload("reset-default", true)).unwrap();
