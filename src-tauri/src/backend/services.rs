@@ -5301,19 +5301,25 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         assert_eq!(global["provider"], "screen");
         assert_eq!(global["requiresRestart"], false);
         assert_eq!(global["legacyManifestStatus"], "clear");
-        // The capture-overlay provider is gated off in production: enabling is
-        // refused, but a disabling write persists and the settings stay readable.
-        let refused = invoke("postprocess-sharpening:set",
-            &encode_json(&json!([{"enabled": true, "percentage": 90}])).unwrap(), context(&store)).unwrap().unwrap_err();
-        assert_eq!(refused, crate::backend::postprocess_sharpening::SHARPENING_PAUSED_REASON);
+        // TEST BUILD ONLY: this evaluation build opens both capture providers, so
+        // an enabling write is accepted and persists. A release build restores
+        // both gates to false and refuses it with SHARPENING_PAUSED_REASON; the
+        // inverted invariant test pins that closed shape.
+        let enabled = invoke("postprocess-sharpening:set",
+            &encode_json(&json!([{"enabled": true, "percentage": 90}])).unwrap(), context(&store)).unwrap().unwrap();
+        let enabled = decode(&enabled).unwrap().into_json().unwrap();
+        assert_eq!(enabled["value"], json!({"enabled": true, "percentage": 90}));
+        assert_eq!(enabled["capturePaused"], json!(false));
         let set = invoke("postprocess-sharpening:set",
             &encode_json(&json!([{"enabled": false, "percentage": 90}])).unwrap(), context(&store)).unwrap().unwrap();
         let set = decode(&set).unwrap().into_json().unwrap();
         assert_eq!(set["value"], json!({"enabled": false, "percentage": 90}));
         assert!(root.join("postprocess-sharpening.json").is_file());
-        let asr_refused = invoke("arc-super-resolution:set", &encode_json(&json!([{"enabled": true}])).unwrap(), context(&store))
-            .unwrap().unwrap_err();
-        assert_eq!(asr_refused, crate::backend::postprocess_sharpening::ASR_PAUSED_REASON);
+        let asr_enabled = invoke("arc-super-resolution:set", &encode_json(&json!([{"enabled": true}])).unwrap(), context(&store))
+            .unwrap().unwrap();
+        let asr_enabled = decode(&asr_enabled).unwrap().into_json().unwrap();
+        assert_eq!(asr_enabled["value"], json!({"enabled": true}));
+        assert_eq!(asr_enabled["asrPaused"], json!(false));
         let asr = invoke("arc-super-resolution:set", &encode_json(&json!([{"enabled": false}])).unwrap(), context(&store))
             .unwrap().unwrap();
         let asr = decode(&asr).unwrap().into_json().unwrap();

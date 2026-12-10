@@ -137,11 +137,16 @@ pub fn normalize_stability_request(payload:&Value)->Result<Value,String> {
         Some(Value::String(value)) if ["none","restore-lkg","reset-default"].contains(&value.as_str())=>value.as_str(),
         Some(_)=>return Err("stability abort target is invalid".into()),
     };
+    let load_profile=match payload.get("loadProfile") {
+        None=>"soak",
+        Some(Value::String(value)) if ["soak","curve-sweep"].contains(&value.as_str())=>value.as_str(),
+        Some(_)=>return Err("stability load profile is invalid".into()),
+    };
     // Only a real boolean opts a run into the validation gate; a string or a
     // number is not a claim that the caller understood the gate.
     let validation=payload.get("validation").and_then(Value::as_bool).unwrap_or(false);
     let mut normalized=json!({"deviceKey":key,"cadenceMs":cadence,"durationSec":duration,
-        "onAbort":on_abort,"validation":validation});
+        "onAbort":on_abort,"validation":validation,"loadProfile":load_profile});
     if let Some(probe)=probe { normalized["probeInterval"]=json!(probe); }
     Ok(normalized)
 }
@@ -282,8 +287,85 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
         "thresholdBreaches":js_round(numeric_or_zero(report.get("thresholdBreaches"))).max(0.0),
         "driverErrorCount":js_round(numeric_or_zero(report.get("driverErrorCount"))).max(0.0),
         "wheaErrorCount":js_round(numeric_or_zero(report.get("wheaErrorCount"))).max(0.0)});
+    // New evidence is opt-in so reports written before this contract retain
+    // their exact shape. Never persist unrecognised metrics or coverage keys.
+    let count=|value:Option<&Value>| finite(value).map(|n|js_round(n).max(0.0) as u64).unwrap_or(0);
+    if ["loadProfile","workloadProfile","workloadLevel","workloadLevelTicks",
+        "workloadCycleMs","workloadPlanIntensity","curveCoverage"].iter().any(|key|report.get(*key).is_some()) {
+        for key in ["loadProfile","workloadProfile"] {
+            let profile=if report.get(key).and_then(Value::as_str)==Some("curve-sweep") {"curve-sweep"} else {"soak"};
+            normalized[key]=json!(profile);
+        }
+        let level=report.get("workloadLevel").and_then(Value::as_str)
+            .filter(|level|["h","m","l"].contains(level));
+        let ticks=report.get("workloadLevelTicks");
+        normalized["workloadLevel"]=json!(level);
+        normalized["workloadLevelTicks"]=json!({
+            "h":count(ticks.and_then(|v|v.get("h"))),"m":count(ticks.and_then(|v|v.get("m"))),
+            "l":count(ticks.and_then(|v|v.get("l")))
+        });
+        normalized["workloadCycleMs"]=json!(finite(report.get("workloadCycleMs")));
+        normalized["workloadPlanIntensity"]=json!(finite(report.get("workloadPlanIntensity")));
+    }
+    if let Some(samples)=report.get("curveSamples").and_then(Value::as_array) {
+        let clean: Vec<Value>=samples.iter().filter_map(|sample| {
+            let seq=sample.get("s")?.as_u64()?;
+            let level=sample.get("l")?.as_str().filter(|v|["h","m","l"].contains(v))?;
+            let clock=sample.get("f")?.as_f64().filter(|v|v.is_finite())?;
+            Some(json!({"s":seq,"l":level,"f":clock}))
+        }).collect();
+        normalized["curveSamples"]=json!(&clean[clean.len().saturating_sub(512)..]);
+    }
+    if let Some(coverage)=report.get("curveCoverage").filter(|value|value.is_object()) {
+        let profile=if coverage.get("profile").and_then(Value::as_str)==Some("curve-sweep") {"curve-sweep"} else {"soak"};
+        let samples=coverage.get("samples");
+        let reason=coverage.get("reason").and_then(Value::as_str)
+            .filter(|reason|["not-swept","no-samples","too-few-samples","levels-too-few","spread-too-small"].contains(reason));
+        normalized["curveCoverage"]=json!({
+            "profile":profile,
+            "applicable":coverage.get("applicable").and_then(Value::as_bool).unwrap_or(false),
+            "covered":profile=="curve-sweep" && coverage.get("covered")==Some(&Value::Bool(true)),
+            "reason":reason,
+            "clockLevels":count(coverage.get("clockLevels")).min(3),
+            "clockSpreadMhz":finite(coverage.get("clockSpreadMhz")),
+            "samples":{"h":count(samples.and_then(|s|s.get("h"))),"m":count(samples.and_then(|s|s.get("m"))),"l":count(samples.and_then(|s|s.get("l")))},
+            "cycleMs":finite(coverage.get("cycleMs")),"intensity":finite(coverage.get("intensity"))
+        });
+    }
+    if let Some(metrics)=report.get("metrics").and_then(Value::as_object) {
+        let mut clean=Map::new();
+        if metrics.contains_key("gpuVoltageV") {
+            clean.insert("gpuVoltageV".into(),json!(finite(metrics.get("gpuVoltageV"))));
+        }
+        if let Some(throttle)=metrics.get("throttle") {
+            clean.insert("throttle".into(),throttle.as_object().map(|_|throttle.clone()).unwrap_or(Value::Null));
+        }
+        if !clean.is_empty() { normalized["metrics"]=Value::Object(clean); }
+    }
     if let Some(reason)=report.get("abortReason").and_then(Value::as_str) {
         normalized["abortReason"]=json!(slice(reason,80)?);
+    }
+    // Only the load-gate diagnostic has this contract; other abort kinds have
+    // different shapes and must not be interpreted as a failed load floor.
+    if let Some(details)=report.get("abortDetails").filter(|d|d.get("kind").and_then(Value::as_str)==Some("not-stressing")) {
+        if let Some(floor)=details.get("failedFloor").and_then(Value::as_str).filter(|floor|
+            ["checksPerSec","workloadUniqueBytesPerSec","workloadFramesInFlight","meanPowerW","gpuUtilPct"].contains(floor)) {
+            let mut clean=Map::new();
+            clean.insert("kind".into(),json!("not-stressing"));
+            clean.insert("failedFloor".into(),json!(floor));
+            for key in ["checks","checksPerSec","elapsedSec","windowSec","workloadUniqueBytesPerSec",
+                "workloadPlanUniqueBytesPerSec","workloadFramesInFlight","meanPowerW","powerLimitW","meanUtilPct"] {
+                if details.get(key).is_some() { clean.insert(key.into(),json!(finite(details.get(key)))); }
+            }
+            if let Some(required)=details.get("required").and_then(Value::as_object) {
+                let mut values=Map::new();
+                for key in ["checks","checksPerSec","workloadUniqueBytesRatioToPlan","workloadFramesInFlight","meanPowerFraction","meanUtilPct"] {
+                    if required.contains_key(key) { values.insert(key.into(),json!(finite(required.get(key)))); }
+                }
+                clean.insert("required".into(),Value::Object(values));
+            }
+            normalized["abortDetails"]=Value::Object(clean);
+        }
     }
     if let Some(bytes)=finite(report.get("vramTargetBytes")) { normalized["vramTargetBytes"]=json!(bytes.max(0.0)); }
     if let Some(bytes)=finite(report.get("vramAllocatedBytes")) { normalized["vramAllocatedBytes"]=json!(bytes.max(0.0)); }
@@ -565,6 +647,8 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
         let mut clean=serde_json::Map::new();
         if let Some(value)=finite(coverage.get("checks")).filter(|value|*value>=0.0) { clean.insert("checks".into(),json!(js_round(value))); }
         if let Some(value)=finite(coverage.get("checksPerSec")).filter(|value|*value>=0.0) { clean.insert("checksPerSec".into(),json!(value)); }
+        if let Some(value)=finite(coverage.get("checksPerSecRaw")).filter(|value|*value>=0.0) { clean.insert("checksPerSecRaw".into(),json!(value)); }
+        if let Some(value)=finite(coverage.get("elapsedSecRaw")).filter(|value|*value>=0.0) { clean.insert("elapsedSecRaw".into(),json!(value)); }
         if let Some(value)=finite(coverage.get("windowSec")).filter(|value|*value>=0.0) { clean.insert("windowSec".into(),json!(js_round(value))); }
         // ELAPSED window: the checks are measured against this, not against the
         // declared duration, so an aborted run keeps a meaningful rate.
@@ -695,6 +779,93 @@ mod tests {
     struct Clock {ms:f64,iso:String}
     impl StabilityClock for Clock{fn now_ms(&self)->f64{self.ms}fn now_iso(&self)->&str{&self.iso}}
     fn semantic_numbers(value:Value)->Value {match value{Value::Number(n)=>json!(n.as_f64().unwrap()),Value::Array(a)=>Value::Array(a.into_iter().map(semantic_numbers).collect()),Value::Object(o)=>Value::Object(o.into_iter().map(|(k,v)|(k,semantic_numbers(v))).collect()),other=>other}}
+
+    #[test]
+    fn curve_samples_whitelist_round_trip() {
+        let clock=Clock{ms:0.0,iso:"fixed".into()};
+        let mut samples: Vec<Value>=(0..520).map(|s|json!({"s":s,"l":"h","f":1000.0,"extra":"denied"})).collect();
+        samples.push(json!({"s":-1,"l":"h","f":1}));
+        samples.push(json!({"s":1,"l":"H","f":1}));
+        samples.push(json!({"s":1,"l":"l","f":"bad"}));
+        let report=normalize_stability_report(&json!({"deviceKey":"gpu-a","curveSamples":samples}),&clock).unwrap().unwrap();
+        let actual=report["curveSamples"].as_array().unwrap();
+        assert_eq!(actual.len(),512);
+        assert!(actual.iter().all(|v|v.as_object().unwrap().len()==3));
+        assert_eq!(normalize_stability_report(&report,&clock).unwrap().unwrap()["curveSamples"],report["curveSamples"]);
+    }
+
+    #[test]
+    fn load_profile_request_and_report_contract() {
+        let mut request=json!({"deviceKey":"gpu-a","cadenceMs":500,"durationSec":30});
+        assert_eq!(normalize_stability_request(&request).unwrap()["loadProfile"],"soak");
+        for profile in ["soak","curve-sweep"] {
+            request["loadProfile"]=json!(profile);
+            assert_eq!(normalize_stability_request(&request).unwrap()["loadProfile"],profile);
+        }
+        for value in [json!(null),json!("Soak"),json!("curve_sweep"),json!(""),json!(42),json!({})] {
+            request["loadProfile"]=value;
+            assert_eq!(normalize_stability_request(&request).unwrap_err(),"stability load profile is invalid");
+        }
+        let clock=Clock{ms:1000.0,iso:"fixed".into()};
+        let coverage=json!({"profile":"curve-sweep","applicable":true,"covered":true,"reason":null,
+            "clockLevels":3,"clockSpreadMhz":120.0,"samples":{"h":2,"m":3,"l":4},"cycleMs":1000.0,"intensity":0.7});
+        let input=json!({"deviceKey":"gpu-a","loadProfile":"curve-sweep","curveCoverage":coverage,
+            "metrics":{"gpuVoltageV":0.95,"secret":"discard"}});
+        let report=normalize_stability_report(&input,&clock).unwrap().unwrap();
+        assert_eq!(report["loadProfile"],"curve-sweep");
+        assert_eq!(report["curveCoverage"],coverage);
+        let mut shortfall=input.clone();
+        shortfall["curveCoverage"]["covered"]=json!(false);
+        shortfall["curveCoverage"]["reason"]=json!("too-few-samples");
+        let report=normalize_stability_report(&shortfall,&clock).unwrap().unwrap();
+        assert_eq!(report["curveCoverage"],shortfall["curveCoverage"]);
+        assert_eq!(report["metrics"],json!({"gpuVoltageV":0.95}));
+        let invalid=json!({"deviceKey":"gpu-a","loadProfile":"bad","curveCoverage":{
+            "profile":"bad","covered":true,"applicable":"yes","clockLevels":9,"clockSpreadMhz":"bad",
+            "samples":{"h":-1,"m":2.6,"l":"4"},"reason":"bad","cycleMs":null,"intensity":false},
+            "metrics":{"gpuVoltageV":"bad"}});
+        let report=normalize_stability_report(&invalid,&clock).unwrap().unwrap();
+        assert_eq!(report["loadProfile"],"soak");
+        assert_eq!(report["curveCoverage"],json!({"profile":"soak","covered":false,"applicable":false,
+            "clockLevels":3,"clockSpreadMhz":null,"samples":{"h":0,"m":3,"l":0},"reason":null,"cycleMs":null,"intensity":null}));
+        assert_eq!(report["metrics"],json!({"gpuVoltageV":null}));
+        let old=normalize_stability_report(&json!({"deviceKey":"gpu-a"}),&clock).unwrap().unwrap();
+        assert!(old.get("loadProfile").is_none() && old.get("curveCoverage").is_none() && old.get("metrics").is_none());
+    }
+
+    #[test]
+    fn workload_evidence_is_whitelisted_and_legacy_fixture_stays_identical() {
+        let clock=Clock{ms:1000.0,iso:"fixed".into()};
+        let input=json!({"deviceKey":"gpu-a","workloadProfile":"unknown","workloadLevel":"X",
+            "workloadLevelTicks":{"h":-4,"m":2.6,"l":8,"extra":99},
+            "workloadCycleMs":"bad","workloadPlanIntensity":0.8,
+            "curveCoverage":{"profile":"curve-sweep","covered":true,"applicable":true,
+                "reason":"levels-too-few","clockLevels":9,"samples":{"h":1,"m":-1,"l":3},"extra":42},
+            "metrics":{"gpuVoltageV":0.9,"throttle":{"power":true},"unknown":42}});
+        let report=normalize_stability_report(&input,&clock).unwrap().unwrap();
+        assert_eq!(report["loadProfile"],"soak");
+        assert_eq!(report["workloadProfile"],"soak");
+        assert_eq!(report["workloadLevel"],Value::Null);
+        assert_eq!(report["workloadLevelTicks"],json!({"h":0,"m":3,"l":8}));
+        assert_eq!(report["workloadCycleMs"],Value::Null);
+        assert_eq!(report["workloadPlanIntensity"],json!(0.8));
+        assert_eq!(report["curveCoverage"],json!({"profile":"curve-sweep","covered":true,"applicable":true,
+            "reason":"levels-too-few","clockLevels":3,"clockSpreadMhz":null,
+            "samples":{"h":1,"m":0,"l":3},"cycleMs":null,"intensity":null}));
+        assert_eq!(report["metrics"],json!({"gpuVoltageV":0.9,"throttle":{"power":true}}));
+        let defaults=normalize_stability_report(&json!({"deviceKey":"gpu-a","loadProfile":"soak",
+            "workloadLevelTicks":null,"metrics":{"throttle":[]}}),&clock).unwrap().unwrap();
+        assert_eq!(defaults["workloadLevelTicks"],json!({"h":0,"m":0,"l":0}));
+        assert_eq!(defaults["workloadProfile"],"soak");
+        assert_eq!(defaults["metrics"]["throttle"],Value::Null);
+        let fixture:Value=serde_json::from_str(include_str!("fixtures/stability-contract.json")).unwrap();
+        let fixture_clock=Clock{ms:fixture["nowMs"].as_f64().unwrap(),iso:fixture["nowIso"].as_str().unwrap().into()};
+        let legacy=fixture["cases"].as_array().unwrap().iter().find(|case|
+            case["op"]=="normalizeStabilityReport" && case["args"][0]["runId"]=="stress-report"
+                && case["args"][0]["tdrCount"]==0).unwrap();
+        assert_eq!(semantic_numbers(normalize_stability_report(&legacy["args"][0],&fixture_clock).unwrap().unwrap()),
+            semantic_numbers(legacy["result"].clone()));
+    }
 
     #[test]
     fn original_js_differential_normalization_classification_evidence_and_reports() {
@@ -844,6 +1015,24 @@ mod tests {
     }
 
     #[test]
+    fn not_stressing_abort_details_round_trip_and_old_reports_are_unchanged() {
+        let clock=Clock{ms:1000.25,iso:"fixed".into()};
+        let old=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},"outcome":"aborted"}),&clock).unwrap().unwrap();
+        assert!(old.get("abortDetails").is_none());
+        assert_eq!(normalize_stability_report(&old,&clock).unwrap().unwrap(),old);
+        let details=json!({"kind":"not-stressing","failedFloor":"meanPowerW","checks":183,
+            "meanPowerW":52,"powerLimitW":217,"meanUtilPct":96,"ignored":"secret",
+            "required":{"meanPowerFraction":0.35,"checks":150,"extra":99}});
+        let report=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"aborted","abortDetails":details}),&clock).unwrap().unwrap();
+        assert_eq!(report["abortDetails"]["failedFloor"],json!("meanPowerW"));
+        assert_eq!(report["abortDetails"]["required"]["checks"],json!(150.0));
+        assert!(report["abortDetails"].get("ignored").is_none());
+        assert!(report["abortDetails"]["required"].get("extra").is_none());
+        assert_eq!(normalize_stability_report(&report,&clock).unwrap().unwrap(),report);
+    }
+
+    #[test]
     fn report_keeps_host_diagnostics_when_recorded_and_omits_them_otherwise() {
         let clock=Clock{ms:1000.25,iso:"fixed".into()};
         let recorded=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
@@ -949,11 +1138,11 @@ mod tests {
         let report=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
             "outcome":"aborted","abortReason":"not-stressing",
             "workloadProbeInterval":1,"workloadProbeWaitMsMax":2400,
-            "probeCoverage":{"checks":4,"checksPerSec":0.4,"probeInterval":1,"probeWaitMsMax":2400}}),
+            "probeCoverage":{"checks":4,"checksPerSec":0.4,"checksPerSecRaw":0.396,"elapsedSec":24.5,"elapsedSecRaw":24.51,"probeInterval":1,"probeWaitMsMax":2400}}),
             &clock).unwrap().unwrap();
         assert_eq!(report["workloadProbeInterval"],json!(1.0));
         assert_eq!(report["workloadProbeWaitMsMax"],json!(2400.0));
-        assert_eq!(report["probeCoverage"],json!({"checks":4.0,"checksPerSec":0.4,
+        assert_eq!(report["probeCoverage"],json!({"checks":4.0,"checksPerSec":0.4,"checksPerSecRaw":0.396,"elapsedSec":24.5,"elapsedSecRaw":24.51,
             "probeInterval":1.0,"probeWaitMsMax":2400.0}));
         assert_eq!(report["abortReason"],json!("not-stressing"));
 

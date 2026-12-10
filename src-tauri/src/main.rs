@@ -5403,6 +5403,17 @@ async fn renderer_log(window: tauri::WebviewWindow, state: tauri::State<'_, Arc<
     Ok(())
 }
 
+// Every WebView using ArcPowerTauriCache must receive identical browser arguments;
+// the source-level test below guards both builders against divergent overrides.
+// Wry 0.57.1 webview2/mod.rs:308-335: defaults include autoplay and no proxy.
+fn webview_browser_args(port: Option<u16>) -> String {
+    let mut args = String::from("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding");
+    if let Some(port) = port {
+        args.push_str(&format!(" --remote-debugging-port={port} --remote-debugging-address=127.0.0.1"));
+    }
+    args
+}
+
 pub(crate) fn create_auxiliary_window(app: &tauri::AppHandle, target: &str, role: &str,
     x: f64, y: f64, width: f64, height: f64, theme: Option<&str>) -> Result<tauri::WebviewWindow, String> {
     if role == "main" || roles::role(target) != Some(role) { return Err("Invalid auxiliary role label".into()); }
@@ -5439,9 +5450,11 @@ pub(crate) fn create_auxiliary_window(app: &tauri::AppHandle, target: &str, role
                 if let Some(broker) = window.app_handle().try_state::<Arc<Broker>>() { broker.host_event_to(window.label(), "did-start-loading", json!({})); }
             }
         });
-    if let Some(port) = lifecycle::ui_test_port(&std::env::args().skip(1).collect::<Vec<_>>())?.or_else(lifecycle::debug_port) {
+    let port = lifecycle::ui_test_port(&std::env::args().skip(1).collect::<Vec<_>>())?.or_else(lifecycle::debug_port);
+    builder = builder.additional_browser_args(&webview_browser_args(port));
+    if let Some(port) = port {
         eprintln!("[dev] WebView2 remote debugging on 127.0.0.1:{port}");
-        builder = builder.devtools(true).additional_browser_args(&format!("--remote-debugging-port={port} --remote-debugging-address=127.0.0.1"));
+        builder = builder.devtools(true);
     }
     if let Ok(app_data) = std::env::var("APPDATA") { builder = builder.data_directory(PathBuf::from(app_data).join("ArcPowerTauriCache")); }
     if splash { builder = builder.center(); }
@@ -6568,9 +6581,11 @@ fn main() {
                         if let Some(broker) = window.app_handle().try_state::<Arc<Broker>>() { broker.host_event("did-start-loading", json!({})); }
                     }
                 });
-            if let Some(port) = lifecycle::ui_test_port(&std::env::args().skip(1).collect::<Vec<_>>()).map_err(std::io::Error::other)?.or_else(lifecycle::debug_port) {
+            let port = lifecycle::ui_test_port(&std::env::args().skip(1).collect::<Vec<_>>()).map_err(std::io::Error::other)?.or_else(lifecycle::debug_port);
+            builder = builder.additional_browser_args(&webview_browser_args(port));
+            if let Some(port) = port {
                 eprintln!("[dev] main WebView2 remote debugging on 127.0.0.1:{port}");
-                builder = builder.devtools(true).additional_browser_args(&format!("--remote-debugging-port={port} --remote-debugging-address=127.0.0.1"));
+                builder = builder.devtools(true);
             }
             if let Ok(app_data) = std::env::var("APPDATA") {
                 builder = builder.data_directory(PathBuf::from(app_data).join("ArcPowerTauriCache"));
@@ -6648,12 +6663,13 @@ fn main() {
                 tauri::WindowEvent::Focused(focused) => {
                     if let Ok(minimized) = window.is_minimized() { state.host_event_to(target, if minimized { "minimize" } else { "restore" }, json!({})); }
                     state.host_event_to(target, if *focused { "focus" } else { "blur" }, json!({}));
-                    if !*focused && roles::role(target) == Some("tray-menu") {
-                        // Clicking anywhere outside the popup (including the
-                        // taskbar) dismisses it. Focus is not stolen back: the
-                        // user's new click target owns it. This is the closing
-                        // click's own blur, so it arms the tray-click swallow.
-                        crate::tray_menu::hide(window.app_handle(), false, true);
+                    if roles::role(target) == Some("tray-menu") {
+                        if *focused {
+                            crate::tray_menu::focus_gained();
+                        } else {
+                            // Focus belongs to the new click target, not us.
+                            crate::tray_menu::hide(window.app_handle(), false, true);
+                        }
                     }
                 }
                 tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
@@ -6716,6 +6732,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_webview_browser_arguments_cannot_diverge() {
+        let source = include_str!("main.rs");
+        let production = source.rsplit_once("\n#[cfg(test)]").unwrap().0;
+        assert_eq!(production.matches(".additional_browser_args(&webview_browser_args(port))").count(), 2,
+            "both WebView builders must use the shared browser arguments");
+        assert_eq!(production.matches(".additional_browser_args(").count(), 2,
+            "do not introduce a divergent browser-argument override");
+        for expected in ["--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+            "--autoplay-policy=no-user-gesture-required", "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding"] {
+            assert!(production.contains(expected), "missing browser argument {expected}");
+            assert!(webview_browser_args(None).contains(expected));
+        }
+        assert_eq!(webview_browser_args(Some(9222)), format!("{} --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1", webview_browser_args(None)));
+    }
 
     struct TrayActivationFixture(std::path::PathBuf);
 

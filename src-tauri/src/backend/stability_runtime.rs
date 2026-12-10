@@ -12,9 +12,9 @@ use super::{
     stability_sysman::SysmanLane,
     stability_whea::WheaLane,
     stability_workload::{
-        validation_load_gate, ValidationLoad, WorkloadController, COMPUTE_ORACLE_MODE,
+        validation_load_gate, CurveCoverage, SweepLevel, WorkloadProfile, ValidationLoad, WorkloadController, COMPUTE_ORACLE_MODE,
         COMPUTE_ORACLE_NOT_MEASURED, PROBE_BANDS_PER_CHECK, PROBE_BUDGET_MS, PROBE_LAG_SUBMISSIONS,
-        PROBE_MODE, VALIDATION_MIN_CHECKS_PER_SEC, VALIDATION_MIN_FRAMES_IN_FLIGHT,
+        PROBE_MODE, VALIDATION_MIN_ARTIFACT_CHECKS, VALIDATION_MIN_CHECKS_PER_SEC, VALIDATION_MIN_FRAMES_IN_FLIGHT,
         VALIDATION_MIN_POWER_FRACTION, VALIDATION_MIN_UNIQUE_PLAN_RATIO, VALIDATION_MIN_UTIL_PCT,
         WORKLOAD_DRAM_PEAK_BYTES_PER_SEC, WORKLOAD_NOT_STRESSING,
     },
@@ -359,6 +359,9 @@ struct RunState {
     target: Value,
     cadence_ms: u32,
     duration_sec: u32,
+    load_profile: WorkloadProfile,
+    curve_coverage: CurveCoverage,
+    curve_samples: std::collections::VecDeque<Value>,
     started_ms: f64,
     started_at: String,
     ended_at: Option<String>,
@@ -969,6 +972,7 @@ impl StabilityRuntime {
             _ => None,
         };
         let validation = request["validation"].as_bool().unwrap_or(false);
+        let load_profile = if request["loadProfile"] == "curve-sweep" { WorkloadProfile::CurveSweep } else { WorkloadProfile::Soak };
         // A validation run is only meaningful under a policy that cannot reset
         // the driver mid-window. Assess it BEFORE the active slot is taken, so
         // a refusal creates no run, performs no write and consumes nothing.
@@ -1059,6 +1063,9 @@ impl StabilityRuntime {
                     target: target_snapshot,
                     cadence_ms,
                     duration_sec,
+                    load_profile,
+                    curve_coverage: CurveCoverage::default(),
+                    curve_samples: std::collections::VecDeque::new(),
                     started_ms,
                     started_at,
                     ended_at: None,
@@ -1145,6 +1152,8 @@ impl StabilityRuntime {
         // Per-run probe cadence: the VRAM stage asks for a tight interval, long
         // validations keep the cheap one. The workload clamps it again.
         target["probeInterval"] = request.get("probeInterval").cloned().unwrap_or(json!(8));
+        target["workloadProfile"] = request["loadProfile"].clone();
+        target["durationSec"] = json!(duration_sec);
         let settings = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || (self.inner.settings_snapshot)(&target))).unwrap_or(Value::Null);
         let settings = if settings.is_object() { settings } else { json!({}) };
@@ -1548,9 +1557,13 @@ impl RuntimeInner {
         });
         // Appended outside the literal: two more keys inside it exceed the
         // crate's `json!` macro recursion budget.
+        add_curve_evidence(&mut status, &state, &workload);
         status["tdrCount"] = json!(tdr_count);
         status["artifactErrorCount"] = json!(artifact_error_count);
         status["artifactChecks"] = json!(artifact_checks);
+        if let Some(coverage) = state.report.as_ref().and_then(|report| report.get("probeCoverage")) {
+            status["probeCoverage"] = coverage.clone();
+        }
         status["workloadFramesInFlight"] = json!(workload_frames_in_flight);
         status["workloadSweepPasses"] = json!(workload_sweep_passes);
         status["workloadBandwidthBytesPerSec"] = json!(workload_bandwidth_bytes_per_sec);
@@ -1874,6 +1887,11 @@ impl RuntimeInner {
             if let Some(source) = metrics.get("vramTempSource").and_then(Value::as_str) {
                 state.vram_temp_source = Some(source.to_owned());
             }
+            if let (Some(level), Some(clock)) = (health.get("workloadLevel").and_then(Value::as_str).and_then(sweep_level), metrics.get("gpuClockMhz").and_then(Value::as_f64).filter(|v| v.is_finite())) {
+                state.curve_coverage.observe(level, clock);
+                let seq = state.sample_count;
+                record_curve_sample(&mut state.curve_samples, seq, level, clock);
+            }
             state.metrics = metrics.clone();
             {
                 // One `deref_mut` for both maps: two field borrows through the
@@ -2190,6 +2208,9 @@ impl RuntimeInner {
         let mut validation_passed = false;
         let report = {
             let Ok(mut state) = run.state.lock() else { return Value::Null; };
+            let elapsed_sec = (self.clock.now_ms() - state.started_ms).max(0.0) / 1000.0;
+            let seconds = if elapsed_sec > 0.0 { elapsed_sec } else { state.duration_sec as f64 };
+            let checks_per_sec = if seconds > 0.0 { state.artifact_checks as f64 / seconds } else { 0.0 };
             let whea_count = whea_error_count(&state.whea);
             let whea_delta = (whea_count - state.whea_baseline_count).max(0.0);
             let display_faults = state.whea.get("displayFaultCount").and_then(Value::as_f64).unwrap_or(0.0);
@@ -2268,9 +2289,7 @@ impl RuntimeInner {
             // (stronger) reason.
             if validation && verdict["outcome"] == json!("passed") {
                 let checks = state.artifact_checks.max(observed_checks);
-                let elapsed_sec = (self.clock.now_ms() - state.started_ms).max(0.0) / 1000.0;
-                let seconds = if elapsed_sec > 0.0 { elapsed_sec } else { state.duration_sec as f64 };
-                let checks_per_sec = if seconds > 0.0 { checks as f64 / seconds } else { 0.0 };
+                // The decision uses the raw rate shared with the report, never a display-rounded value.
                 let unique_bytes_per_sec = workload_count(&workload_snapshot, "workloadUniqueBytesPerSec");
                 // The plan's own unique-bytes rate travels with the workload
                 // status, so the byte floor is a RATIO of what this window was
@@ -2285,6 +2304,12 @@ impl RuntimeInner {
                 // satisfied by a lightly loaded card; power and utilization
                 // cannot.
                 let load = ValidationLoad {
+                    artifact_checks: checks,
+                    plan_intensity_fraction: if state.load_profile == WorkloadProfile::CurveSweep
+                        && workload_snapshot.get("workloadProfile").and_then(Value::as_str) == Some("curve-sweep") {
+                        workload_snapshot.get("workloadPlanIntensity").and_then(Value::as_f64)
+                            .filter(|value| value.is_finite() && (0.25..=1.0).contains(value)).unwrap_or(1.0)
+                    } else { 1.0 },
                     checks_per_sec,
                     unique_bytes_per_sec: unique_bytes_per_sec as f64,
                     plan_bytes_per_sec: plan_bytes_per_sec as f64,
@@ -2311,6 +2336,7 @@ impl RuntimeInner {
                         "powerLimitW": load.power_limit_w,
                         "meanUtilPct": load.mean_util_pct,
                         "required": {
+                            "checks": VALIDATION_MIN_ARTIFACT_CHECKS,
                             "checksPerSec": VALIDATION_MIN_CHECKS_PER_SEC,
                             "workloadUniqueBytesRatioToPlan": VALIDATION_MIN_UNIQUE_PLAN_RATIO,
                             "workloadFramesInFlight": VALIDATION_MIN_FRAMES_IN_FLIGHT,
@@ -2319,7 +2345,8 @@ impl RuntimeInner {
                         },
                     });
                 }
-            }            // The classifier's `tdrCount` branch is the last live backstop: a
+            }
+            // The classifier's `tdrCount` branch is the last live backstop: a
             // device-removed event that only the run state recorded still makes
             // the run aborted. Name it, so a report never carries a nameless
             // abort once the counter has left the workload snapshot.
@@ -2483,6 +2510,8 @@ impl RuntimeInner {
                 "workloadDraws":workload_count(&workload_snapshot, "workloadDraws"),
                 "workloadCopies":workload_count(&workload_snapshot, "workloadCopies"),
             });
+            add_curve_evidence(&mut report_input, &state, &workload_snapshot);
+            report_input["metrics"] = state.metrics.clone();
             // Diagnostics for a run that died with the host: how long the
             // stop/cleanup took, how many writes hit a lost device, and the exit
             // attribution if the process was already unwinding.
@@ -2571,9 +2600,6 @@ impl RuntimeInner {
                 // declared window and the measured elapsed are both published
                 // so the two numbers can never be confused.
                 let checks = state.artifact_checks;
-                let elapsed = (self.clock.now_ms() - state.started_ms).max(0.0) / 1000.0;
-                let seconds = if elapsed > 0.0 { elapsed } else { state.duration_sec as f64 };
-                let rate = if seconds > 0.0 { checks as f64 / seconds } else { 0.0 };
                 // Probe residency: how the readback reached DRAM (reserved
                 // targets, submission lag, bands per blocking map), from the
                 // post-stop workload snapshot so the report describes the
@@ -2590,9 +2616,11 @@ impl RuntimeInner {
                     .unwrap_or(COMPUTE_ORACLE_NOT_MEASURED);
                 map.insert("probeCoverage".into(), json!({
                     "checks": checks,
-                    "checksPerSec": (rate * 10.0).round() / 10.0,
+                    "checksPerSec": (checks_per_sec * 10.0).round() / 10.0,
+                    "checksPerSecRaw": checks_per_sec,
                     "windowSec": state.duration_sec,
-                    "elapsedSec": (elapsed * 10.0).round() / 10.0,
+                    "elapsedSec": (elapsed_sec * 10.0).round() / 10.0,
+                    "elapsedSecRaw": elapsed_sec,
                     "mode": probe_mode,
                     "lagSubmissions": workload_count_opt(&workload_snapshot, "workloadProbeLagSubmissions")
                         .unwrap_or(PROBE_LAG_SUBMISSIONS),
@@ -3213,11 +3241,51 @@ fn abort_reason_for(temperature_c: Option<f64>, whea_error_count: f64) -> Option
     }
 }
 
+fn plan_intensity(workload: &Value) -> f64 {
+    workload.get("workloadPlanIntensity").and_then(Value::as_f64)
+        .filter(|value| value.is_finite()).map(|value| value.clamp(0.25, 1.0)).unwrap_or(1.0)
+}
+
+fn sweep_level(level: &str) -> Option<SweepLevel> {
+    match level.to_ascii_lowercase().as_str() {
+        "h" => Some(SweepLevel::H), "m" => Some(SweepLevel::M), "l" => Some(SweepLevel::L), _ => None,
+    }
+}
+
+fn record_curve_sample(samples: &mut std::collections::VecDeque<Value>, seq: u64, level: SweepLevel, clock: f64) {
+    if !clock.is_finite() { return; }
+    if samples.len() == 512 { samples.pop_front(); }
+    samples.push_back(json!({"s":seq,"l":level.as_str(),"f":clock}));
+}
+
+fn curve_coverage_json(state: &RunState, workload: &Value) -> Value {
+    let applicable = state.load_profile == WorkloadProfile::CurveSweep && state.workload_started && state.workload_active;
+    let cycle = workload.get("workloadCycleMs").and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.0).unwrap_or(0.0);
+    let mut coverage = state.curve_coverage.to_json(applicable, cycle, plan_intensity(workload));
+    coverage["profile"] = json!(if state.load_profile == WorkloadProfile::CurveSweep { "curve-sweep" } else { "soak" });
+    coverage
+}
+
+fn add_curve_evidence(output: &mut Value, state: &RunState, workload: &Value) {
+    let profile = if state.load_profile == WorkloadProfile::CurveSweep { "curve-sweep" } else { "soak" };
+    output["loadProfile"] = json!(profile);
+    // Coverage is cumulative; per-window verdicts must be derived from curveSamples by the renderer.
+    output["curveCoverage"] = curve_coverage_json(state, workload);
+    output["curveSamples"] = json!(state.curve_samples);
+    output["workloadProfile"] = workload.get("workloadProfile").and_then(Value::as_str)
+        .map_or(json!(profile), |value| json!(value));
+    for key in ["workloadLevel", "workloadLevelTicks", "workloadCycleMs"] {
+        output[key] = workload.get(key).cloned().unwrap_or(Value::Null);
+    }
+    output["workloadPlanIntensity"] = json!(plan_intensity(workload));
+}
+
 fn empty_metrics() -> Value {
     json!({
         "gpuClockMhz":Value::Null,"vramClockMhz":Value::Null,"powerW":Value::Null,"fanRpm":Value::Null,
         "currentTempC":Value::Null,"vramTempC":Value::Null,"vramTempSource":Value::Null,
-        "gpuUtilPct":Value::Null,"vramUsedBytes":Value::Null,
+        "gpuUtilPct":Value::Null,"vramUsedBytes":Value::Null,"gpuVoltageV":Value::Null,"throttle":Value::Null,
     })
 }
 
@@ -3416,6 +3484,8 @@ fn metrics_of(source: &Value, normalized: &Value) -> Value {
     let gpu_util = source.get("gpuUtilPct").and_then(Value::as_f64).filter(|value| value.is_finite())
         .or_else(|| normalized.get("utilPct").and_then(Value::as_f64).filter(|value| value.is_finite()));
     json!({
+        "gpuVoltageV":finite_metric(source, "gpuVoltageV"),
+        "throttle":source.get("throttle").filter(|v| v.is_object()).cloned().unwrap_or(Value::Null),
         "gpuClockMhz":finite_metric(source, "gpuClockMhz"),
         "vramClockMhz":finite_metric(source, "memClockMhz"),
         "powerW":normalized.get("powerW").filter(|value| !value.is_null()).cloned().unwrap_or(Value::Null),
@@ -3443,6 +3513,15 @@ mod tests {
     use super::*;
     use crate::backend::tdr_policy::{TdrState, TdrValues, TdrVerdict, CODE_REBOOT_PENDING, CODE_UNSAFE};
     use std::{collections::VecDeque, sync::atomic::{AtomicUsize, Ordering}};
+
+    #[test]
+    fn curve_runtime_metrics_and_intensity_are_defensive() {
+        let metrics = metrics_of(&json!({"gpuVoltageV":0.95,"throttle":{"power":true}}), &json!({}));
+        assert_eq!(metrics["gpuVoltageV"], json!(0.95));
+        assert_eq!(metrics["throttle"]["power"], json!(true));
+        assert_eq!(plan_intensity(&json!({"workloadPlanIntensity":0.1})), 0.25);
+        assert_eq!(plan_intensity(&json!({})), 1.0);
+    }
 
     #[test]
     fn engine_peaks_keep_the_busiest_sample_and_read_in_engine_order() {
@@ -3644,6 +3723,11 @@ mod tests {
             if untouched {
                 *status = json!({
                     "active":true,
+                    "workloadProfile":_target.get("workloadProfile").cloned().unwrap_or(json!("soak")),
+                    "workloadLevel":self.result.get("workloadLevel").cloned().unwrap_or(Value::Null),
+                    "workloadLevelTicks":self.result.get("workloadLevelTicks").cloned().unwrap_or(Value::Null),
+                    "workloadCycleMs":self.result.get("workloadCycleMs").cloned().unwrap_or(Value::Null),
+                    "workloadPlanIntensity":self.result.get("workloadPlanIntensity").cloned().unwrap_or(json!(1.0)),
                     "tdrCount":counter("tdrCount"),
                     "artifactErrorCount":counter("artifactErrorCount"),
                     "artifactChecks":counter("artifactChecks"),
@@ -3659,6 +3743,10 @@ mod tests {
                     "workloadUniqueBytesExceedsPeak":false,
                     "workloadPeakBytesPerSec":self.result.get("workloadPeakBytesPerSec")
                         .cloned().unwrap_or(json!(WORKLOAD_DRAM_PEAK_BYTES_PER_SEC)),
+                    // The plan's own unique rate: the host load gate compares
+                    // the measured window to this, exactly as the real status
+                    // publishes it.
+                    "workloadPlanUniqueBytesPerSec":counter("workloadPlanUniqueBytesPerSec"),
                     // Cadence and worst probe wait, so the report telemetry is
                     // observable through the same seam the real thread uses.
                     "workloadProbeInterval":counter("workloadProbeInterval"),
@@ -3906,7 +3994,7 @@ mod tests {
 
     fn good_sample() -> Value {
         json!({
-            "sample":{"gpuClockMhz":2400,"memClockMhz":9500,"gpuUtilPct":95,"tempC":60,"powerW":100,
+            "sample":{"gpuClockMhz":2400,"memClockMhz":9500,"gpuUtilPct":95,"tempC":60,"powerW":150,
                 "fanRpm":[1800],"vramTempC":65,"gpuMemUsedBytes":1234},
             "fpsSample":{"fps":60},"foregroundProcess":{"pid":42},
         })
@@ -4309,6 +4397,8 @@ mod tests {
             "workloadProbeInterval", "workloadProbeWaitMsMax",
             "workloadProbeMode", "workloadProbeLagSubmissions", "workloadProbeBandsPerCheck",
             "workloadProbeVerificationTargets", "workloadProbeComputeOracle",
+            "loadProfile", "workloadProfile", "workloadLevel", "workloadLevelTicks",
+            "workloadCycleMs", "workloadPlanIntensity", "curveCoverage", "curveSamples",
             "vramTempSource", "vramTempC",
             "sysman", "driverFaultCount", "displayFaults", "renderFaults",
             "thresholdBreaches", "thresholds", "thresholdLimits", "thresholdSources",
@@ -4323,7 +4413,21 @@ mod tests {
         ].into_iter().collect();
         assert_eq!(keys, expected);
         assert_eq!(status["target"]["deviceKey"], json!("gpu-a"));
-        assert_eq!(status["metrics"].as_object().unwrap().len(), 9);
+        let metric_keys: std::collections::HashSet<&str> = status["metrics"].as_object().unwrap().keys().map(String::as_str).collect();
+        let expected_metrics: std::collections::HashSet<&str> = [
+            "gpuClockMhz", "vramClockMhz", "powerW", "fanRpm", "currentTempC",
+            "vramTempC", "vramTempSource", "gpuUtilPct", "vramUsedBytes", "gpuVoltageV", "throttle",
+        ].into_iter().collect();
+        assert_eq!(metric_keys, expected_metrics);
+        let clock = ContractClock { ms: 0.0, iso: "fixed".into() };
+        let report = normalize_stability_report(&status, &clock).unwrap().unwrap();
+        for key in ["loadProfile", "workloadProfile", "workloadLevel", "workloadLevelTicks",
+            "workloadCycleMs", "workloadPlanIntensity", "curveCoverage"] {
+            assert!(report.get(key).is_some(), "normalized report dropped {key}");
+        }
+        for key in ["gpuVoltageV", "throttle"] {
+            assert!(report["metrics"].get(key).is_some(), "normalized report dropped metrics.{key}");
+        }
         assert_eq!(status["limits"].as_object().unwrap().len(), 8);
         assert_eq!(status["workloadReason"], Value::Null);
         assert_eq!(status["outcome"], Value::Null);
@@ -5882,7 +5986,7 @@ mod tests {
         assert_eq!(report["nodePeaks"]["7"], json!(6.0));
         let stats = &report["metricStats"];
         assert_eq!(stats["powerW"]["count"], json!(17.0));
-        assert_eq!(stats["powerW"]["mean"], json!(100.0));
+        assert_eq!(stats["powerW"]["mean"], json!(150.0));
         assert_eq!(stats["currentTempC"]["max"], json!(60.0));
         assert_eq!(stats["gpuUtilPct"]["min"], json!(95.0));
         // VRAM temperature is aggregated in the same shape as the core
@@ -6161,7 +6265,7 @@ mod tests {
             assert_eq!(status["abortDetails"]["required"]["workloadUniqueBytesRatioToPlan"],
                 json!(0.60), "{name}");
             assert_eq!(status["abortDetails"]["required"]["workloadFramesInFlight"], json!(2.0), "{name}");
-            assert_eq!(status["abortDetails"]["required"]["meanPowerFraction"], json!(0.65), "{name}");
+            assert_eq!(status["abortDetails"]["required"]["meanPowerFraction"], json!(0.35), "{name}");
             assert_eq!(status["abortDetails"]["required"]["meanUtilPct"], json!(60.0), "{name}");
             // Promotion holes closed: no LKG tuple, no lease completion, and the
             // lease is still held for the shutdown/boot owner.
@@ -6172,6 +6276,216 @@ mod tests {
             h.runtime.shutdown();
             h.spawner.run_all();
         }
+    }
+
+    #[test]
+    fn swept_validation_promotes_regardless_of_coverage() {
+        for (samples, expected) in [
+            (vec![("H", 2200), ("M", 1600), ("H", 2200), ("M", 1600), ("H", 2200), ("M", 1600), ("H", 2200), ("M", 1600)], Some("levels-too-few")),
+            (vec![("H", 2200), ("M", 2100), ("L", 1900), ("H", 2200), ("M", 2100), ("L", 1900), ("H", 2200), ("M", 2100)], Some("spread-too-small")),
+            (vec![("H", 2400), ("M", 2100), ("L", 1800), ("H", 2400), ("M", 2100), ("L", 1800), ("H", 2400)], Some("too-few-samples")),
+            (vec![("H", 2400), ("M", 2100), ("L", 1800), ("H", 2400), ("M", 2100), ("L", 1800), ("H", 2400), ("M", 2100)], None),
+        ] {
+            let tuning = FakeTuningSafety::new();
+            tuning.hold_manual_lease("gpu-a");
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let workload = FakeWorkload::new(log.clone(), stressing_workload_result());
+            let clock = Arc::new(AtomicU64::new(2400));
+            let sample_clock = clock.clone();
+            let h = harness_build(static_resolver(Some(target("gpu-a"))), move |_| {
+                let mut sample = good_sample();
+                sample["sample"]["gpuClockMhz"] = json!(sample_clock.load(Ordering::SeqCst));
+                sample["sample"]["gpuVoltageV"] = json!(0.95);
+                sample["sample"]["throttle"] = json!({"power":true});
+                sample
+            }, json!({}), Some(workload.clone()), log,
+                json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+                None, Value::Null, None,
+                Some(Box::new(fake_tdr(verdict(TdrState::Safe, None, false)))), Some(tuning.clone()));
+            let mut payload = abort_payload("none", true);
+            payload["loadProfile"] = json!("curve-sweep");
+            let started = h.runtime.start(&payload).unwrap();
+            assert_eq!(started["loadProfile"], "curve-sweep");
+            let start_target = workload.start_target.lock().unwrap().clone().unwrap();
+            assert_eq!(start_target["workloadProfile"], "curve-sweep");
+            assert_eq!(start_target["durationSec"], 30);
+            let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+            let sample_count = samples.len();
+            for (level, mhz) in samples {
+                workload.status.lock().unwrap()["workloadLevel"] = json!(level);
+                clock.store(mhz, Ordering::SeqCst);
+                assert!(matches!(h.runtime.inner.tick_body(&run), TickOutcome::Continue));
+            }
+            let status = h.runtime.status(None).unwrap();
+            assert_eq!(status["metrics"]["gpuVoltageV"], json!(0.95));
+            assert_eq!(status["metrics"]["throttle"]["power"], true);
+            assert_eq!(status["curveCoverage"]["reason"], json!(expected));
+            assert_eq!(status["curveCoverage"]["clockLevels"], if expected == Some("levels-too-few") { 2 } else { 3 });
+            assert_eq!(status["curveSamples"].as_array().unwrap().len(), sample_count);
+            let report = h.runtime.inner.finish(&run, "completed", None);
+            assert_eq!(report["curveCoverage"]["covered"], expected.is_none());
+            assert_eq!(report["curveCoverage"]["reason"], json!(expected));
+            assert_eq!(report["metrics"]["gpuVoltageV"], json!(0.95));
+            assert_eq!(report["metrics"]["throttle"]["power"], true);
+            assert_eq!(report["outcome"], "passed");
+            assert_eq!(tuning.recorded().len(), 1);
+            assert_eq!(tuning.validation_clears(), 1);
+        }
+    }
+
+    #[test]
+    fn passing_uncovered_validation_report_keeps_curve_evidence() {
+        let tuning = FakeTuningSafety::new();
+        tuning.hold_manual_lease("gpu-a");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), stressing_workload_result());
+        let h = harness_build(static_resolver(Some(target("gpu-a"))), |_| good_sample(),
+            json!({}), Some(workload.clone()), log,
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, None,
+            Some(Box::new(fake_tdr(verdict(TdrState::Safe, None, false)))), Some(tuning));
+        let mut payload = abort_payload("none", true);
+        payload["loadProfile"] = json!("curve-sweep");
+        h.runtime.start(&payload).unwrap();
+        let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+        workload.status.lock().unwrap()["workloadLevel"] = json!("H");
+        assert!(matches!(h.runtime.inner.tick_body(&run), TickOutcome::Continue));
+        let status = h.runtime.status(None).unwrap();
+        let report = h.runtime.inner.finish(&run, "completed", None);
+        assert_eq!(report["outcome"], "passed");
+        assert_eq!(report["curveCoverage"]["covered"], false);
+        assert_eq!(report["curveCoverage"]["reason"], "too-few-samples");
+        assert_eq!(report["curveSamples"], status["curveSamples"]);
+        assert_eq!(report["curveSamples"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn curve_sample_ring_is_bounded_ordered_and_lowercase() {
+        let mut ring = std::collections::VecDeque::new();
+        for n in 0..600 {
+            record_curve_sample(&mut ring, n, [SweepLevel::H, SweepLevel::M, SweepLevel::L][n as usize % 3], n as f64);
+        }
+        record_curve_sample(&mut ring, 600, SweepLevel::H, f64::NAN);
+        assert_eq!(ring.len(), 512);
+        for (i, sample) in ring.iter().enumerate() {
+            let seq = i as u64 + 88;
+            assert_eq!(sample["s"], seq);
+            assert_eq!(sample["l"], ["h","m","l"][seq as usize % 3]);
+            assert_eq!(sample["f"], seq as f64);
+        }
+    }
+
+    #[test]
+    fn fallback_power_floor_and_sweep_intensity() {
+        for (profile, intensity, power, fails) in [
+            ("soak", 0.5, 60, true),
+            ("curve-sweep", 1.0, 60, true),
+            ("curve-sweep", -1.0, 60, true),
+            ("curve-sweep", 0.5, 30, true),
+            ("curve-sweep", 0.5, 60, false),
+        ] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let mut result = stressing_workload_result();
+            result["workloadPlanIntensity"] = json!(intensity);
+            let workload = FakeWorkload::new(log.clone(), result);
+            let h = harness_build(static_resolver(Some(target("gpu-a"))), move |_| {
+                let mut sample = good_sample(); sample["sample"]["powerW"] = json!(power); sample
+            }, json!({}), Some(workload), log,
+                json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+                None, Value::Null, None,
+                Some(Box::new(fake_tdr(verdict(TdrState::Safe, None, false)))), None);
+            let mut payload = abort_payload("none", true);
+            payload["loadProfile"] = json!(profile);
+            let started = h.runtime.start(&payload).unwrap();
+            assert!(started["thresholdFallbacks"].as_array().unwrap().contains(&json!("powerW")));
+            h.spawner.run_all();
+            let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(report["reason"] == "not-stressing", fails, "{profile} {intensity} {power}: {report}");
+        }
+    }
+
+    #[test]
+    fn actual_workload_status_survives_runtime_and_report() {
+        let producer = super::super::stability_workload::test_curve_workload_status();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), stressing_workload_result());
+        *workload.status.lock().unwrap() = producer.clone();
+        let h = harness_build(static_resolver(Some(target("gpu-a"))), |_| good_sample(), json!({}),
+            Some(workload), log, json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, None, Some(Box::new(fake_tdr(verdict(TdrState::Safe, None, false)))), None);
+        let mut payload = abort_payload("none", false); payload["loadProfile"] = json!("curve-sweep");
+        h.runtime.start(&payload).unwrap();
+        let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+        for level in [SweepLevel::H, SweepLevel::M, SweepLevel::L] {
+            run.state.lock().unwrap().curve_coverage.observe(level, 2000.0);
+        }
+        let status = h.runtime.inner.status_of(&run);
+        let clock = ContractClock { ms: 0.0, iso: "fixed".into() };
+        let report = normalize_stability_report(&status, &clock).unwrap().unwrap();
+        assert_eq!(producer["workloadLevel"], "m");
+        assert_eq!(producer["workloadLevelTicks"], json!({"h":2,"m":3,"l":4}));
+        for key in ["workloadLevel", "workloadLevelTicks"] {
+            assert_eq!(status[key], producer[key]);
+            assert_eq!(report[key], producer[key]);
+        }
+        assert_eq!(status["curveCoverage"]["clockLevels"], 3);
+        assert_eq!(report["curveCoverage"]["clockLevels"], 3);
+    }
+
+    #[test]
+    fn scaled_intensity_changes_power_floor() {
+        let mut load = ValidationLoad {
+            plan_intensity_fraction: 0.79, artifact_checks: 0, checks_per_sec: 5.0,
+            unique_bytes_per_sec: 100.0, plan_bytes_per_sec: 100.0, frames_in_flight: 3.0,
+            mean_power_w: Some(30.0), power_limit_w: Some(100.0), mean_util_pct: Some(95.0),
+        };
+        assert_eq!(validation_load_gate(&load), None);
+        load.plan_intensity_fraction = 1.0;
+        assert_eq!(validation_load_gate(&load), Some("meanPowerW"));
+    }
+
+    #[test]
+    fn validation_check_rate_boundaries_use_the_raw_rate() {
+        for (checks, elapsed, expected) in [
+            (98_u64, 24.51, Some("checksPerSec")),
+            (99_u64, 25.0, Some("checksPerSec")),
+            (149, 61.55, Some("checksPerSec")),
+            (246, 61.55, None),
+            (150, 100.0, None),
+        ] {
+            let rate = checks as f64 / elapsed;
+            let load = ValidationLoad {
+                plan_intensity_fraction: 1.0, artifact_checks: checks, checks_per_sec: rate,
+                unique_bytes_per_sec: 100.0, plan_bytes_per_sec: 100.0, frames_in_flight: 3.0,
+                mean_power_w: Some(80.0), power_limit_w: Some(100.0), mean_util_pct: Some(95.0),
+            };
+            assert_eq!(validation_load_gate(&load), expected, "{checks} / {elapsed}");
+            let h = harness_with_validation_workload(json!({"started":true,"artifactChecks":checks}), None);
+            let run_id = h.runtime.start(&abort_payload("none", false)).unwrap()["runId"].as_str().unwrap().to_owned();
+            let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+            let now = h.runtime.inner.clock.now_ms();
+            run.state.lock().unwrap().started_ms = now - elapsed * 1000.0;
+            let report = finish_active(&h, "aborted", "test");
+            let coverage = &report["probeCoverage"];
+            assert!((coverage["elapsedSecRaw"].as_f64().unwrap() - elapsed).abs() < 1e-12, "{coverage}");
+            assert!((coverage["checksPerSecRaw"].as_f64().unwrap() - rate).abs() < 1e-12, "{coverage}");
+            assert_eq!(h.runtime.status(Some(&run_id)).unwrap()["probeCoverage"], *coverage);
+            if checks == 99 { assert_eq!(coverage["checksPerSec"], json!(4.0)); }
+        }
+    }
+
+    #[test]
+    fn soak_publishes_non_applicable_coverage() {
+        let h = harness_with_validation_workload(stressing_workload_result(), None);
+        let status = h.runtime.start(&abort_payload("none", false)).unwrap();
+        assert_eq!(status["workloadProfile"], "soak");
+        assert_eq!(status["curveCoverage"]["applicable"], false);
+        assert_eq!(status["curveCoverage"]["reason"], "not-swept");
+        assert_eq!(status["curveCoverage"]["intensity"], 1.0);
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["workloadProfile"], "soak");
+        assert_eq!(report["curveCoverage"]["reason"], "not-swept");
     }
 
     /// D7: the measured-load floor. A window can clear the check rate, the ring
@@ -6204,12 +6518,18 @@ mod tests {
             json!({"available":true,"checked":true,"errorCount":0,"error":null}), None, Value::Null,
             None, Some(Box::new(fake_tdr(verdict(TdrState::Safe, None, false)))),
             Some(tuning.clone()));
-        let run_id = h.runtime.start(&abort_payload("reset-default", true)).unwrap()["runId"]
+        // onAbort:'none' keeps the tuning journal out of the picture so the
+        // test proves the GATE: no LKG recorded and no lease completed. (A
+        // supervised run with a lease reverts on the same verdict, exactly as
+        // the sibling gate test documents.)
+        let run_id = h.runtime.start(&abort_payload("none", true)).unwrap()["runId"]
             .as_str().unwrap().to_owned();
         h.spawner.run_all();
         let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
         assert_eq!(report["outcome"], json!("aborted"), "{report}");
         assert_eq!(report["reason"], json!("not-stressing"));
+        assert_eq!(report["abortDetails"]["failedFloor"], json!("meanPowerW"));
+        assert_eq!(report["abortDetails"]["required"]["checks"], json!(150.0));
         assert_eq!(report["thresholdLimits"]["powerW"], json!(217.0));
         let status = h.runtime.status(Some(&run_id)).unwrap();
         assert_eq!(status["abortDetails"]["failedFloor"], json!("meanPowerW"), "{status}");
@@ -6684,6 +7004,60 @@ mod tests {
         }
     }
 
+    /// D5: an LKG read-back that misses is escalated ONCE to stock. When the
+    /// card is provably at the driver's defaults the revert is a SUCCESS that
+    /// names stock plus the owner's note - never "Revert FAILED" for a card that
+    /// is verifiably at stock - and the lease is completed.
+    #[test]
+    fn an_lkg_verify_miss_that_lands_at_stock_is_a_successful_stock_revert() {
+        let tuning = FakeTuningSafety::new();
+        tuning.hold_manual_lease("gpu-a");
+        *tuning.lkg.lock().unwrap() = Some(json!({"coreOffsetMhz":150.0,"outcome":"passed"}));
+        // The owner's read-back missed the recorded curve and the stock fallback
+        // proved the card at the driver's own defaults.
+        *tuning.landed.lock().unwrap() = Some((RevertTarget::Stock,
+            Some("the driver re-solved the last verified curve; the card was reset to driver defaults".into())));
+        let h = harness_with_tuning(tuning.clone());
+        h.runtime.start(&abort_payload("restore-lkg", false)).unwrap();
+        let report = finish_active(&h, "aborted", "gpu-temperature");
+        assert_eq!(report["revertTarget"], json!("lkg"), "the request named LKG");
+        h.spawner.run_all();
+        let stored = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(stored["revertState"], json!("reverted"), "{stored}");
+        assert_eq!(stored["reverted"], json!(true));
+        assert_eq!(stored["revertTarget"], json!("stock"),
+            "the report names the end state the card is actually in");
+        assert_eq!(stored["revertError"], json!(
+            "the driver re-solved the last verified curve; the card was reset to driver defaults"),
+            "the fallback note travels on the successful revert");
+        assert_eq!(tuning.calls(),
+            vec!["write_lease", "apply_revert", "verify_revert", "clear_lease"]);
+        assert!(!tuning.lease_pending(), "a verified stock fallback completes the lease");
+    }
+
+    /// D5: only a FAILED stock proof is a failed revert. The card must not be
+    /// reported failed (or stock) on an unproven fallback, and the lease stays.
+    #[test]
+    fn an_lkg_verify_miss_without_a_stock_proof_still_fails_and_keeps_the_lease() {
+        let tuning = FakeTuningSafety::new();
+        tuning.hold_manual_lease("gpu-a");
+        *tuning.lkg.lock().unwrap() = Some(json!({"coreOffsetMhz":150.0,"outcome":"passed"}));
+        // The owner escalated and then could not prove the card at stock: that
+        // is the one case that IS a failed revert.
+        *tuning.verify.lock().unwrap() = Err(
+            "the last-known-good read-back did not match and the card is not at stock".into());
+        let h = harness_with_tuning(tuning.clone());
+        h.runtime.start(&abort_payload("restore-lkg", false)).unwrap();
+        finish_active(&h, "aborted", "gpu-temperature");
+        h.spawner.run_all();
+        let stored = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(stored["revertState"], json!("failed"));
+        assert_eq!(stored["reverted"], json!(false));
+        assert!(stored["revertError"].as_str()
+            .is_some_and(|error| error.contains("not at stock")), "{stored}");
+        assert!(tuning.lease_pending(), "an unproven fallback keeps the lease");
+        assert_eq!(tuning.clears(), 0);
+    }
     #[test]
     fn a_failed_revert_is_loud_and_keeps_the_lease() {
         let tuning = FakeTuningSafety::new();

@@ -12,7 +12,7 @@
 // takes those values and converts them to the raw settings payload itself.
 
 import {
-  AUTO_OC_FINAL_VALIDATION_SEC, AUTO_OC_FINAL_VALIDATION_STEP_DOWNS, AUTO_OC_PL_VOLT_SOAK_SEC,
+  AUTO_OC_FINAL_VALIDATION_SEC, AUTO_OC_FINAL_VALIDATION_STEP_DOWNS, AUTO_OC_PL_VOLT_SOAK_SEC, AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC,
   AUTO_OC_VRAM_SETTLE_SEC, AUTO_OC_VRAM_SOAK_SEC,
   autoOcStressEvidence, classifyAutoOcSoak, isAutoOcAbortOutcome, isAutoOcSlowWindowOutcome,
   isAutoOcSoftStepOutcome,
@@ -22,7 +22,16 @@ import {
 } from './pure/auto-oc.ts';
 import { revertSuffix, stabilityRevertFields, type StabilityRevert } from './pure/stability-outcome.ts';
 import type { StabilityTdrPolicy } from './types.ts';
+import { buildWindowInput, classifyWindow, type WindowInputContext, type RowCause } from './pure/window-verdict.ts';
 import { tuningFinishedCore } from './pure/auto-tuning-copy.ts';
+
+export function buildAutoOcWindowInput(before: AutoOcSoakStatus | null | undefined, after: AutoOcSoakStatus | null | undefined, context: WindowInputContext) {
+  const counters = (sample: AutoOcSoakStatus | null | undefined) => ({
+    samples: sample?.sampleCount, checks: sample?.artifactChecks, artifactErrors: sample?.artifactErrorCount,
+    tdr: sample?.tdrCount, whea: sample?.whea?.errorCount, thresholds: sample?.thresholdBreaches,
+  });
+  return buildWindowInput(counters(before), counters(after), context);
+}
 import {
   vramNoStepHeadline, vramRowDetail, vramSessionEndedMessage,
   vramStepBackHeadline, type VramStepBackCause,
@@ -173,6 +182,7 @@ export interface AutoOcRunStep {
   tableLabel?: string;
   outcome?: AutoOcSoakOutcome;
   detail?: string;
+  causes?: RowCause[];
   /** One-line load evidence for the row: probe coverage, unique traffic and
    *  the workload's ring depth, as the window actually measured them. */
   evidence?: string;
@@ -429,7 +439,9 @@ export async function runAutoOc(
     status.steps.findIndex((step) => step.stage === stage && step.value === value);
   const setStep = (index: number, patch: Partial<AutoOcRunStep>): void => {
     if (index < 0) return;
-    status.steps[index] = { ...status.steps[index], ...patch };
+    status.steps[index] = { ...status.steps[index], ...patch,
+      ...((patch.state === 'failed' || patch.state === 'unverified') && !patch.causes ? { causes: [{ kind: 'other' }] } : {}) };
+    if (patch.state === 'passed') status.steps[index].causes = [];
     emit();
   };
   const setStage = (stage: AutoOcStageName, patch: Partial<AutoOcStageResult>): void => {
@@ -681,8 +693,20 @@ export async function runAutoOc(
           + ' The step is not verified; the sweep steps back.',
       }
       : classified;
+    const causes: RowCause[] = [];
+    if (verdict.outcome !== 'passed') {
+      if (delta.artifacts > 0 || latest?.abortReason === 'artifact-error') causes.push({ kind: 'artifact' });
+      if (delta.tdr > 0 || latest?.abortReason === 'tdr') causes.push({ kind: 'tdr' });
+      if (delta.whea > 0 || latest?.abortReason === 'whea') causes.push({ kind: 'whea' });
+      if (verdict.outcome === 'driver-fault') causes.push({ kind: 'driver-fault' });
+      if (classified.outcome === 'warning' && Number(windowView.thresholdBreaches ?? 0) > 0) causes.push({ kind: 'threshold' });
+      if (stress.collapsed && classified.outcome === 'passed') {
+        causes.push({ kind: 'load-collapse', text: (Number(stress.bytesPerSec) / 1e9).toFixed(1) + ' GB/s below ' + (AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC / 1e9) + ' GB/s floor' });
+      }
+      if (!causes.length) causes.push({ kind: 'other' });
+    }
     return {
-      ...verdict,
+      ...verdict, causes,
       detail: verdict.outcome === 'passed' && laneUnavailable
         ? verdict.detail + ' ' + SYS_LANE_ADVISORY
         : verdict.detail,
@@ -701,6 +725,7 @@ export async function runAutoOc(
   interface SoakWindowResult {
     outcome: AutoOcSoakOutcome;
     detail: string;
+    causes?: RowCause[];
     tempC: number | null;
     vramTempC: number | null;
     whea: number;
@@ -825,6 +850,7 @@ export async function runAutoOc(
   interface CoreWindowResult {
     outcome: CoreWindowOutcome;
     detail: string;
+    causes?: RowCause[];
     tempC: number | null;
     /** Report-only VRAM temperature peak observed in this window. */
     vramTempC?: number | null;
@@ -842,6 +868,7 @@ export async function runAutoOc(
     sysmanUnavailable?: boolean;
     /** The VRAM workload's allocation state during the window. */
     allocationComplete: boolean | null;
+    sharedVerdict?: ReturnType<typeof classifyWindow>;
     /** The window's load evidence (coverage, unique traffic, ring depth). */
     stress?: AutoOcStressEvidence;
     /** One-line evidence shown on the row. */
@@ -886,7 +913,7 @@ export async function runAutoOc(
         const renderFault = renderFaultEvidence(sample);
         if (renderFault || sample.abortReason === 'driver-fault') {
           return {
-            outcome: 'driver-fault',
+            outcome: 'driver-fault', causes: [{ kind: 'driver-fault' }],
             detail: renderFault
               ? 'WebView2 ' + renderFault.kind + ' was reported before the ' + label
                 + ' window could start (driver-fault); the previous row is failed and stepped back.'
@@ -1046,14 +1073,31 @@ export async function runAutoOc(
       elapsedMs,
       checks: artifacts,
     });
+    const sharedVerdict = classifyWindow(buildAutoOcWindowInput(base, latest, {
+      tempC: maxTemp, temperatureLimitC: plan.abortTemperatureC,
+      baseBytes: base?.workloadUniqueBytes, latestBytes: latest?.workloadUniqueBytes,
+      elapsedMs, publishedBytesPerSec: latest?.workloadUniqueBytesPerSec ?? null, allocationComplete,
+      terminalAbortReason: terminalSample?.abortReason ?? null,
+    }));
     const result = (outcome: CoreWindowOutcome, detail: string, extra?: Partial<CoreWindowResult>): CoreWindowResult => ({
+      causes: outcome === 'passed' ? [] : (() => {
+        const causes: RowCause[] = [];
+        if (outcome === 'health' || outcome === 'driver-fault') {
+          if (artifactErrors > 0 || terminalSample?.abortReason === 'artifact-error') causes.push({ kind: 'artifact' });
+          if (tdr > 0 || terminalSample?.abortReason === 'tdr') causes.push({ kind: 'tdr' });
+          if (whea > 0 || terminalSample?.abortReason === 'whea') causes.push({ kind: 'whea' });
+          if (outcome === 'driver-fault') causes.push({ kind: 'driver-fault' });
+        }
+        if (!causes.length) causes.push({ kind: 'other' });
+        return causes;
+      })(),
       outcome,
       detail: sysmanUnavailable && outcome === 'passed'
         ? (detail.length > 0 ? detail + ' ' : '') + SYS_LANE_ADVISORY
         : detail,
       tempC: maxTemp, vramTempC: maxVramTemp, memMhz: maxMem,
       samples, artifacts, whea, tdr, artifactErrors, thresholds, wheaUnavailable, allocationComplete,
-      sysmanUnavailable, stress,
+      sysmanUnavailable, stress, sharedVerdict,
       sessionEnded: terminal, lastFreshAt, lastFreshCount, staleMsAtEnd, elapsedMs,
       evidence: stress.measured ? stress.summary : undefined,
       ...extra,
@@ -1107,7 +1151,7 @@ export async function runAutoOc(
         // back and the last-good tuple is validated. The abort reason is the
         // evidence even when the counters snapshot before the increment.
         const softEnd = String(terminalSample.abortReason ?? '');
-        if (softEnd === 'artifact-error') {
+        if (sharedVerdict.cause === 'artifact-abort') {
           return result('health', 'The stability workload stopped on a render-integrity mismatch in the '
             + label + ' window; the step is not verified.', { artifactErrors: Math.max(artifactErrors, 1) });
         }
@@ -1127,7 +1171,7 @@ export async function runAutoOc(
           // abort message; the window is still a hard non-pass.
           return result('aborted', vramSessionEndedMessage(
             label, elapsedMs, seconds * 1000, 'tdr (the GPU was reset or the device was removed)',
-          ));
+          ), { causes: [{ kind: 'tdr' }] });
         }
         if (softEnd === 'artifact-progress' || softEnd === 'workload-error') {
           return result('failed', 'The stability workload stopped before the ' + label
@@ -1140,7 +1184,7 @@ export async function runAutoOc(
       }
       if (endedOutcome === 'passed' || endedOutcome === 'completed' || endedOutcome === '') {
         if (elapsedMs < seconds * 1000 - Math.max(pollMs, 50)) {
-          return result('aborted', vramSessionEndedMessage(label, elapsedMs, seconds * 1000));
+          return result('aborted', vramSessionEndedMessage(label, elapsedMs, seconds * 1000), { causes: [{ kind: 'early-session-end', text: 'session ended after ' + Math.round(elapsedMs) + ' ms of ' + Math.round(seconds * 1000) + ' ms' }] });
         }
       }
     }
@@ -1149,27 +1193,31 @@ export async function runAutoOc(
     if (wheaUnavailable) {
       return result('health', 'The WHEA monitor was unavailable, so the ' + label + ' window is not verified.');
     }
-    if (maxTemp === null) {
+    if (sharedVerdict.cause === 'thermal-missing') {
       return result('failed', 'No temperature sample in the ' + label + ' window, so the thermal gate could not run.');
     }
-    if (Number.isFinite(Number(maxTemp)) && (maxTemp as number) > plan.abortTemperatureC) {
+    if (sharedVerdict.cause === 'thermal') {
       return result('thermal', 'GPU reached ' + maxTemp + ' °C (limit ' + plan.abortTemperatureC + ' °C).');
     }
-    if (tdr > 0 || artifactErrors > 0 || whea > 0) {
+    if (sharedVerdict.cause === 'health') {
       return result('health', (tdr + artifactErrors + whea) + ' new hardware event(s) in the ' + label + ' window.');
     }
-    if (samples <= 0 || artifacts <= 0) {
+    if (sharedVerdict.cause === 'no-proof') {
       return result('failed', 'No usable sample/artifact-check proof in the ' + label + ' window.');
     }
-    if (thresholds > 0) {
-      return result('failed', thresholds + ' threshold breach(es) in the ' + label + ' window.');
+    if (sharedVerdict.cause === 'threshold') {
+      return result('failed', thresholds + ' threshold breach(es) in the ' + label + ' window.', { causes: [{ kind: 'threshold', text: thresholds + ' threshold breach(es)' }] });
     }
     // A window that ran the whole time with almost no unique DRAM traffic was
     // not stressing the GPU: it is INCONCLUSIVE about the setting, so it can
     // never be reported as a pass (a 20 GB/s / 50 W "soak" proves nothing).
-    if (stress.collapsed) {
+    if (sharedVerdict.cause === 'load') {
       return result('failed', (stress.inconclusive ?? 'The workload was not stressing the GPU in the '
-        + label + ' window.') + ' The step is not verified; the sweep steps back.');
+        + label + ' window.') + ' The step is not verified; the sweep steps back.', { causes: [{ kind: 'load-collapse', text: (Number(stress.bytesPerSec) / 1e9).toFixed(1) + ' GB/s below ' + (AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC / 1e9) + ' GB/s floor' }] });
+    }
+    if (sharedVerdict.cause === 'unmeasured-throughput') {
+      return result('failed', 'unmeasured-throughput: No workload throughput evidence in the '
+        + label + ' window; the step is not verified.', { causes: [{ kind: 'unmeasured-throughput' }] });
     }
     return result('passed', 'No new error or temperature event in the ' + label
       + ' window; no artifact was observed by the stress probe ('
@@ -1266,7 +1314,7 @@ export async function runAutoOc(
           tempC: result.tempC, vramTempC: result.vramTempC,
           outcome: result.outcome === 'passed' ? 'passed'
             : result.outcome === 'driver-fault' ? 'driver-fault' : 'failed',
-          detail: result.detail, evidence: result.evidence,
+          detail: result.detail, causes: result.causes, evidence: result.evidence,
           wheaCount: result.whea, tdrCount: result.tdr,
           artifactCount: result.artifactErrors,
           renderFault: result.renderFault ?? undefined,
@@ -1296,7 +1344,7 @@ export async function runAutoOc(
       }
 
       let result: {
-        outcome: AutoOcSoakOutcome; detail: string; tempC: number | null; vramTempC: number | null;
+        outcome: AutoOcSoakOutcome; detail: string; causes?: RowCause[]; tempC: number | null; vramTempC: number | null;
         whea: number; tdr: number; artifact: number;
         renderFault?: AutoOcRenderFault | null;
         /** One-line load evidence when the window measured any. */
@@ -1317,7 +1365,7 @@ export async function runAutoOc(
       }
       setStep(row, {
         tempC: result.tempC, vramTempC: result.vramTempC,
-        outcome: result.outcome, detail: result.detail,
+        outcome: result.outcome, detail: result.detail, causes: result.causes,
         evidence: result.evidence,
         wheaCount: result.whea, tdrCount: result.tdr, artifactCount: result.artifact,
         renderFault: result.renderFault ?? undefined,
@@ -1404,8 +1452,8 @@ export async function runAutoOc(
       if (window.thresholds > 0 || window.artifacts <= 0) return 'health';
       return 'failed';
     };
-    const allocationFailure = (window: { allocationComplete: boolean | null }): string | null =>
-      window.allocationComplete === false
+    const allocationFailure = (window: CoreWindowResult): string | null =>
+      (window.sharedVerdict?.allocationFailed ?? (window.allocationComplete === false))
         ? 'The VRAM workload did not reach its allocation target, so the clock is not verified.'
         : null;
 
@@ -1528,7 +1576,7 @@ export async function runAutoOc(
         tempC: window.tempC, vramTempC: window.vramTempC, observedMemMhz: window.memMhz,
         deltaMemMhz: window.memMhz !== null && stock !== null ? Math.round(window.memMhz - stock) : null,
         outcome: window.outcome === 'passed' ? 'passed' : 'failed',
-        detail: window.detail, evidence: window.evidence,
+        detail: window.detail, causes: window.causes, evidence: window.evidence,
         wheaCount: window.whea, tdrCount: window.tdr,
         artifactCount: window.artifactErrors,
         state: window.outcome === 'passed' ? 'passed' : 'failed',
@@ -1542,7 +1590,7 @@ export async function runAutoOc(
         winner = anyPassed ? passing[passing.length - 1] : (stock ?? 0);
         if (blame !== index) {
           setStep(blame, {
-            state: 'failed', outcome: 'driver-fault', detail: window.detail,
+            state: 'failed', outcome: 'driver-fault', detail: window.detail, causes: [{ kind: 'driver-fault' }],
             renderFault: window.renderFault ?? undefined,
           });
           setStep(index, {
@@ -1552,7 +1600,7 @@ export async function runAutoOc(
           });
         } else {
           setStep(index, {
-            state: 'failed', outcome: 'driver-fault', detail: window.detail,
+            state: 'failed', outcome: 'driver-fault', detail: window.detail, causes: [{ kind: 'driver-fault' }],
             renderFault: window.renderFault ?? undefined,
           });
         }
@@ -1588,7 +1636,7 @@ export async function runAutoOc(
         status.failure = { stage: 'vram', at: value, outcome: 'allocation', detail: allocation };
         status.message = headline;
         setStep(index, {
-          state: 'failed',
+          state: 'failed', causes: [{ kind: 'allocation-incomplete' }],
           detail: vramRowDetail(headline, {
             samples: window.samples, checks: window.artifacts,
             tempC: window.tempC, observedMhz: window.memMhz,
@@ -1630,11 +1678,11 @@ export async function runAutoOc(
       const headline = vramStepBackHeadline(cause, value, lastGood, window.samples, window.artifacts);
       // Name the lane when the window's evidence came from a monitor, so the
       // row itself explains which lane was missing or faulted.
-      const laneEvidence = /Sysman|WHEA|Display driver|not stressing the GPU/.test(window.detail)
+      const laneEvidence = /Sysman|WHEA|Display driver|not stressing the GPU|unmeasured-throughput/.test(window.detail)
         ? window.detail + ' ' : '';
       status.message = headline;
       setStep(index, {
-        state: 'failed',
+        state: 'failed', causes: window.causes,
         detail: vramRowDetail(laneEvidence + headline, {
           samples: window.samples, checks: window.artifacts,
           tempC: window.tempC, observedMhz: window.memMhz,
@@ -1760,7 +1808,7 @@ export async function runAutoOc(
         tempC: result.tempC, vramTempC: result.vramTempC,
         outcome: result.outcome === 'passed' ? 'passed'
           : result.outcome === 'driver-fault' ? 'driver-fault' : 'failed',
-        detail: result.detail, evidence: result.evidence,
+        detail: result.detail, causes: result.causes, evidence: result.evidence,
         wheaCount: result.whea, tdrCount: result.tdr,
         artifactCount: result.artifactErrors,
         renderFault: result.renderFault ?? undefined,
@@ -1783,7 +1831,7 @@ export async function runAutoOc(
           const failedRow = status.steps.length - 1;
           const blamed = status.steps[failedRow - 1];
           if (failedRow > 0) setStep(failedRow - 1, {
-            state: 'failed', outcome: 'driver-fault', detail: result.detail,
+            state: 'failed', outcome: 'driver-fault', detail: result.detail, causes: result.causes ?? [{ kind: 'driver-fault' }],
             renderFault: result.renderFault ?? undefined,
           });
           setStep(failedRow, {
@@ -1907,7 +1955,7 @@ export async function runAutoOc(
         : retest.outcome === 'passed' ? 'unavailable' : retest.outcome;
       setStep(index, {
         tempC: retest.tempC, vramTempC: retest.vramTempC,
-        outcome,
+        outcome, causes: outcome === retest.outcome ? retest.causes : [{ kind: 'other', text: 'no fresh sample/artifact-check evidence' }],
         detail: outcome === retest.outcome ? retest.detail
           : retest.detail + ' The retest produced no fresh sample/artifact-check evidence.',
         evidence: retest.evidence,
@@ -1965,7 +2013,7 @@ export async function runAutoOc(
       const first = await soak(soakSeconds, 'The ' + stageLabel(stage) + ' window');
       setStep(index, {
         tempC: first.tempC, vramTempC: first.vramTempC,
-        outcome: first.outcome, detail: first.detail,
+        outcome: first.outcome, detail: first.detail, causes: first.causes,
         evidence: first.evidence,
         wheaCount: first.whea, tdrCount: first.tdr, artifactCount: first.artifact,
         renderFault: first.renderFault ?? undefined,
@@ -2175,7 +2223,7 @@ export async function runAutoOc(
         }
         setStep(index, {
           tempC: result.tempC, vramTempC: result.vramTempC, outcome,
-          detail: result.detail,
+          detail: result.detail, causes: result.causes,
           evidence: result.evidence,
           wheaCount: result.whea,
           tdrCount: result.tdr,
@@ -2192,7 +2240,7 @@ export async function runAutoOc(
           winner = corePassing.length > 0 ? corePassing[corePassing.length - 1] : null;
           if (blame !== index) {
             setStep(blame, {
-              state: 'failed', outcome: 'driver-fault', detail: result.detail,
+              state: 'failed', outcome: 'driver-fault', detail: result.detail, causes: result.causes ?? [{ kind: 'driver-fault' }],
               renderFault: windowResult.renderFault ?? undefined,
             });
             setStep(index, {
@@ -2202,7 +2250,7 @@ export async function runAutoOc(
             });
           } else {
             setStep(index, {
-              state: 'failed', outcome: 'driver-fault', detail: result.detail,
+              state: 'failed', outcome: 'driver-fault', detail: result.detail, causes: result.causes ?? [{ kind: 'driver-fault' }],
               renderFault: windowResult.renderFault ?? undefined,
             });
           }

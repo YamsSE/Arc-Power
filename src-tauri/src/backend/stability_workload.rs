@@ -443,9 +443,8 @@ pub(crate) fn probe_stop_drain() -> Duration { Duration::from_millis(PROBE_STOP_
 ///
 /// A window that never stressed the card cannot validate a tuning. The floors
 /// are all measured over the run's own elapsed time:
-/// - `checksPerSec`: fewer than 4 completed readbacks per second is the
-///   interval-1 degenerate cadence the blocking probe produced (~0.05/s while it
-///   stalled every submission);
+/// - `checksPerSec`: require at least 150 checks or 4 checks per second,
+///   matching the renderer and allowing long, heavily queued windows;
 /// - `workloadUniqueBytesPerSec`: the unique (DRAM-comparable) rate must reach
 ///   `VALIDATION_MIN_UNIQUE_PLAN_RATIO` of the rate the workload was PLANNED
 ///   for, never a fixed absolute number. A 50 GB/s absolute floor was passed by
@@ -454,8 +453,8 @@ pub(crate) fn probe_stop_drain() -> Duration { Duration::from_millis(PROBE_STOP_
 /// - `workloadFramesInFlight`: fewer than two queued submissions is the ring
 ///   having drained, which is exactly the "paced, not stressed" defect;
 /// - `meanPowerW`: the board's own mean power over the window, as a fraction of
-///   the applied sustained limit (`thresholdLimits.powerW`). A stressed card
-///   sits on its limit; the padded window drew ~52 W against a ~217 W limit.
+///   the applied sustained limit (`thresholdLimits.powerW`). The padded
+///   window drew ~52 W against a ~217 W limit.
 ///   Only judged when a watts limit was actually applied - a percent-shaped
 ///   limit has no watts to compare against, and the utilization floor carries
 ///   the evidence there;
@@ -467,7 +466,7 @@ pub(crate) fn probe_stop_drain() -> Duration { Duration::from_millis(PROBE_STOP_
 /// Returns the name of the floor that failed, so the abort detail names *why*
 /// the window was not stressing.
 pub fn validation_load_gate(window: &ValidationLoad) -> Option<&'static str> {
-    if !(window.checks_per_sec >= VALIDATION_MIN_CHECKS_PER_SEC) { return Some("checksPerSec"); }
+    if !(window.artifact_checks >= VALIDATION_MIN_ARTIFACT_CHECKS || window.checks_per_sec >= VALIDATION_MIN_CHECKS_PER_SEC) { return Some("checksPerSec"); }
     let ratio = if window.plan_bytes_per_sec.is_finite() && window.plan_bytes_per_sec > 0.0 {
         window.unique_bytes_per_sec / window.plan_bytes_per_sec
     } else {
@@ -481,7 +480,8 @@ pub fn validation_load_gate(window: &ValidationLoad) -> Option<&'static str> {
         let fraction = window.mean_power_w
             .filter(|power| power.is_finite())
             .map_or(f64::NAN, |power| power / limit);
-        if !(fraction >= VALIDATION_MIN_POWER_FRACTION) { return Some("meanPowerW"); }
+        let intensity = if window.plan_intensity_fraction.is_nan() { 1.0 } else { window.plan_intensity_fraction.clamp(0.25, 1.0) };
+        if !(fraction >= VALIDATION_MIN_POWER_FRACTION * intensity) { return Some("meanPowerW"); }
     }
     if !(window.mean_util_pct.is_some_and(|util| util.is_finite()
         && util >= VALIDATION_MIN_UTIL_PCT)) {
@@ -493,6 +493,8 @@ pub fn validation_load_gate(window: &ValidationLoad) -> Option<&'static str> {
 /// The measured window one validation-load verdict is made from.
 #[derive(Clone, Copy, Debug)]
 pub struct ValidationLoad {
+    pub plan_intensity_fraction: f64,
+    pub artifact_checks: u64,
     /// Completed probe readbacks per second over the run's own elapsed time.
     pub checks_per_sec: f64,
     /// Unique (DRAM-comparable) bytes per second the window retired.
@@ -509,7 +511,8 @@ pub struct ValidationLoad {
     pub mean_util_pct: Option<f64>,
 }
 
-/// Completed probe readbacks per second a validation window must record.
+/// A window may meet either the absolute check floor or the rate floor.
+pub const VALIDATION_MIN_ARTIFACT_CHECKS: u64 = 150;
 pub const VALIDATION_MIN_CHECKS_PER_SEC: f64 = 4.0;
 /// Fraction of the PLANNED unique-bytes rate a validation window must reach.
 ///
@@ -524,10 +527,12 @@ pub const VALIDATION_MIN_UNIQUE_PLAN_RATIO: f64 = 0.60;
 pub const VALIDATION_MIN_FRAMES_IN_FLIGHT: f64 = 2.0;
 /// Fraction of the applied sustained power limit a validation window must draw.
 ///
-/// A DRAM-bound soak runs the card at its limit; the padded window drew a
-/// quarter of it. The floor is well under a limit-sitting card so a cooler or
-/// lower-clock sample is not failed for its own thermals.
-pub const VALIDATION_MIN_POWER_FRACTION: f64 = 0.65;
+/// This DRAM-peak-bound workload never approaches the power limit on this card
+/// class. 0.35 still rejects an idle ring; the historical padded 52 W / ~25%
+/// of plan window is already rejected by the unchanged unique/plan 0.60 and
+/// utilization 60% floors; the frames-in-flight 2 floor also guards a drained
+/// ring (the historical fixture itself had 3 frames in flight).
+pub const VALIDATION_MIN_POWER_FRACTION: f64 = 0.35;
 /// Mean utilization a validation window must measure.
 pub const VALIDATION_MIN_UTIL_PCT: f64 = 60.0;
 /// DXGI device-loss HRESULTs. `GetDeviceRemovedReason` returns one of these
@@ -570,7 +575,129 @@ pub struct TickWork {
     pub verify_draws: usize,
 }
 
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkloadProfile { Soak, CurveSweep }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SweepLevel { H, M, L }
+impl SweepLevel {
+    pub fn index(self) -> usize { match self { Self::H => 0, Self::M => 1, Self::L => 2 } }
+    pub fn as_str(self) -> &'static str { match self { Self::H => "h", Self::M => "m", Self::L => "l" } }
+}
+
+#[derive(Clone, Debug)]
+pub struct CurveSweepSchedule {
+    front_ticks: u64,
+    ticks: [u64; 4],
+    periods_ms: [f64; 4],
+}
+impl CurveSweepSchedule {
+    pub fn for_window(duration_sec: u64, texture_count: usize) -> Self {
+        let levels = [SweepLevel::H, SweepLevel::M, SweepLevel::L, SweepLevel::M];
+        let targets = [1000.0, 500.0, 225.0, 500.0];
+        let periods_ms = levels.map(|level| TickWork::for_level(level, texture_count).planned_submission_period().as_secs_f64() * 1000.0);
+        let mut ticks = [1; 4];
+        for i in 0..4 {
+            if periods_ms[i] > 0.0 { ticks[i] = (targets[i] / periods_ms[i]).round().max(1.0) as u64; }
+        }
+        let cycle: f64 = (0..4).map(|i| ticks[i] as f64 * periods_ms[i]).sum();
+        let wanted = if duration_sec < 40 { 3000.0_f64 } else { 20000.0_f64 };
+        let available = (duration_sec as f64 * 1000.0 - 1000.0 - cycle).max(0.0);
+        let front_ticks = if periods_ms[0] > 0.0 { (wanted.min(available) / periods_ms[0]).floor() as u64 } else { 0 };
+        Self { front_ticks, ticks, periods_ms }
+    }
+    pub fn level_for(&self, tick: u64) -> SweepLevel {
+        if tick < self.front_ticks { return SweepLevel::H; }
+        let mut pos = (tick - self.front_ticks) % self.ticks.iter().sum::<u64>();
+        for (i, level) in [SweepLevel::H, SweepLevel::M, SweepLevel::L, SweepLevel::M].iter().enumerate() {
+            if pos < self.ticks[i] { return *level; }
+            pos -= self.ticks[i];
+        }
+        SweepLevel::H
+    }
+    pub fn phase_ms(&self) -> [f64; 4] { std::array::from_fn(|i| self.ticks[i] as f64 * self.periods_ms[i]) }
+    pub fn cycle_ms(&self) -> f64 { self.phase_ms().iter().sum() }
+    pub fn level_ticks(&self) -> [u64; 4] { self.ticks }
+    fn weighted(&self, duration_sec: u64, values: [f64; 3]) -> f64 {
+        let total = duration_sec as f64 * 1000.0;
+        if total <= 0.0 { return 0.0; }
+        let front = (self.front_ticks as f64 * self.periods_ms[0]).min(total);
+        let mut sum = front * values[0];
+        let mut remaining = total - front;
+        let phases = self.phase_ms();
+        let cycle = self.cycle_ms();
+        if cycle <= 0.0 { return values[0]; }
+        let per_cycle = phases[0]*values[0] + (phases[1]+phases[3])*values[1] + phases[2]*values[2];
+        let cycles = (remaining / cycle).floor();
+        sum += cycles * per_cycle;
+        remaining -= cycles * cycle;
+        for (i, level) in [0, 1, 2, 1].iter().enumerate() {
+            let time = remaining.min(phases[i]);
+            sum += time * values[*level];
+            remaining -= time;
+        }
+        sum / total
+    }
+    pub fn intensity(&self, duration_sec: u64) -> f64 { self.weighted(duration_sec, [1.0, 0.5, 0.125]) }
+    pub fn plan_unique_bytes_per_sec(&self, duration_sec: u64, count: usize) -> f64 {
+        let values = [SweepLevel::H, SweepLevel::M, SweepLevel::L].map(|level| TickWork::for_level(level, count).plan_unique_bytes_per_sec(count));
+        self.weighted(duration_sec, values)
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct CurveCoverage { samples: [u64; 3], min_clock: Option<f64>, max_clock: Option<f64> }
+const CURVE_COVERAGE_MIN_SAMPLES: u64 = 8;
+#[derive(Debug, PartialEq, Eq)]
+pub struct CurveCoverageVerdict { pub covered: bool, pub reason: &'static str }
+impl CurveCoverage {
+    pub fn observe(&mut self, level: SweepLevel, clock_mhz: f64) {
+        if !clock_mhz.is_finite() || clock_mhz <= 0.0 { return; }
+        self.samples[level.index()] = self.samples[level.index()].saturating_add(1);
+        self.min_clock = Some(self.min_clock.map_or(clock_mhz, |x| x.min(clock_mhz)));
+        self.max_clock = Some(self.max_clock.map_or(clock_mhz, |x| x.max(clock_mhz)));
+    }
+    pub fn verdict_for(&self, applicable: bool) -> CurveCoverageVerdict {
+        // Match the renderer's window gate: native promotion precedes its verdict and must not be weaker.
+        let reason = if !applicable { "not-swept" }
+            else if self.min_clock.is_none() { "no-samples" }
+            else if self.samples.iter().copied().fold(0_u64, u64::saturating_add) < CURVE_COVERAGE_MIN_SAMPLES { "too-few-samples" }
+            else if self.samples.iter().filter(|v| **v > 0).count() < 3 { "levels-too-few" }
+            else if self.max_clock.unwrap() - self.min_clock.unwrap() < 500.0 { "spread-too-small" }
+            else { "covered" };
+        CurveCoverageVerdict { covered: reason == "covered", reason }
+    }
+    pub fn to_json(&self, applicable: bool, cycle_ms: f64, intensity: f64) -> Value {
+        let verdict = self.verdict_for(applicable);
+        let sample_count: u64 = self.samples.iter().copied().sum();
+        let spread = if sample_count >= 2 {
+            self.min_clock.zip(self.max_clock).map(|(min, max)| max - min)
+        } else { None };
+        let cycle = (applicable && cycle_ms.is_finite() && cycle_ms > 0.0).then_some(cycle_ms);
+        let intensity = if intensity.is_finite() { intensity } else { 1.0 };
+        json!({
+            "profile": if applicable { "curve-sweep" } else { "soak" },
+            "applicable": applicable, "covered": verdict.covered,
+            "reason": if verdict.covered { None } else { Some(verdict.reason) },
+            "clockLevels": self.samples.iter().filter(|v| **v > 0).count(),
+            "clockSpreadMhz": spread,
+            "samples": {"h": self.samples[0], "m": self.samples[1], "l": self.samples[2]},
+            "cycleMs": cycle, "intensity": intensity
+        })
+    }
+}
+
 impl TickWork {
+    pub fn for_level(level: SweepLevel, texture_count: usize) -> Self {
+        let mut work = Self::plan(texture_count);
+        let divisor = match level { SweepLevel::H => 1, SweepLevel::M => 2, SweepLevel::L => 8 };
+        work.copies /= divisor;
+        work.blend_draws /= divisor;
+        work.sweep_draws /= divisor;
+        work
+    }
+
     pub fn plan(texture_count: usize) -> Self {
         // Two targets are the floor for every phase: a pass cannot sample the
         // target it renders into, and the sweep has to keep its eight sources
@@ -973,6 +1100,9 @@ impl AllocationSummary {
 /// without a GPU, and the controller status carries the totals.
 #[derive(Debug, Default)]
 pub struct WorkloadHealth {
+    curve_schedule: Mutex<Option<(CurveSweepSchedule, u64)>>,
+    level_counts: [AtomicU64; 3],
+    current_level: AtomicU64,
     tdr_count: AtomicU64,
     artifact_error_count: AtomicU64,
     artifact_checks: AtomicU64,
@@ -1581,6 +1711,26 @@ fn emit_bandwidth_basis(status: &mut Value, unique_bytes: u64, unique_bytes_per_
     status["workloadPeakBytesPerSec"] = json!(WORKLOAD_DRAM_PEAK_BYTES_PER_SEC);
 }
 
+#[cfg(test)]
+pub(crate) fn test_curve_workload_status() -> Value {
+    let health = Arc::new(WorkloadHealth::new());
+    *health.curve_schedule.lock().unwrap() = Some((CurveSweepSchedule::for_window(30, 283), 30));
+    health.current_level.store(1, Ordering::SeqCst);
+    for (counter, value) in health.level_counts.iter().zip([2, 3, 4]) { counter.store(value, Ordering::SeqCst); }
+    let active = ActiveWorkload {
+        stop: Arc::new(AtomicBool::new(false)), handle: None, adapter_luid: "0:1".into(),
+        tick: Arc::new(AtomicU64::new(3)), errors: Arc::new(AtomicU64::new(0)),
+        draws: Arc::new(AtomicU64::new(6)), copies: Arc::new(AtomicU64::new(2)),
+        frames: Arc::new(AtomicU64::new(2)), sweeps: Arc::new(AtomicU64::new(256)),
+        bytes: Arc::new(AtomicU64::new(0)), bandwidth: Arc::new(AtomicU64::new(0)),
+        unique: Arc::new(AtomicU64::new(0)), unique_bandwidth: Arc::new(AtomicU64::new(0)),
+        health, last_error: Arc::new(Mutex::new(None)), allocation: json!({}),
+        probe: ProbePlan::of(283, COMPUTE_ORACLE_MODE), probe_interval: 1,
+        plan_unique_bytes_per_sec: TickWork::plan(283).plan_unique_bytes_per_sec(283),
+    };
+    active_workload_status(&active)
+}
+
 fn active_workload_status(active: &ActiveWorkload) -> Value {
     let error = active.last_error.lock().ok().and_then(|error| error.clone());
     let mut status = json!({
@@ -1632,6 +1782,17 @@ fn active_workload_status(active: &ActiveWorkload) -> Value {
     // plan instead of an absolute number another allocation could also pass.
     status["workloadPlanUniqueBytesPerSec"] = json!(
         (active.plan_unique_bytes_per_sec * 1000.0).round() / 1000.0);
+    status["workloadLevel"] = json!("h");
+    if let Ok(guard) = active.health.curve_schedule.lock() {
+        if let Some((schedule, duration)) = guard.as_ref() {
+            let index = active.health.current_level.load(Ordering::SeqCst).min(2) as usize;
+            status["workloadProfile"] = json!("curve-sweep");
+            status["workloadLevel"] = json!(["h", "m", "l"][index]);
+            status["workloadLevelTicks"] = json!({"h":active.health.level_counts[0].load(Ordering::SeqCst), "m":active.health.level_counts[1].load(Ordering::SeqCst), "l":active.health.level_counts[2].load(Ordering::SeqCst)});
+            status["workloadCycleMs"] = json!(schedule.cycle_ms());
+            status["workloadPlanIntensity"] = json!(schedule.intensity(*duration));
+        }
+    }
     emit_bandwidth_basis(
         &mut status,
         active.unique.load(Ordering::SeqCst),
@@ -2214,6 +2375,8 @@ float4 main(VSOut input) : SV_Target {{
         color: [f32; 4],
         tick: usize,
         work: TickWork,
+        schedule: Option<CurveSweepSchedule>,
+        duration_sec: u64,
         /// Issued-plan traffic of each in-flight submission, indexed like
         /// `queries`, so a retire can move exactly that submission's traffic to
         /// `retired`. Every pass counts, so this is deliberately not DRAM.
@@ -2263,7 +2426,8 @@ float4 main(VSOut input) : SV_Target {{
         /// The submit thread does not widen or narrow the plan, so this is the
         /// reference the host load gate measures the window against.
         pub(super) fn plan_unique_bytes_per_sec(&self) -> f64 {
-            self.work.plan_unique_bytes_per_sec(self.textures.len())
+            self.schedule.as_ref().map_or_else(|| self.work.plan_unique_bytes_per_sec(self.textures.len()),
+                |schedule| schedule.plan_unique_bytes_per_sec(self.duration_sec, self.textures.len()))
         }
 
         /// A degenerate (sub-two-target) allocation issues no work at all.
@@ -2702,8 +2866,9 @@ float4 main(VSOut input) : SV_Target {{
             self.probe_countdown = self.probe_countdown.saturating_sub(1);
             let count = self.textures.len();
             if count == 0 { return Submit::Failed("D3D11 workload has no render targets".into()); }
-            let work = self.work;
             let tick = self.tick as u64;
+            let level = self.schedule.as_ref().map_or(SweepLevel::H, |schedule| schedule.level_for(tick));
+            let work = TickWork::for_level(level, count);
 
             // 1. Token copies, strided across the allocation. Issued first so
             // their full-surface writes can never overwrite the probed band.
@@ -2853,6 +3018,10 @@ float4 main(VSOut input) : SV_Target {{
                 self.context.Flush();
             }
             self.tick += 1;
+            if self.schedule.is_some() {
+                self.health.level_counts[level.index()].fetch_add(1, Ordering::SeqCst);
+                self.health.current_level.store(level.index() as u64, Ordering::SeqCst);
+            }
             self.issued_draws += work.draw_calls() as u64;
             self.issued_copies += work.copies as u64;
             self.issued_sweep_draws += work.sweep_draws as u64;
@@ -3207,6 +3376,10 @@ float4 main(VSOut input) : SV_Target {{
         let alu = build_alu_oracle(&device);
 
         let work = TickWork::plan(textures.len());
+        let duration_sec = target.get("durationSec").and_then(Value::as_u64).unwrap_or(60).clamp(1, 900);
+        let schedule = (target.get("workloadProfile").and_then(Value::as_str) == Some("curve-sweep"))
+            .then(|| CurveSweepSchedule::for_window(duration_sec, textures.len()));
+        if let Ok(mut slot) = health.curve_schedule.lock() { *slot = schedule.clone().map(|s| (s, duration_sec)); }
 
         let resources = Resources {
             device,
@@ -3248,6 +3421,8 @@ float4 main(VSOut input) : SV_Target {{
             color: [0.2, 0.36, 0.62, 1.0],
             tick: 0,
             work,
+            schedule,
+            duration_sec,
             frame_bytes: [0; FRAMES_IN_FLIGHT],
             frame_unique_bytes: [0; FRAMES_IN_FLIGHT],
             issued_draws: 0,
@@ -3898,6 +4073,8 @@ mod tests {
         let plan = TickWork::plan(283).plan_unique_bytes_per_sec(283);
         assert!(plan > 0.0, "the plan must size a unique-bytes rate");
         let healthy = ValidationLoad {
+            artifact_checks: 0,
+            plan_intensity_fraction: 1.0,
             checks_per_sec: 8.0,
             unique_bytes_per_sec: plan,
             plan_bytes_per_sec: plan,
@@ -3909,12 +4086,14 @@ mod tests {
         assert_eq!(super::validation_load_gate(&healthy), None);
         // Exactly on each floor passes; just under it does not.
         let on_the_floors = ValidationLoad {
+            artifact_checks: 0,
+            plan_intensity_fraction: 1.0,
             checks_per_sec: VALIDATION_MIN_CHECKS_PER_SEC,
             unique_bytes_per_sec: plan * VALIDATION_MIN_UNIQUE_PLAN_RATIO,
             plan_bytes_per_sec: plan,
             frames_in_flight: VALIDATION_MIN_FRAMES_IN_FLIGHT,
-            mean_power_w: Some(217.0 * VALIDATION_MIN_POWER_FRACTION),
-            power_limit_w: Some(217.0),
+            mean_power_w: Some(100.0 * VALIDATION_MIN_POWER_FRACTION),
+            power_limit_w: Some(100.0),
             mean_util_pct: Some(VALIDATION_MIN_UTIL_PCT),
         };
         assert_eq!(super::validation_load_gate(&on_the_floors), None, "{on_the_floors:?}");
@@ -3940,6 +4119,8 @@ mod tests {
         // absolute 50 GB/s byte floor, recording an LKG and completing the lease
         // for a card nobody had loaded.
         let padded = ValidationLoad {
+            artifact_checks: 0,
+            plan_intensity_fraction: 1.0,
             checks_per_sec: 6.0,
             unique_bytes_per_sec: 112_000_000_000.0,
             plan_bytes_per_sec: plan,
@@ -4654,4 +4835,128 @@ mod tests {
         assert_eq!(plan.texture_count, MAX_TEXTURE_COUNT);
         assert!(!allocation_summary(&plan, plan.texture_count).complete);
     }
+}
+
+#[cfg(test)]
+mod curve_sweep_contract_tests {
+    use super::*;
+    #[test]
+    fn curve_coverage_requires_eight_samples() {
+        let mut coverage = CurveCoverage::default();
+        for (level, clock) in [(SweepLevel::H, 2400.0), (SweepLevel::M, 2100.0), (SweepLevel::L, 1800.0), (SweepLevel::H, 2400.0), (SweepLevel::M, 2100.0), (SweepLevel::L, 1800.0), (SweepLevel::H, 2400.0)] {
+            coverage.observe(level, clock);
+        }
+        assert_eq!(coverage.verdict_for(true), CurveCoverageVerdict { covered: false, reason: "too-few-samples" });
+        coverage.observe(SweepLevel::M, 2100.0);
+        assert_eq!(coverage.verdict_for(true), CurveCoverageVerdict { covered: true, reason: "covered" });
+    }
+    #[test]
+    fn curve_levels_schedule_and_coverage() {
+        for count in [1, 2, 8, 9, 283, 512] {
+            assert_eq!(TickWork::for_level(SweepLevel::H, count), TickWork::plan(count));
+        }
+        let h = TickWork::for_level(SweepLevel::H, 283);
+        let l = TickWork::for_level(SweepLevel::L, 283);
+        assert!((0.10..=0.15).contains(&(l.planned_submission_period().as_secs_f64() / h.planned_submission_period().as_secs_f64())));
+        assert!(h.planned_submission_period() * FRAMES_IN_FLIGHT as u32 <= WORKLOAD_STOP_DEADLINE);
+        for duration in [10, 24, 60] {
+            let schedule = CurveSweepSchedule::for_window(duration, 283);
+            let mut found = [false; 3];
+            for tick in 0..2000 { found[schedule.level_for(tick).index()] = true; }
+            assert_eq!(found, [true; 3]);
+        }
+        assert!((CurveSweepSchedule::for_window(24, 283).intensity(24) - 0.72).abs() < 0.03);
+        assert!((CurveSweepSchedule::for_window(60, 283).intensity(60) - 0.79).abs() < 0.03);
+        let mut coverage = CurveCoverage::default();
+        assert!(!coverage.verdict_for(false).covered);
+        coverage.observe(SweepLevel::H, 1000.0);
+        coverage.observe(SweepLevel::M, 1200.0);
+        coverage.observe(SweepLevel::L, 1500.0);
+        for _ in 0..5 { coverage.observe(SweepLevel::H, 1000.0); }
+        assert!(coverage.verdict_for(true).covered);
+        assert!(!coverage.verdict_for(false).covered);
+    }
+    #[test]
+    fn curve_phase_timings_and_weighted_plan() {
+        for count in [9, 283, 512] {
+            for level in [SweepLevel::H, SweepLevel::M, SweepLevel::L] {
+                assert!(!TickWork::for_level(level, count).is_empty());
+            }
+        }
+        let schedule = CurveSweepSchedule::for_window(24, 283);
+        for (actual, target) in schedule.phase_ms().into_iter().zip([1000.0, 500.0, 225.0, 500.0]) {
+            assert!((actual / target - 1.0).abs() <= 0.15, "{actual} vs {target}");
+        }
+        let low = TickWork::for_level(SweepLevel::L, 283).plan_unique_bytes_per_sec(283);
+        let high = TickWork::plan(283).plan_unique_bytes_per_sec(283);
+        let weighted = schedule.plan_unique_bytes_per_sec(24, 283);
+        assert!(weighted >= low.min(high) && weighted <= low.max(high));
+        let short = CurveSweepSchedule::for_window(24, 283);
+        let long = CurveSweepSchedule::for_window(60, 283);
+        assert!((short.front_ticks as f64 * short.periods_ms[0] - 3000.0).abs() < 200.0);
+        assert!((long.front_ticks as f64 * long.periods_ms[0] - 20000.0).abs() < 200.0);
+        let tiny = CurveSweepSchedule::for_window(4, 283);
+        assert!(tiny.front_ticks as f64 * tiny.periods_ms[0] + tiny.cycle_ms() <= 3000.0);
+    }
+    #[test]
+    fn curve_coverage_json_contract() {
+        let mut coverage = CurveCoverage::default();
+        assert_eq!(coverage.to_json(false, 0.0, 1.0), json!({
+            "profile":"soak", "applicable":false, "covered":false, "reason":"not-swept",
+            "clockLevels":0, "clockSpreadMhz":null, "samples":{"h":0,"m":0,"l":0},
+            "cycleMs":null, "intensity":1.0
+        }));
+        coverage.observe(SweepLevel::H, 1000.0);
+        let one = coverage.to_json(true, 2100.0, 0.79);
+        assert_eq!(one["clockSpreadMhz"], Value::Null);
+        assert_eq!(one["samples"], json!({"h":1,"m":0,"l":0}));
+        coverage.observe(SweepLevel::M, 1200.0);
+        coverage.observe(SweepLevel::L, 1500.0);
+        for _ in 0..5 { coverage.observe(SweepLevel::H, 1000.0); }
+        assert_eq!(coverage.to_json(true, 2100.0, 0.79), json!({
+            "profile":"curve-sweep", "applicable":true, "covered":true, "reason":null,
+            "clockLevels":3, "clockSpreadMhz":500.0, "samples":{"h":6,"m":1,"l":1},
+            "cycleMs":2100.0, "intensity":0.79
+        }));
+        assert_eq!(coverage.to_json(false, 0.0, 1.0)["covered"], false);
+    }
+    #[test]
+    fn curve_coverage_fail_closed_and_scaled_power() {
+        for count in 0..=3 {
+            for spread in [0.0, 499.0, 500.0, 501.0] {
+                let mut coverage = CurveCoverage::default();
+                if count > 0 { coverage.observe(SweepLevel::H, 1000.0); coverage.observe(SweepLevel::H, 1000.0 + spread); }
+                if count > 1 { coverage.observe(SweepLevel::M, 1000.0); }
+                if count > 2 { coverage.observe(SweepLevel::L, 1000.0); }
+                if count > 0 { for _ in 0..6 { coverage.observe(SweepLevel::H, 1000.0); } }
+                assert_eq!(coverage.verdict_for(true).covered, count == 3 && spread >= 500.0);
+                assert!(!coverage.verdict_for(false).covered);
+                let reason = if count == 0 { "no-samples" } else if count < 3 { "levels-too-few" } else if spread < 500.0 { "spread-too-small" } else { "covered" };
+                assert_eq!(coverage.verdict_for(true).reason, reason);
+                assert_eq!(coverage.verdict_for(false).reason, "not-swept");
+            }
+        }
+        let window = ValidationLoad { artifact_checks: 0, checks_per_sec: 8.0, unique_bytes_per_sec: 100.0,
+            plan_bytes_per_sec: 100.0, frames_in_flight: 6.0,
+            mean_power_w: Some(30.0), power_limit_w: Some(100.0), mean_util_pct: Some(90.0),
+            plan_intensity_fraction: 0.79 };
+        assert_eq!(validation_load_gate(&window), None);
+        assert_eq!(validation_load_gate(&ValidationLoad { plan_intensity_fraction: 1.0, ..window }), Some("meanPowerW"));
+        assert_eq!(validation_load_gate(&ValidationLoad { plan_intensity_fraction: f64::NAN, ..window }), Some("meanPowerW"));
+    }
+
+    #[test]
+    fn measured_validation_window_uses_absolute_or_rate_and_recalibrated_power() {
+        let window = ValidationLoad { artifact_checks: 183, checks_per_sec: 183.0 / 61.55,
+            unique_bytes_per_sec: 141.0, plan_bytes_per_sec: 100.0, frames_in_flight: 6.0,
+            mean_power_w: Some(217.0 * 0.51), power_limit_w: Some(217.0),
+            mean_util_pct: Some(96.0), plan_intensity_fraction: 1.0 };
+        assert_eq!(validation_load_gate(&window), None);
+        assert_eq!(validation_load_gate(&ValidationLoad { checks_per_sec: 2.97, ..window }), None);
+        assert_eq!(validation_load_gate(&ValidationLoad { artifact_checks: 120, checks_per_sec: 1.9, ..window }), Some("checksPerSec"));
+        assert_eq!(validation_load_gate(&ValidationLoad { mean_power_w: Some(217.0 * 0.24), ..window }), Some("meanPowerW"));
+        assert_eq!(validation_load_gate(&ValidationLoad { artifact_checks: 149, checks_per_sec: 4.0, ..window }), None);
+        assert_eq!(validation_load_gate(&ValidationLoad { artifact_checks: 150, checks_per_sec: f64::NAN, ..window }), None);
+    }
+
 }

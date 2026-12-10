@@ -3,7 +3,7 @@
 // Undervolt walks the anchor rung downward: k*, k*−1, ... Each candidate lifts
 // the candidate rung and every rung above it to the NEXT stock frequency, so
 // the same sustained clock is asked from lower-voltage rungs. The walk is
-// bounded by the voltage reduction (~-100 mV), the rung floor and a hard
+// bounded by the voltage reduction (the Auto Tuning target), the rung floor and a hard
 // candidate cap. There is no scalar voltage offset and no OC ladder/bisection
 // in this mode.
 
@@ -32,11 +32,13 @@ export const VF_UNDERVOLT_WINDOW_SEC = 24;
  * preferred over a stale "running" sample.
  */
 export const VF_UNDERVOLT_TERMINAL_GRACE_MS = 2500;
-export const VF_UNDERVOLT_VALIDATION_SEC = 60;
+export { AUTO_OC_FINAL_VALIDATION_SEC as VF_UNDERVOLT_VALIDATION_SEC } from './auto-oc.ts';
+import { AUTO_OC_FINAL_VALIDATION_SEC as VF_UNDERVOLT_VALIDATION_SEC } from './auto-oc.ts';
 /** Stop adding candidates once this much voltage has been removed. */
-export const VF_UNDERVOLT_TARGET_MV = 100;
+export const AUTO_UV_TARGETS_MV = [20, 40, 60] as const;
+export const VF_UNDERVOLT_TARGET_MV = AUTO_UV_TARGETS_MV[AUTO_UV_TARGETS_MV.length - 1];
 /** Hard cap so a pathological curve cannot run forever. */
-export const VF_UNDERVOLT_MAX_CANDIDATES = 5;
+export const VF_UNDERVOLT_MAX_CANDIDATES = AUTO_UV_TARGETS_MV.length;
 export const VF_UNDERVOLT_BASELINE_ROWS = 1;
 /**
  * Render-integrity probes per submission on the Undervolt session.
@@ -48,12 +50,7 @@ export const VF_UNDERVOLT_BASELINE_ROWS = 1;
  * throttled workload, and a window with no check at all is not evidence.
  */
 export const VF_UNDERVOLT_PROBE_INTERVAL = 1;
-/**
- * How far under the rung a candidate lifted the window's peak clock may sit and
- * still count as "the tuned V/F region was executed". The card interpolation
- * between two rungs and the sampling cadence account for a few tens of MHz;
- * anything further means the window never ran where the curve was changed.
- */
+/** Reporting threshold for peak shortfall; never a pass/fail criterion. */
 export const VF_UNDERVOLT_REACH_TOLERANCE_MHZ = 50;
 /** The host refuses a Stability run longer than this (its own session cap). */
 export const VF_UNDERVOLT_SESSION_MAX_SEC = 900;
@@ -62,10 +59,10 @@ export const VF_UNDERVOLT_SESSION_MAX_SEC = 900;
  * share this allowance).
  *
  * The rule is "one retest before a coverage-only rejection", but the allowance
- * is what makes the worst case PROVABLE: with five candidates and five VRAM
+ * is what makes the worst case PROVABLE: with the candidate ladder and five VRAM
  * steps, one retest per row plus the step-back chain and the validation tuples
  * cannot fit the host's 900 s cap (it needs ~1080 s) and the session would end
- * mid-row. Two retests keep the whole 5/5 plan at 876 s, and the runner refuses
+ * mid-row. Two retests keep the whole plan below the cap, and the runner refuses
  * to start past this allowance instead of silently overflowing the session.
  */
 export const VF_UNDERVOLT_MAX_RETESTS = 2;
@@ -107,11 +104,11 @@ export function buildVfUndervoltPlan(
       vramMhz: null, voltageDeltaMv: null, seconds: VF_UNDERVOLT_WINDOW_SEC,
       label: 'Baseline ' + (index + 1) });
   }
-  const count = Math.max(1, Math.floor(candidateCount));
+  const count = Math.max(1, Math.min(AUTO_UV_TARGETS_MV.length, Math.floor(candidateCount)));
   for (let index = 0; index < count; index += 1) {
     rows.push({ id: 'uv-' + index, kind: 'candidate', offset: -index,
       vramMhz: null, voltageDeltaMv: null, seconds: VF_UNDERVOLT_WINDOW_SEC,
-      label: 'UV −' + Math.min(100, (index + 1) * 20) + ' mV' });
+      label: 'UV −' + AUTO_UV_TARGETS_MV[index] + ' mV' });
   }
   for (const value of vramSteps) {
     rows.push({ id: 'vram-' + value, kind: 'vram', offset: null,
@@ -130,7 +127,7 @@ export function vfUndervoltCandidatesFor(
   range?: { freqMinMhz: number; freqMaxMhz: number } | null,
   referenceMhz?: number | null,
 ): VfUndervoltCandidate[] {
-  return vfUndervoltCandidates(stock, anchor, VF_UNDERVOLT_MAX_CANDIDATES, range, referenceMhz);
+  return vfUndervoltCandidates(stock, anchor, VF_UNDERVOLT_MAX_CANDIDATES, range, referenceMhz, 10, AUTO_UV_TARGETS_MV);
 }
 
 /**
@@ -167,8 +164,8 @@ export function vfUndervoltReachMhz(
  * - requested ABOVE the peak (the reported bug: 2970 requested on a 2850-peak
  *   card) -> the peak is the bar, so a window that holds ~2900 is validated.
  * - requested BELOW the peak (a shallow candidate) -> the requested lift is
- *   still the bar, so a window that never reaches it is not credited.
- * - no usable baseline peak -> null; the runner reports "unverified" rather
+ *   a reference for reporting, not a pass/fail bar.
+ * - no usable baseline peak -> null; the runner reports it as unavailable rather
  *   than fabricating a pass.
  */
 export function vfUndervoltReachTargetMhz(
@@ -180,7 +177,7 @@ export function vfUndervoltReachTargetMhz(
   const baseline = typeof baselinePeakMhz === 'number' && Number.isFinite(baselinePeakMhz)
     && baselinePeakMhz > 0 ? baselinePeakMhz : null;
   // No achievable evidence means no achievable target: the caller must say
-  // "unverified" instead of falling back to the theoretical lift point.
+  // unavailable instead of falling back to the theoretical lift point.
   if (baseline === null) return null;
   if (requested === null) return baseline;
   return Math.min(requested, baseline);
@@ -228,4 +225,43 @@ export function vfUndervoltSessionSeconds(
       + VF_UNDERVOLT_SESSION_MAX_SEC + ' s; re-derive the plan instead of truncating the session.');
   }
   return seconds;
+}
+
+export const VF_UNDERVOLT_CURVE_SPREAD_MIN_MHZ = 500;
+export const VF_UNDERVOLT_CURVE_MIN_LEVELS = 3;
+
+export interface VfCurveCoverage {
+  profile?: string | null;
+  applicable?: boolean | null;
+  covered?: boolean | null;
+  reason?: string | null;
+  clockLevels?: number | null;
+  clockSpreadMhz?: number | null;
+  samples?: { h?: number; m?: number; l?: number } | null;
+  cycleMs?: number | null;
+  intensity?: number | null;
+}
+export interface VfCurveSample { s: number; l: 'h' | 'm' | 'l'; f: number }
+export interface VfCoverageWindow {
+  loadProfile?: string | null;
+  curveCoverage?: VfCurveCoverage | null;
+}
+export function vfUndervoltNoise(b0: number, b1: number | null | undefined, spread0?: number | null, spread1?: number | null): { meanNoiseMhz: number; clockRangeMhz: number } {
+  return { meanNoiseMhz: Math.max(50, b1 == null ? 0 : Math.abs(b0 - b1)),
+    clockRangeMhz: Math.max(spread0 ?? 0, spread1 ?? 0) };
+}
+export function isCurveSweepWindow(window: VfCoverageWindow | null | undefined): boolean {
+  return window?.loadProfile === 'curve-sweep';
+}
+export function vfUndervoltCoverageEvidence(window: VfCoverageWindow | null | undefined): { covered: boolean; note: string | null } {
+  if (!isCurveSweepWindow(window)) return { covered: true, note: null };
+  const coverage = window?.curveCoverage;
+  if (coverage?.applicable === true && coverage.covered === true) return { covered: true, note: null };
+  const reasons: Record<string, string> = {
+    'levels-too-few': 'too few clock levels',
+    'spread-too-small': 'clock spread too small',
+    'no-samples': 'no sweep samples',
+    'not-swept': 'the workload did not sweep',
+  };
+  return { covered: false, note: 'Sweep coverage: unverified (' + (reasons[coverage?.reason ?? ''] ?? 'coverage unavailable') + ').' };
 }

@@ -238,10 +238,10 @@ pub fn create(app: &AppHandle, store: &arc_power_tauri::backend::native_store::N
             TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => {
                 toggle_main(tray.app_handle());
             }
-            TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Up, rect, .. } => {
+            TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Up, rect, position, .. } => {
                 // The custom menu owns right-click once its hidden WebView is
                 // ready; otherwise the native menu appears immediately.
-                if !crate::tray_menu::toggle(tray.app_handle(), rect) {
+                if !crate::tray_menu::toggle(tray.app_handle(), rect, position) {
                     show_native_menu(tray.app_handle());
                     // show_native_menu blocks on Windows until the HMENU is
                     // dismissed, so the hidden WebView starts afterwards and

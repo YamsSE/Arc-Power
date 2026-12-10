@@ -185,6 +185,10 @@ export function stageNativeDistribution({ nativeExecutable, compatibilityDirecto
   // current. Only the CLI entry checks the staged bundle; this check covers
   // every caller.
   assertNativeHostFresh(nativeExecutable, runtimeRoot);
+  // The committed helper is a binary checked in beside its sources. A pin can
+  // be "updated to the old bytes", so pin agreement alone still ships a helper
+  // that predates the cursor/ASR fixes; this gate makes the stale binary loud.
+  assertHelperFresh(runtimeRoot);
   let compatibilityManifest = null;
   const rootIcons = ['app-icon.ico', 'ArcPowerTaskbar-blue-gradient.ico'];
   for (const icon of rootIcons) {
@@ -552,6 +556,52 @@ export function assertNativeHostFresh(nativeExecutable, projectRootOverride) {
     ...listed,
     'The executable embeds its frontend and sources at compile time; rebuilding only the staged bundle does not update it.',
     'Rebuild the host, then package again: node scripts/build-tauri-frontend.mjs, then cargo build --locked (add --release for the release host) in src-tauri, or ./scripts/run-tauri.ps1 -BuildOnly -Release on this host.',
+  ].join('\n'));
+}
+
+/// Every local input build-screen-sharpen.ps1 compiles into the committed
+/// helper exe. The exe is checked in, so a source fix does not touch the bytes
+/// that ship until someone rebuilds it - and updating the pins to those old
+/// bytes makes every pin gate agree while the fix is still absent.
+const HELPER_FRESHNESS_INPUTS = [
+  ['src/main/sharpening-runtime/ArcPower.ScreenSharpen.cpp', 'helper source'],
+  ['src/main/sharpening-runtime/ArcPower.ThumbnailAsr.h', 'ASR header'],
+  ['src/main/sharpening-runtime/ArcPower.WindowCapture.h', 'window capture header'],
+  ['src/main/sharpening-runtime/ArcPower.CursorTransform.h', 'cursor transform header'],
+  ['src/main/sharpening-runtime/fsr1/ArcPower.Fsr1.hlsl', 'FSR shader'],
+  ['src/main/sharpening-runtime/fsr1/ffx_a.h', 'FSR header'],
+  ['src/main/sharpening-runtime/fsr1/ffx_fsr1.h', 'FSR header'],
+];
+
+/// Refuse to stage a committed helper older than any source it is built from.
+/// Returns the helper mtime, or null when the committed helper is absent (a
+/// compatibility-only tree: the payload gates still refuse a missing helper,
+/// and the freshness question only exists once the exe does). Inputs that do
+/// not exist are skipped for the same reason: a missing input cannot be newer
+/// than the helper, and the compiler is the authority on its own inputs.
+export function assertHelperFresh(projectRootOverride) {
+  const root = projectRootOverride ? path.resolve(projectRootOverride) : projectRoot;
+  const helper = path.join(root, 'src/main/sharpening-runtime/ArcPower.ScreenSharpen.exe');
+  if (!existsSync(helper)) return null;
+  const helperMtime = statSync(helper).mtimeMs;
+  const stale = [];
+  for (const [relative, label] of HELPER_FRESHNESS_INPUTS) {
+    const file = path.join(root, relative);
+    if (!existsSync(file)) continue;
+    const mtimeMs = statSync(file).mtimeMs;
+    if (mtimeMs > helperMtime) stale.push({ relative, label, mtimeMs });
+  }
+  if (stale.length === 0) return helperMtime;
+  stale.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const [newest, ...others] = stale;
+  throw new Error([
+    `The committed screen sharpening helper predates its native sources: ${helper}`,
+    `  helper mtime: ${new Date(helperMtime).toISOString()}`,
+    `  newest input: ${newest.relative} (${newest.label}) is newer: ${new Date(newest.mtimeMs).toISOString()}`,
+    ...others.slice(0, 4).map(({ relative, label, mtimeMs }) =>
+      `  also newer: ${relative} (${label}) at ${new Date(mtimeMs).toISOString()}`),
+    'Updating the pins to the old bytes cannot fix this: the bytes themselves predate the fix.',
+    'Rebuild the helper from this tree, then repin every site: powershell -NoProfile -ExecutionPolicy Bypass -File src/main/sharpening-runtime/build-screen-sharpen.ps1 (writes ArcPower.ScreenSharpen.exe).',
   ].join('\n'));
 }
 

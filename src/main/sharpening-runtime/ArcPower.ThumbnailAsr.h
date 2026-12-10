@@ -6,9 +6,12 @@
 #include <wrl/client.h>
 #include "ArcPower.CursorTransform.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <vector>
 #include <utility>
 
@@ -179,12 +182,24 @@ ThumbnailCursorAnswer thumbnailAskCursor(HWND game, LPARAM detail, DWORD timeout
   return {true, reply != 0};
 }
 
-// GetCursorInfo's only remaining job: the shape the game is drawing. A blank,
-// a suppressed pointer and a null handle are not shapes, and none of them is
-// evidence about intent.
-HCURSOR thumbnailCursorShape(DWORD flags, HCURSOR cursor, HCURSOR blank) {
-  if (flags != CURSOR_SHOWING || !cursor || cursor == blank) return nullptr;
-  return cursor;
+// GetCursorInfo reports three different states, and only one of them is a
+// shape:
+//   hidden        flags==0 and no handle: the game called SetCursor(nullptr);
+//   uninformative CURSOR_SUPPRESSED, a null handle, or this host's own blank:
+//                 no evidence about the shape the game is drawing;
+//   shape         a live, non-blank shape the game installed.
+// Collapsing hidden and uninformative into one nullptr is what made a hidden
+// pointer leave the last sprite (a spinner) on screen forever.
+enum class ThumbnailShapeKind { Hidden, Uninformative, Shape };
+struct ThumbnailCursorSample {
+  ThumbnailShapeKind kind{ThumbnailShapeKind::Uninformative};
+  HCURSOR shape{};
+};
+ThumbnailCursorSample thumbnailCursorSample(DWORD flags, HCURSOR cursor, HCURSOR blank) {
+  if (flags == 0 && !cursor) return {ThumbnailShapeKind::Hidden, nullptr};
+  if (flags == CURSOR_SHOWING && cursor && cursor != blank)
+    return {ThumbnailShapeKind::Shape, cursor};
+  return {ThumbnailShapeKind::Uninformative, nullptr};
 }
 
 // One decision, both halves. Masking the hardware pointer is only legitimate
@@ -266,20 +281,122 @@ bool thumbnailForwardsInput(bool routing, UINT message) {
 }
 
 // The block's cursor belief. A timed-out question is not evidence, so it keeps
-// the last answer. The last shape is remembered across a hidden pointer so the
-// sprite can come back with the game's current shape instead of restarting the
-// block.
+// the last answer. A hidden pointer clears the cached shape so no sprite can
+// outlive it; an uninformative sample keeps the last shape, so the sprite
+// survives games whose SetCursor this host cannot observe.
 class ThumbnailCursorAuthority {
   ThumbnailCursorAnswer answer_{};
   HCURSOR shape_{};
  public:
-  void observe(ThumbnailCursorAnswer answer, HCURSOR shape) {
-    if (answer.answered) answer_ = answer;
-    if (shape) shape_ = shape;
+  void observe(ThumbnailCursorAnswer answer, ThumbnailCursorSample sample) {
+    if (!answer.answered) return; // a timed-out question is not evidence
+    answer_ = answer;
+    if (sample.kind == ThumbnailShapeKind::Hidden) shape_ = nullptr;
+    else if (sample.kind == ThumbnailShapeKind::Shape) shape_ = sample.shape;
   }
   ThumbnailCursorFrame frame(HCURSOR blank) const { return thumbnailCursorFrame(answer_, shape_, blank); }
   HCURSOR shape() const { return shape_; }
   void clear() { answer_ = {}; shape_ = nullptr; }
+};
+
+// The game question runs on its own thread. The host window procedure must
+// never call SendMessageTimeout: WM_SETCURSOR arrives per mouse move on the
+// thread that also pumps the LL mouse hook, so a 50 ms stall there is felt as
+// input lag. This worker asks with the same bound, samples the shape and
+// publishes the whole observation under a monotonic revision; the host applies
+// the newest observation on its next tick.
+class ThumbnailCursorAsker {
+ public:
+  struct Observation {
+    unsigned long long revision{};
+    ThumbnailCursorAnswer answer{};
+    ThumbnailCursorSample sample{};
+  };
+ private:
+  static constexpr DWORD kTimeoutMs = 50;
+  static constexpr unsigned kPollMs = 200; // five questions a second
+  static constexpr unsigned kTickMs = 5;
+  std::thread thread_;
+  std::atomic<bool> stop_{false};
+  std::atomic<bool> requested_{false};
+  std::atomic<HWND> target_{nullptr};
+  std::atomic<LPARAM> detail_{0};
+  HCURSOR blank_{};
+  mutable std::mutex mutex_;
+  Observation published_{};
+  unsigned long long revision_{};
+  std::thread::id workerId_{};
+  void publish(ThumbnailCursorAnswer answer, ThumbnailCursorSample sample) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    published_.revision = ++revision_;
+    published_.answer = answer;
+    published_.sample = sample;
+  }
+  ThumbnailCursorSample sampleShape() const {
+    CURSORINFO info{sizeof(info)};
+    if (!GetCursorInfo(&info)) return {};
+    return thumbnailCursorSample(info.flags, info.hCursor, blank_);
+  }
+  void run() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      workerId_ = std::this_thread::get_id();
+    }
+    auto due = std::chrono::steady_clock::now();
+    while (!stop_.load()) {
+      const auto now = std::chrono::steady_clock::now();
+      const bool wake = requested_.exchange(false);
+      if (now >= due || wake) {
+        due = now + std::chrono::milliseconds(kPollMs);
+        const HWND window = target_.load();
+        const LPARAM detail = detail_.load();
+        if (!window) {
+          // Nothing to ask means nothing to draw: the pointer belongs to the
+          // game or to the desktop.
+          publish({true, false}, {});
+        } else {
+          const ThumbnailCursorAnswer answer = thumbnailAskCursor(window, detail, kTimeoutMs);
+          if (answer.answered) publish(answer, sampleShape());
+          else publish(answer, {}); // timeout: the host ignores it
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(kTickMs));
+    }
+  }
+ public:
+  ThumbnailCursorAsker() = default;
+  ThumbnailCursorAsker(const ThumbnailCursorAsker&) = delete;
+  ThumbnailCursorAsker& operator=(const ThumbnailCursorAsker&) = delete;
+  ~ThumbnailCursorAsker() { stop(); }
+  bool start(HCURSOR blank) {
+    if (thread_.joinable()) return true;
+    blank_ = blank;
+    stop_ = false;
+    requested_ = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      published_ = {};
+      revision_ = 0;
+      workerId_ = {};
+    }
+    thread_ = std::thread([this] { run(); });
+    return thread_.joinable();
+  }
+  void stop() {
+    stop_ = true;
+    if (thread_.joinable()) thread_.join();
+  }
+  bool started() const { return thread_.joinable(); }
+  std::thread::id workerId() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return workerId_;
+  }
+  void setTarget(HWND window, LPARAM detail) { target_ = window; detail_ = detail; }
+  void requestAsk() { requested_ = true; }
+  Observation latestObservation() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return published_;
+  }
 };
 
 class ThumbnailGesture {
@@ -355,14 +472,13 @@ class ThumbnailAsrRuntime {
   bool warpedPointer_{};
   // The game's own answer, asked on every forwarded cursor message and polled
   // while the block runs. Intent comes from here, never from GetCursorInfo: our
-  // blank keeps the global pointer showing in every state.
+  // blank keeps the global pointer showing in every state. The question itself
+  // runs on ThumbnailCursorAsker; the host thread only applies its newest
+  // observation.
   ThumbnailCursorAuthority cursor_{};
-  Clock::time_point nextCursorAsk_{};
-  // A busy game must never stall the host loop, and the question only needs to
-  // be re-asked often enough to catch a menu closing or gameplay starting while
-  // the mouse is still.
-  static constexpr DWORD kCursorAskTimeoutMs = 50;
-  static constexpr unsigned kCursorPollMs = 200;
+  ThumbnailCursorAsker cursorAsker_;
+  unsigned long long appliedObservationRevision_{};
+  HWND cursorAskTarget_{};
   HCURSOR arrow_{LoadCursorW(nullptr, MAKEINTRESOURCEW(32512))};
   HCURSOR blank_{thumbnailBlankCursor()};
   RECT outputBounds_{};
@@ -371,8 +487,9 @@ class ThumbnailAsrRuntime {
   static constexpr wchar_t className_[] = L"ArcPowerThumbnailAsrHostV1";
   // Never answer WM_SETCURSOR without installing a cursor: a consumed message
   // that sets nothing leaves the game's last shape (a wait cursor) stuck on
-  // screen while DefWindowProc never runs. The game is asked synchronously so
-  // its reply, not the desktop, decides what this host installs.
+  // screen while DefWindowProc never runs. This procedure never waits on the
+  // game: it requests a fresh observation from the worker and answers from the
+  // last frame that was actually applied, which the next tick refreshes.
   LRESULT setCursor(HWND h, UINT msg, LPARAM detail) {
     if (LOWORD(detail) != HTCLIENT) {
       // Off the hit region the host no longer owns the pointer: give the arrow
@@ -380,9 +497,17 @@ class ThumbnailAsrRuntime {
       releaseBlank();
       return DefWindowProcW(h, msg, reinterpret_cast<WPARAM>(h), detail);
     }
-    askGameCursor(true, detail);
-    applyHostCursor(cursor_.frame(blank_));
+    requestCursorAsk(detail);
+    applyHostCursor(appliedFrame_);
     return TRUE;
+  }
+  // Queue the question; the worker owns the bounded SendMessageTimeout. The
+  // target is the child under the physical hotspot, which is the child whose
+  // answer the system would act on without this host.
+  void requestCursorAsk(LPARAM detail) {
+    if (!cursorAsker_.started()) return;
+    cursorAsker_.setTarget(cursorTarget(true), detail);
+    cursorAsker_.requestAsk();
   }
   // The window whose handler decides the cursor for this position. While the
   // block owns the pointer the system would ask the child under the hotspot; a
@@ -395,22 +520,6 @@ class ThumbnailAsrRuntime {
     if (source_ && GetForegroundWindow() == source_ && windowBelongsToGame(source_, source_, pid_)) return source_;
     return nullptr;
   }
-  // The game's shape as the desktop holds it, sampled right after a reply and
-  // before this host re-installs its blank, so it is the shape the game set.
-  HCURSOR sampleGameShape() const {
-    CURSORINFO info{sizeof(info)};
-    if (!GetCursorInfo(&info)) return nullptr;
-    return thumbnailCursorShape(info.flags, info.hCursor, blank_);
-  }
-  // The game decides, not the desktop. Nothing to ask means nothing to draw:
-  // the pointer belongs to the game or to the desktop.
-  void askGameCursor(bool mapped, LPARAM detail) {
-    const HWND target = cursorTarget(mapped);
-    if (!target) { cursor_.observe({true, false}, nullptr); return; }
-    const ThumbnailCursorAnswer answer = thumbnailAskCursor(target, detail, kCursorAskTimeoutMs);
-    if (!answer.answered) return; // a timed-out question is not evidence
-    cursor_.observe(answer, sampleGameShape());
-  }
   // The single place that installs the mask. A frame's blank always implies its
   // sprite, so no path can hide the pointer while drawing nothing.
   void applyHostCursor(const ThumbnailCursorFrame& frame) {
@@ -418,11 +527,13 @@ class ThumbnailAsrRuntime {
     if (thumbnailHostCursor(frame) == ThumbnailHostCursor::Blank && blank_) { SetCursor(blank_); return; }
     releaseBlank();
   }
-  // Only replace a cursor this host installed; never clobber a shape the game
-  // set afterwards.
+  // Only replace a cursor this host installed, or restore a missing one; never
+  // clobber a shape the game set afterwards. Answering TRUE with nothing set is
+  // exactly the stale-shape case this avoids.
   void releaseBlank() {
-    if (!blank_ || GetCursor() != blank_) return;
-    SetCursor(arrow_);
+    const HCURSOR current = GetCursor();
+    if (current && current != blank_) return;
+    SetCursor(arrow_ ? arrow_ : LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
   }
   static LRESULT CALLBACK windowProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_NCCREATE) SetWindowLongPtrW(h, GWLP_USERDATA,
@@ -503,18 +614,22 @@ class ThumbnailAsrRuntime {
     return edge && edge->xbutton ? TRUE : 0;
   }
   bool syncPointerMode() {
-    // The game's answer is asked on a modest interval as well as on every real
-    // cursor message, so loading into gameplay, closing a menu or entering
-    // mouse-look is noticed even when the mouse is still. Ten milliseconds is
-    // the host tick; five questions a second is enough and cheaper.
-    const auto now = Clock::now();
-    if (now >= nextCursorAsk_) {
-      nextCursorAsk_ = now + std::chrono::milliseconds(kCursorPollMs);
-      // The pointer is warped into the game's client while the block routes, so
-      // the question goes to the child under that physical hotspot even when the
-      // game draws no pointer: that is the child whose answer the system would
-      // act on without this host.
-      askGameCursor(true, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+    // The question itself is asked on ThumbnailCursorAsker on a modest interval
+    // (so a menu closing with a still mouse is still noticed) and whenever the
+    // window procedure requests one. Here we only publish the current target and
+    // apply the newest observation, so this thread never waits on the game.
+    if (cursorAsker_.started()) {
+      const HWND target = cursorTarget(true);
+      if (target != cursorAskTarget_ || !appliedObservationRevision_) {
+        cursorAskTarget_ = target;
+        cursorAsker_.setTarget(target, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+        cursorAsker_.requestAsk();
+      }
+      const ThumbnailCursorAsker::Observation observation = cursorAsker_.latestObservation();
+      if (observation.revision && observation.revision != appliedObservationRevision_) {
+        appliedObservationRevision_ = observation.revision;
+        cursor_.observe(observation.answer, observation.sample);
+      }
     }
     frame_ = cursor_.frame(blank_);
     // Routing is the block's decision and the cursor frame is the game's. Being
@@ -562,6 +677,11 @@ class ThumbnailAsrRuntime {
     if (now >= nextWarning_) { warning(message); nextWarning_ = now + std::chrono::seconds(5); }
   }
   bool destroyHost() {
+    // Stop asking before the target state is torn down; the worker may be in a
+    // bounded SendMessageTimeout, so this waits at most that timeout.
+    cursorAsker_.stop();
+    appliedObservationRevision_ = 0;
+    cursorAskTarget_ = nullptr;
     // Restore the arrow before the host stops being the window under the
     // pointer; otherwise our blank would outlive the block.
     releaseBlank();
@@ -682,8 +802,12 @@ class ThumbnailAsrRuntime {
     // and the sprite all come from the same fill of the same rectangles.
     pointer_ = ThumbnailPointerMap::fill(fill_, mi.rcMonitor, client);
     appliedFill_ = fill_;
-    // Ask the game on the first tick of a fresh block instead of waiting a poll.
-    nextCursorAsk_ = Clock::now();
+    // The game question runs on a worker from the first frame; the host thread
+    // never blocks on it. Ask immediately instead of waiting for the first poll.
+    cursorAsker_.start(blank_);
+    cursorAskTarget_ = cursorTarget(true);
+    cursorAsker_.setTarget(cursorAskTarget_, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+    cursorAsker_.requestAsk();
     outputBounds_ = mi.rcMonitor;
     RECT destination = pointer_.image;
     OffsetRect(&destination, -mi.rcMonitor.left, -mi.rcMonitor.top);

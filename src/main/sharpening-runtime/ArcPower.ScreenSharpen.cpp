@@ -1595,6 +1595,7 @@ constexpr wchar_t kCursorProbeGameClass[] = L"ArcPowerCursorProbeGameV1";
 struct CursorProbeGame {
   std::atomic<HWND> hwnd{nullptr};
   std::atomic<bool> wantsPointer{true};
+  std::atomic<bool> hide{false};
   std::atomic<bool> stalled{false};
   std::atomic<HCURSOR> shape{nullptr};
   std::atomic<unsigned> asked{0};
@@ -1609,6 +1610,7 @@ struct CursorProbeGame {
       ++self->asked;
       if (self->stalled.load()) Sleep(300); // busy past the host's timeout
       if (!self->wantsPointer.load()) return FALSE; // the default or none
+      if (self->hide.load()) { SetCursor(nullptr); return TRUE; } // hidden, not a shape
       if (const HCURSOR drawn = self->shape.load()) SetCursor(drawn);
       return TRUE; // the game set its own cursor
     }
@@ -1651,14 +1653,20 @@ bool thumbnailCursorProbe() {
   const bool blankShape = icon.xHotspot == 0 && icon.yHotspot == 0 && icon.hbmMask && icon.hbmColor;
   if (icon.hbmColor) DeleteObject(icon.hbmColor);
   if (icon.hbmMask) DeleteObject(icon.hbmMask);
-  // GetCursorInfo may only supply the shape. Our blank, a suppressed pointer and
-  // a null handle are not the game's cursor.
+  // GetCursorInfo reports three states, and only one is a shape. A hidden
+  // pointer is evidence (the game called SetCursor(nullptr)); our blank, a
+  // suppressed pointer and a null handle are not.
   const HCURSOR shapes[] = {arrow, nullptr, blank};
-  const bool shapeOnly = !thumbnailCursorShape(CURSOR_SHOWING, blank, blank)
-      && !thumbnailCursorShape(CURSOR_SHOWING, nullptr, blank)
-      && !thumbnailCursorShape(CURSOR_SUPPRESSED, arrow, blank)
-      && !thumbnailCursorShape(0, arrow, blank)
-      && thumbnailCursorShape(CURSOR_SHOWING, arrow, blank) == arrow;
+  const auto hiddenSample = thumbnailCursorSample(0, nullptr, blank);
+  const auto blankSample = thumbnailCursorSample(CURSOR_SHOWING, blank, blank);
+  const auto nullSample = thumbnailCursorSample(CURSOR_SHOWING, nullptr, blank);
+  const auto suppressedSample = thumbnailCursorSample(CURSOR_SUPPRESSED, arrow, blank);
+  const auto shapeSample = thumbnailCursorSample(CURSOR_SHOWING, arrow, blank);
+  const bool shapeOnly = hiddenSample.kind == ThumbnailShapeKind::Hidden
+      && blankSample.kind == ThumbnailShapeKind::Uninformative
+      && nullSample.kind == ThumbnailShapeKind::Uninformative
+      && suppressedSample.kind == ThumbnailShapeKind::Uninformative
+      && shapeSample.kind == ThumbnailShapeKind::Shape && shapeSample.shape == arrow;
   // Every answer/shape pair: the blank is installed only together with the
   // sprite, and only a TRUE answer with a drawable shape produces one.
   bool framesAgree = true;
@@ -1692,10 +1700,11 @@ bool thumbnailCursorProbe() {
 
   // TRUE: the game wants a pointer and drew the arrow.
   game.wantsPointer = true;
+  game.hide = false;
   game.shape = arrow;
   ThumbnailCursorAnswer answer = ask();
   const bool trueAnswered = answer.answered && answer.wantsPointer;
-  authority.observe(answer, arrow);
+  authority.observe(answer, shapeSample);
   const auto wanted = authority.frame(blank);
   const bool trueFrame = wanted.sprite && wanted.blank
       && thumbnailHostCursor(wanted) == ThumbnailHostCursor::Blank
@@ -1707,7 +1716,7 @@ bool thumbnailCursorProbe() {
   game.shape = nullptr;
   answer = ask();
   const bool falseAnswered = answer.answered && !answer.wantsPointer;
-  authority.observe(answer, nullptr);
+  authority.observe(answer, nullSample);
   const auto hidden = authority.frame(blank);
   const bool falseFrame = !hidden.sprite && !hidden.blank
       && thumbnailHostCursor(hidden) == ThumbnailHostCursor::Restore
@@ -1715,36 +1724,98 @@ bool thumbnailCursorProbe() {
 
   // TRUE again: the sprite returns with the shape the game draws now.
   game.wantsPointer = true;
+  game.hide = false;
   game.shape = arrow;
   answer = ask();
-  authority.observe(answer, arrow);
+  authority.observe(answer, shapeSample);
   const auto restored = authority.frame(blank);
   const bool restoredFrame = restored.sprite && restored.blank
       && thumbnailHostCursor(restored) == ThumbnailHostCursor::Blank
       && thumbnailForwardsInput(routes, WM_MOUSEMOVE);
 
   // A shape change while TRUE replaces the sprite without a mode transition,
-  // and a blank sample is not a shape to draw.
+  // and our own 1x1 blank is not a shape: the previous shape survives.
   game.shape = blank;
   answer = ask();
-  authority.observe(answer, nullptr);
+  authority.observe(answer, blankSample);
   const bool blankShapeIgnored = sprite();
   const HCURSOR spinner = static_cast<HCURSOR>(CopyIcon(arrow));
-  authority.observe({true, true}, spinner);
+  authority.observe({true, true}, {ThumbnailShapeKind::Shape, spinner});
   const bool shapeChanged = spinner && sprite() && authority.shape() == spinner;
   if (spinner) DestroyCursor(spinner);
 
+  // TRUE + SetCursor(nullptr): the game hides the pointer. Clearing the cached
+  // shape is what stops the last sprite (a spinner) from outliving gameplay.
+  game.hide = true;
+  game.shape = nullptr;
+  answer = ask();
+  const bool hiddenAnswered = answer.answered && answer.wantsPointer;
+  authority.observe(answer, hiddenSample);
+  const auto noPointer = authority.frame(blank);
+  const bool hiddenFrame = hiddenAnswered && !noPointer.sprite && !noPointer.blank
+      && authority.shape() == nullptr
+      && thumbnailHostCursor(noPointer) == ThumbnailHostCursor::Restore;
+  game.hide = false;
+
   // A timed-out question is not evidence: the last answer and shape stand.
+  game.wantsPointer = true;
+  game.shape = arrow;
+  answer = ask();
+  authority.observe(answer, shapeSample);
   game.stalled = true;
   const auto started = std::chrono::steady_clock::now();
   answer = ask();
   const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now() - started).count();
-  authority.observe(answer, nullptr);
+  authority.observe(answer, {});
   game.stalled = false;
   const bool timeoutBounded = !answer.answered && elapsed < 1000;
   const bool timeoutKept = sprite();
-  const bool asked = game.asked.load() >= 5;
+  const bool asked = game.asked.load() >= 6;
+
+  // The ask itself runs on ThumbnailCursorAsker, never on the host thread. A
+  // game stalled far past the timeout must not stall a caller reading the
+  // published observation, and the newest observation must still arrive later.
+  bool askerNonBlocking = false;
+  {
+    ThumbnailCursorAsker asker;
+    if (asker.start(blank)) {
+      game.hide = false;
+      game.wantsPointer = true;
+      game.shape = arrow;
+      game.stalled = true;
+      asker.setTarget(game.hwnd.load(), detail);
+      const auto before = std::chrono::steady_clock::now();
+      asker.requestAsk();
+      for (int read = 0; read < 32; ++read) (void)asker.latestObservation();
+      const auto readElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - before).count();
+      const bool didNotBlock = readElapsed < 100; // far below the game's 300 ms
+      game.stalled = false;
+      asker.requestAsk();
+      bool observed = false;
+      unsigned long long seen = 0;
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      while (std::chrono::steady_clock::now() < deadline) {
+        const auto observation = asker.latestObservation();
+        if (observation.revision != seen && observation.revision != 0) {
+          seen = observation.revision;
+          if (observation.answer.answered) {
+            observed = observation.answer.wantsPointer;
+            break;
+          }
+        }
+        Sleep(1);
+      }
+      // The worker thread must be a different thread, not the caller running
+      // the ask inline. Checked after the observation arrived, so the worker
+      // has definitely run at least once.
+      const bool offThread = asker.workerId() != std::thread::id{}
+          && asker.workerId() != std::this_thread::get_id();
+      asker.stop();
+      askerNonBlocking = didNotBlock && offThread && observed;
+    }
+  }
 
   // ---------------------------------------- input routing is a separate decision
   // A FALSE answer must not change what the block does with the mouse. The
@@ -1804,7 +1875,8 @@ bool thumbnailCursorProbe() {
       };
       // The base style carries no hit-test bit, so an active host can only have
       // one if a state set it.
-      const bool createdClear = (GetWindowLongPtrW(probeHost, GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0;
+      const bool baseClear = (ThumbnailAsrRuntime::hostBaseExStyle() & WS_EX_TRANSPARENT) == 0;
+      const bool createdClear = baseClear && (GetWindowLongPtrW(probeHost, GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0;
       bool activeClickThrough{};
       const ThumbnailHitTest active = stateHit(ThumbnailInputState::Active, activeClickThrough);
       bool inactiveSetsBit = true;
@@ -1828,11 +1900,15 @@ bool thumbnailCursorProbe() {
 
   const bool valid = blankShape && shapeOnly && framesAgree && forwardGate && trueAnswered && trueFrame
       && falseAnswered && falseFrame && restoredFrame && blankShapeIgnored && shapeChanged
-      && timeoutBounded && timeoutKept && asked && forwardsWhileHidden && statesEnumerated && hostStyle;
+      && hiddenFrame && timeoutBounded && timeoutKept && asked && askerNonBlocking
+      && forwardsWhileHidden && statesEnumerated && hostStyle;
   if (!valid) { error("cursor intent probe failed"); return false; }
   std::cout << "cursor-intent-probe PASS true=answer+shape+sprite+blank answered=" << game.asked.load()
-      << " false=no-sprite+blank-released+still-forwarding shape-change=in-place timeout-kept="
-      << (timeoutBounded && timeoutKept ? 1 : 0)
+      << " false=no-sprite+blank-released+still-forwarding shape-change=in-place"
+      << " hidden=no-sprite+no-blank+cleared-shape"
+      << " uninformative=previous-shape-kept"
+      << " timeout-kept=" << (timeoutBounded && timeoutKept ? 1 : 0)
+      << " asker=off-thread+bounded answer-arrives-after-stall=" << (askerNonBlocking ? 1 : 0)
       << " blank-never-without-sprite=1 forwarded=mapped-client-point"
       << " active=not-click-through click-through=inactive-only states=4" << std::endl;
   return true;

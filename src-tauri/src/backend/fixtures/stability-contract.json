@@ -483,7 +483,8 @@
         "cadenceMs": 250,
         "durationSec": 10,
         "onAbort": "none",
-        "validation": false
+        "validation": false,
+        "loadProfile": "soak"
       }
     },
     {
@@ -502,7 +503,8 @@
         "cadenceMs": 401,
         "durationSec": 45,
         "onAbort": "none",
-        "validation": false
+        "validation": false,
+        "loadProfile": "soak"
       }
     },
     {
@@ -521,7 +523,8 @@
         "cadenceMs": 500,
         "durationSec": 30,
         "onAbort": "restore-lkg",
-        "validation": false
+        "validation": false,
+        "loadProfile": "soak"
       }
     },
     {
@@ -1778,6 +1781,7 @@
         {
           "deviceKey": "gpu-a",
           "runId": "stress-report",
+          "abortDetails": {"kind":"not-stressing","failedFloor":"meanPowerW","meanPowerW":52,"powerLimitW":217,"ignored":true,"required":{"checks":150,"meanPowerFraction":0.35,"ignored":true}},
           "startedAt": "2026-11-08T12:00:00.123Z",
           "endedAt": "2026-11-08T12:00:01.123Z",
           "outcome": "passed",
@@ -1793,6 +1797,7 @@
       ],
       "result": {
         "runId": "stress-report",
+        "abortDetails": {"kind":"not-stressing","failedFloor":"meanPowerW","meanPowerW":52,"powerLimitW":217,"required":{"checks":150,"meanPowerFraction":0.35}},
         "target": {
           "deviceKey": "gpu-a",
           "name": null,
@@ -2296,6 +2301,7 @@
             "checksPerSec": 1.5,
             "windowSec": 2,
             "elapsedSec": 2,
+            "elapsedSecRaw": 2.01,
             "mode": "lagged-dram",
             "lagSubmissions": 2,
             "bandsPerCheck": 4,
@@ -2336,10 +2342,126 @@
           "checksPerSec": 1.5,
           "windowSec": 2,
           "elapsedSec": 2,
+          "elapsedSecRaw": 2.01,
           "mode": "lagged-dram",
           "lagSubmissions": 2,
           "bandsPerCheck": 4,
           "verificationTargets": 4
+        }
+      }
+    },
+    {
+      "op": "normalizeStabilityRequest",
+      "args": [
+        {
+          "deviceKey": "gpu-a",
+          "cadenceMs": 500,
+          "durationSec": 30,
+          "loadProfile": "curve-sweep"
+        }
+      ],
+      "result": {
+        "deviceKey": "gpu-a",
+        "cadenceMs": 500,
+        "durationSec": 30,
+        "onAbort": "none",
+        "validation": false,
+        "loadProfile": "curve-sweep"
+      }
+    },
+    {
+      "op": "normalizeStabilityReport",
+      "args": [
+        {
+          "deviceKey": "gpu-a",
+          "runId": "stress-report",
+          "startedAt": "2026-11-08T12:00:00.123Z",
+          "endedAt": "2026-11-08T12:00:01.123Z",
+          "outcome": "passed",
+          "sampleCount": 10,
+          "freshSampleCount": 10,
+          "workloadEvidence": true,
+          "missingMetrics": [],
+          "tdrCount": 0,
+          "artifactErrorCount": 0,
+          "artifactChecks": 0,
+          "workloadThreadFinished": true,
+          "loadProfile": "curve-sweep",
+          "workloadProfile": "curve-sweep",
+          "workloadLevel": "m",
+          "workloadLevelTicks": {"h": 4, "m": 3, "l": 2},
+          "workloadCycleMs": 1000,
+          "workloadPlanIntensity": 0.7,
+          "curveCoverage": {
+            "profile": "curve-sweep",
+            "applicable": true,
+            "covered": true,
+            "reason": null,
+            "clockLevels": 3,
+            "clockSpreadMhz": 120,
+            "samples": {
+              "h": 2,
+              "m": 3,
+              "l": 4
+            },
+            "cycleMs": 1000,
+            "intensity": 0.7
+          },
+          "metrics": {
+            "gpuVoltageV": 0.95,
+            "throttle": {"power": true}
+          }
+        }
+      ],
+      "result": {
+        "runId": "stress-report",
+        "target": {
+          "deviceKey": "gpu-a",
+          "name": null,
+          "id": null
+        },
+        "settingsSnapshot": {},
+        "sampleCount": 10,
+        "missingMetrics": [],
+        "workloadEvidence": true,
+        "outcome": "passed",
+        "effectiveCadenceMs": 250,
+        "effectiveDurationSec": 10,
+        "startedAt": "2026-11-08T12:00:00.123Z",
+        "endedAt": "2026-11-08T12:00:01.123Z",
+        "reason": null,
+        "freshSampleCount": 10,
+        "thresholdBreaches": 0,
+        "driverErrorCount": 0,
+        "wheaErrorCount": 0,
+        "tdrCount": 0,
+        "artifactErrorCount": 0,
+        "artifactChecks": 0,
+        "workloadThreadFinished": true,
+        "loadProfile": "curve-sweep",
+        "workloadProfile": "curve-sweep",
+        "workloadLevel": "m",
+        "workloadLevelTicks": {"h": 4, "m": 3, "l": 2},
+        "workloadCycleMs": 1000,
+        "workloadPlanIntensity": 0.7,
+        "curveCoverage": {
+          "profile": "curve-sweep",
+          "applicable": true,
+          "covered": true,
+          "reason": null,
+          "clockLevels": 3,
+          "clockSpreadMhz": 120,
+          "samples": {
+            "h": 2,
+            "m": 3,
+            "l": 4
+          },
+          "cycleMs": 1000,
+          "intensity": 0.7
+        },
+        "metrics": {
+          "gpuVoltageV": 0.95,
+          "throttle": {"power": true}
         }
       }
     }

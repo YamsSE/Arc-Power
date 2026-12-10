@@ -610,6 +610,7 @@ function createWindow(backgroundColor = '#0f1116', show = true, theme = bootWind
     // handles for frameless windows).
     frame: false,
     webPreferences: {
+      backgroundThrottling: false,
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,

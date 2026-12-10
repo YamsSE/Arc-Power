@@ -1333,6 +1333,69 @@ mod tests {
         record
     }
 
+    /// R6: a revert that could not be verified keeps its lease - correct
+    /// evidence, but it used to refuse the NEXT supervised apply forever ("an
+    /// Auto-OC journal is already pending"), so a user who re-applied tuning
+    /// after a failed revert was silently left unsupervised.
+    ///
+    /// The supervised apply now SUPERSEDES a pending same-device manual lease in
+    /// one atomic write: the durable evidence is replaced rather than dropped
+    /// (no clear-then-write window), the crash end state is the safe stock lease,
+    /// and another device still refuses.
+    #[test]
+    fn a_supervised_apply_supersedes_a_leftover_manual_lease_for_the_same_device() {
+        let temp = Temp::new();
+        let store = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+        // What a failed LKG revert leaves behind: a tuple-bearing manual lease.
+        store.write_manual_lease(&lkg_lease_record(
+            "stability-run-1", CANONICAL_DEVICE, &lkg_tuple())).unwrap();
+        assert!(store.pending(), "the failed revert's lease is pending");
+        assert!(store.write_manual_lease(
+            &manual_stock_record_for("manual-apply-2", CANONICAL_DEVICE)).is_err(),
+            "the old path refused the next supervised apply");
+
+        // Another card cannot take it over.
+        let error = store.supersede_manual_lease(
+            &manual_stock_record_for("manual-apply-2", OTHER_DEVICE), OTHER_DEVICE,
+            &canonical_same_device).unwrap_err();
+        assert!(error.contains("already pending"), "{error}");
+        assert_eq!(store.read().unwrap().unwrap().run_id, "stability-run-1");
+
+        // The same card's supervised apply claims it.
+        let claim = store.supersede_manual_lease(
+            &manual_stock_record_for("manual-apply-2", CANONICAL_DEVICE), CANONICAL_DEVICE,
+            &canonical_same_device).unwrap();
+        assert_eq!(claim, ("manual-apply-2".to_owned(), CANONICAL_DEVICE.to_owned()));
+        let current = store.read().unwrap().unwrap();
+        assert_eq!(current.run_id, "manual-apply-2");
+        assert_eq!(current.device_key, CANONICAL_DEVICE);
+        assert_eq!(current.phase, "applying");
+        assert_eq!(current.stage.as_deref(), Some("manual"));
+        // The replacement is the zero/None stock lease: a crash mid-write still
+        // restores the safe end state, and the record never disappeared.
+        assert_eq!(current.stock_freq_offset_mhz, Some(0.0));
+        assert!(current.stock_power_limit.is_none());
+        assert!(current.stock_vf_curve.is_none());
+        // The claimed record completes like any other supervised lease.
+        store.complete_manual_lease(&claim.0, &claim.1).unwrap();
+        assert!(store.read().unwrap().is_none());
+    }
+
+    /// R6: the supersede is for a SAME-DEVICE manual record only. A pending
+    /// sweep (or an unreadable document) still refuses the supervised lease, so
+    /// a crash-recovery target is never replaced by a Tuning-page apply.
+    #[test]
+    fn a_supervised_apply_never_supersedes_a_pending_sweep() {
+        let temp = Temp::new();
+        let store = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+        store.write(&record("applying")).unwrap();
+        let error = store.supersede_manual_lease(
+            &manual_stock_record_for("manual-apply-2", CANONICAL_DEVICE), CANONICAL_DEVICE,
+            &canonical_same_device).unwrap_err();
+        assert!(error.contains("already pending"), "{error}");
+        assert_eq!(store.read().unwrap().unwrap().run_id, "auto-oc-1",
+            "the sweep's restore target is untouched");
+    }
     #[test]
     fn a_stock_revert_adopts_the_pending_manual_apply_lease_without_rewriting() {
         let temp = Temp::new();

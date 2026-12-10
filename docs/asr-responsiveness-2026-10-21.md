@@ -597,8 +597,10 @@ The twelve headless probes pass (`--probe-command-parser`,
 `--probe-present-cadence`, `--probe-capture-pacing`, `--probe-newest-frame`,
 `--probe-dda-cadence`, `--probe-dwm-fill`). The diagnostic build is
 `ArcPower.ScreenSharpen.probe.exe` SHA256
-`3FCFDDE42BCF33C59CB5125CFA0B287E7BB5F9EFE77C9F2D7F3E35A8BD559E5F`; the
-committed helper is `1BD73AF7…` and its pin is updated. The native build is
+`3FCFDDE42BCF33C59CB5125CFA0B287E7BB5F9EFE77C9F2D7F3E35A8BD559E5F`. The
+helper for that build was `1BD73AF7…`; the committed helper and its pin were
+later restored to the asr3 binary (`77B99EB0…`), which does not correspond to
+the current helper sources — see the follow-up section below. The native build is
 not byte-reproducible (the compiler stamps the image), so that hash names the
 artifact the probes above ran on.
 
@@ -610,3 +612,89 @@ is warped into the game's client, so it is drawn at the game's own position, not
 at the enlarged sprite's position); a game that answers `FALSE` and then expects
 raw or relative mouse input, which this route still does not synthesize; and
 per-game compatibility in general.
+
+## ASR cursor follow-up: tri-state sample, off-thread ask, closed-loop warp — 10 December 2026
+
+This supersedes the "A game that hides its cursor without ever answering
+`WM_SETCURSOR` `FALSE`" open item above. It does not change the committed
+helper or its pin.
+
+### Four defects, one change set
+
+1. **Permanent spinner / spinner in gameplay (one cause).**
+   `ThumbnailCursorAuthority::observe` only replaced its cached shape with a
+   non-null sample and never cleared it, so `frame()` kept drawing the last
+   shape whenever the game answered `TRUE`. `GetCursorInfo` samples now return
+   a tri-state `{Hidden, Uninformative, Shape}` (`ArcPower.ThumbnailAsr.h:193`).
+   `TRUE` + `Hidden` (`flags == 0`, no handle, what `SetCursor(nullptr)`
+   produces) clears the cached shape (`:291`); `Uninformative` (our 1×1 blank,
+   `CURSOR_SUPPRESSED`, a null handle) keeps the previous shape so the sprite
+   survives games whose `SetCursor` we cannot observe; `FALSE` is unchanged.
+   The invariant `sprite == blank` and the single `applyHostCursor` install site
+   are preserved.
+2. **The cursor ask no longer runs on the host/hook thread.**
+   The 50 ms `SendMessageTimeoutW(...SMTO_BLOCK)` moved to
+   `ThumbnailCursorAsker` (`:308`), a worker that publishes
+   `{answered, wantsPointer, shape}` with a monotonic revision. The window
+   procedure only calls `requestCursorAsk` and answers from the last applied
+   frame (`:493`); `syncPointerMode` applies the newest observation on the next
+   tick (`:616`). The 200 ms periodic question is kept so a menu closing under a
+   still mouse is still noticed. No `SendMessageTimeout` is called from the host
+   window procedure.
+3. **Warp is closed-loop.** `CursorTransform` now integrates from
+   `observed_`, the last event actually processed, and after every
+   `SetCursorPos` reads `GetCursorPos` back and stores the achieved position as
+   the baseline (`ArcPower.CursorTransform.h:20`, `:57`, `:170`). A clamp
+   mismatch is absorbed instead of replayed as motion. The band clamp is
+   deliberately unchanged.
+4. **Residual misalignment was quantisation, not DPI.** `transformAxis` rounds
+   to the nearest client pixel and clamps after rounding
+   (`ArcPower.CursorTransform.h:35`) instead of flooring, which had left the
+   forwarded pixel up to one source pixel behind in stretch. The DPI conversion
+   was not touched.
+
+Click-through is unchanged: `thumbnailInputClickThrough` is still the only
+predicate, `applyInputState` the only writer of `WS_EX_TRANSPARENT`, `Active`
+is applied while the block runs, and routing never reads the cursor frame. The
+probe now also asserts that a host created from `hostBaseExStyle` never carries
+the transparent bit while active.
+
+### Probe cases added to `--probe-cursor-transform`
+
+| case | assertion | result |
+| --- | --- | --- |
+| `TRUE` + `SetCursor(nullptr)` | no sprite, no blank, cached shape cleared | pass |
+| `TRUE` + own shape | sprite + blank (existing) | pass |
+| `TRUE` + our blank sample | previous shape kept, sprite survives | pass |
+| `FALSE` | no sprite (existing), still forwarding | pass |
+| warp landing on target | zero net motion | pass |
+| warp clamped 7 px short | no jump on the landing event | pass |
+| one count back at the clamp | sprite moves on the first event | pass |
+| hotspot edge | tip can rest on `image.right-1` / `image.bottom-1` | pass |
+| quantisation | ≤ 0.5 source px across fit / stretch / cover | pass |
+| stalled fake game | caller reads the published observation without blocking; the worker is a different thread and the next observation still arrives | pass |
+
+Each fix has a mutation that makes the probe exit 1: not clearing on a hidden
+sample; removing the worker thread; measuring the warp delta from the intended
+target; and flooring `transformAxis` again. Final diagnostic build:
+`ArcPower.ScreenSharpen.probe.exe` SHA256
+`714832D783EB8398E52DD001F3233BA2C891BF8922FCF1822833CF0BFA69860F`. The
+committed helper is the restored asr3 binary, pinned as
+`77B99EB0DE5E80CD02C15F10ACDB3294AC966D562737E2351137C5828569D750` at all
+three sites (`HELPER_SHA256` in `src/main/sharpening-screen.js` and
+`src-tauri/src/backend/postprocess_sharpening.rs`, plus
+`test/native-sharpening-staging.test.js`). That binary does not correspond to
+the current helper sources, so the fixes above are source- and probe-verified,
+not proven present in the shipped helper.
+
+### Recorded design limit
+
+Even with a closed-loop warp, **absolute-position warping cannot be edge-stable
+against an external pointer writer**. A game that recentres the pointer every
+frame, or `ClipCursor`, can move it after our readback and before the next
+event; the next event then reports that external write as delta and the sprite
+drifts at the edge. The readback fixes the warp's own mismatch, not another
+process's writes. A follow-up worth evaluating is a **delta-driven** sprite:
+integrate the low-level/raw relative motion into the sprite and use the warp
+only to keep the OS pointer inside the game client, never as the motion source.
+That is a separate behavioural change and is not part of this fix.

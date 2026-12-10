@@ -330,10 +330,13 @@ ladder (five candidates) and keeps the deepest candidate that holds the stock
 clock inside the baseline noise band. Each candidate settles 3 s and runs a
 24 s evidence window; the walk then runs the same 25 MHz VRAM steps as
 Overclock, and the kept tuple gets one 60 s validation (a failing tuple steps
-down to the next distinct tuple, up to three). Every window checks WHEA, TDR,
+down to the next distinct tuple, up to three). Undervolt varies the load to
+exercise the voltage-frequency curve rather than only its top operating point;
+a window that did not demonstrate a sweep is unverified, not a pass. Every
+window checks WHEA, TDR,
 artifact readbacks, thresholds and temperature, and a row only PASSES with
 probe coverage (a check was recorded), load evidence (unique DRAM traffic above
-the Auto-OC 50 GB/s floor) and reach (the peak clock reached the ACHIEVABLE
+the profile-scaled Auto-OC load floor) and reach (the peak clock reached the ACHIEVABLE
 reference - the lower of the requested rung and the stock peak the baseline
 measured - within 50 MHz, so a curve point above the card's boost ceiling is
 never the bar). A VRAM step that ends the session early is that step failing:

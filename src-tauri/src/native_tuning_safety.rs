@@ -478,6 +478,64 @@ impl NativeRecovery {
         if let Ok(mut current) = self.current_lease.lock() { *current = None; }
         Ok(())
     }
+
+    /// Escalate an unverified LKG read-back to the driver's own stock defaults.
+    ///
+    /// ONE escalation, on its own thread under the process-wide reset fence
+    /// (exactly like every other revert write): restore stock through the driver
+    /// reset/patch arm, then prove stock from a fresh identity-bound read. A
+    /// proven card comes back as the documented fallback end state, so a card
+    /// that IS at stock is never reported as a failed revert; anything else is
+    /// this revert's failure. The lease is kept on every non-proven outcome: boot
+    /// recovery still owns the next attempt.
+    fn stock_fallback(&self, broker: &Arc<Broker>, plan: &RevertPlan)
+        -> Result<RevertVerification, String> {
+        let fence = ResetWriteFence::acquire()?;
+        let (sender, receiver) = mpsc::channel();
+        let task_broker = broker.clone();
+        let key = plan.device_key().to_owned();
+        let spawned = std::thread::Builder::new().name("arc-tuning-stock-fallback".into())
+            .spawn(move || {
+                let result: Result<Option<String>, String> = (|| {
+                    let target = RecoveryTarget::resolve(&key)?;
+                    let hardware = BrokerHardware::new(&task_broker);
+                    restore_stock(&hardware, &target)?;
+                    match prove_stock(&hardware, &target)? {
+                        StockVerdict::Stock => Ok(None),
+                        StockVerdict::NotStock(reason) => Ok(Some(reason)),
+                        StockVerdict::Unprovable(reason) =>
+                            Err(format!("stock cannot be proven: {reason}")),
+                    }
+                })();
+                drop(fence);
+                let _ = sender.send(result);
+            });
+        if spawned.is_err() {
+            return Err("the stock fallback thread could not start".into());
+        }
+        let not_proven = match receiver.recv_timeout(revert_deadline()) {
+            Ok(result) => result?,
+            Err(_) => return Err(format!(
+                "the stock fallback did not finish within {} s; the lease is kept and the write gate stays closed",
+                REVERT_DEADLINE_MS / 1000)),
+        };
+        Ok(stock_fallback_verification(not_proven))
+    }
+}
+
+/// The D5 arbitration: what a stock fallback reports.
+///
+/// A card proven at the driver's own defaults is a SUCCESSFUL revert of a
+/// documented fallback end state - never "Revert FAILED" for a card that is
+/// verifiably at stock. Only an unproven card is a failure, and the reason
+/// travels with the missed verification. Pure, so the decision is testable
+/// without a GPU.
+fn stock_fallback_verification(not_proven: Option<String>) -> RevertVerification {
+    match not_proven {
+        None => RevertVerification::landed(RevertTarget::Stock, STOCK_FALLBACK_NOTE),
+        Some(reason) => RevertVerification::missed(RevertTarget::Stock, Some(format!(
+            "the last-known-good read-back did not match and the card is not at stock: {reason}"))),
+    }
 }
 
 impl Default for NativeRecovery {
@@ -671,51 +729,6 @@ impl TuningSafetyIo for NativeRecovery {
         }
     }
 
-    /// Escalate an unverified LKG read-back to the driver's own stock defaults.
-    ///
-    /// ONE escalation, on its own thread under the process-wide reset fence
-    /// (exactly like every other revert write): restore stock through the
-    /// driver reset/patch arm, then prove stock from a fresh identity-bound
-    /// read. A proven card comes back as the documented fallback end state, so
-    /// a card that IS at stock is never reported as a failed revert; anything
-    /// else is this revert's failure.
-    fn stock_fallback(&self, broker: &Arc<Broker>, plan: &RevertPlan)
-        -> Result<RevertVerification, String> {
-        let fence = ResetWriteFence::acquire()?;
-        let (sender, receiver) = mpsc::channel();
-        let task_broker = broker.clone();
-        let key = plan.device_key().to_owned();
-        let spawned = std::thread::Builder::new().name("arc-tuning-stock-fallback".into())
-            .spawn(move || {
-                let result: Result<Option<String>, String> = (|| {
-                    let target = RecoveryTarget::resolve(&key)?;
-                    let hardware = BrokerHardware::new(&task_broker);
-                    restore_stock(&hardware, &target)?;
-                    match prove_stock(&hardware, &target)? {
-                        StockVerdict::Stock => Ok(None),
-                        StockVerdict::NotStock(reason) => Ok(Some(reason)),
-                        StockVerdict::Unprovable(reason) =>
-                            Err(format!("stock cannot be proven: {reason}")),
-                    }
-                })();
-                drop(fence);
-                let _ = sender.send(result);
-            });
-        if spawned.is_err() {
-            return Err("the stock fallback thread could not start".into());
-        }
-        let not_proven = match receiver.recv_timeout(revert_deadline()) {
-            Ok(result) => result?,
-            Err(_) => return Err(format!(
-                "the stock fallback did not finish within {} s; the lease is kept and the write gate stays closed",
-                REVERT_DEADLINE_MS / 1000)),
-        };
-        match not_proven {
-            None => Ok(RevertVerification::landed(RevertTarget::Stock, STOCK_FALLBACK_NOTE)),
-            Some(reason) => Ok(RevertVerification::missed(RevertTarget::Stock, Some(format!(
-                "the last-known-good read-back did not match and the card is not at stock: {reason}")))),
-        }
-    }
 
     fn clear_lease(&self) -> Result<(), String> {
         let broker = self.live()?;
@@ -915,6 +928,24 @@ impl RecoveryHardware for BrokerHardware<'_> {
 mod tests {
     use super::*;
 
+    /// D5: a proven stock fallback is a SUCCESSFUL revert naming the card's real
+    /// end state, and only an unproven card fails. This is the arbitration the
+    /// seam reports after an LKG read-back miss.
+    #[test]
+    fn a_proven_stock_fallback_is_a_successful_revert_and_an_unproven_one_fails() {
+        let landed = stock_fallback_verification(None);
+        assert!(landed.verified, "a card at stock is never a failed revert");
+        assert_eq!(landed.target, RevertTarget::Stock);
+        assert_eq!(landed.note.as_deref(), Some(STOCK_FALLBACK_NOTE));
+        assert!(STOCK_FALLBACK_NOTE.contains("reset to driver defaults"));
+
+        let missed = stock_fallback_verification(Some("vfCurve differs".into()));
+        assert!(!missed.verified, "an unproven fallback is a failure");
+        assert_eq!(missed.target, RevertTarget::Stock);
+        let note = missed.note.unwrap_or_default();
+        assert!(note.contains("vfCurve differs"), "{note}");
+        assert!(note.contains("not at stock"), "{note}");
+    }
     #[test]
     fn a_mock_host_is_refused_before_any_broker_access() {
         assert_eq!(refuse_mock(true).unwrap_err(), "mock host");
@@ -1171,7 +1202,7 @@ mod tests {
             }
             Ok(())
         }
-        fn verify_revert(&self, plan: &RevertPlan) -> Result<bool, String> {
+        fn verify_revert(&self, plan: &RevertPlan) -> Result<RevertVerification, String> {
             self.calls.lock().unwrap().push("verify_revert");
             let claimed = self.claimed.lock().unwrap().clone();
             let journal = self.store.read()?
@@ -1179,9 +1210,14 @@ mod tests {
             let same_device = claimed.as_ref().is_some_and(|(_, owned_key)|
                 same_device_aliases(owned_key, plan.device_key()));
             owned_applying_lease(claimed.as_ref(), &journal, plan, same_device)?;
-            Ok(match plan.target() {
+            let verified = match plan.target() {
                 RevertTarget::Stock => *self.card_stock.lock().unwrap(),
                 RevertTarget::Lkg => *self.card_lkg.lock().unwrap(),
+            };
+            Ok(if verified {
+                RevertVerification::verified(plan.target())
+            } else {
+                RevertVerification::missed(plan.target(), None)
             })
         }
         fn clear_lease(&self) -> Result<(), String> {
@@ -1198,14 +1234,19 @@ mod tests {
         }
     }
 
-    /// Exactly `stability_runtime::finalize_revert`'s body.
-    fn finalize_like(tuning: &dyn TuningSafetyIo, plan: &RevertPlan) -> Result<(), String> {
+    /// Exactly `stability_runtime::finalize_revert`'s body: the read-back
+    /// decides, and a verified revert names the end state it actually reached.
+    fn finalize_like(tuning: &dyn TuningSafetyIo, plan: &RevertPlan)
+        -> Result<RevertVerification, String> {
         tuning.write_lease(plan)?;
         tuning.apply_revert(plan)?;
-        if !tuning.verify_revert(plan)? {
-            return Err("the revert read-back does not match the target".into());
+        let landed = tuning.verify_revert(plan)?;
+        if !landed.verified {
+            return Err(landed.note
+                .unwrap_or_else(|| "the revert read-back does not match the target".into()));
         }
-        tuning.clear_lease()
+        tuning.clear_lease()?;
+        Ok(landed)
     }
 
     const ADOPT_DEVICE: &str = "pci:0x8086:0xe20b";
@@ -1249,7 +1290,7 @@ mod tests {
         // The failed validation's finalizer must succeed, not report
         // `reverted:false`: it adopts the pending manual lease, resets the
         // fake card to stock and completes that exact record.
-        assert_eq!(finalize_like(&owner, &plan), Ok(()));
+        assert!(finalize_like(&owner, &plan).is_ok());
         assert_eq!(*owner.adopted.lock().unwrap(), Some("manual-apply-1".to_owned()),
             "the adopted record keeps its own run id; the plan id is not written");
         assert_eq!(*owner.card_stock.lock().unwrap(), true, "the card was restored to stock");
@@ -1352,7 +1393,7 @@ mod tests {
 
         // onAbort:'restore-lkg': the finalizer adopts the pending lease,
         // restores the session's LKG tuple and completes that exact record.
-        assert_eq!(finalize_like(&owner, &plan), Ok(()),
+        assert!(finalize_like(&owner, &plan).is_ok(),
             "the supervised LKG revert must not report reverted:false");
         assert_eq!(*owner.adopted.lock().unwrap(), Some("manual-apply-1".to_owned()),
             "the adopted record keeps its own run id");
@@ -1374,7 +1415,7 @@ mod tests {
         let owner = StoreBackedOwner::new(store);
         let plan = RevertPlan::new("stability-run-1", CANONICAL_ADOPT_DEVICE, RevertTarget::Lkg,
             Some("gpu-temperature".into()));
-        assert_eq!(finalize_like(&owner, &plan), Ok(()));
+        assert!(finalize_like(&owner, &plan).is_ok());
         assert_eq!(*owner.adopted.lock().unwrap(), Some("manual-apply-1".to_owned()));
         assert!(owner.store.read().unwrap().is_none());
 

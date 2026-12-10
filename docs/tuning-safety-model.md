@@ -21,14 +21,15 @@ reported honestly - including when it fails.
 
 ## Request contract (additive)
 
-`stability-run-start` accepts two additional fields:
+`stability-run-start` accepts these additive fields:
 
 | Field | Values | Default |
 | --- | --- | --- |
 | `onAbort` | `"none"`, `"restore-lkg"`, `"reset-default"` | `"none"` |
 | `validation` | boolean | `false` |
+| `loadProfile` | `"soak"`, `"curve-sweep"` | `"soak"` |
 
-`normalize_stability_request` echoes both fields on every normalized request.
+`normalize_stability_request` echoes `onAbort` and `validation` on every normalized request.
 Only an **omitted** `onAbort` defaults to `"none"`; an explicit null or any
 unknown value is refused with `"stability abort target is invalid"`. It is
 never silently downgraded to `"none"`, because that would leave a tuned card
@@ -44,6 +45,39 @@ write happens, no report is appended and the active slot is not consumed. A
 non-validation start keeps the Task A behaviour (it runs and records the
 verdict).
 
+## Load profile and coverage gate
+
+The default `soak` retains the unchanged fixed `TickWork` plan at 100 %
+duty for VRAM/thermal evidence. Undervolt opts into `curve-sweep`: its
+submission-counted schedule starts at H (3 s for windows under 40 s, 20 s
+otherwise), then repeats H → M → L → M. The respective planned submission
+periods are 1000/500/225/500 ms (about 2.1 s per cycle); H is the soak plan,
+M is 50 % and L is 12.5 %, never zero, retaining at least two frames in flight.
+The light phase is intended to move DVFS through the mid-curve; actual response
+still needs the live stock validation noted in the migration ledger.
+
+The host publishes `curveCoverage: {profile, applicable, covered, reason,
+clockLevels, clockSpreadMhz, samples:{h,m,l}, cycleMs, intensity}`.
+Coverage requires `applicable && clockLevels >= 3 && clockSpreadMhz >= 500`.
+A `validation:true` curve-sweep with `not-swept`, `no-samples`,
+`levels-too-few` or `spread-too-small` becomes `outcome:"aborted"`,
+`abortReason:"curve-coverage-unverified"`: an evidence gap, not a hardware
+failure. It does not restore stock or abort the tuning session, record an LKG
+tuple, or clear the manual lease. Non-validation windows are not aborted by
+this gate; the renderer marks them unverified.
+
+`workloadPlanUniqueBytesPerSec` is schedule-weighted
+(`workloadPlanIntensity` is about 0.72 for 24 s and 0.79 for 60 s),
+keeping the relative unique-byte gate meaningful. The validation power floor
+uses the same intensity, clamped to [0.25, 1.0]; absent or NaN defaults to
+1.0 so an unweighted host retains the strict floor. Clock-hold noise uses
+window means only (`meanNoiseMhz = max(50, |b0-b1|)`), while within-window
+`clockRangeMhz` is evidence only: otherwise the sweep's own spread would
+mask a lost clock. Baseline, candidate, VRAM, retest and validation windows
+all use the same profile, so holds compares like means. Native stability
+metrics also publish `gpuVoltageV` and `throttle`; the UI voltage delta uses
+measured voltage rather than a stock-table derivation.
+
 ## Revert decision
 
 At finish, once, from the final classifier verdict:
@@ -54,6 +88,7 @@ At finish, once, from the final classifier verdict:
   `tdrCount > 0`, device-lost growth during the run, or a reason in
   `{tdr, whea, gpu-temperature, sysman-reset-required,
   sysman-memory-degraded, driver-fault}`.
+- A `curve-coverage-unverified` finish is an evidence gap and does not revert.
 - An immediate-unavailable or device-changed finish never reverts: no write was
   performed in that window.
 - Target: `reset-default` -> stock; `restore-lkg` -> the session's LKG tuple
@@ -273,6 +308,18 @@ A lease that no validated pass cleared is restored by the next clean shutdown
 apply is therefore not persisted across a restart: it is restored to stock. A
 crash before either is exactly what the durable record covers.
 
+**A failed revert does not block the next supervised apply.** A revert that was
+never verified keeps its lease for boot recovery, and that pending record used
+to refuse the next supervised (Stress Test) apply forever with "an Auto-OC
+journal is already pending". The Tuning-page claim now SUPERSEDES a pending
+SAME-DEVICE `stage:"manual"` record in one atomic write
+(`AutoOcJournalStore::supersede_manual_lease`): the incoming zero/None stock
+lease replaces it, so the durable evidence never disappears (there is no
+clear-then-write window), and a crash mid-write still restores the safe stock
+end state. The write fence refuses while a revert is still writing, and a
+pending sweep or another adapter is refused outright, so a crash-recovery
+target is never replaced under its owner.
+
 ### Session last-known-good (LKG) store (B3)
 
 A supervised apply is only trusted after a validation run classified
@@ -348,17 +395,44 @@ The finalize task keeps the same journal-first sequence:
   pending), and a tuple that vanished between the runtime's decision and this
   claim fails loudly instead of writing stock behind an LKG claim.
 - `apply_revert` performs **at most TWO writes** on the shared apply FIFO:
-  every scalar control and the fan mode in one `apply-settings`, then the
-  `vfCurve` alone. The first failure stops the revert and is reported; the
-  write's own reply is never proof. The thread holds the process write fence
-  and the caller's `REVERT_DEADLINE_MS` bound exactly like the stock reset.
+  every scalar control and the fan mode in one `apply-settings`, then the curve
+  alone. The first failure stops the revert and is reported; the write's own
+  reply is never proof. The thread holds the process write fence and the
+  caller's `REVERT_DEADLINE_MS` bound exactly like the stock reset.
+- The curve write is a **referenced** write, never an absolute one. The
+  recorded points are a tuple the card already ran, and the driver re-solves
+  the simplified table when it is written again, so an origin-bound curve is
+  both the shape the apply path refuses and the shape that made recovery report
+  a restored card as failed. Immediately before the write, one identity-bound
+  read supplies the live tuple and the driver's stock curve, and the write is
+  one of exactly two documented forms:
+  - reset intent, `{vfCurve: <driver stock>, vfCurveResetToDefault: true}`,
+    when the recorded curve is stock-equivalent within the recovery tolerances;
+  - a reference write, `{vfCurve, vfCurveBaseline: <that live read>,
+    vfCurveSearchAdmission: true}` - the shape the working apply path uses, so
+    the driver rebases the recorded curve onto the origin the card has.
+  A live curve that cannot be read, or no longer matches the recorded point
+  count, fails the revert instead of writing an absolute curve.
 - `verify_revert` re-reads the live state (identity-bound) and compares every
-  recorded value: scalars with `auto_oc::stock_matches`, the curve with
-  `auto_oc::vf_restore_curve_matches` (equal length, identical integer MHz,
-  one common voltage origin within the recovery tolerance). A recorded control
-  that is unreadable live, or a record with nothing recorded, can never prove
-  the restore.
-- `clear_lease` removes the record only after that read-back.
+  recorded value: scalars with `auto_oc::stock_matches`, the curve with the
+  documented LKG adoption allowance (`auto_oc::vf_lkg_curve_matches`): equal
+  point count, a valid ordered native curve live, at most
+  `max(50 MHz, one device step)` per point and at the top, one common voltage
+  origin within 150 mV, and the 1 mV relative-shape residual only where the
+  frequency matched exactly. This is deliberately NOT the stock rule: a stock
+  proof stays exact (identical integer MHz), because stock is the driver's own
+  table rather than an adopted variant of it. A recorded control that is
+  unreadable live, or a record with nothing recorded, can never prove the
+  restore.
+- An LKG read-back that MISSES escalates once to the driver's own defaults:
+  `restore_stock` then `prove_stock`, on its own thread under the same write
+  fence and deadline. A card proven at stock is a **successful** revert that
+  reports `revertTarget: "stock"` with the note "the driver re-solved the last
+  verified curve; the card was reset to driver defaults" in `revertError`, and
+  the lease is completed. Only an unproven card is a failed revert
+  (`revertState: "failed"`, lease kept) - a card that is verifiably at stock is
+  never reported as "Revert FAILED".
+- `clear_lease` removes the record only after a verified read-back.
 
 ### Unclean-shutdown marker
 

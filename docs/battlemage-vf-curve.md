@@ -188,6 +188,26 @@ those unintended VF fields let the frequency/voltage offsets, 114% power and
 verified at STOCK before patching. The post-patch physical route could not be
 re-run because Windows canceled its UAC approval prompt; it remains unverified.
 
+## Undervolt load coverage
+
+The user's on-disk soak runs held `coreClockMhz` min/mean/max at
+2900/2900/2900 across 103 samples and 3166/3166/3166 across 100 samples over
+the 876 s window. The crashing Auto-UV curve lifted its mid-rungs hardest:
+0.81 V 1730 → 2140 MHz (+410), 0.86 V 2090 → 2490 (+400), and 0.91 V
+2420 → 2800 (+380). The soak sat on the 1.01 V rung: 569 clean checks at
+one voltage did not exercise those points. Games vary load and traverse the
+mid-curve, where this curve faulted in seconds; Furmark similarly pins the
+top P-state. Undervolt therefore uses a varying load and requires measured
+clock coverage rather than treating a clean fixed-point soak as curve proof.
+See [tuning safety](tuning-safety-model.md#load-profile-and-coverage-gate);
+DVFS response still awaits a user-approved live stock validation.
+
+Voltage floors remain -0.800 V advanced / -0.500 V stock. There is no new live
+probe or IGCL `GpuLock` (unavailable on Battlemage, where it reports percent
+voltage). Power-limit stepping remains a researched fallback if light load
+does not move the clock sufficiently; a game-like mixed-shader workload is not
+part of this change.
+
 ## Auto Tuning VF restore tolerance
 
 Auto Tuning takes VF voltage from the scalar `gpuVoltOffsetV`, because this

@@ -19,31 +19,49 @@
 // stronger statement than a display label.
 
 import {
+  AUTO_OC_CADENCE_MS, AUTO_OC_FINAL_VALIDATION_SEC,
   AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC, autoOcStressEvidence,
 } from './auto-oc.ts';
+import {
+  resetStockIsProven, type ResetStockRanges,
+} from './auto-tuning-reset.ts';
 import {
   revertSuffix, stabilityAbortReasonCopy, stabilityRevertFields,
   type StabilityRevert,
 } from './stability-outcome.ts';
 
-/** The supervised stress test's cadence (the shared stability default). */
-export const TUNING_SOAK_CADENCE_MS = 600;
-/** One manual apply gets one 30 s validation window. */
-export const TUNING_SOAK_DURATION_SEC = 30;
+/** The supervised stress test's cadence: the same cadence every Auto Tuning
+ *  window asks for (never a page-local literal). */
+export const TUNING_SOAK_CADENCE_MS = AUTO_OC_CADENCE_MS;
+/**
+ * One manual apply gets the SAME window Auto Tuning's final validation runs.
+ * 60 s is the window that actually catches the VRAM instability (2475 MHz) on
+ * the user's machine; a shorter window let a marginal tuning pass by luck.
+ */
+export const TUNING_SOAK_DURATION_SEC = AUTO_OC_FINAL_VALIDATION_SEC;
 /**
  * The workload's probe cadence for the supervised window: one render-integrity
- * readback per submission (interval 1). The native default (8) produced ~1
- * check/s, which a 1/64-per-check corruption can pass by luck; interval 1
- * measures ~8.5-9 checks/s in the same 30 s window.
+ * readback per submission (interval 1) - the cadence the final validation's
+ * combined session uses. The native default (8) produced ~1 check/s, which a
+ * 1/64-per-check corruption can pass by luck. Interval 1 measures ~2.5–3
+ * checks/s (~183 checks per 60 s): two readback slots and ~794 ms readback
+ * age cap the completed readback rate.
  */
 export const TUNING_SOAK_PROBE_INTERVAL = 1;
 /**
  * A validation claim needs measured coverage AND measured load. 150 checks is
  * five times the interval-8 default's ~30-check window; the rate alternative
- * (4/s) admits a shorter interval-1 window without accepting the lucky pass.
+ * (4/s) admits a faster window without accepting the lucky pass.
+ * Interval 1 measured ~183 checks in a 60 s window.
  */
 export const TUNING_SOAK_MIN_ARTIFACT_CHECKS = 150;
 export const TUNING_SOAK_MIN_CHECKS_PER_SEC = 4;
+
+/** Matches the native validation check floor: absolute count OR rate. */
+export function tuningSoakChecksMeetFloor(artifactChecks: number, checksPerSec: number | null): boolean {
+  return artifactChecks >= TUNING_SOAK_MIN_ARTIFACT_CHECKS
+    || (checksPerSec !== null && checksPerSec >= TUNING_SOAK_MIN_CHECKS_PER_SEC);
+}
 /** How often the window polls its own run (the host's push is not required). */
 export const TUNING_SOAK_POLL_MS = 1000;
 /**
@@ -139,6 +157,45 @@ export function tuningPayloadIsStock(
   return true;
 }
 
+/** What a supervised re-read of the driver MEANS for the page's controls. */
+export interface TuningRevertRead {
+  /** The read answered. When false the page shows unknown - never the
+   *  pre-revert values it was still painting. */
+  readable: boolean;
+  /** resetStockIsProven: the read POSITIVELY proves the GPU is back at stock
+   *  (every exposed control readable and at its stock target). */
+  stock: boolean;
+  /** Per-control RAW read-back for the controls the page exposes. A null entry
+   *  was unreadable in THIS read - it is never a remembered value. */
+  values: Record<string, number | null>;
+}
+
+/**
+ * The display state a supervised revert's re-read produces.
+ *
+ * The page paints its cards from `values`/`applied`, which outlive a render,
+ * and the host's revert changes the HARDWARE without pushing a store update.
+ * So after a revert the page re-reads getCurrentSettings + capabilities and
+ * asks this helper what that read means: `stock` is the same positive proof
+ * Reset to default uses (an unreadable control is unproven, not stock), and
+ * every value comes from THIS read - a control the read could not answer is
+ * null, never the applied value the cards were showing before.
+ */
+export function tuningRevertRead(
+  state: Record<string, unknown> | null | undefined,
+  caps: ResetStockRanges | null | undefined,
+  controls: readonly string[],
+  options: { curve: boolean },
+): TuningRevertRead {
+  if (!state) return { readable: false, stock: false, values: {} };
+  const values: Record<string, number | null> = {};
+  for (const key of controls) {
+    const raw = state[key];
+    values[key] = typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
+  }
+  return { readable: true, stock: resetStockIsProven(state, caps, options), values };
+}
+
 export type TuningSupervisePhase =
   | 'idle'
   | 'soaking'
@@ -171,6 +228,12 @@ export interface TuningSuperviseState extends TuningSuperviseBinding {
    *  it instead of promising a length the run does not have. */
   durationSec: number;
   startedAtMs: number | null;
+  /** First status counter and monotonic receipt time, bound to this run. */
+  throughputBaseline: { bytes: number; timestampMs: number; deviceId: number | null; deviceKey: string; generation: number } | null;
+  throughputObserved: boolean;
+  throughputInvalid: boolean;
+  throughputLastBytes: number | null;
+  throughputLastTimestampMs: number | null;
   /** The user closed the countdown; the run keeps guarding the tuning. */
   dismissed: boolean;
   /** The user asked the host to end the soak now (its revert is pending). */
@@ -187,7 +250,7 @@ export interface TuningSuperviseState extends TuningSuperviseBinding {
   samples: number;
   /** Completed artifact readbacks the host reported for this window. */
   artifactChecks: number;
-  /** Effective checks/second (published, else artifactChecks / window). */
+  /** Raw checks/second (published, else artifactChecks / elapsed time). */
   checksPerSec: number | null;
   /** The window's unique-DRAM rate, or null when the host published none. */
   bytesPerSec: number | null;
@@ -214,6 +277,7 @@ export interface TuningSoakStatus {
   known?: boolean | null;
   outcome?: string | null;
   abortReason?: string | null;
+  abortDetails?: unknown;
   sampleCount?: number | null;
   /** Completed artifact readbacks the workload performed in this window. */
   artifactChecks?: number | null;
@@ -221,6 +285,9 @@ export interface TuningSoakStatus {
   probeCoverage?: {
     checks?: number | null;
     checksPerSec?: number | null;
+    checksPerSecRaw?: number | null;
+    elapsedSec?: number | null;
+    elapsedSecRaw?: number | null;
     windowSec?: number | null;
   } | null;
   /** Cumulative unique-DRAM bytes the workload retired. */
@@ -275,26 +342,24 @@ export interface TuningSoakCoverage {
 export function tuningSoakCoverage(
   status: TuningSoakStatus,
   durationSec: number,
+  window: { uniqueBytes: number; elapsedMs: number } | null = null,
 ): TuningSoakCoverage {
   const reportedChecks = finiteNumber(status.artifactChecks)
     ?? finiteNumber(status.probeCoverage?.checks) ?? 0;
   const artifactChecks = Math.max(0, Math.floor(reportedChecks));
-  const windowSec = finiteNumber(status.probeCoverage?.windowSec)
-    ?? hostWindowSec(status.effectiveDurationSec)
-    ?? (Number.isFinite(durationSec) && durationSec > 0 ? durationSec : null);
-  const checksPerSec = finiteNumber(status.probeCoverage?.checksPerSec)
-    ?? (windowSec !== null && windowSec > 0 ? artifactChecks / windowSec : null);
+  const elapsedSec = finiteNumber(status.probeCoverage?.elapsedSecRaw);
+  // Decisions must use the raw rate, never the display-rounded checksPerSec.
+  const checksPerSec = finiteNumber(status.probeCoverage?.checksPerSecRaw)
+    ?? (elapsedSec !== null && elapsedSec > 0 ? artifactChecks / elapsedSec : null);
   const stress = autoOcStressEvidence({
-    uniqueBytes: finiteNumber(status.workloadUniqueBytes),
-    elapsedMs: windowSec !== null ? windowSec * 1000 : null,
-    publishedBytesPerSec: finiteNumber(status.workloadUniqueBytesPerSec),
+    uniqueBytes: window?.uniqueBytes ?? null,
+    elapsedMs: window?.elapsedMs ?? null,
     checksPerSec,
   });
-  const checksOk = artifactChecks >= TUNING_SOAK_MIN_ARTIFACT_CHECKS
-    || (checksPerSec !== null && checksPerSec >= TUNING_SOAK_MIN_CHECKS_PER_SEC);
+  const checksOk = tuningSoakChecksMeetFloor(artifactChecks, checksPerSec);
   const throughputOk = stress.measured && !stress.collapsed && stress.bytesPerSec !== null;
   const checksText = artifactChecks + ' checks, '
-    + (checksPerSec === null ? '0.0' : checksPerSec.toFixed(1)) + '/s';
+    + (checksPerSec === null ? 'rate unavailable' : checksPerSec.toFixed(1) + '/s');
   const rateText = bytesPerSecText(stress.bytesPerSec);
   let why: string | null = null;
   if (!checksOk && !throughputOk) {
@@ -331,6 +396,11 @@ export function idleTuningSupervise(): TuningSuperviseState {
     runId: null,
     durationSec: TUNING_SOAK_DURATION_SEC,
     startedAtMs: null,
+    throughputBaseline: null,
+    throughputObserved: false,
+    throughputInvalid: false,
+    throughputLastBytes: null,
+    throughputLastTimestampMs: null,
     dismissed: false,
     revertRequested: false,
     validated: false,
@@ -451,6 +521,7 @@ export function loseTuningSupervise(state: TuningSuperviseState, reason: unknown
 export function advanceTuningSupervise(
   state: TuningSuperviseState,
   status: TuningSoakStatus | null | undefined,
+  timestampMs?: number,
 ): TuningSuperviseState {
   if (state.phase !== 'soaking' || !status) return state;
   const runId = typeof status.runId === 'string' && status.runId.length > 0 ? status.runId : null;
@@ -461,7 +532,11 @@ export function advanceTuningSupervise(
   // matching run id on another adapter is not this tuple's verdict.
   const echoedKey = typeof status.target?.deviceKey === 'string' && status.target.deviceKey.length > 0
     ? status.target.deviceKey : null;
-  if (echoedKey !== null && state.deviceKey.length > 0 && echoedKey !== state.deviceKey) return state;
+  const echoedId = finiteNumber(status.target?.id);
+  if ((echoedKey !== null && state.deviceKey.length > 0 && echoedKey !== state.deviceKey)
+    || (echoedId !== null && state.deviceId !== null && echoedId !== state.deviceId)) {
+    return { ...state, throughputInvalid: true };
+  }
   /**
    * A POSITIVE verdict needs the window's own GPU identity and no contradiction.
    * The window is always opened for a keyed adapter (the page refuses to start
@@ -476,6 +551,28 @@ export function advanceTuningSupervise(
   const terminalReply = status.state === 'completed' || status.state === 'aborted'
     || status.state === 'unknown' || status.known === false;
   if (state.runId === null && terminalReply) return state;
+  // Capture exactly the first bound status; missing data cannot be repaired by
+  // treating a later status as the beginning of the supervised window.
+  if (state.runId !== null) {
+    const bytes = finiteNumber(status.workloadUniqueBytes);
+    const time = finiteNumber(timestampMs);
+    const valid = bytes !== null && bytes >= 0 && time !== null;
+    const baseline = state.throughputBaseline;
+    const changedBinding = baseline !== null && (baseline.deviceId !== state.deviceId
+      || baseline.deviceKey !== state.deviceKey || baseline.generation !== state.generation);
+    const regressed = valid && ((state.throughputLastBytes !== null && bytes < state.throughputLastBytes)
+      || (state.throughputLastTimestampMs !== null && time < state.throughputLastTimestampMs));
+    state = {
+      ...state,
+      throughputObserved: true,
+      throughputBaseline: !state.throughputObserved && valid
+        ? { bytes, timestampMs: time, deviceId: state.deviceId, deviceKey: state.deviceKey, generation: state.generation }
+        : baseline,
+      throughputInvalid: state.throughputInvalid || changedBinding || regressed || (!state.throughputObserved && !valid),
+      throughputLastBytes: valid ? bytes : state.throughputLastBytes,
+      throughputLastTimestampMs: valid ? time : state.throughputLastTimestampMs,
+    };
+  }
   const revert = stabilityRevertFields(status);
   const outcome = typeof status.outcome === 'string' ? status.outcome : null;
   const abortReason = typeof status.abortReason === 'string' ? status.abortReason : null;
@@ -488,7 +585,14 @@ export function advanceTuningSupervise(
   // The host's own reason for a run that never stressed the GPU. It is only
   // ever quoted, never interpreted.
   const reason = hostReasonText(status.workloadReason, status.workloadError);
-  const coverage = tuningSoakCoverage(status, durationSec);
+  const baseline = state.throughputBaseline;
+  const finalBytes = finiteNumber(status.workloadUniqueBytes);
+  const finalTime = finiteNumber(timestampMs);
+  const window = !state.throughputInvalid && baseline && finalBytes !== null && finalBytes >= baseline.bytes
+    && finalTime !== null && finalTime > baseline.timestampMs
+    ? { uniqueBytes: finalBytes - baseline.bytes, elapsedMs: finalTime - baseline.timestampMs }
+    : null;
+  const coverage = tuningSoakCoverage(status, durationSec, window);
   const evidence = {
     outcome, abortReason, samples,
     artifactChecks: coverage.artifactChecks,
@@ -531,7 +635,7 @@ export function advanceTuningSupervise(
       revert,
       resetPrompt: true,
       ...evidence,
-      detail: stressVerdictText(outcome, abortReason, reason) + ', and the automatic revert failed.',
+      detail: stressVerdictText(outcome, abortReason, reason, status.abortDetails) + ', and the automatic revert failed.',
     };
   }
   // The ONLY validation claim: the host's own pass on a completed run.
@@ -629,7 +733,7 @@ export function advanceTuningSupervise(
       revert,
       resetPrompt: false,
       ...evidence,
-      detail: stressVerdictText(outcome, abortReason, reason) + ', so the tuning was not kept.',
+      detail: stressVerdictText(outcome, abortReason, reason, status.abortDetails) + ', so the tuning was not kept.',
     };
   }
   // Terminal non-pass with NO revert evidence. When this run ASKED the host for
@@ -652,7 +756,7 @@ export function advanceTuningSupervise(
       ? 'Host contract violation: the supervised run asked for ' + state.onAbort
         + ', but the host reported no revert for it. The tuning is still applied and '
         + 'unvalidated - reset it manually before the next apply.'
-      : stressVerdictText(outcome, abortReason, reason)
+      : stressVerdictText(outcome, abortReason, reason, status.abortDetails)
         + ', and the host reported no revert — the tuning may still be applied.',
   };
 }
@@ -697,6 +801,20 @@ export function markTuningSuperviseReset(
 /** True while the window owns the tuning: a second write must be refused. */
 export function tuningSuperviseBlocksWrites(state: TuningSuperviseState): boolean {
   return state.phase === 'soaking';
+}
+
+/**
+ * Whether this SETTLED window changed the tuning on the GPU, so the page must
+ * re-read the driver and repaint the cards from the hardware.
+ *
+ * 'reverted' is the one phase that covers every restore: the host's own revert
+ * (to LKG or to stock), its stock fallback, and the verified manual reset that
+ * `markTuningSuperviseReset` settles here. A 'kept' window leaves the tuning
+ * applied (nothing to repaint); a failed or unsoaked window is repainted by the
+ * reset that settleSupervise exercises for it.
+ */
+export function tuningSuperviseRevertedTuning(state: TuningSuperviseState): boolean {
+  return state.phase === 'reverted';
 }
 
 /**
@@ -997,10 +1115,11 @@ function stressVerdictText(
   outcome: string | null,
   abortReason: string | null,
   workloadReason: string | null,
+  abortDetails: unknown,
 ): string {
   switch (outcome) {
     case 'aborted': {
-      const copy = stabilityAbortReasonCopy(abortReason);
+      const copy = stabilityAbortReasonCopy(abortReason, abortDetails);
       const prefix = 'Aborted — ';
       if (copy.startsWith(prefix)) return 'The stress test aborted — ' + copy.slice(prefix.length);
       return workloadReason === null

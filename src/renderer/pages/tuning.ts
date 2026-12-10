@@ -92,7 +92,6 @@ import {
 import { activeProfileForGpu, captureProfileSettings, newProfileId, profileGpuIdentity, promptModal } from './profiles.ts';
 import type { RangeInfo, Capabilities, DeviceState, OcMode, Profile, Settings, PowerLimitsRead, StabilityRunStatus, VoltageOffsetRead, TelemetrySample } from '../types.ts';
 import {
-  TUNING_SOAK_CADENCE_MS,
   TUNING_SOAK_CONTROLS,
   TUNING_SOAK_DURATION_SEC,
   TUNING_SOAK_POLL_MS,
@@ -110,15 +109,18 @@ import {
   refuseTuningSupervise,
   requestTuningSuperviseRevert,
   tuningPayloadIsStock,
+  tuningRevertRead,
   tuningSoakTrigger,
   tuningStressTestShouldRun,
   tuningSuperviseAccepts,
   tuningSuperviseAutoResetGeneration,
   tuningSuperviseBlocksWrites,
+  tuningSuperviseRevertedTuning,
   tuningSuperviseView,
   type TuningSuperviseActionId,
   type TuningSuperviseState,
 } from '../pure/tuning-supervise.ts';
+import { AUTO_OC_CADENCE_MS, AUTO_OC_FINAL_VALIDATION_SEC } from '../pure/auto-oc.ts';
 
 // The pure refresh-signature helpers live in pure/settings.ts (unit-tested
 // there); this page re-exports them so the import surface stays local.
@@ -160,6 +162,16 @@ let applied: Record<string, number> = {};
 // Compatibility state for legacy callers that temporarily suppress a negative
 // V-unit read-back. Normal Alchemist rendering exposes the supported range.
 let hiddenNegativeControls = new Set<string>();
+/**
+ * Controls whose value the LAST supervised re-read could not answer.
+ *
+ * A supervised revert re-reads the driver because the cards paint from
+ * `values`/`applied`, which outlive a render. A control the read did not
+ * answer is painted as unknown ('—'), never as the pre-revert applied value -
+ * and it is never offered for Apply. The set is cleared by the next render or
+ * any fresh state snapshot.
+ */
+let unknownControls = new Set<string>();
 let lastRenderedCaps: Capabilities | null = null;
 let lastRenderedOcMode: OcMode | null = null;
 let renderCaps: Capabilities | null = null;
@@ -328,9 +340,9 @@ let stressTestOptIn = false;
 
 // B4b: the supervised manual-apply window. It owns NO durability: B2's native
 // owner writes the manual lease before the apply and clears it when a
-// validation run passes. This page only starts the 30 s validation stress
-// test, reports the host's verdict, and serializes writes while the window is
-// open.
+// validation run passes. This page only starts the validation stress test (the
+// same window Auto Tuning's final validation runs), reports the host's verdict,
+// and serializes writes while the window is open.
 let supervise: TuningSuperviseState = idleTuningSupervise();
 /**
  * Every tuning write this page starts. A settled banner describes the tuple of
@@ -355,6 +367,12 @@ let superviseAutoResetGeneration = -1;
 /** A settled resetPrompt verdict whose auto-reset is waiting for the write
  *  slot to be released (a refused start settles inside its own apply). */
 let superviseAutoResetPending: TuningSuperviseState | null = null;
+/**
+ * Set when a supervised revert's driver re-read FAILED: the store still holds
+ * the pre-revert snapshot, so the next render of this GPU must re-read instead
+ * of painting that cache as the current hardware state.
+ */
+let supervisedRevertReadFailed: { deviceId: number; deviceKey: string; writeGeneration: number } | null = null;
 let supervisePaintKey = '';
 let superviseTitleNode: HTMLElement | null = null;
 let superviseMessageNode: HTMLElement | null = null;
@@ -404,6 +422,7 @@ function resetPageState(state: DeviceState, caps: Capabilities) {
   values = {};
   applied = {};
   hiddenNegativeControls = new Set<string>();
+  unknownControls = new Set<string>();
   currentState = state;
   lastRenderedCaps = caps;
   renderCaps = caps;
@@ -486,6 +505,9 @@ function canEditVfCurve(): boolean {
 }
 
 function isPendingControl(key: string): boolean {
+  // A control the last supervised re-read could not answer has no honest value
+  // to apply: it is never offered as a pending change.
+  if (currentState === null || unknownControls.has(key)) return false;
   if (key === 'gpuFreqOffsetMhz' && vfCurveSupported
     && (vfCurveMode || vfCurveNativeApplyDraft !== null)) {
     return vfCurveDirty();
@@ -502,6 +524,8 @@ function vfApplyActive(): boolean {
 }
 
 function floatingApplyKeysNow(): string[] {
+  // Without a current driver read there is no honest pending change to send.
+  if (currentState === null) return [];
   return floatingApplyKeys(Object.keys(values), {
     lockMode,
     vfActive: vfApplyActive(),
@@ -561,7 +585,7 @@ function buildStressTestOptInToggle(): HTMLElement {
   input.disabled = applying || tuningSuperviseBlocksWrites(supervise);
   return el('label', {
     class: 'tuning-stress-toggle',
-    title: 'After this apply, run the 30 s supervised stress test - it reverts to your last verified tuning on any failure. Leave it off to apply only: no stress test run, no countdown window, no validation claim.',
+    title: `After this apply, run the ${TUNING_SOAK_DURATION_SEC} s supervised stress test - the same window Auto Tuning's final validation runs. It reverts to your last verified tuning on any failure. Leave it off to apply only: no stress test run, no countdown window, no validation claim.`,
   }, [
     input,
     el('span', { class: 'tuning-stress-toggle-label', text: TUNING_STRESS_TEST_OPT_IN_LABEL }),
@@ -661,6 +685,19 @@ function setCardResult(key: string, ok: boolean, text: string, warning: boolean 
 function refreshChip(key: string) {
   const chip = chipNodes.get(key);
   if (!chip) return;
+  // An unreadable control can prove nothing about the driver, so it never
+  // shows the green "Applied" chip nor offers its own Apply.
+  if (currentState === null || unknownControls.has(key)) {
+    chip.hidden = true;
+    chip.textContent = '';
+    chip.className = 'chip oc-chip-status';
+    const unknownApply = chipApplyNodes.get(key);
+    if (unknownApply) unknownApply.hidden = true;
+    const unknownCurveReset = cards.get(key)?.querySelector<HTMLButtonElement>('[data-vf-reset]');
+    if (unknownCurveReset) unknownCurveReset.disabled = true;
+    updateFloating();
+    return;
+  }
   if (key === 'gpuFreqOffsetMhz' && vfCurveSupported
     && (vfCurveMode || vfCurveNativeApplyDraft !== null)) {
     const curveReset = cards.get(key)?.querySelector<HTMLButtonElement>('[data-vf-reset]');
@@ -796,7 +833,9 @@ async function refreshSysmanVoltageOffset(ctx: PageContext, deviceId: number | n
  *  from the module-level state (the (0,0) pair = 'Dynamic (unlocked)'). */
 function refreshLockReadout(): void {
   if (!lockCurrentNode) return;
-  lockCurrentNode.textContent = `Lock: ${formatLockPair(currentState?.gpuLock ?? null)}`;
+  lockCurrentNode.textContent = currentState === null
+    ? 'Lock: unavailable'
+    : `Lock: ${formatLockPair(currentState.gpuLock ?? null)}`;
 }
 
 /** M17e (Run B): refresh the lock editor's dirty semantics - the Apply
@@ -806,6 +845,12 @@ function refreshLockReadout(): void {
  *  use). A pristine editor (typed == driver lock) disables the button. */
 function refreshLockEditor(): void {
   if (!lockApplyBtn) return;
+  // Without a current read there is nothing to judge the typed pair against.
+  if (currentState === null) {
+    lockApplyBtn.disabled = true;
+    if (lockOptInToggle) lockOptInToggle.hidden = true;
+    return;
+  }
   const voltageInput = cards.get('gpuFreqOffsetMhz')?.querySelector<HTMLInputElement>('input[data-lock-field="voltageV"]');
   const freqInput = cards.get('gpuFreqOffsetMhz')?.querySelector<HTMLInputElement>('input[data-lock-field="freqMhz"]');
   if (!voltageInput || !freqInput) return;
@@ -832,6 +877,28 @@ function refreshCard(key: string) {
   if (!caps) return;
   const range = cardSliderRange(caps, key);
   if (!range) return;
+  // A control the supervised re-read could not answer is painted as UNKNOWN:
+  // the pre-revert applied value is never shown as if it were the hardware.
+  if (currentState === null || unknownControls.has(key)) {
+    const unknownValueNode = valueNodes.get(key);
+    const unknownDriverNode = driverNodes.get(key);
+    const unknownDiffNode = diffNodes.get(key);
+    const unknownInput = cards.get(key)?.querySelector<HTMLInputElement>('input[type="range"]');
+    const unknownValueInput = valueInputs.get(key);
+    if (unknownValueNode) unknownValueNode.textContent = '—';
+    if (unknownDriverNode) unknownDriverNode.textContent = 'Driver unavailable';
+    if (unknownDiffNode) {
+      unknownDiffNode.textContent = 'Driver unavailable';
+      unknownDiffNode.className = 'tuning-diff is-unavailable';
+    }
+    if (unknownInput) unknownInput.disabled = true;
+    if (unknownValueInput) {
+      unknownValueInput.value = '';
+      unknownValueInput.disabled = true;
+    }
+    refreshChip(key);
+    return;
+  }
   const value = values[key];
   const sliderRange = range;
   const displayRange = controlDisplayRange(key, sliderRange, caps.deviceName);
@@ -853,12 +920,15 @@ function refreshCard(key: string) {
     input.max = String(displayRange.max);
     input.step = String(displayRange.step);
     input.value = String(snapToRange(displayValue, displayRange));
+    // Re-enable an editor the unknown branch disabled: this card has a value.
+    input.disabled = false;
   }
   if (valueInput) {
     valueInput.min = String(displayRange.min);
     valueInput.max = String(displayRange.max);
     valueInput.step = String(displayRange.step);
     valueInput.value = editableNumber(snapToRange(displayValue, displayRange), displayRange, display.decimals);
+    valueInput.disabled = false;
   }
   if (fill) fill.style.width = `${normalizedPosition(displayValue, displayRange) * 100}%`;
   if (valueNode) valueNode.textContent = formatControlValue(value, key, sliderRange, caps.deviceName);
@@ -922,6 +992,155 @@ function targetStillFocused(
   const nowKey = focusedDeviceKey(store);
   if (deviceKey.length === 0 || nowKey.length === 0) return true;
   return nowKey === deviceKey;
+}
+
+/**
+ * Re-read the driver and repaint the Tuning cards after a supervised revert.
+ *
+ * The cards paint from `values`/`applied`, which outlive a render, and the
+ * host's revert changes the HARDWARE without pushing a store update - so the
+ * cards kept showing the pre-revert applied values (e.g. the VRAM clock still
+ * reading "2484 MHz Applied") even across a tab switch, because the store
+ * cache was stale too. This re-reads getCurrentSettings + capabilities for the
+ * ORIGINATING adapter, publishes the fresh snapshot to the store (so a tab or
+ * card switch renders the hardware state, never the cache) and repaints every
+ * control:
+ *  - resetStockIsProven decides whether the read PROVES stock, and the controls
+ *    then paint their stock display;
+ *  - every applied marker from the reverted write is cleared (a marker the
+ *    hardware no longer matches must never keep a green "Applied" chip);
+ *  - a failed (or partially unreadable) read paints unknown - never the old
+ *    applied value.
+ *
+ * Bound to the window's own write generation and physical adapter: a newer
+ * write, a device switch, or a re-render for another GPU owns its own paint.
+ */
+async function reReadTuningAfterSupervisedRevert(
+  target: { deviceId: number | null; deviceKey: string; writeGeneration: number },
+): Promise<void> {
+  const ctx = superviseCtx;
+  const deviceId = target.deviceId;
+  if (!ctx || deviceId === null) return;
+  if (!targetStillFocused(ctx.store.get(), deviceId, target.deviceKey)) return;
+  const writeGeneration = target.writeGeneration;
+  let freshCaps: Capabilities | null = null;
+  let freshState: DeviceState | null = null;
+  try {
+    [freshCaps, freshState] = await Promise.all([
+      api.getCapabilities(deviceId),
+      api.getCurrentSettings(deviceId),
+    ]);
+  } catch {
+    freshCaps = null;
+    freshState = null;
+  }
+  // The page moved on while the read was in flight: that surface owns its own
+  // state, and a stale read must not overwrite it. A newer write retires the
+  // failed-read retry too - it described the tuple that write replaced.
+  if (writeGeneration !== tuningWriteGeneration) {
+    if (supervisedRevertReadFailed?.writeGeneration === writeGeneration) supervisedRevertReadFailed = null;
+    return;
+  }
+  if (!targetStillFocused(ctx.store.get(), deviceId, target.deviceKey)) return;
+  // A reindexed id must never borrow another adapter's capabilities.
+  if (freshCaps && target.deviceKey.length > 0
+    && (freshCaps.deviceKey ?? '').length > 0 && freshCaps.deviceKey !== target.deviceKey) {
+    freshCaps = null;
+    freshState = null;
+  }
+  const caps = renderCaps;
+  if (!caps) {
+    // No page snapshot to paint against: publish what was read and let the
+    // next render build the cards from it.
+    if (freshState) {
+      supervisedRevertReadFailed = null;
+      ctx.store.set({ ...(freshCaps ? { caps: freshCaps } : {}), state: freshState });
+    }
+    return;
+  }
+  if (freshCaps !== null && freshState !== null && ocCapsChanged(caps, freshCaps)) {
+    // A different capability surface needs a full re-render (ranges/units
+    // change): publish it and let the caps-change path rebuild the page.
+    supervisedRevertReadFailed = null;
+    ctx.store.set({ caps: freshCaps, state: freshState });
+    return;
+  }
+  // The write this window opened is over: nothing it applied is authoritative
+  // any more, so no marker survives (a control that still matches the driver
+  // reads as pristine again, never as "Applied").
+  applied = {};
+  appliedLock = null;
+  vfCurveNativeApplyDraft = null;
+  vfCurveWasApplied = false;
+  unknownControls = new Set<string>();
+  if (freshState === null) {
+    // Unknown, never stale: with no read there is no current value to show.
+    // The store still holds the pre-revert snapshot, so remember that this
+    // device's next render must re-read instead of painting that cache.
+    supervisedRevertReadFailed = { deviceId, deviceKey: target.deviceKey, writeGeneration };
+    currentState = null;
+    for (const key of Object.keys(values)) refreshCard(key);
+    refreshLockReadout();
+    refreshLockEditor();
+    updateFloating();
+    return;
+  }
+  supervisedRevertReadFailed = null;
+  const state = freshState;
+  const controls = supportedScalars(caps);
+  const read = tuningRevertRead(
+    state as unknown as Record<string, unknown>,
+    freshCaps ?? caps,
+    controls,
+    { curve: caps.controls.vfCurve === true },
+  );
+  currentState = state;
+  for (const key of controls) {
+    const range = cardSliderRange(caps, key);
+    const raw = read.values[key] ?? null;
+    if (!range || raw === null) {
+      // This control was unreadable in THIS read: unknown, not the old value.
+      unknownControls.add(key);
+      continue;
+    }
+    // A POSITIVE stock proof (resetStockIsProven) lets the control paint its
+    // stock target: the read-back is within the proof's tolerance of the
+    // driver default Reset writes. An unproven read paints the read-back
+    // exactly as read. Both come from THIS read - never a remembered value.
+    const stockTarget = read.stock && typeof range.default === 'number' && Number.isFinite(range.default)
+      ? range.default
+      : raw;
+    values[key] = snapToRange(stockTarget, range);
+    if (key === 'gpuVoltOffsetV') hiddenNegativeControls.delete(key);
+  }
+  if (read.readable && vfCurveSupported && caps.vfCurveRange) {
+    const bounds = caps.vfCurveRange;
+    const maxPoints = Math.min(VF_EDITOR_MAX_POINTS, Math.max(2, bounds.maxPoints));
+    const nativeStock = Array.isArray(state.vfCurveDefault) && isValidNativeVfCurve(state.vfCurveDefault, bounds)
+      ? state.vfCurveDefault.map((point) => ({ ...point }))
+      : null;
+    const selection = selectVfCurveEditorCurve(state.vfCurve, nativeStock, bounds);
+    vfCurveDefault = nativeStock;
+    vfCurveDefaultDisplay = nativeStock ? normalizeVfCurvePoints(nativeStock, bounds, maxPoints) : null;
+    vfCurveDraft = normalizeVfCurvePoints(selection.points, bounds, maxPoints);
+    vfCurveApplied = vfCurveDraft.map((point) => ({ ...point }));
+    vfCurveNativeApplyDraft = null;
+    vfCurveDisplaySource = selection.source;
+    vfCurveWasApplied = false;
+    vfCurveStale = false;
+    const battlemage = isBattlemageGpuName(caps.deviceName);
+    vfCurveObservedLive = observeVfCurveSnapshot(null, state.vfCurve, bounds, battlemage).points;
+    vfCurveObservedStock = nativeStock;
+    redrawVfCurveEditor?.();
+    updateVfCurveEditorNote?.();
+  }
+  // Publish the fresh snapshot: a tab/card switch re-renders THIS, never the
+  // pre-revert cache.
+  ctx.store.set({ state });
+  for (const key of new Set([...Object.keys(values), ...controls])) refreshCard(key);
+  refreshLockReadout();
+  refreshLockEditor();
+  updateFloating();
 }
 
 function paintSupervise(): void {
@@ -1056,6 +1275,11 @@ function settleSupervise(state: TuningSuperviseState): void {
   paintSupervise();
   updateFloating();
   announceSupervise(state);
+  // A settle that PUT THE TUNING BACK (the host's revert to LKG/stock, or the
+  // verified manual reset that markTuningSuperviseReset settles here) leaves
+  // the cards painted from the pre-window tuple. Re-read the driver and
+  // repaint from the hardware - the applied markers are gone with the write.
+  if (tuningSuperviseRevertedTuning(state)) void reReadTuningAfterSupervisedRevert(state);
   // A settled FAILED test (a failed host revert, or a non-pass that still
   // offers the reset) is exactly what "Reset to defaults" is for: exercise it
   // ONCE for this write generation instead of only painting a button. The
@@ -1106,11 +1330,15 @@ async function startSupervisedSoak(deviceId: number, deviceKey: string): Promise
   try {
     started = await api.stabilityRunStart({
       deviceKey,
-      cadenceMs: TUNING_SOAK_CADENCE_MS,
-      durationSec: TUNING_SOAK_DURATION_SEC,
-      // One render-integrity readback per submission. The native default (8)
-      // gave ~1 check/s in 30 s, which a 1/64-per-check corruption can pass by
-      // luck and poison the LKG; Auto Tuning's VRAM stage uses the same 1.
+      // The Auto Tuning final validation's own cadence and window: the opt-in
+      // is literally that 60 s validation applied to the user's manual tuning
+      // (the shorter 30 s window let a marginal VRAM tuning pass by luck).
+      cadenceMs: AUTO_OC_CADENCE_MS,
+      durationSec: AUTO_OC_FINAL_VALIDATION_SEC,
+      // One render-integrity readback per submission - the cadence the final
+      // validation's combined session uses. The native default (8) gave ~1
+      // check/s, which a 1/64-per-check corruption can pass by luck and poison
+      // the LKG.
       probeInterval: TUNING_SOAK_PROBE_INTERVAL,
       // The host restores the last verified tuning on any non-pass and clears
       // the manual lease it wrote for this apply when the run passes.
@@ -1146,7 +1374,8 @@ async function startSupervisedSoak(deviceId: number, deviceKey: string): Promise
   supervise = attachTuningSuperviseRun(supervise, runId, Date.now(), started?.effectiveDurationSec);
   // ...and a run the host already settled (a refused workload, an immediate
   // not-stressing abort) must not paint a fresh clean-window promise.
-  const first = advanceTuningSupervise(supervise, started ?? null);
+  // Receipt-to-receipt timing can include transport latency; it is not an exact host interval.
+  const first = advanceTuningSupervise(supervise, started ?? null, performance.now());
   if (first.phase !== 'soaking') {
     settleSupervise(first);
     return;
@@ -1190,7 +1419,9 @@ async function pollSupervisedSoak(
     // itself is already settled or owned by a newer apply.
     if (!tuningSuperviseAccepts(supervise, runId, binding)) return;
     if (!status) continue;
-    const next = advanceTuningSupervise(supervise, status);
+    // The settling interval is receipt-to-receipt, can include transport latency,
+    // and must not be described as an exact host sampling interval.
+    const next = advanceTuningSupervise(supervise, status, performance.now());
     if (next === supervise) continue;
     if (next.phase !== 'soaking') {
       settleSupervise(next);
@@ -1295,6 +1526,10 @@ async function resetSupervisedTuning(): Promise<void> {
     stopSuperviseTick();
     paintSupervise();
     updateFloating();
+    // The verified reset ends this window as 'reverted': re-read and repaint
+    // the cards from the hardware, clearing the applied markers of the write
+    // the reset replaced (the reset reply alone leaves them on screen).
+    void reReadTuningAfterSupervisedRevert(supervise);
     toast('success', 'Reset to defaults', 'The driver reports stock tuning on this GPU.');
   } catch (caught) {
     toast('error', 'Reset to defaults failed', caught instanceof Error ? caught.message : String(caught));
@@ -1421,6 +1656,20 @@ export const tuningPage: Page = {
       // negative slider draft or readout.
       const exposedRange = cardSliderRange(caps, key) ?? caps.ranges[key];
       values[key] = snapToRange(typeof cur === 'number' ? cur : exposedRange.default, exposedRange);
+    }
+    // A supervised revert whose driver re-read FAILED left this device's store
+    // snapshot stale. Never paint that cache as the hardware state: every
+    // control starts unknown, and the retry below replaces it with the read.
+    const retrySupervisedRead = supervisedRevertReadFailed !== null
+      && supervisedRevertReadFailed.deviceId === s.deviceId
+      && supervisedRevertReadFailed.writeGeneration === tuningWriteGeneration
+      && (supervisedRevertReadFailed.deviceKey.length === 0
+        || supervisedRevertReadFailed.deviceKey === focusedDeviceKey(s));
+    // A retry that a newer write retired is dropped, not replayed.
+    if (supervisedRevertReadFailed !== null && !retrySupervisedRead) supervisedRevertReadFailed = null;
+    if (retrySupervisedRead) {
+      currentState = null;
+      unknownControls = new Set(controls);
     }
 
     const stageVfCurveReset = (): boolean => {
@@ -1955,6 +2204,7 @@ export const tuningPage: Page = {
             vfCurveDefault: fresh.vfCurveDefault,
           };
           currentState = refreshedState;
+          unknownControls = new Set<string>();
           ctx.store.set({ state: refreshedState });
           redrawVfCurveEditor?.();
           refreshCard('gpuFreqOffsetMhz');
@@ -2960,8 +3210,9 @@ export const tuningPage: Page = {
       void refreshSysmanVoltageOffset(ctx, ctx.store.get().deviceId);
     };
 
-    // B4b (shipped): the supervised manual-apply window is the 30 s validation
-    // stress test started by `startSupervisedSoak` once an opted-in tuning
+    // B4b (shipped): the supervised manual-apply window is the validation
+    // stress test (Auto Tuning's 60 s final-validation window) started by
+    // `startSupervisedSoak` once an opted-in tuning
     // write lands (see the block above `tuningPage`). It owns NO recovery: B2's native lease is the
     // durability, so this apply never journals and never restores on its own.
     // M9: `only` - the per-card apply path: the SAME machinery (waiver
@@ -3462,6 +3713,11 @@ export const tuningPage: Page = {
       viewContainer,
     );
     renderTuningSurface();
+    // Retry the supervised revert's read now that the cards exist: the store
+    // cache this render started from was pre-revert (see retrySupervisedRead).
+    if (retrySupervisedRead && supervisedRevertReadFailed !== null) {
+      void reReadTuningAfterSupervisedRevert(supervisedRevertReadFailed);
+    }
   },
 
   onUpdate(container: HTMLElement, ctx: PageContext) {
@@ -3496,6 +3752,8 @@ export const tuningPage: Page = {
     // current) - no full rebuild, no navigation.
     if (ocStateChanged(currentState, s.state)) {
       currentState = s.state;
+      // A fresh store snapshot answers every control again.
+      unknownControls = new Set<string>();
       if (vfCurveSupported && s.caps?.vfCurveRange) {
         const battlemage = isBattlemageGpuName(s.caps.deviceName);
         const liveObservation = observeVfCurveSnapshot(vfCurveObservedLive ?? null, s.state?.vfCurve, s.caps.vfCurveRange, battlemage);

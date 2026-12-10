@@ -322,8 +322,8 @@ Restore/mode rules:
 
 The saved core profile is named exactly **Auto OC** and includes
 `{ powerLimitW, gpuVoltOffsetV (if used), gpuFreqOffsetMhz, fanMode: 'auto' }`
-and `ocOnBoot: false`. The core ramp is **+25 MHz steps to +200 MHz**
-(`min(200, range.max)`). A re-run updates the same named profile.
+and `ocOnBoot: false`. The core ramp is **+25 MHz steps to +175 MHz**
+(`min(175, range.max)`). A re-run updates the same named profile.
 
 ## VF target modes
 
@@ -336,9 +336,9 @@ the saved VF profile is **curve-only plus PL/VRAM/fan**; it never contains
 `gpuVoltOffsetV`. The result line reports the measured `gpuVoltageV` effect
 when the sensor exists, otherwise the derived effect is labelled.
 
-- **Undervolt:** candidates are `k*`, `k*−1`, …, five rungs. Each candidate
-  lifts the candidate rung and every rung above it toward the next stock
-  frequency, applies it, settles 3 s and runs a **24 s** evidence window; the
+- **Undervolt:** the Auto Tuning candidates target **−20, −40 and −60 mV**.
+  Each candidate steepens the stock VF table to reach its target at the reference
+  clock, applies it, settles 3 s and runs a **24 s** evidence window; the
   walk keeps the lowest-voltage candidate that maintains the stock clock inside
   the baseline noise band. The window is far above the host's own minimum run
   length (`STABILITY_DURATION_MIN_SEC` = 10 s) and keeps polling

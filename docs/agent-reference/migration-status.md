@@ -260,14 +260,16 @@
   carries a "Run stress test after apply" box (default OFF, session-only,
   rendered only while a change is pending; the GPU-lock editor row carries the
   same box and both share one flag). With it ON, an apply that lands a control
-  starts ONE 30 s `stability-run-start` validation stress test
+  starts ONE 60 s `stability-run-start` validation stress test - the same
+  window and cadence Auto Tuning's final validation uses (a shorter window let
+  a marginal VRAM tuning pass by luck) -
   (`onAbort:'restore-lkg'`, `validation:true`, `probeInterval:1`) and shows a
   cancellable countdown banner ("Keeping this tuning if the next N s stay clean — Revert
   now" / "Revert now" / "Cancel"). The countdown counts down the host's own
   `effectiveDurationSec` (from the start reply and every status), never the
   renderer's requested constant, so a host clamp or lengthening is never
   contradicted; mid-window the remaining seconds name their window ("… next
-  10 s stay clean (of the 30 s test) …"), and a start reply the host already
+  10 s stay clean (of the 60 s test) …"), and a start reply the host already
   settled (refused workload, an immediate `not-stressing` abort) settles the
   window instead of painting a fresh clean-window promise. A host `passed`
   verdict is kept only when the window also measured enough coverage and load:
@@ -306,7 +308,15 @@
   toasts an error and offers Reset to defaults bound to the ORIGINATING device,
   announced only after `resetToDefaults` returns a stock `ResetResponse.state`.
   A refused start (unsafe TDR policy, an active run) degrades to "Tuning kept
-  without a stress test" with `validated:false`. Durability stays native: the manual
+  without a stress test" with `validated:false`. A settle that PUT THE TUNING
+  BACK (`reverted`: the host's LKG/stock revert, its stock fallback, the
+  once-per-generation auto-reset and the verified manual Reset to Defaults)
+  makes the page re-read `getCurrentSettings` + `getCapabilities` for the
+  originating adapter and repaint every card from that read
+  (`tuningRevertRead` -> `resetStockIsProven`), clearing the applied
+  markers and publishing the fresh snapshot to the store so a tab/card switch
+  renders the hardware state instead of the pre-revert cache; an unreadable
+  read paints unknown, never the old applied value. Durability stays native: the manual
   lease is written before the apply and cleared when the validation run passes,
   and the renderer never writes or clears the journal, so this page claims
   validation but never a durability it did not observe. Any supervised
@@ -506,11 +516,12 @@
   profiles (`vfCurveAutoTuned:true`) still apply unchanged because the VF write
   is generic.
 
-  Undervolt evidence contract (renderer, 2026-12-09): one Stability session
-  hosts the walk, every candidate window is **24 s** (3 s settle kept) and the
-  session asks the host for `probeInterval: 1` so its windows and its 60 s
-  validation actually record checks. The session is a SHARED sweep, so it never
-  claims `validation:true`. `vfUndervoltSessionSeconds` is computed from the
+  Undervolt evidence contract (renderer, 2026-12-09): a shared Stability session
+  hosts the walk, every candidate window is **24 s** (3 s settle kept), and
+  sessions ask for `probeInterval: 1` to record checks. The shared walk is not
+  validation; each 60 s validation runs in its own `validation:true` session,
+  enabling the TDR-policy and host load gates and LKG promotion.
+  `vfUndervoltSessionSeconds` is computed from the
   real control flow (two baseline windows, five candidates and five VRAM steps,
   the `VF_UNDERVOLT_MAX_RETESTS` = 2 same-tuple allowance, the three-window
   step-back chain and three 60 s validation tuples = 876 s) and **asserted**
@@ -523,7 +534,7 @@
   remain hard aborts. A row can PASS only
   with three kinds of evidence - a render-integrity check (0 checks =
   "unverified", never a silent pass), unique-DRAM throughput above the Auto-OC
-  50 GB/s floor (the same `autoOcStressEvidence`), and a peak clock that
+  50 GB/s floor scaled for curve-sweep (`autoOcStressEvidence`), and a peak clock that
   reached the ACHIEVABLE reference `min(requestedRungMhz, baselinePeakMhz)`
   within 50 MHz (a requested curve point above the card's boost ceiling is not
   the bar; a window that cannot hold the clock the card reaches at stock is not
@@ -545,21 +556,47 @@
   is shown on VRAM rows as report-only; nothing gates on it. No bridge method
   was added: the fields are additive on the existing status.
 
+  Native load-profile coverage: `stability-run-start.loadProfile` is
+  implemented end-to-end, with unchanged default `soak` and opt-in
+  `curve-sweep` used throughout Undervolt. The host publishes clock-coverage
+  evidence and fails validation closed when a sweep is unverified; the Electron
+  mock `stability-pure.js` path is not extended. Evidence is native/renderer
+  code and pure tests, not a live run. Proof that DVFS responds sufficiently
+  remains pending a user-approved live stock validation.
+
   Host load gate (native, 2026-12-10): a `validation:true` run that ends
   `passed` is now re-verified in `stability_runtime::finish` before anything is
-  promoted. A window with `checksPerSec < 4`, `workloadUniqueBytesPerSec < 50e9`
-  or `workloadFramesInFlight < 2` - measured over the run's own elapsed time,
-  fail-closed when a figure is missing - aborts as `not-stressing` and records
-  no LKG, so the manual-apply lease is NOT cleared (`record_lkg` /
-  `clear_lease_on_validation_pass` only run for a `passed` verdict). The
-  renderer's own coverage/load floors are unchanged and still apply; this closes
-  the hole where a window the host classified as passed was promoted without
-  them. The interval-1 probe also became an asynchronous readback (ordered
-  copies + a polled query + a map only after it signals, `PROBE_READBACK_SLOTS`
-  = 2), so a probe no longer drains the submit ring; the run status and the
-  report now carry `workloadProbeInterval` and `probeWaitMsMax` (plus
-  `probeCoverage.probeInterval` / `probeWaitMsMax`) so a stalled-probe window is
-  diagnosable from `stability.json` alone.
+  promoted. A window with `checksPerSec < 4`, `workloadFramesInFlight < 2`, a
+  unique-bytes rate under 60 % of the workload's own PLANNED rate
+  (`workloadPlanUniqueBytesPerSec`, published with the status - no absolute
+  floor), a mean board power under `VALIDATION_MIN_POWER_FRACTION` (0.35) of
+  the APPLIED watts limit scaled by profile intensity (clamped to [0.25, 1.0],
+  absent/NaN defaults to 1.0;
+  `thresholdLimits.powerW` is judged only when a real limit was applied and
+  not a fallback ceiling) or a mean utilization under 60 % - all measured over the
+  run's own elapsed time, fail-closed when a figure is missing - aborts as
+  `not-stressing` and records no LKG, so the manual-apply lease is NOT cleared
+  (`record_lkg` / `clear_lease_on_validation_pass` only run for a `passed`
+  verdict). The measured power and utilization floors are what close the
+  padded window (a quarter of the plan at a quarter of the limit) that the old
+  absolute 50 GB/s byte floor admitted. The renderer's coverage/load gates still apply, with the unique-byte floor
+  scaled for curve-sweep. The interval-1 probe also became an
+  asynchronous readback (ordered copies + a polled query + a map only after it
+  signals, `PROBE_READBACK_SLOTS` = 2), so a probe no longer drains the submit
+  ring; the run status and the report now carry `workloadProbeInterval` and
+  `probeWaitMsMax` (plus `probeCoverage.probeInterval` / `probeWaitMsMax`) so a
+  stalled-probe window is diagnosable from `stability.json` alone.
+
+  Workload ring depth (native, 2026-12-10): `FRAMES_IN_FLIGHT` went 3 -> 6.
+  Three in flight was the load cap, not just a scheduling buffer: the submit
+  thread could not keep more than three submissions queued across a wake-up, so
+  the engine drained between them and a live window delivered about a quarter of
+  the plan. Six doubles the queued work (~6 x 156 ms at the planned period,
+  ~0.94 s of tail). The stop path is sized to that ring:
+  `PROBE_STOP_DRAIN_MS` 750 -> 1200 (the window-end readback is ordered behind
+  every queued submission) and `WORKLOAD_STOP_DEADLINE` 2 s -> 3 s, so the
+  drain and the join still fit and `stop()` never detaches a live submit
+  thread.
 - Debug builds accept `ARC_POWER_DEBUG_PORT=<port>` to open the main WebView2
   debugging port for developer hardware runs; release builds ignore it.
 - Auto Tuning ships enabled on **Intel Arc B570 and B580 only** (renderer

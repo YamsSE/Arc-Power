@@ -21,7 +21,7 @@ import type { VfCurvePoint } from './vf-curve.ts';
 // quickly (15 s each), while core runs a 20 s window per step followed by a
 // 60 s final validation at the last passing step.
 
-export const AUTO_OC_CAP_MHZ = 200;
+export const AUTO_OC_CAP_MHZ = 175;
 export const AUTO_OC_STEP_MHZ = 25;
 /** PL and voltage share ONE short window (product decision: ≤5 s total). */
 export const AUTO_OC_PL_SOAK_SEC = 5;
@@ -32,6 +32,12 @@ export const AUTO_OC_PL_VOLT_SOAK_SEC = 5;
 export const AUTO_OC_CORE_SOAK_SEC = 20;
 /** Final validation at the last passing core step. */
 export const AUTO_OC_FINAL_VALIDATION_SEC = 60;
+/**
+ * The Stability workload cadence every Auto Tuning window asks for (the shared
+ * stability default). One constant so the opt-in supervised test on the Tuning
+ * page cannot drift from the final validation's own cadence.
+ */
+export const AUTO_OC_CADENCE_MS = 600;
 /** Bounded step-down retests after a failed final validation. */
 export const AUTO_OC_FINAL_VALIDATION_STEP_DOWNS = 2;
 /** Default/global window kept for plan-level compatibility. */
@@ -885,15 +891,17 @@ export function renderFaultEvidence(status: AutoOcSoakStatus | null | undefined)
  * never be a validated tuning.
  */
 export const AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC = 50_000_000_000;
-/** A window must cover this much wall time before its throughput is judged. */
+export const CURVE_SWEEP_STRESS_FRACTION = 0.5;
+/** Throughput is measurable only when the window exceeds this duration. */
 export const AUTO_OC_STRESS_MIN_WINDOW_MS = 3000;
 
 export interface AutoOcStressEvidenceInput {
+  minBytesPerSec?: number | null;
   /** Unique bytes retired DURING the window (a cumulative-counter delta). */
   uniqueBytes?: number | null;
   /** The window's real wall time in ms. */
   elapsedMs?: number | null;
-  /** The host's published since-start rate, used only when no delta exists. */
+  /** The host's since-start rate; retained for compatibility, not window evidence. */
   publishedBytesPerSec?: number | null;
   framesInFlight?: number | null;
   /** `probeCoverage.checksPerSec` when the host published it, else derived. */
@@ -932,8 +940,7 @@ function formatRate(bytesPerSec: number): string {
  * The per-window rate is derived from the CUMULATIVE `workloadUniqueBytes`
  * delta, because the published `workloadUniqueBytesPerSec` is a since-start
  * average: on a long shared session it would hide a window that collapsed
- * halfway through. The published rate is a named fallback when a host does not
- * expose the counter.
+ * halfway through. A since-start rate cannot prove a window's load.
  */
 export function autoOcStressEvidence(
   input: AutoOcStressEvidenceInput,
@@ -943,20 +950,20 @@ export function autoOcStressEvidence(
   const derived = bytes !== null && bytes >= 0 && ms !== null && ms >= 1000
     ? bytes / (ms / 1000)
     : null;
-  const published = finiteOrNull(input.publishedBytesPerSec);
-  const rate = derived ?? (published !== null && published > 0 ? published : null);
+  const rate = derived;
   const framesInFlight = finiteOrNull(input.framesInFlight);
   const checksPerSec = finiteOrNull(input.checksPerSec);
-  const measured = rate !== null && ms !== null && ms >= AUTO_OC_STRESS_MIN_WINDOW_MS;
+  const measured = rate !== null && ms !== null && ms > AUTO_OC_STRESS_MIN_WINDOW_MS;
   // "At ~100 % 3d" is what makes low memory traffic a COLLAPSE rather than a
   // legitimately compute-bound window. An unknown utilization is treated as
   // busy: the workload is a bandwidth sweep, so its own traffic is the floor.
   const percent3d = finiteOrNull(input.percent3d);
   const busy = percent3d === null || percent3d >= 90;
-  const collapsed = measured && rate !== null && rate < AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC && busy;
+  const floor = finiteOrNull(input.minBytesPerSec) ?? AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC;
+  const collapsed = measured && rate !== null && rate < floor && busy;
   const parts: string[] = [];
   if (checksPerSec !== null) parts.push(checksPerSec.toFixed(1) + ' checks/s');
-  if (rate !== null) parts.push(formatRate(rate) + ' unique' + (derived === null ? ' (published)' : ''));
+  if (rate !== null) parts.push(formatRate(rate) + ' unique');
   if (framesInFlight !== null) {
     parts.push(framesInFlight + (framesInFlight === 1 ? ' frame' : ' frames') + ' in flight');
   }
@@ -970,7 +977,7 @@ export function autoOcStressEvidence(
     inconclusive: collapsed && rate !== null
       ? 'Inconclusive: the workload was not stressing the GPU ('
         + formatRate(rate) + ' of unique traffic in the window, under the '
-        + formatRate(AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC) + ' floor), so this window is not a validated tuning.'
+        + formatRate(floor) + ' floor), so this window is not a validated tuning.'
       : null,
   };
 }

@@ -16,13 +16,15 @@ import type { AutoOcJournal, AutoOcJournalVf } from '../arcpower.d.ts';
 import { isBattlemageGpuName } from '../pure/hardware-icons.ts';
 import { gpuApplyTargetOptions, type ExpectedGpuApplyTarget } from '../pure/gpu-apply-target.ts';
 import {
-  AUTO_OC_FINAL_VALIDATION_SEC,
+  AUTO_OC_CADENCE_MS, AUTO_OC_FINAL_VALIDATION_SEC,
   autoOcPreflight, autoOcStageRange, autoOcStageSupported, autoOcStageUnits,
   buildAutoOcStagedPlan, coreRunStart, preferSettledSoak,
   type AutoOcFacts, type AutoOcRefusal, type AutoOcSoakStatus, type AutoOcStageName,
   type AutoOcStagePlan, type AutoOcStagedPlan, type AutoOcUnitConversion,
 } from '../pure/auto-oc.ts';
 import { autoOcPassMark } from '../pure/auto-oc-pass.ts';
+import { formatRowFailure } from '../pure/window-verdict.ts';
+import { toWindowStatus } from '../pure/window-status.ts';
 import { coreVramTempCell } from '../pure/temp-display.ts';
 import {
   AUTO_TUNING_UNSUPPORTED_NOTE, autoOcEntryVisible, autoOcLiveRunAllowed, autoTuningModelOf,
@@ -42,7 +44,7 @@ import {
   type VfApplyResponse,
 } from '../pure/vf-scan.ts';
 import { planVramStage } from '../pure/auto-oc.ts';
-import { buildVfUndervoltPlan, VF_UNDERVOLT_WINDOW_SEC } from '../pure/vf-undervolt.ts';
+import { AUTO_UV_TARGETS_MV, VF_UNDERVOLT_TARGET_MV, buildVfUndervoltPlan, VF_UNDERVOLT_WINDOW_SEC, type VfCurveCoverage, type VfCurveSample } from '../pure/vf-undervolt.ts';
 import { runVfUndervolt, type VfUndervoltApi, type VfUndervoltCapture, type VfUndervoltStatus } from '../vf-undervolt-runner.ts';
 import { tuningFinishedCore, TUNING_FINISHED_CAVEAT } from '../pure/auto-tuning-copy.ts';
 import {
@@ -764,7 +766,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       },
       startSoak: async (seconds: number, options?: { probeInterval?: number; validation?: boolean }) => {
         const run = await api.stabilityRunStart({
-          deviceKey, cadenceMs: 600, durationSec: seconds,
+          deviceKey, cadenceMs: AUTO_OC_CADENCE_MS, durationSec: seconds,
           // The runner owns recovery, so the host never reverts this run.
           onAbort: 'none',
           // `validation:true` ONLY for the runner's explicit fixed-tuple
@@ -813,22 +815,8 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
           ? 'aborted'
           : latest.state === 'completed' ? 'completed' : 'running';
         const status = {
-          state,
-          outcome: latest.outcome,
-          sampleCount: latest.sampleCount,
-          thresholdBreaches: latest.thresholdBreaches,
-          abortReason: latest.abortReason,
-          metrics: latest.metrics,
-          whea: latest.whea,
-          sysman: latest.sysman ?? null,
-          driverFaultCount: latest.driverFaultCount ?? 0,
-          tdrCount: latest.tdrCount ?? 0,
-          artifactErrorCount: latest.artifactErrorCount ?? 0,
-          artifactChecks: latest.artifactChecks ?? 0,
-          renderFaults: latest.renderFaults ?? null,
-          abortDetails: latest.abortDetails ?? null,
-          // Contract B1: preserve the host's revert evidence through the
-          // adapter so the runner can name a confirmed outcome or a failure.
+          ...toWindowStatus(latest), state,
+          // Retain the adapter's nullable recovery contract.
           revertState: latest.revertState ?? null,
           reverted: latest.reverted ?? null,
           revertTarget: latest.revertTarget ?? null,
@@ -1472,61 +1460,42 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     syncUndervoltProgress();
     body.append(el('p', { class: 'auto-oc-modal-note', text: 'Power limit: stock (not raised in Undervolt).' }));
 
-    const table = el('table', { class: 'auto-oc-table auto-oc-uv-table' });
-    table.append(el('thead', {}, [el('tr', {}, [
-      el('th', { scope: 'col', text: 'Row' }),
-      el('th', { scope: 'col', text: 'Mean' }),
-      el('th', { scope: 'col', text: 'Peak' }),
-      el('th', { scope: 'col', text: 'UV' }),
-      el('th', { scope: 'col', text: 'VRAM' }),
-      el('th', { scope: 'col', text: '°C' }),
-      el('th', { scope: 'col', text: 'Pass' }),
-    ])]));
-    const tbody = el('tbody');
+    const { table, tbody } = buildStepTable('auto-oc-table auto-oc-uv-table');
     const results = undervoltStatus?.rows ?? uvPlanRows().map((row) => ({
       id: row.id, kind: row.kind, offset: row.offset, vramMhz: row.vramMhz, label: row.label,
-      state: 'pending' as const, detail: '', meanClockMhz: null, maxClockMhz: null,
-      spreadMhz: null, measuredVoltageV: null, voltageDeltaMv: row.voltageDeltaMv,
-      tempC: null, vramTempC: null, samples: 0, artifactChecks: 0, unverified: false, curve: null,
+      state: 'pending' as const, detail: '', causes: [], measuredVoltageV: null, voltageDeltaMv: row.voltageDeltaMv,
+      observedVramMhz: null, vramDeltaMhz: null, tempC: null, vramTempC: null,
     }));
     for (const row of results) {
-      const mark = row.state === 'passed' ? '✓' : row.state === 'failed' ? '✗'
-        : row.state === 'unverified' ? '?' : '—';
-      // The final combined validation proves a UV + VRAM tuple, not a core
-      // clock: its value columns name the applied UV delta and the final VRAM
-      // clock instead of repeating the window's core mean/peak.
-      const finalCombined = row.kind === 'validation' && row.label.startsWith('Validation 60 s');
-      // EVERY row shows the window's core|VRAM pair when the host published
-      // both; a row with no VRAM reading falls back to core-only.
-      const temp = coreVramTempCell(row.tempC, row.vramTempC);
-      tbody.append(el('tr', { dataset: { state: row.state } }, [
-        el('td', { text: row.label }),
-        el('td', { class: 'auto-oc-value', text: finalCombined ? '—' : row.meanClockMhz !== null ? Math.round(row.meanClockMhz) + ' MHz' : '—' }),
-        el('td', { class: 'auto-oc-value', text: finalCombined ? '—' : row.maxClockMhz !== null ? Math.round(row.maxClockMhz) + ' MHz' : '—' }),
-        el('td', {
-          class: 'auto-oc-value auto-oc-uv-evidence',
-          title: row.samples > 0 ? row.samples + ' samples / ' + row.artifactChecks + ' checks' : '',
-          text: row.voltageDeltaMv === null ? '—'
-            : Math.round(row.voltageDeltaMv) === 0 ? '0 mV (stock)'
-              : '-' + Math.abs(Math.round(row.voltageDeltaMv)) + ' mV in curve'
-                + (row.measuredVoltageV !== null ? ' (measured)' : ' (derived)'),
-        }),
-        el('td', {
-          class: 'auto-oc-value',
-          text: row.vramMhz !== null ? Math.round(row.vramMhz) + ' MHz' : '—',
-        }),
-        el('td', {
-          // Both the core and the VRAM temperature ride the row, report-only:
-          // neither ever gates a pass or a failure.
-          text: temp.text,
-          title: temp.title,
-        }),
-        el('td', { class: 'auto-oc-health auto-oc-pass', dataset: { pass: row.state === 'passed' ? 'pass' : row.state === 'failed' ? 'fail' : 'neutral' }, title: row.detail }, [
-          el('span', { text: mark, 'aria-label': row.state }),
-        ]),
-      ]));
+      const isVram = row.kind === 'vram' || (row.kind === 'validation' && row.label.includes('VRAM '));
+      const isUv = row.kind === 'candidate' || (row.kind === 'validation' && !isVram);
+      const value = isVram && row.vramMhz !== null ? Math.round(row.vramMhz) + ' MHz'
+        : isUv && row.voltageDeltaMv !== null
+          ? Math.round(row.voltageDeltaMv) === 0 ? '0 mV (stock)'
+            : '−' + Math.abs(Math.round(row.voltageDeltaMv)) + ' mV in curve'
+              + (row.measuredVoltageV !== null ? ' (measured)' : ' (derived)')
+          : '—';
+      const observation = isVram && row.state === 'passed' && row.observedVramMhz !== null
+        ? ' · ' + Math.round(row.observedVramMhz) + ' MHz observed'
+          + (row.vramDeltaMhz !== null ? ' (' + (row.vramDeltaMhz >= 0 ? '+' : '') + Math.round(row.vramDeltaMhz) + ')' : '')
+        : '';
+      const stateText: Record<string, string> = {
+        passed: 'Passed', failed: 'Failed', unverified: 'Unverified',
+        pending: 'Pending', running: 'Running', skipped: 'Skipped',
+      };
+      const failure = row.state === 'failed' || row.state === 'unverified'
+        ? formatRowFailure(row.label, row.state, row.causes ?? [], row.detail) : null;
+      const result = failure?.text ?? (stateText[row.state] ?? row.state) + observation;
+      const pass = row.state === 'passed' ? 'pass' : row.state === 'failed' ? 'fail' : 'neutral';
+      tbody.append(tableRow({
+        state: row.state, stage: row.label, value, result,
+        temp: coreVramTempCell(row.tempC, row.vramTempC),
+        pass, glyph: pass === 'pass' ? '✓' : pass === 'fail' ? '✗' : '—',
+        detail: row.kind === 'validation' && !isVram && row.vramMhz !== null
+          ? (failure?.detail ?? row.detail) + ' · VRAM target ' + Math.round(row.vramMhz) + ' MHz' : failure?.detail ?? row.detail,
+        passLabel: row.state,
+      }));
     }
-    table.append(tbody);
     view.detailsBody.replaceChildren(table);
 
     if (undervoltStatus?.claim) {
@@ -1576,30 +1545,30 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     const vramPlan = planVramStage(capture?.vram ?? { supported: false, current: null, range: null });
     const vramSteps = vramPlan.skipReason === null ? vramPlan.steps : [];
     const plan = buildVfUndervoltPlan(undefined, vramSteps);
-    const rows = plan.map((row, index) => ({
+    const rows = plan.map((row) => ({
       id: row.id, kind: row.kind, offset: row.offset,
       vramMhz: row.vramMhz ?? (row.kind === 'validation' ? Math.round(vram) : null), label: row.label,
       state: 'passed' as const,
       detail: row.kind === 'baseline' ? 'Baseline window recorded.'
-        : row.kind === 'candidate' ? 'Held the stock clock at ' + Math.min(100, index * 20) + ' mV less (derived).'
+        : row.kind === 'candidate' ? 'Held the stock clock at ' + AUTO_UV_TARGETS_MV[-(row.offset ?? 0)] + ' mV less (derived).'
           : row.kind === 'vram' ? 'VRAM step held the ' + VF_UNDERVOLT_WINDOW_SEC + ' s window.'
             : 'Validation held the clock.',
       meanClockMhz: 1890, maxClockMhz: 1910, spreadMhz: 20,
-      measuredVoltageV: null,
-      voltageDeltaMv: row.kind === 'candidate' ? -Math.min(100, index * 20)
-        : row.kind === 'validation' ? -100 : null,
+      measuredVoltageV: null, observedVramMhz: null, vramDeltaMhz: null,
+      voltageDeltaMv: row.kind === 'candidate' ? -AUTO_UV_TARGETS_MV[-(row.offset ?? 0)]
+        : row.kind === 'validation' ? -VF_UNDERVOLT_TARGET_MV : null,
       tempC: 61, vramTempC: row.kind === 'vram' || row.kind === 'validation' ? 72 : null,
       samples: 12, artifactChecks: 20, unverified: false, curve: null,
     }));
     undervoltStatus = {
-      phase: 'completed', rows, activeIndex: -1, baselineMeanMhz: 1890, noiseMhz: 50, anchorIndex: 5,
-      winner: null, winnerMeanMhz: 1890, voltageDeltaMv: -100, voltageMeasured: false,
+      phase: 'completed', rows, activeIndex: -1, baselineMeanMhz: 1890, noiseMhz: 50, meanNoiseMhz: 50, clockRangeMhz: 0, anchorIndex: 5,
+      winner: null, winnerMeanMhz: 1890, voltageDeltaMv: -VF_UNDERVOLT_TARGET_MV, voltageMeasured: false,
       boundReached: true, limitFound: false,
-      winnerNote: 'Deepest tested: 5 candidates; the walk bound was reached.',
+      winnerNote: 'Deepest tested: ' + AUTO_UV_TARGETS_MV.length + ' candidates; the walk bound was reached.',
       profileSaved: true, profileActivated: true, activationStatus: 'success', activationMessage: null,
       journalCleared: true, restored: false, fatal: null,
       claim: 'Tuning Finished: Following Settings found as Stable: stock clock, '
-        + Math.round(vram) + ' MHz VRAM @ -100 mV',
+        + Math.round(vram) + ' MHz VRAM @ -' + VF_UNDERVOLT_TARGET_MV + ' mV',
       message: 'Preview only — simulated, no GPU writes.',
     };
   }
@@ -1678,12 +1647,10 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       clearJournal: async () => { await api.autoOcJournalClear(); },
       startSession: async (seconds, options) => {
         const run = await api.stabilityRunStart({
-          deviceKey, cadenceMs: 600, durationSec: seconds,
+          deviceKey, cadenceMs: AUTO_OC_CADENCE_MS, durationSec: seconds,
           onAbort: 'none',
-          // The UV session hosts the baseline, every candidate window AND the
-          // validation windows of several tuples: it is a shared sweep session,
-          // so it is NOT a fixed-tuple validation run and never claims one.
-          validation: false,
+          validation: options?.validation === true,
+          ...(options?.loadProfile === undefined ? {} : { loadProfile: options.loadProfile }),
           ...(options?.probeInterval === undefined ? {} : { probeInterval: options.probeInterval }),
         });
         return run.runId;
@@ -1697,7 +1664,14 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
         if (!latest || latest.state === 'unknown') return null;
         const total = Number(latest.whea?.errorCount ?? 0);
         const base = Number(latest.whea?.baselineErrorCount ?? 0);
+        const sweep = latest as typeof latest & { loadProfile?: string | null; curveCoverage?: VfCurveCoverage | null; curveSamples?: VfCurveSample[] | null; workloadPlanIntensity?: number | null; metrics?: typeof latest.metrics & { gpuVoltageV?: number | null; throttle?: Record<string, unknown> | number | null } };
         return {
+          ...toWindowStatus(latest),
+          loadProfile: sweep.loadProfile ?? null,
+          curveCoverage: sweep.curveCoverage ?? null,
+          curveSamples: sweep.curveSamples ?? null,
+          workloadPlanIntensity: sweep.workloadPlanIntensity ?? null,
+          throttle: sweep.metrics?.throttle ?? null,
           state: latest.state,
           outcome: latest.outcome,
           abortReason: latest.abortReason,
@@ -1705,6 +1679,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
           artifactChecks: latest.artifactChecks,
           tdrCount: latest.tdrCount,
           artifactErrorCount: latest.artifactErrorCount,
+          vramAllocationComplete: latest.vramAllocationComplete ?? null,
           wheaErrorCount: Math.max(0, total - base),
           wheaAvailable: latest.whea?.available !== false && !latest.whea?.error,
           sysmanAvailable: latest.sysman?.available !== false && !latest.sysman?.error,
@@ -1716,8 +1691,9 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
           endedAt: latest.endedAt ?? null,
           tempC: latest.metrics?.currentTempC ?? null,
           vramTempC: latest.metrics?.vramTempC ?? null,
+          vramClockMhz: latest.metrics?.vramClockMhz ?? null,
           gpuClockMhz: latest.metrics?.gpuClockMhz ?? null,
-          gpuVoltageV: telemetry?.gpuVoltageV ?? null,
+          gpuVoltageV: sweep.metrics?.gpuVoltageV ?? telemetry?.gpuVoltageV ?? null,
           powerW: latest.metrics?.powerW ?? telemetry?.powerW ?? null,
           // The native workload's accounting, for the row's own diagnosis and
           // for the load-coverage gate. Absent on a host that never publishes
@@ -2394,43 +2370,44 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     // Every step row reports BOTH temperatures from its window; a row with no
     // VRAM reading falls back to core-only.
     const temp = coreVramTempCell(step.tempC, step.vramTempC);
-    return el('tr', { dataset: { state: step.state } }, [
-      el('td', {
-        text: step.tableLabel ?? (STAGE_LABEL[step.stage] + (step.finalValidation ? ' · final' : '')),
-      }),
-      el('td', { class: 'auto-oc-value', text: formatStep(step.stage, step.value) }),
-      el('td', {
-        text: (STATE_TEXT[step.state] ?? step.state) + observation + load,
-        title: step.state === 'failed' ? step.detail ?? '' : '',
-      }),
-      el('td', { text: temp.text, title: temp.title }),
-      el('td', {
-        class: 'auto-oc-health auto-oc-pass',
-        dataset: { pass: mark.state },
-        title: mark.state === 'neutral' ? mark.title : (step.detail || mark.title),
-      }, [
-        el('span', {
-          class: mark.state === 'fail' ? 'text-error' : '',
-          text: mark.glyph,
-          'aria-label': mark.title,
-          role: 'img',
-        }),
+    const stage = step.tableLabel ?? (STAGE_LABEL[step.stage] + (step.finalValidation ? ' · final' : ''));
+    const failure = step.state === 'failed' || step.state === 'unverified'
+      ? formatRowFailure(step.tableLabel ?? (stage + ' ' + formatStep(step.stage, step.value)),
+        step.state, step.causes ?? [], step.detail ?? '') : null;
+    return tableRow({
+      state: step.state,
+      stage,
+      value: formatStep(step.stage, step.value),
+      result: failure?.text ?? (STATE_TEXT[step.state] ?? step.state) + observation + load,
+      temp, pass: mark.state, glyph: mark.glyph,
+      detail: failure?.detail ?? (step.detail || mark.title), passLabel: mark.title,
+    });
+  }
+
+  type TableRowView = {
+    state: string; stage: string; value: string; result: string;
+    temp: { text: string; title: string }; pass: string; glyph: string;
+    detail: string; passLabel: string;
+  };
+
+  function tableRow(row: TableRowView): HTMLElement {
+    return el('tr', { dataset: { state: row.state }, title: row.detail }, [
+      el('td', { text: row.stage }),
+      el('td', { class: 'auto-oc-value', text: row.value }),
+      el('td', { text: row.result, title: row.detail }),
+      el('td', { text: row.temp.text, title: row.temp.title }),
+      el('td', { class: 'auto-oc-health auto-oc-pass', dataset: { pass: row.pass }, title: row.detail }, [
+        el('span', { class: row.pass === 'fail' ? 'text-error' : '', text: row.glyph,
+          'aria-label': row.passLabel, role: 'img' }),
       ]),
     ]);
   }
 
   /** The step table is built once; only its rows are replaced. */
-  function buildStepTable(): { table: HTMLElement; tbody: HTMLElement } {
-    const table = el('table', { class: 'auto-oc-table' });
-    table.append(el('thead', {}, [
-      el('tr', {}, [
-        el('th', { scope: 'col', text: 'Stage' }),
-        el('th', { scope: 'col', text: 'Value' }),
-        el('th', { scope: 'col', text: 'Result' }),
-        el('th', { scope: 'col', text: '°C' }),
-        el('th', { scope: 'col', text: 'Pass' }),
-      ]),
-    ]));
+  function buildStepTable(className = 'auto-oc-table'): { table: HTMLElement; tbody: HTMLElement } {
+    const table = el('table', { class: className });
+    const columns = ['Stage', 'Value', 'Result', '°C', 'Pass'];
+    table.append(el('thead', {}, [el('tr', {}, columns.map((text) => el('th', { scope: 'col', text })))]));
     const tbody = el('tbody');
     table.append(tbody);
     return { table, tbody };

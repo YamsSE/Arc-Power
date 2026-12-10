@@ -75,7 +75,21 @@ export const STABILITY_ABORT_REASON_COPY: Readonly<Record<string, string>> = {
 };
 
 /** Exact copy for a known abort reason; anything else is a bare "Aborted". */
-export function stabilityAbortReasonCopy(reason: string | null | undefined): string {
+export function stabilityAbortReasonCopy(reason: string | null | undefined, abortDetails?: unknown): string {
+  if (reason === 'not-stressing' && abortDetails && typeof abortDetails === 'object') {
+    const details = abortDetails as Record<string, unknown>;
+    const numberText = (value: unknown): string =>
+      typeof value === 'number' && Number.isFinite(value) ? String(value) : 'unknown';
+    if (details.failedFloor === 'checksPerSec') {
+      return "Aborted — the workload's stability checks did not run often enough ("
+        + numberText(details.checks) + ' checks, ' + numberText(details.checksPerSec)
+        + '/s; the workload can sustain about 3/s)';
+    }
+    if (details.failedFloor === 'meanPowerW') {
+      return 'Aborted — the card drew ' + numberText(details.meanPowerW) + ' W of its '
+        + numberText(details.powerLimitW) + ' W limit; the workload is memory-bound and typically sits near half';
+    }
+  }
   if (typeof reason !== 'string') return 'Aborted';
   // Own keys only: 'constructor'/'toString' must not reach Object.prototype.
   if (!Object.hasOwn(STABILITY_ABORT_REASON_COPY, reason)) return 'Aborted';

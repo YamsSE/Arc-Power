@@ -24,6 +24,7 @@ pub const LABEL: &str = "tray-menu-1000000";
 const ROLE: &str = "tray-menu";
 const CREATE_DELAY: Duration = Duration::from_millis(25);
 const SHOW_WATCHDOG: Duration = Duration::from_millis(300);
+const BLUR_SUPPRESSION: Duration = Duration::from_millis(250);
 const INITIAL_WIDTH: f64 = 300.0;
 const INITIAL_HEIGHT: f64 = 380.0;
 /// Upper bound for the CSS-pixel bounds the renderer may request. The menu is
@@ -40,11 +41,8 @@ struct State {
     unavailable: bool,
     visible: bool,
     shown: bool,
-    /// Set when the menu was closed by losing focus, which is what the same
-    /// physical right-click that closes it also does to the tray icon. The next
-    /// tray click is that closing click, not a new open. Cleared on any other
-    /// hide, so Escape/action closes never swallow the next right-click.
-    closed_by_blur: bool,
+    /// A blur may precede the tray event for the same closing gesture.
+    closed_by_blur: Option<Instant>,
     opened_at: Option<Instant>,
     create_started: Option<Instant>,
     previous_foreground: Option<isize>,
@@ -89,39 +87,58 @@ fn restore_foreground(window: Option<isize>) {
 #[cfg(not(windows))]
 fn restore_foreground(_window: Option<isize>) {}
 
+fn suppress_blur_click(elapsed: Option<Duration>, position: Option<(f64, f64)>,
+    bounds: Option<(f64, f64, f64, f64)>) -> bool {
+    if !elapsed.is_some_and(|elapsed| elapsed <= BLUR_SUPPRESSION) { return false; }
+    match (position, bounds) {
+        (Some((x, y)), Some((left, top, width, height))) =>
+            x >= left && y >= top && x < left + width && y < top + height,
+        _ => true,
+    }
+}
+
+fn log_click(path: &str, before: bool, after: bool) {
+    let timestamp_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|time| time.as_millis()).unwrap_or(0);
+    write_log(&format!("click timestamp_ms={timestamp_ms} path={path} blur_before={before} blur_after={after}"));
+}
+
 /// Handle a right-click on the tray icon. Returns true when this module owns
 /// the click; false means the caller must show the native menu immediately.
-pub fn toggle(app: &AppHandle, rect: Rect) -> bool {
-    let (ready, exists) = {
-        let Ok(mut state) = state().lock() else { return false; };
-        if state.unavailable { return false; }
+pub fn toggle(app: &AppHandle, rect: Rect, position: tauri::PhysicalPosition<f64>) -> bool {
+    let before = {
+        let Ok(mut state) = state().lock() else {
+            log_click("native-fallback-state-lock", false, false);
+            return false;
+        };
+        let before = state.closed_by_blur.is_some();
+        let blur = state.closed_by_blur.take();
+        let exists = app.get_webview_window(LABEL).is_some();
+        // Cold/unavailable paths must never be blocked by a stale blur.
+        if state.unavailable || !state.ready || !exists {
+            log_click("native-fallback-not-ready", before, false);
+            return false;
+        }
         if state.visible {
             drop(state);
-            // This click is the closing click and is consumed right here, so it
-            // must not arm the swallow for the next, deliberate click.
+            log_click("suppressed-visible-closing-click", before, false);
             hide(app, true, false);
             return true;
         }
-        // The right-click that closes the menu delivers the blur before the
-        // tray click, and that blur already hid the menu. Consume this closing
-        // click instead of reopening. Only a blur close arms the swallow, so a
-        // close by Escape or by an action never eats a legitimate reopen.
-        if state.closed_by_blur {
-            state.closed_by_blur = false;
+        let bounds = physical_rect(rect).ok().filter(|(_, _, w, h)| *w > 0.0 && *h > 0.0);
+        if suppress_blur_click(blur.map(|at| at.elapsed()), Some((position.x, position.y)), bounds) {
+            log_click("suppressed-recent-blur", before, false);
             return true;
         }
-        (state.ready, app.get_webview_window(LABEL).is_some())
+        before
     };
-    if exists && ready {
-        if let Err(error) = open(app, rect) {
-            write_log(&format!("open failed: {error}"));
-            return false;
-        }
-        return true;
+    if let Err(error) = open(app, rect) {
+        write_log(&format!("open failed: {error}"));
+        log_click("native-fallback-open-error", before, false);
+        return false;
     }
-    // Not ready: the caller shows the native menu immediately, then asks for
-    // the hidden renderer to warm up after that menu closes.
-    false
+    log_click("webview", before, false);
+    true
 }
 
 /// Start the hidden cold WebView once, after a native fallback menu has closed.
@@ -175,7 +192,7 @@ fn open(app: &AppHandle, rect: Rect) -> Result<(), String> {
         if state.visible { return Ok(()); }
         state.visible = true;
         state.shown = false;
-        state.closed_by_blur = false;
+        state.closed_by_blur = None;
         state.opened_at = Some(Instant::now());
         state.previous_foreground = foreground_window();
         state.scale = scale;
@@ -320,10 +337,7 @@ pub fn window_destroyed(_app: &AppHandle) {
     }
 }
 
-/// `closed_by_blur` must be true only when focus loss (the closing click on
-/// the tray icon or elsewhere) caused this hide. Every other hide - Escape,
-/// an action, the watchdog - clears the flag so the next right-click opens the
-/// menu immediately instead of being swallowed as a closing click.
+/// Focus loss may precede the closing tray click; suppression is time-bounded.
 pub fn hide(app: &AppHandle, restore_focus: bool, closed_by_blur: bool) {
     let (was_visible, previous, window) = {
         let Ok(mut state) = state().lock() else { return; };
@@ -331,11 +345,15 @@ pub fn hide(app: &AppHandle, restore_focus: bool, closed_by_blur: bool) {
         state.visible = false;
         state.shown = false;
         state.opened_at = None;
-        state.closed_by_blur = closed_by_blur && was_visible;
+        state.closed_by_blur = (closed_by_blur && was_visible).then(Instant::now);
         (was_visible, state.previous_foreground, app.get_webview_window(LABEL))
     };
     if let Some(window) = window { let _ = window.hide(); }
     if restore_focus && was_visible { restore_foreground(previous); }
+}
+
+pub fn focus_gained() {
+    if let Ok(mut state) = state().lock() { state.closed_by_blur = None; }
 }
 
 fn css_bounds(value: &Value) -> Result<(f64, f64, f64, f64), String> {
@@ -564,6 +582,16 @@ pub fn command(app: &AppHandle, broker: &std::sync::Arc<crate::Broker>, payload:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blur_suppression_requires_recent_click_within_available_bounds() {
+        let bounds = Some((10.0, 20.0, 24.0, 24.0));
+        assert!(suppress_blur_click(Some(Duration::from_millis(250)), Some((20.0, 30.0)), bounds));
+        assert!(!suppress_blur_click(Some(Duration::from_millis(251)), Some((20.0, 30.0)), bounds));
+        assert!(!suppress_blur_click(Some(Duration::from_millis(1)), Some((40.0, 30.0)), bounds));
+        assert!(suppress_blur_click(Some(Duration::from_millis(1)), None, None));
+        assert!(!suppress_blur_click(None, Some((20.0, 30.0)), bounds));
+    }
 
     #[test]
     fn css_bounds_reject_oversized_or_nonfinite_requests() {

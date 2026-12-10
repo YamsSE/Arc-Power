@@ -14,6 +14,10 @@ class CursorTransform {
   // the band the sprite and the transformed pointer stay inside.
   RECT source_{}, viewport_{}, clip_{};
   POINT visual_{}, mapped_{};
+  // observed_ is the last event position this hook actually processed, or the
+  // position the last warp actually reached. It is not the warp's intended
+  // target: an external clamp must be absorbed, not reported as motion.
+  POINT observed_{};
   double preciseX_{}, preciseY_{};
   HHOOK hook_{};
   HCURSOR shape_{};
@@ -30,11 +34,48 @@ class CursorTransform {
   }
   static LONG transformAxis(LONG value, LONG origin, LONG extent, LONG destinationOrigin, LONG destinationExtent) {
     const auto clamped = (std::clamp)(value - origin, 0L, extent - 1);
-    return destinationOrigin + static_cast<LONG>((static_cast<long long>(clamped) * destinationExtent) / extent);
+    // The sprite tip sits on a whole image pixel while the game consumes a whole
+    // client pixel. Round to the nearest destination pixel instead of flooring,
+    // which left the forwarded pixel up to one source pixel behind in stretch,
+    // then clamp the rounded index into range.
+    long long rounded = (static_cast<long long>(clamped) * destinationExtent + extent / 2) / extent;
+    rounded = (std::clamp)(rounded, 0LL, static_cast<long long>(destinationExtent) - 1);
+    return destinationOrigin + static_cast<LONG>(rounded);
   }
   static POINT mapPoint(POINT p, const RECT& from, const RECT& to) {
     return {transformAxis(p.x, from.left, from.right - from.left, to.left, to.right - to.left),
             transformAxis(p.y, from.top, from.bottom - from.top, to.top, to.bottom - to.top)};
+  }
+  struct CursorMotion {
+    double preciseX{}, preciseY{};
+    POINT visual{}, observed{};
+  };
+  // Integrate only the motion the pointer actually made: the delta is measured
+  // from observed_, never from the previous warp target. After a warp the caller
+  // absorbs the position it actually reached (absorbWarp), so a clamp mismatch
+  // never returns as a jump on the next event.
+  static CursorMotion advanceMotion(CursorMotion motion, POINT event,
+      const RECT& source, const RECT& viewport, const RECT& clip) {
+    const auto sw = source.right - source.left;
+    const auto sh = source.bottom - source.top;
+    const auto vw = viewport.right - viewport.left;
+    const auto vh = viewport.bottom - viewport.top;
+    const RECT& band = IsRectEmpty(&clip) ? viewport : clip;
+    motion.preciseX = (std::clamp)(motion.preciseX
+            + static_cast<double>(event.x - motion.observed.x) * vw / sw,
+        static_cast<double>(band.left), static_cast<double>(band.right - 1));
+    motion.preciseY = (std::clamp)(motion.preciseY
+            + static_cast<double>(event.y - motion.observed.y) * vh / sh,
+        static_cast<double>(band.top), static_cast<double>(band.bottom - 1));
+    motion.visual = {static_cast<LONG>(motion.preciseX), static_cast<LONG>(motion.preciseY)};
+    motion.observed = event;
+    return motion;
+  }
+  // The warp is closed-loop: whatever position it produced becomes the new
+  // baseline, so SetCursorPos mismatches are absorbed instead of replayed.
+  static CursorMotion absorbWarp(CursorMotion motion, POINT achieved) {
+    motion.observed = achieved;
+    return motion;
   }
   // Black/white renders recover premultiplied color and alpha. Reject XOR pixels,
   // which cannot be represented by a background-independent alpha sprite.
@@ -124,24 +165,20 @@ class CursorTransform {
             !GetWindowThreadProcessId(state->target_, &actualPid) || actualPid != state->pid_ ||
             GetForegroundWindow() != state->target_)
           return CallNextHookEx(state->hook_, code, message, data);
-        const LONG dx = event->pt.x - state->mapped_.x;
-        const LONG dy = event->pt.y - state->mapped_.y;
-        // Keep real source motion proportional to physical mouse movement.
-        const auto sw = state->source_.right - state->source_.left;
-        const auto sh = state->source_.bottom - state->source_.top;
-        const auto vw = state->viewport_.right - state->viewport_.left;
-        const auto vh = state->viewport_.bottom - state->viewport_.top;
-        const RECT& band = IsRectEmpty(&state->clip_) ? state->viewport_ : state->clip_;
-        state->preciseX_ = (std::clamp)(state->preciseX_ + static_cast<double>(dx) * vw / sw,
-            static_cast<double>(band.left), static_cast<double>(band.right - 1));
-        state->preciseY_ = (std::clamp)(state->preciseY_ + static_cast<double>(dy) * vh / sh,
-            static_cast<double>(band.top), static_cast<double>(band.bottom - 1));
-        state->visual_.x = static_cast<LONG>(state->preciseX_);
-        state->visual_.y = static_cast<LONG>(state->preciseY_);
+        // Integrate from the last event actually seen, then close the warp loop:
+        // read back where SetCursorPos really landed and make that the baseline.
+        CursorMotion motion{state->preciseX_, state->preciseY_, state->visual_, state->observed_};
+        motion = advanceMotion(motion, event->pt, state->source_, state->viewport_, state->clip_);
+        state->preciseX_ = motion.preciseX;
+        state->preciseY_ = motion.preciseY;
+        state->visual_ = motion.visual;
+        state->observed_ = motion.observed;
         state->mapped_ = mapPoint(state->visual_, state->viewport_, state->source_);
         if (event->pt.x != state->mapped_.x || event->pt.y != state->mapped_.y) {
           if (state->active_ && GetForegroundWindow() == state->target_) {
             state->warping_ = true; SetCursorPos(state->mapped_.x, state->mapped_.y); state->warping_ = false;
+            POINT achieved{};
+            state->observed_ = GetCursorPos(&achieved) ? achieved : state->mapped_;
           }
         }
         if (state->overlay_ && !state->redrawPending_) {
@@ -260,6 +297,10 @@ class CursorTransform {
     active_ = true;
     warping_ = true; const bool positioned = SetCursorPos(mapped_.x, mapped_.y) != FALSE; warping_ = false;
     if (!positioned) { active_ = false; stop(); return false; }
+    // Start from the position the initial warp actually reached, not the target
+    // it asked for.
+    POINT achieved{};
+    observed_ = GetCursorPos(&achieved) ? achieved : mapped_;
     moveSprite(); return true;
   }
   void stop() noexcept {
@@ -298,10 +339,66 @@ class CursorTransform {
         alphaPixel(0x00123456, 0x00123456, opaque) && opaque == 0xff123456 &&
         alphaPixel(0x00402010, 0x00bf9f8f, translucent) && translucent == 0x80402010 &&
         !alphaPixel(0x00ffffff, 0x00000000, invalid);
+
+    // ------------------------------------------------------- closed-loop warp
+    // The warp target is the mapped client pixel; the baseline is where the
+    // pointer actually is. A warp that lands exactly on target is zero motion.
+    const RECT motionSource{100, 200, 1380, 920}, motionView{0, 0, 1920, 1080};
+    CursorMotion motion{540.0, 300.0, {540, 300}, mapPoint(POINT{540, 300}, motionView, motionSource)};
+    const CursorMotion exact = advanceMotion(motion, motion.observed, motionSource, motionView, {});
+    const bool exactWarpStill = exact.visual.x == motion.visual.x && exact.visual.y == motion.visual.y;
+    // A real warp that an external writer clamps 7 px short must not replay as
+    // -7 px of motion when the landing event arrives.
+    const POINT intended = mapPoint(exact.visual, motionView, motionSource);
+    const CursorMotion clamped = absorbWarp(exact, POINT{intended.x - 7, intended.y});
+    const CursorMotion afterClamp = advanceMotion(clamped, clamped.observed, motionSource, motionView, {});
+    const bool clampedWarpNoJump = afterClamp.visual.x == clamped.visual.x && afterClamp.visual.y == clamped.visual.y;
+    // One count back from the clamp must move the sprite on the first event.
+    const CursorMotion reversal = advanceMotion(clamped, POINT{clamped.observed.x - 1, clamped.observed.y},
+        motionSource, motionView, {});
+    const bool reversalMoves = reversal.visual.x < clamped.visual.x;
+    // The sprite may rest on the last image row/column (the band clamp is not
+    // changed); the mapped tip is then the last client row/column.
+    const POINT edge = mapPoint(POINT{motionView.right - 1, motionView.bottom - 1}, motionView, motionSource);
+    const bool edgeReachable = edge.x == motionSource.right - 1 && edge.y == motionSource.bottom - 1;
+
+    // ---------------------------------------------------------- quantisation
+    // Rounding must leave the forwarded client pixel within 0.5 source px of
+    // the sprite tip's exact position, for each fill. These are the same three
+    // geometries ThumbnailPointerMap::fill produces for a 1440x900 source.
+    const RECT qSource{0, 0, 1440, 900};
+    const RECT qStretch{0, 0, 1920, 1080};
+    const RECT qFit{96, 0, 1824, 1080};
+    const RECT qCover{0, -60, 1920, 1140};
+    const RECT qCoverVisible{0, 0, 1920, 1080};
+    const auto worstSourceError = [](const RECT& view, const RECT& band, const RECT& source) {
+      double worst = 0.0;
+      const LONG vw = view.right - view.left, sw = source.right - source.left;
+      for (LONG v = band.left; v < band.right; ++v) {
+        const LONG c = transformAxis(v, view.left, vw, source.left, sw);
+        worst = (std::max)(worst,
+            std::abs(static_cast<double>(v - view.left) * sw / vw - static_cast<double>(c - source.left)));
+      }
+      const LONG vh = view.bottom - view.top, sh = source.bottom - source.top;
+      for (LONG v = band.top; v < band.bottom; ++v) {
+        const LONG c = transformAxis(v, view.top, vh, source.top, sh);
+        worst = (std::max)(worst,
+            std::abs(static_cast<double>(v - view.top) * sh / vh - static_cast<double>(c - source.top)));
+      }
+      return worst;
+    };
+    const double quantisationFit = worstSourceError(qFit, qFit, qSource);
+    const double quantisationStretch = worstSourceError(qStretch, qStretch, qSource);
+    const double quantisationCover = worstSourceError(qCover, qCoverVisible, qSource);
+    const bool quantisationOk = quantisationFit <= 0.5 + 1e-9
+        && quantisationStretch <= 0.5 + 1e-9 && quantisationCover <= 0.5 + 1e-9;
+
     return alphaOk && mid.x == 740 && mid.y == 560 && corner.x == 1379 && corner.y == 919 && reverse.x == 960 && reverse.y == 540 &&
         start.x == 100 && start.y == 200 && outside.x == 100 && outside.y == 919 &&
         coverTop.x == 0 && coverTop.y == 111 && coverBottom.x == 1439 && coverBottom.y == 920 &&
         coverUnseen.y > coverBottom.y && cover.right - cover.left == 1920 && cover.bottom - cover.top == 1200 &&
+        exactWarpStill && clampedWarpNoJump && reversalMoves && edgeReachable &&
+        quantisationOk &&
         !unarmed.active() && !unarmed.matches(nullptr, nullptr, 0, src, dst) &&
         // An unarmed transform draws nothing and never claims otherwise: the
         // sprite is a drawing only, so routing cannot depend on it.

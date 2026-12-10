@@ -20,7 +20,7 @@ const SOURCE_HELPER = path.join(path.dirname(fileURLToPath(import.meta.url)), 's
 export const SCREEN_SHARPENING_PAUSED_REASON = "Screen capture isn't included in this build, so Scale is unavailable.";
 export const SCREEN_ASR_PAUSED_REASON = "Screen capture isn't included in this build, so Arc Super Resolution is unavailable.";
 // Pin the bundled native executable before spawning it from an elevated Portable.
-const HELPER_SHA256 = '1BD73AF7A36C9A651ABF7E9D5289A4C1481852361D66500F91D67F86D29E31DD';
+const HELPER_SHA256 = '77B99EB0DE5E80CD02C15F10ACDB3294AC966D562737E2351137C5828569D750';
 const FSR_ASSETS = Object.freeze({
   'ArcPower.Fsr1.hlsl': '57E00E580F8AD852F1AAD9FC471842BB5586898CD1DD69058A9FB8AF7FB4EC07',
   'ffx_a.h': 'F60E2722FCD13989523B9164D776AB382B3692791767F3BF8BB19967F763F3FB',
