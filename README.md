@@ -8,14 +8,15 @@
 
 # Arc Power Ver. 1.4.0
 
-Arc Power is an open source Windows application for Intel Arc GPU tuning, monitoring, and control. Version 1.4.0 adds one-click diagnostic copying from error messages, consistent temperature severity colors, and quick profile/recording/overlay actions in the native tray.
+Arc Power is an open source Windows application for Intel Arc GPU tuning, monitoring, and control. Version 1.4.0 adds **Auto Tuning** for Arc B570 and B580 - one supervised run to a stable overclock and undervolt - and a new **Overlay Editor** for the in-game overlay, alongside a UI refresh across the app.
 
 ## Version 1.4.0 highlights
 
-- **Copy diagnostics from errors.** Error toasts include a one-click copy of app, Windows, GPU/driver, startup, and bounded log-tail details.
-- **Consistent temperature cues.** CPU, GPU, and VRAM temperatures use shared advisory severity colors.
-- **Tray quick actions.** Activate any unique saved OC profile (the current profile is checked), toggle recording or Instant Replay, and show/hide the overlay.
-- **Also includes the 1.3.6 fixes:** resilient sensor startup, localized Windows startup/reset handling, RTSS startup registration, and Unicode-safe game scanning.
+- **Auto Tuning, for Intel Arc B570 and B580.** One supervised run finds a stable overclock and undervolt: power limit to the accepted maximum, a +30 mV voltage offset, core in 25 MHz steps to +175 MHz, then VRAM in 25 MHz steps to 2500 MHz, validated in a single 60 s run.
+- **New Overlay Editor.** One place for the renderer, your saved layouts and the metrics, with a live preview built from the same formatter the in-game overlay uses. Layouts are assembled from up to 12 rows of 32 stats, and anything saved before this release migrates on first save.
+- **A UI refresh across the app.** Dashboard, Graphics, Tuning and Overlay now share one page grammar, with tighter cards, capsule controls and dropdowns that no longer clip long GPU names.
+
+The full list, including the tray quick actions and the 1.3.6 fixes, is in the [changelog](CHANGELOG.md).
 
 ## Upgrading from 1.3.6
 

@@ -4,9 +4,9 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Arc Power 1.4.0 | Intel Arc GPU Control</title>
-  <meta name="description" content="Arc Power 1.4.0 adds copied diagnostics, consistent temperature cues, native tray quick actions, and a standard per-machine installer.">
+  <meta name="description" content="Arc Power 1.4.0 adds Auto Tuning for Intel Arc B570 and B580, a new Overlay Editor, and a UI refresh across the app.">
   <meta property="og:title" content="Arc Power 1.4.0 | Intel Arc GPU Control">
-  <meta property="og:description" content="Tune and monitor Intel Arc GPUs with Arc Power 1.4.0. Copy diagnostics, customize the interface, and control profiles, recording, and overlays from the native tray.">
+  <meta property="og:description" content="Tune and monitor Intel Arc GPUs with Arc Power 1.4.0. Auto Tuning for B570 and B580, a new Overlay Editor, and one page grammar across the app.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://yamsse.github.io/Arc-Power/">
   <meta property="og:image" content="https://yamsse.github.io/Arc-Power/assets/og.png?v=1.4.0">
@@ -71,7 +71,7 @@
           Arc <span class="grad-text">Power</span>
         </h1>
         <p class="hero-sub">
-          One place to tune, monitor, and manage Intel Arc graphics. Version 1.4.0 adds error diagnostics, consistent temperature cues, native tray quick actions, and a standard per-machine installer.
+          One place to tune, monitor, and manage Intel Arc graphics. Version 1.4.0 adds Auto Tuning for Arc B570 and B580 - one supervised run to a stable overclock and undervolt - and a new Overlay Editor that previews layouts exactly as the in-game overlay draws them.
         </p>
         <div class="hero-actions">
           <div class="hero-actions-row">
@@ -150,8 +150,8 @@
     </header>
 
     <section class="wrap release-callout glass" aria-label="Version 1.4.0 release">
-      <div><span class="kicker mono">VERSION 1.4.0</span><h2>Diagnostics and quick controls</h2>
-      <p>Error messages can copy a bounded diagnostic snapshot; CPU, GPU, and VRAM temperatures share one set of severity cues; and the native tray provides quick profile, recording, Instant Replay, and overlay actions. The 1.3.6 monitoring, localized Windows, and Unicode game-scan fixes are included.</p></div>
+      <div><span class="kicker mono">VERSION 1.4.0</span><h2>Auto Tuning and the Overlay Editor</h2>
+      <p>Auto Tuning finds a stable overclock and undervolt on Arc B570 and B580 in one supervised 60&nbsp;s run, and the Overlay Editor assembles and previews saved layouts with the HUD's own formatter. Dashboard, Graphics, Tuning and Overlay share one page grammar, and the 1.3.6 monitoring, localized Windows, and Unicode game-scan fixes are included.</p></div>
       <a class="btn btn-primary" href="https://github.com/YamsSE/Arc-Power/releases/latest" target="_blank" rel="noopener">Latest published release</a>
     </section>
 
@@ -182,6 +182,20 @@
         <h2>Control, monitor, and manage<br>your Arc system</h2>
       </div>
       <div class="feature-grid">
+        <article class="card glass reveal">
+          <div class="card-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.2 17.5a8.5 8.5 0 1 1 15.6 0"/><path d="m12 14 4.2-6"/><circle cx="12" cy="14" r="1.5"/></svg>
+          </div>
+          <h3>Auto Tuning</h3>
+          <p>On B570 and B580, one 60&nbsp;s run finds a stable overclock and undervolt - power limit, a <strong>+30&nbsp;mV</strong> offset, core in 25&nbsp;MHz steps to <strong>+175&nbsp;MHz</strong>, then VRAM in 25&nbsp;MHz steps to 2500&nbsp;MHz. Every apply is journalled and verified by read-back; an elevated packaged build is required.</p>
+        </article>
+        <article class="card glass reveal">
+          <div class="card-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+          </div>
+          <h3>Overlay Editor</h3>
+          <p>New in 1.4.0: one place for the renderer, your saved layouts and the metrics, with a live preview built from the same formatter the in-game overlay uses. Layouts are assembled from up to 12 rows of 32 stats with per-row alignment and an 8&nbsp;px grid, and anything saved before this release opens as the old six-line stack and migrates on first save. The overlay itself stays click-through and always-on-top - clocks, temperatures, FPS with 1% Low / 99% FPS percentiles, a frametime polyline, optional CPU/GPU chip labels, Celsius or Fahrenheit, and configurable hotkey, position, size, colors, background and polling rate.</p>
+        </article>
         <article class="card glass reveal">
           <div class="card-icon">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 17h4l2-5 3 9 3-13 2 6h4"/></svg>
@@ -230,13 +244,6 @@
           </div>
           <h3>Live telemetry</h3>
           <p>Clocks, temperatures, power from GPU energy counters, fan RPM, utilization and throttle reasons - plus native RTSS FPS and frametime values (with a DXGI fallback), VRAM usage, and a CPU card with RAM type, cache readouts and CPU power on Intel and AMD, as readouts and rolling graphs.</p>
-        </article>
-        <article class="card glass reveal">
-          <div class="card-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
-          </div>
-          <h3>In-game overlay</h3>
-          <p>A click-through, always-on-top stats overlay - clocks, temperatures, FPS with 1% Low / 99% FPS percentiles and a frametime polyline. Choose optional CPU/GPU chip labels, Celsius or Fahrenheit for both Arc Power and RTSS overlays, and compact value units. Configure the hotkey, position, size, colors, background and polling rate.</p>
         </article>
         <article class="card glass reveal">
           <div class="card-icon">
