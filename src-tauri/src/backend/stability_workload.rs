@@ -3415,6 +3415,9 @@ mod tests {
             "workloadUniqueBytesBasis":"unique",
             "workloadUniqueBytesExceedsPeak":false,
             "workloadPeakBytesPerSec":WORKLOAD_DRAM_PEAK_BYTES_PER_SEC,
+            // An idle workload plans nothing: a zero plan rate can never read as
+            // a met plan by the host load gate.
+            "workloadPlanUniqueBytesPerSec":0,
             // An idle workload is never inside a probe readback.
             "workloadProbeInFlight":false,"workloadProbeWaitMs":0,
             // The probe residency contract is published even with no
