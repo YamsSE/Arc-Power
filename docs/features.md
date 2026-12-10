@@ -1,5 +1,7 @@
 # Arc Power - Feature details
 
+> 2026-12-10: Corrected the Auto Tuning summary to the shipped constants: core +175 MHz, separate 5 s PL and voltage windows.
+
 The deeper feature set behind the [README](../README.md) key features. This page
 is end-user documentation; architecture and IGCL integration notes live in the
 other files of this directory.
@@ -302,10 +304,12 @@ The Tuning Controls header has an **Auto Tuning** button that opens a compact
 floating dialog. It stages three controls: the **power limit to the device
 maximum**, the **voltage offset to +30 mV** (when the range allows positive
 offsets; a negative-only range keeps a bounded -10 mV sweep), and the **core
-offset in 25 MHz steps to 150 MHz**. PL and voltage are applied together and
-share **one 5 s window**; each core step runs a **20 s** window and the last
-passing step a **60 s** final validation; VRAM then walks **25 MHz steps to
-2500 MHz** with an **8 s** window and a **60 s** confirmation. Every window
+offset in 25 MHz steps to 175 MHz**. PL and voltage each get their **own 5 s
+window** (10 s total); the +30 mV voltage step runs after PL and before the core
+ramp, is kept for the rest of the run and saved in the profile. Each core step
+runs a **20 s** window and the last passing step a **60 s** final validation;
+VRAM then walks **25 MHz steps to 2500 MHz** with a 3 s settle, an **8 s**
+window and a **60 s** confirmation. Every window
 requires fresh samples and a positive artifact-check delta and checks WHEA,
 TDR, artifact readbacks, thresholds and temperature. The dialog shows
 a collapsed preflight summary (the full check list expands in place), the dial with
