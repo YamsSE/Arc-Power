@@ -5,7 +5,7 @@ The full per-change record is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Stability Lab
 
-- The native D3D11 soak now keeps several submissions in flight and streams a
+- The native D3D11 stress test now keeps several submissions in flight and streams a
   sweep over the whole resident set. On the owner's B580 a 60 s stock run moved
   from 42% to ~96% mean utilisation and from ~2.4 GB to ~11.6 GB of the 12 GB
   card, so the test reaches the memory system instead of idling between
@@ -83,8 +83,12 @@ The full per-change record is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Known limits
 
-- The NSIS setup has never been executed. Install, upgrade, silent update and
-  uninstall still need an elevated VM pass.
+- The NSIS setup has one interactive install/uninstall cycle on the dev machine
+  (2026-12-07, pre-final artifact; the captures are kept with the development
+  evidence and are not shipped); it exposed the `$APPDATA` cleanup defects. The
+  current source still needs the elevated VM pass in
+  `docs/manual-verification/installer.md`. Silent update is unexercised; code
+  signing is not implemented, so the live update round trip is blocked on it.
 - ReBAR has not been field-tested on A-series or OEM-driver hardware.
 - Automatic stock restore at boot after a crash mid-sweep is not implemented;
   the journal blocks a boot profile apply but does not apply the stock tuple.

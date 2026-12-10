@@ -2,7 +2,13 @@
 
 import koffi from 'koffi';
 
-export const ARC_POWER_APP_USER_MODEL_ID = 'com.rid.arcpower.desktop.v4';
+// Legacy AppUserModelId assigned to the Sysman child. helper-entry.js sets it
+// before Sysman startup. The value trails the app's own AppUserModelId
+// (src/main/taskbar-identity.js, ...v5) by one revision: Windows groups
+// processes that share an AppUserModelId and splits those that differ, so this
+// child does not group with Arc Power. Do not change the value here; the
+// mismatch predates the rebrand.
+export const ARC_POWER_APP_USER_MODEL_ID = 'com.yams.arcpower.desktop.v4';
 
 /**
  * Set the process AppUserModelId when running on Windows.

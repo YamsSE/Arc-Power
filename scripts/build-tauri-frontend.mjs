@@ -3,8 +3,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { TAURI_ROLE_CHANNELS, TAURI_ROLE_EVENTS } from '../src/shared/tauri-roles.js';
+import { assertCapabilityCoverage } from './capability-coverage.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// Every window the host creates needs a capability glob, or its renderer loses
+// event subscriptions and commands at runtime while every test still passes.
+// There is no skip switch: packaging cannot produce a binary that would ship an
+// inert auxiliary window.
+assertCapabilityCoverage({ root });
 // Keep package outputs (which live directly under tauri-dist) outside the
 // frontend tree: generate_context! embeds everything under frontendDist.
 const output = path.join(root, 'tauri-dist/frontend');
@@ -19,7 +25,9 @@ await fs.rm(path.join(output, 'renderer/out/tauri-aux.js'), { force: true });
 const preload = await fs.readFile(path.join(root, 'src/preload.cjs'), 'utf8');
 const invokeChannels = [...new Set([...preload.matchAll(/ipcRenderer\.invoke\('([^']+)'/g)].map((match) => match[1]))].sort();
 const eventChannels = [...new Set([...preload.matchAll(/ipcRenderer\.on\('([^']+)'/g)].map((match) => match[1]))].sort();
-if (invokeChannels.length !== 166 || eventChannels.length !== 22) throw new Error(`Preload contract changed: ${invokeChannels.length} invokes, ${eventChannels.length} events; review migration coverage`);
+// 167 invokes / 23 events: the custom tray menu adds one private command
+// channel and one host push. Both are role-authorized only for tray-menu.
+if (invokeChannels.length !== 167 || eventChannels.length !== 23) throw new Error(`Preload contract changed: ${invokeChannels.length} invokes, ${eventChannels.length} events; review migration coverage`);
 await fs.mkdir(path.join(root, 'src-tauri/generated'), { recursive: true });
 await fs.writeFile(path.join(root, 'src-tauri/generated/bridge-contract.json'), JSON.stringify({
   invokeChannels, eventChannels: [...new Set([...eventChannels, ...Object.values(TAURI_ROLE_EVENTS).flat()])].sort(),
@@ -36,7 +44,7 @@ await build({
   alias: { electron: path.join(root, 'src/renderer/platform/tauri-electron-adapter.ts') },
   nodePaths: [path.join(root, 'src-tauri/frontend-deps/node_modules')],
 });
-for (const document of ['overlay', 'advanced-overlay', 'recording-toast', 'recording-status-pill', 'splash']) {
+for (const document of ['overlay', 'advanced-overlay', 'recording-toast', 'recording-status-pill', 'tray-menu', 'splash']) {
   const setup = document === 'splash'
     ? "await import('./src/renderer/splash-preload.cjs'); await import('./src/renderer/splash.js');"
     : `await import('./src/preload.cjs'); ${document === 'advanced-overlay' ? 'installDragRegions();' : ''} await import('./src/renderer/${document}.ts');`;
@@ -58,7 +66,8 @@ void start().catch(async error => { console.error('[tauri] auxiliary frontend fa
   });
 }
 for (const [document, entry] of Object.entries({ index: 'app', overlay: 'overlay', 'advanced-overlay': 'advanced-overlay',
-  'recording-toast': 'recording-toast', 'recording-status-pill': 'recording-status-pill', splash: 'splash' })) {
+  'recording-toast': 'recording-toast', 'recording-status-pill': 'recording-status-pill',
+  'tray-menu': 'tray-menu', splash: 'splash' })) {
 const indexPath = path.join(output, `renderer/${document}.html`);
 let html = await fs.readFile(indexPath, 'utf8');
 // The Rust configuration owns one CSP. Avoid intersecting the old Electron-only

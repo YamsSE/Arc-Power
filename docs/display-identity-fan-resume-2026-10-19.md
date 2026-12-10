@@ -82,6 +82,41 @@ Restore progress and errors update the mounted Fan card. Ambiguous saved aliases
 block all writes for that physical GPU; switching the feature off clears those
 saved candidates without writing hardware.
 
+### Switch state contract (1.4.0)
+
+The switch is rendered detached and only subscribes/fetches in `afterAttach`
+(`src/renderer/pages/fan-editor.ts`), so being detached at render time is never
+a terminal state. Every write to the control goes through one helper,
+`setSwitchState`:
+
+- **working** = `disabled` + `.is-loading` + `aria-busy="true"` + the note
+  `Checking saved fan settings…` (`fanResumeLoadingNote()`);
+- **unavailable** = `disabled` with a non-empty note. `disabled` without either
+  is unrepresentable: the helper asserts it and repairs the state, so the 1.3.6
+  silent dead end cannot ship again;
+- a resting disabled control uses `cursor: default` (decision A-D1), never
+  `wait`/`progress`; only `.is-loading` shows `progress`. The one audited
+  exception is `.maintenance-action:disabled`, which is disabled only while a
+  maintenance action is in flight;
+- no hover/focus fetches: `fanResumeGet` stays a read. The only reads are the
+  attach-time read and one per `fan-resume:status` event.
+  `test/fan-resume-ui.js` pins zero reads across
+  `pointerenter`/`pointerover`/`focus` and exactly one status listener after
+  a navigation round trip and a fan-signature re-render;
+- overlapping status reads are ordered by a generation token: only the newest
+  read may write the note/`checked` value or settle the switch, so a slow older
+  answer can neither overwrite a newer one nor clear the loading state of a
+  read still in flight (`test/fan-resume-status-refresh.test.js`);
+- the status payload's `error` takes the same `fanResumeErrorMessage()`
+  translation as a rejection, so `"fan probe verdict is not cached"` cannot
+  reach the card raw through either path;
+- `fanResumeErrorMessage()` (`src/renderer/pages/fan-resume-copy.ts`) maps an
+  uncached fan-probe verdict (`not cached` / `fan probe`) to a restart-and-retry
+  sentence and passes every other message - including `identity changed` -
+  through unchanged;
+- `RID_MOCK_FAN_RESUME_DELAY_MS` (`--ui-verify` only, default inert) widens the
+  mock status read so the loading state is observable.
+
 ### Live B580 fan evidence
 
 In a verified administrator process, the production controller and ordinary

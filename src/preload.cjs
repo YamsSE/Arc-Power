@@ -364,6 +364,16 @@ contextBridge.exposeInMainWorld('arcPower', {
   // 'advanced-overlay:close' channel (a SESSION hide; the main window is
   // never closed by the panel).
   advancedOverlayClose: () => ipcRenderer.invoke('advanced-overlay:close'),
+  // Custom-drawn tray context menu (native host only). The host creates a
+  // hidden tray-menu WebView and pushes its content/geometry; the renderer
+  // acknowledges with 'shown' only after it has painted, so the menu never
+  // flashes stale rows. Every operation is role-authorized in the host.
+  onTrayMenuOpen: (cb) => {
+    const listener = (_event, payload) => cb(payload);
+    ipcRenderer.on('tray-menu:open', listener);
+    return () => ipcRenderer.removeListener('tray-menu:open', listener);
+  },
+  trayMenuCommand: (command) => ipcRenderer.invoke('tray-menu-command', command),
   // M25: auto-update IPC (GitHub Releases check/download/install).
   updateCheck: (intent = 'startup') => ipcRenderer.invoke('update:check', { intent }),
   updateDownload: (assetUrl) => ipcRenderer.invoke('update:download', assetUrl),

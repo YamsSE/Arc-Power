@@ -34,6 +34,7 @@ use super::igcl_read_only::{IgclError, ReadOnlyIgcl};
 use super::native_store::NativeStore;
 use super::shared_memory_override::{self, RegistryAccess};
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const STATE_UPDATED_CHANNEL: &str = "graphics:state-updated";
@@ -472,6 +473,30 @@ pub(crate) fn resolve_selected(
     Ok(Resolved { id, target })
 }
 
+/// Whether a resolved inventory row satisfies a supplied stable device key.
+/// `resolve_selected` uses the same predicate, so a denial can never accept a
+/// key the Intel path would reject.
+fn row_verifies_key(row: &Value, expected: &str) -> bool {
+    !row_ambiguous(row) && row_has_key(row, expected)
+}
+
+/// The identity check a denied request still owes the caller. The denial never
+/// opens the adapter, but reporting success for a key the requested row cannot
+/// verify would dress a renderer targeting bug up as a normal "unsupported"
+/// surface. Only a supplied key is checked here: the settings-derived key needs
+/// the settings read that belongs to the ordinary path, and an unresolvable row
+/// never reaches the denial at all (the caller falls through to that path).
+pub(crate) fn denied_identity_error(
+    row: &Value,
+    device_id: u64,
+    expected: Option<&str>,
+) -> Option<String> {
+    let expected = expected?;
+    (!row_verifies_key(row, expected)).then(|| {
+        format!("stale GPU target: device id {device_id} could not verify {expected}")
+    })
+}
+
 fn target_is_synthetic(target: &Value) -> bool {
     target.get("synthetic").and_then(Value::as_bool) == Some(true)
         || target.get("backendKind").and_then(Value::as_str) == Some("os")
@@ -502,6 +527,38 @@ fn degraded_state() -> Value {
         "sharpeningPerAppSupport": false,
         "sharpeningLiveChange": false,
     })
+}
+
+/// The exact message `open_session` returns when `locate_dll` finds no IGCL
+/// runtime. It maps to its own `unavailable` code instead of a generic open
+/// failure.
+const IGCL_RUNTIME_UNAVAILABLE: &str = "the IGCL runtime is unavailable";
+
+/// `base` plus the reason the graphics surface is unavailable. The member is
+/// absent for a driver that genuinely reports zero 3D features, so absence is
+/// the discriminator between "no features" and "we could not read them".
+fn unavailable_state(mut base: Value, code: &str, message: String) -> Value {
+    if let Some(object) = base.as_object_mut() {
+        object.insert("unavailable".into(), json!({"code": code, "message": message}));
+    }
+    base
+}
+
+/// Nothing was readable: the selected row is OS-only, so the degraded surface
+/// is the whole answer.
+fn os_only_state() -> Value {
+    unavailable_state(
+        degraded_state(),
+        "os-only-row",
+        "the selected GPU has no IGCL 3D feature surface".to_owned(),
+    )
+}
+
+/// An adapter open failure is `igcl-open-failed`, except when the runtime is
+/// missing altogether, which is its own observable code.
+fn open_failure_state(error: String) -> Value {
+    let code = if error == IGCL_RUNTIME_UNAVAILABLE { "igcl-runtime-missing" } else { "igcl-open-failed" };
+    unavailable_state(degraded_state(), code, error)
 }
 
 fn read_enum_value(io: &mut dyn GraphicsFeatureIo, index: usize, feature_type: i32) -> Option<u32> {
@@ -685,14 +742,13 @@ fn endurance_detail(
     }
 }
 
-fn read_with(
+fn read_with_features(
     io: &mut dyn GraphicsFeatureIo,
     index: usize,
     device: &Value,
     shared: &dyn RegistryAccess,
+    features: Vec<ctl_3d_feature_details_t>,
 ) -> Value {
-    let features = io.features(index).unwrap_or_default();
-
     let frame_gen_detail = feature(&features, FEATURE_FRAME_GENERATION);
     let flip_detail = feature(&features, FEATURE_GAMING_FLIP_MODES);
     let latency_detail = feature(&features, FEATURE_LOW_LATENCY);
@@ -841,6 +897,26 @@ fn read_with(
     Value::Object(state)
 }
 
+/// Read the 3D feature table first. A failed read still computes the
+/// independent surfaces (shared memory, the Endurance GET) from an empty
+/// feature list, so the payload reports the failure without deleting data
+/// that was read successfully.
+fn read_checked(
+    io: &mut dyn GraphicsFeatureIo,
+    index: usize,
+    device: &Value,
+    shared: &dyn RegistryAccess,
+) -> Value {
+    match io.features(index) {
+        Ok(features) => read_with_features(io, index, device, shared, features),
+        Err(error) => unavailable_state(
+            read_with_features(io, index, device, shared, Vec::new()),
+            "igcl-feature-read-failed",
+            error.to_string(),
+        ),
+    }
+}
+
 /// Port of `decorateRtssFrameLimitState`.
 fn decorate_rtss(state: &Value, frame_limit: Value) -> Value {
     let mut state = state.as_object().cloned().unwrap_or_default();
@@ -884,6 +960,19 @@ fn decorate_graphics_state(state: &Value, rtss: Option<&Value>) -> Value {
     )
 }
 
+/// The graphics-state payload for an adapter IGCL cannot own. It is decorated
+/// like the normal read so the renderer sees one shape. `services.rs` uses it
+/// for the non-Intel denial so the graphics read/apply path is never entered
+/// and the denied adapter is never opened or written. Row resolution already
+/// happened by then, and that step may itself have enumerated and initialized
+/// IGCL (a hybrid inventory is `PerAdapter`, so it does not short-circuit).
+pub(crate) fn unavailable_graphics_state(code: &str, message: impl Into<String>) -> Value {
+    decorate_graphics_state(
+        &unavailable_state(degraded_state(), code, message.into()),
+        None,
+    )
+}
+
 /// The Arc Sleep Base Cap overrides the RTSS read when it is materialized:
 /// an enabled base reports its persisted value, a disabled one reports 0.
 fn decorate_sleep_base(rtss: Value, gate: SleepGate, base_value: Option<u64>) -> Value {
@@ -898,13 +987,16 @@ fn read_state(runtime: &Runtime, device_id: u64, target: &Value, use_rtss: bool,
     let base = if target.is_null() || target_is_synthetic(target) {
         // An OS/synthetic row has no IGCL adapter: Electron's backend read
         // throws for it and degrades. Do not open a driver for it at all.
-        degraded_state()
+        os_only_state()
     } else {
         match (runtime.open)(device_id) {
-            Ok(mut session) => read_with(&mut *session.io, session.index, &session.device, runtime.shared_memory),
-            Err(_) => degraded_state(),
+            Ok(mut session) => read_checked(&mut *session.io, session.index, &session.device, runtime.shared_memory),
+            Err(error) => open_failure_state(error),
         }
     };
+    // B4: the failure is recorded once per (device, code) per process; a
+    // repeat read in the same session adds no line.
+    log_state_unavailable(&base, device_id, target, &runtime.devices);
     if !use_rtss {
         return decorate_graphics_state(&base, None);
     }
@@ -1437,13 +1529,17 @@ pub(crate) fn apply_with(
 
     let synthetic = target_is_synthetic(&target);
     let base_state = if target.is_null() || synthetic {
-        degraded_state()
+        os_only_state()
     } else {
         match (runtime.open)(resolved.id) {
-            Ok(mut session) => read_with(&mut *session.io, session.index, &session.device, runtime.shared_memory),
-            Err(_) => degraded_state(),
+            Ok(mut session) => read_checked(&mut *session.io, session.index, &session.device, runtime.shared_memory),
+            Err(error) => open_failure_state(error),
         }
     };
+    // The apply path re-reads the surface too (the synthetic branch below
+    // returns before read_state), so it records the failure through the same
+    // once-per-(device, code) writer.
+    log_state_unavailable(&base_state, resolved.id, &target, &runtime.devices);
     let rtss_state = runtime.frame_limit.read();
     let range = if rtss_state.get("ok") == Some(&Value::Bool(true)) {
         Some(RTSS_FRAME_LIMIT_RANGE)
@@ -1755,7 +1851,7 @@ static APPLY_LOCK: Mutex<()> = Mutex::new(());
 
 fn open_session(device_id: u64) -> Result<DriverSession, String> {
     let path = super::gpu_devices::locate_dll()
-        .ok_or_else(|| "the IGCL runtime is unavailable".to_owned())?;
+        .ok_or_else(|| IGCL_RUNTIME_UNAVAILABLE.to_owned())?;
     let (igcl, index, device) = open_for_device(&path, device_id)?;
     Ok(DriverSession { io: Box::new(igcl), index, device })
 }
@@ -1883,6 +1979,132 @@ fn append_rebar_diagnostic(
         *header_written = true;
     }
     writeln!(file, "{line}")
+}
+
+/// The graphics-failure twin of `rebar-diagnostic.log`, and deliberately a
+/// separate file: an IGCL read failure filed under the ReBAR name would make
+/// the support bundle claim the wrong subsystem failed. Same shape as the
+/// ReBAR writer - one session header per process, one line per
+/// `(device, code)`, rotate once at the cap - so a support bundle tail means
+/// the same thing in both files.
+const GRAPHICS_DIAGNOSTIC_FILE: &str = "graphics-diagnostic.log";
+const GRAPHICS_DIAGNOSTIC_MAX_BYTES: u64 = 256 * 1024;
+
+#[derive(Default)]
+struct GraphicsDiagnosticState {
+    header_written: bool,
+    seen: HashSet<(String, String)>,
+}
+
+static GRAPHICS_DIAGNOSTIC_STATE: OnceLock<Mutex<GraphicsDiagnosticState>> = OnceLock::new();
+
+/// True exactly once per `(device, code)` for the life of the set: a repeat
+/// read in the same process must not duplicate the line.
+fn should_log(seen: &mut HashSet<(String, String)>, device: &str, code: &str) -> bool {
+    seen.insert((device.to_owned(), code.to_owned()))
+}
+
+/// Collapse whitespace so a driver message that contains newlines cannot
+/// break the one-line-per-failure contract.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The one line a failure writes: every field a support engineer needs to
+/// identify the adapter and the underlying driver sentence.
+fn graphics_diagnostic_line(code: &str, device: &str, adapter: &str, driver: &str, message: &str) -> String {
+    format!(
+        "code={code} device={device} adapter={} driver={} message={}",
+        one_line(adapter),
+        one_line(driver),
+        one_line(message),
+    )
+}
+
+/// Record why the graphics surface is unavailable for one adapter, once per
+/// `(device, code)` per process. `device` is the stable device key when the
+/// row has one (so a driver reload keeps deduping), the numeric id otherwise.
+///
+/// Tests never touch `%APPDATA%`: the write path is reachable under
+/// `cfg!(test)` only when `RID_GRAPHICS_DIAGNOSTIC_TEST` is STRICTLY "1".
+/// A presence check would let `RID_GRAPHICS_DIAGNOSTIC_TEST=0` (or any other
+/// value) activate the writer inside the test suite and write the developer's
+/// real `%APPDATA%\ArcPower`.
+pub(crate) fn log_graphics_unavailable(code: &str, device: &str, adapter: &str, driver: &str, message: &str) {
+    if cfg!(test)
+        && !std::env::var_os("RID_GRAPHICS_DIAGNOSTIC_TEST").is_some_and(|value| value == std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
+    let Some(appdata) = std::env::var_os("APPDATA") else { return; };
+    let root = std::path::PathBuf::from(appdata).join("ArcPower");
+    let state = GRAPHICS_DIAGNOSTIC_STATE.get_or_init(|| Mutex::new(GraphicsDiagnosticState::default()));
+    let Ok(mut state) = state.lock() else { return; };
+    // The lock is held across the write on purpose: the dedupe set and the
+    // header flag are one record, and two threads must not interleave a
+    // header with a line.
+    if !should_log(&mut state.seen, device, code) { return; }
+    let line = graphics_diagnostic_line(code, device, adapter, driver, message);
+    let _ = append_graphics_diagnostic(&root, &line, &mut state.header_written);
+}
+
+/// Append one line, writing the session header once per process and again
+/// after a rotation. Callers hold the process-wide mutex, so lines from
+/// concurrent reads cannot interleave inside a write.
+fn append_graphics_diagnostic(
+    root: &std::path::Path,
+    line: &str,
+    header_written: &mut bool,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(root)?;
+    let path = root.join(GRAPHICS_DIAGNOSTIC_FILE);
+    let length = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    if length >= GRAPHICS_DIAGNOSTIC_MAX_BYTES {
+        // Keep the immediately previous session readable, but only one backup,
+        // so repeated long-running sessions cannot grow without bound.
+        let backup = root.join(format!("{GRAPHICS_DIAGNOSTIC_FILE}.1"));
+        let _ = std::fs::remove_file(&backup);
+        std::fs::rename(&path, &backup)?;
+        *header_written = false;
+    }
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    if !*header_written {
+        let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs()).unwrap_or(0);
+        writeln!(file, "=== Graphics diagnostic session unix={seconds} app={} ===",
+            env!("CARGO_PKG_VERSION"))?;
+        *header_written = true;
+    }
+    writeln!(file, "{line}")
+}
+
+/// The identity fields a diagnostic line needs, from the resolved target row
+/// (or the inventory row at `device_id` when the target is not a row).
+fn device_diagnostic_identity(row: Option<&Value>, device_id: u64) -> (String, String, String) {
+    let device = row.and_then(|row| row.get("deviceKey")).and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| device_id.to_string());
+    let adapter = row.and_then(|row| row.get("name")).and_then(Value::as_str)
+        .unwrap_or("unknown adapter").to_owned();
+    let driver = row.and_then(|row| row.get("driverVersion")).and_then(Value::as_str)
+        .unwrap_or("unknown").to_owned();
+    (device, adapter, driver)
+}
+
+/// Log the `unavailable` reason a produced state carries, if it carries one.
+/// Called from every producer that has the adapter identity in hand.
+fn log_state_unavailable(state: &Value, device_id: u64, target: &Value, devices: &[Value]) {
+    let Some(unavailable) = state.get("unavailable") else { return; };
+    let code = unavailable.get("code").and_then(Value::as_str).unwrap_or("unknown");
+    let message = unavailable.get("message").and_then(Value::as_str).unwrap_or("");
+    let row = if target.is_object() {
+        Some(target)
+    } else {
+        devices.iter().find(|row| row.get("id").and_then(Value::as_u64) == Some(device_id))
+    };
+    let (device, adapter, driver) = device_diagnostic_identity(row, device_id);
+    log_graphics_unavailable(code, &device, &adapter, &driver, message);
 }
 
 /// The driver's raw `ctlPciGetProperties` answer plus a one-line description
@@ -2325,6 +2547,10 @@ mod tests {
         }
     }
 
+    fn open_failing(reason: &'static str) -> impl Fn(u64) -> Result<DriverSession, String> {
+        move |_| Err(reason.to_owned())
+    }
+
     struct Env {
         state: Rc<RefCell<FakeState>>,
         opens: Rc<Cell<usize>>,
@@ -2492,6 +2718,23 @@ mod tests {
     }
 
     #[test]
+    fn a_denied_row_must_verify_the_supplied_key() {
+        let row = json!({"id": 0, "deviceKey": KEY, "deviceKeys": ["alt:legacy"]});
+        // No supplied key: nothing to verify, so the denial still answers.
+        assert_eq!(denied_identity_error(&row, 0, None), None);
+        assert_eq!(denied_identity_error(&row, 0, Some(KEY)), None);
+        assert_eq!(denied_identity_error(&row, 0, Some("alt:legacy")), None, "a compatibility alias still verifies");
+        assert_eq!(
+            denied_identity_error(&row, 0, Some("pci:stale")).unwrap(),
+            "stale GPU target: device id 0 could not verify pci:stale"
+        );
+        // An ambiguous identity verifies nothing, exactly like `resolve_selected`.
+        let mut ambiguous = row;
+        ambiguous["identityAmbiguous"] = json!(true);
+        assert!(denied_identity_error(&ambiguous, 0, Some(KEY)).is_some());
+    }
+
+    #[test]
     fn get_rejects_a_stale_expected_key_before_reading_the_driver() {
         let env = Env::new(b580_features(true));
         let frame_limit = FakeFrameLimit::with_rtss(60, true);
@@ -2525,6 +2768,7 @@ mod tests {
         let registry = FakeRegistry::with_max(100);
         let state = get_state(&env, settings(), &frame_limit, &registry);
 
+        assert_eq!(state.get("unavailable"), None, "a real four-feature B580 must not report an unavailable reason");
         assert_eq!(state["supported"]["frameGen"], json!(true));
         assert_eq!(state["supported"]["flipModes"], json!(true));
         assert_eq!(state["supported"]["frameLimit"], json!(true));
@@ -2556,7 +2800,7 @@ mod tests {
     }
 
     #[test]
-    fn degraded_capabilities_return_the_honest_all_false_surface() {
+    fn feature_read_failure_keeps_independent_surfaces_and_reports_unavailable() {
         let env = Env::new(Vec::new());
         {
             let mut state = env.state.borrow_mut();
@@ -2567,10 +2811,15 @@ mod tests {
         }
         let frame_limit = FakeFrameLimit::unavailable();
         let registry = FakeRegistry::with_max(100);
-        // A mobile device still exposes the shared-memory registry control even
-        // when the 3D symbols are missing.
+        // A failed 3D feature read must not delete data read independently: the
+        // mobile shared-memory registry control still reads successfully.
         let mobile = Env { device: mobile_device(), ..env };
         let state = get_state(&mobile, settings(), &frame_limit, &registry);
+        assert_eq!(state["unavailable"]["code"], json!("igcl-feature-read-failed"));
+        assert!(
+            state["unavailable"]["message"].as_str().unwrap()
+                .contains("ctlGetSupported3DCapabilities is unavailable")
+        );
         assert_eq!(
             state["supported"],
             json!({"frameGen": false, "flipModes": false, "frameLimit": false, "lowLatency": false,
@@ -2585,6 +2834,97 @@ mod tests {
         assert_eq!(state["sharedMemoryRange"], json!({"min": 13, "max": 100, "step": 1, "default": 57}));
         assert_eq!(state["values"]["sharedMemoryOverride"], json!({"enabled": false, "percentage": 57}));
         assert_eq!(mobile.state.borrow().writes, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_driver_that_reports_zero_features_has_no_unavailable_member() {
+        let env = Env::new(Vec::new());
+        let frame_limit = FakeFrameLimit::unavailable();
+        let registry = FakeRegistry::with_max(100);
+        let state = get_state(&env, settings(), &frame_limit, &registry);
+        assert_eq!(state.get("unavailable"), None, "an honest empty feature table must not look like a failure");
+        assert_eq!(
+            state["supported"],
+            json!({"frameGen": false, "flipModes": false, "frameLimit": false, "lowLatency": false})
+        );
+    }
+
+    #[test]
+    fn a_refused_feature_read_reports_its_reason() {
+        let env = Env::new(Vec::new());
+        env.state.borrow_mut().features = None;
+        let frame_limit = FakeFrameLimit::unavailable();
+        let registry = FakeRegistry::with_max(100);
+        let state = get_state(&env, settings(), &frame_limit, &registry);
+        assert_eq!(state["unavailable"]["code"], json!("igcl-feature-read-failed"));
+        assert!(
+            state["unavailable"]["message"].as_str().unwrap()
+                .contains("ctlGetSupported3DCapabilities is unavailable")
+        );
+        for flag in ["frameGen", "flipModes", "frameLimit", "lowLatency"] {
+            assert_eq!(state["supported"][flag], json!(false), "{flag}");
+        }
+    }
+
+    #[test]
+    fn an_open_failure_is_observable_with_the_underlying_reason() {
+        let env = Env::new(b580_features(false));
+        let frame_limit = FakeFrameLimit::unavailable();
+        let registry = FakeRegistry::with_max(100);
+
+        {
+            let open = open_failing("ctlInit failed: adapter 0 is not Intel");
+            let driver = runtime(&env, settings(), &frame_limit, &registry, &open);
+            let state = get_with(&driver, 0, None).unwrap().expect("the gate must not delegate");
+            assert_eq!(state["unavailable"]["code"], json!("igcl-open-failed"));
+            assert!(state["unavailable"]["message"].as_str().unwrap().contains("ctlInit failed"));
+            assert_eq!(state["supported"]["frameGen"], json!(false));
+        }
+
+        // The missing-runtime message is its own code, not a generic open failure.
+        {
+            let open = open_failing("the IGCL runtime is unavailable");
+            let driver = runtime(&env, settings(), &frame_limit, &registry, &open);
+            let state = get_with(&driver, 0, None).unwrap().expect("the gate must not delegate");
+            assert_eq!(state["unavailable"]["code"], json!("igcl-runtime-missing"));
+        }
+    }
+
+    #[test]
+    fn a_synthetic_row_reports_os_only_without_opening_a_driver() {
+        let mut env = Env::new(b580_features(false));
+        env.device = json!({"id": 0, "name": "NVIDIA GeForce RTX 4090", "synthetic": true,
+            "backendKind": "os", "deviceKey": KEY});
+        let frame_limit = FakeFrameLimit::unavailable();
+        let registry = FakeRegistry::with_max(100);
+        let state = get_state(&env, settings(), &frame_limit, &registry);
+        assert_eq!(state["unavailable"]["code"], json!("os-only-row"));
+        assert_eq!(env.opens(), 0);
+    }
+
+    #[test]
+    fn apply_carries_the_open_failure_in_its_graphics_state() {
+        let env = Env::new(b580_features(false));
+        // The RTSS limiter handles the only requested control, so apply never
+        // opens the driver for a write; the post-apply read still fails to open
+        // and must carry that failure in graphicsState instead of degrading
+        // silently.
+        let frame_limit = FakeFrameLimit::with_rtss(60, true);
+        let registry = FakeRegistry::with_max(100);
+        let open = open_failing("ctlInit failed");
+        let driver = runtime(&env, settings(), &frame_limit, &registry, &open);
+        let reply = apply_with(
+            &driver,
+            0,
+            &json!({"frameLimit": {"enabled": true, "value": 60}}),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("the gate must not delegate");
+        assert_eq!(reply["graphicsState"]["unavailable"]["code"], json!("igcl-open-failed"));
+        assert!(reply["graphicsState"]["unavailable"]["message"].as_str().unwrap().contains("ctlInit failed"));
     }
 
     #[test]
@@ -2869,6 +3209,7 @@ mod tests {
         assert_eq!(env.writes(), Vec::<String>::new());
         // Synthetic applies never touch RTSS either.
         assert!(frame_limit.applied().is_empty());
+        assert_eq!(reply["graphicsState"]["unavailable"]["code"], json!("os-only-row"));
         assert_eq!(reply["graphicsState"]["frameLimitSource"], json!("igcl"));
     }
 
@@ -3186,5 +3527,63 @@ mod tests {
         // diagnostics.rs tails the last 8 KiB, so the cap must not shrink
         // below a readable session.
         assert!(REBAR_DIAGNOSTIC_MAX_BYTES >= 64 * 1024);
+    }
+
+    // -----------------------------------------------------------------------
+    // Graphics diagnostic log (B4)
+    // -----------------------------------------------------------------------
+
+    fn graphics_diagnostic_root(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("arcpower-graphics-log-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn the_graphics_diagnostic_logs_once_per_device_and_code() {
+        let mut seen = std::collections::HashSet::new();
+        assert!(should_log(&mut seen, "pci:0000:03:00.0|8086:56a0", "igcl-open-failed"));
+        assert!(!should_log(&mut seen, "pci:0000:03:00.0|8086:56a0", "igcl-open-failed"), "a repeat read adds no line");
+        assert!(!should_log(&mut seen, "pci:0000:03:00.0|8086:56a0", "igcl-open-failed"));
+        assert!(should_log(&mut seen, "pci:0000:03:00.0|8086:56a0", "igcl-runtime-missing"), "another code is another failure");
+        assert!(should_log(&mut seen, "pci:0000:00:02.0|8086:7d55", "igcl-open-failed"), "another adapter keeps its own line");
+    }
+
+    #[test]
+    fn the_graphics_diagnostic_writes_one_session_header_and_keeps_the_message() {
+        let root = graphics_diagnostic_root("session");
+        let mut header = false;
+        let line = graphics_diagnostic_line(
+            "igcl-runtime-missing",
+            "0",
+            "Intel(R) Arc(TM) B580 Graphics",
+            "32.0.101.6078",
+            "the IGCL runtime is unavailable",
+        );
+        append_graphics_diagnostic(&root, &line, &mut header).unwrap();
+        append_graphics_diagnostic(&root, &line, &mut header).unwrap();
+        let text = std::fs::read_to_string(root.join(GRAPHICS_DIAGNOSTIC_FILE)).unwrap();
+        assert_eq!(text.matches("=== Graphics diagnostic session").count(), 1, "{text}");
+        assert!(text.starts_with("=== Graphics diagnostic session unix="), "{text}");
+        assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
+        assert_eq!(text.lines().filter(|line| line.starts_with("code=")).count(), 2, "the writer appends every line it is given");
+        assert!(text.contains("code=igcl-runtime-missing"));
+        assert!(text.contains("device=0"));
+        assert!(text.contains("adapter=Intel(R) Arc(TM) B580 Graphics"));
+        assert!(text.contains("driver=32.0.101.6078"));
+        assert!(text.contains("message=the IGCL runtime is unavailable"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_graphics_diagnostic_keeps_a_multi_line_driver_message_on_one_line() {
+        assert_eq!(one_line("first line\nsecond line\r\nthird"), "first line second line third");
+    }
+
+    #[test]
+    fn the_graphics_failure_is_never_filed_under_the_rebar_name() {
+        assert_ne!(GRAPHICS_DIAGNOSTIC_FILE, REBAR_DIAGNOSTIC_FILE);
+        assert!(GRAPHICS_DIAGNOSTIC_FILE.ends_with("-diagnostic.log"));
+        assert!(GRAPHICS_DIAGNOSTIC_MAX_BYTES >= 64 * 1024);
     }
 }

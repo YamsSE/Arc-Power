@@ -5,13 +5,20 @@
 use super::{
     stability_contract::{
         classify_stability_run, js_number, normalize_stability_report, normalize_stability_request,
-        normalize_stability_sample, normalize_stable_device_key, workload_evidence_of, StabilityClock,
-        STABILITY_CADENCE_DEFAULT_MS,
+        normalize_stability_sample, normalize_stable_device_key, tdr_policy_view, tdr_policy_warning,
+        workload_evidence_of, StabilityClock, STABILITY_CADENCE_DEFAULT_MS,
     },
     stability_store::StabilityStore,
     stability_sysman::SysmanLane,
     stability_whea::WheaLane,
-    stability_workload::{WorkloadController, WORKLOAD_DRAM_PEAK_BYTES_PER_SEC},
+    stability_workload::{
+        validation_load_gate, CurveCoverage, SweepLevel, WorkloadProfile, ValidationLoad, WorkloadController, COMPUTE_ORACLE_MODE,
+        COMPUTE_ORACLE_NOT_MEASURED, PROBE_BANDS_PER_CHECK, PROBE_BUDGET_MS, PROBE_LAG_SUBMISSIONS,
+        PROBE_MODE, VALIDATION_MIN_ARTIFACT_CHECKS, VALIDATION_MIN_CHECKS_PER_SEC, VALIDATION_MIN_FRAMES_IN_FLIGHT,
+        VALIDATION_MIN_POWER_FRACTION, VALIDATION_MIN_UNIQUE_PLAN_RATIO, VALIDATION_MIN_UTIL_PCT,
+        WORKLOAD_DRAM_PEAK_BYTES_PER_SEC, WORKLOAD_NOT_STRESSING,
+    },
+    tdr_policy::{TdrSource, TdrVerdict, TdrState, CODE_UNKNOWN, CODE_UNSAFE},
     wire::{self, WireValue},
 };
 use serde_json::{json, Map, Value};
@@ -53,6 +60,12 @@ fn exit_reason() -> Value {
 }
 
 const ALREADY_ACTIVE: &str = "A Stability Lab run is already active";
+/// The refusal for a run revert that owns the gate, or for a native reset that
+/// outlived its guard (the surviving write fence). Kept verbatim: the UI and
+/// the B1 tests document this wording.
+const REVERT_REFUSAL: &str = "a tuning revert is still completing";
+const RECOVERY_RUN_ACTIVE: &str =
+    "a Stability Lab run is active; wait for it to finish before recovery";
 const DEVICE_CHANGED: &str = "selected device changed or is no longer available";
 const IMMEDIATE_UNAVAILABLE: &str = "selected device is unavailable or changed";
 const WHEA_UNAVAILABLE: &str = "WHEA check unavailable";
@@ -111,6 +124,153 @@ impl ReportSink for NativeReportSink {
     }
 }
 
+/// The tuning state a failed run must be returned to. The runtime never names
+/// a host type: the owner of the GPU writes (the binary crate) resolves what
+/// "stock" or the session's last-known-good tuple means for this adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevertTarget { Stock, Lkg }
+
+impl RevertTarget {
+    pub fn as_str(self) -> &'static str {
+        match self { RevertTarget::Stock => "stock", RevertTarget::Lkg => "lkg" }
+    }
+}
+
+/// What a revert's read-back actually proved.
+///
+/// A verified revert can land on a documented end state other than the plan's
+/// original target: an LKG restore the driver re-solved is verified at the
+/// driver's own stock defaults, and the report then names stock and carries the
+/// owner's note. Reporting that as "Revert FAILED" was a lie about a card that
+/// is provably at stock, so the verification (not the request) names the
+/// target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevertVerification {
+    pub verified: bool,
+    pub target: RevertTarget,
+    /// Why the read-back missed (a failure), or what the verified end state is
+    /// (a success note). Travels as the report's `revertError` field, which is
+    /// already the documented decision-note channel.
+    pub note: Option<String>,
+}
+
+impl RevertVerification {
+    /// The plan's own target was proven on the card.
+    pub fn verified(target: RevertTarget) -> Self {
+        Self { verified: true, target, note: None }
+    }
+    /// A verified revert that landed on another documented end state.
+    pub fn landed(target: RevertTarget, note: impl Into<String>) -> Self {
+        Self { verified: true, target, note: Some(note.into()) }
+    }
+    /// The read-back did not prove the target; the note is the reason when the
+    /// owner can state one.
+    pub fn missed(target: RevertTarget, note: Option<String>) -> Self {
+        Self { verified: false, target, note }
+    }
+}
+
+/// Who owns the GPU's tuning while a recovery is in flight. ONE admission
+/// decision covers boot recovery and the Stability active slot, so a start can
+/// never slip into a run while boot recovery is reading or resetting the card.
+///
+/// The owner is stored in the gate itself, so the refusal a start sees names
+/// what is actually happening: a boot recovery is not a revert, and reporting
+/// it as one sent the user looking for a run that never existed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecoveryOwner {
+    BootRecovery,
+    ShutdownRecovery,
+    WebViewFaultRecovery,
+    /// A finished run's revert, carrying the run id that owns the lease.
+    RunRevert(String),
+    InteractiveReset,
+}
+
+impl RecoveryOwner {
+    /// The message a `stability-run-start` returns while this owner holds the
+    /// gate.
+    pub fn start_refusal(&self) -> String {
+        match self {
+            RecoveryOwner::BootRecovery =>
+                "the host is recovering GPU tuning after an unclean exit".into(),
+            RecoveryOwner::ShutdownRecovery =>
+                "the host is restoring GPU tuning during shutdown".into(),
+            RecoveryOwner::WebViewFaultRecovery =>
+                "the host is restoring GPU tuning after a renderer fault".into(),
+            RecoveryOwner::RunRevert(_) => REVERT_REFUSAL.into(),
+            RecoveryOwner::InteractiveReset => "a tuning reset is still completing".into(),
+        }
+    }
+}
+
+/// One revert decision. The run id makes the lease attributable; the device key
+/// lets the writer resolve the adapter without the runtime carrying a device
+/// type; `reason` is the run verdict that triggered the revert.
+pub struct RevertPlan {
+    run_id: String,
+    device_key: String,
+    target: RevertTarget,
+    reason: Option<String>,
+}
+
+impl RevertPlan {
+    pub fn new(run_id: impl Into<String>, device_key: impl Into<String>, target: RevertTarget,
+        reason: Option<String>) -> Self {
+        Self { run_id: run_id.into(), device_key: device_key.into(), target, reason }
+    }
+    pub fn run_id(&self) -> &str { &self.run_id }
+    pub fn device_key(&self) -> &str { &self.device_key }
+    pub fn target(&self) -> RevertTarget { self.target }
+    pub fn reason(&self) -> Option<&str> { self.reason.as_deref() }
+}
+
+/// The host's tuning-safety owner. The runtime decides *whether* and *to what*
+/// a run reverts; this seam performs the journal-first, bounded write and
+/// proves the read-back. A host with no owner publishes `unavailable` instead
+/// of claiming a revert it cannot perform.
+pub trait TuningSafetyIo: Send + Sync {
+    /// Journal an intent to restore the plan's target before any GPU write.
+    fn write_lease(&self, plan: &RevertPlan) -> Result<(), String>;
+    /// Perform the revert write. It must be bounded by the owner.
+    fn apply_revert(&self, plan: &RevertPlan) -> Result<(), String>;
+    /// Prove the live tuple matches the plan. An unverified read-back is a
+    /// failure, not a success, and the returned verification names the end
+    /// state the card is actually in - which may be a documented fallback (an
+    /// LKG restore the driver re-solved, proven at stock) rather than the plan's
+    /// own target.
+    fn verify_revert(&self, plan: &RevertPlan) -> Result<RevertVerification, String>;
+    /// Drop the lease only after a verified revert.
+    fn clear_lease(&self) -> Result<(), String>;
+    /// A validated run passed: the tuning it exercised is now trusted, so the
+    /// host's pending manual-apply lease for that device may be completed.
+    /// Identity-conditional by design; a host with no lease, or a pass for a
+    /// different device, is a no-op. This never writes the GPU.
+    fn clear_lease_on_validation_pass(&self, _device_key: &str) {}
+    /// The session's last-known-good tuple, when one was captured.
+    fn session_lkg(&self, device_key: &str) -> Option<Value>;
+    /// Why the session's LKG cannot be used, when the owner can explain it. A
+    /// corrupt store is a decision input, not a failure: the run still reverts
+    /// to stock and reports this note instead of pretending LKG was offered.
+    fn lkg_unavailable_note(&self, _device_key: &str) -> Option<String> { None }
+    /// Record a passed validation run as the session's LKG tuple. A failure is
+    /// reported and never fails the run.
+    fn record_lkg(&self, device_key: &str, run_id: &str) -> Result<Option<Value>, String>;
+    /// True while the owner's actual reset thread is still writing. The
+    /// runtime uses this in addition to the run's in-flight gate, because a
+    /// timed-out finalize can release the gate before the write stops.
+    fn revert_write_in_flight(&self) -> bool { false }
+    /// True when a supervised manual-apply lease is pending for this device.
+    ///
+    /// A supervised window holds the tuning in place, so a run that produced no
+    /// samples at all (an immediate-unavailable window, a start that never
+    /// reached the card) still has tuning at stake. The runtime asks this
+    /// before deciding that a non-pass must revert; a host with no lease, no
+    /// owner, or a lease for another device answers false. Read-only and
+    /// identity-bound: it never writes the GPU and never clears a lease.
+    fn manual_lease_pending(&self, _device_key: &str) -> bool { false }
+}
+
 pub struct StabilityRuntimeDeps {
     pub resolve_target: Box<dyn Fn(&str) -> Option<Value> + Send + Sync>,
     pub sample_target: Box<dyn Fn(&Value) -> Value + Send + Sync>,
@@ -124,6 +284,12 @@ pub struct StabilityRuntimeDeps {
     pub whea: Option<Box<dyn WheaLane>>,
     /// Read-only Sysman device-health lane (wedged/repaired without a TDR).
     pub sysman: Option<Box<dyn SysmanLane>>,
+    /// Read-only TDR policy assessment. A run start evaluates it once through
+    /// the source's cached seam; `None` publishes the fail-closed unknown shape.
+    pub tdr_policy: Option<Box<dyn TdrSource>>,
+    /// Revert-on-abort owner. `None` means this host cannot perform a tuning
+    /// write; an opted-in failed run reports `unavailable`.
+    pub tuning: Option<Box<dyn TuningSafetyIo>>,
     pub reports: Box<dyn ReportSink>,
     pub emit: Box<dyn Fn(&Value) + Send + Sync>,
     pub clock: Box<dyn RunClock>,
@@ -140,24 +306,52 @@ struct RuntimeInner {
     workload: Option<Box<dyn WorkloadController>>,
     whea: Option<Box<dyn WheaLane>>,
     sysman: Option<Box<dyn SysmanLane>>,
+    tdr_policy: Option<Box<dyn TdrSource>>,
+    tuning: Option<Box<dyn TuningSafetyIo>>,
     reports: Box<dyn ReportSink>,
     emit: Box<dyn Fn(&Value) + Send + Sync>,
     clock: Box<dyn RunClock>,
     sleeper: Box<dyn RunSleeper>,
     spawner: Box<dyn RunSpawner>,
     active: Mutex<Option<Arc<Run>>>,
-    /// The last finished run's terminal status, keyed by run id, so a poller
-    /// that asks by id still gets `completed`/`aborted` with the run's
-    /// summary after the run leaves the active slot. Dropping it with the
+    /// The last finished run's terminal status and report, keyed by run id, so
+    /// a poller that asks by id still gets `completed`/`aborted` with the
+    /// run's summary after the run leaves the active slot. Dropping it with the
     /// active slot answered `null` instead, which was indistinguishable from
     /// "wrong id" and left every id-based poller racing the push event.
-    finished: Mutex<Option<(String, Value)>>,
+    finished: Mutex<Option<FinishedRun>>,
+    /// The recovery that currently owns the GPU's tuning: a finished run's
+    /// revert, boot/shutdown/WebView recovery, or an interactive reset. A new
+    /// run is refused while this is set; a panic in the finalize task still
+    /// clears it (guard Drop). It is the SAME gate `start` takes, so recovery
+    /// and the active slot can never both be claimed.
+    revert_in_flight: Mutex<Option<RecoveryOwner>>,
 }
+
+#[derive(Clone)]
+struct FinishedRun { id: String, status: Value, report: Value }
 
 struct Run {
     id: String,
     state: Mutex<RunState>,
     tick: Mutex<()>,
+    /// The runtime that owns this run, so the finalize task can re-publish and
+    /// re-append without taking the run's tick gate.
+    inner: std::sync::Weak<RuntimeInner>,
+}
+
+/// The revert decision carried by one run. `state` is the documented
+/// vocabulary; `target`/`reverted`/`error` are the report fields.
+#[derive(Clone, Debug)]
+struct RevertState {
+    state: &'static str,
+    target: Option<RevertTarget>,
+    reverted: Option<bool>,
+    error: Option<String>,
+}
+
+impl RevertState {
+    fn none() -> Self { Self { state: "none", target: None, reverted: None, error: None } }
 }
 
 struct RunState {
@@ -165,6 +359,9 @@ struct RunState {
     target: Value,
     cadence_ms: u32,
     duration_sec: u32,
+    load_profile: WorkloadProfile,
+    curve_coverage: CurveCoverage,
+    curve_samples: std::collections::VecDeque<Value>,
     started_ms: f64,
     started_at: String,
     ended_at: Option<String>,
@@ -213,9 +410,39 @@ struct RunState {
     /// (kind, timestamp, run id). A GPU-process exit can corrupt what the user
     /// sees without moving any workload counter, so it is evidence of its own.
     render_faults: Vec<Value>,
-    /// Consecutive samples with no new probe readback. A workload that stops
-    /// producing integrity evidence must abort with its own reason.
-    samples_without_artifact_progress: u64,
+    /// The TDR policy in force when this run started. `None` means the host
+    /// wired no source; every surface still publishes the unknown shape.
+    tdr_policy: Option<TdrVerdict>,
+    /// The requested abort target, or `None` for "none". A failed run with a
+    /// target restores the tuning it started from; a missing target leaves the
+    /// current state alone.
+    on_abort: Option<RevertTarget>,
+    /// True when the caller asked for the validation gate (safe TDR policy).
+    validation: bool,
+    /// True once THIS run's workload actually started. Evidence reads are
+    /// gated on it: a previous run's retained counter must never fail (or
+    /// revert) a run that never started a workload.
+    workload_started: bool,
+    /// True when this window became unavailable/device-changed. Carried
+    /// separately from `reason` because late TDR evidence can rewrite the
+    /// displayed reason to "tdr" before finish runs; the no-revert rule must
+    /// survive that rewrite.
+    no_revert_window: bool,
+    /// The per-run revert decision and its final outcome.
+    revert: RevertState,
+    /// Progress baseline for the stall watchdog: the last
+    /// (`workloadSubmits`, `artifactChecks`) pair that advanced. A workload
+    /// that freezes both for N ticks is wedged, not merely slow.
+    last_workload_submits: u64,
+    last_artifact_checks: u64,
+    stalled_ticks: u32,
+    /// True once a clean sample with a matching identity has arrived. A missing
+    /// telemetry sample only counts as a driver error after that baseline; a
+    /// cold lane is "not measured", not a hardware fault.
+    identity_baseline: bool,
+    /// `device_lost_during_apply()` when this run started. Growth during the
+    /// run is a device-loss signal that outranks "unavailable".
+    device_lost_baseline: u64,
     /// Workload error count when the workload started. Growth after that is a
     /// run failure, not a pre-existing condition.
     workload_errors_baseline: u64,
@@ -317,6 +544,16 @@ fn record_metric_aggregates(stats: &mut [MetricAggregate; AGGREGATE_METRICS.len(
         let source = if *key == "coreClockMhz" { "gpuClockMhz" } else { *key };
         stats[index].observe(metrics.get(source).and_then(Value::as_f64));
     }
+}
+
+/// One aggregate metric's mean, or `None` when the window never measured it.
+///
+/// The load gate uses this instead of the report JSON so a value that was never
+/// sampled can never read as a measured zero (or a measured pass).
+fn metric_mean(stats: &[MetricAggregate; AGGREGATE_METRICS.len()], key: &str) -> Option<f64> {
+    let index = AGGREGATE_METRICS.iter().position(|name| *name == key)?;
+    (stats[index].count > 0).then(|| stats[index].sum / stats[index].count as f64)
+        .filter(|mean| mean.is_finite())
 }
 
 fn metric_stats_json(stats: &[MetricAggregate; AGGREGATE_METRICS.len()]) -> Value {
@@ -670,6 +907,8 @@ impl StabilityRuntime {
             workload: deps.workload,
             whea: deps.whea,
             sysman: deps.sysman,
+            tdr_policy: deps.tdr_policy,
+            tuning: deps.tuning,
             reports: deps.reports,
             emit: deps.emit,
             clock: deps.clock,
@@ -677,6 +916,7 @@ impl StabilityRuntime {
             spawner: deps.spawner,
             active: Mutex::new(None),
             finished: Mutex::new(None),
+            revert_in_flight: Mutex::new(None),
         }) }
     }
 
@@ -697,7 +937,28 @@ impl StabilityRuntime {
         }
     }
 
+    /// Admit one external recovery — boot, shutdown, a WebView fault or an
+    /// interactive reset — through the SAME gates a Stability run takes. The
+    /// `active` lock is taken FIRST, matching `start` and `finish`, so a
+    /// recovery can never begin inside a run and a run can never start inside a
+    /// recovery: one admission decision covers both.
+    ///
+    /// The returned guard holds the gate until it is dropped. Drop it only after
+    /// the recovery's decision is durable (journal cleared, or kept+logged); a
+    /// caller that drops it earlier reopens the window it just closed.
+    pub fn begin_external_recovery(&self, owner: RecoveryOwner) -> Result<RecoveryFlight, String> {
+        begin_recovery(&self.inner, owner)
+    }
+
     pub fn start(&self, payload: &Value) -> Result<Value, String> {
+        // A recovery is a GPU write of its own. A new run would sample a card
+        // that is still being restored, and could race the reset. The fence
+        // stays set even after a timed-out finalize releases its own gate.
+        // The refusal names the owner: boot recovery is not a revert.
+        if let Some(refusal) = self.inner.recovery_refusal() { return Err(refusal); }
+        if self.inner.tuning.as_ref().is_some_and(|tuning| tuning.revert_write_in_flight()) {
+            return Err(REVERT_REFUSAL.into());
+        }
         if self.inner.active.lock().map(|slot| slot.is_some()).unwrap_or(true) {
             return Err(ALREADY_ACTIVE.into());
         }
@@ -705,10 +966,44 @@ impl StabilityRuntime {
         let device_key = request["deviceKey"].as_str().ok_or("stability request requires a stable device key")?.to_owned();
         let cadence_ms = request["cadenceMs"].as_u64().ok_or("stability cadence or duration is invalid")? as u32;
         let duration_sec = request["durationSec"].as_u64().ok_or("stability cadence or duration is invalid")? as u32;
+        let on_abort = match request["onAbort"].as_str() {
+            Some("restore-lkg") => Some(RevertTarget::Lkg),
+            Some("reset-default") => Some(RevertTarget::Stock),
+            _ => None,
+        };
+        let validation = request["validation"].as_bool().unwrap_or(false);
+        let load_profile = if request["loadProfile"] == "curve-sweep" { WorkloadProfile::CurveSweep } else { WorkloadProfile::Soak };
+        // A validation run is only meaningful under a policy that cannot reset
+        // the driver mid-window. Assess it BEFORE the active slot is taken, so
+        // a refusal creates no run, performs no write and consumes nothing.
+        let pre_assessed = if validation {
+            let Some(source) = self.inner.tdr_policy.as_ref() else {
+                return Err(format!("stability-run-start refused: {CODE_UNKNOWN}"));
+            };
+            source.invalidate();
+            let verdict = source.cached();
+            let code = verdict.code.or(match verdict.state {
+                TdrState::Unsafe => Some(CODE_UNSAFE),
+                TdrState::Unknown => Some(CODE_UNKNOWN),
+                TdrState::Safe => None,
+            });
+            if verdict.state != TdrState::Safe || verdict.reboot_pending || code.is_some() {
+                return Err(format!("stability-run-start refused: {}", code.unwrap_or(CODE_UNKNOWN)));
+            }
+            Some(verdict)
+        } else { None };
 
         let (run, immediate_unavailable) = {
             let mut slot = self.inner.active.lock().map_err(|_| "Stability Lab lock failed")?;
             if slot.is_some() { return Err(ALREADY_ACTIVE.into()); }
+            // The early checks can race a validation assessment. Re-check BOTH
+            // gates under the active lock: finish and begin_external_recovery
+            // acquire active before they set the gate, so this pair is atomic
+            // in that order.
+            if let Some(refusal) = self.inner.recovery_refusal() { return Err(refusal); }
+            if self.inner.tuning.as_ref().is_some_and(|tuning| tuning.revert_write_in_flight()) {
+                return Err(REVERT_REFUSAL.into());
+            }
             // A cold-start inventory can enrich the same adapter's key shortly
             // after launch. Wait briefly for a match instead of rejecting the
             // Start Test click on a race; the wait is bounded and injectable.
@@ -742,6 +1037,19 @@ impl StabilityRuntime {
                 None => (json!({"id":Value::Null,"deviceKey":device_key.clone(),"name":Value::Null}), true),
             };
             let immediate_unavailable = missing_target || immediate_unavailable;
+            // Evaluate the TDR policy exactly once for THIS run start. The
+            // source is held for the process lifetime, so invalidate its cache
+            // first: an in-session registry edit (the consented `tdr-delay`
+            // tweak or its revert) must reach this run's observed/rebootPending.
+            // A validation start already assessed it before taking the slot and
+            // reuses that verdict; assessing again could disagree with the gate.
+            let tdr_policy = match pre_assessed {
+                Some(verdict) => Some(verdict),
+                None => self.inner.tdr_policy.as_ref().map(|source| {
+                    source.invalidate();
+                    source.cached()
+                }),
+            };
             let started_ms = self.inner.clock.now_ms();
             let started_at = self.inner.clock.now_iso();
             let thresholds = resolve_thresholds(&Value::Null);
@@ -749,11 +1057,15 @@ impl StabilityRuntime {
             let run = Arc::new(Run {
                 id: new_run_id(),
                 tick: Mutex::new(()),
+                inner: Arc::downgrade(&self.inner),
                 state: Mutex::new(RunState {
                     state: "running",
                     target: target_snapshot,
                     cadence_ms,
                     duration_sec,
+                    load_profile,
+                    curve_coverage: CurveCoverage::default(),
+                    curve_samples: std::collections::VecDeque::new(),
                     started_ms,
                     started_at,
                     ended_at: None,
@@ -791,7 +1103,17 @@ impl StabilityRuntime {
                     artifact_error_count: 0,
                     artifact_checks: 0,
                     render_faults: Vec::new(),
-            samples_without_artifact_progress: 0,
+                    tdr_policy,
+                    on_abort,
+                    validation,
+                    workload_started: false,
+                    no_revert_window: immediate_unavailable,
+                    revert: RevertState::none(),
+                    last_workload_submits: 0,
+                    last_artifact_checks: 0,
+                    stalled_ticks: 0,
+                    identity_baseline: false,
+                    device_lost_baseline: device_lost_during_apply(),
                     workload_errors_baseline: 0,
                     engine_peaks: std::collections::BTreeMap::new(),
                     node_peaks: std::collections::BTreeMap::new(),
@@ -830,6 +1152,8 @@ impl StabilityRuntime {
         // Per-run probe cadence: the VRAM stage asks for a tight interval, long
         // validations keep the cheap one. The workload clamps it again.
         target["probeInterval"] = request.get("probeInterval").cloned().unwrap_or(json!(8));
+        target["workloadProfile"] = request["loadProfile"].clone();
+        target["durationSec"] = json!(duration_sec);
         let settings = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || (self.inner.settings_snapshot)(&target))).unwrap_or(Value::Null);
         let settings = if settings.is_object() { settings } else { json!({}) };
@@ -931,6 +1255,7 @@ impl StabilityRuntime {
                     match update {
                         Ok(value) if value.get("started") == Some(&Value::Bool(true)) => {
                             state.workload_active = true;
+                            state.workload_started = true;
                             state.workload_status = if state.vram_allocation_complete == Some(false) { "partial" } else { "running" };
                             state.workload_adapter_luid = value.get("adapterLuid").and_then(Value::as_str).map(str::to_owned);
                             if state.workload_status == "partial" {
@@ -961,6 +1286,10 @@ impl StabilityRuntime {
                     let baseline_status = std::panic::catch_unwind(
                         std::panic::AssertUnwindSafe(|| workload.status())).unwrap_or(Value::Null);
                     state.workload_errors_baseline = workload_count(&baseline_status, "workloadErrors");
+                    // Seed the stall watchdog at the workload's own start state so
+                    // a pre-existing counter is not mistaken for tick progress.
+                    state.last_workload_submits = workload_count(&baseline_status, "workloadSubmits");
+                    state.last_artifact_checks = workload_count(&baseline_status, "artifactChecks");
                 }
             }
         }
@@ -1004,7 +1333,12 @@ impl StabilityRuntime {
     }
 
     pub fn cancel(&self, run_id: Option<&str>) -> Value {
-        let Some(run) = self.inner.active.lock().ok().and_then(|slot| slot.clone()) else { return Value::Null; };
+        let Some(run) = self.inner.active.lock().ok().and_then(|slot| slot.clone()) else {
+            // The run left the active slot at finish, before its revert could
+            // complete. A cancel arriving in that window must not deadlock or
+            // start a second revert: it answers the stored report.
+            return self.inner.pending_revert_report(run_id).unwrap_or(Value::Null);
+        };
         if run_id.is_some_and(|id| !id.is_empty() && id != run.id) { return self.inner.status_of(&run); }
         self.inner.finish(&run, "cancelled", Some("cancelled by user".into()))
     }
@@ -1079,7 +1413,29 @@ fn record_threshold(state: &mut RunState, metric: &str, value: f64, limit: f64, 
     }
 }
 
+/// The one admission path for every recovery. `active` is taken FIRST,
+/// exactly as `start` and `finish` take it, so "no run active" and "gate free"
+/// are one atomic step and never two observations. A free function so the
+/// runtime and the fixture both drive the production path.
+fn begin_recovery(inner: &Arc<RuntimeInner>, owner: RecoveryOwner) -> Result<RecoveryFlight, String> {
+    let slot = inner.active.lock().map_err(|_| "Stability Lab lock failed")?;
+    if slot.is_some() { return Err(RECOVERY_RUN_ACTIVE.into()); }
+    // Still inside the `active` critical section.
+    RecoveryFlight::acquire(inner.clone(), owner)
+}
+
 impl RuntimeInner {
+    /// The start refusal for whatever recovery currently owns the GPU, or
+    /// `None` when a run may start. A held gate names its owner, so a boot
+    /// recovery is never reported as a tuning revert. A poisoned gate cannot
+    /// prove the GPU is free, so it fails closed with the revert wording.
+    fn recovery_refusal(&self) -> Option<String> {
+        match self.revert_in_flight.lock() {
+            Ok(slot) => slot.as_ref().map(RecoveryOwner::start_refusal),
+            Err(_) => Some(REVERT_REFUSAL.to_owned()),
+        }
+    }
+
     fn target_of(&self, run: &Arc<Run>) -> Value {
         run.state.lock().map(|state| state.target.clone()).unwrap_or(Value::Null)
     }
@@ -1089,6 +1445,10 @@ impl RuntimeInner {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workload.status())).ok()
         }).unwrap_or(Value::Null);
         let Ok(state) = run.state.lock() else { return Value::Null; };
+        // Only THIS run's workload is evidence. A controller can retain its
+        // last status after a run that never started one; reading it would let
+        // a previous TDR/fault leak into an immediate-unavailable window.
+        let workload = if state.workload_started { workload } else { Value::Null };
         let evidence = workload_evidence_of(&state.counters());
         let workload_submits = workload_count_opt(&workload, "workloadSubmits")
             .unwrap_or(state.workload_submits).max(state.workload_submits);
@@ -1123,6 +1483,36 @@ impl RuntimeInner {
         let workload_unique_bytes_exceeds_peak = workload.get("workloadUniqueBytesExceedsPeak")
             .and_then(Value::as_bool)
             .unwrap_or(workload_unique_bytes_per_sec > workload_peak_bytes_per_sec);
+        // The probe window is what lets a reader attribute a frozen submit
+        // counter to the blocking readback rather than a wedged device.
+        let workload_probe_in_flight = workload.get("workloadProbeInFlight")
+            .and_then(Value::as_bool).unwrap_or(false);
+        let workload_probe_wait_ms = workload_count(&workload, "workloadProbeWaitMs");
+        // The cadence and its worst observed wait: an interval-1 window whose
+        // readback stalled every submission must be readable as such from the
+        // live status and the stored report, not only from a logged counter.
+        let workload_probe_interval = workload_count(&workload, "workloadProbeInterval");
+        let workload_probe_wait_ms_max = workload_count(&workload, "workloadProbeWaitMsMax");
+        // Probe residency: a live reader must be able to tell a DRAM-reach
+        // probe from a cache-warm one, so the contract travels on the status.
+        let workload_probe_mode = workload.get("workloadProbeMode").and_then(Value::as_str)
+            .filter(|mode| !mode.is_empty()).unwrap_or(PROBE_MODE);
+        let workload_probe_lag = workload_count_opt(&workload, "workloadProbeLagSubmissions")
+            .unwrap_or(PROBE_LAG_SUBMISSIONS);
+        let workload_probe_bands = workload_count_opt(&workload, "workloadProbeBandsPerCheck")
+            .unwrap_or(PROBE_BANDS_PER_CHECK as u64);
+        let workload_probe_targets = workload_count(&workload, "workloadProbeVerificationTargets");
+        // Whether this allocation built the exact-ALU oracle. Absent on an idle
+        // or legacy seam, which must read as "not measured", never as a pass.
+        let workload_probe_compute_oracle = workload.get("workloadProbeComputeOracle")
+            .and_then(Value::as_str)
+            .filter(|mode| [COMPUTE_ORACLE_MODE, COMPUTE_ORACLE_NOT_MEASURED].contains(mode))
+            .unwrap_or(COMPUTE_ORACLE_NOT_MEASURED);
+        // The VRAM temperature the sampler already collected, flat next to its
+        // source: a memory-clock run that cannot show its own VRAM temperature
+        // is missing the evidence the check exists to gather.
+        let vram_temp_c = state.metrics.get("vramTempC").and_then(Value::as_f64)
+            .filter(|value| value.is_finite());
         let mut status = json!({
             "runId":run.id,
             "state":state.state,
@@ -1167,9 +1557,13 @@ impl RuntimeInner {
         });
         // Appended outside the literal: two more keys inside it exceed the
         // crate's `json!` macro recursion budget.
+        add_curve_evidence(&mut status, &state, &workload);
         status["tdrCount"] = json!(tdr_count);
         status["artifactErrorCount"] = json!(artifact_error_count);
         status["artifactChecks"] = json!(artifact_checks);
+        if let Some(coverage) = state.report.as_ref().and_then(|report| report.get("probeCoverage")) {
+            status["probeCoverage"] = coverage.clone();
+        }
         status["workloadFramesInFlight"] = json!(workload_frames_in_flight);
         status["workloadSweepPasses"] = json!(workload_sweep_passes);
         status["workloadBandwidthBytesPerSec"] = json!(workload_bandwidth_bytes_per_sec);
@@ -1179,7 +1573,17 @@ impl RuntimeInner {
         status["workloadUniqueBytesBasis"] = json!("unique");
         status["workloadUniqueBytesExceedsPeak"] = json!(workload_unique_bytes_exceeds_peak);
         status["workloadPeakBytesPerSec"] = json!(workload_peak_bytes_per_sec);
+        status["workloadProbeInFlight"] = json!(workload_probe_in_flight);
+        status["workloadProbeWaitMs"] = json!(workload_probe_wait_ms);
+        status["workloadProbeInterval"] = json!(workload_probe_interval);
+        status["workloadProbeWaitMsMax"] = json!(workload_probe_wait_ms_max);
         status["vramTempSource"] = state.vram_temp_source.as_deref().map_or(Value::Null, |source| json!(source));
+        status["vramTempC"] = vram_temp_c.map_or(Value::Null, |value| json!(value));
+        status["workloadProbeMode"] = json!(workload_probe_mode);
+        status["workloadProbeLagSubmissions"] = json!(workload_probe_lag);
+        status["workloadProbeBandsPerCheck"] = json!(workload_probe_bands);
+        status["workloadProbeVerificationTargets"] = json!(workload_probe_targets);
+        status["workloadProbeComputeOracle"] = json!(workload_probe_compute_oracle);
         // Read-only fault lanes are part of the live status so every runner can
         // gate on them (an unavailable lane is "not verified", never a pass).
         status["sysman"] = state.sysman.clone();
@@ -1193,6 +1597,31 @@ impl RuntimeInner {
         // compared in watts or skipped, and every gate names its units.
         status["thresholdUnits"] = state.threshold_units.clone();
         status["powerThreshold"] = state.threshold_power_gate.clone();
+        // Read-only TDR verdict for this run. Present on every surface even
+        // when the host wired no source, so a gate never has to guess.
+        let policy = tdr_policy_view(state.tdr_policy.as_ref());
+        status["tdrPolicy"] = policy.clone();
+        status["tdrPolicyState"] = policy["state"].clone();
+        status["tdrPolicyCode"] = policy["code"].clone();
+        status["tdrRebootPending"] = policy["rebootPending"].clone();
+        status["tdrPolicyWarning"] = json!(tdr_policy_warning(state.tdr_policy.as_ref()));
+        // Revert-on-abort evidence. Present on every status (the run's own
+        // decision, its target and the final outcome), so a poller can tell
+        // "still reverting" from "reverted" and from a loud failure without
+        // unpacking the report.
+        status["revertState"] = json!(state.revert.state);
+        status["reverted"] = state.revert.reverted.map_or(Value::Null, |reverted| json!(reverted));
+        status["revertTarget"] = state.revert.target.map_or(Value::Null, |target| json!(target.as_str()));
+        status["revertError"] = state.revert.error.as_deref().map_or(Value::Null, |error| json!(error));
+        // The normalized request is echoed on the start reply (including the
+        // immediate-report path), so a renderer never has to remember what it
+        // asked for or guess the default.
+        status["onAbort"] = json!(match state.on_abort {
+            Some(RevertTarget::Stock) => "reset-default",
+            Some(RevertTarget::Lkg) => "restore-lkg",
+            None => "none",
+        });
+        status["validation"] = json!(state.validation);
         status
     }
 
@@ -1207,22 +1636,39 @@ impl RuntimeInner {
     /// names it. Read while the active slot may be empty or hold a newer run.
     fn finished_status(&self, run_id: &str) -> Option<Value> {
         self.finished.lock().ok().and_then(|slot| slot.clone())
-            .filter(|(finished_id, _)| finished_id == run_id)
-            .map(|(_, status)| status)
+            .filter(|finished| finished.id == run_id)
+            .map(|finished| finished.status)
     }
 
-    /// Retain the terminal status BEFORE the active slot is cleared. The push
-    /// event carries it once; the request surface must keep answering the same
-    /// id afterwards. A status that could not be built is never retained.
-    fn retain_finished(&self, run: &Arc<Run>) {
+    /// The stored report while its revert is still pending, so a late
+    /// `stability-run-cancel` answers the run's own report instead of null.
+    fn pending_revert_report(&self, run_id: Option<&str>) -> Option<Value> {
+        let finished = self.finished.lock().ok().and_then(|slot| slot.clone())?;
+        if run_id.is_some_and(|id| !id.is_empty() && id != finished.id) { return None; }
+        (finished.report.get("revertState").and_then(Value::as_str) == Some("pending"))
+            .then_some(finished.report)
+    }
+
+    /// Publish and retain ONE terminal status. Building it twice could give the
+    /// push event and the request surface different live counters (the workload
+    /// advances between reads), so the same value is emitted and stored before
+    /// the active slot is cleared. A status that could not be built is never
+    /// retained.
+    fn publish_terminal(&self, run: &Arc<Run>, report: &Value) {
         let status = self.status_of(run);
         if status.is_null() { return; }
-        if let Ok(mut slot) = self.finished.lock() { *slot = Some((run.id.clone(), status)); }
+        let emit = &self.emit;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| emit(&status)));
+        if let Ok(mut slot) = self.finished.lock() {
+            *slot = Some(FinishedRun { id: run.id.clone(), status, report: report.clone() });
+        }
     }
 
     fn tick_body(&self, run: &Arc<Run>) -> TickOutcome {
         let _tick = match run.tick.lock() { Ok(guard) => guard, Err(_) => return TickOutcome::Stop };
-        let (finished, started_ms, duration_sec, cadence_ms, device_key, workload_active, workload_errors_baseline) = {
+        let (finished, started_ms, duration_sec, cadence_ms, device_key, workload_active,
+            workload_errors_baseline, state_tdr_count, device_lost_baseline, state_workload_error,
+            workload_started) = {
             let Ok(state) = run.state.lock() else { return TickOutcome::Stop; };
             if state.finished { return TickOutcome::Stop; }
             // A WebView2 process fault recorded by the host is authoritative:
@@ -1231,27 +1677,44 @@ impl RuntimeInner {
             if !state.render_faults.is_empty() {
                 return TickOutcome::Finish("aborted", Some("driver-fault".into()));
             }
-            let Some(device_key) = state.target.get("deviceKey").and_then(Value::as_str).map(str::to_owned) else {
-                return TickOutcome::Finish("unavailable", Some(IMMEDIATE_UNAVAILABLE.into()));
-            };
-            (state.finished, state.started_ms, state.duration_sec, state.cadence_ms, device_key,
-                state.workload_active, state.workload_errors_baseline)
+            (state.finished, state.started_ms, state.duration_sec, state.cadence_ms,
+                state.target.get("deviceKey").and_then(Value::as_str).map(str::to_owned),
+                state.workload_active, state.workload_errors_baseline, state.tdr_count,
+                state.device_lost_baseline, state.workload_error.clone(), state.workload_started)
         };
         if finished { return TickOutcome::Stop; }
+        let Some(device_key) = device_key else {
+            // The durable key is gone. A device-loss/TDR signal already recorded
+            // earlier in this run outranks the generic "unavailable" outcome:
+            // the report names the hardware event instead of a vanished adapter.
+            return self.unavailable_outcome(run, IMMEDIATE_UNAVAILABLE, 0,
+                state_tdr_count, device_lost_baseline, state_workload_error.as_deref());
+        };
         // Workload health comes before duration sampling: a removed device or a
         // corrupted probe is a failure even if the clock says the run is done.
         // The counters live on the workload status, which is the seam a fake
         // workload uses to inject a TDR or an artifact mismatch.
-        let health = self.workload.as_ref().map(|workload| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workload.status()))
-        }).and_then(Result::ok).unwrap_or(Value::Null);
+        let health = if workload_started {
+            self.workload.as_ref().map(|workload| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workload.status()))
+            }).and_then(Result::ok).unwrap_or(Value::Null)
+        } else { Value::Null };
         let observed_tdr = workload_count(&health, "tdrCount");
         let observed_artifacts = workload_count(&health, "artifactErrorCount");
         let observed_checks = workload_count(&health, "artifactChecks");
+        let observed_submits = workload_count(&health, "workloadSubmits");
         let observed_errors = workload_count(&health, "workloadErrors");
         let observed_hangs = workload_count(&health, "workloadHangs");
         let observed_thread_finished = health.get("workloadThreadFinished")
             .and_then(Value::as_bool).unwrap_or(false);
+        // A probe readback is asynchronous now (ordered copies, a polled query
+        // and a map only after it signals), so it no longer freezes the submit
+        // thread. The window is still published because a driver whose `Map`
+        // waits anyway - and a readback marked overdue - must be attributable
+        // to the probe rather than read as an unexplained freeze.
+        let probe_in_flight = health.get("workloadProbeInFlight")
+            .and_then(Value::as_bool).unwrap_or(false);
+        let probe_wait_ms = workload_count(&health, "workloadProbeWaitMs");
         // A device that stops retiring work is NOT a TDR: it gets its own
         // reason so the UI can say the GPU stopped retiring work.
         if observed_hangs > 0 {
@@ -1265,38 +1728,23 @@ impl RuntimeInner {
             self.publish(run);
             return TickOutcome::Finish("aborted", Some("workload-hung".into()));
         }
-        // No artifact progress for K samples: the probe stopped proving render
-        // integrity (a wedged workload), so the run cannot be claimed clean.
-        // Only a run WITH a workload can stall its probe; a monitor-only run
-        // has no workload by design. K samples (~12 s at the default cadence)
-        // is longer than a slow probe interval but far shorter than a run.
-        let artifact_progress_stalled = if workload_active {
-            if let Ok(mut state) = run.state.lock() {
-                if observed_checks > state.artifact_checks {
-                    state.artifact_checks = observed_checks;
-                    state.samples_without_artifact_progress = 0;
-                    false
-                } else {
-                    state.samples_without_artifact_progress += 1;
-                    state.samples_without_artifact_progress > 20
-                }
-            } else { false }
-        } else { false };
-        if artifact_progress_stalled {
-            if let Ok(mut state) = run.state.lock() {
-                state.abort_reason = Some("artifact-progress".into());
-                state.workload_status = "unavailable";
-                state.workload_active = false;
-            }
-            self.publish(run);
-            return TickOutcome::Finish("aborted", Some("artifact-progress".into()));
-        }
+        // A dead or failing submit thread is a CAUSE, not a stall. The stall
+        // watchdog below can only see "the counters stopped moving", and it runs
+        // first in the old order, so a thread that exited (or a workload that
+        // reported errors) was reported as `workload-stalled` while the actual
+        // driver error text never left the submit thread's stderr. Health wins
+        // here, before the watchdog can label it: a finished thread aborts as
+        // `workload-error` and its error text is carried into the report.
+        //
+        // A TDR and a render-integrity mismatch still outrank it (they are
+        // hardware evidence, and `workload_abort_reason` ranks them above the
+        // exit), and a monitor-only run has no workload to fail by design.
         if let Some(reason) = workload_abort_reason(
             observed_tdr, observed_artifacts, workload_active,
             observed_thread_finished, observed_errors > workload_errors_baseline)
         {
             let workload_error = health.get("workloadError").and_then(Value::as_str)
-                .filter(|error| !error.is_empty()).map(str::to_owned);
+                .filter(|error| !error.is_empty()).map(error_limit);
             if let Ok(mut state) = run.state.lock() {
                 state.tdr_count = state.tdr_count.max(observed_tdr);
                 state.artifact_error_count = state.artifact_error_count.max(observed_artifacts);
@@ -1324,6 +1772,62 @@ impl RuntimeInner {
             self.publish(run);
             return TickOutcome::Finish("aborted", Some(reason.into()));
         }
+        // Progress-stall watchdog. A healthy workload advances BOTH counters:
+        // submissions issued and probe readbacks completed. Neither moving for
+        // N consecutive ticks means the submit thread is wedged, not merely
+        // slow, so the run cannot be claimed clean. A single stalled tick never
+        // fails, and a monitor-only run has no workload by design.
+        //
+        // The render-integrity probe is the one exception, and only while it is
+        // a healthy one: the workload publishes its map window (and, for a
+        // readback that has outstayed its budget, the readback's own issue
+        // time, so the wait reads past the budget). A probe still inside
+        // PROBE_BUDGET_MS is exempt; past it the probe is wedged - the GPU is
+        // no longer producing readbacks - and the run aborts as a stall
+        // exactly as a frozen submitter does.
+        //
+        // N is 3 at the normal cadence and 2 below 400 ms (floor 2 at the
+        // 250 ms minimum), so the wall-clock window stays under ~1.2 s.
+        let stall_limit = if cadence_ms >= 400 { 3 } else { 2 };
+        let workload_stalled = if workload_active {
+            if let Ok(mut state) = run.state.lock() {
+                state.artifact_checks = state.artifact_checks.max(observed_checks);
+                let submits_advanced = observed_submits > state.last_workload_submits;
+                let checks_advanced = observed_checks > state.last_artifact_checks;
+                // A probe inside its budget is a queue drain, not a wedge: the
+                // blocking Map holds the submit thread for the whole readback,
+                // so neither counter can move until it returns. Refresh the
+                // baselines and skip this tick. Past the budget the probe is
+                // wedged (a Map that never returns) and the normal stall path
+                // still aborts the run.
+                let probe_draining = probe_in_flight && probe_wait_ms < PROBE_BUDGET_MS;
+                if probe_draining {
+                    state.last_workload_submits = state.last_workload_submits.max(observed_submits);
+                    state.last_artifact_checks = state.last_artifact_checks.max(observed_checks);
+                    false
+                } else if submits_advanced || checks_advanced {
+                    state.last_workload_submits = state.last_workload_submits.max(observed_submits);
+                    state.last_artifact_checks = state.last_artifact_checks.max(observed_checks);
+                    state.stalled_ticks = 0;
+                    false
+                } else {
+                    state.stalled_ticks = state.stalled_ticks.saturating_add(1);
+                    state.stalled_ticks >= stall_limit
+                }
+            } else { false }
+        } else { false };
+        if workload_stalled {
+            if let Ok(mut state) = run.state.lock() {
+                state.abort_reason = Some("workload-stalled".into());
+                state.workload_status = "unavailable";
+                state.workload_active = false;
+                if state.workload_reason.is_none() {
+                    state.workload_reason = Some("the stability workload stopped submitting work".into());
+                }
+            }
+            self.publish(run);
+            return TickOutcome::Finish("aborted", Some("workload-stalled".into()));
+        }
         let now = self.clock.now_ms();
         if now - started_ms >= duration_sec as f64 * 1000.0 {
             let whea = self.whea.as_ref().map(|whea| whea.snapshot()).unwrap_or_else(|| json!({}));
@@ -1342,11 +1846,17 @@ impl RuntimeInner {
                 .unwrap_or(TickOutcome::Finish("completed", None));
         }
 
+        let (state_tdr_count, device_lost_baseline) = run.state.lock()
+            .map(|state| (state.tdr_count, state.device_lost_baseline)).unwrap_or((0, 0));
+        let health_error = health.get("workloadError").and_then(Value::as_str)
+            .filter(|error| !error.is_empty());
         let Some(live) = (self.resolve_target)(&device_key) else {
-            return TickOutcome::Finish("unavailable", Some(DEVICE_CHANGED.into()));
+            return self.unavailable_outcome(run, DEVICE_CHANGED, observed_tdr,
+                state_tdr_count, device_lost_baseline, health_error);
         };
         if !target_has_key(&live, &device_key) {
-            return TickOutcome::Finish("unavailable", Some(DEVICE_CHANGED.into()));
+            return self.unavailable_outcome(run, DEVICE_CHANGED, observed_tdr,
+                state_tdr_count, device_lost_baseline, health_error);
         }
         let target = {
             let Ok(mut state) = run.state.lock() else { return TickOutcome::Stop; };
@@ -1377,6 +1887,11 @@ impl RuntimeInner {
             if let Some(source) = metrics.get("vramTempSource").and_then(Value::as_str) {
                 state.vram_temp_source = Some(source.to_owned());
             }
+            if let (Some(level), Some(clock)) = (health.get("workloadLevel").and_then(Value::as_str).and_then(sweep_level), metrics.get("gpuClockMhz").and_then(Value::as_f64).filter(|v| v.is_finite())) {
+                state.curve_coverage.observe(level, clock);
+                let seq = state.sample_count;
+                record_curve_sample(&mut state.curve_samples, seq, level, clock);
+            }
             state.metrics = metrics.clone();
             {
                 // One `deref_mut` for both maps: two field borrows through the
@@ -1400,7 +1915,18 @@ impl RuntimeInner {
             if read_error.is_some() { push_missing(&mut state.missing_metrics, "telemetry"); }
             if normalized.get("temperatureC").is_none_or(|value| value.is_null()) { push_missing(&mut state.missing_metrics, "temperature"); }
             if normalized.get("powerW").is_none_or(|value| value.is_null()) { push_missing(&mut state.missing_metrics, "power"); }
-            if normalized.get("driverError") == Some(&Value::Bool(true)) { state.driver_error_count += 1; }
+            // Live driver-error lane. A sample flagged by the host (identity
+            // mismatch or an IGCL DEVICE_LOST read) is a driver error; a plain
+            // missing sample only becomes one after this run has seen a clean,
+            // identity-matched sample. Missing before that baseline is "not
+            // measured", never a hardware fault.
+            let driver_error = normalized.get("driverError") == Some(&Value::Bool(true));
+            if driver_error { state.driver_error_count += 1; }
+            if data.get("sampleMissing") == Some(&Value::Bool(true)) {
+                if state.identity_baseline { state.driver_error_count += 1; }
+            } else if !driver_error {
+                state.identity_baseline = true;
+            }
             let temperature = normalized.get("temperatureC").and_then(Value::as_f64);
             let power = normalized.get("powerW").and_then(Value::as_f64);
             let thermal_limit = state.threshold_temperature_c;
@@ -1438,11 +1964,13 @@ impl RuntimeInner {
                 state.sysman = merge_objects(&state.sysman, &sysman);
                 // A DXGI TDR is the primary device-loss reason; a Display
                 // driver-fault or Sysman reset is only used when no TDR exists.
-                let workload_tdr = self.workload.as_ref()
-                    .and_then(|workload| std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| workload.status())).ok())
-                    .map(|status| workload_count(&status, "tdrCount"))
-                    .unwrap_or(0);
+                let workload_tdr = if workload_started {
+                    self.workload.as_ref()
+                        .and_then(|workload| std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| workload.status())).ok())
+                        .map(|status| workload_count(&status, "tdrCount"))
+                        .unwrap_or(0)
+                } else { 0 };
                 state.tdr_count = state.tdr_count.max(workload_tdr as u64);
                 if state.tdr_count == 0 {
                     let sysman_fault = sysman_fault_reason(&state.sysman);
@@ -1478,6 +2006,40 @@ impl RuntimeInner {
         else { TickOutcome::Continue }
     }
 
+    /// Finish a run whose target disappeared. The requested outcome is
+    /// `unavailable`, but any device-loss evidence recorded for THIS run makes
+    /// it `aborted`/`tdr`: a TDR must never be filed as vanished data.
+    fn unavailable_outcome(&self, run: &Arc<Run>, reason: &'static str, observed_tdr: u64,
+        tdr_count: u64, device_lost_baseline: u64, workload_error: Option<&str>) -> TickOutcome {
+        // `tdr_count` already carries the observed value at the call sites that
+        // read it; `max` keeps a value recorded earlier in the run.
+        let tdr_count = tdr_count.max(observed_tdr);
+        // Record the no-revert disposition before any escalation rewrites the
+        // reason to "tdr". This is the actual tick -> finish handoff.
+        if let Ok(mut state) = run.state.lock() {
+            if matches!(reason, IMMEDIATE_UNAVAILABLE | DEVICE_CHANGED) {
+                state.no_revert_window = true;
+            }
+        }
+        let escalate = tdr_count > 0
+            || device_lost_during_apply() > device_lost_baseline
+            || workload_error.is_some_and(mentions_device_loss);
+        if !escalate { return TickOutcome::Finish("unavailable", Some(reason.into())); }
+        if let Ok(mut state) = run.state.lock() {
+            state.tdr_count = state.tdr_count.max(tdr_count);
+            state.abort_reason = Some("tdr".into());
+            if state.workload_active {
+                state.workload_active = false;
+                state.workload_status = "unavailable";
+                if state.workload_reason.is_none() {
+                    state.workload_reason = Some("the stability workload stopped on a device-removed event".into());
+                }
+            }
+        }
+        self.publish(run);
+        TickOutcome::Finish("aborted", Some("tdr".into()))
+    }
+
     fn finish(&self, run: &Arc<Run>, outcome: &'static str, reason: Option<String>) -> Value {
         let _tick = match run.tick.lock() { Ok(guard) => guard, Err(_) => return Value::Null };
         // A second finish (cancel after the loop already finished) must return
@@ -1485,15 +2047,26 @@ impl RuntimeInner {
         if let Ok(state) = run.state.lock() {
             if state.finished { return state.report.clone().unwrap_or(Value::Null); }
         }
+        // The caller's own reason, before late evidence can rewrite it. An
+        // unavailable/device-changed window never performed a tuning write.
+        let requested_reason = reason.clone();
         let latest_whea = self.whea.as_ref().map(|whea| whea.snapshot()).unwrap_or_else(|| json!({}));
-        let (workload_active, errors_baseline) = run.state.lock()
-            .map(|state| (state.workload_active, state.workload_errors_baseline))
-            .unwrap_or((false, 0));
+        let (workload_active, errors_baseline, device_lost_baseline, state_tdr_count, state_workload_reason,
+            on_abort, validation, device_key, workload_started, no_revert_window) =
+            run.state.lock()
+                .map(|state| (state.workload_active, state.workload_errors_baseline,
+                    state.device_lost_baseline, state.tdr_count, state.workload_reason.clone(),
+                    state.on_abort, state.validation,
+                    state.target.get("deviceKey").and_then(Value::as_str).map(str::to_owned),
+                    state.workload_started, state.no_revert_window))
+                .unwrap_or((false, 0, device_lost_during_apply(), 0, None, None, false, None, false, false));
         // Pre-stop health is the only place "finished early" is distinguishable
         // from the stop this function is about to perform.
-        let pre_stop = self.workload.as_ref()
-            .map(|workload| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workload.status())))
-            .and_then(Result::ok).unwrap_or(Value::Null);
+        let pre_stop = if workload_started {
+            self.workload.as_ref()
+                .map(|workload| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workload.status())))
+                .and_then(Result::ok).unwrap_or(Value::Null)
+        } else { Value::Null };
         let pre_stop_thread_finished = pre_stop.get("workloadThreadFinished")
             .and_then(Value::as_bool).unwrap_or(false);
         let pre_stop_errors = workload_count(&pre_stop, "workloadErrors");
@@ -1535,15 +2108,17 @@ impl RuntimeInner {
             }
         }
         let finish_cleanup_ms = cleanup_started.elapsed().as_millis() as u64;
-        let workload_snapshot = self.workload.as_ref()
-            .map(|workload| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workload.status())))
-            .and_then(Result::ok).unwrap_or(Value::Null);
+        let workload_snapshot = if workload_started {
+            self.workload.as_ref()
+                .map(|workload| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workload.status())))
+                .and_then(Result::ok).unwrap_or(Value::Null)
+        } else { Value::Null };
         let observed_tdr = workload_count(&workload_snapshot, "tdrCount");
         let observed_artifacts = workload_count(&workload_snapshot, "artifactErrorCount");
         let observed_checks = workload_count(&workload_snapshot, "artifactChecks");
         let observed_errors = workload_count(&workload_snapshot, "workloadErrors");
         let workload_error = workload_snapshot.get("workloadError").and_then(Value::as_str)
-            .filter(|error| !error.is_empty()).map(str::to_owned);
+            .filter(|error| !error.is_empty()).map(error_limit);
         // A stress counter or an early workload stop observed only at finish
         // still fails a "completed" run; an explicit cancel/unavailable keeps
         // its own outcome.
@@ -1558,12 +2133,25 @@ impl RuntimeInner {
         // probe. A window the runner cancelled keeps its "cancelled" outcome (an
         // explicit cancel is pinned), but the late artifact/TDR counters are
         // merged first, so the runner can still fail the row.
-        let outcome = if outcome == "completed" && observed_reason.is_some() { "aborted" } else { outcome };
-        let reason = if outcome == "aborted" && reason.is_none() {
+        let mut outcome = if outcome == "completed" && observed_reason.is_some() { "aborted" } else { outcome };
+        let mut reason = if outcome == "aborted" && reason.is_none() {
             observed_reason.map(str::to_owned).or(reason)
         } else {
             reason
         };
+        // A device-removed event outranks an "unavailable" outcome: a vanished
+        // device is a TDR to report, never missing data to write off. Evidence
+        // is the run's own counters, growth of the process-wide device-lost
+        // lane, or a device-removal reason already recorded for this run.
+        let tdr_evidence = observed_tdr > 0 || state_tdr_count > 0
+            || device_lost_during_apply() > device_lost_baseline
+            || reason.as_deref().is_some_and(mentions_device_loss)
+            || workload_error.as_deref().is_some_and(mentions_device_loss)
+            || state_workload_reason.as_deref().is_some_and(mentions_device_loss);
+        if outcome == "unavailable" && tdr_evidence {
+            outcome = "aborted";
+            reason = Some("tdr".into());
+        }
         let workload_failed = observed_reason.is_some() || cleanup_error.is_some();
         {
             let Ok(mut state) = run.state.lock() else { return Value::Null; };
@@ -1587,7 +2175,7 @@ impl RuntimeInner {
             if let Some(finished) = workload_snapshot.get("workloadThreadFinished").and_then(Value::as_bool) {
                 state.workload_thread_finished = Some(finished);
             }
-            if let Some(error) = &workload_error { state.workload_error = Some(error.clone()); }
+            if let Some(error) = &workload_error { state.workload_error = Some(error_limit(error)); }
             if workload_failed {
                 // A stopped or failed submit thread is never advertised active.
                 state.workload_active = false;
@@ -1600,14 +2188,29 @@ impl RuntimeInner {
                     });
                 }
             }
-            if outcome == "aborted" && state.abort_reason.is_none() {
-                state.abort_reason = state.reason.clone();
+            // Late evidence is the cause; the tick watchdog's label is only
+            // the symptom. A run aborted as `workload-stalled` whose post-stop
+            // snapshot carries a TDR/artifact/hang/exit is re-labelled here,
+            // and the displayed reason is rewritten with it so the report never
+            // shows a stall next to a removed device.
+            if outcome == "aborted" {
+                let current = state.abort_reason.clone();
+                let upgraded = upgrade_abort_reason(current.as_deref(), observed_reason);
+                if upgraded.as_deref() != current.as_deref() {
+                    state.reason = upgraded.clone();
+                }
+                state.abort_reason = upgraded;
             }
             state.ended_at = Some(self.clock.now_iso());
         }
 
+        let mut revert_plan = None;
+        let mut validation_passed = false;
         let report = {
             let Ok(mut state) = run.state.lock() else { return Value::Null; };
+            let elapsed_sec = (self.clock.now_ms() - state.started_ms).max(0.0) / 1000.0;
+            let seconds = if elapsed_sec > 0.0 { elapsed_sec } else { state.duration_sec as f64 };
+            let checks_per_sec = if seconds > 0.0 { state.artifact_checks as f64 / seconds } else { 0.0 };
             let whea_count = whea_error_count(&state.whea);
             let whea_delta = (whea_count - state.whea_baseline_count).max(0.0);
             let display_faults = state.whea.get("displayFaultCount").and_then(Value::as_f64).unwrap_or(0.0);
@@ -1625,7 +2228,7 @@ impl RuntimeInner {
             if outcome != "aborted" && outcome != "cancelled" {
                 state.reason = append_whea_reason(state.reason.clone(), whea_delta);
             }
-            let verdict = classify_stability_run(&json!({
+            let mut verdict = classify_stability_run(&json!({
                 "sampleCount":state.sample_count,
                 "freshSampleCount":state.fresh_sample_count,
                 "missingMetrics":state.missing_metrics.clone(),
@@ -1656,12 +2259,184 @@ impl RuntimeInner {
                 "sysmanMemoryDegraded":state.sysman.get("memoryDegraded")==Some(&Value::Bool(true)),
                 "driverFaultCount":state.whea.get("displayFaultCount").and_then(Value::as_f64).unwrap_or(0.0),
                 "artifactChecks":state.artifact_checks,
+                // The live TDR backstop: a run that recorded a device-removed
+                // event can never be classified as a pass, even when the
+                // device key became unresolvable and no other evidence lane
+                // (WHEA/Sysman/counters) fired.
+                "tdrCount":state.tdr_count,
                 "allocationComplete":state.vram_allocation_complete,
                 "outcomeHint":outcome,
                 "cancelled":outcome=="cancelled",
                 "aborted":outcome=="aborted",
                 "unavailable":outcome=="unavailable",
             }));
+            // ---- Host load gate -------------------------------------------------
+            // A supervised window only promotes the tuning it exercised when the
+            // window actually loaded the card. The renderer has its own floors,
+            // but it is not sufficient: the host is what records the last-known-
+            // good tuple and completes the manual-apply lease, so a hole here is
+            // a hole in the tuning journal even when every UI surface is
+            // correct (an older renderer, another caller, or a report read
+            // offline all skip that gate).
+            //
+            // The interval-1 blocking probe made this real: ~83 % of cycles were
+            // a stalled readback, the card idled at ~52 W, frames in flight fell
+            // under two and the run still classified as "passed", recording an
+            // LKG and clearing the lease on a GPU nobody had stressed.
+            //
+            // The gate only rewrites a verdict that would otherwise PASS: a run
+            // already failed by a TDR, a WHEA record or a threshold keeps its own
+            // (stronger) reason.
+            if validation && verdict["outcome"] == json!("passed") {
+                let checks = state.artifact_checks.max(observed_checks);
+                // The decision uses the raw rate shared with the report, never a display-rounded value.
+                let unique_bytes_per_sec = workload_count(&workload_snapshot, "workloadUniqueBytesPerSec");
+                // The plan's own unique-bytes rate travels with the workload
+                // status, so the byte floor is a RATIO of what this window was
+                // supposed to deliver. A status without it reads as a zero plan
+                // and fails the ratio (fail-closed, never a free pass).
+                let plan_bytes_per_sec = workload_count_opt(
+                    &workload_snapshot, "workloadPlanUniqueBytesPerSec").unwrap_or(0);
+                let frames_in_flight = workload_count(&workload_snapshot, "workloadFramesInFlight");
+                // The measured load of the card itself: the window's own mean
+                // board power against the limit it was APPLIED with, and its
+                // mean utilization. Checks and queued submissions can both be
+                // satisfied by a lightly loaded card; power and utilization
+                // cannot.
+                let load = ValidationLoad {
+                    artifact_checks: checks,
+                    plan_intensity_fraction: if state.load_profile == WorkloadProfile::CurveSweep
+                        && workload_snapshot.get("workloadProfile").and_then(Value::as_str) == Some("curve-sweep") {
+                        workload_snapshot.get("workloadPlanIntensity").and_then(Value::as_f64)
+                            .filter(|value| value.is_finite() && (0.25..=1.0).contains(value)).unwrap_or(1.0)
+                    } else { 1.0 },
+                    checks_per_sec,
+                    unique_bytes_per_sec: unique_bytes_per_sec as f64,
+                    plan_bytes_per_sec: plan_bytes_per_sec as f64,
+                    frames_in_flight: frames_in_flight as f64,
+                    mean_power_w: metric_mean(&state.metric_stats, "powerW"),
+                    power_limit_w: state.threshold_power_w,
+                    mean_util_pct: metric_mean(&state.metric_stats, "gpuUtilPct"),
+                };
+                if let Some(floor) = validation_load_gate(&load) {
+                    verdict["outcome"] = json!("aborted");
+                    state.abort_reason = Some(WORKLOAD_NOT_STRESSING.into());
+                    state.reason = Some(WORKLOAD_NOT_STRESSING.into());
+                    state.abort_details = json!({
+                        "kind": WORKLOAD_NOT_STRESSING,
+                        "failedFloor": floor,
+                        "checks": checks,
+                        "checksPerSec": (checks_per_sec * 100.0).round() / 100.0,
+                        "elapsedSec": (elapsed_sec * 10.0).round() / 10.0,
+                        "windowSec": state.duration_sec,
+                        "workloadUniqueBytesPerSec": unique_bytes_per_sec,
+                        "workloadPlanUniqueBytesPerSec": plan_bytes_per_sec,
+                        "workloadFramesInFlight": frames_in_flight,
+                        "meanPowerW": load.mean_power_w,
+                        "powerLimitW": load.power_limit_w,
+                        "meanUtilPct": load.mean_util_pct,
+                        "required": {
+                            "checks": VALIDATION_MIN_ARTIFACT_CHECKS,
+                            "checksPerSec": VALIDATION_MIN_CHECKS_PER_SEC,
+                            "workloadUniqueBytesRatioToPlan": VALIDATION_MIN_UNIQUE_PLAN_RATIO,
+                            "workloadFramesInFlight": VALIDATION_MIN_FRAMES_IN_FLIGHT,
+                            "meanPowerFraction": VALIDATION_MIN_POWER_FRACTION,
+                            "meanUtilPct": VALIDATION_MIN_UTIL_PCT,
+                        },
+                    });
+                }
+            }
+            // The classifier's `tdrCount` branch is the last live backstop: a
+            // device-removed event that only the run state recorded still makes
+            // the run aborted. Name it, so a report never carries a nameless
+            // abort once the counter has left the workload snapshot.
+            if verdict["outcome"] == json!("aborted") && state.reason.is_none() && state.tdr_count > 0 {
+                state.reason = Some("tdr".into());
+                if state.abort_reason.is_none() { state.abort_reason = Some("tdr".into()); }
+            }
+            // Transport the CLASSIFIED verdict on the run itself, before the
+            // report and every status surface are built, so the terminal status
+            // (live and retained) agrees with the report. Without this a
+            // classified "passed" left the status saying "completed" and every
+            // supervised pass read as "not passed / no revert".
+            if let Some(name) = verdict_outcome_name(&verdict["outcome"]) {
+                state.outcome = Some(name);
+            }
+            // Revert-on-abort decision, computed once from the FINAL verdict.
+            //
+            // A run only leaves tuning behind when it actually wrote or
+            // sampled: a device that was unavailable or changed at start never
+            // performed a write, so it must not trigger a restore. A validation
+            // pass keeps the tuning. A TDR, a device-loss growth or a
+            // reset/degraded Sysman verdict always targets stock, because the
+            // session's LKG may be what just failed.
+            let device_lost_growth = device_lost_during_apply() > state.device_lost_baseline;
+            let run_reason = state.reason.as_deref();
+            let validation_pass = verdict["outcome"] == json!("passed");
+            if validation_pass { validation_passed = true; }
+            let wrote_or_sampled = state.sample_count > 0 || state.tdr_count > 0 || device_lost_growth
+                || matches!(run_reason, Some("tdr" | "whea" | "gpu-temperature"
+                    | "sysman-reset-required" | "sysman-memory-degraded" | "driver-fault"));
+            // A SUPERVISED non-pass has tuning at stake even when the window
+            // observed nothing: the manual-apply lease says a Tuning-page write
+            // is being held only for this run's clean verdict. A window that
+            // never sampled (immediate unavailable, a refused workload start,
+            // an abort before the first tick) is exactly the case the
+            // "wrote or sampled" rule used to exclude - and keeping a tuning
+            // nobody validated is the unsafe end state. The lease must name
+            // THIS device; an Auto-OC or Stability-Lab run sends
+            // `onAbort:'none'` and never reaches the owner.
+            let supervised_at_stake = validation && on_abort.is_some()
+                && device_key.as_deref().is_some_and(|key| self.tuning.as_ref()
+                    .is_some_and(|tuning| tuning.manual_lease_pending(key)));
+            // The no-write exclusion survives late evidence rewriting the
+            // displayed reason: an immediate-unavailable/device-changed finish
+            // performed no write in this window - unless a supervised lease is
+            // pending, where the write the run was validating is still live.
+            let untouched_device = !supervised_at_stake && (no_revert_window
+                || matches!(requested_reason.as_deref(), Some(IMMEDIATE_UNAVAILABLE | DEVICE_CHANGED))
+                || matches!(run_reason, Some(IMMEDIATE_UNAVAILABLE | DEVICE_CHANGED)));
+            let revert_required = on_abort.is_some() && !validation_pass
+                && (wrote_or_sampled || supervised_at_stake) && !untouched_device;
+            // Sysman fault flags are the run's own snapshot; read them
+            // directly so a cancellation/other displayed reason cannot drop
+            // the forced-stock decision.
+            let sysman_force_stock = state.sysman.get("requiresReset") == Some(&Value::Bool(true))
+                || state.sysman.get("memoryDegraded") == Some(&Value::Bool(true));
+            let force_stock = state.tdr_count > 0 || device_lost_growth || sysman_force_stock
+                || matches!(run_reason, Some("tdr" | "sysman-reset-required" | "sysman-memory-degraded"));
+            let mut revert = RevertState::none();
+            if revert_required {
+                // An LKG target needs THIS session's verified tuple. Without
+                // one the run falls back to stock - the safe end state - and
+                // the owner's explanation of why is carried as the plan's
+                // decision note, so a stocked card is never a silent surprise.
+                let mut note = None;
+                let target = match on_abort {
+                    Some(RevertTarget::Lkg) if !force_stock => {
+                        let key = device_key.as_deref().unwrap_or("");
+                        let tuning = self.tuning.as_ref();
+                        if tuning.and_then(|tuning| tuning.session_lkg(key)).is_some() {
+                            RevertTarget::Lkg
+                        } else {
+                            note = tuning.and_then(|tuning| tuning.lkg_unavailable_note(key));
+                            RevertTarget::Stock
+                        }
+                    }
+                    _ => RevertTarget::Stock,
+                };
+                revert = if self.tuning.is_some() {
+                    RevertState { state: "pending", target: Some(target), reverted: None, error: note }
+                } else {
+                    RevertState { state: "unavailable", target: Some(target), reverted: None,
+                        error: Some("no tuning-safety owner in this host".into()) }
+                };
+                if revert.state == "pending" {
+                    revert_plan = Some(RevertPlan::new(run.id.clone(),
+                        device_key.clone().unwrap_or_default(), target, state.reason.clone()));
+                }
+            }
+            state.revert = revert;
             // Bandwidth provenance, read from the post-stop snapshot once so the
             // status and the report cannot disagree. The legacy counter is
             // issued traffic, not DRAM throughput, and the unique figure is the
@@ -1675,6 +2450,12 @@ impl RuntimeInner {
             let workload_unique_bytes_exceeds_peak = workload_snapshot.get("workloadUniqueBytesExceedsPeak")
                 .and_then(Value::as_bool)
                 .unwrap_or(workload_unique_bytes_per_sec > workload_peak_bytes_per_sec);
+            // The run-start verdict is persisted with the report, so an offline
+            // reader sees the policy the run actually started under.
+            let policy = tdr_policy_view(state.tdr_policy.as_ref());
+            let policy_state = policy["state"].clone();
+            let policy_code = policy["code"].clone();
+            let policy_reboot_pending = policy["rebootPending"].as_bool().unwrap_or(false);
             let mut report_input = json!({
                 "runId":run.id,
                 "target":state.target.clone(),
@@ -1688,6 +2469,7 @@ impl RuntimeInner {
                 "effectiveDurationSec":state.duration_sec,
                 "startedAt":state.started_at.clone(),
                 "endedAt":state.ended_at.clone(),
+                "tdrPolicy":policy,
                 "reason":state.reason.clone(),
                 "abortReason":state.abort_reason.clone(),
                 "abortDetails":state.abort_details.clone(),
@@ -1728,10 +2510,29 @@ impl RuntimeInner {
                 "workloadDraws":workload_count(&workload_snapshot, "workloadDraws"),
                 "workloadCopies":workload_count(&workload_snapshot, "workloadCopies"),
             });
+            add_curve_evidence(&mut report_input, &state, &workload_snapshot);
+            report_input["metrics"] = state.metrics.clone();
             // Diagnostics for a run that died with the host: how long the
             // stop/cleanup took, how many writes hit a lost device, and the exit
             // attribution if the process was already unwinding.
             if let Some(map) = report_input.as_object_mut() {
+                // Revert-on-abort evidence (kept out of the literal: four more
+                // keys exceed the crate's json! recursion budget).
+                map.insert("revertState".into(), json!(state.revert.state));
+                map.insert("reverted".into(),
+                    state.revert.reverted.map_or(Value::Null, |reverted| json!(reverted)));
+                map.insert("revertTarget".into(),
+                    state.revert.target.map_or(Value::Null, |target| json!(target.as_str())));
+                map.insert("revertError".into(),
+                    state.revert.error.clone().map_or(Value::Null, |error| json!(error)));
+                // Echo the normalized request on every start reply path,
+                // including the immediate-unavailable report.
+                map.insert("onAbort".into(), json!(match state.on_abort {
+                    Some(RevertTarget::Stock) => "reset-default",
+                    Some(RevertTarget::Lkg) => "restore-lkg",
+                    None => "none",
+                }));
+                map.insert("validation".into(), json!(state.validation));
                 // The persisted report must say whether the power gate ran in
                 // watts or was skipped, and which unit each limit used.
                 map.insert("thresholdUnits".into(), state.threshold_units.clone());
@@ -1754,23 +2555,104 @@ impl RuntimeInner {
                 map.insert("workloadUniqueBytesBasis".into(), json!("unique"));
                 map.insert("workloadUniqueBytesExceedsPeak".into(), json!(workload_unique_bytes_exceeds_peak));
                 map.insert("workloadPeakBytesPerSec".into(), json!(workload_peak_bytes_per_sec));
+                // Probe window evidence: whether the run ended inside a
+                // readback and how long that readback had been waiting. A
+                // probe-budget abort carries its own wait here.
+                map.insert("workloadProbeInFlight".into(),
+                    json!(workload_snapshot.get("workloadProbeInFlight").and_then(Value::as_bool).unwrap_or(false)));
+                map.insert("workloadProbeWaitMs".into(),
+                    json!(workload_count(&workload_snapshot, "workloadProbeWaitMs")));
+                // Cadence and worst observed wait. Persisted flat (and inside
+                // `probeCoverage`) so the interval-1 blocking-probe regression
+                // - a probe that waited seconds on every submission - is
+                // diagnosable from `stability.json` alone.
+                map.insert("workloadProbeInterval".into(),
+                    json!(workload_count(&workload_snapshot, "workloadProbeInterval")));
+                map.insert("workloadProbeWaitMsMax".into(),
+                    json!(workload_count(&workload_snapshot, "workloadProbeWaitMsMax")));
+                // The submit thread's own explanation of why it stopped (a
+                // failed device creation, an HLSL compile, a lost query).
+                // Without it a persisted report carried `workloadErrors: 1` and
+                // no cause, which is exactly the gap that made an aborted UV
+                // baseline unreadable offline. Kept out of the literal above
+                // because two more keys exceed the crate's json! recursion
+                // budget.
+                map.insert("workloadErrors".into(),
+                    json!(workload_count(&workload_snapshot, "workloadErrors")));
+                map.insert("workloadError".into(),
+                    state.workload_error.clone().map_or(Value::Null, |error| json!(error)));
                 map.insert("vramTempSource".into(), state.vram_temp_source.as_deref().map_or(Value::Null, |source| json!(source)));
+                // The VRAM temperature the run actually reached, flat next to
+                // its source. It was already collected per sample (and averaged
+                // into `metricStats.vramTempC`); a memory-clock test that
+                // cannot show what the memory ran at was the missing evidence.
+                map.insert("vramTempC".into(), state.metrics.get("vramTempC")
+                    .and_then(Value::as_f64).filter(|value| value.is_finite())
+                    .map_or(Value::Null, |value| json!(value)));
                 // Effective probe coverage for the session, so a report reader
                 // does not have to derive it from checks/duration. The checks
                 // are completed readbacks, not proof that the user's screen was
                 // clean (see the probe-coverage copy).
+                //
+                // The rate is measured over ELAPSED time, not the declared
+                // window: every aborted run used to report 0.0 checks/s because
+                // an abort ends a 60 s window after a couple of seconds. The
+                // declared window and the measured elapsed are both published
+                // so the two numbers can never be confused.
                 let checks = state.artifact_checks;
-                let seconds = state.duration_sec as f64;
-                let rate = if seconds > 0.0 { checks as f64 / seconds } else { 0.0 };
+                // Probe residency: how the readback reached DRAM (reserved
+                // targets, submission lag, bands per blocking map), from the
+                // post-stop workload snapshot so the report describes the
+                // allocation that actually ran.
+                let probe_mode = workload_snapshot.get("workloadProbeMode")
+                    .and_then(Value::as_str).filter(|mode| !mode.is_empty())
+                    .unwrap_or(PROBE_MODE);
+                // Whether this run's readback included the exact-ALU oracle.
+                // "not-measured" is the honest value when the allocation could
+                // not build one: a pass is memory evidence, not ALU evidence.
+                let compute_oracle = workload_snapshot.get("workloadProbeComputeOracle")
+                    .and_then(Value::as_str)
+                    .filter(|mode| [COMPUTE_ORACLE_MODE, COMPUTE_ORACLE_NOT_MEASURED].contains(mode))
+                    .unwrap_or(COMPUTE_ORACLE_NOT_MEASURED);
                 map.insert("probeCoverage".into(), json!({
                     "checks": checks,
-                    "checksPerSec": (rate * 10.0).round() / 10.0,
+                    "checksPerSec": (checks_per_sec * 10.0).round() / 10.0,
+                    "checksPerSecRaw": checks_per_sec,
                     "windowSec": state.duration_sec,
+                    "elapsedSec": (elapsed_sec * 10.0).round() / 10.0,
+                    "elapsedSecRaw": elapsed_sec,
+                    "mode": probe_mode,
+                    "lagSubmissions": workload_count_opt(&workload_snapshot, "workloadProbeLagSubmissions")
+                        .unwrap_or(PROBE_LAG_SUBMISSIONS),
+                    "bandsPerCheck": workload_count_opt(&workload_snapshot, "workloadProbeBandsPerCheck")
+                        .unwrap_or(PROBE_BANDS_PER_CHECK as u64),
+                    "verificationTargets": workload_count_opt(&workload_snapshot, "workloadProbeVerificationTargets")
+                        .unwrap_or(0),
+                    // The compute-side contract, additive next to the memory
+                    // side: "exact-alu" says the integer oracle ran and matched
+                    // byte-exactly, "not-measured" says it did not run and a
+                    // pass proves memory integrity only.
+                    "computeOracle": compute_oracle,
+                    "aluBands": if compute_oracle == COMPUTE_ORACLE_MODE { 1 } else { 0 },
+                    // The cadence this window ran and its worst probe wait, so
+                    // "a probe every submission that stalled every submission"
+                    // is visible from the report itself. `probeInterval` 0 means
+                    // the workload published no cadence (a legacy seam).
+                    "probeInterval": workload_count(&workload_snapshot, "workloadProbeInterval"),
+                    "probeWaitMsMax": workload_count(&workload_snapshot, "workloadProbeWaitMsMax"),
                 }));
                 map.insert("sysman".into(), state.sysman.clone());
                 map.insert("finishCleanupMs".into(), json!(finish_cleanup_ms));
                 map.insert("deviceLostDuringApply".into(), json!(device_lost_during_apply()));
                 map.insert("exitReason".into(), exit_reason());
+                // Flat mirrors of the TDR verdict: what the renderer reads
+                // without unpacking the object, and what the report whitelist
+                // preserves for an offline review.
+                map.insert("tdrPolicyState".into(), policy_state.clone());
+                map.insert("tdrPolicyCode".into(), policy_code.clone());
+                map.insert("tdrRebootPending".into(), json!(policy_reboot_pending));
+                map.insert("tdrPolicyWarning".into(),
+                    json!(tdr_policy_warning(state.tdr_policy.as_ref())));
             }
             let clock = ContractClock { ms:self.clock.now_ms(), iso:self.clock.now_iso() };
             let report = normalize_stability_report(&report_input, &clock).ok().flatten().unwrap_or(Value::Null);
@@ -1778,6 +2660,40 @@ impl RuntimeInner {
             report
         };
 
+        // A validated pass means the tuning this run exercised is trusted. The
+        // host may complete the manual-apply lease it wrote before the Tuning
+        // page setter, but only for the run's own device. This is a journal
+        // decision, never a GPU write: the finish path must stay off the card.
+        //
+        // The pass also records the run's tuple as the SESSION's last-known-
+        // good tuning, BEFORE the lease is cleared: this run is the only
+        // evidence a later `restore-lkg` can rely on, and a cleared lease must
+        // never outlive the tuple it vouched for. A read or write failure is
+        // logged by the owner, reported here and never fails the run.
+        let mut record_error = None;
+        if validation && validation_passed {
+            if let Some(tuning) = self.tuning.as_ref() {
+                if let Some(key) = device_key.as_deref().filter(|key| !key.is_empty()) {
+                    if let Err(error) = tuning.record_lkg(key, &run.id) {
+                        record_error = Some(error);
+                    }
+                    tuning.clear_lease_on_validation_pass(key);
+                }
+            }
+        }
+
+        // The LKG bookkeeping is not part of the GPU verdict, so it cannot
+        // fail the run - but a reader of the report must still see that the
+        // pass was not remembered.
+        let mut report = report;
+        if let Some(error) = &record_error {
+            if let Some(map) = report.as_object_mut() {
+                map.insert("lkgError".into(), json!(error_limit(error)));
+            }
+            if let Ok(mut state) = run.state.lock() {
+                if state.report.is_some() { state.report = Some(report.clone()); }
+            }
+        }
         let append_error = if report.is_null() {
             Some("Invalid stability report".to_owned())
         } else {
@@ -1817,13 +2733,205 @@ impl RuntimeInner {
             workload_submits, workload_errors, workload_thread_finished, workload_draws, workload_copies,
             engine_suffix, node_suffix, error_suffix);
 
-        self.publish(run);
-        self.retain_finished(run);
-        if let Ok(mut slot) = self.active.lock() {
+        self.publish_terminal(run, &report);
+        // Transition active -> reverting atomically: hold the active lock,
+        // set the flight gate, then clear the slot. A start that loses the
+        // unlock race still sees the gate. The task itself never takes
+        // `run.tick`, so nothing here waits on the GPU write.
+        let mut spawn_task = None;
+        let mut spawn_failure = None;
+        if let Some(plan) = revert_plan {
+            let inner = run.inner.upgrade();
+            let mut slot = self.active.lock().ok();
+            let acquired = match &inner {
+                Some(inner) => RecoveryFlight::acquire(
+                    inner.clone(), RecoveryOwner::RunRevert(run.id.clone())),
+                None => Err("the tuning revert lost its runtime".to_string()),
+            };
+            if let Some(guard) = slot.as_mut() {
+                if guard.as_ref().is_some_and(|active| Arc::ptr_eq(active, run)) { **guard = None; }
+            }
+            drop(slot);
+            match (inner, acquired) {
+                (Some(inner), Ok(flight)) => spawn_task = Some((inner, plan, flight)),
+                (_, Err(error)) => spawn_failure = Some(error),
+                _ => spawn_failure = Some("the tuning revert lost its runtime".into()),
+            }
+        } else if let Ok(mut slot) = self.active.lock() {
             if slot.as_ref().is_some_and(|active| Arc::ptr_eq(active, run)) { *slot = None; }
+        }
+        if let Some((inner, plan, flight)) = spawn_task {
+            self.spawn_revert(run, plan, inner, flight);
+        } else if let Some(error) = spawn_failure {
+            self.commit_revert(run, false, Some(error), None);
         }
         report
     }
+
+    /// Start the finalize task with the flight gate already held. The gate was
+    /// set before the active slot cleared, so a start in the same window is
+    /// refused even on a spawner that defers the task.
+    fn spawn_revert(&self, run: &Arc<Run>, plan: RevertPlan,
+        inner: Arc<RuntimeInner>, flight: RecoveryFlight) {
+        let task_run = run.clone();
+        if let Err(error) = self.spawner.spawn(Box::new(move || {
+            run_revert_finalize(inner, task_run, plan, flight)
+        })) {
+            // The boxed closure is dropped with the flight guard, so the gate
+            // is already clear; surface the failure loudly instead of leaving
+            // a "pending" report forever.
+            self.commit_revert(run, false,
+                Some(format!("the tuning revert could not start: {error}")), None);
+        }
+    }
+
+    /// Apply the final revert outcome to the run's live status and its stored
+    /// report, re-publish the terminal status and re-append the SAME run id.
+    /// A failed revert keeps the lease: the boot recovery owns the next attempt.
+    ///
+    /// `landed` is the read-back's verdict. A verified revert that landed on a
+    /// documented fallback (an LKG restore the driver re-solved, proven at
+    /// stock) rewrites `revertTarget` and carries the owner's note, so the
+    /// report describes the state the card is actually in.
+    fn commit_revert(&self, run: &Arc<Run>, success: bool, error: Option<String>,
+        landed: Option<RevertVerification>) {
+        let report = {
+            let Ok(mut state) = run.state.lock() else { return; };
+            state.revert.state = if success { "reverted" } else { "failed" };
+            state.revert.reverted = Some(success);
+            if success {
+                if let Some(landed) = landed {
+                    state.revert.target = Some(landed.target);
+                    if let Some(note) = landed.note {
+                        state.revert.error = Some(error_limit(&note));
+                    }
+                }
+            }
+            state.revert.error = match error {
+                Some(error) => Some(error_limit(&error)),
+                // A decision note recorded at finish (an LKG fallback to
+                // stock) explains WHY the target is stock; a successful
+                // revert keeps it. A failure always reports its own error.
+                None => state.revert.error.take().map(|note| error_limit(&note)),
+            };
+            let mut report = state.report.clone().unwrap_or(Value::Null);
+            if let Some(map) = report.as_object_mut() {
+                map.insert("revertState".into(), json!(state.revert.state));
+                map.insert("reverted".into(), json!(success));
+                map.insert("revertTarget".into(),
+                    state.revert.target.map_or(Value::Null, |target| json!(target.as_str())));
+                map.insert("revertError".into(),
+                    state.revert.error.clone().map_or(Value::Null, |error| json!(error)));
+            }
+            if !report.is_null() { state.report = Some(report.clone()); }
+            report
+        };
+        let append_error = if report.is_null() {
+            None
+        } else {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.reports.append(&report))) {
+                Ok(Ok(_)) => None,
+                Ok(Err(error)) => Some(error),
+                Err(_) => Some("the report store panicked".into()),
+            }
+        };
+        if let Some(error) = append_error {
+            // The GPU outcome is still the truth; surface the persistence
+            // failure on the same block instead of claiming the revert failed
+            // or leaving the live status silently out of sync with history.
+            let mut report = report;
+            if let Ok(mut state) = run.state.lock() {
+                // Put the persistence warning FIRST: the 240-unit budget
+                // must not let a long earlier revert diagnostic truncate the
+                // fact that saved history still says pending.
+                let warning = format!("the revert report could not be saved: {error}");
+                let message = match state.revert.error.as_deref() {
+                    Some(previous) => format!("{warning}; revert: {previous}"),
+                    None => warning,
+                };
+                state.revert.error = Some(error_limit(&message));
+                if let Some(map) = report.as_object_mut() {
+                    map.insert("revertError".into(),
+                        state.revert.error.clone().map_or(Value::Null, |error| json!(error)));
+                }
+                if !report.is_null() { state.report = Some(report.clone()); }
+            }
+            self.publish_terminal(run, &report);
+            return;
+        }
+        self.publish_terminal(run, &report);
+    }
+}
+
+/// Clears the recovery gate on every exit path, including a panic in the
+/// finalize or recovery task. The guard is created before the work starts and
+/// moved into it, so the gate spans the whole window a start must be refused.
+pub struct RecoveryFlight { inner: Arc<RuntimeInner>, owner: RecoveryOwner }
+
+impl RecoveryFlight {
+    /// Claim the gate and record who owns it. The caller already owns the
+    /// `active` critical section (or has proven no run is active), so "no run"
+    /// and "gate free" are one atomic step against `start`, which takes the same
+    /// two locks in the same order: `active` first, then this slot.
+    fn acquire(inner: Arc<RuntimeInner>, owner: RecoveryOwner) -> Result<Self, String> {
+        let mut slot = inner.revert_in_flight.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = slot.as_ref() { return Err(existing.start_refusal()); }
+        *slot = Some(owner.clone());
+        drop(slot);
+        Ok(Self { inner, owner })
+    }
+}
+
+impl Drop for RecoveryFlight {
+    fn drop(&mut self) {
+        let mut slot = self.inner.revert_in_flight.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Clear only OUR gate: a recovery that took the slot afterwards owns it
+        // now, and dropping this guard must not reopen the window.
+        if slot.as_ref() == Some(&self.owner) { *slot = None; }
+    }
+}
+
+/// The finalize task. It never takes `run.tick`: `finish` already cleared the
+/// active slot, and the status/report locks are the only thing this needs.
+/// A panic still releases the in-flight gate through `RecoveryFlight::drop`.
+fn run_revert_finalize(inner: Arc<RuntimeInner>, run: Arc<Run>, plan: RevertPlan, flight: RecoveryFlight) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        finalize_revert(&inner, &plan)
+    }));
+    match outcome {
+        Ok(Ok(landed)) => inner.commit_revert(&run, true, None, Some(landed)),
+        Ok(Err(error)) => inner.commit_revert(&run, false, Some(error), None),
+        Err(_) => inner.commit_revert(&run, false,
+            Some("the tuning revert panicked".into()), None),
+    }
+    drop(flight);
+}
+
+/// Journal first, then the bounded write, then the read-back, then clear. On
+/// any failure the lease stays: clearing an unverified revert would hide the
+/// very evidence the next boot needs.
+///
+/// The read-back decides the outcome, and it may name a documented fallback
+/// end state (`RevertVerification`) - an LKG restore the driver re-solved and
+/// the owner then proved at stock. That is a SUCCESSFUL revert of a card that
+/// is verifiably at the driver's defaults, so the lease is cleared and the
+/// report carries the landed target plus the owner's note.
+fn finalize_revert(inner: &RuntimeInner, plan: &RevertPlan)
+    -> Result<RevertVerification, String> {
+    let Some(tuning) = inner.tuning.as_ref() else {
+        return Err("no tuning-safety owner in this host".into());
+    };
+    tuning.write_lease(plan)?;
+    tuning.apply_revert(plan)?;
+    let landed = tuning.verify_revert(plan)?;
+    if !landed.verified {
+        return Err(landed.note
+            .unwrap_or_else(|| "the revert read-back does not match the target".into()));
+    }
+    tuning.clear_lease()?;
+    Ok(landed)
 }
 
 enum TickOutcome {
@@ -2133,11 +3241,51 @@ fn abort_reason_for(temperature_c: Option<f64>, whea_error_count: f64) -> Option
     }
 }
 
+fn plan_intensity(workload: &Value) -> f64 {
+    workload.get("workloadPlanIntensity").and_then(Value::as_f64)
+        .filter(|value| value.is_finite()).map(|value| value.clamp(0.25, 1.0)).unwrap_or(1.0)
+}
+
+fn sweep_level(level: &str) -> Option<SweepLevel> {
+    match level.to_ascii_lowercase().as_str() {
+        "h" => Some(SweepLevel::H), "m" => Some(SweepLevel::M), "l" => Some(SweepLevel::L), _ => None,
+    }
+}
+
+fn record_curve_sample(samples: &mut std::collections::VecDeque<Value>, seq: u64, level: SweepLevel, clock: f64) {
+    if !clock.is_finite() { return; }
+    if samples.len() == 512 { samples.pop_front(); }
+    samples.push_back(json!({"s":seq,"l":level.as_str(),"f":clock}));
+}
+
+fn curve_coverage_json(state: &RunState, workload: &Value) -> Value {
+    let applicable = state.load_profile == WorkloadProfile::CurveSweep && state.workload_started && state.workload_active;
+    let cycle = workload.get("workloadCycleMs").and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.0).unwrap_or(0.0);
+    let mut coverage = state.curve_coverage.to_json(applicable, cycle, plan_intensity(workload));
+    coverage["profile"] = json!(if state.load_profile == WorkloadProfile::CurveSweep { "curve-sweep" } else { "soak" });
+    coverage
+}
+
+fn add_curve_evidence(output: &mut Value, state: &RunState, workload: &Value) {
+    let profile = if state.load_profile == WorkloadProfile::CurveSweep { "curve-sweep" } else { "soak" };
+    output["loadProfile"] = json!(profile);
+    // Coverage is cumulative; per-window verdicts must be derived from curveSamples by the renderer.
+    output["curveCoverage"] = curve_coverage_json(state, workload);
+    output["curveSamples"] = json!(state.curve_samples);
+    output["workloadProfile"] = workload.get("workloadProfile").and_then(Value::as_str)
+        .map_or(json!(profile), |value| json!(value));
+    for key in ["workloadLevel", "workloadLevelTicks", "workloadCycleMs"] {
+        output[key] = workload.get(key).cloned().unwrap_or(Value::Null);
+    }
+    output["workloadPlanIntensity"] = json!(plan_intensity(workload));
+}
+
 fn empty_metrics() -> Value {
     json!({
         "gpuClockMhz":Value::Null,"vramClockMhz":Value::Null,"powerW":Value::Null,"fanRpm":Value::Null,
         "currentTempC":Value::Null,"vramTempC":Value::Null,"vramTempSource":Value::Null,
-        "gpuUtilPct":Value::Null,"vramUsedBytes":Value::Null,
+        "gpuUtilPct":Value::Null,"vramUsedBytes":Value::Null,"gpuVoltageV":Value::Null,"throttle":Value::Null,
     })
 }
 
@@ -2204,12 +3352,63 @@ fn workload_count(status: &Value, key: &str) -> u64 {
 /// The stress-check abort policy. Device-removed and render-integrity evidence
 /// outranks a generic workload stop, and a workload that only ever ran
 /// monitor-only (never active) is not a failure.
+/// Device-loss wording a workload raises through its error text. Used only to
+/// escalate an "unavailable" outcome; it never invents a TDR from a clean run.
+fn mentions_device_loss(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["device removed", "device hung", "device_lost", "device lost", "0x887a0005", "0x887a0006"]
+        .iter().any(|token| lower.contains(token))
+}
+
 fn workload_abort_reason(tdr_count: u64, artifact_error_count: u64, workload_active: bool,
     thread_finished: bool, workload_errors_grew: bool) -> Option<&'static str> {
     if tdr_count > 0 { Some("tdr") }
     else if artifact_error_count > 0 { Some("artifact-error") }
     else if workload_active && (workload_errors_grew || thread_finished) { Some("workload-error") }
     else { None }
+}
+
+/// Post-stop evidence outranks a reason the tick watchdog could only guess at.
+///
+/// `workload-stalled` describes a *symptom* - the progress counters stopped
+/// moving - not a cause. Evidence found at the stop is the cause, so it
+/// replaces that label in the same order the rest of the run uses:
+/// `tdr` > `artifact-error` > `workload-hung` > `workload-error`. A TDR
+/// always wins, because a removed device is the hardware event the run exists
+/// to catch. Every other reason (a thermal/WHEA abort, a display driver fault,
+/// a user cancel) is itself a cause and keeps its own label.
+/// The classified verdict as the static string the status field carries.
+///
+/// `state.outcome` used to transport the RAW tick outcome ("completed"), while
+/// the report carried the classifier's answer ("passed"), so a supervised run
+/// that passed reached the renderer as "completed": its strict
+/// `outcome === 'passed'` gate never fired and every pass was treated as "not
+/// passed". The name is the only thing that changes here - `state.state` stays
+/// the raw lifecycle value, and the classifier itself is untouched. An unknown
+/// name keeps the raw outcome instead of inventing a verdict.
+fn verdict_outcome_name(verdict: &Value) -> Option<&'static str> {
+    match verdict.as_str()? {
+        "passed" => Some("passed"),
+        "warning" => Some("warning"),
+        "no-workload" => Some("no-workload"),
+        "unavailable" => Some("unavailable"),
+        "aborted" => Some("aborted"),
+        "cancelled" => Some("cancelled"),
+        _ => None,
+    }
+}
+
+fn upgrade_abort_reason(current: Option<&str>, late: Option<&str>) -> Option<String> {
+    let Some(late) = late else { return current.map(str::to_owned); };
+    match current {
+        None => Some(late.to_owned()),
+        // Hardware evidence win condition; never downgrade a recorded TDR.
+        Some("tdr") => Some("tdr".to_owned()),
+        _ if late == "tdr" => Some("tdr".to_owned()),
+        // A progress/exit diagnosis is replaceable by real evidence.
+        Some("workload-stalled" | "workload-hung" | "workload-error") => Some(late.to_owned()),
+        Some(other) => Some(other.to_owned()),
+    }
 }
 
 /// Only genuine Sysman faults fail a run. An unsupported interface is a lane
@@ -2222,7 +3421,11 @@ fn sysman_fault_reason(sysman: &Value) -> Option<&'static str> {
 }
 
 fn error_limit(error: &str) -> String {
-    String::from_utf16(&error.encode_utf16().take(240).collect::<Vec<_>>()).unwrap_or_default()
+    // Bound at 240 UTF-16 units without splitting a surrogate pair (which
+    // would make `from_utf16` drop the whole message).
+    let mut units: Vec<u16> = error.encode_utf16().take(240).collect();
+    if units.last().is_some_and(|unit| (0xD800..=0xDBFF).contains(unit)) { units.pop(); }
+    String::from_utf16(&units).unwrap_or_default()
 }
 
 fn push_missing(list: &mut Vec<String>, metric: &str) {
@@ -2281,6 +3484,8 @@ fn metrics_of(source: &Value, normalized: &Value) -> Value {
     let gpu_util = source.get("gpuUtilPct").and_then(Value::as_f64).filter(|value| value.is_finite())
         .or_else(|| normalized.get("utilPct").and_then(Value::as_f64).filter(|value| value.is_finite()));
     json!({
+        "gpuVoltageV":finite_metric(source, "gpuVoltageV"),
+        "throttle":source.get("throttle").filter(|v| v.is_object()).cloned().unwrap_or(Value::Null),
         "gpuClockMhz":finite_metric(source, "gpuClockMhz"),
         "vramClockMhz":finite_metric(source, "memClockMhz"),
         "powerW":normalized.get("powerW").filter(|value| !value.is_null()).cloned().unwrap_or(Value::Null),
@@ -2306,7 +3511,17 @@ fn fallback_sample(received_ms: f64, error: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::tdr_policy::{TdrState, TdrValues, TdrVerdict, CODE_REBOOT_PENDING, CODE_UNSAFE};
     use std::{collections::VecDeque, sync::atomic::{AtomicUsize, Ordering}};
+
+    #[test]
+    fn curve_runtime_metrics_and_intensity_are_defensive() {
+        let metrics = metrics_of(&json!({"gpuVoltageV":0.95,"throttle":{"power":true}}), &json!({}));
+        assert_eq!(metrics["gpuVoltageV"], json!(0.95));
+        assert_eq!(metrics["throttle"]["power"], json!(true));
+        assert_eq!(plan_intensity(&json!({"workloadPlanIntensity":0.1})), 0.25);
+        assert_eq!(plan_intensity(&json!({})), 1.0);
+    }
 
     #[test]
     fn engine_peaks_keep_the_busiest_sample_and_read_in_engine_order() {
@@ -2480,12 +3695,15 @@ mod tests {
         /// The target the runtime asked the workload to start with, so the
         /// per-run probe interval is observable at this seam.
         start_target: Mutex<Option<Value>>,
+        /// Advanced when a live status carries no explicit `workloadSubmits`,
+        /// so the stall watchdog sees the progress a real submit thread makes.
+        submits: AtomicU64,
     }
     impl FakeWorkload {
         fn new(log: Arc<Mutex<Vec<&'static str>>>, result: Value) -> Arc<Self> {
             Arc::new(Self { log, result, starts: AtomicUsize::new(0), stops: AtomicUsize::new(0),
                 status: Mutex::new(json!({"active":false})), stop_status: Mutex::new(None),
-                start_target: Mutex::new(None) })
+                start_target: Mutex::new(None), submits: AtomicU64::new(0) })
         }
     }
     impl WorkloadController for FakeWorkload {
@@ -2505,6 +3723,11 @@ mod tests {
             if untouched {
                 *status = json!({
                     "active":true,
+                    "workloadProfile":_target.get("workloadProfile").cloned().unwrap_or(json!("soak")),
+                    "workloadLevel":self.result.get("workloadLevel").cloned().unwrap_or(Value::Null),
+                    "workloadLevelTicks":self.result.get("workloadLevelTicks").cloned().unwrap_or(Value::Null),
+                    "workloadCycleMs":self.result.get("workloadCycleMs").cloned().unwrap_or(Value::Null),
+                    "workloadPlanIntensity":self.result.get("workloadPlanIntensity").cloned().unwrap_or(json!(1.0)),
                     "tdrCount":counter("tdrCount"),
                     "artifactErrorCount":counter("artifactErrorCount"),
                     "artifactChecks":counter("artifactChecks"),
@@ -2520,6 +3743,14 @@ mod tests {
                     "workloadUniqueBytesExceedsPeak":false,
                     "workloadPeakBytesPerSec":self.result.get("workloadPeakBytesPerSec")
                         .cloned().unwrap_or(json!(WORKLOAD_DRAM_PEAK_BYTES_PER_SEC)),
+                    // The plan's own unique rate: the host load gate compares
+                    // the measured window to this, exactly as the real status
+                    // publishes it.
+                    "workloadPlanUniqueBytesPerSec":counter("workloadPlanUniqueBytesPerSec"),
+                    // Cadence and worst probe wait, so the report telemetry is
+                    // observable through the same seam the real thread uses.
+                    "workloadProbeInterval":counter("workloadProbeInterval"),
+                    "workloadProbeWaitMsMax":counter("workloadProbeWaitMsMax"),
                 });
             }
             Ok(self.result.clone())
@@ -2532,7 +3763,20 @@ mod tests {
             }
             Ok(())
         }
-        fn status(&self) -> Value { self.status.lock().unwrap().clone() }
+        fn status(&self) -> Value {
+            let mut status = self.status.lock().unwrap().clone();
+            // A real workload's submit counter advances every poll. A live fake
+            // status with no explicit counter gets one; a test that wants a
+            // frozen workload injects its own `workloadSubmits`.
+            if status.get("active") == Some(&Value::Bool(true))
+                && status.get("workloadSubmits").is_none() {
+                let next = self.submits.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some(map) = status.as_object_mut() {
+                    map.insert("workloadSubmits".into(), json!(next));
+                }
+            }
+            status
+        }
     }
 
     struct FakeSysman { state: Arc<Mutex<Value>> }
@@ -2567,13 +3811,170 @@ mod tests {
         }
     }
 
-    struct RecordingSink { log: Arc<Mutex<Vec<&'static str>>>, reports: Mutex<Vec<Value>>, fail: Option<String> }
+    struct RecordingSink {
+        log: Arc<Mutex<Vec<&'static str>>>,
+        reports: Mutex<Vec<Value>>,
+        fail: Mutex<Option<String>>,
+        /// 0 = never; otherwise the 1-based append call that fails. Lets a
+        /// test succeed the pending append and fail only the final one.
+        fail_after: AtomicUsize,
+        appends: AtomicUsize,
+    }
     impl ReportSink for RecordingSink {
         fn append(&self, report: &Value) -> Result<Value, String> {
             self.log.lock().unwrap().push("append");
-            if let Some(error) = &self.fail { return Err(error.clone()); }
+            let call = self.appends.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(error) = self.fail.lock().unwrap().clone() { return Err(error); }
+            if self.fail_after.load(Ordering::SeqCst) == call {
+                return Err("the report store rejected the append".into());
+            }
             self.reports.lock().unwrap().push(report.clone());
             Ok(report.clone())
+        }
+    }
+
+    /// Fake tuning-safety owner. Every call is recorded in order, so the
+    /// journal-first sequence and the no-clear-on-failure rule are observable
+    /// without a GPU.
+    struct FakeTuningSafety {
+        calls: Mutex<Vec<&'static str>>,
+        lkg: Mutex<Option<Value>>,
+        apply_error: Mutex<Option<String>>,
+        verify: Mutex<Result<bool, String>>,
+        lease: std::sync::atomic::AtomicBool,
+        write_fence: std::sync::atomic::AtomicBool,
+        clears: AtomicUsize,
+        /// The device the held lease belongs to (the manual-apply lease the
+        /// host claimed before a Tuning-page setter).
+        owned_device: Mutex<Option<String>>,
+        /// Validation-pass clears that matched the held device.
+        validation_clears: AtomicUsize,
+        /// Every `record_lkg` call, as (device, run id).
+        recorded: Mutex<Vec<(String, String)>>,
+        /// An injected LKG write failure (the run must still finish).
+        record_error: Mutex<Option<String>>,
+        /// The end state a verification LANDS on, when it is not the plan's
+        /// target: the owner's documented fallback (an LKG read-back that
+        /// missed and was proven at stock). None verifies the plan's target.
+        landed: Mutex<Option<(RevertTarget, Option<String>)>>,
+        /// Why no session LKG could be used, when the fake host knows.
+        lkg_note: Mutex<Option<String>>,
+    }
+
+    impl FakeTuningSafety {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { calls: Mutex::new(Vec::new()), lkg: Mutex::new(None),
+                apply_error: Mutex::new(None), verify: Mutex::new(Ok(true)),
+                lease: std::sync::atomic::AtomicBool::new(false),
+                write_fence: std::sync::atomic::AtomicBool::new(false),
+                clears: AtomicUsize::new(0),
+                owned_device: Mutex::new(None),
+                validation_clears: AtomicUsize::new(0),
+                recorded: Mutex::new(Vec::new()),
+                record_error: Mutex::new(None),
+                landed: Mutex::new(None),
+                lkg_note: Mutex::new(None) })
+        }
+        fn recorded(&self) -> Vec<(String, String)> { self.recorded.lock().unwrap().clone() }
+        fn calls(&self) -> Vec<&'static str> { self.calls.lock().unwrap().clone() }
+        fn lease_pending(&self) -> bool { self.lease.load(Ordering::SeqCst) }
+        fn clears(&self) -> usize { self.clears.load(Ordering::SeqCst) }
+        fn validation_clears(&self) -> usize { self.validation_clears.load(Ordering::SeqCst) }
+        /// Hold a manual-apply lease for `device`, as the Tuning-page hook does.
+        fn hold_manual_lease(&self, device: &str) {
+            self.lease.store(true, Ordering::SeqCst);
+            *self.owned_device.lock().unwrap() = Some(device.to_owned());
+        }
+    }
+
+    impl TuningSafetyIo for FakeTuningSafety {
+        fn write_lease(&self, plan: &RevertPlan) -> Result<(), String> {
+            self.calls.lock().unwrap().push("write_lease");
+            // The production owner ADOPTS a pending same-device zero/None
+            // manual-apply lease instead of refusing it (store-backed test in
+            // native_tuning_safety.rs), and still refuses another device's
+            // record. This fake models exactly that split, so a runtime test
+            // cannot pass by assuming an overwrite of a foreign lease.
+            if self.lease.load(Ordering::SeqCst) {
+                let owned = self.owned_device.lock().unwrap().clone();
+                if owned.as_deref() != Some(plan.device_key()) {
+                    return Err("an Auto-OC journal is already pending; the revert lease was not written".into());
+                }
+                return Ok(());
+            }
+            self.lease.store(true, Ordering::SeqCst);
+            *self.owned_device.lock().unwrap() = Some(plan.device_key().to_owned());
+            Ok(())
+        }
+        fn apply_revert(&self, _plan: &RevertPlan) -> Result<(), String> {
+            self.calls.lock().unwrap().push("apply_revert");
+            self.apply_error.lock().unwrap().clone().map_or(Ok(()), Err)
+        }
+        fn verify_revert(&self, plan: &RevertPlan) -> Result<RevertVerification, String> {
+            self.calls.lock().unwrap().push("verify_revert");
+            if let Some((target, note)) = self.landed.lock().unwrap().clone() {
+                return Ok(match note {
+                    Some(note) => RevertVerification::landed(target, note),
+                    None => RevertVerification::verified(target),
+                });
+            }
+            match self.verify.lock().unwrap().clone()? {
+                true => Ok(RevertVerification::verified(plan.target())),
+                false => Ok(RevertVerification::missed(plan.target(), None)),
+            }
+        }
+        fn clear_lease(&self) -> Result<(), String> {
+            self.calls.lock().unwrap().push("clear_lease");
+            if !self.lease.load(Ordering::SeqCst) { return Err("no lease is pending".into()); }
+            self.lease.store(false, Ordering::SeqCst);
+            self.clears.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn clear_lease_on_validation_pass(&self, device_key: &str) {
+            self.calls.lock().unwrap().push("clear_lease_on_validation_pass");
+            let owned = self.owned_device.lock().unwrap().clone();
+            if owned.as_deref() != Some(device_key) { return; }
+            if self.lease.swap(false, Ordering::SeqCst) {
+                self.validation_clears.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn session_lkg(&self, _device_key: &str) -> Option<Value> { self.lkg.lock().unwrap().clone() }
+        fn lkg_unavailable_note(&self, _device_key: &str) -> Option<String> {
+            self.lkg_note.lock().unwrap().clone()
+        }
+        fn record_lkg(&self, device_key: &str, run_id: &str) -> Result<Option<Value>, String> {
+            self.calls.lock().unwrap().push("record_lkg");
+            self.recorded.lock().unwrap().push((device_key.to_owned(), run_id.to_owned()));
+            self.record_error.lock().unwrap().clone().map_or(Ok(None), Err)
+        }
+        fn revert_write_in_flight(&self) -> bool { self.write_fence.load(Ordering::SeqCst) }
+        fn manual_lease_pending(&self, device_key: &str) -> bool {
+            self.lease.load(Ordering::SeqCst)
+                && self.owned_device.lock().unwrap().as_deref() == Some(device_key)
+        }
+    }
+
+    struct FakeTuningSafetyRef(Arc<FakeTuningSafety>);
+    impl TuningSafetyIo for FakeTuningSafetyRef {
+        fn write_lease(&self, plan: &RevertPlan) -> Result<(), String> { self.0.write_lease(plan) }
+        fn apply_revert(&self, plan: &RevertPlan) -> Result<(), String> { self.0.apply_revert(plan) }
+        fn verify_revert(&self, plan: &RevertPlan) -> Result<RevertVerification, String> {
+            self.0.verify_revert(plan)
+        }
+        fn clear_lease(&self) -> Result<(), String> { self.0.clear_lease() }
+        fn clear_lease_on_validation_pass(&self, device_key: &str) {
+            self.0.clear_lease_on_validation_pass(device_key)
+        }
+        fn session_lkg(&self, device_key: &str) -> Option<Value> { self.0.session_lkg(device_key) }
+        fn lkg_unavailable_note(&self, device_key: &str) -> Option<String> {
+            self.0.lkg_unavailable_note(device_key)
+        }
+        fn record_lkg(&self, device_key: &str, run_id: &str) -> Result<Option<Value>, String> {
+            self.0.record_lkg(device_key, run_id)
+        }
+        fn revert_write_in_flight(&self) -> bool { self.0.revert_write_in_flight() }
+        fn manual_lease_pending(&self, device_key: &str) -> bool {
+            self.0.manual_lease_pending(device_key)
         }
     }
 
@@ -2593,7 +3994,7 @@ mod tests {
 
     fn good_sample() -> Value {
         json!({
-            "sample":{"gpuClockMhz":2400,"memClockMhz":9500,"gpuUtilPct":95,"tempC":60,"powerW":100,
+            "sample":{"gpuClockMhz":2400,"memClockMhz":9500,"gpuUtilPct":95,"tempC":60,"powerW":150,
                 "fanRpm":[1800],"vramTempC":65,"gpuMemUsedBytes":1234},
             "fpsSample":{"fps":60},"foregroundProcess":{"pid":42},
         })
@@ -2623,19 +4024,57 @@ mod tests {
     fn harness_with_engine_detail(target_value: Option<Value>, sample: impl Fn(&Value) -> Value + Send + Sync + 'static,
         settings: Value, workload_result: Option<Value>, whea_stop: Value, fail_append: Option<String>,
         engine_detail: Value, sysman: Option<Box<dyn SysmanLane>>) -> Harness {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = workload_result.map(|result| FakeWorkload::new(log.clone(), result));
+        harness_full(static_resolver(target_value), sample, settings, workload, log, whea_stop,
+            fail_append, engine_detail, sysman, None)
+    }
+
+    /// The one construction site for every fake seam. Callers that need to
+    /// observe or drive the workload between ticks pass their own
+    /// `FakeWorkload` and the log it should write to.
+    fn harness_full(
+        resolve_target: Box<dyn Fn(&str) -> Option<Value> + Send + Sync>,
+        sample: impl Fn(&Value) -> Value + Send + Sync + 'static,
+        settings: Value,
+        workload: Option<Arc<FakeWorkload>>,
+        log: Arc<Mutex<Vec<&'static str>>>,
+        whea_stop: Value,
+        fail_append: Option<String>,
+        engine_detail: Value,
+        sysman: Option<Box<dyn SysmanLane>>,
+        tdr_policy: Option<Box<dyn TdrSource>>,
+    ) -> Harness {
+        harness_build(resolve_target, sample, settings, workload, log, whea_stop, fail_append,
+            engine_detail, sysman, tdr_policy, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn harness_build(
+        resolve_target: Box<dyn Fn(&str) -> Option<Value> + Send + Sync>,
+        sample: impl Fn(&Value) -> Value + Send + Sync + 'static,
+        settings: Value,
+        workload: Option<Arc<FakeWorkload>>,
+        log: Arc<Mutex<Vec<&'static str>>>,
+        whea_stop: Value,
+        fail_append: Option<String>,
+        engine_detail: Value,
+        sysman: Option<Box<dyn SysmanLane>>,
+        tdr_policy: Option<Box<dyn TdrSource>>,
+        tuning: Option<Arc<FakeTuningSafety>>,
+    ) -> Harness {
         let clock = TestClock::new(1_800_000_000_000.0);
         let spawner = Arc::new(ManualSpawner::default());
-        let log = Arc::new(Mutex::new(Vec::new()));
         let statuses = Arc::new(Mutex::new(Vec::new()));
         let whea = FakeWhea::new(log.clone(), whea_stop);
-        let reports = Arc::new(RecordingSink { log: log.clone(), reports: Mutex::new(Vec::new()), fail: fail_append });
-        let workload = workload_result.map(|result| FakeWorkload::new(log.clone(), result));
+        let reports = Arc::new(RecordingSink { log: log.clone(), reports: Mutex::new(Vec::new()),
+            fail: Mutex::new(fail_append), fail_after: AtomicUsize::new(0), appends: AtomicUsize::new(0) });
         let telemetry_ensures = Arc::new(AtomicUsize::new(0));
         let telemetry_ensure_count = telemetry_ensures.clone();
         let telemetry_error = Arc::new(Mutex::new(None));
         let telemetry_failure = telemetry_error.clone();
         let runtime = StabilityRuntime::new(StabilityRuntimeDeps {
-            resolve_target: static_resolver(target_value),
+            resolve_target,
             sample_target: Box::new(sample),
             engine_detail: Box::new(move |_| engine_detail.clone()),
             settings_snapshot: Box::new(move |_| settings.clone()),
@@ -2646,6 +4085,8 @@ mod tests {
             workload: workload.clone().map(|workload| Box::new(FakeWorkloadRef(workload)) as Box<dyn WorkloadController>),
             whea: Some(Box::new(FakeWheaRef(whea.clone()))),
             sysman,
+            tdr_policy,
+            tuning: tuning.clone().map(|tuning| Box::new(FakeTuningSafetyRef(tuning)) as Box<dyn TuningSafetyIo>),
             reports: Box::new(RecordingSinkRef(reports.clone())),
             emit: emitter(log.clone(), statuses.clone()),
             clock: Box::new(TestClockRef(clock.clone())),
@@ -2686,6 +4127,20 @@ mod tests {
     fn default_harness() -> Harness {
         harness(Some(target("gpu-a")), |_| good_sample(), json!({}),
             Some(json!({"started":true,"adapterLuid":"0:1","artifactChecks":4})), json!({"available":true,"checked":true,"errorCount":0,"error":null}), None)
+    }
+
+    /// The default fake host plus a tuning-safety owner.
+    fn harness_with_tuning(tuning: Arc<FakeTuningSafety>) -> Harness {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), json!({"started":true,"adapterLuid":"0:1","artifactChecks":4}));
+        harness_build(static_resolver(Some(target("gpu-a"))), |_| good_sample(), json!({}),
+            Some(workload), log, json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, None, None, Some(tuning))
+    }
+
+    fn abort_payload(on_abort: &str, validation: bool) -> Value {
+        json!({"deviceKey":"gpu-a","cadenceMs":500,"durationSec":30,
+            "onAbort":on_abort,"validation":validation})
     }
 
     fn default_harness_with_sysman(state: Value) -> Harness {
@@ -2938,17 +4393,41 @@ mod tests {
             "workloadFramesInFlight", "workloadSweepPasses", "workloadBandwidthBytesPerSec",
             "workloadBandwidthBasis", "workloadUniqueBytes", "workloadUniqueBytesPerSec",
             "workloadUniqueBytesBasis", "workloadUniqueBytesExceedsPeak", "workloadPeakBytesPerSec",
-            "vramTempSource", "sysman", "driverFaultCount", "displayFaults", "renderFaults",
+            "workloadProbeInFlight", "workloadProbeWaitMs",
+            "workloadProbeInterval", "workloadProbeWaitMsMax",
+            "workloadProbeMode", "workloadProbeLagSubmissions", "workloadProbeBandsPerCheck",
+            "workloadProbeVerificationTargets", "workloadProbeComputeOracle",
+            "loadProfile", "workloadProfile", "workloadLevel", "workloadLevelTicks",
+            "workloadCycleMs", "workloadPlanIntensity", "curveCoverage", "curveSamples",
+            "vramTempSource", "vramTempC",
+            "sysman", "driverFaultCount", "displayFaults", "renderFaults",
             "thresholdBreaches", "thresholds", "thresholdLimits", "thresholdSources",
             "thresholdFallback", "thresholdFallbacks", "thresholdUnits", "powerThreshold",
             "telemetryStatus", "telemetryReason",
             "vramTargetBytes", "vramAllocatedBytes", "vramAllocationComplete",
             "abortReason", "abortDetails", "metrics", "limits", "whea", "outcome",
             "reason", "startedAt", "endedAt",
+            "tdrPolicy", "tdrPolicyState", "tdrPolicyCode", "tdrRebootPending", "tdrPolicyWarning",
+            "revertState", "reverted", "revertTarget", "revertError",
+            "onAbort", "validation",
         ].into_iter().collect();
         assert_eq!(keys, expected);
         assert_eq!(status["target"]["deviceKey"], json!("gpu-a"));
-        assert_eq!(status["metrics"].as_object().unwrap().len(), 9);
+        let metric_keys: std::collections::HashSet<&str> = status["metrics"].as_object().unwrap().keys().map(String::as_str).collect();
+        let expected_metrics: std::collections::HashSet<&str> = [
+            "gpuClockMhz", "vramClockMhz", "powerW", "fanRpm", "currentTempC",
+            "vramTempC", "vramTempSource", "gpuUtilPct", "vramUsedBytes", "gpuVoltageV", "throttle",
+        ].into_iter().collect();
+        assert_eq!(metric_keys, expected_metrics);
+        let clock = ContractClock { ms: 0.0, iso: "fixed".into() };
+        let report = normalize_stability_report(&status, &clock).unwrap().unwrap();
+        for key in ["loadProfile", "workloadProfile", "workloadLevel", "workloadLevelTicks",
+            "workloadCycleMs", "workloadPlanIntensity", "curveCoverage"] {
+            assert!(report.get(key).is_some(), "normalized report dropped {key}");
+        }
+        for key in ["gpuVoltageV", "throttle"] {
+            assert!(report["metrics"].get(key).is_some(), "normalized report dropped metrics.{key}");
+        }
         assert_eq!(status["limits"].as_object().unwrap().len(), 8);
         assert_eq!(status["workloadReason"], Value::Null);
         assert_eq!(status["outcome"], Value::Null);
@@ -3020,10 +4499,12 @@ mod tests {
         let terminal_push = h.statuses.lock().unwrap().last().cloned().unwrap();
         let terminal = h.runtime.status(Some(&run_id)).unwrap();
         assert_eq!(terminal["runId"], json!(run_id));
-        // The status carries the run's raw outcome ("completed"); the report
-        // owns the verdict ("passed") and the renderer maps between them.
+        // The status carries the CLASSIFIED verdict, not the raw lifecycle
+        // outcome: the renderer's strict `outcome === 'passed'` gate reads this
+        // field, and "completed" made every supervised pass read as "not
+        // passed / no revert". `state` stays the raw lifecycle value.
         assert_eq!(terminal["state"], json!("completed"));
-        assert_eq!(terminal["outcome"], json!("completed"));
+        assert_eq!(terminal["outcome"], json!("passed"));
         assert_eq!(terminal["sampleCount"], json!(10));
         assert!(terminal["endedAt"].is_string());
         assert_eq!(terminal, terminal_push,
@@ -3145,7 +4626,8 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let statuses = Arc::new(Mutex::new(Vec::new()));
         let whea = FakeWhea::new(log.clone(), json!({"available":true,"checked":true,"errorCount":0}));
-        let reports = Arc::new(RecordingSink { log: log.clone(), reports: Mutex::new(Vec::new()), fail: None });
+        let reports = Arc::new(RecordingSink { log: log.clone(), reports: Mutex::new(Vec::new()),
+            fail: Mutex::new(None), fail_after: AtomicUsize::new(0), appends: AtomicUsize::new(0) });
         let runtime = StabilityRuntime::new(StabilityRuntimeDeps {
             resolve_target: Box::new(move |_| resolutions.lock().unwrap().pop_front().flatten()),
             sample_target: Box::new(|_| good_sample()),
@@ -3155,6 +4637,8 @@ mod tests {
             workload: None,
             whea: Some(Box::new(FakeWheaRef(whea))),
             sysman: None,
+            tdr_policy: None,
+            tuning: None,
             reports: Box::new(RecordingSinkRef(reports.clone())),
             emit: emitter(log.clone(), statuses),
             clock: Box::new(TestClockRef(clock.clone())),
@@ -3550,16 +5034,602 @@ mod tests {
     }
 
     #[test]
-    fn a_stalled_artifact_probe_aborts_the_run() {
+    fn a_frozen_workload_without_a_probe_flag_still_aborts_after_the_stall_window() {
         let h = default_harness();
-        // The workload keeps sampling but the probe counter never advances.
+        // Both progress counters are frozen: the submit thread is wedged even
+        // though the telemetry lane still samples. Three ticks at the default
+        // cadence is a stall, not a slow probe.
         *h.workload.as_ref().unwrap().status.lock().unwrap() =
-            json!({"active":true,"artifactChecks":0,"tdrCount":0,"artifactErrorCount":0});
+            json!({"active":true,"workloadSubmits":9,"artifactChecks":4,"tdrCount":0,"artifactErrorCount":0});
         h.runtime.start(&start_payload(1000, 60)).unwrap();
         h.spawner.run_all();
         let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
         assert_eq!(report["outcome"], json!("aborted"));
-        assert_eq!(report["abortReason"], json!("artifact-progress"));
+        assert_eq!(report["reason"], json!("workload-stalled"));
+        assert_eq!(report["abortReason"], json!("workload-stalled"));
+        // The published status names the workload unavailable, not running.
+        let published = h.statuses.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(published["state"], json!("aborted"));
+        assert_eq!(published["workloadStatus"], json!("unavailable"));
+        assert_eq!(published["abortReason"], json!("workload-stalled"));
+        // Fail-fast unchanged: the third frozen health read aborts the run
+        // before that tick's sample, so only two samples were taken.
+        assert_eq!(report["sampleCount"], json!(2.0));
+    }
+
+    #[test]
+    fn a_probe_in_flight_inside_its_budget_is_not_a_workload_stall() {
+        // The render-integrity probe maps a staging texture, which drains the
+        // whole queue: for its duration the submit thread advances neither the
+        // submit nor the check counter. Four such ticks at the default cadence
+        // must not abort a healthy run, and submissions resume afterwards.
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(),
+            json!({"started":true,"adapterLuid":"0:1","artifactChecks":4}));
+        *workload.status.lock().unwrap() = json!({
+            "active":true,"workloadSubmits":1,"artifactChecks":4,
+            "tdrCount":0,"artifactErrorCount":0
+        });
+        let handle = workload.clone();
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let sample = move |_: &Value| {
+            let tick = ticks.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut status = handle.status.lock().unwrap();
+            match tick {
+                // The submit thread advances for two ticks.
+                1 => status["workloadSubmits"] = json!(2),
+                2 => status["workloadSubmits"] = json!(3),
+                // Four ticks inside the blocking readback, both counters frozen
+                // and the wait well under the 5 s probe budget.
+                3..=6 => {
+                    status["workloadProbeInFlight"] = json!(true);
+                    status["workloadProbeWaitMs"] = json!(900);
+                }
+                // The Map returned: the probe clears and submissions resume,
+                // and every later tick keeps advancing like a live submitter.
+                tick if tick >= 7 => {
+                    status["workloadProbeInFlight"] = json!(false);
+                    status["workloadProbeWaitMs"] = json!(0);
+                    let submits = if tick == 7 { 4 } else {
+                        status["workloadSubmits"].as_u64().unwrap_or(4) + 1
+                    };
+                    status["workloadSubmits"] = json!(submits);
+                }
+                _ => {}
+            }
+            good_sample()
+        };
+        let h = harness_full(static_resolver(Some(target("gpu-a"))), sample, json!({}),
+            Some(workload), log, json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, None, None);
+        h.runtime.start(&start_payload(500, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("passed"), "{report}");
+        assert!(report["abortReason"].is_null(), "{}", report["abortReason"]);
+        assert_eq!(report["artifactChecks"], json!(4.0));
+    }
+
+    #[test]
+    fn a_probe_past_its_budget_aborts_as_workload_stalled() {
+        // A Map that never returns leaves the probe in flight past the 5 s
+        // budget. That is a wedged readback, not a drain, and the run must
+        // still fail fast with the same reason as a frozen submitter.
+        let h = default_harness();
+        *h.workload.as_ref().unwrap().status.lock().unwrap() = json!({
+            "active":true,"workloadSubmits":7,"artifactChecks":4,
+            "workloadProbeInFlight":true,"workloadProbeWaitMs":9000,
+            "tdrCount":0,"artifactErrorCount":0
+        });
+        h.runtime.start(&start_payload(1000, 60)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["reason"], json!("workload-stalled"));
+        assert_eq!(report["abortReason"], json!("workload-stalled"));
+        // Three stalled ticks at the default cadence, exactly like the
+        // no-probe case.
+        assert_eq!(report["sampleCount"], json!(2.0));
+    }
+
+    #[test]
+    fn one_frozen_tick_never_aborts_a_run() {
+        // The fake workload starts frozen for its first health read, then
+        // resumes advancing; a single stalled tick must not fail the run.
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(),
+            json!({"started":true,"adapterLuid":"0:1","artifactChecks":4}));
+        *workload.status.lock().unwrap() = json!({
+            "active":true,"workloadSubmits":5,"artifactChecks":4,"tdrCount":0,"artifactErrorCount":0
+        });
+        let handle = workload.clone();
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let sample = move |_: &Value| {
+            // Tick 1's health read is frozen; every later tick sees progress.
+            if ticks.fetch_add(1, Ordering::SeqCst) + 1 > 1 {
+                let mut status = handle.status.lock().unwrap();
+                let submits = status["workloadSubmits"].as_u64().unwrap_or(0) + 1;
+                status["workloadSubmits"] = json!(submits);
+            }
+            good_sample()
+        };
+        let h = harness_full(static_resolver(Some(target("gpu-a"))), sample, json!({}),
+            Some(workload), log, json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, None, None);
+        h.runtime.start(&start_payload(500, 4)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("passed"));
+        assert!(report["reason"].is_null(), "{}", report["reason"]);
+    }
+
+    #[test]
+    fn the_stall_window_shrinks_to_two_ticks_below_400_ms() {
+        // Same frozen workload as the 3-tick case, but at the 250 ms cadence it
+        // aborts after two ticks.
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(),
+            json!({"started":true,"adapterLuid":"0:1","artifactChecks":4}));
+        *workload.status.lock().unwrap() = json!({
+            "active":true,"workloadSubmits":9,"artifactChecks":4,"tdrCount":0,"artifactErrorCount":0
+        });
+        let h = harness_full(static_resolver(Some(target("gpu-a"))), |_| good_sample(), json!({}),
+            Some(workload), log, json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, None, None);
+        h.runtime.start(&start_payload(250, 30)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["reason"], json!("workload-stalled"));
+        // Two ticks at 250 ms: the run never reaches its 30 s duration.
+        assert!(report["sampleCount"].as_f64().unwrap() < 5.0, "{}", report["sampleCount"]);
+    }
+
+    /// AC1: a submit thread that exited is the CAUSE of the abort, so it must
+    /// not be reported as a progress stall. The error text it left behind is
+    /// the only explanation available offline, so it must be persisted.
+    #[test]
+    fn a_finished_submit_thread_aborts_as_workload_error_with_its_text() {
+        let h = default_harness();
+        // Five submissions, then the thread exits on a driver error while the
+        // counters freeze - exactly the shape that produced a bogus
+        // `workload-stalled` on the UV baseline run.
+        *h.workload.as_ref().unwrap().status.lock().unwrap() = json!({
+            "active":true,"workloadThreadFinished":true,
+            "workloadSubmits":5,"workloadDraws":120,"workloadCopies":320,
+            "workloadErrors":1,
+            "workloadError":"D3D11 SHADER compilation failed (0x80070057): error X3014",
+            "tdrCount":0,"artifactErrorCount":0,"artifactChecks":4
+        });
+        h.runtime.start(&start_payload(1000, 60)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        // The cause, not the symptom the watchdog would have published.
+        assert_eq!(report["reason"], json!("workload-error"));
+        assert_eq!(report["abortReason"], json!("workload-error"));
+        assert!(report["workloadErrors"].as_f64().unwrap() >= 1.0);
+        assert_eq!(report["workloadError"],
+            json!("D3D11 SHADER compilation failed (0x80070057): error X3014"));
+        // The run ends at the first health read: an exited thread must not be
+        // sampled around for another two ticks.
+        assert_eq!(report["sampleCount"], json!(0.0));
+        let published = h.statuses.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(published["abortReason"], json!("workload-error"));
+        assert_eq!(published["workloadError"],
+            json!("D3D11 SHADER compilation failed (0x80070057): error X3014"));
+    }
+
+    /// AC2: the watchdog still owns the one case it can actually diagnose - a
+    /// live submit thread whose counters stopped moving.
+    #[test]
+    fn an_alive_but_frozen_submitter_is_still_reported_as_workload_stalled() {
+        let h = default_harness();
+        *h.workload.as_ref().unwrap().status.lock().unwrap() = json!({
+            "active":true,"workloadSubmits":9,"artifactChecks":4,
+            "tdrCount":0,"artifactErrorCount":0
+        });
+        h.runtime.start(&start_payload(1000, 60)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["reason"], json!("workload-stalled"));
+        assert_eq!(report["abortReason"], json!("workload-stalled"));
+        // No workload error was invented for a thread that never reported one.
+        assert_eq!(report["workloadErrors"], json!(0.0));
+        assert!(report["workloadError"].is_null(), "{}", report["workloadError"]);
+    }
+
+    /// AC3: a device removed while the workload is being stopped is the first
+    /// evidence of it. It must upgrade the watchdog's label, because a stall
+    /// was only ever the symptom of the removal.
+    #[test]
+    fn a_tdr_observed_only_at_finish_upgrades_a_watchdog_stall_to_tdr() {
+        let h = default_harness();
+        // Alive and frozen: the tick watchdog aborts as workload-stalled.
+        *h.workload.as_ref().unwrap().status.lock().unwrap() = json!({
+            "active":true,"workloadSubmits":9,"artifactChecks":4,
+            "tdrCount":0,"artifactErrorCount":0
+        });
+        // The device is removed while the workload stops; the post-stop
+        // snapshot is the first place the TDR appears.
+        *h.workload.as_ref().unwrap().stop_status.lock().unwrap() = Some(json!({
+            "active":false,"workloadThreadFinished":true,
+            "tdrCount":1,"artifactErrorCount":0,"artifactChecks":4,"workloadSubmits":9
+        }));
+        h.runtime.start(&start_payload(1000, 60)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["abortReason"], json!("tdr"));
+        assert_eq!(report["reason"], json!("tdr"), "the displayed reason travels with it");
+        assert_eq!(report["tdrCount"], json!(1.0));
+        // A TDR is never rewritten to anything weaker by the upgrade rule.
+        assert_eq!(upgrade_abort_reason(Some("tdr"), Some("artifact-error")), Some("tdr".into()));
+        assert_eq!(upgrade_abort_reason(Some("workload-stalled"), Some("tdr")), Some("tdr".into()));
+        assert_eq!(upgrade_abort_reason(Some("workload-stalled"), Some("workload-error")),
+            Some("workload-error".into()));
+        // A real cause already recorded keeps its own label.
+        assert_eq!(upgrade_abort_reason(Some("whea"), Some("workload-error")), Some("whea".into()));
+        assert_eq!(upgrade_abort_reason(Some("gpu-temperature"), Some("tdr")), Some("tdr".into()));
+        assert_eq!(upgrade_abort_reason(None, None), None);
+    }
+
+    /// AC6: coverage is measured over the time the run actually took. Against
+    /// the declared window, every aborted run reported 0.0 checks/s.
+    #[test]
+    fn probe_coverage_uses_elapsed_time_on_an_aborted_run() {
+        let h = default_harness();
+        *h.workload.as_ref().unwrap().status.lock().unwrap() = json!({
+            "active":true,"workloadSubmits":9,"artifactChecks":4,
+            "tdrCount":0,"artifactErrorCount":0
+        });
+        h.runtime.start(&start_payload(1000, 60)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        let coverage = &report["probeCoverage"];
+        assert_eq!(coverage["checks"], json!(4.0));
+        assert_eq!(coverage["windowSec"], json!(60.0), "the declared window is kept");
+        let elapsed = coverage["elapsedSec"].as_f64().unwrap();
+        assert!(elapsed > 0.0 && elapsed < 60.0, "elapsed {elapsed} must be the run's own span");
+        let rate = coverage["checksPerSec"].as_f64().unwrap();
+        assert!(rate > 0.0, "an aborted run must not report 0.0 checks/s: {coverage}");
+        // 4 checks inside a couple of seconds, not inside sixty.
+        assert!((rate - (4.0 / elapsed * 10.0).round() / 10.0).abs() < 1e-9, "{coverage}");
+    }
+
+    /// The exact-ALU oracle's contract travels on the live status and lands in
+    /// the report's probeCoverage additively. A seam that never published it -
+    /// an older workload, or an allocation that could not build the oracle -
+    /// must report `not-measured` with zero bands, never a silent pass.
+    #[test]
+    fn the_exact_alu_oracle_is_published_on_the_status_and_the_report() {
+        let h = default_harness();
+        *h.workload.as_ref().unwrap().status.lock().unwrap() = json!({
+            "active":true,"workloadSubmits":9,"artifactChecks":4,
+            "tdrCount":0,"artifactErrorCount":0,
+            "workloadProbeMode":"lagged-dram","workloadProbeLagSubmissions":2,
+            "workloadProbeBandsPerCheck":4,"workloadProbeVerificationTargets":4,
+            "workloadProbeComputeOracle":"exact-alu"
+        });
+        let status = h.runtime.start(&start_payload(1000, 60)).unwrap();
+        assert_eq!(status["workloadProbeComputeOracle"], json!("exact-alu"),
+            "the live status must carry the ALU contract next to the memory one");
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["probeCoverage"]["computeOracle"], json!("exact-alu"));
+        assert_eq!(report["probeCoverage"]["aluBands"], json!(1.0),
+            "one exact-ALU band rides the same readback as the lagged bands");
+        assert_eq!(report["probeCoverage"]["mode"], json!("lagged-dram"),
+            "the memory plan is unchanged");
+
+        let absent = default_harness();
+        *absent.workload.as_ref().unwrap().status.lock().unwrap() = json!({
+            "active":true,"workloadSubmits":9,"artifactChecks":4,
+            "tdrCount":0,"artifactErrorCount":0
+        });
+        absent.runtime.start(&start_payload(1000, 60)).unwrap();
+        absent.spawner.run_all();
+        let report = absent.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["probeCoverage"]["computeOracle"], json!("not-measured"),
+            "a seam without the field must not be read as ALU evidence");
+        assert_eq!(report["probeCoverage"]["aluBands"], json!(0.0));
+    }
+    // ---- Phase 2: the TDR verdict on every host surface ----------------------
+
+    struct FakeTdrSource {
+        /// Swappable so a test can model an in-session registry edit between
+        /// two run starts.
+        verdict: Mutex<TdrVerdict>,
+        reads: AtomicUsize,
+        invalidates: AtomicUsize,
+        writes: AtomicUsize,
+    }
+    impl TdrSource for Arc<FakeTdrSource> {
+        fn verdict(&self) -> TdrVerdict {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.verdict.lock().unwrap().clone()
+        }
+        fn invalidate(&self) {
+            self.invalidates.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    fn unsafe_tdr_source() -> Arc<FakeTdrSource> {
+        let values = TdrValues { level: Some(3), delay_sec: Some(60), ddi_delay_sec: Some(60) };
+        Arc::new(FakeTdrSource {
+            verdict: Mutex::new(TdrVerdict {
+                state: TdrState::Unsafe,
+                code: Some(CODE_UNSAFE),
+                reboot_pending: false,
+                effective: Some(values),
+                observed: Some(values),
+                reasons: vec!["TdrDelay=60s (> 5s)".into()],
+                detail: "TDR policy is unsafe: TdrDelay=60s (> 5s).".into(),
+            }),
+            reads: AtomicUsize::new(0),
+            invalidates: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        })
+    }
+
+    #[test]
+    fn the_tdr_verdict_is_on_the_start_status_and_saved_report() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), json!({"started":true,"artifactChecks":4}));
+        let source = unsafe_tdr_source();
+        let h = harness_full(static_resolver(Some(target("gpu-a"))), |_| good_sample(), json!({}),
+            Some(workload), log, json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, None, Some(Box::new(source.clone())));
+
+        let started = h.runtime.start(&start_payload(500, 4)).unwrap();
+        assert_eq!(started["tdrPolicy"]["state"], json!("unsafe"));
+        assert_eq!(started["tdrPolicy"]["code"], json!(CODE_UNSAFE));
+        assert_eq!(started["tdrPolicy"]["rebootPending"], json!(false));
+        assert_eq!(started["tdrPolicy"]["effective"]["delaySec"], json!(60));
+        assert_eq!(started["tdrPolicy"]["observed"]["delaySec"], json!(60));
+        assert_eq!(started["tdrPolicy"]["reasons"], json!(["TdrDelay=60s (> 5s)"]));
+        assert!(started["tdrPolicy"]["detail"].as_str().is_some_and(|text| text.contains("TdrDelay=60s")));
+        assert_eq!(started["tdrPolicyState"], json!("unsafe"));
+        assert_eq!(started["tdrPolicyCode"], json!(CODE_UNSAFE));
+        assert_eq!(started["tdrRebootPending"], json!(false));
+        assert!(started["tdrPolicyWarning"].as_str()
+            .is_some_and(|text| text.contains("may reset the GPU driver")));
+
+        // The running status by id carries the same verdict.
+        let run_id = started["runId"].as_str().unwrap().to_owned();
+        let running = h.runtime.status(Some(&run_id)).unwrap();
+        assert_eq!(running["tdrPolicy"]["state"], json!("unsafe"));
+        assert_eq!(running["tdrPolicyCode"], json!(CODE_UNSAFE));
+        assert_eq!(source.reads.load(Ordering::SeqCst), 1, "one assessment per run start");
+        assert_eq!(source.invalidates.load(Ordering::SeqCst), 1, "the process cache is dropped first");
+        assert_eq!(source.writes.load(Ordering::SeqCst), 0, "the source is read-only");
+
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["tdrPolicy"]["state"], json!("unsafe"));
+        assert_eq!(report["tdrPolicy"]["code"], json!(CODE_UNSAFE));
+        assert_eq!(report["tdrPolicyState"], json!("unsafe"));
+        assert_eq!(report["tdrPolicyCode"], json!(CODE_UNSAFE));
+        assert_eq!(report["tdrRebootPending"], json!(false));
+        assert!(report["tdrPolicyWarning"].as_str().is_some());
+        assert_eq!(source.reads.load(Ordering::SeqCst), 1, "the run never re-assesses");
+        assert_eq!(source.writes.load(Ordering::SeqCst), 0, "no TDR lane writes HKLM");
+    }
+
+    #[test]
+    fn each_run_start_invalidates_and_reassesses_the_tdr_verdict() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), json!({"started":true,"artifactChecks":4}));
+        let source = unsafe_tdr_source();
+        let h = harness_full(static_resolver(Some(target("gpu-a"))), |_| good_sample(), json!({}),
+            Some(workload), log, json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, None, Some(Box::new(source.clone())));
+
+        let first = h.runtime.start(&start_payload(500, 4)).unwrap();
+        assert_eq!(first["tdrPolicy"]["observed"]["delaySec"], json!(60));
+        assert_eq!(source.invalidates.load(Ordering::SeqCst), 1,
+            "the run start drops the process-lifetime cache before assessing");
+        h.spawner.run_all();
+
+        // An in-session edit: the `tdr-delay` revert lands while the host is
+        // alive. The boot record still carries the unsafe effective values.
+        let effective = TdrValues { level: Some(3), delay_sec: Some(60), ddi_delay_sec: Some(60) };
+        let observed = TdrValues { level: Some(3), delay_sec: Some(2), ddi_delay_sec: Some(5) };
+        *source.verdict.lock().unwrap() = TdrVerdict {
+            state: TdrState::Unsafe,
+            code: Some(CODE_UNSAFE),
+            reboot_pending: true,
+            effective: Some(effective),
+            observed: Some(observed),
+            reasons: vec!["TdrDelay=60s (> 5s)".into()],
+            detail: "TDR policy is unsafe: TdrDelay=60s (> 5s). The live registry differs from the values Windows loaded at boot, so the change takes effect after a reboot.".into(),
+        };
+
+        let second = h.runtime.start(&start_payload(500, 4)).unwrap();
+        assert_eq!(second["tdrPolicy"]["observed"]["delaySec"], json!(2),
+            "the next run sees the live edit");
+        assert_eq!(second["tdrPolicy"]["effective"]["delaySec"], json!(60),
+            "the effective (boot) policy stays boot-scoped");
+        assert_eq!(second["tdrPolicy"]["rebootPending"], json!(true));
+        assert_eq!(second["tdrPolicyCode"], json!(CODE_UNSAFE));
+        assert_eq!(source.invalidates.load(Ordering::SeqCst), 2);
+        h.spawner.run_all();
+    }
+
+    #[test]
+    fn an_unresolvable_device_with_an_injected_tdr_count_still_reports_aborted() {
+        // The key resolves at start and then disappears; the live/stop workload
+        // snapshot reports no TDR. The run state's injected counter is the only
+        // hardware evidence, and the live path must still fail as a TDR.
+        let resolutions = Arc::new(Mutex::new(VecDeque::from(vec![Some(target("gpu-a")), None])));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), json!({"started":true,"artifactChecks":4}));
+        *workload.status.lock().unwrap() = json!({
+            "active":true,"workloadSubmits":2,"artifactChecks":4,"tdrCount":0,"artifactErrorCount":0
+        });
+        let h = harness_full(Box::new(move |_| resolutions.lock().unwrap().pop_front().flatten()),
+            |_| good_sample(), json!({}), Some(workload), log,
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, None, None);
+        h.runtime.start(&start_payload(500, 30)).unwrap();
+        {
+            let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+            run.state.lock().unwrap().tdr_count = 1;
+        }
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"), "a recorded TDR never becomes unavailable");
+        assert_eq!(report["reason"], json!("tdr"));
+        assert_eq!(report["abortReason"], json!("tdr"));
+        assert_eq!(report["tdrCount"], json!(1.0));
+    }
+
+    #[test]
+    fn a_completed_run_whose_only_tdr_evidence_is_the_run_state_is_aborted() {
+        // The counter was observed during the run, then the post-stop workload
+        // snapshot was reset to zero. `finish` has no counter to escalate on,
+        // so the classifier's `tdrCount` input is the live backstop.
+        let h = default_harness();
+        h.runtime.start(&start_payload(500, 30)).unwrap();
+        let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+        run.state.lock().unwrap().tdr_count = 1;
+        let report = h.runtime.inner.finish(&run, "completed", None);
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["reason"], json!("tdr"));
+        assert_eq!(report["abortReason"], json!("tdr"));
+        assert_eq!(report["tdrCount"], json!(1.0));
+        h.spawner.run_all();
+    }
+
+    #[test]
+    fn a_host_without_a_tdr_source_still_publishes_the_unknown_shape() {
+        let h = default_harness();
+        let status = h.runtime.start(&start_payload(500, 4)).unwrap();
+        assert_eq!(status["tdrPolicy"]["state"], json!("unknown"));
+        assert_eq!(status["tdrPolicy"]["code"], json!("tdr-policy-unknown"));
+        assert_eq!(status["tdrPolicy"]["effective"], Value::Null);
+        assert_eq!(status["tdrPolicyState"], json!("unknown"));
+        assert_eq!(status["tdrPolicyCode"], json!("tdr-policy-unknown"));
+        assert_eq!(status["tdrRebootPending"], json!(false));
+        assert!(status["tdrPolicyWarning"].is_string(), "an unknown policy is not safe");
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["tdrPolicy"]["state"], json!("unknown"));
+        assert_eq!(report["tdrPolicyCode"], json!("tdr-policy-unknown"));
+    }
+
+    #[test]
+    fn an_unavailable_finish_with_a_tdr_counter_is_aborted_tdr() {
+        let h = default_harness();
+        h.runtime.start(&start_payload(500, 30)).unwrap();
+        // The workload reports a TDR and the host then asks for an
+        // "unavailable" finish (the adapter disappeared while stopping).
+        *h.workload.as_ref().unwrap().status.lock().unwrap() = json!({
+            "active":true,"workloadSubmits":3,"artifactChecks":4,"tdrCount":1,"artifactErrorCount":0
+        });
+        let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+        let report = h.runtime.inner.finish(&run, "unavailable", Some(IMMEDIATE_UNAVAILABLE.into()));
+        assert_eq!(report["outcome"], json!("aborted"), "a TDR is never unavailable");
+        assert_eq!(report["reason"], json!("tdr"));
+        assert_eq!(report["abortReason"], json!("tdr"));
+        assert_eq!(report["tdrCount"], json!(1.0));
+    }
+
+    #[test]
+    fn a_device_removed_workload_error_turns_a_vanished_target_into_tdr() {
+        // The durable key resolves once at start, then disappears. The
+        // workload's own device-removed error is the only hardware evidence, so
+        // the run must name a TDR instead of "device unavailable".
+        let resolutions = Arc::new(Mutex::new(VecDeque::from(vec![Some(target("gpu-a"))])));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), json!({"started":true,"artifactChecks":4}));
+        *workload.status.lock().unwrap() = json!({
+            "active":true,"workloadSubmits":2,"artifactChecks":4,"tdrCount":0,"artifactErrorCount":0,
+            "workloadError":"D3D11 device hung (TDR) (0x887a0006) during the stability workload"
+        });
+        let h = harness_full(Box::new(move |_| resolutions.lock().unwrap().pop_front().flatten()),
+            |_| good_sample(), json!({}), Some(workload), log,
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, None, None);
+        h.runtime.start(&start_payload(500, 30)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["reason"], json!("tdr"));
+        assert_eq!(report["abortReason"], json!("tdr"));
+    }
+
+    #[test]
+    fn a_tdr_with_an_unresolvable_device_key_is_never_unavailable() {
+        // The durable key resolves once at start, then the adapter disappears.
+        // The workload also reports a TDR: the run is aborted/tdr, never
+        // "unavailable", on all three surfaces.
+        let resolutions = Arc::new(Mutex::new(VecDeque::from(vec![Some(target("gpu-a"))])));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), json!({"started":true,"artifactChecks":4}));
+        *workload.status.lock().unwrap() = json!({
+            "active":true,"workloadSubmits":2,"artifactChecks":4,"tdrCount":1,"artifactErrorCount":0
+        });
+        let h = harness_full(Box::new(move |_| resolutions.lock().unwrap().pop_front().flatten()),
+            |_| good_sample(), json!({}), Some(workload), log,
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, None, None);
+        h.runtime.start(&start_payload(500, 30)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"), "a TDR is never unavailable");
+        assert_eq!(report["reason"], json!("tdr"));
+        assert_eq!(report["abortReason"], json!("tdr"));
+        assert_eq!(report["tdrCount"], json!(1.0));
+    }
+
+    // ---- Phase 4: live driver-error lane ------------------------------------
+
+    #[test]
+    fn a_missing_sample_after_a_clean_baseline_is_a_driver_error() {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let sample = move |_: &Value| {
+            if ticks.fetch_add(1, Ordering::SeqCst) == 0 {
+                good_sample()
+            } else {
+                json!({"sampleMissing":true,"readError":"telemetry sample unavailable"})
+            }
+        };
+        let h = harness(Some(target("gpu-a")), sample, json!({}),
+            Some(json!({"started":true,"artifactChecks":4})),
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}), None);
+        h.runtime.start(&start_payload(500, 2)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert!(report["driverErrorCount"].as_f64().unwrap() >= 1.0, "{report}");
+        assert_ne!(report["outcome"], json!("passed"), "a driver error can never pass");
+    }
+
+    #[test]
+    fn missing_samples_before_any_baseline_are_not_a_driver_error() {
+        let h = harness(Some(target("gpu-a")),
+            |_| json!({"sampleMissing":true,"readError":"telemetry sample unavailable"}),
+            json!({}), Some(json!({"started":true,"artifactChecks":4})),
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}), None);
+        h.runtime.start(&start_payload(500, 2)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["driverErrorCount"], json!(0.0), "a cold lane is not a hardware fault");
+    }
+
+    #[test]
+    fn an_identity_mismatch_or_device_lost_sample_sets_the_driver_error_lane() {
+        let h = harness(Some(target("gpu-a")),
+            |_| json!({"sample":{"tempC":50,"powerW":40},"driverError":true,
+                "readError":"telemetry sample identity mismatch"}),
+            json!({}), Some(json!({"started":true,"artifactChecks":4})),
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}), None);
+        h.runtime.start(&start_payload(500, 2)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert!(report["driverErrorCount"].as_f64().unwrap() >= 1.0, "{report}");
+        assert_ne!(report["outcome"], json!("passed"));
     }
 
     #[test]
@@ -3916,7 +5986,7 @@ mod tests {
         assert_eq!(report["nodePeaks"]["7"], json!(6.0));
         let stats = &report["metricStats"];
         assert_eq!(stats["powerW"]["count"], json!(17.0));
-        assert_eq!(stats["powerW"]["mean"], json!(100.0));
+        assert_eq!(stats["powerW"]["mean"], json!(150.0));
         assert_eq!(stats["currentTempC"]["max"], json!(60.0));
         assert_eq!(stats["gpuUtilPct"]["min"], json!(95.0));
         // VRAM temperature is aggregated in the same shape as the core
@@ -4080,5 +6150,1399 @@ mod tests {
             .expect("the enriched row must be found inside the wait window");
         assert_eq!(resolved["deviceKey"], json!(format!("pnp:{pnp}")));
         assert_eq!(sleeper.slept.lock().unwrap().len(), 2);
+    }
+
+    // ---- Revert-on-abort (B1) ------------------------------------------------
+
+    fn fake_tdr(verdict: TdrVerdict) -> Arc<FakeTdrSource> {
+        Arc::new(FakeTdrSource { verdict: Mutex::new(verdict), reads: AtomicUsize::new(0),
+            invalidates: AtomicUsize::new(0), writes: AtomicUsize::new(0) })
+    }
+
+    fn verdict(state: TdrState, code: Option<&'static str>, reboot_pending: bool) -> TdrVerdict {
+        let values = TdrValues { level: Some(3), delay_sec: Some(60), ddi_delay_sec: Some(60) };
+        TdrVerdict { state, code, reboot_pending, effective: Some(values), observed: Some(values),
+            reasons: vec!["fixture".into()], detail: "fixture".into() }
+    }
+
+    fn harness_with_tdr_source(verdict_value: TdrVerdict, tuning: Option<Arc<FakeTuningSafety>>)
+        -> (Harness, Arc<FakeTdrSource>) {
+        let source = fake_tdr(verdict_value);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), stressing_workload_result());
+        let h = harness_build(static_resolver(Some(target("gpu-a"))), |_| good_sample(), json!({}),
+            Some(workload), log, json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, None, Some(Box::new(source.clone())), tuning);
+        (h, source)
+    }
+
+    /// The plan's own unique-bytes rate for the fake reference allocation. The
+    /// load gate compares a window to this, so a fake window has to publish it
+    /// exactly as the real workload does.
+    fn plan_unique_bytes_per_sec() -> f64 {
+        crate::backend::stability_workload::TickWork::plan(283)
+            .plan_unique_bytes_per_sec(283)
+    }
+
+    /// A fake workload status that clears the host load gate: ~6 completed
+    /// readbacks per second over the harness window, several hundred GB/s of
+    /// unique traffic against the plan, and a submission ring above its floor.
+    /// A validation run must publish all of it, or the gate (correctly) refuses
+    /// to promote the window.
+    fn stressing_workload_result() -> Value {
+        json!({"started":true,"artifactChecks":240,"workloadFramesInFlight":3,
+            "workloadUniqueBytesPerSec":262_000_000_000u64,
+            "workloadPlanUniqueBytesPerSec":plan_unique_bytes_per_sec()})
+    }
+
+    fn finish_active(h: &Harness, outcome: &'static str, reason: &str) -> Value {
+        let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+        h.runtime.inner.finish(&run, outcome, Some(reason.into()))
+    }
+
+    /// The harness variant the load-gate tests need: a validation-capable host
+    /// whose fake workload publishes whatever load evidence the case is about.
+    fn harness_with_validation_workload(result: Value, tuning: Option<Arc<FakeTuningSafety>>) -> Harness {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), result);
+        harness_build(static_resolver(Some(target("gpu-a"))), |_| good_sample(), json!({}),
+            Some(workload), log, json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, None,
+            Some(Box::new(fake_tdr(verdict(TdrState::Safe, None, false)))), tuning)
+    }
+
+    /// AC5/H6/H7: the host load gate, in `finish`, over the same fake seam the
+    /// renderer gate is tested on. Each case publishes a window that would
+    /// classify as "passed" with only the other two floors cleared, and must
+    /// abort `not-stressing` WITHOUT recording an LKG or completing the lease.
+    #[test]
+    fn a_validation_window_that_did_not_stress_the_card_cannot_pass_or_record_lkg() {
+        let plan = plan_unique_bytes_per_sec();
+        let cases = [
+            ("checksPerSec", json!({"started":true,"artifactChecks":10,
+                "workloadFramesInFlight":3,"workloadUniqueBytesPerSec":262_000_000_000u64,
+                "workloadPlanUniqueBytesPerSec":plan})),
+            // The byte floor is a RATIO of the plan, not an absolute number: a
+            // window delivering a third of what it planned is not a load even
+            // though it is far above the old absolute 50 GB/s floor.
+            ("workloadUniqueBytesPerSec", json!({"started":true,"artifactChecks":240,
+                "workloadFramesInFlight":3,
+                "workloadUniqueBytesPerSec":112_000_000_000u64,
+                "workloadPlanUniqueBytesPerSec":plan * 4.0})),
+            ("workloadFramesInFlight", json!({"started":true,"artifactChecks":240,
+                "workloadFramesInFlight":1,"workloadUniqueBytesPerSec":262_000_000_000u64,
+                "workloadPlanUniqueBytesPerSec":plan})),
+            // The exact regression: interval 1 + a blocking readback left ~0.05
+            // checks/s, ~20 GB/s of unique traffic and a drained ring, and the
+            // run still recorded an LKG and cleared the lease.
+            ("interval-1-stall", json!({"started":true,"artifactChecks":2,"workloadFramesInFlight":1,
+                "workloadUniqueBytesPerSec":20_000_000_000u64,"workloadProbeInterval":1,
+                "workloadProbeWaitMsMax":2_100u64,
+                "workloadPlanUniqueBytesPerSec":plan})),
+            // A status that never publishes a plan cannot meet one: the ratio
+            // floor fails closed instead of reading as "no plan, no problem".
+            ("workloadUniqueBytesPerSec", json!({"started":true,"artifactChecks":240,
+                "workloadFramesInFlight":3,"workloadUniqueBytesPerSec":262_000_000_000u64})),
+        ];
+        for (name, result) in cases {
+            let tuning = FakeTuningSafety::new();
+            tuning.hold_manual_lease("gpu-a");
+            let h = harness_with_validation_workload(result, Some(tuning.clone()));
+            let run_id = h.runtime.start(&abort_payload("none", true)).unwrap()["runId"]
+                .as_str().unwrap().to_owned();
+            h.spawner.run_all();
+            let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(report["outcome"], json!("aborted"), "{name}");
+            assert_eq!(report["reason"], json!("not-stressing"), "{name}");
+            assert_eq!(report["abortReason"], json!("not-stressing"), "{name}");
+            // The live status names WHICH floor failed; the persisted report
+            // keeps the reason and the measurements it already carries
+            // (`probeCoverage`, `workloadUniqueBytesPerSec`, frames).
+            let status = h.runtime.status(Some(&run_id)).unwrap();
+            assert_eq!(status["abortDetails"]["kind"], json!("not-stressing"), "{name}");
+            assert!(status["abortDetails"]["failedFloor"].is_string(), "{name}: {status}");
+            assert_eq!(status["abortDetails"]["required"]["checksPerSec"], json!(4.0), "{name}");
+            assert_eq!(status["abortDetails"]["required"]["workloadUniqueBytesRatioToPlan"],
+                json!(0.60), "{name}");
+            assert_eq!(status["abortDetails"]["required"]["workloadFramesInFlight"], json!(2.0), "{name}");
+            assert_eq!(status["abortDetails"]["required"]["meanPowerFraction"], json!(0.35), "{name}");
+            assert_eq!(status["abortDetails"]["required"]["meanUtilPct"], json!(60.0), "{name}");
+            // Promotion holes closed: no LKG tuple, no lease completion, and the
+            // lease is still held for the shutdown/boot owner.
+            assert!(tuning.recorded().is_empty(), "{name}: {:?}", tuning.calls());
+            assert_eq!(tuning.validation_clears(), 0, "{name}");
+            assert!(tuning.calls().iter().all(|call| *call != "record_lkg"), "{name}");
+            assert!(tuning.lease_pending(), "{name}: an unvalidated lease stays");
+            h.runtime.shutdown();
+            h.spawner.run_all();
+        }
+    }
+
+    #[test]
+    fn swept_validation_promotes_regardless_of_coverage() {
+        for (samples, expected) in [
+            (vec![("H", 2200), ("M", 1600), ("H", 2200), ("M", 1600), ("H", 2200), ("M", 1600), ("H", 2200), ("M", 1600)], Some("levels-too-few")),
+            (vec![("H", 2200), ("M", 2100), ("L", 1900), ("H", 2200), ("M", 2100), ("L", 1900), ("H", 2200), ("M", 2100)], Some("spread-too-small")),
+            (vec![("H", 2400), ("M", 2100), ("L", 1800), ("H", 2400), ("M", 2100), ("L", 1800), ("H", 2400)], Some("too-few-samples")),
+            (vec![("H", 2400), ("M", 2100), ("L", 1800), ("H", 2400), ("M", 2100), ("L", 1800), ("H", 2400), ("M", 2100)], None),
+        ] {
+            let tuning = FakeTuningSafety::new();
+            tuning.hold_manual_lease("gpu-a");
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let workload = FakeWorkload::new(log.clone(), stressing_workload_result());
+            let clock = Arc::new(AtomicU64::new(2400));
+            let sample_clock = clock.clone();
+            let h = harness_build(static_resolver(Some(target("gpu-a"))), move |_| {
+                let mut sample = good_sample();
+                sample["sample"]["gpuClockMhz"] = json!(sample_clock.load(Ordering::SeqCst));
+                sample["sample"]["gpuVoltageV"] = json!(0.95);
+                sample["sample"]["throttle"] = json!({"power":true});
+                sample
+            }, json!({}), Some(workload.clone()), log,
+                json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+                None, Value::Null, None,
+                Some(Box::new(fake_tdr(verdict(TdrState::Safe, None, false)))), Some(tuning.clone()));
+            let mut payload = abort_payload("none", true);
+            payload["loadProfile"] = json!("curve-sweep");
+            let started = h.runtime.start(&payload).unwrap();
+            assert_eq!(started["loadProfile"], "curve-sweep");
+            let start_target = workload.start_target.lock().unwrap().clone().unwrap();
+            assert_eq!(start_target["workloadProfile"], "curve-sweep");
+            assert_eq!(start_target["durationSec"], 30);
+            let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+            let sample_count = samples.len();
+            for (level, mhz) in samples {
+                workload.status.lock().unwrap()["workloadLevel"] = json!(level);
+                clock.store(mhz, Ordering::SeqCst);
+                assert!(matches!(h.runtime.inner.tick_body(&run), TickOutcome::Continue));
+            }
+            let status = h.runtime.status(None).unwrap();
+            assert_eq!(status["metrics"]["gpuVoltageV"], json!(0.95));
+            assert_eq!(status["metrics"]["throttle"]["power"], true);
+            assert_eq!(status["curveCoverage"]["reason"], json!(expected));
+            assert_eq!(status["curveCoverage"]["clockLevels"], if expected == Some("levels-too-few") { 2 } else { 3 });
+            assert_eq!(status["curveSamples"].as_array().unwrap().len(), sample_count);
+            let report = h.runtime.inner.finish(&run, "completed", None);
+            assert_eq!(report["curveCoverage"]["covered"], expected.is_none());
+            assert_eq!(report["curveCoverage"]["reason"], json!(expected));
+            assert_eq!(report["metrics"]["gpuVoltageV"], json!(0.95));
+            assert_eq!(report["metrics"]["throttle"]["power"], true);
+            assert_eq!(report["outcome"], "passed");
+            assert_eq!(tuning.recorded().len(), 1);
+            assert_eq!(tuning.validation_clears(), 1);
+        }
+    }
+
+    #[test]
+    fn passing_uncovered_validation_report_keeps_curve_evidence() {
+        let tuning = FakeTuningSafety::new();
+        tuning.hold_manual_lease("gpu-a");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), stressing_workload_result());
+        let h = harness_build(static_resolver(Some(target("gpu-a"))), |_| good_sample(),
+            json!({}), Some(workload.clone()), log,
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, None,
+            Some(Box::new(fake_tdr(verdict(TdrState::Safe, None, false)))), Some(tuning));
+        let mut payload = abort_payload("none", true);
+        payload["loadProfile"] = json!("curve-sweep");
+        h.runtime.start(&payload).unwrap();
+        let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+        workload.status.lock().unwrap()["workloadLevel"] = json!("H");
+        assert!(matches!(h.runtime.inner.tick_body(&run), TickOutcome::Continue));
+        let status = h.runtime.status(None).unwrap();
+        let report = h.runtime.inner.finish(&run, "completed", None);
+        assert_eq!(report["outcome"], "passed");
+        assert_eq!(report["curveCoverage"]["covered"], false);
+        assert_eq!(report["curveCoverage"]["reason"], "too-few-samples");
+        assert_eq!(report["curveSamples"], status["curveSamples"]);
+        assert_eq!(report["curveSamples"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn curve_sample_ring_is_bounded_ordered_and_lowercase() {
+        let mut ring = std::collections::VecDeque::new();
+        for n in 0..600 {
+            record_curve_sample(&mut ring, n, [SweepLevel::H, SweepLevel::M, SweepLevel::L][n as usize % 3], n as f64);
+        }
+        record_curve_sample(&mut ring, 600, SweepLevel::H, f64::NAN);
+        assert_eq!(ring.len(), 512);
+        for (i, sample) in ring.iter().enumerate() {
+            let seq = i as u64 + 88;
+            assert_eq!(sample["s"], seq);
+            assert_eq!(sample["l"], ["h","m","l"][seq as usize % 3]);
+            assert_eq!(sample["f"], seq as f64);
+        }
+    }
+
+    #[test]
+    fn fallback_power_floor_and_sweep_intensity() {
+        for (profile, intensity, power, fails) in [
+            ("soak", 0.5, 60, true),
+            ("curve-sweep", 1.0, 60, true),
+            ("curve-sweep", -1.0, 60, true),
+            ("curve-sweep", 0.5, 30, true),
+            ("curve-sweep", 0.5, 60, false),
+        ] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let mut result = stressing_workload_result();
+            result["workloadPlanIntensity"] = json!(intensity);
+            let workload = FakeWorkload::new(log.clone(), result);
+            let h = harness_build(static_resolver(Some(target("gpu-a"))), move |_| {
+                let mut sample = good_sample(); sample["sample"]["powerW"] = json!(power); sample
+            }, json!({}), Some(workload), log,
+                json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+                None, Value::Null, None,
+                Some(Box::new(fake_tdr(verdict(TdrState::Safe, None, false)))), None);
+            let mut payload = abort_payload("none", true);
+            payload["loadProfile"] = json!(profile);
+            let started = h.runtime.start(&payload).unwrap();
+            assert!(started["thresholdFallbacks"].as_array().unwrap().contains(&json!("powerW")));
+            h.spawner.run_all();
+            let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(report["reason"] == "not-stressing", fails, "{profile} {intensity} {power}: {report}");
+        }
+    }
+
+    #[test]
+    fn actual_workload_status_survives_runtime_and_report() {
+        let producer = super::super::stability_workload::test_curve_workload_status();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), stressing_workload_result());
+        *workload.status.lock().unwrap() = producer.clone();
+        let h = harness_build(static_resolver(Some(target("gpu-a"))), |_| good_sample(), json!({}),
+            Some(workload), log, json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, None, Some(Box::new(fake_tdr(verdict(TdrState::Safe, None, false)))), None);
+        let mut payload = abort_payload("none", false); payload["loadProfile"] = json!("curve-sweep");
+        h.runtime.start(&payload).unwrap();
+        let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+        for level in [SweepLevel::H, SweepLevel::M, SweepLevel::L] {
+            run.state.lock().unwrap().curve_coverage.observe(level, 2000.0);
+        }
+        let status = h.runtime.inner.status_of(&run);
+        let clock = ContractClock { ms: 0.0, iso: "fixed".into() };
+        let report = normalize_stability_report(&status, &clock).unwrap().unwrap();
+        assert_eq!(producer["workloadLevel"], "m");
+        assert_eq!(producer["workloadLevelTicks"], json!({"h":2,"m":3,"l":4}));
+        for key in ["workloadLevel", "workloadLevelTicks"] {
+            assert_eq!(status[key], producer[key]);
+            assert_eq!(report[key], producer[key]);
+        }
+        assert_eq!(status["curveCoverage"]["clockLevels"], 3);
+        assert_eq!(report["curveCoverage"]["clockLevels"], 3);
+    }
+
+    #[test]
+    fn scaled_intensity_changes_power_floor() {
+        let mut load = ValidationLoad {
+            plan_intensity_fraction: 0.79, artifact_checks: 0, checks_per_sec: 5.0,
+            unique_bytes_per_sec: 100.0, plan_bytes_per_sec: 100.0, frames_in_flight: 3.0,
+            mean_power_w: Some(30.0), power_limit_w: Some(100.0), mean_util_pct: Some(95.0),
+        };
+        assert_eq!(validation_load_gate(&load), None);
+        load.plan_intensity_fraction = 1.0;
+        assert_eq!(validation_load_gate(&load), Some("meanPowerW"));
+    }
+
+    #[test]
+    fn validation_check_rate_boundaries_use_the_raw_rate() {
+        for (checks, elapsed, expected) in [
+            (98_u64, 24.51, Some("checksPerSec")),
+            (99_u64, 25.0, Some("checksPerSec")),
+            (149, 61.55, Some("checksPerSec")),
+            (246, 61.55, None),
+            (150, 100.0, None),
+        ] {
+            let rate = checks as f64 / elapsed;
+            let load = ValidationLoad {
+                plan_intensity_fraction: 1.0, artifact_checks: checks, checks_per_sec: rate,
+                unique_bytes_per_sec: 100.0, plan_bytes_per_sec: 100.0, frames_in_flight: 3.0,
+                mean_power_w: Some(80.0), power_limit_w: Some(100.0), mean_util_pct: Some(95.0),
+            };
+            assert_eq!(validation_load_gate(&load), expected, "{checks} / {elapsed}");
+            let h = harness_with_validation_workload(json!({"started":true,"artifactChecks":checks}), None);
+            let run_id = h.runtime.start(&abort_payload("none", false)).unwrap()["runId"].as_str().unwrap().to_owned();
+            let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+            let now = h.runtime.inner.clock.now_ms();
+            run.state.lock().unwrap().started_ms = now - elapsed * 1000.0;
+            let report = finish_active(&h, "aborted", "test");
+            let coverage = &report["probeCoverage"];
+            assert!((coverage["elapsedSecRaw"].as_f64().unwrap() - elapsed).abs() < 1e-12, "{coverage}");
+            assert!((coverage["checksPerSecRaw"].as_f64().unwrap() - rate).abs() < 1e-12, "{coverage}");
+            assert_eq!(h.runtime.status(Some(&run_id)).unwrap()["probeCoverage"], *coverage);
+            if checks == 99 { assert_eq!(coverage["checksPerSec"], json!(4.0)); }
+        }
+    }
+
+    #[test]
+    fn soak_publishes_non_applicable_coverage() {
+        let h = harness_with_validation_workload(stressing_workload_result(), None);
+        let status = h.runtime.start(&abort_payload("none", false)).unwrap();
+        assert_eq!(status["workloadProfile"], "soak");
+        assert_eq!(status["curveCoverage"]["applicable"], false);
+        assert_eq!(status["curveCoverage"]["reason"], "not-swept");
+        assert_eq!(status["curveCoverage"]["intensity"], 1.0);
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["workloadProfile"], "soak");
+        assert_eq!(report["curveCoverage"]["reason"], "not-swept");
+    }
+
+    /// D7: the measured-load floor. A window can clear the check rate, the ring
+    /// depth and the plan ratio and still be padding: the card drew ~52 W on a
+    /// ~217 W limit at ~42 % utilization while delivering ~112 GB/s. That window
+    /// used to be promoted - an LKG recorded and the lease completed - while the
+    /// GPU idled. It is `not-stressing` now, and retryable: nothing was recorded
+    /// and nothing was cleared.
+    #[test]
+    fn an_idle_power_window_above_the_byte_floor_is_not_stressing() {
+        let tuning = FakeTuningSafety::new();
+        tuning.hold_manual_lease("gpu-a");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), json!({
+            "started":true,"artifactChecks":240,"workloadFramesInFlight":3,
+            "workloadUniqueBytesPerSec":112_000_000_000u64,
+            // The plan is 1.25x the delivered rate and not a 112 GB/s absolute
+            // floor, so the byte ratio clears and the measured load decides.
+            "workloadPlanUniqueBytesPerSec":plan_unique_bytes_per_sec() * 1.25,
+        }));
+        let idle = |_: &Value| json!({
+            "sample":{"gpuClockMhz":2400,"memClockMhz":9500,"gpuUtilPct":42,"tempC":60,
+                "powerW":52,"fanRpm":[1800],"vramTempC":65,"gpuMemUsedBytes":1234},
+            "fpsSample":{"fps":60},"foregroundProcess":{"pid":42},
+        });
+        let h = harness_build(static_resolver(Some(target("gpu-a"))), idle,
+            json!({"stabilityThresholdInputs":{
+                "power":{"thresholdWatts":217.0,"source":"device-limit"}}}),
+            Some(workload), log,
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}), None, Value::Null,
+            None, Some(Box::new(fake_tdr(verdict(TdrState::Safe, None, false)))),
+            Some(tuning.clone()));
+        // onAbort:'none' keeps the tuning journal out of the picture so the
+        // test proves the GATE: no LKG recorded and no lease completed. (A
+        // supervised run with a lease reverts on the same verdict, exactly as
+        // the sibling gate test documents.)
+        let run_id = h.runtime.start(&abort_payload("none", true)).unwrap()["runId"]
+            .as_str().unwrap().to_owned();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"), "{report}");
+        assert_eq!(report["reason"], json!("not-stressing"));
+        assert_eq!(report["abortDetails"]["failedFloor"], json!("meanPowerW"));
+        assert_eq!(report["abortDetails"]["required"]["checks"], json!(150.0));
+        assert_eq!(report["thresholdLimits"]["powerW"], json!(217.0));
+        let status = h.runtime.status(Some(&run_id)).unwrap();
+        assert_eq!(status["abortDetails"]["failedFloor"], json!("meanPowerW"), "{status}");
+        assert_eq!(status["abortDetails"]["meanPowerW"], json!(52.0));
+        assert_eq!(status["abortDetails"]["powerLimitW"], json!(217.0));
+        assert_eq!(status["abortDetails"]["meanUtilPct"], json!(42.0));
+        // Retryable and safe: no tuple, no completion, lease still held.
+        assert!(tuning.recorded().is_empty(), "{:?}", tuning.calls());
+        assert_eq!(tuning.validation_clears(), 0);
+        assert!(tuning.lease_pending(), "an unvalidated lease stays for the next attempt");
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+    /// AC1/AC7: an interval-1 window that keeps the ring loaded and probes at a
+    /// bounded cost passes, and the report carries the cadence and the worst
+    /// probe wait so that claim is auditable offline. The gate is exactly a set
+    /// of floors, not a new verdict rule: a window above all three still passes.
+    #[test]
+    fn an_interval_one_window_that_keeps_the_ring_loaded_passes_with_probe_telemetry() {
+        let tuning = FakeTuningSafety::new();
+        tuning.hold_manual_lease("gpu-a");
+        let h = harness_with_validation_workload(json!({
+            "started":true,"artifactChecks":240,"workloadFramesInFlight":3,
+            "workloadUniqueBytesPerSec":262_000_000_000u64,
+            "workloadPlanUniqueBytesPerSec":plan_unique_bytes_per_sec(),
+            "workloadProbeInterval":1,"workloadProbeWaitMsMax":180u64,
+        }), Some(tuning.clone()));
+        h.runtime.start(&abort_payload("reset-default", true)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("passed"), "{report}");
+        // Telemetry: cadence and worst wait on the report and in probeCoverage.
+        assert_eq!(report["workloadProbeInterval"], json!(1.0));
+        assert_eq!(report["workloadProbeWaitMsMax"], json!(180.0));
+        assert_eq!(report["probeCoverage"]["probeInterval"], json!(1.0));
+        assert_eq!(report["probeCoverage"]["probeWaitMsMax"], json!(180.0));
+        // The bounded probe is what makes interval 1 promotable at all: the
+        // readback rate is well above the 4/s floor and the wait is far below
+        // the budget the old blocking map blew through every submission.
+        let checks_per_sec = report["probeCoverage"]["checksPerSec"].as_f64().unwrap();
+        assert!(checks_per_sec >= 4.0, "checksPerSec {checks_per_sec}");
+        assert!(report["workloadProbeWaitMsMax"].as_f64().unwrap() < 5000.0);
+        assert_eq!(tuning.recorded().len(), 1, "a stressing pass records the tuple");
+        assert_eq!(tuning.validation_clears(), 1);
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+
+    /// The gate is scoped to promotion: the same idle numbers on a run that is
+    /// not supervised evidence (the Stability Lab, `onAbort:'none'`,
+    /// `validation:false`) keep their own verdict, and no tuning journal is
+    /// touched either way.
+    #[test]
+    fn the_load_gate_only_governs_validation_promotion() {
+        let tuning = FakeTuningSafety::new();
+        let h = harness_with_validation_workload(json!({"started":true,"artifactChecks":10,
+            "workloadFramesInFlight":0,"workloadUniqueBytesPerSec":1_000_000_000u64}),
+            Some(tuning.clone()));
+        h.runtime.start(&abort_payload("none", false)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("passed"), "an unsupervised run keeps its verdict");
+        assert!(tuning.calls().is_empty(), "and never reaches the tuning owner");
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+    #[test]
+    fn a_validation_start_is_refused_for_every_non_safe_tdr_policy() {
+        let cases: Vec<(&str, Option<TdrVerdict>, &str)> = vec![
+            ("unsafe", Some(verdict(TdrState::Unsafe, Some(CODE_UNSAFE), false)), CODE_UNSAFE),
+            ("reboot", Some(verdict(TdrState::Safe, Some(CODE_REBOOT_PENDING), true)), CODE_REBOOT_PENDING),
+            ("unknown", Some(verdict(TdrState::Unknown, Some(CODE_UNKNOWN), false)), CODE_UNKNOWN),
+            ("absent", None, CODE_UNKNOWN),
+        ];
+        for (name, verdict_value, code) in cases {
+            let (h, source) = match verdict_value {
+                Some(value) => { let (h, source) = harness_with_tdr_source(value, None); (h, Some(source)) }
+                None => (default_harness(), None),
+            };
+            let error = h.runtime.start(&abort_payload("reset-default", true)).unwrap_err();
+            assert_eq!(error, format!("stability-run-start refused: {code}"), "{name}");
+            // No run, no write, no report and no consumed active slot.
+            assert!(h.runtime.status(None).is_none(), "{name}");
+            assert!(h.reports.reports.lock().unwrap().is_empty(), "{name}");
+            assert!(h.workload.as_ref().unwrap().starts.load(Ordering::SeqCst) == 0, "{name}");
+            assert!(h.runtime.start(&abort_payload("reset-default", false)).is_ok(),
+                "{name}: the same host still starts without the validation gate");
+            h.runtime.shutdown();
+            h.spawner.run_all();
+            if let Some(source) = source {
+                assert_eq!(source.reads.load(Ordering::SeqCst), 2,
+                    "{name}: one assessment per start (refused + ordinary)");
+                assert_eq!(source.invalidates.load(Ordering::SeqCst), 2, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_safe_validation_start_is_allowed_and_keeps_the_verdict() {
+        let (h, source) = harness_with_tdr_source(verdict(TdrState::Safe, None, false), None);
+        let status = h.runtime.start(&abort_payload("reset-default", true)).unwrap();
+        assert_eq!(status["tdrPolicyState"], json!("safe"));
+        assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(source.invalidates.load(Ordering::SeqCst), 1);
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+
+    #[test]
+    fn an_aborted_validation_reverts_off_the_run_thread_in_order() {
+        let tuning = FakeTuningSafety::new();
+        let (h, _source) = harness_with_tdr_source(verdict(TdrState::Safe, None, false), Some(tuning.clone()));
+        let started = h.runtime.start(&abort_payload("reset-default", true)).unwrap();
+        let run_id = started["runId"].as_str().unwrap().to_owned();
+        let report = finish_active(&h, "aborted", "gpu-temperature");
+        assert_eq!(report["revertState"], json!("pending"));
+        assert_eq!(report["revertTarget"], json!("stock"));
+        assert_eq!(report["reverted"], Value::Null);
+        assert_eq!(tuning.calls(), Vec::<&str>::new(), "finish never writes; the task does");
+        assert!(h.spawner.tasks.lock().unwrap().len() >= 1, "the revert task is queued");
+        // The window is visible to a start and to the id poller.
+        assert_eq!(h.runtime.start(&abort_payload("reset-default", false)).unwrap_err(),
+            "a tuning revert is still completing");
+        assert_eq!(h.runtime.status(Some(&run_id)).unwrap()["revertState"], json!("pending"));
+
+        h.spawner.run_all();
+        assert_eq!(tuning.calls(),
+            vec!["write_lease", "apply_revert", "verify_revert", "clear_lease"]);
+        assert!(!tuning.lease_pending());
+        assert_eq!(tuning.clears(), 1);
+        let stored = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(stored["runId"], json!(run_id));
+        assert_eq!(stored["revertState"], json!("reverted"));
+        assert_eq!(stored["reverted"], json!(true));
+        assert_eq!(stored["revertTarget"], json!("stock"));
+        assert_eq!(h.runtime.status(Some(&run_id)).unwrap()["revertState"], json!("reverted"));
+    }
+
+    #[test]
+    fn on_abort_none_never_touches_the_tuning_owner() {
+        let tuning = FakeTuningSafety::new();
+        let h = harness_with_tuning(tuning.clone());
+        h.runtime.start(&abort_payload("none", false)).unwrap();
+        let report = finish_active(&h, "aborted", "gpu-temperature");
+        h.spawner.run_all();
+        assert_eq!(report["revertState"], json!("none"));
+        assert_eq!(report["revertTarget"], Value::Null);
+        assert_eq!(report["reverted"], Value::Null);
+        assert_eq!(tuning.calls(), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_validation_pass_clears_only_the_owned_manual_lease_once() {
+        let tuning = FakeTuningSafety::new();
+        tuning.hold_manual_lease("gpu-a");
+        let (h, _source) = harness_with_tdr_source(verdict(TdrState::Safe, None, false), Some(tuning.clone()));
+        h.runtime.start(&abort_payload("reset-default", true)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("passed"));
+        assert_eq!(tuning.validation_clears(), 1, "the owned lease is completed exactly once");
+        assert!(!tuning.lease_pending());
+        assert_eq!(tuning.calls(), vec!["record_lkg", "clear_lease_on_validation_pass"],
+            "a pass records the tuple first, then completes the lease: never a revert write");
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+
+    #[test]
+    fn a_validation_pass_for_a_different_device_does_not_clear_the_lease() {
+        let tuning = FakeTuningSafety::new();
+        tuning.hold_manual_lease("gpu-b");
+        let (h, _source) = harness_with_tdr_source(verdict(TdrState::Safe, None, false), Some(tuning.clone()));
+        h.runtime.start(&abort_payload("reset-default", true)).unwrap();
+        h.spawner.run_all();
+        assert_eq!(h.reports.reports.lock().unwrap().last().unwrap()["outcome"], json!("passed"));
+        assert_eq!(tuning.validation_clears(), 0);
+        assert!(tuning.lease_pending(), "another device's lease is not this run's proof");
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+
+    #[test]
+    fn a_validation_run_that_does_not_pass_keeps_the_lease() {
+        let tuning = FakeTuningSafety::new();
+        tuning.hold_manual_lease("gpu-a");
+        let (h, _source) = harness_with_tdr_source(verdict(TdrState::Safe, None, false), Some(tuning.clone()));
+        // `none` on abort so the failing run performs no revert of its own:
+        // the only thing under test is the validation clear.
+        h.runtime.start(&abort_payload("none", true)).unwrap();
+        h.whea.state.lock().unwrap()["errorCount"] = json!(1);
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(tuning.validation_clears(), 0);
+        assert!(tuning.calls().iter().all(|call| *call != "clear_lease_on_validation_pass"));
+        assert!(tuning.lease_pending(), "an unvalidated lease stays for the shutdown/boot owner");
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+
+    /// D1: a passing supervised run publishes the CLASSIFIED verdict on the
+    /// live status and the retained terminal status, keeps the raw lifecycle
+    /// state, and never touches the tuning owner.
+    #[test]
+    fn a_pass_publishes_the_classified_verdict_and_never_reverts() {
+        let tuning = FakeTuningSafety::new();
+        tuning.hold_manual_lease("gpu-a");
+        let (h, _source) = harness_with_tdr_source(verdict(TdrState::Safe, None, false), Some(tuning.clone()));
+        let started = h.runtime.start(&abort_payload("reset-default", true)).unwrap();
+        let run_id = started["runId"].as_str().unwrap().to_owned();
+        h.spawner.run_all();
+        let pushed = h.statuses.lock().unwrap().last().cloned().unwrap();
+        let terminal = h.runtime.status(Some(&run_id)).unwrap();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("passed"));
+        for status in [&pushed, &terminal] {
+            assert_eq!(status["state"], json!("completed"), "the lifecycle state stays raw");
+            assert_eq!(status["outcome"], json!("passed"),
+                "the status transports the classified verdict, not \"completed\"");
+            assert_eq!(status["revertState"], json!("none"));
+        }
+        assert_eq!(terminal, pushed, "push and request surfaces agree");
+        assert!(!tuning.calls().contains(&"write_lease"),
+            "a pass never reverts: {:?}", tuning.calls());
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+
+    /// D3: a supervised window that observed nothing still has the Tuning-page
+    /// write at stake. The pending manual lease is the proof, so a non-pass
+    /// reverts even with zero samples - the exact case the old
+    /// "wrote or sampled" rule excluded.
+    #[test]
+    fn a_supervised_zero_sample_non_pass_with_a_pending_lease_reverts() {
+        let tuning = FakeTuningSafety::new();
+        tuning.hold_manual_lease("gpu-a");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        // The adapter resolves for the start, then vanishes before the first
+        // tick: the window ends "unavailable" with no sample at all.
+        let resolutions = Arc::new(Mutex::new(VecDeque::from(vec![Some(target("gpu-a")), None])));
+        let h = harness_build(
+            Box::new(move |_| resolutions.lock().unwrap().pop_front().flatten()),
+            |_| good_sample(), json!({}),
+            Some(FakeWorkload::new(log.clone(), json!({"started":true,"adapterLuid":"0:1","artifactChecks":4}))),
+            log, json!({"available":true,"checked":true,"errorCount":0,"error":null}), None,
+            Value::Null, None, Some(Box::new(fake_tdr(verdict(TdrState::Safe, None, false)))),
+            Some(tuning.clone()));
+        h.runtime.start(&abort_payload("restore-lkg", true)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("unavailable"));
+        assert_eq!(report["sampleCount"], json!(0.0), "the window observed nothing");
+        // No session LKG exists, so the safe end state is stock - and the lease
+        // is only completed after the read-back proves it.
+        assert_eq!(report["revertState"], json!("reverted"));
+        assert_eq!(report["reverted"], json!(true));
+        assert_eq!(report["revertTarget"], json!("stock"));
+        assert_eq!(tuning.calls(),
+            vec!["write_lease", "apply_revert", "verify_revert", "clear_lease"]);
+        assert!(!tuning.lease_pending());
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+
+    /// D3: same supervised non-pass, no lease - the tuning owner is never
+    /// touched, and an `onAbort:'none'` run never reaches it even when a lease
+    /// is pending (Auto-OC and the Stability Lab send `none`).
+    #[test]
+    fn a_none_abort_never_reverts_even_with_a_pending_lease() {
+        for hold in [false, true] {
+            let tuning = FakeTuningSafety::new();
+            if hold { tuning.hold_manual_lease("gpu-a"); }
+            // A supervised (validation) start needs a safe TDR policy source.
+            let (h, _source) = harness_with_tdr_source(verdict(TdrState::Safe, None, false), Some(tuning.clone()));
+            h.runtime.start(&abort_payload("none", true)).unwrap();
+            let report = finish_active(&h, "aborted", "gpu-temperature");
+            h.spawner.run_all();
+            assert_eq!(report["revertState"], json!("none"), "hold={hold}");
+            assert_eq!(report["reverted"], Value::Null, "hold={hold}");
+            assert_eq!(tuning.calls(), Vec::<&str>::new(), "hold={hold}");
+            if hold {
+                assert!(tuning.lease_pending(), "the lease stays for the boot/shutdown owner");
+            }
+            h.runtime.shutdown();
+            h.spawner.run_all();
+        }
+    }
+
+    /// D3: a supervised revert that cannot complete is loud and keeps the
+    /// lease - never "reverted".
+    #[test]
+    fn a_failed_supervised_revert_is_loud_and_keeps_the_lease() {
+        let tuning = FakeTuningSafety::new();
+        tuning.hold_manual_lease("gpu-a");
+        *tuning.apply_error.lock().unwrap() = Some("the driver refused the reset".into());
+        let (h, _source) = harness_with_tdr_source(verdict(TdrState::Safe, None, false), Some(tuning.clone()));
+        h.runtime.start(&abort_payload("restore-lkg", true)).unwrap();
+        finish_active(&h, "aborted", "gpu-temperature");
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["revertState"], json!("failed"));
+        assert_eq!(report["reverted"], json!(false));
+        assert_eq!(report["revertError"], json!("the driver refused the reset"));
+        assert_eq!(tuning.calls(), vec!["write_lease", "apply_revert"],
+            "the adopted lease is never cleared after a failed write");
+        assert!(tuning.lease_pending(), "an unverified revert must keep the lease");
+        assert_eq!(tuning.clears(), 0);
+    }
+
+    #[test]
+    fn restore_lkg_without_a_session_lkg_targets_stock() {
+        let tuning = FakeTuningSafety::new();
+        let h = harness_with_tuning(tuning.clone());
+        h.runtime.start(&abort_payload("restore-lkg", false)).unwrap();
+        let report = finish_active(&h, "aborted", "gpu-temperature");
+        assert_eq!(report["revertTarget"], json!("stock"));
+        h.spawner.run_all();
+        assert_eq!(h.reports.reports.lock().unwrap().last().unwrap()["revertTarget"], json!("stock"));
+        assert_eq!(tuning.calls(), vec!["write_lease", "apply_revert", "verify_revert", "clear_lease"]);
+    }
+
+    #[test]
+    fn a_tdr_abort_forces_stock_even_with_a_session_lkg() {
+        let tuning = FakeTuningSafety::new();
+        *tuning.lkg.lock().unwrap() = Some(json!({"gpuFreqOffsetMhz":150}));
+        let h = harness_with_tuning(tuning.clone());
+        h.runtime.start(&abort_payload("restore-lkg", false)).unwrap();
+        let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+        run.state.lock().unwrap().tdr_count = 1;
+        let report = h.runtime.inner.finish(&run, "aborted", Some("tdr".into()));
+        assert_eq!(report["revertTarget"], json!("stock"));
+        h.spawner.run_all();
+        assert_eq!(h.reports.reports.lock().unwrap().last().unwrap()["revertTarget"], json!("stock"));
+    }
+
+    // ---- B3: session last-known-good capture and LKG revert -----------------
+
+    #[test]
+    fn a_validation_pass_records_the_lkg_before_the_lease_clear() {
+        let tuning = FakeTuningSafety::new();
+        tuning.hold_manual_lease("gpu-a");
+        let (h, _source) = harness_with_tdr_source(verdict(TdrState::Safe, None, false), Some(tuning.clone()));
+        let started = h.runtime.start(&abort_payload("reset-default", true)).unwrap();
+        let run_id = started["runId"].as_str().unwrap().to_owned();
+        h.spawner.run_all();
+        let stored = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(stored["outcome"], json!("passed"));
+        assert_eq!(tuning.recorded(), vec![("gpu-a".to_owned(), run_id)],
+            "exactly one LKG entry for the run's own device");
+        assert_eq!(tuning.calls(), vec!["record_lkg", "clear_lease_on_validation_pass"],
+            "the tuple is remembered BEFORE the lease it vouches for is completed");
+        assert!(stored.get("lkgError").is_none(), "a successful record reports no error");
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+
+    #[test]
+    fn an_lkg_write_failure_is_reported_and_never_fails_the_run() {
+        let tuning = FakeTuningSafety::new();
+        tuning.hold_manual_lease("gpu-a");
+        *tuning.record_error.lock().unwrap() = Some("tuning-lkg.json is corrupt".into());
+        let (h, _source) = harness_with_tdr_source(verdict(TdrState::Safe, None, false), Some(tuning.clone()));
+        h.runtime.start(&abort_payload("reset-default", true)).unwrap();
+        h.spawner.run_all();
+        let stored = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(stored["outcome"], json!("passed"), "the verdict stands");
+        assert_eq!(stored["lkgError"], json!("tuning-lkg.json is corrupt"));
+        assert_eq!(tuning.validation_clears(), 1, "the lease is still cleared");
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+
+    #[test]
+    fn only_a_validation_pass_records_the_lkg() {
+        // warning: a WHEA record found only in the stop-time refresh.
+        let tuning = FakeTuningSafety::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let h = harness_build(static_resolver(Some(target("gpu-a"))), |_| good_sample(), json!({}),
+            Some(FakeWorkload::new(log.clone(), json!({"started":true,"adapterLuid":"0:1","artifactChecks":4}))),
+            log, json!({"available":true,"checked":true,"errorCount":1,"error":null}), None, Value::Null,
+            None, Some(Box::new(fake_tdr(verdict(TdrState::Safe, None, false)))), Some(tuning.clone()));
+        h.runtime.start(&abort_payload("none", true)).unwrap();
+        h.spawner.run_all();
+        assert_eq!(h.reports.reports.lock().unwrap().last().unwrap()["outcome"], json!("warning"));
+        assert!(tuning.recorded().is_empty(), "a warning is not a trusted tuple");
+        h.runtime.shutdown();
+        h.spawner.run_all();
+
+        // no-workload: monitor-only idle telemetry.
+        let tuning = FakeTuningSafety::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let idle = |_: &Value| json!({"sample":{"tempC":50,"powerW":40},"foregroundProcess":Value::Null});
+        let h = harness_build(static_resolver(Some(target("gpu-a"))), idle, json!({}), None, log,
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}), None, Value::Null,
+            None, Some(Box::new(fake_tdr(verdict(TdrState::Safe, None, false)))), Some(tuning.clone()));
+        h.runtime.start(&abort_payload("none", true)).unwrap();
+        h.spawner.run_all();
+        assert_eq!(h.reports.reports.lock().unwrap().last().unwrap()["outcome"], json!("no-workload"));
+        assert!(tuning.recorded().is_empty(), "an idle window proves nothing");
+        h.runtime.shutdown();
+        h.spawner.run_all();
+
+        // unavailable / aborted / cancelled keep their own outcome.
+        for (outcome, reason) in [
+            ("unavailable", "device changed"),
+            ("aborted", "gpu-temperature"),
+            ("cancelled", "cancelled by user"),
+        ] {
+            let tuning = FakeTuningSafety::new();
+            let (h, _source) = harness_with_tdr_source(verdict(TdrState::Safe, None, false), Some(tuning.clone()));
+            h.runtime.start(&abort_payload("none", true)).unwrap();
+            let report = finish_active(&h, outcome, reason);
+            h.spawner.run_all();
+            assert_ne!(report["outcome"], json!("passed"), "{outcome}");
+            assert!(tuning.recorded().is_empty(), "{outcome} must record nothing");
+            h.runtime.shutdown();
+            h.spawner.run_all();
+        }
+
+        // A pass that did not ask for validation is not supervised evidence.
+        let tuning = FakeTuningSafety::new();
+        let h = harness_with_tuning(tuning.clone());
+        h.runtime.start(&abort_payload("none", false)).unwrap();
+        h.spawner.run_all();
+        assert_eq!(h.reports.reports.lock().unwrap().last().unwrap()["outcome"], json!("passed"));
+        assert!(tuning.recorded().is_empty(), "validation:false never records an LKG");
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+
+    #[test]
+    fn a_same_session_lkg_is_the_restore_lkg_target() {
+        let tuning = FakeTuningSafety::new();
+        *tuning.lkg.lock().unwrap() = Some(json!({"coreOffsetMhz":150.0, "outcome":"passed"}));
+        let h = harness_with_tuning(tuning.clone());
+        h.runtime.start(&abort_payload("restore-lkg", false)).unwrap();
+        let report = finish_active(&h, "aborted", "gpu-temperature");
+        assert_eq!(report["revertTarget"], json!("lkg"),
+            "a same-session tuple is the revert target, not stock");
+        assert!(report["revertError"].is_null(), "a real LKG target needs no fallback note");
+        h.spawner.run_all();
+        let stored = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(stored["revertTarget"], json!("lkg"));
+        assert_eq!(stored["revertState"], json!("reverted"));
+        assert_eq!(stored["reverted"], json!(true));
+        assert_eq!(tuning.calls(),
+            vec!["write_lease", "apply_revert", "verify_revert", "clear_lease"]);
+    }
+
+    #[test]
+    fn a_previous_session_or_corrupt_lkg_reverts_to_stock_with_a_note() {
+        for note in [
+            "the last-known-good tuning was verified in session 1-1 (run stability-1), not this session",
+            "the last-known-good tuning is unavailable: tuning-lkg.json has an invalid format: expected value at line 1 column 1",
+        ] {
+            let tuning = FakeTuningSafety::new();
+            *tuning.lkg_note.lock().unwrap() = Some(note.to_owned());
+            let h = harness_with_tuning(tuning.clone());
+            h.runtime.start(&abort_payload("restore-lkg", false)).unwrap();
+            let report = finish_active(&h, "aborted", "gpu-temperature");
+            assert_eq!(report["revertTarget"], json!("stock"), "{note}");
+            h.spawner.run_all();
+            let stored = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(stored["revertTarget"], json!("stock"), "the abort still restores stock");
+            assert_eq!(stored["revertState"], json!("reverted"));
+            assert_eq!(stored["reverted"], json!(true));
+            assert_eq!(stored["revertError"], json!(note),
+                "the fallback note survives the successful stock revert");
+            assert_eq!(tuning.calls(),
+                vec!["write_lease", "apply_revert", "verify_revert", "clear_lease"]);
+        }
+    }
+
+    /// D5: an LKG read-back that misses is escalated ONCE to stock. When the
+    /// card is provably at the driver's defaults the revert is a SUCCESS that
+    /// names stock plus the owner's note - never "Revert FAILED" for a card that
+    /// is verifiably at stock - and the lease is completed.
+    #[test]
+    fn an_lkg_verify_miss_that_lands_at_stock_is_a_successful_stock_revert() {
+        let tuning = FakeTuningSafety::new();
+        tuning.hold_manual_lease("gpu-a");
+        *tuning.lkg.lock().unwrap() = Some(json!({"coreOffsetMhz":150.0,"outcome":"passed"}));
+        // The owner's read-back missed the recorded curve and the stock fallback
+        // proved the card at the driver's own defaults.
+        *tuning.landed.lock().unwrap() = Some((RevertTarget::Stock,
+            Some("the driver re-solved the last verified curve; the card was reset to driver defaults".into())));
+        let h = harness_with_tuning(tuning.clone());
+        h.runtime.start(&abort_payload("restore-lkg", false)).unwrap();
+        let report = finish_active(&h, "aborted", "gpu-temperature");
+        assert_eq!(report["revertTarget"], json!("lkg"), "the request named LKG");
+        h.spawner.run_all();
+        let stored = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(stored["revertState"], json!("reverted"), "{stored}");
+        assert_eq!(stored["reverted"], json!(true));
+        assert_eq!(stored["revertTarget"], json!("stock"),
+            "the report names the end state the card is actually in");
+        assert_eq!(stored["revertError"], json!(
+            "the driver re-solved the last verified curve; the card was reset to driver defaults"),
+            "the fallback note travels on the successful revert");
+        assert_eq!(tuning.calls(),
+            vec!["write_lease", "apply_revert", "verify_revert", "clear_lease"]);
+        assert!(!tuning.lease_pending(), "a verified stock fallback completes the lease");
+    }
+
+    /// D5: only a FAILED stock proof is a failed revert. The card must not be
+    /// reported failed (or stock) on an unproven fallback, and the lease stays.
+    #[test]
+    fn an_lkg_verify_miss_without_a_stock_proof_still_fails_and_keeps_the_lease() {
+        let tuning = FakeTuningSafety::new();
+        tuning.hold_manual_lease("gpu-a");
+        *tuning.lkg.lock().unwrap() = Some(json!({"coreOffsetMhz":150.0,"outcome":"passed"}));
+        // The owner escalated and then could not prove the card at stock: that
+        // is the one case that IS a failed revert.
+        *tuning.verify.lock().unwrap() = Err(
+            "the last-known-good read-back did not match and the card is not at stock".into());
+        let h = harness_with_tuning(tuning.clone());
+        h.runtime.start(&abort_payload("restore-lkg", false)).unwrap();
+        finish_active(&h, "aborted", "gpu-temperature");
+        h.spawner.run_all();
+        let stored = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(stored["revertState"], json!("failed"));
+        assert_eq!(stored["reverted"], json!(false));
+        assert!(stored["revertError"].as_str()
+            .is_some_and(|error| error.contains("not at stock")), "{stored}");
+        assert!(tuning.lease_pending(), "an unproven fallback keeps the lease");
+        assert_eq!(tuning.clears(), 0);
+    }
+    #[test]
+    fn a_failed_revert_is_loud_and_keeps_the_lease() {
+        let tuning = FakeTuningSafety::new();
+        *tuning.apply_error.lock().unwrap() = Some("the driver refused the reset".into());
+        let h = harness_with_tuning(tuning.clone());
+        h.runtime.start(&abort_payload("reset-default", false)).unwrap();
+        finish_active(&h, "aborted", "whea");
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["revertState"], json!("failed"));
+        assert_eq!(report["reverted"], json!(false));
+        assert_eq!(report["revertError"], json!("the driver refused the reset"));
+        assert_eq!(tuning.calls(), vec!["write_lease", "apply_revert"]);
+        assert!(tuning.lease_pending(), "an unverified revert must keep the lease");
+        assert_eq!(tuning.clears(), 0);
+    }
+
+    #[test]
+    fn an_unverified_revert_is_loud_and_keeps_the_lease() {
+        let tuning = FakeTuningSafety::new();
+        *tuning.verify.lock().unwrap() = Ok(false);
+        let h = harness_with_tuning(tuning.clone());
+        h.runtime.start(&abort_payload("reset-default", false)).unwrap();
+        finish_active(&h, "aborted", "whea");
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["revertState"], json!("failed"));
+        assert_eq!(report["reverted"], json!(false));
+        assert!(report["revertError"].as_str().is_some_and(|error| error.contains("does not match")));
+        assert_eq!(tuning.calls(), vec!["write_lease", "apply_revert", "verify_revert"]);
+        assert!(tuning.lease_pending());
+        assert_eq!(tuning.clears(), 0);
+    }
+
+    #[test]
+    fn a_host_without_a_tuning_owner_reports_unavailable_and_never_claims_success() {
+        let h = default_harness();
+        h.runtime.start(&abort_payload("reset-default", false)).unwrap();
+        let report = finish_active(&h, "aborted", "gpu-temperature");
+        assert_eq!(report["revertState"], json!("unavailable"));
+        assert_eq!(report["reverted"], Value::Null);
+        assert_eq!(report["revertError"], json!("no tuning-safety owner in this host"));
+        assert_eq!(report["revertTarget"], json!("stock"));
+        h.spawner.run_all();
+        // No in-flight gate was taken, so a new run is accepted immediately.
+        assert!(h.runtime.start(&abort_payload("none", false)).is_ok());
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+
+    #[test]
+    fn cancel_during_pending_returns_the_stored_report_without_a_second_revert() {
+        let tuning = FakeTuningSafety::new();
+        let h = harness_with_tuning(tuning.clone());
+        let started = h.runtime.start(&abort_payload("reset-default", false)).unwrap();
+        let run_id = started["runId"].as_str().unwrap().to_owned();
+        finish_active(&h, "aborted", "gpu-temperature");
+        let pending = h.runtime.cancel(None);
+        assert_eq!(pending["runId"], json!(run_id));
+        assert_eq!(pending["revertState"], json!("pending"));
+        assert_eq!(pending["revertTarget"], json!("stock"));
+        assert_eq!(tuning.calls(), Vec::<&str>::new(), "cancel never reverts inline");
+        h.spawner.run_all();
+        assert_eq!(tuning.calls(), vec!["write_lease", "apply_revert", "verify_revert", "clear_lease"]);
+        // After completion the window is gone: no second report, no second revert.
+        assert!(h.runtime.cancel(Some(&run_id)).is_null());
+        assert_eq!(tuning.clears(), 1);
+    }
+
+    #[test]
+    fn the_second_report_append_replaces_the_pending_block_for_the_same_run() {
+        let tuning = FakeTuningSafety::new();
+        let h = harness_with_tuning(tuning.clone());
+        let started = h.runtime.start(&abort_payload("reset-default", false)).unwrap();
+        let run_id = started["runId"].as_str().unwrap().to_owned();
+        finish_active(&h, "aborted", "whea");
+        {
+            let reports = h.reports.reports.lock().unwrap();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0]["revertState"], json!("pending"));
+        }
+        h.spawner.run_all();
+        let reports = h.reports.reports.lock().unwrap();
+        assert_eq!(reports.len(), 2, "the finalize task re-appends the same run id");
+        assert_eq!(reports[1]["runId"], json!(run_id));
+        assert_eq!(reports[1]["revertState"], json!("reverted"));
+        assert_eq!(reports[1]["reverted"], json!(true));
+    }
+
+    #[test]
+    fn every_status_and_report_carries_the_revert_fields() {
+        let tuning = FakeTuningSafety::new();
+        let h = harness_with_tuning(tuning.clone());
+        let started = h.runtime.start(&abort_payload("reset-default", false)).unwrap();
+        assert_eq!(started["revertState"], json!("none"));
+        assert_eq!(started["reverted"], Value::Null);
+        assert_eq!(started["revertTarget"], Value::Null);
+        assert_eq!(started["revertError"], Value::Null);
+        let report = finish_active(&h, "aborted", "whea");
+        assert_eq!(report["revertState"], json!("pending"));
+        h.spawner.run_all();
+        let stored = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(stored["revertState"], json!("reverted"));
+        assert_eq!(stored["reverted"], json!(true));
+        // The persisted report keeps the block through a second append too.
+        h.runtime.start(&abort_payload("none", false)).unwrap();
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+
+    // ---- B1 review fixes -----------------------------------------------------
+
+    #[test]
+    fn an_immediate_unavailable_start_ignores_the_previous_workload_evidence() {
+        let tuning = FakeTuningSafety::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), json!({"started":true,"artifactChecks":4}));
+        *workload.status.lock().unwrap() = json!({
+            "active":false,"tdrCount":1,"artifactErrorCount":0,"artifactChecks":4,
+            "workloadError":"D3D11 device hung (TDR) (0x887a0006) during the stability workload"
+        });
+        let h = harness_build(static_resolver(None), |_| good_sample(), json!({}), Some(workload),
+            log, json!({"available":true,"checked":true,"errorCount":0,"error":null}), None,
+            Value::Null, None, None, Some(tuning.clone()));
+        let report = h.runtime.start(&abort_payload("reset-default", false)).unwrap();
+        assert_eq!(report["outcome"], json!("unavailable"));
+        assert_eq!(report["reason"], json!(IMMEDIATE_UNAVAILABLE));
+        assert_eq!(report["revertState"], json!("none"));
+        assert_eq!(report["tdrCount"], json!(0.0), "a previous run's counter is not this run's evidence");
+        assert_eq!(tuning.calls(), Vec::<&str>::new());
+        assert_eq!(h.workload.as_ref().unwrap().starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_device_changed_finish_never_reverts_even_with_late_evidence() {
+        let tuning = FakeTuningSafety::new();
+        let h = harness_with_tuning(tuning.clone());
+        h.runtime.start(&abort_payload("reset-default", false)).unwrap();
+        let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+        {
+            let mut state = run.state.lock().unwrap();
+            state.sample_count = 1;
+            state.tdr_count = 1;
+        }
+        let report = h.runtime.inner.finish(&run, "unavailable", Some(IMMEDIATE_UNAVAILABLE.into()));
+        assert_eq!(report["outcome"], json!("aborted"), "late evidence still fails the run");
+        assert_eq!(report["reason"], json!("tdr"));
+        assert_eq!(report["revertState"], json!("none"),
+            "an unavailable/device-changed window performed no write and must not revert");
+        assert_eq!(tuning.calls(), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_sysman_fault_forces_stock_even_when_the_run_is_cancelled() {
+        let tuning = FakeTuningSafety::new();
+        *tuning.lkg.lock().unwrap() = Some(json!({"gpuFreqOffsetMhz":150}));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), json!({"started":true,"artifactChecks":4}));
+        let sysman_state = Arc::new(Mutex::new(json!({
+            "available":true,"checked":true,"requiresReset":false,"memoryDegraded":false
+        })));
+        let sysman = FakeSysman { state: sysman_state.clone() };
+        let h = harness_build(static_resolver(Some(target("gpu-a"))), |_| good_sample(), json!({}),
+            Some(workload), log, json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, Some(Box::new(sysman)), None, Some(tuning.clone()));
+        h.runtime.start(&abort_payload("restore-lkg", false)).unwrap();
+        let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+        run.state.lock().unwrap().sample_count = 1;
+        // A fault observed at stop time (the stop snapshot is merged last).
+        *sysman_state.lock().unwrap() = json!({"available":true,"checked":true,"requiresReset":true});
+        let report = h.runtime.inner.finish(&run, "cancelled", Some("cancelled by user".into()));
+        assert_eq!(report["outcome"], json!("cancelled"));
+        assert_eq!(report["revertTarget"], json!("stock"),
+            "the Sysman flag forces stock independently of the displayed reason");
+        h.spawner.run_all();
+    }
+
+    #[test]
+    fn every_start_reply_echoes_the_abort_target_and_validation() {
+        let (h, _source) = harness_with_tdr_source(verdict(TdrState::Safe, None, false),
+            Some(FakeTuningSafety::new()));
+        let status = h.runtime.start(&abort_payload("restore-lkg", true)).unwrap();
+        assert_eq!(status["onAbort"], json!("restore-lkg"));
+        assert_eq!(status["validation"], json!(true));
+        h.runtime.shutdown();
+        h.spawner.run_all();
+
+        let tuning = FakeTuningSafety::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), json!({"started":true,"artifactChecks":4}));
+        let h = harness_build(static_resolver(None), |_| good_sample(), json!({}), Some(workload),
+            log, json!({"available":true,"checked":true,"errorCount":0,"error":null}), None,
+            Value::Null, None, None, Some(tuning));
+        let report = h.runtime.start(&abort_payload("reset-default", false)).unwrap();
+        assert_eq!(report["onAbort"], json!("reset-default"));
+        assert_eq!(report["validation"], json!(false));
+    }
+
+    #[test]
+    fn a_final_report_persistence_failure_is_surfaced_without_repeating_the_gpu_write() {
+        let tuning = FakeTuningSafety::new();
+        let h = harness_with_tuning(tuning.clone());
+        let started = h.runtime.start(&abort_payload("reset-default", false)).unwrap();
+        let run_id = started["runId"].as_str().unwrap().to_owned();
+        // Pending append (call 1) succeeds; the final append (call 2) fails.
+        h.reports.fail_after.store(2, Ordering::SeqCst);
+        finish_active(&h, "aborted", "whea");
+        h.spawner.run_all();
+        assert_eq!(tuning.calls(), vec!["write_lease", "apply_revert", "verify_revert", "clear_lease"]);
+        {
+            let reports = h.reports.reports.lock().unwrap();
+            assert_eq!(reports.len(), 1, "the final append failed");
+            assert_eq!(reports[0]["revertState"], json!("pending"));
+        }
+        let status = h.runtime.status(Some(&run_id)).unwrap();
+        assert_eq!(status["revertState"], json!("reverted"), "the GPU outcome stays the truth");
+        assert_eq!(status["reverted"], json!(true));
+        assert!(status["revertError"].as_str()
+            .is_some_and(|error| error.contains("could not be saved")), "{status}");
+    }
+
+    #[test]
+    fn a_start_is_refused_while_the_native_reset_fence_is_still_set() {
+        let tuning = FakeTuningSafety::new();
+        let h = harness_with_tuning(tuning.clone());
+        h.runtime.start(&abort_payload("reset-default", false)).unwrap();
+        finish_active(&h, "aborted", "whea");
+        h.spawner.run_all();
+        // The finalize finished and released its flight gate, but a timed-out
+        // native reset thread may still be writing.
+        tuning.write_fence.store(true, Ordering::SeqCst);
+        assert_eq!(h.runtime.start(&abort_payload("none", false)).unwrap_err(),
+            "a tuning revert is still completing");
+        tuning.write_fence.store(false, Ordering::SeqCst);
+        assert!(h.runtime.start(&abort_payload("none", false)).is_ok());
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+
+    /// Injects one admission between `start`'s early gate check and its slot
+    /// claim. The flight is held here, so a test proves the gate is still owned
+    /// after the refusal and that dropping it reopens the gate.
+    struct RacingTdrSource {
+        inner: Arc<std::sync::OnceLock<std::sync::Weak<RuntimeInner>>>,
+        verdict: TdrVerdict,
+        reads: AtomicUsize,
+        owner: RecoveryOwner,
+        flight: Mutex<Option<RecoveryFlight>>,
+        /// The admission fires once. `cached()` is also read from inside
+        /// `start`'s active critical section (the ordinary path), and taking
+        /// `active` again there would deadlock the fixture rather than test it.
+        fired: std::sync::atomic::AtomicBool,
+    }
+
+    impl RacingTdrSource {
+        fn new(owner: RecoveryOwner) -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(std::sync::OnceLock::new()),
+                verdict: verdict(TdrState::Safe, None, false),
+                reads: AtomicUsize::new(0),
+                owner,
+                flight: Mutex::new(None),
+                fired: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+        fn holds_gate(&self) -> bool { self.flight.lock().unwrap().is_some() }
+        fn release(&self) { *self.flight.lock().unwrap() = None; }
+    }
+
+    /// `RecoveryFlight` deliberately has no `Debug` (it owns a whole runtime),
+    /// so a refused admission is unpacked by hand.
+    fn refused(admission: Result<RecoveryFlight, String>) -> String {
+        match admission {
+            Ok(_) => panic!("the recovery was admitted while the gate was already owned"),
+            Err(error) => error,
+        }
+    }
+
+    impl TdrSource for Arc<RacingTdrSource> {
+        fn verdict(&self) -> TdrVerdict { self.reads.fetch_add(1, Ordering::SeqCst); self.verdict.clone() }
+        fn invalidate(&self) {}
+        fn cached(&self) -> TdrVerdict {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if !self.fired.swap(true, Ordering::SeqCst) {
+                if let Some(inner) = self.inner.get().and_then(|weak| weak.upgrade()) {
+                    // The production admission path, not a direct slot write.
+                    let flight = begin_recovery(&inner, self.owner.clone())
+                        .expect("the admission must be granted while no run is active");
+                    *self.flight.lock().unwrap() = Some(flight);
+                }
+            }
+            self.verdict.clone()
+        }
+    }
+
+    /// Builds a host whose TDR assessment admits `owner` mid-start.
+    fn racing_harness(source: &Arc<RacingTdrSource>) -> (Harness, Arc<FakeTuningSafety>) {
+        let tuning = FakeTuningSafety::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), json!({"started":true,"artifactChecks":4}));
+        let h = harness_build(static_resolver(Some(target("gpu-a"))), |_| good_sample(), json!({}),
+            Some(workload), log, json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, None, Some(Box::new(source.clone())), Some(tuning.clone()));
+        let _ = source.inner.set(Arc::downgrade(&h.runtime.inner));
+        (h, tuning)
+    }
+
+    #[test]
+    fn a_start_that_pauses_in_validation_cannot_claim_the_slot_after_a_revert_begins() {
+        let source = RacingTdrSource::new(RecoveryOwner::RunRevert("another-run".into()));
+        let (h, _tuning) = racing_harness(&source);
+        // The early check passes; cached() enters a revert window; the atomic
+        // active+flight claim must refuse instead of starting a run.
+        let error = h.runtime.start(&abort_payload("reset-default", true)).unwrap_err();
+        assert_eq!(error, "a tuning revert is still completing");
+        assert!(h.runtime.status(None).is_none());
+        assert!(h.reports.reports.lock().unwrap().is_empty());
+        source.release();
+    }
+
+    // ---- P3: ONE admission decision (boot recovery + active slot) -----------
+
+    #[test]
+    fn an_external_boot_recovery_refuses_a_start_until_its_flight_is_released() {
+        let h = harness_with_tuning(FakeTuningSafety::new());
+        let flight = h.runtime.begin_external_recovery(RecoveryOwner::BootRecovery).unwrap();
+        // The gate names its owner: a boot recovery is not a tuning revert.
+        assert_eq!(h.runtime.start(&abort_payload("none", false)).unwrap_err(),
+            "the host is recovering GPU tuning after an unclean exit");
+        // No run, no report, no consumed slot, no write.
+        assert!(h.runtime.status(None).is_none());
+        assert!(h.reports.reports.lock().unwrap().is_empty());
+        assert!(h.workload.as_ref().unwrap().starts.load(Ordering::SeqCst) == 0);
+        // Dropping the flight reopens the gate: the same host starts.
+        drop(flight);
+        assert!(h.runtime.inner.revert_in_flight.lock().unwrap().is_none(),
+            "the guard Drop releases the gate");
+        let status = h.runtime.start(&abort_payload("none", false)).unwrap();
+        assert_eq!(status["state"], json!("running"));
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+
+    #[test]
+    fn a_boot_admission_between_the_early_check_and_the_slot_claim_still_refuses() {
+        let source = RacingTdrSource::new(RecoveryOwner::BootRecovery);
+        let (h, _tuning) = racing_harness(&source);
+        // The early gate check saw a free host; boot recovery admits itself
+        // during the validation assessment; the atomic active+gate claim under
+        // the active lock must refuse instead of starting a run.
+        let error = h.runtime.start(&abort_payload("reset-default", true)).unwrap_err();
+        assert_eq!(error, "the host is recovering GPU tuning after an unclean exit");
+        assert!(h.runtime.status(None).is_none());
+        assert!(h.reports.reports.lock().unwrap().is_empty());
+        assert!(h.workload.as_ref().unwrap().starts.load(Ordering::SeqCst) == 0);
+        // The flight the injected recovery took is still held.
+        assert!(source.holds_gate(), "the injected recovery still owns the gate");
+        assert_eq!(*h.runtime.inner.revert_in_flight.lock().unwrap(),
+            Some(RecoveryOwner::BootRecovery));
+        assert!(h.runtime.start(&abort_payload("reset-default", false)).unwrap_err()
+            .contains("recovering GPU tuning"));
+        source.release();
+        assert!(h.runtime.start(&abort_payload("none", false)).is_ok());
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+
+    #[test]
+    fn an_external_recovery_is_refused_while_a_run_is_active_and_leaves_the_gate_free() {
+        let h = harness_with_tuning(FakeTuningSafety::new());
+        h.runtime.start(&abort_payload("none", false)).unwrap();
+        // The active slot is taken FIRST, so the recovery never claims a gate a
+        // live run is sampling behind.
+        assert_eq!(refused(h.runtime.begin_external_recovery(RecoveryOwner::BootRecovery)),
+            "a Stability Lab run is active; wait for it to finish before recovery");
+        assert!(h.runtime.inner.revert_in_flight.lock().unwrap().is_none(),
+            "a refused recovery leaves the gate free");
+        // A start still sees the ordinary already-active refusal, not a recovery.
+        assert_eq!(h.runtime.start(&abort_payload("none", false)).unwrap_err(), ALREADY_ACTIVE);
+        // The refusal is not sticky: once the run leaves the slot recovery works.
+        h.runtime.shutdown();
+        h.spawner.run_all();
+        let flight = h.runtime.begin_external_recovery(RecoveryOwner::ShutdownRecovery).unwrap();
+        assert_eq!(h.runtime.start(&abort_payload("none", false)).unwrap_err(),
+            "the host is restoring GPU tuning during shutdown");
+        drop(flight);
+    }
+
+    #[test]
+    fn a_finished_run_holds_the_gate_as_its_run_revert_until_the_finalize_task_ends() {
+        let tuning = FakeTuningSafety::new();
+        let h = harness_with_tuning(tuning.clone());
+        let started = h.runtime.start(&abort_payload("reset-default", false)).unwrap();
+        let run_id = started["runId"].as_str().unwrap().to_owned();
+        finish_active(&h, "aborted", "whea");
+        // The gate names the run whose revert is still pending.
+        assert_eq!(*h.runtime.inner.revert_in_flight.lock().unwrap(),
+            Some(RecoveryOwner::RunRevert(run_id.clone())));
+        assert_eq!(h.runtime.start(&abort_payload("none", false)).unwrap_err(),
+            "a tuning revert is still completing");
+        // A recovery cannot cut into the revert either.
+        assert_eq!(refused(h.runtime.begin_external_recovery(RecoveryOwner::InteractiveReset)),
+            "a tuning revert is still completing");
+        h.spawner.run_all();
+        // The finalize task drops the flight, so the gate is free again.
+        assert!(h.runtime.inner.revert_in_flight.lock().unwrap().is_none());
+        assert!(h.runtime.start(&abort_payload("none", false)).is_ok());
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+
+    #[test]
+    fn the_wire_start_reply_echoes_the_normalized_request_on_both_paths() {
+        let h = default_harness();
+        let args = wire::encode_json(&json!([abort_payload("restore-lkg", false)])).unwrap();
+        let running = h.runtime.handle("stability-run-start", &args).unwrap();
+        assert_eq!(running["onAbort"], json!("restore-lkg"));
+        assert_eq!(running["validation"], json!(false));
+        h.runtime.shutdown();
+        h.spawner.run_all();
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), json!({"started":true,"artifactChecks":4}));
+        let h = harness_build(static_resolver(None), |_| good_sample(), json!({}), Some(workload),
+            log, json!({"available":true,"checked":true,"errorCount":0,"error":null}), None,
+            Value::Null, None, None, None);
+        let args = wire::encode_json(&json!([abort_payload("reset-default", false)])).unwrap();
+        let immediate = h.runtime.handle("stability-run-start", &args).unwrap();
+        assert_eq!(immediate["onAbort"], json!("reset-default"));
+        assert_eq!(immediate["validation"], json!(false));
+    }
+
+    #[test]
+    fn a_long_revert_error_does_not_truncate_the_persistence_warning() {
+        let tuning = FakeTuningSafety::new();
+        *tuning.apply_error.lock().unwrap() = Some("x".repeat(400));
+        let h = harness_with_tuning(tuning.clone());
+        let started = h.runtime.start(&abort_payload("reset-default", false)).unwrap();
+        let run_id = started["runId"].as_str().unwrap().to_owned();
+        h.reports.fail_after.store(2, Ordering::SeqCst);
+        finish_active(&h, "aborted", "whea");
+        h.spawner.run_all();
+        let status = h.runtime.status(Some(&run_id)).unwrap();
+        assert_eq!(status["revertState"], json!("failed"));
+        assert_eq!(status["reverted"], json!(false));
+        let error = status["revertError"].as_str().unwrap();
+        assert!(error.starts_with("the revert report could not be saved"), "{error}");
+        assert!(error.encode_utf16().count() <= 240, "{}", error.len());
+    }
+
+    #[test]
+    fn error_limit_truncates_at_a_safe_utf16_boundary() {
+        let text = format!("{}😀tail", "a".repeat(239));
+        let limited = error_limit(&text);
+        assert!(!limited.is_empty(), "a split surrogate must not erase the message");
+        assert!(limited.encode_utf16().count() <= 240);
+        assert!(limited.starts_with(&"a".repeat(239)));
+    }
+
+    #[test]
+    fn a_vanished_target_with_current_run_device_loss_does_not_revert() {
+        let tuning = FakeTuningSafety::new();
+        let resolutions = Arc::new(Mutex::new(VecDeque::from(vec![Some(target("gpu-a")), None])));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), json!({"started":true,"artifactChecks":4}));
+        let h = harness_build(
+            Box::new(move |_| resolutions.lock().unwrap().pop_front().flatten()),
+            |_| good_sample(), json!({}), Some(workload.clone()), log,
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}), None,
+            Value::Null, None, None, Some(tuning.clone()));
+        h.runtime.start(&abort_payload("reset-default", false)).unwrap();
+        // This run observes a device-removal workload error. The next tick's
+        // target resolution fails, so unavailable_outcome escalates the reason
+        // to tdr BEFORE finish runs.
+        *workload.status.lock().unwrap() = json!({
+            "active":true,"workloadSubmits":2,"artifactChecks":4,
+            "tdrCount":0,"artifactErrorCount":0,
+            "workloadError":"D3D11 device hung (TDR) (0x887a0006) during the stability workload"
+        });
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["reason"], json!("tdr"), "the displayed reason was rewritten");
+        assert_eq!(report["revertState"], json!("none"),
+            "the no-revert disposition must survive the tdr rewrite");
+        assert_eq!(tuning.calls(), Vec::<&str>::new());
     }
 }

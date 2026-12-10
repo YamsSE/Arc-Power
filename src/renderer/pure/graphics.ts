@@ -367,3 +367,45 @@ export function shouldRenderSettingsCardsFromPush(
 ): boolean {
   return view === 'settings' && viewConnected;
 }
+
+/**
+ * C1: the ONE floating-apply gate. The Graphics/Display view toggles are part
+ * of the busy gate, NOT of the Apply button: they are disabled for the whole
+ * apply and re-enabled when it settles. Computing the toggle decision BEFORE
+ * the button branch is the fix - an apply whose fresh read-back becomes the
+ * P2 UNAVAILABLE shape makes renderUnavailableCards null the floating Apply
+ * (no driver values remain to compute a draft from), and the apply's finally
+ * still runs updateFloating(). An early return on the missing button skipped
+ * the toggles' re-enable loop and left them disabled for the rest of the visit.
+ */
+export interface GraphicsFloatingGateInput {
+  applying: boolean;
+  generalApplyBusy: boolean;
+  screenSharpeningBusy: boolean;
+  /** computeGraphicsDirty(draft, state, applied) - the driver cards' dirt. */
+  driverDirty: boolean;
+  screenSharpeningDirty: boolean;
+  screenSharpeningCanApply: boolean;
+  /** false after renderUnavailableCards (the page renders the banner instead). */
+  hasApplyButton: boolean;
+}
+
+export interface GraphicsFloatingGate {
+  /** The Graphics/Display view toggles: busy-only, button-independent. */
+  viewTogglesDisabled: boolean;
+  /** null when the page carries no floating Apply (the unavailable banner). */
+  apply: { disabled: boolean; hidden: boolean } | null;
+}
+
+export function graphicsFloatingGate(input: GraphicsFloatingGateInput): GraphicsFloatingGate {
+  const busy = input.applying || input.generalApplyBusy || input.screenSharpeningBusy;
+  const viewTogglesDisabled = busy;
+  if (!input.hasApplyButton) return { viewTogglesDisabled, apply: null };
+  return {
+    viewTogglesDisabled,
+    apply: {
+      disabled: busy || (!input.driverDirty && input.screenSharpeningDirty && !input.screenSharpeningCanApply),
+      hidden: !busy && !input.driverDirty && !input.screenSharpeningDirty,
+    },
+  };
+}

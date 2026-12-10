@@ -48,6 +48,7 @@ import { applyFailureText, CONTROL_LABELS, errorMessage } from '../pure/errors.t
 import { buildDeviceSelect } from '../components/device-select.ts';
 import { renderScreenPostprocessCard } from '../components/sharpening.ts';
 import { activeDeviceLabel } from '../pure/device.ts';
+import { graphicsUnavailable, graphicsUnavailableBanner } from './graphics-unavailable.ts';
 import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
 import { chipState } from '../pure/chip.ts';
 import { isBattlemageGpuName } from '../pure/hardware-icons.ts';
@@ -66,6 +67,7 @@ import {
   isGraphicsControlSupported,
   isGraphicsControlDirtyVsApplied,
   shouldRenderSettingsCardsFromPush,
+  graphicsFloatingGate,
 } from '../pure/graphics.ts';
 import {
   DISPLAY_BPC_OPTIONS,
@@ -317,10 +319,15 @@ api.onGraphicsStateUpdated((payload) => {
   const s = currentCtx.store.get();
   if (s.deviceId === null || payload.deviceId !== s.deviceId) return;
   graphicsState = payload.graphicsState;
-  const pushedDraft = normalizeGraphicsSettings(payload.graphicsState);
-  for (const key of GRAPHICS_REFRESH_KEYS) {
-    if (key in applied) continue;
-    if (key in pushedDraft) (draft as Record<string, unknown>)[key] = (pushedDraft as Record<string, unknown>)[key];
+  // B3 (B-D5): an unavailable state carries no driver values, so the draft
+  // must not be rebuilt from it - nothing may compute dirty/Apply against a
+  // state that has none. renderCards is the single choke point below.
+  if (!graphicsUnavailable(payload.graphicsState)) {
+    const pushedDraft = normalizeGraphicsSettings(payload.graphicsState);
+    for (const key of GRAPHICS_REFRESH_KEYS) {
+      if (key in applied) continue;
+      if (key in pushedDraft) (draft as Record<string, unknown>)[key] = (pushedDraft as Record<string, unknown>)[key];
+    }
   }
   // Only the Graphics (settings) sub-view owns the card list this push
   // refreshes. A push arriving while the Display sub-view is active must not
@@ -619,13 +626,21 @@ function refreshDisplayChip(key: string) {
 }
 
 function updateFloating() {
-  if (!applyBtn) return;
   const busy = applying || generalApplyBusy || screenSharpeningBusy;
-  const driverDirty = computeGraphicsDirty(draft, graphicsState, applied);
-  applyBtn.disabled = busy || (!driverDirty && screenSharpeningDirty && !screenSharpeningCanApply);
+  // C1: the gate resolves the view toggles BEFORE (and independently of) the
+  // Apply button, so an apply whose read-back becomes unavailable cannot leave
+  // them disabled (renderUnavailableCards nulls applyBtn; this still runs).
+  const gate = graphicsFloatingGate({
+    applying, generalApplyBusy, screenSharpeningBusy,
+    driverDirty: computeGraphicsDirty(draft, graphicsState, applied),
+    screenSharpeningDirty, screenSharpeningCanApply,
+    hasApplyButton: applyBtn !== null,
+  });
+  for (const button of graphicsViewButtons) button.disabled = gate.viewTogglesDisabled;
+  if (!applyBtn || !gate.apply) return;
+  applyBtn.disabled = gate.apply.disabled;
   applyBtn.textContent = busy ? APPLY_BTN_BUSY_TEXT : APPLY_BTN_TEXT;
-  applyBtn.hidden = !busy && !computeGraphicsDirty(draft, graphicsState, applied) && !screenSharpeningDirty;
-  for (const button of graphicsViewButtons) button.disabled = busy;
+  applyBtn.hidden = gate.apply.hidden;
 }
 
 function refreshAll() {
@@ -865,10 +880,15 @@ async function renderSettingsView(view: HTMLElement, ctx: PageContext, generatio
   }
   if (!isCurrentRender()) return;
   graphicsState = state;
-  draft = normalizeGraphicsSettings(state);
-  // Legacy driver sharpening remains readable in persisted settings, but it
-  // is not part of the renderer's editable graphics draft or apply payload.
-  delete draft.sharpening;
+  // B3 (B-D5): skip the draft for an unavailable state - it has no values, so
+  // a normalized draft would only manufacture dirty/Apply against nothing.
+  // renderCards renders the single banner instead of the four cards.
+  if (!graphicsUnavailable(state)) {
+    draft = normalizeGraphicsSettings(state);
+    // Legacy driver sharpening remains readable in persisted settings, but it
+    // is not part of the renderer's editable graphics draft or apply payload.
+    delete draft.sharpening;
+  }
   renderCards(view, ctx);
 }
 
@@ -922,7 +942,61 @@ function sharedMemoryRange(state: GraphicsState): { min: number; max: number; st
   return { min: 13, max: 100, step: 1, default: 57 };
 }
 
-function renderCards(view: HTMLElement, ctx: PageContext) {
+/** B3: the one presentation for an adapter the Intel driver cannot own.
+ *  Replaces the four driver cards (four "not supported" notes for one reason
+ *  the user cannot act on) with a single neutral banner naming the adapter and
+ *  the reason. NO Apply/Reset/dropdown is constructed here: the state carries
+ *  no values, so nothing may compute dirty against it. The screen-sharpening
+ *  card is independent of IGCL and stays, so the page is not empty. */
+function renderUnavailableCards(view: HTMLElement, ctx: PageContext): void {
+  const reusableSharpeningCard = globalSharpeningCard?.isConnected ? globalSharpeningCard : null;
+  clear(view);
+  // Nothing from the driver cards survives this render: no floating Apply, no
+  // chip/select nodes whose refresh could touch a detached element.
+  applyBtn = null;
+  chipNodes.clear();
+  chipApplyNodes.clear();
+  valueNodes.clear();
+  sliderNodes.clear();
+  sliderRowNodes.clear();
+  toggleNodes.clear();
+  selectNodes.clear();
+  const store = ctx.store.get();
+  const selectedDevice = store.devices.find((device) => device.id === store.deviceId);
+  const copy = graphicsUnavailableBanner(graphicsState, selectedDevice?.name ?? '');
+  let sharpeningCard!: HTMLElement;
+  sharpeningCard = reusableSharpeningCard ?? renderScreenPostprocessCard((state) => {
+    screenSharpeningDirty = state.dirty;
+    screenSharpeningBusy = state.busy;
+    screenSharpeningCanApply = state.canApply;
+    applyScreenSharpening = state.apply;
+    updateFloating();
+  }, () => releaseGlobalSharpeningCard(sharpeningCard));
+  globalSharpeningCard = sharpeningCard;
+  view.append(
+    el('div', { class: 'card-stack graphics-stack' }, [
+      el('section', { class: 'card graphics-unavailable' }, [
+        el('h2', { class: 'card-title', text: copy?.title ?? "Graphics settings aren't available for this adapter" }),
+        // Unreachable on this path (renderUnavailableCards only runs when the
+        // unavailable member is present), but the fallback must never blame the
+        // user's machine: availability is a property of this adapter/build.
+        el('p', { class: 'card-note', text: copy?.reason ?? "Graphics settings aren't available for this adapter." }),
+        el('p', { class: 'card-note graphics-unavailable-adapter', text: copy?.adapter ?? 'Adapter: Unknown adapter' }),
+      ]),
+      sharpeningCard,
+    ]),
+  );
+  updateFloating();
+}
+
+function renderCards(view: HTMLElement, ctx: PageContext): void {
+  // B3 (B-D5): the single choke point. renderSettingsView AND the apply
+  // read-back both land here, so an unavailable state can never fall through
+  // to the four driver cards (nor to a draft-driven dirty/Apply computation).
+  if (graphicsUnavailable(graphicsState)) {
+    renderUnavailableCards(view, ctx);
+    return;
+  }
   const reusableSharpeningCard = globalSharpeningCard?.isConnected ? globalSharpeningCard : null;
   clear(view);
   const state = graphicsState;
@@ -2423,7 +2497,10 @@ async function apply(ctx: PageContext, only?: string | string[]) {
         toast('error', `${CONTROL_LABELS[key] ?? key} failed`, applyFailureText(per, key));
       }
     }
-    refreshAll();
+    // B3 (B-D5): an unavailable read-back carries no driver values - skipping
+    // refreshAll keeps the dirty/Apply computation away from it entirely; the
+    // single choke point below renders the banner instead.
+    if (!graphicsUnavailable(graphicsState)) refreshAll();
     // Chips alone are not enough: the visible selectors and read-outs are
     // built from `graphicsState`, so re-render them from the apply's fresh
     // read-back instead of waiting for a later store push or tab refresh.

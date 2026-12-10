@@ -357,7 +357,9 @@ export function autoOcDialState(input: AutoOcDialInput): AutoOcDialState {
       if (row.state === 'soaking') {
         return { tone: 'running', head: 'Testing ' + label, sub: 'Window in progress' };
       }
-      return { tone: 'running', head: 'Preparing ' + label, sub: input.message };
+      // Every step's pending window says "Testing", never "Preparing":
+      // the step is under test the moment it owns the dial.
+      return { tone: 'running', head: 'Testing ' + label, sub: input.message };
     }
     return { tone: 'running', head: 'Tuning', sub: input.message || 'Running the staged sweep.' };
   }

@@ -23,7 +23,6 @@ import { showRecordingHotkeyDialog } from '../components/recording-hotkey-dialog
 import { displayVersion as displayVersionLine } from '../components/header.ts';
 import { applyTheme } from '../app.ts';
 import { isValidTheme, reconcileThemeSave, THEMES, type Theme } from '../pure/theme.ts';
-import { applyUiPreferences, readUiPreferences, UI_SCALES, uiScaleLabel, writeUiPreferences } from '../pure/ui-preferences.ts';
 import { HIDEABLE_TABS, HIDDEN_TABS_EVENT, readHiddenTabs, writeHiddenTabs } from '../pure/hidden-tabs.ts';
 import type { StartupGetState } from '../types.ts';
 import { launchPreferenceCheckbox, launchPreferenceState, saveLaunchPreference, startupBlocked, startupRemovalPatch, startupRemovalVisible, startupWarningText } from '../pure/startup-preferences.ts';
@@ -308,67 +307,6 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       }),
     ]);
 
-    // 1.0.1 Themes: the Theme card - one swatch per theme
-    // (button[data-theme-option="dark|midnight|light"]). The color chips
-    // are CSS-class driven (.swatch-*) - CSP style-src 'self' blocks inline
-    // style attributes (plan-review N10). The current theme's swatch is
-    // marked .active.
-    let uiPreferences = readUiPreferences();
-    const densityButtons: HTMLButtonElement[] = [];
-    const scaleButtons: HTMLButtonElement[] = [];
-    const syncInterfaceButtons = (): void => {
-      for (const button of densityButtons) {
-        const selected = button.dataset.density === uiPreferences.density;
-        button.classList.toggle('active', selected);
-        button.setAttribute('aria-pressed', String(selected));
-      }
-      for (const button of scaleButtons) {
-        const selected = Number(button.dataset.scale) === uiPreferences.scale;
-        button.classList.toggle('active', selected);
-        button.setAttribute('aria-pressed', String(selected));
-      }
-    };
-    const updateUiPreferences = (next: Partial<typeof uiPreferences>): void => {
-      uiPreferences = { ...uiPreferences, ...next };
-      writeUiPreferences(uiPreferences);
-      applyUiPreferences(uiPreferences);
-      syncInterfaceButtons();
-    };
-    const interfaceCard = el('section', { class: 'card settings-card settings-interface-card arc-surface-card' }, [
-      el('h2', { class: 'card-title', text: 'Density & UI zoom' }),
-      el('p', { class: 'card-note', text: 'Compact reduces spacing in Settings and profiles, not every page. UI zoom scales the whole interface, including text and controls; larger zoom may require more scrolling. Stored on this PC only.' }),
-      el('div', { class: 'settings-row settings-density-row' }, [
-        el('span', { class: 'settings-label', text: 'Density' }),
-        ...(['comfortable', 'compact'] as const).map((density) => {
-          const button = el('button', {
-            type: 'button',
-            class: 'btn btn-secondary settings-density-option',
-            dataset: { density },
-            text: density === 'compact' ? 'Compact' : 'Comfortable',
-            onclick: () => updateUiPreferences({ density }),
-          }) as HTMLButtonElement;
-          densityButtons.push(button);
-          return button;
-        }),
-      ]),
-      el('div', { class: 'settings-row settings-scale-row' }, [
-        el('span', { class: 'settings-label', text: 'UI zoom' }),
-        ...UI_SCALES.map((scale) => {
-          const button = el('button', {
-            type: 'button',
-            class: 'btn btn-secondary settings-scale-option',
-            dataset: { scale: String(scale) },
-            text: uiScaleLabel(scale),
-            onclick: () => updateUiPreferences({ scale }),
-          }) as HTMLButtonElement;
-          scaleButtons.push(button);
-          return button;
-        }),
-      ]),
-    ]);
-    syncInterfaceButtons();
-
-    // 1.0.1 Themes: the Theme card - one swatch per theme
     const maintenanceCard = el('section', { class: 'card settings-card maintenance-card arc-surface-card' }, [
       el('h2', { class: 'card-title', text: 'Maintenance' }),
       el('div', { class: 'card-note maintenance-descriptions' }, [
@@ -391,6 +329,11 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       ]),
     ]);
 
+    // 1.0.1 Themes: the Theme card - one swatch per theme
+    // (button[data-theme-option="dark|midnight|light"]). The color chips
+    // are CSS-class driven (.swatch-*) - CSP style-src 'self' blocks inline
+    // style attributes (plan-review N10). The current theme's swatch is
+    // marked .active.
     const themeCard = el('section', { class: 'card settings-card theme-card arc-surface-card' }, [
       el('h2', { class: 'card-title', text: 'Theme' }),
       el('p', { class: 'card-note', text: 'Appearance theme - applies immediately.' }),
@@ -523,7 +466,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       el('p', { class: 'recording-panel-note', text: 'Hide tabs you do not use. Dashboard, Tuning and Settings always stay visible.' }),
       ...HIDEABLE_TABS.map(navigationRow),
     ]);
-    const settingCards = [startWithCard, startMinimizedCard, closeToTrayCard, memorySavingCard, maintenanceCard, themeCard, interfaceCard, aboutCard, hotkeysCard, navigationCard];
+    const settingCards = [startWithCard, startMinimizedCard, closeToTrayCard, memorySavingCard, maintenanceCard, themeCard, aboutCard, hotkeysCard, navigationCard];
     const preferencesGroup = el('section', { class: 'settings-group settings-preferences-group' }, [
       el('div', { class: 'settings-group-heading' }, [
         el('div', {}, [
@@ -542,7 +485,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         ]),
         el('span', { class: 'settings-group-index', text: '02' }),
       ]),
-      el('div', { class: 'settings-interface-grid' }, [interfaceCard, themeCard]),
+      themeCard,
     ]);
     const maintenanceGroup = el('section', { class: 'settings-group settings-maintenance-group' }, [
       el('div', { class: 'settings-group-heading' }, [
@@ -580,7 +523,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     const hotkeysRow = el('div', { class: 'settings-hotkeys-row' }, [hotkeysGroup, navigationGroup]);
     const settingGroups = [
       { node: preferencesGroup, cards: [startWithCard, startMinimizedCard, closeToTrayCard, memorySavingCard] },
-      { node: interfaceGroup, cards: [interfaceCard, themeCard] },
+      { node: interfaceGroup, cards: [themeCard] },
       { node: maintenanceGroup, cards: [maintenanceCard, aboutCard] },
       { node: hotkeysGroup, cards: [hotkeysCard] },
       { node: navigationGroup, cards: [navigationCard] },

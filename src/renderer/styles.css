@@ -426,34 +426,32 @@ html { font-size: 14px; }
 }
 
 /* ------------------------------------------------------------------ sidebar */
+/* Sidebar metrics source of truth — 2026-12-10; compact and state overrides follow. */
 
 #sidebar {
   background: var(--bg-elev);
   border-right: 1px solid var(--border);
-  padding: 18px 12px;
+  padding: 13px 10px 11px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 14px;
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-width: thin;
   scrollbar-color: var(--accent-strong) var(--bg-inset);
 }
 
-/* M4-D: the sidebar brand - "Arc Power" with "Power" ILLUMINATED
-   like the title bar (the blue gradient + glow, M3-A accent bar below) and
-   a BOLD weight. The bar is the ::after pseudo-element, so .sidebar-brand
-   stays a block (the two spans sit inline). */
 .sidebar-brand {
-  font-family: var(--font-display);
-  font-size: 17px;
-  font-weight: 800;
-  letter-spacing: 0.025em;
-  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 0 8px;
   color: var(--text);
+  font: 650 15px/1 var(--font-display);
+  letter-spacing: 0;
 }
-
-.sidebar-brand-logo { display: none; width: 26px; height: 26px; object-fit: contain; }
+.sidebar-brand-logo { display: block; width: 20px; height: 20px; object-fit: contain; }
 
 .sidebar-resize-handle {
   position: relative;
@@ -479,22 +477,14 @@ html { font-size: 14px; }
 .sidebar-resize-handle:focus-visible { outline: 1px solid var(--accent); outline-offset: -2px; }
 
 .sidebar-brand-power {
-  background: linear-gradient(100deg, var(--accent) 10%, var(--accent-strong) 55%, var(--brand-highlight) 90%);
   -webkit-background-clip: text;
   background-clip: text;
-  color: transparent;
-  filter: drop-shadow(0 0 12px rgba(var(--accent-rgb), 0.3));
+  color: inherit;
+  background: none;
+  filter: none;
 }
 
-.sidebar-brand::after {
-  content: "";
-  display: block;
-  width: 22px;
-  height: 3px;
-  margin-top: 6px;
-  border-radius: 2px;
-  background: var(--accent);
-}
+.sidebar-brand::after { display: none; }
 
 .sidebar-nav {
   display: flex;
@@ -540,6 +530,26 @@ html { font-size: 14px; }
 
 .sidebar-link:hover { background: var(--bg-inset); color: var(--text); }
 .sidebar-link.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+.sidebar-nav .sidebar-link,
+.sidebar-footer-settings {
+  min-height: 34px;
+  padding: 6px 9px;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+.sidebar-nav .sidebar-link:hover,
+.sidebar-footer-settings:hover { background: var(--bg-inset); color: var(--text); }
+.sidebar-nav .sidebar-link.active,
+.sidebar-footer-settings.active {
+  border-left: 2px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, var(--bg-inset));
+  color: var(--text);
+  font-weight: 600;
+}
+.sidebar-nav .sidebar-icon,
+.sidebar-footer-settings .sidebar-icon { width: 15px; height: 15px; }
 
 .driver-library-page { display: grid; gap: 18px; min-height: 0; }
 .driver-library-catalog-note { margin: 3px 0 0; color: var(--text-muted); font-size: 12px; }
@@ -593,16 +603,21 @@ html { font-size: 14px; }
   display: flex;
   flex-direction: column;
   gap: 8px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border);
 }
 
 .sidebar-footer-links {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 4px;
 }
 
+/* Compact mode is icon-only, not a fixed rail: the sidebar keeps the
+   requested width (64-136px) and the rows stay 42x42 with 8px inline
+   padding. The active row reuses the shared 2px border-left treatment. */
 #app-body[data-sidebar-compact="true"] #sidebar { padding-inline: 8px; gap: 14px; }
 #app-body[data-sidebar-compact="true"] .sidebar-brand { display: grid; place-items: center; padding: 0; min-height: 34px; }
 #app-body[data-sidebar-compact="true"] .sidebar-brand-logo { display: block; }
@@ -1377,34 +1392,6 @@ input[type="number"] {
 }
 .toast-action:hover { border-color: var(--accent); }
 .toast-action:disabled { color: var(--text-muted); cursor: default; border-color: var(--border); }
-
-/* ------------------------------------------------------- density & scale */
-
-/* Display preferences are applied as data attributes (CSP-safe): scale zooms
-   the whole interface. Compact targets Settings and profiles, not every page. */
-html[data-scale="0.9"] { zoom: 0.9; }
-html[data-scale="1.1"] { zoom: 1.1; }
-html[data-scale="1.25"] { zoom: 1.25; }
-
-html[data-density="compact"] .settings-root { gap: 8px; }
-html[data-density="compact"] .profile-browser { gap: 8px; }
-html[data-density="compact"] .profile-list { gap: 5px; }
-html[data-density="compact"] .profile-cards { gap: 6px; }
-html[data-density="compact"] .profile-row { gap: 6px; padding: 7px 10px; }
-html[data-density="compact"] .profile-grid .profile-row { min-height: 148px; gap: 6px; padding: 10px; }
-html[data-density="compact"] .profile-list-mode .profile-row { min-height: 92px; }
-html[data-density="compact"] .profile-list-card .profile-browser-toolbar { padding: 6px 8px; }
-html[data-density="compact"] .settings-preferences-grid,
-html[data-density="compact"] .settings-interface-grid,
-html[data-density="compact"] .settings-maintenance-grid { gap: 6px; }
-html[data-density="compact"] .settings-group { gap: 6px; }
-html[data-density="compact"] .settings-root .settings-group .settings-card { padding: 8px 10px; }
-html[data-density="compact"] .settings-root .settings-group .settings-card .settings-row { padding: 2px 5px; }
-
-.settings-density-row,
-.settings-scale-row { flex-wrap: wrap; gap: 6px; align-items: center; }
-.settings-density-option.active,
-.settings-scale-option.active { border-color: var(--accent); color: var(--accent); }
 
 /* Thermal semantics: one scale everywhere a temperature is shown. */
 .telemetry-metric-value[data-severity="warm"] { color: var(--warn); }
@@ -2649,6 +2636,7 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .telemetry-section-heading .card-note { margin: 3px 0 0; }
 .telemetry-live-badge { flex: 0 0 auto; margin-left: auto; padding: 4px 8px; border: 1px solid color-mix(in srgb, var(--success) 40%, var(--border)); border-radius: 999px; color: var(--success); font: 650 11px var(--mono); white-space: nowrap; }
 .telemetry-live-badge-muted { border-color: var(--border); color: var(--text-dim); }
+.telemetry-live-badge[data-revert-severity="error"] { border-color: var(--error); color: var(--error); }
 .telemetry-tracking-card { min-width: 0; padding: 12px; position: sticky; top: 10px; }
 .telemetry-tracking-heading { display: flex; align-items: flex-start; gap: 8px; }
 .telemetry-tracking-heading .card-title { margin: 0; }
@@ -2788,6 +2776,11 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
   cursor: pointer;
 }
 .maintenance-action:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+/* A2 audit (reviewed, deliberately UNCHANGED): the only writer of this
+   disabled flag is maintenancePending in pages/settings.ts, so these buttons
+   are disabled exactly while a maintenance action is in flight (or while the
+   app is restarting) - the wait cursor is honest here. Unlike the Arc
+   Hibernation Fix switch, this control is never disabled at rest. */
 .maintenance-action:disabled { cursor: wait; opacity: .6; }
 .settings-state { margin-top: 4px; }
 /* M17c/M78: settings checkboxes are compact Arc Power switches rather than
@@ -3679,9 +3672,7 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
   min-width: 160px;
 }
 
-/* Tweaks use the same one-child grid collapse as Display and Monitoring.
-   Keeping the body and footer inside one inner wrapper prevents an implicit
-   second grid row from leaving a sliver visible when a card is closed. */
+/* Tweaks animate a clipped height; their inner content fades with the row. */
 .tweak-card { padding: 0; overflow: hidden; }
 .tweak-title {
   appearance: none;
@@ -3702,15 +3693,20 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 /* No auto margin here: the badge group above owns the free space, so the
    chevron stays flush right and the chip columns keep a fixed right edge. */
 .tweak-chevron { flex: 0 0 auto; width: 12px; color: var(--text-muted); font-size: 12px; }
-.tweak-collapse-body { display: grid; grid-template-rows: 1fr; opacity: 1; transition: grid-template-rows .24s ease, opacity .18s ease; }
-.tweak-collapse-body.is-collapsed { grid-template-rows: 0fr; opacity: .45; }
+.tweak-collapse-body { height: auto; overflow: hidden; transition: height .2s ease-in-out; }
+.tweak-collapse-body.is-collapsed { height: 0; }
 .tweak-collapse-inner {
   min-height: 0;
   overflow: hidden;
   /* Expanded body uses the same 14px / 16px card frame as every other card. */
   padding: 14px 16px;
+  opacity: 1;
+  transition: opacity .2s ease-in-out;
 }
-.tweak-collapse-body.is-collapsed .tweak-collapse-inner { padding-top: 0; padding-bottom: 0; }
+.tweak-collapse-body.is-collapsed .tweak-collapse-inner { opacity: 0; }
+@media (prefers-reduced-motion: reduce) {
+  .tweak-collapse-body, .tweak-collapse-inner { transition: none; }
+}
 .tweak-collapse-inner > .card-body, .tweak-collapse-inner > .card-footer { min-height: 0; overflow: hidden; }
 .profile-name { font-weight: 650; font-size: 14.5px; }
 .profile-gpu-badge { background: var(--bg-inset); color: var(--text-dim); border: 1px solid var(--border-strong); }
@@ -4348,13 +4344,19 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .arc-sleep-toggle:checked { background: #286fd0; border-color: #66aaff; }
 .arc-sleep-toggle:checked::before { transform: translateX(18px); background: white; }
 .arc-sleep-toggle:focus-visible, .arc-sleep-number:focus-visible { outline: 2px solid #8bc2ff; outline-offset: 3px; }
-.arc-sleep-toggle:disabled { opacity: .45; cursor: wait; }
+/* A2/A-D1: a disabled switch is NOT a hardware probe in flight - it is a
+   control that cannot answer yet. `default`, not `not-allowed` (the value is
+   temporarily unknown, the action is not forbidden); the dimming stays. The
+   honest busy cursor belongs to .is-loading only (A-D2). */
+.arc-sleep-toggle:disabled { opacity: .45; cursor: default; }
+.arc-sleep-toggle.is-loading { cursor: progress; }
 .arc-sleep-base-toggle { appearance: none; flex: 0 0 42px; width: 42px; height: 24px; margin: 0; border-radius: 20px; border: 1px solid rgba(255,255,255,.22); background: #303744; position: relative; cursor: pointer; }
 .arc-sleep-base-toggle::before { content: ''; position: absolute; left: 3px; top: 3px; width: 16px; height: 16px; border-radius: 50%; background: #b7c3d5; transition: transform .15s; }
 .arc-sleep-base-toggle:checked { background: #286fd0; border-color: #66aaff; }
 .arc-sleep-base-toggle:checked::before { transform: translateX(18px); background: white; }
 .arc-sleep-base-toggle:focus-visible { outline: 2px solid #8bc2ff; outline-offset: 3px; }
-.arc-sleep-base-toggle:disabled { opacity: .45; cursor: wait; }
+.arc-sleep-base-toggle:disabled { opacity: .45; cursor: default; }
+.arc-sleep-base-toggle.is-loading { cursor: progress; }
 .arc-sleep-cap-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; }
 .arc-sleep-cap-title { min-width: 0; }
 .arc-sleep-cap-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
@@ -4363,7 +4365,8 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .arc-sleep-cap-device { display: inline-flex; align-items: center; max-width: min(340px, 45vw); min-height: 24px; overflow: hidden; padding: 0 9px; border: 1px solid rgba(106,176,255,.2); border-radius: 999px; background: rgba(53,130,216,.1); color: #a9d0ff; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .arc-sleep-cap-enable { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 9px; padding: 7px 10px 7px 8px; border: 1px solid rgba(255,255,255,.1); border-radius: 10px; background: rgba(255,255,255,.025); color: var(--text-secondary); font-size: 13px; cursor: pointer; }
 .arc-sleep-base-cap .arc-sleep-cap-enable:has(.arc-sleep-base-toggle:checked) { border-color: rgba(81,160,255,.4); background: rgba(42,117,210,.12); color: #c5e0ff; }
-.arc-sleep-cap-enable:has(.arc-sleep-base-toggle:disabled) { cursor: wait; }
+.arc-sleep-cap-enable:has(.arc-sleep-base-toggle:disabled) { cursor: default; }
+.arc-sleep-cap-enable:has(.arc-sleep-base-toggle.is-loading) { cursor: progress; }
 .arc-sleep-cap-control { display: grid; gap: 9px; margin: 18px 0 14px; padding: 15px 17px 12px; border: 1px solid rgba(255,255,255,.07); border-radius: 12px; background: linear-gradient(110deg,rgba(255,255,255,.025),rgba(38,118,201,.045)); }
 .arc-sleep-cap-slider-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
 .arc-sleep-cap-slider-label { color: var(--text-muted); font-size: 13px; font-weight: 600; }
@@ -4704,11 +4707,6 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 
 /* Application version sits beside Settings, with the full value in its tooltip. */
 .sidebar-footer-settings { flex: 1 1 auto; min-width: 0; }
-.sidebar-app-version { flex: 0 0 auto; margin-left: auto; color: var(--text-dim); font: 500 10px var(--mono); white-space: nowrap; }
-.sidebar-app-version[hidden] { display: none; }
-.sidebar-footer-settings.active .sidebar-app-version { color: color-mix(in srgb, currentColor 78%, var(--text-muted)); }
-#app-body[data-sidebar-compact="true"] .sidebar-app-version { display: none; }
-
 /* Shared, restrained application shell. The main title bar carries only the
    product name; the sidebar owns the single app mark, version, and updater. */
 .titlebar {
@@ -4722,65 +4720,9 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .titlebar-brand-power { color: var(--text); background: none; filter: none; }
 .sidebar-update-btn { margin: 0; flex: 0 0 24px; }
 .sidebar-version-group { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 3px; margin-left: auto; }
-.sidebar-app-version { margin-left: 0; color: var(--text-dim); font: 500 10px var(--mono); }
+.sidebar-app-version { flex: 0 0 auto; margin-left: 0; color: var(--text-dim); font: 500 10px var(--mono); white-space: nowrap; }
 .sidebar-app-version[hidden] { display: none; }
 .sidebar-footer-settings.active .sidebar-app-version { color: var(--text-muted); }
-.sidebar-footer {
-  margin-top: auto;
-  padding-top: 9px;
-  border-top: 1px solid var(--border);
-}
-.sidebar-footer-links { display: flex; align-items: center; flex-wrap: nowrap; gap: 4px; }
-.sidebar-footer-settings { flex: 1 1 auto; min-width: 0; }
-
-#sidebar {
-  gap: 14px;
-  padding: 13px 10px 11px;
-  background: var(--bg-elev);
-  border-right-color: var(--border);
-}
-.sidebar-brand {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 34px;
-  padding: 0 8px;
-  color: var(--text);
-  font: 650 15px/1 var(--font-display);
-  letter-spacing: 0;
-}
-.sidebar-brand-logo { display: block; width: 20px; height: 20px; }
-.sidebar-brand-power { color: inherit; background: none; filter: none; }
-.sidebar-brand::after { display: none; }
-.sidebar-nav { gap: 2px; }
-.sidebar-nav .sidebar-link,
-.sidebar-footer-settings {
-  min-height: 34px;
-  padding: 6px 9px;
-  border-radius: 4px;
-  color: var(--text-muted);
-  font-size: 13px;
-  font-weight: 500;
-}
-.sidebar-nav .sidebar-link:hover,
-.sidebar-footer-settings:hover { background: var(--bg-inset); color: var(--text); }
-.sidebar-nav .sidebar-link.active,
-.sidebar-footer-settings.active {
-  border-left: 2px solid var(--accent);
-  border-radius: 3px;
-  background: color-mix(in srgb, var(--accent) 9%, var(--bg-inset));
-  color: var(--text);
-  font-weight: 600;
-}
-.sidebar-nav .sidebar-icon,
-.sidebar-footer-settings .sidebar-icon { width: 15px; height: 15px; }
-.sidebar-footer-settings.active .sidebar-app-version { color: var(--text-muted); }
-#app-body[data-sidebar-compact="true"] .sidebar-brand {
-  display: grid;
-  place-items: center;
-  padding: 0;
-}
-#app-body[data-sidebar-compact="true"] .sidebar-brand-logo { display: block; }
 #app-body[data-sidebar-compact="true"] .sidebar-version-group { justify-content: center; margin-left: 0; }
 #app-body[data-sidebar-compact="true"] .sidebar-app-version { display: none; }
 .titlebar-update-btn .icon-update-download,
@@ -5174,6 +5116,12 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .dashboard-supporting-grid > .card { padding: 13px 15px; }
 .dashboard-supporting-grid .hardware-card-heading,
 .dashboard-supporting-grid .device-card-head { margin-bottom: 5px; padding-bottom: 7px; }
+/* The GPU card wraps the SAME .hardware-card-heading the CPU card uses in an
+   extra .device-card-head box, so the shared rhythm above applied twice and
+   pushed the GPU card's first kv row 12px below the CPU card's (the M4-I A4
+   alignment pin - the flattening rule earlier in this file states the same
+   intent). Keep the wrapper flat; the inner heading owns the rhythm. */
+.dashboard-supporting-grid .device-card-head { margin-bottom: 0; padding-bottom: 0; }
 .dashboard-supporting-grid .kv { min-height: 34px; }
 .dashboard-supporting-grid .kv[data-label="Installed Driver Version"] { min-height: 38px; }
 .dashboard-supporting-grid .kv[data-label="Installed Driver Version"] .intel-driver-version-value { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -5689,7 +5637,7 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .dashboard-pulse-lane { min-width: 0; container-type: inline-size; }
 .dashboard-pulse-hud { grid-template-columns: minmax(190px, .72fr) minmax(0, 1.8fr); gap: 14px; min-width: 0; }
 .dashboard-pulse-visual { min-width: 0; padding-right: 12px; }
-.dashboard-retail-art-slot { isolation: isolate; min-width: 0; overflow: hidden; border-radius: 5px; background: radial-gradient(ellipse at 50% 54%, color-mix(in srgb, var(--accent) 12%, transparent), color-mix(in srgb, var(--accent) 4%, transparent) 54%, transparent 78%); }
+.dashboard-retail-art-slot { isolation: isolate; min-width: 0; overflow: hidden; border-radius: 5px; }
 .dashboard-retail-art-asset { display: block; max-width: 100%; }
 .dashboard-pulse-grid { min-width: 0; grid-template-columns: minmax(0, 1fr); }
 .dashboard-pulse-metric { min-width: 0; }
@@ -5717,7 +5665,12 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
   .dashboard-pulse-hud { grid-template-columns: minmax(0, 1fr); }
   .dashboard-pulse-visual { border-right: 0; border-bottom: 1px solid #20344a; padding: 0 0 8px; }
   .dashboard-pulse-grid { grid-column: 1; }
-  .dashboard-retail-art-slot { min-height: 132px; }
+  .dashboard-retail-art-slot {
+    min-height: 132px;
+    /* The centered 138px image can overhang the slot by 3px above and below. */
+    overflow: clip;
+    overflow-clip-margin: 3px;
+  }
 }
 
 /* Settings and Arc Sleep: restrained surfaces keep these compact pages from
@@ -5835,7 +5788,6 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .settings-group-heading p { margin: 3px 0 0; color: var(--text-dim); font-size: 11px; line-height: 1.35; }
 .settings-group-index { flex: 0 0 auto; color: var(--text-dim); font: 600 11px var(--mono); }
 .settings-preferences-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; align-items: stretch; }
-.settings-interface-grid { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(280px, .9fr); gap: 9px; align-items: stretch; }
 .settings-maintenance-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(240px, .75fr); gap: 9px; align-items: start; }
 .settings-hotkeys-group { margin-top: 4px; }
 .settings-hotkeys-card.recording-panel { width: 100%; }
@@ -5870,12 +5822,10 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 @media (max-width: 900px) {
   .settings-preferences-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .settings-root .settings-group .settings-memory-card { grid-column: auto; }
-  .settings-interface-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .settings-maintenance-grid { grid-template-columns: minmax(0, 1.5fr) minmax(190px, .8fr); }
 }
 @media (max-width: 640px) {
   .settings-preferences-grid,
-  .settings-interface-grid,
   .settings-maintenance-grid { grid-template-columns: minmax(0, 1fr); }
   .settings-root .settings-group .settings-memory-card { grid-column: auto; }
 }
@@ -5981,7 +5931,6 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 
 @media (max-width: 640px) {
   .settings-root .settings-preferences-grid,
-  .settings-root .settings-interface-grid,
   .settings-root .settings-maintenance-grid { grid-template-columns: minmax(0, 1fr); }
   .settings-root .settings-group .settings-memory-card { grid-column: 1; }
   .overlay-settings-workspace { grid-template-columns: minmax(0, 1fr); }
@@ -6282,7 +6231,10 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 .fan-resume-inline .arc-sleep-panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0; }
 .fan-resume-inline .card-title { margin: 0; font-size: 14px; }
 .fan-resume-inline .card-note { margin: 3px 0 0; line-height: 1.4; }
-.fan-resume-inline > .card-note { grid-column: 1 / -1; max-width: 940px; font-size: 11px; }
+/* A3: this line swaps between the description, the one-line loading note and
+   a failure note while a status read is in flight. Reserving the description's
+   two-line height keeps the card from jumping as the note changes. */
+.fan-resume-inline > .card-note { grid-column: 1 / -1; max-width: 940px; min-height: 2.8em; font-size: 11px; }
 .fan-resume-inline .arc-sleep-toggle { grid-column: 2; grid-row: 1; }
 
 /* Both curve editors share a restrained plot surface, cyan path and round
@@ -6504,7 +6456,6 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 }
 .dashboard-retail-art-slot {
   width: 100%;
-  background: radial-gradient(ellipse at 50% 54%, color-mix(in srgb, var(--accent) 16%, transparent), color-mix(in srgb, var(--accent) 5%, transparent) 56%, transparent 80%);
 }
 
 /* Dashboard Live Monitoring: the normalized GPU name is a caption underneath
@@ -7389,6 +7340,29 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
 /* -------------------------------------------------------------------------
    Auto Tuning modal + its Tuning Controls header entry point. */
 .auto-oc-open { flex: none; align-self: center; }
+/* The header entry: the button on a supported adapter, otherwise the one-line
+   model note. The wrapper keeps both aligned with the heading's top row. */
+.auto-oc-entry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  align-self: center;
+  min-width: 0;
+  max-width: 100%;
+}
+.auto-oc-entry-note {
+  margin: 0;
+  max-width: min(320px, 46vw);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.35;
+  text-align: right;
+}
+.auto-oc-entry-note[hidden] { display: none; }
+@media (max-width: 640px) {
+  .auto-oc-entry-note { max-width: 100%; font-size: 11px; text-align: left; }
+}
 .auto-oc-mode {
   display: inline-flex; gap: 2px; width: max-content; padding: 2px;
   border: 1px solid var(--border); border-radius: 999px;
@@ -7494,6 +7468,23 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
   display: grid; grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr));
   gap: 0.2rem 0.7rem; list-style: none; margin: 0; padding: 0;
 }
+/* Recovery card: one recessed surface for the single state-changing action. */
+.auto-oc-recovery {
+  display: grid;
+  gap: 0.4rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-inset);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+.auto-oc-recovery[aria-busy="true"] { opacity: 0.72; }
+.auto-oc-recovery-help { margin: 0; font-size: 0.76rem; color: var(--text-muted); }
+.auto-oc-recovery-actions {
+  display: flex; align-items: center; justify-content: flex-end;
+  gap: 0.5rem; flex-wrap: wrap;
+}
+.auto-oc-recovery-confirm { margin: 0 auto 0 0; font-size: 0.76rem; color: var(--warn); }
 .auto-oc-check { display: flex; gap: 0.35rem; font-size: 0.8rem; color: var(--text-muted); }
 .auto-oc-check[data-ok="true"] { color: var(--text); }
 .auto-oc-check[data-ok="optional"] { color: var(--text-dim); }
@@ -8439,22 +8430,12 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
   padding: var(--card-pad-y) var(--card-pad-x);
 }
 
-/* Tweaks keep their 68px disclosure header band (centred title) and the
-   expanded body uses the standard 14px / 16px frame. The collapsed body MUST
-   zero its vertical padding with higher specificity than the base 14/16 rule;
-   the previous 10px/14px override kept a faint slice of the description visible
-   under the 0fr grid row and made every collapsed row taller. */
+/* Tweaks keep their 68px disclosure header and standard expanded inset. */
 #page .tweak-card { padding: 0; }
 #page .tweak-title { padding-inline: var(--card-pad-x); }
-#page .tweak-collapse-body.is-collapsed .tweak-collapse-inner {
-  padding-top: 0;
-  padding-bottom: 0;
-}
-/* The 0fr row alone leaves the hidden copy with a clipped layout rect. Hide the
-   two body children outright while collapsed so the description, paths and
-   actions have a truly empty rect (and stay out of find-in-page/a11y). */
-#page .tweak-collapse-body.is-collapsed .tweak-collapse-inner > .card-body,
-#page .tweak-collapse-body.is-collapsed .tweak-collapse-inner > .card-footer {
+/* Hide the contents only once the closing transition has completed. */
+#page .tweak-collapse-body.is-hidden .tweak-collapse-inner > .card-body,
+#page .tweak-collapse-body.is-hidden .tweak-collapse-inner > .card-footer {
   display: none;
 }
 
@@ -8497,3 +8478,143 @@ html[data-density="compact"] .settings-root .settings-group .settings-card .sett
   .telemetry-metric-graph-layout { width: 100%; max-width: 100%; margin-left: 0; }
 }
 
+/* The host revert appended under a Stability status verdict. Empty when the
+   run never asked for a revert; an error colour for a failed one. */
+.stability-revert-line {
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.stability-revert-line[hidden] { display: none; }
+.stability-revert-line[data-severity="error"] { color: var(--error); font-weight: 600; }
+
+/* The TDR gate's abort-policy line: a note, never a second headline. */
+.auto-oc-tdr-gate .auto-oc-tdr-abort-policy {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+
+/* The Apply row's opt-in stress test. It sits in the empty space left of the
+   pending summary and only exists while a change is pending (the whole bar is
+   hidden when clean and in Lock mode), so it never floats over a quiet page.
+   Default OFF: an apply is apply-only until the user ticks it. */
+.tuning-stress-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  margin-right: 10px;
+  color: var(--text-muted);
+  font: 500 11.5px/1.2 var(--font);
+  white-space: nowrap;
+  cursor: pointer;
+}
+/* The hidden attribute WINS over the author display above: a clean lock
+   editor (or a hidden Apply row) must not leave the opt-in visible. */
+.tuning-stress-toggle[hidden] { display: none; }
+/* A real Arc Power checkbox instead of the browser's white square:
+   appearance:none keeps the dark control surface, the accent fill and the
+   checkmark identical across Windows theme + WebView2 versions. The box is a
+   fixed 15px square so it never shifts the Apply / Reset row. */
+.tuning-stress-toggle input {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: 0 0 auto;
+  display: inline-grid;
+  place-content: center;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--control-bg);
+  cursor: inherit;
+  transition: background .14s ease, border-color .14s ease;
+}
+/* The checkmark: two borders rotated -45deg, hidden until checked. */
+.tuning-stress-toggle input::after {
+  content: '';
+  width: 8px;
+  height: 4px;
+  border-left: 2px solid transparent;
+  border-bottom: 2px solid transparent;
+  transform: rotate(-45deg) translate(.5px, -1px);
+}
+.tuning-stress-toggle:hover input:not(:disabled) { border-color: var(--accent); }
+.tuning-stress-toggle input:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.tuning-stress-toggle input:checked::after {
+  border-left-color: var(--on-accent);
+  border-bottom-color: var(--on-accent);
+}
+.tuning-stress-toggle input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* A-D1: disabled here means "not answerable right now" (an apply or a
+   supervised window owns the surface), so the cursor stays default instead of
+   advertising a forbidden action. */
+.tuning-stress-toggle input:disabled,
+.tuning-stress-toggle input:disabled + .tuning-stress-toggle-label { cursor: default; opacity: .55; }
+.gpu-lock-actions .tuning-stress-toggle { margin-right: 0; }
+@media (max-width: 640px) {
+  .tuning-control-surface .tuning-general-actions .tuning-stress-toggle {
+    min-width: 0;
+    white-space: normal;
+  }
+}
+
+/* B4b: the supervised manual-apply window. One line of state plus the two
+   recovery actions; it replaces nothing else on the page and hides cleanly
+   once the host settles the stress test. Tone colours are data-driven so the
+   success, info and error states share one layout. */
+.tuning-supervise {
+  order: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 16px;
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 38%, var(--border));
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-elev));
+}
+.tuning-supervise[hidden] { display: none; }
+.tuning-supervise[data-tone="success"] {
+  border-color: color-mix(in srgb, var(--success) 42%, var(--border));
+  background: color-mix(in srgb, var(--success) 9%, var(--bg-elev));
+}
+.tuning-supervise[data-tone="error"] {
+  border-color: color-mix(in srgb, var(--error) 48%, var(--border));
+  background: color-mix(in srgb, var(--error) 10%, var(--bg-elev));
+}
+.tuning-supervise-copy { display: grid; min-width: 0; gap: 3px; }
+.tuning-supervise-title { color: var(--text); font-size: 13px; font-weight: 650; }
+.tuning-supervise[data-tone="success"] .tuning-supervise-title { color: var(--success); }
+.tuning-supervise[data-tone="error"] .tuning-supervise-title { color: var(--error); }
+.tuning-supervise-message { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.45; }
+.tuning-supervise-actions { display: flex; align-items: center; gap: 8px; }
+.tuning-supervise-actions .btn { min-height: 27px; padding: 4px 10px; border-radius: 4px; }
+.tuning-supervise-progress {
+  overflow: hidden;
+  width: 100%;
+  max-width: 320px;
+  height: 3px;
+  margin-top: 3px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--text-muted) 24%, transparent);
+}
+.tuning-supervise-progress-fill {
+  display: block;
+  width: 0;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width .25s linear;
+}
+@media (max-width: 640px) {
+  .tuning-supervise { grid-template-columns: minmax(0, 1fr); }
+  .tuning-supervise-actions { justify-content: flex-end; }
+}

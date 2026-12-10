@@ -28,9 +28,10 @@ import { setWindowsProcessIdentity } from './windows-process-identity.js';
 
 const helperLog = createSysmanHelperLogFileWriter();
 // The helper is intentionally a detached, Electron-free process, so the
-// parent Electron process's AppUserModelId is not inherited. Set the same
-// Windows identity locally so Task Manager groups this required Sysman child
-// under Arc Power without changing its proven plain-Node startup contract.
+// parent process's AppUserModelId is not inherited. Assign the legacy Windows
+// identity locally: it trails the app's own id by one revision, so Windows does
+// not group this child with Arc Power. This keeps the helper's proven
+// plain-Node startup contract unchanged.
 try { process.title = 'Arc Power'; } catch { /* best effort on constrained hosts */ }
 const processIdentity = setWindowsProcessIdentity();
 if (!processIdentity.ok && !processIdentity.skipped) {

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'">
+  <title>Arc Power tray menu</title>
+  <script src="./theme-bootstrap.js"></script>
+  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./tray-menu.css">
+</head>
+<body>
+  <!-- The host resizes this transparent window to cover the menu plus (when
+       open) the Active Profile flyout. Both panels reuse the product menu
+       surface tokens; only their offsets come from the pure layout module. -->
+  <div id="tray-menu-root" role="presentation">
+    <div id="tray-menu" class="tray-menu-panel shared-dropdown-menu" role="menu" aria-label="Arc Power"></div>
+    <div id="tray-menu-flyout" class="tray-menu-panel tray-menu-flyout shared-dropdown-menu"
+      role="menu" aria-label="Active Profile" data-open="false" aria-hidden="true"></div>
+  </div>
+  <script src="./out/tray-menu.js"></script>
+</body>
+</html>

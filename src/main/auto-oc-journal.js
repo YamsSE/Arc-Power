@@ -13,7 +13,9 @@
 //     pending (fail closed), because a corrupt record may describe an
 //     unrecovered sweep;
 //   - schemaVersion 2 carries a VF block whose three curves must be readable
-//     and equal-length, so a corrupt VF recovery record also fails closed.
+//     and equal-length, so a corrupt VF recovery record also fails closed;
+//   - a schemaVersion 2 `stage:"manual"` record (the host's tuning lease) is
+//     valid WITHOUT a vf block and may carry only `stockVfCurve`.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -100,8 +102,19 @@ export function readAutoOcJournal(dir) {
     return { state: 'invalid', journal: null, error: 'missing phase' };
   }
   if (journal.schemaVersion === AUTO_OC_JOURNAL_SCHEMA_VERSION_VF) {
-    const error = vfJournalError(journal);
-    if (error) return { state: 'invalid', journal: null, error };
+    if (journal.stage === 'manual') {
+      // A manual tuning lease restores a recorded curve, if any, and never
+      // claims a VF sweep. Mirror the native journal's manual-stage rules.
+      if (journal.vf !== undefined) {
+        return { state: 'invalid', journal: null, error: 'a manual journal cannot carry a vf block' };
+      }
+      if (journal.stockVfCurve !== undefined && !isVfJournalCurve(journal.stockVfCurve)) {
+        return { state: 'invalid', journal: null, error: 'invalid stockVfCurve' };
+      }
+    } else {
+      const error = vfJournalError(journal);
+      if (error) return { state: 'invalid', journal: null, error };
+    }
   }
   return {
     state: journal.phase === 'completed' ? 'completed' : 'pending',

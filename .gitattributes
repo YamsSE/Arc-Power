@@ -1,3 +1,12 @@
+# Default normalization for every path. Keep this block FIRST: gitattributes
+# resolves each attribute by the LAST matching line, so the byte-preserving
+# "-text" rules below must stay after it - otherwise they would be overridden
+# and the patch/notice files would be renormalized.
+* text=auto eol=lf
+*.png binary
+*.exe binary
+*.dll binary
+*.zip binary
 # Preserve upstream patch bytes: provenance records its SHA-256 and the rebuild
 # helper compares it with the pinned source diff. Patch context contains tabs.
 src/main/sharpening-runtime/source-build-local.patch -text whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab

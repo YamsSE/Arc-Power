@@ -1,0 +1,77 @@
+23:20:22.285 driver start mode=install elevated=True
+23:20:22.734 spawned pid=19036 path=C:\Users\<user>\Documents\Arc Power\dist\arcpower-1.4.0-native-20261207-gate\Arc-Power_Installer.exe
+23:20:26.500 PAGE pid=19036 controls: Button:Next > | Button:Cancel | Static:Arc Power  | Static:Arc Power | Static:Welcome to Arc Power | Static:A focused control panel for Intel Arc graphics. Tune, monitor and manage your GPU from one clean workspace.
+
+Select Next to continue with the installation.
+23:20:26.513 CLICK 'Next >'
+23:20:27.385 PAGE pid=19036 controls: Button:< Back | Button:Next > | Button:Cancel | Static:Arc Power  | Static:Arc Power | Static:Choose Install Location | Static:Choose the folder in which to install Arc Power. | Button:Browse... | Static:Space available: 16.9 GB | Static:Space required: 109.1 MB | Static:Arc Power will be installed in the following folder. Select Browse to choose another folder. | Button:Destination Folder
+23:20:27.388 CLICK 'Next >'
+23:20:28.240 PAGE pid=19036 controls: Button:< Back | Button:Install | Button:Cancel | Static:Arc Power  | Static:Arc Power | Static:Overclocking risk notice | Static:Please read before continuing | Button:I understand and accept the overclocking risk | Static:Arc Power changes GPU power limits, temperatures, core/VRAM clocks, voltages and fan curves beyond the Intel-standard envelope. Overclocking or overvolting may:
+  - void your warranty;
+  - reduce the lifetime of your GPU, PSU or other components;
+  - cause instability, crashes, data loss or display corruption;
+  - overheat or damage hardware when used carelessly.
+
+You use Arc Power at your own risk. The developer provides no warranty and accepts no liability for any damage resulting from its use.
+
+This notice is shown once per install; the settings you apply with the tool are always your own responsibility.
+23:20:28.780 TICK OC acknowledgement -> state 1
+23:20:28.782 CLICK 'Install' on OC page
+23:23:50.585 PAGE pid=19036 controls: Button:< Back | Button:Next > | Button:Cancel | Static:Arc Power  | Static:Arc Power | Static:Installing | Static:Please wait while Arc Power is being installed. | Button:Show details | Static:Extract: Arc Power.exe
+23:23:50.914 PAGE pid=19036 controls: Button:< Back | Button:Next > | Button:Cancel | Static:Arc Power  | Static:Arc Power | Static:Installation Complete | Static:Setup was completed successfully. | Button:Show details | Static:Completed
+23:23:50.916 CLICK 'Next >'
+23:23:51.773 PAGE pid=19036 controls: Button:< Back | Button:Finish | Button:Cancel | Static:Arc Power  | Static:Arc Power | Static:Completing Arc Power Setup | Static:Arc Power was installed successfully | Static:Arc Power is installed. Choose the finishing actions below. | Static:An older Arc Power uninstall registration was removed. Its files outside this installation folder were left in place and can be deleted manually. | Button:Create a desktop shortcut | Button:Launch now
+23:23:52.302 UNTICK 'Launch now' -> state 0
+23:23:52.305 CLICK 'Finish' on finish page
+23:23:53.164 'Launch now' already unchecked (state 0)
+23:23:53.487 'Launch now' already unchecked (state 0)
+23:23:53.798 'Launch now' already unchecked (state 0)
+23:23:54.110 'Launch now' already unchecked (state 0)
+23:23:54.421 'Launch now' already unchecked (state 0)
+23:23:54.732 'Launch now' already unchecked (state 0)
+23:23:55.043 'Launch now' already unchecked (state 0)
+23:23:55.361 'Launch now' already unchecked (state 0)
+23:23:55.676 'Launch now' already unchecked (state 0)
+23:23:56.002 'Launch now' already unchecked (state 0)
+23:23:56.316 'Launch now' already unchecked (state 0)
+23:23:56.648 'Launch now' already unchecked (state 0)
+23:23:56.972 'Launch now' already unchecked (state 0)
+23:23:57.285 'Launch now' already unchecked (state 0)
+23:23:57.609 'Launch now' already unchecked (state 0)
+23:23:57.920 'Launch now' already unchecked (state 0)
+23:23:58.237 'Launch now' already unchecked (state 0)
+23:23:58.543 'Launch now' already unchecked (state 0)
+23:23:58.856 'Launch now' already unchecked (state 0)
+23:23:59.170 'Launch now' already unchecked (state 0)
+23:23:59.480 'Launch now' already unchecked (state 0)
+23:23:59.795 'Launch now' already unchecked (state 0)
+23:24:00.104 'Launch now' already unchecked (state 0)
+23:24:00.430 'Launch now' already unchecked (state 0)
+23:24:00.758 'Launch now' already unchecked (state 0)
+23:24:01.086 'Launch now' already unchecked (state 0)
+23:24:01.413 'Launch now' already unchecked (state 0)
+23:24:01.736 'Launch now' already unchecked (state 0)
+23:24:02.050 'Launch now' already unchecked (state 0)
+23:24:02.375 'Launch now' already unchecked (state 0)
+23:24:02.688 'Launch now' already unchecked (state 0)
+23:24:03.003 'Launch now' already unchecked (state 0)
+23:24:03.326 'Launch now' already unchecked (state 0)
+23:24:03.641 'Launch now' already unchecked (state 0)
+23:24:03.954 'Launch now' already unchecked (state 0)
+23:24:04.266 'Launch now' already unchecked (state 0)
+23:24:04.577 'Launch now' already unchecked (state 0)
+23:24:04.888 'Launch now' already unchecked (state 0)
+23:24:05.203 'Launch now' already unchecked (state 0)
+23:24:05.516 'Launch now' already unchecked (state 0)
+23:24:05.828 'Launch now' already unchecked (state 0)
+23:24:06.140 'Launch now' already unchecked (state 0)
+23:24:06.451 'Launch now' already unchecked (state 0)
+23:24:06.774 'Launch now' already unchecked (state 0)
+23:24:07.100 'Launch now' already unchecked (state 0)
+23:24:07.425 'Launch now' already unchecked (state 0)
+23:24:07.738 'Launch now' already unchecked (state 0)
+23:24:08.051 'Launch now' already unchecked (state 0)
+23:24:08.377 'Launch now' already unchecked (state 0)
+23:24:08.689 'Launch now' already unchecked (state 0)
+23:24:09.000 'Launch now' already unchecked (state 0)
+23:24:09.311 'Launch now' already unchecked (state 0)

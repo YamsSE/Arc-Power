@@ -1,3 +1,9 @@
+param(
+    # Diagnostic presenter probe build. Writes ArcPower.ScreenSharpen.probe.exe
+    # and never replaces the committed ArcPower.ScreenSharpen.exe or its pins.
+    [switch]$ProbeOutput
+)
+
 $ErrorActionPreference = 'Stop'
 
 $sourceDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -7,7 +13,8 @@ $captureHeader = Join-Path $sourceDir 'ArcPower.WindowCapture.h'
 $cursorHeader = Join-Path $sourceDir 'ArcPower.CursorTransform.h'
 $fsrShader = Join-Path $sourceDir 'fsr1\ArcPower.Fsr1.hlsl'
 $fsrHeaders = @((Join-Path $sourceDir 'fsr1\ffx_a.h'), (Join-Path $sourceDir 'fsr1\ffx_fsr1.h'))
-$output = Join-Path $sourceDir 'ArcPower.ScreenSharpen.exe'
+$artifactName = if ($ProbeOutput) { 'ArcPower.ScreenSharpen.probe.exe' } else { 'ArcPower.ScreenSharpen.exe' }
+$output = Join-Path $sourceDir $artifactName
 $object = Join-Path $sourceDir 'ArcPower.ScreenSharpen.obj'
 $guid = [guid]::NewGuid().ToString('N')
 $candidate = Join-Path $sourceDir "ArcPower.ScreenSharpen.$guid.exe"
@@ -51,6 +58,13 @@ try {
     Write-Output "Cursor header SHA256: $((Get-FileHash -LiteralPath $cursorHeader -Algorithm SHA256).Hash)"
     Write-Output "FSR shader SHA256: $((Get-FileHash -LiteralPath $fsrShader -Algorithm SHA256).Hash)"
     Write-Output "EXE SHA256: $((Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash)"
+    if ($ProbeOutput) {
+        $committed = Join-Path $sourceDir 'ArcPower.ScreenSharpen.exe'
+        if (Test-Path -LiteralPath $committed) {
+            Write-Output "Committed EXE SHA256 (untouched): $((Get-FileHash -LiteralPath $committed -Algorithm SHA256).Hash)"
+        }
+        Write-Output 'Pins not updated: this artifact is diagnostic only.'
+    }
 } finally {
     foreach ($temporary in @($candidate, $candidateObj, $candidateLog, $candidateErr)) { if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force } }
     if (Test-Path -LiteralPath $object) { Remove-Item -LiteralPath $object -Force }

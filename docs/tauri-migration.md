@@ -169,12 +169,50 @@ through a fresh portable extraction. It cannot be enabled without `--mock`.
 `scripts/build-tauri-frontend.mjs` compiles the actual `src/preload.cjs` with an
 esbuild alias from `electron` to
 `src/renderer/platform/tauri-electron-adapter.ts`. It does not reimplement public
-methods or substitute mock return values. The source preload's 166 invokes, 22
+methods or substitute mock return values. The source preload's 167 invokes, 23
 subscriptions, defaults, argument ordering and unsubscribe behavior remain
-unchanged. A generated native allowlist is derived from that same source and
-checked against expected counts during the build. The enforced gate in
-`scripts/build-tauri-frontend.mjs` is the authority for these counts (166
-invokes, 22 preload event subscriptions); the numbers here only mirror it.
+unchanged. (The custom tray menu adds one private native command channel and
+one host push; both are role-authorized to the `tray-menu` window only.) A
+generated native allowlist is derived from that same source and checked against
+expected counts during the build. The enforced gate in
+`scripts/build-tauri-frontend.mjs` is the authority for these counts (167
+invokes, 23 preload event subscriptions); the numbers here only mirror it.
+
+That build also refuses to stage windows a capability does not cover.
+`scripts/capability-coverage.mjs` unions the `windows` globs across
+`src-tauri/capabilities/*.json` and compares them with the labels the host
+really creates. It scans every `src-tauri/src/**/*.rs` for the two creation
+seams (`WebviewWindowBuilder::new` and the role-validating
+`create_auxiliary_window`) and takes the label from each call: a string literal,
+a `*_LABEL` constant, or a `format!` template whose generation placeholder is
+fed by an `Atomic*::new(<number>)` seed. A generated family therefore yields its
+real first label and the next generation (an exact glob on one id is not
+coverage for a counter), never a synthetic sample. Anything the parser cannot
+resolve - an unreadable label constant, a renamed or aliased creator,
+`WebviewWindowBuilder::from_config`, a macro-built window, an unresolvable
+generation base, a role missing from `roles::AUXILIARY` - fails the build
+instead of shrinking the required set. An unmatched label fails
+`scripts/build-tauri-frontend.mjs` before any staging, and the dist CLI
+(`scripts/build-tauri-dist.mjs`, through `runNativeDistributionCli`) runs the
+same guard before it packages anything. `src-tauri/capabilities` is also a
+native-host freshness input, so a capability-only edit cannot ship beside an
+older host. Mtimes are necessary but not sufficient: staging also pairs the host
+with the helper it launches. `readHelperPin` reads the helper SHA-256 from both
+pin sites (`src-tauri/src/backend/postprocess_sharpening.rs`,
+`src/main/sharpening-screen.js`) and requires them to agree;
+`assertHostEmbedsHelperPin` requires the staged host to embed that literal, and
+`assertPackagedHelperPin` requires the helper copy in the payload to hash to it.
+Neither check existed when a stale host pinning the previous helper shipped
+beside the current one: that host had been copied out of an existing
+`win-unpacked` payload, and copying gave it a fresh mtime. This is the defect that shipped an inert custom tray menu: the
+window opened, `plugin:event|listen` was denied, and the renderer fell back
+silently while every test passed.
+
+Residual, not addressed here: the guard checks the union of the declared globs,
+not a per-window permission table, so a glob that covers one window of a role
+also counts for every other window of that role, and labels built from runtime
+strings (the compatibility `create-auxiliary` bridge) are covered only through
+the role family their declaring creation sites establish.
 
 The adapter registers the native event listener before loading the preload and
 existing `app.ts`. It announces renderer readiness only after the application's
@@ -1260,13 +1298,49 @@ fake workload/WHEA/telemetry; a live D3D11 stress run and live WHEA Event Log
 query remain desktop gates. Mock sessions delegate all three channels to
 Electron.
 
+Revert-on-abort is native (B1). `stability-run-start` now echoes
+`onAbort` (`none`/`restore-lkg`/`reset-default`) and `validation`; the
+validation gate refuses an unsafe/reboot-pending/unknown/absent TDR policy
+before any run exists. A failing opted-in run reports
+`revertState`/`reverted`/`revertTarget`/`revertError` on the live status and
+the saved report, performs the revert off the run thread, and journals a
+schema-2 `stage:"manual"` lease before the write (stock resets only, bounded to
+20 s). The run's terminal status publishes the CLASSIFIED outcome
+(`passed|warning|no-workload|unavailable|aborted|cancelled`) in `outcome`
+while `state` keeps the raw lifecycle value, so the push event, the retained
+terminal status and the saved report agree and the renderer's strict
+`outcome === 'passed'` gate sees the real verdict. A supervised
+(`validation`) non-pass with `onAbort` set reverts whenever a pending
+same-device manual-apply lease proves the Tuning-page write is still held -
+including a window that never sampled - while a pass never reverts, an
+`onAbort:'none'` run never touches the owner, and a revert that cannot complete
+stays `failed` with the lease kept. The lease is claimed atomically, manual writes are host-only, and
+completion/removal require the finalizer's own run+device identity plus an
+unchanged `applying` phase. Boot recovery verifies the full supported default
+set from RAW identity-bound reads (through the no-probe capability path) before
+clearing a zero/None stock lease; an unreadable supported default or stock VF
+curve fails closed. The reset revalidates the canonical device row before it
+writes, and the dedicated reset thread (or the tracked fallback/boot reset)
+holds a write fence until the actual write stops. A failed or unverified revert stays `failed` with the lease kept, a new
+start is refused while it completes or writes, and a cancel during the pending
+window returns the stored report. Boot recovery and a clean shutdown consume a
+manual lease; a WebView fault, the interactive reset and a run revert leave it
+for them. A host without a tuning-safety owner reports `unavailable` and never
+claims success; mock sessions never write. See `docs/tuning-safety-model.md`.
+
 The native host now owns the tray icon/menu (including the recording/replay/
 saving/error badge and tooltip), suspend/resume notifications, the overlay,
 advanced-overlay and postprocess-scale global shortcuts, and the recording
 toggle/save/screenshot hotkeys. The tray lists every unique eligible saved OC
 profile by its name and marks persisted active profiles with a native menu
 check; it also offers recording, Instant Replay and overlay toggles in
-separated groups. Duplicate IDs consistently resolve to the last saved row
+separated groups. The right-click surface is the custom `tray-menu` WebView
+(Active Profile chevron flyout, roving-tabindex keyboard model, ARIA menu
+roles, forced-colors/prefers-contrast support, checkbox semantics for the
+multi-active profile list and a hit region shaped to the two panels); the same
+native `HMENU` remains the cold-start fallback as the hidden renderer warms up,
+and both dispatch identical menu ids and `tray-action` payloads. Mock sessions
+create no tray, so neither the native nor the custom menu exists there. Duplicate IDs consistently resolve to the last saved row
 across menu, native apply and compatibility apply; an invalid earlier duplicate
 cannot hide a later eligible row. Saved IDs use a 256 UTF-16-unit limit and
 reject ECMAScript whitespace; names use JavaScript `trim()` semantics without

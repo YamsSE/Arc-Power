@@ -78,6 +78,9 @@ import {
   DROPDOWN_OPTIONS,
   GRAPHICS_RESET_DEFAULTS,
 } from './pages/graphics.ts';
+// B3: the single "graphics settings aren't available" presentation - the SAME
+// pure module the main Graphics page uses. Import, never re-derive the copy.
+import { graphicsUnavailableBanner, type GraphicsUnavailableBanner } from './pages/graphics-unavailable.ts';
 import {
   isGraphicsControlSupported,
   frameLimitRange,
@@ -1885,11 +1888,47 @@ async function renderGraphics(): Promise<void> {
     || activeTab !== 'graphics' || !view.isConnected || !contentEl.contains(view)) return;
   graphicsState = state;
   graphicsStateGeneration = generation;
-  graphicsDraft = normalizeGraphicsSettings(state);
   graphicsApplied = {};
   graphicsApplying = false;
   graphicsApplyBtn = null;
+  // B3 parity with the main Graphics page: an unavailable state carries NO
+  // driver values, so the panel renders the one shared banner and constructs
+  // no draft/chip/Apply - nothing may compute dirty against a state that has
+  // none. The member is ABSENT when the driver genuinely reports zero 3D
+  // features; that path keeps the four cards below unchanged.
+  const graphicsBanner = graphicsUnavailableBanner(state, activeAdapterName());
+  if (graphicsBanner) {
+    renderGraphicsUnavailable(view, graphicsBanner);
+    return;
+  }
+  graphicsDraft = normalizeGraphicsSettings(state);
   renderGraphicsCards(view);
+}
+
+/** The adapter the Graphics tab is presenting - the banner must name it. */
+function activeAdapterName(): string {
+  const live = store.get();
+  const selected = live.devices.find((device) => device.id === live.deviceId);
+  return selected?.name ?? live.caps?.deviceName ?? '';
+}
+
+/**
+ * B3: the panel's ONE banner for an adapter the Intel driver cannot own,
+ * replacing the four "Not supported on this GPU." cards. Every string comes
+ * from the shared copy object (pages/graphics-unavailable.ts); no Apply,
+ * Reset or dropdown is constructed because the state carries no values.
+ */
+function renderGraphicsUnavailable(view: HTMLElement, banner: GraphicsUnavailableBanner): void {
+  clear(view);
+  view.append(
+    el('div', { class: 'card-stack graphics-stack' }, [
+      el('section', { class: 'card graphics-unavailable' }, [
+        el('h2', { class: 'card-title', text: banner.title }),
+        el('p', { class: 'card-note', text: banner.reason }),
+        el('p', { class: 'card-note graphics-unavailable-adapter', text: banner.adapter }),
+      ]),
+    ]),
+  );
 }
 
 function graphicsSupportedOf(state: GraphicsState, key: string): boolean {
@@ -2189,6 +2228,23 @@ function renderGraphicsCards(view: HTMLElement): void {
   // controls retain their draft; clean controls (including previously
   // applied controls) adopt the readback.
   function syncGraphicsControls(nextState: GraphicsState): void {
+    // B3 parity: a pushed read-back that BECOMES unavailable (an apply landing
+    // on the P2 degrade shape, or an external write) replaces the cards with
+    // the same banner. It carries no driver values, so no pushed draft and no
+    // dirty computation may run against it.
+    const pushedBanner = graphicsUnavailableBanner(nextState, activeAdapterName());
+    if (pushedBanner) {
+      graphicsState = nextState;
+      // The banner owns no controls to synchronize - a later push must not
+      // touch the node queries below against a detached card list.
+      graphicsStateSync = null;
+      graphicsDraft = {};
+      graphicsApplied = {};
+      graphicsApplying = false;
+      graphicsApplyBtn = null;
+      renderGraphicsUnavailable(view, pushedBanner);
+      return;
+    }
     const previousState = state;
     const preserveDraft = new Map<string, boolean>();
     for (const key of GRAPHICS_CONTROLS) {

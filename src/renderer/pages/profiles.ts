@@ -29,6 +29,7 @@ import { ensureWaiver } from '../components/waiver-dialog.ts';
 import { applyFailureText, CONTROL_LABELS, shouldRetryWaiverApply } from '../pure/errors.ts';
 import { isNoopApply, validateSettingsPayload, profileApplyOutcome, tuningStateIsStock, vfDivergenceMessage } from '../pure/settings.ts';
 import { showAutoOcModal } from '../components/auto-oc-modal.ts';
+import { autoTuningModelOf } from '../pure/auto-oc-gate.ts';
 import { hasScalarCoreOffsets, isExactStockVfCurve, repairLegacyScalarProfile } from '../pure/profile-core-surface.ts';
 import { chipLabelGpu } from '../pure/chip-label.ts';
 import { isAlchemistGpuName, isBattlemageGpuName } from '../pure/hardware-icons.ts';
@@ -153,7 +154,13 @@ export function profileGpuIdentity(state: Pick<AppState, 'devices' | 'deviceId' 
 
 /** Resolve a saved profile to its physical adapter without using the focused
  * adapter as an ordinal fallback. Legacy profiles intentionally target the
- * focused adapter without persisting a binding during renderer load. */
+ * focused adapter without persisting a binding during renderer load.
+ * A keyed binding matches the canonical device key OR one of that adapter's
+ * retained physical aliases: profiles saved under an older PNP identity must
+ * keep loading. The resolution has to be unique, because the load applies the
+ * settings before activation; activation then runs against the resolved
+ * canonical key, which is what the host verifies
+ * (src-tauri/src/backend/device_selection.rs exact_canonical_target). */
 export function profileTargetDevice(
   state: Pick<AppState, 'devices' | 'deviceId'>,
   profile: Pick<Profile, 'deviceKey'>,
@@ -168,6 +175,35 @@ export function profileTargetDevice(
   }
   if (!Number.isInteger(state.deviceId)) return null;
   return devices.find((device) => device.id === state.deviceId) ?? null;
+}
+
+/** Whether the saved key is found only among the inventory's retained aliases
+ * (no adapter carries it as its canonical key). Such a binding is still usable:
+ * profileTargetDevice resolves it to the one adapter that owns it. This
+ * predicate is only consulted when resolution failed, which means more than one
+ * adapter claims the identity and the load must stop before applying. */
+export function profileBindsViaAlias(
+  state: Pick<AppState, 'devices'>,
+  profile: Pick<Profile, 'deviceKey'>,
+): boolean {
+  const profileKey = profile.deviceKey;
+  if (typeof profileKey !== 'string' || !profileKey.trim()) return false;
+  const devices = Array.isArray(state.devices) ? state.devices : [];
+  if (devices.some((device) => device.deviceKey === profileKey)) return false;
+  return devices.some((device) => device.deviceKeys?.includes(profileKey) === true);
+}
+
+/** Why a load cannot reach an activatable adapter, in user terms. An
+ * unresolvable alias means the inventory could not prove one owner; nothing was
+ * applied, so the profile can be re-saved from this GPU's current settings. */
+export function profileLoadTargetDetail(
+  state: Pick<AppState, 'devices'>,
+  profile: Pick<Profile, 'deviceKey' | 'deviceName'>,
+): string {
+  if (profileBindsViaAlias(state, profile)) {
+    return `This profile is bound to ${profileOwnerLabel(profile)} through an old GPU alias that could not be pinned to exactly one adapter, so nothing was applied. Re-save it from this GPU's current settings.`;
+  }
+  return `This profile belongs to ${profileOwnerLabel(profile)}, which is not currently available.`;
 }
 
 /** M156: every tuning profile card identifies its owning physical adapter. */
@@ -204,15 +240,78 @@ export function profileLoadIsCurrent(profile: Profile, profiles: Profile[]): boo
   return matches.length === 1 && JSON.stringify(matches[0]) === JSON.stringify(profile);
 }
 
+/** The copy reserved for an activation reply that carries no reason at all. */
+const ACTIVATION_NOT_UPDATED = 'The active profile and start-at-boot selection were not changed; they may not match the applied GPU settings.';
+
+/** Strip only the Electron invoke wrapper, which adds no information. Every
+ * other word is kept: the reason is what makes the failure actionable. */
+function activationTransportReason(error: unknown): string {
+  const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  return raw
+    .replace(/^Error invoking remote method '[^']*':\s*/u, '')
+    .replace(/^Error:\s*/u, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+/** The activation branch's user-visible detail. A host answer or a caught
+ * transport reason always wins; the fixed copy covers replies with no reason. */
+export function activationFailureDetail(
+  activation: { status?: string; message?: string } | null | undefined,
+): string {
+  const message = typeof activation?.message === 'string' ? activation.message.trim() : '';
+  if (message) return message;
+  if (activation?.status === 'conflict') {
+    return 'The saved profile changed, was deleted, or has duplicate IDs. Refresh before loading again.';
+  }
+  return ACTIVATION_NOT_UPDATED;
+}
+
+/** Activate the profile snapshot that was just applied. A non-committed reply
+ * always carries its own reason: "not attempted" when this build can prove
+ * nothing was sent, the caught transport reason when the call rejects, and the
+ * host's text when it answers. Only a reasonless reply falls back to the
+ * generic mismatch copy. */
 export async function activateLoadedProfile(
   profile: Profile, device: DeviceInfo,
   invoke: typeof api.profilesActivateSnapshot,
 ): Promise<Awaited<ReturnType<typeof api.profilesActivateSnapshot>>> {
-  if (!profile.deviceKey || profile.deviceKey !== device.deviceKey || !Number.isInteger(device.id)) {
-    return { status: 'unsupported', committed: false };
+  // A legacy profile has no binding: its load targets the focused adapter and
+  // deliberately leaves the active profile and boot selection alone.
+  if (!profile.deviceKey) {
+    return {
+      status: 'unsupported', committed: false,
+      message: 'Activation was not attempted: this profile has no GPU binding, so its settings were applied to the focused GPU only and the active profile and start-at-boot selection were left unchanged.',
+    };
   }
-  try { return await invoke(profile, device.id, profile.deviceKey); }
-  catch { return { status: 'unsupported', committed: false }; }
+  // The resolved adapter is the canonical one: it either carries the stored
+  // key exactly or lists it as a retained physical alias. Activation always
+  // requests the canonical key; the snapshot keeps the stored value so the host
+  // can canonicalise it under its own lock.
+  const canonicalKey = device.deviceKey;
+  if (!canonicalKey) {
+    return {
+      status: 'unsupported', committed: false,
+      message: 'Activation was not attempted: the applied adapter has no stable identity, so the active profile and start-at-boot selection were left unchanged.',
+    };
+  }
+  const boundToDevice = profile.deviceKey === canonicalKey
+    || device.deviceKeys?.includes(profile.deviceKey) === true;
+  if (!Number.isInteger(device.id) || !boundToDevice) {
+    return {
+      status: 'unsupported', committed: false,
+      message: 'Activation was not attempted: the applied adapter is not the GPU this profile is bound to.',
+    };
+  }
+  try { return await invoke(profile, device.id, canonicalKey); }
+  catch (error) {
+    // A missing channel, a window-role refusal and a broker failure are real,
+    // distinct reasons; none of them means the applied settings are suspect.
+    const reason = activationTransportReason(error);
+    return reason
+      ? { status: 'error', committed: false, message: `The GPU settings were applied, but activation failed: ${reason}` }
+      : { status: 'error', committed: false };
+  }
 }
 
 export function deletedProfileWasActive(id: string, settings: ProfilesEnvelope['settings']): boolean {
@@ -2238,7 +2337,9 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     const targetDevice = profileTargetDevice(live, p);
     if (!targetDevice || !Number.isInteger(targetDevice.id)) {
       done();
-      toast('warn', 'Profile GPU unavailable', `This profile belongs to ${profileOwnerLabel(p)}, which is not currently available.`);
+      // Nothing is applied here: the binding could not be resolved to exactly
+      // one physical adapter, so activation could not be proven either.
+      toast('warn', 'Profile GPU unavailable', profileLoadTargetDetail(live, p));
       return;
     }
     const targetDeviceId = targetDevice.id;
@@ -2302,7 +2403,8 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         // the name so the apply/activation allowance matches the stored curve.
         if (Array.isArray(settingsToApply.vfCurve)
           && (p.name === 'Auto Tuning' || p.name.startsWith('Auto OC VFCurve')
-            || p.name.startsWith('Auto UV VFCurve') || p.name.startsWith('Auto Tuning (VF '))) {
+            || p.name === 'Auto UV' || p.name.startsWith('Auto UV VFCurve')
+            || p.name.startsWith('Auto Tuning (VF '))) {
           settingsToApply.vfCurveAutoTuned = true;
         }
         appliedResponse = await api.applySettings(targetDeviceId, settingsToApply, { profileApply: true, ...gpuApplyTargetOptions(targetDevice) });
@@ -2383,9 +2485,18 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         verdict: vfVerdict, deltas: vfDeltas, effectiveFreqs: vfEffective,
       });
       const rerun = (): void => { showAutoOcModal(ctx); };
+      // Auto Tuning is offered on Intel Arc B570/B580 only. On any other
+      // family the divergence warning keeps its message but never offers a
+      // re-run that the modal could only refuse.
+      const rerunAction = (autoTuningModelOf(targetCaps.deviceName, targetCaps)
+        ?? autoTuningModelOf(targetDevice.name, targetDevice))
+        ? { label: 'Re-run Auto Tuning', run: rerun }
+        : undefined;
       if (outcome.markActive) {
-        // Only the exact canonical key is eligible. The host independently
-        // checks its current inventory and the complete row under its lock.
+        // Activation requests the resolved adapter's canonical key, even when
+        // the stored row holds an old alias. The host independently checks its
+        // current inventory, canonicalises the stored key, and re-proves the
+        // complete row under its lock.
         const activation = await activateLoadedProfile(p, targetDevice, api.profilesActivateSnapshot);
         if (activation?.status === 'success' && activation.committed === true) {
           toast('success', 'Profile activated', p.name);
@@ -2398,22 +2509,19 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
               activation.effectiveCurve?.map((point) => point.freqMhz) ?? null,
               activation.frequencyDeltas ?? null,
             ),
-            { label: 'Re-run Auto Tuning', run: rerun });
+            rerunAction);
         } else if (activation?.status === 'refused-upward') {
           toast('error', 'Profile not activated',
             activation.message || 'The driver returned a point above the saved curve.',
-            { label: 'Re-run Auto Tuning', run: rerun });
+            rerunAction);
         } else if (activation?.committed === true) {
           toast('warn', 'Profile activated with a warning', activation.message || 'The active profile was saved, but startup registration failed.');
         } else {
-          const detail = activation?.status === 'conflict'
-            ? 'The saved profile changed, was deleted, or has duplicate IDs. Refresh before loading again.'
-            : (activation?.message || 'The active profile and start-at-boot selection were not changed; they may not match the applied GPU settings.');
-          toast('warn', 'Profile activation not updated', detail);
+          toast('warn', 'Profile activation not updated', activationFailureDetail(activation));
         }
       } else if (outcome.toast) {
         const title = outcome.tone === 'error' ? 'Profile not activated' : 'Profile applied — revalidation needed';
-        toast(outcome.tone, title, outcome.toast, { label: 'Re-run Auto Tuning', run: rerun });
+        toast(outcome.tone, title, outcome.toast, rerunAction);
       }
       await refresh();
     } catch (err) {

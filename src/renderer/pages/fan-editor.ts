@@ -38,6 +38,7 @@ import { applyFailureText, CONTROL_LABELS } from '../pure/errors.ts';
 import { gpuApplyTargetOptions } from '../pure/gpu-apply-target.ts';
 import { ensureWaiver } from '../components/waiver-dialog.ts';
 import { toast } from '../components/toast.ts';
+import { fanResumeErrorMessage, fanResumeLoadingNote, fanResumeUnavailableNote } from './fan-resume-copy.ts';
 import type { DeviceState, FanMode } from '../types.ts';
 
 const MODE_NAMES: Record<string, string> = { auto: 'Auto', curve: 'Manual', fixed: 'Fixed' };
@@ -209,7 +210,10 @@ export function renderFanEditor(container: HTMLElement, ctx: PageContext): void 
   renderEditor(container, ctx, editor, maxPoints, resumeRow);
 }
 
-function renderFanResumeCard(ctx: PageContext): FanResumeCard | null {
+// Exported so test/fan-resume-status-refresh.test.js can drive the real
+// status-read lifecycle (overlapping reads, error copy) with controlled
+// promises instead of a timing-based UI run.
+export function renderFanResumeCard(ctx: PageContext): FanResumeCard | null {
   const selectedDeviceId = ctx.store.get().deviceId;
   const key = ctx.store.get().devices.find((device) => device.id === selectedDeviceId)?.deviceKey;
   if (!key) return null;
@@ -227,43 +231,122 @@ function renderFanResumeCard(ctx: PageContext): FanResumeCard | null {
       && current.devices.find((device) => device.id === current.deviceId)?.deviceKey === key;
   };
   const description = message.textContent ?? '';
+  let switchLoading = false;
+  // A5: status reads OVERLAP - one at attach plus one per fan-resume:status
+  // event - and the bridge does not promise in-order answers. Every read
+  // takes a monotonically increasing token; a result whose token is no longer
+  // the newest is dropped before it can touch the switch, and its finally
+  // block is dropped too, so a stale answer can neither overwrite a newer
+  // note/checked value nor clear (or re-enable) the loading state of a read
+  // that is still in flight.
+  let refreshSeq = 0;
+  // A3/A-D2: ONE writer for the switch's state. A disabled switch is either
+  // WORKING (disabled + is-loading + aria-busy + the exact loading note) or
+  // UNAVAILABLE (disabled + a non-empty note that says why). The 1.3.6 dead
+  // end - disabled, unexplained and advertising a busy cursor - cannot be
+  // expressed through this helper: the invariant below is asserted (the
+  // renderer has no build flag, so console.assert is the dev-build signal) and
+  // the state is repaired in any build that ever violates it.
+  const setSwitchState = (next: { disabled: boolean; loading?: boolean; note?: string }): void => {
+    const isWorking = next.loading === true;
+    const wasWorking = switchLoading;
+    switchLoading = isWorking;
+    let note: string | null = next.note
+      ?? (isWorking ? fanResumeLoadingNote() : wasWorking ? description : null);
+    const rendered = (note ?? message.textContent ?? '').trim();
+    if (next.disabled && !isWorking && rendered.length === 0) {
+      console.assert(false, 'fan-resume switch: a disabled switch needs a loading flag or a note');
+      note = fanResumeUnavailableNote();
+    }
+    input.disabled = next.disabled;
+    input.classList.toggle('is-loading', isWorking);
+    if (isWorking) input.setAttribute('aria-busy', 'true');
+    else input.removeAttribute('aria-busy');
+    if (note !== null) message.textContent = note;
+  };
   const refresh = async () => {
     if (!card.isConnected) { activeFanResumeCleanup?.(); activeFanResumeCleanup = null; return; }
     if (pending || !isCurrentSelection()) return;
+    const seq = ++refreshSeq;
+    const isLatest = () => seq === refreshSeq;
+    // The first read is WORK, not an unavailable state: the switch stays
+    // disabled but says so (is-loading + aria-busy + the loading note).
+    setSwitchState({ disabled: true, loading: true });
     try {
       const saved = await api.fanResumeGet({ deviceId: selectedDeviceId!, deviceKey: key });
-    if (!card.isConnected || !isCurrentSelection()) {
-      message.textContent = 'The selected GPU changed. Reopen the Fan tab to view its fan resume status.';
-      return;
+      if (!card.isConnected || !isLatest()) return;
+      if (!isCurrentSelection()) {
+        setSwitchState({ disabled: false, note: 'The selected GPU changed. Reopen the Fan tab to view its fan resume status.' });
+        return;
+      }
+      if (pending) return;
+      input.checked = saved.enabled;
+      // A6: the status payload carries the backend's own sentence too (a
+      // resume failure publishes getState().error verbatim), so it takes the
+      // same translation as a rejection - an uncached fan-probe verdict must
+      // never reach the card raw.
+      setSwitchState({
+        disabled: false,
+        note: saved.error
+          ? fanResumeErrorMessage(saved.error)
+          : (saved.state === 'restored' ? 'Fan settings restored after resume.'
+            : saved.state === 'waiting' ? 'Waiting for the GPU to wake before restoring fan settings.' : description),
+      });
+    } catch (error) {
+      if (card.isConnected && isLatest() && isCurrentSelection()) setSwitchState({ disabled: false, note: fanResumeErrorMessage(error) });
+    } finally {
+      if (isLatest() && !pending && isCurrentSelection()) setSwitchState({ disabled: false });
     }
-    if (pending) return;
-    input.checked = saved.enabled;
-    message.textContent = saved.error ?? (saved.state === 'restored' ? 'Fan settings restored after resume.'
-      : saved.state === 'waiting' ? 'Waiting for the GPU to wake before restoring fan settings.' : description);
-    } catch { if (card.isConnected) message.textContent = 'Fan resume status is unavailable.'; }
-    finally { if (!pending && isCurrentSelection()) input.disabled = false; }
   };
   input.addEventListener('change', () => {
     if (pending) return;
     pending = true;
-    input.disabled = true;
     const desired = input.checked;
+    setSwitchState({ disabled: true, loading: true });
     if (!isCurrentSelection()) {
       input.checked = !desired;
-      message.textContent = 'The selected GPU changed. Reopen the Fan tab and try again.';
       pending = false;
-      input.disabled = false;
+      setSwitchState({ disabled: false, note: 'The selected GPU changed. Reopen the Fan tab and try again.' });
       return;
     }
     void api.fanResumeSet({ enabled: desired, deviceId: ctx.store.get().deviceId!, deviceKey: key }).then((result) => {
+      // B2: the SAME rewrite can land after the selection moved on. The set
+      // is in flight, the user switches GPU/device, a re-render supersedes
+      // this card, then the promise settles - and the old node used to be
+      // handed the result (checked, note, disabled). Nothing may be written
+      // for a selection that is no longer current. This is the same
+      // identity check the read path uses; it is sufficient as the sequence
+      // guard too, because `pending` already allows only one set in flight.
+      if (!isCurrentSelection()) return;
       input.checked = result.enabled;
-      message.textContent = result.error ?? (result.enabled
-        ? 'Arc Power will restore the last successfully applied fan settings after sleep or hibernate.'
-        : 'Fan resume is off.');
+      setSwitchState({
+        disabled: false,
+        note: result.error
+          ? fanResumeErrorMessage(result.error)
+          : (result.enabled
+            ? 'Arc Power will restore the last successfully applied fan settings after sleep or hibernate.'
+            : 'Fan resume is off.'),
+      });
     }).catch((error) => {
+      // B2: a stale failure is SUPPRESSED here, not surfaced elsewhere. The
+      // error belongs to a selection the user has left; the newly rendered
+      // card runs its own status read and owns its own error copy, so
+      // writing this one would at best be invisible and at worst contradict
+      // the visible card. The pre-flight note already told the user the
+      // selection changed.
+      if (!isCurrentSelection()) return;
       input.checked = !desired;
-      message.textContent = error instanceof Error ? error.message : String(error);
-    }).finally(() => { pending = false; input.disabled = false; });
+      // A4: "fan probe verdict is not cached" (and friends) are translated
+      // here; every other message passes through unchanged.
+      setSwitchState({ disabled: false, note: fanResumeErrorMessage(error) });
+    }).finally(() => {
+      // `pending` is the user's own toggle latch, not the selection's: it is
+      // always released, or a later toggle on this card would be swallowed.
+      pending = false;
+      // But the settle write is card state, so it obeys the same guard.
+      if (!isCurrentSelection()) return;
+      setSwitchState({ disabled: false });
+    });
   });
   return {
     element: card,

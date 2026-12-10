@@ -14,6 +14,10 @@ export const TAURI_ROLE_CHANNELS = Object.freeze({
   ],
   'recording-toast': [],
   'recording-status-pill': [],
+  // The custom tray menu owns exactly one private command channel. Its
+  // renderer cannot read settings or apply profiles directly; the host
+  // validates every operation against this allow-list.
+  'tray-menu': ['tray-menu-command'],
   splash: ['splash:update-now', 'splash:update-choice'],
 });
 export const TAURI_ROLE_EVENTS = Object.freeze({
@@ -23,11 +27,12 @@ export const TAURI_ROLE_EVENTS = Object.freeze({
     'device-selection:updated', 'oc-mode:updated'],
   'recording-toast': ['recording:notification'],
   'recording-status-pill': ['recording:state'],
+  'tray-menu': ['tray-menu:open'],
   splash: ['splash:update-status'],
 });
 export function tauriWindowRole(target) {
   if (target === 'main') return 'main';
   if (typeof target !== 'string') return null;
-  const match = /^(overlay|advanced-overlay|recording-toast|recording-status-pill|splash)-([1-9]\d{5,14})$/.exec(target);
+  const match = /^(overlay|advanced-overlay|recording-toast|recording-status-pill|tray-menu|splash)-([1-9]\d{5,14})$/.exec(target);
   return match && Number.isSafeInteger(Number(match[2])) ? match[1] : null;
 }

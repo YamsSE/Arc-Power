@@ -169,15 +169,16 @@ function buildSteepeningCurve(
 export function vfUndervoltCandidates(
   stock: readonly VfCurvePoint[],
   anchor: number,
-  maxCandidates = VF_UNDERVOLT_TARGETS_MV.length,
+  maxCandidates: number = VF_UNDERVOLT_TARGETS_MV.length,
   range?: VfFrequencyRange | null,
   referenceMhz?: number | null,
   stepMhz = 10,
+  targetsMv: readonly number[] = VF_UNDERVOLT_TARGETS_MV,
 ): VfUndervoltCandidate[] {
-  if (!Array.isArray(stock) || stock.length < 2) return [];
+  if (!Array.isArray(stock) || stock.length < 2 || targetsMv.length === 0) return [];
   const k = Math.max(0, Math.min(Math.floor(anchor), stock.length - 1));
   if (k + 1 >= stock.length) return [];
-  const count = Math.max(1, Math.min(VF_UNDERVOLT_TARGETS_MV.length, Math.floor(maxCandidates)));
+  const count = Math.max(1, Math.min(targetsMv.length, Math.floor(maxCandidates)));
   const reference = Number.isFinite(referenceMhz as number)
     ? Number(referenceMhz)
     : Number(stock[Math.min(k + 1, stock.length - 1)]?.freqMhz ?? stock[k].freqMhz);
@@ -185,7 +186,7 @@ export function vfUndervoltCandidates(
     - stock[0].freqMhz) * 2);
   const out: VfUndervoltCandidate[] = [];
   for (let index = 0; index < count; index += 1) {
-    const targetMv = VF_UNDERVOLT_TARGETS_MV[index];
+    const targetMv = targetsMv[index];
     let low = 1;
     let high = maxScale;
     let best: { curve: VfCurvePoint[]; realised: number } | null = null;

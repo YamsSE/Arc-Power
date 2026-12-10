@@ -82,7 +82,7 @@ requests above the ceiling are refused honestly, never clamped.
 A Stability run drives a native D3D11 workload that keeps several submissions
 in flight and adds a streaming sweep over the whole resident set. On the
 owner's B580 a 60 s stock run moved from 42% mean utilisation and ~2.4 GB
-touched to ~96% and ~11.6 GB of the card's 12 GB, so the soak exercises the
+touched to ~96% and ~11.6 GB of the card's 12 GB, so the stress test exercises the
 memory system instead of idling between submissions. The run gates on WHEA,
 Display driver-fault events, WebView2 process faults, telemetry freshness, a
 rotating band integrity probe and VRAM evidence; the power threshold is 114%
@@ -93,6 +93,46 @@ pass. A pass means no crash, TDR, artifact or WHEA in the window - a starting
 point, not a guarantee. Reports carry the workload counters, both bandwidth
 bases (issued traffic and unique per-submission traffic) and the VRAM
 temperature source.
+
+The run also reads the Windows TDR policy (`TdrLevel`, `TdrDelay`,
+`TdrDdiDelay` under
+`HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers`). The host publishes
+both sides of the verdict: **effective** is the policy Windows loaded at this
+boot (recorded on first observation) and **observed** is the live registry,
+while the state (`safe`, `unsafe`, `unknown`) always describes the policy
+actually in force. Outside that envelope - a `TdrDelay` or `TdrDdiDelay`
+over 5 s, or a `TdrLevel` other than the Windows default 3 - the verdict is
+`unsafe`: a raised timeout lets a hung GPU sit mid-run far longer than a
+stress-test window can reliably survive. Windows loads the TDR policy with the
+display driver stack, so **an edited registry value is not in force until the
+machine restarts**: the verdict then carries `rebootPending` and the UI says
+a restart is required instead of pretending the change already applied.
+
+Auto Tuning (Overclock and Undervolt) checks that verdict before it plans or
+writes anything. An unsafe or reboot-pending policy shows an inline warning
+with a one-click **Revert TDR delay** for the consented tweak plus
+**Proceed anyway** / **Cancel**, and a reboot-pending verdict also shows the
+restart note; proceeding is recorded as a TDR-policy override in the sweep
+journal. An **unknown** or unassessable policy blocks the same way but offers
+**no Revert and no restart claim** - there is nothing known to revert and no
+reboot that is known to fix it - so only Proceed anyway / Cancel are shown. Because a revert only changes the live registry, a follow-up
+verdict that is still unsafe or pending keeps the gate closed with a restart; a
+verdict that comes back fully safe (the tweak was applied mid-session and never
+became boot-effective) continues the start with no restart.
+
+A run that stops making progress aborts instead of waiting out its window. A
+workload that stops retiring work for 1500 ms without a device-removed event
+aborts as `workload-hung`, and a watchdog aborts as `workload-stalled` after
+3 consecutive checks in which neither submissions nor probe readbacks advance
+(2 consecutive checks below a 400 ms cadence). That is a count of samples at
+the configured cadence - 250 to 2000 ms, default 600 ms - not a fixed
+wall-clock bound. A TDR is reported with the TDR reason and is never folded
+into `unavailable`; the live driver-error lane counts host-flagged samples
+(identity mismatch or a lost-device read) as `driverErrorCount`, so a driver
+fault surfaces even when the event log has no matching record. `workload-hung`,
+`workload-stalled` and `tdr-policy-unsafe` each render their own
+"Aborted — …" line in the Stability panel; an unrecognised reason still falls
+back to a bare "Aborted".
 
 ## Runtime capability detection
 
@@ -271,23 +311,41 @@ TDR, artifact readbacks, thresholds and temperature. The dialog shows
 a collapsed preflight summary (the full check list expands in place), the dial with
 live progress per step and the saved profile
 (named **Auto Tuning**). A pass means no crash, TDR, artifact or WHEA in the
-soak window - a starting point, not a guarantee. The live run is available in
+stress-test window - a starting point, not a guarantee. The live run is available in
 every build, release included, whenever Arc Power is running elevated and the
 GPU passes the preflight; no environment variable or special build is needed. A
 mock host offers a labelled no-write preview. Before every apply the sweep
 writes the durable `auto-oc-journal.json`, which blocks the boot profile apply
 while it is pending; stock is restored and read back on abort, cancel or crash,
-and the step/soak budget is bounded. Thermal, TDR, WHEA and artifact evidence
+and the step/stress-test budget is bounded. Thermal, TDR, WHEA and artifact evidence
 abort the run.
 
-The dialog also has a **VF curve** mode. It applies the power limit to the
-driver's reported maximum (a driver clamp is reported as the actual max),
-captures an 8 s STOCK clock baseline, then raises up to four VF points in at
-most four steps each. Every step records the observed clock and delta versus
-the stock baseline; the clock is informational and never fails a point. A step
-passes on an accepted read-back with no new TDR/artifact/WHEA/threshold and
-<=85 °C. Driver-remapped step-backs are adopted when they are a proven
-step-back, the final 60 s validation requires sample and artifact-check
-evidence, and the final restore is an origin-independent reset to STOCK. The
-saved **Auto Tuning** profile carries the VF curve, its STOCK reference, the
-raw power-limit value, fan Auto and `ocOnBoot:false`.
+The dialog also has a **VF curve** mode, which now offers **Undervolt** only:
+VF Overclock (the per-point VF-curve lift) was removed in this release. Saved
+curve-only Auto Tuning profiles (`vfCurveAutoTuned:true`) still apply
+unchanged. Undervolt keeps the current power limit, which it does not raise,
+captures a 24 s STOCK clock baseline (plus one noise retry when the first
+window is noisy), then walks the voltage rungs downward in a **-20 to -100 mV**
+ladder (five candidates) and keeps the deepest candidate that holds the stock
+clock inside the baseline noise band. Each candidate settles 3 s and runs a
+24 s evidence window; the walk then runs the same 25 MHz VRAM steps as
+Overclock, and the kept tuple gets one 60 s validation (a failing tuple steps
+down to the next distinct tuple, up to three). Undervolt varies the load to
+exercise the voltage-frequency curve rather than only its top operating point;
+a window that did not demonstrate a sweep is unverified, not a pass. Every
+window checks WHEA, TDR,
+artifact readbacks, thresholds and temperature, and a row only PASSES with
+probe coverage (a check was recorded), load evidence (unique DRAM traffic above
+the profile-scaled Auto-OC load floor) and reach (the peak clock reached the ACHIEVABLE
+reference - the lower of the requested rung and the stock peak the baseline
+measured - within 50 MHz, so a curve point above the card's boost ceiling is
+never the bar). A VRAM step that ends the session early is that step failing:
+the ladder reverts to the last passing VRAM value, proves it, and the 60 s
+combined validation runs on a fresh session. A coverage-only failure gets one 60 s
+same-tuple retest (the run spends at most two), and a terminal the host
+publishes before the window's own duration never validates anything. The saved
+**Auto UV** profile (legacy **Auto UV VFCurve** profiles still apply) carries
+the VF curve, its STOCK reference, the raw power-limit value, fan Auto and
+`ocOnBoot:false`; the combined tuple (curve + VRAM) is re-read and verified
+before the save, and a failed restore keeps the journal instead of substituting
+a synthetic stock curve.

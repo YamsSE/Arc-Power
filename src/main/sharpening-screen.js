@@ -12,10 +12,15 @@ const SETTINGS = 'postprocess-sharpening.json';
 const WINDOW_SELECT_SECONDS = 5;
 const IDLE_SCALE_COMMAND = 'SCALE 0 0 0 0';
 const SOURCE_HELPER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'sharpening-runtime', 'ArcPower.ScreenSharpen.exe');
-export const SCREEN_SHARPENING_PAUSED_REASON = 'Arc Image Sharpening capture is unavailable on this system.';
-export const SCREEN_ASR_PAUSED_REASON = 'Arc Super Resolution capture is unavailable on this system.';
+// B5: the pause is a BUILD statement, never a per-system finding. These two
+// sentences must stay identical to the native host's SHARPENING_PAUSED_REASON /
+// ASR_PAUSED_REASON (src-tauri/src/backend/postprocess_sharpening.rs): the
+// renderer suppresses its duplicate note by comparing the status line against
+// the sharpening sentence, and a dev run must behave like a native one.
+export const SCREEN_SHARPENING_PAUSED_REASON = "Screen capture isn't included in this build, so Scale is unavailable.";
+export const SCREEN_ASR_PAUSED_REASON = "Screen capture isn't included in this build, so Arc Super Resolution is unavailable.";
 // Pin the bundled native executable before spawning it from an elevated Portable.
-const HELPER_SHA256 = 'B3A0252FB839013AF2D4BC7C884A1D79E2A67405F3131E61CB1DD5D12038709C';
+const HELPER_SHA256 = '77B99EB0DE5E80CD02C15F10ACDB3294AC966D562737E2351137C5828569D750';
 const FSR_ASSETS = Object.freeze({
   'ArcPower.Fsr1.hlsl': '57E00E580F8AD852F1AAD9FC471842BB5586898CD1DD69058A9FB8AF7FB4EC07',
   'ffx_a.h': 'F60E2722FCD13989523B9164D776AB382B3692791767F3BF8BB19967F763F3FB',
@@ -132,14 +137,18 @@ export function createScreenPostprocessSharpening({ dir, detector, helperPath = 
   const selectionStatus = () => ({ phase: windowSelection.phase, secondsRemaining: windowSelection.secondsRemaining,
     targetName: windowSelection.targetName });
   const runtimeStatus = () => {
-    const selectedCaptureActive = ready && overlayActive && overlayMode === 'scale';
+    // Parity with the native host: a live session is whatever the helper
+    // reported - `SCALE` for the overlay and `ASR` for the thumbnail path.
+    // Requiring the Scale token made an ASR-only session read as inactive, so
+    // any reported token (and the legacy token-less `ACTIVE <pid>`) counts.
+    const selectedCaptureActive = ready && overlayActive && overlayMode !== null;
     const asrActive = selectedCaptureActive && windowSelection.upscale;
     const windowSharpeningActive = selectedCaptureActive && windowSelection.sharpness > 0;
     const sharpeningActive = windowSharpeningActive;
     return { active: asrActive || sharpeningActive, reason: reason ?? null,
       ...(selectedCaptureActive ? { sharpeningActive, asrActive,
         sharpeningReason: reason ?? null, asrReason: reason ?? null } : {}),
-      ...(selectedCaptureActive ? { mode: 'scale' } : asrActive ? { mode: 'asr' } : sharpeningActive ? { mode: 'sharpening' } : {}),
+      ...(selectedCaptureActive && overlayMode ? { mode: overlayMode } : {}),
       selection: selectionStatus() };
   };
   const sharpeningEnabled = () => captureOverlayAllowed && settings.global.enabled;
@@ -185,6 +194,12 @@ export function createScreenPostprocessSharpening({ dir, detector, helperPath = 
       value: { ...settings.global },
       overrideCount: Object.keys(settings.games).length,
       runtimeReady: captureOverlayAllowed && helperIntegrity(helperPath),
+      // B5: the same stable booleans the native host publishes, one per effect.
+      // The renderer gates Scale on `capturePaused` and ASR on `asrPaused`, and
+      // the Scale entry point is derived from the pair - never from the reason
+      // copy, which cannot tell a build limitation from a driver error.
+      capturePaused: !captureOverlayAllowed,
+      asrPaused: !asrCaptureAllowed,
       provider: 'screen',
       requiresRestart: false,
       active: runtimeStatus().sharpeningActive === true,
@@ -199,6 +214,7 @@ export function createScreenPostprocessSharpening({ dir, detector, helperPath = 
   const asrState = () => ({
     value: { ...settings.asr },
     runtimeReady: asrCaptureAllowed && helperIntegrity(helperPath),
+    asrPaused: !asrCaptureAllowed,
     requiresRestart: false,
     active: runtimeStatus().asrActive === true,
     selection: selectionStatus(),
@@ -230,7 +246,7 @@ export function createScreenPostprocessSharpening({ dir, detector, helperPath = 
     try {
       child.stdin.write(`${command}\n`);
       lastCommand = command;
-      if ((command === 'SET 0 0' || command === 'ASR 0' || command === IDLE_SCALE_COMMAND) && overlayActive) {
+      if (command === IDLE_SCALE_COMMAND && overlayActive) {
         overlayActive = false;
         overlayMode = null;
         publishStatus();
@@ -248,8 +264,13 @@ export function createScreenPostprocessSharpening({ dir, detector, helperPath = 
     const sharpening = effectiveFor();
     const upscale = asrEnabled();
     windowSelection = { ...windowSelection, upscale, sharpness: sharpening.enabled ? sharpening.percentage : 0 };
-    if (!upscale && windowSelection.sharpness <= 0) writeCommand(IDLE_SCALE_COMMAND);
-    else writeCommand(`SCALE ${target.pid} ${target.creationFiletime} ${upscale ? 1 : 0} ${windowSelection.sharpness}`);
+    // The single place that renders a route command line, matching the native
+    // host exactly. There is no fallback: when the thumbnail path is ineligible
+    // ASR simply stays off and the helper's own reason is what surfaces.
+    const sharpness = windowSelection.sharpness;
+    if (!upscale && sharpness <= 0) writeCommand(IDLE_SCALE_COMMAND);
+    else if (upscale && sharpness <= 0) writeCommand(`ASR ${target.pid} ${target.creationFiletime}`);
+    else writeCommand(`SCALE ${target.pid} ${target.creationFiletime} ${upscale ? 1 : 0} ${sharpness}`);
     publishStatus();
   };
 

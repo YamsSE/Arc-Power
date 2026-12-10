@@ -16,10 +16,14 @@ export function createMockPostprocessSharpening() {
   const publishStatus = () => {
     for (const listener of statusListeners) listener({ ...runtimeStatus });
   };
+  // B5: the mock owns a capture-capable runtime (the Electron dev provider it
+  // stands in for), so Scale stays available here. The native production build
+  // reports capturePaused:true; the boolean (never the reason copy) is what the
+  // renderer gates Scale on.
   const global = () => ({ value: { ...value }, overrideCount: games.size,
-    runtimeReady: true, provider: 'screen', requiresRestart: false, active: false,
+    runtimeReady: true, capturePaused: false, asrPaused: false, provider: 'screen', requiresRestart: false, active: false,
     legacyIntegrations: [], legacyManifestStatus: 'clear' });
-  const asr = () => ({ value: { ...asrValue }, runtimeReady: true, requiresRestart: false,
+  const asr = () => ({ value: { ...asrValue }, runtimeReady: true, asrPaused: false, requiresRestart: false,
     active: runtimeStatus.active && runtimeStatus.mode === 'asr',
     ...(runtimeStatus.reason ? { reason: runtimeStatus.reason } : {}) });
   const game = (exePath) => {

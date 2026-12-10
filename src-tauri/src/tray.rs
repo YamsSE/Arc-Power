@@ -8,8 +8,8 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{
     image::Image,
-    menu::{Menu, MenuItem, Submenu},
-    tray::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
+    tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
     AppHandle, Manager, Wry,
 };
 use webview2_com::{Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler};
@@ -29,6 +29,9 @@ fn webview_log(message: &str) {
 }
 
 static TRAY: OnceLock<Mutex<Option<TrayIcon<Wry>>>> = OnceLock::new();
+/// The host-event sender is shared by the native menu and the custom tray
+/// menu, so both dispatch identical `tray-action` payloads.
+static TRAY_EVENTS: OnceLock<mpsc::SyncSender<(String, String, Value)>> = OnceLock::new();
 static RECORDING_STATUS: OnceLock<Mutex<&'static str>> = OnceLock::new();
 static BASE_ICON: OnceLock<Mutex<Option<(Vec<u8>, u32, u32)>>> = OnceLock::new();
 
@@ -36,6 +39,7 @@ static BASE_ICON: OnceLock<Mutex<Option<(Vec<u8>, u32, u32)>>> = OnceLock::new()
 struct QuickProfile {
     id: String,
     label: String,
+    checked: bool,
 }
 
 fn profile_menu_label(name: &str) -> String {
@@ -70,14 +74,67 @@ fn quick_profiles(profiles: &Value, settings: &Value) -> Vec<QuickProfile> {
             if !std::ptr::eq(canonical, profile) || !seen.insert(id.to_owned()) { return None; }
             profile.get("settings").filter(|settings| settings.is_object())?;
             let name = normalize_profile_name(profile.get("name").unwrap_or(&Value::Null))?;
-            let label = profile_menu_label(&name);
-            let marker = if active.contains(id) { " ✓" } else { "" };
             Some(QuickProfile {
                 id: id.to_owned(),
-                label: format!("Activate Profile: {label}{marker}"),
+                label: profile_menu_label(&name),
+                checked: active.contains(id),
             })
         })
         .collect()
+}
+
+/// The single action vocabulary shared by the native menu and the custom
+/// tray-menu WebView. Native menu ids map to the exact host events the
+/// compatibility loop already consumes.
+#[derive(Debug, PartialEq)]
+pub enum TrayActivation {
+    Toggle,
+    Quit,
+    Event(Value),
+}
+
+impl TrayActivation {
+    pub fn parse(id: &str) -> Option<Self> {
+        match id {
+            "toggle" => Some(Self::Toggle),
+            "apply" => Some(Self::Event(json!({"action":"apply-profile"}))),
+            "record" => Some(Self::Event(json!({"action":"record-toggle"}))),
+            "replay" => Some(Self::Event(json!({"action":"replay-toggle"}))),
+            "overlay" => Some(Self::Event(json!({"action":"overlay-toggle"}))),
+            "quit" => Some(Self::Quit),
+            id if id.starts_with("apply-profile:") => {
+                let profile_id = &id["apply-profile:".len()..];
+                if profile_id.is_empty() || profile_id.len() > 512 { return None; }
+                Some(Self::Event(json!({"action":"apply-profile-id","profileId":profile_id})))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Dispatch a menu id through the same path the native menu uses. Returns
+/// false when the id is unknown or the host-event queue is unavailable.
+pub fn activate(app: &AppHandle, id: &str) -> bool {
+    match TrayActivation::parse(id) {
+        Some(TrayActivation::Toggle) => { toggle_main(app); true }
+        Some(TrayActivation::Quit) => { quit(app); true }
+        Some(TrayActivation::Event(payload)) => {
+            let Some(events) = TRAY_EVENTS.get() else { return false; };
+            events.try_send(("main".to_owned(), "tray-action".to_owned(), payload)).is_ok()
+        }
+        None => false,
+    }
+}
+
+/// Show the OS-drawn menu at the tray icon. This is the cold-start/unavailable
+/// fallback for the custom menu.
+pub fn show_native_menu(_app: &AppHandle) {
+    let Some(tray) = TRAY.get().and_then(|tray| tray.lock().ok().and_then(|tray| tray.as_ref().map(TrayIcon::clone))) else {
+        return;
+    };
+    if let Err(error) = tray.with_inner_tray_icon(|tray| tray.show_menu()) {
+        eprintln!("[tray] native menu fallback failed: {error}");
+    }
 }
 
 pub fn recording_mode_active(state: &Value, mode: &str) -> Option<bool> {
@@ -166,32 +223,42 @@ pub fn create(app: &AppHandle, store: &arc_power_tauri::backend::native_store::N
         *base = Some((icon.rgba().to_vec(), icon.width(), icon.height()));
     }
     let menu = build_menu(app, store)?;
-    let tray_events = events.clone();
+    let _ = TRAY_EVENTS.set(events);
     let tray = TrayIconBuilder::new()
         .icon(icon)
         .tooltip("Arc Power")
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .on_menu_event(move |app, event| match event.id.as_ref() {
-            "toggle" => toggle_main(app),
-            "apply" => { let _ = tray_events.try_send(("main".to_owned(), "tray-action".to_owned(), json!({"action":"apply-profile"}))); }
-            "record" => { let _ = tray_events.try_send(("main".to_owned(), "tray-action".to_owned(), json!({"action":"record-toggle"}))); }
-            "replay" => { let _ = tray_events.try_send(("main".to_owned(), "tray-action".to_owned(), json!({"action":"replay-toggle"}))); }
-            "overlay" => { let _ = tray_events.try_send(("main".to_owned(), "tray-action".to_owned(), json!({"action":"overlay-toggle"}))); }
-            id if id.starts_with("apply-profile:") => {
-                let profile_id = id.strip_prefix("apply-profile:").unwrap_or_default().to_owned();
-                let _ = tray_events.try_send(("main".to_owned(), "tray-action".to_owned(), json!({"action":"apply-profile-id", "profileId": profile_id})));
-            }
-            "quit" => quit(app),
-            _ => {}
+        .on_menu_event(|app, event| {
+            // Unknown ids are ignored exactly as before; known ids share the
+            // custom tray menu's dispatch path.
+            let _ = activate(app, event.id.as_ref());
         })
-        .on_tray_icon_event(|tray, event| {
-            if matches!(event, TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }) {
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => {
                 toggle_main(tray.app_handle());
             }
+            TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Up, rect, position, .. } => {
+                // The custom menu owns right-click once its hidden WebView is
+                // ready; otherwise the native menu appears immediately.
+                if !crate::tray_menu::toggle(tray.app_handle(), rect, position) {
+                    show_native_menu(tray.app_handle());
+                    // show_native_menu blocks on Windows until the HMENU is
+                    // dismissed, so the hidden WebView starts afterwards and
+                    // never competes with the open native menu.
+                    crate::tray_menu::create_if_needed(tray.app_handle());
+                }
+            }
+            _ => {}
         })
         .build(app)
         .map_err(|error| error.to_string())?;
+    // Windows otherwise pops the native HMENU on right-click before our
+    // handler runs. Keep the menu attached for the fallback, but take over
+    // the gesture; show_menu() renders it explicitly when needed.
+    if let Err(error) = tray.with_inner_tray_icon(|tray| tray.set_show_menu_on_right_click(false)) {
+        eprintln!("[tray] could not take over right-click menu: {error}");
+    }
     *TRAY.get_or_init(|| Mutex::new(None)).lock().map_err(|_| "tray lock failed")? = Some(tray);
     Ok(())
 }
@@ -205,21 +272,42 @@ pub fn rebuild(app: &AppHandle, store: &arc_power_tauri::backend::native_store::
     Ok(json!({"ok":true}))
 }
 
-fn build_menu(app: &AppHandle, store: &arc_power_tauri::backend::native_store::NativeStore) -> Result<Menu<Wry>, String> {
+fn load_store_value(store: &arc_power_tauri::backend::native_store::NativeStore, method: &str) -> Option<Value> {
     use arc_power_tauri::backend::wire;
-    let load = |method: &str| -> Option<Value> {
-        let args = wire::encode_json(&json!([])).ok()?;
-        let reply = store.invoke(method, &args).ok()?;
-        wire::decode(&reply).ok()?.into_json().ok()
-    };
-    let settings = load("load-settings").unwrap_or_else(|| json!({}));
-    let profiles = load("load-profiles").unwrap_or_else(|| json!([]));
+    let args = wire::encode_json(&json!([])).ok()?;
+    let reply = store.invoke(method, &args).ok()?;
+    wire::decode(&reply).ok()?.into_json().ok()
+}
+
+/// The exact content the custom tray menu renders. Kept beside build_menu so
+/// the native fallback and the custom menu read the same store snapshot.
+pub fn tray_menu_content(store: &arc_power_tauri::backend::native_store::NativeStore) -> Value {
+    let settings = load_store_value(store, "load-settings").unwrap_or_else(|| json!({}));
+    let profiles = load_store_value(store, "load-profiles").unwrap_or_else(|| json!([]));
+    let quick = quick_profiles(&profiles, &settings);
+    json!({
+        "theme": settings.get("theme").and_then(Value::as_str).unwrap_or("dark"),
+        "profiles": quick.iter().map(|profile| json!({
+            "id": profile.id,
+            "label": profile.label,
+            "checked": profile.checked,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn build_menu(app: &AppHandle, store: &arc_power_tauri::backend::native_store::NativeStore) -> Result<Menu<Wry>, String> {
+    let settings = load_store_value(store, "load-settings").unwrap_or_else(|| json!({}));
+    let profiles = load_store_value(store, "load-profiles").unwrap_or_else(|| json!([]));
     let quick = quick_profiles(&profiles, &settings);
     let toggle = MenuItem::with_id(app, "toggle", "Show / Hide window", true, None::<&str>)
         .map_err(|error| error.to_string())?;
-    let profile_items: Vec<MenuItem<Wry>> = quick.iter().map(|profile| {
-        MenuItem::with_id(app, format!("apply-profile:{}", profile.id),
-            profile.label.clone(), true, None::<&str>)
+    // `checked` is the persisted active map, never the widget's own state.
+    // Windows flips a CheckMenuItem's check when the item is activated (muda
+    // does that before it emits MenuEvent), so the click is optimistic; the
+    // dispatch in main.rs rebuilds this menu from the store after every click.
+    let profile_items: Vec<CheckMenuItem<Wry>> = quick.iter().map(|profile| {
+        CheckMenuItem::with_id(app, format!("apply-profile:{}", profile.id),
+            profile.label.clone(), true, profile.checked, None::<&str>)
             .map_err(|error| error.to_string())
     }).collect::<Result<_, _>>()?;
     let profile_item_refs: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = profile_items.iter()
@@ -227,7 +315,7 @@ fn build_menu(app: &AppHandle, store: &arc_power_tauri::backend::native_store::N
     let profile_submenu = if profile_item_refs.is_empty() {
         None
     } else {
-        Some(Submenu::with_items(app, "Saved Profiles", true, &profile_item_refs)
+        Some(Submenu::with_items(app, "Active Profile", true, &profile_item_refs)
             .map_err(|error| error.to_string())?)
     };
     let record = MenuItem::with_id(app, "record", "Start / Stop Recording", true, None::<&str>)
@@ -238,13 +326,23 @@ fn build_menu(app: &AppHandle, store: &arc_power_tauri::backend::native_store::N
         .map_err(|error| error.to_string())?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)
         .map_err(|error| error.to_string())?;
+    // Group separators: profiles | recording+replay | overlay | quit. Recording
+    // and Instant Replay share one group, so no separator between them.
+    let after_profiles = if profile_submenu.is_some() {
+        Some(PredefinedMenuItem::separator(app).map_err(|error| error.to_string())?)
+    } else {
+        None
+    };
+    let before_overlay = PredefinedMenuItem::separator(app).map_err(|error| error.to_string())?;
+    let before_quit = PredefinedMenuItem::separator(app).map_err(|error| error.to_string())?;
     let mut items: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = vec![&toggle];
     if let Some(submenu) = &profile_submenu { items.push(submenu); }
-    items.extend([
-        &record as &dyn tauri::menu::IsMenuItem<Wry>,
-        &replay as &dyn tauri::menu::IsMenuItem<Wry>,
-        &overlay as &dyn tauri::menu::IsMenuItem<Wry>,
-    ]);
+    if let Some(separator) = &after_profiles { items.push(separator); }
+    items.push(&record);
+    items.push(&replay);
+    items.push(&before_overlay);
+    items.push(&overlay);
+    items.push(&before_quit);
     items.push(&quit);
     let menu = Menu::with_items(app, &items).map_err(|error| error.to_string())?;
     Ok(menu)
@@ -336,6 +434,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn activation_mapping_reuses_native_menu_ids_and_host_payloads() {
+        assert_eq!(TrayActivation::parse("toggle"), Some(TrayActivation::Toggle));
+        assert_eq!(TrayActivation::parse("quit"), Some(TrayActivation::Quit));
+        assert_eq!(TrayActivation::parse("record"), Some(TrayActivation::Event(json!({"action":"record-toggle"}))));
+        assert_eq!(TrayActivation::parse("replay"), Some(TrayActivation::Event(json!({"action":"replay-toggle"}))));
+        assert_eq!(TrayActivation::parse("overlay"), Some(TrayActivation::Event(json!({"action":"overlay-toggle"}))));
+        assert_eq!(TrayActivation::parse("apply"), Some(TrayActivation::Event(json!({"action":"apply-profile"}))));
+        assert_eq!(TrayActivation::parse("apply-profile:gpu-a"),
+            Some(TrayActivation::Event(json!({"action":"apply-profile-id","profileId":"gpu-a"}))));
+        for invalid in ["", "unknown", "apply-profile:"] {
+            assert_eq!(TrayActivation::parse(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
     fn quick_profiles_list_all_unique_valid_saved_profiles_and_mark_active_ones() {
         let profiles = json!([
             {"id":"p1","name":"Quiet","settings":{"powerLimitW":180}},
@@ -355,11 +468,17 @@ mod tests {
             quick.iter().map(|profile| profile.id.as_str()).collect::<Vec<_>>(),
             ["p1", "p3", "p4", "p5"]
         );
-        assert_eq!(quick[0].label, "Activate Profile: Duplicate");
-        assert_eq!(quick[1].label, "Activate Profile: Gaming ✓");
-        assert_eq!(quick[2].label, "Activate Profile: Creator");
-        assert_eq!(quick[3].label, "Activate Profile: Spare ✓");
-        assert!(!quick.iter().any(|profile| profile.label == "Apply active profile"));
+        assert_eq!(quick[0].label, "Duplicate");
+        assert!(!quick[0].checked);
+        assert_eq!(quick[1].label, "Gaming");
+        assert!(quick[1].checked);
+        assert_eq!(quick[2].label, "Creator");
+        assert!(!quick[2].checked);
+        assert_eq!(quick[3].label, "Spare");
+        assert!(quick[3].checked);
+        // The label is the name only; the active row is marked by the native
+        // CheckMenuItem gutter, so no text glyph belongs in the label.
+        assert!(quick.iter().all(|profile| !profile.label.contains('✓')));
     }
 
     #[test]
@@ -371,7 +490,10 @@ mod tests {
         let quick = quick_profiles(&profiles, &json!({}));
         assert_eq!(quick.len(), 1, "valid saved profiles must not be hidden by a new name cap");
         assert_eq!(quick[0].id, "long-name");
-        assert!(quick[0].label.starts_with("Activate Profile: "));
+        // The menu label keeps its 64-character bound; the profile itself is
+        // never filtered out by the name length.
+        assert_eq!(quick[0].label, "P".repeat(64));
+        assert!(!quick[0].checked);
     }
 
     #[test]
@@ -399,8 +521,10 @@ mod tests {
             quick.iter().map(|profile| profile.id.as_str()).collect::<Vec<_>>(),
             ["duplicate", "js-trim", emoji_128.as_str()]
         );
-        assert_eq!(quick[0].label, "Activate Profile: Canonical last ✓");
-        assert_eq!(quick[1].label, "Activate Profile: Unnamed profile");
+        assert_eq!(quick[0].label, "Canonical last");
+        assert!(quick[0].checked);
+        assert_eq!(quick[1].label, "Unnamed profile");
+        assert!(!quick[1].checked);
     }
 
     #[test]

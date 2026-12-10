@@ -31,8 +31,14 @@ pub const GLOBAL_SETTINGS_CHANNEL: &str = "postprocess-global-settings:updated";
 pub const DEFAULT_SCALE_HOTKEY: &str = "Alt+F10";
 pub const WINDOW_SELECT_SECONDS: u64 = 5;
 pub const IDLE_SCALE_COMMAND: &str = "SCALE 0 0 0 0";
-pub const SHARPENING_PAUSED_REASON: &str = "Arc Image Sharpening capture is unavailable on this system.";
-pub const ASR_PAUSED_REASON: &str = "Arc Super Resolution capture is unavailable on this system.";
+// B5: the pause is a BUILD statement, not a per-system claim. RuntimeOptions
+// ::production carries the safety stop - the overlay presented a second
+// composition surface over the game and produced erratic frame pacing - so the
+// pause copy must describe the BUILD, never the user's system. A diagnostic
+// build may open one gate; the sentences below stay effect-scoped so the other
+// effect still tells the truth.
+pub const SHARPENING_PAUSED_REASON: &str = "Screen capture isn't included in this build, so Scale is unavailable.";
+pub const ASR_PAUSED_REASON: &str = "Screen capture isn't included in this build, so Arc Super Resolution is unavailable.";
 pub const TURN_ON_FIRST: &str = "Turn on Arc Image Sharpening or Arc Super Resolution before pressing Scale.";
 pub const NO_GAME_SELECTED: &str = "No game window was selected. Focus a game first, then press Scale again.";
 pub const HELPER_MISSING: &str = "The included screen sharpening helper is missing or damaged.";
@@ -40,7 +46,7 @@ pub const HELPER_NOT_READY: &str = "The window-processing helper is not ready.";
 pub const HELPER_READY_TIMEOUT: &str = "Screen sharpening helper did not become ready.";
 
 // Same pins as sharpening-screen.js.
-const HELPER_SHA256: &str = "B3A0252FB839013AF2D4BC7C884A1D79E2A67405F3131E61CB1DD5D12038709C";
+const HELPER_SHA256: &str = "77B99EB0DE5E80CD02C15F10ACDB3294AC966D562737E2351137C5828569D750";
 const FSR_ASSETS: [(&str, &str); 3] = [
     ("ArcPower.Fsr1.hlsl", "57E00E580F8AD852F1AAD9FC471842BB5586898CD1DD69058A9FB8AF7FB4EC07"),
     ("ffx_a.h", "F60E2722FCD13989523B9164D776AB382B3692791767F3BF8BB19967F763F3FB"),
@@ -942,8 +948,18 @@ impl RuntimeOptions {
             // game, which changes its composition/VRR/frame-pacing path and
             // produced erratic frame times. The helper must not launch until a
             // non-intrusive (no second presentation) path exists.
-            allow_capture_overlay: false,
-            allow_asr_capture: false,
+            //
+            // RELEASE DEFAULT: both providers are closed; the capture overlay
+            // and ASR are unreachable.
+            //
+            // TEST BUILD ONLY: this tree is an evaluation build and opens both
+            // gates so the cursor fixes can be exercised end to end. A release
+            // build MUST restore both to `false` before shipping; the inverted
+            // invariant test
+            // `test_build_opens_both_providers_and_release_keeps_them_closed`
+            // pins the closed release shape.
+            allow_capture_overlay: true,
+            allow_asr_capture: true,
             ready_timeout: Duration::from_secs(5),
             kill_timeout: Duration::from_secs(2),
             countdown_tick: Duration::from_secs(1),
@@ -1053,33 +1069,57 @@ impl SharpeningRuntime {
         self.options.allow_asr_capture && state.settings.asr.enabled
     }
 
+    /// `capturePaused` is the Scale effect's own gate. It must never be a
+    /// function of `allow_asr_capture`: opening ASR does not unpause the
+    /// overlay, and pausing the overlay does not pause ASR.
+    fn capture_paused(&self) -> bool { !self.options.allow_capture_overlay }
+
+    /// `asrPaused` is the ASR effect's own gate.
+    fn asr_paused(&self) -> bool { !self.options.allow_asr_capture }
+
+    /// Selector availability is derived, never stored: one effect being
+    /// available is enough to offer the Scale entry point.
+    fn capture_available(&self) -> bool { !(self.capture_paused() && self.asr_paused()) }
+
     fn effective_sharpening(&self, state: &State) -> (bool, u32) {
         let enabled = self.options.allow_capture_overlay && state.settings.global.enabled
             && state.settings.global.percentage > 0;
         (enabled, if enabled { state.settings.global.percentage } else { 0 })
     }
 
-    fn selected_capture_active(state: &State) -> bool {
-        state.ready && state.overlay_active && state.overlay_mode == Some(PreviewMode::Scale)
+    /// A live session exists whenever the helper reported `ACTIVE <pid> <token>`:
+    /// `SCALE` for the overlay and `ASR` for the thumbnail path. Requiring the
+    /// Scale token made an ASR-only session read as inactive, so either token
+    /// (and the legacy token-less `ACTIVE <pid>`) counts as a live session.
+    fn overlay_session_active(state: &State) -> bool {
+        state.ready && state.overlay_active && state.overlay_mode.is_some()
+    }
+
+    /// The reported mode is derived from the helper's token, never guessed from
+    /// local preferences.
+    fn session_mode(state: &State) -> Option<&'static str> {
+        match state.overlay_mode {
+            Some(PreviewMode::Scale) => Some("scale"),
+            Some(PreviewMode::Asr) => Some("asr"),
+            Some(PreviewMode::Sharpening) => Some("sharpening"),
+            None => None,
+        }
     }
 
     fn runtime_status(&self, state: &State) -> Value {
-        let selected = Self::selected_capture_active(state);
-        let asr_active = selected && state.selection.upscale;
-        let sharpening_active = selected && state.selection.sharpness > 0;
+        let active_session = Self::overlay_session_active(state);
+        let asr_active = active_session && state.selection.upscale;
+        let sharpening_active = active_session && state.selection.sharpness > 0;
         let mut payload = Map::new();
         payload.insert("active".into(), json!(asr_active || sharpening_active));
         payload.insert("reason".into(), state.reason.clone().map(Value::String).unwrap_or(Value::Null));
-        if selected {
+        if active_session {
             payload.insert("sharpeningActive".into(), json!(sharpening_active));
             payload.insert("asrActive".into(), json!(asr_active));
             payload.insert("sharpeningReason".into(), state.reason.clone().map(Value::String).unwrap_or(Value::Null));
             payload.insert("asrReason".into(), state.reason.clone().map(Value::String).unwrap_or(Value::Null));
         }
-        let mode = if selected { Some("scale") }
-            else if asr_active { Some("asr") }
-            else if sharpening_active { Some("sharpening") }
-            else { None };
+        let mode = if active_session { Self::session_mode(state) } else { None };
         if let Some(mode) = mode { payload.insert("mode".into(), json!(mode)); }
         payload.insert("selection".into(), state.selection.json());
         Value::Object(payload)
@@ -1143,11 +1183,15 @@ impl SharpeningRuntime {
             state.selection.upscale = upscale;
             state.selection.sharpness = sharpness;
         }
-        if !upscale && sharpness == 0 {
-            self.write_command(IDLE_SCALE_COMMAND);
-        } else {
-            self.write_command(&format!("SCALE {} {} {} {}", target.pid, target.creation_filetime, u8::from(upscale), sharpness));
-        }
+        // The single place that renders a route command line. There is no
+        // fallback: when the thumbnail path is ineligible ASR simply stays off
+        // and the helper's own reason is what surfaces.
+        let command = match (upscale, sharpness) {
+            (false, 0) => IDLE_SCALE_COMMAND.to_owned(),
+            (true, 0) => format!("ASR {} {}", target.pid, target.creation_filetime),
+            (upscale, sharpness) => format!("SCALE {} {} {} {}", target.pid, target.creation_filetime, u8::from(upscale), sharpness),
+        };
+        self.write_command(&command);
         self.publish_status();
     }
 
@@ -1577,6 +1621,15 @@ impl SharpeningRuntime {
             self.cancel_window_selection();
             return Ok(json!({"stopped": true, "selection": self.lock().selection.json()}));
         }
+        // B5: the keyboard twin of the disabled Scale button. On a capture-less
+        // build runtime_configured is false on EVERY machine, so the selection
+        // below could only announce "Checking the foreground window…", probe the
+        // foreground process, and end in the pause reason. Report the pause
+        // before any of that starts. (Stopping an active session is handled
+        // above and is untouched.)
+        if !self.capture_available() {
+            return Err(SHARPENING_PAUSED_REASON.into());
+        }
         self.select_foreground_window()
     }
 
@@ -1643,7 +1696,7 @@ impl SharpeningRuntime {
     pub fn global_state(&self) -> Value {
         let (value, override_count, active, selection, reason) = {
             let state = self.lock();
-            (state.settings.global, state.settings.games.len(), Self::selected_capture_active(&state) && state.selection.sharpness > 0,
+            (state.settings.global, state.settings.games.len(), Self::overlay_session_active(&state) && state.selection.sharpness > 0,
                 state.selection.json(), state.reason.clone())
         };
         let legacy = legacy_manifest(&self.options.dir);
@@ -1654,6 +1707,13 @@ impl SharpeningRuntime {
         payload.insert("value".into(), value.to_json());
         payload.insert("overrideCount".into(), json!(override_count));
         payload.insert("runtimeReady".into(), json!(self.helper_available()));
+        // B5: the stable availability signal for Scale. The renderer must gate
+        // the button on THIS boolean - never on the reason copy (a string match
+        // breaks on the first copy edit and cannot tell a build limitation from
+        // a driver error). It is the build's capture flags, not a probe and not
+        // a per-system read.
+        payload.insert("capturePaused".into(), json!(self.capture_paused()));
+        payload.insert("asrPaused".into(), json!(self.asr_paused()));
         payload.insert("provider".into(), json!("screen"));
         payload.insert("requiresRestart".into(), json!(false));
         payload.insert("active".into(), json!(active));
@@ -1669,12 +1729,13 @@ impl SharpeningRuntime {
     pub fn asr_state(&self) -> Value {
         let (value, active, selection, reason) = {
             let state = self.lock();
-            (state.settings.asr, Self::selected_capture_active(&state) && state.selection.upscale,
+            (state.settings.asr, Self::overlay_session_active(&state) && state.selection.upscale,
                 state.selection.json(), state.reason.clone())
         };
         let mut payload = Map::new();
         payload.insert("value".into(), value.to_json());
         payload.insert("runtimeReady".into(), json!(self.options.allow_asr_capture && self.helper_integrity_ok()));
+        payload.insert("asrPaused".into(), json!(self.asr_paused()));
         payload.insert("requiresRestart".into(), json!(false));
         payload.insert("active".into(), json!(active));
         payload.insert("selection".into(), selection);
@@ -2014,13 +2075,17 @@ mod tests {
         }
     }
 
-    struct FakeForeground { identity: Mutex<Result<ForegroundIdentity, String>> }    impl FakeForeground {
-        fn new() -> Self { Self { identity: Mutex::new(Ok(game_identity())) } }
+    struct FakeForeground { identity: Mutex<Result<ForegroundIdentity, String>>, detections: AtomicUsize }    impl FakeForeground {
+        fn new() -> Self { Self { identity: Mutex::new(Ok(game_identity())), detections: AtomicUsize::new(0) } }
         fn set(&self, identity: Result<ForegroundIdentity, String>) { *self.identity.lock().unwrap() = identity; }
+        fn detections(&self) -> usize { self.detections.load(Ordering::SeqCst) }
     }
 
     impl ForegroundSource for FakeForeground {
-        fn detect(&self) -> Result<ForegroundIdentity, String> { self.identity.lock().unwrap().clone() }
+        fn detect(&self) -> Result<ForegroundIdentity, String> {
+            self.detections.fetch_add(1, Ordering::SeqCst);
+            self.identity.lock().unwrap().clone()
+        }
     }
 
     struct FakeRegistration {
@@ -2068,6 +2133,12 @@ mod tests {
     impl Fixture {
         fn new() -> Self { Self::custom(None, vec![FakePlan::ready_active()], 25, 60, true) }
         fn custom(saved: Option<Value>, plans: Vec<FakePlan>, countdown_ms: u64, kill_ms: u64, integrity: bool) -> Self {
+            Self::build(saved, plans, countdown_ms, kill_ms, integrity, true, true)
+        }
+        /// A runtime whose capture gates are chosen explicitly: the real span
+        /// of production shapes (both paused today, ASR-only after the flip).
+        fn build(saved: Option<Value>, plans: Vec<FakePlan>, countdown_ms: u64, kill_ms: u64, integrity: bool,
+                 allow_capture_overlay: bool, allow_asr_capture: bool) -> Self {
             let dir = std::env::temp_dir().join(format!("arc-postprocess-test-{:032x}", rand::random::<u128>()));
             std::fs::create_dir_all(&dir).unwrap();
             if let Some(saved) = &saved {
@@ -2090,8 +2161,8 @@ mod tests {
             let options = RuntimeOptions {
                 dir: dir.clone(),
                 helper_path: Some(dir.join("ArcPower.ScreenSharpen.exe")),
-                allow_capture_overlay: true,
-                allow_asr_capture: true,
+                allow_capture_overlay,
+                allow_asr_capture,
                 ready_timeout: Duration::from_millis(250),
                 kill_timeout: Duration::from_millis(kill_ms),
                 countdown_tick: Duration::from_millis(countdown_ms),
@@ -2263,12 +2334,121 @@ mod tests {
         assert_eq!(result["selection"]["phase"], json!("selected"));
         assert_eq!(result["asr"]["value"], json!({"enabled": true}));
         let commands = fixture.spawner.commands();
-        assert!(commands.contains(&format!("SCALE 4242 {CREATION} 1 0")), "{commands:?}");
+        assert!(commands.contains(&format!("ASR 4242 {CREATION}")), "{commands:?}");
+        assert!(!commands.iter().any(|command| command.ends_with(" 1 0")),
+            "ASR-only must never ask the overlay path for the frame: {commands:?}");
         assert!(wait_until(Duration::from_secs(2), || fixture.runtime.asr_state()["active"] == json!(true)));
         let asr = fixture.runtime.asr_state();
         assert_eq!(asr["requiresRestart"], json!(false));
         assert_eq!(asr["selection"]["phase"], json!("selected"));
         assert!(asr.get("reason").is_none());
+    }
+
+    // The route table is rendered in exactly one place. Each branch writes one
+    // exact command line; an identical state never rewrites it.
+    #[test]
+    fn selected_window_emits_one_exact_command_per_route() {
+        // ASR off, sharpening on.
+        let sharpening = Fixture::new();
+        sharpening.runtime.set_global(SharpeningValue { enabled: true, percentage: 50 }).unwrap();
+        sharpening.runtime.select_foreground_window().unwrap();
+        assert_eq!(sharpening.spawner.commands(), vec![format!("SCALE 4242 {CREATION} 0 50")]);
+
+        // ASR only.
+        let asr = Fixture::new();
+        asr.runtime.set_asr(AsrValue { enabled: true }).unwrap();
+        asr.runtime.select_foreground_window().unwrap();
+        assert_eq!(asr.spawner.commands(), vec![format!("ASR 4242 {CREATION}")]);
+
+        // ASR plus sharpening: only reachable while the overlay is allowed.
+        let both = Fixture::new();
+        both.runtime.set_global(SharpeningValue { enabled: true, percentage: 50 }).unwrap();
+        both.runtime.set_asr(AsrValue { enabled: true }).unwrap();
+        both.runtime.select_foreground_window().unwrap();
+        assert_eq!(both.spawner.commands(), vec![format!("SCALE 4242 {CREATION} 1 50")]);
+
+        // Neither effect: the same route collapses to the idle command.
+        let idle = Fixture::new();
+        idle.runtime.set_global(SharpeningValue { enabled: true, percentage: 0 }).unwrap();
+        idle.runtime.select_foreground_window().unwrap();
+        assert_eq!(idle.spawner.commands(), vec![IDLE_SCALE_COMMAND.to_owned()]);
+
+        // No target: also the idle command.
+        let lost = Fixture::new();
+        lost.runtime.set_global(SharpeningValue { enabled: true, percentage: 50 }).unwrap();
+        lost.runtime.select_foreground_window().unwrap();
+        { let mut state = lost.runtime.lock(); state.selection = Selection::idle(); }
+        lost.runtime.apply_selected_window();
+        assert_eq!(lost.spawner.commands().last().map(String::as_str), Some(IDLE_SCALE_COMMAND));
+    }
+
+    #[test]
+    fn identical_state_does_not_rewrite_the_command() {
+        let fixture = Fixture::new();
+        fixture.runtime.set_asr(AsrValue { enabled: true }).unwrap();
+        fixture.runtime.select_foreground_window().unwrap();
+        let before = fixture.spawner.commands();
+        fixture.runtime.apply_selected_window();
+        fixture.runtime.apply_selected_window();
+        assert_eq!(fixture.spawner.commands(), before, "identical state must not churn the helper");
+    }
+
+    #[test]
+    fn asr_only_run_reports_the_asr_route_from_the_helper_token() {
+        let fixture = Fixture::custom(None, vec![FakePlan {
+            stdout: "READY screen-sharpen-v1\nACTIVE 4242 ASR\n".into(),
+            ..FakePlan::ready()
+        }], 25, 60, true);
+        fixture.runtime.set_asr(AsrValue { enabled: true }).unwrap();
+        fixture.runtime.select_foreground_window().unwrap();
+        assert!(wait_until(Duration::from_secs(2), || fixture.runtime.asr_state()["active"] == json!(true)));
+        let asr = fixture.runtime.asr_state();
+        assert_eq!(asr["active"], json!(true));
+        assert_eq!(asr["value"], json!({"enabled": true}));
+        assert!(asr.get("reason").is_none(), "{asr}");
+        let status = fixture.events(STATUS_CHANNEL).into_iter().rev()
+            .find(|status| status["asrActive"] == json!(true)).expect("an active ASR status");
+        assert_eq!(status["mode"], json!("asr"));
+        assert_eq!(status["active"], json!(true));
+        assert_eq!(status["asrActive"], json!(true));
+        assert_eq!(status["sharpeningActive"], json!(false));
+    }
+
+    // An ineligible thumbnail leaves ASR inactive and surfaces the helper's own
+    // reason. It must never be "rescued" into the overlay command.
+    #[test]
+    fn ineligible_thumbnail_never_falls_back_to_the_overlay_command() {
+        let fixture = Fixture::custom(None, vec![FakePlan {
+            stdout: "READY screen-sharpen-v1\n".into(),
+            stderr: "WARN ASR thumbnail is not eligible for this window\n".into(),
+            exit_on_stop: true, exit_on_close: true,
+        }], 25, 60, true);
+        fixture.runtime.set_asr(AsrValue { enabled: true }).unwrap();
+        fixture.runtime.select_foreground_window().unwrap();
+        let commands = fixture.spawner.commands();
+        assert_eq!(commands, vec![format!("ASR 4242 {CREATION}")], "{commands:?}");
+        assert!(wait_until(Duration::from_secs(2), || {
+            fixture.runtime.asr_state()["reason"] == json!("WARN ASR thumbnail is not eligible for this window")
+        }), "{:?}", fixture.runtime.asr_state());
+        assert_eq!(fixture.runtime.asr_state()["active"], json!(false));
+    }
+
+    // The two capture gates are independent: pausing the overlay must not pause
+    // ASR, and enabling ASR must never unpause the overlay.
+    #[test]
+    fn capture_and_asr_pauses_are_independent_gates() {
+        let fixture = Fixture::build(None, vec![], 25, 60, true, false, true);
+        let global = fixture.runtime.global_state();
+        assert_eq!(global["capturePaused"], json!(true), "{global}");
+        assert_eq!(global["asrPaused"], json!(false), "{global}");
+        let updated = fixture.runtime.set_asr(AsrValue { enabled: true }).unwrap();
+        assert_eq!(updated["value"], json!({"enabled": true}));
+        assert_eq!(updated["asrPaused"], json!(false), "{updated}");
+        assert_eq!(fixture.runtime.global_state()["capturePaused"], json!(true),
+            "enabling ASR must not unpause the overlay");
+        assert_eq!(fixture.runtime.set_global(SharpeningValue { enabled: true, percentage: 50 }).unwrap_err(),
+            SHARPENING_PAUSED_REASON);
+        assert_eq!(fixture.runtime.set_asr(AsrValue { enabled: false }).unwrap()["value"], json!({"enabled": false}));
     }
 
     #[test]
@@ -2529,6 +2709,214 @@ mod tests {
         assert_eq!(runtime.set_asr(AsrValue { enabled: true }).unwrap_err(), ASR_PAUSED_REASON);
         assert_eq!(runtime.asr_state()["reason"], json!(ASR_PAUSED_REASON));
         assert!(!dir.join(SETTINGS_FILE).exists(), "a rejected write must not create the settings file");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// B5: a capture-gated runtime with observable seams - the shape every
+    /// RELEASE install boots with (RuntimeOptions::production hardcodes both
+    /// capture flags off in a release build). The open test build is asserted
+    /// separately by `test_build_opens_both_providers_and_release_keeps_them_closed`.
+    fn capture_gated_seams() -> (PathBuf, Arc<SharpeningRuntime>, Arc<FakeSpawner>, Arc<FakeForeground>, Arc<Mutex<Vec<(String, Value)>>>) {
+        let dir = std::env::temp_dir().join(format!("arc-postprocess-gated-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let spawner = Arc::new(FakeSpawner::new(Vec::new()));
+        let foreground = Arc::new(FakeForeground::new());
+        let emit_events = events.clone();
+        let seams = Seams {
+            spawner: spawner.clone(),
+            foreground: foreground.clone(),
+            registration: Arc::new(FakeRegistration::new(true)),
+            integrity: Arc::new(|_: &Path| true),
+            emit: Some(Arc::new(move |channel: &str, payload: Value| {
+                emit_events.lock().unwrap().push((channel.to_owned(), payload));
+            })),
+        };
+        let runtime = SharpeningRuntime::new(RuntimeOptions {
+            dir: dir.clone(),
+            helper_path: Some(dir.join("helper.exe")),
+            allow_capture_overlay: false,
+            allow_asr_capture: false,
+            ready_timeout: Duration::from_millis(100),
+            kill_timeout: Duration::from_millis(60),
+            countdown_tick: Duration::from_millis(20),
+            hotkey_registration_timeout: Duration::from_millis(100),
+            identity: guard(),
+        }, seams);
+        (dir, runtime, spawner, foreground, events)
+    }
+
+    fn capture_gated_runtime() -> (PathBuf, Arc<SharpeningRuntime>) {
+        let (dir, runtime, ..) = capture_gated_seams();
+        (dir, runtime)
+    }
+
+    // B5: the pause is a BUILD statement, not a per-system claim. The release
+    // default keeps both capture flags false in RuntimeOptions::production for
+    // EVERY machine (the safety stop in
+    // docs/sharpening-rtss-followup-2026-10-20.md), so the old "capture is
+    // unavailable on this system." copy slandered every user's hardware on
+    // every native install.
+    #[test]
+    fn pause_copy_never_blames_the_users_system() {
+        assert_eq!(SHARPENING_PAUSED_REASON,
+            "Screen capture isn't included in this build, so Scale is unavailable.");
+        assert!(!SHARPENING_PAUSED_REASON.contains("on this system"), "{SHARPENING_PAUSED_REASON}");
+        assert!(!ASR_PAUSED_REASON.contains("on this system"), "{ASR_PAUSED_REASON}");
+    }
+
+    /// A runtime built from the real production options with fake seams and
+    /// short timeouts, so the shipped gate values are what the test exercises.
+    /// `gates` overrides the two capture flags: `None` keeps whatever the
+    /// build itself ships, `Some((overlay, asr))` pins an explicit shape.
+    fn production_seams_with(gates: Option<(bool, bool)>) -> (PathBuf, Arc<SharpeningRuntime>, Arc<FakeSpawner>, Arc<FakeForeground>) {
+        let dir = std::env::temp_dir().join(format!("arc-postprocess-production-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spawner = Arc::new(FakeSpawner::new(Vec::new()));
+        let foreground = Arc::new(FakeForeground::new());
+        let mut options = RuntimeOptions::production(&dir);
+        options.dir = dir.clone();
+        options.helper_path = Some(dir.join("helper.exe"));
+        options.ready_timeout = Duration::from_millis(100);
+        options.kill_timeout = Duration::from_millis(60);
+        options.countdown_tick = Duration::from_millis(20);
+        options.hotkey_registration_timeout = Duration::from_millis(100);
+        options.identity = guard();
+        if let Some((allow_capture_overlay, allow_asr_capture)) = gates {
+            options.allow_capture_overlay = allow_capture_overlay;
+            options.allow_asr_capture = allow_asr_capture;
+        }
+        let seams = Seams {
+            spawner: spawner.clone(),
+            foreground: foreground.clone(),
+            registration: Arc::new(FakeRegistration::new(true)),
+            integrity: Arc::new(|_: &Path| true),
+            emit: None,
+        };
+        (dir, SharpeningRuntime::new(options, seams), spawner, foreground)
+    }
+
+    /// The shipped production values, unchanged.
+    fn production_seams() -> (PathBuf, Arc<SharpeningRuntime>, Arc<FakeSpawner>, Arc<FakeForeground>) {
+        production_seams_with(None)
+    }
+
+    /// A release-shaped runtime: the same production values with both capture
+    /// gates closed, the shape every shipped install boots with.
+    fn release_seams() -> (PathBuf, Arc<SharpeningRuntime>, Arc<FakeSpawner>, Arc<FakeForeground>) {
+        production_seams_with(Some((false, false)))
+    }
+
+    // TEST BUILD ONLY: this evaluation tree opens both capture providers so the
+    // cursor fixes can be exercised end to end. The release shape must keep both
+    // closed, and restoring the two flags to `false` is the whole release change.
+    #[test]
+    fn test_build_opens_both_providers_and_release_keeps_them_closed() {
+        let dir = std::env::temp_dir().join("arc-postprocess-production-gates");
+        let options = RuntimeOptions::production(&dir);
+        assert!(options.allow_capture_overlay, "a test build opens the capture overlay");
+        assert!(options.allow_asr_capture, "a test build opens ASR");
+
+        let (dir, runtime, spawner, _) = production_seams();
+        let global = runtime.global_state();
+        assert_eq!(global["capturePaused"], json!(false), "{global}");
+        assert_eq!(global["asrPaused"], json!(false), "{global}");
+        assert_eq!(global["runtimeReady"], json!(true), "{global}");
+        assert!(global.get("reason").is_none(), "an open test build carries no pause reason: {global}");
+        let asr = runtime.asr_state();
+        assert_eq!(asr["value"], json!({"enabled": false}), "{asr}");
+        assert_eq!(asr["active"], json!(false), "{asr}");
+        assert_eq!(asr["asrPaused"], json!(false), "{asr}");
+        assert_eq!(asr["runtimeReady"], json!(true), "{asr}");
+        assert!(asr.get("reason").is_none(), "an open test build carries no pause reason: {asr}");
+
+        // Both providers accept activation, and neither write launches the
+        // helper on its own.
+        assert_eq!(runtime.set_asr(AsrValue { enabled: true }).unwrap()["value"],
+            json!({"enabled": true}));
+        assert_eq!(runtime.set_global(SharpeningValue { enabled: true, percentage: 50 }).unwrap()["value"],
+            json!({"enabled": true, "percentage": 50}));
+        assert_eq!(spawner.spawns.load(Ordering::SeqCst), 0, "a preference write must not launch the helper");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // The release shape is this same code with both flags back at `false`;
+        // it must keep both providers closed and reject every activation.
+        let (dir, runtime, spawner, _) = release_seams();
+        let global = runtime.global_state();
+        assert_eq!(global["capturePaused"], json!(true), "{global}");
+        assert_eq!(global["asrPaused"], json!(true), "{global}");
+        assert_eq!(global["runtimeReady"], json!(false), "{global}");
+        assert_eq!(global["reason"], json!(SHARPENING_PAUSED_REASON), "{global}");
+        let asr = runtime.asr_state();
+        assert_eq!(asr["reason"], json!(ASR_PAUSED_REASON), "{asr}");
+        assert_eq!(runtime.set_global(SharpeningValue { enabled: true, percentage: 50 }).unwrap_err(),
+            SHARPENING_PAUSED_REASON);
+        assert_eq!(runtime.set_asr(AsrValue { enabled: true }).unwrap_err(), ASR_PAUSED_REASON);
+        assert_eq!(spawner.spawns.load(Ordering::SeqCst), 0, "a closed build must not launch the helper");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // Both gates being open does not mean a session starts: with every effect
+    // still Off (the shipped defaults), none of the entry points may probe the
+    // foreground window or spawn the helper. The preference write is
+    // deliberately not asserted as a rejection here - this build accepts it.
+    #[test]
+    fn production_build_stays_idle_until_an_effect_is_enabled() {
+        let (dir, runtime, spawner, foreground) = production_seams();
+        assert_eq!(runtime.select_foreground_window().unwrap_err(), TURN_ON_FIRST);
+        assert_eq!(runtime.toggle_scale_from_hotkey().unwrap_err(), TURN_ON_FIRST);
+        assert_eq!(foreground.detections(), 0, "a build with no effect enabled must not probe the foreground window");
+        assert_eq!(spawner.spawns.load(Ordering::SeqCst), 0, "a build with no effect enabled must not spawn the helper");
+        assert_eq!(runtime.global_state()["capturePaused"], json!(false),
+            "the AIS gate is open in this test build");
+        assert_eq!(runtime.asr_state()["asrPaused"], json!(false),
+            "the ASR gate is open in this test build");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // B5: the renderer gates Scale on a STABLE BOOLEAN, never on the reason
+    // copy (a string match would break on the first copy edit and cannot tell a
+    // build limitation from a driver error).
+    #[test]
+    fn capture_paused_is_a_stable_boolean_in_the_global_payload() {
+        let fixture = Fixture::new();
+        let capturing = fixture.runtime.global_state();
+        assert_eq!(capturing["capturePaused"], json!(false), "a capturing runtime is not paused: {capturing}");
+        assert_eq!(capturing["asrPaused"], json!(false), "{capturing}");
+        let (dir, runtime) = capture_gated_runtime();
+        let paused = runtime.global_state();
+        assert_eq!(paused["capturePaused"], json!(true), "{paused}");
+        assert_eq!(paused["asrPaused"], json!(true), "{paused}");
+        assert_eq!(paused["reason"], json!(SHARPENING_PAUSED_REASON), "{paused}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // capturePaused is the overlay gate alone: opening the ASR gate must
+        // never read as "Scale is available".
+        let split = Fixture::build(None, vec![FakePlan::ready()], 25, 60, true, false, true);
+        let state = split.runtime.global_state();
+        assert_eq!(state["capturePaused"], json!(true), "{state}");
+        assert_eq!(state["asrPaused"], json!(false), "{state}");
+        assert_eq!(state["reason"], json!(SHARPENING_PAUSED_REASON), "{state}");
+    }
+
+    // B5: the keyboard twin of the disabled Scale button. The registered
+    // shortcut must not begin a selection on a build that carries no screen
+    // capture: that path announces "Checking the foreground window…", probes
+    // the foreground process, then ends in the pause reason - a guaranteed
+    // failure with a countdown in front of it.
+    #[test]
+    fn capture_gated_hotkey_reports_the_pause_without_starting_a_selection() {
+        let (dir, runtime, spawner, foreground, events) = capture_gated_seams();
+        assert_eq!(runtime.toggle_scale_from_hotkey().unwrap_err(), SHARPENING_PAUSED_REASON);
+        assert_eq!(foreground.detections(), 0, "a paused build must not probe the foreground window");
+        assert_eq!(spawner.spawns.load(Ordering::SeqCst), 0, "a paused build must not spawn the helper");
+        assert_eq!(runtime.lock().selection.phase, Phase::Idle);
+        let phases: Vec<String> = events.lock().unwrap().iter()
+            .filter(|(channel, _)| channel == STATUS_CHANNEL)
+            .filter_map(|(_, payload)| payload["selection"]["phase"].as_str().map(str::to_owned))
+            .collect();
+        assert!(!phases.iter().any(|phase| phase == "countdown"),
+            "the shortcut must not announce a selection it cannot complete: {phases:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

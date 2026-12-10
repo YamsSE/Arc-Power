@@ -53,6 +53,145 @@ export function stabilityOutcomeLabel(
 export const STABILITY_UNKNOWN_RUN_NOTE =
   'This run is no longer tracked by the host. The last saved report is shown instead.';
 
+/**
+ * Copy for the abort reasons the native runtime names on its own. A reason the
+ * renderer does not know still falls back to a bare "Aborted": silence is
+ * honest, inventing a cause is not.
+ */
+export const STABILITY_ABORT_REASON_COPY: Readonly<Record<string, string>> = {
+  'gpu-temperature': 'Aborted — GPU reached its safety temperature limit',
+  'whea': 'Aborted — a WHEA hardware error was recorded during the run',
+  'tdr': 'Aborted — GPU hang/TDR: Windows reset the display driver',
+  'artifact-error': 'Aborted — artifact readback mismatch in the workload output',
+  'workload-error': 'Aborted — the stress workload failed',
+  'workload-hung': 'Aborted — GPU hang: the workload stopped retiring work for 1.5 s',
+  'workload-stalled': 'Aborted — GPU stopped retiring work and the workload made no progress',
+  'not-stressing': 'Aborted — the GPU was not stressed by the workload',
+  'driver-fault': 'Aborted — a display driver fault was reported',
+  'sysman-reset-required': 'Aborted — Sysman required a device reset',
+  'sysman-memory-degraded': 'Aborted — Sysman reported degraded memory',
+  'tdr-policy-unsafe': 'Aborted — TDR policy unsafe (Windows waits ~60 s for a GPU hang)',
+  'tdr-reboot-pending': 'Aborted — the TDR policy change is pending a Windows restart',
+};
+
+/** Exact copy for a known abort reason; anything else is a bare "Aborted". */
+export function stabilityAbortReasonCopy(reason: string | null | undefined, abortDetails?: unknown): string {
+  if (reason === 'not-stressing' && abortDetails && typeof abortDetails === 'object') {
+    const details = abortDetails as Record<string, unknown>;
+    const numberText = (value: unknown): string =>
+      typeof value === 'number' && Number.isFinite(value) ? String(value) : 'unknown';
+    if (details.failedFloor === 'checksPerSec') {
+      return "Aborted — the workload's stability checks did not run often enough ("
+        + numberText(details.checks) + ' checks, ' + numberText(details.checksPerSec)
+        + '/s; the workload can sustain about 3/s)';
+    }
+    if (details.failedFloor === 'meanPowerW') {
+      return 'Aborted — the card drew ' + numberText(details.meanPowerW) + ' W of its '
+        + numberText(details.powerLimitW) + ' W limit; the workload is memory-bound and typically sits near half';
+    }
+  }
+  if (typeof reason !== 'string') return 'Aborted';
+  // Own keys only: 'constructor'/'toString' must not reach Object.prototype.
+  if (!Object.hasOwn(STABILITY_ABORT_REASON_COPY, reason)) return 'Aborted';
+  return STABILITY_ABORT_REASON_COPY[reason];
+}
+
+/** The host's revert-on-abort state (contract B1). Every field is optional so
+ *  an older host that ignores the request still typechecks. */
+export type StabilityRevertState = 'none' | 'pending' | 'reverted' | 'failed' | 'unavailable';
+export type StabilityRevertTarget = 'stock' | 'lkg';
+export interface StabilityRevert {
+  revertState?: StabilityRevertState | null;
+  reverted?: boolean | null;
+  revertTarget?: StabilityRevertTarget | null;
+  revertError?: string | null;
+}
+
+/**
+ * The sentence appended after every abort verdict. A revert the host performed
+ * names its target; a failed revert is loud and asks for a manual reset; a
+ * pending revert says so. An unavailable/absent revert adds nothing, so a
+ * surface that never reverted stays exactly as it was.
+ */
+export function revertSuffix(revert: StabilityRevert | null | undefined): string {
+  if (!revert) return '';
+  // A failure is error-severity EVERYWHERE: it outranks any reverted flag a
+  // contradictory reply might also carry.
+  if (revert.revertState === 'failed') {
+    return ' Revert FAILED — reset the tuning manually'
+      + (typeof revert.revertError === 'string' && revert.revertError.length > 0
+        ? ' (' + revert.revertError + ')'
+        : '');
+  }
+  if (revert.reverted === true || revert.revertState === 'reverted') {
+    if (revert.revertTarget === 'stock') return ' Tuning was reverted to stock (driver defaults).';
+    if (revert.revertTarget === 'lkg') return ' Tuning was reverted to your last verified tuning.';
+    // The host says it reverted but names no target: say only that much.
+    return ' Tuning was reverted.';
+  }
+  if (revert.revertState === 'pending') return ' Reverting the tuning now…';
+  return '';
+}
+
+/** One surface's revert evidence: suffix, severity, and the state it named. */
+export interface StabilityRevertView {
+  suffix: string;
+  severity: 'error' | 'info';
+  state: StabilityRevertState | null;
+}
+
+/**
+ * Choose the revert evidence a surface renders. A live run owns its own
+ * verdict; only when there is no run may the saved report supply the revert
+ * fields (a report-only abort with a failed revert must not read bare). The
+ * SAME evidence drives the suffix, the severity and the state attribute.
+ */
+export function stabilityRevertView(
+  run: Partial<StabilityRevert> | null | undefined,
+  report: Partial<StabilityRevert> | null | undefined,
+): StabilityRevertView {
+  const evidence = run ? stabilityRevertFields(run) : stabilityRevertFields(report);
+  return {
+    suffix: revertSuffix(evidence),
+    severity: evidence?.revertState === 'failed' ? 'error' : 'info',
+    state: evidence?.revertState ?? null,
+  };
+}
+
+/**
+ * The stress DIALOG's revert evidence. The dialog's verdict always comes from
+ * the live run, so it must never borrow a saved report's revert row: with no
+ * run the dialog is "Ready" and stays free of historical revert copy. One
+ * evidence source drives both the verdict and the row.
+ */
+export function stabilityStressRevertView(
+  run: Partial<StabilityRevert> | null | undefined,
+  _report: Partial<StabilityRevert> | null | undefined,
+): StabilityRevertView {
+  if (!run) return { suffix: '', severity: 'info', state: null };
+  return stabilityRevertView(run, null);
+}
+
+/**
+ * Copy the revert fields off a host status/report. Returns null when the host
+ * published none (an older host that ignores `onAbort`), so a surface never
+ * invents a revert state out of an absent field.
+ */
+export function stabilityRevertFields(
+  source: Partial<StabilityRevert> | null | undefined,
+): StabilityRevert | null {
+  if (!source) return null;
+  const present = source.revertState != null || source.reverted != null
+    || source.revertTarget != null || source.revertError != null;
+  if (!present) return null;
+  return {
+    revertState: source.revertState ?? null,
+    reverted: source.reverted ?? null,
+    revertTarget: source.revertTarget ?? null,
+    revertError: source.revertError ?? null,
+  };
+}
+
 export type StabilityLabTone = StabilityDialogOutcome | 'running' | 'unknown' | 'ready';
 
 export interface StabilityLabStatusView {
@@ -71,6 +210,28 @@ export interface StabilityLabStatusView {
  * progress. `reportOutcome` is only used for a run the host no longer has a
  * status for at all (the event missed before the panel mounted).
  */
+/** The badge text/severity: reported revert failures show even on a cancelled
+ *  terminal, and the SAME evidence drives the text and the error styling. */
+export interface StabilityLabBadgeView {
+  text: string;
+  severity: 'error' | 'info';
+  state: StabilityRevertState | null;
+}
+
+export function stabilityLabBadgeView(
+  view: StabilityLabStatusView,
+  run: Partial<StabilityRevert> | null | undefined,
+  report: Partial<StabilityRevert> | null | undefined,
+): StabilityLabBadgeView {
+  const revert = stabilityRevertView(run, report);
+  const show = revert.severity === 'error' || view.tone === 'aborted';
+  return {
+    text: view.text + (show ? revert.suffix : ''),
+    severity: revert.severity,
+    state: revert.state,
+  };
+}
+
 export function stabilityLabStatusView(
   run: { state?: string | null; outcome?: string | null; known?: boolean } | null | undefined,
   reportOutcome: string | null | undefined,
@@ -88,4 +249,3 @@ export function stabilityLabStatusView(
     note: null,
   };
 }
-

@@ -85,6 +85,7 @@ pub mod arc_sleep_controller;
 pub mod arc_sleep_system;
 pub mod native_store;
 pub mod sidecar_file;
+pub mod session_open;
 pub mod driver_package;
 pub mod game_profile_contract;
 pub mod recording_contract;
@@ -106,6 +107,11 @@ pub mod overlay_layout_channels;
 #[allow(dead_code)]
 pub mod auto_oc;
 pub mod auto_oc_journal;
+// Property-driven stock witness for automatic recovery (P1: witness + evidence).
+pub mod tuning_recovery;
+// Session last-known-good store: the tuple a passing validation run proved, so
+// a later failed run reverts to it instead of throwing the tuning away.
+pub mod tuning_lkg;
 pub mod recording_wire;
 pub mod recording_paths;
 pub mod recording_playback;
@@ -126,6 +132,9 @@ pub mod stability_store;
 pub mod stability_runtime;
 pub mod stability_whea;
 pub mod stability_workload;
+// Reboot-aware TDR policy assessment: pure, fixture-tested, and read once at
+// launch. No run gate consumes it yet.
+pub mod tdr_policy;
 pub mod platform_context;
 pub mod game_profile_store;
 pub mod recording_store;

@@ -1,5 +1,59 @@
 # Changelog
 
+## 1.4.0-preview — 2026-12-10
+
+### Major Fixes
+- ASR: a hidden game pointer no longer leaves the last cursor sprite (spinner) on screen. Cursor sampling is tri-state — hidden (`SetCursor(nullptr)`), uninformative (own blank / suppressed / null), or a real shape; hidden clears the cached shape.
+- ASR: the 50 ms `SendMessageTimeout` cursor ask moved off the host/hook thread onto a `ThumbnailCursorAsker` worker with a monotonic revision; the window procedure only requests and applies. Removes a per-mousemove input-lag stall.
+- ASR: enlarged cursor aligned with the real pointer — closed-loop warp (integrate from the observed event, `GetCursorPos` readback after each `SetCursorPos`) and nearest-pixel rounding instead of flooring (≤ 0.5 source px in fit/stretch/cover).
+- Tray: a deliberate right-click after the menu was closed by clicking elsewhere is no longer swallowed. Suppression is bounded to 250 ms, applies only inside the tray icon rect, and clears on focus-gained and on open.
+- Tuning page repaints from the driver after an automatic revert; stale "Applied" markers clear (a reverted VRAM clock no longer reads "2484 MHz Applied").
+- A control the supervised re-read cannot answer is shown as "—" / "Driver unavailable" with Apply withheld, instead of showing a stale value.
+- Countdown and polling timers no longer freeze when the window is minimised or occluded (shared WebView browser args; Electron `backgroundThrottling: false`).
+- Validation windows no longer abort as "not-stressing" on the old 65 % power floor; the floor is 0.35 of the applied watts limit, scaled by workload intensity (0.25–1.0).
+- Validation load decisions use the raw check rate (`probeCoverage.checksPerSecRaw`); the display-rounded value could flip the verdict.
+- A since-start published rate can no longer stand in for a window's load; such a window now fails as `unmeasured-throughput`.
+- Undervolt: a VRAM step that passed while the session later recorded a fault is now caught and stepped back.
+- Undervolt: a successful coverage retest now marks the row passed.
+- Undervolt/Stability: session start retries on `ALREADY_ACTIVE` (5 attempts, 250 ms).
+
+### Additions
+- `loadProfile` run option (`soak` default, `curve-sweep` opt-in); invalid values are refused.
+- Native curve-sweep workload (H → M → L → M, 1000/500/225/500 ms) with a coverage verdict requiring ≥ 8 samples, ≥ 3 levels, ≥ 500 MHz spread.
+- New stability evidence fields: `loadProfile`, `workloadProfile`, `workloadLevel`, `workloadLevelTicks`, `workloadCycleMs`, `workloadPlanIntensity`, `curveCoverage`, `curveSamples` (≤ 512), `metrics.gpuVoltageV`, `metrics.throttle`, `probeCoverage`, `abortDetails`.
+- Shared window classifier for tuning runs (new `pure/window-verdict.ts`) plus `pure/window-status.ts`.
+- Named failure causes on tuning rows (artifact / TDR / WHEA / driver fault / threshold / load collapse / allocation / early session end / clock loss).
+- Tray menu click-path diagnostic logging.
+- Build gate `assertHelperFresh()`: staging refuses a screen-sharpening helper older than any of its seven native/FSR inputs.
+
+### UI Changes
+- Tuning's stress-test toggle copy names the 60 s window.
+- Undervolt table uses the shared five-column layout; VRAM rows show "· N MHz observed (+Δ)".
+- Failed and unverified rows print a named cause instead of a bare glyph.
+- Tray menu tightened: padding 5 → 3 px, row height 34 → 28 px (36 → 30 px high contrast), column gap 8 → 6 px, separator margins reduced.
+
+### Feature Adjustments
+- Auto OC core cap 200 → 175 MHz (25 MHz steps unchanged).
+- Auto Undervolt targets now −20 / −40 / −60 mV, replacing a single −100 mV target over five rungs.
+- Manual supervised stress test 30 → 60 s.
+- Every Undervolt 60 s validation runs in its own `validation:true` session.
+- Undervolt noise band is `max(50, |b0−b1|)`; the "spread > 25 MHz" second-baseline trigger is gone.
+- Undervolt "reach" is reported evidence, no longer a pass/fail gate.
+- Curve-sweep windows use a 0.5× unique-bytes load floor; `curve-coverage-unverified` is an evidence gap (no revert, no LKG).
+- `not-stressing` abort text names the failing floor with real numbers.
+
+### Internal / Diagnostics
+- `--probe-cursor-transform` extended: hidden-pointer shape clearing, closed-loop warp (exact / clamped-short / one-count reversal), hotspot edges, quantisation across fit/stretch/cover, stalled-game non-blocking ask.
+- Rust tests pin the curve-sweep contract, `loadProfile` request/report, bounded 512-sample ring, raw-rate boundaries, D5 stock-fallback arbitration, and that both WebView builders share browser arguments.
+- `stock_fallback` extracted into a pure `stock_fallback_verification`; semantics unchanged.
+
+### Known limitations
+- Preview build: both capture gates are open (`allow_capture_overlay`, `allow_asr_capture`). The recorded GPU-crash/frame-pacing safety stop is documented and pinned by test only — it is not in effect in this build.
+- The screen-sharpening helper in this preview is restored from an earlier binary (`77B99EB0…`) and does not correspond to the current helper sources; the ASR cursor fixes above are source- and probe-verified, not proven present in the shipped helper.
+- Curve-sweep DVFS response is unproven; proving it needs a user-approved live stock validation, never run automatically.
+- Absolute-position warping cannot be edge-stable against an external pointer writer (game recentring, `ClipCursor`); the readback corrects only the warp's own mismatch.
+- Undervolt "reach" no longer blocks a pass on its own.
+
 ## Unreleased
 
 ### Added
@@ -46,9 +100,35 @@
   restores a user's exact custom value or removes a value that did not exist;
   the card reports the live default / applied / custom values. Standalone
   Electron (dev) refuses the action instead of writing without a snapshot.
+- **TDR-policy gate before Auto Tuning (Overclock + Undervolt).** Both start
+  paths read the host's TDR verdict (`TdrLevel` / `TdrDelay` / `TdrDdiDelay`,
+  boot-effective values versus the live registry) before planning or writing
+  anything. An unsafe or reboot-pending policy shows an inline warning with a
+  one-click **Revert TDR delay** for the consented tweak plus **Proceed
+  anyway** / **Cancel**, with the restart note only when a change is actually
+  pending; a proceed is recorded in the sweep journal as a TDR-policy override.
+  An **unknown** verdict blocks without offering Revert or a restart claim. A revert that leaves a fresh verdict fully safe continues
+  the start with no forced restart, while a still-unsafe or pending verdict
+  keeps the restart requirement (the state-neutral note, never a "~60 s"
+  claim).
+- **Live driver-error detection and faster fail-safe aborts.** A live
+  `driverError` sample lane (identity mismatch or a lost-device read) feeds
+  `driverErrorCount` on the run report, a workload that stops retiring work
+  aborts as `workload-hung` after a 1500 ms hang deadline, and a progress-stall
+  watchdog aborts as `workload-stalled` after 3 consecutive non-advancing
+  checks (2 below a 400 ms cadence) instead of waiting out the window. Each
+  reason - including `workload-hung` - now has its own "Aborted — …" copy.
 
 ### Changed
 
+- **A TDR is never reported as `unavailable`.** A device-loss/TDR signal
+  recorded earlier in a run now outranks the generic `unavailable` outcome, so
+  the report names the hardware event instead of a vanished adapter, and the
+  Auto Tuning runner fails that row rather than treating the window as
+  inconclusive.
+- **VF Overclock removed.** Auto Tuning no longer offers the VF Overclock mode;
+  Overclock (Core Offset) and Undervolt (VF Curve) remain. Saved curve-only
+  profiles (`vfCurveAutoTuned:true`) still apply unchanged.
 - **The app's own overlay is named Arc Power Overlay.** The hook-free renderer
   and its persisted provider id (`arcpower`) now use the product's own name
   everywhere. A settings file that still stores the former `capframex` id is
@@ -147,6 +227,18 @@
   long catalogues). The controls are 28 px with 13 px text, and the Stability
   Lab row wraps its actions below 1100 px so Cancel is no longer clipped at
   1000/900 px.
+- **The D3D11 soak leaves VRAM for the desktop.** The workload sized its
+  resident set at 80% of the adapter's reported VRAM: **10.19 GB of a 12 GB
+  B580**, leaving ~1.8 GB for the desktop, compositor and WebView2. Residency
+  then paged, frames in flight collapsed to one, and the supervised run read
+  43 °C / 56 W / ~20 GB/s while the new "not stressing" gate failed it — the
+  card looked full and was idle. The target is now `min(60% of total,
+  total - 4 GiB)` with a 2 GiB floor (itself capped at half a small card) and a
+  fixed 4 GiB cap when DXGI reports no dedicated VRAM, i.e. **~7.6 GB on the
+  12 GB B580** with ~4.7 GiB left free so the engine stays fed. An allocation
+  that still cannot reach its target keeps reporting
+  `vramAllocationComplete:false`, and a window that still cannot stress stays
+  inconclusive; neither is a pass, and neither crashes the run.
 
 ### Known limits
 
@@ -221,6 +313,18 @@
 
 ### Fixed
 
+- **ASR no longer becomes click-through when a game hides its cursor.** Cursor
+  visibility and input routing were one decision: a game that answered
+  `WM_SETCURSOR` `FALSE` made the upscaled overlay `WS_EX_TRANSPARENT`, so the
+  mouse was no longer mapped. Hover highlighted a different card than the one
+  under the pointer (the game read client coordinates from the physical overlay
+  position) and a click outside the game window went to whatever was beneath it.
+  Routing is now its own decision, taken from the block's state and never from
+  the game's cursor answer: while the block is active the overlay always
+  intercepts, warps and forwards mapped input, and only the sprite follows the
+  answer. Click-through is applied only when the block has no eligible target,
+  is stopped, has lost its pointer, or the game is not foreground — all four are
+  asserted by `--probe-cursor-transform`.
 - **Installed auto-update now drives the NSIS setup.** The updater reads
   `InstallLocation` from the HKLM uninstall registration (HKCU fallback),
   stages a host copy as a supervisor, exits, then runs
@@ -305,11 +409,17 @@
 
 ### Known issues
 
-- **The 1.4 installer has never been executed.** `build/setup.nsi` compiles
-  and its source is fixture-checked, but no install, upgrade, silent update or
-  uninstall has been run on a machine or VM. An elevated VM pass (install,
-  uninstall with data preserved, opt-in cleanup, silent update) is still
-  required before shipping the setup.
+- **The 1.4 setup has one dev-machine cycle, not a release gate.** On
+  2026-12-07 one interactive install and uninstall cycle ran on the developer's
+  Windows machine against a **pre-final** artifact; the captures (report, JSON
+  records, screenshots) are kept with the development evidence and are not
+  shipped. It found the `$APPDATA` cleanup defects. The purge fix lives only in
+  the current `build/setup.nsi`, and the opt-in cleanup decision now runs in the
+  app via the new Rust CLI; neither surface has been exercised by a cycle. The
+  current source still needs the elevated VM pass in
+  `docs/manual-verification/installer.md` before shipping. Silent update is
+  unexercised; code signing is not implemented, so the live update round trip is
+  blocked on it.
 - **ReBAR is unverified on A-series and OEM-driver hardware.** The new
   ConfigMgr rule is live-verified on the owner's B580 (16 GiB assigned window
   versus a 20 MiB WMI join); no A-series or OEM machine has reported a
@@ -354,8 +464,6 @@
   one-click copy of the app version, Windows build, GPU and driver rows,
   startup registration state and the tails of the operational logs, with the
   toast text at the top. No profile contents or credentials are included.
-- **Density and scale.** Settings gains a Density (Comfortable/Compact) and
-  Scale (90/100/110/125%) control for the whole window. Stored per PC.
 - **Consistent temperature colours.** CPU, GPU and VRAM temperatures share one
   advisory scale (warm/hot/critical) on the monitoring page.
 - **Tray quick actions.** The native tray lists every unique saved OC profile

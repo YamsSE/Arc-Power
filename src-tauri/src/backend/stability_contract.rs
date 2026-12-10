@@ -1,6 +1,49 @@
 //! Pure Stability Lab request, telemetry, evidence, and report contract.
+use super::tdr_policy::{TdrState,TdrVerdict,CODE_UNKNOWN};
 use serde_json::{json,Map,Value};
 use std::collections::HashSet;
+
+/// The additive, read-only `tdrPolicy` object carried by a run start, the live
+/// status, the saved report and the registry catalog. `None` is the host that
+/// wired no TDR source: it still publishes the full shape, with state
+/// `unknown` and the fail-closed code, so a renderer gate never has to guess.
+pub fn tdr_policy_view(verdict:Option<&TdrVerdict>)->Value {
+    let Some(verdict)=verdict else {
+        return json!({
+            "state":TdrState::Unknown.as_str(),
+            "code":CODE_UNKNOWN,
+            "rebootPending":false,
+            "effective":Value::Null,
+            "observed":Value::Null,
+            "reasons":["no TDR policy source is wired in this host"],
+            "detail":"TDR policy cannot be assessed: no TDR policy source is wired in this host. Long-run tuning stays blocked until it can be assessed.",
+        });
+    };
+    let values=|values:Option<super::tdr_policy::TdrValues>| values.map_or(Value::Null,|values| json!({
+        "level":values.level,"delaySec":values.delay_sec,"ddiDelaySec":values.ddi_delay_sec,
+    }));
+    json!({
+        "state":verdict.state.as_str(),
+        "code":verdict.code,
+        "rebootPending":verdict.reboot_pending,
+        "effective":values(verdict.effective),
+        "observed":values(verdict.observed),
+        "reasons":verdict.reasons,
+        "detail":verdict.detail,
+    })
+}
+
+/// The one-line warning a surface shows when the policy is not safe. Absent
+/// when the effective policy is safe; a safe-but-reboot-pending policy is
+/// reported through `code` instead, exactly like the verdict.
+pub fn tdr_policy_warning(verdict:Option<&TdrVerdict>)->Option<&'static str> {
+    match verdict.map(|verdict| verdict.state) {
+        Some(TdrState::Safe)=>None,
+        Some(TdrState::Unsafe)=>
+            Some("TDR policy is unsafe: Windows may reset the GPU driver while this run is in progress."),
+        _=>Some("The TDR policy could not be assessed; treat this run as diagnostic only."),
+    }
+}
 
 pub const STABILITY_SCHEMA_VERSION:u64=1;
 pub const STABILITY_CADENCE_MIN_MS:u32=250;
@@ -14,6 +57,16 @@ pub trait StabilityClock {fn now_ms(&self)->f64;fn now_iso(&self)->&str;}
 
 fn js_trim(text:&str)->&str {text.trim_matches(|c:char|matches!(c,'\u{0009}'..='\u{000d}'|'\u{0020}'|'\u{00a0}'|'\u{1680}'|'\u{2000}'..='\u{200a}'|'\u{2028}'|'\u{2029}'|'\u{202f}'|'\u{205f}'|'\u{3000}'|'\u{feff}'))}
 fn slice(text:&str,max:usize)->Result<String,String> {String::from_utf16(&text.encode_utf16().take(max).collect::<Vec<_>>()).map_err(|_|"JS UTF-16 truncation produced a lone surrogate; refusing lossy stability metadata".into())}
+/// One-line, bounded workload error text for a persisted report. A driver
+/// message can be multi-line or carry control characters, which would break a
+/// report row and a log line; they are stripped before the 240-unit bound, the
+/// same bound the run controller applies with `error_limit`.
+fn clean_workload_error(text:&str)->Option<String> {
+    let flattened:String=text.chars().filter(|ch|!ch.is_control()).collect();
+    let trimmed=js_trim(&flattened);
+    if trimmed.is_empty(){return None;}
+    slice(trimmed,240).ok()
+}
 pub fn normalize_stable_device_key(value:&Value)->Option<String> {
     value.as_str().map(js_trim).filter(|s|(2..=512).contains(&s.encode_utf16().count())).map(str::to_owned)
 }
@@ -73,7 +126,27 @@ pub fn normalize_stability_request(payload:&Value)->Result<Value,String> {
         .or_else(||payload.get("probeInterval").and_then(Value::as_f64)
             .filter(|value|value.is_finite()&&*value>=1.0).map(|value|value.round() as u64))
         .map(|value|value.clamp(1,64));
-    let mut normalized=json!({"deviceKey":key,"cadenceMs":cadence,"durationSec":duration});
+    // What a non-passing run does to the tuning it started from. The target is
+    // echoed always so the status/report contract has one shape; an unknown
+    // value is refused instead of silently falling back to "none" (which would
+    // leave a tuned card behind a failed validation).
+    let on_abort=match payload.get("onAbort") {
+        // Only an OMITTED field defaults. An explicit null is a present,
+        // unsupported value and must not silently become "none".
+        None=>"none",
+        Some(Value::String(value)) if ["none","restore-lkg","reset-default"].contains(&value.as_str())=>value.as_str(),
+        Some(_)=>return Err("stability abort target is invalid".into()),
+    };
+    let load_profile=match payload.get("loadProfile") {
+        None=>"soak",
+        Some(Value::String(value)) if ["soak","curve-sweep"].contains(&value.as_str())=>value.as_str(),
+        Some(_)=>return Err("stability load profile is invalid".into()),
+    };
+    // Only a real boolean opts a run into the validation gate; a string or a
+    // number is not a claim that the caller understood the gate.
+    let validation=payload.get("validation").and_then(Value::as_bool).unwrap_or(false);
+    let mut normalized=json!({"deviceKey":key,"cadenceMs":cadence,"durationSec":duration,
+        "onAbort":on_abort,"validation":validation,"loadProfile":load_profile});
     if let Some(probe)=probe { normalized["probeInterval"]=json!(probe); }
     Ok(normalized)
 }
@@ -116,6 +189,10 @@ pub fn classify_stability_run(input:&Value)->Value {
     let evidence=input.get("workloadEvidence")==Some(&Value::Bool(true))||workload_evidence_of(input);
     let hint=input.get("outcomeHint").and_then(Value::as_str);
     let outcome=if input.get("cancelled")==Some(&Value::Bool(true))||hint==Some("cancelled"){"cancelled"}
+        // A device-removed event inside the window is hardware evidence, not
+        // missing data: it outranks an "unavailable" hint or a zero sample
+        // count, so the report can never file a TDR under "device vanished".
+        else if numeric_or_zero(input.get("tdrCount"))>0.0{"aborted"}
         else if input.get("aborted")==Some(&Value::Bool(true))||hint==Some("aborted"){"aborted"}
         else if input.get("unavailable")==Some(&Value::Bool(true))||hint==Some("unavailable")||count==0.0{"unavailable"}
         else if !evidence{"no-workload"}
@@ -144,6 +221,43 @@ pub fn classify_stability_run(input:&Value)->Value {
     json!({"outcome":outcome,"workloadEvidence":evidence,"freshSampleCount":fresh,"sampleCount":count,"freshRatio":if count!=0.0{fresh/count}else{0.0},"missingMetrics":missing_metrics,
         "thresholdBreaches":numeric_or_zero(input.get("thresholdBreaches")).max(0.0),"driverErrorCount":numeric_or_zero(input.get("driverErrorCount")).max(0.0),"wheaErrorCount":numeric_or_zero(input.get("wheaErrorCount")).max(0.0)})
 }
+/// Canonicalise the three policy values. Each entry is a whole number or
+/// null (absent = the documented Windows default); anything else becomes null
+/// rather than a guess.
+fn clean_tdr_values(value:&Value)->Option<Value> {
+    let object=value.as_object()?;
+    let mut clean=Map::new();
+    for key in ["level","delaySec","ddiDelaySec"] {
+        let entry=object.get(key).and_then(Value::as_u64).map(|value|json!(value)).unwrap_or(Value::Null);
+        clean.insert(key.into(),entry);
+    }
+    Some(Value::Object(clean))
+}
+
+/// The persisted `tdrPolicy` object. An unrecognised state drops the whole
+/// object: a stored gate input must never be invented from a partial record.
+fn clean_tdr_policy(value:&Value)->Result<Option<Value>,String> {
+    let Some(object)=value.as_object() else { return Ok(None); };
+    let Some(state)=object.get("state").and_then(Value::as_str)
+        .filter(|state|["safe","unsafe","unknown"].contains(state)) else { return Ok(None); };
+    let code=object.get("code").and_then(Value::as_str)
+        .filter(|code|["tdr-policy-unsafe","tdr-reboot-pending","tdr-policy-unknown"].contains(code))
+        .map(|code|json!(code)).unwrap_or(Value::Null);
+    let reboot_pending=object.get("rebootPending").and_then(Value::as_bool).unwrap_or(false);
+    let effective=object.get("effective").and_then(clean_tdr_values).unwrap_or(Value::Null);
+    let observed=object.get("observed").and_then(clean_tdr_values).unwrap_or(Value::Null);
+    let mut reasons=Vec::new();
+    for reason in object.get("reasons").and_then(Value::as_array).into_iter().flatten() {
+        let Some(reason)=reason.as_str() else { continue; };
+        reasons.push(json!(slice(reason,120)?));
+        if reasons.len()>=8 { break; }
+    }
+    let detail=object.get("detail").and_then(Value::as_str)
+        .map(|detail|slice(detail,240)).transpose()?.unwrap_or_default();
+    Ok(Some(json!({"state":state,"code":code,"rebootPending":reboot_pending,
+        "effective":effective,"observed":observed,"reasons":reasons,"detail":detail})))
+}
+
 pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Result<Option<Value>,String> {
     if report.is_null(){return Err("Cannot read properties of null (reading 'target')".into());}
     let target=report.get("target").filter(|v|is_object(v)).unwrap_or(&Value::Null);
@@ -173,8 +287,85 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
         "thresholdBreaches":js_round(numeric_or_zero(report.get("thresholdBreaches"))).max(0.0),
         "driverErrorCount":js_round(numeric_or_zero(report.get("driverErrorCount"))).max(0.0),
         "wheaErrorCount":js_round(numeric_or_zero(report.get("wheaErrorCount"))).max(0.0)});
+    // New evidence is opt-in so reports written before this contract retain
+    // their exact shape. Never persist unrecognised metrics or coverage keys.
+    let count=|value:Option<&Value>| finite(value).map(|n|js_round(n).max(0.0) as u64).unwrap_or(0);
+    if ["loadProfile","workloadProfile","workloadLevel","workloadLevelTicks",
+        "workloadCycleMs","workloadPlanIntensity","curveCoverage"].iter().any(|key|report.get(*key).is_some()) {
+        for key in ["loadProfile","workloadProfile"] {
+            let profile=if report.get(key).and_then(Value::as_str)==Some("curve-sweep") {"curve-sweep"} else {"soak"};
+            normalized[key]=json!(profile);
+        }
+        let level=report.get("workloadLevel").and_then(Value::as_str)
+            .filter(|level|["h","m","l"].contains(level));
+        let ticks=report.get("workloadLevelTicks");
+        normalized["workloadLevel"]=json!(level);
+        normalized["workloadLevelTicks"]=json!({
+            "h":count(ticks.and_then(|v|v.get("h"))),"m":count(ticks.and_then(|v|v.get("m"))),
+            "l":count(ticks.and_then(|v|v.get("l")))
+        });
+        normalized["workloadCycleMs"]=json!(finite(report.get("workloadCycleMs")));
+        normalized["workloadPlanIntensity"]=json!(finite(report.get("workloadPlanIntensity")));
+    }
+    if let Some(samples)=report.get("curveSamples").and_then(Value::as_array) {
+        let clean: Vec<Value>=samples.iter().filter_map(|sample| {
+            let seq=sample.get("s")?.as_u64()?;
+            let level=sample.get("l")?.as_str().filter(|v|["h","m","l"].contains(v))?;
+            let clock=sample.get("f")?.as_f64().filter(|v|v.is_finite())?;
+            Some(json!({"s":seq,"l":level,"f":clock}))
+        }).collect();
+        normalized["curveSamples"]=json!(&clean[clean.len().saturating_sub(512)..]);
+    }
+    if let Some(coverage)=report.get("curveCoverage").filter(|value|value.is_object()) {
+        let profile=if coverage.get("profile").and_then(Value::as_str)==Some("curve-sweep") {"curve-sweep"} else {"soak"};
+        let samples=coverage.get("samples");
+        let reason=coverage.get("reason").and_then(Value::as_str)
+            .filter(|reason|["not-swept","no-samples","too-few-samples","levels-too-few","spread-too-small"].contains(reason));
+        normalized["curveCoverage"]=json!({
+            "profile":profile,
+            "applicable":coverage.get("applicable").and_then(Value::as_bool).unwrap_or(false),
+            "covered":profile=="curve-sweep" && coverage.get("covered")==Some(&Value::Bool(true)),
+            "reason":reason,
+            "clockLevels":count(coverage.get("clockLevels")).min(3),
+            "clockSpreadMhz":finite(coverage.get("clockSpreadMhz")),
+            "samples":{"h":count(samples.and_then(|s|s.get("h"))),"m":count(samples.and_then(|s|s.get("m"))),"l":count(samples.and_then(|s|s.get("l")))},
+            "cycleMs":finite(coverage.get("cycleMs")),"intensity":finite(coverage.get("intensity"))
+        });
+    }
+    if let Some(metrics)=report.get("metrics").and_then(Value::as_object) {
+        let mut clean=Map::new();
+        if metrics.contains_key("gpuVoltageV") {
+            clean.insert("gpuVoltageV".into(),json!(finite(metrics.get("gpuVoltageV"))));
+        }
+        if let Some(throttle)=metrics.get("throttle") {
+            clean.insert("throttle".into(),throttle.as_object().map(|_|throttle.clone()).unwrap_or(Value::Null));
+        }
+        if !clean.is_empty() { normalized["metrics"]=Value::Object(clean); }
+    }
     if let Some(reason)=report.get("abortReason").and_then(Value::as_str) {
         normalized["abortReason"]=json!(slice(reason,80)?);
+    }
+    // Only the load-gate diagnostic has this contract; other abort kinds have
+    // different shapes and must not be interpreted as a failed load floor.
+    if let Some(details)=report.get("abortDetails").filter(|d|d.get("kind").and_then(Value::as_str)==Some("not-stressing")) {
+        if let Some(floor)=details.get("failedFloor").and_then(Value::as_str).filter(|floor|
+            ["checksPerSec","workloadUniqueBytesPerSec","workloadFramesInFlight","meanPowerW","gpuUtilPct"].contains(floor)) {
+            let mut clean=Map::new();
+            clean.insert("kind".into(),json!("not-stressing"));
+            clean.insert("failedFloor".into(),json!(floor));
+            for key in ["checks","checksPerSec","elapsedSec","windowSec","workloadUniqueBytesPerSec",
+                "workloadPlanUniqueBytesPerSec","workloadFramesInFlight","meanPowerW","powerLimitW","meanUtilPct"] {
+                if details.get(key).is_some() { clean.insert(key.into(),json!(finite(details.get(key)))); }
+            }
+            if let Some(required)=details.get("required").and_then(Value::as_object) {
+                let mut values=Map::new();
+                for key in ["checks","checksPerSec","workloadUniqueBytesRatioToPlan","workloadFramesInFlight","meanPowerFraction","meanUtilPct"] {
+                    if required.contains_key(key) { values.insert(key.into(),json!(finite(required.get(key)))); }
+                }
+                clean.insert("required".into(),Value::Object(values));
+            }
+            normalized["abortDetails"]=Value::Object(clean);
+        }
     }
     if let Some(bytes)=finite(report.get("vramTargetBytes")) { normalized["vramTargetBytes"]=json!(bytes.max(0.0)); }
     if let Some(bytes)=finite(report.get("vramAllocatedBytes")) { normalized["vramAllocatedBytes"]=json!(bytes.max(0.0)); }
@@ -341,12 +532,18 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
         }
         if !cleaned.is_empty() { normalized["utilSamples"]=json!(cleaned); }
     }
-    for key in ["workloadSubmits","workloadDraws","workloadCopies",
+    for key in ["workloadSubmits","workloadDraws","workloadCopies","workloadErrors",
         "workloadFramesInFlight","workloadSweepPasses","workloadBandwidthBytesPerSec",
         "workloadUniqueBytes","workloadUniqueBytesPerSec","workloadPeakBytesPerSec"] {
         if let Some(value)=finite(report.get(key)).filter(|value|*value>=0.0) {
             normalized[key]=json!(js_round(value));
         }
+    }
+    // The submit thread's own explanation of why it stopped. Without it a
+    // persisted report carried `workloadErrors: 1` and no cause, which is
+    // exactly the gap that made an aborted UV baseline unreadable offline.
+    if let Some(text)=report.get("workloadError").and_then(Value::as_str) {
+        if let Some(text)=clean_workload_error(text) { normalized["workloadError"]=json!(text); }
     }
     // Bandwidth provenance: the legacy counter is issued traffic, never DRAM
     // throughput, and a report must carry that basis. The unique figure is the
@@ -369,6 +566,12 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
         .filter(|source|["igcl","lhm"].contains(source)) {
         normalized["vramTempSource"]=json!(source);
     }
+    // The run's VRAM temperature, flat next to that source. `metricStats` keeps
+    // the aggregate (count/min/mean/max); this is the last measured value, and a
+    // null (never sampled) is omitted rather than written as zero.
+    if let Some(value)=finite(report.get("vramTempC")) {
+        normalized["vramTempC"]=json!(value);
+    }
     // Device-removed, render-integrity and probe-readback counters are workload
     // health evidence. Present only when the producer reported one, so reports
     // written before the stress checks existed keep their exact shape.
@@ -379,6 +582,23 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
     }
     if let Some(finished)=report.get("workloadThreadFinished").and_then(Value::as_bool) {
         normalized["workloadThreadFinished"]=json!(finished);
+    }
+    // Probe-window evidence: a run that ended (or aborted) inside a blocking
+    // readback keeps that fact and its wait. Both are additive; a report
+    // written before the field existed keeps its exact shape.
+    if let Some(probing)=report.get("workloadProbeInFlight").and_then(Value::as_bool) {
+        normalized["workloadProbeInFlight"]=json!(probing);
+    }
+    if let Some(wait)=finite(report.get("workloadProbeWaitMs")).filter(|value|*value>=0.0) {
+        normalized["workloadProbeWaitMs"]=json!(js_round(wait));
+    }
+    // Cadence and its worst observed wait, additive next to the window above.
+    // A report written before these existed keeps its exact shape (no key).
+    if let Some(interval)=finite(report.get("workloadProbeInterval")).filter(|value|*value>=0.0&&*value<=64.0) {
+        normalized["workloadProbeInterval"]=json!(js_round(interval));
+    }
+    if let Some(wait)=finite(report.get("workloadProbeWaitMsMax")).filter(|value|*value>=0.0) {
+        normalized["workloadProbeWaitMsMax"]=json!(js_round(wait));
     }
     // The run WHEA delta is the verdict basis; the lifetime total stays in
     // `wheaErrorCount`. Present only when the producer measured one.
@@ -427,7 +647,44 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
         let mut clean=serde_json::Map::new();
         if let Some(value)=finite(coverage.get("checks")).filter(|value|*value>=0.0) { clean.insert("checks".into(),json!(js_round(value))); }
         if let Some(value)=finite(coverage.get("checksPerSec")).filter(|value|*value>=0.0) { clean.insert("checksPerSec".into(),json!(value)); }
+        if let Some(value)=finite(coverage.get("checksPerSecRaw")).filter(|value|*value>=0.0) { clean.insert("checksPerSecRaw".into(),json!(value)); }
+        if let Some(value)=finite(coverage.get("elapsedSecRaw")).filter(|value|*value>=0.0) { clean.insert("elapsedSecRaw".into(),json!(value)); }
         if let Some(value)=finite(coverage.get("windowSec")).filter(|value|*value>=0.0) { clean.insert("windowSec".into(),json!(js_round(value))); }
+        // ELAPSED window: the checks are measured against this, not against the
+        // declared duration, so an aborted run keeps a meaningful rate.
+        if let Some(value)=finite(coverage.get("elapsedSec")).filter(|value|*value>=0.0) {
+            clean.insert("elapsedSec".into(),json!((value*10.0).round()/10.0));
+        }
+        // Probe residency: the mode enum is clamped to the vocabulary the
+        // workload publishes, and the three counts are bounded sanity values.
+        // They are what proves the probe reached DRAM rather than L2.
+        if let Some(mode)=coverage.get("mode").and_then(Value::as_str)
+            .filter(|mode|["lagged-dram"].contains(mode)) {
+            clean.insert("mode".into(),json!(mode));
+        }
+        // Compute-side coverage, additive next to the memory residency: the
+        // mode enum is the workload's chosen vocabulary, and `aluBands` is the
+        // exact-ALU band count inside the same readback.
+        if let Some(mode)=coverage.get("computeOracle").and_then(Value::as_str)
+            .filter(|mode|["exact-alu","not-measured"].contains(mode)) {
+            clean.insert("computeOracle".into(),json!(mode));
+        }
+        for (key,bound) in [("lagSubmissions",64.0),("bandsPerCheck",16.0),("verificationTargets",8.0),("aluBands",8.0)] {
+            if let Some(value)=finite(coverage.get(key)).filter(|value|*value>=0.0&&*value<=bound) {
+                clean.insert(key.into(),json!(js_round(value)));
+            }
+        }
+        // Probe cadence and its worst observed wait, additive next to the
+        // residency fields: without them a stored run cannot show that the
+        // probe was asking every submission and waiting seconds on each one.
+        // `probeInterval` is bounded to the workload clamp; 0 (no cadence
+        // published) is allowed too, so a legacy seam normalizes unchanged.
+        if let Some(value)=finite(coverage.get("probeInterval")).filter(|value|*value>=0.0&&*value<=64.0) {
+            clean.insert("probeInterval".into(),json!(js_round(value)));
+        }
+        if let Some(value)=finite(coverage.get("probeWaitMsMax")).filter(|value|*value>=0.0) {
+            clean.insert("probeWaitMsMax".into(),json!(js_round(value)));
+        }
         if !clean.is_empty() { normalized["probeCoverage"]=Value::Object(clean); }
     }
     // Sysman health: read-only evidence, bounded to the fields the verdict and
@@ -457,6 +714,62 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
         }
         if !clean.is_empty() { normalized["sysman"]=Value::Object(clean); }
     }
+    // The TDR verdict is additive gate evidence: an offline report keeps it so
+    // the renderer gate that runs later sees the same policy the run started
+    // under. The flat mirrors travel with it (they are what the UI reads).
+    if let Some(policy)=report.get("tdrPolicy") {
+        if let Some(policy)=clean_tdr_policy(policy)? { normalized["tdrPolicy"]=policy; }
+    }
+    if let Some(state)=report.get("tdrPolicyState").and_then(Value::as_str)
+        .filter(|state|["safe","unsafe","unknown"].contains(state)) {
+        normalized["tdrPolicyState"]=json!(state);
+    }
+    if let Some(code)=report.get("tdrPolicyCode").and_then(Value::as_str)
+        .filter(|code|["tdr-policy-unsafe","tdr-reboot-pending","tdr-policy-unknown"].contains(code)) {
+        normalized["tdrPolicyCode"]=json!(code);
+    }
+    if let Some(pending)=report.get("tdrRebootPending").and_then(Value::as_bool) {
+        normalized["tdrRebootPending"]=json!(pending);
+    }
+    if let Some(warning)=report.get("tdrPolicyWarning") {
+        normalized["tdrPolicyWarning"]=match warning.as_str() {
+            Some(text)=>json!(slice(text,240)?),
+            None=>Value::Null,
+        };
+    }
+    // The normalized request is echoed on the start reply. Absent in older
+    // reports, so their exact shape is preserved.
+    if let Some(on_abort)=report.get("onAbort").and_then(Value::as_str)
+        .filter(|target|["none","restore-lkg","reset-default"].contains(target)) {
+        normalized["onAbort"]=json!(on_abort);
+    }
+    if let Some(validation)=report.get("validation").and_then(Value::as_bool) {
+        normalized["validation"]=json!(validation);
+    }
+    // Revert-on-abort evidence. The four fields travel together whenever the
+    // run recorded a revert decision; an older report that predates the field
+    // set keeps its exact shape. Enums are clamped to the documented
+    // vocabulary and the error is bounded like every other diagnostic string.
+    if report.get("revertState").is_some() {
+        let revert_state=report.get("revertState").and_then(Value::as_str)
+            .filter(|state|["none","pending","reverted","failed","unavailable"].contains(state))
+            .unwrap_or("none");
+        let revert_target=report.get("revertTarget").and_then(Value::as_str)
+            .filter(|target|["stock","lkg"].contains(target));
+        let reverted=report.get("reverted").and_then(Value::as_bool);
+        let revert_error=report.get("revertError").and_then(Value::as_str)
+            .filter(|error|!error.is_empty()).map(|error|slice(error,240)).transpose()?;
+        normalized["revertState"]=json!(revert_state);
+        normalized["revertTarget"]=revert_target.map_or(Value::Null,|target|json!(target));
+        normalized["reverted"]=reverted.map_or(Value::Null,|value|json!(value));
+        normalized["revertError"]=revert_error.map_or(Value::Null,|error|json!(error));
+    }
+    // Session last-known-good bookkeeping. Only a validation pass can carry
+    // it, and only when the tuple could NOT be remembered - absence means
+    // "not applicable yet", so a pre-B3 report keeps its exact shape.
+    if let Some(error)=report.get("lkgError").and_then(Value::as_str).filter(|error|!error.is_empty()) {
+        normalized["lkgError"]=json!(slice(error,240)?);
+    }
     Ok(Some(normalized))
 }
 
@@ -466,6 +779,93 @@ mod tests {
     struct Clock {ms:f64,iso:String}
     impl StabilityClock for Clock{fn now_ms(&self)->f64{self.ms}fn now_iso(&self)->&str{&self.iso}}
     fn semantic_numbers(value:Value)->Value {match value{Value::Number(n)=>json!(n.as_f64().unwrap()),Value::Array(a)=>Value::Array(a.into_iter().map(semantic_numbers).collect()),Value::Object(o)=>Value::Object(o.into_iter().map(|(k,v)|(k,semantic_numbers(v))).collect()),other=>other}}
+
+    #[test]
+    fn curve_samples_whitelist_round_trip() {
+        let clock=Clock{ms:0.0,iso:"fixed".into()};
+        let mut samples: Vec<Value>=(0..520).map(|s|json!({"s":s,"l":"h","f":1000.0,"extra":"denied"})).collect();
+        samples.push(json!({"s":-1,"l":"h","f":1}));
+        samples.push(json!({"s":1,"l":"H","f":1}));
+        samples.push(json!({"s":1,"l":"l","f":"bad"}));
+        let report=normalize_stability_report(&json!({"deviceKey":"gpu-a","curveSamples":samples}),&clock).unwrap().unwrap();
+        let actual=report["curveSamples"].as_array().unwrap();
+        assert_eq!(actual.len(),512);
+        assert!(actual.iter().all(|v|v.as_object().unwrap().len()==3));
+        assert_eq!(normalize_stability_report(&report,&clock).unwrap().unwrap()["curveSamples"],report["curveSamples"]);
+    }
+
+    #[test]
+    fn load_profile_request_and_report_contract() {
+        let mut request=json!({"deviceKey":"gpu-a","cadenceMs":500,"durationSec":30});
+        assert_eq!(normalize_stability_request(&request).unwrap()["loadProfile"],"soak");
+        for profile in ["soak","curve-sweep"] {
+            request["loadProfile"]=json!(profile);
+            assert_eq!(normalize_stability_request(&request).unwrap()["loadProfile"],profile);
+        }
+        for value in [json!(null),json!("Soak"),json!("curve_sweep"),json!(""),json!(42),json!({})] {
+            request["loadProfile"]=value;
+            assert_eq!(normalize_stability_request(&request).unwrap_err(),"stability load profile is invalid");
+        }
+        let clock=Clock{ms:1000.0,iso:"fixed".into()};
+        let coverage=json!({"profile":"curve-sweep","applicable":true,"covered":true,"reason":null,
+            "clockLevels":3,"clockSpreadMhz":120.0,"samples":{"h":2,"m":3,"l":4},"cycleMs":1000.0,"intensity":0.7});
+        let input=json!({"deviceKey":"gpu-a","loadProfile":"curve-sweep","curveCoverage":coverage,
+            "metrics":{"gpuVoltageV":0.95,"secret":"discard"}});
+        let report=normalize_stability_report(&input,&clock).unwrap().unwrap();
+        assert_eq!(report["loadProfile"],"curve-sweep");
+        assert_eq!(report["curveCoverage"],coverage);
+        let mut shortfall=input.clone();
+        shortfall["curveCoverage"]["covered"]=json!(false);
+        shortfall["curveCoverage"]["reason"]=json!("too-few-samples");
+        let report=normalize_stability_report(&shortfall,&clock).unwrap().unwrap();
+        assert_eq!(report["curveCoverage"],shortfall["curveCoverage"]);
+        assert_eq!(report["metrics"],json!({"gpuVoltageV":0.95}));
+        let invalid=json!({"deviceKey":"gpu-a","loadProfile":"bad","curveCoverage":{
+            "profile":"bad","covered":true,"applicable":"yes","clockLevels":9,"clockSpreadMhz":"bad",
+            "samples":{"h":-1,"m":2.6,"l":"4"},"reason":"bad","cycleMs":null,"intensity":false},
+            "metrics":{"gpuVoltageV":"bad"}});
+        let report=normalize_stability_report(&invalid,&clock).unwrap().unwrap();
+        assert_eq!(report["loadProfile"],"soak");
+        assert_eq!(report["curveCoverage"],json!({"profile":"soak","covered":false,"applicable":false,
+            "clockLevels":3,"clockSpreadMhz":null,"samples":{"h":0,"m":3,"l":0},"reason":null,"cycleMs":null,"intensity":null}));
+        assert_eq!(report["metrics"],json!({"gpuVoltageV":null}));
+        let old=normalize_stability_report(&json!({"deviceKey":"gpu-a"}),&clock).unwrap().unwrap();
+        assert!(old.get("loadProfile").is_none() && old.get("curveCoverage").is_none() && old.get("metrics").is_none());
+    }
+
+    #[test]
+    fn workload_evidence_is_whitelisted_and_legacy_fixture_stays_identical() {
+        let clock=Clock{ms:1000.0,iso:"fixed".into()};
+        let input=json!({"deviceKey":"gpu-a","workloadProfile":"unknown","workloadLevel":"X",
+            "workloadLevelTicks":{"h":-4,"m":2.6,"l":8,"extra":99},
+            "workloadCycleMs":"bad","workloadPlanIntensity":0.8,
+            "curveCoverage":{"profile":"curve-sweep","covered":true,"applicable":true,
+                "reason":"levels-too-few","clockLevels":9,"samples":{"h":1,"m":-1,"l":3},"extra":42},
+            "metrics":{"gpuVoltageV":0.9,"throttle":{"power":true},"unknown":42}});
+        let report=normalize_stability_report(&input,&clock).unwrap().unwrap();
+        assert_eq!(report["loadProfile"],"soak");
+        assert_eq!(report["workloadProfile"],"soak");
+        assert_eq!(report["workloadLevel"],Value::Null);
+        assert_eq!(report["workloadLevelTicks"],json!({"h":0,"m":3,"l":8}));
+        assert_eq!(report["workloadCycleMs"],Value::Null);
+        assert_eq!(report["workloadPlanIntensity"],json!(0.8));
+        assert_eq!(report["curveCoverage"],json!({"profile":"curve-sweep","covered":true,"applicable":true,
+            "reason":"levels-too-few","clockLevels":3,"clockSpreadMhz":null,
+            "samples":{"h":1,"m":0,"l":3},"cycleMs":null,"intensity":null}));
+        assert_eq!(report["metrics"],json!({"gpuVoltageV":0.9,"throttle":{"power":true}}));
+        let defaults=normalize_stability_report(&json!({"deviceKey":"gpu-a","loadProfile":"soak",
+            "workloadLevelTicks":null,"metrics":{"throttle":[]}}),&clock).unwrap().unwrap();
+        assert_eq!(defaults["workloadLevelTicks"],json!({"h":0,"m":0,"l":0}));
+        assert_eq!(defaults["workloadProfile"],"soak");
+        assert_eq!(defaults["metrics"]["throttle"],Value::Null);
+        let fixture:Value=serde_json::from_str(include_str!("fixtures/stability-contract.json")).unwrap();
+        let fixture_clock=Clock{ms:fixture["nowMs"].as_f64().unwrap(),iso:fixture["nowIso"].as_str().unwrap().into()};
+        let legacy=fixture["cases"].as_array().unwrap().iter().find(|case|
+            case["op"]=="normalizeStabilityReport" && case["args"][0]["runId"]=="stress-report"
+                && case["args"][0]["tdrCount"]==0).unwrap();
+        assert_eq!(semantic_numbers(normalize_stability_report(&legacy["args"][0],&fixture_clock).unwrap().unwrap()),
+            semantic_numbers(legacy["result"].clone()));
+    }
 
     #[test]
     fn original_js_differential_normalization_classification_evidence_and_reports() {
@@ -552,6 +952,84 @@ mod tests {
         let mut reset_fault = base.clone();
         reset_fault["sysmanAvailable"]=json!(true); reset_fault["sysmanResetRequired"]=json!(true);
         assert_eq!(classify_stability_run(&reset_fault)["outcome"],json!("aborted"));
+    }
+
+    #[test]
+    fn a_tdr_outranks_unavailable_and_never_files_as_missing_data() {
+        // Zero samples or an explicit "unavailable" hint is missing data; a
+        // device-removed event inside the window is hardware evidence and wins.
+        assert_eq!(classify_stability_run(&json!({"sampleCount":0,"tdrCount":1}))["outcome"],json!("aborted"));
+        assert_eq!(classify_stability_run(&json!({"sampleCount":0,"unavailable":true,"tdrCount":1}))["outcome"],json!("aborted"));
+        assert_eq!(classify_stability_run(&json!({"sampleCount":10,"workloadEvidence":true,
+            "artifactChecks":12,"wheaAvailable":false,"wheaError":"access denied",
+            "tdrCount":1}))["outcome"],json!("aborted"));
+        // A user cancel is still the user's own outcome.
+        assert_eq!(classify_stability_run(&json!({"sampleCount":10,"cancelled":true,"tdrCount":1}))["outcome"],json!("cancelled"));
+        // No TDR keeps the existing precedence.
+        assert_eq!(classify_stability_run(&json!({"sampleCount":0,"unavailable":true}))["outcome"],json!("unavailable"));
+    }
+
+    #[test]
+    fn the_tdr_policy_view_round_trips_through_the_report_whitelist() {
+        use crate::backend::tdr_policy::{TdrState,TdrValues,TdrVerdict};
+        let clock=Clock{ms:1000.25,iso:"fixed".into()};
+        let unsafe_values=TdrValues{level:Some(3),delay_sec:Some(60),ddi_delay_sec:Some(60)};
+        let verdict=TdrVerdict{state:TdrState::Unsafe,code:Some("tdr-policy-unsafe"),reboot_pending:true,
+            effective:Some(unsafe_values),observed:Some(unsafe_values),
+            reasons:vec!["TdrDelay=60s (> 5s)".into()],
+            detail:"TDR policy is unsafe: TdrDelay=60s.".into()};
+        let view=tdr_policy_view(Some(&verdict));
+        assert_eq!(view["state"],json!("unsafe"));
+        assert_eq!(view["code"],json!("tdr-policy-unsafe"));
+        assert_eq!(view["rebootPending"],json!(true));
+        assert_eq!(view["effective"]["delaySec"],json!(60));
+        assert_eq!(view["observed"]["delaySec"],json!(60));
+        assert_eq!(tdr_policy_warning(Some(&verdict)).unwrap().contains("unsafe"),true);
+
+        let report=normalize_stability_report(&json!({
+            "target":{"deviceKey":"gpu-a"},"outcome":"aborted",
+            "tdrPolicy":view.clone(),"tdrPolicyState":"unsafe","tdrPolicyCode":"tdr-policy-unsafe",
+            "tdrRebootPending":true,"tdrPolicyWarning":"TDR policy is unsafe: Windows may reset the GPU driver while this run is in progress.",
+        }),&clock).unwrap().unwrap();
+        assert_eq!(report["tdrPolicy"],view,"the object survives the whitelist byte for byte");
+        assert_eq!(report["tdrPolicyState"],json!("unsafe"));
+        assert_eq!(report["tdrPolicyCode"],json!("tdr-policy-unsafe"));
+        assert_eq!(report["tdrRebootPending"],json!(true));
+        assert!(report["tdrPolicyWarning"].as_str().is_some_and(|text|text.contains("may reset")));
+
+        // The no-source view is still the full unknown shape, and it round-trips.
+        let unknown=tdr_policy_view(None);
+        assert_eq!(unknown["state"],json!("unknown"));
+        assert_eq!(unknown["code"],json!("tdr-policy-unknown"));
+        assert_eq!(unknown["effective"],Value::Null);
+        assert_eq!(unknown["observed"],Value::Null);
+        let persisted=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","tdrPolicy":unknown.clone()}),&clock).unwrap().unwrap();
+        assert_eq!(persisted["tdrPolicy"],unknown);
+
+        // An unknown state is dropped, never guessed from a partial record.
+        let invalid=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","tdrPolicy":{"state":"maybe","code":null,"rebootPending":false,
+                "effective":null,"observed":null,"reasons":[],"detail":""}}),&clock).unwrap().unwrap();
+        assert!(invalid.get("tdrPolicy").is_none());
+    }
+
+    #[test]
+    fn not_stressing_abort_details_round_trip_and_old_reports_are_unchanged() {
+        let clock=Clock{ms:1000.25,iso:"fixed".into()};
+        let old=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},"outcome":"aborted"}),&clock).unwrap().unwrap();
+        assert!(old.get("abortDetails").is_none());
+        assert_eq!(normalize_stability_report(&old,&clock).unwrap().unwrap(),old);
+        let details=json!({"kind":"not-stressing","failedFloor":"meanPowerW","checks":183,
+            "meanPowerW":52,"powerLimitW":217,"meanUtilPct":96,"ignored":"secret",
+            "required":{"meanPowerFraction":0.35,"checks":150,"extra":99}});
+        let report=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"aborted","abortDetails":details}),&clock).unwrap().unwrap();
+        assert_eq!(report["abortDetails"]["failedFloor"],json!("meanPowerW"));
+        assert_eq!(report["abortDetails"]["required"]["checks"],json!(150.0));
+        assert!(report["abortDetails"].get("ignored").is_none());
+        assert!(report["abortDetails"]["required"].get("extra").is_none());
+        assert_eq!(normalize_stability_report(&report,&clock).unwrap().unwrap(),report);
     }
 
     #[test]
@@ -651,6 +1129,153 @@ mod tests {
         }
     }
 
+    /// AC7/H8: the probe cadence and its worst observed wait round-trip through
+    /// the persisted report, and a report written before they existed keeps its
+    /// exact shape. Out-of-range values are dropped, never clamped into a claim.
+    #[test]
+    fn the_probe_cadence_and_its_worst_wait_normalize_additively() {
+        let clock=Clock{ms:1000.25,iso:"fixed".into()};
+        let report=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"aborted","abortReason":"not-stressing",
+            "workloadProbeInterval":1,"workloadProbeWaitMsMax":2400,
+            "probeCoverage":{"checks":4,"checksPerSec":0.4,"checksPerSecRaw":0.396,"elapsedSec":24.5,"elapsedSecRaw":24.51,"probeInterval":1,"probeWaitMsMax":2400}}),
+            &clock).unwrap().unwrap();
+        assert_eq!(report["workloadProbeInterval"],json!(1.0));
+        assert_eq!(report["workloadProbeWaitMsMax"],json!(2400.0));
+        assert_eq!(report["probeCoverage"],json!({"checks":4.0,"checksPerSec":0.4,"checksPerSecRaw":0.396,"elapsedSec":24.5,"elapsedSecRaw":24.51,
+            "probeInterval":1.0,"probeWaitMsMax":2400.0}));
+        assert_eq!(report["abortReason"],json!("not-stressing"));
+
+        // An old report has neither field and normalizes to exactly its own shape.
+        let old=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","probeCoverage":{"checks":3}}),&clock).unwrap().unwrap();
+        assert!(old.get("workloadProbeInterval").is_none(),"{old}");
+        assert!(old.get("workloadProbeWaitMsMax").is_none(),"{old}");
+        assert_eq!(old["probeCoverage"],json!({"checks":3.0}));
+
+        // Out of range or non-numeric: omitted, never coerced into evidence.
+        let bad=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","workloadProbeInterval":999,"workloadProbeWaitMsMax":-5,
+            "probeCoverage":{"checks":1,"probeInterval":-1,"probeWaitMsMax":"1200"}}),
+            &clock).unwrap().unwrap();
+        assert!(bad.get("workloadProbeInterval").is_none(),"{bad}");
+        assert!(bad.get("workloadProbeWaitMsMax").is_none(),"{bad}");
+        assert_eq!(bad["probeCoverage"],json!({"checks":1.0}));
+    }
+    #[test]
+    fn the_probe_window_and_probe_coverage_round_trip_without_losing_their_shape() {
+        let clock=Clock{ms:1000.25,iso:"fixed".into()};
+        // A run that ended inside a readback keeps the window and its wait; the
+        // coverage object is still computed next to it.
+        let report=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","artifactChecks":3,
+            "workloadProbeInFlight":true,"workloadProbeWaitMs":240,
+            "probeCoverage":{"checks":3,"checksPerSec":1.5,"windowSec":2}}),&clock).unwrap().unwrap();
+        assert_eq!(report["workloadProbeInFlight"],json!(true));
+        assert_eq!(report["workloadProbeWaitMs"],json!(240.0));
+        assert_eq!(report["probeCoverage"],json!({"checks":3.0,"checksPerSec":1.5,"windowSec":2.0}));
+
+        // A clean finish keeps the explicit zero/false pair.
+        let clean=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","workloadProbeInFlight":false,"workloadProbeWaitMs":0}),&clock).unwrap().unwrap();
+        assert_eq!(clean["workloadProbeInFlight"],json!(false));
+        assert_eq!(clean["workloadProbeWaitMs"],json!(0.0));
+
+        // Invalid values are omitted, never coerced or clamped.
+        let invalid=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","workloadProbeInFlight":"false","workloadProbeWaitMs":-1}),&clock).unwrap().unwrap();
+        assert!(invalid.get("workloadProbeInFlight").is_none(),"{invalid}");
+        assert!(invalid.get("workloadProbeWaitMs").is_none(),"{invalid}");
+    }
+
+    /// AC-A7: the probe residency contract and the run's VRAM temperature are
+    /// additive report fields. The coverage counters keep their meaning; the
+    /// mode/lag/bands/targets say *how* the readback reached DRAM.
+    #[test]
+    fn the_vram_temperature_and_probe_residency_round_trip_additively() {
+        let clock=Clock{ms:1000.25,iso:"fixed".into()};
+        let report=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","artifactChecks":9,"vramTempSource":"igcl","vramTempC":71.5,
+            "probeCoverage":{"checks":9,"checksPerSec":2.4,"windowSec":60,"elapsedSec":3.8,
+                "mode":"lagged-dram","lagSubmissions":2,"bandsPerCheck":4,"verificationTargets":4,
+                "computeOracle":"exact-alu","aluBands":1}}),
+            &clock).unwrap().unwrap();
+        assert_eq!(report["vramTempC"],json!(71.5));
+        assert_eq!(report["vramTempSource"],json!("igcl"));
+        assert_eq!(report["probeCoverage"],json!({
+            "checks":9.0,"checksPerSec":2.4,"windowSec":60.0,"elapsedSec":3.8,
+            "mode":"lagged-dram","lagSubmissions":2.0,"bandsPerCheck":4.0,"verificationTargets":4.0,
+            "computeOracle":"exact-alu","aluBands":1.0,
+        }));
+        // The compute-side mode is a closed vocabulary too: an invented value is
+        // dropped, and an out-of-range band count is not clamped into a claim.
+        let unknown_oracle=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","probeCoverage":{"checks":1,"computeOracle":"guessed","aluBands":99}}),
+            &clock).unwrap().unwrap();
+        assert!(unknown_oracle["probeCoverage"].get("computeOracle").is_none(),"{unknown_oracle}");
+        assert!(unknown_oracle["probeCoverage"].get("aluBands").is_none(),"{unknown_oracle}");
+        // "not-measured" is a first-class value, not an omission: a report must
+        // be able to say the ALU was not measured instead of saying nothing.
+        let not_measured=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","probeCoverage":{"checks":1,"computeOracle":"not-measured","aluBands":0}}),
+            &clock).unwrap().unwrap();
+        assert_eq!(not_measured["probeCoverage"]["computeOracle"],json!("not-measured"));
+        assert_eq!(not_measured["probeCoverage"]["aluBands"],json!(0.0));
+        // Re-normalising the stored shape is byte-identical.
+        assert_eq!(normalize_stability_report(&report,&clock).unwrap().unwrap(),report);
+
+        // A null (never sampled) temperature is omitted, never zero-filled.
+        let absent=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","vramTempC":Value::Null}),&clock).unwrap().unwrap();
+        assert!(absent.get("vramTempC").is_none(),"{absent}");
+        // The mode enum is clamped to the published vocabulary.
+        let unknown=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","probeCoverage":{"checks":1,"mode":"l2-cached"}}),&clock).unwrap().unwrap();
+        assert!(unknown["probeCoverage"].get("mode").is_none(),"{unknown}");
+        // Counts are bounded sanity values, never free-form.
+        let absurd=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","probeCoverage":{"checks":1,"bandsPerCheck":9999,
+                "verificationTargets":-4,"lagSubmissions":1}}),&clock).unwrap().unwrap();
+        assert!(absurd["probeCoverage"].get("bandsPerCheck").is_none(),"{absurd}");
+        assert!(absurd["probeCoverage"].get("verificationTargets").is_none(),"{absurd}");
+        assert_eq!(absurd["probeCoverage"]["lagSubmissions"],json!(1.0));
+    }
+
+    /// AC4: the submit thread's error text survives persistence, bounded and on
+    /// one line.
+    #[test]
+    fn the_workload_error_survives_bounded_and_sanitized() {
+        let clock=Clock{ms:1000.25,iso:"fixed".into()};
+        let report=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"aborted","workloadErrors":1,
+            "workloadError":"D3D11 device hung (0x887a0006) during the stability workload"}),
+            &clock).unwrap().unwrap();
+        assert_eq!(report["workloadErrors"],json!(1.0));
+        assert_eq!(report["workloadError"],
+            json!("D3D11 device hung (0x887a0006) during the stability workload"));
+
+        // Control characters are stripped and the text is bounded at 240 UTF-16
+        // units, so a multi-line driver message cannot break a report row.
+        let long=format!("head\n\r\u{0}\u{7}tail {}", "x".repeat(400));
+        let bounded=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"aborted","workloadError":long}),&clock).unwrap().unwrap();
+        let text=bounded["workloadError"].as_str().unwrap();
+        assert!(text.starts_with("headtail xxx"),"{text}");
+        assert!(!text.chars().any(char::is_control),"control characters survived: {text}");
+        assert!(text.encode_utf16().count()<=240,"{}",text.encode_utf16().count());
+
+        // An empty or control-only message is omitted, not stored as "".
+        for empty in [json!(""), json!("\n\t\u{0}")] {
+            let report=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+                "outcome":"aborted","workloadError":empty}),&clock).unwrap().unwrap();
+            assert!(report.get("workloadError").is_none(),"{report}");
+        }
+        // A negative error count is refused like every other evidence counter.
+        let invalid=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"aborted","workloadErrors":-2}),&clock).unwrap().unwrap();
+        assert!(invalid.get("workloadErrors").is_none(),"{invalid}");
+    }
+
     #[test]
     fn report_keeps_the_vram_aggregate_and_the_bandwidth_basis() {
         let clock=Clock{ms:1000.25,iso:"fixed".into()};
@@ -701,5 +1326,85 @@ mod tests {
         assert!(normalized["utilPct"].is_null());assert!(normalized["temperatureC"].is_null());assert!(normalized["powerW"].is_null());assert!(normalized["fps"].is_null());
         assert_eq!(normalized["sourceTimestampMs"],json!(123000.0));assert_eq!(raw,original);
         assert_eq!(clamp_cadence_ms(Some(&json!("400"))),Some(400));assert!(workload_evidence_of(&json!({"sampleCount":"10","foregroundCount":"1","presentEvidenceCount":"8"})));
+    }
+
+    #[test]
+    fn the_request_echoes_the_abort_target_and_refuses_an_unknown_one() {
+        let request=|extra:Value|{
+            let mut payload=json!({"deviceKey":"gpu-a","cadenceMs":500,"durationSec":30});
+            if let Some(map)=payload.as_object_mut(){if let Some(extra)=extra.as_object(){for (key,value) in extra{map.insert(key.clone(),value.clone());}}}
+            payload
+        };
+        let normalized=normalize_stability_request(&request(json!({}))).unwrap();
+        assert_eq!(normalized["onAbort"],json!("none"));
+        assert_eq!(normalized["validation"],json!(false));
+        for target in ["none","restore-lkg","reset-default"] {
+            let normalized=normalize_stability_request(&request(json!({"onAbort":target}))).unwrap();
+            assert_eq!(normalized["onAbort"],json!(target));
+        }
+        // A non-boolean is not an opt-in; an explicit null target is a present
+        // unsupported value and is refused (only an omitted field defaults).
+        let normalized=normalize_stability_request(&request(json!({"validation":"true"}))).unwrap();
+        assert_eq!(normalized["validation"],json!(false));
+        assert_eq!(normalized["onAbort"],json!("none"));
+        assert_eq!(normalize_stability_request(&request(json!({"onAbort":null}))).unwrap_err(),
+            "stability abort target is invalid");
+        assert_eq!(normalize_stability_request(&request(json!({"onAbort":"restore-everything"}))).unwrap_err(),
+            "stability abort target is invalid");
+        assert_eq!(normalize_stability_request(&request(json!({"onAbort":7}))).unwrap_err(),
+            "stability abort target is invalid");
+    }
+
+    #[test]
+    fn the_revert_block_round_trips_through_the_report_whitelist() {
+        let clock=Clock{ms:1000.25,iso:"fixed".into()};
+        let report=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"aborted","revertState":"reverted","reverted":true,
+            "revertTarget":"stock","revertError":null,
+            "onAbort":"reset-default","validation":true}),&clock).unwrap().unwrap();
+        assert_eq!(report["onAbort"],json!("reset-default"));
+        assert_eq!(report["validation"],json!(true));
+        assert_eq!(report["revertState"],json!("reverted"));
+        assert_eq!(report["reverted"],json!(true));
+        assert_eq!(report["revertTarget"],json!("stock"));
+        assert_eq!(report["revertError"],Value::Null);
+        // Re-normalising the stored shape is byte-identical.
+        assert_eq!(normalize_stability_report(&report,&clock).unwrap().unwrap(),report);
+
+        // An unknown enum is clamped and a non-boolean/null-looking value is
+        // never invented; the error is bounded like every other diagnostic.
+        let clamped=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"aborted","revertState":"exploded","reverted":"true",
+            "revertTarget":"bios","revertError":"x".repeat(400)}),&clock).unwrap().unwrap();
+        assert_eq!(clamped["revertState"],json!("none"));
+        assert_eq!(clamped["reverted"],Value::Null);
+        assert_eq!(clamped["revertTarget"],Value::Null);
+        assert_eq!(clamped["revertError"].as_str().unwrap().encode_utf16().count(),240);
+
+        // A report that predates the field set keeps its exact old shape.
+        let legacy=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},"outcome":"passed"}),&clock).unwrap().unwrap();
+        for key in ["revertState","reverted","revertTarget","revertError"] {
+            assert!(legacy.get(key).is_none(),"legacy report must not gain {key}: {legacy}");
+        }
+    }
+
+    #[test]
+    fn the_lkg_bookkeeping_error_round_trips_only_when_present() {
+        let clock=Clock{ms:1000.25,iso:"fixed".into()};
+        let report=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","lkgError":"tuning-lkg.json is corrupt"}),&clock).unwrap().unwrap();
+        assert_eq!(report["lkgError"],json!("tuning-lkg.json is corrupt"));
+        assert_eq!(normalize_stability_report(&report,&clock).unwrap().unwrap(),report,
+            "the persisted shape re-normalises byte-identically");
+        // Bounded like every other diagnostic string.
+        let bounded=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed","lkgError":"x".repeat(400)}),&clock).unwrap().unwrap();
+        assert_eq!(bounded["lkgError"].as_str().unwrap().encode_utf16().count(),240);
+        // Absent (or empty) never invents the field.
+        for input in [json!({"target":{"deviceKey":"gpu-a"},"outcome":"passed"}),
+            json!({"target":{"deviceKey":"gpu-a"},"outcome":"passed","lkgError":""})] {
+            let clean=normalize_stability_report(&input,&clock).unwrap().unwrap();
+            assert!(clean.get("lkgError").is_none(),"absence must stay absent: {clean}");
+        }
     }
 }

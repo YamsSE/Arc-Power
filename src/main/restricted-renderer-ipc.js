@@ -51,6 +51,11 @@ const MAIN_RENDERER_ONLY_CHANNELS = new Set([
   'intel-driver-install',
   'profiles-save',
   'profiles-update-settings',
+  // Snapshot activation commits the per-GPU active-profile map, the legacy
+  // active scalar and start-at-boot registration. The native host resolves it
+  // from the `main` role only (src-tauri/src/main.rs, role=="main"), so no
+  // auxiliary renderer may reach the compatibility host's equivalent write.
+  'profiles-activate-snapshot',
   'profiles-delete',
   'profiles-rename',
   'profiles-import',

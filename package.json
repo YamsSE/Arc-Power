@@ -16,12 +16,12 @@
                     "make:icon":  "node scripts/make-icon.js",
                     "make:og":  "electron scripts/make-og.js",
                     "make:banner":  "electron scripts/make-banner.js",
-                    "build:renderer":  "esbuild src/renderer/app.ts --bundle --outfile=src/renderer/out/app.js --format=iife --target=chrome138 && esbuild src/renderer/overlay.ts --bundle --outfile=src/renderer/out/overlay.js --format=iife --target=chrome138 && esbuild src/renderer/advanced-overlay.ts --bundle --outfile=src/renderer/out/advanced-overlay.js --format=iife --target=chrome138 && esbuild src/renderer/recording-toast.ts --bundle --outfile=src/renderer/out/recording-toast.js --format=iife --target=chrome138 && esbuild src/renderer/recording-status-pill.ts --bundle --outfile=src/renderer/out/recording-status-pill.js --format=iife --target=chrome138",
+                    "build:renderer":  "esbuild src/renderer/app.ts --bundle --outfile=src/renderer/out/app.js --format=iife --target=chrome138 && esbuild src/renderer/overlay.ts --bundle --outfile=src/renderer/out/overlay.js --format=iife --target=chrome138 && esbuild src/renderer/advanced-overlay.ts --bundle --outfile=src/renderer/out/advanced-overlay.js --format=iife --target=chrome138 && esbuild src/renderer/recording-toast.ts --bundle --outfile=src/renderer/out/recording-toast.js --format=iife --target=chrome138 && esbuild src/renderer/recording-status-pill.ts --bundle --outfile=src/renderer/out/recording-status-pill.js --format=iife --target=chrome138 && esbuild src/renderer/tray-menu.ts --bundle --outfile=src/renderer/out/tray-menu.js --format=iife --target=chrome138",
                     "typecheck":  "tsc --noEmit",
                     "dist":  "node scripts/build-tauri-dist.mjs"
                 },
     "build":  {
-                  "appId":  "com.rid.arcpower.desktop.v5",
+                  "appId":  "com.yams.arcpower.desktop.v5",
                   "productName":  "Arc Power",
                   "icon":  "build/icon.ico",
                   "files":  [

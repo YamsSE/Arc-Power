@@ -250,6 +250,9 @@ export class MockBackend {
    *                                      // (RID_MOCK_GRAPHICS_UNSUPPORTED=1)
    *                                      // unless the opt-in integrated graphics
    *                                      // verifier path is enabled
+   *   graphicsUnavailable?: boolean,     // the degraded surface PLUS the P2
+   *                                      // 'unavailable' member
+   *                                      // (RID_MOCK_GRAPHICS_UNAVAILABLE=1)
    *   displayUnsupported?: boolean,     // honest empty Display surface
    *   displayWireReadonly?: boolean,    // simulate the real driver's
    *                                      // silent/no-readback wire-format surface
@@ -337,6 +340,18 @@ export class MockBackend {
     // supported-all-false state. The multi-device iGPU (device 1) degrades
     // regardless (honest - an iGPU exposes no 3D-feature overrides).
     this._graphicsUnsupported = opts.graphicsUnsupported === true || process.env.RID_MOCK_GRAPHICS_UNSUPPORTED === '1';
+    // B3: the unavailable-member session knob (RID_MOCK_GRAPHICS_UNAVAILABLE=1)
+    // - the degraded surface PLUS the 'unavailable' member P2's real denial
+    // payloads carry, so the renderer's single banner is reachable without an
+    // AMD machine or a missing IGCL runtime. The RID_MOCK_GRAPHICS_UNSUPPORTED
+    // session keeps the member ABSENT: its four-card state is pinned by
+    // ui-verify (M8) and must keep meaning "honest empty table".
+    //
+    // The env read here is MOCK-LOCAL and intentional: every mock session honors
+    // the variable (main.js also passes it as the opt), because the dev-only CDP
+    // probe drives 'electron . --mock' without --ui-verify. It can never reach
+    // the real backend or a packaged build.
+    this._graphicsUnavailable = opts.graphicsUnavailable === true || process.env.RID_MOCK_GRAPHICS_UNAVAILABLE === '1';
     this._displayUnsupported = opts.displayUnsupported === true || process.env.RID_MOCK_DISPLAY_UNSUPPORTED === '1';
     this._displayWireReadonly = opts.displayWireReadonly === true || process.env.RID_MOCK_DISPLAY_WIRE_READONLY === '1';
     this._displayRetroSymbolsMissing = opts.displayRetroSymbolsMissing === true;
@@ -1144,9 +1159,18 @@ export class MockBackend {
     const id = deviceId === undefined || deviceId === null ? 0 : deviceId;
     const e = this._entry(id);
     const mobileControls = (e.device?.integrated === true || e.device?.mobile === true) && this._enduranceGamingSupported;
-    const degraded = (id !== 0 && !mobileControls) || this._graphicsUnsupported || this._noDevices;
+    const degraded = (id !== 0 && !mobileControls) || this._graphicsUnsupported || this._graphicsUnavailable || this._noDevices;
     if (degraded) {
-      return JSON.parse(JSON.stringify(GRAPHICS_DEGRADED));
+      const state = JSON.parse(JSON.stringify(GRAPHICS_DEGRADED));
+      // Only the unavailable knob carries the member; the plain degraded
+      // surface is the honest "driver reports zero 3D features" state.
+      if (this._graphicsUnavailable) {
+        state.unavailable = {
+          code: 'igcl-runtime-missing',
+          message: 'Intel graphics runtime was not found',
+        };
+      }
+      return state;
     }
     const optional = mobileControls;
     const supported = { ...GRAPHICS_FIXTURE.supported };
@@ -1270,7 +1294,7 @@ export class MockBackend {
       .filter((c) => settings[c] !== null && settings[c] !== undefined);
     const e = this._entry(id);
     const mobileControls = (e.device?.integrated === true || e.device?.mobile === true) && this._enduranceGamingSupported;
-    const degraded = (id !== 0 && !mobileControls) || this._graphicsUnsupported || this._noDevices;
+    const degraded = (id !== 0 && !mobileControls) || this._graphicsUnsupported || this._graphicsUnavailable || this._noDevices;
     if (degraded) {
       for (const c of controls) {
         result.perControl[c] = { ok: false, errorCode: 'unsupported', message: 'graphics features are not supported on this device' };

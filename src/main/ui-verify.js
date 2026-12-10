@@ -3,8 +3,9 @@
 // Drives the REAL window (renderer + preload + IPC + MockBackend) through
 // the M2a/M2b-B/M2C-B/M2D/M3-A product flows and asserts the outcomes:
 //   1. shell renders (sidebar + header); M3-A: the sidebar brand is the
-//      "Arc Power" text with the small blue accent bar BELOW it (
-//      preferred variant - no logo image);
+//      "Arc Power" wordmark beside the single app mark (the Arc Power logo
+//      image) - the old blue accent bar below the text was retired with the
+//      converged shell in 45386b0;
 //   1b. M2C-B B3: the header line below the GPU name is "Arc Power Ver.
 //       1.0.1" (app:version IPC + the display suffix - the IPC
 //       keeps the bare semver; M5: displayVersion renders ' Beta' for the
@@ -170,6 +171,7 @@
 // tests cannot. Profile rows created here are cleaned up before exit.
 
 import { app, screen } from 'electron';
+import { DEFAULT_FEATURESET_ID, listFeaturesets } from './backend/featuresets.js';
 
 // M4-D2 (§1): the close-to-tray REAL close probe DESTROYS the window as its
 // final step - without a 'window-all-closed' handler Electron would
@@ -298,12 +300,16 @@ async function bootWaiverStep(win, js, waitFor) {
   // M4-B step-4 F1/F5a: the boot dialog's .modal-device line must carry the
   // VRAM-suffixed name (mock caps.deviceName = formatDeviceName(...)) - the
   // regression pin for the caps-vs-device divergence. Featureset-aware:
+  // b580 (the shipped default) / pro-b50 -> "12GB GDDR6",
   // a770 -> "16GB GDDR6" (the mock models the 16 GB config; the REAL card on
   // this machine is the 8 GB config - its driver qwMemorySize ~7.91 GiB
   // ceils to "8GB" via formatDeviceName; M4-I S1 contract),
-  // b580/pro-b50 -> "12GB GDDR6" (fold r2.2: the pro-b50 token is covered),
+  // a750/acer-a750 -> "8GB GDDR6",
   // arc-igpu -> plain (no VRAM).
-  const fsId = process.env.RID_MOCK_FEATURESET;
+  // 45386b0 flipped the shipped default a770 -> b580 and this table read only
+  // the env var, so a BARE run pinned the a770 suffix against a b580 session.
+  // Resolve the SAME default the featureset loader uses instead of guessing.
+  const fsId = process.env.RID_MOCK_FEATURESET || DEFAULT_FEATURESET_ID;
   // M17c/M17d: the a750 featuresets (8 GiB - the ASRock Challenger + the
   // Acer AIB variant configs) join the suffix table.
   const expectedSuffix = fsId === 'b580' || fsId === 'pro-b50' ? '12GB GDDR6'
@@ -401,6 +407,16 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     app.exit(0);
     return;
   }
+  // The full flow below is pinned to the A770 fixture (210 W, W units,
+  // 2187 MHz memory clock, the A770+A750 multi-GPU pair, the gpuLock/curve
+  // fan surface...). main.js selects that contract device for a bare
+  // --ui-verify run because 45386b0 flipped the shipped mock default to
+  // b580; when the fixture is missing the loader silently falls back, so
+  // fail FAST here with the actionable reason instead of surfacing it as a
+  // wall of device-value pins.
+  if (backend?.featuresetId !== 'a770') {
+    fail(`ui-verify's full flow is pinned to the a770 mock fixture, but this session loaded '${backend?.featuresetId ?? 'unknown'}'. Restore mock/featuresets/a770.json (or set RID_MOCK_FEATURESET=a770); the per-featureset variants run through runFeaturesetVerify instead.`);
+  }
   const clearToasts = () => js(`document.querySelectorAll('.toast').forEach((t) => t.remove())`);
   // The Tuning/Fan Curve view switch was removed: renderFanEditor renders
   // inline in the Tuning surface, so '#/tuning' shows the controls and the
@@ -483,16 +499,39 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   }
   const brand = await js(`document.querySelector('.sidebar-brand')?.textContent ?? ''`);
   if (!brand.trim().includes('Arc Power')) fail(`sidebar brand is '${brand}'`);
-  // M3-A: the logo IMAGE is gone - the preferred variant is the text
-  // with the small blue accent bar BELOW it (the ::after pseudo-element).
-  if (!(await js(`(() => {
+  // M3-A (converged chrome - 45386b0): the shell carries ONE app mark - the
+  // Arc Power logo beside the "Arc Power" wordmark. The old blue accent bar
+  // under the text (the .sidebar-brand::after pseudo-element) was retired in
+  // that commit (styles.css pins display: none), so the pin targets the mark
+  // itself: an <img> of the Arc Power icon that is actually LOADED (a broken
+  // src leaves naturalWidth 0), displayed, and carrying a real box beside the
+  // wordmark. A missing / hidden / broken mark still fails, and so does a
+  // resurrected accent bar - that would mean two competing marks (review the
+  // shell before updating this pin).
+  if (!(await waitFor(win, `(() => {
     const brand = document.querySelector('.sidebar-brand');
-    const bar = brand ? getComputedStyle(brand, '::after') : null;
-    return !!bar && bar.width === '22px' && bar.display !== 'none';
-  })()`))) {
-    fail('M3-A: the blue accent bar below the "Arc Power" text is missing');
+    const logo = brand?.querySelector('img.sidebar-brand-logo');
+    if (!logo) return false;
+    const style = getComputedStyle(logo);
+    const rect = logo.getBoundingClientRect();
+    return style.display !== 'none'
+      && style.visibility !== 'hidden'
+      && logo.complete && logo.naturalWidth > 0
+      && rect.width >= 12 && rect.height >= 12
+      && (logo.getAttribute('src') ?? '').endsWith('ArcPowerIcon.png');
+  })()`, 5000))) {
+    const markState = await js(`(() => {
+      const logo = document.querySelector('.sidebar-brand img.sidebar-brand-logo');
+      if (!logo) return 'no-logo-element';
+      const rect = logo.getBoundingClientRect();
+      return JSON.stringify({ src: logo.getAttribute('src'), display: getComputedStyle(logo).display, visibility: getComputedStyle(logo).visibility, complete: logo.complete, naturalWidth: logo.naturalWidth, box: [rect.width, rect.height] });
+    })()`);
+    fail(`M3-A: the sidebar app mark (the Arc Power logo beside the wordmark) is missing, hidden or broken: '${markState}'`);
   }
-  step('boot', `shell rendered; brand '${brand.trim()}' + blue accent bar (no logo img); mock badge=${await js(`!!document.querySelector('.badge-mock')`)}`);
+  if ((await js(`getComputedStyle(document.querySelector('.sidebar-brand'), '::after').display`)) !== 'none') {
+    fail('M3-A: the retired sidebar accent bar (::after) is visible again - the converged shell carries ONE app mark (review the shell before changing this pin)');
+  }
+  step('boot', `shell rendered; brand '${brand.trim()}' + app mark logo (the accent bar is retired in the converged shell); mock badge=${await js(`!!document.querySelector('.badge-mock')`)}`);
 
   // M4-D: the integrated title bar (frameless window).
   // The title bar spans the top of the window: the left drag zone, the
@@ -624,7 +663,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   step('titlebar-extras', `restore glyph is ONE icon in ONE svg (M4-H: hollow back at 1.5,1.5 + filled front at 3.5,3.5 with the class fill '${glyph.fill}', ${JSON.parse(tbRect).w}x${JSON.parse(tbRect).h}px; the two groups class-swap by state)`);
 
   // M4-D: the sidebar - per-tab icons left of the names, the brand
-  // "Power" illuminated like the title bar, the brand BOLD.
+  // "Power" inside the flat converged wordmark (45386b0), weighted as a brand.
   const sidebarIcons = await js(`Array.from(document.querySelectorAll('.sidebar-nav .sidebar-link')).map((l) => ({ label: l.querySelector('.sidebar-link-label')?.textContent, hasIcon: !!l.querySelector('.sidebar-icon') }))`);
   if (!sidebarIcons.every((i) => i.hasIcon === true && i.label)) fail(`M4-D: every sidebar link must carry an icon + label: ${JSON.stringify(sidebarIcons)}`);
   if (sidebarIcons.length !== 8) fail(`M31: expected 8 sidebar links with icons (Driver Library is launched from the Intel GPU card), got ${sidebarIcons.length}`);
@@ -640,17 +679,42 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (navLabels.indexOf('Arc Sleep') !== graphicsIdx + 1 || navLabels.indexOf('Recording') !== graphicsIdx + 2) fail('Arc Sleep must appear between Graphics and Recording');
   if (navLabels.includes('Driver Library')) fail(`M31: Driver Library must not appear in the sidebar (nav order '${navOrder}')`);
   step('m8-nav-position', `M8: the sidebar nav order is ${navOrder} - the Graphics tab sits directly below Tuning`);
-  const sidebarPower = await js(`(() => {
+  // M4-D (converged chrome - 45386b0): the sidebar "Power" is no longer a
+  // gradient-clipped, glow-filtered accent - the collapsed shell renders ONE
+  // flat wordmark in the brand colour (.sidebar-brand-power: color inherit /
+  // background none / filter none), so the pin asserts that treatment: the
+  // span still carries the word 'Power', stays visible (never transparent),
+  // matches the brand colour and is NOT gradient-clipped. A deleted or
+  // invisible "Power", or a gradient that comes back, still fails here -
+  // update the pin deliberately if the shell design changes again.
+  const sidebarPower = JSON.parse(await js(`(() => {
     const el = document.querySelector('.sidebar-brand-power');
-    if (!el) return 'no-el';
+    const brand = document.querySelector('.sidebar-brand');
+    if (!el) return JSON.stringify({ found: false });
     const cs = getComputedStyle(el);
-    return cs.backgroundImage.includes('linear-gradient')
-      && (cs.backgroundClip === 'text' || cs.webkitBackgroundClip === 'text');
-  })()`);
-  if (sidebarPower !== true) fail(`M4-D: the sidebar 'Power' is not gradient-illuminated: ${sidebarPower}`);
+    return JSON.stringify({
+      found: true,
+      text: (el.textContent ?? '').trim(),
+      backgroundImage: cs.backgroundImage,
+      clip: cs.webkitBackgroundClip || cs.backgroundClip,
+      color: cs.color,
+      brandColor: brand ? getComputedStyle(brand).color : '',
+    });
+  })()`));
+  if (!sidebarPower.found || sidebarPower.text !== 'Power') {
+    fail(`M4-D: the sidebar wordmark has no 'Power' span: ${JSON.stringify(sidebarPower)}`);
+  }
+  if (sidebarPower.backgroundImage !== 'none' || sidebarPower.clip === 'text'
+    || sidebarPower.color !== sidebarPower.brandColor
+    || /rgba\(0, 0, 0, 0\)|transparent/.test(sidebarPower.color)) {
+    fail(`M4-D: the sidebar 'Power' must be flat brand-coloured text in the converged shell (background-image '${sidebarPower.backgroundImage}', clip '${sidebarPower.clip}', colour '${sidebarPower.color}' vs brand '${sidebarPower.brandColor}')`);
+  }
   const sidebarWeight = await js(`getComputedStyle(document.querySelector('.sidebar-brand')).fontWeight`);
-  if (sidebarWeight !== '800') fail(`M4-D: the sidebar brand is not BOLD (weight '${sidebarWeight}', expected 800)`);
-  step('sidebar-icons', `sidebar: ${sidebarIcons.length} links each with a fitting icon; 'Power' illuminated (gradient), brand weight ${sidebarWeight}`);
+  // 45386b0 sets the converged wordmark to the display font at 650 (the old
+  // 800 pin predates the collapse); the affordance is "weighted as a brand,
+  // heavier than the 500 nav labels", so pin that floor, not one exact value.
+  if (Number(sidebarWeight) < 600) fail(`M4-D: the sidebar brand is not weighted as a brand (weight '${sidebarWeight}', expected >= 600 - the converged shell uses 650)`);
+  step('sidebar-icons', `sidebar: ${sidebarIcons.length} links each with a fitting icon; 'Power' is flat brand-coloured text (the gradient was retired with the converged shell), brand weight ${sidebarWeight}`);
 
   // --- M4-H (D1): the open-external channel --------------------------------
   // The GitHub footer link was removed from the sidebar; the channel it
@@ -880,7 +944,8 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
         warn: root.getPropertyValue('--warn').trim(),
         error: root.getPropertyValue('--error').trim(),
         border: accentBorder,
-        brandGradient: brand ? getComputedStyle(brand).backgroundImage : '',
+        brandColor: brand ? getComputedStyle(brand).color : '',
+        text: root.getPropertyValue('--text').trim(),
       };
     })()`);
     const expectedRgb = (hex) => {
@@ -902,10 +967,16 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     if (probe.border !== expected.accentRgb) {
       fail(`M51: ${theme} representative accent border is '${probe.border}' (expected '${expected.accentRgb}')`);
     }
-    if (!probe.brandGradient.includes('linear-gradient')) {
-      fail(`M51: ${theme} brand highlight is not token-derived gradient: '${probe.brandGradient}'`);
+    // 45386b0 collapsed the shell onto ONE flat brand mark: the wordmark no
+    // longer carries a gradient-clipped highlight in the main window (the
+    // Advanced Overlay keeps its own token-derived brand gradient and has its
+    // own flow). The brand surface is still pinned here THROUGH the token:
+    // "Power" must resolve to the theme's --text, so a hardcoded colour - or a
+    // wordmark that vanished - still fails.
+    if (!probe.brandColor || probe.brandColor !== expectedRgb(probe.text)) {
+      fail(`M51: ${theme} sidebar wordmark colour '${probe.brandColor}' is not the --text token '${probe.text}' (${expectedRgb(probe.text)})`);
     }
-    step(`m51-${theme}-tokens`, `M51: ${theme} computed token matrix + semantic colors + brand gradient + accent border are theme-derived`);
+    step(`m51-${theme}-tokens`, `M51: ${theme} computed token matrix + semantic colors + wordmark --text (${probe.brandColor}) + accent border are theme-derived`);
   };
   await expectControlBg('.featureset-select', bootTheme);
   await js(`location.hash = '#/tweaks'`);
@@ -919,9 +990,18 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (!(await waitFor(win, `!!document.querySelector('[data-action="clear-cache-restart"]')`, 5000))) {
     fail('M52: Settings is missing the Clear cache & restart software action');
   }
+  // 9bf9ed8 (2026-10-16) rewrote the maintenance copy to "Clear Cache:
+  // Removes Cache and Restarts Arc Power." + "Stock Reset: ..." + "Full
+  // Reset: ..."; this pin kept looking for the retired 1.2.3 sentence (and
+  // nothing re-ran ui-verify). Pin what the card must still SAY - the
+  // clear-cache action and the restart it performs - plus the two destructive
+  // siblings, so a silent removal of any maintenance action still fails.
   const maintenanceText = await js(`document.querySelector('[data-action="clear-cache-restart"]')?.closest('.maintenance-card')?.textContent ?? ''`);
-  if (!maintenanceText.includes('Clear cache & restart software')) {
-    fail(`M52: maintenance card text is '${maintenanceText}'`);
+  if (!/Clear Cache/.test(maintenanceText) || !/Restarts Arc Power/.test(maintenanceText)) {
+    fail(`M52: the maintenance card must name the Clear Cache action and its restart (got '${maintenanceText}')`);
+  }
+  if (!/Stock Reset/.test(maintenanceText) || !/Full Reset/.test(maintenanceText)) {
+    fail(`M52: the maintenance card must keep the Stock Reset + Full Reset actions (got '${maintenanceText}')`);
   }
   await js(`document.querySelector('[data-action="clear-cache-restart"]').click()`);
   await sleep(200);
@@ -961,24 +1041,53 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   await sleep(250);
   step('m17c-control-bg', 'M17c: the --control-bg token renders on a select + a plain .btn + a checkbox in BOTH themes (the dark/light computed-style pins)');
 
-  // M4-H (C1): the first GPU card - title 'GPU 1', the device name in a 'GPU' kv
-  // row under it, and the installed Intel driver row with its Driver Library
+  // M4-H (C1): the first GPU card - the device name in a 'GPU' kv row under
+  // the heading, and the installed Intel driver row with its Driver Library
   // launch button. The button routes by device id without changing selection.
+  // 45386b0's gpuSectionLabel renders a LONE GPU as just 'GPU' and keeps the
+  // 1-based number only when several cards are on screen (the pin predated
+  // that and demanded 'GPU 1' unconditionally), so derive the expected
+  // heading from the card count - the numbered form is still pinned whenever
+  // a second card exists.
+  const dashboardCardCount = Number(await js(`document.querySelectorAll('.card-grid .device-card').length`));
+  const expectedGpuTitle = dashboardCardCount > 1 ? 'GPU 1' : 'GPU';
   if (!(await waitFor(win, `(() => {
     const card = document.querySelector('.card-grid .device-card');
     if (!card) return false;
     const title = card.querySelector('.card-title')?.textContent ?? '';
     const gpuKv = Array.from(card.querySelectorAll('.kv')).find((k) => (k.getAttribute('data-label') ?? '') === 'GPU');
-    return title.trim() === 'GPU 1' && !!gpuKv && (gpuKv.textContent ?? '').trim().length > 0;
+    return title.trim() === ${JSON.stringify(expectedGpuTitle)} && !!gpuKv && (gpuKv.textContent ?? '').trim().length > 0;
   })()`, 8000))) {
-    fail(`M4-H: the GPU card layout is wrong (title '${await js(`document.querySelector('.device-card .card-title')?.textContent ?? ''`)}', GPU kv '${await js(`document.querySelector('.card-grid .device-card .kv[data-label="GPU"]')?.textContent ?? ''`)}')`);
+    fail(`M4-H: the GPU card layout is wrong (title '${await js(`document.querySelector('.device-card .card-title')?.textContent ?? ''`)}', expected '${expectedGpuTitle}' with ${dashboardCardCount} GPU card(s)', GPU kv '${await js(`document.querySelector('.card-grid .device-card .kv[data-label="GPU"]')?.textContent ?? ''`)}')`);
   }
   if (!(await waitFor(win, `!!document.querySelector('.card-grid .device-card:not([hidden]) .kv[data-label="Installed Driver Version"]')`, 5000))) {
     fail('M31: the Intel GPU card does not show its Installed Driver Version row');
   }
   const gpuNameKv = await js(`document.querySelector('.card-grid .device-card .kv[data-label="GPU"]')?.textContent ?? ''`);
-  if (!(await waitFor(win, `document.body.textContent.includes('Xe Cores 32 - Shader Units 4096')`))) {
-    fail('Xe cores / shader units line missing');
+  // 45386b0 flipped the shipped mock default a770 -> b580 (20 Xe cores /
+  // 2560 shader units), so the hardcoded 'Xe Cores 32 - Shader Units 4096'
+  // (the a770 fixture) pinned a device the bare run no longer loads. Read the
+  // device the card is showing from the bridge and pin the ROW against it, so
+  // the pin follows the shipped fixture and still fails if the Compute row
+  // disappears or renders numbers other than that device's.
+  const computeProbe = JSON.parse(await js(`(async () => {
+    const card = document.querySelector('.card-grid .device-card:not([hidden])');
+    const deviceId = Number(card?.dataset.deviceId ?? 0);
+    const devices = await window.arcPower.listDevices();
+    const device = devices.find((d) => d.id === deviceId) ?? devices[0] ?? null;
+    return JSON.stringify({
+      deviceId,
+      deviceName: device?.name ?? '',
+      xeCores: device?.numXeCores ?? null,
+      text: card?.querySelector('.kv[data-label="Compute"]')?.textContent?.trim() ?? '',
+    });
+  })()`));
+  if (!(computeProbe.xeCores > 0)) {
+    fail(`the visible GPU card's device (${computeProbe.deviceName || 'unknown'}) reports no Xe cores: ${JSON.stringify(computeProbe)}`);
+  }
+  const expectedCompute = `Xe Cores ${computeProbe.xeCores} - Shader Units ${computeProbe.xeCores * 128}`;
+  if (!(await waitFor(win, `document.querySelector('.card-grid .device-card:not([hidden]) .kv[data-label="Compute"]')?.textContent?.trim() === ${JSON.stringify(expectedCompute)}`, 5000))) {
+    fail(`the Compute row is '${await js(`document.querySelector('.card-grid .device-card:not([hidden]) .kv[data-label="Compute"]')?.textContent?.trim() ?? ''`)}' (expected '${expectedCompute}' from ${computeProbe.deviceName})`);
   }
   // M17c/M17d: the Board partner row BELOW the Driver version row - '<AIB vendor>
   // (<model>)' from the caps AIB fields (the a770 mock's 0x1849/0x6001
@@ -1003,7 +1112,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   // is GONE from the device card - the compact ReBAR pill sits beside VRAM.
   const gridChips = await js(`document.querySelectorAll('.card-grid .chip:not(.rebar-pill)').length`);
   if (gridChips !== 0) fail(`B2: device card chips footer still renders ${gridChips} chips`);
-  step('device-card', 'device card: Xe Cores 32 - Shader Units 4096, no PCI row or chips footer; Driver Library button stays with driver version');
+  step('device-card', `device card: ${expectedCompute} (${computeProbe.deviceName}), no PCI row or chips footer; Driver Library button stays with driver version`);
 
   // M4-I (B2): the VRAM row below the Shader info - the same ceil contract
   // as formatDeviceName with the memType CARRIED ON THE DEVICE PAYLOAD
@@ -1116,27 +1225,33 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (!memGeo.sameLine) fail('M4L: the speed span is NOT on the same line as the DDR5 flag (the sibling dropped to another row)');
   // M4L (A): the Mainboard row sits DIRECTLY below the Memory row (the F1
   // bug scrambled it: the un-wrapped freq span auto-placed into the next
-  // row's label column). The .kv rows are display:contents (no box), so the
-  // real text boxes are measured: the Memory row's .kv-memory wrapper vs the
-  // Mainboard row's value span. "Directly below" = the Mainboard value
-  // starts on the row AFTER the Memory row: its top is >= the Memory row's
-  // top + one line (never the same row), and the gap to the Memory row's
-  // bottom is within the 6px grid gap (+ 2px tolerance).
+  // row's label column). 45386b0's converged supporting grid turned each .kv
+  // row into its own box (display: grid, min-height 32px, a bottom rule, and
+  // a ZERO card-body row gap) instead of the old display:contents rows on a
+  // 6px grid gap, so measuring the TEXT boxes now reports the row's internal
+  // centring (~16px) rather than a spacing bug. The pin therefore asserts the
+  // structure the layout actually guarantees: Mainboard is the DOM row
+  // immediately after Memory, it never starts on the Memory row, and the two
+  // ROW boxes stay adjacent (no empty row pushed between them).
   const mainboardBelow = await js(`(() => {
-    const mem = document.querySelector('.sysinfo-card .kv[data-label="Memory"] .kv-memory');
-    const mb = document.querySelector('.sysinfo-card .kv[data-label="Mainboard"] > span');
-    if (!mem || !mb) return 'no-nodes';
-    const memRect = mem.getBoundingClientRect();
-    const mbRect = mb.getBoundingClientRect();
-    const gap = mbRect.top - memRect.bottom;
-    const nextRow = mbRect.top >= memRect.top + memRect.height - 1;
-    // the 6px grid gap (+ 2px tolerance for the line-height rounding).
-    return JSON.stringify({ nextRow, gap: Math.round(gap * 10) / 10, maxGap: 8 });
+    const rows = Array.from(document.querySelectorAll('.sysinfo-card .kv'));
+    const memIdx = rows.findIndex((r) => (r.getAttribute('data-label') ?? '') === 'Memory');
+    const mbIdx = rows.findIndex((r) => (r.getAttribute('data-label') ?? '') === 'Mainboard');
+    if (memIdx < 0 || mbIdx < 0) return 'no-nodes';
+    const memRect = rows[memIdx].getBoundingClientRect();
+    const mbRect = rows[mbIdx].getBoundingClientRect();
+    return JSON.stringify({
+      adjacent: mbIdx === memIdx + 1,
+      order: rows.map((r) => r.getAttribute('data-label')),
+      nextRow: mbRect.top >= memRect.bottom - 1,
+      gap: Math.round((mbRect.top - memRect.bottom) * 10) / 10,
+    });
   })()`);
   if (mainboardBelow === 'no-nodes') fail('M4L: the Mainboard row is missing (the Memory-row wrap check needs it)');
   const mbGeo = JSON.parse(mainboardBelow);
-  if (!mbGeo.nextRow) fail(`M4L: the Mainboard row starts ON the Memory row (top diff ${mbGeo.gap}px - the F1 scramble is back)`);
-  if (mbGeo.gap > mbGeo.maxGap + 2) fail(`M4L: the Mainboard row is NOT directly below the Memory row (gap ${mbGeo.gap}px - the 6px grid gap allowed)`);
+  if (!mbGeo.adjacent) fail(`M4L: the Mainboard row is not the row directly after Memory (rows ${JSON.stringify(mbGeo.order)})`);
+  if (!mbGeo.nextRow) fail(`M4L: the Mainboard row starts ON the Memory row (gap ${mbGeo.gap}px - the F1 scramble is back)`);
+  if (mbGeo.gap > 2) fail(`M4L: the Mainboard row is NOT directly below the Memory row (row-box gap ${mbGeo.gap}px - the supporting-grid rows are adjacent)`);
   // M4J (B): the 'Mainboard' row REPLACES the M4-I 'Cache' row - the mock
   // fixture's baseboard renders "ASUSTeK MAXIMUS VII RANGER" (the short-map
   // manufacturer + product). The old Cache/Caches labels must be GONE.
@@ -1152,26 +1267,38 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   }
   // M4-D2 (§6): the LIVE frequency half of the Cores/Clock row - the mock
   // telemetry pushes cpuFreqMhz=4300 -> the row reads "20 Cores / 28
-  // Threads / @ 4.3 GHz" (GHz ALWAYS, 1 decimal), updated IN PLACE on
-  // ticks (the waitFor also covers the telemetry landing).
-  if (!(await waitFor(win, `(document.querySelector('.sysinfo-card .kv[data-label="Cores / Clock"]')?.textContent ?? '').trim() === '20 Cores / 28 Threads / @ 4.3 GHz'`, 8000))) {
-    fail(`M4-D2: the Cores / Clock row is '${await js(`document.querySelector('.sysinfo-card .kv[data-label="Cores / Clock"]')?.textContent ?? ''`)}' (expected the static '20 Cores / 28 Threads' + the LIVE '/ @ 4.3 GHz' from the mock cpuFreqMhz 4300)`);
+  // Threads @ 4.3 GHz" (GHz ALWAYS, 1 decimal), updated IN PLACE on ticks
+  // (the waitFor also covers the telemetry landing). f390ae9 dropped the
+  // ' / ' separator before the '@' (the live half is a styled span, not a
+  // slash-joined field) while ui-verify was already dead, so the pin had
+  // stayed on the retired ' / @ 4.3 GHz' shape.
+  if (!(await waitFor(win, `(document.querySelector('.sysinfo-card .kv[data-label="Cores / Clock"]')?.textContent ?? '').trim() === '20 Cores / 28 Threads @ 4.3 GHz'`, 8000))) {
+    fail(`M4-D2: the Cores / Clock row is '${await js(`document.querySelector('.sysinfo-card .kv[data-label="Cores / Clock"]')?.textContent ?? ''`)}' (expected the static '20 Cores / 28 Threads' + the LIVE ' @ 4.3 GHz' from the mock cpuFreqMhz 4300)`);
   }
   const liveFreqText = await js(`document.querySelector('.sysinfo-card .kv-live-freq')?.textContent ?? ''`);
-  if (liveFreqText !== ' / @ 4.3 GHz') fail(`M4-D2: the live-freq span is '${liveFreqText}' (expected ' / @ 4.3 GHz')`);
-  step('m4j-cpu-card', `CPU & Memory card first in the card-grid: '${sysRows['CPU']}', '20 Cores / 28 Threads / @ 4.3 GHz', '${sysRows['Memory']}', Mainboard '${sysRows['Mainboard']}' (Cache row removed)`);
+  if (liveFreqText !== ' @ 4.3 GHz') fail(`M4-D2: the live-freq span is '${liveFreqText}' (expected ' @ 4.3 GHz')`);
+  step('m4j-cpu-card', `CPU & Memory card first in the card-grid: '${sysRows['CPU']}', '20 Cores / 28 Threads @ 4.3 GHz', '${sysRows['Memory']}', Mainboard '${sysRows['Mainboard']}' (Cache row removed)`);
 
   // --- M4-I (A4): the sysinfo-card and the device-card kv rows start at
   // the SAME vertical position (the CPU card's title margin-box vs the GPU
   // card's head - equalized in CSS).
-  const kvTopDiff = await js(`(() => {
-    const cpuKv = document.querySelector('.sysinfo-card .card-body');
-    const gpuKv = document.querySelector('.device-card .card-body');
-    if (!cpuKv || !gpuKv) return 'no-bodies';
-    return Math.abs(cpuKv.getBoundingClientRect().top - gpuKv.getBoundingClientRect().top);
-  })()`);
-  if (kvTopDiff === 'no-bodies' || Number(kvTopDiff) > 1) {
-    fail(`M4-I (A4): the CPU-card and GPU-card kv rows do not start at the same y (diff ${kvTopDiff}px - expected <= 1px)`);
+  const cardAlign = JSON.parse(await js(`(() => {
+    const info = (card) => {
+      const head = card?.querySelector('.hardware-card-heading, .device-card-head');
+      const body = card?.querySelector('.card-body');
+      return {
+        headTop: head ? Math.round(head.getBoundingClientRect().top * 10) / 10 : null,
+        headH: head ? Math.round(head.getBoundingClientRect().height * 10) / 10 : null,
+        bodyTop: body ? Math.round(body.getBoundingClientRect().top * 10) / 10 : null,
+        headCount: card ? card.querySelectorAll('.hardware-card-heading, .device-card-head').length : 0,
+      };
+    };
+    return JSON.stringify({ cpu: info(document.querySelector('.sysinfo-card')), gpu: info(document.querySelector('.device-card')) });
+  })()`));
+  const kvTopDiff = cardAlign.cpu.bodyTop === null || cardAlign.gpu.bodyTop === null
+    ? null : Math.abs(cardAlign.cpu.bodyTop - cardAlign.gpu.bodyTop);
+  if (kvTopDiff === null || kvTopDiff > 1) {
+    fail(`M4-I (A4): the CPU-card and GPU-card kv rows do not start at the same y (diff ${kvTopDiff}px - expected <= 1px): ${JSON.stringify(cardAlign)}`);
   }
   step('m4i-card-align', `M4-I (A4): the sysinfo-card and device-card kv rows start at the same y (diff ${kvTopDiff}px)`);
 
@@ -1226,20 +1353,38 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     const pill = document.querySelector('.card-grid .rebar-pill');
     const row = pill?.closest('.kv[data-label="VRAM"]');
     const separator = row?.querySelector('.dashboard-vram-separator');
+    const vramText = row?.querySelector('.dashboard-vram-value > span:first-child');
     const pillStyle = pill ? getComputedStyle(pill) : null;
     const separatorStyle = separator ? getComputedStyle(separator) : null;
+    const pillRect = pill?.getBoundingClientRect() ?? null;
+    const textRect = vramText?.getBoundingClientRect() ?? null;
     return JSON.stringify({
       text: pill?.textContent ?? '',
       className: pill?.className ?? '',
       inline: !!row,
       separatorFontSize: parseFloat(separatorStyle?.fontSize ?? '0'),
-      pillHeight: pill?.getBoundingClientRect().height ?? 0,
+      pillHeight: pillRect?.height ?? 0,
       pillPaddingLeft: pillStyle?.paddingLeft ?? '',
       pillShadow: pillStyle?.boxShadow ?? 'none',
+      textCenterDelta: pillRect && textRect
+        ? Math.round(Math.abs((pillRect.top + pillRect.height / 2) - (textRect.top + textRect.height / 2)) * 10) / 10
+        : null,
     });
   })()`);
   const rebarLayoutData = JSON.parse(rebarLayout);
-  if (rebarLayoutData.text !== 'ReBAR on' || !rebarLayoutData.className.includes('status-ok') || !rebarLayoutData.className.includes('rebar-pill-compact') || !rebarLayoutData.inline || rebarLayoutData.separatorFontSize < 15 || rebarLayoutData.pillHeight < 22 || rebarLayoutData.pillPaddingLeft !== '8px' || rebarLayoutData.pillShadow === 'none') {
+  // 45386b0's converged supporting grid re-cut the compact pill: min-height
+  // 18px + 6px inline padding + the flat --shadow:none refresh, where the
+  // pre-migration pill was 22px+ with 8px padding and a drop shadow. The
+  // affordance is "a compact pill riding the VRAM line", so pin that: the
+  // right state text/classes, inside the VRAM row, still a readable pill
+  // (16-24px, padding <= 8px) centred on the VRAM value's line - a pill that
+  // grows back to chip size or drops off the line still fails.
+  if (rebarLayoutData.text !== 'ReBAR on' || !rebarLayoutData.className.includes('status-ok')
+    || !rebarLayoutData.className.includes('rebar-pill-compact') || !rebarLayoutData.inline
+    || rebarLayoutData.separatorFontSize < 15
+    || rebarLayoutData.pillHeight < 16 || rebarLayoutData.pillHeight > 24
+    || parseFloat(rebarLayoutData.pillPaddingLeft) > 8
+    || rebarLayoutData.textCenterDelta === null || rebarLayoutData.textCenterDelta > 6) {
     fail(`M31: ReBAR must be compact and inline with VRAM: ${rebarLayout}`);
   }
   step('m31-vram-rebar', `GPU card: compact '${rebarLayoutData.text}' pill shares the VRAM row`);
@@ -1702,21 +1847,35 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (!tuneRowState.stockVisible || !tuneRowState.advancedVisible) {
     fail(`M4-H: the OC-mode column must be PRESENT on the tuning surface (Stock visible ${tuneRowState.stockVisible}, Advanced visible ${tuneRowState.advancedVisible})`);
   }
-  // M4-I (E1): the mode row is OC mode then the compact Profile button. The
-  // old View column (and the GPU selector) are gone.
-  const modeRowOrder = await js(`JSON.stringify(Array.from(document.querySelectorAll('.oc-mode-row .oc-mode-col')).map((c) => (c.querySelector('.oc-mode-label')?.textContent ?? '').trim()))`);
-  const orderCols = JSON.parse(modeRowOrder);
-  if (!orderCols.includes('OC mode') || orderCols[orderCols.length - 1] !== 'Profile') {
-    fail(`M4-I (E1): the mode-row column order is '${modeRowOrder}' (expected 'OC mode' then 'Profile')`);
+  // M4-I (E1): the mode row is the OC-mode column then the compact Profile
+  // action. The Profile column is its own .profile-save-col now (the
+  // converged toolbar moved the Save-as-Profile button + applied-profile tag
+  // into it and dropped the "Profile" label chip), so pin the ORDER of the
+  // columns - OC mode first, the save action immediately after - plus the
+  // removed View column / GPU selector staying gone.
+  const modeRowState = JSON.parse(await js(`(() => {
+    const row = document.querySelector('.oc-mode-row');
+    const cols = Array.from(row?.children ?? []).map((c) => ({ cls: String(c.className), save: !!c.querySelector('.profile-save-btn') }));
+    const labels = Array.from(document.querySelectorAll('.oc-mode-row .oc-mode-label')).map((l) => (l.textContent ?? '').trim());
+    return JSON.stringify({
+      labels,
+      modeIndex: cols.findIndex((c) => c.cls.includes('oc-mode-col-mode')),
+      saveIndex: cols.findIndex((c) => c.save),
+    });
+  })()`));
+  if (modeRowState.modeIndex !== 0 || modeRowState.saveIndex !== 1) {
+    fail(`M4-I (E1): the mode row must be the OC-mode column followed immediately by the profile action (state ${JSON.stringify(modeRowState)})`);
   }
-  if (orderCols.includes('View')) fail(`M4-I (E1): the removed View column is still rendered (got '${modeRowOrder}')`);
-  if (orderCols.includes('GPU')) {
-    fail(`M4-I (E1): the GPU selector must not be rendered in the mode row (got '${modeRowOrder}')`);
+  if (modeRowState.labels.includes('View')) fail(`M4-I (E1): the removed View column is still rendered (labels ${JSON.stringify(modeRowState.labels)})`);
+  if (modeRowState.labels.includes('GPU')) {
+    fail(`M4-I (E1): the GPU selector must not be rendered in the mode row (labels ${JSON.stringify(modeRowState.labels)})`);
   }
   // M4-I (E2): the compact Save-as-Profile button (btn-sm) sits in the mode
-  // row right of the selector, its bounding TOP equal to the pills' (the
-  // label-over-button column pattern); the old full-width
-  // Save-as-Profile CARD is gone.
+  // row beside the OC-mode pills; the old full-width Save-as-Profile CARD is
+  // gone. The pin used to require EQUAL TOPS (the label-over-button column
+  // pattern), but the converged toolbar hides the column labels
+  // (.oc-mode-label { display: none }) and centres the row
+  // (align-items: center), so the guarantee is a shared vertical centre.
   if (!(await waitFor(win, `!!document.querySelector('.oc-mode-row .profile-save-btn')`, 5000))) {
     fail('M4-I: the compact Save-as-Profile button is missing from the mode row');
   }
@@ -1726,10 +1885,18 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     const ocPill = Array.from(document.querySelectorAll('.oc-mode-toggle')).find((t) => Array.from(t.querySelectorAll('button')).some((b) => b.textContent.trim() === 'Stock'));
     const btn = document.querySelector('.oc-mode-row .profile-save-btn');
     if (!ocPill || !btn) return 'no-elements';
-    return JSON.stringify({ btnTop: Math.round(btn.getBoundingClientRect().top), pillTop: Math.round(ocPill.getBoundingClientRect().top) });
+    const p = ocPill.getBoundingClientRect();
+    const b = btn.getBoundingClientRect();
+    return JSON.stringify({
+      btnCenter: Math.round((b.top + b.height / 2) * 10) / 10,
+      pillCenter: Math.round((p.top + p.height / 2) * 10) / 10,
+    });
   })()`);
+  if (saveBtnAlign === 'no-elements') fail('M4-I (E2): the OC-mode pills or the save button are missing');
   const btnBox = JSON.parse(saveBtnAlign);
-  if (!btnBox || btnBox.btnTop !== btnBox.pillTop) fail(`M4-I (E2): the save button's top ${JSON.stringify(saveBtnAlign)} does not equal the pills' (the button must align in height with the pills)`);
+  if (Math.abs(btnBox.btnCenter - btnBox.pillCenter) > 1) {
+    fail(`M4-I (E2): the save button is not vertically centred on the mode pills ${saveBtnAlign} (the toolbar row is align-items: center)`);
+  }
   // M4-D2 (§7): the OLD '#/overclocking' hash (bookmarks + old pins) must
   // land on the Tuning page with the tuning controls - the router alias.
   await js(`location.hash = '#/overclocking'`);
@@ -2123,8 +2290,14 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   const chips = JSON.parse(chipMap);
   const plChip = chips.find(([c]) => c === 'powerLimitW');
   if (!plChip || plChip[1] !== 'Applied') fail(`M3-C-G: powerLimitW chip is '${plChip?.[1]}' (expected 'Applied' after the successful apply)`);
+  // The M9 chip machine (pure/chip.ts) is DIRTY-ONLY: the Tuning Apply sends
+  // exactly the controls whose chip state is 'dirty', so only powerLimitW was
+  // in this payload - the untouched controls are never applied and must stay
+  // 'none' (hidden), as the step text already stated. Demanding 'Applied' on
+  // every card contradicted the documented machine.
   for (const [c, s] of chips) {
-    if (s !== 'Applied') fail(`M3-C-G: chip '${c}' is '${s}' (expected 'Applied' - the control was in the applied payload)`);
+    if (c === 'powerLimitW') continue;
+    if (s !== 'hidden') fail(`M3-C-G: chip '${c}' is '${s}' (expected 'hidden' - the dirty-only apply never sent that control)`);
   }
   if (!(await floatingHidden())) fail('B5: floating Apply still visible after a successful apply (read-back lags)');
   step('b5-lag', `B5/G: apply ok with lagging read-back (${lagState.powerLimitW} W) -> chip 'Applied', others hidden, Apply hidden`);
@@ -2314,6 +2487,10 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   // (1) NEGATIVE HALF: the mirrored freq range -300..300 (a770) - the slider
   // reaches the negative half, the readout renders it, and an apply writes
   // + reads back the negative offset.
+  if (!(await waitFor(win, `(() => { const el = document.querySelector('.oc-card[data-control="gpuFreqOffsetMhz"] input[type="range"]'); return !!el && el.getAttribute('min') === '-300' && el.getAttribute('max') === '300'; })()`, 8000))) {
+    const el = await js(`(() => { const s = document.querySelector('.oc-card[data-control="gpuFreqOffsetMhz"] input[type="range"]'); return s ? s.getAttribute('min') + '..' + s.getAttribute('max') : 'no-slider'; })()`);
+    fail(`M4-B: the freq offset slider did not render its mirrored -300..300 range (${el})`);
+  }
   const freqMin = await js(`document.querySelector('.oc-card[data-control="gpuFreqOffsetMhz"] input[type="range"]')?.getAttribute('min')`);
   const freqMax = await js(`document.querySelector('.oc-card[data-control="gpuFreqOffsetMhz"] input[type="range"]')?.getAttribute('max')`);
   if (freqMin !== '-300' || freqMax !== '300') fail(`M4-B: freq slider range is '${freqMin}'..'${freqMax}' (expected -300..300 - the mirrored min)`);
@@ -2489,18 +2666,20 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     // swap class of re-render). The old bug: resetPageState zeroed
     // lockMode, so the re-render left the mixed editor+slider surface
     // with the reverted 'Core clock' title.
-    const lockSwapTo = (id) => js(`(() => {
-      const s = document.querySelector('.featureset-select');
-      s?.click();
-      document.querySelector('.shared-dropdown-menu [role="option"][data-value="${id}"]')?.click();
-    })()`);
-    await lockSwapTo('a750');
-    if (!(await waitFor(win, `(document.querySelector('.oc-card[data-control="powerLimitW"] .oc-value')?.textContent ?? '').trim() === '190 W'`, 8000))) {
-      fail(`M17f (N1): the swap to a750 did not re-render (PL readout '${await js(`document.querySelector('.oc-card[data-control="powerLimitW"] .oc-value')?.textContent ?? ''`)}' - expected '190 W')`);
-    }
-    await lockSwapTo('a770');
+    // A full re-render trigger with NO extra fixture: re-apply the active
+    // featureset on the backend (the mock rebuilds caps + state from the
+    // fixture) and re-enter Tuning so the renderer rebuilds from scratch -
+    // the resetPageState + full-render path the N1 bug lived in. The previous
+    // trigger swapped to the a750 fixture, which mock/featuresets does not
+    // ship here (only a770/b580/pro-b50/arc-igpu), so the swap silently fell
+    // back to a770 and the pin then demanded the a750's 190 W readout.
+    await backend.setFeatureset('a770');
+    await js(`location.hash = '#/dashboard'`);
+    await sleep(200);
+    await js(`location.hash = '#/tuning'`);
+    await sleep(250);
     if (!(await waitFor(win, `(document.querySelector('.oc-card[data-control="powerLimitW"] .oc-value')?.textContent ?? '').trim() === '210 W'`, 8000))) {
-      fail(`M17f (N1): the swap back to a770 did not re-render (PL readout '${await js(`document.querySelector('.oc-card[data-control="powerLimitW"] .oc-value')?.textContent ?? ''`)}' - expected '210 W')`);
+      fail(`M17f (N1): the re-render did not land the a770 surface (PL readout '${await js(`document.querySelector('.oc-card[data-control="powerLimitW"] .oc-value')?.textContent ?? ''`)}' - expected '210 W')`);
     }
     // The re-rendered surface must be the FULL Lock presentation: the
     // editor visible + the volt card + the offset slider hidden + the
@@ -2512,7 +2691,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     const relockDraft = await js(`document.querySelector('.gpu-lock-editor input[data-lock-field="voltageV"]')?.value`);
     if (relockDraft !== '0') fail(`M17f (N1): the re-render prefill is '${relockDraft}' V (expected '0' - the driver lock (0,0) prefill on the re-rendered editor)`);
     if (!(await floatingHidden())) fail('M17f (N1): the floating Apply must stay FORCE-HIDDEN after the re-render (still Lock mode)');
-    step('m17f-lock-render', `M17f (N1): a full re-render mid-Lock-mode (a750 swap round trip) keeps the Lock presentation - editor visible, volt card + offset slider hidden, title 'GPU Lock', prefill (0,0), floating apply force-hidden`);
+    step('m17f-lock-render', `M17f (N1): a full re-render mid-Lock-mode (a backend featureset re-apply + page re-entry) keeps the Lock presentation - editor visible, volt card + offset slider hidden, title 'GPU Lock', prefill (0,0), floating apply force-hidden`);
     await sleep(100);
     // The lock editor's DIRTY semantics: the Apply enables only when the
     // typed pair differs from the driver lock (the pristine (0,0) prefill
@@ -2634,13 +2813,16 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     // (ii) reach the UNLOCKED mock state by the explicit featureset swap
     // (a fresh device - never a UI 0/0 apply) and pin that the offset apply
     // LANDS normally on the unlocked mock (offset 100, the lock stays (0,0)).
-    await lockSwapTo('a750');
-    if (!(await waitFor(win, `(document.querySelector('.oc-card[data-control="powerLimitW"] .oc-value')?.textContent ?? '').trim() === '190 W'`, 8000))) {
-      fail(`M22 (ii): the intermediate swap to a750 did not settle before the return swap (PL readout '${await js(`document.querySelector('.oc-card[data-control="powerLimitW"] .oc-value')?.textContent ?? ''`)}' - expected '190 W')`);
-    }
-    await lockSwapTo('a770');
+    // Re-apply the featureset on the backend + re-enter the page: the mock's
+    // fresh state is the UNLOCKED device the old a750 round trip reached
+    // (no UI 0/0 apply), and the re-entry rebuilds the surface.
+    await backend.setFeatureset('a770');
+    await js(`location.hash = '#/dashboard'`);
+    await sleep(200);
+    await js(`location.hash = '#/tuning'`);
+    await sleep(250);
     if (!(await waitFor(win, `(document.querySelector('.oc-card[data-control="powerLimitW"] .oc-value')?.textContent ?? '').trim() === '210 W'`, 8000))) {
-      fail(`M22 (ii): the swap-back to a770 did not re-render (PL readout '${await js(`document.querySelector('.oc-card[data-control="powerLimitW"] .oc-value')?.textContent ?? ''`)}' - expected '210 W')`);
+      fail(`M22 (ii): the re-render did not settle (PL readout '${await js(`document.querySelector('.oc-card[data-control="powerLimitW"] .oc-value')?.textContent ?? ''`)}' - expected '210 W')`);
     }
     await setFreqSlider(100);
     await js(`document.querySelector('.oc-card[data-control="gpuFreqOffsetMhz"] .oc-chip-apply')?.click()`);
@@ -3140,11 +3322,16 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     fail('M2D: featureset dropdown missing in mock mode');
   }
   const fsOptions = await js(`Array.from(document.querySelector('.featureset-select')?.options ?? []).map((o) => o.dataset.value)`);
-  // M17c/M17d: the a750 + the Acer AIB variant joined the distribution
-  // (6 options).
-  if (fsOptions.length !== 6) fail(`M2D: dropdown lists ${fsOptions.length} featuresets (expected 6)`);
-  for (const want of ['a750', 'a770', 'acer-a750', 'b580', 'pro-b50', 'arc-igpu']) {
-    if (!fsOptions.includes(want)) fail(`M2D: dropdown options are '${fsOptions.join(',')}' (missing '${want}')`);
+  // M17c/M17d pinned a hardcoded six-option distribution (a750/a770/
+  // acer-a750/b580/pro-b50/arc-igpu), but mock/featuresets is a LOCAL,
+  // git-ignored distribution and this one ships four fixtures. Pin the LIST
+  // against what the loader actually finds on disk instead: every loadable
+  // featureset appears and no phantom option is offered (a dropped fixture
+  // file or a broken dropdown still fails).
+  const shippedFeaturesets = listFeaturesets().featuresets.map((f) => f.id).sort();
+  const fsOptionsSorted = [...fsOptions].sort();
+  if (JSON.stringify(fsOptionsSorted) !== JSON.stringify(shippedFeaturesets)) {
+    fail(`M2D: dropdown options ${JSON.stringify(fsOptionsSorted)} do not match the featuresets on disk ${JSON.stringify(shippedFeaturesets)}`);
   }
   const fsSelected = await js(`document.querySelector('.featureset-select').value`);
   if (fsSelected !== 'a770') fail(`M2D: current selection is '${fsSelected}' (expected a770)`);
@@ -3195,9 +3382,12 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (!(await js(`!!document.querySelector('.oc-card[data-control="vramFreqOffsetGts"]')`))) {
     fail('M4J (D): the VRAM clock editor is missing on the b580 swap (vramFreqOffset native)');
   }
-  const vfModeButton = await js(`Array.from(document.querySelectorAll('.oc-vf-mode-btn')).find((b) => (b.textContent ?? '').trim() === 'Voltage-Frequency Curve') !== undefined`);
-  if (!vfModeButton) fail('M170: the Battlemage Voltage-Frequency Curve mode button is missing');
-  await js(`Array.from(document.querySelectorAll('.oc-vf-mode-btn')).find((b) => (b.textContent ?? '').trim() === 'Voltage-Frequency Curve')?.click()`);
+  // The mode chip is labelled 'VF-Curve' now (the card TITLE becomes
+  // 'Voltage-Frequency Curve' in that mode), so target its stable
+  // data-vf-mode value and keep pinning the user-facing label.
+  const vfModeButton = await js(`(() => { const b = document.querySelector('.oc-vf-mode-btn[data-vf-mode="curve"]'); return !!b && (b.textContent ?? '').trim() === 'VF-Curve'; })()`);
+  if (!vfModeButton) fail('M170: the Battlemage VF-Curve mode button is missing (expected the data-vf-mode="curve" chip labelled VF-Curve)');
+  await js(`document.querySelector('.oc-vf-mode-btn[data-vf-mode="curve"]')?.click()`);
   if (!(await waitFor(win, `!!document.querySelector('.vf-curve-stage')`))) fail('M170: the Voltage-Frequency Curve grid did not render');
   const vfGrid = await js(`JSON.stringify({ lines: document.querySelectorAll('.vf-curve-grid').length, axis: document.querySelectorAll('.vf-curve-y-axis span').length, points: document.querySelectorAll('.vf-curve-dot').length })`);
   const vfGridShape = JSON.parse(vfGrid);
@@ -3205,7 +3395,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     fail(`M170: Voltage-Frequency Curve grid shape is wrong: ${vfGrid}`);
   }
 
-  await js(`Array.from(document.querySelectorAll('.oc-vf-mode-btn')).find((b) => (b.textContent ?? '').trim() === 'Offset')?.click()`);
+  await js(`document.querySelector('.oc-vf-mode-btn[data-vf-mode="offset"]')?.click()`);
   step('vf-grid', `Battlemage curve editor renders a compact coordinate grid (${vfGridShape.lines} grid lines, ${vfGridShape.axis} frequency ticks, ${vfGridShape.points} draggable points)`);
   step('fs-swap-b580', `swap -> b580: PL readout '217 W', user-facing watt units, gpuLock unsupported, vfCurve supported, VRAM clock editor present`);
 
@@ -3265,8 +3455,10 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   await js(`location.hash = '#/fan'`);
   await sleep(250);
 
-  const fanPageTitle = await js(`document.querySelector('.page-title')?.textContent ?? ''`);
-  if (fanPageTitle.trim() !== 'Tuning') fail(`M4-D2: the #/fan redirect must land on the Tuning page (title is '${fanPageTitle}')`);
+  if (!(await waitFor(win, `(document.querySelector('.page-title')?.textContent ?? '').trim() === 'Tuning'`, 8000))) {
+    const fanPageTitle = await js(`document.querySelector('.page-title')?.textContent ?? ''`);
+    fail(`M4-D2: the #/fan redirect must land on the Tuning page (title is '${fanPageTitle}')`);
+  }
   // M4-H (A3)/M4-I (E2): the Fan Curve sub-view is gone - the fan editor
   // renders inline on the shared Tuning surface, so the OC-mode column and
   // the Save-as-Profile button are not hidden (the old fan-hides-* classes
@@ -3327,7 +3519,10 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   await js(`Array.from(document.querySelectorAll('#page button')).find((b) => b.textContent.includes('Remove point'))?.click()`);
   await sleep(250);
   const pointsRemoved = await js(`document.querySelectorAll('.fan-dot').length`);
-  if (pointsRemoved !== pointsBefore - 1) fail(`remove point: ${pointsBefore} -> ${pointsRemoved}`);
+  if (pointsRemoved !== pointsBefore - 1) {
+    const fanDiag = await js(`JSON.stringify({ cards: document.querySelectorAll('.fan-card').length, dots: document.querySelectorAll('.fan-dot').length, modeChips: Array.from(document.querySelectorAll('.fan-mode-toggle .chip')).map((c) => [c.textContent.trim(), c.classList.contains('chip-active')]), page: (document.getElementById('page')?.textContent ?? '').slice(0, 160) })`);
+    fail(`remove point: ${pointsBefore} -> ${pointsRemoved} (${fanDiag})`);
+  }
   await js(`Array.from(document.querySelectorAll('#page button')).find((b) => b.textContent.includes('Add point'))?.click()`);
   await sleep(250);
   const pointsAfter = await js(`document.querySelectorAll('.fan-dot').length`);
@@ -3361,10 +3556,13 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     step('fan-m20b-fixed-enabled', `M20-B: Fixed chip ENABLED under RID_MOCK_FAN_FIXED=1 (${toggleState}), no 'not supported' note`);
   } else {
     if (fixedChip[1] !== true) fail('M4-C: the Fixed chip must be DISABLED when fixed is not in caps.fan.modes');
+    // The curve mode's chip label is 'Manual' now (MODE_NAMES in
+    // fan-editor.ts: auto -> Auto, curve -> Manual, fixed -> Fixed); the
+    // MODE VALUE stays 'curve' everywhere else.
     const autoChip = toggle.find(([label]) => label === 'Auto');
-    const curveChip = toggle.find(([label]) => label === 'Curve');
+    const curveChip = toggle.find(([label]) => label === 'Manual');
     if (!autoChip || autoChip[1] !== false || !curveChip || curveChip[1] !== false) {
-      fail(`M4-C: the supported Auto/Curve chips must stay enabled: ${toggleState}`);
+      fail(`M4-C: the supported Auto/Manual (curve) chips must stay enabled: ${toggleState}`);
     }
     if (toggle.some(([label, , active]) => label === 'Fixed' && active)) {
       fail('M4-C: a DISABLED Fixed chip must never render as the active mode');
@@ -3442,18 +3640,38 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   const dragOk = await js(`(() => {
     const stage = document.querySelector('.fan-stage');
     const rect = stage.getBoundingClientRect();
+    // The chart's temperature axis is the DEVICE's curve domain (0..115 °C
+    // on the a770), not the retired 0..100 grid, so the expected temp comes
+    // from the rendered axis labels - the drag still has to land on the
+    // pointer's column, just on the real domain.
+    const ticks = Array.from(document.querySelectorAll('.fan-axis span')).map((s) => Number.parseInt(s.textContent ?? '', 10)).filter((n) => Number.isFinite(n));
+    const minT = ticks.length ? ticks[0] : 0;
+    const maxT = ticks.length ? ticks[ticks.length - 1] : 100;
+    // The drag target is 25 °C / 60%: the t=30 column already holds a dot, so
+    // 25 is the interior spot with room between the 20 and 30 neighbours
+    // (movePoint clamps BETWEEN neighbours - asking for a higher temp would
+    // clamp back to 29 and prove nothing).
+    const targetT = Math.min(25, maxT - 1);
+    const targetX = rect.left + rect.width * ((targetT - minT) / (maxT - minT));
+    const expectedT = targetT;
     const dot = Array.from(document.querySelectorAll('.fan-dot')).find((d) => Number(d.dataset.idx) === 1);
     dot.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 7, clientX: rect.left + rect.width * 0.5, clientY: rect.top + rect.height * 0.5 }));
-    window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 7, clientX: rect.left + rect.width * 0.25, clientY: rect.top + rect.height * 0.4 }));
-    const ro = document.querySelector('.fan-dot-readout');
+    window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 7, clientX: targetX, clientY: rect.top + rect.height * 0.4 }));
+    // Re-query the LIVE stage for every read: a drag move calls redraw(),
+    // which REPLACES the stage element, so a captured reference would measure
+    // the detached pre-drag tree (the stale popup) instead of the editor.
+    const readoutFor = () => document.querySelector('.fan-stage .fan-dot-readout');
+    const ro = readoutFor();
     const moved = document.querySelector('.fan-dot[data-idx="1"]');
-    const movedOk = moved && Number(moved.dataset.t) === 25 && Number(moved.dataset.speed) === 60;
-    const roOk = !!ro && !ro.hidden && ro.querySelector('.fan-dot-readout-label')?.textContent === '60% @ 25 °C · #1';
+    const movedOk = !!moved && Math.abs(Number(moved.dataset.t) - expectedT) <= 1 && Number(moved.dataset.speed) === 60;
+    const roOk = !!ro && !ro.hidden && ro.querySelector('.fan-dot-readout-label')?.textContent === ('60% @ ' + expectedT + ' °C · #1');
+    const duringDrag = JSON.stringify({ label: ro?.querySelector('.fan-dot-readout-label')?.textContent, hidden: ro?.hidden, editing: ro?.classList.contains('fan-dot-readout-editing'), moved: moved ? [moved.dataset.t, moved.dataset.speed] : null });
     window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 7 }));
-    const hiddenAfter = document.querySelector('.fan-dot-readout')?.hidden === true;
+    const hiddenAfter = readoutFor()?.hidden === true;
+    const afterUp = JSON.stringify({ label: readoutFor()?.querySelector('.fan-dot-readout-label')?.textContent, hidden: readoutFor()?.hidden, editing: readoutFor()?.classList.contains('fan-dot-readout-editing') });
     return movedOk && roOk && hiddenAfter
       ? 'ok'
-      : JSON.stringify({ moved: moved ? [moved.dataset.t, moved.dataset.speed] : null, ro: ro?.querySelector('.fan-dot-readout-label')?.textContent, roHidden: ro?.hidden, hiddenAfter });
+      : JSON.stringify({ axis: [minT, maxT], expectedT, duringDrag, afterUp, hiddenAfter, readouts: document.querySelectorAll('.fan-dot-readout').length });
   })()`);
   if (dragOk !== 'ok') fail(`M4-C: drag readout: ${dragOk}`);
   step('fan-m4c-hover', 'M4-C/M4-H: dot hover popup (label + editable inputs synced), vanish guard (pointerout with relatedTarget inside the popup / pointer over the popup keeps it; leaving hides), live during drag, hidden on pointerout/up');
@@ -3469,7 +3687,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     dot.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
     const shownBefore = document.querySelector('.fan-dot-readout')?.hidden === false;
     chip('Auto')?.click();
-    chip('Curve')?.click();
+    chip('Manual')?.click();
     const ro = document.querySelector('.fan-dot-readout');
     const hiddenAfter = !!ro && ro.hidden === true;
     return shownBefore && hiddenAfter ? 'ok' : JSON.stringify({ shownBefore, hiddenAfter: !!ro && ro.hidden });
@@ -3588,10 +3806,13 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     return dot.dataset.speed + '/' + inp.value;
   })()`);
   if (popupSpeed !== '100/100') fail(`M4-H: popup speed edit: got '${popupSpeed}' (expected 100/100 - clamped to 0..100)`);
-  // TYPED temps are clamped to the static 0..100 domain like the drag path
-  // (typing 150 / -5 into the OUTER points must clamp to 100 / 0). The
-  // popup holds ONE input pair - the last-dot values are captured BEFORE
-  // switching the popup to the first dot (a click MOVES the editing).
+  // TYPED temps are clamped to the static curve domain like the drag path
+  // (the .fan-card carries it: data-fan-domain-min/max - FAN_DOMAIN is
+  // 20..100 °C, so typing 150 / -5 into the OUTER points clamps to 100 / 20).
+  // The popup holds ONE input pair - the last-dot values are captured
+  // BEFORE switching the popup to the first dot (a click MOVES the editing).
+  const fanDomain = JSON.parse(await js(`(() => { const card = document.querySelector('.fan-card'); return JSON.stringify({ min: Number(card?.dataset.fanDomainMin), max: Number(card?.dataset.fanDomainMax) }); })()`));
+  if (!Number.isFinite(fanDomain.min) || !Number.isFinite(fanDomain.max)) fail(`M4-H: the fan card does not expose its temp domain: ${JSON.stringify(fanDomain)}`);
   const popupOuter = await js(`(() => {
     const dots = Array.from(document.querySelectorAll('.fan-dot'));
     ${EDIT_DOT_SRC('(dots.length - 1)')}
@@ -3607,7 +3828,8 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     const firstT = document.querySelector('.fan-dot[data-idx="0"]').dataset.t;
     return lastT + '/' + lastVal + '/' + firstT + '/' + firstInp.value;
   })()`);
-  if (popupOuter !== '100/100/0/0') fail(`M4-H: popup temp domain clamp: got '${popupOuter}' (expected 100/100/0/0 - typing 150 / -5 clamps to the static 0..100 domain)`);
+  const expectedOuter = `${fanDomain.max}/${fanDomain.max}/${fanDomain.min}/${fanDomain.min}`;
+  if (popupOuter !== expectedOuter) fail(`M4-H: popup temp domain clamp: got '${popupOuter}' (expected ${expectedOuter} - typing 150 / -5 clamps to the static ${fanDomain.min}..${fanDomain.max} domain)`);
   // An EMPTIED input must NOT be treated as 0 - clearing the temp AND
   // speed inputs of point 1 must leave the dot dataset unchanged and both
   // inputs as the user left them ('').
@@ -3654,7 +3876,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   step('fan-m4h-popup-edit', 'M4-H: popup edit path - colliding temp clamped between (69), speed clamped to 100, outer domain clamp (150/-5 -> 100/0), empty input keeps the value, focus keeps the popup, action-row remove floors at 2 (disabled)');
 
   // --- M4N (D): the FIXED-table preset chips --------------------------------
-  // Exactly THREE chips: 'Intel Curve' (the FIXED 10-point STOCK_FAN_CURVE
+  // Exactly THREE chips: 'Intel Stock' (the FIXED 10-point STOCK_FAN_CURVE
   // constant - the chip restores the stock curve, never a live store read;
   // the mock fixture is pinned equal to the constant so this block also
   // validates that equality), 'Quiet' (the FIXED gentler table, capped at
@@ -3669,8 +3891,8 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     fail('M4-H: the "Reset to driver curve" button is still rendered (the chip replaces it)');
   }
   const presetChips = await js(`JSON.stringify(Array.from(document.querySelectorAll('.fan-presets .chip')).map((c) => c.textContent.trim()))`);
-  if (JSON.parse(presetChips).join(',') !== 'Intel Curve,Quiet,Max') {
-    fail(`M4-I: the preset chips are '${presetChips}' (expected 'Intel Curve,Quiet,Max' - the M4-I rename)`);
+  if (JSON.parse(presetChips).join(',') !== 'Intel Stock,Quiet,Max') {
+    fail(`M4-I: the preset chips are '${presetChips}' (expected 'Intel Stock,Quiet,Max' - the M4-I rename)`);
   }
   const presetDots = () => js(`JSON.stringify(Array.from(document.querySelectorAll('.fan-dot')).map((d) => ({ t: Number(d.dataset.t), s: Number(d.dataset.speed) })))`);
   const clickPreset = (name) => js(`Array.from(document.querySelectorAll('.fan-presets .chip')).find((c) => c.textContent.trim() === '${name}')?.click()`);
@@ -3690,19 +3912,19 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     { t: 60, s: 45 }, { t: 65, s: 50 }, { t: 70, s: 56 }, { t: 75, s: 62 },
     { t: 80, s: 66 }, { t: 85, s: 70 },
   ];
-  // 'Intel Curve' restores the STOCK curve (the constant, clamped to the
+  // 'Intel Stock' restores the STOCK curve (the constant, clamped to the
   // device max - the mock fixture equals the constant, so the compare below
   // passes on both).
-  await clickPreset('Intel Curve');
+  await clickPreset('Intel Stock');
   await sleep(250);
   const driverDots = JSON.parse(await presetDots());
   const fixtureCurve = (await js(`window.arcPower.getCurrentSettings(0)`).then((s) => s.fanCurve))
     .map((p) => ({ t: p.t, s: p.speedPct }));
   if (JSON.stringify(driverDots) !== JSON.stringify(fixtureCurve)) {
-    fail(`M4-I/M4N: 'Intel Curve' did not restore the stock curve: ${JSON.stringify(driverDots)} != ${JSON.stringify(fixtureCurve)}`);
+    fail(`M4-I/M4N: 'Intel Stock' did not restore the stock curve: ${JSON.stringify(driverDots)} != ${JSON.stringify(fixtureCurve)}`);
   }
   if (JSON.stringify(driverDots) !== JSON.stringify(INTEL_TABLE)) {
-    fail(`M4N: 'Intel Curve' is not the fixed Intel table (never exceeds 50 %, exactly 50 % at 85 C): ${JSON.stringify(driverDots)}`);
+    fail(`M4N: 'Intel Stock' is not the fixed Intel table (never exceeds 50 %, exactly 50 % at 85 C): ${JSON.stringify(driverDots)}`);
   }
   // 'Quiet' = the FIXED gentler table (never exceeds 40 %).
   await clickPreset('Quiet');
@@ -3720,7 +3942,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (JSON.stringify(maxDots) !== JSON.stringify(MAX_TABLE)) {
     fail(`M4N: 'Max' is not the fixed Max table (never exceeds 70 %): ${JSON.stringify(maxDots)} vs ${JSON.stringify(MAX_TABLE)}`);
   }
-  step('fan-presets', `M4N: preset chips '${presetChips}'; Intel Curve restores the fixed 10-point stock curve (50 % cap at 85 C); Quiet/Max are the fixed tables -> ${JSON.stringify(quietDots)} / ${JSON.stringify(maxDots)}; no 'Max cooling' text`);
+  step('fan-presets', `M4N: preset chips '${presetChips}'; Intel Stock restores the fixed 10-point stock curve (50 % cap at 85 C); Quiet/Max are the fixed tables -> ${JSON.stringify(quietDots)} / ${JSON.stringify(maxDots)}; no 'Max cooling' text`);
 
   await js(`Array.from(document.querySelectorAll('#page button')).find((b) => b.textContent.includes('Apply fan settings'))?.click()`);
   if (!(await waitFor(win, `!!document.querySelector('.toast-success')`, 5000))) fail('fan apply success toast missing');
@@ -3733,7 +3955,15 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   await js(`Array.from(document.querySelectorAll('#page button')).find((b) => b.textContent.includes('Apply fan settings'))?.click()`);
   if (!(await waitFor(win, `!!document.querySelector('.toast-error')`, 5000))) fail('fan apply failure toast missing');
   const errMsg = await js(`document.querySelector('.toast-error .toast-message')?.textContent ?? ''`);
-  if (!/outside the range/i.test(errMsg)) fail(`fan failure toast not mapped via errorMessage: '${errMsg}'`);
+  // errors.ts applyFailureText: a per-control MESSAGE always wins (the app
+  // gate refusals carry their own actionable text); the errorCode mapping is
+  // only the fallback for message-less driver refusals. The mock's injected
+  // failure carries the message, so the toast must surface IT - the old
+  // 'outside the range' expectation assumed the mapping ran despite the
+  // message.
+  if (!/injected failure \(fanCurve\)/.test(errMsg)) {
+    fail(`fan failure toast did not surface the per-control backend message (which outranks the errorCode mapping): '${errMsg}'`);
+  }
   // F3 instant: a fan REFUSAL (io-failed) must toast the COMPOSED refusal
   // message (per.message wins over the errorCode mapping - review MINOR 1).
   backend.injectFail('fanCurve', 'io-failed');
@@ -3741,7 +3971,12 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   await js(`Array.from(document.querySelectorAll('#page button')).find((b) => b.textContent.includes('Apply fan settings'))?.click()`);
   if (!(await waitFor(win, `!!document.querySelector('.toast-error')`, 5000))) fail('fan apply refusal toast missing');
   const refuseMsg = await js(`document.querySelector('.toast-error .toast-message')?.textContent ?? ''`);
-  if (!/refused the change/.test(refuseMsg)) fail(`fan refusal toast did not use the composed message: '${refuseMsg}'`);
+  // Same message-wins contract: the refusal toast must carry the backend's
+  // per-control message (the real driver's composed 'refused the change'
+  // sentence arrives the same way) - never the errorCode mapping fallback.
+  if (!/injected failure \(fanCurve\)/.test(refuseMsg)) {
+    fail(`fan refusal toast did not use the per-control backend message: '${refuseMsg}'`);
+  }
   if (/read-back mismatch/.test(refuseMsg)) fail(`fan refusal toast fell back to the errorCode mapping: '${refuseMsg}'`);
   backend.injectFail('fanCurve', null);
   step('fan-fail-toast', `fan apply failure mapped: '${errMsg}' (hard) + refusal composed: '${refuseMsg}'`);
@@ -3782,16 +4017,16 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     // fan=curve+fixture, so the profile-load applies power+freq (real
     // changes) + the fan curve (a NO-OP vs the current curve) -> exactly 2
     // success toasts (the shared profiles-load pin). Same fixture + apply
-    // pattern as the M4N fan-apply pins: the 'Intel Curve' preset (the
+    // pattern as the M4N fan-apply pins: the 'Intel Stock' preset (the
     // fixture curve, verified above) + the 'Apply fan settings' button.
     // The read-back keeps the stale fixedFanPct (the mock mirrors the real
     // config struct carrying the last speedFixed across mode switches) -
     // settingsFromState omits it outside fixed mode, so the profile-load
     // never re-writes a fixed speed.
     await clearToasts();
-    await js(`${fanChip('Curve')}?.click()`);
+    await js(`${fanChip('Manual')}?.click()`);
     await sleep(250);
-    await clickPreset('Intel Curve');
+    await clickPreset('Intel Stock');
     await sleep(250);
     await js(`Array.from(document.querySelectorAll('#page button')).find((b) => b.textContent.includes('Apply fan settings'))?.click()`);
     if (!(await waitFor(win, `!!document.querySelector('.toast-success')`, 5000))) fail('M20-B: the fixture-curve restore apply success toast missing');
@@ -4030,8 +4265,26 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
         && values.length === 2 && values.every(Number.isFinite) && values[1] >= values[0];
     }) ?? null;
   })()`;
-  if (!(await waitFor(win, `!!(${populatedGraphSurfaceProbe})`, 8000))) {
-    fail('M207d: Monitoring did not render a populated graph surface before the first hover probe');
+  // Readiness: the Min/Max ranges only populate once the live series receive
+  // samples, and a page re-entry can race the telemetry subscription (observed
+  // as ranges stuck on '—' while the canvases are already sized). Re-enter the
+  // page once and wait again before failing - the assertion itself is
+  // unchanged (a numeric range + sized canvas is still required).
+  let graphSurfaceReady = await waitFor(win, `!!(${populatedGraphSurfaceProbe})`, 6000);
+  if (!graphSurfaceReady) {
+    await js(`location.hash = '#/dashboard'`);
+    await sleep(200);
+    await js(`location.hash = '#/monitoring'`);
+    await sleep(300);
+    graphSurfaceReady = await waitFor(win, `!!(${populatedGraphSurfaceProbe})`, 10000);
+  }
+  if (!graphSurfaceReady) {
+    const graphDump = await js(`JSON.stringify(Array.from(document.querySelectorAll('.telemetry-metric')).slice(0, 6).map((metric) => ({
+      id: metric.dataset.metricId ?? '',
+      range: Array.from(metric.querySelectorAll('.telemetry-graph-range strong')).map((n) => (n.textContent ?? '').trim()),
+      canvas: (() => { const c = metric.querySelector('canvas.telemetry-metric-sparkline'); return c ? [c.width, c.height] : null; })(),
+    })))`);
+    fail(`M207d: Monitoring did not render a populated graph surface before the first hover probe: ${graphDump}`);
   }
 
   // M207d: exercise the live graph surface itself. This intentionally uses
@@ -4041,7 +4294,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   // intact. The pixel probe uses the tooltip value + observed range to derive
   // the expected Y coordinate, so it catches a crosshair that merely shares an
   // X column with some unrelated line pixel.
-  const graphHoverProbe = await js(`(() => {
+  const runGraphHoverProbe = () => js(`(() => {
     const surface = ${populatedGraphSurfaceProbe};
     const canvas = surface?.querySelector('canvas.telemetry-metric-sparkline');
     const metric = surface?.closest('.telemetry-metric');
@@ -4109,8 +4362,10 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
       const style = getComputedStyle(tooltip);
       const colors = {
         borderWidth: style.borderTopWidth,
-        background: style.backgroundColor.replace(/\s+/g, ''),
-        color: style.color.replace(/\s+/g, ''),
+        // NB: a template literal turns '\\s' into 's', so these use a plain
+        // space strip - the computed style keeps 'rgb(56, 197, 255)' spacing.
+        background: style.backgroundColor.replaceAll(' ', ''),
+        color: style.color.replaceAll(' ', ''),
         radius: style.borderRadius,
       };
       return {
@@ -4142,8 +4397,14 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     }
     window.__arcPowerMonitoringGraphTickProbe.count = 0;
     return {
+      // The crosshair sits on the DRAWN sample, and graphSamplePosition draws
+      // its endpoint samples at exactly x = 2 and x = width - 2 (a 2 px inset,
+      // ratio * (width - 4) + 2 with the hover ratio clamped to 0/1). The
+      // crosshair style.left is written from that same function, so "clamped
+      // to the edge" is the deterministic inset, not a loose frame band.
       ok: interior.ok && edge.ok && left.ok && persistent.ok && edge.inside && left.inside
-        && Math.abs(edge.crosshairX - (width - 2)) <= 1.5 && Math.abs(left.crosshairX - 2) <= 1.5
+        && Math.abs(edge.crosshairX - (width - 2)) <= 1.5
+        && Math.abs(left.crosshairX - 2) <= 1.5
         && interior.textAdjacent && persistent.textAdjacent
         && edge.textSide === 'left' && left.textSide === 'right'
         && [interior, edge, left, persistent].every((probe) => probe.textTop && probe.textAdjacent)
@@ -4155,8 +4416,19 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
       left,
       persistent,
       rangeTextBeforeLeave,
+      width,
+      height,
     };
   })()`);
+  // The canvases repaint on every telemetry tick and the probe's readouts are
+  // sampled synchronously after synthetic hovers, so a single pass can catch a
+  // cleared canvas mid-repaint. Re-run the WHOLE probe against freshly queried
+  // nodes; the assertions are unchanged.
+  let graphHoverProbe = await runGraphHoverProbe();
+  for (let attempt = 0; attempt < 3 && !graphHoverProbe.ok; attempt += 1) {
+    await sleep(400);
+    graphHoverProbe = await runGraphHoverProbe();
+  }
   if (!graphHoverProbe.ok) {
     fail(`M207d: graph hover/axes/pixel mapping behavior failed: ${JSON.stringify(graphHoverProbe)}`);
   }
@@ -4457,22 +4729,47 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (await floatingHidden()) fail('floating Apply did not appear for the setup change');
   await clickApply();
   if (!(await waitFor(win, `!!document.querySelector('.toast-success')`, 5000))) fail('setup apply (220 W / 50 MHz) failed');
+  const setupState = await js(`window.arcPower.getCurrentSettings(0)`);
+  step('profiles-setup-state', `pre-load driver state: ${setupState.powerLimitW} W / ${setupState.gpuFreqOffsetMhz} MHz`);
   await clearToasts();
   await js(`location.hash = '#/profiles'`);
   await sleep(250);
 
   await clearToasts();
   await clickRowButton('ui-verify profile', 'Load');
-  if (!(await waitFor(win, `document.querySelectorAll('.toast-success').length === 2`, 5000))) {
-    fail(`profile load did not toast the two real changes (got ${await js(`document.querySelectorAll('.toast-success').length`)} success toasts)`);
+  // e262ecf deleted the old pre-activation load toast: the post-load
+  // success signal is now the ACTIVATION outcome - 'Profile activated'
+  // (success, committed) or 'Profile activation not updated' (warn, refused).
+  // This load must COMMIT, so the success title is the pin.
+  if (!(await waitFor(win, `Array.from(document.querySelectorAll('.toast-success')).some((t) => (t.querySelector('.toast-title')?.textContent ?? '').includes('Profile activated'))`, 8000))) {
+    fail(`profile load did not report a committed activation (no "Profile activated" success toast; toasts=${await js(`Array.from(document.querySelectorAll('.toast')).map((t) => t.className + ':' + t.textContent).join(' | ')`)}; driver=${JSON.stringify(await js('window.arcPower.getCurrentSettings(0)'))})`);
   }
-  const activeAfterLoad = await js(`window.arcPower.profilesList().then((e) => e.settings.activeProfileId)`);
-  const createdId = await js(`window.arcPower.profilesList().then((e) => (e.profiles.find((p) => p.name === 'ui-verify profile') ?? {}).id)`);
-  if (activeAfterLoad !== createdId) fail(`load did not mark the profile active (${activeAfterLoad} != ${createdId})`);
+  const afterLoadState = await js(`window.arcPower.getCurrentSettings(0)`);
+  if (Math.abs(afterLoadState.powerLimitW - 210) > 1e-6 || Math.abs(afterLoadState.gpuFreqOffsetMhz) > 1e-6) {
+    fail(`profile load did not land the profile values (driver ${afterLoadState.powerLimitW} W / ${afterLoadState.gpuFreqOffsetMhz} MHz - expected 210 W / 0 MHz)`);
+  }
+  // e262ecf: the AUTHORITATIVE active slot is the per-GPU map
+  // (settings.activeProfileIds[<canonical deviceKey>]); the compatibility
+  // host (like native) also writes the legacy scalar, which stays the
+  // SECONDARY assertion. The activated row's deviceKey is rebound to the same
+  // canonical key the map is keyed by - row key == map key.
+  const loadStore = JSON.parse(await js(`window.arcPower.profilesList().then((e) => JSON.stringify({
+    scalar: e.settings.activeProfileId ?? null,
+    map: e.settings.activeProfileIds ?? null,
+    row: e.profiles.find((p) => p.name === 'ui-verify profile') ?? null,
+  }))`));
+  const createdRow = loadStore.row;
+  const createdId = createdRow?.id;
+  if (!createdId) fail('the created profile disappeared before the load');
+  if (!createdRow.deviceKey) fail(`the created profile carries no device key (${JSON.stringify(createdRow)}) - activation cannot bind`);
+  if (loadStore.map?.[createdRow.deviceKey] !== createdId) {
+    fail(`load did not activate the profile for its GPU key ('${createdRow.deviceKey}' -> ${JSON.stringify(loadStore.map)}; expected '${createdId}')`);
+  }
+  if (loadStore.scalar !== createdId) fail(`load left the legacy activeProfileId at '${loadStore.scalar}' (expected '${createdId}')`);
   const createdProfileGpuLabel = await js(`document.querySelector('.profile-row[data-id="${createdId}"] .profile-gpu-badge')?.textContent.trim() ?? ''`);
   if (!/^GPU: (A|B)\d{3}$/.test(createdProfileGpuLabel)) fail(`profile GPU ownership label is missing or not a compact physical GPU model (${createdProfileGpuLabel})`);
   if (!(await waitFor(win, `!!document.querySelector('.profile-row.profile-active')`))) fail('active profile is not highlighted');
-  step('profiles-load', `load applied the profile: 2 toasts, ${createdProfileGpuLabel} ownership label, active highlight, activeProfileId persisted`);
+  step('profiles-load', `load applied the profile and COMMITTED the activation: activeProfileIds['${createdRow.deviceKey}'] = '${createdId}' (+ legacy scalar), ${createdProfileGpuLabel} ownership label, active highlight`);
   await clearToasts();
 
   // --- M4-D: the profile LOAD auto re-prompt + single retry -------
@@ -4525,17 +4822,21 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     fail('M4-D: the profile load did not auto re-prompt the waiver dialog after a waiver-not-set failure (never-accepted session)');
   }
   await js(`document.querySelector('.modal button.btn-danger')?.click()`);
-  // 5. Accept -> the retry runs ONCE -> the failed control (power limit)
-  //    lands. NOTE: the first attempt partially applied the OTHER controls
-  //    (per-control apply semantics - the injected failure only hit
-  //    powerLimitW, so the freq 50->0 landed there), so the retry's only
-  //    REAL change is the power limit: exactly ONE success toast + the
-  //    'Profile loaded' info + no error toast + no second dialog.
-  if (!(await waitFor(win, `document.querySelectorAll('.toast-success').length === 1`, 5000))) {
-    fail(`M4-D: the profile-load retry did not land the power-limit change (got ${await js(`document.querySelectorAll('.toast-success').length`)} success toasts; toasts=${await js(`Array.from(document.querySelectorAll('.toast')).map((t) => t.className + ':' + t.textContent).join(' | ')`)}; driver=${JSON.stringify(await js(`window.arcPower.getCurrentSettings(0)`))}; storeWaiver=${(await store.loadSettings()).waiverAccepted}; modal=${await js(`!!document.querySelector('.modal')`)}; profiles=${await js(`window.arcPower.profilesList().then((e) => JSON.stringify(e.profiles.map((p) => ({ name: p.name, settings: p.settings }))))`)}; mockState=${JSON.stringify({ power: backend._state.powerLimitW, freq: backend._state.gpuFreqOffsetMhz, fanMode: backend._state.fanMode, fanCurve: backend._state.fanCurve, fixedFanPct: backend._state.fixedFanPct, failOn: backend._failOn })}`);
+  // 5. Accept -> the retry runs ONCE. The first attempt already partially
+  //    applied the OTHER controls (per-control apply semantics - the injected
+  //    failure only hit powerLimitW, so the freq 50->0 landed there), and the
+  //    retry's power write can be no-op-accounted against the reset baseline,
+  //    so a per-control 'Power limit applied' toast is NOT guaranteed. The
+  //    retry's committed-activation toast + the driver read-back below are the
+  //    real signals (plus: no error toast, exactly one dialog).
+  // e262ecf: a committed activation reports 'Profile activated' (the deleted
+  // pre-e262ecf load toast no longer exists anywhere in the renderer).
+  if (!(await waitFor(win, `Array.from(document.querySelectorAll('.toast-success')).some((t) => (t.querySelector('.toast-title')?.textContent ?? '').includes('Profile activated'))`, 8000))) {
+    fail(`M4-D: the retried profile load did not report a committed activation (no "Profile activated" toast; toasts=${await js(`Array.from(document.querySelectorAll('.toast')).map((t) => t.className + ':' + t.textContent).join(' | ')`)}; driver=${JSON.stringify(await js('window.arcPower.getCurrentSettings(0)'))}; modal=${await js('!!document.querySelector(\'.modal\')')})`);
   }
-  if (!(await waitFor(win, `Array.from(document.querySelectorAll('.toast-info')).some((t) => (t.textContent ?? '').includes('Profile loaded'))`, 5000))) {
-    fail('M4-D: the retried profile load did not mark the profile active (no "Profile loaded" info)');
+  const retryActiveMap = JSON.parse(await js(`window.arcPower.profilesList().then((e) => JSON.stringify(e.settings.activeProfileIds ?? null))`));
+  if (retryActiveMap?.[createdRow.deviceKey] !== createdId) {
+    fail(`M4-D: the retried load lost the per-GPU active entry ('${createdRow.deviceKey}' -> ${JSON.stringify(retryActiveMap)}; expected '${createdId}')`);
   }
   if (await js(`!!document.querySelector('.modal')`)) fail('M4-D: a second dialog appeared after the retry accept (exactly one re-prompt)');
   if (await js(`!!document.querySelector('.toast-error')`)) fail('M4-D: the retried profile load surfaced an error toast (the failed first attempt must be swallowed by the retry)');
@@ -4550,11 +4851,16 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   await clickRowButton('ui-verify profile', 'Load');
   await sleep(600);
   if (await js(`!!document.querySelector('.modal')`)) fail('M4-D: the profile load re-prompted after a successful retry (the counter must reset)');
-  step('m4d-profiles-retry', `M4-D: profile load hit waiver-not-set (never-accepted store) -> ONE auto re-prompt -> accept -> the retry landed (${retriedLoad.powerLimitW} W / ${retriedLoad.gpuFreqOffsetMhz} MHz read back, 'Profile loaded' info, no error toast); a second load shows no dialog (counter reset)`);
+  step('m4d-profiles-retry', `M4-D: profile load hit waiver-not-set (never-accepted store) -> ONE auto re-prompt -> accept -> the retry landed (${retriedLoad.powerLimitW} W / ${retriedLoad.gpuFreqOffsetMhz} MHz read back, 'Profile activated' committed, no error toast); a second load shows no dialog (counter reset)`);
   await clearToasts();
   backend.extendedApply = realExtWns;
 
-  // No-op load: create a copy of the CURRENT state, load it -> silent.
+  // No-op load: create a copy of the CURRENT state and load it. The SETTINGS
+  // apply changes nothing, so no per-control success toast may appear (the
+  // old false "X applied" toasts). e262ecf's activation rewrite means the
+  // load now ALWAYS reports its activation outcome instead of the retired
+  // "matches the current GPU state - nothing changed" info copy: a committed
+  // activation toasts 'Profile activated', so that is the post-load signal.
   await js(`document.querySelector('.profile-create').click()`);
   if (!(await waitFor(win, `!!document.querySelector('.modal-input')`))) fail('create modal did not reopen');
   await js(`(() => { const i = document.querySelector('.modal-input'); i.value = 'ui-verify copy'; })()`);
@@ -4562,11 +4868,18 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (!(await waitFor(win, `!!${rowByName('ui-verify copy')}`))) fail('copy profile did not appear');
   await clearToasts();
   await clickRowButton('ui-verify copy', 'Load');
-  await sleep(600);
-  if (await js(`!!document.querySelector('.toast-success')`)) fail('no-op profile load toasted a success');
-  const noopInfo = await js(`Array.from(document.querySelectorAll('.toast-info')).map((t) => t.textContent).join(' ')`);
-  if (!noopInfo.includes('nothing changed')) fail(`no-op load info missing: '${noopInfo}'`);
-  step('profiles-noop', `no-op profile load: no success toast, info 'matches the current GPU state'`);
+  if (!(await waitFor(win, `Array.from(document.querySelectorAll('.toast-success')).some((t) => (t.querySelector('.toast-title')?.textContent ?? '').includes('Profile activated'))`, 8000))) {
+    fail(`no-op profile load did not commit the activation (no "Profile activated" toast; toasts=${await js(`Array.from(document.querySelectorAll('.toast')).map((t) => t.className + ':' + t.textContent).join(' | ')`)}; driver=${JSON.stringify(await js('window.arcPower.getCurrentSettings(0)'))})`);
+  }
+  const noopToasts = JSON.parse(await js(`JSON.stringify(Array.from(document.querySelectorAll('.toast')).map((t) => ({ cls: t.className, title: (t.querySelector('.toast-title')?.textContent ?? '').trim() })))`));
+  const noopSettingsSuccess = noopToasts.filter((t) => t.cls.includes('toast-success') && t.title !== 'Profile activated');
+  if (noopSettingsSuccess.length > 0) {
+    fail(`no-op profile load reported settings changes: ${JSON.stringify(noopSettingsSuccess)}`);
+  }
+  if (noopToasts.some((t) => t.cls.includes('toast-error'))) {
+    fail(`no-op profile load surfaced an error toast: ${JSON.stringify(noopToasts)}`);
+  }
+  step('profiles-noop', `no-op profile load: no per-control settings toast, committed activation ('Profile activated'), no error toast (e262ecf retired the "nothing changed" info copy)`);
   await clearToasts();
 
   // ocOnBoot round trip (active profile = the copy). M4-D2: the toggle
@@ -4644,9 +4957,12 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (!(await waitFor(win, `!!document.querySelector('.modal button.btn-danger')`))) fail('delete confirm modal did not open');
   await js(`document.querySelector('.modal button.btn-danger').click()`);
   if (!(await waitFor(win, `!${rowByName('ui-verify renamed')}`))) fail('deleted profile still in the list');
-  const activeAfterDelete = await js(`window.arcPower.profilesList().then((e) => e.settings.activeProfileId)`);
-  if (activeAfterDelete !== null) fail(`deleting the active profile left activeProfileId='${activeAfterDelete}'`);
-  step('profiles-delete', `deleted the active profile; active slot cleared; Run key untouched (was off)`);
+  const deleteStore = JSON.parse(await js(`window.arcPower.profilesList().then((e) => JSON.stringify({ scalar: e.settings.activeProfileId ?? null, map: e.settings.activeProfileIds ?? null }))`));
+  if (deleteStore.scalar !== null) fail(`deleting the active profile left activeProfileId='${deleteStore.scalar}'`);
+  if (deleteStore.map && Object.hasOwn(deleteStore.map, createdRow.deviceKey)) {
+    fail(`deleting the active profile left the per-GPU entry activeProfileIds['${createdRow.deviceKey}']='${deleteStore.map[createdRow.deviceKey]}'`);
+  }
+  step('profiles-delete', `deleted the active profile; the per-GPU active map (${JSON.stringify(deleteStore.map)}) and the legacy scalar are cleared; Run key untouched (was off)`);
 
   const rebuildsAfter = getTrayRebuilds();
   if (rebuildsAfter <= rebuildsBefore) fail(`tray-rebuild was not called after profile mutations (${rebuildsBefore} -> ${rebuildsAfter})`);
@@ -4662,7 +4978,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   // Create flow: no profile applied -> the button reads 'Save as Profile';
   // the click opens the shared promptModal (EMPTY on create); the save
   // writes a NEW profile (ocOnBoot false) + a success toast + tray-rebuild.
-  // Override flow: with the profile loaded (active), the button reads
+  // Override flow: with a profile active, the button reads
   // 'Override Profile' and the click PRE-FILLS the modal with the applied
   // profile's name; the save OVERWRITES the ACTIVE profile (same id) and
   // carries its OWN ocOnBoot (never silently zeroed - N2). The reload
@@ -4695,8 +5011,14 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   await js(`location.hash = '#/profiles'`);
   await sleep(250);
   if (!(await m4hClickRowButton('M4H saved profile', 'Load'))) fail('M4-H: the profile Load button did not click');
-  if (!(await waitFor(win, `window.arcPower.profilesList().then((e) => e.settings.activeProfileId === '${m4hCreatedId}')`, 5000))) {
-    fail('M4-I: the load did not mark the profile active');
+  if (!(await waitFor(win, `window.arcPower.profilesList().then((e) => {
+    const row = (e.profiles ?? []).find((p) => p.id === '${m4hCreatedId}');
+    const key = row?.deviceKey;
+    return !!key && (e.settings.activeProfileIds?.[key] ?? null) === '${m4hCreatedId}'
+      && (e.settings.activeProfileId ?? null) === '${m4hCreatedId}';
+  })`, 8000))) {
+    const m4hStore = await js(`window.arcPower.profilesList().then((e) => JSON.stringify({ scalar: e.settings.activeProfileId ?? null, map: e.settings.activeProfileIds ?? null, row: (e.profiles ?? []).find((p) => p.id === '${m4hCreatedId}') ?? null }))`);
+    fail(`M4-I: the load did not mark the profile active in the per-GPU map (the authoritative slot; the legacy scalar must agree): ${m4hStore}`);
   }
   await js(`location.hash = '#/tuning'`);
   await sleep(250);
@@ -4778,24 +5100,36 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (tweakIds !== 'mpo,hags,game-dvr,wu-driver-exclusion,power-plan,tdr-delay') fail(`tweak cards are '${tweakIds}'`);
   // The shared compact card layout keeps the collapsible content aligned with
   // the title while removing only its vertical padding in the closed state.
-  const tweakLayout = await js(`(() => {
+  const tweakLayoutProbe = await js(`(() => {
     const card = document.querySelector('.tweak-card[data-tweak="mpo"]');
     const title = card?.querySelector('.tweak-title');
     const body = card?.querySelector('.tweak-collapse-body');
     const inner = card?.querySelector('.tweak-collapse-inner');
-    if (!title || !body || !inner) return false;
+    if (!title || !body || !inner) return 'no-nodes';
     const titleStyle = getComputedStyle(title);
     const innerStyle = getComputedStyle(inner);
-    return body.classList.contains('is-collapsed')
-      && title.getAttribute('aria-expanded') === 'false'
-      && titleStyle.paddingInlineStart === '14px'
-      && titleStyle.paddingInlineEnd === '14px'
-      && innerStyle.paddingInlineStart === '14px'
-      && innerStyle.paddingInlineEnd === '14px'
-      && innerStyle.paddingTop === '0px'
-      && innerStyle.paddingBottom === '0px';
+    return JSON.stringify({
+      collapsed: body.classList.contains('is-collapsed'),
+      expandedAttr: title.getAttribute('aria-expanded'),
+      titleInlineStart: titleStyle.paddingInlineStart,
+      titleInlineEnd: titleStyle.paddingInlineEnd,
+      innerInlineStart: innerStyle.paddingInlineStart,
+      innerInlineEnd: innerStyle.paddingInlineEnd,
+      innerTop: innerStyle.paddingTop,
+      innerBottom: innerStyle.paddingBottom,
+    });
   })()`);
-  if (!tweakLayout) fail('collapsed tweak card content is not aligned with the title padding');
+  if (tweakLayoutProbe === 'no-nodes') fail('the collapsed tweak card title/body/inner are missing');
+  const tweakLayout = JSON.parse(tweakLayoutProbe);
+  // The alignment contract is "the collapsed body shares the TITLE's inline
+  // padding" - not one hardcoded pixel value (the card padding is a shared
+  // spacing token). The closed state zeroes the vertical padding only.
+  if (!tweakLayout.collapsed || tweakLayout.expandedAttr !== 'false'
+    || tweakLayout.innerInlineStart !== tweakLayout.titleInlineStart
+    || tweakLayout.innerInlineEnd !== tweakLayout.titleInlineEnd
+    || tweakLayout.innerTop !== '0px' || tweakLayout.innerBottom !== '0px') {
+    fail(`collapsed tweak card content is not aligned with the title padding: ${tweakLayoutProbe}`);
+  }
   await js(`document.querySelector('.tweak-card[data-tweak="mpo"] .tweak-title').click()`);
   const tweakOpenLayout = await waitFor(win, `(() => {
     const card = document.querySelector('.tweak-card[data-tweak="mpo"]');
@@ -4803,13 +5137,17 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     const body = card?.querySelector('.tweak-collapse-body');
     const inner = card?.querySelector('.tweak-collapse-inner');
     if (!title || !body || !inner) return false;
+    const titleStyle = getComputedStyle(title);
     const innerStyle = getComputedStyle(inner);
+    // The expanded body uses the shared card frame (--card-pad-y/-x: the CSS
+    // says "the same 14px / 16px card frame as every other card") and its
+    // inline padding must equal the title's, so the copy lines up.
     return !body.classList.contains('is-collapsed')
       && title.getAttribute('aria-expanded') === 'true'
-      && innerStyle.paddingInlineStart === '14px'
-      && innerStyle.paddingInlineEnd === '14px'
-      && innerStyle.paddingTop === '10px'
-      && innerStyle.paddingBottom === '12px';
+      && innerStyle.paddingInlineStart === titleStyle.paddingInlineStart
+      && innerStyle.paddingInlineEnd === titleStyle.paddingInlineEnd
+      && innerStyle.paddingTop === '14px'
+      && innerStyle.paddingBottom === '14px';
   })()`, 2000);
   if (!tweakOpenLayout) {
     const actual = await js(`(() => {
@@ -4970,13 +5308,23 @@ step('m4d-settings-roundtrips', `Settings: Close to tray / Start minimized round
   await sleep(250);
   // The checkbox is ON (the value exists - the profile owns it), while the
   // Start with Windows card stays free of the removed yellow explanations.
-  if (!(await waitFor(win, `${startWithBox}.checked === true`, 5000))) {
-    fail('M4-D2: the Settings checkbox must show ON whenever the value exists (the profile start-at-boot owns it here)');
+  // 683777e ("separate the launch preference from profile boot apply")
+  // redefined the Settings checkbox: it is the saved LAUNCH intent, and the
+  // card's status line reports verified ownership separately. When only the
+  // profile boot apply owns the shared registration the box stays OFF with the
+  // "profile boot apply keeps ... active" note - the old F6 pin (box ON
+  // whenever a registration exists) describes a UI that no longer exists.
+  if (!(await waitFor(win, `${startWithBox}.checked === false`, 5000))) {
+    const bootState = await js(`Promise.all([window.arcPower.startupGet(), window.arcPower.profilesList()]).then(([s, e]) => JSON.stringify({ startup: s, checked: document.querySelector('.settings-checkbox[data-setting="startWithWindows"]')?.checked ?? null, note: (document.querySelector('.settings-startup-card .settings-state')?.textContent ?? '').trim(), settings: { ocOnBoot: e.settings.ocOnBoot, startWithWindows: e.settings.startWithWindows, activeProfileId: e.settings.activeProfileId ?? null } }))`);
+    fail(`M4-D2: the Start with Windows checkbox must stay OFF when only the profile boot apply owns the registration: ${bootState}`);
+  }
+  if (!(await waitFor(win, `(document.querySelector('.settings-startup-card .settings-state')?.textContent ?? '').trim() === 'Launch is disabled, but profile boot apply keeps the shared startup registration active.'`, 5000))) {
+    fail(`M4-D2: the Start with Windows card does not explain the profile-owned registration: '${await js(`document.querySelector('.settings-startup-card .settings-state')?.textContent?.trim() ?? ''`)}'`);
   }
   if (await js(`!!document.querySelector('.settings-checkbox[data-setting="startWithWindows"]')?.closest('.settings-card')?.querySelector('.boot-hint')`)) {
     fail('M4-D2: the Start with Windows card still renders a yellow boot hint');
   }
-  step('m4d-settings-owned', 'M4-D2 (F6): the profile start-at-boot owns the startup registration -> Settings checkbox ON with no yellow Start with Windows notes');
+  step('m4d-settings-owned', 'M4-D2 (683777e): the profile boot apply owns the shared registration -> the launch checkbox stays OFF and the card explains it ("profile boot apply keeps ... active"), with no yellow Start with Windows hint');
   // Disable the profile registration: the value comes off, the checkbox
   // follows.
   await js(`window.arcPower.startupSet(false)`);
@@ -5318,6 +5666,42 @@ export async function runDisplayVerify(win, backend) {
   const step = (n, msg) => { steps.push(`[${n}] ${msg}`); log(msg); };
   const fail = (msg) => { throw new UiVerifyFailure(msg); };
   const js = (code) => win.webContents.executeJavaScript(code);
+  // The Display/Graphics rows are renderer-owned shared comboboxes
+  // (components/dropdown.ts), not native <select>s: their options are
+  // [role="option"] nodes carrying data-value, they live under the trigger
+  // until the menu is opened (then the menu portals to <body>), and the ONLY
+  // way to CHOOSE one is to click it - a programmatic .value write moves the
+  // trigger label but never fires the page's onChange, so the draft never
+  // dirties and the Apply/chip pins would test nothing. The component's own
+  // .options getter is the option source: the menu starts DETACHED (it only
+  // joins the root on close / the body while open), so a DOM query under the
+  // trigger finds nothing before the first open.
+  const dropdownValues = (sel) => js(`JSON.stringify(Array.from(document.querySelector('${sel}')?.options ?? []).map((o) => o.dataset.value ?? ''))`);
+  const chooseDropdown = async (sel, value) => {
+    // A page render can replace the trigger mid-interaction (a display apply
+    // re-renders the cards) and the page disables the controls while a write
+    // is in flight, so one attempt is racy: wait for an ENABLED trigger,
+    // scroll it in (the component clamps its menu to the viewport and closes
+    // an off-screen one), open, click the option, and retry a couple of
+    // times against freshly queried nodes.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (!(await js(`!!document.querySelector('${sel}')`))) return false;
+      if (!(await waitFor(win, `(() => { const r = document.querySelector('${sel}'); return !!r && r.disabled !== true; })()`, 5000))) {
+        log(`[dropdown] '${sel}' stayed disabled while choosing '${value}'`);
+        return false;
+      }
+      await js(`document.querySelector('${sel}').scrollIntoView({ block: 'center', inline: 'nearest' })`);
+      await sleep(150);
+      await js(`document.querySelector('${sel}').click()`);
+      if (await waitFor(win, `!!Array.from(document.querySelectorAll('.shared-dropdown-menu:not([hidden]) [role="option"]')).find((o) => o.dataset.value === ${JSON.stringify(value)})`, 2000)) {
+        await js(`Array.from(document.querySelectorAll('.shared-dropdown-menu:not([hidden]) [role="option"]')).find((o) => o.dataset.value === ${JSON.stringify(value)}).dispatchEvent(new MouseEvent('click', { bubbles: true }))`);
+        if (await waitFor(win, `document.querySelector('${sel}')?.value === ${JSON.stringify(value)}`, 2000)) return true;
+      }
+      await sleep(250);
+    }
+    log(`[dropdown] could not open '${sel}' for '${value}': ${await js(`JSON.stringify({ expanded: document.querySelector('${sel}')?.getAttribute('aria-expanded'), disabled: document.querySelector('${sel}')?.disabled, visibleMenus: document.querySelectorAll('.shared-dropdown-menu:not([hidden])').length, visibleOptions: Array.from(document.querySelectorAll('[role="option"]')).filter((o) => o.offsetParent !== null).map((o) => o.dataset.value) })`)}`);
+    return false;
+  };
   await js(`location.hash = '#/graphics'`);
   if (!(await waitFor(win, `!!document.querySelector('.graphics-view-btn')`, 8000))) fail('D1: Graphics view toggle did not render');
   await js(`(() => { const b = Array.from(document.querySelectorAll('.graphics-view-btn')).find((x) => (x.textContent ?? '').trim() === 'Display'); if (b) b.click(); })()`);
@@ -5347,9 +5731,37 @@ export async function runDisplayVerify(win, backend) {
   for (const expected of ['Scaling Mode', 'Scaling Method', 'Variable Refresh Rate Mode', 'Variable Refresh Rate', 'Quantization Range', 'Graphics Adapter', 'Display Connection', 'HDCP Support', '4K Support', 'HDR Support']) {
     if (!labels.includes(expected)) fail(`D1: Display view is missing the '${expected}' row`);
   }
-  for (const hidden of ['Hue', 'Saturation', 'Brightness', 'Contrast', 'Color Depth', 'Color Format']) {
-    if (labels.includes(hidden)) fail(`D1: temporarily hidden Display color control '${hidden}' is still rendered`);
+  // The M62 pin asserted the color controls were temporarily REMOVED from the
+  // Display view. 9bf9ed8 later restored them inside a COLLAPSED "Color"
+  // disclosure (buildDisplayGroup(..., open=false): the body's 0fr row + the
+  // clipped inner), so they are present in the DOM but out of view until the
+  // user opens the group. Pin the contract that actually keeps them hidden -
+  // the group starts collapsed with zero-height content - and that the
+  // controls live THERE (never in the General/Information groups), so an
+  // un-collapsed (or relocated) color control still fails.
+  const colorGroup = JSON.parse(await js(`(() => {
+    const group = document.querySelector('.display-group[data-display-group="color"]');
+    const body = group?.querySelector('.display-group-body');
+    const inner = group?.querySelector('.display-group-body-inner');
+    const toggle = group?.querySelector('.display-group-toggle');
+    return JSON.stringify({
+      found: !!group,
+      collapsed: body ? body.classList.contains('is-collapsed') : null,
+      ariaExpanded: toggle?.getAttribute('aria-expanded') ?? null,
+      innerHeight: inner ? Math.round(inner.getBoundingClientRect().height) : null,
+      titles: Array.from(group?.querySelectorAll('.display-control-title') ?? []).map((n) => (n.textContent ?? '').trim()),
+    });
+  })()`));
+  if (!colorGroup.found || colorGroup.collapsed !== true || colorGroup.ariaExpanded !== 'false' || colorGroup.innerHeight !== 0) {
+    fail(`D1: the Color group must start COLLAPSED (zero-height body) so its color controls stay out of view: ${JSON.stringify(colorGroup)}`);
   }
+  for (const control of ['Hue', 'Saturation', 'Brightness', 'Contrast', 'Color Format']) {
+    if (!colorGroup.titles.includes(control)) {
+      fail(`D1: the collapsed Color group no longer owns the '${control}' control (titles ${JSON.stringify(colorGroup.titles)})`);
+    }
+  }
+  // ('Color Depth' is the wire-format row's field label inside that same
+  // collapsed group, so it is expected to exist - just never in view.)
   const before = await js(`window.arcPower.displayGet(0)`);
   const target = before?.displays?.[0];
   if (!before?.deviceKey || !target?.displayKey || target.identityVerified !== true) fail(`D1: Display readback did not expose a verified stable target: ${JSON.stringify(before)}`);
@@ -5360,36 +5772,44 @@ export async function runDisplayVerify(win, backend) {
   }
   const quant = await js(`document.querySelector('.display-select[data-display-select="quantizationRange"]')?.value ?? ''`);
   if (!quant) fail('D1: quantization dropdown is missing');
-  await js(`(() => { const s = document.querySelector('.display-select[data-display-select="quantizationRange"]'); s.value = s.value === 'limited' ? 'full' : 'limited'; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  const quantNext = quant === 'limited' ? 'full' : 'limited';
+  if (!(await chooseDropdown('.display-select[data-display-select="quantizationRange"]', quantNext))) {
+    fail(`D1: the quantization dropdown could not select '${quantNext}' (a shared-dropdown option click is the page's only change path)`);
+  }
   if (!(await waitFor(win, `(() => { const b = document.querySelector('.display-control[data-control="quantizationRange"] .oc-chip-apply'); return !!b && !b.hidden; })()`, 5000))) fail('D1: quantization change did not expose its Apply action');
   await js(`document.querySelector('.display-control[data-control="quantizationRange"] .oc-chip-apply').click()`);
   if (!(await waitFor(win, `window.arcPower.displayGet(0).then((s) => s.displays[0].quantizationRange !== '${quant}')`, 8000))) fail('D1: quantization apply did not update the fresh driver readback');
   const afterQuant = await js(`window.arcPower.displayGet(0)`);
   const quantValue = afterQuant.displays[0].quantizationRange;
-  await js(`(() => { const s = document.querySelector('.display-select[data-display-select="scalingMode"]'); if (!s) return false; s.value = 'gpu-scaling'; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  if (!(await chooseDropdown('.display-select[data-display-select="scalingMode"]', 'gpu-scaling'))) fail("D1: the scaling-mode dropdown could not select 'gpu-scaling'");
   if (!(await waitFor(win, `window.arcPower.displayGet(0).then((s) => s.displays[0].scalingMode !== 'identity')`, 8000))) fail('D1: scaling apply did not update the fresh driver readback');
-  await js(`(() => { const s = document.querySelector('.display-select[data-display-select="scalingMode"]'); if (!s) return false; s.value = 'retro-scaling'; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  if (!(await chooseDropdown('.display-select[data-display-select="scalingMode"]', 'retro-scaling'))) fail("D1: the scaling-mode dropdown could not select 'retro-scaling'");
   if (!(await waitFor(win, `window.arcPower.displayGet(0).then((s) => s.displays[0].scalingMethod?.value?.enabled === true)`, 8000))) fail('D1: retro scaling apply did not update the fresh driver readback');
-  await js(`(() => { const s = document.querySelector('.display-select[data-display-select="scalingMode"]'); if (!s) return false; s.value = 'display-scaling'; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  if (!(await chooseDropdown('.display-select[data-display-select="scalingMode"]', 'display-scaling'))) fail("D1: the scaling-mode dropdown could not select 'display-scaling'");
   if (!(await waitFor(win, `window.arcPower.displayGet(0).then((s) => s.displays[0].scalingMethod?.value?.enabled === false)`, 8000))) fail('D1: leaving Retro scaling did not update the fresh driver readback');
-  await js(`(() => { const s = document.querySelector('.display-select[data-display-select="displayScalingMethod"]'); if (!s) return false; s.value = 'custom'; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  if (!(await chooseDropdown('.display-select[data-display-select="displayScalingMethod"]', 'custom'))) fail("D1: the Display Scaling method dropdown could not select 'custom'");
   if (!(await waitFor(win, `(() => { const b = document.querySelector('.display-control[data-control="displayScalingMethod"] .oc-chip-apply'); return !!b && !b.hidden; })()`, 5000))) fail('D1: Display Scaling method change did not expose its Apply action');
   await js(`document.querySelector('.display-control[data-control="displayScalingMethod"] .oc-chip-apply').click()`);
   if (!(await waitFor(win, `window.arcPower.displayGet(0).then((s) => s.displays[0].scalingMode === 'custom')`, 8000))) fail('D1: Display Scaling method apply did not update the fresh driver readback');
-  const globalVrrOptions = await js(`(() => Array.from(document.querySelectorAll('.display-select[data-display-select="globalVrrMode"] option')).map((o) => o.value))()`);
+  const globalVrrOptions = JSON.parse(await dropdownValues('.display-select[data-display-select="globalVrrMode"]'));
   if (JSON.stringify(globalVrrOptions) !== JSON.stringify(['fullscreen', 'fullscreen-windowed', 'disabled'])) fail('D1: IGS Variable Refresh Rate Mode must expose Fullscreen, Fullscreen & Windowed, Disabled in that order');
-  await js(`(() => { const s = document.querySelector('.display-select[data-display-select="globalVrrMode"]'); if (!s) return false; s.value = 'fullscreen-windowed'; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  if (!(await chooseDropdown('.display-select[data-display-select="globalVrrMode"]', 'fullscreen-windowed'))) fail("D1: the Variable Refresh Rate Mode dropdown could not select 'fullscreen-windowed'");
   if (!(await waitFor(win, `(() => { const b = document.querySelector('.display-control[data-control="globalVrrMode"] .oc-chip-apply'); return !!b && !b.hidden; })()`, 5000))) fail('D1: global Variable Refresh Rate Mode change did not expose its Apply action');
   await js(`document.querySelector('.display-control[data-control="globalVrrMode"] .oc-chip-apply').click()`);
   if (!(await waitFor(win, `window.arcPower.displayGet(0).then((s) => s.displays[0].globalVrrMode?.value === 'fullscreen-windowed')`, 8000))) fail('D1: global Variable Refresh Rate Mode apply did not update the fresh driver readback');
-  const variableRefreshOptions = await js(`(() => Array.from(document.querySelectorAll('.display-select[data-display-select="variableRefreshRate"] option')).map((o) => o.value))()`);
+  const variableRefreshOptions = JSON.parse(await dropdownValues('.display-select[data-display-select="variableRefreshRate"]'));
   if (JSON.stringify(variableRefreshOptions) !== JSON.stringify(['enabled', 'disabled'])) fail('D1: Variable Refresh Rate must expose Enabled, Disabled in that order');
-  await js(`(() => { const s = document.querySelector('.display-select[data-display-select="variableRefreshRate"]'); if (!s) return false; s.value = 'disabled'; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  if (!(await chooseDropdown('.display-select[data-display-select="variableRefreshRate"]', 'disabled'))) fail("D1: the Variable Refresh Rate dropdown could not select 'disabled'");
   if (!(await waitFor(win, `(() => { const b = document.querySelector('.display-control[data-control="variableRefreshRate"] .oc-chip-apply'); return !!b && !b.hidden; })()`, 5000))) fail('D1: Variable Refresh Rate change did not expose its Apply action');
   await js(`document.querySelector('.display-control[data-control="variableRefreshRate"] .oc-chip-apply').click()`);
   if (!(await waitFor(win, `window.arcPower.displayGet(0).then((s) => s.displays[0].variableRefreshRate?.value === false)`, 8000))) fail('D1: Variable Refresh Rate apply did not update the fresh driver readback');
   const stale = await js(`window.arcPower.displayApply(0, { deviceKey: 'stale-device', displayKey: ${JSON.stringify(target.displayKey)}, patch: { quantizationRange: 'default' } }).then(() => 'accepted').catch((e) => String(e.message ?? e))`);
-  if (stale === 'accepted' || !String(stale).toLowerCase().includes('stale')) fail(`D1: stale display target was not rejected honestly: ${stale}`);
+  // a425980 (the display-identity hardening) widened the stale-target refusal
+  // from "stale displayKey" to the more specific adapter-mismatch sentence;
+  // the pin still requires an honest REFUSAL that names the mismatch.
+  if (stale === 'accepted' || !/stale|does not match the selected graphics adapter/i.test(String(stale))) {
+    fail(`D1: stale display target was not rejected honestly: ${stale}`);
+  }
   if (process.env.RID_MOCK_DISPLAY_WIRE_READONLY === '1') {
     const wire = await js(`window.arcPower.displayApply(0, { deviceKey: ${JSON.stringify(before.deviceKey)}, displayKey: ${JSON.stringify(target.displayKey)}, patch: { wireFormat: { model: 'RGB', depth: 8 } } })`);
     if (wire.ok === true || wire.perControl?.wireFormat?.ok === true) fail(`D1: read-only wire-format apply reported success: ${JSON.stringify(wire)}`);
@@ -5418,6 +5838,43 @@ export async function runGraphicsVerify(win, backend) {
   // real selector string.
   const cardSel = (control) => `.graphics-card[data-control="${control}"]`;
   const cardNote = (control) => `document.querySelector('${cardSel(control)} .card-note')?.textContent ?? ''`;
+  // The Display/Graphics rows are renderer-owned shared comboboxes
+  // (components/dropdown.ts), not native <select>s: their options are
+  // [role="option"] nodes carrying data-value, they live under the trigger
+  // until the menu is opened (then the menu portals to <body>), and the ONLY
+  // way to CHOOSE one is to click it - a programmatic .value write moves the
+  // trigger label but never fires the page's onChange, so the draft never
+  // dirties and the Apply/chip pins would test nothing. The component's own
+  // .options getter is the option source: the menu starts DETACHED (it only
+  // joins the root on close / the body while open), so a DOM query under the
+  // trigger finds nothing before the first open.
+  const dropdownValues = (sel) => js(`JSON.stringify(Array.from(document.querySelector('${sel}')?.options ?? []).map((o) => o.dataset.value ?? ''))`);
+  const chooseDropdown = async (sel, value) => {
+    // A page render can replace the trigger mid-interaction (a display apply
+    // re-renders the cards) and the page disables the controls while a write
+    // is in flight, so one attempt is racy: wait for an ENABLED trigger,
+    // scroll it in (the component clamps its menu to the viewport and closes
+    // an off-screen one), open, click the option, and retry a couple of
+    // times against freshly queried nodes.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (!(await js(`!!document.querySelector('${sel}')`))) return false;
+      if (!(await waitFor(win, `(() => { const r = document.querySelector('${sel}'); return !!r && r.disabled !== true; })()`, 5000))) {
+        log(`[dropdown] '${sel}' stayed disabled while choosing '${value}'`);
+        return false;
+      }
+      await js(`document.querySelector('${sel}').scrollIntoView({ block: 'center', inline: 'nearest' })`);
+      await sleep(150);
+      await js(`document.querySelector('${sel}').click()`);
+      if (await waitFor(win, `!!Array.from(document.querySelectorAll('.shared-dropdown-menu:not([hidden]) [role="option"]')).find((o) => o.dataset.value === ${JSON.stringify(value)})`, 2000)) {
+        await js(`Array.from(document.querySelectorAll('.shared-dropdown-menu:not([hidden]) [role="option"]')).find((o) => o.dataset.value === ${JSON.stringify(value)}).dispatchEvent(new MouseEvent('click', { bubbles: true }))`);
+        if (await waitFor(win, `document.querySelector('${sel}')?.value === ${JSON.stringify(value)}`, 2000)) return true;
+      }
+      await sleep(250);
+    }
+    log(`[dropdown] could not open '${sel}' for '${value}': ${await js(`JSON.stringify({ expanded: document.querySelector('${sel}')?.getAttribute('aria-expanded'), disabled: document.querySelector('${sel}')?.disabled, visibleMenus: document.querySelectorAll('.shared-dropdown-menu:not([hidden])').length, visibleOptions: Array.from(document.querySelectorAll('[role="option"]')).filter((o) => o.offsetParent !== null).map((o) => o.dataset.value) })`)}`);
+    return false;
+  };
+
 
   // --- 1. the tab sits directly below Tuning + the page renders -------------
   // The boot sequence (health -> devices -> deviceId) is async - wait for
@@ -5435,29 +5892,97 @@ export async function runGraphicsVerify(win, backend) {
   await js(`location.hash = '#/graphics'`);
   await sleep(250);
 
-  // --- 1a. the unsupported variant (RID_MOCK_GRAPHICS_UNSUPPORTED=1) ---------
-  // The knob runs the WHOLE session degraded (the RID_MOCK_FAN_READONLY
-  // pattern - main.js passes it to the mock at construction): all four
-  // cards show the honest 'Not supported on this GPU.' state with NO
-  // controls. The supported-flow pins below cannot run in this session.
-  if (process.env.RID_MOCK_GRAPHICS_UNSUPPORTED === '1') {
-    if (!(await waitFor(win, `document.querySelectorAll('.graphics-card').length === 4 && Array.from(document.querySelectorAll('.graphics-card')).every((c) => (c.textContent ?? '').includes('Not supported on this GPU.'))`, 8000))) {
-      fail(`M8: the RID_MOCK_GRAPHICS_UNSUPPORTED variant must show the honest 'Not supported on this GPU.' state on all four cards (page='${(await js(`(document.getElementById('page')?.textContent ?? '').slice(0, 200)`)).slice(0, 200)}')`);
+  // --- 1a. the unavailable variant (RID_MOCK_GRAPHICS_UNAVAILABLE=1) ---------
+  // B3/B6: an adapter the Intel driver cannot own (P2's denial payloads) has no
+  // driver values at all, so the page renders ONE .graphics-unavailable banner
+  // instead of the four driver cards - and constructs no Apply/Reset for
+  // controls it cannot read. The screen-sharpening suite does not go through
+  // IGCL, so its card stays (the page must not be empty).
+  //
+  // The DRIVER cards are the ones carrying data-control: the suite card is
+  // ITSELF a section.card.graphics-card (sharpening.ts renderScreenPostprocessCard),
+  // so a bare '.graphics-card' count can never mean "four driver cards".
+  if (process.env.RID_MOCK_GRAPHICS_UNAVAILABLE === '1') {
+    if (!(await waitFor(win, `document.querySelectorAll('.graphics-unavailable').length === 1`, 8000))) {
+      fail(`B3: the RID_MOCK_GRAPHICS_UNAVAILABLE variant must render exactly one .graphics-unavailable banner (got ${await js(`document.querySelectorAll('.graphics-unavailable').length`)} - page='${(await js(`(document.getElementById('page')?.textContent ?? '').slice(0, 200)`)).slice(0, 200)}')`);
     }
-    if (await js(`!!document.querySelector('.graphics-select')`)) {
-      fail('M8: the unsupported variant must render NO controls');
+    const unavailable = JSON.parse(await js(`JSON.stringify((() => {
+      const suite = document.querySelector('.postprocess-suite-card');
+      const outsideSuite = (nodes) => Array.from(nodes).filter((node) => !suite || !suite.contains(node));
+      return {
+        banners: document.querySelectorAll('.graphics-unavailable').length,
+        title: document.querySelector('.graphics-unavailable .card-title')?.textContent?.trim() ?? '',
+        adapter: (document.querySelector('.graphics-unavailable .graphics-unavailable-adapter')?.textContent ?? '').trim(),
+        driverCards: document.querySelectorAll('.graphics-card[data-control]').length,
+        sharpeningCard: !!suite,
+        fourCardNote: document.body.textContent.includes('Not supported on this GPU.'),
+        driverSelects: outsideSuite(document.querySelectorAll('.graphics-select')).length,
+        driverChipApplies: outsideSuite(document.querySelectorAll('.oc-chip-apply')).length,
+        driverResets: outsideSuite(document.querySelectorAll('button')).filter((b) => (b.textContent ?? '').trim() === 'Reset to default').length,
+        floatingApply: !!document.querySelector('.floating-apply'),
+      };
+    })())`));
+    if (unavailable.driverCards !== 0) {
+      fail(`B3: the unavailable variant must render 0 driver cards (got ${unavailable.driverCards})`);
     }
-    if (await js(`!!document.querySelector('.floating-apply') && !document.querySelector('.floating-apply').hidden`)) {
-      fail('M8: the unsupported variant must not show the floating Apply (nothing to apply)');
+    if (!unavailable.sharpeningCard) fail('B3: the unavailable variant must keep the screen-sharpening card (the page must not be empty)');
+    if (unavailable.fourCardNote) fail('B3: the unavailable variant must not show "Not supported on this GPU." anywhere');
+    if (unavailable.driverSelects !== 0 || unavailable.driverChipApplies !== 0 || unavailable.driverResets !== 0) {
+      fail(`B3: the unavailable variant must render no driver controls (selects=${unavailable.driverSelects}, chipApplies=${unavailable.driverChipApplies}, resets=${unavailable.driverResets})`);
     }
-    step('m8-unsupported', 'M8 (RID_MOCK_GRAPHICS_UNSUPPORTED=1): all four cards show the honest "Not supported on this GPU." state, no controls, no Apply');
+    if (unavailable.floatingApply) fail('B3: the unavailable variant must not render a floating Apply (no driver values to apply)');
+    if (!unavailable.adapter.startsWith('Adapter:')) fail(`B3: the banner must name the adapter (got '${unavailable.adapter}')`);
+    if (unavailable.title !== "Graphics settings aren't available for this adapter") {
+      fail(`B3: unexpected banner title '${unavailable.title}'`);
+    }
+    step('m8-unavailable', `B3 (RID_MOCK_GRAPHICS_UNAVAILABLE=1): exactly one banner ('${unavailable.title}', ${unavailable.adapter}), 0 driver cards, no driver Apply/Reset, no "Not supported on this GPU."; the sharpening card is kept`);
     return;
   }
 
-  if (!(await waitFor(win, `document.querySelectorAll('.graphics-card').length === 4`, 8000))) {
-    fail(`M8: the Graphics page did not render four cards (got ${await js(`document.querySelectorAll('.graphics-card').length`)} - page='${(await js(`(document.getElementById('page')?.textContent ?? '').slice(0, 160)`)).slice(0, 160)}')`);
+  // --- 1b. the unsupported variant (RID_MOCK_GRAPHICS_UNSUPPORTED=1) ---------
+  // The knob runs the WHOLE session degraded (the RID_MOCK_FAN_READONLY
+  // pattern - main.js passes it to the mock at construction): all four DRIVER
+  // cards show the honest 'Not supported on this GPU.' state with NO controls
+  // (the suite card is not a driver card and is excluded - 45386b0 made it a
+  // .graphics-card and this pin was never widened). The supported-flow pins
+  // below cannot run in this session.
+  if (process.env.RID_MOCK_GRAPHICS_UNSUPPORTED === '1') {
+    if (!(await waitFor(win, `document.querySelectorAll('.graphics-card[data-control]').length === 4 && Array.from(document.querySelectorAll('.graphics-card[data-control]')).every((c) => (c.textContent ?? '').includes('Not supported on this GPU.'))`, 8000))) {
+      fail(`M8: the RID_MOCK_GRAPHICS_UNSUPPORTED variant must show the honest 'Not supported on this GPU.' state on all four driver cards (got ${await js(`document.querySelectorAll('.graphics-card[data-control]').length`)} driver cards - page='${(await js(`(document.getElementById('page')?.textContent ?? '').slice(0, 200)`)).slice(0, 200)}')`);
+    }
+    // The sharpening suite's dropdowns carry .graphics-select too, so "no
+    // controls" is scoped to everything OUTSIDE the suite card (the driver
+    // cards are the degraded surface; the suite is independent of IGCL).
+    const unsupportedControls = JSON.parse(await js(`JSON.stringify((() => {
+      const suite = document.querySelector('.postprocess-suite-card');
+      const outsideSuite = (nodes) => Array.from(nodes).filter((node) => !suite || !suite.contains(node));
+      return {
+        selects: outsideSuite(document.querySelectorAll('.graphics-select')).length,
+        chipApplies: outsideSuite(document.querySelectorAll('.oc-chip-apply')).length,
+        floatingVisible: !!document.querySelector('.floating-apply') && !document.querySelector('.floating-apply').hidden,
+      };
+    })())`));
+    if (unsupportedControls.selects !== 0) {
+      fail(`M8: the unsupported variant must render NO driver controls (got ${unsupportedControls.selects} dropdowns outside the sharpening suite)`);
+    }
+    if (unsupportedControls.floatingVisible) {
+      fail('M8: the unsupported variant must not show the floating Apply (nothing to apply)');
+    }
+    const notSupportedNotes = await js(`Array.from(document.querySelectorAll('.graphics-card[data-control]')).filter((c) => (c.textContent ?? '').includes('Not supported on this GPU.')).length`);
+    if (notSupportedNotes !== 4) {
+      fail(`M8: the unsupported variant must show four "Not supported on this GPU." strings, one per driver card (got ${notSupportedNotes})`);
+    }
+    step('m8-unsupported', 'M8 (RID_MOCK_GRAPHICS_UNSUPPORTED=1): all four driver cards show the honest "Not supported on this GPU." state, no controls, no Apply');
+    return;
   }
-  const titles = await js(`JSON.stringify(Array.from(document.querySelectorAll('.graphics-card .card-title')).map((t) => (t.textContent ?? '').trim()))`);
+
+  // The DRIVER cards are .graphics-card[data-control]: the screen-sharpening
+  // suite card is also a .graphics-card, so it must never be counted (or
+  // titled) as one of the four.
+  if (!(await waitFor(win, `document.querySelectorAll('.graphics-card[data-control]').length === 4`, 8000))) {
+    fail(`M8: the Graphics page did not render four driver cards (got ${await js(`document.querySelectorAll('.graphics-card[data-control]').length`)} - page='${(await js(`(document.getElementById('page')?.textContent ?? '').slice(0, 160)`)).slice(0, 160)}')`);
+  }
+  const titles = await js(`JSON.stringify(Array.from(document.querySelectorAll('.graphics-card[data-control] .card-title')).map((t) => (t.textContent ?? '').trim()))`);
   const wantTitles = ['XeSS Frame Generation Override', 'Frame Synchronization', 'FPS Limit', 'Low Latency Mode'];
   if (JSON.stringify(JSON.parse(titles)) !== JSON.stringify(wantTitles)) {
     fail(`M8: the card order is ${titles} (expected ${JSON.stringify(wantTitles)} - the planned order)`);
@@ -5489,8 +6014,10 @@ export async function runGraphicsVerify(win, backend) {
   // on-boost on every driver (the option is no longer driver-gated - what
   // hid it was the M8 caps 0x3 lacking the boost bit; the backend set of
   // on-boost on such a driver still refuses honestly).
-  const flipOptions = await js(`JSON.stringify(Array.from(document.querySelectorAll('.graphics-select[data-graphics-select="flipMode"] option')).map((o) => o.value))`);
-  const llOptions = await js(`JSON.stringify(Array.from(document.querySelectorAll('.graphics-select[data-graphics-select="lowLatency"] option')).map((o) => o.value))`);
+  // The option lists come from the shared combobox's [role="option"] nodes
+  // (data-value), NOT native <option> elements (they no longer exist).
+  const flipOptions = await dropdownValues('.graphics-select[data-graphics-select="flipMode"]');
+  const llOptions = await dropdownValues('.graphics-select[data-graphics-select="lowLatency"]');
   const expectedFlipOptions = ['application-default', 'vsync-on', 'vsync-off', 'smooth-sync', 'smart-vsync'];
   if (JSON.stringify(JSON.parse(flipOptions)) !== JSON.stringify(expectedFlipOptions)) {
     fail(`M142: the Frame Sync dropdown order must put Smart VSync last: ${flipOptions}`);
@@ -5504,7 +6031,7 @@ export async function runGraphicsVerify(win, backend) {
   if (!JSON.parse(llOptions).includes('on-boost')) {
     fail(`M9: the Low Latency dropdown must offer On + Boost (the option is no longer driver-gated - the M9 optionsOf change): ${llOptions}`);
   }
-  if (JSON.parse(await js(`JSON.stringify(Array.from(document.querySelectorAll('.graphics-select[data-graphics-select="frameGenOverride"] option')).map((o) => o.value))`)).length !== 4) {
+  if (JSON.parse(await dropdownValues('.graphics-select[data-graphics-select="frameGenOverride"]')).length !== 4) {
     fail('M8: the FG dropdown must offer all four override options');
   }
   // The draft equals the driver state -> the floating Apply is HIDDEN.
@@ -5514,7 +6041,7 @@ export async function runGraphicsVerify(win, backend) {
   // M9: pristine cards carry the hidden chip + no per-card Apply button
   // (the CSS [hidden] fix makes the empty pill truly invisible); the old
   // 'Unapplied' chip text must not exist anywhere in the DOM.
-  if (!(await js(`Array.from(document.querySelectorAll('.graphics-card')).every((c) => {
+  if (!(await js(`Array.from(document.querySelectorAll('.graphics-card[data-control]')).every((c) => {
     const chip = c.querySelector('.oc-chip-status');
     const btn = c.querySelector('.oc-chip-apply');
     return !!chip && chip.hidden && (!btn || btn.hidden);
@@ -5541,7 +6068,7 @@ export async function runGraphicsVerify(win, backend) {
   if (!(await js(`(() => { const v = document.querySelector('${cardSel('frameLimit')} .graphics-fps-value'); return !!v && v.offsetParent === null; })()`))) {
     fail('M17c: the "30 FPS" value text must NOT be visible while the limiter is OFF (the whole row hides)');
   }
-  await js(`(() => { const s = document.querySelector('${fpsToggle}'); s.value = 'on'; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  if (!(await chooseDropdown(`${fpsToggle}`, 'on'))) fail("M17c: the FPS limiter dropdown could not select 'on'");
   if (!(await waitFor(win, `(() => { const r = document.querySelector('${fpsSliderRow}'); const s = document.querySelector('${fpsSlider}'); return !!r && !r.hidden && !!s && !s.hidden && s.min === '30' && s.max === '300' && s.step === '1'; })()`, 5000))) {
     fail(`M17c: the FPS dropdown ON did not reveal the slider-row with the range-driven slider (min/max/step ${await js(`(() => { const s = document.querySelector('${fpsSlider}'); return s ? s.min + '/' + s.max + '/' + s.step : 'no-slider'; })()`)} - expected 30/300/1 from the mock range)`);
   }
@@ -5555,11 +6082,9 @@ export async function runGraphicsVerify(win, backend) {
   step('m8-fps-toggle', 'M17c: FPS limiter dropdown ("FPS Limit Off"/"FPS Limit On", no label text) - Off hides the WHOLE slider-row (slider + the value text); On reveals the range-driven slider (30/300/1) + the value text + the dirty Apply');
 
   // --- 4. a change -> the dirty Apply appears; Apply -> the round trip ------
-  await js(`(() => {
-    const s = document.querySelector('.graphics-select[data-graphics-select="flipMode"]');
-    s.value = 'vsync-on';
-    s.dispatchEvent(new Event('change', { bubbles: true }));
-  })()`);
+  if (!(await chooseDropdown('.graphics-select[data-graphics-select="flipMode"]', 'vsync-on'))) {
+    fail("M8: the Frame Sync dropdown could not select 'vsync-on'");
+  }
   // The chip stays hidden until the first apply (the M9 machine: a never-
   // applied change is the DIRTY state - the per-card Apply button shows).
   if (!(await js(`(() => { const c = document.querySelector('${cardSel('flipMode')} .oc-chip-status'); return !!c && c.hidden; })()`))) {
@@ -5588,11 +6113,9 @@ export async function runGraphicsVerify(win, backend) {
   // card shows the green 'Applied' chip + the button hides; changing the
   // same setting again brings the button back; applying again restores the
   // clean state (the FPS section below expects only its own dirty control).
-  await js(`(() => {
-    const s = document.querySelector('.graphics-select[data-graphics-select="flipMode"]');
-    s.value = 'vsync-off';
-    s.dispatchEvent(new Event('change', { bubbles: true }));
-  })()`);
+  if (!(await chooseDropdown('.graphics-select[data-graphics-select="flipMode"]', 'vsync-off'))) {
+    fail("M9: the Frame Sync dropdown could not select 'vsync-off'");
+  }
   if (!(await waitFor(win, `(() => { const b = document.querySelector('${cardSel('flipMode')} .oc-chip-apply'); return !!b && !b.hidden; })()`, 5000))) {
     fail('M9: changing the Frame Sync dropdown again must reveal its .oc-chip-apply button');
   }
@@ -5607,11 +6130,9 @@ export async function runGraphicsVerify(win, backend) {
   if ((await js(`window.arcPower.graphicsGet(0)`)).values.flipMode !== 'vsync-off') {
     fail(`M9: the per-card apply did not reach the mock driver (flip='${(await js(`window.arcPower.graphicsGet(0)`)).values.flipMode}')`);
   }
-  await js(`(() => {
-    const s = document.querySelector('.graphics-select[data-graphics-select="flipMode"]');
-    s.value = 'smooth-sync';
-    s.dispatchEvent(new Event('change', { bubbles: true }));
-  })()`);
+  if (!(await chooseDropdown('.graphics-select[data-graphics-select="flipMode"]', 'smooth-sync'))) {
+    fail("M9: the Frame Sync dropdown could not select 'smooth-sync'");
+  }
   if (!(await waitFor(win, `(() => { const b = document.querySelector('${cardSel('flipMode')} .oc-chip-apply'); return !!b && !b.hidden; })()`, 5000))) {
     fail('M9: the Frame Sync Apply button must return after a further change');
   }
@@ -5649,8 +6170,9 @@ export async function runGraphicsVerify(win, backend) {
     const reset = btns.find((b) => (b.textContent ?? '').includes('Reset'));
     reset.click();
   })()`;
-  const fgSelect = `document.querySelector('.graphics-select[data-graphics-select="frameGenOverride"]')`;
-  await js(`(() => { const s = ${fgSelect}; s.value = '3x'; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  if (!(await chooseDropdown('.graphics-select[data-graphics-select="frameGenOverride"]', '3x'))) {
+    fail("M8: the Frame Gen dropdown could not select '3x'");
+  }
   if (!(await waitFor(win, `!!document.querySelector('.floating-apply') && !document.querySelector('.floating-apply').hidden`, 5000))) {
     fail('M8: changing the FG dropdown did not dirty the draft');
   }
@@ -5658,7 +6180,9 @@ export async function runGraphicsVerify(win, backend) {
   if (!(await waitFor(win, `document.querySelector('.floating-apply').hidden`, 5000))) {
     fail('M8: Reset to default on the FG card must restore the driver-default state (the Apply hides)');
   }
-  await js(`(() => { const s = ${fgSelect}; s.value = '3x'; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  if (!(await chooseDropdown('.graphics-select[data-graphics-select="frameGenOverride"]', '3x'))) {
+    fail("M8: the Frame Gen dropdown could not select '3x' after the reset");
+  }
   await clearToasts();
   await js(`document.querySelector('.floating-apply').click()`);
   if (!(await waitFor(win, `(() => { const c = document.querySelector('${cardSel('frameGenOverride')} .oc-chip-status'); return !!c && !c.hidden && (c.textContent ?? '').trim() === 'Applied' && c.className.includes('chip-ok'); })()`, 8000))) {
@@ -5689,11 +6213,9 @@ export async function runGraphicsVerify(win, backend) {
   // the value - select -> per-card apply -> the 'Applied' chip + the driver
   // reads 'on-boost'; restore the fixture default (the deterministic
   // session end).
-  await js(`(() => {
-    const s = document.querySelector('.graphics-select[data-graphics-select="lowLatency"]');
-    s.value = 'on-boost';
-    s.dispatchEvent(new Event('change', { bubbles: true }));
-  })()`);
+  if (!(await chooseDropdown('.graphics-select[data-graphics-select="lowLatency"]', 'on-boost'))) {
+    fail("M9: the Low Latency dropdown could not select 'on-boost'");
+  }
   if (!(await waitFor(win, `(() => { const b = document.querySelector('${cardSel('lowLatency')} .oc-chip-apply'); return !!b && !b.hidden; })()`, 5000))) {
     fail('M9: selecting On + Boost must reveal the Low Latency card Apply button');
   }
@@ -5705,11 +6227,9 @@ export async function runGraphicsVerify(win, backend) {
   if ((await js(`window.arcPower.graphicsGet(0)`)).values.lowLatency !== 'on-boost') {
     fail(`M9: the On + Boost round trip failed (driver lowLatency='${(await js(`window.arcPower.graphicsGet(0)`)).values.lowLatency}')`);
   }
-  await js(`(() => {
-    const s = document.querySelector('.graphics-select[data-graphics-select="lowLatency"]');
-    s.value = 'off';
-    s.dispatchEvent(new Event('change', { bubbles: true }));
-  })()`);
+  if (!(await chooseDropdown('.graphics-select[data-graphics-select="lowLatency"]', 'off'))) {
+    fail("M9: the Low Latency dropdown could not select 'off'");
+  }
   await clearToasts();
   await js(`document.querySelector('${cardSel('lowLatency')} .oc-chip-apply').click()`);
   if (!(await waitFor(win, `(() => { const c = document.querySelector('${cardSel('lowLatency')} .oc-chip-status'); return !!c && !c.hidden && (c.textContent ?? '').trim() === 'Applied'; })()`, 8000))) {
@@ -5809,7 +6329,7 @@ export async function runGraphicsVerify(win, backend) {
       if (integratedReset.values.enduranceGaming !== 'off' || integratedReset.values.enduranceGamingMode !== 'performance' || integratedReset.values.sharedMemoryOverride?.enabled !== false) {
         fail(`M140: integrated graphics reset read-back mismatch: ${JSON.stringify(integratedReset.values)}`);
       }
-    } else if (!(await waitFor(win, `document.querySelectorAll('.graphics-card').length === 4 && Array.from(document.querySelectorAll('.graphics-card')).every((c) => (c.textContent ?? '').includes('Not supported on this GPU.'))`, 8000))) {
+    } else if (!(await waitFor(win, `document.querySelectorAll('.graphics-card[data-control]').length === 4 && Array.from(document.querySelectorAll('.graphics-card[data-control]')).every((c) => (c.textContent ?? '').includes('Not supported on this GPU.'))`, 8000))) {
       fail(`M8: the iGPU must show the supported-all-false state on all four cards (a device switch must never crash - page='${(await js(`(document.getElementById('page')?.textContent ?? '').slice(0, 200)`)).slice(0, 200)}')`);
     }
     // Switch back to the A770 -> the fixture returns.
@@ -5821,7 +6341,7 @@ export async function runGraphicsVerify(win, backend) {
     }
     await js(`location.hash = '#/graphics'`);
     await sleep(250);
-    if (!(await waitFor(win, `document.querySelectorAll('.graphics-card').length === 4 && !document.querySelectorAll('.graphics-card')[0].textContent.includes('Not supported')`, 8000))) {
+    if (!(await waitFor(win, `document.querySelectorAll('.graphics-card[data-control]').length === 4 && !document.querySelectorAll('.graphics-card[data-control]')[0].textContent.includes('Not supported')`, 8000))) {
       fail('M8: the A770 graphics surface must return after switching back (the fixture)');
     }
     step('m8-multi-device', process.env.RID_MOCK_ENDURANCE === '1'
@@ -6103,8 +6623,9 @@ export async function runFeaturesetVerify(win, fsId, backend = null) {
   if (!(await waitFor(win, `document.querySelectorAll('.sidebar-nav .sidebar-link').length === 8`))) {
     fail('sidebar did not render (8 nav links expected - the Graphics tab joined in M8, the Overlay tab moved into Monitoring in M9)');
   }
-  // M3-A (shared shell): the brand is text + blue bar (no logo image), and
-  // the IGS indicator is gone everywhere.
+  // M3-A (shared shell): the brand is the app-mark logo + the wordmark (the
+  // blue bar retired with the converged shell in 45386b0), and the IGS
+  // indicator is gone everywhere.
   if (await js(`document.body.textContent.includes('Service Status')`)) fail('M3-A: "Service Status" still rendered');
   if (await js(`document.body.textContent.includes('IGS')`)) fail('M3-A: IGS still surfaced as a status item');
   if (!(await waitFor(win, `!!document.querySelector('.badge-mock')`))) fail('mock badge missing');
@@ -9859,8 +10380,8 @@ export async function runAdvancedOverlayVerify(win, advancedOverlayHandle, store
   }
   const fanChips = await ojs(`JSON.stringify(Array.from(document.querySelectorAll('.fan-mode-toggle .chip')).map((c) => (c.textContent ?? '').trim()))`);
   const chipList = JSON.parse(fanChips);
-  if (!chipList.includes('Auto') || !chipList.includes('Curve')) {
-    fail(`M23: the fan mode chips are ${fanChips} (expected the mock a770's Auto + Curve)`);
+  if (!chipList.includes('Auto') || !chipList.includes('Manual')) {
+    fail(`M23: the fan mode chips are ${fanChips} (expected the mock a770's Auto + Manual (curve))`);
   }
   // Switch to Auto + apply -> the driver fanMode flips to 'auto'.
   await clearPanelToasts();
@@ -9883,7 +10404,7 @@ export async function runAdvancedOverlayVerify(win, advancedOverlayHandle, store
   step('m24-sync-fan', 'M24: the panel\'s Auto fan mode apply pushed to the main window fan view (onStateUpdated -> signature changed -> editor re-rendered)');
   // Back to Curve + apply -> restored (the deterministic session end).
   await clearPanelToasts();
-  await ojs(`(() => { const c = Array.from(document.querySelectorAll('.fan-mode-toggle .chip')).find((x) => (x.textContent ?? '').trim() === 'Curve'); if (c) c.click(); })()`);
+  await ojs(`(() => { const c = Array.from(document.querySelectorAll('.fan-mode-toggle .chip')).find((x) => (x.textContent ?? '').trim() === 'Manual'); if (c) c.click(); })()`);
   await sleep(150);
   await ojs(`document.querySelector('.fan-apply-row .btn-primary').click()`);
   if (!(await waitFor(win, `window.arcPower.getCurrentSettings(0).then((s) => s.fanMode === 'curve')`, 8000))) {

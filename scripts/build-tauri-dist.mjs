@@ -6,9 +6,90 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { compileSetup, locateNsisCompiler } from './build-nsis-setup.mjs';
+import { assertCapabilityCoverage } from './capability-coverage.mjs';
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sha256 = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
+
+// The host verifies the screen-sharpening helper by SHA-256 before spawning it
+// (helper_integrity in src-tauri/src/backend/postprocess_sharpening.rs, the same
+// pin helperIntegrity uses in src/main/sharpening-screen.js). Both source sites
+// are read and cross-checked here instead of trusting one of them: a host
+// compiled against a different pin than the helper that ships is a
+// HELPER_MISSING build, and mtimes cannot detect it (see assertNativeHostFresh).
+const HELPER_PIN_SITES = [
+  ['src-tauri/src/backend/postprocess_sharpening.rs',
+    /const\s+HELPER_SHA256\s*:\s*&str\s*=\s*"([0-9A-Fa-f]{64})"/,
+    'pin compiled into the native host'],
+  ['src/main/sharpening-screen.js',
+    /const\s+HELPER_SHA256\s*=\s*'([0-9A-Fa-f]{64})'/,
+    'Electron compatibility pin'],
+];
+// Where the packaged helper lives inside both payload shapes: the native-only
+// resources root and the compatibility payload's app.asar.unpacked tree.
+const PACKAGED_HELPER_RELATIVE = 'resources/app.asar.unpacked/src/main/sharpening-runtime/ArcPower.ScreenSharpen.exe';
+
+/// Read the helper pin from both source pin sites and require them to agree.
+/// Returns { pin, sites } so callers can name the sources in their failures.
+export function readHelperPin(projectRootOverride) {
+  const root = projectRootOverride ? path.resolve(projectRootOverride) : projectRoot;
+  const sites = HELPER_PIN_SITES.map(([relative, pattern, label]) => {
+    const file = path.join(root, relative);
+    if (!existsSync(file)) throw new Error(`Helper pin source is missing (${label}): ${file}`);
+    const match = readFileSync(file, 'utf8').match(pattern);
+    if (!match) throw new Error(`Helper pin source no longer declares HELPER_SHA256 (${label}): ${file}`);
+    return { relative, label, pin: match[1].toUpperCase() };
+  });
+  const pins = [...new Set(sites.map((site) => site.pin))];
+  if (pins.length !== 1) {
+    throw new Error([
+      'The helper pin source sites disagree, so the host and the Electron service would verify different helpers:',
+      ...sites.map((site) => `  ${site.relative} (${site.label}): ${site.pin}`),
+      'Update both pins to the SHA-256 of src/main/sharpening-runtime/ArcPower.ScreenSharpen.exe.',
+    ].join('\n'));
+  }
+  return { pin: pins[0], sites };
+}
+
+function embeddedPinOffsets(image, pin) {
+  const ascii = Buffer.from(pin, 'latin1');
+  const utf16 = Buffer.from(pin.split('').join('\u0000') + '\u0000', 'latin1');
+  return { ascii: image.indexOf(ascii), utf16: image.indexOf(utf16) };
+}
+
+/// Refuse to package a host that does not embed the current helper pin. The
+/// executable compares the helper's SHA-256 with this literal at runtime, so a
+/// host built before the pin changed rejects the correct helper even though
+/// both files look current.
+export function assertHostEmbedsHelperPin(nativeExecutable, helperPin) {
+  const file = path.resolve(nativeExecutable);
+  if (!existsSync(file)) throw new Error(`Native executable is missing: ${file}`);
+  const offsets = embeddedPinOffsets(readFileSync(file), helperPin.pin);
+  if (offsets.ascii >= 0) return offsets.ascii;
+  if (offsets.utf16 >= 0) return offsets.utf16;
+  throw new Error([
+    `The native executable does not embed the helper pin it verifies: ${file}`,
+    `  pin from ${helperPin.sites.map((site) => site.relative).join(' and ')}: ${helperPin.pin}`,
+    'A host compiled against an older pin rejects the packaged helper, so helper_integrity() fails and the app reports HELPER_MISSING.',
+    'Copying an executable refreshes its mtime, so the host-freshness gate cannot see this: rebuild the host from this tree (./scripts/run-tauri.ps1 -BuildOnly -Release) and stage again.',
+  ].join('\n'));
+}
+
+/// Refuse to package a helper whose bytes do not hash to the pin the host
+/// verifies. This is the packaged file, not the source: it proves the copy that
+/// ships is the one the host accepts.
+export function assertPackagedHelperPin(helperFile, helperPin) {
+  const file = path.resolve(helperFile);
+  if (!existsSync(file)) throw new Error(`The packaged screen sharpening helper is missing: ${file}`);
+  const actual = sha256(file).toUpperCase();
+  if (actual === helperPin.pin) return actual;
+  throw new Error([
+    `The packaged helper does not match the pin the host verifies: ${file}`,
+    `  pin from ${helperPin.sites.map((site) => site.relative).join(' and ')}: ${helperPin.pin}`,
+    `  packaged helper: ${actual}`,
+    'helper_integrity() would reject it at runtime (HELPER_MISSING); rebuild the helper and update every pin site together.',
+  ].join('\n'));
+}
 
 export function assertAdministratorExecutable(file) {
   const image = readFileSync(file);
@@ -104,6 +185,10 @@ export function stageNativeDistribution({ nativeExecutable, compatibilityDirecto
   // current. Only the CLI entry checks the staged bundle; this check covers
   // every caller.
   assertNativeHostFresh(nativeExecutable, runtimeRoot);
+  // The committed helper is a binary checked in beside its sources. A pin can
+  // be "updated to the old bytes", so pin agreement alone still ships a helper
+  // that predates the cursor/ASR fixes; this gate makes the stale binary loud.
+  assertHelperFresh(runtimeRoot);
   let compatibilityManifest = null;
   const rootIcons = ['app-icon.ico', 'ArcPowerTaskbar-blue-gradient.ico'];
   for (const icon of rootIcons) {
@@ -123,6 +208,16 @@ export function stageNativeDistribution({ nativeExecutable, compatibilityDirecto
   if (testMockFixturesDirectory && !existsSync(path.join(testMockFixturesDirectory, 'b580.json'))) {
     throw new Error('Mock fixture directory must include b580.json; launch tests with RID_MOCK_FEATURESET=b580');
   }
+  // Pin pairing, before anything is staged: a copied executable passes the
+  // mtime gate, so the host's embedded pin and the helper that ships must be
+  // compared directly. Both checks read their inputs, so a failure here leaves
+  // no partial output directory behind.
+  const helperPin = readHelperPin(runtimeRoot);
+  assertHostEmbedsHelperPin(nativeExecutable, helperPin);
+  const helperSource = nativeOnly
+    ? path.join(runtimeRoot, 'src/main/sharpening-runtime/ArcPower.ScreenSharpen.exe')
+    : path.join(compatibilityDirectory, PACKAGED_HELPER_RELATIVE);
+  assertPackagedHelperPin(helperSource, helperPin);
   mkdirSync(outputDirectory, { recursive: true });
   const unpacked = path.join(outputDirectory, 'win-unpacked');
   const backend = path.join(unpacked, 'compatibility-backend');
@@ -181,7 +276,8 @@ export function stageNativeDistribution({ nativeExecutable, compatibilityDirecto
       if (!existsSync(path.join(unpacked, relative))) throw new Error(`Missing native runtime in payload: ${relative}`);
     }
   }
-  cpSync(nativeExecutable, path.join(unpacked, 'Arc Power.exe'));
+  const packagedHost = path.join(unpacked, 'Arc Power.exe');
+  cpSync(nativeExecutable, packagedHost);
   if (testMockFixturesDirectory) {
     const fixturesTarget = nativeOnly
       ? path.join(unpacked, 'resources/mock/featuresets')
@@ -189,10 +285,18 @@ export function stageNativeDistribution({ nativeExecutable, compatibilityDirecto
     cpSync(path.resolve(testMockFixturesDirectory), fixturesTarget,
       { recursive: true, errorOnExist: true, force: false });
   }
+  // Verify the bytes that will ship, not just the inputs they came from.
+  assertHostEmbedsHelperPin(packagedHost, helperPin);
+  const packagedHelper = nativeOnly
+    ? path.join(unpacked, PACKAGED_HELPER_RELATIVE)
+    : path.join(backend, PACKAGED_HELPER_RELATIVE);
+  const packagedHelperSha256 = assertPackagedHelperPin(packagedHelper, helperPin);
   const provenance = {
     frontend: 'Rust/Tauri/WebView2',
     compatibilityBackend: nativeOnly ? 'none (native-only package)' : 'Electron compatibility service (remaining channels)',
     nativeExecutableSha256: sha256(nativeExecutable),
+    helperPin: helperPin.pin,
+    packagedHelperSha256,
     ...(nativeOnly ? {} : {
       compatibilityExecutableSha256: sha256(backendExecutable),
       compatibilityArchiveSha256: sha256(archive),
@@ -287,6 +391,10 @@ function buildNativeWrapper({ makensis, payload, output, runBuilder }) {
     'SetCompressor /SOLID lzma',
     '!include "FileFunc.nsh"',
     'RequestExecutionLevel admin',
+    // Same system-DPI awareness the setup declares (build/setup.nsi), so the
+    // portable wrapper's wizard-free Properties/dialog behaviour matches it
+    // instead of falling back to bitmap-stretched or virtualized scaling.
+    'ManifestDPIAware true',
     'SilentInstall silent',
     `OutFile ${nsisLiteral(output)}`,
     `VIProductVersion "${fileVersion}"`,
@@ -294,7 +402,8 @@ function buildNativeWrapper({ makensis, payload, output, runBuilder }) {
     `VIAddVersionKey "FileVersion" "${packageVersion}"`,
     `VIAddVersionKey "ProductVersion" "${packageVersion}"`,
     'VIAddVersionKey "FileDescription" "Arc Power Portable"',
-    'VIAddVersionKey "LegalCopyright" "R.ID"',
+    'VIAddVersionKey "CompanyName" "Arc Power ~ Yams"',
+    'VIAddVersionKey "LegalCopyright" "Arc Power ~ Yams"',
     'Var payloadRoot',
     'Var childExit',
     'Var cmdArgs',
@@ -347,16 +456,17 @@ export function parseNativeDistributionArgs(args) {
     testMockFixturesDirectory: flags.includes('--test-mock-fixtures') ? path.join(projectRoot, 'mock/featuresets') : undefined };
 }
 
-function newestMtimeMs(root) {
+function newestMtimeMs(root, skipTopLevel = null) {
   let newest = 0;
-  const visit = (directory) => {
+  const visit = (directory, top) => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (top && skipTopLevel?.has(entry.name)) continue;
       const full = path.join(directory, entry.name);
-      if (entry.isDirectory()) visit(full);
+      if (entry.isDirectory()) visit(full, false);
       else newest = Math.max(newest, statSync(full).mtimeMs);
     }
   };
-  visit(root);
+  visit(root, true);
   return newest;
 }
 
@@ -368,7 +478,7 @@ export function assertFrontendFresh(projectRootOverride) {
   const bundle = path.join(root, 'tauri-dist/frontend/renderer/out/tauri-main.js');
   if (!existsSync(bundle)) throw new Error('Renderer bundle is missing; run node scripts/build-tauri-frontend.mjs');
   const source = Math.max(
-    newestMtimeMs(path.join(root, 'src/renderer')),
+    newestMtimeMs(path.join(root, 'src/renderer'), GENERATED_RENDERER_OUTPUT),
     statSync(path.join(root, 'src/preload.cjs')).mtimeMs,
   );
   if (source > statSync(bundle).mtimeMs) {
@@ -376,14 +486,25 @@ export function assertFrontendFresh(projectRootOverride) {
   }
 }
 
+/// Generated build output, never a source. `npm run build:renderer` writes the
+/// Electron bundles into `src/renderer/out/`, and build-tauri-frontend.mjs
+/// copies that directory into the staged payload, where the rewritten HTML never
+/// references it (the packaged pages load ./out/tauri-*.js). Scanning it would
+/// make every native package look stale whenever any session rebuilds the
+/// Electron bundle - that is an unrelated edit, so it is skipped at the top
+/// level of src/renderer only. The .ts/.css/.html sources stay gated.
+const GENERATED_RENDERER_OUTPUT = new Set(['out']);
+
 /// Every local input the native host embeds at cargo-build time. `generate_context!`
 /// bakes in `frontendDist`, the Rust sources are compiled, and the remaining
-/// entries are include_str! files or the embedded Tauri configuration.
+/// entries are include_str! files or the embedded Tauri configuration. A third
+/// element skips generated subdirectories of that input.
 const FRESHNESS_INPUTS = [
   ['tauri-dist/frontend', 'staged frontend embedded by generate_context!'],
-  ['src/renderer', 'renderer sources that feed the staged frontend'],
+  ['src/renderer', 'renderer sources that feed the staged frontend', GENERATED_RENDERER_OUTPUT],
   ['src/preload.cjs', 'public preload bridge'],
   ['src-tauri/src', 'native host sources'],
+  ['src-tauri/capabilities', 'declared window capability globs'],
   ['src-tauri/generated', 'generated bridge contract (include_str!)'],
   ['src-tauri/Cargo.toml', 'crate manifest and version'],
   ['src-tauri/tauri.conf.json', 'embedded Tauri configuration'],
@@ -391,11 +512,11 @@ const FRESHNESS_INPUTS = [
   ['src/main/registry-catalog.json', 'embedded registry catalog (include_str!)'],
 ];
 
-function newestInputMtimeMs(root, relative) {
+function newestInputMtimeMs(root, relative, skipTopLevel = null) {
   const full = path.join(root, relative);
   if (!existsSync(full)) return null;
   const stats = statSync(full);
-  return stats.isDirectory() ? newestMtimeMs(full) : stats.mtimeMs;
+  return stats.isDirectory() ? newestMtimeMs(full, skipTopLevel) : stats.mtimeMs;
 }
 
 /// Refuse to package a native executable older than the frontend/source inputs
@@ -406,14 +527,22 @@ function newestInputMtimeMs(root, relative) {
 /// the PE with no readable manifest, so a cheap reliable embedded-asset hash is
 /// not available without instrumenting the Rust build; mtimes are the honest
 /// signal here, and they fail closed for every embedded input.
+///
+/// Mtimes alone are not sufficient: a copied executable gets a fresh mtime, so
+/// a stale binary staged from an existing win-unpacked payload passes. Staging
+/// therefore also runs readHelperPin + assertHostEmbedsHelperPin +
+/// assertPackagedHelperPin on the same executable, which compare the pin the
+/// host verifies with the helper that actually gets packaged. Keep the mtime
+/// gate: it is the only check that sees a stale frontend bundle or capability
+/// set, neither of which is separately addressable in the PE.
 export function assertNativeHostFresh(nativeExecutable, projectRootOverride) {
   nativeExecutable = path.resolve(nativeExecutable);
   if (!existsSync(nativeExecutable)) throw new Error(`Native executable is missing: ${nativeExecutable}`);
   const root = projectRootOverride ? path.resolve(projectRootOverride) : projectRoot;
   const executableMtime = statSync(nativeExecutable).mtimeMs;
   const stale = [];
-  for (const [relative, label] of FRESHNESS_INPUTS) {
-    const mtimeMs = newestInputMtimeMs(root, relative);
+  for (const [relative, label, skip] of FRESHNESS_INPUTS) {
+    const mtimeMs = newestInputMtimeMs(root, relative, skip);
     if (mtimeMs !== null && mtimeMs > executableMtime) stale.push({ relative, label, mtimeMs });
   }
   if (stale.length === 0) return;
@@ -430,10 +559,66 @@ export function assertNativeHostFresh(nativeExecutable, projectRootOverride) {
   ].join('\n'));
 }
 
+/// Every local input build-screen-sharpen.ps1 compiles into the committed
+/// helper exe. The exe is checked in, so a source fix does not touch the bytes
+/// that ship until someone rebuilds it - and updating the pins to those old
+/// bytes makes every pin gate agree while the fix is still absent.
+const HELPER_FRESHNESS_INPUTS = [
+  ['src/main/sharpening-runtime/ArcPower.ScreenSharpen.cpp', 'helper source'],
+  ['src/main/sharpening-runtime/ArcPower.ThumbnailAsr.h', 'ASR header'],
+  ['src/main/sharpening-runtime/ArcPower.WindowCapture.h', 'window capture header'],
+  ['src/main/sharpening-runtime/ArcPower.CursorTransform.h', 'cursor transform header'],
+  ['src/main/sharpening-runtime/fsr1/ArcPower.Fsr1.hlsl', 'FSR shader'],
+  ['src/main/sharpening-runtime/fsr1/ffx_a.h', 'FSR header'],
+  ['src/main/sharpening-runtime/fsr1/ffx_fsr1.h', 'FSR header'],
+];
+
+/// Refuse to stage a committed helper older than any source it is built from.
+/// Returns the helper mtime, or null when the committed helper is absent (a
+/// compatibility-only tree: the payload gates still refuse a missing helper,
+/// and the freshness question only exists once the exe does). Inputs that do
+/// not exist are skipped for the same reason: a missing input cannot be newer
+/// than the helper, and the compiler is the authority on its own inputs.
+export function assertHelperFresh(projectRootOverride) {
+  const root = projectRootOverride ? path.resolve(projectRootOverride) : projectRoot;
+  const helper = path.join(root, 'src/main/sharpening-runtime/ArcPower.ScreenSharpen.exe');
+  if (!existsSync(helper)) return null;
+  const helperMtime = statSync(helper).mtimeMs;
+  const stale = [];
+  for (const [relative, label] of HELPER_FRESHNESS_INPUTS) {
+    const file = path.join(root, relative);
+    if (!existsSync(file)) continue;
+    const mtimeMs = statSync(file).mtimeMs;
+    if (mtimeMs > helperMtime) stale.push({ relative, label, mtimeMs });
+  }
+  if (stale.length === 0) return helperMtime;
+  stale.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const [newest, ...others] = stale;
+  throw new Error([
+    `The committed screen sharpening helper predates its native sources: ${helper}`,
+    `  helper mtime: ${new Date(helperMtime).toISOString()}`,
+    `  newest input: ${newest.relative} (${newest.label}) is newer: ${new Date(newest.mtimeMs).toISOString()}`,
+    ...others.slice(0, 4).map(({ relative, label, mtimeMs }) =>
+      `  also newer: ${relative} (${label}) at ${new Date(mtimeMs).toISOString()}`),
+    'Updating the pins to the old bytes cannot fix this: the bytes themselves predate the fix.',
+    'Rebuild the helper from this tree, then repin every site: powershell -NoProfile -ExecutionPolicy Bypass -File src/main/sharpening-runtime/build-screen-sharpen.ps1 (writes ArcPower.ScreenSharpen.exe).',
+  ].join('\n'));
+}
+
+/// The packaging CLI is the path that produced the shipped 1.4.0 binary, so it
+/// runs every pre-build gate itself. The capability guard comes first: it is
+/// the only check that knows what the packaged window set actually needs, and a
+/// capability-only edit must fail here instead of shipping an inert window.
+export function runNativeDistributionCli(argv, { root = projectRoot, build = buildNativePortable } = {}) {
+  assertCapabilityCoverage({ root });
+  assertFrontendFresh(root);
+  const options = parseNativeDistributionArgs(argv);
+  build(options);
+  return options;
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  assertFrontendFresh();
-  const options = parseNativeDistributionArgs(process.argv.slice(2));
-  buildNativePortable(options);
+  const options = runNativeDistributionCli(process.argv.slice(2));
   if (options.withInstaller) {
     console.log(`Created installer (standard per-machine NSIS setup): ${path.resolve(options.outputDirectory, 'Arc-Power_Installer.exe')}`);
   }

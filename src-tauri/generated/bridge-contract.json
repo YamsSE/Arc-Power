@@ -155,6 +155,7 @@
     "telemetry-latest",
     "telemetry-start",
     "telemetry-stop",
+    "tray-menu-command",
     "tray-rebuild",
     "update:check",
     "update:download",
@@ -189,6 +190,7 @@
     "splash:update-status",
     "stability:status",
     "telemetry:sample",
+    "tray-menu:open",
     "update:download-progress",
     "window:maximized-changed"
   ],
@@ -349,6 +351,7 @@
       "telemetry-latest",
       "telemetry-start",
       "telemetry-stop",
+      "tray-menu-command",
       "tray-rebuild",
       "update:check",
       "update:download",
@@ -412,6 +415,9 @@
     ],
     "recording-toast": [],
     "recording-status-pill": [],
+    "tray-menu": [
+      "tray-menu-command"
+    ],
     "splash": [
       "splash:update-now",
       "splash:update-choice"
@@ -439,6 +445,7 @@
       "render-process-restarted",
       "stability:status",
       "telemetry:sample",
+      "tray-menu:open",
       "update:download-progress",
       "window:maximized-changed"
     ],
@@ -463,6 +470,9 @@
     ],
     "recording-status-pill": [
       "recording:state"
+    ],
+    "tray-menu": [
+      "tray-menu:open"
     ],
     "splash": [
       "splash:update-status"

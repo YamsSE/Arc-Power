@@ -6,13 +6,13 @@ use serde_json::Value;
 use std::{fs::{self, OpenOptions}, io::Write, path::{Component, PathBuf}, sync::Mutex};
 
 #[derive(Clone, Copy)]
-pub enum Sidecar { Games, Recording, OverlayLayouts, Stability, FanResume, WindowState, ArcSyncRanges, GameSessions, AutoOc }
+pub enum Sidecar { Games, Recording, OverlayLayouts, Stability, FanResume, WindowState, ArcSyncRanges, GameSessions, AutoOc, SessionOpen, TuningLkg }
 impl Sidecar {
-    fn filename(self) -> &'static str { match self {
+    pub(crate) fn filename(self) -> &'static str { match self {
         Self::Games=>"game-profiles.json", Self::Recording=>"recording.json",
         Self::OverlayLayouts=>"overlay-layouts.json", Self::Stability=>"stability.json", Self::FanResume=>"FanResume.json",
         Self::WindowState=>"window-state.json", Self::ArcSyncRanges=>"arc-sync-ranges.json", Self::GameSessions=>"game-sessions.json",
-        Self::AutoOc=>"auto-oc-journal.json",
+        Self::AutoOc=>"auto-oc-journal.json", Self::SessionOpen=>"session-open.json", Self::TuningLkg=>"tuning-lkg.json",
     } }
 }
 
@@ -26,6 +26,8 @@ impl SidecarFile {
         if root.exists() && !root.is_dir() { return Err("Sidecar root must be a directory".into()); }
         Ok(Self { root, file, lock:Mutex::new(()) })
     }
+    /// The fixed file this sidecar owns. Read-only: callers never choose a name.
+    pub(crate) fn path(&self) -> PathBuf { self.root.join(self.file.filename()) }
     fn read_unlocked(&self) -> Result<Option<Value>,String> {
         let path = self.root.join(self.file.filename());
         reject_reparse_components(&path)?;
@@ -65,6 +67,13 @@ impl SidecarFile {
             super::session_inputs::global().invalidate();
         }
         result
+    }
+    /// Atomically replace the sidecar WITHOUT reading or validating the
+    /// previous document. Used only by a marker that must be writable even
+    /// when its predecessor is corrupt (the unclean-shutdown fence).
+    pub fn replace(&self, value: &Value) -> Result<(),String> {
+        let _lock = self.lock.lock().map_err(|_|"Sidecar lock was poisoned")?;
+        self.write_unlocked(value)
     }
     /// Remove the sidecar (a completed Auto-OC journal). Missing is success.
     pub fn remove(&self) -> Result<(),String> {

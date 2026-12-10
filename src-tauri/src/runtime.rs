@@ -7,8 +7,9 @@ use std::{
 };
 
 // The native runtime installer was removed with the NSIS setup cutover. This
-// module remains only as the generated uninstall keep-list authority and its
-// policy tests; no runtime code calls it.
+// module now holds the generated uninstall keep-list authority, the pure policy
+// and the headless cleanup query the setup's uninstaller calls; it no longer
+// installs anything.
 #[allow(dead_code)]
 #[path = "native_installer.rs"]
 pub(crate) mod native_installer;

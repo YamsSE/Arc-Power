@@ -1,0 +1,512 @@
+{
+  "description": "Golden cases for the boot-aware Windows TDR policy assessment. Consumed by src-tauri/src/backend/tdr_policy.rs today; the TypeScript side will read the same file when the run gate lands.",
+  "thresholds": {
+    "maxSafeDelaySec": 5,
+    "defaultTdrLevel": 3,
+    "defaultTdrDelaySec": 2,
+    "defaultTdrDdiDelaySec": 5,
+    "bootEpochToleranceMs": 120000
+  },
+  "notes": [
+    "`state` always describes the EFFECTIVE (boot-time) policy; `observed` describes the live registry. A same-boot difference is reported through `rebootPending`, and only an unsafe effective policy changes `state` to unsafe.",
+    "`mode` is `verdict` for a per-run assessment (missing/corrupt record => unknown) and `launch` for the host launch snapshot (the launch records this boot's policy).",
+    "`now.wallMs - now.uptimeMs` is the derived boot epoch; the cases below pin every same-boot case to 1765000000000.",
+    "State file writes are counted: a same-boot assessment must never rewrite the record."
+  ],
+  "cases": [
+    {
+      "id": "all-absent-safe",
+      "description": "every value absent, which is the Windows default",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": null, "delaySec": null, "ddiDelaySec": null },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000000000, "level": null, "delaySec": null, "ddiDelaySec": null, "observedAtMs": 1765000000500 }
+      },
+      "expect": {
+        "state": "safe",
+        "code": null,
+        "rebootPending": false,
+        "effective": { "level": null, "delaySec": null, "ddiDelaySec": null },
+        "writes": 0,
+        "reasons": [],
+        "detailIncludes": ["TdrDelay=default (2s)"]
+      }
+    },
+    {
+      "id": "delay-5-safe",
+      "description": "5 s is the highest safe device timeout",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": 5, "ddiDelaySec": 5 },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000000000, "level": 3, "delaySec": 5, "ddiDelaySec": 5, "observedAtMs": 1765000000500 }
+      },
+      "expect": {
+        "state": "safe",
+        "code": null,
+        "rebootPending": false,
+        "effective": { "level": 3, "delaySec": 5, "ddiDelaySec": 5 },
+        "writes": 0,
+        "reasons": [],
+        "detailIncludes": ["TdrDelay=5s"]
+      }
+    },
+    {
+      "id": "delay-6-unsafe",
+      "description": "one second above the envelope",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": 6, "ddiDelaySec": 5 },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000000000, "level": 3, "delaySec": 6, "ddiDelaySec": 5, "observedAtMs": 1765000000500 }
+      },
+      "expect": {
+        "state": "unsafe",
+        "code": "tdr-policy-unsafe",
+        "rebootPending": false,
+        "effective": { "level": 3, "delaySec": 6, "ddiDelaySec": 5 },
+        "writes": 0,
+        "reasons": ["TdrDelay=6s (> 5s)"],
+        "detailIncludes": ["TdrDelay=6s (> 5s)"]
+      }
+    },
+    {
+      "id": "delay-60-unsafe",
+      "description": "the long-computation tweak, already in force",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": 60, "ddiDelaySec": 60 },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000000000, "level": 3, "delaySec": 60, "ddiDelaySec": 60, "observedAtMs": 1765000000500 }
+      },
+      "expect": {
+        "state": "unsafe",
+        "code": "tdr-policy-unsafe",
+        "rebootPending": false,
+        "effective": { "level": 3, "delaySec": 60, "ddiDelaySec": 60 },
+        "writes": 0,
+        "reasons": ["TdrDelay=60s (> 5s)", "TdrDdiDelay=60s (> 5s)"],
+        "detailIncludes": ["TdrDdiDelay=60s (> 5s)"]
+      }
+    },
+    {
+      "id": "level-0-unsafe",
+      "description": "TdrLevel 0 disables timeout detection",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 0, "delaySec": 2, "ddiDelaySec": 5 },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000000000, "level": 0, "delaySec": 2, "ddiDelaySec": 5, "observedAtMs": 1765000000500 }
+      },
+      "expect": {
+        "state": "unsafe",
+        "code": "tdr-policy-unsafe",
+        "rebootPending": false,
+        "effective": { "level": 0, "delaySec": 2, "ddiDelaySec": 5 },
+        "writes": 0,
+        "reasons": ["TdrLevel=0 (expected 3)"],
+        "detailIncludes": ["TdrLevel=0 (expected 3)"]
+      }
+    },
+    {
+      "id": "level-3-safe",
+      "description": "TdrLevel 3 is the documented disabled-flag-free value",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": 2, "ddiDelaySec": 5 },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000000000, "level": 3, "delaySec": 2, "ddiDelaySec": 5, "observedAtMs": 1765000000500 }
+      },
+      "expect": {
+        "state": "safe",
+        "code": null,
+        "rebootPending": false,
+        "effective": { "level": 3, "delaySec": 2, "ddiDelaySec": 5 },
+        "writes": 0,
+        "reasons": []
+      }
+    },
+    {
+      "id": "ddi-60-unsafe",
+      "description": "a long DDI timeout alone is unsafe",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": 2, "ddiDelaySec": 60 },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000000000, "level": 3, "delaySec": 2, "ddiDelaySec": 60, "observedAtMs": 1765000000500 }
+      },
+      "expect": {
+        "state": "unsafe",
+        "code": "tdr-policy-unsafe",
+        "rebootPending": false,
+        "effective": { "level": 3, "delaySec": 2, "ddiDelaySec": 60 },
+        "writes": 0,
+        "reasons": ["TdrDdiDelay=60s (> 5s)"],
+        "detailIncludes": ["TdrDdiDelay=60s (> 5s)"]
+      }
+    },
+    {
+      "id": "level-0xffffffff-unsafe",
+      "description": "0xFFFFFFFF is not level 3",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 4294967295, "delaySec": null, "ddiDelaySec": null },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000000000, "level": 4294967295, "delaySec": null, "ddiDelaySec": null, "observedAtMs": 1765000000500 }
+      },
+      "expect": {
+        "state": "unsafe",
+        "code": "tdr-policy-unsafe",
+        "rebootPending": false,
+        "effective": { "level": 4294967295, "delaySec": null, "ddiDelaySec": null },
+        "writes": 0,
+        "reasons": ["TdrLevel=4294967295 (expected 3)"]
+      }
+    },
+    {
+      "id": "delay-0-safe",
+      "description": "0 counts as at most 5 s",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": 0, "ddiDelaySec": 0 },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000000000, "level": 3, "delaySec": 0, "ddiDelaySec": 0, "observedAtMs": 1765000000500 }
+      },
+      "expect": {
+        "state": "safe",
+        "code": null,
+        "rebootPending": false,
+        "effective": { "level": 3, "delaySec": 0, "ddiDelaySec": 0 },
+        "writes": 0,
+        "reasons": []
+      }
+    },
+    {
+      "id": "corrupt-state-file-unknown",
+      "description": "a corrupt record fails closed",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": null, "delaySec": null, "ddiDelaySec": null },
+      "state": { "kind": "corrupt" },
+      "expect": {
+        "state": "unknown",
+        "code": "tdr-policy-unknown",
+        "rebootPending": false,
+        "effective": null,
+        "writes": 0,
+        "detailIncludes": ["corrupt"]
+      }
+    },
+    {
+      "id": "missing-state-file-unknown",
+      "description": "no record means no assessment, never safe",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": null, "delaySec": null, "ddiDelaySec": null },
+      "state": { "kind": "missing" },
+      "expect": {
+        "state": "unknown",
+        "code": "tdr-policy-unknown",
+        "rebootPending": false,
+        "effective": null,
+        "writes": 0,
+        "detailIncludes": ["missing"]
+      }
+    },
+    {
+      "id": "unreadable-state-file-unknown",
+      "description": "an unreadable record fails closed",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": 2, "ddiDelaySec": 5 },
+      "state": { "kind": "unreadable" },
+      "expect": {
+        "state": "unknown",
+        "code": "tdr-policy-unknown",
+        "rebootPending": false,
+        "effective": null,
+        "writes": 0,
+        "detailIncludes": ["could not be read"]
+      }
+    },
+    {
+      "id": "record-missing-policy-fields-unknown",
+      "description": "a record with only its identity fields is incomplete, never all-absent",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": 60, "ddiDelaySec": 60 },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000000000, "observedAtMs": 1765000000500 }
+      },
+      "expect": {
+        "state": "unknown",
+        "code": "tdr-policy-unknown",
+        "rebootPending": false,
+        "effective": null,
+        "writes": 0,
+        "detailIncludes": ["corrupt"]
+      }
+    },
+    {
+      "id": "record-missing-single-field-unknown",
+      "description": "dropping one policy field is enough to fail closed",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": 2, "ddiDelaySec": 5 },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000000000, "level": 3, "ddiDelaySec": 5, "observedAtMs": 1765000000500 }
+      },
+      "expect": {
+        "state": "unknown",
+        "code": "tdr-policy-unknown",
+        "rebootPending": false,
+        "effective": null,
+        "writes": 0,
+        "detailIncludes": ["delaySec"]
+      }
+    },
+    {
+      "id": "registry-error-unknown",
+      "description": "a failed live read cannot be assessed",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observedError": "Access is denied",
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000000000, "level": 3, "delaySec": 2, "ddiDelaySec": 5, "observedAtMs": 1765000000500 }
+      },
+      "expect": {
+        "state": "unknown",
+        "code": "tdr-policy-unknown",
+        "rebootPending": false,
+        "effective": null,
+        "observed": null,
+        "writes": 0,
+        "detailIncludes": ["Access is denied"]
+      }
+    },
+    {
+      "id": "safe-effective-unsafe-live-same-boot",
+      "description": "the tweak was written after this boot loaded: safe now, reboot pending",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": 60, "ddiDelaySec": 60 },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000000000, "level": 3, "delaySec": 2, "ddiDelaySec": 5, "observedAtMs": 1765000000500 }
+      },
+      "expect": {
+        "state": "safe",
+        "code": "tdr-reboot-pending",
+        "rebootPending": true,
+        "effective": { "level": 3, "delaySec": 2, "ddiDelaySec": 5 },
+        "observed": { "level": 3, "delaySec": 60, "ddiDelaySec": 60 },
+        "writes": 0,
+        "reasons": [],
+        "detailIncludes": ["after a reboot"]
+      }
+    },
+    {
+      "id": "unsafe-effective-safe-live-same-boot",
+      "description": "the tweak was reverted after this boot loaded: unsafe until the reboot",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": 2, "ddiDelaySec": 5 },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000000000, "level": 0, "delaySec": 60, "ddiDelaySec": 60, "observedAtMs": 1765000000500 }
+      },
+      "expect": {
+        "state": "unsafe",
+        "code": "tdr-policy-unsafe",
+        "rebootPending": true,
+        "effective": { "level": 0, "delaySec": 60, "ddiDelaySec": 60 },
+        "observed": { "level": 3, "delaySec": 2, "ddiDelaySec": 5 },
+        "writes": 0,
+        "reasons": ["TdrLevel=0 (expected 3)", "TdrDelay=60s (> 5s)", "TdrDdiDelay=60s (> 5s)"]
+      }
+    },
+    {
+      "id": "new-boot-rollover-recomputes",
+      "description": "the record belongs to a previous boot, so the live values become effective",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": 2, "ddiDelaySec": 5 },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1764996400000, "level": 3, "delaySec": 60, "ddiDelaySec": 60, "observedAtMs": 1764992800000 }
+      },
+      "expect": {
+        "state": "safe",
+        "code": null,
+        "rebootPending": false,
+        "effective": { "level": 3, "delaySec": 2, "ddiDelaySec": 5 },
+        "observed": { "level": 3, "delaySec": 2, "ddiDelaySec": 5 },
+        "writes": 1,
+        "reasons": [],
+        "fileAfter": { "bootTimeMs": 1765000000000, "level": 3, "delaySec": 2, "ddiDelaySec": 5, "observedAtMs": 1765000600000 }
+      }
+    },
+    {
+      "id": "boot-record-within-tolerance-same-boot",
+      "description": "a 119 s epoch difference is wall-clock drift, not a reboot",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": 60, "ddiDelaySec": 5 },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000119000, "level": 3, "delaySec": 2, "ddiDelaySec": 5, "observedAtMs": 1765000119500 }
+      },
+      "expect": {
+        "state": "safe",
+        "code": "tdr-reboot-pending",
+        "rebootPending": true,
+        "effective": { "level": 3, "delaySec": 2, "ddiDelaySec": 5 },
+        "writes": 0,
+        "reasons": []
+      }
+    },
+    {
+      "id": "boot-record-beyond-tolerance-new-boot",
+      "description": "a 121 s epoch difference is another boot",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": 2, "ddiDelaySec": 5 },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1764999879000, "level": 3, "delaySec": 60, "ddiDelaySec": 60, "observedAtMs": 1764999879500 }
+      },
+      "expect": {
+        "state": "safe",
+        "code": null,
+        "rebootPending": false,
+        "effective": { "level": 3, "delaySec": 2, "ddiDelaySec": 5 },
+        "writes": 1,
+        "reasons": [],
+        "fileAfter": { "bootTimeMs": 1765000000000, "level": 3, "delaySec": 2, "ddiDelaySec": 5, "observedAtMs": 1765000600000 }
+      }
+    },
+    {
+      "id": "launch-records-missing-state-file",
+      "description": "the launch snapshot creates this boot's record from the live policy",
+      "mode": "launch",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": 60, "ddiDelaySec": 60 },
+      "state": { "kind": "missing" },
+      "expect": {
+        "state": "unsafe",
+        "code": "tdr-policy-unsafe",
+        "rebootPending": false,
+        "effective": { "level": 3, "delaySec": 60, "ddiDelaySec": 60 },
+        "writes": 1,
+        "reasons": ["TdrDelay=60s (> 5s)", "TdrDdiDelay=60s (> 5s)"],
+        "fileAfter": { "bootTimeMs": 1765000000000, "level": 3, "delaySec": 60, "ddiDelaySec": 60, "observedAtMs": 1765000600000 }
+      }
+    },
+    {
+      "id": "launch-preserves-same-boot-effective",
+      "description": "restarting the app within one boot must not overwrite the boot record",
+      "mode": "launch",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": 60, "ddiDelaySec": 60 },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000000000, "level": 3, "delaySec": 2, "ddiDelaySec": 5, "observedAtMs": 1765000000500 }
+      },
+      "expect": {
+        "state": "safe",
+        "code": "tdr-reboot-pending",
+        "rebootPending": true,
+        "effective": { "level": 3, "delaySec": 2, "ddiDelaySec": 5 },
+        "writes": 0,
+        "reasons": [],
+        "detailIncludes": ["after a reboot"]
+      }
+    },
+    {
+      "id": "launch-replaces-corrupt-state-file",
+      "description": "the launch snapshot repairs an unusable derived record",
+      "mode": "launch",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": null, "ddiDelaySec": null },
+      "state": { "kind": "corrupt" },
+      "expect": {
+        "state": "safe",
+        "code": null,
+        "rebootPending": false,
+        "effective": { "level": 3, "delaySec": null, "ddiDelaySec": null },
+        "writes": 1,
+        "reasons": [],
+        "fileAfter": { "bootTimeMs": 1765000000000, "level": 3, "delaySec": null, "ddiDelaySec": null, "observedAtMs": 1765000600000 }
+      }
+    },
+    {
+      "id": "launch-repairs-record-missing-fields",
+      "description": "the launch snapshot replaces an incomplete derived record",
+      "mode": "launch",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": 60, "ddiDelaySec": 60 },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000000000, "observedAtMs": 1765000000500 }
+      },
+      "expect": {
+        "state": "unsafe",
+        "code": "tdr-policy-unsafe",
+        "rebootPending": false,
+        "effective": { "level": 3, "delaySec": 60, "ddiDelaySec": 60 },
+        "writes": 1,
+        "reasons": ["TdrDelay=60s (> 5s)", "TdrDdiDelay=60s (> 5s)"],
+        "fileAfter": { "bootTimeMs": 1765000000000, "level": 3, "delaySec": 60, "ddiDelaySec": 60, "observedAtMs": 1765000600000 }
+      }
+    },
+    {
+      "id": "absent-record-matches-explicit-default-live",
+      "description": "an absent value and its documented default are the same policy; the live read spelling alone is not a pending change",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": 2, "ddiDelaySec": 5 },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000000000, "level": null, "delaySec": null, "ddiDelaySec": null, "observedAtMs": 1765000000500 }
+      },
+      "expect": {
+        "state": "safe",
+        "code": null,
+        "rebootPending": false,
+        "effective": { "level": null, "delaySec": null, "ddiDelaySec": null },
+        "writes": 0,
+        "reasons": [],
+        "detailIncludes": ["TdrDelay=default (2s)"]
+      }
+    },
+    {
+      "id": "explicit-default-record-matches-absent-live",
+      "description": "the same policy written out at boot and trimmed back to absent live is not a pending change",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": null, "delaySec": null, "ddiDelaySec": null },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000000000, "level": 3, "delaySec": 2, "ddiDelaySec": 5, "observedAtMs": 1765000000500 }
+      },
+      "expect": {
+        "state": "safe",
+        "code": null,
+        "rebootPending": false,
+        "effective": { "level": 3, "delaySec": 2, "ddiDelaySec": 5 },
+        "writes": 0,
+        "reasons": []
+      }
+    },
+    {
+      "id": "explicit-default-record-still-sees-a-real-change",
+      "description": "normalising defaults must not hide a genuine pending edit",
+      "now": { "wallMs": 1765000600000, "uptimeMs": 600000 },
+      "observed": { "level": 3, "delaySec": 6, "ddiDelaySec": 5 },
+      "state": {
+        "kind": "present",
+        "file": { "bootTimeMs": 1765000000000, "level": null, "delaySec": null, "ddiDelaySec": null, "observedAtMs": 1765000000500 }
+      },
+      "expect": {
+        "state": "safe",
+        "code": "tdr-reboot-pending",
+        "rebootPending": true,
+        "effective": { "level": null, "delaySec": null, "ddiDelaySec": null },
+        "writes": 0,
+        "reasons": [],
+        "detailIncludes": ["after a reboot"]
+      }
+    }
+  ]
+}

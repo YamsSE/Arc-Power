@@ -1,0 +1,550 @@
+# Tuning safety model (Stability Lab revert-on-abort)
+
+Status: **B1 implemented** (host revert-on-abort), with the single recovery
+owner (B1-REARCH P5): boot, shutdown, WebView-fault, interactive reset and the
+run finalizer all take ONE admission. Task A (the TDR validation gate at run
+start) is done. B2 (host side) is delivered: the durable manual-apply lease,
+the validation-pass clear and the unclean-shutdown marker. **B3 is delivered**:
+a passing validation run records the session's last-known-good (LKG) tuple and
+`restore-lkg` restores THAT tuple instead of falling back to stock. B4 (the
+renderer request path and the UI surfacing) still owes its slice.
+
+## Why this exists
+
+A Stability Lab run is often launched by Auto Tuning after the host has already
+written a tuning tuple (core offset, VF curve, VRAM clock, power/voltage
+controls). If that run is not a clean validation pass, leaving the tuned tuple
+on the card is the worst outcome: the evidence says the card failed, but the
+card keeps running the failed settings. The host therefore needs a revert that
+is journaled before the write, bounded, performed off the run thread, and
+reported honestly - including when it fails.
+
+## Request contract (additive)
+
+`stability-run-start` accepts these additive fields:
+
+| Field | Values | Default |
+| --- | --- | --- |
+| `onAbort` | `"none"`, `"restore-lkg"`, `"reset-default"` | `"none"` |
+| `validation` | boolean | `false` |
+| `loadProfile` | `"soak"`, `"curve-sweep"` | `"soak"` |
+
+`normalize_stability_request` echoes `onAbort` and `validation` on every normalized request.
+Only an **omitted** `onAbort` defaults to `"none"`; an explicit null or any
+unknown value is refused with `"stability abort target is invalid"`. It is
+never silently downgraded to `"none"`, because that would leave a tuned card
+behind a failed validation. A non-boolean `validation` is `false`. The start
+reply (status or the immediate-unavailable report) echoes both normalized
+values, so a renderer never has to remember or re-derive them.
+
+When `validation` is true the run start assesses the TDR policy
+(`invalidate()` then `cached()`) **before** the active slot is taken. A policy
+that is unsafe, reboot-pending, unknown, or whose source is absent refuses the
+start with `stability-run-start refused: <code>`. No run is created, no GPU
+write happens, no report is appended and the active slot is not consumed. A
+non-validation start keeps the Task A behaviour (it runs and records the
+verdict).
+
+## Load profile and coverage gate
+
+The default `soak` retains the unchanged fixed `TickWork` plan at 100 %
+duty for VRAM/thermal evidence. Undervolt opts into `curve-sweep`: its
+submission-counted schedule starts at H (3 s for windows under 40 s, 20 s
+otherwise), then repeats H → M → L → M. The respective planned submission
+periods are 1000/500/225/500 ms (about 2.1 s per cycle); H is the soak plan,
+M is 50 % and L is 12.5 %, never zero, retaining at least two frames in flight.
+The light phase is intended to move DVFS through the mid-curve; actual response
+still needs the live stock validation noted in the migration ledger.
+
+The host publishes `curveCoverage: {profile, applicable, covered, reason,
+clockLevels, clockSpreadMhz, samples:{h,m,l}, cycleMs, intensity}`.
+Coverage requires `applicable && clockLevels >= 3 && clockSpreadMhz >= 500`.
+A `validation:true` curve-sweep with `not-swept`, `no-samples`,
+`levels-too-few` or `spread-too-small` becomes `outcome:"aborted"`,
+`abortReason:"curve-coverage-unverified"`: an evidence gap, not a hardware
+failure. It does not restore stock or abort the tuning session, record an LKG
+tuple, or clear the manual lease. Non-validation windows are not aborted by
+this gate; the renderer marks them unverified.
+
+`workloadPlanUniqueBytesPerSec` is schedule-weighted
+(`workloadPlanIntensity` is about 0.72 for 24 s and 0.79 for 60 s),
+keeping the relative unique-byte gate meaningful. The validation power floor
+uses the same intensity, clamped to [0.25, 1.0]; absent or NaN defaults to
+1.0 so an unweighted host retains the strict floor. Clock-hold noise uses
+window means only (`meanNoiseMhz = max(50, |b0-b1|)`), while within-window
+`clockRangeMhz` is evidence only: otherwise the sweep's own spread would
+mask a lost clock. Baseline, candidate, VRAM, retest and validation windows
+all use the same profile, so holds compares like means. Native stability
+metrics also publish `gpuVoltageV` and `throttle`; the UI voltage delta uses
+measured voltage rather than a stock-table derivation.
+
+## Revert decision
+
+At finish, once, from the final classifier verdict:
+
+- `validation_pass = classified outcome == "passed"`.
+- A revert is required when `onAbort != "none"`, the run is not a validation
+  pass, and the run wrote or sampled anything: `sampleCount > 0`,
+  `tdrCount > 0`, device-lost growth during the run, or a reason in
+  `{tdr, whea, gpu-temperature, sysman-reset-required,
+  sysman-memory-degraded, driver-fault}`.
+- A `curve-coverage-unverified` finish is an evidence gap and does not revert.
+- An immediate-unavailable or device-changed finish never reverts: no write was
+  performed in that window.
+- Target: `reset-default` -> stock; `restore-lkg` -> the session's LKG tuple
+  when one exists, otherwise stock (with the owner's explanation carried into
+  `revertError` as a decision note). A TDR, device-lost growth, a Sysman reset
+  requirement or degraded memory **always** targets stock, because the LKG may
+  be the tuple that just failed.
+
+With no tuning-safety owner wired, an opted-in failing run reports
+`revertState: "unavailable"` with
+`revertError: "no tuning-safety owner in this host"`. It never claims success.
+
+Only the current run's workload is evidence. A run that never started a
+workload (an immediate-unavailable/device-changed window) ignores any status
+retained by the controller. The no-revert disposition is carried separately
+from the reported reason through the tick -> finish handoff, so a device-changed
+window that late evidence rewrites to `tdr` still schedules no revert. Sysman
+`requiresReset`/`memoryDegraded` flags force stock directly, independently of
+the displayed reason.
+
+## Status and report shape (additive, identical on both surfaces)
+
+```
+revertState:  "none" | "pending" | "reverted" | "failed" | "unavailable"
+reverted:     boolean | null
+revertTarget: "stock" | "lkg" | null
+revertError:  string | null        // bounded to 240 UTF-16 units
+```
+
+A validation pass additionally carries `lkgError: string` (bounded) when the
+session LKG could not be recorded; it never changes the verdict or the revert
+block.
+
+`status_of` appends the block after `tdrPolicy*`; the saved report carries the
+same block. `normalize_stability_report` whitelists the four fields when
+`revertState` is present, clamps the enums, accepts only a real boolean for
+`reverted`, and bounds the error. A report written before the field set existed
+keeps its exact old shape. The stability store round-trips the block, and a
+duplicate append for the same `runId` replaces the pending record with the
+final one.
+
+## Seam
+
+The runtime owns the decision; the binary crate owns the GPU write. The backend
+crate defines:
+
+```rust
+pub enum RevertTarget { Stock, Lkg }
+pub struct RevertPlan { run_id, device_key, target, reason }
+pub trait TuningSafetyIo: Send + Sync {
+    fn write_lease(&self, plan: &RevertPlan) -> Result<(), String>;
+    fn apply_revert(&self, plan: &RevertPlan) -> Result<(), String>;
+    fn verify_revert(&self, plan: &RevertPlan) -> Result<bool, String>;
+    fn clear_lease(&self) -> Result<(), String>;
+    fn clear_lease_on_validation_pass(&self, device_key: &str); // default no-op
+    fn session_lkg(&self, device_key: &str) -> Option<serde_json::Value>;
+    fn lkg_unavailable_note(&self, device_key: &str) -> Option<String>; // default None
+    fn record_lkg(&self, device_key: &str, run_id: &str) -> Result<Option<serde_json::Value>, String>;
+}
+```
+
+`StabilityRuntimeDeps.tuning` is `Option<Box<dyn TuningSafetyIo>>`. The native
+owner is `NativeRecovery` in the binary crate
+(`src-tauri/src/native_tuning_safety.rs`); see "Recovery owner" below.
+
+## Finalize task (off the run thread)
+
+`finish()` never waits on the write. It sets the pending block, persists the
+report, publishes the terminal status, starts the finalize task and clears the
+active slot. The task runs the journal-first sequence:
+
+`write_lease -> apply_revert -> verify_revert -> clear_lease`
+
+and updates the run's status, re-publishes the terminal status and re-appends
+the SAME run id with the final block. A failure at any step (including an
+unverified read-back) sets `revertState: "failed"`, `reverted: false` and the
+seam error, and **keeps the lease** - clearing an unverified revert would hide
+the evidence the next boot needs. There is no in-process retry. If the final
+report append fails after the GPU revert succeeded, the live status keeps
+`reverted: true` and carries the persistence failure FIRST in `revertError`
+so a long earlier revert diagnostic cannot truncate it away; the message is
+truncated at a safe UTF-16 boundary. It never claims the GPU failed.
+
+`RuntimeInner.revert_in_flight` holds the run id while the task is live; the
+gate is set before the active slot is cleared and is released by a guard's
+`Drop`, so a panic still frees it. A `stability-run-start` while it is set is
+refused with `"a tuning revert is still completing"`. A
+`stability-run-cancel` that arrives while the report is pending (the run has
+already left the active slot) returns the stored report and never starts a
+second revert.
+
+`shutdown()` does not wait for a revert. A lease that is still `applying` is
+left for the next boot's journal recovery.
+
+## Recovery owner
+
+`NativeRecovery` (binary crate, `src-tauri/src/native_tuning_safety.rs`) is the
+one owner of every privileged tuning recovery: boot, shutdown, a WebView fault,
+an interactive `reset-to-defaults`, and a finished run's revert. It is the same
+handle the runtime holds as its `TuningSafetyIo`, so the runtime's seam and the
+host's call sites cannot disagree about who owns the GPU.
+
+### One admission
+
+`NativeRecovery::admit(owner)` takes the runtime's single `RecoveryFlight` gate
+(`StabilityRuntime::begin_external_recovery`) and returns a `RecoverySession`
+that owns the gate, the `RecoveryOwner` that took it and an admission sequence
+number (recorded in `auto-oc.log` with every admit/release/refusal). That gate
+is the SAME one `stability-run-start` takes:
+
+- a Stability run can never start inside a recovery, and a recovery can never
+  start inside a run;
+- two recoveries can never overlap: the second `admit` is refused and names
+  the owner that still holds the gate;
+- a refused admit is logged and the action is skipped. Shutdown, close-failure
+  and the WebView restore still finish (the journal is kept for the next boot);
+  `reset-to-defaults` returns the refusal, so the button reads as busy.
+  Nothing reads or writes the journal or the GPU under another owner's gate.
+
+Boot recovery is admitted **before** `app.manage`, i.e. before IPC can reach
+the tuning channels, and the session is moved into the boot worker. The
+journal-recovery worker owns the session (and therefore the gate) for the whole
+action, so a timed-out bounded caller no longer releases the gate while the
+card may still be written. The session is released only once the decision is
+durable: the journal was cleared, or it was kept and its outcome logged.
+
+A run revert is not re-admitted. The runtime takes the flight before it spawns
+the finalize task, and `admit(RunRevert)` records that owner and sequence
+instead, so `apply_revert` cannot deadlock against its own run's gate.
+
+### Identity
+
+`tuning_recovery::RecoveryTarget` resolves the durable alias (or the ordinal
+the interactive button sends) ONCE and carries the canonical physical identity:
+`deviceKey`, PCI vendor/device, BDF and LUID. Every hardware step takes that
+target; `driver_reset` revalidates it **under** the write gates immediately
+before the reset, and every read is bound to
+`expected_target()["physicalTarget"]`. The ordinal is a write hint only: a moved
+ordinal, an ambiguous alias, or a row whose key no longer matches its PCI fields
+fails closed instead of resetting whichever adapter now owns the ordinal.
+
+### Witness
+
+`RecoveryWitness` (crate-private `from_snapshot`) judges the driver's own
+`bSupported` properties and RAW `Default` values, never the renderer's
+policy-clamped ranges and never "the getter worked". `StockVerdict` is
+three-valued: `Stock` only when every exposed control matches, `NotStock` with
+the first mismatch, `Unprovable` when a default cannot be read, when no control
+could be judged on a device that claims OC support, or when the witness belongs
+to another adapter. Restore always ends on a read-back verdict - a successful
+write never decides anything - and `Unprovable` is always an error.
+
+### Journal authority
+
+Boot recovery (`RecoveryAuthority::Boot`) and a clean shutdown
+(`RecoveryAuthority::Shutdown`) may consume a `stage:"manual"` lease; a run
+revert, a WebView fault and the interactive reset leave it for one of those
+owners, because the finalizer owns it while the process is alive. Recovery
+reconciles only the exact record it inspected: a sweep replaced by a newly
+claimed manual lease between the read and the reconcile is refused, not
+consumed. A failed restore keeps the journal, so the boot gate stays closed.
+
+### Manual Tuning-page apply (durable lease + clear-on-pass)
+
+A manual `apply-settings` from the Tuning page is not driven by a Stability
+run, but a crash inside its setter has the same failure mode as a sweep.
+Before the native setter runs, `bridge_invoke` (role `main`, non-mock, a proven
+non-profile payload) claims the manual lease through `NativeRecovery` **only
+when the renderer opts into the supervised stress test** (`stressTest: true`
+on the apply options). An ordinary apply-only write sends no supervisor, so it
+writes no lease: nothing can block Auto Tuning or trigger an unwanted restore.
+
+- a `stressTest: true` apply reads the current tuple once, identity-bound. An
+  unreadable tuple, a pending sweep/manual record, a profile apply, a mock host
+  or an in-flight revert skip the claim and log why; the setter still runs;
+- the claim writes the schema-2 `stage:"manual"`, `phase:"applying"` record
+  with the zero/None stock tuple through `write_manual_lease`, which is atomic,
+  so a pending sweep or another manual lease is never overwritten;
+- one read and one journal write per supervised apply.
+
+`finish()` clears the lease on a validated pass: when the request asked for
+`validation` and the classified outcome is `passed`, it calls
+`TuningSafetyIo::clear_lease_on_validation_pass(device_key)`. `NativeRecovery`
+completes the lease ONLY when the run's device matches the lease it holds
+(`complete_manual_lease` revalidates run/device/stage), and only once; a pass
+for another device and a failing run are no-ops. This is a journal decision on
+the finish path, never a GPU write.
+
+When a failed supervised run reverts, the finalizer ADOPTS a pending manual
+lease whose CANONICAL device identity matches the plan and whose recorded
+target is the zero/None manual-apply shape; the read and the decision are one
+store transaction, so there is no clear-then-write window without durable
+evidence. Both revert targets adopt: a `stock` revert writes stock, and an
+`restore-lkg` revert writes the session's LKG tuple and then completes the
+adopted record (scalars, then the curve, as B3 already does). The match is
+vendor/device/BDF/LUID identity, not string equality, so a `pnp:`/legacy
+`pci:` spelling of the plan's canonical device is the same adapter. A pending
+lease for a genuinely different device, a tuple-bearing manual lease and a
+sweep record are still refused. Completion still revalidates the adopted
+run/device/stage under the store lock.
+
+**Stale manual lease at sweep start (pl + vf).** Because a manual-apply lease
+blocks every unrelated journal write, a completed but uncleared lease must
+never block Auto Tuning forever. The first sweep record of EITHER sweep kind
+(`stage:"pl"` or `stage:"vf"`) is written through `NativeRecovery`, which
+resolves a pending SAME-DEVICE zero/None manual-apply lease first: one
+recovery admission, the identity-bound `restore_stock` proof, completion of
+the adopted record, then the sweep record. The record's pre-sweep restore
+tuple is REWRITTEN to the stock tuple the restore just proved (scalars and the
+v2 restore curve), so a crash during the sweep restores stock, never the
+unverified manual tuning. A resolve failure keeps the lease and fails the
+write loudly; a different device, a pending sweep or a tuple-bearing manual
+lease is left untouched for the store's existing refusal.
+
+A lease that no validated pass cleared is restored by the next clean shutdown
+(`RecoveryAuthority::Shutdown`) or by boot recovery. An unvalidated manual
+apply is therefore not persisted across a restart: it is restored to stock. A
+crash before either is exactly what the durable record covers.
+
+**A failed revert does not block the next supervised apply.** A revert that was
+never verified keeps its lease for boot recovery, and that pending record used
+to refuse the next supervised (Stress Test) apply forever with "an Auto-OC
+journal is already pending". The Tuning-page claim now SUPERSEDES a pending
+SAME-DEVICE `stage:"manual"` record in one atomic write
+(`AutoOcJournalStore::supersede_manual_lease`): the incoming zero/None stock
+lease replaces it, so the durable evidence never disappears (there is no
+clear-then-write window), and a crash mid-write still restores the safe stock
+end state. The write fence refuses while a revert is still writing, and a
+pending sweep or another adapter is refused outright, so a crash-recovery
+target is never replaced under its owner.
+
+### Session last-known-good (LKG) store (B3)
+
+A supervised apply is only trusted after a validation run classified
+`passed`, so the pass records the tuple that run exercised. The store is a
+fixed sidecar, `%APPDATA%\ArcPower\tuning-lkg.json`, written through
+`SidecarFile::transaction` (atomic temp file + fsync +
+`store_file::atomic_replace`) and read only by the host:
+
+    { "schemaVersion": 1,
+      "devices": { "<canonical deviceKey>": {
+        "runId": "stability-<id>", "sessionId": "<wall-ms>-<pid>",
+        "verifiedAt": "2026-12-08T00:00:00.000Z", "outcome": "passed",
+        "coreOffsetMhz": 150, "powerLimitRaw": 115, "voltOffsetRaw": -0.05,
+        "vramFreqRaw": 0, "fanMode": "auto", "vfCurve": null } } }
+
+- **One entry per adapter.** A record replaces that adapter's entry
+  (`devices[deviceKey]`) and the document is bounded to **8 adapters**,
+  evicting the least recently verified `verifiedAt` first. The entry being
+  written is never the eviction victim. `deny_unknown_fields` and an exact
+  `schemaVersion: 1` check mean a future or hand-edited document is refused.
+- **Session scope.** `sessionId` is
+  `format!("{wall_ms}-{process::id}")` from `SystemTdrClock`, computed once
+  per process. `session_lkg` returns a tuple **only** when the record's
+  `sessionId` is the current session's: a tuple that survived a restart is not
+  evidence that the card is still running it, so it is never offered as a
+  restore target.
+- **Raw units.** Every value is the RAW control reading
+  `services::recovery_state_for_target` returns (`map_state`), which is
+  exactly the shape `apply-settings` consumes - no unit conversion and no
+  second interpretation of the card.
+- **Corrupt is never overwritten.** A document that does not parse, carries
+  another schema version or has an unknown key is reported
+  (`document()`/`record_lkg` return `Err`) and left byte-identical. Reads
+  (`session_lkg`) turn that into "no LKG", so the revert still runs against
+  stock; nothing at boot reads this file.
+
+`record_lkg` runs on the finish path of a `validation && passed` run, BEFORE
+`clear_lease_on_validation_pass`, and only for the run's own device:
+
+1. resolve the run's durable alias to the canonical physical target;
+2. read the live tuple once through the same identity-bound decode recovery
+   uses (`recovery_evidence_for_target`);
+3. a read failure, a mock host or an **all-stock** tuple (the driver's own
+   defaults, proven by `RecoveryWitness`) records **nothing** and returns
+   `Ok(None)`: stock is the same end state, and remembering it would let a
+   failed run "revert" to the tuple that just failed;
+4. otherwise write the entry with the current `sessionId`/`runId`.
+
+A write failure is logged (`event=lkg-record outcome=failed` in
+`auto-oc.log`), surfaced in the report as `lkgError` and **never fails the
+run**: the verdict and the lease clear still happen.
+
+### LKG revert
+
+`restore-lkg` is a plan target of its own (`revertTarget: "lkg"`). The
+runtime selects it only when `session_lkg` returns a tuple for the run's
+device and the failure is not a TDR/device-loss/Sysman fault (those always
+target stock, because the LKG may be the tuple that just failed). With no
+same-session tuple the plan resolves to `Stock` - the pre-B3 behaviour - and
+the owner's explanation is carried as the plan's decision note into
+`revertError` (a previous session's record, an empty store or a corrupt
+document); it is a note, not a failure, so `revertState` still reads
+`reverted`.
+
+The finalize task keeps the same journal-first sequence:
+
+- `write_lease` writes a schema-2 `stage:"manual"` record that carries the
+  LKG tuple itself (`stockFreqOffsetMhz`, `stockPowerLimit`,
+  `stockVoltOffsetRaw`, `stockVramFreqOffset`, `stockVfCurve`), so a crash
+  between the applies leaves boot recovery the same end state. The LKG lease
+  itself is never replaced or adopted (only the Tuning-page zero/None
+  manual-apply lease is adoptable, and this record is written when none is
+  pending), and a tuple that vanished between the runtime's decision and this
+  claim fails loudly instead of writing stock behind an LKG claim.
+- `apply_revert` performs **at most TWO writes** on the shared apply FIFO:
+  every scalar control and the fan mode in one `apply-settings`, then the curve
+  alone. The first failure stops the revert and is reported; the write's own
+  reply is never proof. The thread holds the process write fence and the
+  caller's `REVERT_DEADLINE_MS` bound exactly like the stock reset.
+- The curve write is a **referenced** write, never an absolute one. The
+  recorded points are a tuple the card already ran, and the driver re-solves
+  the simplified table when it is written again, so an origin-bound curve is
+  both the shape the apply path refuses and the shape that made recovery report
+  a restored card as failed. Immediately before the write, one identity-bound
+  read supplies the live tuple and the driver's stock curve, and the write is
+  one of exactly two documented forms:
+  - reset intent, `{vfCurve: <driver stock>, vfCurveResetToDefault: true}`,
+    when the recorded curve is stock-equivalent within the recovery tolerances;
+  - a reference write, `{vfCurve, vfCurveBaseline: <that live read>,
+    vfCurveSearchAdmission: true}` - the shape the working apply path uses, so
+    the driver rebases the recorded curve onto the origin the card has.
+  A live curve that cannot be read, or no longer matches the recorded point
+  count, fails the revert instead of writing an absolute curve.
+- `verify_revert` re-reads the live state (identity-bound) and compares every
+  recorded value: scalars with `auto_oc::stock_matches`, the curve with the
+  documented LKG adoption allowance (`auto_oc::vf_lkg_curve_matches`): equal
+  point count, a valid ordered native curve live, at most
+  `max(50 MHz, one device step)` per point and at the top, one common voltage
+  origin within 150 mV, and the 1 mV relative-shape residual only where the
+  frequency matched exactly. This is deliberately NOT the stock rule: a stock
+  proof stays exact (identical integer MHz), because stock is the driver's own
+  table rather than an adopted variant of it. A recorded control that is
+  unreadable live, or a record with nothing recorded, can never prove the
+  restore.
+- An LKG read-back that MISSES escalates once to the driver's own defaults:
+  `restore_stock` then `prove_stock`, on its own thread under the same write
+  fence and deadline. A card proven at stock is a **successful** revert that
+  reports `revertTarget: "stock"` with the note "the driver re-solved the last
+  verified curve; the card was reset to driver defaults" in `revertError`, and
+  the lease is completed. Only an unproven card is a failed revert
+  (`revertState: "failed"`, lease kept) - a card that is verifiably at stock is
+  never reported as "Revert FAILED".
+- `clear_lease` removes the record only after a verified read-back.
+
+### Unclean-shutdown marker
+
+`%APPDATA%\ArcPower\session-open.json` is written atomically at broker start
+(non-mock) as `{sessionId, bootTimeMs, openedAt}` and removed in
+`Broker::shutdown` only after journal recovery and the apply-worker drain. A
+present marker at the next start proves the previous host never reached a clean
+exit; an unreadable marker fails closed (treated as unclean). The marker never
+causes a write: boot recovery still acts only on a pending journal record.
+
+The terminal `BootApplyReport.recovery` carries
+`{kind, target, outcome, error?, unclean}` where `kind` is `tuning-restored`
+(a `stage:"manual"` lease), `sweep-restored` (a sweep record) or `none`. With no
+pending record the kind is `none`, no write happens, and the saved tuning is
+left as-is.
+
+### Broker hardware
+
+`BrokerHardware` is the production `RecoveryHardware`:
+
+- `inventory` -> `gpu_devices::list_devices_merged()` (read-only enumeration).
+- `evidence` -> `services::recovery_evidence_for_target(&t.expected_target()["physicalTarget"])`:
+  one probe-free, identity-bound read. The reversible fan probe never runs
+  while the host is only proving stock.
+- `read_state` -> `services::recovery_state_for_target(..)`: RAW driver values,
+  with no accepted-temperature or frequency-offset adjustment.
+- `driver_reset` -> `gpu_capabilities::reset_to_default_for_identity(..)` under
+  the `reset-to-defaults` FIFO turn and the process-wide apply lock.
+- `patch_reset` -> `apply-settings` with
+  `[ordinal, settings, {"expectedTarget": t.expected_target()}]` through
+  `run_native_apply_tracked`; a timed-out patch keeps its queue turn.
+- `wait_idle` / `write_in_flight` -> the existing apply-worker wait and the
+  process-wide reset write fence.
+
+Every arm except the read-only inventory refuses a mock host with `"mock host"`
+before it touches the broker, so no test and no mock session reads or writes a
+GPU control. `restore_stock` is the one reset flow: prove, revalidate, reset
+(or patch when the driver exports no whole-device reset), prove the read-back.
+The interactive `reset-to-defaults` is exactly that call, so it carries no
+policy, no identity resolution and no stock comparison of its own, and it fails
+closed when the admission is refused or the proof is `Unprovable`.
+
+### Write fence and deadline
+
+The dedicated revert thread holds the process-wide write fence until the actual
+reset returns; a timed-out caller (`REVERT_DEADLINE_MS = 20 s`) still returns,
+but the fence does not, and `stability-run-start` stays refused until it clears.
+The same fence is acquired by boot recovery around its direct reset. A
+timed-out fallback patch keeps its queued job alive so the fence cannot be
+released early.
+
+### Residuals
+
+- **`gpuLock` null means Stock.** Lock support is symbol-bound, not
+  presence-bound: a bound getter that reports null/absent is indistinguishable
+  from a legitimately unlocked card, so it proves stock instead of deadlocking
+  boot recovery. A zero pair is the same state; any other value is `NotStock`.
+- **Single instance only.** The admission gate is per process: two hosts on one
+  adapter are not arbitrated by it. The named-pipe session auth and the
+  single-instance host remain the guard for that case.
+- **Lease ownership.** `verify_revert` still refuses to verify or clear a
+  manual lease that is not the SAME run/device and still `applying`, so a
+  record replaced or completed underneath the finalizer is never treated as
+  this run's proof.
+- **The LKG fan mode, not the fan curve.** The store records `fanMode` only:
+  a fixed or curve fan is returned to its mode, not to its exact curve or
+  percentage. The schema-2 manual lease also refuses `stockFanMode` (recovery
+  cannot compare it), so a boot restore of an LKG lease proves every other
+  recorded control and leaves the fan to the driver.
+- **LKG is one session.** Only the process that verified a tuple may restore
+  it. A host restart, a crash and a resumed session all fall back to stock:
+  the tuning is re-proved by a fresh validation run, not inherited from a
+  record whose live state nobody re-read.
+- **LKG is not boot evidence.** Boot recovery reconciles the Auto-OC journal
+  only; it never reads `tuning-lkg.json`, so a corrupt LKG document can never
+  block or change a boot apply.
+
+## Journal schema delta (§5.4)
+
+The Auto-OC journal schema stays **2**; changes are additive:
+
+- `STAGES_V2` gains `"manual"`.
+- `stock_vf_curve: Option<Vec<VfCurvePoint>>` (`stockVfCurve` on the wire) is
+  validated by the existing `validate_journal_vf_curve` and allowed only when
+  `stage == "manual"`.
+- A schema-2 record with `stage == "manual"` needs no `vf` block; it must not
+  carry one. Manual records also reject `stockTempLimit`/`stockFanMode`
+  because recovery cannot compare them, so the LKG store - not the lease -
+  remains the authority for the fan mode. An LKG revert writes the tuple it is
+  about to restore into these fields (`stockFreqOffsetMhz`,
+  `stockPowerLimit`, `stockVoltOffsetRaw`, `stockVramFreqOffset`,
+  `stockVfCurve`), so boot recovery can finish the same end state after a
+  crash between the two applies. No schema field was added for B3.
+- `journal_restore_settings` falls back to `stock_vf_curve` when `vf` is
+  absent.
+- `recovery_action` has a `manual` branch that compares every present recorded
+  field (`stock_freq_offset_mhz`, `stock_power_limit`,
+  `stock_volt_offset_raw`, `stock_vram_freq_offset`, `stock_vf_curve`)
+  against the live tuple. Any mismatch or unreadable value restores stock;
+  only a full match clears.
+- Phase is `"applying"` while the revert is pending and `"completed"` just
+  before the lease is removed.
+
+## B2/B3/B4 status
+
+- **B2 (host side)**: delivered - the durable manual-apply lease, the
+  validation-pass clear and the unclean-shutdown marker/boot evidence. The
+  renderer request path that passes `onAbort`/`validation` is B4b; the host
+  contract stays additive and no bridge method changed.
+- **B3 (host side)**: delivered - the session LKG store
+  (`backend::tuning_lkg`), `record_lkg` on a validation pass, the
+  `lkg_unavailable_note` fallback note and the two-write LKG revert with its
+  read-back. The journal still accepts `stockVfCurve` for the lease.
+- **B4**: surface the block in the Stability UI/report list, including the
+  loud failed state, the pending window and `lkgError`.

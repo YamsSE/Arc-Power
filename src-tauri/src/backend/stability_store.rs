@@ -86,6 +86,21 @@ mod tests {
     }
 
     #[test]
+    fn the_revert_block_round_trips_through_the_store() {
+        let temp=Temp::new();let store=StabilityStore::new(temp.0.clone(),&json!(3)).unwrap();
+        let mut report=report("revert-1");report["outcome"]=json!("aborted");
+        report["revertState"]=json!("reverted");report["reverted"]=json!(true);
+        report["revertTarget"]=json!("stock");report["revertError"]=Value::Null;
+        store.append(&report,&Clock).unwrap();
+        let stored=store.latest(&Clock).unwrap().unwrap();
+        assert_eq!(stored["revertState"],json!("reverted"));
+        assert_eq!(stored["reverted"],json!(true));
+        assert_eq!(stored["revertTarget"],json!("stock"));
+        assert_eq!(stored["revertError"],Value::Null);
+        assert_eq!(store.load(&Clock).unwrap()["reports"][0],stored);
+    }
+
+    #[test]
     fn invalid_reports_do_not_write_and_legacy_schema_is_normalized_on_append() {
         let temp=Temp::new();let store=StabilityStore::new(temp.0.clone(),&json!(0)).unwrap();let path=temp.0.join("stability.json");
         assert!(store.append(&json!({"deviceKey":"x"}),&Clock).is_err());assert!(!path.exists());

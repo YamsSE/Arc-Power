@@ -26,10 +26,14 @@ Implemented now (renderer):
   every read-back, steps back per stage (PL/voltage continue, core ends the
   sweep) and restores the captured pre-sweep tuple before clearing the journal.
   Any soak `state !== 'running'` is terminal; `thermal-abort`, `tdr`,
-  `artifact`, `whea`, `aborted`, `timeout`, `unavailable` and
-  `no-workload` abort the whole sweep (`failed`/`warning` remain
-  stage-local). A soak that never reports a terminal state is cancelled and
-  classified `timeout` rather than accepted.
+  `aborted`, `timeout`, `unavailable` and `no-workload` abort the whole
+  sweep (`failed`/`warning` remain stage-local). A **slow window** -
+  `workload-hung`/`workload-stalled`, or the renderer's own stale-feed
+  watchdog - is **step-local on every path** (`isAutoOcSlowWindowOutcome`):
+  it ends that step, the stage steps back and the sweep continues, instead of
+  one slow window aborting + restoring everything. `artifact`/`whea` stay
+  step-local on the continuous core ramp. A soak that never reports a terminal
+  state is cancelled and classified `timeout` rather than accepted.
 - Stage winners are display units (W, V, MHz) seeded from the stage's live
   value; the raw `{gpuFreqOffsetMhz, gpuVoltOffsetV, powerLimitW}` tuple is
   only used for the restore/verify path, so a percent-shaped B580 PL cannot be
@@ -172,13 +176,33 @@ live status and the persisted report, and a dead workload thread or grown
   maps it back and compares it with the CPU-generated pattern. The band rotates
   each probe, so successive checks cover different rows without reading the
   whole target. During a VRAM step the probe runs on **every submission**
-  (interval 1); standalone/long windows keep the cheaper default of one probe
-  every 8 submissions. A mismatch increments `artifactErrorCount` and aborts
-  with reason `artifact-error`. `artifactChecks` counts completed readbacks, so
-  **zero means "not measured", not "clean"**.
+  (interval 1), and the Auto Tuning **Undervolt session** asks for the same
+  cadence so its 24 s candidate windows and its 60 s combined validation carry
+  checks. The 8-submission default is NOT a real saving for those windows: a
+  wall-clock bound (`PROBE_MAX_GAP_MS`, 1500 ms) already caps readbacks at one
+  per 1500 ms, so the countdown only delays the first check and thins the rest
+  exactly where coverage matters; a fresh workload with
+  no recorded check yet probes on its next submission instead of waiting out a
+  whole interval. A mismatch increments
+  `artifactErrorCount` and aborts with reason `artifact-error`.
+  `artifactChecks` counts completed readbacks, so **zero means "not measured",
+  not "clean"**. The readback is asynchronous: the workload orders its band and
+  oracle copies, ends a dedicated query and polls it (without flushing) on
+  later submissions, and maps a double-buffered staging slot only after that
+  query signals, so a probe costs the submit thread a copy and a poll instead
+  of a queue drain (`PROBE_READBACK_SLOTS` is also the cap on outstanding
+  readbacks). The workload publishes `workloadProbeInFlight` /
+  `workloadProbeWaitMs` for the map window, `workloadProbeInterval` and
+  `probeWaitMsMax` so a stored run is diagnosable offline, and the
+  `workload-stalled` watchdog still aborts a probe that outstays its 5 s
+  budget.
   **Coverage is bounded and is stated as such:** the probe sees a 64-row band
-  of its own target, not the user's screen, the game's frame, or any video /
-  decode surface. A full 3072-row readback was rejected for VRAM windows: it is
+  of its own target plus a 256x64 exact-ALU integer oracle drawn into the same
+  check and read by its own 64 KiB map (its integer result is compared
+  byte-exactly, so a compute miscompute fails the check instead of passing
+  silently), not the user's screen, the game's frame, or any video / decode
+  surface. `probeCoverage.computeOracle` says
+  `exact-alu` when the oracle ran and `not-measured` when it did not. A full 3072-row readback was rejected for VRAM windows: it is
   36 MiB per probe, and at every submission it would add a GPU->CPU copy and
   compare to a memory-bandwidth-bound load, changing the thing being measured.
   Passed rows report the measured coverage (`N checks, X/s`); the persisted
@@ -208,7 +232,16 @@ live status and the persisted report, and a dead workload thread or grown
   stability report; the row detail names the kind.
 - **Coverage is reported, not implied.** Each passed row states
   `N checks, X/s`; the persisted report carries `probeCoverage`
-  (`checks`, `checksPerSec`, `windowSec`).
+  (`checks`, `checksPerSec`, `windowSec`). The row also carries the window's
+  load evidence: checks/s, unique-DRAM GB/s and the workload's frames in flight
+  (`workloadUniqueBytes` delta over the window, `workloadUniqueBytesPerSec`
+  as a named fallback, `workloadFramesInFlight`).
+- **A window that was not stressing the GPU is never a pass.** If the whole
+  window stayed under `AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC` (50 GB/s of
+  unique traffic, ~11 % of the B580's 456 GB/s peak) while the GPU was busy
+  (~100 % 3d), the window is **inconclusive** - "the workload was not
+  stressing the GPU" - and the step fails and steps back. A 50 W / 20 GB/s soak
+  is never reported as a validated tuning.
 
 ## Stages and defaults
 
@@ -284,47 +317,80 @@ Restore/mode rules:
   `Core Offset needs the stock VF curve — the current curve is custom (top
   3360 MHz vs stock 3210 MHz). Reset the VF curve to stock first.` — no journal,
   no writes, no mode change, including when the divergent curve comes from an
-  applied/active VF profile. The VF scan keeps the opposite precondition (zero
+  applied/active VF profile. Undervolt keeps the opposite precondition (zero
   core offsets for every curve write).
 
 The saved core profile is named exactly **Auto OC** and includes
 `{ powerLimitW, gpuVoltOffsetV (if used), gpuFreqOffsetMhz, fanMode: 'auto' }`
-and `ocOnBoot: false`. The core ramp is **+25 MHz steps to +200 MHz**
-(`min(200, range.max)`). A re-run updates the same named profile.
+and `ocOnBoot: false`. The core ramp is **+25 MHz steps to +175 MHz**
+(`min(175, range.max)`). A re-run updates the same named profile.
 
 ## VF target modes
 
-The VF tab is **Overclock | Undervolt** only. There is no scalar voltage write
-in either flow: the driver accepts frequencies at stock voltage rungs, so the
-+30 mV intent is expressed as a **monotone frequency lift** derived from the
-STOCK curve mapping (frequency at voltage+30 mV, capped by the next rung). The
-saved VF profiles are **curve-only plus PL/VRAM/fan**; they never contain
+The VF tab offers **Undervolt** only. VF Overclock (the per-point curve lift,
+its scan-planning module and its runner) was removed in this release; legacy
+curve-only Auto Tuning profiles (`vfCurveAutoTuned:true`) still apply
+unchanged because the VF write itself is generic. There is no scalar voltage
+write in this flow: the driver accepts frequencies at stock voltage rungs, so
+the saved VF profile is **curve-only plus PL/VRAM/fan**; it never contains
 `gpuVoltOffsetV`. The result line reports the measured `gpuVoltageV` effect
 when the sensor exists, otherwise the derived effect is labelled.
 
-- **Overclock:** applies the curve-only +30 mV lift, then runs the per-point
-  frequency sweep and the combined 60 s validation. The saved profile is
-  **Auto OC VFCurve**. Progress rows: power limit, stock baseline, one per VF
-  point, validation, VRAM.
-- **Undervolt:** candidates are `k*`, `k*−1`, `k*−2`, … (max 4 or the rung
-  floor). Each candidate lifts the candidate rung and every rung through the
-  anchor to the next stock frequency, applies it, settles 3 s, runs an 8 s
-  window, and keeps the lowest-voltage candidate that maintains the stock clock
-  inside the baseline noise band. A candidate that loses more than the band
-  stops the walk. The winner then runs one 60 s validation, one 60 s
-  confirmation, and is saved/activated as **Auto UV VFCurve**. Rows are only
-  baseline/candidate/validation/confirmation; there is no OC ladder or
-  bisection on this page. The claim reports the measured/derived mV reduction
-  and the clock held.
+- **Undervolt:** the Auto Tuning candidates target **−20, −40 and −60 mV**.
+  Each candidate steepens the stock VF table to reach its target at the reference
+  clock, applies it, settles 3 s and runs a **24 s** evidence window; the
+  walk keeps the lowest-voltage candidate that maintains the stock clock inside
+  the baseline noise band. The window is far above the host's own minimum run
+  length (`STABILITY_DURATION_MIN_SEC` = 10 s) and keeps polling
+  `VF_UNDERVOLT_TERMINAL_GRACE_MS` (2500 ms) past its own deadline, so a native
+  terminal is observed instead of a stale `running` sample. A terminal
+  published BEFORE the window's own duration is not evidence for THAT
+  candidate, but in Undervolt it is a soft CANDIDATE failure: the failed row
+  keeps the native reason, the last PASSING candidate (or the captured stock
+  curve when none passed) is kept, the ladder stops, and a fresh session hosts
+  the VRAM stage and the 60 s combined validation. Hard hardware events
+  (`tdr`, `driver-fault`, `whea`, any `sysman-*`, device-removed) still
+  abort and restore. A row PASSES only with three
+  kinds of evidence: a render-integrity check (`artifactChecks > 0`), unique
+  DRAM traffic above the Auto-OC 50 GB/s floor, and a peak clock that reached
+  the **achievable** reference - `min(requestedRungMhz, baselinePeakMhz)`,
+  within `VF_UNDERVOLT_REACH_TOLERANCE_MHZ` = 50, so a requested curve point
+  above the card's boost ceiling is never the bar and a window that cannot hold
+  the stock peak is not credited (no usable baseline peak = unverified). A
+  VRAM window that ends the session early is a STEP failure, not a run abort:
+  revert to the last passing VRAM value, prove it by read-back, and run the
+  60 s combined validation on a fresh session. A coverage-only failure spends
+  one
+  60 s same-tuple retest (at most `VF_UNDERVOLT_MAX_RETESTS` = 2 per run; the
+  session budget is computed from that allowance and asserted under the host's
+  900 s cap). The VRAM stage then runs the same 25 MHz steps, each credited only
+  after the setter's live read-back matches, with a verified step-back; the kept
+  tuple gets one 60 s validation per distinct tuple (up to three) and the
+  combined curve+VRAM tuple is re-read before the save. Rows are
+  baseline/candidate/VRAM/validation; there is no separate confirmation row and
+  no OC ladder or bisection on this page. The claim reports the measured/derived
+  mV reduction and the clock held.
+- **Validation evidence (`validation:true`):** only an explicit FIXED-TUPLE
+  validation run sets it - the standalone core final validation and the tuned
+  manual-apply supervised soak. Intermediate OC stages, the shared
+  final+VRAM session, the multi-tuple VRAM validation sessions and the UV
+  baseline/candidate shared session stay unmarked, and the fixed-tuple start
+  still requires a safe, un-overridden TDR verdict.
 - **Result copy:** exactly
   `Tuning Finished: Following Settings found as Stable: +150 MHz Core, 2475 MHz VRAM @ +30 mV`
-  (core), `…: curve 3240 MHz, 2475 MHz VRAM @ +30 mV` (VF Overclock), or
-  `…: +0 MHz Core, 2475 MHz VRAM @ -48 mV` (Undervolt), followed by
+  (core) or `…: +0 MHz Core, 2475 MHz VRAM @ -48 mV` (Undervolt), followed by
   `60 s each step; not a game-stability guarantee`.
-- **Restore Default Settings** is available on every mode page. It works even
-  while preflight is failing: it zeroes the core offsets, writes the driver
-  STOCK curve, restores default PL/VRAM, sets stock OC mode, verifies each
-  read-back, clears the journal, and refreshes preflight.
+- **Recovery card:** each mode page shows one recovery action only when it
+  differs from stock: **Deactivate Profile** when a profile is active and
+  tuning is stock (no confirm), **Reset to default Settings** when tuning is
+  non-stock with nothing active (inline confirm), or the merged **Deactivate
+  Profile & Revert Settings** when both. The merged action deactivates first,
+  then runs the reset. The saved profile is kept and `ocOnBoot` turns off only
+  when no adapter still has an active profile. Reset works even while
+  preflight is failing: it zeroes the core offsets, writes the driver STOCK
+  curve, restores default PL/VRAM, sets stock OC mode, verifies each read-back,
+  clears the journal, and refreshes preflight. The card is disabled during a
+  run and in preview (no GPU writes).
 - **Curve adoption:** every curve write produced by Auto Tuning uses a ±50 MHz
   top allowance for the driver's own re-solve. Count/order/range must stay
   valid; requested → effective deltas are recorded. Auto Tuning profiles carry
@@ -400,7 +466,7 @@ Host: Intel Arc B580, elevated debug host (with the then-required
 `staged-pl-voltage-core+vf-curve` with `preview:false`, driven through the real
 Auto Tuning modal over CDP.
 
-### VF Overclock pass (successful, adopted)
+### VF Overclock pass (successful, adopted — historical, mode removed 2026-12-08)
 
 - Start: stock curve (top 3210 MHz), PL raw 100, offsets 0, OC mode stock, no
   active profile.
@@ -458,6 +524,9 @@ documented limitation.
   when the gate is enabled.
 
 ## Contract additions
+
+(The `VfScan*` capture/status/row additions below belong to the VF Overclock
+runner that was removed on 2026-12-08; they are kept as history.)
 
 `VfScanCapture` gains `targetMode: 'overclock' | 'undervolt'`,
 `offsetV`, `offsetRange` and the raw `vram` capability/state;

@@ -2,20 +2,29 @@
 //!
 //! Nothing here touches the filesystem or the registry: callers pass the
 //! entries and values they observed, so every delete/keep decision is testable
-//! without generating or running a removal script. The standard NSIS setup
-//! consumes `PROTECTED_PROFILE_CHILDREN` through
-//! `scripts/build-nsis-setup.mjs` and mirrors the recordings-inside-profile
-//! refusal; the remaining pure helpers keep the retired Rust executor's
-//! decisions documented and testable. Do not widen this scope without
-//! changing both.
+//! without generating or running a removal script. `plan_profile_cleanup` is
+//! the only cleanup authority: the standard NSIS setup consumes
+//! `PROTECTED_PROFILE_CHILDREN` through `scripts/build-nsis-setup.mjs` and asks
+//! the installed app for the delete/keep decision through
+//! `native_uninstall_policy_cli` (`--plan-profile-cleanup`), which observes the
+//! profile and calls this function. The remaining pure helpers keep the retired
+//! Rust executor's decisions documented and testable.
 
 use std::{collections::HashSet, path::Path};
 
 /// Registry subkey (under `...\CurrentVersion\Uninstall`) owned by this product.
 pub(crate) const PRODUCT: &str = "Arc Power";
 
-/// Publisher written by the native registration in `native_installer.rs`.
-pub(crate) const PUBLISHER: &str = "R.ID";
+/// Publisher the shipped per-machine setup writes into the uninstall
+/// registration. The live write is the `WriteRegStr ... "Publisher"` line in
+/// `build/setup.nsi`; `native_installer.rs` is a build-time shim, not the
+/// writer.
+pub(crate) const PUBLISHER: &str = "Arc Power ~ Yams";
+
+/// Publishers older Arc Power installs wrote. Ownership has to accept these
+/// as well as `PUBLISHER`: renaming the brand alone would silently stop every
+/// registration at or below 1.4.0 from being recognised as ours.
+pub(crate) const LEGACY_PUBLISHERS: [&str; 1] = ["R.ID"];
 
 /// Direct children of `%APPDATA%\ArcPower` that removal must never delete.
 ///
@@ -104,7 +113,10 @@ pub(crate) fn recording_output_from_json(raw: &[u8]) -> RecordingOutputStatus {
 /// `starts_with`, strips the verbatim-path prefix marker so both spellings
 /// compare equal, and lowercases because the profile lives on a
 /// case-insensitive volume. Trailing dots and spaces are refused because
-/// Windows can resolve them to a different entry.
+/// Windows can resolve them to a different entry, and so is a component
+/// containing `~`: that is the 8.3 short-name spelling, which can name the
+/// profile (or a child of it) while looking nothing like it, so such a value is
+/// never proof that the recordings folder is elsewhere.
 fn normalized_absolute_path(value: &str) -> Option<String> {
     let path = Path::new(value.trim());
     if !path.is_absolute() { return None; }
@@ -123,7 +135,7 @@ fn normalized_absolute_path(value: &str) -> Option<String> {
             std::path::Component::Normal(name) => {
                 let name = name.to_string_lossy().to_ascii_lowercase();
                 if name.is_empty() || name.ends_with('.') || name.ends_with(' ')
-                    || name.chars().any(char::is_control) {
+                    || name.contains('~') || name.chars().any(char::is_control) {
                     return None;
                 }
                 parts.push(name);
@@ -211,6 +223,12 @@ fn normalized_location(value: &str) -> Option<String> {
     Some(path.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase())
 }
 
+/// True for a Publisher this product has ever written to an uninstall entry.
+fn is_known_publisher(publisher: &str) -> bool {
+    publisher.eq_ignore_ascii_case(PUBLISHER)
+        || LEGACY_PUBLISHERS.iter().any(|legacy| publisher.eq_ignore_ascii_case(legacy))
+}
+
 /// True only for a legacy `...\Uninstall\*` entry that this product owns.
 ///
 /// The fixed `Arc Power` key is written by `write_registration` and is never a
@@ -234,7 +252,7 @@ pub(crate) fn is_owned_legacy_uninstall_key(
         return false;
     }
     if let Some(publisher) = publisher.map(str::trim).filter(|value| !value.is_empty()) {
-        if !publisher.eq_ignore_ascii_case(PUBLISHER) {
+        if !is_known_publisher(publisher) {
             return false;
         }
     }
@@ -251,10 +269,22 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// Base for the pure policy fixtures. A drive-root path and `/tmp` cannot
+    /// be an 8.3 alias, and the policy refuses (by design) any root containing
+    /// `~`; `%TEMP%` can be the short spelling on a host with a long user name.
+    /// The pure policy never touches the filesystem, so these need not exist.
+    fn fixture_base() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(r"C:\ArcPowerPolicyFixture")
+        } else {
+            PathBuf::from("/tmp/arcpower-policy-fixture")
+        }
+    }
+
     fn profile_root() -> PathBuf {
         // Absolute on every platform so the pure policy tests also run on a
         // non-Windows build host. The shipped adapter is Windows-only.
-        std::env::temp_dir().join("ArcPower")
+        fixture_base().join("ArcPower")
     }
 
     fn plan_for(entries: &[(&str, ProfileChildKind)]) -> ProfileCleanupPlan {
@@ -275,7 +305,7 @@ mod tests {
         let direct = root.join("clips");
         assert!(plan_profile_cleanup(&root, RecordingOutputStatus::Configured(direct.to_string_lossy().into_owned()), entries).is_err());
         // A sibling with a matching prefix is not inside the root.
-        let sibling = std::env::temp_dir().join("ArcPowerRecordings");
+        let sibling = fixture_base().join("ArcPowerRecordings");
         let plan = plan_profile_cleanup(&root, RecordingOutputStatus::Configured(sibling.to_string_lossy().into_owned()), entries).unwrap();
         assert_eq!(plan.remove, ["settings.json"]);
     }
@@ -288,7 +318,7 @@ mod tests {
         assert_eq!(plan_profile_cleanup(&root, RecordingOutputStatus::Unset, entries).unwrap().remove, ["settings.json"]);
         // A relative or otherwise unresolvable configured value is unreadable
         // in practice: removal cannot prove it is outside the profile.
-        for value in ["recordings", "..\\outside", "C:relative", ""] {
+        for value in ["recordings", "..\\outside", "C:relative", "", r"C:\Users\YAMS~1\AppData\Roaming\ARCPOW~1\clips"] {
             assert!(plan_profile_cleanup(&root, RecordingOutputStatus::Configured(value.into()), entries).is_err(), "{value:?}");
         }
     }
@@ -301,6 +331,11 @@ mod tests {
             normalized_absolute_path(r"\\?\UNC\server\share\ArcPower"));
         assert_eq!(normalized_absolute_path(r"relative\path"), None);
         assert_eq!(normalized_absolute_path(r"C:\Users\fixture\bad. "), None);
+        // An 8.3 alias can name the profile while sharing none of its text.
+        assert_eq!(normalized_absolute_path(r"C:\Users\YAMS~1\AppData\Roaming\ARCPOW~1"), None);
+        // A forward-slash spelling is the same folder, not a different one.
+        assert_eq!(normalized_absolute_path("C:/Users/fixture/ArcPower"),
+            normalized_absolute_path(r"C:\Users\fixture\ArcPower"));
     }
 
     #[test]
@@ -396,11 +431,25 @@ mod tests {
         }
 
         #[test]
+        fn the_current_and_legacy_publishers_are_both_recognized() {
+            let locations = owned();
+            let refs = owned_refs(&locations);
+            // The rebranded publisher every build from now on writes.
+            assert!(is_owned_legacy_uninstall_key(LEGACY_KEY, "Arc Power 1.4.1", Some(PUBLISHER), Some(CURRENT), &refs));
+            // Registrations at or below 1.4.0 keep their old publisher and must
+            // still be recognised, including the trimmed/case-folded spelling
+            // the fixed key has been observed with on this machine.
+            assert!(is_owned_legacy_uninstall_key(LEGACY_KEY, "Arc Power 1.3.3", Some("R.ID"), Some(CURRENT), &refs));
+            assert!(is_owned_legacy_uninstall_key(LEGACY_KEY, "Arc Power 1.3.3", Some(" r.id "), Some(CURRENT), &refs));
+            assert!(!is_owned_legacy_uninstall_key(LEGACY_KEY, "Arc Power 1.4.0", Some("Arc Power"), Some(CURRENT), &refs));
+        }
+
+        #[test]
         fn the_fixed_key_and_foreign_names_or_publishers_are_never_legacy_entries() {
             let locations = owned();
             let refs = owned_refs(&locations);
-            assert!(!is_owned_legacy_uninstall_key(FIXED_KEY, "Arc Power", Some("R.ID"), Some(CURRENT), &refs));
-            assert!(!is_owned_legacy_uninstall_key(LEGACY_KEY, "Other App", Some("R.ID"), Some(CURRENT), &refs));
+            assert!(!is_owned_legacy_uninstall_key(FIXED_KEY, "Arc Power", Some(PUBLISHER), Some(CURRENT), &refs));
+            assert!(!is_owned_legacy_uninstall_key(LEGACY_KEY, "Other App", Some(PUBLISHER), Some(CURRENT), &refs));
             assert!(!is_owned_legacy_uninstall_key(LEGACY_KEY, "Arc Power", Some("Other Corp"), Some(CURRENT), &refs));
             assert!(is_owned_legacy_uninstall_key(LEGACY_KEY, " Arc Power ", None, Some(CURRENT), &refs));
         }

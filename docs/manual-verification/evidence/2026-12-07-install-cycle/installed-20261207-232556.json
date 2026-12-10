@@ -1,0 +1,344 @@
+{
+    "schemaVersion":  1,
+    "checklist":  "docs/manual-verification/installer.md",
+    "phase":  "installed",
+    "capturedAt":  "2026-12-07T23:25:56.2972930+01:00",
+    "computerName":  "<machine>",
+    "userName":  "<machine>\\<user>",
+    "manufacturer":  "ASUS",
+    "model":  "System Product Name",
+    "hypervisorPresent":  false,
+    "hypervisorEvidence":  {
+                               "source":  "Get-CimInstance Win32_ComputerSystem .HypervisorPresent",
+                               "hypervisorPresent":  false,
+                               "processorVirtualization":  [
+                                                               {
+                                                                   "name":  "Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz",
+                                                                   "virtualizationFirmwareEnabled":  false,
+                                                                   "vmMonitorModeExtensions":  true,
+                                                                   "secondLevelAddressTranslationExtensions":  true
+                                                               }
+                                                           ],
+                               "virtualMachineHints":  [
+
+                                                       ]
+                           },
+    "isElevated":  false,
+    "windowsBuild":  "26300.9457",
+    "windows":  {
+                    "productName":  "Windows 10 IoT Enterprise",
+                    "displayVersion":  "26H2",
+                    "editionId":  "IoTEnterprise",
+                    "buildNumber":  "26300",
+                    "ubr":  "9457",
+                    "caption":  "Microsoft Windows 11 IoT Enterprise",
+                    "version":  "10.0.26300",
+                    "osArchitecture":  "64-bit"
+                },
+    "installerPath":  "C:\\Users\\<user>\\Documents\\Arc Power\\dist\\arcpower-1.4.0-native-20261207-gate\\Arc-Power_Installer.exe",
+    "installerSha256":  "ccf056509ee79b4ec50a9d3f424858e757faa7088cab05909cf8d7aa3ae3ae5d",
+    "installer":  {
+                      "path":  "C:\\Users\\<user>\\Documents\\Arc Power\\dist\\arcpower-1.4.0-native-20261207-gate\\Arc-Power_Installer.exe",
+                      "exists":  true,
+                      "bytes":  46402224,
+                      "sha256":  "ccf056509ee79b4ec50a9d3f424858e757faa7088cab05909cf8d7aa3ae3ae5d",
+                      "fileVersion":  "1.4.0",
+                      "productVersion":  "1.4.0",
+                      "productName":  "Arc Power",
+                      "companyName":  "Arc Power ~ Yams",
+                      "legalCopyright":  "Arc Power ~ Yams",
+                      "lastWriteTimeUtc":  "2026-12-07T21:44:57.5477334Z",
+                      "error":  null
+                  },
+    "installDir":  "C:\\Program Files\\Arc Power",
+    "expectVersion":  "1.4.0",
+    "hklmUninstallKey":  {
+                             "path":  "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Arc Power",
+                             "present":  true,
+                             "values":  [
+                                            {
+                                                "name":  "DisplayName",
+                                                "kind":  "REG_SZ",
+                                                "value":  "Arc Power"
+                                            },
+                                            {
+                                                "name":  "DisplayVersion",
+                                                "kind":  "REG_SZ",
+                                                "value":  "1.4.0"
+                                            },
+                                            {
+                                                "name":  "Publisher",
+                                                "kind":  "REG_SZ",
+                                                "value":  "Arc Power ~ Yams"
+                                            },
+                                            {
+                                                "name":  "InstallLocation",
+                                                "kind":  "REG_SZ",
+                                                "value":  "C:\\Program Files\\Arc Power"
+                                            },
+                                            {
+                                                "name":  "DisplayIcon",
+                                                "kind":  "REG_SZ",
+                                                "value":  "\"C:\\Program Files\\Arc Power\\Arc Power.exe\""
+                                            },
+                                            {
+                                                "name":  "UninstallString",
+                                                "kind":  "REG_SZ",
+                                                "value":  "\"C:\\Program Files\\Arc Power\\uninstall.exe\""
+                                            },
+                                            {
+                                                "name":  "QuietUninstallString",
+                                                "kind":  "REG_SZ",
+                                                "value":  "\"C:\\Program Files\\Arc Power\\uninstall.exe\" /S"
+                                            },
+                                            {
+                                                "name":  "NoModify",
+                                                "kind":  "REG_DWORD",
+                                                "value":  1
+                                            },
+                                            {
+                                                "name":  "NoRepair",
+                                                "kind":  "REG_DWORD",
+                                                "value":  1
+                                            },
+                                            {
+                                                "name":  "EstimatedSize",
+                                                "kind":  "REG_DWORD",
+                                                "value":  111726
+                                            }
+                                        ],
+                             "error":  null
+                         },
+    "hkcuUninstallKey":  {
+                             "path":  "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Arc Power",
+                             "present":  false,
+                             "values":  [
+
+                                        ],
+                             "error":  null
+                         },
+    "runKey":  {
+                   "path":  "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                   "present":  true,
+                   "values":  {
+                                  "ArcPower":  {
+                                                   "present":  false,
+                                                   "value":  null
+                                               },
+                                  "ArcPowerRTSS":  {
+                                                       "present":  false,
+                                                       "value":  null
+                                                   },
+                                  "Arc Power":  {
+                                                    "present":  false,
+                                                    "value":  null
+                                                }
+                              }
+               },
+    "installTree":  {
+                        "directory":  {
+                                          "path":  "C:\\Program Files\\Arc Power",
+                                          "exists":  true,
+                                          "fileCount":  151,
+                                          "bytes":  114407929,
+                                          "children":  [
+                                                           "resources",
+                                                           "Arc Power.exe",
+                                                           "CHANGELOG.md",
+                                                           "uninstall.exe"
+                                                       ],
+                                          "lastWriteTimeUtc":  "2026-12-07T22:23:50.7519684Z",
+                                          "error":  null
+                                      },
+                        "exe":  {
+                                    "path":  "C:\\Program Files\\Arc Power\\Arc Power.exe",
+                                    "exists":  true,
+                                    "bytes":  43558912,
+                                    "sha256":  "2405dbcfc21f765108e3a4e34a6d57c787035fedcd0b36077de44ad6ca42e824",
+                                    "fileVersion":  "1.4.0",
+                                    "productVersion":  "1.4.0",
+                                    "productName":  "Arc Power",
+                                    "companyName":  "Arc Power ~ Yams",
+                                    "legalCopyright":  "Arc Power ~ Yams",
+                                    "lastWriteTimeUtc":  "2026-12-07T21:44:14.0000000Z",
+                                    "error":  null
+                                },
+                        "uninstaller":  {
+                                            "path":  "C:\\Program Files\\Arc Power\\uninstall.exe",
+                                            "exists":  true,
+                                            "bytes":  100826,
+                                            "sha256":  "84267cbc46e73d661d6b758d009d28a65889e00fbfa4b32eeb327f04e4cd07df",
+                                            "fileVersion":  "1.4.0",
+                                            "productVersion":  "1.4.0",
+                                            "productName":  "Arc Power",
+                                            "companyName":  "Arc Power ~ Yams",
+                                            "legalCopyright":  "Arc Power ~ Yams",
+                                            "lastWriteTimeUtc":  "2026-12-07T22:23:50.7554692Z",
+                                            "error":  null
+                                        }
+                    },
+    "shortcuts":  {
+                      "startMenu":  {
+                                        "path":  "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Arc Power.lnk",
+                                        "exists":  true,
+                                        "bytes":  1787,
+                                        "targetPath":  "C:\\Program Files\\Arc Power\\Arc Power.exe",
+                                        "error":  null
+                                    },
+                      "publicDesktop":  {
+                                            "path":  "C:\\Users\\Public\\Desktop\\Arc Power.lnk",
+                                            "exists":  true,
+                                            "bytes":  1775,
+                                            "targetPath":  "C:\\Program Files\\Arc Power\\Arc Power.exe",
+                                            "error":  null
+                                        },
+                      "userDesktop":  {
+                                          "path":  "C:\\Users\\<user>\\Desktop\\Arc Power.lnk",
+                                          "exists":  true,
+                                          "bytes":  2000,
+                                          "targetPath":  "C:\\Program Files\\Arc Power\\Arc Power.exe",
+                                          "error":  null
+                                      }
+                  },
+    "scheduledTasks":  {
+                           "available":  true,
+                           "count":  0,
+                           "tasks":  [
+
+                                     ]
+                       },
+    "appData":  {
+                    "root":  "C:\\Users\\<user>\\AppData\\Roaming",
+                    "profile":  {
+                                    "path":  "C:\\Users\\<user>\\AppData\\Roaming\\ArcPower",
+                                    "exists":  true,
+                                    "fileCount":  63,
+                                    "bytes":  3290127,
+                                    "children":  [
+                                                     "logs",
+                                                     "recording-thumbnails",
+                                                     "TuningQuarantine",
+                                                     ".BootApplyDiagnostics.lock",
+                                                     "auto-oc.log",
+                                                     "BootApplyDiagnostics.json",
+                                                     "dialog.log",
+                                                     "driver-observations.json",
+                                                     "exit.log",
+                                                     "fan-probe-cache.json",
+                                                     "FanResume.json",
+                                                     "game-profiles.json",
+                                                     "game-sessions.json",
+                                                     "host.log",
+                                                     "igcl-dll-cache.json",
+                                                     "overlay-layouts.json",
+                                                     "profiles.json",
+                                                     "rebar-diagnostic.log",
+                                                     "recording.json",
+                                                     "recording.log",
+                                                     "runtime-version.json",
+                                                     "settings.json",
+                                                     "stability.json",
+                                                     "webview.log",
+                                                     "webview2.log",
+                                                     "window-state.json"
+                                                 ],
+                                    "lastWriteTimeUtc":  "2026-12-07T22:03:35.2532630Z",
+                                    "error":  null
+                                },
+                    "keepListPresent":  {
+                                            "recording.json":  true,
+                                            "runtime-version.json":  true,
+                                            "TuningQuarantine":  true
+                                        },
+                    "disposableCache":  {
+                                            "path":  "C:\\Users\\<user>\\AppData\\Roaming\\ArcPowerCache",
+                                            "exists":  true,
+                                            "fileCount":  0,
+                                            "bytes":  0,
+                                            "children":  [
+                                                             "s"
+                                                         ],
+                                            "lastWriteTimeUtc":  "2026-12-07T22:23:50.5661556Z",
+                                            "error":  null
+                                        },
+                    "webviewUserData":  {
+                                            "path":  "C:\\Users\\<user>\\AppData\\Roaming\\ArcPowerTauriCache",
+                                            "exists":  true,
+                                            "fileCount":  382,
+                                            "bytes":  38833952,
+                                            "children":  [
+                                                             "EBWebView"
+                                                         ],
+                                            "lastWriteTimeUtc":  "2026-11-26T17:12:07.7889675Z",
+                                            "error":  null
+                                        }
+                },
+    "tempLeftovers":  {
+                          "cleanupCommand":  {
+                                                 "path":  "C:\\Users\\<user>\\AppData\\Local\\Temp\\ArcPower-uninstall-cleanup.cmd",
+                                                 "exists":  false
+                                             },
+                          "legacyUninstallScripts":  [
+
+                                                     ]
+                      },
+    "checks":  {
+                   "registration":  {
+                                        "hklmUninstallPresent":  true,
+                                        "valueCount":  10,
+                                        "registeredVersion":  "1.4.0",
+                                        "expectVersion":  "1.4.0",
+                                        "expectVersionMatched":  true,
+                                        "noModify":  1,
+                                        "noRepair":  1
+                                    },
+                   "installedTree":  {
+                                         "installDirExists":  true,
+                                         "exePresent":  true,
+                                         "exeSha256":  "2405dbcfc21f765108e3a4e34a6d57c787035fedcd0b36077de44ad6ca42e824",
+                                         "exeProductName":  "Arc Power",
+                                         "exeCompanyName":  "Arc Power ~ Yams",
+                                         "exeLegalCopyright":  "Arc Power ~ Yams",
+                                         "uninstallerPresent":  true,
+                                         "uninstallerBytes":  100826,
+                                         "changelogPresent":  true,
+                                         "resourcesPresent":  true,
+                                         "compatibilityBackendPresent":  false
+                                     },
+                   "shortcuts":  {
+                                     "startMenu":  true,
+                                     "publicDesktop":  true,
+                                     "userDesktop":  true
+                                 },
+                   "legacyRegistration":  {
+                                              "hkcuPresent":  false,
+                                              "expected":  "absent after a successful install (stale registration removed)"
+                                          },
+                   "processes":  {
+                                     "scheduledTasks":  [
+
+                                                        ],
+                                     "runValues":  {
+                                                       "ArcPower":  {
+                                                                        "present":  false,
+                                                                        "value":  null
+                                                                    },
+                                                       "ArcPowerRTSS":  {
+                                                                            "present":  false,
+                                                                            "value":  null
+                                                                        },
+                                                       "Arc Power":  {
+                                                                         "present":  false,
+                                                                         "value":  null
+                                                                     }
+                                                   }
+                                 }
+               },
+    "warnings":  [
+
+                 ],
+    "collectionErrors":  [
+
+                         ],
+    "outputPath":  "C:\\Users\\<user>\\Documents\\Arc Power\\dist\\installer-live\\gate-20261207-230252\\installed-20261207-232556.json"
+}
