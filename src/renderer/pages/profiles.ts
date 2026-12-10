@@ -29,6 +29,7 @@ import { ensureWaiver } from '../components/waiver-dialog.ts';
 import { applyFailureText, CONTROL_LABELS, shouldRetryWaiverApply } from '../pure/errors.ts';
 import { isNoopApply, validateSettingsPayload, profileApplyOutcome, tuningStateIsStock, vfDivergenceMessage } from '../pure/settings.ts';
 import { showAutoOcModal } from '../components/auto-oc-modal.ts';
+import { autoTuningModelOf } from '../pure/auto-oc-gate.ts';
 import { hasScalarCoreOffsets, isExactStockVfCurve, repairLegacyScalarProfile } from '../pure/profile-core-surface.ts';
 import { chipLabelGpu } from '../pure/chip-label.ts';
 import { isAlchemistGpuName, isBattlemageGpuName } from '../pure/hardware-icons.ts';
@@ -2397,7 +2398,8 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         // the name so the apply/activation allowance matches the stored curve.
         if (Array.isArray(settingsToApply.vfCurve)
           && (p.name === 'Auto Tuning' || p.name.startsWith('Auto OC VFCurve')
-            || p.name.startsWith('Auto UV VFCurve') || p.name.startsWith('Auto Tuning (VF '))) {
+            || p.name === 'Auto UV' || p.name.startsWith('Auto UV VFCurve')
+            || p.name.startsWith('Auto Tuning (VF '))) {
           settingsToApply.vfCurveAutoTuned = true;
         }
         appliedResponse = await api.applySettings(targetDeviceId, settingsToApply, { profileApply: true, ...gpuApplyTargetOptions(targetDevice) });
@@ -2478,6 +2480,13 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         verdict: vfVerdict, deltas: vfDeltas, effectiveFreqs: vfEffective,
       });
       const rerun = (): void => { showAutoOcModal(ctx); };
+      // Auto Tuning is offered on Intel Arc B570/B580 only. On any other
+      // family the divergence warning keeps its message but never offers a
+      // re-run that the modal could only refuse.
+      const rerunAction = (autoTuningModelOf(targetCaps.deviceName, targetCaps)
+        ?? autoTuningModelOf(targetDevice.name, targetDevice))
+        ? { label: 'Re-run Auto Tuning', run: rerun }
+        : undefined;
       if (outcome.markActive) {
         // Activation requests the resolved adapter's canonical key, even when
         // the stored row holds an old alias. The host independently checks its
@@ -2495,11 +2504,11 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
               activation.effectiveCurve?.map((point) => point.freqMhz) ?? null,
               activation.frequencyDeltas ?? null,
             ),
-            { label: 'Re-run Auto Tuning', run: rerun });
+            rerunAction);
         } else if (activation?.status === 'refused-upward') {
           toast('error', 'Profile not activated',
             activation.message || 'The driver returned a point above the saved curve.',
-            { label: 'Re-run Auto Tuning', run: rerun });
+            rerunAction);
         } else if (activation?.committed === true) {
           toast('warn', 'Profile activated with a warning', activation.message || 'The active profile was saved, but startup registration failed.');
         } else {
@@ -2507,7 +2516,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         }
       } else if (outcome.toast) {
         const title = outcome.tone === 'error' ? 'Profile not activated' : 'Profile applied — revalidation needed';
-        toast(outcome.tone, title, outcome.toast, { label: 'Re-run Auto Tuning', run: rerun });
+        toast(outcome.tone, title, outcome.toast, rerunAction);
       }
       await refresh();
     } catch (err) {

@@ -13,7 +13,13 @@ use std::{
 
 /// How long `stop()` waits for the submit thread before detaching it. A wedged
 /// driver must not turn a run finish (or an app close) into an unbounded wait.
-const WORKLOAD_STOP_DEADLINE: Duration = Duration::from_secs(2);
+///
+/// The tail it must cover is the window-end probe: the readback's copies land
+/// behind the submissions already queued, so a ring of `FRAMES_IN_FLIGHT`
+/// submissions at the planned period (~0.94 s for six) plus the probe's own
+/// copy has to fit. Three seconds keeps that bounded while leaving the drain
+/// (1.2 s) and the join ~1.8 s of margin.
+const WORKLOAD_STOP_DEADLINE: Duration = Duration::from_secs(3);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum JoinOutcome { Finished, Panicked, Detached }
@@ -58,10 +64,26 @@ const MAX_TEXTURE_COUNT: usize = 512;
 /// the ring is full, and a batch retires as soon as its own query completes.
 /// Three in-flight submissions are hundreds of milliseconds of queued work at
 /// the period below, which absorbs the timer granularity and the submit
-/// thread's own scheduling without ever emptying the 3-D engine. The one
-/// blocking readback left is the render-integrity probe: it maps a staging band
-/// behind already-queued work on purpose (a periodic/window-end drain) and
-/// resets the ring, because it retires every frame.
+/// thread's own scheduling without ever emptying the 3-D engine.
+///
+/// # Why the readback is asynchronous too
+///
+/// The render-integrity probe used to be the one blocking readback left: it
+/// copied its bands, then mapped the staging texture, and that `Map` waited for
+/// the whole queue to drain. With `probeInterval: 1` (a VRAM step asks for a
+/// check on every submission) plus the wall-clock re-trigger, that turned the
+/// soak into a stall loop: `workloadProbeWaitMs` 2 008-2 106 ms per check,
+/// 8.8 checks/s becoming ~1, ~4 % duty, ~52 W and a card that had nothing to
+/// stress - while the run still classified as "passed".
+///
+/// The probe now does what the submission ring already does: it ORDERS its
+/// copies and a dedicated `End()` query, then polls that query with
+/// `D3D11_ASYNC_GETDATA_DONOTFLUSH` on later submissions and maps a staging
+/// texture only after the query signals. `PROBE_READBACK_SLOTS` double-buffered
+/// slots (per-slot band and oracle staging) are the cap on outstanding
+/// readbacks, so a slow queue skips a probe instead of queueing more; the
+/// detection semantics are unchanged, because the bands were already read
+/// `PROBE_LAG_SUBMISSIONS` submissions late.
 ///
 /// # Why the memory load is a streaming sweep
 ///
@@ -82,6 +104,33 @@ const MAX_TEXTURE_COUNT: usize = 512;
 /// - ~156 ms per submission at 230 GB/s blended / 400 GB/s streaming, i.e.
 ///   ~76 % of the B580's 456 GB/s peak instead of ~46 %;
 /// - ~385 submissions per 60 s window, each with 3 frames in flight.
+///
+/// # Why the integrity probe reads lagged verification bands
+///
+/// A probe is only evidence if it exercises the path the corruption happens on.
+/// The first version read the band the blend had written *last submission*, at
+/// the start of the next one, with no work in between: the band was served from
+/// L2, the blend shader returned the exact pattern *before* its `Load`/ALU
+/// chain, and the probe therefore proved the cache and a single store, not the
+/// memory path. A misclocked memory write can corrupt a compositor surface or
+/// miscompute without ever touching that window.
+///
+/// `PROBE_VERIFICATION_TARGETS` targets are now excluded from the sweep, the
+/// copies, the clears and the blend rotation, a band-height pass writes the band
+/// onto the rotating verification target, and the readback happens
+/// `PROBE_LAG_SUBMISSIONS` submissions later — after at least one full sweep
+/// (~40 GiB) of DRAM traffic, which evicts the band from L2 by four orders of
+/// magnitude. `PROBE_BANDS_PER_CHECK` of those bands are copied into one
+/// staging slot (3 MiB per check) and read back together, and the expectation
+/// is unchanged because the pattern is band-relative.
+///
+/// The lagged band still only proves *memory* integrity: its bytes are a
+/// position-derived pattern, and the blended passes only write to destinations
+/// that are never read. That is why every check also draws the exact-ALU oracle
+/// (256x64 `R8G8B8A8_UINT`, pure `uint` chain, per-check seed), reads it back
+/// through its own 64 KiB UINT staging texture and compares it byte-exactly: an
+/// undervolt/compute miscompute now flips a byte instead of passing silently.
+/// See the oracle constants below and `issue_readback`.
 ///
 /// # What the two bandwidth counters mean
 ///
@@ -112,16 +161,24 @@ const SWEEP_PASSES_PER_TICK: usize = 128;
 /// Source targets a sweep pixel reads. Eight far-apart 36 MiB reads plus one
 /// write is 36 B/pixel: the DRAM path, not the rasteriser, sets the rate.
 const SWEEP_READS_PER_PIXEL: usize = 8;
-/// Submissions the submit thread keeps in flight. Two would already hide one
-/// wake-up; three give ~450 ms of queued work at the planned period, so a
-/// scheduling hiccup or a 15.6 ms timer tick cannot empty the engine.
+/// Submissions the submit thread keeps in flight.
 ///
-/// The same depth bounds the stop tail, which is why it is three and not more:
-/// `stop()` sets the flag, the loop leaves within one retry sleep, and the
-/// window-end probe waits behind at most three queued submissions (~0.5 s)
-/// before the thread joins inside `WORKLOAD_STOP_DEADLINE`. A deeper ring buys
-/// scheduling margin and pays for it there.
-const FRAMES_IN_FLIGHT: usize = 3;
+/// Three was chosen for scheduling margin and turned out to be the load cap:
+/// a live supervised window delivered ~112 GB/s of unique traffic - a quarter
+/// of the plan - because the submit thread could not keep more than three
+/// submissions queued across a wake-up, so the engine drained between them.
+/// The validation gate then certified a card at ~25 % of its plan.
+///
+/// Six is the smallest depth that doubles the queued work (~6 x 156 ms at the
+/// planned period). The ring, not the plan, is what keeps the 3-D engine busy,
+/// so the depth is now the load lever rather than only a hiccup absorber.
+///
+/// The same depth bounds the stop tail: `stop()` sets the flag, the loop leaves
+/// within one retry sleep, and the window-end probe waits behind at most six
+/// queued submissions (~0.94 s at the planned period) before the thread joins
+/// inside `WORKLOAD_STOP_DEADLINE` (3 s). `PROBE_STOP_DRAIN_MS` is sized to that
+/// queue, and the plan test pins the arithmetic.
+const FRAMES_IN_FLIGHT: usize = 6;
 /// Row band the sweep permutes its reads on: `SWEEP_BAND_HEIGHT` rows are read
 /// as one contiguous run from a band offset by the per-submission rotation, so
 /// consecutive runs land megabytes apart across DRAM rows and banks instead of
@@ -163,11 +220,10 @@ pub const WORKLOAD_DRAM_PEAK_BYTES_PER_SEC: u64 = 456_000_000_000;
 /// Per-phase planning rates for the bandwidth estimate. The blend is ROP-bound
 /// and was measured in the ~209 GB/s band; the sweep moves 36 B/pixel, so DRAM
 /// sets its rate and 400 GB/s (88 % of peak) is the defensible planning number.
-/// Test-only basis, not a hardware guarantee.
-#[cfg(test)]
-const BLEND_DRAM_BYTES_PER_SEC: f64 = 230.0e9;
-#[cfg(test)]
-const SWEEP_DRAM_BYTES_PER_SEC: f64 = 400.0e9;
+/// Not a hardware guarantee: this is the plan the load gate measures a window
+/// against, and the same numbers the plan tests use.
+pub const BLEND_PLAN_BYTES_PER_SEC: f64 = 230.0e9;
+pub const SWEEP_PLAN_BYTES_PER_SEC: f64 = 400.0e9;
 #[cfg(test)]
 const DRAM_PEAK_BYTES_PER_SEC: f64 = 456.0e9;
 /// Measured practical ALU throughput of the blend shader (~64 % of peak) and
@@ -180,6 +236,19 @@ const SHADER_FLOPS_PER_SEC_CEILING: f64 = 13.7e12;
 /// backpressure (every query slot is occupied), not pacing: the sleep is only
 /// reached when the GPU already has `FRAMES_IN_FLIGHT` submissions queued.
 const BUSY_RETRY_MS: u64 = 1;
+/// How long a full submit ring may go without retiring work before the device
+/// is treated as hung rather than backpressured. A healthy queue retires a
+/// submission well inside this window; a wedged one never does, and the run
+/// must abort instead of waiting out its whole duration. Five seconds keeps a
+/// healthy-but-slow soak (0.7-0.9 s per submission on a loaded machine) inside
+/// the window while still failing a genuinely wedged queue inside the run.
+pub const HANG_DEADLINE_MS: u64 = 5000;
+
+/// The hang predicate, separated from the D3D loop so the deadline is provable
+/// without a GPU. `ms_since_retire` is the age of the current full-ring spell.
+pub(crate) fn hang_deadline_exceeded(ms_since_retire: f64) -> bool {
+    ms_since_retire.is_finite() && ms_since_retire >= HANG_DEADLINE_MS as f64
+}
 /// Windows rounds `Sleep` to the system timer (~15.6 ms). The ring has to hold
 /// more queued GPU work than this, or a late wake-up would still starve the
 /// engine; the plan test pins that margin.
@@ -195,11 +264,143 @@ const ARTIFACT_SIZE: u32 = 64;
 /// roughly every 1-2 s and never dominates the load.
 const ARTIFACT_CHECK_INTERVAL: u64 = 8;
 
+/// How long an issued probe readback may stay outstanding before the workload
+/// treats it as wedged. The probe no longer drains the queue: the copies are
+/// ordered on the stream, a dedicated query signals when they land, and only
+/// then is a staging texture mapped (see `issue_readback`/`poll_readbacks`).
+/// The budget is therefore the AGE of that in-flight readback, not the duration
+/// of a `Map` call, and it keeps its value and its meaning as a stall deadline:
+/// past it the submit thread stops issuing work, the run controller sees a
+/// frozen progress counter and the run aborts as `workload-stalled`.
+pub const PROBE_BUDGET_MS: u64 = 5000;
+
+/// Readback slots the probe keeps in flight. Two is the whole point of the
+/// non-blocking readback: one slot can be waiting on the GPU while the previous
+/// one is mapped and compared on the CPU, so a probe costs the submit thread a
+/// copy plus a `GetData` poll instead of a queue drain. The slot count is also
+/// the cap on outstanding readbacks: a due probe with every slot still
+/// unsignalled is skipped, never queued a third time, so a slow queue can never
+/// turn the probe into a submission-rate map loop. The staging cost is
+/// `PROBE_READBACK_SLOTS` x (3 MiB bands + 64 KiB ALU) = 6.1 MiB, which is
+/// noise next to the tens of gigabytes the stress passes stream.
+pub const PROBE_READBACK_SLOTS: usize = 2;
+
+/// How long the window-end probe waits for a readback the GPU has already been
+/// given. The stop path must not wait on the card: a healthy queue lands the
+/// final readback inside one submission (~150 ms), and `WORKLOAD_STOP_DEADLINE`
+/// is 3 s, so this bound leaves the join well over a second of room.
+///
+/// It is sized to the RING, not to one submission: the readback's copies are
+/// ordered behind every queued submission, which is `FRAMES_IN_FLIGHT` x the
+/// planned period (~0.94 s for six). A bound below that abandoned the
+/// window-end check on exactly the loaded windows this gate exists to accept.
+/// A readback still in flight when it expires is abandoned - never mapped,
+/// never counted - and the window ends with the evidence it actually gathered.
+const PROBE_STOP_DRAIN_MS: u64 = 1_200;
+
+/// Wall-clock bound between probe readbacks. The submission countdown above
+/// keys on submission volume, so a window whose submissions are slow can end
+/// with no check at all; this bound is an additional trigger that keeps a
+/// check inside every gap, at any submission rate.
+pub const PROBE_MAX_GAP_MS: u64 = 1500;
+
+/// Abort reason for a validation window that never stressed the card (see
+/// `validation_load_gate`). The VALUE is the renderer's existing reason
+/// vocabulary (`STABILITY_ABORT_REASON_COPY` already has `not-stressing`), so
+/// the UI can name the cause without a contract change; the NAME says what it
+/// means: the workload did not stress the GPU, so the window validates nothing.
+pub const WORKLOAD_NOT_STRESSING: &str = "not-stressing";
+
 /// The per-run probe cadence: submissions between render-integrity checks.
 /// A VRAM step asks for 1 (every submission); a long validation keeps the
-/// default 8. The probe itself is a rotating 64-row band of the poured target,
-/// never a full 3072-row readback: a full 36 MiB map/compare every submission
-/// would perturb the memory-bound load it is meant to measure.
+/// default 8. The probe itself is a rotating 64-row band of a verification
+/// target, never a full 3072-row readback: a full 36 MiB map/compare every
+/// submission would perturb the memory-bound load it is meant to measure.
+///
+/// # Why the probe reads a *lagged* band from a *verification* target
+///
+/// The original probe read the band the blend phase had written last, at the
+/// start of the next submission, with no work in between. That band had just
+/// been written by a submission whose sweep and blend had already streamed
+/// 40 GiB, and it was then re-read microseconds later - so it was almost
+/// certainly still resident in L2, and the probe exercised the cache, not DRAM.
+/// The blend shader also `return`ed the exact pattern *before* the `Load` and
+/// the ALU chain, so the probe never touched the compute path either.
+///
+/// The fix is structural, not a bigger band:
+/// - `PROBE_VERIFICATION_TARGETS` targets are reserved out of every traffic
+///   phase (sweep destination/sources, copies, clears and the blend rotation),
+///   so nothing rewrites their bytes between the band write and the readback;
+/// - the band is written by a dedicated band-height pass and read back
+///   `PROBE_LAG_SUBMISSIONS` submissions later, so at least one full ~40 GiB
+///   sweep of DRAM traffic intervenes and evicts it from L2;
+/// - `PROBE_BANDS_PER_CHECK` such bands (one per verification target) are
+///   copied into ONE readback slot and compared together, so a check costs
+///   K x 768 KiB = 3 MiB instead of 768 KiB and still issues one query.
+///
+/// Expected bytes are unchanged: the pattern is band-relative (x, band row,
+/// 7x+13row), so the same `band_expected` buffer is the oracle for every band.
+pub const PROBE_MODE: &str = "lagged-dram";
+/// Verification targets reserved out of the traffic phases (K). Four keeps the
+/// readback at 3 MiB per check and gives every check four distinct lagged bands.
+pub const PROBE_VERIFICATION_TARGETS: usize = 4;
+/// Submissions between a band write and the probe that reads it. Two is the
+/// floor: one full submission (~40 GiB of sweep traffic) intervenes, which is
+/// thousands of times the L2 capacity.
+pub const PROBE_LAG_SUBMISSIONS: u64 = 2;
+/// Lagged bands one check reads back, one per verification target.
+pub const PROBE_BANDS_PER_CHECK: usize = 4;
+
+/// # The exact-ALU compute oracle
+///
+/// The lagged band proves *memory* integrity: a byte the stress passes wrote is
+/// read back from DRAM and compared. It cannot prove the shader *computed* the
+/// byte, because the band branch returns a position-derived integer pattern and
+/// the blended passes only write to destinations that are never read.
+///
+/// This oracle closes that gap. A 256x64 `R8G8B8A8_UINT` target (64 KiB) is drawn
+/// on every probe readback by a pixel shader that runs a pure integer chain over
+/// `SV_Position.xy` and a per-check seed. Integer ALU wraps mod 2^32 and is exact
+/// at every optimisation level (reassociation and distribution preserve the
+/// result), so there is no fast-math or transcendental tolerance to choose: the
+/// CPU recomputes the same 32 bits per pixel and the comparison is byte-exact.
+/// One wrong byte is one artifact error, on the existing abort path.
+///
+/// The oracle is copied into its OWN `R8G8B8A8_UINT` staging texture and read
+/// by a second, 64 KiB `Map` next to the lagged-band map. UINT -> UNORM is not
+/// a legal D3D11 copy, so the oracle can never share the band staging texture;
+/// the two maps keep their existing sizes (3 MiB of bands, 64 KiB of ALU).
+const ALU_ORACLE_WIDTH: u32 = 256;
+const ALU_ORACLE_HEIGHT: u32 = 64;
+
+/// `probeCoverage.computeOracle` values. `exact-alu` means the readback
+/// included the integer oracle and found it byte-exact; `not-measured` means
+/// the workload built no oracle, so a pass is memory evidence only and must
+/// never be read as ALU evidence.
+pub const COMPUTE_ORACLE_MODE: &str = "exact-alu";
+pub const COMPUTE_ORACLE_NOT_MEASURED: &str = "not-measured";
+
+/// Multipliers and shift amounts of the oracle's integer hash. The HLSL is
+/// generated from these literals, so the shader and the CPU expectation cannot
+/// drift apart - not only in the multipliers but in every constant of the chain.
+const ALU_MUL_X: u32 = 0x9E37_79B1;
+const ALU_MUL_Y: u32 = 0x85EB_CA6B;
+const ALU_MUL_C: u32 = 0x7FEB_352D;
+const ALU_MUL_D: u32 = 0x846C_A68B;
+const ALU_MUL_E: u32 = 0x9E37_79B9;
+/// Per-pixel addend terms: `a = x + ALU_Y_TERM*y + seed`,
+/// `b = x*y + ALU_SEED_TERM*seed + ALU_BIAS`,
+/// `c = (x+1)*ALU_MUL_E + (y+1)*ALU_Y_STRIDE`.
+const ALU_Y_TERM: u32 = 7;
+const ALU_SEED_TERM: u32 = 13;
+const ALU_BIAS: u32 = 101;
+const ALU_Y_STRIDE: u32 = 40_503;
+/// Shifts of the hash and the final mix. Named so the HLSL template and the CPU
+/// function are generated from the same numbers.
+const ALU_SHIFT_HI: u32 = 16;
+const ALU_SHIFT_MID: u32 = 15;
+const ALU_SHIFT_B: u32 = 7;
+const ALU_SHIFT_C: u32 = 13;
 fn probe_interval_from(target: &Value) -> u64 {
     let raw = target.get("probeInterval");
     raw.and_then(Value::as_u64)
@@ -209,6 +410,126 @@ fn probe_interval_from(target: &Value) -> u64 {
         .unwrap_or(ARTIFACT_CHECK_INTERVAL)
         .clamp(1, 64)
 }
+
+/// Whether the next submission should probe. `countdown` is the existing
+/// submission-countdown trigger (preserved exactly); `ms_since_last_check` is
+/// `None` until a readback has been recorded, so a fresh workload probes until
+/// its first check lands instead of waiting out a whole interval. Pure, so the
+/// wall-clock bound is provable on a synthetic clock without a GPU.
+fn probe_due(countdown: u64, ms_since_last_check: Option<u64>) -> bool {
+    countdown == 0 || ms_since_last_check.is_none_or(|elapsed| elapsed >= PROBE_MAX_GAP_MS)
+}
+
+/// Whether the oldest outstanding probe readback has outstayed its budget.
+/// Pure, so the deadline is provable on a synthetic clock without a GPU. A
+/// readback that never signals is not a mismatch (unread bytes prove nothing
+/// about the GPU's output) and not a pass: it is a stall, and the run must
+/// abort as `workload-stalled` exactly like a frozen submitter.
+pub(crate) fn probe_overdue(age_ms: u64) -> bool { age_ms >= PROBE_BUDGET_MS }
+
+/// How long a window-end readback may be drained on the stop path.
+pub(crate) fn probe_stop_drain() -> Duration { Duration::from_millis(PROBE_STOP_DRAIN_MS) }
+
+/// # The host load gate (why a "passed" window can still prove nothing)
+///
+/// The renderer already refuses to promote a supervised window that recorded
+/// neither enough checks nor enough throughput (`TUNING_SOAK_MIN_ARTIFACT_CHECKS`
+/// / `TUNING_SOAK_MIN_CHECKS_PER_SEC` / `AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC`),
+/// but it is not sufficient: the host is what records the last-known-good tuple
+/// and completes the manual-apply lease, so a hole here is a hole in the tuning
+/// journal even when every UI surface is correct. A renderer that is older than
+/// the rule, a run finished through another caller, or a report read offline all
+/// skip that gate.
+///
+/// A window that never stressed the card cannot validate a tuning. The floors
+/// are all measured over the run's own elapsed time:
+/// - `checksPerSec`: fewer than 4 completed readbacks per second is the
+///   interval-1 degenerate cadence the blocking probe produced (~0.05/s while it
+///   stalled every submission);
+/// - `workloadUniqueBytesPerSec`: the unique (DRAM-comparable) rate must reach
+///   `VALIDATION_MIN_UNIQUE_PLAN_RATIO` of the rate the workload was PLANNED
+///   for, never a fixed absolute number. A 50 GB/s absolute floor was passed by
+///   a queue that delivered ~112 GB/s - a quarter of the plan - so the gate
+///   certified a card nobody had loaded;
+/// - `workloadFramesInFlight`: fewer than two queued submissions is the ring
+///   having drained, which is exactly the "paced, not stressed" defect;
+/// - `meanPowerW`: the board's own mean power over the window, as a fraction of
+///   the applied sustained limit (`thresholdLimits.powerW`). A stressed card
+///   sits on its limit; the padded window drew ~52 W against a ~217 W limit.
+///   Only judged when a watts limit was actually applied - a percent-shaped
+///   limit has no watts to compare against, and the utilization floor carries
+///   the evidence there;
+/// - `gpuUtilPct`: the mean measured utilization, so a window that draws power
+///   in bursts but idles between them still fails.
+///
+/// The predicate is fail-closed: a missing or non-finite measurement fails its
+/// floor instead of passing it, because absent evidence is not evidence of load.
+/// Returns the name of the floor that failed, so the abort detail names *why*
+/// the window was not stressing.
+pub fn validation_load_gate(window: &ValidationLoad) -> Option<&'static str> {
+    if !(window.checks_per_sec >= VALIDATION_MIN_CHECKS_PER_SEC) { return Some("checksPerSec"); }
+    let ratio = if window.plan_bytes_per_sec.is_finite() && window.plan_bytes_per_sec > 0.0 {
+        window.unique_bytes_per_sec / window.plan_bytes_per_sec
+    } else {
+        f64::NAN
+    };
+    if !(ratio >= VALIDATION_MIN_UNIQUE_PLAN_RATIO) { return Some("workloadUniqueBytesPerSec"); }
+    if !(window.frames_in_flight >= VALIDATION_MIN_FRAMES_IN_FLIGHT) {
+        return Some("workloadFramesInFlight");
+    }
+    if let Some(limit) = window.power_limit_w.filter(|limit| limit.is_finite() && *limit > 0.0) {
+        let fraction = window.mean_power_w
+            .filter(|power| power.is_finite())
+            .map_or(f64::NAN, |power| power / limit);
+        if !(fraction >= VALIDATION_MIN_POWER_FRACTION) { return Some("meanPowerW"); }
+    }
+    if !(window.mean_util_pct.is_some_and(|util| util.is_finite()
+        && util >= VALIDATION_MIN_UTIL_PCT)) {
+        return Some("gpuUtilPct");
+    }
+    None
+}
+
+/// The measured window one validation-load verdict is made from.
+#[derive(Clone, Copy, Debug)]
+pub struct ValidationLoad {
+    /// Completed probe readbacks per second over the run's own elapsed time.
+    pub checks_per_sec: f64,
+    /// Unique (DRAM-comparable) bytes per second the window retired.
+    pub unique_bytes_per_sec: f64,
+    /// The unique-bytes rate the workload plan sized this window for. The floor
+    /// is a RATIO of this, never a fixed absolute number.
+    pub plan_bytes_per_sec: f64,
+    /// Submissions queued when the window ended.
+    pub frames_in_flight: f64,
+    /// Mean measured board power, against the APPLIED sustained limit.
+    pub mean_power_w: Option<f64>,
+    pub power_limit_w: Option<f64>,
+    /// Mean measured utilization for the window.
+    pub mean_util_pct: Option<f64>,
+}
+
+/// Completed probe readbacks per second a validation window must record.
+pub const VALIDATION_MIN_CHECKS_PER_SEC: f64 = 4.0;
+/// Fraction of the PLANNED unique-bytes rate a validation window must reach.
+///
+/// The plan is ~380-430 GB/s of issued traffic (88-92 % of the published
+/// 456 GB/s peak); the unique counter is the DRAM-comparable subset of it, so
+/// the plan's own unique rate is the reference, not the peak and not an
+/// absolute number another allocation could also pass. 60 % of the plan is a
+/// real load with room for a hotter or slightly throttled sample, and it
+/// rejects a ring that delivers a fraction of what it planned.
+pub const VALIDATION_MIN_UNIQUE_PLAN_RATIO: f64 = 0.60;
+/// Submissions that must be queued for the load to be a load.
+pub const VALIDATION_MIN_FRAMES_IN_FLIGHT: f64 = 2.0;
+/// Fraction of the applied sustained power limit a validation window must draw.
+///
+/// A DRAM-bound soak runs the card at its limit; the padded window drew a
+/// quarter of it. The floor is well under a limit-sitting card so a cooler or
+/// lower-clock sample is not failed for its own thermals.
+pub const VALIDATION_MIN_POWER_FRACTION: f64 = 0.65;
+/// Mean utilization a validation window must measure.
+pub const VALIDATION_MIN_UTIL_PCT: f64 = 60.0;
 /// DXGI device-loss HRESULTs. `GetDeviceRemovedReason` returns one of these
 /// after a TDR, and a failed `GetData`/`Map` can surface the same codes, so
 /// both paths classify through this list instead of guessing at a message.
@@ -244,6 +565,9 @@ pub struct TickWork {
     pub blend_draws: usize,
     pub sweep_draws: usize,
     pub clears: usize,
+    /// Band-height pass that writes the lagged probe band onto the rotating
+    /// verification target. The only work that touches the verification set.
+    pub verify_draws: usize,
 }
 
 impl TickWork {
@@ -251,18 +575,20 @@ impl TickWork {
         // Two targets are the floor for every phase: a pass cannot sample the
         // target it renders into, and the sweep has to keep its eight sources
         // distinct from the destination as well.
-        let sweepable = texture_count > SWEEP_READS_PER_PIXEL;
+        let traffic = traffic_target_count(texture_count);
+        let sweepable = traffic > SWEEP_READS_PER_PIXEL;
         Self {
-            copies: if texture_count > 1 { COPIES_PER_TICK } else { 0 },
-            blend_draws: if texture_count > 1 { BLEND_PASSES_PER_TICK } else { 0 },
+            copies: if traffic > 1 { COPIES_PER_TICK } else { 0 },
+            blend_draws: if traffic > 1 { BLEND_PASSES_PER_TICK } else { 0 },
             sweep_draws: if sweepable { SWEEP_PASSES_PER_TICK } else { 0 },
             clears: CLEARS_PER_TICK,
+            verify_draws: usize::from(verification_target_count(texture_count) > 0),
         }
     }
 
     /// Draw calls the submission issues. The submit thread's CPU cost tracks
     /// this, not the byte count: the sweep moves 9 targets per call.
-    pub fn draw_calls(&self) -> usize { self.blend_draws + self.sweep_draws }
+    pub fn draw_calls(&self) -> usize { self.blend_draws + self.sweep_draws + self.verify_draws }
 
     /// True for a degenerate allocation that has nothing to submit.
     pub fn is_empty(&self) -> bool { self.draw_calls() == 0 && self.copies == 0 }
@@ -275,6 +601,11 @@ impl TickWork {
     /// Traffic the blended, sampled passes issue: a pass reads one target
     /// (`Load`), blends into a second (ROP read + write) and writes it back.
     /// Counted per pass, so this is issued traffic, not unique DRAM bytes.
+    ///
+    /// The verification pass is deliberately excluded: it rasterises only
+    /// `ARTIFACT_BAND_HEIGHT` rows (768 KiB of stores, no full-target read or
+    /// write), so counting it as a blend pass would overstate the plan by
+    /// ~108 MiB per submission instead of understating it by 0.75 MiB.
     pub fn blend_dram_bytes(&self) -> u64 {
         self.blend_draws as u64 * TEXTURE_BYTES * PASS_DRAM_MULTIPLIER
     }
@@ -306,14 +637,17 @@ impl TickWork {
         // The resident set never exceeds the texture cap (allocation_plan
         // clamps it), so a caller beyond it is a bug, not something to guess at.
         if texture_count == 0 || texture_count > MAX_TEXTURE_COUNT { return 0; }
+        let traffic = traffic_target_count(texture_count);
+        if traffic == 0 { return 0; }
         let mut reads = vec![false; texture_count];
         let mut writes = vec![false; texture_count];
         for pass in 0..self.blend_draws {
             let index = blend_target_index(pass, tick, texture_count);
             // The blend samples a neighbour and read-modify-writes its own
-            // destination: both are reads of distinct locations.
+            // destination: both are reads of distinct locations. The neighbour
+            // is the next *traffic* target, never a reserved verification one.
             reads[index] = true;
-            reads[(index + 1) % texture_count] = true;
+            reads[(index + 1) % traffic] = true;
             writes[index] = true;
         }
         for pass in 0..self.sweep_draws {
@@ -333,58 +667,123 @@ impl TickWork {
     pub fn shader_flops(&self) -> u64 {
         self.blend_draws as u64 * PIXELS_PER_PASS * SHADER_ITERATIONS as u64 * SHADER_FLOPS_PER_ITERATION
     }
+
+    /// The submission period the plan sizes for: the blend and sweep memory
+    /// time at the per-phase planning rates. The phases run in sequence inside
+    /// one submission, so the period is their sum.
+    pub fn planned_submission_period(&self) -> Duration {
+        let seconds = self.blend_dram_bytes() as f64 / BLEND_PLAN_BYTES_PER_SEC
+            + self.sweep_dram_bytes() as f64 / SWEEP_PLAN_BYTES_PER_SEC;
+        if seconds.is_finite() && seconds > 0.0 {
+            Duration::from_secs_f64(seconds)
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    /// The unique (DRAM-comparable) bytes per second this plan sizes for.
+    ///
+    /// The host load gate compares a MEASURED window to this rate, so the floor
+    /// is a ratio of the plan rather than an absolute number that a different
+    /// allocation - or a starved ring - could also pass.
+    pub fn plan_unique_bytes_per_sec(&self, texture_count: usize) -> f64 {
+        let seconds = self.planned_submission_period().as_secs_f64();
+        if !(seconds.is_finite() && seconds > 0.0) { return 0.0; }
+        self.unique_dram_bytes(texture_count, 0) as f64 / seconds
+    }
+}
+
+/// How many targets are reserved for the lagged probe. `PROBE_VERIFICATION_TARGETS`
+/// is the design value, but the sweep still needs its eight sources plus a
+/// destination inside the traffic set, so a small allocation keeps only what it
+/// can spare and a count below the analytic minimum keeps none.
+fn verification_target_count(count: usize) -> usize {
+    PROBE_VERIFICATION_TARGETS.min(count.saturating_sub(SWEEP_READS_PER_PIXEL + 1))
+}
+
+/// Targets every traffic phase may use: everything except the reserved tail.
+///
+/// The verification targets are the **last** `verification_target_count`
+/// indices, so the traffic indices are exactly `0..traffic` and no index math
+/// has to interleave around a hole. That is what makes the exclusion provable
+/// for any allocation: the sweep, the copies, the clears and the blend rotation
+/// all take their modulus from this value, so none of them can name a reserved
+/// index.
+fn traffic_target_count(count: usize) -> usize {
+    count.saturating_sub(verification_target_count(count))
+}
+
+/// True when `index` is a reserved verification target at this allocation size.
+fn is_verification_target_index(index: usize, count: usize) -> bool {
+    index >= traffic_target_count(count)
+}
+
+/// The verification target the band pass writes this submission. Rotation is
+/// one slot per submission over the reserved tail, so four consecutive
+/// submissions fill all four and every check reads four distinct lags.
+fn verification_target_index(tick: u64, count: usize) -> Option<usize> {
+    let reserved = verification_target_count(count);
+    if reserved == 0 { return None; }
+    Some(traffic_target_count(count) + (tick % reserved as u64) as usize)
 }
 
 /// The blend target of one pass. The rotation advances one target per pass and
-/// one per submission, so a run covers every resident target.
+/// one per submission over the *traffic* set, so a run covers every stressed
+/// target and never lands on a verification target (a later blend pass would
+/// fold the pure-banded bytes away with its 0.25 alpha).
 fn blend_target_index(pass: usize, tick: u64, count: usize) -> usize {
-    if count == 0 { 0 } else { (tick as usize).wrapping_add(pass) % count }
+    let traffic = traffic_target_count(count);
+    if traffic == 0 { 0 } else { (tick as usize).wrapping_add(pass) % traffic }
 }
 
-/// The target the probe reads back: the one the blend phase wrote last. It is
-/// also the reason the blend phase runs after the sweep and the clears, so the
-/// band it wrote is still there when the next submission probes it.
-fn last_blend_target(tick: u64, work: &TickWork, count: usize) -> Option<usize> {
-    if work.blend_draws == 0 || count == 0 { None }
-    else { Some(blend_target_index(work.blend_draws - 1, tick, count)) }
+/// The target the clears wipe. Clears run on the traffic set for the same
+/// reason as the blend: a clear between a verification band write and its
+/// lagged readback would turn a healthy GPU into a false mismatch.
+fn clear_target_index(pass: usize, tick: u64, count: usize) -> usize {
+    let traffic = traffic_target_count(count);
+    if traffic == 0 { 0 } else { (tick as usize).wrapping_add(pass) % traffic }
 }
 
-/// Distance between the sweep's source targets. `count / (reads + 1)` keeps
-/// `(read + 1) * step < count`, so no source can alias the destination, and
-/// the eight reads of one pass land across the whole allocation.
+/// Distance between the sweep's source targets. `traffic / (reads + 1)` keeps
+/// `(read + 1) * step < traffic`, so no source can alias the destination, and
+/// the eight reads of one pass land across the whole traffic set.
 fn sweep_source_step(count: usize) -> usize {
-    (count / (SWEEP_READS_PER_PIXEL + 1)).max(1)
+    (traffic_target_count(count) / (SWEEP_READS_PER_PIXEL + 1)).max(1)
 }
 
 /// The target one sweep pass writes. Consecutive passes walk consecutive
 /// targets, so a sweep sweeps: with eight sources per pass, 128 passes touch
-/// every target of any allocation up to the 512-target cap.
+/// every traffic target of any allocation up to the 512-target cap.
 fn sweep_target_index(pass: usize, tick: u64, count: usize, work: &TickWork) -> usize {
-    if count == 0 { return 0; }
-    let start = (tick.wrapping_mul(work.sweep_draws as u64)) % count as u64;
-    (start as usize).wrapping_add(pass) % count
+    let traffic = traffic_target_count(count);
+    if traffic == 0 { return 0; }
+    let start = (tick.wrapping_mul(work.sweep_draws as u64)) % traffic as u64;
+    (start as usize).wrapping_add(pass) % traffic
 }
 
-/// The `read`-th source target of a sweep pass, strided across the resident
-/// set from the destination.
+/// The `read`-th source target of a sweep pass, strided across the traffic set
+/// from the destination.
 fn sweep_source_index(target: usize, read: usize, count: usize) -> usize {
-    if count == 0 { return 0; }
-    target.wrapping_add((read + 1).wrapping_mul(sweep_source_step(count))) % count
+    let traffic = traffic_target_count(count);
+    if traffic == 0 { return 0; }
+    target.wrapping_add((read + 1).wrapping_mul(sweep_source_step(count))) % traffic
 }
 
-/// The source of one token copy: the copies walk the allocation instead of
+/// The source of one token copy: the copies walk the traffic set instead of
 /// copying the same two targets, without costing more copy calls.
 fn copy_source_index(pass: usize, tick: u64, count: usize) -> usize {
-    if count == 0 { return 0; }
-    let step = (count / COPIES_PER_TICK.max(1)).max(1);
-    (tick as usize).wrapping_add(pass.wrapping_mul(step)) % count
+    let traffic = traffic_target_count(count);
+    if traffic == 0 { return 0; }
+    let step = (traffic / COPIES_PER_TICK.max(1)).max(1);
+    (tick as usize).wrapping_add(pass.wrapping_mul(step)) % traffic
 }
 
-/// The destination of one token copy: the far half of the allocation, so the
-/// copy traffic spans the resident set.
+/// The destination of one token copy: the far half of the traffic set, so the
+/// copy traffic spans the resident allocation.
 fn copy_dest_index(source: usize, count: usize) -> usize {
-    if count == 0 { return 0; }
-    source.wrapping_add((count / 2).max(1)) % count
+    let traffic = traffic_target_count(count);
+    if traffic == 0 { return 0; }
+    source.wrapping_add((traffic / 2).max(1)) % traffic
 }
 
 /// The traffic rate a run has actually sustained: cumulative bytes over the
@@ -440,8 +839,40 @@ impl FrameRing {
         slot
     }
 
-    /// Every in-flight query has completed (a blocking readback drained them).
-    fn drain(&mut self) { self.pending = 0; }
+}
+
+/// The probe readback ring's slot bookkeeping, split from the D3D11 objects so
+/// the one rule that must never break - a slot is not reused while its query is
+/// still unsignalled - is provable without a GPU.
+///
+/// The ring is a set, not a queue: any free slot can take the next readback, and
+/// a slot only becomes free when the query for its copies has `S_OK`ed and its
+/// staging textures have been mapped, compared and unmapped exactly once.
+#[derive(Debug)]
+struct ReadbackSlots {
+    occupied: [bool; PROBE_READBACK_SLOTS],
+}
+
+impl ReadbackSlots {
+    fn new() -> Self { Self { occupied: [false; PROBE_READBACK_SLOTS] } }
+
+    /// Claims a free slot for the readback about to be issued. `None` means
+    /// every slot is still waiting on the GPU: the caller skips this probe
+    /// instead of blocking, and the cap on outstanding readbacks holds.
+    fn claim(&mut self) -> Option<usize> {
+        let slot = self.occupied.iter().position(|busy| !busy)?;
+        self.occupied[slot] = true;
+        Some(slot)
+    }
+
+    /// Frees a slot whose query signalled and whose maps are done.
+    fn release(&mut self, slot: usize) {
+        if let Some(flag) = self.occupied.get_mut(slot) { *flag = false; }
+    }
+
+    fn occupied(&self) -> usize { self.occupied.iter().filter(|busy| **busy).count() }
+
+    fn is_empty(&self) -> bool { self.occupied() == 0 }
 }
 
 #[derive(Clone, Debug)]
@@ -458,8 +889,55 @@ struct AllocationSummary {
     reason: Option<String>,
 }
 
+/// Bytes in a binary gigabyte, used only by the soak sizing constants.
+const GIB: u64 = 1024 * 1024 * 1024;
+/// Share of the adapter's reported VRAM the soak targets.
+///
+/// # Why not 80 %
+///
+/// The soak's job is to keep DRAM busy, not to own the card. At 80 % of a
+/// 12 GB B580 (a reported 12.73e9 B) the resident set was **10.19 GB**, leaving
+/// ~1.8 GB for the desktop, the compositor and WebView2. Residency then paged:
+/// frames in flight collapsed to one, the run read ~20 GB/s, 56 W and 43 C, and
+/// the "not stressing" guard failed the step even though the allocation was
+/// full. A smaller resident set that fits beside the desktop keeps the 3-D
+/// engine fed, which is what shows up as high W, high GB/s and frames in
+/// flight >= 2. The set is still tens of times larger than L2, so DRAM (not the
+/// cache) still sets the rate.
+const SOAK_VRAM_PERCENT: u64 = 60;
+/// VRAM the soak always leaves to the rest of the system: the desktop,
+/// compositor, WebView2's surfaces and the driver's own residency. This is the
+/// second half of `min(SOAK_VRAM_PERCENT of total, total - HEADROOM)`; on a
+/// 12 GB card the percentage cap binds first (~7.6 GB, ~5 GB left), and this
+/// floor keeps a future percentage raise from re-creating the paging defect.
+const SOAK_VRAM_HEADROOM_BYTES: u64 = 4 * GIB;
+/// Smallest resident set the soak will build, for adapters small enough that
+/// the percentage/headroom rule lands below it. Nine 3072x3072 targets are the
+/// analytic minimum (the sweep needs eight distinct sources plus its
+/// destination) and this floor is far above that, so a small card still gets a
+/// real streaming set instead of a two-target toy. Capped at half the card in
+/// `soak_vram_target_bytes` so the floor can never fill a smaller card.
+const SOAK_VRAM_FLOOR_BYTES: u64 = 2 * GIB;
+/// Adapter VRAM the soak assumes when DXGI reports none. Fixed and conservative
+/// rather than a guess at the card: 4 GiB is a real soak on any Arc and cannot
+/// starve a desktop on a card that would have reported 4-8 GB.
+const SOAK_VRAM_UNKNOWN_TOTAL_BYTES: u64 = 4 * GIB;
+
+/// The VRAM the soak will try to allocate, from the adapter's reported total.
+/// Pure, so the sizing is provable for fake adapters of any size without a GPU:
+/// 60 % of a 12 GB B580 is ~7.6 GB (not the old ~10.19 GB), a small adapter
+/// lands on the floor, and an unknown total lands on the fixed conservative
+/// cap. Never zero, so an allocation request always exists to report on.
+fn soak_vram_target_bytes(total_bytes: u64) -> u64 {
+    if total_bytes == 0 { return SOAK_VRAM_UNKNOWN_TOTAL_BYTES; }
+    let percent_of_total = ((total_bytes as u128 * SOAK_VRAM_PERCENT as u128) / 100) as u64;
+    let headroom_capped = total_bytes.saturating_sub(SOAK_VRAM_HEADROOM_BYTES);
+    let floor = SOAK_VRAM_FLOOR_BYTES.min(total_bytes / 2);
+    percent_of_total.min(headroom_capped).max(floor)
+}
+
 fn allocation_plan(nominal_bytes: u64) -> AllocationPlan {
-    let target_bytes = ((nominal_bytes as u128 * 80 + 99) / 100).min(u64::MAX as u128) as u64;
+    let target_bytes = soak_vram_target_bytes(nominal_bytes);
     let requested = target_bytes.saturating_add(TEXTURE_BYTES - 1) / TEXTURE_BYTES;
     AllocationPlan {
         target_bytes,
@@ -500,6 +978,21 @@ pub struct WorkloadHealth {
     artifact_checks: AtomicU64,
     /// Times the device stopped retiring work (event query never completed).
     hang_count: AtomicU64,
+    /// True while the submit thread is inside a probe readback's `Map`. The
+    /// copies are now ordered and polled, so the thread is inside this window
+    /// only once the query has signalled; it is kept published because a driver
+    /// whose `Map` blocks anyway is exactly the wedge the run controller must
+    /// still be able to see.
+    probe_in_flight: AtomicBool,
+    probe_started: Mutex<Option<Instant>>,
+    /// Longest probe observation this run has recorded, in ms: the age of an
+    /// outstanding readback at the moment it completed, and the duration of any
+    /// `Map` window. Persisted with the report so a stalled readback is
+    /// diagnosable from the stored run alone instead of from a live status.
+    probe_wait_ms_max: AtomicU64,
+    /// When the last readback completed. `None` means no check has landed yet,
+    /// which makes the next submission probe immediately.
+    last_check: Mutex<Option<Instant>>,
 }
 
 impl WorkloadHealth {
@@ -517,9 +1010,68 @@ impl WorkloadHealth {
         self.artifact_error_count.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// Records one completed probe readback, whether it matched or not.
+    /// Records one completed probe readback, whether it matched or not. The
+    /// timestamp starts the wall-clock gap that bounds the next probe.
     pub fn record_artifact_check(&self) -> u64 {
+        if let Ok(mut slot) = self.last_check.lock() { *slot = Some(Instant::now()); }
         self.artifact_checks.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Marks the start of a probe `Map` window. Called immediately before the
+    /// map/compare so the run controller can attribute a blocking driver to the
+    /// readback it is running.
+    pub fn begin_probe(&self) {
+        if let Ok(mut slot) = self.probe_started.lock() { *slot = Some(Instant::now()); }
+        self.probe_in_flight.store(true, Ordering::SeqCst);
+    }
+
+    /// Clears the in-flight marker once the `Map`/compare returned, folding the
+    /// window into the run's maximum so a pathologically slow map survives the
+    /// run in the persisted report.
+    pub fn end_probe(&self) {
+        let waited = self.probe_started.lock().ok().and_then(|slot| *slot)
+            .map(|started| started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+        if let Some(waited) = waited { self.record_probe_wait(waited); }
+        self.probe_in_flight.store(false, Ordering::SeqCst);
+        if let Ok(mut slot) = self.probe_started.lock() { *slot = None; }
+    }
+
+    /// Publishes a readback as overdue: the query for its copies has not
+    /// signalled inside `PROBE_BUDGET_MS`. The marker names the readback's own
+    /// issue time so `probe_wait_ms` reads past the budget - the run controller
+    /// only exempts a probe that is still inside it.
+    fn mark_probe_overdue(&self, issued: Instant) {
+        if let Ok(mut slot) = self.probe_started.lock() { *slot = Some(issued); }
+        self.probe_in_flight.store(true, Ordering::SeqCst);
+    }
+
+    /// Folds one probe observation (readback age or map wait, in ms) into the
+    /// run's maximum. Additive telemetry: a healthy run's figure is bounded by
+    /// the budget, and a stalled one shows how far past it it got.
+    pub fn record_probe_wait(&self, ms: u64) {
+        self.probe_wait_ms_max.fetch_max(ms, Ordering::SeqCst);
+    }
+
+    pub fn probe_wait_ms_max(&self) -> u64 { self.probe_wait_ms_max.load(Ordering::SeqCst) }
+
+    pub fn probe_in_flight(&self) -> bool { self.probe_in_flight.load(Ordering::SeqCst) }
+
+    /// How long the current probe has been inside its `Map` window - or, when
+    /// the readback was marked overdue, how long that readback had been in
+    /// flight. Zero when no probe is in flight, so a status reader never sees a
+    /// stale wait.
+    pub fn probe_wait_ms(&self) -> u64 {
+        if !self.probe_in_flight.load(Ordering::SeqCst) { return 0; }
+        self.probe_started.lock().ok().and_then(|slot| *slot)
+            .map(|started| started.elapsed().as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or(0)
+    }
+
+    /// Milliseconds since the last recorded readback, or `None` when none has
+    /// landed yet.
+    pub fn ms_since_last_check(&self) -> Option<u64> {
+        self.last_check.lock().ok().and_then(|slot| *slot)
+            .map(|last| last.elapsed().as_millis().min(u64::MAX as u128) as u64)
     }
 
     pub fn tdr_count(&self) -> u64 { self.tdr_count.load(Ordering::SeqCst) }
@@ -575,6 +1127,93 @@ fn artifact_band_expected() -> Vec<u8> {
     out
 }
 
+/// The oracle's per-check seed, derived from the submission tick. Every
+/// readback therefore exercises different operand values while the expectation
+/// stays a pure function of `(x, y, seed)` the CPU recomputes exactly. Mixed
+/// with a Knuth constant so consecutive submissions are far apart.
+fn alu_oracle_seed(tick: u64) -> u32 {
+    (tick.wrapping_mul(ALU_MUL_E as u64) ^ (tick >> 32)) as u32
+}
+
+/// The exact-ALU oracle's 32-bit integer result for one pixel, split into the
+/// four bytes an `R8G8B8A8_UINT` render target stores. Pure integer arithmetic
+/// on purpose: HLSL `uint` add/multiply/shift/xor are mod-2^32 and exact under
+/// any optimisation, so this function and the generated HLSL are the same
+/// function, not two approximations of one.
+fn alu_oracle_pixel(x: u32, y: u32, seed: u32) -> [u8; 4] {
+    let mut h = x.wrapping_mul(ALU_MUL_X)
+        .wrapping_add(y.wrapping_mul(ALU_MUL_Y))
+        .wrapping_add(seed);
+    h ^= h >> ALU_SHIFT_HI;
+    h = h.wrapping_mul(ALU_MUL_C);
+    h ^= h >> ALU_SHIFT_MID;
+    h = h.wrapping_mul(ALU_MUL_D);
+    h ^= h >> ALU_SHIFT_HI;
+    let a = x.wrapping_add(y.wrapping_mul(ALU_Y_TERM)).wrapping_add(seed);
+    let mut b = x.wrapping_mul(y)
+        .wrapping_add(seed.wrapping_mul(ALU_SEED_TERM))
+        .wrapping_add(ALU_BIAS);
+    b ^= b >> ALU_SHIFT_B;
+    let mut c = x.wrapping_add(1).wrapping_mul(ALU_MUL_E)
+        .wrapping_add(y.wrapping_add(1).wrapping_mul(ALU_Y_STRIDE));
+    c ^= c << ALU_SHIFT_C;
+    let d = h.wrapping_add(a.wrapping_mul(3)).wrapping_add(b).wrapping_add(c);
+    [d as u8, (d >> 8) as u8, (d >> 16) as u8, (d >> 24) as u8]
+}
+
+/// Fills `out` with the oracle's expected bytes for a whole check, reusing the
+/// caller's buffer so a probe every submission does not allocate.
+fn fill_alu_oracle_expected(seed: u32, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(ALU_ORACLE_WIDTH as usize * ALU_ORACLE_HEIGHT as usize * 4);
+    for y in 0..ALU_ORACLE_HEIGHT {
+        for x in 0..ALU_ORACLE_WIDTH {
+            out.extend_from_slice(&alu_oracle_pixel(x, y, seed));
+        }
+    }
+}
+
+/// The whole expectation for one seed. Production fills straight into the
+/// readback slot's buffer (`issue_readback`), so this owned copy exists for the
+/// tests that pin the CPU function against the generated HLSL.
+#[cfg(test)]
+fn alu_oracle_expected(seed: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    fill_alu_oracle_expected(seed, &mut out);
+    out
+}
+
+/// Bytes in the oracle's own staging readback that differ from the expectation.
+/// The staging texture is exactly `ALU_ORACLE_WIDTH x ALU_ORACLE_HEIGHT`, so the
+/// region starts at row 0 and follows `row_pitch` (the driver may pad rows); a
+/// short row counts as mismatched so a broken map can never look clean. With
+/// `inject` (debug only) one expected byte is flipped, which teaches the check a
+/// wrong answer and proves the detection chain.
+fn alu_oracle_mismatched_bytes(
+    expected: &[u8], row_pitch: u32, data: &[u8], inject: bool,
+) -> u64 {
+    let width = ALU_ORACLE_WIDTH as usize;
+    let mut mismatched = 0u64;
+    for row in 0..ALU_ORACLE_HEIGHT as usize {
+        let got_row_start = row * row_pitch as usize;
+        let want_row_start = row * width * 4;
+        for x in 0..width {
+            let got = got_row_start + x * 4;
+            let want = want_row_start + x * 4;
+            if got + 4 > data.len() || want + 4 > expected.len() {
+                mismatched += 1;
+                continue;
+            }
+            for channel in 0..4 {
+                let mut want_byte = expected[want + channel];
+                if inject && row == 0 && x == 0 && channel == 0 { want_byte ^= 0xff; }
+                if data[got + channel] != want_byte { mismatched += 1; }
+            }
+        }
+    }
+    mismatched
+}
+
 /// Debug-only fault injection: flip one expected byte so the whole chain
 /// (workload -> counter -> status -> abort -> runner) can be proven. The env
 /// read is compiled out of release builds.
@@ -626,6 +1265,73 @@ fn artifact_mismatched_bytes(expected: &[u8], size: u32, row_pitch: u32, data: &
         mismatched += expected_row.iter().zip(row).filter(|(expected, actual)| expected != actual).count() as u64;
     }
     mismatched
+}
+
+/// One exact-pattern band the workload wrote onto a verification target, kept
+/// until the lagged probe has read it back. The expectation is band-relative,
+/// so the record only has to remember where the band lives, not what it says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BandRecord {
+    tick: u64,
+    target: usize,
+    band_start: u32,
+}
+
+/// The bands one probe reads back: the newest records that are at least
+/// `PROBE_LAG_SUBMISSIONS` submissions old, newest first.
+///
+/// Reading *older* than the freshest possible band is the whole point. The band
+/// the previous submission wrote is still in L2; a band written two or more
+/// submissions ago has had at least one full sweep (~40 GiB) of DRAM traffic
+/// streamed over it, so the readback is a DRAM read of a surface the stress
+/// passes themselves produced. Pure, so the lag is provable without a GPU.
+fn lagged_probe_records(history: &[BandRecord], tick: u64) -> Vec<BandRecord> {
+    history.iter().rev()
+        .filter(|record| tick.saturating_sub(record.tick) >= PROBE_LAG_SUBMISSIONS)
+        .filter(|record| record.tick < tick)
+        .take(PROBE_BANDS_PER_CHECK)
+        .copied()
+        .collect()
+}
+
+/// Bytes across the K lagged bands that differ from the expected pattern.
+///
+/// The bands are stacked `ARTIFACT_BAND_HEIGHT` rows apart in one staging
+/// texture, so band `i` starts at row `i * ARTIFACT_BAND_HEIGHT` and the row
+/// pitch of the map applies to every band. The expectation is the same
+/// `band_expected` buffer for all of them: the shader derives the pattern from
+/// the *band-relative* row, so a band at row 1408 has the same bytes as a band
+/// at row 0. A short readback counts as mismatched, exactly like the
+/// single-band compare, so a broken map can never look clean.
+fn lagged_band_mismatched_bytes(
+    records: &[BandRecord], expected: &[u8], row_pitch: u32, data: &[u8], inject: bool,
+) -> u64 {
+    let band_rows = ARTIFACT_BAND_HEIGHT as usize;
+    let band_bytes = row_pitch as usize * band_rows;
+    let mut mismatched = 0u64;
+    for (index, _record) in records.iter().enumerate() {
+        let start = index * band_bytes;
+        let Some(band) = data.get(start..start.saturating_add(band_bytes)) else {
+            // The map returned less than the bands that were copied: the check
+            // is a failure, never a clean read.
+            mismatched += expected.len() as u64;
+            continue;
+        };
+        // Only the first band carries the injected fault, so a check reports
+        // one corrupted band rather than K identical corruptions.
+        mismatched += band_mismatched_bytes(
+            expected, TEXTURE_WIDTH, ARTIFACT_BAND_HEIGHT, row_pitch, band, inject && index == 0);
+    }
+    mismatched
+}
+
+/// The one place a probe verdict moves a health counter, shared by the periodic
+/// probe and the window-end probe so a corrupted band can never be counted
+/// twice for one readback. Returns true when the verdict must stop the workload.
+fn record_probe_verdict(health: &WorkloadHealth, mismatched: bool) -> bool {
+    if !mismatched { return false; }
+    health.record_artifact_mismatch();
+    true
 }
 
 pub trait WorkloadController: Send + Sync {
@@ -732,6 +1438,42 @@ pub fn choose_adapter(rows: &[AdapterRow], target: &Value) -> Result<usize, Stri
     Err("DXGI could not match the selected GPU".into())
 }
 
+/// The probe residency contract this allocation actually runs under. Published
+/// on the workload status so a report can say *how* the integrity probe proved
+/// DRAM reach (four reserved targets, a two-submission lag, four bands per
+/// check) instead of only how many checks landed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProbePlan {
+    mode: &'static str,
+    lag_submissions: u64,
+    bands_per_check: usize,
+    verification_targets: usize,
+    /// `exact-alu` when this allocation built the integer compute oracle,
+    /// `not-measured` otherwise. Published so a report never has to infer it
+    /// from silence.
+    compute_oracle: &'static str,
+}
+
+impl ProbePlan {
+    fn of(texture_count: usize, compute_oracle: &'static str) -> Self {
+        Self {
+            mode: PROBE_MODE,
+            lag_submissions: PROBE_LAG_SUBMISSIONS,
+            bands_per_check: PROBE_BANDS_PER_CHECK,
+            verification_targets: verification_target_count(texture_count),
+            compute_oracle,
+        }
+    }
+
+    fn to_status(&self, status: &mut Value) {
+        status["workloadProbeMode"] = json!(self.mode);
+        status["workloadProbeLagSubmissions"] = json!(self.lag_submissions);
+        status["workloadProbeBandsPerCheck"] = json!(self.bands_per_check);
+        status["workloadProbeVerificationTargets"] = json!(self.verification_targets);
+        status["workloadProbeComputeOracle"] = json!(self.compute_oracle);
+    }
+}
+
 struct ActiveWorkload {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -761,6 +1503,14 @@ struct ActiveWorkload {
     health: Arc<WorkloadHealth>,
     last_error: Arc<Mutex<Option<String>>>,
     allocation: Value,
+    probe: ProbePlan,
+    /// Submissions between probe readbacks for this run. Persisted with the
+    /// report so a dead interval-1 window is diagnosable offline.
+    probe_interval: u64,
+    /// The unique (DRAM-comparable) rate this allocation's plan sizes for. The
+    /// host load gate compares the window's measured unique rate to THIS, so
+    /// the floor travels with the plan instead of pinning an absolute number.
+    plan_unique_bytes_per_sec: f64,
 }
 
 pub struct D3d11Workload {
@@ -786,9 +1536,27 @@ fn empty_workload_status() -> Value {
     // `json!` macro recursion budget.
     status["workloadFramesInFlight"] = json!(0);
     status["workloadMaxFramesInFlight"] = json!(FRAMES_IN_FLIGHT);
+    // An idle workload plans nothing, so it publishes a zero plan rate instead
+    // of a number the load gate could read as "this window met its plan".
+    status["workloadPlanUniqueBytesPerSec"] = json!(0);
     status["workloadSweepPasses"] = json!(0);
     status["workloadDramBytes"] = json!(0);
     status["workloadBandwidthBytesPerSec"] = json!(0);
+    // The probe window is published even when idle: a run controller reads it
+    // every tick and an absent key must never read as "a probe is wedged".
+    status["workloadProbeInFlight"] = json!(false);
+    status["workloadProbeWaitMs"] = json!(0);
+    // The cadence and its worst observed wait travel with the readback window:
+    // without them a dead run reads as "a probe that took 0 ms", and the
+    // interval-1 stall that produced 52 W was invisible in the stored report.
+    // An idle workload has run no cadence, so it publishes the default.
+    status["workloadProbeInterval"] = json!(ARTIFACT_CHECK_INTERVAL);
+    status["workloadProbeWaitMsMax"] = json!(0);
+    // The probe residency contract is published even when idle: an absent key
+    // must never read as "the probe is back to reading L2-resident bands".
+    // An idle workload has measured no ALU, so it says so ("not-measured")
+    // instead of defaulting to the strongest mode.
+    ProbePlan::of(0, COMPUTE_ORACLE_NOT_MEASURED).to_status(&mut status);
     emit_bandwidth_basis(&mut status, 0, 0);
     status
 }
@@ -843,6 +1611,27 @@ fn active_workload_status(active: &ActiveWorkload) -> Value {
     status["workloadSweepPasses"] = json!(active.sweeps.load(Ordering::SeqCst));
     status["workloadDramBytes"] = json!(active.bytes.load(Ordering::SeqCst));
     status["workloadBandwidthBytesPerSec"] = json!(active.bandwidth.load(Ordering::SeqCst));
+    // A probe readback no longer drains the queue: the copies are ordered, a
+    // dedicated query is polled and only a completed slot is mapped. This
+    // window is therefore the map itself (or an overdue readback, which reads
+    // past the budget: the controller exempts a probe only while it is inside
+    // one and must still abort once the wait passes it).
+    status["workloadProbeInFlight"] = json!(active.health.probe_in_flight());
+    status["workloadProbeWaitMs"] = json!(active.health.probe_wait_ms());
+    // The run's own cadence and the longest probe observation it recorded.
+    // This is what makes the interval-1 readback visible from `stability.json`
+    // alone instead of only from a live status poll.
+    status["workloadProbeInterval"] = json!(active.probe_interval);
+    status["workloadProbeWaitMsMax"] = json!(active.health.probe_wait_ms_max());
+    // Residency evidence: the lag and the reserved-target count are what make
+    // the probe a DRAM read instead of an L2 hit, so they travel with the
+    // coverage counters rather than living only in the source.
+    active.probe.to_status(&mut status);
+    // The plan's own unique-bytes rate: the host load gate compares the
+    // measured window to this, so an under-delivering ring fails a ratio of the
+    // plan instead of an absolute number another allocation could also pass.
+    status["workloadPlanUniqueBytesPerSec"] = json!(
+        (active.plan_unique_bytes_per_sec * 1000.0).round() / 1000.0);
     emit_bandwidth_basis(
         &mut status,
         active.unique.load(Ordering::SeqCst),
@@ -882,7 +1671,9 @@ impl WorkloadController for D3d11Workload {
                     detached = true;
                     active.errors.fetch_add(1, Ordering::SeqCst);
                     if let Ok(mut error) = active.last_error.lock() {
-                        *error = Some("stability workload did not stop within 2 s; the thread was detached".into());
+                        *error = Some(format!(
+                            "stability workload did not stop within {} ms; the thread was detached",
+                            WORKLOAD_STOP_DEADLINE.as_millis()));
                     }
                 }
             }
@@ -912,6 +1703,13 @@ fn native_start(workload: &D3d11Workload, target: &Value) -> Value {
     match d3d::build_and_spawn(target, health.clone()) {
         Ok((resources, adapter_luid, device_key)) => {
             let allocation = resources.allocation.to_json();
+            // Read the residency plan before the resources move into the submit
+            // thread: the status must describe the allocation that is running.
+            let probe = resources.probe_plan();
+            let probe_interval = resources.probe_interval();
+            // Read the allocation's plan rate before the resources move into the
+            // submit thread: the status must describe the plan that runs.
+            let plan_unique_bytes_per_sec = resources.plan_unique_bytes_per_sec();
             let stop = Arc::new(AtomicBool::new(false));
             let tick = Arc::new(AtomicU64::new(0));
             let errors = Arc::new(AtomicU64::new(0));
@@ -943,9 +1741,13 @@ fn native_start(workload: &D3d11Workload, target: &Value) -> Value {
                     // A device that stops retiring work without being removed
                     // never signals the event query. Bound the wait and record
                     // its own reason, so the run cannot finish "passed".
-                    const HANG_DEADLINE_MS: u64 = 5000;
                     let mut busy_since: Option<std::time::Instant> = None;
                     let started = std::time::Instant::now();
+                    // Don't start the hang clock until the first successful
+                    // submission: the initial ring fill is not evidence that a
+                    // device stopped retiring work, so a cold start must never
+                    // be reported as a hang.
+                    let mut issued_once = false;
                     // Set when the loop leaves on an error; the window-end probe
                     // only runs on a clean stop so it cannot double-count.
                     let mut failed = false;
@@ -960,6 +1762,7 @@ fn native_start(workload: &D3d11Workload, target: &Value) -> Value {
                                 // No fence was awaited: the ring had room, so
                                 // the engine still holds the other submissions.
                                 busy_since = None;
+                                issued_once = true;
                                 thread_tick.fetch_add(1, Ordering::SeqCst);
                                 thread_draws.store(issued_draws, Ordering::SeqCst);
                                 thread_copies.store(issued_copies, Ordering::SeqCst);
@@ -983,8 +1786,16 @@ fn native_start(workload: &D3d11Workload, target: &Value) -> Value {
                             // queued submissions keep the engine busy while the
                             // thread sleeps the retry and feeds the hang clock.
                             d3d::Submit::Busy => {
+                                // Device-removed is checked before the ring gate
+                                // inside `submit`; `Busy` therefore means queued
+                                // work that has not retired yet. Only a warmed
+                                // pipeline can be judged as hung.
+                                if !issued_once {
+                                    thread::sleep(Duration::from_millis(BUSY_RETRY_MS));
+                                    continue;
+                                }
                                 let since = *busy_since.get_or_insert_with(std::time::Instant::now);
-                                if since.elapsed() >= Duration::from_millis(HANG_DEADLINE_MS) {
+                                if hang_deadline_exceeded(since.elapsed().as_millis() as f64) {
                                     thread_health.record_hang();
                                     if let Ok(mut last_error) = thread_last_error.lock() {
                                         *last_error = Some(format!(
@@ -1040,9 +1851,9 @@ fn native_start(workload: &D3d11Workload, target: &Value) -> Value {
                         match resources.probe_now() {
                             d3d::ArtifactCheck::Clean => {}
                             d3d::ArtifactCheck::Mismatch => {
-                                thread_health.record_artifact_mismatch();
+                                record_probe_verdict(&thread_health, true);
                                 if let Ok(mut last_error) = thread_last_error.lock() {
-                                    *last_error = Some("stability workload final band probe failed".into());
+                                    *last_error = Some("stability workload final integrity probe failed".into());
                                 }
                             }
                             d3d::ArtifactCheck::DeviceRemoved(code) => {
@@ -1050,7 +1861,7 @@ fn native_start(workload: &D3d11Workload, target: &Value) -> Value {
                                 thread_errors.fetch_add(1, Ordering::SeqCst);
                                 if let Ok(mut last_error) = thread_last_error.lock() {
                                     *last_error = Some(format!(
-                                        "D3D11 {} during the final band probe",
+                                        "D3D11 {} during the final integrity probe",
                                         device_removed_description(code)));
                                 }
                             }
@@ -1071,7 +1882,8 @@ fn native_start(workload: &D3d11Workload, target: &Value) -> Value {
                 stop, handle: Some(handle), adapter_luid: adapter_luid.clone(),
                 tick, errors, draws, copies, frames, sweeps, bytes, bandwidth,
                 unique, unique_bandwidth,
-                health, last_error, allocation: allocation.clone(),
+                health, last_error, allocation: allocation.clone(), probe, probe_interval,
+                plan_unique_bytes_per_sec,
             };
             match workload.active.lock() {
                 Ok(mut slot) => *slot = Some(active),
@@ -1113,7 +1925,9 @@ mod d3d {
         D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
         D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    };
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ERROR_NOT_FOUND,
     };
@@ -1184,6 +1998,49 @@ float4 main(VSOut input) : SV_Target {{
 }}"#, size = ARTIFACT_SIZE)
     }
 
+    /// The exact-ALU oracle shader. Generated from the same Rust literals as
+    /// `alu_oracle_pixel`, so the shader and the CPU expectation are one
+    /// formula. Pure `uint` arithmetic (no float, no transcendental, no
+    /// `.Sample`): mod-2^32 add/multiply/shift/xor are exact under any
+    /// optimisation level, which is what makes a byte-exact expectation a
+    /// sound oracle instead of a tolerance.
+    pub(super) fn alu_oracle_shader_source() -> String {
+        format!(r#"
+cbuffer Alu : register(b0) {{ uint g_seed; }};
+struct VSOut {{ float4 position : SV_Position; float2 uv : TEXCOORD0; }};
+uint4 main(VSOut input) : SV_Target {{
+  // SV_Position carries the pixel centre (x + 0.5); the uint cast truncates
+  // back to the integer pixel index. Same derivation as the artifact probe.
+  uint x = uint(input.position.x);
+  uint y = uint(input.position.y);
+  uint h = x * {mul_x:#010X} + y * {mul_y:#010X} + g_seed;
+  h ^= h >> {shift_hi}u;
+  h *= {mul_c:#010X};
+  h ^= h >> {shift_mid}u;
+  h *= {mul_d:#010X};
+  h ^= h >> {shift_hi}u;
+  uint a = x + {y_term}u * y + g_seed;
+  uint b = x * y + g_seed * {seed_term}u + {bias}u;
+  b ^= b >> {shift_b}u;
+  uint c = (x + 1u) * {mul_e:#010X} + (y + 1u) * {y_stride}u;
+  c ^= c << {shift_c}u;
+  uint d = h + a * 3u + b + c;
+  // One 32-bit result split into the four bytes of the R8G8B8A8_UINT target;
+  // the unsigned format stores each component verbatim, so the compare is
+  // byte-exact with no UNORM rounding in the path at all.
+  uint4 result;
+  result.x = d & 0xFFu;
+  result.y = (d >> 8u) & 0xFFu;
+  result.z = (d >> 16u) & 0xFFu;
+  result.w = d >> 24u;
+  return result;
+}}"#, mul_x = ALU_MUL_X, mul_y = ALU_MUL_Y, mul_c = ALU_MUL_C,
+            mul_d = ALU_MUL_D, mul_e = ALU_MUL_E, y_term = ALU_Y_TERM,
+            seed_term = ALU_SEED_TERM, bias = ALU_BIAS, y_stride = ALU_Y_STRIDE,
+            shift_hi = ALU_SHIFT_HI, shift_mid = ALU_SHIFT_MID, shift_b = ALU_SHIFT_B,
+            shift_c = ALU_SHIFT_C)
+    }
+
     /// The sweep shader: a streaming copy with amplified reads. Every pixel
     /// samples `SWEEP_READS_PER_PIXEL` source targets - the caller binds them
     /// strided across the resident set - and writes one destination, so the pass
@@ -1238,6 +2095,26 @@ float4 main(VSOut input) : SV_Target {{
 
     pub(super) enum ArtifactCheck { Clean, Mismatch, DeviceRemoved(u32), Failed(String) }
 
+    /// What an attempt to issue a probe readback did. Neither non-error variant
+    /// is a failure: `NothingToRead` is the warm-up (no band is old enough yet),
+    /// and `SlotsFull` is the outstanding-readback cap doing its job.
+    pub(super) enum IssueReadback { Issued, NothingToRead, SlotsFull }
+
+    /// Why a failed staging `Map` (or, indirectly, a copy that never executed)
+    /// must fail the workload instead of being compared. D3D11's copy calls
+    /// return `void`, so this is where a readback that did not happen surfaces;
+    /// a device-loss code is device removal, anything else is a workload
+    /// failure. It is never a `Mismatch`: unread bytes are not evidence about
+    /// the GPU's output, and counting them as corruption would fail healthy
+    /// hardware.
+    pub(super) fn map_failure(code: u32) -> ArtifactCheck {
+        if is_device_removed_code(code) {
+            ArtifactCheck::DeviceRemoved(code)
+        } else {
+            ArtifactCheck::Failed(format!("D3D11 artifact readback map failed (0x{code:08x})"))
+        }
+    }
+
     pub struct BuildError {
         pub reason: String,
         pub allocation: Option<AllocationSummary>,
@@ -1249,6 +2126,39 @@ float4 main(VSOut input) : SV_Target {{
 
     impl From<&str> for BuildError {
         fn from(reason: &str) -> Self { Self { reason: reason.to_owned(), allocation: None } }
+    }
+
+    /// The exact-ALU compute oracle's GPU resources. Optional only because a
+    /// driver that cannot create an `R8G8B8A8_UINT` render target must degrade
+    /// to an honest `not-measured` report instead of failing a soak; every
+    /// normal allocation builds one.
+    struct AluOracle {
+        texture: ID3D11Texture2D,
+        view: ID3D11RenderTargetView,
+        /// CPU-readable copies of the 256x64 integer target, one per readback
+        /// slot. Each check owns one: the copy of check N is still in flight (or
+        /// still mapped) while check N+1 draws its own seed into the shared
+        /// target, so a single staging texture would be overwritten by the next
+        /// `CopyResource` before its bytes were compared.
+        staging: Vec<ID3D11Texture2D>,
+        shader: ID3D11PixelShader,
+        /// 16-byte constant buffer carrying the per-check seed.
+        buffer: ID3D11Buffer,
+    }
+
+    /// One probe readback the GPU has been given but has not yet signalled: the
+    /// lagged bands it copied, the CPU expectation for the seed it drew, and
+    /// when it was issued (the age the probe budget is measured against).
+    ///
+    /// Nothing here blocks. The copies and the oracle draw were ordered on the
+    /// stream at issue time; `poll_readbacks` maps the staging textures only
+    /// after the slot's own query reports `S_OK`.
+    struct PendingReadback {
+        records: Vec<BandRecord>,
+        /// The oracle expectation for this readback's seed. Empty when the
+        /// allocation has no oracle: the lagged bands are then the whole check.
+        expected: Vec<u8>,
+        issued: Instant,
     }
 
     pub struct Resources {
@@ -1263,18 +2173,35 @@ float4 main(VSOut input) : SV_Target {{
         pixel: ID3D11PixelShader,
         sweep_pixel: ID3D11PixelShader,
         blend: ID3D11BlendState,
-        /// STAGING copy of one 3072 x 64 band of a stressed target.
-        band_staging: ID3D11Texture2D,
+        /// One STAGING texture per readback slot, holding
+        /// `PROBE_BANDS_PER_CHECK` stacked 3072 x 64 bands from the verification
+        /// targets. Per-slot, not shared: a slot's bands stay untouched while
+        /// another submission copies into its own slot.
+        band_staging: Vec<ID3D11Texture2D>,
+        /// One event query per readback slot. It is ended right after the slot's
+        /// copies, so its completion is the signal that the bytes are in
+        /// `band_staging`/`oracle.staging` and may be mapped.
+        readback_queries: Vec<ID3D11Query>,
+        /// Which readback slots are taken (the cap on outstanding readbacks).
+        readback: ReadbackSlots,
+        /// The readback describing each taken slot; `None` means the slot is
+        /// free. Indexed like `band_staging` and `readback_queries`.
+        pending: Vec<Option<PendingReadback>>,
         /// 16-byte constant buffer carrying the rotating band start.
         band_buffer: ID3D11Buffer,
         /// 16-byte constant buffer carrying the sweep's band/column rotation.
         sweep_buffer: ID3D11Buffer,
         band_expected: Vec<u8>,
+        /// Exact-ALU oracle. `None` means this allocation could not build it and
+        /// the run reports `computeOracle: "not-measured"`.
+        alu: Option<AluOracle>,
         band: u32,
         sweep_band: u32,
         sweep_column: u32,
-        /// The target the blend phase wrote last; what the probe reads back.
-        last_blended: Option<usize>,
+        /// The last `PROBE_LAG_SUBMISSIONS + PROBE_BANDS_PER_CHECK` verification
+        /// band writes, oldest first. The probe reads the records that are old
+        /// enough to have been evicted from L2.
+        band_history: Vec<BandRecord>,
         /// Submissions left before the next probe readback.
         probe_countdown: u64,
         /// Submissions between probe readbacks for this run.
@@ -1332,8 +2259,27 @@ float4 main(VSOut input) : SV_Target {{
         /// the engine drain, which is exactly what must not happen mid-run.
         pub fn frames_in_flight(&self) -> usize { self.ring.depth() }
 
+        /// The unique (DRAM-comparable) rate this allocation's plan sizes for.
+        /// The submit thread does not widen or narrow the plan, so this is the
+        /// reference the host load gate measures the window against.
+        pub(super) fn plan_unique_bytes_per_sec(&self) -> f64 {
+            self.work.plan_unique_bytes_per_sec(self.textures.len())
+        }
+
         /// A degenerate (sub-two-target) allocation issues no work at all.
         pub fn work_is_empty(&self) -> bool { self.work.is_empty() }
+
+        /// The probe residency contract for this allocation (reserved-target
+        /// count, lag, bands per check and whether the ALU oracle ran), for the
+        /// workload status.
+        pub(super) fn probe_plan(&self) -> ProbePlan {
+            ProbePlan::of(self.textures.len(), self.compute_oracle_mode())
+        }
+
+        /// What the report's `probeCoverage.computeOracle` must say.
+        fn compute_oracle_mode(&self) -> &'static str {
+            if self.alu.is_some() { COMPUTE_ORACLE_MODE } else { COMPUTE_ORACLE_NOT_MEASURED }
+        }
 
         /// `GetDeviceRemovedReason`. Any failure here is a device-loss
         /// observation: the DXGI call returns S_OK while the device is alive, and
@@ -1366,60 +2312,286 @@ float4 main(VSOut input) : SV_Target {{
             }
         }
 
-        /// One probe of the most recently blended target/band. Runs when a
-        /// window ends, so the final state of the window is checked even if the
-        /// periodic probe never landed on that band.
-        pub(super) fn probe_now(&mut self) -> ArtifactCheck {
-            self.check_band()
-        }
+        /// The submission cadence this run publishes, for the report's
+        /// `probeCoverage`. A VRAM step asks for 1 (every submission), a long
+        /// validation keeps the default 8.
+        pub fn probe_interval(&self) -> u64 { self.probe_interval }
 
-        /// Reads back the rotating 64-row band of the target the blend phase
-        /// wrote last: that shader writes the band with an exact pattern
-        /// (alpha 1), so the copy proves the surface the stress passes render
-        /// into, not a private canary texture. The sweep and the copy phases run
-        /// before the blend phase in a submission, so they can never leave the
-        /// probed band holding copied or cleared data.
-        fn check_band(&mut self) -> ArtifactCheck {
-            // Submission 0 has not blended a band yet.
-            let Some(index) = self.last_blended else { return ArtifactCheck::Clean };
+        /// Copies one probe's inputs onto the stream. The exact-ALU oracle is
+        /// drawn, the lagged bands and the oracle are copied into this slot's
+        /// staging textures, the slot's own event query is ended and the batch
+        /// is flushed. Nothing is awaited and nothing is mapped: the readback
+        /// lands later and is collected by `poll_readbacks`.
+        ///
+        /// Nothing else touches a verification target: it is excluded from the
+        /// sweep, the copies, the clears and the blend rotation, and the only
+        /// pass that writes it is the band pass. So the band still says exactly
+        /// what the shader wrote, and because at least one full sweep happened
+        /// in between it can only be read from DRAM.
+        ///
+        /// The exact-ALU oracle is copied into its own UINT staging texture:
+        /// D3D11 has no legal UINT -> UNORM copy, so it can never share the band
+        /// staging texture. Each slot owns one of each, so check N's bytes stay
+        /// intact while check N+1 is drawn and copied.
+        fn issue_readback(&mut self) -> Result<IssueReadback, ArtifactCheck> {
+            let records = lagged_probe_records(&self.band_history, self.tick as u64);
+            let oracle_active = self.alu.is_some();
+            // The first submissions have not written a band old enough to be
+            // evicted yet: there is nothing to read back and nothing to count.
+            // The ALU oracle has no such warm-up, so it still runs and counts.
+            if records.is_empty() && !oracle_active { return Ok(IssueReadback::NothingToRead); }
             let count = self.textures.len();
-            if count == 0 { return ArtifactCheck::Failed("D3D11 workload has no render targets".into()); }
-            if index >= count { return ArtifactCheck::Failed("D3D11 workload probe target is out of range".into()); }
-            let band = self.band;
-            let source = self.textures[index].clone();
-            let region = D3D11_BOX {
-                left: 0, top: band, front: 0,
-                right: TEXTURE_WIDTH, bottom: band + ARTIFACT_BAND_HEIGHT, back: 1,
-            };
+            if count == 0 { return Err(ArtifactCheck::Failed("D3D11 workload has no render targets".into())); }
+            // A record must name a reserved verification target inside the
+            // allocation. Anything else means the rotation and the traffic set
+            // disagree - a bug to report, never an index to dereference.
+            if let Some(bad) = records.iter().find(|record| {
+                record.target >= count || !is_verification_target_index(record.target, count)
+            }) {
+                return Err(ArtifactCheck::Failed(format!(
+                    "D3D11 workload probe target is not a verification target ({})", bad.target)));
+            }
+            // Every slot is still waiting on the GPU. Skipping this probe IS the
+            // cap on outstanding readbacks: queueing a third would turn a slow
+            // queue into a per-submission probe loop, which is the stall this
+            // replaces. The cadence retries on the next submission.
+            let Some(slot) = self.readback.claim() else { return Ok(IssueReadback::SlotsFull); };
+            // One seed feeds the draw and the compare: the tick is the only
+            // input, so the CPU expectation is exactly what the shader computed.
+            let seed = alu_oracle_seed(self.tick as u64);
+            let mut expected = Vec::new();
+            if oracle_active { fill_alu_oracle_expected(seed, &mut expected); }
             unsafe {
-                self.context.CopySubresourceRegion(&self.band_staging, 0, 0, 0, 0, &source, 0, Some(&region));
+                // The exact-ALU oracle is drawn inside this readback, so its
+                // bytes are produced by the same GPU that produced the stress
+                // traffic and come back through the same check. A wrong integer
+                // result - what an undervolt miscompute looks like - fails the
+                // check below on the existing path.
+                if oracle_active { self.draw_alu_oracle(seed); }
+                for (index, record) in records.iter().enumerate() {
+                    let source = self.textures[record.target].clone();
+                    let region = D3D11_BOX {
+                        left: 0, top: record.band_start, front: 0,
+                        right: TEXTURE_WIDTH, bottom: record.band_start + ARTIFACT_BAND_HEIGHT, back: 1,
+                    };
+                    self.context.CopySubresourceRegion(
+                        &self.band_staging[slot], 0, 0,
+                        (index as u32) * ARTIFACT_BAND_HEIGHT, 0,
+                        &source, 0, Some(&region));
+                }
+                if let Some(oracle) = self.alu.as_ref() {
+                    // `CopyResource` is the only copy shape here whose validity
+                    // is structural: it requires identical types, dimensions and
+                    // formats, and the oracle target and this slot's staging
+                    // texture are both `R8G8B8A8_UINT` at the same size.
+                    // Copying the UINT target into the UNORM band staging would
+                    // be an invalid cross-format copy that leaves stale bytes.
+                    self.context.CopyResource(&oracle.staging[slot], &oracle.texture);
+                }
+                // The slot's own event query, ended after the copies: its
+                // completion is the signal that the bytes are in the staging
+                // textures. `Flush` hands the batch to the GPU now so the
+                // readback rides the queue instead of waiting for another
+                // submission to release it.
+                self.context.End(&self.readback_queries[slot]);
                 self.context.Flush();
             }
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            if let Err(error) = unsafe {
-                self.context.Map(&self.band_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            } {
-                let code = error.code().0 as u32;
-                return if is_device_removed_code(code) {
-                    ArtifactCheck::DeviceRemoved(code)
-                } else {
-                    ArtifactCheck::Failed(format!("D3D11 artifact readback map failed (0x{code:08x})"))
-                };
+            // D3D11's copy calls return `void`, so there is no copy HRESULT to
+            // read. A copy that did not execute is observable only as device
+            // loss here or as this slot's `GetData`/`Map` failing; neither may
+            // fall through into a compare, a clean verdict or a silent mismatch.
+            if let Some(code) = self.device_removed_code() {
+                self.readback.release(slot);
+                return Err(ArtifactCheck::DeviceRemoved(code));
             }
-            let bytes = (mapped.RowPitch as usize).saturating_mul(ARTIFACT_BAND_HEIGHT as usize);
-            let result = if mapped.pData.is_null() || bytes == 0 {
-                ArtifactCheck::Failed("D3D11 artifact readback returned no data".into())
-            } else {
+            if let Some(entry) = self.pending.get_mut(slot) {
+                *entry = Some(PendingReadback { records, expected, issued: Instant::now() });
+            }
+            Ok(IssueReadback::Issued)
+        }
+
+        /// Polls every outstanding readback once and reads the ones whose query
+        /// has signalled. Never blocks and never maps early:
+        /// `D3D11_ASYNC_GETDATA_DONOTFLUSH` reports "not yet" instead of waiting,
+        /// and a staging texture is mapped only after its own slot completed.
+        fn poll_readbacks(&mut self) -> ArtifactCheck {
+            let inject = fault_injection_enabled();
+            for slot in 0..self.pending.len() {
+                if self.pending[slot].is_none() { continue; }
+                let mut complete = 0u32;
+                let result = unsafe {
+                    self.context.GetData(&self.readback_queries[slot],
+                        Some(&mut complete as *mut u32 as *mut c_void), 4,
+                        D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32)
+                };
+                if let Err(error) = result {
+                    let code = error.code().0 as u32;
+                    if is_device_removed_code(code) {
+                        self.health.record_tdr();
+                        return ArtifactCheck::DeviceRemoved(code);
+                    }
+                    return ArtifactCheck::Failed(
+                        format!("D3D11 probe readback query failed (0x{code:08x})"));
+                }
+                if complete == 0 { continue; }
+                let Some(pending) = self.pending[slot].take() else { continue; };
+                self.readback.release(slot);
+                // How long the GPU held this readback. Persisted as
+                // `probeWaitMsMax`, so a slow probe is diagnosable from the
+                // stored run alone.
+                self.health.record_probe_wait(
+                    pending.issued.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                match self.read_readback(slot, &pending, inject) {
+                    ArtifactCheck::Clean => {}
+                    // One check, one counter: a mismatch anywhere in a readback
+                    // is a single failed check, and the submit loop stops here.
+                    ArtifactCheck::Mismatch => return ArtifactCheck::Mismatch,
+                    other => return other,
+                }
+            }
+            ArtifactCheck::Clean
+        }
+
+        /// Maps, compares and unmaps one completed readback slot. Both compares
+        /// are the existing byte-exact ones: the lagged bands against the fixed
+        /// band-relative pattern, and the oracle against the CPU's integer
+        /// recomputation for this readback's own seed.
+        ///
+        /// Each staging texture is mapped and unmapped exactly once, on every
+        /// path including the failure ones, so a slot never stays mapped and can
+        /// be reused as soon as its check is recorded.
+        fn read_readback(&mut self, slot: usize, pending: &PendingReadback, inject: bool) -> ArtifactCheck {
+            let mut mismatched = 0u64;
+            // The lagged bands: one Map of the 3 MiB UNORM staging texture.
+            if !pending.records.is_empty() {
+                let staging = self.band_staging[slot].clone();
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                // The in-flight window is published around the map itself: a
+                // driver that blocks inside `Map` must still be attributable to
+                // this readback rather than read as a frozen submitter.
+                self.health.begin_probe();
+                if let Err(error) = unsafe {
+                    self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                } {
+                    self.health.end_probe();
+                    return map_failure(error.code().0 as u32);
+                }
+                let bytes = (mapped.RowPitch as usize)
+                    .saturating_mul(ARTIFACT_BAND_HEIGHT as usize)
+                    .saturating_mul(pending.records.len());
+                if mapped.pData.is_null() || bytes == 0 {
+                    unsafe { self.context.Unmap(&staging, 0); }
+                    self.health.end_probe();
+                    return ArtifactCheck::Failed("D3D11 artifact readback returned no data".into());
+                }
                 let data = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, bytes) };
-                let mismatched = band_mismatched_bytes(
-                    &self.band_expected, TEXTURE_WIDTH, ARTIFACT_BAND_HEIGHT, mapped.RowPitch, data,
-                    fault_injection_enabled(),
-                );
-                if mismatched == 0 { ArtifactCheck::Clean } else { ArtifactCheck::Mismatch }
-            };
-            unsafe { self.context.Unmap(&self.band_staging, 0); }
+                mismatched = lagged_band_mismatched_bytes(
+                    &pending.records, &self.band_expected, mapped.RowPitch, data, inject);
+                unsafe { self.context.Unmap(&staging, 0); }
+                self.health.end_probe();
+            }
+            // The exact-ALU oracle: its own 64 KiB Map of its own UINT staging
+            // texture, so the bytes compared here are the bytes the shader wrote.
+            if let Some(oracle) = self.alu.as_ref() {
+                let staging = oracle.staging[slot].clone();
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.health.begin_probe();
+                if let Err(error) = unsafe {
+                    self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                } {
+                    self.health.end_probe();
+                    return map_failure(error.code().0 as u32);
+                }
+                let bytes = (mapped.RowPitch as usize).saturating_mul(ALU_ORACLE_HEIGHT as usize);
+                if mapped.pData.is_null() || bytes == 0 {
+                    unsafe { self.context.Unmap(&staging, 0); }
+                    self.health.end_probe();
+                    return ArtifactCheck::Failed("D3D11 ALU oracle readback returned no data".into());
+                }
+                let data = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, bytes) };
+                mismatched += alu_oracle_mismatched_bytes(
+                    &pending.expected, mapped.RowPitch, data, inject);
+                unsafe { self.context.Unmap(&staging, 0); }
+                self.health.end_probe();
+            }
             self.health.record_artifact_check();
-            result
+            if mismatched == 0 { ArtifactCheck::Clean } else { ArtifactCheck::Mismatch }
+        }
+
+        /// The window-end probe, bounded by the stop deadline. Issues one final
+        /// readback when a slot is free and drains whatever the GPU completes
+        /// inside `PROBE_STOP_DRAIN_MS`; a readback still in flight when that
+        /// expires is abandoned - never mapped, never counted - so stopping a
+        /// run never waits on the card and never leaves a staging texture
+        /// mapped. The window ends with the evidence it actually gathered.
+        pub(super) fn probe_now(&mut self) -> ArtifactCheck {
+            let deadline = Instant::now() + probe_stop_drain();
+            let mut issued = false;
+            loop {
+                if !issued {
+                    match self.issue_readback() {
+                        Ok(IssueReadback::Issued) => issued = true,
+                        // Nothing to read yet, or every slot is still waiting on
+                        // the GPU: drain what exists instead of queueing a
+                        // duplicate check.
+                        Ok(_) => {}
+                        Err(check) => return check,
+                    }
+                }
+                match self.poll_readbacks() {
+                    ArtifactCheck::Clean => {}
+                    other => return other,
+                }
+                if self.readback.is_empty() { return ArtifactCheck::Clean; }
+                if Instant::now() >= deadline { return ArtifactCheck::Clean; }
+                thread::sleep(Duration::from_millis(BUSY_RETRY_MS));
+            }
+        }
+
+        /// Age of the oldest readback the GPU has not signalled, or `None` when
+        /// nothing is outstanding. The probe budget is measured against this.
+        fn oldest_readback_age_ms(&self) -> Option<u64> {
+            self.pending.iter().flatten()
+                .map(|pending| pending.issued.elapsed().as_millis().min(u64::MAX as u128) as u64)
+                .min()
+        }
+
+        /// Draws the exact-ALU oracle into its small UINT target. The readback
+        /// copies that target into the issuing slot's own UINT staging texture
+        /// (see `issue_readback`). It is the only work drawn by a check, so it
+        /// costs 16 384 integer pixels and one 64 KiB copy, never a phase of the
+        /// memory-bound load. The viewport, vertex shader and blend state are set
+        /// here because a probe can run before the submission's own state setup;
+        /// every phase that follows rebinds what it needs.
+        fn draw_alu_oracle(&mut self, seed: u32) {
+            let Some(oracle) = self.alu.as_mut() else { return; };
+            let viewport = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: ALU_ORACLE_WIDTH as f32,
+                Height: ALU_ORACLE_HEIGHT as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            unsafe {
+                self.context.UpdateSubresource(
+                    &oracle.buffer, 0, None,
+                    &seed as *const u32 as *const c_void, 0, 0);
+                self.context.VSSetShader(&self.vertex, None);
+                self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                self.context.RSSetViewports(Some(&[viewport]));
+                self.context.PSSetShader(&oracle.shader, None);
+                self.context.PSSetConstantBuffers(0, Some(&[Some(oracle.buffer.clone())]));
+                // Integer render targets cannot blend: an enabled blend state
+                // with a UINT format is invalid, so it is disabled here.
+                self.context.OMSetBlendState(None, None, u32::MAX);
+                self.context.OMSetRenderTargets(
+                    Some(&[Some(oracle.view.clone())]), None::<&ID3D11DepthStencilView>);
+                self.context.Draw(3, 0);
+                self.context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+                self.context.PSSetConstantBuffers(0, Some(&[None]));
+                self.context.RSSetViewports(Some(&[self.viewport]));
+            }
         }
 
         pub fn submit(&mut self) -> Submit {
@@ -1429,6 +2601,45 @@ float4 main(VSOut input) : SV_Target {{
             if let Some(code) = self.device_removed_code() {
                 self.health.record_tdr();
                 return Submit::DeviceRemoved(code);
+            }
+            // Collect whatever the GPU has finished. This never waits: the
+            // readback queries are polled without a flush, and only a completed
+            // slot is mapped. A mismatch, a lost device or a failed query stops
+            // the loop here, exactly as the blocking readback did.
+            //
+            // Collecting BEFORE the budget check is what keeps a slow-but-alive
+            // readback recoverable: a slot that lands is always read, so only a
+            // readback the GPU has genuinely stopped producing stays overdue.
+            match self.poll_readbacks() {
+                ArtifactCheck::Clean => {}
+                ArtifactCheck::Mismatch => {
+                    // One check, one counter: the lagged readback is the only
+                    // place a mismatch is recorded, and returning here stops the
+                    // submit loop before another submission.
+                    record_probe_verdict(&self.health, true);
+                    return Submit::ArtifactMismatch;
+                }
+                ArtifactCheck::DeviceRemoved(code) => {
+                    self.health.record_tdr();
+                    return Submit::DeviceRemoved(code);
+                }
+                ArtifactCheck::Failed(error) => return Submit::Failed(error),
+            }
+            // An outstanding readback that has outstayed its budget is a wedged
+            // probe, not a slow one. Stop issuing and publish the overdue
+            // window: the run controller only exempts a probe still inside
+            // `PROBE_BUDGET_MS`, so the frozen counters turn into the same
+            // `workload-stalled` abort a frozen submitter gets. Issuing more
+            // work here would keep the counters moving and let a dead readback
+            // pass silently.
+            if let Some(age_ms) = self.oldest_readback_age_ms() {
+                if probe_overdue(age_ms) {
+                    if let Some(issued) = self.pending.iter().flatten()
+                        .map(|pending| pending.issued).min() {
+                        self.health.mark_probe_overdue(issued);
+                    }
+                    return Submit::Busy;
+                }
             }
             // Backpressure only when the ring is full, i.e. the queue is
             // actually occupied. Polling a fence before a submission is what
@@ -1459,29 +2670,36 @@ float4 main(VSOut input) : SV_Target {{
                 self.retired_unique_bytes = self.retired_unique_bytes
                     .saturating_add(self.frame_unique_bytes[oldest]);
             }
-            if self.probe_countdown == 0 {
-                self.probe_countdown = self.probe_interval;
-                match self.check_band() {
-                    // The Map waited for the whole queue, so every in-flight
-                    // query has retired: the ring is empty and everything
-                    // issued is now completed work.
-                    ArtifactCheck::Clean => {
-                        self.ring.drain();
-                        self.retired_dram_bytes = self.issued_dram_bytes;
-                        self.retired_unique_bytes = self.issued_unique_bytes;
+            // The submission countdown keeps the historical cadence; the
+            // wall-clock bound is an additional trigger so a slow submission
+            // rate cannot leave a short window with zero checks. A due probe
+            // ISSUES a readback and returns: the copies ride this queue, and the
+            // map happens on a later submission once the slot's query signals.
+            // No queue drain, so the ring - and the load - survive the probe.
+            if probe_due(self.probe_countdown, self.health.ms_since_last_check()) {
+                match self.issue_readback() {
+                    Ok(IssueReadback::Issued) | Ok(IssueReadback::NothingToRead) => {
+                        self.probe_countdown = self.probe_interval;
                     }
-                    ArtifactCheck::Mismatch => {
-                        self.health.record_artifact_mismatch();
-                        return Submit::ArtifactMismatch;
-                    }
-                    ArtifactCheck::DeviceRemoved(code) => {
+                    // Every slot is still waiting on the GPU. Leave the countdown
+                    // at zero so the next submission retries; the cap, not the
+                    // cadence, decides when the probe lands.
+                    Ok(IssueReadback::SlotsFull) => {}
+                    Err(ArtifactCheck::DeviceRemoved(code)) => {
                         self.health.record_tdr();
                         return Submit::DeviceRemoved(code);
                     }
-                    ArtifactCheck::Failed(error) => return Submit::Failed(error),
+                    Err(ArtifactCheck::Mismatch) => {
+                        record_probe_verdict(&self.health, true);
+                        return Submit::ArtifactMismatch;
+                    }
+                    Err(ArtifactCheck::Failed(error)) => return Submit::Failed(error),
+                    Err(ArtifactCheck::Clean) => {}
                 }
             }
-            self.probe_countdown -= 1;
+            // A due probe that could not claim a slot leaves the countdown at
+            // zero, so the next submission retries instead of underflowing.
+            self.probe_countdown = self.probe_countdown.saturating_sub(1);
             let count = self.textures.len();
             if count == 0 { return Submit::Failed("D3D11 workload has no render targets".into()); }
             let work = self.work;
@@ -1499,9 +2717,11 @@ float4 main(VSOut input) : SV_Target {{
                 }
             }
             // 2. Clears before the draws, for the same reason: every target the
-            // blend phase touches is re-patterned afterwards.
+            // blend phase touches is re-patterned afterwards. Clears stay on the
+            // traffic set so a verification band can never be wiped between its
+            // write and its lagged readback.
             for pass in 0..work.clears {
-                let view = &self.views[(tick as usize + pass) % count];
+                let view = &self.views[clear_target_index(pass, tick, count)];
                 unsafe { self.context.ClearRenderTargetView(view, &self.color); }
             }
             unsafe {
@@ -1545,9 +2765,9 @@ float4 main(VSOut input) : SV_Target {{
                     Default::default();
                 unsafe { self.context.PSSetShaderResources(0, Some(&released)); }
             }
-            // 4. Blended, sampled passes: the ROP load and the probe band. Last
-            // in the submission so the target they write keeps its band until
-            // the next submission probes it.
+            // 4. Blended, sampled passes: the ROP load. They run on the traffic
+            // set only, so the band a verification target is holding is never
+            // folded by a pass that writes a different band row.
             unsafe {
                 self.context.PSSetShader(&self.pixel, None);
                 self.context.PSSetConstantBuffers(0, Some(&[Some(self.band_buffer.clone())]));
@@ -1556,7 +2776,8 @@ float4 main(VSOut input) : SV_Target {{
                 // memory load would vanish again, exactly like the copies did.
                 self.context.OMSetBlendState(Some(&self.blend), None, u32::MAX);
             }
-            // The rotating exact-pattern band the probe reads back next time.
+            // The rotating exact-pattern band the band pass writes onto the
+            // verification target.
             let band = artifact_band_start(tick);
             if band != self.band {
                 self.band = band;
@@ -1567,12 +2788,13 @@ float4 main(VSOut input) : SV_Target {{
                     );
                 }
             }
+            let traffic = traffic_target_count(count);
             for pass in 0..work.blend_draws {
                 let index = blend_target_index(pass, tick, count);
                 // Sample one target while rendering another: a render target may
                 // not be bound as an SRV at the same time, and the pass needs a
                 // real read on top of the blend's read of its own destination.
-                let source = self.srvs[(index + 1) % count].clone();
+                let source = self.srvs[(index + 1) % traffic].clone();
                 let view = self.views[index].clone();
                 unsafe {
                     self.context.OMSetRenderTargets(Some(&[Some(view)]), None::<&ID3D11DepthStencilView>);
@@ -1580,8 +2802,43 @@ float4 main(VSOut input) : SV_Target {{
                     self.context.Draw(3, 0);
                 }
             }
-            unsafe { self.context.PSSetShaderResources(0, Some(&[None])); }
-            self.last_blended = last_blend_target(tick, &work, count);
+            // 5. Verification band pass: the ONLY work that touches a reserved
+            // target. The viewport is the band itself, so the pass rasterises
+            // 64 rows instead of the whole 3072-row target, and the shader's
+            // band branch writes the exact pattern with alpha 1. Nothing later
+            // in this submission (or a later one until the rotation returns)
+            // can fold those bytes, which is what keeps the lagged readback a
+            // DRAM read of what this shader produced.
+            if let Some(target) = verification_target_index(tick, count) {
+                if work.verify_draws > 0 {
+                    let view = self.views[target].clone();
+                    // A real traffic source: the band branch never Loads, but
+                    // leaving a stale SRV bound is undefined across drivers.
+                    let source = self.srvs[0].clone();
+                    let viewport = D3D11_VIEWPORT {
+                        TopLeftX: 0.0,
+                        TopLeftY: band as f32,
+                        Width: TEXTURE_WIDTH as f32,
+                        Height: ARTIFACT_BAND_HEIGHT as f32,
+                        MinDepth: 0.0,
+                        MaxDepth: 1.0,
+                    };
+                    unsafe {
+                        self.context.RSSetViewports(Some(&[viewport]));
+                        self.context.OMSetRenderTargets(Some(&[Some(view)]), None::<&ID3D11DepthStencilView>);
+                        self.context.PSSetShaderResources(0, Some(&[Some(source)]));
+                        self.context.Draw(3, 0);
+                        self.context.PSSetShaderResources(0, Some(&[None]));
+                        self.context.RSSetViewports(Some(&[self.viewport]));
+                    }
+                    self.band_history.push(BandRecord { tick, target, band_start: band });
+                    let keep = PROBE_LAG_SUBMISSIONS as usize + PROBE_BANDS_PER_CHECK;
+                    if self.band_history.len() > keep {
+                        let excess = self.band_history.len() - keep;
+                        self.band_history.drain(..excess);
+                    }
+                }
+            }
             // End marks this submission. Claim the ring slot first so the query
             // that gets marked is this submission's own, and so a full ring can
             // never overwrite a query that is still in flight. Flush pushes the
@@ -1641,6 +2898,98 @@ float4 main(VSOut input) : SV_Target {{
         Ok(unsafe { std::slice::from_raw_parts(pointer, size) }.to_vec())
     }
 
+    /// Builds the exact-ALU oracle: a 256x64 `R8G8B8A8_UINT` render target, a
+    /// CPU-readable copy, and the integer pixel shader. Returns `None` when the
+    /// driver cannot create the format or the shader, which the status reports
+    /// as `computeOracle: "not-measured"` - a soak must never claim ALU coverage
+    /// it did not measure. The oracle is seeded per check, so even the first
+    /// submission (which has no evicted band yet) produces ALU evidence.
+    /// The oracle's integer render target: `R8G8B8A8_UINT` stores each component
+    /// verbatim, so the CPU compare has no UNORM rounding in the path. The
+    /// staging description is derived from this one, which is what keeps the
+    /// copy pair same-format.
+    pub(super) fn oracle_texture_desc() -> D3D11_TEXTURE2D_DESC {
+        D3D11_TEXTURE2D_DESC {
+            Width: ALU_ORACLE_WIDTH,
+            Height: ALU_ORACLE_HEIGHT,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        }
+    }
+
+    /// The oracle's CPU-readable copy: same format and size as its target, so
+    /// `CopyResource` (which validates both) is the only copy shape in play.
+    /// UINT -> UNORM would be invalid, which is exactly why the oracle has its
+    /// own staging texture instead of sharing the band one.
+    pub(super) fn oracle_staging_desc() -> D3D11_TEXTURE2D_DESC {
+        D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..oracle_texture_desc()
+        }
+    }
+
+    /// The lagged-band staging texture: K stacked 3072 x 64 UNORM bands. It is
+    /// deliberately NOT the oracle's destination because the formats differ.
+    pub(super) fn band_staging_desc() -> D3D11_TEXTURE2D_DESC {
+        D3D11_TEXTURE2D_DESC {
+            Width: TEXTURE_WIDTH,
+            Height: ARTIFACT_BAND_HEIGHT * PROBE_BANDS_PER_CHECK as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        }
+    }
+
+    fn build_alu_oracle(device: &ID3D11Device) -> Option<AluOracle> {
+        let description = oracle_texture_desc();
+        let mut texture = None;
+        if unsafe { device.CreateTexture2D(&description, None, Some(&mut texture)) }.is_err() { return None; }
+        let texture = texture?;
+        let mut view = None;
+        if unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut view)) }.is_err() { return None; }
+        let view = view?;
+        // One CPU-readable copy per readback slot: a slot's bytes are still
+        // being copied or compared while the next check draws its own seed.
+        let staging_description = oracle_staging_desc();
+        let mut stagings = Vec::with_capacity(PROBE_READBACK_SLOTS);
+        for _ in 0..PROBE_READBACK_SLOTS {
+            let mut staging = None;
+            if unsafe { device.CreateTexture2D(&staging_description, None, Some(&mut staging)) }.is_err() { return None; }
+            stagings.push(staging?);
+        }
+        let source = alu_oracle_shader_source();
+        let code = compile(&source, "main", windows::core::s!("main"), windows::core::s!("ps_5_0")).ok()?;
+        let mut shader = None;
+        if unsafe { device.CreatePixelShader(&code, None::<&ID3D11ClassLinkage>, Some(&mut shader)) }.is_err() {
+            return None;
+        }
+        let shader = shader?;
+        let buffer_description = D3D11_BUFFER_DESC {
+            ByteWidth: 16,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        let mut buffer = None;
+        if unsafe { device.CreateBuffer(&buffer_description, None, Some(&mut buffer)) }.is_err() { return None; }
+        let buffer = buffer?;
+        Some(AluOracle { texture, view, staging: stagings, shader, buffer })
+    }
     fn enumerate() -> Result<Vec<(AdapterRow, IDXGIAdapter1)>, String> {
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }
             .map_err(|error| format!("DXGI factory creation failed (0x{:08x})", error.code().0 as u32))?;
@@ -1670,8 +3019,11 @@ float4 main(VSOut input) : SV_Target {{
         let adapter = &adapters[selected].1;
         let adapter_description = unsafe { adapter.GetDesc1() }
             .map_err(|error| format!("DXGI adapter description failed (0x{:08x})", error.code().0 as u32))?;
+        // The sizing always yields a target (an adapter that reports no VRAM
+        // gets the fixed conservative cap), so this guard is defensive and no
+        // longer the "selected adapter reports no VRAM" failure path.
         let plan = allocation_plan(adapter_description.DedicatedVideoMemory as u64);
-        if plan.target_bytes == 0 || plan.texture_count == 0 {
+        if plan.texture_count == 0 {
             return Err(BuildError {
                 reason: "selected adapter reports no dedicated VRAM capacity".into(),
                 allocation: Some(allocation_summary(&plan, 0)),
@@ -1807,27 +3159,31 @@ float4 main(VSOut input) : SV_Target {{
             if let Some(reason) = allocation_error { allocation.reason = Some(reason); }
         }
 
-        // Render-integrity probe: a STAGING copy of one rotating 64-row band of
-        // the real 3072 x 3072 stress targets, plus the constant buffer that
-        // tells the pass shader where to write the exact pattern. Required, not
-        // optional: a run that cannot read its own output must not claim render
-        // integrity, so a failure here fails the workload start.
-        let band_description = D3D11_TEXTURE2D_DESC {
-            Width: TEXTURE_WIDTH,
-            Height: ARTIFACT_BAND_HEIGHT,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
-        let mut band_staging = None;
-        unsafe { device.CreateTexture2D(&band_description, None, Some(&mut band_staging)) }
-            .map_err(|error| format!("D3D11 artifact staging texture creation failed (0x{:08x})", error.code().0 as u32))?;
-        let band_staging = band_staging.ok_or("D3D11 artifact staging texture creation returned no texture")?;
+        // Render-integrity probe: one STAGING copy per readback slot of
+        // `PROBE_BANDS_PER_CHECK` stacked 64-row bands from the 3072 x 3072
+        // verification targets, plus the constant buffers that tell the pass
+        // shader where to write the exact pattern and the oracle shader which
+        // seed to use. A slot's map reads its bands (3 MiB); the exact-ALU
+        // oracle has its own UINT staging per slot and its own 64 KiB map (it
+        // cannot share this UNORM one).
+        // Required, not optional: a run that cannot read its own output must not
+        // claim render integrity, so a failure here fails the workload start.
+        // One 3 MiB band staging texture and one event query per readback slot:
+        // the query is ended right after a slot's copies, so it (and nothing
+        // else) says when that slot may be mapped.
+        let band_description = band_staging_desc();
+        let mut band_staging = Vec::with_capacity(PROBE_READBACK_SLOTS);
+        let mut readback_queries = Vec::with_capacity(PROBE_READBACK_SLOTS);
+        for _ in 0..PROBE_READBACK_SLOTS {
+            let mut staging = None;
+            unsafe { device.CreateTexture2D(&band_description, None, Some(&mut staging)) }
+                .map_err(|error| format!("D3D11 artifact staging texture creation failed (0x{:08x})", error.code().0 as u32))?;
+            band_staging.push(staging.ok_or("D3D11 artifact staging texture creation returned no texture")?);
+            let mut query = None;
+            unsafe { device.CreateQuery(&query_desc, Some(&mut query)) }
+                .map_err(|error| format!("D3D11 probe query creation failed (0x{:08x})", error.code().0 as u32))?;
+            readback_queries.push(query.ok_or("D3D11 probe query creation returned no query")?);
+        }
         let buffer_description = D3D11_BUFFER_DESC {
             ByteWidth: 16,
             Usage: D3D11_USAGE_DEFAULT,
@@ -1845,6 +3201,10 @@ float4 main(VSOut input) : SV_Target {{
             .map_err(|error| format!("D3D11 sweep constant buffer creation failed (0x{:08x})", error.code().0 as u32))?;
         let sweep_buffer = sweep_buffer.ok_or("D3D11 sweep constant buffer creation returned no buffer")?;
         let band_expected = artifact_band_expected();
+        // The exact-ALU oracle is optional only so a driver without
+        // R8G8B8A8_UINT render-target support degrades to an honest
+        // "not-measured" report; it never silently claims ALU coverage.
+        let alu = build_alu_oracle(&device);
 
         let work = TickWork::plan(textures.len());
 
@@ -1858,14 +3218,19 @@ float4 main(VSOut input) : SV_Target {{
             sweep_pixel,
             blend,
             band_staging,
+            readback_queries,
+            readback: ReadbackSlots::new(),
+            pending: (0..PROBE_READBACK_SLOTS).map(|_| None).collect(),
             band_buffer,
             sweep_buffer,
             band_expected,
+            alu,
             band: 0,
             // D3D11 zero-initialises a new buffer, so these match its contents.
             sweep_band: 0,
             sweep_column: 0,
-            last_blended: None,
+            band_history: Vec::with_capacity(
+                PROBE_LAG_SUBMISSIONS as usize + PROBE_BANDS_PER_CHECK),
             probe_countdown: 0,
             probe_interval: probe_interval_from(target),
             health,
@@ -1920,6 +3285,54 @@ mod tests {
         assert_eq!(super::probe_interval_from(&json!({"probeInterval":999})), 64, "clamped down");
         assert_eq!(super::probe_interval_from(&json!({"probeInterval":"2"})), 8, "non-numeric ignored");
         assert_eq!(super::probe_interval_from(&json!({"probeInterval":-3})), 8);
+    }
+
+    #[test]
+    fn a_slow_submission_cadence_still_records_a_check_within_the_wall_gap() {
+        // This models the band half of the cadence: the first submission has no
+        // evicted band yet, so only a later due submission records a band check.
+        // (The exact-ALU oracle has no warm-up: when it is built the first
+        // readback is a real check and records itself in `Resources::submit`.)
+        let interval = super::probe_interval_from(&json!({}));
+        let tick = |cadence_ms: u64, span_ms: u64| -> Vec<u64> {
+            let mut countdown = 0u64;
+            let mut blended = false;
+            let mut last_check: Option<u64> = None;
+            let mut recorded = Vec::new();
+            let mut at = 0u64;
+            while at <= span_ms {
+                if super::probe_due(countdown, last_check.map(|last| at - last)) {
+                    countdown = interval;
+                    if blended {
+                        last_check = Some(at);
+                        recorded.push(at);
+                    }
+                }
+                countdown = countdown.saturating_sub(1);
+                blended = true;
+                at += cadence_ms;
+            }
+            recorded
+        };
+
+        // 700 ms submissions: a countdown-only probe would wait 8 submissions
+        // (5.6 s). The wall-clock bound records a check well inside 2 s, and
+        // every later gap stays within the bound plus one submission period
+        // (a check can only run when a submission runs).
+        let slow = tick(700, 10_000);
+        assert_eq!(slow.first().copied(), Some(700), "no 8-submission wait to the first check");
+        assert!(slow.iter().any(|at| *at <= 2000), "a check lands by ~2 s: {slow:?}");
+        for pair in slow.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!(gap <= PROBE_MAX_GAP_MS + 700, "gap {gap} ms exceeds the bound: {slow:?}");
+        }
+
+        // The countdown still governs a fast cadence: at 90 ms the probes land
+        // every 8 submissions (~720 ms), not on the 1.5 s wall clock.
+        let fast = tick(90, 10_000);
+        assert_eq!(fast.first().copied(), Some(90));
+        assert_eq!(fast.get(1).copied(), Some(90 + interval * 90),
+            "the interval, not the wall gap, drives the fast cadence: {fast:?}");
     }
 
     #[test]
@@ -1982,7 +3395,9 @@ mod tests {
     #[test]
     fn workload_status_is_clear_when_no_workload_is_active() {
         let workload = D3d11Workload::new();
-        assert_eq!(workload.status(), json!({
+        // Built as a variable and extended below: two more keys inside the
+        // literal would exceed the crate's macro recursion budget.
+        let mut expected = json!({
             "active":false,"tick":0,"workloadSubmits":0,"workloadErrors":0,
             "workloadDraws":0,"workloadCopies":0,
             "tdrCount":0,"artifactErrorCount":0,"artifactChecks":0,
@@ -1999,8 +3414,25 @@ mod tests {
             "workloadUniqueBytes":0,"workloadUniqueBytesPerSec":0,
             "workloadUniqueBytesBasis":"unique",
             "workloadUniqueBytesExceedsPeak":false,
-            "workloadPeakBytesPerSec":WORKLOAD_DRAM_PEAK_BYTES_PER_SEC
-        }));
+            "workloadPeakBytesPerSec":WORKLOAD_DRAM_PEAK_BYTES_PER_SEC,
+            // An idle workload is never inside a probe readback.
+            "workloadProbeInFlight":false,"workloadProbeWaitMs":0,
+            // The probe residency contract is published even with no
+            // allocation: the mode and cadence are fixed, the reserved-target
+            // count is zero until an allocation exists.
+            "workloadProbeMode":PROBE_MODE,
+            "workloadProbeLagSubmissions":PROBE_LAG_SUBMISSIONS,
+            "workloadProbeBandsPerCheck":PROBE_BANDS_PER_CHECK,
+            "workloadProbeVerificationTargets":0,
+            // No allocation means no oracle: an idle status must never claim
+            // exact-ALU coverage it did not measure.
+            "workloadProbeComputeOracle":COMPUTE_ORACLE_NOT_MEASURED
+        });
+        // An idle workload has run no cadence, so it publishes the default and
+        // a zero wait: an absent key must never read as "no probes".
+        expected["workloadProbeInterval"] = json!(ARTIFACT_CHECK_INTERVAL);
+        expected["workloadProbeWaitMsMax"] = json!(0);
+        assert_eq!(workload.status(), expected);
         assert!(workload.stop().is_ok());
     }
 
@@ -2020,6 +3452,8 @@ mod tests {
             unique: Arc::new(AtomicU64::new(54_000_000_000)),
             unique_bandwidth: Arc::new(AtomicU64::new(262_000_000_000)),
             health: health.clone(), last_error: Arc::new(Mutex::new(None)), allocation: json!({}),
+            probe: ProbePlan::of(283, COMPUTE_ORACLE_MODE), probe_interval: 1,
+            plan_unique_bytes_per_sec: TickWork::plan(283).plan_unique_bytes_per_sec(283),
         };
         let status = active_workload_status(&active);
         // The fake seam is the same counter path the GPU submit thread uses, so
@@ -2046,6 +3480,26 @@ mod tests {
         assert_eq!(status["workloadDraws"], json!(6), "the existing counters keep their meaning");
         assert_eq!(health.tdr_count(), 1);
         assert_eq!(health.artifact_error_count(), 1);
+        // The probe window is published from the same health seam the submit
+        // thread updates, so a status reader can attribute a blocking `Map` (a
+        // driver that waits anyway) to the readback it is running.
+        assert_eq!(status["workloadProbeInFlight"], json!(false));
+        assert_eq!(status["workloadProbeWaitMs"], json!(0));
+        // Residency evidence: a 283-target plan reserves all four verification
+        // targets and reads them two submissions late.
+        assert_eq!(status["workloadProbeMode"], json!(PROBE_MODE));
+        assert_eq!(status["workloadProbeLagSubmissions"], json!(PROBE_LAG_SUBMISSIONS));
+        assert_eq!(status["workloadProbeBandsPerCheck"], json!(PROBE_BANDS_PER_CHECK));
+        assert_eq!(status["workloadProbeVerificationTargets"], json!(PROBE_VERIFICATION_TARGETS));
+        health.begin_probe();
+        let probing = active_workload_status(&active);
+        assert_eq!(probing["workloadProbeInFlight"], json!(true));
+        assert!(probing["workloadProbeWaitMs"].as_u64().unwrap() < PROBE_BUDGET_MS,
+            "a fresh probe is inside the map budget");
+        health.end_probe();
+        let settled = active_workload_status(&active);
+        assert_eq!(settled["workloadProbeInFlight"], json!(false));
+        assert_eq!(settled["workloadProbeWaitMs"], json!(0));
     }
 
     #[test]
@@ -2076,6 +3530,19 @@ mod tests {
     }
 
     #[test]
+    fn the_hang_deadline_is_five_seconds_inclusive() {
+        assert_eq!(HANG_DEADLINE_MS, 5000);
+        assert!(!hang_deadline_exceeded(0.0));
+        assert!(!hang_deadline_exceeded(4999.0));
+        assert!(!hang_deadline_exceeded(4999.999));
+        assert!(hang_deadline_exceeded(5000.0), "5000 ms is the deadline, not the last safe instant");
+        assert!(hang_deadline_exceeded(5000.001));
+        // A non-finite age is not a hang: the clock failed, not the GPU.
+        assert!(!hang_deadline_exceeded(f64::NAN));
+        assert!(!hang_deadline_exceeded(f64::INFINITY));
+    }
+
+    #[test]
     fn device_loss_hresults_are_classified_and_described() {
         for code in [0x887a_0005, 0x887a_0006, 0x887a_0007, 0x887a_0020] {
             assert!(is_device_removed_code(code), "0x{code:08x} is a device-loss code");
@@ -2096,7 +3563,9 @@ mod tests {
         assert!(work.sweep_draws > 0, "the sweep is the memory load");
         assert!(work.copies > 0, "the workload still touches the copy path");
         assert!(work.clears > 0);
-        assert_eq!(work.draw_calls(), BLEND_PASSES_PER_TICK + SWEEP_PASSES_PER_TICK);
+        assert_eq!(work.verify_draws, 1, "one band-height pass writes the lagged probe band");
+        assert_eq!(work.draw_calls(),
+            BLEND_PASSES_PER_TICK + SWEEP_PASSES_PER_TICK + work.verify_draws);
         // The streaming sweep, not the ROP-bound blend and not CopyResource,
         // carries the DRAM traffic: the copies are demonstrably fast-pathed on
         // this driver (see the constants).
@@ -2110,9 +3579,14 @@ mod tests {
         assert_eq!(single.blend_draws, 0, "a pass cannot sample its own target");
         assert_eq!(single.draw_calls(), 0);
         assert!(single.is_empty(), "a one-target allocation has no work to submit");
+        assert_eq!(single.verify_draws, 0, "no target is left to reserve");
         assert_eq!(TickWork::plan(SWEEP_READS_PER_PIXEL).sweep_draws, 0,
             "a sweep needs its eight sources distinct from the destination");
         assert_eq!(TickWork::plan(SWEEP_READS_PER_PIXEL + 1).sweep_draws, SWEEP_PASSES_PER_TICK);
+        // The analytic minimum has no target to spare for the probe, and a
+        // 13-target allocation is the first that can reserve all four.
+        assert_eq!(TickWork::plan(SWEEP_READS_PER_PIXEL + 1).verify_draws, 0);
+        assert_eq!(TickWork::plan(SWEEP_READS_PER_PIXEL + PROBE_VERIFICATION_TARGETS + 1).verify_draws, 1);
     }
 
     /// Replaces `the_draw_plan_sizes_a_blended_fill_run_for_half_of_peak_bandwidth`,
@@ -2126,8 +3600,8 @@ mod tests {
         assert_eq!(work.blend_dram_bytes(), 96 * TEXTURE_BYTES * 3, "the plan arithmetic is the contract");
         assert_eq!(work.sweep_dram_bytes(), 128 * TEXTURE_BYTES * 9);
 
-        let blend_ms = work.blend_dram_bytes() as f64 / BLEND_DRAM_BYTES_PER_SEC * 1000.0;
-        let sweep_ms = work.sweep_dram_bytes() as f64 / SWEEP_DRAM_BYTES_PER_SEC * 1000.0;
+        let blend_ms = work.blend_dram_bytes() as f64 / BLEND_PLAN_BYTES_PER_SEC * 1000.0;
+        let sweep_ms = work.sweep_dram_bytes() as f64 / SWEEP_PLAN_BYTES_PER_SEC * 1000.0;
         // The phases run in sequence inside one submission, so the period is
         // their sum and the aggregate rate is the mix of both.
         let period_ms = blend_ms + sweep_ms;
@@ -2154,6 +3628,40 @@ mod tests {
             "ALU ({alu_ms_slowest:.0} ms) must fit inside the blend memory time ({blend_ms:.0} ms)");
     }
 
+    /// The ring is the load lever, and its stop tail has to stay bounded.
+    ///
+    /// Three in flight delivered a quarter of the plan: the engine emptied
+    /// between submissions, so the depth - not the batch size - capped the
+    /// window. Six doubles the queued work, and the window-end probe's readback
+    /// is ordered behind every queued submission, so the drain is sized to the
+    /// ring and the whole stop tail (queue + drain) has to fit the join
+    /// deadline or `stop()` detaches a live submit thread.
+    #[test]
+    fn a_deeper_ring_doubles_the_queued_work_and_still_stops_inside_the_deadline() {
+        let work = TickWork::plan(283);
+        let period = work.planned_submission_period();
+        assert!(period >= Duration::from_millis(100),
+            "the plan period {period:?} must bridge a timer tick");
+        assert_eq!(FRAMES_IN_FLIGHT, 6, "the ring depth is the load lever");
+        let queued = period.mul_f64(FRAMES_IN_FLIGHT as f64);
+        assert!(queued >= Duration::from_millis(900),
+            "six queued submissions must hold ~0.94 s of work, got {queued:?}");
+        // Throughput headroom: half of the ring still covers a Windows timer
+        // tick many times over, so a late wake-up cannot drain the engine.
+        let half_ring = period.mul_f64((FRAMES_IN_FLIGHT / 2) as f64);
+        assert!(half_ring >= Duration::from_millis(10) * 10,
+            "half the ring {half_ring:?} must outlast the timer tick");
+        // The stop tail: the window-end drain covers the queued submissions and
+        // the pair fits the join deadline with room for the thread to exit.
+        assert!(super::probe_stop_drain() >= queued,
+            "the drain {:?} must cover the queued {queued:?}", super::probe_stop_drain());
+        assert!(queued + super::probe_stop_drain() < WORKLOAD_STOP_DEADLINE,
+            "the stop tail must fit inside {WORKLOAD_STOP_DEADLINE:?}");
+        // The probe cadence is unchanged by the depth: a check still lands
+        // inside one submission or the wall-clock gap, never behind the ring.
+        assert!(PROBE_MAX_GAP_MS as u64 >= period.as_millis() as u64);
+    }
+
     #[test]
     fn unique_bytes_count_each_target_once_while_issued_bytes_count_every_pass() {
         // A 9-target allocation is the analytic fixture: both phases rotate
@@ -2176,10 +3684,13 @@ mod tests {
         let full = TickWork::plan(MAX_TEXTURE_COUNT);
         let issued_full = full.dram_bytes();
         let unique_full = full.unique_dram_bytes(MAX_TEXTURE_COUNT, 0);
-        // At tick 0 the sweep reads all 512 targets and writes targets 0..127;
-        // the blend's 96 targets and their neighbours fall inside that set.
+        // The four reserved verification targets carry no blend/sweep traffic,
+        // so the DRAM-comparable set is the 508 traffic targets. At tick 0 the
+        // sweep reads all of them and writes targets 0..127; the blend's 96
+        // targets and their neighbours fall inside that set.
+        let traffic = MAX_TEXTURE_COUNT - PROBE_VERIFICATION_TARGETS;
         assert_eq!(unique_full,
-            (MAX_TEXTURE_COUNT as u64 + SWEEP_PASSES_PER_TICK as u64) * TEXTURE_BYTES);
+            (traffic as u64 + SWEEP_PASSES_PER_TICK as u64) * TEXTURE_BYTES);
         assert!(unique_full < issued_full);
         assert!(issued_full / unique_full >= 2, "issued traffic exceeds unique by at least 2x");
         // Clears and copies are excluded from both figures, as before.
@@ -2225,26 +3736,32 @@ mod tests {
     }
 
     #[test]
-    fn the_sweep_phase_touches_every_resident_target_in_one_tick() {
-        // Every allocation the 80 % plan can produce, up to the 512-target cap.
+    fn the_sweep_phase_touches_every_traffic_target_and_never_a_verification_target() {
+        // Every allocation the soak plan can produce, up to the 512-target cap.
         for count in [SWEEP_READS_PER_PIXEL + 1, 16, 89, 283, 376, MAX_TEXTURE_COUNT] {
             let work = TickWork::plan(count);
             assert_eq!(work.sweep_draws, SWEEP_PASSES_PER_TICK);
+            let traffic = traffic_target_count(count);
             let mut touched = vec![false; count];
             for pass in 0..work.sweep_draws {
                 let target = sweep_target_index(pass, 11, count, &work);
+                assert!(target < traffic, "count={count} swept a verification target");
                 touched[target] = true;
                 let mut sources: Vec<usize> = Vec::with_capacity(SWEEP_READS_PER_PIXEL);
                 for read in 0..SWEEP_READS_PER_PIXEL {
                     let source = sweep_source_index(target, read, count);
                     assert_ne!(source, target, "a sweep may not sample its own destination");
+                    assert!(source < traffic, "count={count} read a verification target");
                     assert!(!sources.contains(&source), "one pass, eight distinct sources");
                     sources.push(source);
                     touched[source] = true;
                 }
             }
-            assert!(touched.iter().all(|touched| *touched),
-                "count={count} left a resident target untouched by the sweep");
+            // The sweep covers every traffic target and nothing else.
+            assert!(touched[..traffic].iter().all(|touched| *touched),
+                "count={count} left a traffic target untouched by the sweep");
+            assert!(touched[traffic..].iter().all(|touched| !*touched),
+                "count={count} swept a reserved verification target");
         }
         // The pass count is sized for the allocation cap, not for the B580.
         assert!(SWEEP_PASSES_PER_TICK * (SWEEP_READS_PER_PIXEL + 1) >= MAX_TEXTURE_COUNT);
@@ -2294,12 +3811,216 @@ mod tests {
         assert_eq!(ring.claim(), 0, "the freed slot is reused");
         assert!(ring.is_full());
         assert_eq!(ring.oldest(), 1);
-        // A blocking probe retires everything, so the ring restarts empty.
-        ring.drain();
-        assert_eq!(ring.depth(), 0);
-        assert!(!ring.is_full());
     }
 
+    /// AC2/H4: a slot is never reused while its query is unsignalled, and the
+    /// ring stays at its cap however long the window runs. A third outstanding
+    /// readback is refused (the submission skips it) instead of overwriting a
+    /// staging texture the GPU is still copying into.
+    #[test]
+    fn a_readback_slot_is_never_reused_while_its_query_is_unsignalled() {
+        let mut slots = super::ReadbackSlots::new();
+        assert!(slots.is_empty());
+        let first = slots.claim().expect("a free slot takes the first readback");
+        let second = slots.claim().expect("the second slot takes the next readback");
+        assert_ne!(first, second, "two outstanding readbacks never share a slot");
+        assert_eq!(slots.occupied(), PROBE_READBACK_SLOTS);
+        assert_eq!(slots.claim(), None, "an unsignalled readback is never overwritten");
+        // A slot becomes reusable only by completing, and only that slot is
+        // handed back: the other readback keeps its own staging bytes.
+        slots.release(first);
+        assert_eq!(slots.occupied(), PROBE_READBACK_SLOTS - 1);
+        assert_eq!(slots.claim(), Some(first));
+        slots.release(first);
+        slots.release(second);
+        assert!(slots.is_empty());
+        // An out-of-range release is ignored, never a panic on a wedged device.
+        slots.release(PROBE_READBACK_SLOTS + 3);
+        assert!(slots.is_empty());
+    }
+
+    /// AC2/H4 over a whole soak: one probe per submission for the longest
+    /// window the UI offers (876 s at the planned ~156 ms submission is ~5 615
+    /// submissions). A readback lands two submissions after it is issued, so
+    /// the ring is at its cap in the steady state and never grows with time.
+    #[test]
+    fn the_readback_ring_stays_at_its_cap_over_a_full_soak() {
+        let mut slots = super::ReadbackSlots::new();
+        let mut issued_at: Vec<Option<u64>> = vec![None; PROBE_READBACK_SLOTS];
+        let mut issued = 0u64;
+        let mut completed = 0u64;
+        for submission in 0..5_615u64 {
+            for slot in 0..PROBE_READBACK_SLOTS {
+                // A readback lands about two submissions after it was issued
+                // (the query is ended right after its copies).
+                if issued_at[slot].is_some_and(|at| submission >= at + 2) {
+                    slots.release(slot);
+                    issued_at[slot] = None;
+                    completed += 1;
+                }
+            }
+            if let Some(slot) = slots.claim() {
+                issued_at[slot] = Some(submission);
+                issued += 1;
+            }
+            assert!(slots.occupied() <= PROBE_READBACK_SLOTS,
+                "the outstanding-readback cap must not grow with the window");
+        }
+        assert!(issued > 2_000 && completed > 2_000, "issued {issued} completed {completed}");
+        assert_eq!(issued - completed, slots.occupied() as u64,
+            "every issued readback is either completed or still in flight");
+    }
+
+    /// AC2: a readback that never signals is a stall with the same reason a
+    /// frozen submitter gets, never a silent pass and never a mismatch. The stop
+    /// path's drain is a fraction of the stop deadline, so stopping a run never
+    /// waits on the card (AC4).
+    #[test]
+    fn a_readback_past_the_probe_budget_is_a_stall_and_the_stop_drain_is_bounded() {
+        assert!(!super::probe_overdue(0), "a fresh readback is not overdue");
+        assert!(!super::probe_overdue(PROBE_BUDGET_MS - 1));
+        assert!(super::probe_overdue(PROBE_BUDGET_MS), "the budget is inclusive");
+        assert!(super::probe_overdue(PROBE_BUDGET_MS * 12));
+        assert!(super::probe_stop_drain() < WORKLOAD_STOP_DEADLINE,
+            "the window-end drain must leave the join room inside the stop deadline");
+    }
+
+    /// AC5/H6/H7: the host load gate. A window that never stressed the card
+    /// cannot be promoted, and the predicate is fail-closed: a missing or
+    /// non-finite measurement fails its floor instead of passing it.
+    #[test]
+    fn the_validation_load_gate_fails_closed_on_every_floor() {
+        // The plan's own unique rate for the reference allocation: the byte
+        // floor is a RATIO of this, never an absolute number.
+        let plan = TickWork::plan(283).plan_unique_bytes_per_sec(283);
+        assert!(plan > 0.0, "the plan must size a unique-bytes rate");
+        let healthy = ValidationLoad {
+            checks_per_sec: 8.0,
+            unique_bytes_per_sec: plan,
+            plan_bytes_per_sec: plan,
+            frames_in_flight: FRAMES_IN_FLIGHT as f64,
+            mean_power_w: Some(210.0),
+            power_limit_w: Some(217.0),
+            mean_util_pct: Some(97.0),
+        };
+        assert_eq!(super::validation_load_gate(&healthy), None);
+        // Exactly on each floor passes; just under it does not.
+        let on_the_floors = ValidationLoad {
+            checks_per_sec: VALIDATION_MIN_CHECKS_PER_SEC,
+            unique_bytes_per_sec: plan * VALIDATION_MIN_UNIQUE_PLAN_RATIO,
+            plan_bytes_per_sec: plan,
+            frames_in_flight: VALIDATION_MIN_FRAMES_IN_FLIGHT,
+            mean_power_w: Some(217.0 * VALIDATION_MIN_POWER_FRACTION),
+            power_limit_w: Some(217.0),
+            mean_util_pct: Some(VALIDATION_MIN_UTIL_PCT),
+        };
+        assert_eq!(super::validation_load_gate(&on_the_floors), None, "{on_the_floors:?}");
+        for (window, floor) in [
+            (ValidationLoad { checks_per_sec: 3.9, ..healthy }, "checksPerSec"),
+            (ValidationLoad {
+                unique_bytes_per_sec: plan * (VALIDATION_MIN_UNIQUE_PLAN_RATIO - 0.01),
+                ..healthy
+            }, "workloadUniqueBytesPerSec"),
+            (ValidationLoad { frames_in_flight: 1.0, ..healthy }, "workloadFramesInFlight"),
+            (ValidationLoad {
+                mean_power_w: Some(217.0 * (VALIDATION_MIN_POWER_FRACTION - 0.01)),
+                ..healthy
+            }, "meanPowerW"),
+            (ValidationLoad { mean_util_pct: Some(VALIDATION_MIN_UTIL_PCT - 0.1), ..healthy },
+                "gpuUtilPct"),
+        ] {
+            assert_eq!(super::validation_load_gate(&window), Some(floor), "{window:?}");
+        }
+        // The regression this closes: a padded window drew ~52 W on a ~217 W
+        // limit at ~42 % utilization while delivering ~112 GB/s - a quarter of
+        // the plan and a quarter of the limit - and used to pass the old
+        // absolute 50 GB/s byte floor, recording an LKG and completing the lease
+        // for a card nobody had loaded.
+        let padded = ValidationLoad {
+            checks_per_sec: 6.0,
+            unique_bytes_per_sec: 112_000_000_000.0,
+            plan_bytes_per_sec: plan,
+            frames_in_flight: 3.0,
+            mean_power_w: Some(52.0),
+            power_limit_w: Some(217.0),
+            mean_util_pct: Some(42.0),
+        };
+        assert!(super::validation_load_gate(&padded).is_some(),
+            "an idle-power window must not be certified");
+        assert_eq!(super::validation_load_gate(&padded), Some("meanPowerW"));
+        // A plan-rate, limit-drawing window is exactly what the gate admits.
+        assert_eq!(super::validation_load_gate(&ValidationLoad {
+            mean_power_w: Some(214.0), ..healthy
+        }), None);
+        // Fail-closed: an absent plan, a zero plan, an unmeasured utilization and
+        // a non-finite measurement each fail their own floor.
+        for missing in [f64::NAN, f64::NEG_INFINITY, 0.0] {
+            assert!(super::validation_load_gate(&ValidationLoad {
+                checks_per_sec: missing, ..healthy }).is_some(), "{missing}");
+            assert!(super::validation_load_gate(&ValidationLoad {
+                unique_bytes_per_sec: missing, ..healthy }).is_some(), "{missing}");
+            assert!(super::validation_load_gate(&ValidationLoad {
+                frames_in_flight: missing, ..healthy }).is_some(), "{missing}");
+            assert!(super::validation_load_gate(&ValidationLoad {
+                plan_bytes_per_sec: missing, ..healthy }).is_some(),
+                "a window without a plan cannot meet its plan ({missing})");
+        }
+        assert_eq!(super::validation_load_gate(&ValidationLoad {
+            mean_util_pct: None, ..healthy }), Some("gpuUtilPct"),
+            "an unmeasured utilization is not a pass");
+        assert_eq!(super::validation_load_gate(&ValidationLoad {
+            mean_power_w: None, ..healthy }), Some("meanPowerW"),
+            "an unmeasured power is not a load");
+        // A percent-shaped limit has no watts to compare: the power floor is
+        // skipped and the utilization floor carries the evidence.
+        assert_eq!(super::validation_load_gate(&ValidationLoad {
+            mean_power_w: None, power_limit_w: None, ..healthy }), None);
+    }
+
+    /// AC7: the report's telemetry comes from the same health seam the submit
+    /// thread updates, so the cadence and the worst probe wait survive the run.
+    #[test]
+    fn the_status_publishes_the_probe_cadence_and_its_worst_wait() {
+        let health = Arc::new(WorkloadHealth::new());
+        health.record_probe_wait(180);
+        health.record_probe_wait(2_400);
+        health.record_probe_wait(12);
+        assert_eq!(health.probe_wait_ms_max(), 2_400, "the maximum never decreases");
+        let active = ActiveWorkload {
+            stop: Arc::new(AtomicBool::new(false)), handle: None, adapter_luid: "0:1".into(),
+            tick: Arc::new(AtomicU64::new(0)), errors: Arc::new(AtomicU64::new(0)),
+            draws: Arc::new(AtomicU64::new(0)), copies: Arc::new(AtomicU64::new(0)),
+            frames: Arc::new(AtomicU64::new(FRAMES_IN_FLIGHT as u64)),
+            sweeps: Arc::new(AtomicU64::new(0)),
+            bytes: Arc::new(AtomicU64::new(0)),
+            bandwidth: Arc::new(AtomicU64::new(0)),
+            unique: Arc::new(AtomicU64::new(0)),
+            unique_bandwidth: Arc::new(AtomicU64::new(0)),
+            health: health.clone(), last_error: Arc::new(Mutex::new(None)), allocation: json!({}),
+            probe: ProbePlan::of(283, COMPUTE_ORACLE_MODE), probe_interval: 1,
+            plan_unique_bytes_per_sec: TickWork::plan(283).plan_unique_bytes_per_sec(283),
+        };
+        let status = active_workload_status(&active);
+        assert_eq!(status["workloadProbeInterval"], json!(1));
+        assert_eq!(status["workloadProbeWaitMsMax"], json!(2_400));
+        // The live in-flight window keeps its existing meaning; the maximum is
+        // the additive figure a stored run is diagnosed from.
+        assert_eq!(status["workloadProbeInFlight"], json!(false));
+        assert_eq!(status["workloadProbeWaitMs"], json!(0));
+        assert!(health.probe_wait_ms_max() < PROBE_BUDGET_MS * 2);
+        // An OVERDUE readback publishes its own issue time, so `waitMs` reads
+        // past the budget and the run controller cannot exempt it as a
+        // healthy map window (AC2: a dead probe becomes `workload-stalled`).
+        let overdue = Arc::new(WorkloadHealth::new());
+        overdue.mark_probe_overdue(Instant::now() - Duration::from_millis(PROBE_BUDGET_MS + 500));
+        assert!(overdue.probe_in_flight());
+        assert!(overdue.probe_wait_ms() >= PROBE_BUDGET_MS,
+            "an overdue readback must read past the budget, not reset it");
+        assert!(super::probe_overdue(overdue.probe_wait_ms()));
+        overdue.end_probe();
+        assert!(!overdue.probe_in_flight());
+        assert_eq!(overdue.probe_wait_ms(), 0);
+    }
     #[test]
     fn the_achieved_bandwidth_stat_is_bounded_and_matches_the_plan() {
         assert_eq!(achieved_bandwidth_bytes_per_sec(0, Duration::from_secs(1)), 0);
@@ -2333,33 +4054,38 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
-    fn the_artifact_band_rotates_and_the_probe_follows_the_last_blended_target() {
+    fn the_artifact_band_rotates_over_the_verification_targets_only() {
         for tick in 0..100u64 {
             let band = artifact_band_start(tick);
             assert_eq!(band % ARTIFACT_BAND_HEIGHT, 0, "band must stay aligned");
             assert!(band + ARTIFACT_BAND_HEIGHT <= TEXTURE_HEIGHT);
         }
-        // The probe reads the target the blend phase wrote last, and the
-        // rotation visits every resident target over a run.
+        // The band pass rotates over the reserved tail: four submissions fill
+        // all four targets, and no traffic index is ever chosen.
         let count = 283;
-        let work = TickWork::plan(count);
-        let mut probed = vec![false; count];
-        for tick in 0..count as u64 {
-            let last = last_blend_target(tick, &work, count).expect("the blend phase draws");
-            assert_eq!(last, blend_target_index(work.blend_draws - 1, tick, count));
-            // The rotation clears targets at the START of a submission and the
-            // blend phase re-patterns every target it touches afterwards, so the
-            // probed target can never be one the clears wiped.
-            for pass in 0..work.clears {
-                assert_ne!(last, (tick as usize + pass) % count,
-                    "the probe must not read a target the rotation cleared");
-            }
-            probed[last] = true;
+        let mut written = vec![false; count];
+        for tick in 0..(PROBE_VERIFICATION_TARGETS as u64 * 2) {
+            let target = verification_target_index(tick, count).expect("283 targets reserve four");
+            assert!(is_verification_target_index(target, count),
+                "tick {tick} wrote a band onto a traffic target");
+            written[target] = true;
         }
-        assert!(probed.iter().all(|probed| *probed), "every stress target must be probed");
-        assert_eq!(last_blend_target(0, &TickWork { blend_draws: 0, ..work }, count), None,
-            "a submission with no blend passes has no band to probe");
+        assert_eq!(written[..traffic_target_count(count)].iter().filter(|w| **w).count(), 0);
+        assert_eq!(written.iter().filter(|w| **w).count(), PROBE_VERIFICATION_TARGETS,
+            "the rotation visits every verification target");
+        // A subsequent band pass over the same target rewrites (not folds) the
+        // band, and consecutive bands do not overlap, so a lagged record still
+        // describes the exact bytes it wrote for any lag below the band count.
+        for tick in 0..200u64 {
+            let next = artifact_band_start(tick + 1);
+            let here = artifact_band_start(tick);
+            assert!(next + ARTIFACT_BAND_HEIGHT <= here
+                || here + ARTIFACT_BAND_HEIGHT <= next
+                || (next == 0 && here >= TEXTURE_HEIGHT - ARTIFACT_BAND_HEIGHT * 2),
+                "tick {tick}: bands {here} and {next} must not overlap");
+        }
+        // Allocations too small to spare a target report no verification target.
+        assert_eq!(verification_target_index(0, SWEEP_READS_PER_PIXEL + 1), None);
     }
 
     #[test]
@@ -2408,6 +4134,383 @@ mod tests {
         assert!(band_mismatched_bytes(&expected, TEXTURE_WIDTH, ARTIFACT_BAND_HEIGHT, pitch, &expected, true) >= 1);
     }
 
+    /// AC2: the verification set is a hard exclusion, for every allocation the
+    /// soak plan can produce. Both the sweep (destination and sources), the
+    /// copies (source and destination), the clears and the blend rotation take
+    /// their modulus from the traffic count, so none of them can name a
+    /// reserved index.
+    #[test]
+    fn the_verification_targets_are_never_selected_by_any_traffic_index() {
+        for count in 9usize..=MAX_TEXTURE_COUNT {
+            let work = TickWork::plan(count);
+            let reserved = verification_target_count(count);
+            let traffic = traffic_target_count(count);
+            assert_eq!(traffic + reserved, count, "count={count} lost a target");
+            assert!(reserved <= PROBE_VERIFICATION_TARGETS);
+            assert!(traffic >= SWEEP_READS_PER_PIXEL + 1,
+                "count={count} left the sweep fewer than nine targets");
+            let reserved_set: Vec<usize> = (traffic..count).collect();
+            let passes = SWEEP_PASSES_PER_TICK.max(work.copies)
+                .max(work.clears).max(work.blend_draws);
+            for tick in [0u64, 1, 7, 41, 283, 10_000] {
+                for pass in 0..=passes {
+                    let target = sweep_target_index(pass, tick, count, &work);
+                    assert!(!reserved_set.contains(&target),
+                        "count={count} tick={tick} pass={pass}: sweep wrote a verification target");
+                    for read in 0..SWEEP_READS_PER_PIXEL {
+                        let source = sweep_source_index(target, read, count);
+                        assert!(!reserved_set.contains(&source),
+                            "count={count} tick={tick}: sweep read a verification target");
+                    }
+                    let copy_source = copy_source_index(pass, tick, count);
+                    let copy_dest = copy_dest_index(copy_source, count);
+                    assert!(!reserved_set.contains(&copy_source),
+                        "count={count} tick={tick}: copy read a verification target");
+                    assert!(!reserved_set.contains(&copy_dest),
+                        "count={count} tick={tick}: copy wrote a verification target");
+                    assert!(!reserved_set.contains(&clear_target_index(pass, tick, count)),
+                        "count={count} tick={tick}: clear wiped a verification target");
+                    assert!(!reserved_set.contains(&blend_target_index(pass, tick, count)),
+                        "count={count} tick={tick}: blend folded a verification target");
+                }
+            }
+        }
+    }
+
+    /// AC3: the probe reads band(t-2) — never the band the previous submission
+    /// wrote — and the expectation is band-relative, so the lagged band is
+    /// compared against exactly the bytes a fresh band would be.
+    #[test]
+    fn the_lagged_probe_reads_band_two_submissions_back_with_the_fresh_expectation() {
+        let history: Vec<BandRecord> = (0..8u64).map(|tick| BandRecord {
+            tick,
+            target: verification_target_index(tick, 283).expect("283 targets reserve four"),
+            band_start: artifact_band_start(tick),
+        }).collect();
+        let records = lagged_probe_records(&history, 7);
+        assert_eq!(records.len(), PROBE_BANDS_PER_CHECK);
+        assert_eq!(records[0].tick, 5, "the newest readable band is t-2, not t-1");
+        assert!(records.iter().all(|record| 7 - record.tick >= PROBE_LAG_SUBMISSIONS));
+        // The check's bands cover the whole verification set, newest lag first.
+        let mut targets: Vec<usize> = records.iter().map(|record| record.target).collect();
+        targets.sort_unstable();
+        targets.dedup();
+        assert_eq!(targets,
+            (traffic_target_count(283)..283).collect::<Vec<usize>>(),
+            "one readback must cover every verification target");
+
+        // The oracle is the unchanged band pattern: identical for any band row.
+        let expected = artifact_band_expected();
+        let pitch = (TEXTURE_WIDTH * 4) as u32;
+        let mut mapped = vec![0u8; pitch as usize * ARTIFACT_BAND_HEIGHT as usize * records.len()];
+        for index in 0..records.len() {
+            let start = index * ARTIFACT_BAND_HEIGHT as usize * pitch as usize;
+            mapped[start..start + expected.len()].copy_from_slice(&expected);
+        }
+        assert_eq!(lagged_band_mismatched_bytes(&records, &expected, pitch, &mapped, false), 0,
+            "the lagged bands carry the same expected bytes as a fresh band");
+        for record in &records {
+            assert!(record.band_start + ARTIFACT_BAND_HEIGHT <= TEXTURE_HEIGHT,
+                "band {} runs off the target", record.band_start);
+        }
+        // A lag of one would read the band the previous submission just wrote;
+        // the pure selector must never return it.
+        assert!(lagged_probe_records(&history, 1).is_empty(),
+            "the first submissions have no evicted band to read");
+    }
+
+    /// AC1: one wrong byte in a lagged band is one artifact error, and that
+    /// verdict stops the submit loop. The fake health seam is the same counter
+    /// path the GPU submit thread uses, so the chain
+    /// readback -> compare -> counter -> stop is provable without a device.
+    #[test]
+    fn one_corrupted_lagged_band_records_one_artifact_error_and_stops_the_workload() {
+        let history: Vec<BandRecord> = (0..8u64).map(|tick| BandRecord {
+            tick,
+            target: verification_target_index(tick, 283).expect("283 targets reserve four"),
+            band_start: artifact_band_start(tick),
+        }).collect();
+        let records = lagged_probe_records(&history, 7);
+        let expected = artifact_band_expected();
+        let pitch = (TEXTURE_WIDTH * 4) as u32;
+        let band_bytes = pitch as usize * ARTIFACT_BAND_HEIGHT as usize;
+        let mut mapped = vec![0u8; band_bytes * records.len()];
+        for index in 0..records.len() {
+            mapped[index * band_bytes..(index + 1) * band_bytes].copy_from_slice(&expected);
+        }
+        // A single flipped byte in the second lagged band: what a misclocked
+        // memory write looks like on one surface.
+        let mut corrupted = mapped.clone();
+        corrupted[band_bytes + 3] ^= 0xff;
+        assert_eq!(lagged_band_mismatched_bytes(&records, &expected, pitch, &corrupted, false), 1,
+            "one wrong byte is exactly one mismatched byte");
+        // The debug-only injector flips one expected byte of the first band, so
+        // the fault-injection chain still reports one corrupted band.
+        assert_eq!(lagged_band_mismatched_bytes(&records, &expected, pitch, &mapped, true), 1);
+
+        let health = WorkloadHealth::new();
+        assert_eq!(lagged_band_mismatched_bytes(&records, &expected, pitch, &mapped, false), 0,
+            "a clean readback is a clean check");
+        assert!(!record_probe_verdict(&health, false), "a clean check stops nothing");
+        assert_eq!(health.artifact_error_count(), 0);
+        // One corrupted readback: exactly one counter, and the submit loop is
+        // told to stop (it maps the boolean to Submit::ArtifactMismatch, and
+        // that branch breaks the loop).
+        let stop = record_probe_verdict(&health, true);
+        assert!(stop, "a corrupted band must stop the workload");
+        assert_eq!(health.artifact_error_count(), 1, "one check, one counter");
+        // A second check would count again, but the loop is already gone: the
+        // single abort path is what keeps one corruption at one error.
+        assert!(WorkloadHealth::new().artifact_checks() == 0,
+            "checks are recorded by the readback, not by the verdict");
+    }
+
+    /// The CPU expectation IS the oracle: a second implementation with 64-bit
+    /// arithmetic and explicit masking must agree byte-exactly with
+    /// `alu_oracle_pixel` for a wide grid of pixel ids and seeds, and the seeded
+    /// expectation must change when the seed changes.
+    #[test]
+    fn the_alu_oracle_expectation_is_a_pure_byte_exact_function_of_the_pixel_id() {
+        let mask = |value: u64| (value & 0xffff_ffff) as u32;
+        let reference = |x: u32, y: u32, seed: u32| -> [u8; 4] {
+            let mut h = mask(x as u64 * ALU_MUL_X as u64
+                + y as u64 * ALU_MUL_Y as u64 + seed as u64);
+            h = mask((h ^ (h >> 16)) as u64);
+            h = mask(h as u64 * ALU_MUL_C as u64);
+            h = mask((h ^ (h >> 15)) as u64);
+            h = mask(h as u64 * ALU_MUL_D as u64);
+            h = mask((h ^ (h >> 16)) as u64);
+            let a = mask(x as u64 + 7 * y as u64 + seed as u64);
+            let mut b = mask(x as u64 * y as u64 + seed as u64 * 13 + 101);
+            b = mask(b as u64 ^ (b as u64 >> 7));
+            let mut c = mask((x as u64 + 1) * ALU_MUL_E as u64 + (y as u64 + 1) * 40_503);
+            c = mask(c as u64 ^ ((c as u64) << 13));
+            let d = mask(h as u64 + a as u64 * 3 + b as u64 + c as u64);
+            [d as u8, (d >> 8) as u8, (d >> 16) as u8, (d >> 24) as u8]
+        };
+        let seeds = [0u32, 1, 0xdead_beef, alu_oracle_seed(41), alu_oracle_seed(1_000_000)];
+        let xs = [0u32, 1, 2, 63, 64, 127, 255, ALU_ORACLE_WIDTH - 1];
+        let ys = [0u32, 1, 2, 31, 63, ALU_ORACLE_HEIGHT - 1];
+        for seed in seeds {
+            for &x in &xs {
+                for &y in &ys {
+                    assert_eq!(alu_oracle_pixel(x, y, seed), reference(x, y, seed),
+                        "pixel ({x},{y}) seed {seed:#010X} must match the reference chain");
+                }
+            }
+            let expected = alu_oracle_expected(seed);
+            assert_eq!(expected.len(), (ALU_ORACLE_WIDTH * ALU_ORACLE_HEIGHT * 4) as usize);
+            // First and last pixels land at their exact offsets (row-major RGBA).
+            let last = ALU_ORACLE_HEIGHT as usize - 1;
+            let last_x = ALU_ORACLE_WIDTH as usize - 1;
+            let last_offset = (last * ALU_ORACLE_WIDTH as usize + last_x) * 4;
+            assert_eq!(&expected[..4], &reference(0, 0, seed));
+            assert_eq!(&expected[last_offset..last_offset + 4],
+                &reference(last_x as u32, last as u32, seed));
+        }
+        // The seed really drives the value: two checks must not compare the same
+        // bytes, or a stuck operand would look clean forever.
+        assert_ne!(alu_oracle_expected(alu_oracle_seed(7)), alu_oracle_expected(alu_oracle_seed(8)));
+        assert_ne!(alu_oracle_seed(7), alu_oracle_seed(8));
+        assert_eq!(alu_oracle_seed(7), alu_oracle_seed(7), "the seed is deterministic");
+        // And the expectation is not a degenerate constant.
+        let expected = alu_oracle_expected(alu_oracle_seed(7));
+        let distinct: std::collections::HashSet<u8> =
+            expected.chunks(4).map(|pixel| pixel[0]).collect();
+        assert!(distinct.len() > 16, "the oracle must not collapse to a few values: {distinct:?}");
+    }
+
+    /// The generated HLSL and the CPU function are one formula: every
+    /// multiplier is formatted from the same Rust constant, the integer
+    /// operation sequence is present, and no float ALU can sneak into the chain.
+    #[test]
+    fn the_alu_oracle_shader_is_generated_from_the_same_constants_as_the_expectation() {
+        let source = d3d::alu_oracle_shader_source();
+        for constant in [ALU_MUL_X, ALU_MUL_Y, ALU_MUL_C, ALU_MUL_D, ALU_MUL_E] {
+            assert!(source.contains(&format!("{constant:#010X}")),
+                "the shader must use {constant:#010X} from the CPU constants");
+        }
+        assert!(source.contains("uint4 main(VSOut input) : SV_Target"),
+            "the oracle must return integer components, never a UNORM float4");
+        assert!(source.contains("uint x = uint(input.position.x);"),
+            "the pixel id must come from SV_Position, not uv");
+        assert!(source.contains(&format!("h ^= h >> {ALU_SHIFT_HI}u;"))
+            && source.contains("h *= ")
+            && source.contains(&format!("h ^= h >> {ALU_SHIFT_MID}u;")),
+            "the hash chain must use the same shift constants as the CPU");
+        assert!(source.contains(&format!("b ^= b >> {ALU_SHIFT_B}u;")));
+        assert!(source.contains(&format!("c ^= c << {ALU_SHIFT_C}u;")));
+        assert!(source.contains(&format!("x + {ALU_Y_TERM}u * y + g_seed;")));
+        assert!(source.contains(&format!("g_seed * {ALU_SEED_TERM}u + {ALU_BIAS}u;")));
+        assert!(source.contains(&format!("(y + 1u) * {ALU_Y_STRIDE}u;")));
+        assert!(source.contains("result.x = d & 0xFFu;")
+            && source.contains("result.y = (d >> 8u) & 0xFFu;")
+            && source.contains("result.z = (d >> 16u) & 0xFFu;")
+            && source.contains("result.w = d >> 24u;"),
+            "the four bytes must be the 32-bit result, not a scaled float");
+        assert!(!source.contains(".Sample("), "the oracle reads no filtered texture");
+        assert!(!source.contains("frac("), "no float ALU in the oracle chain");
+        assert!(!source.contains("g_input"), "the oracle samples nothing at all");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_alu_oracle_shader_compiles_offline() {
+        // D3DCompile is CPU-side: this proves the oracle HLSL is valid without a
+        // device or a GPU.
+        let source = d3d::alu_oracle_shader_source();
+        let code = d3d::compile(&source, "main", windows::core::s!("main"), windows::core::s!("ps_5_0"))
+            .expect("the exact-ALU oracle shader must compile");
+        assert!(!code.is_empty(), "the oracle shader must produce bytecode");
+    }
+
+    /// Builds the oracle's own UINT staging map: exactly ALU_ORACLE_HEIGHT rows of
+    /// `pitch` bytes (the driver may pad a row beyond its 1024 content bytes).
+    /// A wrong pitch or offset is caught by the compare.
+    fn staged_oracle(expected: &[u8], pitch: u32) -> Vec<u8> {
+        let mut mapped = vec![0u8; pitch as usize * ALU_ORACLE_HEIGHT as usize];
+        let row_bytes = ALU_ORACLE_WIDTH as usize * 4;
+        for row in 0..ALU_ORACLE_HEIGHT as usize {
+            let got = row * pitch as usize;
+            let want = row * row_bytes;
+            mapped[got..got + row_bytes].copy_from_slice(&expected[want..want + row_bytes]);
+        }
+        mapped
+    }
+
+    /// AC1 for the ALU oracle: a healthy readback is 0 mismatches, one taught-wrong
+    /// byte is exactly one, and the verdict travels the same one-counter,
+    /// abort-the-window path the lagged bands use. The `artifact-error` label
+    /// itself is the runtime's existing mapping of a non-zero artifact count.
+    #[test]
+    fn a_wrong_alu_expectation_is_one_artifact_error_and_stops_the_window() {
+        let seed = alu_oracle_seed(11);
+        let expected = alu_oracle_expected(seed);
+        // The D3D11 row pitch is at least the 1024 content bytes of a row and may
+        // be padded; both must compare correctly.
+        for pitch in [(ALU_ORACLE_WIDTH * 4) as u32, (ALU_ORACLE_WIDTH * 4 + 256) as u32] {
+            let mapped = staged_oracle(&expected, pitch);
+            assert_eq!(alu_oracle_mismatched_bytes(&expected, pitch, &mapped, false), 0,
+                "a healthy oracle readback is always clean (pitch {pitch})");
+            // A single wrong byte: what a miscomputed integer lane looks like.
+            let mut corrupted = mapped.clone();
+            let at = 9 * pitch as usize + 4 * 17 + 2;
+            corrupted[at] ^= 0x01;
+            assert_eq!(alu_oracle_mismatched_bytes(&expected, pitch, &corrupted, false), 1,
+                "one wrong byte is exactly one ALU mismatch (pitch {pitch})");
+            // The debug-only injector teaches the check one wrong expected byte,
+            // so the fault-injection chain also trips on the oracle.
+            assert_eq!(alu_oracle_mismatched_bytes(&expected, pitch, &mapped, true), 1,
+                "ARC_STABILITY_FAULT_INJECT must trip the oracle too (pitch {pitch})");
+            // A map shorter than the oracle can never look clean: the missing
+            // rows are read as mismatches, never as agreement.
+            let short = &mapped[..pitch as usize * 8];
+            assert_eq!(alu_oracle_mismatched_bytes(&expected, pitch, short, false),
+                (ALU_ORACLE_HEIGHT as u64 - 8) * ALU_ORACLE_WIDTH as u64,
+                "a short readback counts every missing pixel (pitch {pitch})");
+        }
+
+        // One mismatch is one artifact counter and one stop verdict, exactly like
+        // the band path: `submit` maps that boolean to `Submit::ArtifactMismatch`,
+        // so the submit loop breaks and the runtime finishes the run with
+        // `artifact-error`.
+        let health = WorkloadHealth::new();
+        assert!(!record_probe_verdict(&health, false));
+        assert_eq!(health.artifact_error_count(), 0);
+        assert!(record_probe_verdict(&health, true), "a wrong ALU result must stop the window");
+        assert_eq!(health.artifact_error_count(), 1, "one check, one counter");
+    }
+
+    /// BLOCKING-fix seam: the oracle is read from its OWN `R8G8B8A8_UINT` staging
+    /// texture, never copied into the UNORM band staging texture. The copy is a
+    /// full-resource `CopyResource`, which is only valid when both descriptions
+    /// match exactly; this test pins the descriptions so a cross-format copy
+    /// cannot be reintroduced.
+    #[test]
+    #[cfg(windows)]
+    fn the_oracle_readback_uses_its_own_uint_staging_texture() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM};
+        let target = d3d::oracle_texture_desc();
+        let staging = d3d::oracle_staging_desc();
+        let bands = d3d::band_staging_desc();
+        assert_eq!(target.Format, DXGI_FORMAT_R8G8B8A8_UINT);
+        assert_eq!(staging.Format, target.Format,
+            "the oracle copy must be UINT -> UINT; a UNORM destination is an invalid copy");
+        assert_eq!((staging.Width, staging.Height), (target.Width, target.Height),
+            "CopyResource requires identical dimensions");
+        assert_eq!(staging.Usage, windows::Win32::Graphics::Direct3D11::D3D11_USAGE_STAGING);
+        assert_eq!(staging.CPUAccessFlags,
+            windows::Win32::Graphics::Direct3D11::D3D11_CPU_ACCESS_READ.0 as u32);
+        // The band staging is the UNORM texture and must never be the oracle's
+        // destination; the two formats are what make a shared copy illegal.
+        assert_eq!(bands.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_ne!(bands.Format, staging.Format, "the oracle must not share the band staging");
+        assert_eq!(bands.Height, ARTIFACT_BAND_HEIGHT * PROBE_BANDS_PER_CHECK as u32);
+        let bytes = |desc: &windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC| {
+            desc.Width as u64 * desc.Height as u64 * 4
+        };
+        assert_eq!(bytes(&staging), 64 * 1024);
+        assert!(bytes(&bands) + bytes(&staging) <= 4 * 1024 * 1024);
+    }
+
+    /// A readback that produced no bytes fails the workload; it is never a
+    /// mismatch (which would fail healthy hardware) and never a clean read (which
+    /// would pass a broken one). D3D11 copy calls return `void`, so the Map (and
+    /// the device-removed check before it) is where a copy that did not execute
+    /// surfaces.
+    #[test]
+    #[cfg(windows)]
+    fn a_failed_oracle_or_band_map_is_a_workload_failure_never_a_mismatch() {
+        for code in [DXGI_ERROR_DEVICE_REMOVED_CODE, DXGI_ERROR_DEVICE_HUNG_CODE,
+            DXGI_ERROR_DEVICE_RESET_CODE, DXGI_ERROR_DRIVER_INTERNAL_ERROR_CODE] {
+            match d3d::map_failure(code) {
+                d3d::ArtifactCheck::DeviceRemoved(reported) => assert_eq!(reported, code),
+                _ => panic!("0x{code:08x} must be reported as device removal"),
+            }
+        }
+        match d3d::map_failure(0x8007_000E) {
+            d3d::ArtifactCheck::Failed(text) => {
+                assert!(text.contains("0x8007000e"), "the HRESULT must survive: {text}");
+            }
+            _ => panic!("a non-device-loss Map failure must be a workload failure"),
+        }
+    }
+    /// The oracle rides the existing readback: it adds no per-submission draw, so
+    /// the VRAM step's cadence and plan traffic are untouched, and the two maps
+    /// stay inside the few-MiB budget the probe already paid.
+    #[test]
+    fn the_alu_oracle_rides_the_probe_readback_without_growing_the_load() {
+        // The band staging texture keeps its own 3 MiB shape; the oracle has a
+        // separate 64 KiB UINT staging texture and its own small Map.
+        let band_rows = ARTIFACT_BAND_HEIGHT * PROBE_BANDS_PER_CHECK as u32;
+        let band_bytes = TEXTURE_WIDTH as u64 * band_rows as u64 * 4;
+        let oracle_bytes = ALU_ORACLE_WIDTH as u64 * ALU_ORACLE_HEIGHT as u64 * 4;
+        assert_eq!(oracle_bytes, 64 * 1024, "the oracle is 64 KiB of integer output");
+        assert!(band_bytes <= 3 * 1024 * 1024, "the band map is still 3 MiB: {band_bytes} B");
+        assert!(band_bytes + oracle_bytes <= 4 * 1024 * 1024,
+            "both maps must stay inside the few-MiB budget: {} B", band_bytes + oracle_bytes);
+
+        // TickWork is the per-submission plan: the oracle is probe work, so it
+        // must not appear here (a VRAM step keeps its cadence and its traffic).
+        let work = TickWork::plan(283);
+        assert_eq!(work.blend_draws, BLEND_PASSES_PER_TICK);
+        assert_eq!(work.sweep_draws, SWEEP_PASSES_PER_TICK);
+        assert_eq!(work.copies, COPIES_PER_TICK);
+        assert_eq!(work.verify_draws, 1);
+        assert_eq!(work.draw_calls(), BLEND_PASSES_PER_TICK + SWEEP_PASSES_PER_TICK + 1,
+            "the oracle must not add a submission draw");
+        // The per-run cadence is unchanged: a VRAM step still probes every
+        // submission, and the oracle rides that probe.
+        assert_eq!(probe_interval_from(&json!({"probeInterval":1})), 1);
+
+        // The contract value the report publishes follows the built resources,
+        // and an idle workload never claims it.
+        let mut status = json!({});
+        ProbePlan::of(283, COMPUTE_ORACLE_MODE).to_status(&mut status);
+        assert_eq!(status["workloadProbeComputeOracle"], json!(COMPUTE_ORACLE_MODE));
+        ProbePlan::of(283, COMPUTE_ORACLE_NOT_MEASURED).to_status(&mut status);
+        assert_eq!(status["workloadProbeComputeOracle"], json!(COMPUTE_ORACLE_NOT_MEASURED));
+    }
     #[test]
     fn the_artifact_probe_shader_matches_the_cpu_pattern_formula() {
         let source = d3d::artifact_shader_source();
@@ -2461,13 +4564,67 @@ mod tests {
         assert!(!code.is_empty(), "the sweep shader must produce bytecode");
     }
 
+    /// DXGI's dedicated-video-memory report for a 12 GB B580: 11.86 GiB, which
+    /// the old 80 % rule turned into the 10.19 GB resident set that paged the
+    /// desktop out and left the GPU idle.
+    const B580_12GB_REPORTED: u64 = 12_731_222_016;
+
     #[test]
-    fn allocation_plan_targets_eighty_percent_of_nominal_vram() {
-        let plan = allocation_plan(12_000_000_000);
-        assert_eq!(plan.target_bytes, 9_600_000_000);
-        assert!((plan.texture_count as u64 * TEXTURE_BYTES - plan.target_bytes) < TEXTURE_BYTES);
-        let actual = plan.texture_count as u64 * TEXTURE_BYTES;
-        assert!((actual as f64 / 12_000_000_000.0 - 0.8).abs() < 0.01);
+    fn soak_vram_target_leaves_real_headroom_on_a_12gb_card() {
+        let target = soak_vram_target_bytes(B580_12GB_REPORTED);
+        let ratio = target as f64 / B580_12GB_REPORTED as f64;
+        assert!((0.55..=0.65).contains(&ratio),
+            "a 12 GB card targets {ratio:.3} of its VRAM ({target} B), not the old 0.80");
+        // The whole point: the desktop, compositor and WebView2 keep gigabytes
+        // to live in, so residency does not page and the engine stays fed.
+        let free = B580_12GB_REPORTED - target;
+        assert!(free >= 4 * GIB, "{free} B left is less than 4 GiB of headroom");
+        assert!(target < B580_12GB_REPORTED * 80 / 100,
+            "the target must sit below the old 80 % rule that caused the paging");
+
+        let plan = allocation_plan(B580_12GB_REPORTED);
+        assert_eq!(plan.target_bytes, target);
+        let allocated = plan.texture_count as u64 * TEXTURE_BYTES;
+        assert!(allocated >= plan.target_bytes, "the plan asks for whole textures");
+        assert!(plan.texture_count <= MAX_TEXTURE_COUNT);
+        assert!(allocated < B580_12GB_REPORTED,
+            "the resident set must fit inside the card with room to spare");
+        // Still a real soak: tens of 36 MiB targets, far past L2.
+        assert!(plan.texture_count >= 100, "only {} targets", plan.texture_count);
+    }
+
+    #[test]
+    fn soak_vram_target_floors_a_small_adapter_and_never_fills_it() {
+        // 4 GiB: 60 % is 2.4 GiB but the 4 GiB desktop reserve leaves nothing,
+        // so the floor is what the soak builds - and it is half the card at
+        // most, never all of it.
+        let four_gib = 4 * GIB;
+        assert_eq!(soak_vram_target_bytes(four_gib), SOAK_VRAM_FLOOR_BYTES);
+        // 2 GiB is below the floor itself: the half-of-the-card cap binds.
+        let two_gib = 2 * GIB;
+        assert_eq!(soak_vram_target_bytes(two_gib), two_gib / 2);
+        for total in [2 * GIB, 3 * GIB, 4 * GIB, 6 * GIB, 8 * GIB] {
+            let target = soak_vram_target_bytes(total);
+            assert!(target > 0, "a {total} B adapter still gets a resident set");
+            assert!(target <= total / 2, "a {total} B adapter must keep half its VRAM free");
+            let plan = allocation_plan(total);
+            assert!(plan.texture_count > SWEEP_READS_PER_PIXEL,
+                "a {total} B adapter must still have a sweepable set");
+        }
+    }
+
+    #[test]
+    fn soak_vram_target_uses_a_conservative_cap_when_the_total_is_unknown() {
+        assert_eq!(soak_vram_target_bytes(0), SOAK_VRAM_UNKNOWN_TOTAL_BYTES);
+        assert!(SOAK_VRAM_UNKNOWN_TOTAL_BYTES > 0);
+        // Fixed and conservative: small enough to fit beside a desktop on any
+        // card that would have reported 4-8 GB of dedicated VRAM.
+        assert!(SOAK_VRAM_UNKNOWN_TOTAL_BYTES <= 4 * GIB);
+        let plan = allocation_plan(0);
+        assert_eq!(plan.target_bytes, SOAK_VRAM_UNKNOWN_TOTAL_BYTES);
+        assert!(plan.texture_count > SWEEP_READS_PER_PIXEL,
+            "an unknown adapter must still have a sweepable set");
+        assert!(plan.texture_count <= MAX_TEXTURE_COUNT);
     }
 
     #[test]

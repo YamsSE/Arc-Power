@@ -2,7 +2,7 @@ import { api } from '../ipc.ts';
 import { el } from '../dom.ts';
 import { toast } from './toast.ts';
 import { showRecordingHotkeyDialog } from './recording-hotkey-dialog.ts';
-import { postprocessScaleAvailabilityUntilKnown, postprocessScaleNoteVisible, type PostprocessScaleAvailability } from './sharpening-status.ts';
+import { postprocessAsrAvailability, postprocessSelectionAvailabilityUntilKnown, postprocessScaleNoteVisible, type PostprocessScaleAvailability } from './sharpening-status.ts';
 import { buildDropdown, type DropdownElement } from './dropdown.ts';
 import type { ArcSuperResolutionState, ArcSuperResolutionValue, PostprocessScaleHotkeyState, PostprocessSharpeningGlobal, PostprocessSharpeningValue, PostprocessWindowSelection } from '../types.ts';
 
@@ -30,11 +30,13 @@ export function renderPostprocessWindowSelector(): HTMLElement {
   let runtimeWarning = '';
   let selectionRevision = 0;
   let selectionOperation = 0;
-  // B5: the backend's stable capture flag (absent = capture is included) plus
-  // this surface's own "the flag has arrived" bit. Until the first payload
-  // lands an absent member means "not yet known", never "available".
+  // B5: the backend's two stable per-effect capture flags (absent = that
+  // effect is included) plus this surface's own "the flags have arrived" bit.
+  // Until the first payload lands an absent member means "not yet known",
+  // never "available".
   let capturePaused = false;
-  let captureKnown = false;
+  let asrPaused = false;
+  let flagsKnown = false;
   const selectionText = (): string => {
     if (selection.phase === 'countdown') return selection.secondsRemaining > 0
       ? `Switch to your game · ${selection.secondsRemaining}s.`
@@ -43,11 +45,12 @@ export function renderPostprocessWindowSelector(): HTMLElement {
     return 'Effects start on the selected game and pause when you switch away.';
   };
   const statusText = (): string => error || runtimeWarning || selectionText();
-  // B5: the one availability reading both the render pass and the status push
-  // use. The gate is the backend boolean - never the reason copy - and it is
-  // closed until that boolean has actually arrived.
-  const scaleAvailability = (): PostprocessScaleAvailability =>
-    postprocessScaleAvailabilityUntilKnown({ known: captureKnown, status: { capturePaused } });
+  // B5: the one entry-point availability both the render pass and the status
+  // push use. It is DERIVED from the two per-effect gates - never a third
+  // payload boolean and never the reason copy - and it is closed until those
+  // gates have actually arrived.
+  const selectionAvailability = (): PostprocessScaleAvailability =>
+    postprocessSelectionAvailabilityUntilKnown({ known: flagsKnown, status: { capturePaused, asrPaused } });
   // B5: the paused runtime publishes the pause sentence as status.reason and
   // the status line above renders it, so the standalone note must not repeat
   // it. A different status line (the idle hint, an error) still needs the note.
@@ -60,8 +63,9 @@ export function renderPostprocessWindowSelector(): HTMLElement {
   };
   const render = (): void => {
     // B5: Scale must not be pressable into a guaranteed failure. The gate is
-    // the backend boolean - never a comparison against the reason copy.
-    const availability = scaleAvailability();
+    // the derived availability of the two backend booleans - never a
+    // comparison against the reason copy.
+    const availability = selectionAvailability();
     const scaleTitle = availability.note || 'Switch to your game within five seconds after pressing Scale';
     const select = el('button', { class: 'btn btn-primary btn-sm postprocess-scale', text: busy || selection.phase === 'countdown' ? 'Selecting…' : 'Scale', disabled: busy || stopping || selection.phase === 'countdown' || !availability.enabled, title: scaleTitle, onclick: () => void selectWindow() });
     const stop = el('button', { class: 'btn btn-ghost btn-sm postprocess-stop', text: stopping ? 'Stopping…' : 'Stop', disabled: stopping || (selection.phase === 'idle' && !busy), 'aria-label': 'Stop scaling and sharpening', title: 'Stop the active scaling session or cancel selection', onclick: () => void stopWindow() });
@@ -158,8 +162,11 @@ export function renderPostprocessWindowSelector(): HTMLElement {
     // constant, not a sample), so the button is gated before any interaction.
     // A payload without the member still means available - it is this surface
     // that stops treating "not read yet" as "available".
-    const paused = state.capturePaused === true;
-    if (!captureKnown || paused !== capturePaused) { capturePaused = paused; captureKnown = true; render(); }
+    const nextCapturePaused = state.capturePaused === true;
+    const nextAsrPaused = state.asrPaused === true;
+    if (!flagsKnown || nextCapturePaused !== capturePaused || nextAsrPaused !== asrPaused) {
+      capturePaused = nextCapturePaused; asrPaused = nextAsrPaused; flagsKnown = true; render();
+    }
     if (initialRevision !== selectionRevision || !state.selection) return;
     selection = state.selection;
     render();
@@ -179,7 +186,7 @@ export function renderPostprocessWindowSelector(): HTMLElement {
     runtimeWarning = typeof status.reason === 'string' && status.reason.trim() ? status.reason : '';
     const text = root.querySelector<HTMLElement>('.postprocess-window-status');
     if (text) text.textContent = statusText();
-    const availability = scaleAvailability();
+    const availability = selectionAvailability();
     syncPausedNote(availability);
     const stop = root.querySelector<HTMLButtonElement>('.postprocess-stop');
     if (stop) stop.disabled = stopping || (selection.phase === 'idle' && !busy);
@@ -367,19 +374,31 @@ export function renderArcSuperResolution(): HTMLElement {
 
   const render = (): void => {
     const request = generation;
+    // B5: ASR reads its OWN gate. `capturePaused` describes the Scale overlay
+    // and says nothing about this effect; a paused ASR build must never be
+    // inferred from status copy.
+    const availability = postprocessAsrAvailability(state);
     const select = makeSelect(draft.enabled ? 'on' : 'off', [
       { value: 'off', label: 'Off' },
       { value: 'on', label: 'On' },
     ], (value) => {
       draft.enabled = value === 'on';
       applied = false;
+      const current = state;
       const button = root.querySelector<HTMLButtonElement>('.asr-apply');
-      if (button) button.textContent = 'Save';
+      if (button) {
+        button.textContent = 'Save';
+        // B5: the draft alone does not re-render, so the gate has to be applied
+        // here too - an effect the build cannot run must never leave Save
+        // looking pressable.
+        button.disabled = busy || !current
+          || (draft.enabled && (!current.runtimeReady || !postprocessAsrAvailability(current).enabled));
+      }
     }, 'Arc Super Resolution');
     select.disabled = busy || !state;
     const apply = async (): Promise<void> => {
       if (busy || !state) return;
-      if (draft.enabled && !state.runtimeReady) return;
+      if (draft.enabled && (!state.runtimeReady || !postprocessAsrAvailability(state).enabled)) return;
       busy = true; error = ''; render();
       try {
         state = await api.arcSuperResolutionSet({ enabled: draft.enabled });
@@ -410,10 +429,11 @@ export function renderArcSuperResolution(): HTMLElement {
         el('div', { class: 'sharpening-card-control' }, [select]),
       ]),
       sharpeningHelp('Scale starts ASR on the selected smaller game window. It can run alone or with sharpening; windowed and borderless modes are recommended.', 'How Scaling Works'),
+      ...(availability.note ? [el('p', { class: 'card-note asr-paused', text: availability.note })] : []),
       ...(error ? [el('p', { class: 'text-error', text: error })] : []),
       ...(externalChange ? [el('p', { class: 'settings-sync-status', text: 'Saved settings changed in the other window. Your draft is preserved; Save will overwrite that change.' })] : []),
       el('div', { class: 'graphics-card-actions' }, [
-        el('button', { class: 'btn btn-primary btn-sm asr-apply', text: busy ? 'Saving…' : applied ? 'Saved' : 'Save', disabled: busy || !state || (draft.enabled && !state.runtimeReady), onclick: () => void apply() }),
+        el('button', { class: 'btn btn-primary btn-sm asr-apply', text: busy ? 'Saving…' : applied ? 'Saved' : 'Save', disabled: busy || !state || (draft.enabled && (!state.runtimeReady || !availability.enabled)), onclick: () => void apply() }),
         el('button', { class: 'btn btn-ghost btn-sm', text: 'Reset to default', disabled: busy || !state, onclick: () => { draft = { enabled: false }; applied = false; externalChange = false; render(); } }),
       ]),
     );

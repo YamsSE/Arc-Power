@@ -16,6 +16,28 @@
 
 using Microsoft::WRL::ComPtr;
 
+// Drains up to maxFrames frames from a fetch callback. Each newer frame
+// replaces the previous one, so the caller only ever receives the newest
+// available frame. When newestOnly is set, every replaced frame is counted in
+// superseded before the shader pass; otherwise the counter is untouched and the
+// historical bounded behaviour is unchanged. FrameType needs valid(), close()
+// and move support (WindowCapture::Frame and the headless probe's fake both do).
+template <typename FrameType, typename Fetch>
+FrameType drainCapturedFrames(Fetch&& fetch, unsigned maxFrames, bool newestOnly,
+    unsigned long long& superseded) {
+  FrameType latest{};
+  for (unsigned drained = 0; drained < maxFrames; ++drained) {
+    FrameType candidate = fetch();
+    if (!candidate.valid()) break;
+    if (latest.valid()) {
+      if (newestOnly) ++superseded;
+      latest.close();
+    }
+    latest = std::move(candidate);
+  }
+  return latest;
+}
+
 // Captures one selected HWND through Windows.Graphics.Capture. This keeps the
 // capture window-scoped (rather than duplicating the whole desktop) and makes
 // the frame texture available to Arc Power's scaler/sharpening render pass.
@@ -59,6 +81,7 @@ class WindowCapture {
       }
       return *this;
     }
+    bool valid() const noexcept { return texture && width && height; }
     void close() noexcept {
       texture.Reset();
       try { if (captureFrame) captureFrame.Close(); } catch (...) {}
@@ -138,27 +161,38 @@ class WindowCapture {
     return true;
   }
 
+  // Historical bounded drain: the newest of at most two pooled frames, with no
+  // superseded accounting. This is the default and is unchanged.
   Frame nextFrame(ID3D11Device* device) {
-    Frame latest;
-    if (!started_ || !device) return latest;
     // The pool has capacity two. Bound each drain so a continuously arriving
     // stream cannot keep this worker from returning to message processing.
-    constexpr UINT kMaxFramesPerDrain = 2;
-    for (UINT drained = 0; drained < kMaxFramesPerDrain; ++drained) {
+    return drainFramePool(device, 2, false, nullptr);
+  }
+
+  // --newest-only=1: drain every queued frame (bounded, because the pool holds
+  // two) and count each replaced frame in superseded. Only the newest frame
+  // reaches the copy/shader pass.
+  Frame nextNewestFrame(ID3D11Device* device, unsigned long long& superseded) {
+    return drainFramePool(device, 8, true, &superseded);
+  }
+
+ private:
+  Frame drainFramePool(ID3D11Device* device, unsigned maxFrames, bool newestOnly,
+      unsigned long long* superseded) {
+    if (!started_ || !device) return Frame{};
+    auto fetch = [&]() -> Frame {
       Frame candidate;
       candidate.captureFrame = framePool_.TryGetNextFrame();
       auto& frame = candidate.captureFrame;
-      if (!frame) break;
+      if (!frame) return Frame{};
       const auto contentSize = frame.ContentSize();
-      if (contentSize.Width <= 0 || contentSize.Height <= 0) continue;
+      if (contentSize.Width <= 0 || contentSize.Height <= 0) return Frame{};
       const SIZE current{contentSize.Width, contentSize.Height};
       if (current.cx != lastSize_.cx || current.cy != lastSize_.cy) {
         lastSize_ = current;
-        latest.close();
-        candidate.close();
         framePool_.Recreate(captureDevice_, winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
             2, winrt::Windows::Graphics::SizeInt32{current.cx, current.cy});
-        break;
+        return Frame{};
       }
       auto surface = frame.Surface();
       auto access = surface.as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
@@ -167,16 +201,20 @@ class WindowCapture {
       D3D11_TEXTURE2D_DESC desc{};
       texture->GetDesc(&desc);
       if (desc.Width < static_cast<UINT>(contentSize.Width) || desc.Height < static_cast<UINT>(contentSize.Height)
-          || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) continue;
+          || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) return Frame{};
       candidate.texture = std::move(texture);
       candidate.width = static_cast<UINT>(contentSize.Width);
       candidate.height = static_cast<UINT>(contentSize.Height);
       candidate.timestamp100ns = frame.SystemRelativeTime().count();
-      latest = std::move(candidate);
-    }
+      return candidate;
+    };
+    unsigned long long local = 0;
+    Frame latest = drainCapturedFrames<Frame>(fetch, maxFrames, newestOnly, local);
+    if (superseded && newestOnly) *superseded += local;
     return latest;
   }
 
+ public:
   bool active() const noexcept { return started_; }
 
   void stop() noexcept {

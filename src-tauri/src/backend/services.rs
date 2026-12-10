@@ -111,6 +111,14 @@ pub struct ServiceContext<'a> {
     pub store: &'a NativeStore,
 }
 
+/// Add the read-only TDR verdict to the registry catalog reply. Kept pure so
+/// the response shape is provable without a live registry read; the verdict
+/// itself comes from `TdrPolicy`, whose only write path is its own state file.
+fn registry_catalog_with_tdr_policy(mut catalog: Value, tdr_policy: Value) -> Value {
+    catalog["tdrPolicy"] = tdr_policy;
+    catalog
+}
+
 pub fn invoke<'a>(channel: &str, args: &Value, context: ServiceContext<'a>) -> Option<Result<Value, String>> {
     let mut attempted_temperature = None;
     invoke_inner(channel, args, context, None, &mut attempted_temperature)
@@ -1605,10 +1613,16 @@ fn invoke_inner<'a>(
         })()),
         "registry-catalog" if !context.mock_mode => Some((|| {
             no_payload_exact(channel, args)?;
-            encode_json(&super::registry_catalog::read_catalog(super::registry_catalog::ApplyCapability {
+            let mut catalog = super::registry_catalog::read_catalog(super::registry_catalog::ApplyCapability {
                 available: cfg!(windows),
                 elevated: process_is_elevated(),
-            })?)
+            })?;
+            // Read-only TDR verdict for the renderer gate. `verdict()` is the
+            // per-request assessment and fails closed: a missing launch record
+            // is "unknown", never "safe". Nothing on this path writes HKLM.
+            let verdict = super::tdr_policy::TdrPolicy::system(context.store.root()).cached();
+            let policy = super::stability_contract::tdr_policy_view(Some(&verdict));
+            encode_json(&registry_catalog_with_tdr_policy(catalog, policy))
         })()),
         // One native dispatcher serializes layout snapshots, mutations, cache
         // publication and the apply reaction. The store side is a single
@@ -4030,9 +4044,23 @@ fn native_apply_payload_of_shape(args: &Value, shape: NativeApplyShape) -> Resul
     }
 
     match shape {
-        NativeApplyShape::Direct | NativeApplyShape::LeasedTemperature => {
+        NativeApplyShape::Direct => {
+            // The ONE additive option is the supervised-apply opt-in the
+            // renderer sends with the same expectedTarget. It must be a real
+            // boolean; any other extra key keeps its broker route.
+            let stress_test = options.iter().find(|(key, _)| key == "stressTest");
+            if stress_test.is_some_and(|(_, value)| !matches!(value, WireValue::Bool(_))) {
+                return Ok(None);
+            }
+            let allowed = 1 + usize::from(stress_test.is_some());
             // Any future apply policy may include broker-specific preparation
             // or partial-apply behavior. Keep it brokered after proof.
+            if options.len() != allowed
+                || options.iter().any(|(key, _)| key != "expectedTarget" && key != "stressTest") {
+                return Ok(None);
+            }
+        }
+        NativeApplyShape::LeasedTemperature => {
             if options.len() != 1 { return Ok(None); }
         }
         NativeApplyShape::Profile => {
@@ -4561,6 +4589,40 @@ fn unsupported_vendor_state(row: Option<&Value>) -> Value {
     })
 }
 
+/// RAW control read bound to a resolved physical row. The lib owns the
+/// identity type; the binary calls this instead of duplicating it.
+pub fn recovery_state_for_target(target: &Value) -> Result<Value, String> {
+    let identity = super::gpu_apply_identity::identity_from_row(target)
+        .map_err(|error| format!("recovery state: {error}"))?;
+    let path = super::gpu_devices::locate_dll()
+        .ok_or_else(|| "recovery state: Intel graphics runtime was not found".to_owned())?;
+    super::gpu_capabilities::current_settings_for_identity(&path, &identity)
+        .map_err(|error| format!("recovery state: {error}"))
+}
+
+/// RAW, identity-bound stock witness plus the state it must judge, for
+/// automatic recovery (Stability Lab revert / boot recovery). ONE probe-free
+/// IGCL read: no fan-table write, no driver reset, no mode merge. The caller
+/// decides what to restore from the verdict.
+pub fn recovery_evidence_for_target(
+    target: &Value,
+) -> Result<super::tuning_recovery::RecoveryEvidence, String> {
+    let identity = super::gpu_apply_identity::identity_from_row(target)
+        .map_err(|error| format!("recovery evidence: {error}"))?;
+    let path = super::gpu_devices::locate_dll()
+        .ok_or_else(|| "recovery evidence: Intel graphics runtime was not found".to_owned())?;
+    super::gpu_capabilities::recovery_evidence_for_identity(&path, &identity)
+        .map_err(|error| format!("recovery evidence: {error}"))
+}
+
+/// True when the two resolved rows still name the same physical adapter.
+pub fn recovery_identity_matches_row(expected: &Value, current: &Value) -> Result<(), String> {
+    let expected = super::gpu_apply_identity::identity_from_row(expected)?;
+    let current = super::gpu_apply_identity::identity_from_row(current)?;
+    super::gpu_apply_identity::ensure_same_target(&expected, &current)
+}
+
+
 fn native_only_capabilities_fallback_allowed(build_kind: BuildKind, error: &str) -> bool {
     !matches!(build_kind, BuildKind::Dev) && native_capability_error_deferable(error)
 }
@@ -5028,6 +5090,20 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let result = invoke(channel, &encode_json(&json!([payload])).unwrap(), context(store)).unwrap().unwrap();
         decode(&result).unwrap().into_json().unwrap()
     }
+    #[test]
+    fn registry_catalog_carries_the_read_only_tdr_policy() {
+        let catalog = registry_catalog_with_tdr_policy(
+            json!({"entries":[],"states":[],"apply":{"available":true}}),
+            crate::backend::stability_contract::tdr_policy_view(None));
+        // Top level of the reply, so the renderer gate reads one field.
+        assert_eq!(catalog["tdrPolicy"]["state"], json!("unknown"));
+        assert_eq!(catalog["tdrPolicy"]["code"], json!("tdr-policy-unknown"));
+        assert_eq!(catalog["tdrPolicy"]["rebootPending"], json!(false));
+        // The pre-existing payload is untouched.
+        assert_eq!(catalog["entries"], json!([]));
+        assert_eq!(catalog["apply"]["available"], json!(true));
+    }
+
     #[test]
     fn igcl_cleared_note_adds_the_warning_once() {
         let detail = "zesFrequencyOcSetVoltageTarget failed: ERROR_INVALID_ARGUMENT (0x78000003)";
@@ -6276,6 +6352,24 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let expected = apply_target(key, 3);
         let encoded = encode_json(&json!([0, {"powerLimitW": 100, "gpuFreqOffsetMhz": 10}, {"expectedTarget":expected}])).unwrap();
         assert_eq!(native_apply_payload(&encoded).unwrap().unwrap().device_id, 0);
+        // The supervised-apply opt-in is the one accepted additive option.
+        for stress_test in [true, false] {
+            let encoded = encode_json(&json!([0, {"powerLimitW": 100},
+                {"expectedTarget": expected.clone(), "stressTest": stress_test}])).unwrap();
+            assert_eq!(native_apply_payload(&encoded).unwrap().unwrap().device_id, 0,
+                "the Direct shape accepts stressTest:{stress_test}");
+        }
+        // A non-boolean value and any other extra key keep the broker route.
+        let non_bool = encode_json(&json!([0, {"powerLimitW": 100},
+            {"expectedTarget": expected.clone(), "stressTest": "yes"}])).unwrap();
+        assert!(native_apply_payload(&non_bool).unwrap().is_none());
+        let extra = encode_json(&json!([0, {"powerLimitW": 100},
+            {"expectedTarget": expected.clone(), "stressTest": true, "futureOption": true}])).unwrap();
+        assert!(native_apply_payload(&extra).unwrap().is_none());
+        // The optional key never weakens the expectedTarget proof.
+        let bad_target = encode_json(&json!([0, {"powerLimitW": 100},
+            {"expectedTarget": {"deviceKey": "gpu-a", "physicalTarget": {}}, "stressTest": true}])).unwrap();
+        assert!(native_apply_payload(&bad_target).is_err());
         let with_empty_opts = encode_json(&json!([0, {"tempLimitC": 80}, {}])).unwrap();
         assert!(native_apply_payload(&with_empty_opts).unwrap().is_none(), "absent proof delegates");
         let without_proof = encode_json(&json!([0, {"powerLimitW": 100}])).unwrap();

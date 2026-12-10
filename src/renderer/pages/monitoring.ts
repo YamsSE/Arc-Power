@@ -55,7 +55,11 @@ import {
   TELEMETRY_POLL_MS_DEFAULT,
   TELEMETRY_PULSE_COLORS,
 } from '../pure/telemetry-visuals.ts';
-import { STABILITY_CADENCE_DEFAULT_MS, stabilityDialogOutcome, stabilityLabStatusView } from '../pure/stability-outcome.ts';
+import {
+  STABILITY_ABORT_REASON_COPY, STABILITY_CADENCE_DEFAULT_MS, stabilityAbortReasonCopy,
+  stabilityDialogOutcome, stabilityLabBadgeView, stabilityLabStatusView, stabilityRevertView, stabilityStressRevertView,
+} from '../pure/stability-outcome.ts';
+import { TDR_RESTART_NOTE } from '../pure/tdr-policy.ts';
 import { formatTelemetryValue } from '../pure/telemetry-value.ts';
 
 const FPS_POLL_MS = 1000;
@@ -1047,6 +1051,8 @@ function stabilityWheaDelta(run: StabilityRunStatus | null | undefined): number 
  */
 function stabilityAbortVerdict(run: StabilityRunStatus | null | undefined): string {
   const reason = run?.abortReason ?? null;
+  // Reason copy only: the revert sentence is rendered ONCE, by the adjacent
+  // data-stability-revert row (which carries the error severity).
   if (reason === 'gpu-temperature') return `Aborted — GPU ${stressMetricText(run?.abortDetails?.temperatureC)} °C`;
   if (reason === 'whea') {
     // The run delta, never the monitor's lifetime total.
@@ -1064,6 +1070,10 @@ function stabilityAbortVerdict(run: StabilityRunStatus | null | undefined): stri
     return `Aborted — Artifact readback ${mismatch}${checks > 0 ? ` of ${checks} check${checks === 1 ? '' : 's'}` : ''}`;
   }
   if (reason === 'workload-error') return 'Aborted — Stress workload error';
+  if (reason === 'workload-hung') return STABILITY_ABORT_REASON_COPY['workload-hung'];
+  if (reason === 'workload-stalled') return STABILITY_ABORT_REASON_COPY['workload-stalled'];
+  if (reason === 'tdr-policy-unsafe') return STABILITY_ABORT_REASON_COPY['tdr-policy-unsafe'];
+  if (reason) return stabilityAbortReasonCopy(reason);
   return 'Aborted';
 }
 
@@ -1132,6 +1142,7 @@ function renderStabilityStressDialog(): HTMLElement {
       el('span', { class: 'sd-verdict', dataset: { stabilityStressVerdict: 'true' }, text: 'Ready' }),
       el('span', { class: 'sd-status-sep' }),
       el('span', { class: 'sd-status-detail', dataset: { stabilityStressDetail: 'true' }, text: 'WHEA: not started' }),
+      el('span', { class: 'stability-revert-line', dataset: { stabilityRevert: 'true' }, hidden: true }),
       el('span', { class: 'sd-status-time', dataset: { stabilityStressTime: 'true' }, hidden: true }),
     ]),
     el('div', { class: 'sd-body' }, [
@@ -1153,6 +1164,7 @@ function renderStabilityStressDialog(): HTMLElement {
         metric('VRAM temp', 'vramTempC', '°C'),
       ]),
       el('p', { class: 'sd-note', dataset: { stabilityStressNote: 'true' } }),
+      el('p', { class: 'sd-note', dataset: { stabilityStressTdrPolicy: 'true' }, hidden: true }),
     ]),
     el('footer', { class: 'sd-foot' }, [
       el('div', { class: 'sd-foot-info', dataset: { stabilityStressFootInfo: 'true' } }, [
@@ -1209,6 +1221,7 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
   const detailNode = dialog.querySelector<HTMLElement>('[data-stability-stress-detail]');
   const timeNode = dialog.querySelector<HTMLElement>('[data-stability-stress-time]');
   const note = dialog.querySelector<HTMLElement>('[data-stability-stress-note]');
+  const tdrPolicyNode = dialog.querySelector<HTMLElement>('[data-stability-stress-tdr-policy]');
   const statusSeparator = dialog.querySelector<HTMLElement>('.sd-status-sep');
   const select = root.querySelector<DropdownElement>('.stability-lab-device');
   const durationInput = root.querySelector<HTMLInputElement>('.stability-lab-duration');
@@ -1254,6 +1267,7 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
   const elapsed = run && Number.isFinite(startMs) ? Math.max(0, Math.floor((endMs - startMs) / 1000)) : 0;
   const remaining = Math.max(0, duration - elapsed);
   const whea = run?.whea;
+  const tdrPolicy = run?.tdrPolicy ?? null;
   // NEW records during this run: the monitor total alone would fail every
   // test on a machine with a pre-existing WHEA record.
   const wheaCount = stabilityWheaDelta(run);
@@ -1282,6 +1296,18 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
         : displayOutcome === 'warning' || displayOutcome === 'no-workload' ? 'status-warn'
           : displayOutcome === 'running' ? 'sd-dot-live' : 'status-unknown'}`;
   }
+  // The revert line uses the SAME evidence as the verdict: the live run when
+  // it exists, otherwise the saved report. A report-only abort with a failed
+  // revert must not read bare, and a failed revert is error severity.
+  const revertView = stabilityStressRevertView(run, state.stabilityReports.at(-1) ?? null);
+  const revertNode = dialog.querySelector<HTMLElement>('[data-stability-revert]');
+  if (revertNode) {
+    const suffix = revertView.suffix.trim();
+    revertNode.textContent = suffix;
+    revertNode.hidden = suffix.length === 0;
+    revertNode.dataset.severity = revertView.severity;
+  }
+  if (status) status.dataset.revert = revertView.state ?? 'none';
   if (verdictNode) verdictNode.textContent = displayOutcome === 'ready' ? 'Ready'
     : displayOutcome === 'running' ? 'Running'
       : displayOutcome === 'unknown' ? 'Run unavailable'
@@ -1333,6 +1359,18 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
       : displayOutcome === 'aborted' || displayOutcome === 'cancelled'
         ? `Stopped at ${stressDurationText(elapsed)} of ${stressDurationText(duration)}`
         : `Completed in ${stressDurationText(elapsed)}`;
+  }
+  if (tdrPolicyNode) {
+    // The host owns the verdict; this panel only surfaces it. A pending reboot
+    // still warns even when the effective (boot-time) policy is safe.
+    const warn = tdrPolicy !== null && (tdrPolicy.state !== 'safe' || tdrPolicy.rebootPending);
+    const text = !warn ? ''
+      : tdrPolicy.rebootPending ? TDR_RESTART_NOTE
+        : tdrPolicy.state === 'unknown'
+          ? (tdrPolicy.detail || 'The TDR policy could not be assessed; long-run tuning stays blocked.')
+          : (tdrPolicy.detail || 'TDR policy is unsafe: Windows may reset the GPU driver during a long run.');
+    tdrPolicyNode.hidden = text.length === 0;
+    tdrPolicyNode.textContent = text;
   }
   if (note) {
     const telemetryNote = `Telemetry unavailable — utilization not sampled${run?.telemetryReason ? ` (${run.telemetryReason})` : ''}`;
@@ -1412,8 +1450,13 @@ function updateStabilityLabPanel(root: HTMLElement, state: AppState): void {
   // verdict, and a finished run keeps its terminal status instead of "Ready".
   const view = stabilityLabStatusView(run, report?.outcome, sampleCount, thresholdBreaches);
   if (status) {
-    status.textContent = view.text;
+    // Reported revert failures show even on a cancelled terminal, and the same
+    // evidence drives the text and the error styling (data-revert-severity).
+    const badge = stabilityLabBadgeView(view, run, report);
+    status.textContent = badge.text;
     status.dataset.outcome = view.tone;
+    status.dataset.revert = badge.state ?? 'none';
+    status.dataset.revertSeverity = badge.severity;
   }
   if (counters) counters.textContent = run ? (run.state === 'unknown' ? 'No live data for this run' : `${run.sampleCount} samples · ${run.freshSampleCount} fresh · ${run.workloadEvidence ? 'GPU workload active' : run.workloadStatus === 'unavailable' ? 'workload unavailable' : run.workloadStatus === 'monitor-only' ? 'monitoring only' : run.workloadStatus === 'running' ? 'workload started · waiting for GPU utilization' : 'starting GPU workload'}`) : report ? `${report.sampleCount} samples · ${report.workloadEvidence ? 'workload evidence' : 'no workload evidence'}` : 'No run yet';
   if (note) {
@@ -1465,7 +1508,15 @@ function renderStabilityLabPanel(state: AppState, ctx: PageContext): HTMLElement
     const dialogStart = stressDialog.querySelector<HTMLButtonElement>('[data-stability-stress-action]');
     if (dialogStart) dialogStart.disabled = true;
     try {
-      const nextRun = await api.stabilityRunStart({ deviceKey: select.value, cadenceMs: Number(cadence.value), durationSec: Number(duration.value) });
+      // A monitor-only run never claims validation and never reverts: the
+      // user owns whatever tuning is applied. onAbort is explicit; validation
+      // stays off.
+      const nextRun = await api.stabilityRunStart({
+        deviceKey: select.value,
+        cadenceMs: Number(cadence.value),
+        durationSec: Number(duration.value),
+        onAbort: 'none',
+      });
       dismissedStabilityRunId = null;
       ctx.store.set({ stabilityRun: nextRun });
     }
@@ -1519,8 +1570,16 @@ function renderStabilityLabPanel(state: AppState, ctx: PageContext): HTMLElement
   // request per render (never a timer), and only for a run still marked live.
   const retained = state.stabilityRun;
   if (retained?.state === 'running') {
+    // The store snapshot this read is issued against: every push replaces the
+    // whole store object, so object identity IS the revision. A push for the
+    // SAME running id is still newer evidence and must win.
+    const issuedAgainst = ctx.store.get();
     void api.stabilityRunStatus(retained.runId)
-      .then((status) => { if (status) ctx.store.set({ stabilityRun: status }); })
+      .then((status) => {
+        if (!status) return;
+        if (ctx.store.get() !== issuedAgainst) return;
+        ctx.store.set({ stabilityRun: status });
+      })
       .catch(() => { /* the panel keeps the pushed status on a transport failure */ });
   }
   updateStabilityLabPanel(root, state);

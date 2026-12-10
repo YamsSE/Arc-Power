@@ -21,9 +21,9 @@ export function createMockPostprocessSharpening() {
   // reports capturePaused:true; the boolean (never the reason copy) is what the
   // renderer gates Scale on.
   const global = () => ({ value: { ...value }, overrideCount: games.size,
-    runtimeReady: true, capturePaused: false, provider: 'screen', requiresRestart: false, active: false,
+    runtimeReady: true, capturePaused: false, asrPaused: false, provider: 'screen', requiresRestart: false, active: false,
     legacyIntegrations: [], legacyManifestStatus: 'clear' });
-  const asr = () => ({ value: { ...asrValue }, runtimeReady: true, requiresRestart: false,
+  const asr = () => ({ value: { ...asrValue }, runtimeReady: true, asrPaused: false, requiresRestart: false,
     active: runtimeStatus.active && runtimeStatus.mode === 'asr',
     ...(runtimeStatus.reason ? { reason: runtimeStatus.reason } : {}) });
   const game = (exePath) => {

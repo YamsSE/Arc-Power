@@ -206,6 +206,9 @@ export interface PerControlResult {
   activationVerdict?: 'exact' | 'normalized-small' | 'adopted-upward' | 'normalized-divergent' | 'refused-upward';
   /** Per-point read-back minus requested frequency (MHz). */
   frequencyDeltas?: number[];
+  /** The driver-resolved top minus the requested top (MHz). A downward
+   *  re-solve is negative and is adopted, not refused. */
+  topDeltaMhz?: number;
   /** Largest absolute frequency divergence from the requested curve (MHz). */
   maxFrequencyDeltaMhz?: number;
   /** F3: the driver returned SUCCESS but the read-back did not change (silent no-op - must NOT be reported as applied). */
@@ -496,6 +499,9 @@ export interface RegistryCatalogResponse {
   /** Native hosts report whether an apply can succeed here; absent = unknown
    *  (the compatibility host), where the buttons keep working as before. */
   apply?: RegistryApplyCapability;
+  /** Fresh per-request TDR verdict (native host). Absent on the Electron/mock
+   *  dev broker, which is the one accepted non-blocking gate bypass. */
+  tdrPolicy?: StabilityTdrPolicy | null;
 }
 
 /**
@@ -708,6 +714,31 @@ export interface StabilityRenderFault {
   runId: string | null;
 }
 
+/** One TDR policy observation: `null` is an absent registry value, which
+ *  Windows answers with its documented default. */
+export interface StabilityTdrValues {
+  level: number | null;
+  delaySec: number | null;
+  ddiDelaySec: number | null;
+}
+
+/**
+ * The read-only TDR policy verdict published by the native host on the run
+ * start/status/report surfaces and on the registry catalog. `effective` is
+ * the policy Windows loaded at this boot; `observed` is the live registry.
+ * The renderer copies this verdict verbatim - thresholds and reason text stay
+ * host-owned.
+ */
+export interface StabilityTdrPolicy {
+  state: 'safe' | 'unsafe' | 'unknown' | string;
+  code: string | null;
+  rebootPending: boolean;
+  effective: StabilityTdrValues | null;
+  observed: StabilityTdrValues | null;
+  reasons: string[];
+  detail: string;
+}
+
 export interface StabilityRunStatus {
   runId: string;
   state: StabilityRunState;
@@ -731,6 +762,12 @@ export interface StabilityRunStatus {
   workloadError?: string | null;
   workloadThreadFinished?: boolean;
   workloadAdapterLuid?: string | null;
+  /** Cumulative unique-DRAM bytes retired (the honest throughput counter). */
+  workloadUniqueBytes?: number | null;
+  /** The host's published since-start unique traffic rate. */
+  workloadUniqueBytesPerSec?: number | null;
+  /** Workload ring depth: frames submitted but not yet retired. */
+  workloadFramesInFlight?: number | null;
   tdrCount?: number;
   artifactErrorCount?: number;
   artifactChecks?: number;
@@ -776,6 +813,17 @@ export interface StabilityRunStatus {
   whea?: StabilityWheaStatus;
   outcome: StabilityOutcome | null;
   reason: string | null;
+  /** The TDR policy in force when this run started. Absent on hosts that do
+   *  not publish a verdict (Electron/mock dev broker). */
+  tdrPolicy?: StabilityTdrPolicy | null;
+  /* Revert-on-abort state (contract B1). Optional: a host that ignores the
+   * additive request fields simply omits them, and the renderer then claims
+   * nothing. `revertTarget` names what a real revert restored; `revertError`
+   * rides a failed one. */
+  revertState?: 'none' | 'pending' | 'reverted' | 'failed' | 'unavailable' | null;
+  reverted?: boolean | null;
+  revertTarget?: 'stock' | 'lkg' | null;
+  revertError?: string | null;
   /** Null only on the explicit `unknown` reply (there is no run behind it). */
   startedAt: string | null;
   endedAt: string | null;
@@ -815,6 +863,13 @@ export interface StabilityReport {
   /** Effective probe coverage for the session (completed readbacks only). */
   probeCoverage?: { checks?: number; checksPerSec?: number; windowSec?: number } | null;
   workloadThreadFinished?: boolean;
+  /** The TDR policy the run started under, persisted with the report. */
+  tdrPolicy?: StabilityTdrPolicy | null;
+  /* Contract B1 revert fields; optional for older hosts (see the status). */
+  revertState?: 'none' | 'pending' | 'reverted' | 'failed' | 'unavailable' | null;
+  reverted?: boolean | null;
+  revertTarget?: 'stock' | 'lkg' | null;
+  revertError?: string | null;
 }
 
 export interface AutoOcGate {
@@ -1711,6 +1766,9 @@ export interface ArcSuperResolutionValue {
 export interface ArcSuperResolutionState {
   value: ArcSuperResolutionValue;
   runtimeReady: boolean;
+  /** B5: the ASR effect's own capture gate. Absent (older payloads, the
+   *  Electron dev provider, the native mock) means "not paused". */
+  asrPaused?: boolean;
   requiresRestart: false;
   active: boolean;
   reason?: string | null;
@@ -1734,6 +1792,9 @@ export interface PostprocessSharpeningGlobal {
   /** B5: true when this build carries no screen capture, so Scale cannot run.
    *  Absent (older payloads, the Electron dev provider) means "not paused". */
   capturePaused?: boolean;
+  /** B5: the ASR effect's own gate; independent of `capturePaused`. Absent
+   *  (older payloads, the Electron dev provider) means "not paused". */
+  asrPaused?: boolean;
   provider: 'screen' | 'managed';
   requiresRestart: boolean;
   launchSupported?: boolean;

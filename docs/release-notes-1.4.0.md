@@ -5,7 +5,7 @@ The full per-change record is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Stability Lab
 
-- The native D3D11 soak now keeps several submissions in flight and streams a
+- The native D3D11 stress test now keeps several submissions in flight and streams a
   sweep over the whole resident set. On the owner's B580 a 60 s stock run moved
   from 42% to ~96% mean utilisation and from ~2.4 GB to ~11.6 GB of the 12 GB
   card, so the test reaches the memory system instead of idling between

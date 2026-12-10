@@ -257,6 +257,28 @@ pub struct BootApplyEntryReport {
     pub refused_controls: Option<Vec<String>>,
 }
 
+/// What the boot journal recovery decided, attached to the terminal boot
+/// report so the renderer and an offline reviewer see why the tuning was (or
+/// was not) touched.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootRecoveryEvidence {
+    /// `tuning-restored` (a `stage:"manual"` lease), `sweep-restored` (an
+    /// Auto-OC sweep record) or `none` (no pending record: nothing was
+    /// written and the saved tuning was left as-is).
+    pub kind: String,
+    /// The record's durable device key, when a record was pending.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// The recovery code (`restored`, `already-stock`, `no-journal`,
+    /// `failed`, `unreadable`, `timeout`, `skipped`, ...).
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// True when the previous session left its `session-open.json` marker.
+    pub unclean: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BootApplyReport {
@@ -267,6 +289,10 @@ pub struct BootApplyReport {
     pub entries: Vec<BootApplyEntryReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocker: Option<BootApplyBlocker>,
+    /// Boot journal-recovery evidence. Absent until the boot worker attaches
+    /// it, and absent entirely on a host that runs no native boot recovery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<BootRecoveryEvidence>,
 }
 
 impl BootApplyReport {
@@ -294,6 +320,7 @@ impl BootApplyReport {
             status,
             entries: Vec::new(),
             blocker: None,
+            recovery: None,
         }
     }
 
@@ -2486,6 +2513,32 @@ mod tests {
         assert_eq!(decoded["detail"], json!("Native boot apply was blocked"));
         assert_eq!(decoded["at"], serialized["at"]);
         assert_eq!(decoded["blocker"], serialized["blocker"]);
+    }
+
+    #[test]
+    fn boot_recovery_evidence_serializes_as_camel_case_and_is_omitted_when_absent() {
+        let plain = BootApplyReport::new(BootApplyStatus::Disabled, true, "disabled");
+        let serialized = serde_json::to_value(&plain).unwrap();
+        assert!(serialized.get("recovery").is_none(),
+            "a host that ran no recovery must not publish an evidence block");
+
+        let mut report = BootApplyReport::new(BootApplyStatus::Completed, true, "applied");
+        report.recovery = Some(BootRecoveryEvidence {
+            kind: "tuning-restored".into(),
+            target: Some("pci:0x8086:0xe20b".into()),
+            outcome: "restored".into(),
+            error: None,
+            unclean: true,
+        });
+        let serialized = serde_json::to_value(&report).unwrap();
+        assert_eq!(serialized["recovery"]["kind"], json!("tuning-restored"));
+        assert_eq!(serialized["recovery"]["target"], json!("pci:0x8086:0xe20b"));
+        assert_eq!(serialized["recovery"]["outcome"], json!("restored"));
+        assert_eq!(serialized["recovery"]["unclean"], json!(true));
+        assert!(serialized["recovery"].get("error").is_none());
+        let encoded = wire::encode_json(&serialized).unwrap();
+        let decoded = wire::decode(&encoded).unwrap().into_json().unwrap();
+        assert_eq!(decoded["recovery"], serialized["recovery"]);
     }
 
     #[test]

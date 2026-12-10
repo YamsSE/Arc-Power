@@ -281,6 +281,9 @@ pub(crate) struct DisplayApplyIgcl<'a> {
 
 pub(crate) struct ControlSnapshot {
     pub(crate) oc: ctl_oc_properties_t,
+    /// `ctlOverclockGpuLockGet` is bound in this runtime. Support for the
+    /// fixed lock is a property of the driver, not of a successful getter.
+    pub(crate) gpu_lock_symbol: bool,
     pub(crate) fan: ctl_fan_properties_t,
     pub(crate) fan_config: Option<ctl_fan_config_t>,
     pub(crate) power_limit: Option<f64>,
@@ -1514,6 +1517,7 @@ impl ReadOnlyIgcl {
         let read_vf = |kind: i32| self.read_vf_points(handle, kind).ok();
         Ok(ControlSnapshot {
             oc, fan, fan_config,
+            gpu_lock_symbol: self.functions.gpu_lock.is_some(),
             power_limit: read_value(self.functions.power_limit),
             temp_limit: read_value(self.functions.temp_limit),
             voltage_offset: read_value(self.functions.voltage_offset),

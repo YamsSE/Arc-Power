@@ -209,7 +209,7 @@ function tweakCard(
   const label = state ? STATE_LABEL[state.state] : 'Unknown';
   const detail = state?.detail ?? 'State not read yet';
   const meta = TWEAK_META[entry.id] ?? { category: 'System', risk: entry.apply?.applyable ? 'Reversible' : 'Read-only' };
-  const content = el('div', { class: 'tweak-collapse-body is-collapsed', 'aria-hidden': 'true' }, [
+  const content = el('div', { class: 'tweak-collapse-body is-collapsed is-hidden', 'aria-hidden': 'true' }, [
     el('div', { class: 'tweak-collapse-inner' }, [
       el('div', { class: 'card-body' }, [
         el('p', { class: 'tweak-desc', text: tweakDescription(entry, state) }),
@@ -238,11 +238,32 @@ function tweakCard(
       ]),
       el('span', { class: 'tweak-chevron', text: '▸', 'aria-hidden': 'true' }),
   ]);
+  const settle = () => {
+    const collapsed = content.classList.contains('is-collapsed');
+    content.classList.toggle('is-hidden', collapsed);
+    content.setAttribute('aria-hidden', String(collapsed));
+    content.style.height = '';
+  };
+  content.addEventListener('transitionend', (event) => {
+    if (event.target === content && event.propertyName === 'height') settle();
+  });
+  content.addEventListener('transitioncancel', (event) => {
+    if (event.target === content && event.propertyName === 'height' && matchMedia('(prefers-reduced-motion: reduce)').matches) settle();
+  });
   title.addEventListener('click', () => {
     const open = !content.classList.contains('is-collapsed');
+    if (open && content.contains(document.activeElement)) title.focus();
+    const height = content.getBoundingClientRect().height;
+    content.style.height = `${height}px`;
+    content.classList.remove('is-hidden');
+    // Commit the starting height once, including when reversing a transition.
+    void content.offsetHeight;
     content.classList.toggle('is-collapsed', open);
-    content.setAttribute('aria-hidden', String(open));
+    if (!open) content.setAttribute('aria-hidden', 'false');
     title.setAttribute('aria-expanded', String(!open));
+    const target = open ? 0 : content.scrollHeight;
+    content.style.height = `${target}px`;
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches || Math.abs(height - target) < 1) settle();
     const chevron = title.querySelector<HTMLElement>('.tweak-chevron');
     if (chevron) chevron.textContent = open ? '▸' : '▾';
   });

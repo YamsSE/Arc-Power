@@ -600,6 +600,10 @@ export function autoOcProfileId(deviceKey: string | null | undefined, mhz: numbe
 
 export interface AutoOcFacts {
   battlemage: boolean;
+  /** The resolved adapter model. Auto Tuning is offered on Intel Arc B570 and
+   *  B580 only; `null` is a blocking refusal. Undefined keeps older callers on
+   *  the B-series gate alone. */
+  autoTuningModel?: 'B570' | 'B580' | null;
   integrated: boolean;
   mobile: boolean;
   offsetSupported: boolean;
@@ -620,6 +624,9 @@ export interface AutoOcRefusal { code: string; message: string }
 /** Mirrors the native preflight; returns the first refusal or null. */
 export function autoOcPreflight(facts: AutoOcFacts): AutoOcRefusal | null {
   if (!facts.battlemage) return { code: 'not-b-series', message: 'Auto Tuning is available on Intel Arc B-series graphics only.' };
+  if (facts.autoTuningModel === null) {
+    return { code: 'unsupported-model', message: 'Auto Tuning is available on Intel Arc B570 and B580 graphics only.' };
+  }
   if (facts.integrated || facts.mobile) return { code: 'integrated-mobile', message: 'Auto Tuning does not run on integrated, mobile or hybrid graphics.' };
   if (!facts.offsetSupported || !facts.offsetRange || !Number.isFinite(facts.offsetRange.max) || facts.offsetRange.max <= 0) {
     return { code: 'no-frequency-offset', message: 'This GPU does not expose a writable frequency offset.' };
@@ -697,6 +704,83 @@ export function isAutoOcAbortOutcome(outcome: AutoOcSoakOutcome | string): boole
   return (AUTO_OC_ABORT_OUTCOMES as readonly string[]).includes(outcome);
 }
 
+/**
+ * Outcomes that end the current STEP without ending the sweep on the continuous
+ * core ramp: a slow window, a render-integrity mismatch, or a WHEA record.
+ * These are evidence about the SETTING under test, not about the host.
+ */
+export const AUTO_OC_SOFT_STEP_OUTCOMES: readonly AutoOcSoakOutcome[] = [
+  'artifact', 'whea', 'workload-hung',
+];
+
+export function isAutoOcSoftStepOutcome(outcome: AutoOcSoakOutcome | string): boolean {
+  return (AUTO_OC_SOFT_STEP_OUTCOMES as readonly string[]).includes(outcome);
+}
+
+/**
+ * The SLOW-WINDOW verdict, step-local on EVERY path.
+ *
+ * `workload-hung` and `workload-stalled` are the same native stop (the
+ * progress watchdog: the workload stopped retiring work), and the renderer's
+ * own stale-feed watchdog reports the same outcome. One slow window is
+ * evidence about the setting that was live, never about the host: it ends that
+ * step, the sweep steps back to the last verified value, and the sweep
+ * continues. Before this, the standalone PL/voltage and final-validation soaks
+ * mapped `workload-stalled` to a generic fatal `aborted` and the whole sweep
+ * aborted + restored on a single slow window.
+ */
+export const AUTO_OC_SLOW_WINDOW_OUTCOMES: readonly AutoOcSoakOutcome[] = ['workload-hung'];
+
+export function isAutoOcSlowWindowOutcome(outcome: AutoOcSoakOutcome | string): boolean {
+  return (AUTO_OC_SLOW_WINDOW_OUTCOMES as readonly string[]).includes(outcome);
+}
+
+/** The native abort reasons that are the SAME slow-window stop. */
+export function isAutoOcSlowWindowAbortReason(reason: string | null | undefined): boolean {
+  return reason === 'workload-hung' || reason === 'workload-stalled';
+}
+
+/**
+ * The abort reasons ONE window may be retried on: the slow-window class plus
+ * `workload-error`, a workload that failed before it could stress the GPU.
+ *
+ * Nothing else is retryable. A TDR, a driver fault, an artifact mismatch, a
+ * WHEA record or a Sysman reset requirement are evidence about the HOST or the
+ * driver, and repeating the same window cannot make them go away.
+ */
+export const AUTO_OC_RETRYABLE_WINDOW_ABORT_REASONS: readonly string[] = [
+  'workload-hung', 'workload-stalled', 'workload-error',
+];
+
+export function isAutoOcRetryableWindowAbortReason(reason: string | null | undefined): boolean {
+  return AUTO_OC_RETRYABLE_WINDOW_ABORT_REASONS.includes(String(reason ?? ''));
+}
+
+/**
+ * Keep the first terminal soak proof, but let a LATER settled result replace a
+ * terminal whose revert was still pending. A null/late running poll never
+ * downgrades a terminal proof.
+ */
+export function preferSettledSoak<T extends AutoOcSoakStatus>(
+  previous: T | null | undefined,
+  next: T | null | undefined,
+): T | null {
+  if (!previous) return next ?? null;
+  if (!next) return previous;
+  if (previous.state === 'running') return next;
+  const confirmed = (value: T): boolean =>
+    value.revertState === 'reverted' || value.revertState === 'failed';
+  // A later CONFIRMED recovery result always outranks a terminal with no
+  // recovery evidence (including one still pending).
+  if (confirmed(next) && !confirmed(previous)) return next;
+  if (previous.revertState === 'pending' && next.state !== 'running'
+    && next.revertState !== undefined && next.revertState !== null
+    && next.revertState !== 'pending') {
+    return next;
+  }
+  return previous;
+}
+
 export interface AutoOcSoakStatus {
   /** Terminal marker: any value other than 'running' ends the soak. */
   state?: 'running' | 'completed' | 'aborted' | string | null;
@@ -704,7 +788,12 @@ export interface AutoOcSoakStatus {
   sampleCount?: number | null;
   thresholdBreaches?: number | null;
   abortReason?: string | null;
-  metrics?: { currentTempC?: number | null; vramClockMhz?: number | null } | null;
+  metrics?: {
+    currentTempC?: number | null;
+    /** Report-only VRAM temperature for the same window; never gates a step. */
+    vramTempC?: number | null;
+    vramClockMhz?: number | null;
+  } | null;
   /** A monitor that could not be read is NOT a clean zero. */
   whea?: {
     errorCount?: number | null;
@@ -726,6 +815,20 @@ export interface AutoOcSoakStatus {
   artifactErrorCount?: number | null;
   /** Artifact readback comparisons the workload performed during the soak. */
   artifactChecks?: number | null;
+  /** Probe coverage the host published for the run (report field). */
+  probeCoverage?: {
+    checks?: number | null;
+    checksPerSec?: number | null;
+    windowSec?: number | null;
+  } | null;
+  /** Cumulative unique-DRAM bytes the workload retired (the honest counter). */
+  workloadUniqueBytes?: number | null;
+  /** Unique-DRAM bytes/second the host published (a since-start average). */
+  workloadUniqueBytesPerSec?: number | null;
+  /** 'unique' when the host publishes a DRAM-comparable figure. */
+  workloadBandwidthBasis?: string | null;
+  /** Workload ring depth: frames submitted but not yet retired. */
+  workloadFramesInFlight?: number | null;
   /** WebView2 process-failure evidence recorded while the run was active. */
   renderFaults?: AutoOcRenderFault[] | null;
   abortDetails?: {
@@ -735,6 +838,11 @@ export interface AutoOcSoakStatus {
     runId?: string | null;
     renderFaults?: AutoOcRenderFault[] | null;
   } | null;
+  /** Contract B1 revert fields carried through the modal's live adapter. */
+  revertState?: 'none' | 'pending' | 'reverted' | 'failed' | 'unavailable' | string | null;
+  reverted?: boolean | null;
+  revertTarget?: 'stock' | 'lkg' | string | null;
+  revertError?: string | null;
 }
 
 /**
@@ -765,6 +873,106 @@ export function renderFaultEvidence(status: AutoOcSoakStatus | null | undefined)
     };
   }
   return null;
+}
+
+/**
+ * Unique-DRAM traffic below which a window is NOT stressing the GPU.
+ *
+ * The stress workload plans 70-92 % of the B580's 456 GB/s DRAM peak, so a
+ * window in the tens of GB/s is the signature of a workload that stalled or
+ * throttled: the soak proves nothing about the setting it was testing. 50 GB/s
+ * is ~11 % of peak - deliberately conservative, because a window this slow can
+ * never be a validated tuning.
+ */
+export const AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC = 50_000_000_000;
+/** A window must cover this much wall time before its throughput is judged. */
+export const AUTO_OC_STRESS_MIN_WINDOW_MS = 3000;
+
+export interface AutoOcStressEvidenceInput {
+  /** Unique bytes retired DURING the window (a cumulative-counter delta). */
+  uniqueBytes?: number | null;
+  /** The window's real wall time in ms. */
+  elapsedMs?: number | null;
+  /** The host's published since-start rate, used only when no delta exists. */
+  publishedBytesPerSec?: number | null;
+  framesInFlight?: number | null;
+  /** `probeCoverage.checksPerSec` when the host published it, else derived. */
+  checksPerSec?: number | null;
+  /** 3D-engine utilization of the window, when known (`~100 %` = busy). */
+  percent3d?: number | null;
+}
+
+export interface AutoOcStressEvidence {
+  /** The window carried enough evidence for a throughput verdict. */
+  measured: boolean;
+  /** The whole window stayed under the floor while the GPU was busy. */
+  collapsed: boolean;
+  bytesPerSec: number | null;
+  framesInFlight: number | null;
+  checksPerSec: number | null;
+  /** "1.2 checks/s · 128 GB/s unique · 3 frames in flight". */
+  summary: string;
+  /** The sentence that must replace a pass verdict, or null. */
+  inconclusive: string | null;
+}
+
+function finiteOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function formatRate(bytesPerSec: number): string {
+  const gb = bytesPerSec / 1e9;
+  const shown = gb < 10 ? Math.round(gb * 10) / 10 : Math.round(gb);
+  return shown + ' GB/s';
+}
+
+/**
+ * The window's load evidence, from what the host actually measured.
+ *
+ * The per-window rate is derived from the CUMULATIVE `workloadUniqueBytes`
+ * delta, because the published `workloadUniqueBytesPerSec` is a since-start
+ * average: on a long shared session it would hide a window that collapsed
+ * halfway through. The published rate is a named fallback when a host does not
+ * expose the counter.
+ */
+export function autoOcStressEvidence(
+  input: AutoOcStressEvidenceInput,
+): AutoOcStressEvidence {
+  const bytes = finiteOrNull(input.uniqueBytes);
+  const ms = finiteOrNull(input.elapsedMs);
+  const derived = bytes !== null && bytes >= 0 && ms !== null && ms >= 1000
+    ? bytes / (ms / 1000)
+    : null;
+  const published = finiteOrNull(input.publishedBytesPerSec);
+  const rate = derived ?? (published !== null && published > 0 ? published : null);
+  const framesInFlight = finiteOrNull(input.framesInFlight);
+  const checksPerSec = finiteOrNull(input.checksPerSec);
+  const measured = rate !== null && ms !== null && ms >= AUTO_OC_STRESS_MIN_WINDOW_MS;
+  // "At ~100 % 3d" is what makes low memory traffic a COLLAPSE rather than a
+  // legitimately compute-bound window. An unknown utilization is treated as
+  // busy: the workload is a bandwidth sweep, so its own traffic is the floor.
+  const percent3d = finiteOrNull(input.percent3d);
+  const busy = percent3d === null || percent3d >= 90;
+  const collapsed = measured && rate !== null && rate < AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC && busy;
+  const parts: string[] = [];
+  if (checksPerSec !== null) parts.push(checksPerSec.toFixed(1) + ' checks/s');
+  if (rate !== null) parts.push(formatRate(rate) + ' unique' + (derived === null ? ' (published)' : ''));
+  if (framesInFlight !== null) {
+    parts.push(framesInFlight + (framesInFlight === 1 ? ' frame' : ' frames') + ' in flight');
+  }
+  return {
+    measured,
+    collapsed,
+    bytesPerSec: rate,
+    framesInFlight,
+    checksPerSec,
+    summary: parts.length > 0 ? parts.join(' · ') : 'no throughput evidence',
+    inconclusive: collapsed && rate !== null
+      ? 'Inconclusive: the workload was not stressing the GPU ('
+        + formatRate(rate) + ' of unique traffic in the window, under the '
+        + formatRate(AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC) + ' floor), so this window is not a validated tuning.'
+      : null,
+  };
 }
 
 /** Classify one completed (or aborted) soak using the Stability Lab data. */
@@ -814,11 +1022,11 @@ export function classifyAutoOcSoak(
     return {
       outcome: 'driver-fault',
       detail: renderFault
-        ? 'WebView2 ' + renderFault.kind + ' was reported during the soak (driver-fault);'
+        ? 'WebView2 ' + renderFault.kind + ' was reported during the stress test (driver-fault);'
           + ' the workload counters alone cannot clear it.'
         : driverFaults > 0
-          ? driverFaults + ' Display driver fault(s) during the soak.'
-          : 'A Display driver fault occurred during the soak.',
+          ? driverFaults + ' Display driver fault(s) during the stress test.'
+          : 'A Display driver fault occurred during the stress test.',
     };
   }
   const reason = status.abortReason ?? null;
@@ -827,7 +1035,7 @@ export function classifyAutoOcSoak(
     return {
       outcome: 'tdr',
       detail: tdr > 0
-        ? tdr + ' TDR / device-removed event(s) during the soak.'
+        ? tdr + ' TDR / device-removed event(s) during the stress test.'
         : 'The run aborted on a GPU hang / TDR.',
     };
   }
@@ -837,11 +1045,11 @@ export function classifyAutoOcSoak(
     return {
       outcome: 'artifact',
       detail: (artifacts > 0 ? artifacts + ' artifact/readback mismatch(es)' : 'An artifact readback mismatch')
-        + (checks > 0 ? ' of ' + checks + ' check(s)' : '') + ' during the soak.',
+        + (checks > 0 ? ' of ' + checks + ' check(s)' : '') + ' during the stress test.',
     };
   }
   // The status carries the monitor's LIFETIME total; only the delta since the
-  // run started is evidence for this soak (pre-existing records are common).
+  // run started is evidence for this stress test (pre-existing records are common).
   const wheaTotal = Number(status.whea?.errorCount ?? 0);
   const wheaBaseline = Number(status.whea?.baselineErrorCount ?? 0);
   const wheaDelta = Number.isFinite(wheaTotal) && Number.isFinite(wheaBaseline)
@@ -851,16 +1059,28 @@ export function classifyAutoOcSoak(
     return {
       outcome: 'whea',
       detail: wheaDelta > 0
-        ? wheaDelta + ' new WHEA record(s) during the soak (monitor total ' + wheaTotal + ').'
+        ? wheaDelta + ' new WHEA record(s) during the stress test (monitor total ' + wheaTotal + ').'
         : 'The run aborted on a WHEA error.',
     };
   }
+  // A progress-watchdog stop is the SAME verdict on every path: the workload
+  // stopped retiring work, so this window is inconclusive and the sweep steps
+  // back to the last verified value. It is never a pass and never a sweep-wide
+  // abort (`workload-stalled` used to fall through to the generic 'aborted'
+  // below and killed the whole run).
+  if (isAutoOcSlowWindowAbortReason(reason)) {
+    return {
+      outcome: 'workload-hung',
+      detail: 'The stress workload stopped retiring work in this window ('
+        + reason + '), so the step is inconclusive; the sweep steps back and continues.',
+    };
+  }
   if (reason === 'workload-error') {
-    return { outcome: 'aborted', detail: 'The stress workload failed (workload-error), so the soak proved nothing.' };
+    return { outcome: 'aborted', detail: 'The stress workload failed (workload-error), so the stress test proved nothing.' };
   }
   if (reason) return { outcome: 'aborted', detail: String(reason) };
   if (status.state === 'aborted') {
-    return { outcome: 'aborted', detail: 'The stability run aborted before the soak completed.' };
+    return { outcome: 'aborted', detail: 'The stability run aborted before the stress test completed.' };
   }
   const breaches = Number(status.thresholdBreaches ?? 0);
   const samples = Number(status.sampleCount ?? 0);

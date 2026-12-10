@@ -2,6 +2,7 @@
 #include <windowsx.h>
 #include <d3d11.h>
 #include <dxgi1_3.h>
+#include <dxgi1_4.h>
 #include <dcomp.h>
 #include <dwmapi.h>
 #include <d3dcompiler.h>
@@ -20,6 +21,7 @@
 #include <condition_variable>
 #include <deque>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -88,8 +90,16 @@ std::mutex g_commandMutex;
 Command g_command;
 std::atomic<bool> g_stop{false};
 std::mutex g_outputMutex;
+// Captured before wmain so the +Nms timestamp on the first status line is
+// monotonic time since process start, not since the first status call.
+const long long g_logStartQpc = [] { LARGE_INTEGER value{}; QueryPerformanceCounter(&value); return value.QuadPart; }();
+// Diagnostic timestamp prefix, enabled only by the explicit --log-timestamps
+// CLI flag. It is deliberately not selectable from the environment: a managed
+// app launch inherits the app's environment, and both protocol consumers anchor
+// on unprefixed READY/ACTIVE/IDLE records, so an inherited variable must never
+// be able to prefix them.
+bool g_logTimestampsEnabled = false;
 void warning(const std::string& text);
-#include "ArcPower.ThumbnailAsr.h"
 
 struct MouseForwardState {
   HWND game{};
@@ -103,9 +113,24 @@ struct MouseForwardState {
 MouseForwardState g_mouse;
 enum MouseButton : unsigned { kLeft = 1, kRight = 2, kMiddle = 4, kX1 = 8, kX2 = 16 };
 
+struct ButtonMessages { unsigned bit; UINT down, twice, up, key, vk, xbutton; };
+constexpr ButtonMessages kButtonMessages[] = {
+  {kLeft, WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, MK_LBUTTON, VK_LBUTTON, 0},
+  {kRight, WM_RBUTTONDOWN, WM_RBUTTONDBLCLK, WM_RBUTTONUP, MK_RBUTTON, VK_RBUTTON, 0},
+  {kMiddle, WM_MBUTTONDOWN, WM_MBUTTONDBLCLK, WM_MBUTTONUP, MK_MBUTTON, VK_MBUTTON, 0},
+  {kX1, WM_XBUTTONDOWN, WM_XBUTTONDBLCLK, WM_XBUTTONUP, MK_XBUTTON1, VK_XBUTTON1, XBUTTON1},
+  {kX2, WM_XBUTTONDOWN, WM_XBUTTONDBLCLK, WM_XBUTTONUP, MK_XBUTTON2, VK_XBUTTON2, XBUTTON2},
+};
+const ButtonMessages* buttonEdge(UINT msg, WPARAM keys) {
+  for (const auto& b : kButtonMessages)
+    if ((msg == b.down || msg == b.twice || msg == b.up) && (!b.xbutton || b.xbutton == GET_XBUTTON_WPARAM(keys))) return &b;
+  return nullptr;
+}
+
 struct MouseEvent {
   HWND target{}; UINT message{}; WPARAM wparam{}; LPARAM lparam{}; bool releaseAll{};
   HWND gameRoot{}; DWORD processId{};
+  bool foregroundOnly{};
 };
 struct HeldButtonsState { HWND gameRoot{}; DWORD processId{}; unsigned buttons{}; LPARAM lastClientPoint{}; };
 constexpr size_t kMaxQueuedMouseMoves = 8;
@@ -273,13 +298,14 @@ class MouseDispatcher {
         }
         continue;
       }
-      if (!windowBelongsToGame(event.target, event.gameRoot, event.processId)) continue;
+      if (!windowBelongsToGame(event.target, event.gameRoot, event.processId)
+          || (event.foregroundOnly && GetForegroundWindow() != event.gameRoot)) continue;
       DWORD_PTR ignored{};
       const bool delivered = SendMessageTimeoutW(event.target, event.message, event.wparam, event.lparam,
           SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, &ignored) != FALSE;
-      const unsigned button = buttonFor(event.message, event.wparam);
-      const bool isDown = event.message == WM_LBUTTONDOWN || event.message == WM_RBUTTONDOWN ||
-          event.message == WM_MBUTTONDOWN || event.message == WM_XBUTTONDOWN;
+      const auto* edge = buttonEdge(event.message, event.wparam);
+      const unsigned button = edge ? edge->bit : 0;
+      const bool isDown = edge && event.message != edge->up;
       if (button || event.message == WM_MOUSEMOVE) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (isDown) {
@@ -302,13 +328,6 @@ class MouseDispatcher {
       }
       if (!delivered && GetLastError() == ERROR_ACCESS_DENIED) warning("game rejected forwarded mouse input; input compatibility is not guaranteed");
     }
-  }
-  static unsigned buttonFor(UINT message, WPARAM wparam) {
-    if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP) return kLeft;
-    if (message == WM_RBUTTONDOWN || message == WM_RBUTTONUP) return kRight;
-    if (message == WM_MBUTTONDOWN || message == WM_MBUTTONUP) return kMiddle;
-    if (message == WM_XBUTTONDOWN || message == WM_XBUTTONUP) return GET_XBUTTON_WPARAM(wparam) == XBUTTON1 ? kX1 : kX2;
-    return 0;
   }
   void rememberGameLocked(HWND gameRoot, DWORD processId) {
     const auto found = std::find_if(knownGames_.begin(), knownGames_.end(), [&](const auto& identity) {
@@ -515,14 +534,517 @@ void warning(const std::string& text) {
   std::cerr << "WARN " << text << std::endl;
 }
 
+bool environmentFlagEnabled(const wchar_t* name) {
+  wchar_t value[2]{};
+  return GetEnvironmentVariableW(name, value, 2) == 1 && value[0] == L'1';
+}
+
+// The timestamp prefix is a CLI-only diagnostic. The environment is
+// intentionally not consulted: this process is launched by the app with the
+// app's environment, and a managed launch must not be able to poison the
+// READY/ACTIVE/IDLE protocol records.
+bool timestampPrefixEnabled(bool cliFlag) { return cliFlag; }
+
+std::string formatLogTimestamp(const SYSTEMTIME& wall, unsigned long long monotonicMs) {
+  char text[40]{};
+  std::snprintf(text, sizeof(text), "[%02u:%02u:%02u.%03u +%llums] ",
+      wall.wHour, wall.wMinute, wall.wSecond, wall.wMilliseconds, monotonicMs);
+  return text;
+}
+
+// Pure form so --probe-log-timestamp can pin both the enabled and the
+// byte-identical disabled output without a clock or a device.
+std::string statusText(const std::string& text, bool timestamps, const SYSTEMTIME& wall, unsigned long long monotonicMs) {
+  return timestamps ? formatLogTimestamp(wall, monotonicMs) + text : text;
+}
+
+unsigned long long logMonotonicMs() {
+  static const double frequency = [] { LARGE_INTEGER value{}; QueryPerformanceFrequency(&value); return static_cast<double>(value.QuadPart); }();
+  LARGE_INTEGER now{};
+  QueryPerformanceCounter(&now);
+  return static_cast<unsigned long long>((now.QuadPart - g_logStartQpc) * 1000.0 / frequency);
+}
+
 void statusLine(const std::string& text) {
   std::lock_guard<std::mutex> lock(g_outputMutex);
-  std::cout << text << std::endl;
+  if (!g_logTimestampsEnabled) { std::cout << text << std::endl; return; }
+  SYSTEMTIME wall{};
+  GetLocalTime(&wall);
+  std::cout << statusText(text, true, wall, logMonotonicMs()) << std::endl;
+}
+
+std::string formatFixed(double value, int decimals) {
+  std::ostringstream text;
+  text.setf(std::ios::fixed);
+  text.precision(decimals);
+  text << value;
+  return text.str();
+}
+
+std::string formatHex(HRESULT hr) {
+  char text[16]{};
+  std::snprintf(text, sizeof(text), "0x%08lX", static_cast<unsigned long>(hr));
+  return text;
+}
+
+// --------------------------------------------------------------- presenter selection
+// Two presenters share the same window class and render path:
+//   flip   - WS_EX_NOREDIRECTIONBITMAP HWND with a FLIP_DISCARD HWND swap chain.
+//   legacy - the composed/legacy presenter the product shipped with.
+// Selection is pure so --probe-presenter-selection can pin it without a device.
+enum class PresenterPreference { Auto, Flip, Legacy };
+enum class PresenterPath { Legacy, Flip };
+
+constexpr char kPresenterFlipLine[] =
+    "INFO PRESENTER path=flip-discard-hwnd buffers=2 latency=2 syncInterval=0 waitable=true layered=false";
+constexpr char kPresenterReasonAutoLegacy[] = "auto-legacy-default";
+constexpr char kPresenterReasonRequested[] = "legacy-requested";
+constexpr char kPresenterReasonCreate[] = "flip-create-failed";
+constexpr char kPresenterReasonLatency[] = "flip-latency-mismatch";
+constexpr char kPresenterReasonTargets[] = "flip-rtv-failed";
+
+bool parsePresenterPreference(std::string_view text, PresenterPreference& preference) {
+  if (text == "auto") { preference = PresenterPreference::Auto; return true; }
+  if (text == "flip") { preference = PresenterPreference::Flip; return true; }
+  if (text == "legacy") { preference = PresenterPreference::Legacy; return true; }
+  return false;
+}
+
+// The environment may only select the shipped presenter. Flip is a CLI-only
+// diagnostic and must never be reachable from an inherited environment.
+bool parsePresenterEnvironment(std::string_view text, PresenterPreference& preference) {
+  if (text == "auto") { preference = PresenterPreference::Auto; return true; }
+  if (text == "legacy") { preference = PresenterPreference::Legacy; return true; }
+  return false;
+}
+
+struct PresenterChoice {
+  PresenterPreference preference{PresenterPreference::Auto};
+  const char* source{"default"};
+  bool valid{true};
+};
+
+// Precedence: CLI flag, then ARC_POWER_PRESENTER, then the default auto. The
+// CLI is the only source that may request the diagnostic flip presenter.
+PresenterChoice presenterChoice(std::string_view cliValue, bool cliPresent,
+    std::string_view envValue, bool envPresent) {
+  PresenterChoice choice;
+  if (cliPresent) {
+    choice.source = "cli";
+    if (!parsePresenterPreference(cliValue, choice.preference)) choice.valid = false;
+    return choice;
+  }
+  if (envPresent) {
+    choice.source = "env";
+    if (!parsePresenterEnvironment(envValue, choice.preference)) choice.valid = false;
+    return choice;
+  }
+  return choice;
+}
+
+struct PresenterDecision {
+  PresenterPath path{PresenterPath::Legacy};
+  const char* reason{kPresenterReasonRequested};
+  bool fallback{};  // reserved: no production path degrades after choosing flip
+  bool fatal{};     // an explicit flip request could not be honoured
+};
+
+// The default and legacy both ship the legacy composed presenter. Auto never
+// probes flip: a flip attempt happens only for an explicit
+// PresenterPreference::Flip, so no default, environment or fallback path can
+// reach it.
+bool presenterRequiresFlip(PresenterPreference preference) {
+  return preference == PresenterPreference::Flip;
+}
+
+PresenterDecision decidePresenter(PresenterPreference preference, HRESULT flipHr, const char* flipFailureReason) {
+  if (presenterRequiresFlip(preference)) {
+    if (SUCCEEDED(flipHr))
+      return PresenterDecision{PresenterPath::Flip, "flip-discard-hwnd", false, false};
+    return PresenterDecision{PresenterPath::Flip, flipFailureReason, false, true};
+  }
+  return PresenterDecision{PresenterPath::Legacy,
+      preference == PresenterPreference::Auto ? kPresenterReasonAutoLegacy : kPresenterReasonRequested,
+      false, false};
+}
+
+// Shared by the command line parser and the device-free probes: --name=value.
+bool probeValue(std::wstring_view argument, std::wstring_view name, std::wstring_view& value) {
+  if (argument.size() <= name.size() || argument.substr(0, name.size()) != name) return false;
+  value = argument.substr(name.size());
+  return true;
+}
+
+// --------------------------------------------------------------- capture selection
+// The SCALE (AIS) path is window-scoped and takes frames only from
+// Windows.Graphics.Capture. Desktop Duplication (dda) is the legacy SET route
+// and is refused for SCALE: it starves the game's presentation path and has
+// reproduced a GPU crash on Intel Arc (docs/sharpening-dda-diagnostics-2026-12-09.md).
+// Selection is pure so --probe-presenter-selection can pin it without a device
+// or a capture session.
+enum class CapturePreference { Auto, Wgc, Dda };
+// None is a diagnostic cell that starts no capture at all (overlay-only).
+enum class CaptureRoute { None, Wgc, Dda };
+// Which product route the command in hand would take frames from.
+enum class CaptureContext { ScaleWindow, LegacySet };
+
+constexpr char kCaptureReasonRequested[] = "requested";
+constexpr char kCaptureReasonAutoScale[] = "auto-scale-window-capture";
+constexpr char kCaptureReasonLegacyDefault[] = "legacy-set-desktop-duplication";
+constexpr char kCaptureReasonLegacyFallback[] = "legacy-set-has-no-window-capture";
+constexpr char kCaptureReasonScaleDdaRefused[] = "scale-desktop-duplication-refused";
+// Reported once per run when a SCALE command asked for Desktop Duplication.
+// Visible on stderr because a silent fallback is how the crash was reached.
+constexpr char kCaptureScaleDdaRefusalWarning[] =
+    "CAPTURE requested=dda applied=wgc reason=scale-desktop-duplication-refused; "
+    "Desktop Duplication is disabled for window scaling because it starves the game's "
+    "presentation path and has reproduced a GPU crash on Intel Arc; window capture will be used instead";
+
+bool parseCapturePreference(std::string_view text, CapturePreference& preference) {
+  if (text == "auto") { preference = CapturePreference::Auto; return true; }
+  if (text == "wgc") { preference = CapturePreference::Wgc; return true; }
+  if (text == "dda") { preference = CapturePreference::Dda; return true; }
+  return false;
+}
+
+struct CaptureChoice {
+  CapturePreference preference{CapturePreference::Auto};
+  const char* source{"default"};
+  bool valid{true};
+};
+
+// Precedence: CLI flag, then ARC_POWER_CAPTURE, then the default (auto). An
+// unknown value is not fatal: the caller reports it and auto applies.
+CaptureChoice captureChoice(std::string_view cliValue, bool cliPresent,
+    std::string_view envValue, bool envPresent) {
+  CaptureChoice choice;
+  if (cliPresent) {
+    choice.source = "cli";
+    if (!parseCapturePreference(cliValue, choice.preference)) choice.valid = false;
+    return choice;
+  }
+  if (envPresent) {
+    choice.source = "env";
+    if (!parseCapturePreference(envValue, choice.preference)) choice.valid = false;
+    return choice;
+  }
+  return choice;
+}
+
+struct CaptureDecision {
+  CaptureRoute route{CaptureRoute::Wgc};
+  CapturePreference requested{CapturePreference::Auto};
+  const char* reason{kCaptureReasonRequested};
+  bool fallback{};  // the requested route could not be honoured
+};
+
+// The single resolver for the capture route. Desktop Duplication is refused for
+// SCALE: it starves the game's presentation path and has reproduced a GPU crash
+// on Intel Arc. The refusal lives here, not in a caller, so no code path can
+// select DDA for SCALE. The legacy SET route is desktop-scoped and keeps DDA
+// exactly as before; --capture=wgc there still falls back and says why.
+CaptureDecision decideCapture(CapturePreference preference, CaptureContext context) {
+  if (context == CaptureContext::LegacySet) {
+    const bool fallback = preference == CapturePreference::Wgc;
+    return CaptureDecision{CaptureRoute::Dda, preference,
+        fallback ? kCaptureReasonLegacyFallback : kCaptureReasonLegacyDefault, fallback};
+  }
+  if (preference == CapturePreference::Dda)
+    return CaptureDecision{CaptureRoute::Wgc, preference, kCaptureReasonScaleDdaRefused, true};
+  return CaptureDecision{CaptureRoute::Wgc, preference,
+      preference == CapturePreference::Auto ? kCaptureReasonAutoScale : kCaptureReasonRequested, false};
+}
+
+// Non-null only when decideCapture refused a request, so the run path reports
+// each refusal once and --probe-presenter-selection can pin the exact text.
+const char* captureRefusalWarning(const CaptureDecision& decision) {
+  return std::string_view(decision.reason) == kCaptureReasonScaleDdaRefused
+      ? kCaptureScaleDdaRefusalWarning : nullptr;
+}
+
+const char* captureRouteName(CaptureRoute route) {
+  if (route == CaptureRoute::None) return "none";
+  return route == CaptureRoute::Dda ? "dda" : "wgc";
+}
+
+// Pure compatibility check for the diagnostic presenter probe. A mode must not
+// run and relabel a capture request it cannot honour; it is rejected as an
+// invalid cell instead. Nullptr means compatible.
+const char* probeCaptureRejection(bool overlayOnly, bool captureMode, CapturePreference preference) {
+  if (overlayOnly && preference != CapturePreference::Auto) return "capture-unavailable-overlay-only";
+  if (captureMode && preference == CapturePreference::Dda) return "capture-dda-not-supported-by-probe";
+  return nullptr;
+}
+
+const char* capturePreferenceName(CapturePreference preference) {
+  if (preference == CapturePreference::Wgc) return "wgc";
+  if (preference == CapturePreference::Dda) return "dda";
+  return "auto";
+}
+
+// Appended to every INFO PRESENTER line so a run always states both choices.
+// An unhonoured request also states what was asked for and why it changed.
+std::string captureReportSuffix(const CaptureDecision& decision) {
+  std::string text = " capture=";
+  text += captureRouteName(decision.route);
+  if (decision.fallback) {
+    text += " captureRequested=";
+    text += capturePreferenceName(decision.requested);
+    text += " captureReason=";
+    text += decision.reason;
+  }
+  return text;
+}
+
+std::string presenterReportLine(PresenterPath path, const char* reason, HRESULT hr,
+    const CaptureDecision& capture) {
+  if (path == PresenterPath::Flip) return std::string(kPresenterFlipLine) + captureReportSuffix(capture);
+  return std::string("INFO PRESENTER path=legacy-composition reason=") + reason + " hr=" + formatHex(hr)
+      + captureReportSuffix(capture);
+}
+
+// --------------------------------------------------------------- presenter tuning
+// Two diagnostic levers for the shipped legacy composition presenter on the WGC
+// path. Both are inert by default and are resolved exactly like the presenter
+// and capture overrides: CLI, then environment, then the default. An invalid
+// value is never fatal; it warns and falls back to the default.
+constexpr int kDefaultFrameLatency = 2;
+constexpr bool kDefaultNewestOnly = false;
+
+bool parseFrameLatency(std::string_view text, int& latency) {
+  if (text == "1") { latency = 1; return true; }
+  if (text == "2") { latency = 2; return true; }
+  return false;
+}
+
+struct FrameLatencyChoice {
+  int latency{kDefaultFrameLatency};
+  const char* source{"default"};
+  bool valid{true};
+};
+
+FrameLatencyChoice frameLatencyChoice(std::string_view cliValue, bool cliPresent,
+    std::string_view envValue, bool envPresent) {
+  FrameLatencyChoice choice;
+  if (cliPresent) {
+    choice.source = "cli";
+    if (!parseFrameLatency(cliValue, choice.latency)) choice.valid = false;
+    return choice;
+  }
+  if (envPresent) {
+    choice.source = "env";
+    if (!parseFrameLatency(envValue, choice.latency)) choice.valid = false;
+    return choice;
+  }
+  return choice;
+}
+
+const char* frameLatencyWarningText(bool cli) {
+  return cli ? "--frame-latency expects 1|2; using the default 2"
+             : "ARC_POWER_FRAME_LATENCY expects 1|2; using the default 2";
+}
+
+bool parseNewestOnly(std::string_view text, bool& newestOnly) {
+  if (text == "0") { newestOnly = false; return true; }
+  if (text == "1") { newestOnly = true; return true; }
+  return false;
+}
+
+struct NewestOnlyChoice {
+  bool newestOnly{kDefaultNewestOnly};
+  const char* source{"default"};
+  bool valid{true};
+};
+
+NewestOnlyChoice newestOnlyChoice(std::string_view cliValue, bool cliPresent,
+    std::string_view envValue, bool envPresent) {
+  NewestOnlyChoice choice;
+  if (cliPresent) {
+    choice.source = "cli";
+    if (!parseNewestOnly(cliValue, choice.newestOnly)) choice.valid = false;
+    return choice;
+  }
+  if (envPresent) {
+    choice.source = "env";
+    if (!parseNewestOnly(envValue, choice.newestOnly)) choice.valid = false;
+    return choice;
+  }
+  return choice;
+}
+
+const char* newestOnlyWarningText(bool cli) {
+  return cli ? "--newest-only expects 0|1; using the default 0"
+             : "ARC_POWER_NEWEST_ONLY expects 0|1; using the default 0";
+}
+
+// --------------------------------------------------------------- present cadence
+// Third diagnostic lever for the same legacy WGC presenter. "source" is today's
+// behaviour: one present per captured frame, paced by the frame-latency
+// waitable. "display" decouples the two: the shader still runs only when a new
+// capture arrives, but a display tick re-presents the already-sharpened texture
+// even when no new frame exists, so the visible series follows the compositor
+// instead of the capture source.
+enum class PresentCadence { Source, Display };
+
+constexpr PresentCadence kDefaultPresentCadence = PresentCadence::Source;
+
+bool parsePresentCadence(std::string_view text, PresentCadence& cadence) {
+  if (text == "source") { cadence = PresentCadence::Source; return true; }
+  if (text == "display") { cadence = PresentCadence::Display; return true; }
+  return false;
+}
+
+const char* presentCadenceName(PresentCadence cadence) {
+  return cadence == PresentCadence::Display ? "display" : "source";
+}
+
+struct PresentCadenceChoice {
+  PresentCadence cadence{kDefaultPresentCadence};
+  const char* source{"default"};
+  bool valid{true};
+};
+
+PresentCadenceChoice presentCadenceChoice(std::string_view cliValue, bool cliPresent,
+    std::string_view envValue, bool envPresent) {
+  PresentCadenceChoice choice;
+  if (cliPresent) {
+    choice.source = "cli";
+    if (!parsePresentCadence(cliValue, choice.cadence)) choice.valid = false;
+    return choice;
+  }
+  if (envPresent) {
+    choice.source = "env";
+    if (!parsePresentCadence(envValue, choice.cadence)) choice.valid = false;
+    return choice;
+  }
+  return choice;
+}
+
+const char* presentCadenceWarningText(bool cli) {
+  return cli ? "--present-cadence expects source|display; using the default source"
+             : "ARC_POWER_PRESENT_CADENCE expects source|display; using the default source";
+}
+
+// What one loop iteration may do once a presentation slot and a capture drain
+// are both resolved. Kept pure so the device-free probe can drive a synthetic
+// tick sequence through the same decision the product loop takes: a display
+// cadence tick re-presents the existing image instead of re-running the shader.
+enum class CadenceAction { Wait, Render, PresentDuplicate };
+
+CadenceAction cadenceAction(PresentCadence cadence, bool captureAvailable, bool hasRenderedContent) {
+  if (captureAvailable) return CadenceAction::Render;
+  if (cadence == PresentCadence::Display && hasRenderedContent) return CadenceAction::PresentDuplicate;
+  return CadenceAction::Wait;
+}
+
+// Appended to the legacy presenter line on the paced WGC path. "latency" is the
+// value read back with GetMaximumFrameLatency, not the request; waitable states
+// whether the swap chain was created with the waitable flag (required for the
+// latency to pace admission).
+std::string presenterTuningSuffix(int latency, bool waitable, bool newestOnly,
+    PresentCadence cadence) {
+  return std::string(" latency=") + std::to_string(latency)
+      + " waitable=" + (waitable ? "true" : "false")
+      + " newestOnly=" + (newestOnly ? "1" : "0")
+      + " cadence=" + presentCadenceName(cadence);
+}
+
+// Hit testing for the flip presenter lives in WM_NCHITTEST; SetWindowRgn stays
+// on the legacy path only because it forces composition.
+struct OverlayHitState {
+  RECT region{};
+  bool flipPresenter{};
+  bool interactive{};
+};
+OverlayHitState g_overlayHit;
+
+// Resolved once in wmain from --presenter / ARC_POWER_PRESENTER / the default.
+PresenterPreference g_presenterPreference{PresenterPreference::Auto};
+// Resolved once in wmain from --capture / ARC_POWER_CAPTURE / the default.
+CapturePreference g_capturePreference{CapturePreference::Auto};
+// Resolved once in wmain from --frame-latency / ARC_POWER_FRAME_LATENCY.
+// Applies to the legacy composition presenter on the WGC path only.
+int g_frameLatency{2};
+// Resolved once in wmain from --newest-only / ARC_POWER_NEWEST_ONLY. When set,
+// the WGC path drains every queued capture and renders only the newest one.
+bool g_newestOnly{false};
+// Resolved once in wmain from --present-cadence / ARC_POWER_PRESENT_CADENCE.
+// Applies to the legacy composition presenter on the WGC path only.
+PresentCadence g_presentCadence{kDefaultPresentCadence};
+
+bool isInsideFlipHitRegion(LONG x, LONG y) {
+  return g_overlayHit.flipPresenter && g_overlayHit.interactive
+      && x >= g_overlayHit.region.left && x < g_overlayHit.region.right
+      && y >= g_overlayHit.region.top && y < g_overlayHit.region.bottom;
+}
+
+// Counters shared by the product path and the pacing probe. "abandoned" counts
+// rendered/admitted frames that were permanently discarded without a successful
+// Present. "admissionDepthMax" is the helper's own software admission depth
+// (frames admitted but not yet released); it is NOT the DXGI/DWM queue depth.
+struct PresentPacing {
+  unsigned long long presented{}, abandoned{}, stillDrawing{}, failures{}, occluded{};
+  // Captured frames that a newer frame replaced before the shader pass. This is
+  // never an "abandoned" frame: it was never admitted, rendered or presented.
+  // Counted for --newest-only=1 and for every --present-cadence=display run,
+  // which never queues more than one pending render.
+  unsigned long long superseded{};
+  // Presents that re-displayed the already-rendered texture because no new
+  // capture existed. Never a shader pass, never a superseded capture, and never
+  // an abandoned frame: the image was admitted, rendered and accepted.
+  unsigned long long duplicatePresents{};
+  unsigned pendingDepth{}, admissionDepthMax{};
+};
+
+// Records one software admission. Tests and the product path both use this so
+// the maximum is derived, never seeded.
+void noteAdmission(PresentPacing& pacing) {
+  ++pacing.pendingDepth;
+  if (pacing.pendingDepth > pacing.admissionDepthMax) pacing.admissionDepthMax = pacing.pendingDepth;
+}
+
+enum class PresentApply { Presented, Deferred, DeviceLost };
+
+PresentApply applyPresentResult(HRESULT hr, PresentPacing& pacing) {
+  const auto releaseAdmission = [&pacing] { if (pacing.pendingDepth) --pacing.pendingDepth; };
+  if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+    ++pacing.failures; ++pacing.abandoned; releaseAdmission();
+    return PresentApply::DeviceLost;
+  }
+  if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+    // The flip path presents with Present(0, 0); a full queue blocks instead of
+    // rejecting. Were the driver to reject anyway, the frame stays admitted so
+    // the next iteration re-presents it - never abandoned.
+    ++pacing.stillDrawing;
+    return PresentApply::Deferred;
+  }
+  if (hr == DXGI_STATUS_OCCLUDED) {
+    // Success code, but nothing reached the display: reported separately and
+    // never counted as a present.
+    ++pacing.occluded; releaseAdmission();
+    return PresentApply::Presented;
+  }
+  if (FAILED(hr)) {
+    // A generic Present failure consumed the frame without displaying it. That
+    // is a discard and must be counted, not hidden behind a redraw.
+    ++pacing.failures; ++pacing.abandoned; releaseAdmission();
+    return PresentApply::Deferred;
+  }
+  ++pacing.presented; releaseAdmission();
+  return PresentApply::Presented;
 }
 
 LRESULT CALLBACK overlayProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
   if (g_cursorTransform.handleRedraw(message)) return 0;
   if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+  if (message == WM_NCHITTEST && g_overlayHit.flipPresenter) {
+    // The flip presenter cannot carry a window region without composition, so
+    // pass-through is decided here: AIS stays click-through, ASR accepts input
+    // only inside the scaled hit region.
+    POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+    if (!ScreenToClient(hwnd, &point)) return HTTRANSPARENT;
+    return isInsideFlipHitRegion(point.x, point.y) ? HTCLIENT : HTTRANSPARENT;
+  }
   if (message == WM_SETCURSOR && LOWORD(lparam) == HTCLIENT) {
     // The overlay does not own the game's cursor. Explicitly reset it to the
     // normal pointer so a wait cursor set by the background game cannot stick
@@ -638,13 +1160,484 @@ bool nativeCommandParserProbe() {
       acceptsScale("SCALE 123 456 2 50", false) && acceptsScale("SCALE 123 456 1 101", false);
 }
 
+// CPU-only probe: pins the CLI-only timestamp format and the disabled form that
+// keeps READY/ACTIVE/IDLE parsing byte-identical. It also proves an inherited
+// ARC_POWER_LOG_TIMESTAMPS cannot enable the prefix during a managed launch.
+// No device is touched; the environment value it reads is restored afterwards.
+bool nativeLogTimestampProbe() {
+  SYSTEMTIME wall{}; wall.wHour = 12; wall.wMinute = 34; wall.wSecond = 56; wall.wMilliseconds = 789;
+  const std::string ready = "READY screen-sharpen-v1";
+  bool valid = formatLogTimestamp(wall, 1234) == "[12:34:56.789 +1234ms] ";
+  valid = valid && statusText(ready, false, wall, 1234) == ready;
+  valid = valid && statusText(ready, true, wall, 1234)
+      == "[12:34:56.789 +1234ms] READY screen-sharpen-v1";
+  SYSTEMTIME midnight{}; midnight.wHour = 0; midnight.wMinute = 0; midnight.wSecond = 5; midnight.wMilliseconds = 7;
+  valid = valid && formatLogTimestamp(midnight, 0) == "[00:00:05.007 +0ms] ";
+
+  wchar_t saved[8]{};
+  const DWORD savedLength = GetEnvironmentVariableW(L"ARC_POWER_LOG_TIMESTAMPS", saved, static_cast<DWORD>(std::size(saved)));
+  SetEnvironmentVariableW(L"ARC_POWER_LOG_TIMESTAMPS", L"1");
+  // The raw environment read still sees the value...
+  valid = valid && environmentFlagEnabled(L"ARC_POWER_LOG_TIMESTAMPS");
+  // ...but it can never enable the prefix. Only the explicit CLI flag can.
+  valid = valid && !timestampPrefixEnabled(false);
+  valid = valid && timestampPrefixEnabled(true);
+  valid = valid && !g_logTimestampsEnabled;
+  if (savedLength && savedLength < std::size(saved)) SetEnvironmentVariableW(L"ARC_POWER_LOG_TIMESTAMPS", saved);
+  else SetEnvironmentVariableW(L"ARC_POWER_LOG_TIMESTAMPS", nullptr);
+
+  if (!valid) { error("log-timestamp probe failed"); return false; }
+  std::cout << "log-timestamp-probe PASS enabled=\"" << formatLogTimestamp(wall, 1234)
+      << "READY screen-sharpen-v1\" disabled=byte-identical env=ignored cli=--log-timestamps" << std::endl;
+  return true;
+}
+
+#include "ArcPower.ThumbnailAsr.h"
+
+// Resolved once in wmain from --asr-fill / ARC_POWER_ASR_FILL / the default.
+// stretch is the default: it removes the letterbox bars and both axes still
+// enlarge the image, at 11.1% anisotropy for 1440x900 into 1080p.
+ThumbnailFill g_asrFill{ThumbnailFill::Stretch};
+
+const char* asrFillName(ThumbnailFill fill) {
+  switch (fill) {
+    case ThumbnailFill::Stretch: return "stretch";
+    case ThumbnailFill::Cover: return "cover";
+    default: return "fit";
+  }
+}
+
+struct AsrFillChoice { bool valid; ThumbnailFill fill; };
+
+// Both the CLI and the environment are advisory: an invalid value warns and
+// keeps the stretch default. The CLI wins over the environment.
+AsrFillChoice asrFillChoice(std::string_view cli, bool cliPresent, std::string_view env, bool envPresent) {
+  const auto parse = [](std::string_view text, ThumbnailFill& fill) {
+    if (text == "fit") { fill = ThumbnailFill::Fit; return true; }
+    if (text == "stretch") { fill = ThumbnailFill::Stretch; return true; }
+    if (text == "cover") { fill = ThumbnailFill::Cover; return true; }
+    return false;
+  };
+  ThumbnailFill fill = ThumbnailFill::Stretch;
+  if (cliPresent) return {parse(cli, fill), fill};
+  if (envPresent) return {parse(env, fill), fill};
+  return {true, fill};
+}
+
+const char* asrFillWarningText(bool cliPresent) {
+  return cliPresent ? "--asr-fill expects fit|stretch|cover; using stretch"
+                    : "ARC_POWER_ASR_FILL expects fit|stretch|cover; using stretch";
+}
+
+// The GPU presenter draws the image through a viewport, so it cannot express
+// cover's negative origin (a crop). Window capture keeps fit geometry there and
+// says so once; stretch and fit are exact on every route.
+ThumbnailFill gpuAsrFill() {
+  return g_asrFill == ThumbnailFill::Cover ? ThumbnailFill::Fit : g_asrFill;
+}
+
+// The overlay's own rects are output-local; pointer geometry stays in screen
+// pixels like every other cursor coordinate.
+RECT outputLocalRect(const RECT& rect, const RECT& output) {
+  RECT local = rect;
+  OffsetRect(&local, -output.left, -output.top);
+  return local;
+}
+
+ThumbnailPointerMap probeThumbnailMap() {
+  return ThumbnailPointerMap::fit({0, 0, 1920, 1080}, {240, 66, 1680, 966});
+}
+
+bool thumbnailMappingProbe() {
+  const auto map = probeThumbnailMap();
+  const RECT fitted{96, 0, 1824, 1080};
+  const auto leftMonitor = ThumbnailPointerMap::fit({-1920, 0, 0, 1080}, {-1680, 66, -240, 966});
+  POINT client{};
+  return EqualRect(&map.image, &fitted)
+      && !map.toClient({95, 540}, client) && !map.toClient({1824, 540}, client)
+      && map.toClient({96, 0}, client) && client.x == 0 && client.y == 0
+      && map.toClient({1823, 1079}, client) && client.x == 1439 && client.y == 899
+      && map.toClient({960, 540}, client) && client.x == 720 && client.y == 450
+      && map.toClient({240, 66}, client) && client.x == 120 && client.y == 55
+      && leftMonitor.toClient({-1440, 300}, client) && client.x == 320 && client.y == 250
+      && map.toClient({1919, 1080}, client, true) && client.x == 1439 && client.y == 899;
+}
+
+// The three fills of the same 1440x900 client on a 1920x1080 output. One
+// geometry supplies the image, the visible band, the host region and both
+// per-axis scales, so a mismatch between the picture and the pointer shows up
+// here instead of in a live game.
+bool thumbnailFillMappingProbe() {
+  const RECT output{0, 0, 1920, 1080}, source{240, 66, 1680, 966};
+  const auto fit = ThumbnailPointerMap::fill(ThumbnailFill::Fit, output, source);
+  const auto stretch = ThumbnailPointerMap::fill(ThumbnailFill::Stretch, output, source);
+  const auto cover = ThumbnailPointerMap::fill(ThumbnailFill::Cover, output, source);
+  const RECT fitted{96, 0, 1824, 1080}, stretched{0, 0, 1920, 1080}, covered{0, -60, 1920, 1140};
+  const RECT fitHit = fit.hitRegion(), stretchHit = stretch.hitRegion(), coverHit = cover.hitRegion();
+  POINT client{};
+  const auto mapsTo = [&](const ThumbnailPointerMap& map, POINT hotspot, LONG x, LONG y) {
+    POINT mapped{};
+    return map.toClient(hotspot, mapped) && mapped.x == x && mapped.y == y;
+  };
+  const auto roundTrips = [](const ThumbnailPointerMap& map) {
+    for (const POINT hotspot : {POINT{0, 0}, POINT{1919, 1079}, POINT{480, 300}, POINT{960, 540}, POINT{1234, 777}}) {
+      // A point the fill rejects (a letterbox bar, a cropped band) has no
+      // client position to round-trip through.
+      if (!PtInRect(&map.visible, hotspot)) continue;
+      POINT mapped{};
+      if (!map.toClient(hotspot, mapped)) return false;
+      const POINT back = map.toImage(mapped);
+      if (std::abs(back.x - hotspot.x) > 1 || std::abs(back.y - hotspot.y) > 1) return false;
+    }
+    return true;
+  };
+  bool valid = EqualRect(&fit.image, &fitted) && EqualRect(&fit.visible, &fitted) && EqualRect(&fitHit, &fitted)
+      && std::abs(fit.scaleX - 1.2) < 1e-9 && std::abs(fit.scaleY - 1.2) < 1e-9
+      && EqualRect(&stretch.image, &stretched) && EqualRect(&stretch.visible, &output) && EqualRect(&stretchHit, &output)
+      && std::abs(stretch.scaleX - 4.0 / 3.0) < 1e-9 && std::abs(stretch.scaleY - 6.0 / 5.0) < 1e-9
+      && EqualRect(&cover.image, &covered) && EqualRect(&cover.visible, &output) && EqualRect(&coverHit, &output)
+      && std::abs(cover.scaleX - 4.0 / 3.0) < 1e-9 && std::abs(cover.scaleY - 4.0 / 3.0) < 1e-9;
+  // Stretch: the whole output, sx=4/3 and sy=6/5, no bars and no crop.
+  valid = valid && mapsTo(stretch, {0, 0}, 0, 0) && mapsTo(stretch, {1919, 1079}, 1439, 899)
+      && mapsTo(stretch, {480, 300}, 360, 250) && mapsTo(stretch, {960, 540}, 720, 450)
+      && !stretch.toClient({1919, 1081}, client);
+  // Cover: uniform 4/3, cropped to the output, so client rows are [45,855).
+  valid = valid && mapsTo(cover, {0, 0}, 0, 45) && mapsTo(cover, {1919, 1079}, 1439, 854)
+      && mapsTo(cover, {480, 300}, 360, 270)
+      && !cover.toClient({480, -1}, client) && !cover.toClient({480, 1080}, client)
+      && !cover.toClient({480, -30}, client)
+      && !cover.toClient({480, 1140}, client);
+  valid = valid && roundTrips(fit) && roundTrips(stretch) && roundTrips(cover);
+  return valid;
+}
+
+// --asr-fill parsing: the default is stretch, the CLI wins over the
+// environment, and a bad value warns instead of failing a managed launch.
+bool asrFillSettingProbe() {
+  const auto accepts = [](const char* cli, bool cliPresent, const char* env, bool envPresent, ThumbnailFill expected) {
+    const AsrFillChoice choice = asrFillChoice(cli, cliPresent, env, envPresent);
+    return choice.valid && choice.fill == expected;
+  };
+  const AsrFillChoice invalidCli = asrFillChoice("bogus", true, "cover", true);
+  const AsrFillChoice invalidEnv = asrFillChoice("", false, "bogus", true);
+  return accepts("fit", true, "cover", true, ThumbnailFill::Fit)
+      && accepts("stretch", true, "fit", true, ThumbnailFill::Stretch)
+      && accepts("cover", true, "", false, ThumbnailFill::Cover)
+      && accepts("", false, "cover", true, ThumbnailFill::Cover)
+      && accepts("", false, "", false, ThumbnailFill::Stretch)
+      && !invalidCli.valid && invalidCli.fill == ThumbnailFill::Stretch
+      && !invalidEnv.valid && invalidEnv.fill == ThumbnailFill::Stretch
+      && std::string(asrFillWarningText(true)) == "--asr-fill expects fit|stretch|cover; using stretch"
+      && std::string(asrFillWarningText(false)) == "ARC_POWER_ASR_FILL expects fit|stretch|cover; using stretch"
+      && std::string(asrFillName(ThumbnailFill::Cover)) == "cover"
+      && std::string(asrFillName(ThumbnailFill::Fit)) == "fit";
+}
+
+bool thumbnailStaleGeometryProbe() {
+  const HWND game = reinterpret_cast<HWND>(static_cast<uintptr_t>(1));
+  auto map = probeThumbnailMap();
+  RECT live = map.source;
+  auto sample = [&](RECT& result) { result = live; return true; };
+  bool moveDuringConversion = true;
+  auto convert = [&](POINT, POINT& point, bool) {
+    if (moveDuringConversion) { OffsetRect(&live, 100, 0); moveDuringConversion = false; }
+    point.x -= live.left; point.y -= live.top;
+    return game;
+  };
+  MouseEvent event{};
+  auto click = [&] { return thumbnailMouseEvent(map, {480, 300}, false, game, 42,
+      WM_LBUTTONDOWN, MK_LBUTTON, sample, convert, event); };
+  if (click() || click()) return false; // moved during conversion; stale on entry
+  map = ThumbnailPointerMap::fit({0, 0, 1920, 1080}, live);
+  return click() && event.lparam == MAKELPARAM(320, 250);
+}
+
+// --------------------------------------------------------- DWM fill probe
+// Does DWM letterbox a thumbnail whose destination is the whole output, or
+// stretch it? The two independent reviews disagreed and the documentation does
+// not settle it, so measure it: a patterned 1440x900 source, a full-output
+// destination, and the host's own pixels read back from the screen. No game,
+// no overlay, no capture of anyone else's window; the two windows live for a
+// fraction of a second and are always destroyed.
+constexpr wchar_t kDwmFillSourceClass[] = L"ArcPowerDwmFillProbeSourceV1";
+constexpr wchar_t kDwmFillHostClass[] = L"ArcPowerDwmFillProbeHostV1";
+
+LRESULT CALLBACK dwmFillSourceProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+  if (message == WM_ERASEBKGND) return 1;
+  if (message != WM_PAINT) return DefWindowProcW(hwnd, message, wparam, lparam);
+  PAINTSTRUCT paint{};
+  HDC dc = BeginPaint(hwnd, &paint);
+  RECT client{};
+  GetClientRect(hwnd, &client);
+  HBRUSH black = CreateSolidBrush(RGB(0, 0, 0));
+  FillRect(dc, &client, black);
+  DeleteObject(black);
+  // Different spacings per axis make stretch, letterbox and crop separable:
+  // 144 px becomes 192 stretched or 172.8 letterboxed, 90 px becomes 108
+  // stretched or 120 cropped.
+  HPEN pen = CreatePen(PS_SOLID, 1, RGB(255, 0, 255));
+  HGDIOBJ previous = SelectObject(dc, pen);
+  for (int x = 0; x < client.right; x += 144) { MoveToEx(dc, x, 0, nullptr); LineTo(dc, x, client.bottom); }
+  for (int y = 0; y < client.bottom; y += 90) { MoveToEx(dc, 0, y, nullptr); LineTo(dc, client.right, y); }
+  SelectObject(dc, previous);
+  DeleteObject(pen);
+  EndPaint(hwnd, &paint);
+  return 0;
+}
+
+LRESULT CALLBACK dwmFillHostProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+  return DefWindowProcW(hwnd, message, wparam, lparam);
+}
+
+// Lines of the probe pattern inside the captured host pixels. A pattern line
+// spans the whole image, so it is found by counting matching pixels per column
+// and per row: foreign magenta content does not reach half the image.
+struct DwmFillLines { std::vector<int> columns, rows; size_t patternPixels{}; };
+
+std::vector<int> dwmFillRunCentres(const std::vector<int>& hits, int threshold) {
+  std::vector<int> centres;
+  int run = -1;
+  for (int i = 0; i <= static_cast<int>(hits.size()); ++i) {
+    const bool line = i < static_cast<int>(hits.size()) && hits[static_cast<size_t>(i)] >= threshold;
+    if (line && run < 0) run = i;
+    if (!line && run >= 0) { centres.push_back((run + i - 1) / 2); run = -1; }
+  }
+  return centres;
+}
+
+DwmFillLines dwmFillLines(const std::vector<DWORD>& pixels, int width, int height) {
+  std::vector<int> columnHits(static_cast<size_t>(width), 0), rowHits(static_cast<size_t>(height), 0);
+  DwmFillLines lines;
+  for (int y = 0; y < height; ++y) {
+    const DWORD* row = &pixels[static_cast<size_t>(y) * width];
+    for (int x = 0; x < width; ++x) {
+      const DWORD pixel = row[x];
+      const int red = (pixel >> 16) & 255, green = (pixel >> 8) & 255, blue = pixel & 255;
+      if (red > 150 && green < 110 && blue > 150) {
+        ++columnHits[static_cast<size_t>(x)];
+        ++rowHits[static_cast<size_t>(y)];
+        ++lines.patternPixels;
+      }
+    }
+  }
+  lines.columns = dwmFillRunCentres(columnHits, height / 2);
+  lines.rows = dwmFillRunCentres(rowHits, width / 2);
+  return lines;
+}
+
+double dwmFillSpacing(const std::vector<int>& centres) {
+  if (centres.size() < 2) return 0.0;
+  std::vector<int> gaps;
+  for (size_t i = 1; i < centres.size(); ++i) gaps.push_back(centres[i] - centres[i - 1]);
+  std::sort(gaps.begin(), gaps.end());
+  return static_cast<double>(gaps[gaps.size() / 2]);
+}
+
+bool nativeDwmFillProbe() {
+  const int sourceWidth = 1440, sourceHeight = 900;
+  const int outputWidth = GetSystemMetrics(SM_CXSCREEN);
+  const int outputHeight = GetSystemMetrics(SM_CYSCREEN);
+  if (outputWidth <= 0 || outputHeight <= 0 || outputWidth < sourceWidth || outputHeight < sourceHeight) {
+    error("dwm fill probe needs an output at least as large as its 1440x900 test source");
+    return false;
+  }
+  WNDCLASSEXW sourceClass{sizeof(sourceClass)};
+  sourceClass.style = 0;
+  sourceClass.lpfnWndProc = dwmFillSourceProc;
+  sourceClass.hInstance = GetModuleHandleW(nullptr);
+  sourceClass.hbrBackground = nullptr;
+  sourceClass.lpszClassName = kDwmFillSourceClass;
+  WNDCLASSEXW hostClass{sizeof(hostClass)};
+  hostClass.style = 0;
+  hostClass.lpfnWndProc = dwmFillHostProc;
+  hostClass.hInstance = GetModuleHandleW(nullptr);
+  hostClass.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+  hostClass.lpszClassName = kDwmFillHostClass;
+  if (!RegisterClassExW(&sourceClass) || !RegisterClassExW(&hostClass)) {
+    error("dwm fill probe could not register its test window classes");
+    return false;
+  }
+  HWND source = nullptr, host = nullptr;
+  HTHUMBNAIL thumbnail = nullptr;
+  HDC screen = nullptr, memory = nullptr;
+  HBITMAP bitmap = nullptr;
+  std::vector<DWORD> pixels;
+  DwmFillLines lines;
+  auto cleanup = [&] {
+    if (thumbnail) DwmUnregisterThumbnail(thumbnail);
+    if (bitmap) DeleteObject(bitmap);
+    if (memory) DeleteDC(memory);
+    if (screen) ReleaseDC(nullptr, screen);
+    if (host && IsWindow(host)) DestroyWindow(host);
+    if (source && IsWindow(source)) DestroyWindow(source);
+    UnregisterClassW(kDwmFillHostClass, GetModuleHandleW(nullptr));
+    UnregisterClassW(kDwmFillSourceClass, GetModuleHandleW(nullptr));
+  };
+  source = CreateWindowExW(WS_EX_TOOLWINDOW, kDwmFillSourceClass, L"",
+      WS_POPUP, 0, 0, sourceWidth, sourceHeight, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  host = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED, kDwmFillHostClass, L"",
+      WS_POPUP, 0, 0, outputWidth, outputHeight, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  if (!source || !host) { error("dwm fill probe could not create its test windows"); cleanup(); return false; }
+  if (!SetLayeredWindowAttributes(host, 0, 255, LWA_ALPHA) || !SetWindowDisplayAffinity(host, WDA_NONE)) {
+    error("dwm fill probe could not prepare its host window"); cleanup(); return false;
+  }
+  ShowWindow(source, SW_SHOWNA);
+  RedrawWindow(source, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+  if (!SetWindowPos(host, HWND_TOPMOST, 0, 0, outputWidth, outputHeight,
+          SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED)) {
+    error("dwm fill probe could not show its host window"); cleanup(); return false;
+  }
+  HRESULT registered = DwmRegisterThumbnail(host, source, &thumbnail);
+  if (FAILED(registered) || !thumbnail) {
+    error("dwm fill probe could not register its thumbnail (HRESULT " + std::to_string(static_cast<unsigned long>(registered)) + ")");
+    cleanup(); return false;
+  }
+  DWM_THUMBNAIL_PROPERTIES properties{};
+  properties.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY;
+  properties.rcDestination = RECT{0, 0, outputWidth, outputHeight};
+  properties.opacity = 255;
+  properties.fVisible = TRUE;
+  properties.fSourceClientAreaOnly = TRUE;
+  if (FAILED(DwmUpdateThumbnailProperties(thumbnail, &properties))) {
+    error("dwm fill probe could not set its thumbnail destination");
+    cleanup(); return false;
+  }
+  DwmFlush();
+  for (int settle = 0; settle < 25; ++settle) {
+    MSG message{};
+    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+      TranslateMessage(&message);
+      DispatchMessageW(&message);
+    }
+    Sleep(10);
+  }
+  DwmFlush();
+
+  BITMAPINFO info{};
+  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth = outputWidth;
+  info.bmiHeader.biHeight = -outputHeight; // top-down rows
+  info.bmiHeader.biPlanes = 1;
+  info.bmiHeader.biBitCount = 32;
+  info.bmiHeader.biCompression = BI_RGB;
+  screen = GetDC(nullptr);
+  void* bits = nullptr;
+  if (screen) bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+  memory = screen ? CreateCompatibleDC(screen) : nullptr;
+  HGDIOBJ previous = (memory && bitmap) ? SelectObject(memory, bitmap) : nullptr;
+  const bool copied = previous && previous != HGDI_ERROR && bits
+      && BitBlt(memory, 0, 0, outputWidth, outputHeight, screen, 0, 0, SRCCOPY | CAPTUREBLT);
+  GdiFlush();
+  if (copied) {
+    pixels.assign(static_cast<DWORD*>(bits), static_cast<DWORD*>(bits) + static_cast<size_t>(outputWidth) * outputHeight);
+    lines = dwmFillLines(pixels, outputWidth, outputHeight);
+  }
+  if (previous && previous != HGDI_ERROR) SelectObject(memory, previous);
+  cleanup();
+
+  if (!copied || lines.columns.size() < 3 || lines.rows.size() < 3) {
+    // Report what the screen actually held: a black or foreign capture means
+    // the desktop did not compose this probe's windows, not that DWM letterboxed.
+    std::cout << "INFO DWM_FILL result=unmeasured copied=" << (copied ? 1 : 0)
+        << " pixels=" << pixels.size() << " patternPixels=" << lines.patternPixels
+        << " columns=" << lines.columns.size() << " rows=" << lines.rows.size()
+        << " host=" << outputWidth << "x" << outputHeight << std::endl;
+    error("dwm fill probe could not read a composed pattern back from its host window");
+    return false;
+  }
+  const double columnSpacing = dwmFillSpacing(lines.columns);
+  const double rowSpacing = dwmFillSpacing(lines.rows);
+  const double firstColumn = lines.columns.front(), firstRow = lines.rows.front();
+  // Expected spacings for this fill of this output.
+  const double stretchX = 144.0 * outputWidth / sourceWidth;
+  const double stretchY = 90.0 * outputHeight / sourceHeight;
+  const double uniformScale = (std::min)(static_cast<double>(outputWidth) / sourceWidth,
+                                         static_cast<double>(outputHeight) / sourceHeight);
+  const double fitX = 144.0 * uniformScale, fitY = 90.0 * uniformScale;
+  const double coverScale = (std::max)(static_cast<double>(outputWidth) / sourceWidth,
+                                       static_cast<double>(outputHeight) / sourceHeight);
+  const double coverX = 144.0 * coverScale, coverY = 90.0 * coverScale;
+  const auto nearValue = [](double actual, double expected) { return std::abs(actual - expected) <= 3.0; };
+  const char* verdict = "inconclusive";
+  if (nearValue(columnSpacing, stretchX) && nearValue(rowSpacing, stretchY) && firstColumn <= 3 && firstRow <= 3)
+    verdict = "stretched";
+  else if (nearValue(columnSpacing, fitX) && nearValue(rowSpacing, fitY) && std::abs(firstColumn - (outputWidth - sourceWidth * uniformScale) / 2.0) <= 3.0)
+    verdict = "letterboxed";
+  else if (nearValue(columnSpacing, coverX) && nearValue(rowSpacing, coverY))
+    verdict = "cropped";
+  std::cout << "INFO DWM_FILL result=" << verdict
+      << " source=" << sourceWidth << "x" << sourceHeight
+      << " destination=" << outputWidth << "x" << outputHeight
+      << " columnSpacing=" << columnSpacing
+      << " rowSpacing=" << rowSpacing
+      << " firstColumn=" << firstColumn
+      << " firstRow=" << firstRow
+      << " lines=" << lines.columns.size() << "x" << lines.rows.size()
+      << " expectedStretch=" << stretchX << "x" << stretchY
+      << " expectedLetterbox=" << fitX << "x" << fitY
+      << " expectedCover=" << coverX << "x" << coverY
+      << std::endl;
+  if (std::string(verdict) == "inconclusive") {
+    error("dwm fill probe measured a mapping that is neither stretch, letterbox nor cover");
+    return false;
+  }
+  return true;
+}
+
+bool thumbnailCursorProbe() {
+  // The host used to swallow WM_SETCURSOR without setting anything and its
+  // class had no cursor, so DefWindowProc never ran and the game's last shape
+  // (a wait cursor) stuck. Both halves are pinned here.
+  const auto arrow = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+  const auto wc = ThumbnailAsrRuntime::hostClass();
+  if (!wc.hCursor || wc.hCursor != arrow || !(wc.style & CS_DBLCLKS)) return false;
+  // The blank is a real cursor handle, never nullptr: a suppressed cursor is
+  // what the host reads as "the game hid it" to go click-through.
+  const auto blank = thumbnailBlankCursor();
+  if (!blank || blank == arrow) return false;
+  ICONINFO icon{};
+  if (!GetIconInfo(blank, &icon)) return false;
+  const bool blankShape = icon.xHotspot == 0 && icon.yHotspot == 0 && icon.hbmMask && icon.hbmColor;
+  if (icon.hbmColor) DeleteObject(icon.hbmColor);
+  if (icon.hbmMask) DeleteObject(icon.hbmMask);
+  // While the game is the recipient the host installs its blank; otherwise the
+  // game's own shape goes back, including "no cursor".
+  const bool decision = thumbnailHostCursor(true) == ThumbnailHostCursor::Blank
+      && thumbnailHostCursor(false) == ThumbnailHostCursor::GameCursor;
+  // A visible blank stays CURSOR_SHOWING, which is what keeps forwarding alive.
+  const bool visible = thumbnailSystemPointerVisible(CURSOR_SHOWING, blank)
+      && !thumbnailSystemPointerVisible(0, blank) && !thumbnailSystemPointerVisible(CURSOR_SUPPRESSED, blank)
+      && !thumbnailSystemPointerVisible(CURSOR_SHOWING, nullptr);
+  // Our blank must never be read as the game's own state, in either direction.
+  const auto blankWhileVisible = thumbnailObserveCursor(CURSOR_SHOWING, blank, blank, true);
+  const auto blankWhileHidden = thumbnailObserveCursor(CURSOR_SHOWING, blank, blank, false);
+  const auto gameSuppressed = thumbnailObserveCursor(CURSOR_SUPPRESSED, arrow, blank, true);
+  const auto gameNull = thumbnailObserveCursor(0, nullptr, blank, true);
+  const auto gameArrow = thumbnailObserveCursor(CURSOR_SHOWING, arrow, blank, false);
+  const bool observed = !blankWhileVisible.known && blankWhileVisible.visible
+      && !blankWhileHidden.known && !blankWhileHidden.visible
+      && gameSuppressed.known && !gameSuppressed.visible && !gameSuppressed.shape
+      && gameNull.known && !gameNull.visible && !gameNull.shape
+      && gameArrow.known && gameArrow.visible && gameArrow.shape == arrow;
+  const auto map = probeThumbnailMap();
+  bool roundTrip = true;
+  for (const POINT hotspot : {POINT{96, 0}, POINT{960, 540}, POINT{240, 66}, POINT{1823, 1079}}) {
+    POINT client{};
+    if (!map.toClient(hotspot, client)) { roundTrip = false; break; }
+    const POINT visual = map.toImage(client);
+    if (std::abs(visual.x - hotspot.x) > 1 || std::abs(visual.y - hotspot.y) > 1) { roundTrip = false; break; }
+  }
+  return blankShape && decision && visible && observed && roundTrip;
+}
+
 bool nativeMouseMappingProbe() {
   const bool passed = mapInputAxis(960, 1280, 1920, 96, 144) == 426
       && mapInputAxis(1919, 1280, 1920, 96, 144) == 852
       && mapInputAxis(960, 1280, 1920, 144, 144) == 640
       && mapInputAxis(0, 1280, 1920, 96, 144) == 0
       && mapInputAxis(1919, 1280, 1920, 96, 0) == 1279
-      && mapInputAxis(0, 1280, 0, 96, 144) == 0;
+      && mapInputAxis(0, 1280, 0, 96, 144) == 0 && thumbnailMappingProbe()
+      && thumbnailFillMappingProbe() && asrFillSettingProbe() && thumbnailStaleGeometryProbe();
   if (!passed) error("DPI-aware mouse mapping probe failed");
   return passed;
 }
@@ -653,6 +1646,52 @@ bool nativeMouseDispatcherProbe() {
   const HWND target = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1234));
   std::deque<MouseEvent> queue;
   size_t dropped{}, coalesced{};
+  ThumbnailGesture gesture;
+  const HWND boundGame = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x2000));
+  auto send = [&](UINT msg, WPARAM keys, bool wantsDouble = true) {
+    MouseEvent edge{target, msg, keys, MAKELPARAM(320, 250), false, boundGame, 4242, true};
+    if (!gesture.record(edge, wantsDouble)) return false;
+    queue.push_back(edge);
+    return true;
+  };
+  auto emit = [&](MouseEvent edge) { queue.push_back(edge); };
+  if (!send(WM_LBUTTONDOWN, MK_LBUTTON) || !send(WM_RBUTTONDOWN, MK_RBUTTON | MK_LBUTTON)) return false;
+  // Lost left up outside, already back inside with right held. Neither cursor
+  // position nor a second poll may mask or duplicate the original child's up.
+  const auto map = probeThumbnailMap();
+  POINT client{};
+  if (map.toClient({0, 300}, client) || !map.toClient({1200, 300}, client)) return false;
+  gesture.reconcile(MK_RBUTTON, emit);
+  gesture.reconcile(MK_RBUTTON, emit);
+  if (queue.size() != 3 || queue.back().message != WM_LBUTTONUP || queue.back().target != target || queue.back().gameRoot != boundGame ||
+      queue.back().lparam != MAKELPARAM(320, 250) || queue.back().wparam != MK_RBUTTON ||
+      !gesture.recipient() || send(WM_LBUTTONUP, MK_RBUTTON) || !send(WM_RBUTTONUP, 0) || gesture.recipient()) return false;
+  queue.clear();
+  for (const auto& b : kButtonMessages) {
+    for (UINT msg : {b.down, b.up, b.twice, b.up})
+      if (!send(msg, MAKEWPARAM(msg == b.up ? 0 : b.key, b.xbutton))) return false;
+    if (queue.size() != 4 || queue[2].message != b.twice || gesture.recipient()
+        || !send(b.twice, MAKEWPARAM(b.key, b.xbutton), false) || queue.back().message != b.down) return false;
+    gesture.reconcile(0, emit);
+    if (queue.back().message != b.up || HIWORD(queue.back().wparam) != b.xbutton) return false;
+    queue.clear();
+  }
+  queue.clear();
+  for (UINT msg : {WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL}) {
+    MouseEvent event{};
+    const auto rootAt96Dpi = [&](POINT, POINT& point, bool wheel) {
+      if (!wheel) { point.x -= 240; point.y -= 66; }
+      return target;
+    };
+    if (!thumbnailMouseEvent(probeThumbnailMap(), {480, 300}, false, target, 4242, msg,
+        msg == WM_LBUTTONDOWN ? MK_LBUTTON : msg == WM_MOUSEWHEEL ? MAKEWPARAM(0, WHEEL_DELTA) : 0,
+        [](RECT& live) { live = probeThumbnailMap().source; return true; }, rootAt96Dpi, event)) return false;
+    enqueueBoundedMouseMove(queue, event, 2, dropped, coalesced);
+  }
+  if (queue.size() != 3 || queue[0].message != WM_LBUTTONDOWN || queue[1].message != WM_LBUTTONUP ||
+      queue[0].lparam != MAKELPARAM(320, 250) || queue[1].lparam != queue[0].lparam ||
+      queue[2].lparam != MAKELPARAM(560, 316) || !queue[0].foregroundOnly) return false;
+  queue.clear();
   enqueueBoundedMouseMove(queue, {target, WM_MOUSEMOVE, 0, 1, false}, 2, dropped, coalesced);
   enqueueBoundedMouseMove(queue, {target, WM_MOUSEMOVE, 0, 2, false}, 2, dropped, coalesced);
   if (queue.size() != 1 || queue.front().lparam != 2 || coalesced != 1) {
@@ -735,7 +1774,7 @@ bool nativeMouseDispatcherProbe() {
     error("mouse dispatcher probe failed: bounded backlog changed a button/wheel/release event");
     return false;
   }
-  std::cout << "Mouse dispatcher probe passed: bounded moves; transition order; tree clear; multi-child release coordinates; identity/deadline safety.\n";
+  std::cout << "Mouse dispatcher probe passed: (480,300) -> button client (320,250), wheel screen (560,316); bounded moves; transition order; tree clear; multi-child release coordinates; identity/deadline safety.\n";
   return true;
 }
 
@@ -874,6 +1913,98 @@ struct Runtime {
   bool frameAdmitted{};
   bool captureStatsEnabled{};
   unsigned long long captureRenders{}, capturePresents{}, captureBusy{}, captureRetries{};
+  // DDA cadence probe (ARC_POWER_DDA_CADENCE=1). Inert unless explicitly
+  // enabled; records how often the desktop route acquires and how much wall
+  // time it spends waiting, so a future 10-16 ms cadence can be judged from a
+  // live run without changing the cadence here.
+  bool ddaCadenceEnabled{};
+  unsigned long long ddaAcquires{}, ddaFrames{}, ddaTimeouts{}, ddaIdleWaits{};
+  long long ddaCadenceStartQpc{};
+  long long ddaAcquireTicks{}, ddaIdleWaitTicks{}, ddaPresentTicks{};
+  void noteDdaAcquire(long long before, long long after, HRESULT hr) {
+    if (!ddaCadenceEnabled) return;
+    if (ddaCadenceStartQpc == 0) ddaCadenceStartQpc = before;
+    ++ddaAcquires;
+    ddaAcquireTicks += after - before;
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) ++ddaTimeouts;
+    else if (SUCCEEDED(hr)) ++ddaFrames;
+  }
+  void noteDdaIdleWait(long long before, long long after) {
+    if (!ddaCadenceEnabled) return;
+    ++ddaIdleWaits;
+    ddaIdleWaitTicks += after - before;
+  }
+  void reportDdaCadence() {
+    if (!ddaCadenceEnabled || ddaCadenceStartQpc == 0) return;
+    const double elapsedMs = qpcMs(qpc() - ddaCadenceStartQpc);
+    const double acquireMs = qpcMs(ddaAcquireTicks);
+    const double idleMs = qpcMs(ddaIdleWaitTicks);
+    const double presentMs = qpcMs(ddaPresentTicks);
+    const double blockedMs = idleMs + presentMs;
+    statusLine("INFO DDA_CADENCE seconds=" + formatFixed(elapsedMs / 1000.0, 3)
+        + " acquires=" + std::to_string(ddaAcquires)
+        + " frames=" + std::to_string(ddaFrames)
+        + " timeouts=" + std::to_string(ddaTimeouts)
+        + " acquisitionsPerSecond=" + formatFixed(elapsedMs > 0 ? static_cast<double>(ddaFrames) * 1000.0 / elapsedMs : 0.0, 2)
+        + " acquireCallMs=" + formatFixed(acquireMs, 1)
+        + " idleWaitMs=" + formatFixed(idleMs, 1)
+        + " idleWaits=" + std::to_string(ddaIdleWaits)
+        + " presentBlockMs=" + formatFixed(presentMs, 1)
+        + " blockedMs=" + formatFixed(blockedMs, 1)
+        + " blockedPercent=" + formatFixed(elapsedMs > 0 ? blockedMs * 100.0 / elapsedMs : 0.0, 1));
+    ddaCadenceStartQpc = 0;
+    ddaAcquires = ddaFrames = ddaTimeouts = ddaIdleWaits = 0;
+    ddaAcquireTicks = ddaIdleWaitTicks = ddaPresentTicks = 0;
+  }
+  // Presenter probe state (--probe-presenter). Every default keeps the probe
+  // counters inert on the product path.
+  bool probeActive{};
+  bool probeNoPresent{};
+  bool probeAffinityEnabled{true};
+  bool probeSuppressShow{};
+  double probePresentedFps{};
+
+  // Presenter selection: auto by default, resolved once per overlay creation.
+  PresenterPreference presenterPreference{g_presenterPreference};
+  PresenterPath presenterPath{PresenterPath::Legacy};
+  // Capture selection for this overlay, set by the route that feeds it.
+  CaptureDecision captureDecision{};
+  ComPtr<IDXGISwapChain3> flipSwapChain;
+  // Flip model rotates back buffers. DX11 exposes the current one through
+  // GetBuffer(); this Intel driver keeps the index at 0 and rejects index > 0
+  // with DXGI_ERROR_INVALID_CALL, so targets are cached by buffer identity and
+  // rebuilt when the exposed buffer changes.
+  struct FlipTarget {
+    ID3D11Texture2D* texture{};
+    ComPtr<ID3D11RenderTargetView> rtv;
+    UINT index{};
+  };
+  std::vector<FlipTarget> flipTargets;
+  HWND lastTarget{};
+  RECT lastBounds{};
+  bool lastAsr{};
+  bool lastPaced{};
+  unsigned presenterDeviceLostAttempts{};
+  unsigned long long presenterPresents{};
+  long long presenterStartQpc{};
+  // Verified latency and waitable state of the legacy WGC swap chain, read back
+  // from DXGI when the presenter was created. Reported in INFO PRESENTER.
+  int presenterLatency{};
+  bool presenterWaitable{};
+  PresentPacing presentPacing;
+  // True once a frame has been rendered into the current overlay's back buffer,
+  // so a display-cadence tick can re-present that image instead of a blank one.
+  // The legacy WGC chain is FLIP_SEQUENTIAL, which preserves buffer contents
+  // across Present; a stale-looking duplicate is therefore impossible.
+  bool hasRenderedContent{};
+
+  bool flipPresenter() const { return presenterPath == PresenterPath::Flip; }
+  // Display cadence applies to the legacy composition presenter on the WGC path
+  // only: that is the one chain with a verified waitable frame-latency gate.
+  // The DDA chain and the flip presenter keep their source-paced behaviour.
+  bool displayCadence() const {
+    return g_presentCadence == PresentCadence::Display && !flipPresenter() && presenterWaitable;
+  }
   struct CaptureTiming { double sourceGap{}, age{}, renderCpu{}; };
   std::vector<CaptureTiming> captureTimings;
   std::vector<double> captureSubmissionGaps;
@@ -1067,6 +2198,9 @@ struct Runtime {
   }
 
   void resetGraphics() noexcept {
+    // Dropping the device/back buffer discards any admitted frame that was not
+    // presented. Count it before the state that proves it is gone.
+    discardPendingFrame();
     cropSrv.Reset(); cropTexture.Reset(); cropFormat = DXGI_FORMAT_UNKNOWN; backBufferRtv.Reset();
     duplication.Reset(); output.Reset(); adapter.Reset();
     horizontalSrv.Reset(); horizontalRtv.Reset(); horizontalTexture.Reset(); scaledSrv.Reset(); scaledRtv.Reset(); scaledTexture.Reset();
@@ -1075,6 +2209,7 @@ struct Runtime {
     context.Reset(); device.Reset(); outputBounds = {}; outputRotation = DXGI_MODE_ROTATION_UNSPECIFIED;
     sourceBounds = {}; hasSourceBounds = false;
     sourceRefreshPending = presentationPending = false;
+    hasRenderedContent = false;
   }
 
   bool updateSourceGeometry(const RECT& bounds) {
@@ -1130,11 +2265,25 @@ struct Runtime {
       throw hresult_error(hr, L"Create FSR intermediate render target failed");
   }
 
+  // WGC entry point: stage the captured window surface into cropTexture, then
+  // run the FSR1/sharpen passes on it.
   bool renderCapturedWindow(ID3D11Texture2D* frame, UINT sourceX, UINT sourceY, UINT inputWidth, UINT inputHeight, bool upscale, int sharpness) {
     if (!swapChain || !overlay || !backBufferRtv || !frame || !inputWidth || !inputHeight || sharpness < 0 || sharpness > 100)
       return false;
-    ++captureRenders;
     copyCapturedWindowFrame(frame, sourceX, sourceY, inputWidth, inputHeight);
+    return renderPreparedFrame(inputWidth, inputHeight, upscale, sharpness);
+  }
+
+  // Renderer entry point shared by both capture routes. cropTexture already
+  // holds the source image: WGC stages a window frame into it, DDA fills it
+  // from the duplicated desktop, so neither route owns the shader path.
+  bool renderPreparedFrame(UINT inputWidth, UINT inputHeight, bool upscale, int sharpness) {
+    if (!swapChain || !overlay || !backBufferRtv || !cropTexture || !cropSrv || !inputWidth || !inputHeight
+        || sharpness < 0 || sharpness > 100)
+      return false;
+    beginRenderedFrame();
+    if (!selectBackBufferTarget()) return false;
+    ++captureRenders;
     const UINT targetWidth = upscale ? static_cast<UINT>(viewport.right - viewport.left) : inputWidth;
     const UINT targetHeight = upscale ? static_cast<UINT>(viewport.bottom - viewport.top) : inputHeight;
     if (!targetWidth || !targetHeight) return false;
@@ -1220,26 +2369,88 @@ struct Runtime {
         rectEqual(desc.DesktopCoordinates, outputBounds) && desc.Rotation == outputRotation;
   }
 
-  void createOverlay(const RECT& bounds, HWND target, bool asr, bool pacedCapture = false) {
-    if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) throw hresult_error(E_INVALIDARG, L"Invalid DWM window bounds");
-    if (!usesMonitor(target)) throw hresult_error(E_NOINTERFACE, L"Foreground window is not on the duplicated Intel output");
-    width = static_cast<UINT>(bounds.right - bounds.left);
-    height = static_cast<UINT>(bounds.bottom - bounds.top);
-    DWORD exStyle = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOOLWINDOW;
-    if (!asr) exStyle |= WS_EX_TRANSPARENT;
-    overlay = CreateWindowExW(exStyle,
+  HWND createOverlayWindow(const RECT& bounds, bool asr) {
+    DWORD exStyle = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+    if (flipPresenter()) {
+      // A composed surface cannot hold a hardware plane. The flip presenter is
+      // an unredirected HWND with no layered alpha and no window region.
+      exStyle |= WS_EX_NOREDIRECTIONBITMAP;
+    } else {
+      exStyle |= WS_EX_LAYERED;
+      if (!asr) exStyle |= WS_EX_TRANSPARENT;
+    }
+    HWND window = CreateWindowExW(exStyle,
         kOverlayClass, L"", WS_POPUP, bounds.left, bounds.top, static_cast<int>(width), static_cast<int>(height),
         nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-    if (!overlay) throw hresult_error(HRESULT_FROM_WIN32(GetLastError()), L"Create overlay window failed");
-    // The legacy sharpener remains click-through. ASR owns pointer input and
-    // forwards mapped ordinary mouse messages to the game without activation.
-    if (!SetLayeredWindowAttributes(overlay, 0, 255, LWA_ALPHA))
-      throw hresult_error(HRESULT_FROM_WIN32(GetLastError()), L"SetLayeredWindowAttributes failed");
-    if (!SetWindowDisplayAffinity(overlay, WDA_EXCLUDEFROMCAPTURE))
-      throw hresult_error(HRESULT_FROM_WIN32(GetLastError()), L"SetWindowDisplayAffinity failed");
-    DWORD affinity{};
-    if (!GetWindowDisplayAffinity(overlay, &affinity) || affinity != WDA_EXCLUDEFROMCAPTURE)
-      throw hresult_error(HRESULT_FROM_WIN32(GetLastError()), L"Overlay capture exclusion could not be verified");
+    if (!window) throw hresult_error(HRESULT_FROM_WIN32(GetLastError()), L"Create overlay window failed");
+    if (!flipPresenter()) {
+      // The legacy sharpener remains click-through through its layered alpha.
+      // ASR owns pointer input and forwards mapped ordinary mouse messages to
+      // the game without activation.
+      if (!SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA))
+        throw hresult_error(HRESULT_FROM_WIN32(GetLastError()), L"SetLayeredWindowAttributes failed");
+    }
+    if (probeAffinityEnabled) {
+      if (!SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE))
+        throw hresult_error(HRESULT_FROM_WIN32(GetLastError()), L"SetWindowDisplayAffinity failed");
+      DWORD affinity{};
+      if (!GetWindowDisplayAffinity(window, &affinity) || affinity != WDA_EXCLUDEFROMCAPTURE)
+        throw hresult_error(HRESULT_FROM_WIN32(GetLastError()), L"Overlay capture exclusion could not be verified");
+    } else {
+      // --probe-affinity=off: leave the surface capturable so an exclusion-only
+      // cause of blocked plane promotion stays separable from the presenter.
+      DWORD affinity{};
+      const bool readable = GetWindowDisplayAffinity(window, &affinity) != FALSE;
+      statusLine(std::string("INFO PROBE affinity=off exclusionApplied=false readback=")
+          + (readable ? std::to_string(static_cast<unsigned long>(affinity)) : std::string("unreadable")));
+    }
+    return window;
+  }
+
+  // Returns S_OK when the flip presenter is ready. On failure the partially
+  // created objects stay owned by the caller, which decides between the single
+  // auto fallback and a fatal explicit-flip failure.
+  HRESULT configureFlipSwapChain(const char*& reason) {
+    reason = kPresenterReasonCreate;
+    ComPtr<IDXGIDevice> dxgiDevice;
+    HRESULT hr = device.As(&dxgiDevice);
+    if (FAILED(hr)) return hr;
+    ComPtr<IDXGIAdapter> baseAdapter;
+    if (FAILED(hr = dxgiDevice->GetAdapter(&baseAdapter))) return hr;
+    ComPtr<IDXGIFactory2> factory2;
+    if (FAILED(hr = baseAdapter->GetParent(IID_PPV_ARGS(&factory2)))) return hr;
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    desc.Width = width; desc.Height = height; desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1; desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2; desc.Scaling = DXGI_SCALING_STRETCH;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD; desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    // No DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING: the helper is paced by capture
+    // admission, never by tearing.
+    desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    ComPtr<IDXGISwapChain1> created;
+    if (FAILED(hr = factory2->CreateSwapChainForHwnd(device.Get(), overlay, &desc, nullptr, nullptr, &created)))
+      return hr;
+    if (FAILED(hr = created.As(&flipSwapChain))) return hr;
+    if (FAILED(hr = created.As(&swapChain))) return hr;
+    ComPtr<IDXGISwapChain2> latencyChain;
+    if (FAILED(hr = created.As(&latencyChain))) return hr;
+    if (FAILED(hr = latencyChain->SetMaximumFrameLatency(2))) { reason = kPresenterReasonLatency; return hr; }
+    UINT appliedLatency{};
+    if (FAILED(hr = latencyChain->GetMaximumFrameLatency(&appliedLatency)) || appliedLatency != 2) {
+      reason = kPresenterReasonLatency;
+      return FAILED(hr) ? hr : E_FAIL;
+    }
+    frameLatencyHandle = latencyChain->GetFrameLatencyWaitableObject();
+    if (!frameLatencyHandle) { reason = kPresenterReasonLatency; return E_HANDLE; }
+    frameAdmitted = false;
+    // Seed the target for the buffer the flip chain exposes right now; any
+    // further buffer is acquired on first use by selectBackBufferTarget().
+    flipTargets.clear();
+    if (!selectBackBufferTarget()) { reason = kPresenterReasonTargets; return E_FAIL; }
+    return S_OK;
+  }
+
+  void configureLegacySwapChain(bool pacedCapture) {
     DXGI_SWAP_CHAIN_DESC sd{}; sd.BufferCount = 2; sd.BufferDesc.Width = width; sd.BufferDesc.Height = height;
     sd.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.OutputWindow = overlay; sd.SampleDesc.Count = 1; sd.Windowed = TRUE; sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
@@ -1251,9 +2462,6 @@ struct Runtime {
     ComPtr<IDXGIFactory> parentFactory;
     if (FAILED(hr = baseAdapter->GetParent(IID_PPV_ARGS(&parentFactory)))) throw hresult_error(hr, L"GetParent factory failed");
     if (pacedCapture) {
-      wchar_t statsSetting[2]{};
-      captureStatsEnabled = GetEnvironmentVariableW(L"ARC_POWER_CAPTURE_STATS", statsSetting, 2) == 1 && statsSetting[0] == L'1';
-      if (captureStatsEnabled) { captureTimings.reserve(4096); captureSubmissionGaps.reserve(4096); }
       // Keep the layered HWND's existing hit-testing behavior. DirectComposition
       // explicitly supports layered targets, while its flip chain avoids the
       // legacy blt copy and exposes admission BEFORE touching the backbuffer.
@@ -1264,6 +2472,8 @@ struct Runtime {
       desc.SampleDesc.Count = 1; desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
       desc.BufferCount = 2; desc.Scaling = DXGI_SCALING_STRETCH;
       desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL; desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+      // The waitable flag is what makes SetMaximumFrameLatency pace admission.
+      // A chain created without it reports a latency that never gates a slot.
       desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
       ComPtr<IDXGISwapChain1> captureSwapChain;
       if (FAILED(hr = factory2->CreateSwapChainForComposition(device.Get(), &desc, nullptr, &captureSwapChain)))
@@ -1271,10 +2481,14 @@ struct Runtime {
       if (FAILED(hr = captureSwapChain.As(&swapChain))) throw hresult_error(hr, L"Query capture swap chain failed");
       ComPtr<IDXGISwapChain2> pacedSwapChain;
       if (FAILED(hr = captureSwapChain.As(&pacedSwapChain))) throw hresult_error(hr, L"Query capture frame latency failed");
-      if (FAILED(hr = pacedSwapChain->SetMaximumFrameLatency(2))) throw hresult_error(hr, L"Set capture frame latency failed");
+      const UINT requestedLatency = static_cast<UINT>(g_frameLatency);
+      if (FAILED(hr = pacedSwapChain->SetMaximumFrameLatency(requestedLatency)))
+        throw hresult_error(hr, L"Set capture frame latency failed");
       UINT appliedLatency{};
-      if (FAILED(hr = pacedSwapChain->GetMaximumFrameLatency(&appliedLatency)) || appliedLatency != 2)
+      if (FAILED(hr = pacedSwapChain->GetMaximumFrameLatency(&appliedLatency)) || appliedLatency != requestedLatency)
         throw hresult_error(FAILED(hr) ? hr : E_FAIL, L"Verify capture frame latency failed");
+      presenterLatency = static_cast<int>(appliedLatency);
+      presenterWaitable = true;
       frameLatencyHandle = pacedSwapChain->GetFrameLatencyWaitableObject();
       if (!frameLatencyHandle) throw hresult_error(E_HANDLE, L"Capture frame-latency handle is unavailable");
       frameAdmitted = false;
@@ -1286,47 +2500,228 @@ struct Runtime {
       if (FAILED(hr = compositionVisual->SetContent(captureSwapChain.Get()))) throw hresult_error(hr, L"Set capture visual content failed");
       if (FAILED(hr = compositionTarget->SetRoot(compositionVisual.Get()))) throw hresult_error(hr, L"Set capture visual root failed");
       if (FAILED(hr = compositionDevice->Commit())) throw hresult_error(hr, L"Commit capture composition failed");
-      statusLine("INFO CAPTURE_PRESENT flip-sequential waitable=true maximumFrameLatency=2");
-    } else if (FAILED(hr = parentFactory->CreateSwapChain(device.Get(), &sd, &swapChain))) {
-      throw hresult_error(hr, L"CreateSwapChain failed");
+      statusLine("INFO CAPTURE_PRESENT flip-sequential waitable=true maximumFrameLatency="
+          + std::to_string(presenterLatency));
+    } else {
+      // Unpaced legacy swap chain (Desktop Duplication route). The tuning
+      // levers apply only to the paced WGC presenter, so no latency is
+      // requested or claimed here.
+      presenterLatency = 0;
+      presenterWaitable = false;
+      if (FAILED(hr = parentFactory->CreateSwapChain(device.Get(), &sd, &swapChain)))
+        throw hresult_error(hr, L"CreateSwapChain failed");
     }
     ComPtr<ID3D11Texture2D> backBuffer;
     if (FAILED(hr = swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer)))) throw hresult_error(hr, L"GetBuffer failed");
     if (FAILED(hr = device->CreateRenderTargetView(backBuffer.Get(), nullptr, &backBufferRtv))) throw hresult_error(hr, L"CreateRenderTargetView failed");
+  }
+
+  void createOverlay(const RECT& bounds, HWND target, bool asr, bool pacedCapture = false) {
+    if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) throw hresult_error(E_INVALIDARG, L"Invalid DWM window bounds");
+    if (!usesMonitor(target)) throw hresult_error(E_NOINTERFACE, L"Foreground window is not on the duplicated Intel output");
+    width = static_cast<UINT>(bounds.right - bounds.left);
+    height = static_cast<UINT>(bounds.bottom - bounds.top);
+    lastTarget = target; lastBounds = bounds; lastAsr = asr; lastPaced = pacedCapture;
+    wchar_t statsSetting[2]{};
+    captureStatsEnabled = GetEnvironmentVariableW(L"ARC_POWER_CAPTURE_STATS", statsSetting, 2) == 1 && statsSetting[0] == L'1';
+    if (captureStatsEnabled) { captureTimings.reserve(4096); captureSubmissionGaps.reserve(4096); }
+
+    bool flipReady = false;
+    const char* flipReason = kPresenterReasonCreate;
+    HRESULT flipHr = S_OK;
+    std::string legacyReason = presenterPreference == PresenterPreference::Auto
+        ? kPresenterReasonAutoLegacy : kPresenterReasonRequested;
+    HRESULT legacyHr = S_OK;
+    if (presenterRequiresFlip(presenterPreference)) {
+      presenterPath = PresenterPath::Flip;
+      overlay = createOverlayWindow(bounds, asr);
+      flipHr = configureFlipSwapChain(flipReason);
+      if (SUCCEEDED(flipHr)) {
+        flipReady = true;
+      } else {
+        // An explicit flip request is diagnostic-only and never degrades
+        // silently: report it and fail this overlay creation.
+        teardownPresenterObjects();
+        const PresenterDecision decision = decidePresenter(PresenterPreference::Flip, flipHr, flipReason);
+        error(std::string("PRESENTER path=flip-discard-hwnd reason=") + decision.reason + " hr=" + formatHex(flipHr));
+        throw hresult_error(flipHr, L"Flip presenter creation failed");
+      }
+    }
+    if (!flipReady) {
+      presenterPath = PresenterPath::Legacy;
+      overlay = createOverlayWindow(bounds, asr);
+      configureLegacySwapChain(pacedCapture);
+    }
+    std::string presenterLine = presenterReportLine(presenterPath,
+        flipReady ? "flip-discard-hwnd" : legacyReason.c_str(), flipReady ? S_OK : legacyHr, captureDecision);
+    // Only the paced WGC legacy chain has a verified frame latency; the DDA
+    // chain and the flip presenter are deliberately unchanged.
+    if (!flipReady && pacedCapture)
+      presenterLine += presenterTuningSuffix(presenterLatency, presenterWaitable, g_newestOnly, g_presentCadence);
+    statusLine(presenterLine);
+    g_overlayHit.flipPresenter = flipPresenter();
+    g_overlayHit.interactive = asr;
+    g_overlayHit.region = RECT{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
     overlayVisible = false;
+    presenterPresents = 0;
+    presenterStartQpc = 0;
+    // A fresh overlay has no rendered image yet: a display tick must wait for
+    // the first real frame instead of re-presenting an empty back buffer.
+    hasRenderedContent = false;
   }
 
   void showOverlay() {
     if (!overlay || overlayVisible) return;
+    if (probeSuppressShow) {
+      // capture-only cell: the output window is created and kept hidden, so it
+      // can hold no plane and the compositor never sees it.
+      ShowWindow(overlay, SW_HIDE);
+      return;
+    }
     if (!SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW))
       throw hresult_error(HRESULT_FROM_WIN32(GetLastError()), L"Show overlay without activation failed");
     overlayVisible = true;
   }
 
+  void notePresentSuccessful() {
+    ++capturePresents; frameAdmitted = false; presentationPending = false;
+    // An image has been accepted for display, so a display-cadence tick may
+    // re-present it. Set by the accepted Present, never by a render attempt: a
+    // rejected present still has its image pending, not on screen.
+    hasRenderedContent = true;
+    ++presenterPresents;
+    if (presenterStartQpc == 0) presenterStartQpc = qpc();
+    presenterDeviceLostAttempts = 0;
+    if (captureStatsEnabled) {
+      const auto now = qpc();
+      if (lastSubmissionQpc && captureSubmissionGaps.size() < 4096)
+        captureSubmissionGaps.push_back(qpcMs(now - lastSubmissionQpc));
+      lastSubmissionQpc = now;
+    }
+  }
+
+  // A frame that was admitted or rendered but never accepted by Present is a
+  // discard. Count it explicitly and release its software admission so no
+  // redraw can make an admitted image vanish silently.
+  void discardPendingFrame() {
+    if (!frameAdmitted && !presentationPending) return;
+    ++presentPacing.abandoned;
+    if (presentPacing.pendingDepth) --presentPacing.pendingDepth;
+    frameAdmitted = false;
+    presentationPending = false;
+  }
+
+  // Called before a new render overwrites the back buffer. If the previous
+  // rendered image was never accepted by Present, this redraw discards it.
+  void beginRenderedFrame() {
+    if (presentationPending) discardPendingFrame();
+  }
+
   bool presentOverlay() {
+    // Time only the DDA cadence probe; the product path keeps the original
+    // call shape and makes no extra clock query.
+    if (!ddaCadenceEnabled) return presentOverlayInner();
+    const long long before = qpc();
+    const bool presented = presentOverlayInner();
+    ddaPresentTicks += qpc() - before;
+    return presented;
+  }
+
+  bool presentOverlayInner() {
     if (!swapChain) return false;
+    if (probeNoPresent) {
+      // capture-only cell: the frame was admitted and rendered, then dropped
+      // without a Present. The window exists but was never shown, so it cannot
+      // hold a plane. This is a discard by construction; release the admission
+      // so capture keeps running.
+      discardPendingFrame();
+      return true;
+    }
+    if (flipPresenter()) {
+      // Blocking present: on a full queue this waits for the compositor instead
+      // of returning WAS_STILL_DRAWING, so an admitted frame is never dropped.
+      return completeFlipPresentation(swapChain->Present(0, 0));
+    }
     return completePresentation(swapChain->Present(0, DXGI_PRESENT_DO_NOT_WAIT));
   }
 
   bool completePresentation(HRESULT hr) {
+    const PresentApply outcome = applyPresentResult(hr, presentPacing);
+    if (outcome == PresentApply::Presented) {
+      if (hr == DXGI_STATUS_OCCLUDED) {
+        // Legacy semantics: an occluded present displayed nothing, so it is
+        // counted separately and retried rather than counted as a present.
+        frameAdmitted = false; presentationPending = false;
+        return false;
+      }
+      if (frameLatencyHandle) notePresentSuccessful();
+      return true;
+    }
     if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
-      if (frameLatencyHandle) { ++captureBusy; presentationPending = true; }
+      // Deferred, not failed: keep the admission and re-present this image.
+      ++captureBusy; presentationPending = true;
       return false;
     }
-    if (FAILED(hr)) throw hresult_error(hr, L"Present overlay failed");
-    if (frameLatencyHandle) {
-      ++capturePresents; frameAdmitted = false; presentationPending = false;
-      if (captureStatsEnabled) {
-        const auto now = qpc();
-        if (lastSubmissionQpc && captureSubmissionGaps.size() < 4096)
-          captureSubmissionGaps.push_back(qpcMs(now - lastSubmissionQpc));
-        lastSubmissionQpc = now;
+    // A generic failure already counted the discard in applyPresentResult.
+    // Clear the admission state before any throw so teardown cannot count the
+    // same frame a second time.
+    frameAdmitted = false; presentationPending = false;
+    // A probe cell must survive a failed Present; the product path still throws.
+    if (FAILED(hr) && !probeActive) throw hresult_error(hr, L"Present overlay failed");
+    return false;
+  }
+
+  bool completeFlipPresentation(HRESULT hr) {
+    const PresentApply outcome = applyPresentResult(hr, presentPacing);
+    if (outcome == PresentApply::Presented) {
+      if (hr == DXGI_STATUS_OCCLUDED) {
+        // Occluded still consumes the frame: keep presenting without retrying.
+        frameAdmitted = false; presentationPending = false;
+        presenterDeviceLostAttempts = 0;
+        return true;
       }
+      notePresentSuccessful();
+      return true;
     }
-    return true;
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+      // Must not happen on a blocking present; keep the admission so the frame
+      // is re-presented rather than abandoned.
+      ++captureBusy; presentationPending = true;
+      return false;
+    }
+    frameAdmitted = false; presentationPending = false;
+    if (outcome == PresentApply::DeviceLost) {
+      recoverFlipDevice(hr);
+      return true;
+    }
+    if (!probeActive) throw hresult_error(hr, L"Present overlay failed");
+    return false;
+  }
+
+  // Max three consecutive device losses, then a fatal. Recovery itself is the
+  // existing outer teardown: it drops the capture session so the next iteration
+  // recreates the device and the overlay with the same presenter preference.
+  void recoverFlipDevice(HRESULT hr) {
+    ++presenterDeviceLostAttempts;
+    warning("PRESENTER deviceLost hr=" + formatHex(hr) + " attempt=" + std::to_string(presenterDeviceLostAttempts));
+    if (presenterDeviceLostAttempts > 3) {
+      error("fatal: PRESENTER deviceLost attempts=3 hr=" + formatHex(hr));
+      throw std::runtime_error("PRESENTER deviceLost attempts=3");
+    }
+    throw hresult_error(hr, L"Presenter device lost");
   }
 
   bool admitCapturedFrame(DWORD timeoutMs) {
+    if (probeNoPresent) {
+      // capture-only has no presentation queue to pace against: the waitable is
+      // only re-signalled by a Present, and this cell never presents. Admitting
+      // here would stall after the swap chain's initial free slots.
+      if ((probeActive || captureStatsEnabled) && !frameAdmitted) {
+        frameAdmitted = true;
+        noteAdmission(presentPacing);
+      }
+      return true;
+    }
     if (!frameLatencyHandle || frameAdmitted) return true;
     const DWORD result = MsgWaitForMultipleObjectsEx(1, &frameLatencyHandle, timeoutMs,
         QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -1335,15 +2730,44 @@ struct Runtime {
     // A ready slot remains ours if WGC has no new frame. Do not wait again and
     // consume a second signal until this frame has actually been presented.
     frameAdmitted = true;
+    if (probeActive || captureStatsEnabled) noteAdmission(presentPacing);
     return true;
   }
 
+  void teardownPresenterObjects() noexcept {
+    // A frame still admitted or rendered when the overlay is torn down never
+    // reached the display. Count that discard before dropping the objects.
+    discardPendingFrame();
+    compositionVisual.Reset(); compositionTarget.Reset(); compositionDevice.Reset();
+    flipTargets.clear(); flipSwapChain.Reset();
+    if (frameLatencyHandle) CloseHandle(frameLatencyHandle);
+    frameLatencyHandle = nullptr; frameAdmitted = false;
+    backBufferRtv.Reset();
+    swapChain.Reset();
+    if (overlay) DestroyWindow(overlay);
+    overlay = nullptr; overlayVisible = false;
+    g_overlayHit = OverlayHitState{};
+  }
+
   void destroyOverlay() noexcept {
-    if (captureStatsEnabled && frameLatencyHandle) {
+    // Include any still-pending frame in the summary, then tear down.
+    discardPendingFrame();
+    if ((captureStatsEnabled || probeActive) && frameLatencyHandle) {
+      probePresentedFps = (presenterStartQpc && presenterPresents)
+          ? static_cast<double>(presenterPresents) * 1000.0 / qpcMs(qpc() - presenterStartQpc) : 0.0;
       try {
         statusLine("INFO CAPTURE_SUMMARY renders=" + std::to_string(captureRenders)
             + " presents=" + std::to_string(capturePresents) + " busy=" + std::to_string(captureBusy)
-            + " retryAttempts=" + std::to_string(captureRetries));
+            + " retryAttempts=" + std::to_string(captureRetries)
+            + " abandoned=" + std::to_string(presentPacing.abandoned)
+            + " presentStillDrawing=" + std::to_string(presentPacing.stillDrawing)
+            + " presentFailures=" + std::to_string(presentPacing.failures)
+            + " presentOccluded=" + std::to_string(presentPacing.occluded)
+            + " superseded=" + std::to_string(presentPacing.superseded)
+            + " duplicatePresents=" + std::to_string(presentPacing.duplicatePresents)
+            + " presentedFps=" + formatFixed(probePresentedFps, 2)
+            + " softwareAdmissionDepthMax=" + std::to_string(presentPacing.admissionDepthMax)
+            + " cadence=" + presentCadenceName(g_presentCadence));
         reportCaptureTimings();
       } catch (...) {}
     }
@@ -1351,21 +2775,24 @@ struct Runtime {
     captureTimings.clear(); captureSubmissionGaps.clear(); lastCaptureTimestamp = lastSubmissionQpc = 0;
     captureRenders = capturePresents = captureBusy = captureRetries = 0;
     clearMouseForwarding(overlay);
-    backBufferRtv.Reset(); cropSrv.Reset(); cropTexture.Reset(); cropFormat = DXGI_FORMAT_UNKNOWN;
+    cropSrv.Reset(); cropTexture.Reset(); cropFormat = DXGI_FORMAT_UNKNOWN;
     horizontalSrv.Reset(); horizontalRtv.Reset(); horizontalTexture.Reset(); scaledSrv.Reset(); scaledRtv.Reset(); scaledTexture.Reset(); rcasSrv.Reset(); rcasRtv.Reset(); rcasTexture.Reset();
     if (context) context->OMSetRenderTargets(0, nullptr, nullptr);
-    compositionVisual.Reset(); compositionTarget.Reset(); compositionDevice.Reset();
-    if (frameLatencyHandle) CloseHandle(frameLatencyHandle);
-    frameLatencyHandle = nullptr; frameAdmitted = false;
-    swapChain.Reset();
-    if (overlay) DestroyWindow(overlay);
-    overlay = nullptr; overlayVisible = false; width = height = sourceWidth = sourceHeight = 0; viewport = {}; hitRegion = {}; hitRegionApplied = false; asrMode = false;
-    sourceRefreshPending = true; presentationPending = false;
+    teardownPresenterObjects();
+    width = height = sourceWidth = sourceHeight = 0; viewport = {}; hitRegion = {}; hitRegionApplied = false; asrMode = false;
+    sourceRefreshPending = true; presentationPending = false; hasRenderedContent = false;
   }
 
   // Keep side bars out of the window shape so desktop/taskbar hit testing passes through there.
   void setOverlayHitRegion(const RECT& region) {
     if (!overlay || (hitRegionApplied && rectEqual(hitRegion, region))) return;
+    if (flipPresenter()) {
+      // SetWindowRgn forces composition, so the flip path keeps the shape for
+      // WM_NCHITTEST instead of applying a window region.
+      g_overlayHit.region = region;
+      hitRegion = region; hitRegionApplied = true;
+      return;
+    }
     HRGN shape = CreateRectRgn(region.left, region.top, region.right, region.bottom);
     if (!shape) throw hresult_error(HRESULT_FROM_WIN32(GetLastError()), L"Create ASR overlay input region failed");
     if (!SetWindowRgn(overlay, shape, TRUE)) {
@@ -1376,8 +2803,36 @@ struct Runtime {
     hitRegionApplied = true;
   }
 
+  // Flip model alternates buffers, so the RTV must follow the current back
+  // buffer. The legacy presenter keeps its single GetBuffer(0) target.
+  bool selectBackBufferTarget() {
+    if (!flipPresenter()) return true;
+    if (!flipSwapChain || !swapChain) return false;
+    const UINT index = flipSwapChain->GetCurrentBackBufferIndex();
+    ComPtr<ID3D11Texture2D> buffer;
+    HRESULT hr = swapChain->GetBuffer(index, IID_PPV_ARGS(&buffer));
+    if (FAILED(hr)) {
+      // Some DX11 flip drivers only expose the current buffer through index 0
+      // and keep GetCurrentBackBufferIndex at 0.
+      if (index == 0 || FAILED(hr = swapChain->GetBuffer(0, IID_PPV_ARGS(&buffer)))) return false;
+    }
+    for (const auto& target : flipTargets) {
+      if (target.texture == buffer.Get()) { backBufferRtv = target.rtv; return true; }
+    }
+    flipTargets.clear();  // the exposed buffer changed: stale targets cannot be presented
+    FlipTarget target;
+    target.texture = buffer.Get();
+    target.index = index;
+    if (FAILED(hr = device->CreateRenderTargetView(buffer.Get(), nullptr, &target.rtv))) return false;
+    flipTargets.push_back(std::move(target));
+    backBufferRtv = flipTargets.front().rtv;
+    return true;
+  }
+
   bool render(ID3D11Texture2D* source, UINT sourceWidth, UINT sourceHeight, int percent) {
     if (!swapChain || !overlay || !backBufferRtv || !cropSrv) return false;
+    beginRenderedFrame();
+    if (!selectBackBufferTarget()) return false;
     D3D11_TEXTURE2D_DESC sourceDesc{}; source->GetDesc(&sourceDesc);
     D3D11_VIEWPORT vp{0,0,static_cast<float>(width),static_cast<float>(height),0,1};
     context->RSSetState(rasterizer.Get()); context->RSSetViewports(1, &vp);
@@ -1393,6 +2848,8 @@ struct Runtime {
 
   bool renderASR(ID3D11Texture2D* source, UINT inputWidth, UINT inputHeight) {
     if (!swapChain || !overlay || !backBufferRtv || !cropSrv || !inputWidth || !inputHeight) return false;
+    beginRenderedFrame();
+    if (!selectBackBufferTarget()) return false;
     const UINT targetWidth = static_cast<UINT>(viewport.right - viewport.left);
     const UINT targetHeight = static_cast<UINT>(viewport.bottom - viewport.top);
     if (!targetWidth || !targetHeight) return false;
@@ -1447,6 +2904,37 @@ struct Runtime {
   }
 };
 
+// CPU-only probe: pins the DDA cadence counters and the exact report line.
+// Synthetic timings only; it never opens a duplication session.
+bool nativeDdaCadenceProbe() {
+  Runtime runtime;
+  runtime.ddaCadenceEnabled = true;
+  LARGE_INTEGER frequency{};
+  QueryPerformanceFrequency(&frequency);
+  const long long oneMs = (std::max)(1LL, frequency.QuadPart / 1000);
+  const long long base = Runtime::qpc();
+  // Pretend the session began one second ago so the report has a sane span.
+  runtime.ddaCadenceStartQpc = base - 1000 * oneMs;
+  runtime.noteDdaAcquire(base, base + 2 * oneMs, S_OK);
+  runtime.noteDdaAcquire(base + 2 * oneMs, base + 4 * oneMs, DXGI_ERROR_WAIT_TIMEOUT);
+  runtime.noteDdaAcquire(base + 4 * oneMs, base + 5 * oneMs, S_OK);
+  runtime.noteDdaIdleWait(base + 6 * oneMs, base + 8 * oneMs);
+  runtime.noteDdaIdleWait(base + 8 * oneMs, base + 10 * oneMs);
+  runtime.ddaPresentTicks = 5 * oneMs;
+  bool valid = runtime.ddaAcquires == 3 && runtime.ddaFrames == 2
+      && runtime.ddaTimeouts == 1 && runtime.ddaIdleWaits == 2
+      && runtime.ddaAcquireTicks == 5 * oneMs && runtime.ddaIdleWaitTicks == 4 * oneMs
+      && runtime.ddaPresentTicks == 5 * oneMs
+      && runtime.ddaCadenceStartQpc == base - 1000 * oneMs;
+  runtime.reportDdaCadence();
+  valid = valid && runtime.ddaAcquires == 0 && runtime.ddaFrames == 0 && runtime.ddaTimeouts == 0
+      && runtime.ddaIdleWaits == 0 && runtime.ddaCadenceStartQpc == 0;
+  if (!valid) { error("dda-cadence probe failed"); return false; }
+  std::cout << "dda-cadence-probe PASS acquires=3 frames=2 timeouts=1 idleWaits=2 reset=1" << std::endl;
+  return true;
+}
+
+
 // CPU-only regression probe: no device, capture session, window or input hook.
 bool nativeCapturePacingProbe() {
   Runtime runtime;
@@ -1466,9 +2954,565 @@ bool nativeCapturePacingProbe() {
   runtime.presentationPending = true;
   runtime.destroyOverlay();
   valid = valid && !runtime.frameLatencyHandle && !runtime.frameAdmitted && !runtime.presentationPending;
+
+  // Admission depth is derived from real admissions, never seeded. This is the
+  // helper's software admission depth, not the DXGI/DWM queue depth.
+  PresentPacing admitted;
+  noteAdmission(admitted);
+  noteAdmission(admitted);
+  valid = valid && admitted.pendingDepth == 2 && admitted.admissionDepthMax == 2;
+  valid = valid && applyPresentResult(S_OK, admitted) == PresentApply::Presented
+      && admitted.abandoned == 0 && admitted.presented == 1 && admitted.pendingDepth == 1;
+  valid = valid && applyPresentResult(S_OK, admitted) == PresentApply::Presented
+      && admitted.presented == 2 && admitted.pendingDepth == 0 && admitted.admissionDepthMax == 2;
+
+  // A full software admission must BLOCK, never abandon: a successful present
+  // clears the admission without incrementing abandoned.
+  PresentPacing fullQueue;
+  noteAdmission(fullQueue);
+  valid = valid && applyPresentResult(S_OK, fullQueue) == PresentApply::Presented
+      && fullQueue.abandoned == 0 && fullQueue.presented == 1 && fullQueue.pendingDepth == 0
+      && fullQueue.admissionDepthMax == 1;
+  // A spurious rejection on the blocking path defers the admitted frame; it is
+  // re-presented, never dropped.
+  PresentPacing spuriousBusy;
+  noteAdmission(spuriousBusy);
+  valid = valid && applyPresentResult(DXGI_ERROR_WAS_STILL_DRAWING, spuriousBusy) == PresentApply::Deferred
+      && spuriousBusy.abandoned == 0 && spuriousBusy.pendingDepth == 1 && spuriousBusy.stillDrawing == 1;
+  // Legacy DO_NOT_WAIT also deferred instead of abandoning.
+  PresentPacing legacyBusy;
+  noteAdmission(legacyBusy);
+  valid = valid && applyPresentResult(DXGI_ERROR_WAS_STILL_DRAWING, legacyBusy) == PresentApply::Deferred
+      && legacyBusy.abandoned == 0 && legacyBusy.pendingDepth == 1;
+  // A device loss discards the admitted frame.
+  PresentPacing deviceLost;
+  noteAdmission(deviceLost);
+  valid = valid && applyPresentResult(DXGI_ERROR_DEVICE_REMOVED, deviceLost) == PresentApply::DeviceLost
+      && deviceLost.abandoned == 1 && deviceLost.failures == 1 && deviceLost.pendingDepth == 0;
+  // A generic Present failure also discards the rendered frame; abandoned must
+  // increment, not be hidden behind a later redraw.
+  PresentPacing genericFailure;
+  noteAdmission(genericFailure);
+  valid = valid && applyPresentResult(E_FAIL, genericFailure) == PresentApply::Deferred
+      && genericFailure.abandoned == 1 && genericFailure.failures == 1 && genericFailure.pendingDepth == 0;
+  // Through the real completion path the discard is counted once, and a later
+  // teardown must not count the same frame again.
+  Runtime failedFrame;
+  failedFrame.probeActive = true;
+  failedFrame.frameAdmitted = true;
+  noteAdmission(failedFrame.presentPacing);
+  valid = valid && !failedFrame.completePresentation(E_FAIL)
+      && failedFrame.presentPacing.abandoned == 1 && failedFrame.presentPacing.pendingDepth == 0
+      && !failedFrame.frameAdmitted && !failedFrame.presentationPending;
+  failedFrame.teardownPresenterObjects();
+  valid = valid && failedFrame.presentPacing.abandoned == 1;
+  // The product path throws after counting; teardown must still not double-count.
+  Runtime throwingFailure;
+  throwingFailure.frameAdmitted = true;
+  noteAdmission(throwingFailure.presentPacing);
+  bool failureThrew = false;
+  try { throwingFailure.completePresentation(E_FAIL); } catch (const hresult_error&) { failureThrew = true; }
+  throwingFailure.teardownPresenterObjects();
+  valid = valid && failureThrew && throwingFailure.presentPacing.abandoned == 1;
+
+  // A redraw that replaces a still-pending (busy) image counts the discard.
+  Runtime redraw;
+  redraw.frameAdmitted = true;
+  redraw.presentationPending = true;
+  noteAdmission(redraw.presentPacing);
+  redraw.beginRenderedFrame();
+  valid = valid && redraw.presentPacing.abandoned == 1 && redraw.presentPacing.pendingDepth == 0
+      && !redraw.frameAdmitted && !redraw.presentationPending;
+  // Teardown with a pending frame counts it too.
+  Runtime teardown;
+  teardown.frameAdmitted = true;
+  teardown.presentationPending = true;
+  noteAdmission(teardown.presentPacing);
+  teardown.teardownPresenterObjects();
+  valid = valid && teardown.presentPacing.abandoned == 1 && teardown.presentPacing.pendingDepth == 0
+      && !teardown.frameAdmitted && !teardown.presentationPending;
+
   valid = valid && !WindowCapture::configureMinUpdateInterval(nullptr, nullptr);
-  std::cout << "capture-pacing-probe " << (valid ? "PASS" : "FAIL") << std::endl;
+  std::cout << "capture-pacing-probe " << (valid ? "PASS" : "FAIL")
+      << " flipFullQueueAbandoned=" << fullQueue.abandoned
+      << " flipFullQueueBlocked=1"
+      << " admissionDepthMax=" << admitted.admissionDepthMax
+      << " discarded=" << (genericFailure.abandoned + redraw.presentPacing.abandoned
+          + teardown.presentPacing.abandoned)
+      << std::endl;
   return valid;
+}
+
+// CPU-only probe: proves the newest-only drain renders the newest queued frame
+// and counts every superseded one, with no capture device. The fake source is
+// the smallest possible FrameType: an id plus valid()/close()/move.
+struct ProbeCaptureFrame {
+  int id{};
+  bool open{};
+  ProbeCaptureFrame() = default;
+  explicit ProbeCaptureFrame(int value) : id(value), open(true) {}
+  bool valid() const noexcept { return open; }
+  void close() noexcept { open = false; }
+  ProbeCaptureFrame(const ProbeCaptureFrame&) = delete;
+  ProbeCaptureFrame& operator=(const ProbeCaptureFrame&) = delete;
+  ProbeCaptureFrame(ProbeCaptureFrame&& other) noexcept
+      : id(std::exchange(other.id, 0)), open(std::exchange(other.open, false)) {}
+  ProbeCaptureFrame& operator=(ProbeCaptureFrame&& other) noexcept {
+    if (this != &other) {
+      close();
+      id = std::exchange(other.id, 0);
+      open = std::exchange(other.open, false);
+    }
+    return *this;
+  }
+};
+
+bool nativeNewestFrameProbe() {
+  const auto runDrain = [](const std::vector<int>& queued, bool newestOnly,
+      unsigned long long& superseded) {
+    size_t next = 0;
+    auto fetch = [&]() -> ProbeCaptureFrame {
+      if (next >= queued.size()) return ProbeCaptureFrame{};
+      return ProbeCaptureFrame(queued[next++]);
+    };
+    return drainCapturedFrames<ProbeCaptureFrame>(fetch, 8, newestOnly, superseded);
+  };
+
+  // Newer frame queued behind an older one: keep the newest, count the older.
+  unsigned long long superseded = 0;
+  ProbeCaptureFrame newest = runDrain({1, 2}, true, superseded);
+  bool valid = newest.valid() && newest.id == 2 && superseded == 1;
+  // Three queued: two superseded, the third rendered.
+  superseded = 0;
+  newest = runDrain({1, 2, 3}, true, superseded);
+  valid = valid && newest.valid() && newest.id == 3 && superseded == 2;
+  // A single frame is never superseded.
+  superseded = 0;
+  newest = runDrain({7}, true, superseded);
+  valid = valid && newest.valid() && newest.id == 7 && superseded == 0;
+  // Lever off keeps today's bounded behaviour and counts nothing.
+  superseded = 0;
+  newest = runDrain({4, 5}, false, superseded);
+  valid = valid && newest.valid() && newest.id == 5 && superseded == 0;
+  // An empty queue keeps no frame and counts nothing.
+  superseded = 0;
+  newest = runDrain({}, true, superseded);
+  valid = valid && !newest.valid() && superseded == 0;
+  // The counter is separate from abandoned: a capture-side discard never
+  // touches present admission accounting.
+  PresentPacing pacing;
+  pacing.superseded = 2;
+  valid = valid && pacing.abandoned == 0 && pacing.presented == 0;
+  if (!valid) { error("newest-frame probe failed"); return false; }
+  std::cout << "newest-frame-probe PASS queued=3 kept=3 superseded=2 defaultSuperseded=0 singleSuperseded=0" << std::endl;
+  return true;
+}
+
+// CPU-only probe: the display-cadence decision table plus a synthetic tick
+// sequence. It proves that a display tick with no new capture presents the
+// already-rendered texture (a duplicate) and that the shader runs only for real
+// captures, so renders stay fewer than presents. No device, capture session,
+// window or input hook is created.
+bool nativePresentCadenceProbe() {
+  bool valid = cadenceAction(PresentCadence::Source, true, false) == CadenceAction::Render
+      && cadenceAction(PresentCadence::Source, true, true) == CadenceAction::Render
+      && cadenceAction(PresentCadence::Source, false, true) == CadenceAction::Wait
+      && cadenceAction(PresentCadence::Source, false, false) == CadenceAction::Wait;
+  valid = valid && cadenceAction(PresentCadence::Display, true, false) == CadenceAction::Render
+      && cadenceAction(PresentCadence::Display, true, true) == CadenceAction::Render
+      && cadenceAction(PresentCadence::Display, false, true) == CadenceAction::PresentDuplicate
+      && cadenceAction(PresentCadence::Display, false, false) == CadenceAction::Wait;
+
+  // 60 display ticks (60 Hz) against a 30 fps capture source, plus one burst of
+  // three queued captures at tick 20. Each tick grants one presentation slot.
+  struct SyntheticTick { unsigned queued; };
+  std::vector<SyntheticTick> ticks(60, SyntheticTick{0});
+  for (size_t index = 0; index < ticks.size(); index += 2) ticks[index] = SyntheticTick{1};
+  ticks[20] = SyntheticTick{3};
+
+  struct CadenceTally {
+    unsigned long long ticks{}, renders{}, presents{}, duplicates{}, superseded{};
+  };
+  const auto runTicks = [&](PresentCadence setting) {
+    CadenceTally tally;
+    bool hasContent = false;
+    for (const auto& tick : ticks) {
+      ++tally.ticks;
+      const CadenceAction action = cadenceAction(setting, tick.queued > 0, hasContent);
+      if (action == CadenceAction::Render) {
+        ++tally.renders;
+        ++tally.presents;
+        tally.superseded += tick.queued > 1 ? tick.queued - 1 : 0;
+        hasContent = true;
+      } else if (action == CadenceAction::PresentDuplicate) {
+        ++tally.presents;
+        ++tally.duplicates;
+      }
+    }
+    return tally;
+  };
+  const CadenceTally display = runTicks(PresentCadence::Display);
+  const CadenceTally source = runTicks(PresentCadence::Source);
+
+  // display: one present per tick, a render only where a capture existed.
+  valid = valid && display.ticks == 60 && display.renders == 30 && display.presents == 60
+      && display.duplicates == 30 && display.superseded == 2;
+  valid = valid && display.renders < display.presents
+      && display.duplicates == display.presents - display.renders;
+  // source: unchanged, one present per render, duplicates impossible.
+  valid = valid && source.renders == 30 && source.presents == 30 && source.duplicates == 0
+      && source.superseded == 2;
+  // Shader cost stays proportional to real captures: identical render count.
+  valid = valid && display.renders == source.renders;
+  if (!valid) { error("present-cadence probe failed"); return false; }
+  std::cout << "present-cadence-probe PASS ticks=" << display.ticks
+      << " display(renders=" << display.renders << " presents=" << display.presents
+      << " duplicatePresents=" << display.duplicates << " superseded=" << display.superseded << ")"
+      << " source(renders=" << source.renders << " presents=" << source.presents
+      << " duplicatePresents=" << source.duplicates << " superseded=" << source.superseded << ")"
+      << std::endl;
+  return true;
+}
+
+// Both overrides are short ASCII words; anything unreadable behaves as absent.
+std::string environmentText(const wchar_t* name) {
+  wchar_t value[16]{};
+  const DWORD length = GetEnvironmentVariableW(name, value, static_cast<DWORD>(std::size(value)));
+  if (!length || length >= std::size(value)) return {};
+  std::string narrow;
+  for (DWORD index = 0; index < length; ++index) {
+    if (value[index] > 127) return {};
+    narrow.push_back(static_cast<char>(value[index]));
+  }
+  return narrow;
+}
+
+std::string presenterEnvironmentValue() { return environmentText(L"ARC_POWER_PRESENTER"); }
+std::string captureEnvironmentValue() { return environmentText(L"ARC_POWER_CAPTURE"); }
+std::string frameLatencyEnvironmentValue() { return environmentText(L"ARC_POWER_FRAME_LATENCY"); }
+std::string newestOnlyEnvironmentValue() { return environmentText(L"ARC_POWER_NEWEST_ONLY"); }
+
+// CPU-only probe: pins the selection table, the env/CLI precedence and the
+// exact reporting lines without creating a device or a window.
+bool nativePresenterSelectionProbe() {
+  PresenterPreference preference{PresenterPreference::Legacy};
+  bool valid = parsePresenterPreference("auto", preference) && preference == PresenterPreference::Auto;
+  valid = valid && parsePresenterPreference("flip", preference) && preference == PresenterPreference::Flip;
+  valid = valid && parsePresenterPreference("legacy", preference) && preference == PresenterPreference::Legacy;
+  valid = valid && !parsePresenterPreference("", preference) && !parsePresenterPreference("FLIP", preference)
+      && !parsePresenterPreference("auto ", preference);
+
+  const PresenterChoice cliWins = presenterChoice("flip", true, "legacy", true);
+  valid = valid && cliWins.valid && cliWins.preference == PresenterPreference::Flip
+      && std::string(cliWins.source) == "cli";
+  const PresenterChoice envOnly = presenterChoice("", false, "legacy", true);
+  valid = valid && envOnly.valid && envOnly.preference == PresenterPreference::Legacy
+      && std::string(envOnly.source) == "env";
+  const PresenterChoice defaults = presenterChoice("", false, "", false);
+  valid = valid && defaults.valid && defaults.preference == PresenterPreference::Auto
+      && std::string(defaults.source) == "default";
+  valid = valid && !presenterChoice("bogus", true, "flip", true).valid;
+  const PresenterChoice badEnv = presenterChoice("", false, "bogus", true);
+  valid = valid && !badEnv.valid && badEnv.preference == PresenterPreference::Auto;
+  // Environment flip is rejected: an inherited environment cannot select the
+  // diagnostic presenter.
+  const PresenterChoice envFlip = presenterChoice("", false, "flip", true);
+  valid = valid && !envFlip.valid && envFlip.preference == PresenterPreference::Auto;
+
+  // The real environment read is exercised and restored around the probe.
+  wchar_t saved[16]{};
+  const DWORD savedLength = GetEnvironmentVariableW(L"ARC_POWER_PRESENTER", saved, static_cast<DWORD>(std::size(saved)));
+  SetEnvironmentVariableW(L"ARC_POWER_PRESENTER", L"legacy");
+  const std::string envText = presenterEnvironmentValue();
+  valid = valid && envText == "legacy";
+  const PresenterChoice envChoice = presenterChoice("", false, envText, !envText.empty());
+  valid = valid && envChoice.preference == PresenterPreference::Legacy && std::string(envChoice.source) == "env";
+  valid = valid && presenterChoice("flip", true, envText, true).preference == PresenterPreference::Flip;
+  // The same real read with flip must be rejected, not honoured.
+  SetEnvironmentVariableW(L"ARC_POWER_PRESENTER", L"flip");
+  const std::string envFlipText = presenterEnvironmentValue();
+  const PresenterChoice envFlipChoice = presenterChoice("", false, envFlipText, !envFlipText.empty());
+  valid = valid && envFlipText == "flip" && !envFlipChoice.valid
+      && envFlipChoice.preference == PresenterPreference::Auto;
+  if (savedLength && savedLength < std::size(saved)) SetEnvironmentVariableW(L"ARC_POWER_PRESENTER", saved);
+  else SetEnvironmentVariableW(L"ARC_POWER_PRESENTER", nullptr);
+
+  const PresenterDecision legacy = decidePresenter(PresenterPreference::Legacy, S_OK, kPresenterReasonCreate);
+  valid = valid && legacy.path == PresenterPath::Legacy && !legacy.fallback && !legacy.fatal
+      && std::string(legacy.reason) == kPresenterReasonRequested;
+  // auto resolves to the shipped legacy presenter and never attempts flip, even
+  // if a flip HRESULT is supplied.
+  const PresenterDecision autoLegacy = decidePresenter(PresenterPreference::Auto, S_OK, kPresenterReasonCreate);
+  valid = valid && autoLegacy.path == PresenterPath::Legacy && !autoLegacy.fallback && !autoLegacy.fatal
+      && std::string(autoLegacy.reason) == kPresenterReasonAutoLegacy;
+  const PresenterDecision autoAfterFlipFailure =
+      decidePresenter(PresenterPreference::Auto, E_FAIL, kPresenterReasonLatency);
+  valid = valid && autoAfterFlipFailure.path == PresenterPath::Legacy && !autoAfterFlipFailure.fallback
+      && !autoAfterFlipFailure.fatal && std::string(autoAfterFlipFailure.reason) == kPresenterReasonAutoLegacy;
+  // Only an explicit flip request may attempt the diagnostic presenter.
+  valid = valid && !presenterRequiresFlip(PresenterPreference::Auto)
+      && !presenterRequiresFlip(PresenterPreference::Legacy)
+      && presenterRequiresFlip(PresenterPreference::Flip);
+  const PresenterDecision flipFatal = decidePresenter(PresenterPreference::Flip, E_FAIL, kPresenterReasonLatency);
+  valid = valid && flipFatal.path == PresenterPath::Flip && !flipFatal.fallback && flipFatal.fatal
+      && std::string(flipFatal.reason) == kPresenterReasonLatency;
+  // Device-lost is a flip failure like any other; explicit flips are fatal and
+  // auto never reaches flip at all.
+  valid = valid && decidePresenter(PresenterPreference::Flip, DXGI_ERROR_DEVICE_REMOVED, kPresenterReasonCreate).fatal;
+
+  // ------------------------------------------------ capture-route override
+  CapturePreference capturePreference{CapturePreference::Dda};
+  valid = valid && parseCapturePreference("auto", capturePreference) && capturePreference == CapturePreference::Auto;
+  valid = valid && parseCapturePreference("wgc", capturePreference) && capturePreference == CapturePreference::Wgc;
+  valid = valid && parseCapturePreference("dda", capturePreference) && capturePreference == CapturePreference::Dda;
+  valid = valid && !parseCapturePreference("", capturePreference) && !parseCapturePreference("WGC", capturePreference)
+      && !parseCapturePreference("wgc ", capturePreference) && !parseCapturePreference("desktop", capturePreference);
+
+  const CaptureChoice captureCliWins = captureChoice("dda", true, "wgc", true);
+  valid = valid && captureCliWins.valid && captureCliWins.preference == CapturePreference::Dda
+      && std::string(captureCliWins.source) == "cli";
+  const CaptureChoice captureEnvOnly = captureChoice("", false, "dda", true);
+  valid = valid && captureEnvOnly.valid && captureEnvOnly.preference == CapturePreference::Dda
+      && std::string(captureEnvOnly.source) == "env";
+  const CaptureChoice captureDefaults = captureChoice("", false, "", false);
+  valid = valid && captureDefaults.valid && captureDefaults.preference == CapturePreference::Auto
+      && std::string(captureDefaults.source) == "default";
+  // Unknown values are never fatal: they warn and behave as auto.
+  const CaptureChoice captureBadCli = captureChoice("bogus", true, "dda", true);
+  valid = valid && !captureBadCli.valid && captureBadCli.preference == CapturePreference::Auto;
+  const CaptureChoice captureBadEnv = captureChoice("", false, "bogus", true);
+  valid = valid && !captureBadEnv.valid && captureBadEnv.preference == CapturePreference::Auto;
+
+  // The real environment read is exercised and restored around the probe.
+  wchar_t savedCapture[16]{};
+  const DWORD savedCaptureLength = GetEnvironmentVariableW(L"ARC_POWER_CAPTURE", savedCapture,
+      static_cast<DWORD>(std::size(savedCapture)));
+  SetEnvironmentVariableW(L"ARC_POWER_CAPTURE", L"dda");
+  const std::string captureEnvText = captureEnvironmentValue();
+  valid = valid && captureEnvText == "dda";
+  const CaptureChoice captureEnvChoice = captureChoice("", false, captureEnvText, !captureEnvText.empty());
+  valid = valid && captureEnvChoice.preference == CapturePreference::Dda && std::string(captureEnvChoice.source) == "env";
+  valid = valid && captureChoice("wgc", true, captureEnvText, true).preference == CapturePreference::Wgc;
+  if (savedCaptureLength && savedCaptureLength < std::size(savedCapture))
+    SetEnvironmentVariableW(L"ARC_POWER_CAPTURE", savedCapture);
+  else SetEnvironmentVariableW(L"ARC_POWER_CAPTURE", nullptr);
+
+  const CaptureDecision captureScaleAuto = decideCapture(CapturePreference::Auto, CaptureContext::ScaleWindow);
+  valid = valid && captureScaleAuto.route == CaptureRoute::Wgc && !captureScaleAuto.fallback
+      && std::string(captureScaleAuto.reason) == kCaptureReasonAutoScale;
+  const CaptureDecision captureScaleWgc = decideCapture(CapturePreference::Wgc, CaptureContext::ScaleWindow);
+  valid = valid && captureScaleWgc.route == CaptureRoute::Wgc && !captureScaleWgc.fallback;
+  // Desktop Duplication is refused for SCALE: the resolver hands back window
+  // capture, flags the request and says why. The warning text is pinned exactly.
+  const CaptureDecision captureScaleDda = decideCapture(CapturePreference::Dda, CaptureContext::ScaleWindow);
+  valid = valid && captureScaleDda.route == CaptureRoute::Wgc && captureScaleDda.fallback
+      && captureScaleDda.requested == CapturePreference::Dda
+      && std::string(captureScaleDda.reason) == kCaptureReasonScaleDdaRefused;
+  const char* const scaleRefusal = captureRefusalWarning(captureScaleDda);
+  valid = valid && scaleRefusal != nullptr
+      && std::string(scaleRefusal) ==
+          "CAPTURE requested=dda applied=wgc reason=scale-desktop-duplication-refused; "
+          "Desktop Duplication is disabled for window scaling because it starves the game's "
+          "presentation path and has reproduced a GPU crash on Intel Arc; window capture will be used instead";
+  valid = valid && captureRefusalWarning(captureScaleAuto) == nullptr;
+  // The legacy SET route is unchanged: dda is still the default and still honoured.
+  const CaptureDecision captureSetDda = decideCapture(CapturePreference::Dda, CaptureContext::LegacySet);
+  valid = valid && captureSetDda.route == CaptureRoute::Dda && !captureSetDda.fallback
+      && std::string(captureSetDda.reason) == kCaptureReasonLegacyDefault
+      && captureRefusalWarning(captureSetDda) == nullptr;
+  const CaptureDecision captureSetAuto = decideCapture(CapturePreference::Auto, CaptureContext::LegacySet);
+  valid = valid && captureSetAuto.route == CaptureRoute::Dda && !captureSetAuto.fallback
+      && std::string(captureSetAuto.reason) == kCaptureReasonLegacyDefault;
+  // The one unsupported combination: window capture has no legacy SET route.
+  const CaptureDecision captureSetFallback = decideCapture(CapturePreference::Wgc, CaptureContext::LegacySet);
+  valid = valid && captureSetFallback.route == CaptureRoute::Dda && captureSetFallback.fallback
+      && captureSetFallback.requested == CapturePreference::Wgc
+      && std::string(captureSetFallback.reason) == kCaptureReasonLegacyFallback;
+
+  // Both --capture values are accepted and reported without a device: the flag
+  // text goes through the same parser, choice and decision wmain uses.
+  std::string reportedWgc, reportedDda;
+  for (const wchar_t* flag : {L"--capture=wgc", L"--capture=dda"}) {
+    std::wstring_view flagValue;
+    std::string requested;
+    if (probeValue(std::wstring_view(flag), L"--capture=", flagValue))
+      requested.assign(flagValue.begin(), flagValue.end());
+    const CaptureChoice cli = captureChoice(requested, true, "", false);
+    const CaptureDecision decision = decideCapture(cli.preference, CaptureContext::ScaleWindow);
+    const std::string line = presenterReportLine(PresenterPath::Flip, "flip-discard-hwnd", S_OK, decision);
+    const std::string expected = requested == "dda"
+        ? std::string(kPresenterFlipLine) + " capture=wgc captureRequested=dda"
+              " captureReason=scale-desktop-duplication-refused"
+        : std::string(kPresenterFlipLine) + " capture=wgc";
+    valid = valid && cli.valid && line == expected;
+    (requested == "dda" ? reportedDda : reportedWgc) = line;
+  }
+  valid = valid && !reportedWgc.empty() && !reportedDda.empty();
+
+  valid = valid && presenterReportLine(PresenterPath::Flip, "", S_OK, captureScaleWgc)
+      == std::string(kPresenterFlipLine) + " capture=wgc";
+  valid = valid && presenterReportLine(PresenterPath::Legacy, kPresenterReasonCreate,
+      static_cast<HRESULT>(0x887A0004L), captureScaleDda)
+      == "INFO PRESENTER path=legacy-composition reason=flip-create-failed hr=0x887A0004"
+         " capture=wgc captureRequested=dda captureReason=scale-desktop-duplication-refused";
+  valid = valid && presenterReportLine(PresenterPath::Legacy, kPresenterReasonCreate,
+      static_cast<HRESULT>(0x887A0004L), captureSetFallback)
+      == "INFO PRESENTER path=legacy-composition reason=flip-create-failed hr=0x887A0004 capture=dda"
+         " captureRequested=wgc captureReason=legacy-set-has-no-window-capture";
+
+  // Overlay-only starts no capture, so its label is capture=none (never wgc).
+  const CaptureDecision overlayNone{CaptureRoute::None, CapturePreference::Auto, kCaptureReasonRequested, false};
+  valid = valid && std::string(captureRouteName(overlayNone.route)) == "none";
+  valid = valid && presenterReportLine(PresenterPath::Legacy, kPresenterReasonAutoLegacy, S_OK, overlayNone)
+      == "INFO PRESENTER path=legacy-composition reason=auto-legacy-default hr=0x00000000 capture=none";
+
+  // An incompatible --capture request is rejected, not relabelled.
+  const char* overlayWgc = probeCaptureRejection(true, false, CapturePreference::Wgc);
+  const char* overlayDda = probeCaptureRejection(true, false, CapturePreference::Dda);
+  const char* captureDda = probeCaptureRejection(false, true, CapturePreference::Dda);
+  valid = valid && probeCaptureRejection(true, false, CapturePreference::Auto) == nullptr
+      && probeCaptureRejection(false, true, CapturePreference::Auto) == nullptr
+      && probeCaptureRejection(false, true, CapturePreference::Wgc) == nullptr
+      && overlayWgc != nullptr && std::string(overlayWgc) == "capture-unavailable-overlay-only"
+      && overlayDda != nullptr && std::string(overlayDda) == "capture-unavailable-overlay-only"
+      && captureDda != nullptr && std::string(captureDda) == "capture-dda-not-supported-by-probe";
+
+  // ------------------------------------------------ presenter tuning flags
+  int latency = 0;
+  valid = valid && parseFrameLatency("1", latency) && latency == 1;
+  valid = valid && parseFrameLatency("2", latency) && latency == 2;
+  valid = valid && !parseFrameLatency("0", latency) && !parseFrameLatency("3", latency)
+      && !parseFrameLatency("", latency) && !parseFrameLatency("2 ", latency);
+  const FrameLatencyChoice latencyDefaults = frameLatencyChoice("", false, "", false);
+  valid = valid && latencyDefaults.valid && latencyDefaults.latency == 2
+      && std::string(latencyDefaults.source) == "default";
+  const FrameLatencyChoice latencyCliWins = frameLatencyChoice("1", true, "2", true);
+  valid = valid && latencyCliWins.valid && latencyCliWins.latency == 1
+      && std::string(latencyCliWins.source) == "cli";
+  const FrameLatencyChoice latencyEnvOnly = frameLatencyChoice("", false, "1", true);
+  valid = valid && latencyEnvOnly.valid && latencyEnvOnly.latency == 1
+      && std::string(latencyEnvOnly.source) == "env";
+  // An invalid value warns and falls back to the default; the env never wins
+  // over a CLI value.
+  const FrameLatencyChoice latencyBadCli = frameLatencyChoice("3", true, "1", true);
+  valid = valid && !latencyBadCli.valid && latencyBadCli.latency == 2;
+  const FrameLatencyChoice latencyBadEnv = frameLatencyChoice("", false, "3", true);
+  valid = valid && !latencyBadEnv.valid && latencyBadEnv.latency == 2;
+  valid = valid && std::string(frameLatencyWarningText(true)) == "--frame-latency expects 1|2; using the default 2"
+      && std::string(frameLatencyWarningText(false)) == "ARC_POWER_FRAME_LATENCY expects 1|2; using the default 2";
+
+  bool newestOnly = false;
+  valid = valid && parseNewestOnly("0", newestOnly) && !newestOnly;
+  valid = valid && parseNewestOnly("1", newestOnly) && newestOnly;
+  valid = valid && !parseNewestOnly("2", newestOnly) && !parseNewestOnly("", newestOnly);
+  const NewestOnlyChoice newestDefaults = newestOnlyChoice("", false, "", false);
+  valid = valid && newestDefaults.valid && !newestDefaults.newestOnly
+      && std::string(newestDefaults.source) == "default";
+  const NewestOnlyChoice newestCliWins = newestOnlyChoice("1", true, "0", true);
+  valid = valid && newestCliWins.valid && newestCliWins.newestOnly
+      && std::string(newestCliWins.source) == "cli";
+  const NewestOnlyChoice newestEnvOnly = newestOnlyChoice("", false, "1", true);
+  valid = valid && newestEnvOnly.valid && newestEnvOnly.newestOnly
+      && std::string(newestEnvOnly.source) == "env";
+  const NewestOnlyChoice newestBadCli = newestOnlyChoice("2", true, "1", true);
+  valid = valid && !newestBadCli.valid && !newestBadCli.newestOnly;
+  const NewestOnlyChoice newestBadEnv = newestOnlyChoice("", false, "2", true);
+  valid = valid && !newestBadEnv.valid && !newestBadEnv.newestOnly;
+  valid = valid && std::string(newestOnlyWarningText(true)) == "--newest-only expects 0|1; using the default 0"
+      && std::string(newestOnlyWarningText(false)) == "ARC_POWER_NEWEST_ONLY expects 0|1; using the default 0";
+
+  // --present-cadence: both values accepted, defaults to source, invalid warns
+  // and falls back, and the environment can never beat a CLI value.
+  PresentCadence cadence = PresentCadence::Display;
+  valid = valid && parsePresentCadence("source", cadence) && cadence == PresentCadence::Source;
+  valid = valid && parsePresentCadence("display", cadence) && cadence == PresentCadence::Display;
+  valid = valid && !parsePresentCadence("", cadence) && !parsePresentCadence("Display", cadence)
+      && !parsePresentCadence("source ", cadence) && !parsePresentCadence("both", cadence);
+  const PresentCadenceChoice cadenceDefaults = presentCadenceChoice("", false, "", false);
+  valid = valid && cadenceDefaults.valid && cadenceDefaults.cadence == PresentCadence::Source
+      && std::string(cadenceDefaults.source) == "default";
+  const PresentCadenceChoice cadenceCliWins = presentCadenceChoice("display", true, "source", true);
+  valid = valid && cadenceCliWins.valid && cadenceCliWins.cadence == PresentCadence::Display
+      && std::string(cadenceCliWins.source) == "cli";
+  const PresentCadenceChoice cadenceEnvOnly = presentCadenceChoice("", false, "display", true);
+  valid = valid && cadenceEnvOnly.valid && cadenceEnvOnly.cadence == PresentCadence::Display
+      && std::string(cadenceEnvOnly.source) == "env";
+  const PresentCadenceChoice cadenceBadCli = presentCadenceChoice("both", true, "display", true);
+  valid = valid && !cadenceBadCli.valid && cadenceBadCli.cadence == PresentCadence::Source;
+  const PresentCadenceChoice cadenceBadEnv = presentCadenceChoice("", false, "both", true);
+  valid = valid && !cadenceBadEnv.valid && cadenceBadEnv.cadence == PresentCadence::Source;
+  valid = valid && std::string(presentCadenceWarningText(true))
+          == "--present-cadence expects source|display; using the default source"
+      && std::string(presentCadenceWarningText(false))
+          == "ARC_POWER_PRESENT_CADENCE expects source|display; using the default source";
+  valid = valid && std::string(presentCadenceName(PresentCadence::Source)) == "source"
+      && std::string(presentCadenceName(PresentCadence::Display)) == "display";
+
+  // The real environment reads are exercised and restored around the probe.
+  wchar_t savedLatency[16]{};
+  const DWORD savedLatencyLength = GetEnvironmentVariableW(L"ARC_POWER_FRAME_LATENCY", savedLatency,
+      static_cast<DWORD>(std::size(savedLatency)));
+  SetEnvironmentVariableW(L"ARC_POWER_FRAME_LATENCY", L"1");
+  const std::string frameLatencyEnvText = frameLatencyEnvironmentValue();
+  valid = valid && frameLatencyEnvText == "1";
+  const FrameLatencyChoice frameLatencyEnvChoice = frameLatencyChoice("", false, frameLatencyEnvText, true);
+  valid = valid && frameLatencyEnvChoice.latency == 1 && std::string(frameLatencyEnvChoice.source) == "env";
+  valid = valid && frameLatencyChoice("2", true, frameLatencyEnvText, true).latency == 2;
+  if (savedLatencyLength && savedLatencyLength < std::size(savedLatency))
+    SetEnvironmentVariableW(L"ARC_POWER_FRAME_LATENCY", savedLatency);
+  else SetEnvironmentVariableW(L"ARC_POWER_FRAME_LATENCY", nullptr);
+
+  wchar_t savedNewest[16]{};
+  const DWORD savedNewestLength = GetEnvironmentVariableW(L"ARC_POWER_NEWEST_ONLY", savedNewest,
+      static_cast<DWORD>(std::size(savedNewest)));
+  SetEnvironmentVariableW(L"ARC_POWER_NEWEST_ONLY", L"1");
+  const std::string newestEnvText = newestOnlyEnvironmentValue();
+  valid = valid && newestEnvText == "1";
+  const NewestOnlyChoice newestEnvChoice = newestOnlyChoice("", false, newestEnvText, true);
+  valid = valid && newestEnvChoice.newestOnly && std::string(newestEnvChoice.source) == "env";
+  valid = valid && !newestOnlyChoice("0", true, newestEnvText, true).newestOnly;
+  if (savedNewestLength && savedNewestLength < std::size(savedNewest))
+    SetEnvironmentVariableW(L"ARC_POWER_NEWEST_ONLY", savedNewest);
+  else SetEnvironmentVariableW(L"ARC_POWER_NEWEST_ONLY", nullptr);
+
+  wchar_t savedCadence[16]{};
+  const DWORD savedCadenceLength = GetEnvironmentVariableW(L"ARC_POWER_PRESENT_CADENCE", savedCadence,
+      static_cast<DWORD>(std::size(savedCadence)));
+  SetEnvironmentVariableW(L"ARC_POWER_PRESENT_CADENCE", L"display");
+  const std::string cadenceEnvText = environmentText(L"ARC_POWER_PRESENT_CADENCE");
+  valid = valid && cadenceEnvText == "display";
+  const PresentCadenceChoice cadenceEnvChoice = presentCadenceChoice("", false, cadenceEnvText, !cadenceEnvText.empty());
+  valid = valid && cadenceEnvChoice.cadence == PresentCadence::Display
+      && std::string(cadenceEnvChoice.source) == "env";
+  valid = valid && presentCadenceChoice("source", true, cadenceEnvText, true).cadence == PresentCadence::Source;
+  if (savedCadenceLength && savedCadenceLength < std::size(savedCadence))
+    SetEnvironmentVariableW(L"ARC_POWER_PRESENT_CADENCE", savedCadence);
+  else SetEnvironmentVariableW(L"ARC_POWER_PRESENT_CADENCE", nullptr);
+
+  // Each flag is reflected in the INFO PRESENTER line with the exact shape.
+  const std::string legacyTunedBase = presenterReportLine(PresenterPath::Legacy,
+      kPresenterReasonRequested, S_OK, captureScaleWgc);
+  valid = valid && legacyTunedBase + presenterTuningSuffix(2, true, false, PresentCadence::Source)
+      == "INFO PRESENTER path=legacy-composition reason=legacy-requested hr=0x00000000 capture=wgc latency=2 waitable=true newestOnly=0 cadence=source";
+  valid = valid && legacyTunedBase + presenterTuningSuffix(1, true, false, PresentCadence::Source)
+      == "INFO PRESENTER path=legacy-composition reason=legacy-requested hr=0x00000000 capture=wgc latency=1 waitable=true newestOnly=0 cadence=source";
+  valid = valid && legacyTunedBase + presenterTuningSuffix(2, true, true, PresentCadence::Source)
+      == "INFO PRESENTER path=legacy-composition reason=legacy-requested hr=0x00000000 capture=wgc latency=2 waitable=true newestOnly=1 cadence=source";
+  // The cadence lever reports the resolved value on the same line, so the two
+  // values are distinguishable from the log alone.
+  valid = valid && legacyTunedBase + presenterTuningSuffix(2, true, false, PresentCadence::Display)
+      == "INFO PRESENTER path=legacy-composition reason=legacy-requested hr=0x00000000 capture=wgc latency=2 waitable=true newestOnly=0 cadence=display";
+
+  if (!valid) { error("presenter-selection probe failed"); return false; }
+  std::cout << "presenter-selection-probe capture-wgc=" << reportedWgc << std::endl;
+  std::cout << "presenter-selection-probe capture-dda=" << reportedDda << std::endl;
+  std::cout << "presenter-selection-probe scale-dda-warning=" << scaleRefusal << std::endl;
+  std::cout << "presenter-selection-probe PASS auto=legacy-default env-flip=rejected cli-flip=diagnostic-only"
+      << " cli-over-env reporting=exact capture=cli-over-env unknown=warn+auto"
+      << " fallback=legacy-set-reported scale-dda-refused"
+      << " tuning=defaults(latency=2,newestOnly=0,cadence=source) cli-over-env cadence=cli-over-env warnings=exact"
+      << std::endl;
+  return true;
 }
 
 HWND matchingForeground(DWORD pid) {
@@ -1548,15 +3592,362 @@ bool resolveWindowCaptureClientCrop(HWND target, UINT frameWidth, UINT frameHeig
   return false;
 }
 
+void ensureOverlayClass() {
+  WNDCLASSW wc{}; wc.lpfnWndProc = overlayProc; wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = kOverlayClass;
+  if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+    throw hresult_error(HRESULT_FROM_WIN32(GetLastError()), L"RegisterClassW failed");
+}
+
+// --------------------------------------------------------------- presenter probe
+// Diagnostic mode (--probe-presenter) that separates the helper's two halves:
+// capture+GPU (cell A) and presentation (cells B/C). It reuses Runtime and
+// WindowCapture unchanged, runs for a fixed number of seconds, and never
+// touches the stdin command protocol.
+
+enum class ProbePresenter { None, CaptureOnly, OverlayOnly, Both };
+enum class ProbeParse { NotRequested, Requested, Invalid };
+
+struct ProbeOptions {
+  ProbePresenter presenter{ProbePresenter::None};
+  unsigned seconds{140};
+  bool geometryOutput{false};
+  bool patternAnimated{false};
+  bool affinity{true};
+  DWORD targetPid{};
+};
+
+constexpr int kProbeSharpness = 50;
+
+ProbeParse parseProbeArguments(int argc, wchar_t** argv, ProbeOptions& options) {
+  bool requested = false;
+  for (int index = 1; index < argc; ++index) {
+    const std::wstring_view argument(argv[index]);
+    std::wstring_view value;
+    unsigned long long number{};
+    if (probeValue(argument, L"--probe-presenter=", value)) {
+      requested = true;
+      if (value == L"capture-only") options.presenter = ProbePresenter::CaptureOnly;
+      else if (value == L"overlay-only") options.presenter = ProbePresenter::OverlayOnly;
+      else if (value == L"both") options.presenter = ProbePresenter::Both;
+      else { error("--probe-presenter expects capture-only|overlay-only|both"); return ProbeParse::Invalid; }
+    } else if (probeValue(argument, L"--probe-seconds=", value)) {
+      if (!parseUnsignedDecimal(std::string(value.begin(), value.end()), 86400, number) || number == 0) {
+        error("--probe-seconds expects 1..86400"); return ProbeParse::Invalid;
+      }
+      options.seconds = static_cast<unsigned>(number);
+    } else if (probeValue(argument, L"--probe-geometry=", value)) {
+      if (value == L"client") options.geometryOutput = false;
+      else if (value == L"output") options.geometryOutput = true;
+      else { error("--probe-geometry expects client|output"); return ProbeParse::Invalid; }
+    } else if (probeValue(argument, L"--probe-pattern=", value)) {
+      if (value == L"static") options.patternAnimated = false;
+      else if (value == L"animated") options.patternAnimated = true;
+      else { error("--probe-pattern expects static|animated"); return ProbeParse::Invalid; }
+    } else if (probeValue(argument, L"--probe-affinity=", value)) {
+      if (value == L"on") options.affinity = true;
+      else if (value == L"off") options.affinity = false;
+      else { error("--probe-affinity expects on|off"); return ProbeParse::Invalid; }
+    } else if (probeValue(argument, L"--target-pid=", value)) {
+      if (!parseUnsignedDecimal(std::string(value.begin(), value.end()), MAXDWORD, number) || number == 0) {
+        error("--target-pid expects a nonzero decimal process id"); return ProbeParse::Invalid;
+      }
+      options.targetPid = static_cast<DWORD>(number);
+    }
+  }
+  if (!requested) return ProbeParse::NotRequested;
+  if (options.targetPid == 0) { error("--probe-presenter requires --target-pid=<decimal-pid>"); return ProbeParse::Invalid; }
+  return ProbeParse::Requested;
+}
+
+BOOL WINAPI probeControlHandler(DWORD type) {
+  if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT) {
+    g_stop.store(true);
+    return TRUE;
+  }
+  return FALSE;
+}
+
+struct ProbeTargetSearch { DWORD pid{}; HWND best{}; long long area{}; };
+
+BOOL CALLBACK probeTargetWindowCallback(HWND window, LPARAM context) {
+  auto& search = *reinterpret_cast<ProbeTargetSearch*>(context);
+  DWORD pid{};
+  GetWindowThreadProcessId(window, &pid);
+  if (pid != search.pid) return TRUE;
+  if (!IsWindowVisible(window) || IsIconic(window)) return TRUE;
+  if (GetWindow(window, GW_OWNER)) return TRUE;
+  if (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
+  RECT bounds{};
+  if (!GetWindowRect(window, &bounds)) return TRUE;
+  const long long area = static_cast<long long>(bounds.right - bounds.left) * static_cast<long long>(bounds.bottom - bounds.top);
+  if (area > search.area) { search.area = area; search.best = window; }
+  return TRUE;
+}
+
+HWND probeTargetWindow(DWORD pid) {
+  if (!pid) return nullptr;
+  const HWND foreground = matchingForeground(pid);
+  if (foreground) return foreground;
+  ProbeTargetSearch search; search.pid = pid;
+  EnumWindows(probeTargetWindowCallback, reinterpret_cast<LPARAM>(&search));
+  return search.best;
+}
+
+// Synthetic overlay content for the overlay-only cell: no capture, but a real
+// GPU pass and a real present of the same layered composed surface.
+class SyntheticOverlaySource {
+ public:
+  bool create(ID3D11Device* device, ID3D11DeviceContext* context, UINT width, UINT height) {
+    if (!device || !context || !width || !height) return false;
+    context_ = context; width_ = width; height_ = height;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width; desc.Height = height; desc.MipLevels = 1; desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DYNAMIC; desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture_))) return false;
+    if (FAILED(device->CreateShaderResourceView(texture_.Get(), nullptr, &srv_))) return false;
+    return fill(0);
+  }
+  ID3D11Texture2D* texture() const { return texture_.Get(); }
+  ID3D11ShaderResourceView* srv() const { return srv_.Get(); }
+  bool fill(unsigned phase) {
+    if (!context_ || !texture_) return false;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context_->Map(texture_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+    auto* rows = static_cast<unsigned char*>(mapped.pData);
+    for (UINT y = 0; y < height_; ++y) {
+      auto* pixel = reinterpret_cast<unsigned*>(rows + static_cast<size_t>(y) * mapped.RowPitch);
+      for (UINT x = 0; x < width_; ++x) {
+        const unsigned band = ((x + phase) % 96u) < 48u ? 0x60u : 0x00u;
+        const unsigned red = (x * 255u) / width_;
+        const unsigned green = (y * 255u) / height_;
+        pixel[x] = 0xFF000000u | (red << 16) | (green << 8) | band;  // BGRA
+      }
+    }
+    context_->Unmap(texture_.Get(), 0);
+    return true;
+  }
+ private:
+  ComPtr<ID3D11Texture2D> texture_;
+  ComPtr<ID3D11ShaderResourceView> srv_;
+  ID3D11DeviceContext* context_{};
+  UINT width_{}, height_{};
+};
+
+bool runPresenterProbe(const ProbeOptions& options) {
+  const bool overlayOnly = options.presenter == ProbePresenter::OverlayOnly;
+  const bool captureOnly = options.presenter == ProbePresenter::CaptureOnly;
+  const bool captureMode = !overlayOnly;  // capture-only and both capture frames
+  const char* modeName = captureOnly ? "capture-only" : overlayOnly ? "overlay-only" : "both";
+  const char* cellName = captureOnly ? "A" : overlayOnly ? (options.affinity ? "B" : "C") : "both";
+  const char* geometryName = options.geometryOutput ? "output" : "client";
+  const char* patternName = options.patternAnimated ? "animated" : "static";
+  const char* affinityName = options.affinity ? "on" : "off";
+
+  // A mode may only run when it can honour the requested capture route. Do not
+  // relabel an incompatible request: reject it and mark the cell invalid.
+  const char* invalidReason = probeCaptureRejection(overlayOnly, captureMode, g_capturePreference);
+  if (invalidReason) {
+    error(std::string("PROBE cell=") + cellName + " invalid=1 reason=" + invalidReason
+        + " capturePreference=" + capturePreferenceName(g_capturePreference)
+        + " mode=" + modeName + "; this cell cannot honour the capture request");
+    statusLine(std::string("INFO PROBE cell=") + cellName + " complete=0 invalid=1 reason=" + invalidReason
+        + " capturePreference=" + capturePreferenceName(g_capturePreference) + " mode=" + modeName);
+    return false;
+  }
+
+  const CaptureRoute captureRoute = captureMode ? CaptureRoute::Wgc : CaptureRoute::None;
+  ensureOverlayClass();
+  SetConsoleCtrlHandler(probeControlHandler, TRUE);
+  statusLine(std::string("INFO PROBE presenterPreference=") + (g_presenterPreference == PresenterPreference::Auto ? "auto"
+      : g_presenterPreference == PresenterPreference::Flip ? "flip" : "legacy")
+      + " capturePreference=" + capturePreferenceName(g_capturePreference)
+      + " capture=" + captureRouteName(captureRoute));
+  statusLine(std::string("INFO PROBE cell=") + cellName + " seconds=" + std::to_string(options.seconds)
+      + " affinity=" + affinityName + " geometry=" + geometryName + " mode=" + modeName
+      + " pattern=" + patternName + " capture=" + captureRouteName(captureRoute)
+      + " targetPid=" + std::to_string(options.targetPid) + " start=1");
+
+  Runtime runtime;
+  runtime.captureDecision = CaptureDecision{captureRoute,
+      captureMode ? CapturePreference::Wgc : CapturePreference::Auto, kCaptureReasonRequested, false};
+  runtime.probeActive = true;
+  runtime.probeAffinityEnabled = options.affinity;
+  runtime.probeNoPresent = captureOnly;
+  runtime.probeSuppressShow = captureOnly;
+
+  const HANDLE createdEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!createdEvent) throw hresult_error(HRESULT_FROM_WIN32(GetLastError()), L"Create probe frame event failed");
+  struct ProbeEvent { HANDLE handle; ~ProbeEvent() { if (handle) CloseHandle(handle); } } frameEvent{createdEvent};
+  WindowCapture windowCapture;
+
+  const HWND target = probeTargetWindow(options.targetPid);
+  if (!target)
+    throw hresult_error(E_INVALIDARG, L"--target-pid has no visible top-level window in this session; start the game window first");
+  const RECT clientBounds = clientScreenBounds(target);
+  if (clientBounds.right <= clientBounds.left || clientBounds.bottom <= clientBounds.top)
+    throw hresult_error(E_INVALIDARG, L"--target-pid window has an empty client area");
+
+  runtime.initializeDevice(target, false);
+  const RECT overlayBounds = options.geometryOutput ? runtime.outputBounds : clientBounds;
+  runtime.createOverlay(overlayBounds, target, false, true);
+  runtime.asrMode = false;
+  runtime.viewport = RECT{0, 0, static_cast<LONG>(runtime.width), static_cast<LONG>(runtime.height)};
+
+  SyntheticOverlaySource synthetic;
+  if (overlayOnly) {
+    constexpr UINT kSyntheticWidth = 320, kSyntheticHeight = 180;
+    if (!synthetic.create(runtime.device.Get(), runtime.context.Get(), kSyntheticWidth, kSyntheticHeight))
+      throw hresult_error(E_FAIL, L"Create synthetic overlay source failed");
+    runtime.cropTexture = synthetic.texture();
+    runtime.cropSrv = synthetic.srv();
+    runtime.sourceWidth = kSyntheticWidth; runtime.sourceHeight = kSyntheticHeight;
+    runtime.cropFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+  } else if (!windowCapture.start(target, runtime.device.Get(), createdEvent, statusLine)) {
+    throw hresult_error(E_FAIL, L"Windows.Graphics.Capture could not start for --target-pid");
+  }
+
+  DWORD appliedAffinity{};
+  const bool affinityReadable = GetWindowDisplayAffinity(runtime.overlay, &appliedAffinity) != FALSE;
+  statusLine(std::string("INFO PROBE_WINDOW cell=") + cellName
+      + " visible=" + (IsWindowVisible(runtime.overlay) ? "1" : "0")
+      + " affinityApplied=" + affinityName
+      + " affinityReadback=" + (affinityReadable ? std::to_string(static_cast<unsigned long>(appliedAffinity)) : std::string("unreadable"))
+      + " width=" + std::to_string(runtime.width) + " height=" + std::to_string(runtime.height)
+      + " presenterPath=" + (runtime.flipPresenter() ? "flip-discard-hwnd" : "legacy-composition"));
+
+  const auto started = std::chrono::steady_clock::now();
+  const auto deadline = started + std::chrono::seconds(options.seconds);
+  unsigned long long renders = 0;
+  unsigned long long capturedFrames = 0;
+  unsigned phase = 0;
+  bool geometryRejected = false;
+  while (!g_stop.load() && std::chrono::steady_clock::now() < deadline) {
+    pumpMessages();
+    try {
+      if (overlayOnly) {
+        // Paced only by the composition waitable: no capture, no source arrival.
+        if (!runtime.admitCapturedFrame(16)) { pumpMessages(); continue; }
+        if (options.patternAnimated) synthetic.fill(++phase);
+        ++renders;
+        const bool presented = runtime.render(runtime.cropTexture.Get(), runtime.sourceWidth,
+            runtime.sourceHeight, kProbeSharpness);
+        if (presented) { runtime.showOverlay(); pumpMessages(); }
+        continue;
+      }
+      if (!runtime.frameAdmitted && !runtime.admitCapturedFrame(16)) { pumpMessages(); continue; }
+      ResetEvent(createdEvent);
+      // --newest-only=1 drains every queued capture and keeps only the newest;
+      // each replaced frame is counted as superseded, never as abandoned. The
+      // default keeps the historical bounded drain (newest of at most two).
+      // Display cadence also never queues more than one pending render, so it
+      // always drains to the newest capture and counts the replaced ones.
+      const bool newestDrain = g_newestOnly || runtime.displayCadence();
+      WindowCapture::Frame frame = newestDrain
+          ? windowCapture.nextNewestFrame(runtime.device.Get(), runtime.presentPacing.superseded)
+          : windowCapture.nextFrame(runtime.device.Get());
+      const CadenceAction action = cadenceAction(
+          runtime.displayCadence() ? PresentCadence::Display : PresentCadence::Source,
+          frame.texture && frame.width && frame.height, runtime.hasRenderedContent);
+      if (!frame.texture || !frame.width || !frame.height) {
+        if (action == CadenceAction::PresentDuplicate && runtime.frameAdmitted) {
+          // Display tick without a new capture: re-present the image already on
+          // screen, never re-run the shader, never count a discard.
+          if (runtime.presentOverlay()) {
+            ++runtime.presentPacing.duplicatePresents;
+            runtime.showOverlay();
+          }
+          pumpMessages();
+          continue;
+        }
+        MsgWaitForMultipleObjectsEx(1, &createdEvent, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        pumpMessages();
+        continue;
+      }
+      const RECT currentBounds = clientScreenBounds(target);
+      const LONG cropWidth = currentBounds.right - currentBounds.left;
+      const LONG cropHeight = currentBounds.bottom - currentBounds.top;
+      UINT sourceX = 0, sourceY = 0;
+      if (cropWidth <= 0 || cropHeight <= 0
+          || !resolveWindowCaptureClientCrop(target, frame.width, frame.height, currentBounds, sourceX, sourceY)) {
+        if (!geometryRejected) warning("probe frame geometry does not match the --target-pid client area; skipping misaligned frames");
+        geometryRejected = true;
+        frame.close();
+        messageAwareDelay(50);
+        continue;
+      }
+      geometryRejected = false;
+      ++capturedFrames;
+      ++renders;
+      const bool presented = runtime.renderCapturedWindow(frame.texture.Get(), sourceX, sourceY,
+          static_cast<UINT>(cropWidth), static_cast<UINT>(cropHeight), false, kProbeSharpness);
+      frame.close();
+      if (presented) runtime.showOverlay();
+    } catch (const hresult_error& e) {
+      warning("probe frame failed (HRESULT " + std::to_string(static_cast<unsigned long>(e.code().value)) + "): " + to_string(e.message()));
+      messageAwareDelay(100);
+    }
+  }
+
+  const double elapsedSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  statusLine(std::string("INFO PROBE_WINDOW cell=") + cellName
+      + " visible=" + (IsWindowVisible(runtime.overlay) ? "1" : "0")
+      + " everShown=" + (runtime.overlayVisible ? "1" : "0")
+      + " affinityApplied=" + affinityName + " at=exit");
+  // Count a still-pending frame as a discard before reporting so teardown can
+  // never hide one. destroyOverlay then sees the cleared state.
+  runtime.discardPendingFrame();
+  const bool cancelled = g_stop.load();
+  // Completion requires mode-appropriate work: capture cells need captured
+  // frames, overlay cells need presents. "both" needs both halves.
+  const bool modeWork = captureOnly ? capturedFrames > 0
+      : overlayOnly ? runtime.capturePresents > 0
+      : capturedFrames > 0 && runtime.capturePresents > 0;
+  const bool complete = !cancelled && modeWork;
+  const unsigned long long presents = runtime.capturePresents;
+  const unsigned long long abandoned = runtime.presentPacing.abandoned;
+  const unsigned long long stillDrawing = runtime.presentPacing.stillDrawing;
+  const unsigned long long failures = runtime.presentPacing.failures;
+  const unsigned long long occluded = runtime.presentPacing.occluded;
+  const unsigned softwareAdmissionDepthMax = runtime.presentPacing.admissionDepthMax;
+  runtime.probePresentedFps = elapsedSeconds > 0 ? static_cast<double>(presents) / elapsedSeconds : 0.0;
+  windowCapture.stop();
+  statusLine(std::string("INFO PROBE cell=") + cellName + " complete=" + (complete ? "1" : "0")
+      + " cancelled=" + (cancelled ? "1" : "0") + " modeWork=" + (modeWork ? "1" : "0")
+      + " elapsedSeconds=" + formatFixed(elapsedSeconds, 2)
+      + " capturedFrames=" + std::to_string(capturedFrames)
+      + " renders=" + std::to_string(renders) + " presents=" + std::to_string(presents)
+      + " abandoned=" + std::to_string(abandoned) + " presentStillDrawing=" + std::to_string(stillDrawing)
+      + " presentFailures=" + std::to_string(failures) + " presentOccluded=" + std::to_string(occluded)
+      + " superseded=" + std::to_string(runtime.presentPacing.superseded)
+      + " duplicatePresents=" + std::to_string(runtime.presentPacing.duplicatePresents)
+      + " presentedFps=" + formatFixed(runtime.probePresentedFps, 2)
+      + " softwareAdmissionDepthMax=" + std::to_string(softwareAdmissionDepthMax)
+      + " cadence=" + presentCadenceName(g_presentCadence));
+  if (!complete)
+    warning(std::string("PROBE cell=") + cellName + " incomplete: cancelled=" + (cancelled ? "1" : "0")
+        + " modeWork=" + (modeWork ? "1" : "0") + "; complete=0");
+  runtime.destroyOverlay();
+  return complete;
+}
+
 void run(bool readCommandInput = true) {
   Runtime runtime;
+  runtime.ddaCadenceEnabled = environmentFlagEnabled(L"ARC_POWER_DDA_CADENCE");
+  // The capture override is resolved once per run, per product route. SCALE is
+  // window capture only: decideCapture refuses dda for it. The legacy SET route
+  // is desktop-scoped by contract and keeps Desktop Duplication.
+  const CaptureDecision scaleCapture = decideCapture(g_capturePreference, CaptureContext::ScaleWindow);
+  const CaptureDecision legacyCapture = decideCapture(g_capturePreference, CaptureContext::LegacySet);
+  const char* const scaleCaptureRefusal = captureRefusalWarning(scaleCapture);
+  bool scaleCaptureRefusalReported = false;
+  bool legacyCaptureFallbackReported = false;
   ThumbnailAsrRuntime thumbnailAsr;
   WindowCapture windowCapture;
   HANDLE captureFrameEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   if (!captureFrameEvent) throw hresult_error(HRESULT_FROM_WIN32(GetLastError()), L"Create window-capture frame event failed");
-  WNDCLASSW wc{}; wc.lpfnWndProc = overlayProc; wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = kOverlayClass;
-  if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
-    throw hresult_error(HRESULT_FROM_WIN32(GetLastError()), L"RegisterClassW failed");
+  ensureOverlayClass();
   statusLine("READY screen-sharpen-v1");
   if (readCommandInput) {
     std::thread inputThread(readCommands);
@@ -1567,6 +3958,7 @@ void run(bool readCommandInput = true) {
   HWND activeWindow = nullptr;
   bool activeAnnounced = false;
   bool asrGraphicsReset = false;
+  bool asrFillCoverReported = false;
   bool captureGeometryRejected = false;
   auto nextForegroundCheck = std::chrono::steady_clock::time_point::min();
   RECT lastBounds{};
@@ -1591,8 +3983,18 @@ void run(bool readCommandInput = true) {
       if (incoming.revision != seenRevision) { command = incoming; seenRevision = incoming.revision; resetActive(); thumbnailAsr.reset(); asrGraphicsReset = false; captureGeometryRejected = false; ResetEvent(captureFrameEvent); }
       if ((!command.asr && command.percent <= 0) || command.pid == 0) { resetActive(); thumbnailAsr.reset(); runtime.resetGraphics(); lastBounds = {}; messageAwareDelay(40); continue; }
 
-      if (command.scale) {
+      // A SCALE command that asked for Desktop Duplication is refused by the
+      // resolver above; say so once, visibly, before window capture runs.
+      if (command.scale && scaleCaptureRefusal && !scaleCaptureRefusalReported) {
+        scaleCaptureRefusalReported = true;
+        warning(scaleCaptureRefusal);
+      }
+
+      // Capture route for SCALE: always window capture. decideCapture refuses
+      // Desktop Duplication for SCALE, so this branch owns every SCALE command.
+      if (command.scale && scaleCapture.route == CaptureRoute::Wgc) {
         try {
+          runtime.captureDecision = scaleCapture;
           if (!processCreationMatches(command.pid, command.expectedCreation) || !sameProcessSession(command.pid)) {
             resetActive(); runtime.resetGraphics(); lastBounds = {};
             warning("window scaling target identity ended or changed; waiting for a fresh target selection");
@@ -1656,7 +4058,21 @@ void run(bool readCommandInput = true) {
           // capture only after it is accepted. Otherwise high-rate captures can
           // repeatedly run both shaders while the output remains backpressured.
           WindowCapture::Frame frame;
-          if (!runtime.presentationPending) frame = windowCapture.nextFrame(runtime.device.Get());
+          if (!runtime.presentationPending) {
+            // See the probe loop: newest-only drains and counts superseded
+            // frames before any shader pass touches the surface. Display
+            // cadence never queues more than one pending render, so it always
+            // drains to the newest capture and counts every replaced frame.
+            frame = (g_newestOnly || runtime.displayCadence())
+                ? windowCapture.nextNewestFrame(runtime.device.Get(), runtime.presentPacing.superseded)
+                : windowCapture.nextFrame(runtime.device.Get());
+          }
+          // One decision for the whole iteration: render a real capture, retry
+          // a rejected present, or (display cadence only) re-present the image
+          // already on screen without running the shader again.
+          const CadenceAction action = cadenceAction(
+              runtime.displayCadence() ? PresentCadence::Display : PresentCadence::Source,
+              frame.texture && frame.width && frame.height, runtime.hasRenderedContent);
           bool presented = false;
           if (frame.texture && frame.width && frame.height) {
             UINT sourceX = 0, sourceY = 0;
@@ -1679,17 +4095,19 @@ void run(bool readCommandInput = true) {
             // surface across a wait. The next iteration acquires a fresh frame.
             if (!runtime.admitCapturedFrame(0)) continue;
             if (command.asr) {
-              const float fit = (std::min)(static_cast<float>(outputWidth) / sourceWidth, static_cast<float>(outputHeight) / sourceHeight);
-              const LONG scaledWidth = (std::max)(1L, static_cast<LONG>(sourceWidth * fit));
-              const LONG scaledHeight = (std::max)(1L, static_cast<LONG>(sourceHeight * fit));
-              runtime.viewport = RECT{(outputWidth - scaledWidth) / 2, (outputHeight - scaledHeight) / 2,
-                  (outputWidth - scaledWidth) / 2 + scaledWidth, (outputHeight - scaledHeight) / 2 + scaledHeight};
+              // The same fill function the thumbnail route uses. The GPU
+              // presenter draws through a viewport and cannot crop a negative
+              // origin, so cover keeps fit geometry here and says so once.
+              if (g_asrFill == ThumbnailFill::Cover && !asrFillCoverReported) {
+                asrFillCoverReported = true;
+                warning("--asr-fill=cover is only exact on the DWM thumbnail route; window capture keeps fit geometry");
+              }
+              const ThumbnailPointerMap asrMap = ThumbnailPointerMap::fill(gpuAsrFill(), runtime.outputBounds, clientBounds);
+              runtime.viewport = outputLocalRect(asrMap.image, runtime.outputBounds);
               // The transformed physical pointer resides inside the original
-              // source window, which can lie outside the enlarged viewport.
-              runtime.setOverlayHitRegion(RECT{0, 0, outputWidth, outputHeight});
-              g_mouse.game = activeWindow; g_mouse.gamePid = command.pid; g_mouse.viewport = runtime.viewport;
-              g_mouse.viewport.left += runtime.outputBounds.left; g_mouse.viewport.right += runtime.outputBounds.left;
-              g_mouse.viewport.top += runtime.outputBounds.top; g_mouse.viewport.bottom += runtime.outputBounds.top;
+              // source window, which can lie outside the enlarged image.
+              runtime.setOverlayHitRegion(outputLocalRect(asrMap.hitRegion(), runtime.outputBounds));
+              g_mouse.game = activeWindow; g_mouse.gamePid = command.pid; g_mouse.viewport = asrMap.image;
               g_mouse.sourceWidth = static_cast<UINT>(sourceWidth); g_mouse.sourceHeight = static_cast<UINT>(sourceHeight);
               if (g_cursorTransform.active() && !g_cursorTransform.matches(runtime.overlay, activeWindow, command.pid, clientBounds, g_mouse.viewport)) {
                 g_cursorTransform.stop();
@@ -1704,13 +4122,18 @@ void run(bool readCommandInput = true) {
             presented = runtime.renderCapturedWindow(frame.texture.Get(), sourceX, sourceY,
                 static_cast<UINT>(sourceWidth), static_cast<UINT>(sourceHeight), command.asr, command.percent);
             if (runtime.captureStatsEnabled) runtime.recordCaptureTiming(frame.timestamp100ns, beforeRender, Runtime::qpc());
-            runtime.presentationPending = !presented;
             frame.close();
           } else if (runtime.presentationPending) {
             // Retry only a rejected present, never a previously displayed frame.
             ++runtime.captureRetries;
             presented = runtime.presentOverlay();
-            runtime.presentationPending = !presented;
+          } else if (action == CadenceAction::PresentDuplicate && runtime.frameAdmitted) {
+            // Display tick with no new capture: re-present the already-sharpened
+            // texture. No copy, no shader pass, no admission beyond the slot the
+            // waitable just granted. The image was admitted and presented once
+            // already, so this is never an abandoned or superseded frame.
+            presented = runtime.presentOverlay();
+            if (presented) ++runtime.presentPacing.duplicatePresents;
           }
           if (presented) {
               const bool needsCursorArm = command.asr && !g_cursorTransform.active();
@@ -1742,9 +4165,46 @@ void run(bool readCommandInput = true) {
 
       // The DWM thumbnail route must remain ahead of every D3D/DDA setup call.
       // It does not share the legacy overlay's window procedure or mouse state.
-      if (command.asr) {
+      // SCALE is excluded because it always uses window capture, never DDA or
+      // the DWM thumbnail route.
+      if (command.asr && !command.scale) {
         if (!asrGraphicsReset) { runtime.resetGraphics(); lastBounds = {}; asrGraphicsReset = true; }
-        if (thumbnailAsr.tick(command.pid, command.revision, command.expectedCreation)) {
+        thumbnailAsr.setFillMode(g_asrFill);
+        bool thumbnailActive = thumbnailAsr.tick(command.pid, command.revision, command.expectedCreation);
+        // The game polls its own absolute cursor, so the pointer must sit where
+        // this route's messages say it does: warp it into the client and draw
+        // the enlarged sprite from that same physical position. Only while the
+        // game shows its own cursor; a hidden cursor is a mouse-look game's.
+        auto keepWarped = [&]() -> bool {
+          if (!thumbnailActive || !thumbnailAsr.interactive() || !thumbnailAsr.visiblePointer()) return false;
+          const auto& map = thumbnailAsr.map();
+          // No observed game shape means the sprite could only be blank: fall
+          // back to the un-warped map instead of hiding the pointer.
+          const HCURSOR shape = thumbnailAsr.gameCursor();
+          if (!shape) return false;
+          if (g_cursorTransform.active() && g_cursorTransform.matches(thumbnailAsr.host(), thumbnailAsr.gameWindow(),
+                  command.pid, thumbnailAsr.clientRect(), map.image, map.visible))
+            return true;
+          g_cursorTransform.stop();
+          if (!g_cursorTransform.captureCursor(shape)) {
+            warning("could not capture the game cursor; stopping the thumbnail block");
+            thumbnailAsr.reset();
+            thumbnailActive = false;
+            return false;
+          }
+          if (!g_cursorTransform.arm(thumbnailAsr.host(), thumbnailAsr.gameWindow(), command.pid,
+                  thumbnailAsr.clientRect(), map.image, map.visible)) {
+            warning("scaled cursor transform could not start; stopping the thumbnail block");
+            thumbnailAsr.reset();
+            thumbnailActive = false;
+            return false;
+          }
+          return true;
+        };
+        const bool warped = keepWarped();
+        thumbnailAsr.setWarpedPointer(warped);
+        if (!warped && g_cursorTransform.active()) g_cursorTransform.stop();
+        if (thumbnailActive) {
           if (!activeAnnounced) { statusLine("ACTIVE " + std::to_string(command.pid) + " ASR"); activeAnnounced = true; }
           messageAwareDelay(10);
         } else {
@@ -1767,13 +4227,29 @@ void run(bool readCommandInput = true) {
         messageAwareDelay(100); continue;
       }
       try {
+        // decideCapture never selects Desktop Duplication for SCALE, so a SCALE
+        // command here means the resolver invariant is broken; it is no longer
+        // a supported route. SET and ASR keep the legacy desktop route.
+        const bool windowScale = command.scale;
+        runtime.captureDecision = windowScale ? scaleCapture : legacyCapture;
+        if (!windowScale && legacyCapture.fallback && !legacyCaptureFallbackReported) {
+          legacyCaptureFallbackReported = true;
+          warning("CAPTURE requested=wgc applied=dda reason=legacy-set-has-no-window-capture; the legacy SET route is desktop-scoped");
+        }
+        if (windowScale && (!processCreationMatches(command.pid, command.expectedCreation) || !sameProcessSession(command.pid))) {
+          resetActive(); runtime.resetGraphics(); lastBounds = {};
+          warning("window scaling target identity ended or changed; waiting for a fresh target selection");
+          messageAwareDelay(200); continue;
+        }
         if (!runtime.usesMonitor(activeWindow)) {
           hideOverlay();
           runtime.resetGraphics();
           runtime.initializeDevice(activeWindow);
-          statusLine("INFO Desktop Duplication active on Intel Arc output; pointer shape may be composed by Windows separately");
+          statusLine(windowScale
+              ? "INFO Desktop Duplication active on Intel Arc output; SCALE frames are desktop-scoped"
+              : "INFO Desktop Duplication active on Intel Arc output; pointer shape may be composed by Windows separately");
         }
-        RECT cropBounds = command.asr ? clientScreenBounds(activeWindow) : visibleBounds(activeWindow);
+        RECT cropBounds = windowScale || command.asr ? clientScreenBounds(activeWindow) : visibleBounds(activeWindow);
         RECT clipped{
           (std::max)(cropBounds.left, runtime.outputBounds.left),
           (std::max)(cropBounds.top, runtime.outputBounds.top),
@@ -1784,12 +4260,20 @@ void run(bool readCommandInput = true) {
         const LONG outputHeight = runtime.outputBounds.bottom - runtime.outputBounds.top;
         const LONG requestedWidth = cropBounds.right - cropBounds.left;
         const LONG requestedHeight = cropBounds.bottom - cropBounds.top;
-        if (command.asr && (requestedWidth <= 0 || requestedHeight <= 0 || requestedWidth >= outputWidth || requestedHeight >= outputHeight ||
-            !rectEqual(clipped, cropBounds))) {
-          hideOverlay(); lastBounds = {};
-          warning("ASR requires a client area smaller than and fully contained within the output; waiting for an eligible windowed game");
-          messageAwareDelay(250);
-          continue;
+        if (windowScale || command.asr) {
+          if (requestedWidth <= 0 || requestedHeight <= 0 || !rectEqual(clipped, cropBounds)) {
+            hideOverlay(); lastBounds = {};
+            warning(windowScale ? "selected window must be fully visible on one display"
+                : "ASR requires a client area smaller than and fully contained within the output; waiting for an eligible windowed game");
+            messageAwareDelay(windowScale ? 150 : 250);
+            continue;
+          }
+          if (command.asr && (requestedWidth >= outputWidth || requestedHeight >= outputHeight)) {
+            hideOverlay(); lastBounds = {};
+            warning("upscaling requires a window smaller than the output display");
+            messageAwareDelay(150);
+            continue;
+          }
         }
         if (clipped.right <= clipped.left || clipped.bottom <= clipped.top) {
           hideOverlay();
@@ -1800,35 +4284,69 @@ void run(bool readCommandInput = true) {
         runtime.updateSourceGeometry(cropBounds);
         if (!runtime.overlay || !rectEqual(overlayBounds, lastBounds) || runtime.asrMode != command.asr) {
           hideOverlay();
+          // Desktop Duplication paces the loop through AcquireNextFrame, so no
+          // capture waitable is requested from the presenter on this route.
           runtime.createOverlay(overlayBounds, activeWindow, command.asr);
           runtime.asrMode = command.asr;
           lastBounds = overlayBounds;
         }
-        if (command.asr) {
-          const float scale = (std::min)(static_cast<float>(outputWidth) / requestedWidth, static_cast<float>(outputHeight) / requestedHeight);
-          const LONG scaledWidth = (std::max)(1L, static_cast<LONG>(requestedWidth * scale));
-          const LONG scaledHeight = (std::max)(1L, static_cast<LONG>(requestedHeight * scale));
-          runtime.viewport = RECT{(outputWidth - scaledWidth) / 2, (outputHeight - scaledHeight) / 2,
-              (outputWidth - scaledWidth) / 2 + scaledWidth, (outputHeight - scaledHeight) / 2 + scaledHeight};
-          runtime.setOverlayHitRegion(runtime.viewport);
-          g_mouse.game = activeWindow; g_mouse.gamePid = command.pid; g_mouse.viewport = runtime.viewport;
-          g_mouse.viewport.left += runtime.outputBounds.left; g_mouse.viewport.right += runtime.outputBounds.left;
-          g_mouse.viewport.top += runtime.outputBounds.top; g_mouse.viewport.bottom += runtime.outputBounds.top;
+        if (windowScale) {
+          if (command.asr) {
+            if (g_asrFill == ThumbnailFill::Cover && !asrFillCoverReported) {
+              asrFillCoverReported = true;
+              warning("--asr-fill=cover is only exact on the DWM thumbnail route; window capture keeps fit geometry");
+            }
+            const ThumbnailPointerMap asrMap = ThumbnailPointerMap::fill(gpuAsrFill(), runtime.outputBounds, cropBounds);
+            runtime.viewport = outputLocalRect(asrMap.image, runtime.outputBounds);
+            // The transformed physical pointer resides inside the original
+            // source window, which can lie outside the enlarged image.
+            runtime.setOverlayHitRegion(outputLocalRect(asrMap.hitRegion(), runtime.outputBounds));
+            g_mouse.game = activeWindow; g_mouse.gamePid = command.pid; g_mouse.viewport = asrMap.image;
+            g_mouse.sourceWidth = static_cast<UINT>(requestedWidth); g_mouse.sourceHeight = static_cast<UINT>(requestedHeight);
+            if (g_cursorTransform.active() && !g_cursorTransform.matches(runtime.overlay, activeWindow, command.pid, cropBounds, g_mouse.viewport))
+              g_cursorTransform.stop();
+          } else {
+            runtime.viewport = RECT{0, 0, static_cast<LONG>(runtime.width), static_cast<LONG>(runtime.height)};
+            g_mouse.game = nullptr; g_mouse.gamePid = 0; g_mouse.viewport = {}; g_mouse.sourceWidth = g_mouse.sourceHeight = 0;
+          }
+        } else if (command.asr) {
+          const ThumbnailPointerMap asrMap = ThumbnailPointerMap::fill(gpuAsrFill(), runtime.outputBounds, cropBounds);
+          runtime.viewport = outputLocalRect(asrMap.image, runtime.outputBounds);
+          runtime.setOverlayHitRegion(outputLocalRect(asrMap.hitRegion(), runtime.outputBounds));
+          g_mouse.game = activeWindow; g_mouse.gamePid = command.pid; g_mouse.viewport = asrMap.image;
           g_mouse.sourceWidth = static_cast<UINT>(requestedWidth); g_mouse.sourceHeight = static_cast<UINT>(requestedHeight);
         }
+        const auto announceActive = [&]() {
+          if (activeAnnounced || !runtime.overlayVisible) return;
+          statusLine("ACTIVE " + std::to_string(command.pid) + (windowScale ? " SCALE" : command.asr ? " ASR" : ""));
+          activeAnnounced = true;
+        };
+        // AIS still owns the transformed pointer on the desktop route; arming
+        // happens after the overlay is shown, exactly like the window route.
+        const auto showPresentedOverlay = [&]() -> bool {
+          runtime.showOverlay();
+          if (windowScale && command.asr && !g_cursorTransform.active()
+              && !g_cursorTransform.arm(runtime.overlay, activeWindow, command.pid, cropBounds, g_mouse.viewport)) {
+            warning("scaled cursor transform could not start; stopping the selected window overlay");
+            return false;
+          }
+          announceActive();
+          return true;
+        };
         DXGI_OUTDUPL_FRAME_INFO frameInfo{};
         ComPtr<IDXGIResource> resource;
+        const long long acquireStart = runtime.ddaCadenceEnabled ? Runtime::qpc() : 0;
         HRESULT acquireHr = runtime.duplication->AcquireNextFrame(0, &frameInfo, &resource);
+        if (runtime.ddaCadenceEnabled) runtime.noteDdaAcquire(acquireStart, Runtime::qpc(), acquireHr);
         if (acquireHr == DXGI_ERROR_WAIT_TIMEOUT) {
           if (runtime.presentationPending) {
             const bool presented = runtime.presentOverlay();
-            runtime.presentationPending = !presented;
-            if (presented) {
-              runtime.showOverlay();
-              if (!activeAnnounced && runtime.overlayVisible) { statusLine("ACTIVE " + std::to_string(command.pid) + (command.asr ? " ASR" : "")); activeAnnounced = true; }
-            }
+            if (presented && !showPresentedOverlay()) { hideOverlay(); messageAwareDelay(500); continue; }
           }
-          waitForMessages(2); continue;
+          const long long idleStart = runtime.ddaCadenceEnabled ? Runtime::qpc() : 0;
+          waitForMessages(2);
+          if (runtime.ddaCadenceEnabled) runtime.noteDdaIdleWait(idleStart, Runtime::qpc());
+          continue;
         }
         if (acquireHr == DXGI_ERROR_ACCESS_LOST) {
           warning("Desktop Duplication access was lost; releasing output and retrying shortly");
@@ -1845,11 +4363,7 @@ void run(bool readCommandInput = true) {
         if (frameInfo.LastPresentTime.QuadPart == 0 && !runtime.sourceRefreshPending) {
           if (runtime.presentationPending) {
             const bool presented = runtime.presentOverlay();
-            runtime.presentationPending = !presented;
-            if (presented) {
-              runtime.showOverlay();
-              if (!activeAnnounced && runtime.overlayVisible) { statusLine("ACTIVE " + std::to_string(command.pid) + (command.asr ? " ASR" : "")); activeAnnounced = true; }
-            }
+            if (presented && !showPresentedOverlay()) { hideOverlay(); messageAwareDelay(500); continue; }
           }
           continue;
         }
@@ -1881,18 +4395,30 @@ void run(bool readCommandInput = true) {
           }
           D3D11_BOX box{left, top, 0, left + cropWidth, top + cropHeight, 1};
           runtime.context->CopySubresourceRegion(runtime.cropTexture.Get(), 0, 0, 0, 0, desktop.Get(), 0, &box);
+          // The duplicated frame is only the copy source. Release it before any
+          // shader work or the blocking present so the desktop can hand the
+          // next frame over; FrameRelease still covers every earlier exit path
+          // and release() is a no-op from here on.
+          frameRelease.release();
           runtime.sourceRefreshPending = false;
-          if (command.asr) presented = runtime.renderASR(runtime.cropTexture.Get(), cropWidth, cropHeight);
+          // The desktop crop already sits in cropTexture, so the shared FSR1
+          // passes run without a second copy.
+          if (windowScale) presented = runtime.renderPreparedFrame(cropWidth, cropHeight, command.asr, command.percent);
+          else if (command.asr) presented = runtime.renderASR(runtime.cropTexture.Get(), cropWidth, cropHeight);
           else presented = runtime.render(runtime.cropTexture.Get(), cropWidth, cropHeight, command.percent);
-          runtime.presentationPending = !presented;
-          if (presented) runtime.showOverlay();
-          if (presented && !activeAnnounced && runtime.overlayVisible) { statusLine("ACTIVE " + std::to_string(command.pid) + (command.asr ? " ASR" : "")); activeAnnounced = true; }
+          if (presented) {
+            const bool needsCursorArm = windowScale && command.asr && !g_cursorTransform.active();
+            if (needsCursorArm && !g_cursorTransform.captureCursor()) {
+              warning("could not capture the game cursor; stopping the selected window overlay");
+              hideOverlay(); messageAwareDelay(500); continue;
+            }
+            if (!showPresentedOverlay()) messageAwareDelay(500);
+          }
         } catch (const hresult_error& e) {
           warning("desktop frame processing failed (HRESULT " + std::to_string(static_cast<unsigned long>(e.code().value)) + "): " + to_string(e.message()));
           hideOverlay(); lastBounds = {};
           processingFailed = true;
         }
-        frameRelease.release();
         if (processingFailed) messageAwareDelay(500);
       } catch (const hresult_error& e) {
         warning("Desktop Duplication setup failed (HRESULT " + std::to_string(static_cast<unsigned long>(e.code().value)) + "): " + to_string(e.message()));
@@ -1904,6 +4430,7 @@ void run(bool readCommandInput = true) {
     resetActive();
     throw;
   }
+  runtime.reportDdaCadence();
   resetActive();
   g_mouseDispatcher.stop();
   CloseHandle(captureFrameEvent);
@@ -1914,15 +4441,34 @@ void run(bool readCommandInput = true) {
 int wmain(int argc, wchar_t** argv) {
   try {
     if (argc == 2 && std::wstring_view(argv[1]) == L"--help") {
-      std::wcout << L"ArcPower.ScreenSharpen: stdin commands SCALE <pid> <creation-filetime> <0|1> <0-100>, SET <pid> <0-100>, ASR <...>, or STOP. Test probes: --probe-command-parser, --probe-mouse-mapping, --probe-mouse-dispatcher, --probe-fsr-shader.\n";
+      std::wcout << L"ArcPower.ScreenSharpen: stdin commands SCALE <pid> <creation-filetime> <0|1> <0-100>, SET <pid> <0-100>, ASR <...>, or STOP. Test probes: --probe-command-parser, --probe-mouse-mapping, --probe-mouse-dispatcher, --probe-fsr-shader, --probe-capture-pacing, --probe-newest-frame, --probe-present-cadence, --probe-presenter-selection, --probe-log-timestamp, --probe-dda-cadence, --probe-dwm-fill.\n";
+      std::wcout << L"Presenter: --presenter=<auto|legacy|flip>. Default auto and legacy both use the shipped legacy composition presenter. flip is an explicit, diagnostic-only opt-in for measurement work and is never selected by default, by ARC_POWER_PRESENTER, or by any fallback path. It is not shippable: cross-process click-through is not demonstrated (HTTRANSPARENT forwards hit-tests only within the owning thread), Present(0,0) blocks the same thread as the message pump and teardown, and measured pacing was identical to legacy. ARC_POWER_PRESENTER accepts only auto|legacy; the CLI flag wins.\n";
+      std::wcout << L"Capture (SCALE/AIS path): --capture=<auto|wgc|dda>. ARC_POWER_CAPTURE sets the same value; the CLI flag wins. Default auto: Windows.Graphics.Capture for SCALE. dda is refused for SCALE: Desktop Duplication starves the game's presentation path and has reproduced a GPU crash on Intel Arc, so a SCALE run warns once and uses Windows.Graphics.Capture. The legacy SET verb still uses DXGI Desktop Duplication, where dda is unchanged. An unknown value warns and behaves as auto. INFO PRESENTER reports capture=<none|wgc|dda>: none is the overlay-only diagnostic cell, which starts no capture. An unhonoured request adds captureRequested= and captureReason=.\n";
+      std::wcout << L"Presenter probe (diagnostic, fixed duration, no stdin): --probe-presenter=<capture-only|overlay-only|both> --target-pid=<pid> [--probe-seconds=<1..86400>] [--probe-geometry=<client|output>] [--probe-pattern=<static|animated>] [--probe-affinity=<on|off>]\n";
+      std::wcout << L"  capture-only: capture and the GPU pass run; the output window is created and stays hidden with SW_HIDE, so it holds no plane; nothing is presented and each admitted frame counts as abandoned.\n";
+      std::wcout << L"  overlay-only:  no capture; the overlay content is generated synthetically (static|animated), shown and presented, paced only by the composition waitable.\n";
+      std::wcout << L"  both:          capture plus a shown, presented overlay (the full helper path).\n";
+      std::wcout << L"  --probe-affinity=off skips SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE), leaving the surface capturable.\n";
+      std::wcout << L"  Report lines: INFO PRESENTER path=<..>, INFO PROBE cell=<..> (start and exit), INFO CAPTURE_SUMMARY with abandoned, presentStillDrawing, presentFailures, presentOccluded, superseded, presentedFps and softwareAdmissionDepthMax (software admission depth, not DXGI queue depth). An incompatible --capture request marks the cell invalid (complete=0) instead of relabelling it; overlay-only reports capture=none.\n";
+      std::wcout << L"Presenter tuning (diagnostic, legacy + WGC path only): --frame-latency=<1|2> (ARC_POWER_FRAME_LATENCY, default 2) calls SetMaximumFrameLatency on the legacy swap chain and verifies it with GetMaximumFrameLatency; --newest-only=<0|1> (ARC_POWER_NEWEST_ONLY, default 0) drains every queued capture and renders only the newest, counting each replaced frame as superseded. The CLI wins over the environment; an invalid value warns and uses the default. INFO PRESENTER reports latency=<n> waitable=<true|false> newestOnly=<0|1> cadence=<source|display>, and INFO CAPTURE_SUMMARY reports superseded=<n> (never abandoned), duplicatePresents=<n> and cadence=<source|display>.\n";
+      std::wcout << L"Present cadence (diagnostic, legacy + WGC path only): --present-cadence=<source|display> (ARC_POWER_PRESENT_CADENCE, default source). source presents one image per captured frame (today's behaviour). display keeps the shader proportional to real captures but presents on every frame-latency-waitable tick, re-presenting the already-sharpened texture when no new capture arrived; such a tick is counted in duplicatePresents=, never in superseded=, abandoned= or renders=. A new capture replaces an unrendered one and counts in superseded=. The CLI wins over the environment; an invalid value warns and uses the default. DDA and the flip presenter are unaffected.\n";
+      std::wcout << L"Log timestamps (diagnostic only): the prefix is enabled solely by the explicit --log-timestamps CLI flag, e.g. [12:34:56.789 +1234ms] READY screen-sharpen-v1. ARC_POWER_LOG_TIMESTAMPS is ignored: a managed app launch inherits the app's environment and must never be able to prefix the READY/ACTIVE/IDLE protocol records. Without the flag the output stays byte-identical.\n";
+      std::wcout << L"DDA cadence probe (opt-in, inert by default): set ARC_POWER_DDA_CADENCE=1 on a Desktop Duplication run to print INFO DDA_CADENCE at STOP with acquisitionsPerSecond, acquireCallMs, idleWaitMs, presentBlockMs and blockedPercent. It does not change the cadence; use it to judge a future 10-16 ms cadence from a live run.\n";
+      std::wcout << L"ASR fill: --asr-fill=<fit|stretch|cover> (ARC_POWER_ASR_FILL, default stretch) selects how the game's client image fills the output. fit letterboxes (1.2x for 1440x900 into 1080p). stretch maps the client onto the whole output, 4/3 by 6/5 for that source (11.1% anisotropy), with no bars. cover scales uniformly by 4/3 into a 1920x1200 image at y=-60, so client rows [45,855) are visible and the rest is cropped. One geometry supplies the DWM destination, the host input region, the message map and the enlarged pointer sprite; the CLI wins over the environment and an invalid value warns and keeps stretch. cover is exact only on the DWM thumbnail route: window capture keeps fit geometry and warns once.\n";
+      std::wcout << L"DWM fill probe (diagnostic, self-contained windows, no game): --probe-dwm-fill creates a patterned 1440x900 source and a full-output host, registers a thumbnail to the whole output, reads the host's own pixels back from the screen and prints INFO DWM_FILL with the measured column/row spacing and first line, plus whether the mapping is stretched, letterboxed or cropped.\n";
       return 0;
     }
     if (argc == 2 && std::wstring_view(argv[1]) == L"--probe-command-parser") return nativeCommandParserProbe() ? 0 : 1;
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--probe-log-timestamp") return nativeLogTimestampProbe() ? 0 : 1;
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--probe-dda-cadence") return nativeDdaCadenceProbe() ? 0 : 1;
     if (argc == 2 && std::wstring_view(argv[1]) == L"--probe-capture-pacing") return nativeCapturePacingProbe() ? 0 : 1;
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--probe-newest-frame") return nativeNewestFrameProbe() ? 0 : 1;
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--probe-present-cadence") return nativePresentCadenceProbe() ? 0 : 1;
     if (argc == 2 && std::wstring_view(argv[1]) == L"--probe-mouse-mapping") return nativeMouseMappingProbe() ? 0 : 1;
-    if (argc == 2 && std::wstring_view(argv[1]) == L"--probe-cursor-transform") return CursorTransform::probe() ? 0 : 1;
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--probe-cursor-transform") return CursorTransform::probe() && thumbnailCursorProbe() ? 0 : 1;
     if (argc == 2 && std::wstring_view(argv[1]) == L"--probe-mouse-dispatcher") return nativeMouseDispatcherProbe() ? 0 : 1;
     if (argc == 2 && std::wstring_view(argv[1]) == L"--probe-fsr-shader") return fsrShaderCompileProbe() ? 0 : 1;
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--probe-presenter-selection") return nativePresenterSelectionProbe() ? 0 : 1;
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
       DWORD dpiError = GetLastError();
       DWORD failure = dpiError;
@@ -1948,6 +4494,128 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
       }
     }
+    // The DWM fill probe composes real windows, so it runs only after the
+    // process is per-monitor-v2 aware: its screen coordinates are physical.
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--probe-dwm-fill") return nativeDwmFillProbe() ? 0 : 1;
+
+    // Timestamp prefixes require the explicit CLI flag. The environment is
+    // never consulted, so a managed app launch cannot prefix protocol records.
+    for (int index = 1; index < argc; ++index) {
+      if (std::wstring_view(argv[index]) == L"--log-timestamps") g_logTimestampsEnabled = true;
+    }
+
+    // Presenter precedence: --presenter wins over ARC_POWER_PRESENTER, which
+    // wins over the default auto. An invalid CLI value is fatal; an invalid
+    // environment value (including flip, which is CLI-only) is reported and
+    // ignored.
+    std::string cliPresenter;
+    bool cliPresenterPresent = false;
+    for (int index = 1; index < argc; ++index) {
+      std::wstring_view value;
+      if (probeValue(std::wstring_view(argv[index]), L"--presenter=", value)) {
+        cliPresenter.assign(value.begin(), value.end());
+        cliPresenterPresent = true;
+      }
+    }
+    const std::string envPresenter = presenterEnvironmentValue();
+    const PresenterChoice presenterSetting =
+        presenterChoice(cliPresenter, cliPresenterPresent, envPresenter, !envPresenter.empty());
+    if (!presenterSetting.valid) {
+      if (cliPresenterPresent) { error("--presenter expects auto|legacy|flip"); return 2; }
+      warning("ARC_POWER_PRESENTER expects auto|legacy; flip is CLI-only; using the legacy default");
+    }
+    g_presenterPreference = presenterSetting.valid ? presenterSetting.preference : PresenterPreference::Auto;
+
+    // Capture precedence: --capture wins over ARC_POWER_CAPTURE, which wins
+    // over the default auto. Unlike the presenter, an unknown value is never
+    // fatal: it warns and behaves as auto.
+    std::string cliCapture;
+    bool cliCapturePresent = false;
+    for (int index = 1; index < argc; ++index) {
+      std::wstring_view value;
+      if (probeValue(std::wstring_view(argv[index]), L"--capture=", value)) {
+        cliCapture.assign(value.begin(), value.end());
+        cliCapturePresent = true;
+      }
+    }
+    const std::string envCapture = captureEnvironmentValue();
+    const CaptureChoice captureSetting =
+        captureChoice(cliCapture, cliCapturePresent, envCapture, !envCapture.empty());
+    if (!captureSetting.valid) {
+      warning(cliCapturePresent ? "--capture expects auto|wgc|dda; using auto"
+          : "ARC_POWER_CAPTURE expects auto|wgc|dda; using auto");
+    }
+    g_capturePreference = captureSetting.valid ? captureSetting.preference : CapturePreference::Auto;
+
+    // Frame-latency and newest-only share the same precedence rule: CLI, then
+    // environment, then the default. Unlike a bad presenter value, a bad value
+    // here is never fatal: it warns and falls back to the default.
+    std::string cliFrameLatency;
+    bool cliFrameLatencyPresent = false;
+    for (int index = 1; index < argc; ++index) {
+      std::wstring_view value;
+      if (probeValue(std::wstring_view(argv[index]), L"--frame-latency=", value)) {
+        cliFrameLatency.assign(value.begin(), value.end());
+        cliFrameLatencyPresent = true;
+      }
+    }
+    const std::string envFrameLatency = environmentText(L"ARC_POWER_FRAME_LATENCY");
+    const FrameLatencyChoice frameLatencySetting = frameLatencyChoice(
+        cliFrameLatency, cliFrameLatencyPresent, envFrameLatency, !envFrameLatency.empty());
+    if (!frameLatencySetting.valid) warning(frameLatencyWarningText(cliFrameLatencyPresent));
+    g_frameLatency = frameLatencySetting.valid ? frameLatencySetting.latency : kDefaultFrameLatency;
+
+    std::string cliNewestOnly;
+    bool cliNewestOnlyPresent = false;
+    for (int index = 1; index < argc; ++index) {
+      std::wstring_view value;
+      if (probeValue(std::wstring_view(argv[index]), L"--newest-only=", value)) {
+        cliNewestOnly.assign(value.begin(), value.end());
+        cliNewestOnlyPresent = true;
+      }
+    }
+    const std::string envNewestOnly = environmentText(L"ARC_POWER_NEWEST_ONLY");
+    const NewestOnlyChoice newestOnlySetting = newestOnlyChoice(
+        cliNewestOnly, cliNewestOnlyPresent, envNewestOnly, !envNewestOnly.empty());
+    if (!newestOnlySetting.valid) warning(newestOnlyWarningText(cliNewestOnlyPresent));
+    g_newestOnly = newestOnlySetting.valid ? newestOnlySetting.newestOnly : kDefaultNewestOnly;
+
+    std::string cliPresentCadence;
+    bool cliPresentCadencePresent = false;
+    for (int index = 1; index < argc; ++index) {
+      std::wstring_view value;
+      if (probeValue(std::wstring_view(argv[index]), L"--present-cadence=", value)) {
+        cliPresentCadence.assign(value.begin(), value.end());
+        cliPresentCadencePresent = true;
+      }
+    }
+    const std::string envPresentCadence = environmentText(L"ARC_POWER_PRESENT_CADENCE");
+    const PresentCadenceChoice presentCadenceSetting = presentCadenceChoice(
+        cliPresentCadence, cliPresentCadencePresent, envPresentCadence, !envPresentCadence.empty());
+    if (!presentCadenceSetting.valid) warning(presentCadenceWarningText(cliPresentCadencePresent));
+    g_presentCadence = presentCadenceSetting.valid ? presentCadenceSetting.cadence : kDefaultPresentCadence;
+
+    // --asr-fill: the CLI wins over the environment; a bad value warns and
+    // keeps the stretch default instead of failing a managed launch.
+    std::string cliAsrFill;
+    bool cliAsrFillPresent = false;
+    for (int index = 1; index < argc; ++index) {
+      std::wstring_view value;
+      if (probeValue(std::wstring_view(argv[index]), L"--asr-fill=", value)) {
+        cliAsrFill.assign(value.begin(), value.end());
+        cliAsrFillPresent = true;
+      }
+    }
+    const std::string envAsrFill = environmentText(L"ARC_POWER_ASR_FILL");
+    const AsrFillChoice asrFillSetting =
+        asrFillChoice(cliAsrFill, cliAsrFillPresent, envAsrFill, !envAsrFill.empty());
+    if (!asrFillSetting.valid) warning(asrFillWarningText(cliAsrFillPresent));
+    g_asrFill = asrFillSetting.valid ? asrFillSetting.fill : ThumbnailFill::Stretch;
+
+    ProbeOptions probe{};
+    const ProbeParse probeParse = parseProbeArguments(argc, argv, probe);
+    if (probeParse == ProbeParse::Invalid) return 2;
+    if (probeParse == ProbeParse::Requested) return runPresenterProbe(probe) ? 0 : 2;
     run();
     return 0;
   } catch (const hresult_error& e) {

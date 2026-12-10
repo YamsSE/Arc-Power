@@ -196,7 +196,15 @@ instead of shrinking the required set. An unmatched label fails
 (`scripts/build-tauri-dist.mjs`, through `runNativeDistributionCli`) runs the
 same guard before it packages anything. `src-tauri/capabilities` is also a
 native-host freshness input, so a capability-only edit cannot ship beside an
-older host. This is the defect that shipped an inert custom tray menu: the
+older host. Mtimes are necessary but not sufficient: staging also pairs the host
+with the helper it launches. `readHelperPin` reads the helper SHA-256 from both
+pin sites (`src-tauri/src/backend/postprocess_sharpening.rs`,
+`src/main/sharpening-screen.js`) and requires them to agree;
+`assertHostEmbedsHelperPin` requires the staged host to embed that literal, and
+`assertPackagedHelperPin` requires the helper copy in the payload to hash to it.
+Neither check existed when a stale host pinning the previous helper shipped
+beside the current one: that host had been copied out of an existing
+`win-unpacked` payload, and copying gave it a fresh mtime. This is the defect that shipped an inert custom tray menu: the
 window opened, `plugin:event|listen` was denied, and the renderer fell back
 silently while every test passed.
 
@@ -1279,6 +1287,36 @@ classification/evidence, report append and cleanup order are seam-tested with
 fake workload/WHEA/telemetry; a live D3D11 stress run and live WHEA Event Log
 query remain desktop gates. Mock sessions delegate all three channels to
 Electron.
+
+Revert-on-abort is native (B1). `stability-run-start` now echoes
+`onAbort` (`none`/`restore-lkg`/`reset-default`) and `validation`; the
+validation gate refuses an unsafe/reboot-pending/unknown/absent TDR policy
+before any run exists. A failing opted-in run reports
+`revertState`/`reverted`/`revertTarget`/`revertError` on the live status and
+the saved report, performs the revert off the run thread, and journals a
+schema-2 `stage:"manual"` lease before the write (stock resets only, bounded to
+20 s). The run's terminal status publishes the CLASSIFIED outcome
+(`passed|warning|no-workload|unavailable|aborted|cancelled`) in `outcome`
+while `state` keeps the raw lifecycle value, so the push event, the retained
+terminal status and the saved report agree and the renderer's strict
+`outcome === 'passed'` gate sees the real verdict. A supervised
+(`validation`) non-pass with `onAbort` set reverts whenever a pending
+same-device manual-apply lease proves the Tuning-page write is still held -
+including a window that never sampled - while a pass never reverts, an
+`onAbort:'none'` run never touches the owner, and a revert that cannot complete
+stays `failed` with the lease kept. The lease is claimed atomically, manual writes are host-only, and
+completion/removal require the finalizer's own run+device identity plus an
+unchanged `applying` phase. Boot recovery verifies the full supported default
+set from RAW identity-bound reads (through the no-probe capability path) before
+clearing a zero/None stock lease; an unreadable supported default or stock VF
+curve fails closed. The reset revalidates the canonical device row before it
+writes, and the dedicated reset thread (or the tracked fallback/boot reset)
+holds a write fence until the actual write stops. A failed or unverified revert stays `failed` with the lease kept, a new
+start is refused while it completes or writes, and a cancel during the pending
+window returns the stored report. Boot recovery and a clean shutdown consume a
+manual lease; a WebView fault, the interactive reset and a run revert leave it
+for them. A host without a tuning-safety owner reports `unavailable` and never
+claims success; mock sessions never write. See `docs/tuning-safety-model.md`.
 
 The native host now owns the tray icon/menu (including the recording/replay/
 saving/error badge and tooltip), suspend/resume notifications, the overlay,

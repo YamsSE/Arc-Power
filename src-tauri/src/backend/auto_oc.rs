@@ -152,7 +152,27 @@ const VF_JOURNAL_MAX_FREQ_MHZ: f64 = 10_000.0;
 /// observed). Recovery tolerates a common origin shift up to 150 mV while
 /// requiring identical integer MHz and the same relative voltage shape.
 pub const VF_RECOVERY_ORIGIN_TOLERANCE_V: f64 = 0.150;
-const VF_RECOVERY_SHAPE_TOLERANCE_V: f64 = 0.001;
+pub const VF_RECOVERY_SHAPE_TOLERANCE_V: f64 = 0.001;
+/// The documented adoption allowance for an LKG restore read-back.
+///
+/// A stock proof must be EXACT (identical integer MHz): the driver's own
+/// defaults are the reference, so anything else is not stock. An LKG proof is
+/// different: the recorded curve is a tuple the card already ran, and the
+/// driver re-solves the voltage/frequency table when it is written again. The
+/// accepted re-solve is therefore per point at most one device step - and never
+/// stricter than this floor, so a quiet re-solve on a range that reports no
+/// step is still adopted - with the documented 150 mV common-origin drift.
+pub const VF_LKG_ADOPTION_FLOOR_MHZ: f64 = 50.0;
+
+/// The adoption allowance for one recorded/live LKG comparison, given the
+/// device's own VF frequency step when the caller knows it.
+pub(crate) fn vf_lkg_adoption_mhz(step_mhz: f64) -> f64 {
+    if step_mhz.is_finite() && step_mhz > 0.0 {
+        VF_LKG_ADOPTION_FLOOR_MHZ.max(step_mhz)
+    } else {
+        VF_LKG_ADOPTION_FLOOR_MHZ
+    }
+}
 
 /// Schema-v2 VF-curve journal block. The three curves are equal-length
 /// snapshots of the stock reference, the exact restore target and the last
@@ -214,20 +234,37 @@ pub struct Journal {
     #[serde(default)]
     pub stock_vram_freq_offset: Option<f64>,
     /// Schema-v2 VF block. Absent in v1 journals and omitted when serialized,
-    /// so a v1 round-trip keeps its exact shape.
+    /// so a v1 round-trip keeps its exact shape. A schema-v2 `manual` record
+    /// (a tuning-safety revert lease) carries no `vf` block and uses
+    /// `stock_vf_curve` instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vf: Option<VfJournal>,
+    /// Schema-v2 manual-stage restore curve. The tuning-safety lease records
+    /// the curve the card must be returned to, without claiming a VF sweep.
+    /// Allowed only when `stage == "manual"`; omitted when absent so every
+    /// pre-existing record keeps its exact shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_vf_curve: Option<Vec<VfCurvePoint>>,
+    /// Renderer-recorded evidence that the user accepted a blocked TDR policy
+    /// gate for this sweep. Optional and omitted when false, so journals
+    /// written before the gate keep their exact shape.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tdr_policy_override: bool,
+    /// The host TDR verdict the override accepted, persisted verbatim as
+    /// evidence. `Value` keeps the renderer's shape without a second schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tdr_policy: Option<serde_json::Value>,
 }
 
 const PHASES: [&str; 5] = ["applying", "soaking", "step-back", "restoring", "completed"];
 const STAGES_V1: [&str; 4] = ["pl", "voltage", "core", "vram"];
-const STAGES_V2: [&str; 4] = ["pl", "vf", "validate", "vram"];
+const STAGES_V2: [&str; 5] = ["pl", "vf", "validate", "vram", "manual"];
 
 /// Range-independent subset of `vf_curve::is_valid_native_vf_curve`: the
 /// journal does not carry the device's VF range, so this enforces 2-32 points,
 /// finite coordinates, strictly increasing voltage and non-decreasing integer
 /// MHz. The live-range check happens at read/apply time.
-fn validate_journal_vf_curve(points: &[VfCurvePoint], label: &str) -> Result<(), String> {
+pub(crate) fn validate_journal_vf_curve(points: &[VfCurvePoint], label: &str) -> Result<(), String> {
     if points.len() < VF_MIN_POINTS || points.len() > VF_JOURNAL_MAX_POINTS {
         return Err(format!("Invalid Auto-OC {label} curve point count"));
     }
@@ -307,18 +344,39 @@ pub fn validate_journal(journal: &Journal) -> Result<(), String> {
             return Err("Invalid Auto-OC journal stock limit".into());
         }
     }
+    // The tuning-safety lease's stock curve is only meaningful on a manual
+    // record; any other stage owns its curve through the `vf` block.
+    if let Some(curve) = journal.stock_vf_curve.as_deref() {
+        if journal.schema_version != JOURNAL_SCHEMA_VERSION_VF || journal.stage.as_deref() != Some("manual") {
+            return Err("An Auto-OC stock VF curve requires a schema v2 manual stage".into());
+        }
+        validate_journal_vf_curve(curve, "stock")?;
+    }
     if journal.schema_version == JOURNAL_SCHEMA_VERSION_VF {
-        let Some(vf) = journal.vf.as_ref() else {
-            return Err("A schema v2 Auto-OC journal requires a VF block".into());
-        };
         if journal.stage.is_none() {
             return Err("A schema v2 Auto-OC journal requires a stage".into());
         }
-        if journal.stage.as_deref() == Some("vf")
-            && (journal.target_mhz != 0 || journal.last_verified_mhz != 0) {
-            return Err("A VF Auto-OC journal must keep the scalar offsets at zero".into());
+        if journal.stage.as_deref() == Some("manual") {
+            // A manual (tuning-safety revert) record describes an end state,
+            // not a VF sweep: it must not carry the sweep's `vf` block.
+            if journal.vf.is_some() {
+                return Err("A manual Auto-OC journal cannot carry a VF block".into());
+            }
+            // B1 cannot compare temperature/fan in recovery, so the schema
+            // refuses to record them rather than silently ignoring them.
+            if journal.stock_temp_limit.is_some() || journal.stock_fan_mode.is_some() {
+                return Err("A manual Auto-OC journal cannot carry temperature or fan restore values".into());
+            }
+        } else {
+            let Some(vf) = journal.vf.as_ref() else {
+                return Err("A schema v2 Auto-OC journal requires a VF block".into());
+            };
+            if journal.stage.as_deref() == Some("vf")
+                && (journal.target_mhz != 0 || journal.last_verified_mhz != 0) {
+                return Err("A VF Auto-OC journal must keep the scalar offsets at zero".into());
+            }
+            validate_vf_journal(vf)?;
         }
-        validate_vf_journal(vf)?;
     } else if journal.vf.is_some() {
         return Err("A schema v1 Auto-OC journal cannot carry a VF block".into());
     }
@@ -352,7 +410,7 @@ pub struct LiveRecoveryState<'a> {
 /// larger than this.
 const STOCK_MATCH_TOLERANCE: f64 = 1e-6;
 
-fn stock_matches(recorded: f64, live: f64) -> bool {
+pub(crate) fn stock_matches(recorded: f64, live: f64) -> bool {
     recorded.is_finite() && live.is_finite()
         && (recorded - live).abs() <= STOCK_MATCH_TOLERANCE * recorded.abs().max(live.abs()).max(1.0)
 }
@@ -362,7 +420,7 @@ fn stock_matches(recorded: f64, live: f64) -> bool {
 /// voltage-origin shift no larger than VF_RECOVERY_ORIGIN_TOLERANCE_V. The
 /// verified curve is evidence; a live curve that matches it (rather than the
 /// restore target) is still off-stock and restores.
-fn vf_restore_curve_matches(restore: &[VfCurvePoint], live: &[VfCurvePoint]) -> bool {
+pub(crate) fn vf_restore_curve_matches(restore: &[VfCurvePoint], live: &[VfCurvePoint]) -> bool {
     if restore.len() < VF_MIN_POINTS || restore.len() != live.len() { return false; }
     let shift = live[0].voltage_v - restore[0].voltage_v;
     shift.is_finite() && shift.abs() <= VF_RECOVERY_ORIGIN_TOLERANCE_V + 1e-9
@@ -372,6 +430,84 @@ fn vf_restore_curve_matches(restore: &[VfCurvePoint], live: &[VfCurvePoint]) -> 
                 && target.freq_mhz == actual.freq_mhz
                 && ((actual.voltage_v - target.voltage_v) - shift).abs() <= VF_RECOVERY_SHAPE_TOLERANCE_V + 1e-9
         })
+}
+
+/// The LKG read-back proof: the documented adoption allowance, NOT the exact
+/// stock rule.
+///
+/// Writing an LKG curve back is a reference write (the recorded curve rebased
+/// onto a fresh LIVE baseline), and the driver re-solves the simplified table
+/// on the way in: a point may land one device step away from the recorded
+/// frequency and the common voltage origin may drift by the documented 150 mV.
+/// Refusing that with the stock rule reported a verifiably restored card as a
+/// failed revert. So the LKG proof accepts:
+/// - equal point counts and a VALID ordered native curve on the live side
+///   (2-32 points, strictly increasing voltage, non-decreasing integer MHz);
+/// - every point, the top one included, within max(50 MHz, one device step) of
+///   the recorded frequency;
+/// - one common voltage-origin shift within VF_RECOVERY_ORIGIN_TOLERANCE_V;
+/// - the 1 mV relative-shape residual only where the frequency matched
+///   exactly, because a re-solved point legitimately carries a new voltage.
+///
+/// The stock proof (tuning_recovery's exact-MHz rule and
+/// vf_restore_curve_matches) deliberately keeps its exact integer-MHz rule:
+/// stock is the driver's own table, not an adopted variant of it.
+pub(crate) fn vf_lkg_curve_matches(recorded: &[VfCurvePoint], live: &[VfCurvePoint],
+    step_mhz: f64) -> bool {
+    if recorded.len() < VF_MIN_POINTS || recorded.len() != live.len() { return false; }
+    if validate_journal_vf_curve(live, "live").is_err() { return false; }
+    let shift = live[0].voltage_v - recorded[0].voltage_v;
+    let allowance = vf_lkg_adoption_mhz(step_mhz);
+    shift.is_finite() && shift.abs() <= VF_RECOVERY_ORIGIN_TOLERANCE_V + 1e-9
+        && recorded.iter().zip(live).all(|(want, actual)| {
+            want.voltage_v.is_finite() && actual.voltage_v.is_finite()
+                && want.freq_mhz.is_finite() && actual.freq_mhz.is_finite()
+                && (want.freq_mhz - actual.freq_mhz).abs() <= allowance + 1e-9
+                // The residual is only evidence about shape when the
+                // frequency did not move; a re-solved point already changed
+                // its voltage by design.
+                && (want.freq_mhz != actual.freq_mhz
+                    || ((actual.voltage_v - want.voltage_v) - shift).abs()
+                        <= VF_RECOVERY_SHAPE_TOLERANCE_V + 1e-9)
+        })
+}
+
+/// A manual lease whose only recorded stock field is the zero core offset.
+/// B1 writes this shape for a whole-stock reset; the scalar tuple alone cannot
+/// prove PL/VRAM/curve/fan are stock, so boot recovery must verify the full
+/// supported default set before clearing it.
+pub fn manual_zero_stock_lease(journal: &Journal) -> bool {
+    journal.stage.as_deref() == Some("manual")
+        && journal.stock_freq_offset_mhz.is_none_or(|value| value == 0.0)
+        && journal.stock_power_limit.is_none()
+        && journal.stock_temp_limit.is_none()
+        && journal.stock_fan_mode.is_none()
+        && journal.stock_volt_offset_raw.is_none()
+        && journal.stock_vram_freq_offset.is_none()
+        && journal.stock_vf_curve.is_none()
+}
+
+/// The manual (tuning-safety lease) comparison: every recorded field must be
+/// readable and equal to the live tuple. An absent field is not invented, and
+/// an unreadable one can never prove the restore.
+fn manual_stock_matches(journal: &Journal, live: &LiveRecoveryState<'_>) -> bool {
+    if journal.stock_freq_offset_mhz.is_some_and(|stock| {
+        !live.core_offset_mhz.is_some_and(|live| stock_matches(stock, live as f64))
+    }) { return false; }
+    if journal.stock_power_limit.is_some_and(|stock| {
+        !live.power_limit_raw.is_some_and(|live| stock_matches(stock, live))
+    }) { return false; }
+    if journal.stock_volt_offset_raw.is_some_and(|stock| {
+        !live.volt_offset_raw.is_some_and(|live| stock_matches(stock, live))
+    }) { return false; }
+    if journal.stock_vram_freq_offset.is_some_and(|stock| {
+        !live.vram_freq_offset_mhz.is_some_and(|live| stock_matches(stock, live))
+    }) { return false; }
+    if let Some(curve) = journal.stock_vf_curve.as_ref() {
+        let Some(live_curve) = live.vf_curve else { return false; };
+        if !vf_restore_curve_matches(curve, live_curve) { return false; }
+    }
+    true
 }
 
 /// True when the journal carries the staged restore baseline. Legacy journals
@@ -412,6 +548,15 @@ fn journal_has_staged_stock(journal: &Journal) -> bool {
 pub fn recovery_action(journal: Option<&Journal>, live: &LiveRecoveryState<'_>) -> RecoveryAction {
     let Some(journal) = journal else { return RecoveryAction::Clear; };
     if !journal_pending(journal) { return RecoveryAction::Clear; }
+    // A tuning-safety revert lease describes the intended end state directly.
+    // Compare every recorded stock field (and the stock curve, when present);
+    // an unreadable live value or any mismatch still needs the restore.
+    if journal.stage.as_deref() == Some("manual") {
+        // The zero/None shape cannot prove the rest of the tuple; only boot
+        // recovery's full-default check may clear it.
+        if manual_zero_stock_lease(journal) { return RecoveryAction::RestoreStock; }
+        return if manual_stock_matches(journal, live) { RecoveryAction::Clear } else { RecoveryAction::RestoreStock };
+    }
     if !journal_has_staged_stock(journal) {
         return if live.core_offset_mhz == Some(0) { RecoveryAction::Clear } else { RecoveryAction::RestoreStock };
     }
@@ -474,7 +619,8 @@ mod tests {
             started_at: "2026-11-30T00:00:00Z".into(), updated_at: "2026-11-30T00:02:00Z".into(),
             stage: Some("core".into()), target: Some(75.0),
             stock_volt_offset_raw: Some(-50.0), stock_freq_offset_mhz: Some(0.0),
-            stock_vram_freq_offset: None, vf: None,
+            stock_vram_freq_offset: None, vf: None, stock_vf_curve: None,
+            tdr_policy_override: false, tdr_policy: None,
         }
     }
 
@@ -501,12 +647,14 @@ mod tests {
             stage: Some("vf".into()), target: Some(0.9),
             stock_volt_offset_raw: Some(0.0), stock_freq_offset_mhz: Some(0.0),
             stock_vram_freq_offset: None,
+            stock_vf_curve: None,
             vf: Some(VfJournal {
                 point_index: 1, point_voltage_v: 0.9, target_freq_mhz: 2800.0,
                 voltage_trial_mv: 10, step: 2,
                 stock_curve: vf_curve(), restore_curve: vf_curve(),
                 verified_curve: shifted_curve(0.01),
             }),
+            tdr_policy_override: false, tdr_policy: None,
         }
     }
 
@@ -881,5 +1029,126 @@ mod tests {
         assert_eq!(parsed.stock_volt_offset_raw, None);
         assert_eq!(parsed.stock_freq_offset_mhz, None);
         assert!(validate_journal(&parsed).is_ok());
+    }
+
+    fn manual_journal() -> Journal {
+        Journal {
+            schema_version: JOURNAL_SCHEMA_VERSION_VF, run_id: "run-1".into(),
+            device_key: "pci:0x8086:0xe20b".into(), phase: "applying".into(), attempt: 0,
+            target_mhz: 0, last_verified_mhz: 0,
+            stock_power_limit: None, stock_temp_limit: None, stock_fan_mode: None,
+            started_at: "2026-12-08T00:00:00Z".into(), updated_at: "2026-12-08T00:00:01Z".into(),
+            stage: Some("manual".into()), target: None,
+            stock_volt_offset_raw: None, stock_freq_offset_mhz: Some(0.0),
+            stock_vram_freq_offset: None, vf: None, stock_vf_curve: None,
+            tdr_policy_override: false, tdr_policy: None,
+        }
+    }
+
+    #[test]
+    fn a_schema_two_manual_record_needs_no_vf_block_and_validates() {
+        let manual = manual_journal();
+        assert!(validate_journal(&manual).is_ok());
+        let value = serde_json::to_value(&manual).unwrap();
+        assert_eq!(value["stage"], json!("manual"));
+        assert!(value.get("vf").is_none());
+        assert!(value.get("stockVfCurve").is_none());
+        let parsed: Journal = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, manual);
+        // The sweep stages still require their VF block; manual cannot carry one.
+        let mut with_vf = manual_journal();
+        with_vf.vf = vf_journal().vf;
+        assert!(validate_journal(&with_vf).is_err());
+        let mut v1_manual = journal();
+        v1_manual.stage = Some("manual".into());
+        assert!(validate_journal(&v1_manual).is_err());
+    }
+
+    #[test]
+    fn the_stock_curve_is_only_allowed_on_a_manual_record() {
+        let mut manual = manual_journal();
+        manual.stock_vf_curve = Some(vf_curve());
+        assert!(validate_journal(&manual).is_ok());
+        let value = serde_json::to_value(&manual).unwrap();
+        assert_eq!(value["stockVfCurve"][1]["freqMhz"], json!(2800.0));
+        // The same curve on a sweep stage, a v1 record, or malformed is refused.
+        let mut pl = manual_journal();
+        pl.stage = Some("pl".into());
+        pl.stock_vf_curve = Some(vf_curve());
+        assert!(validate_journal(&pl).is_err());
+        let mut v1 = journal();
+        v1.stock_vf_curve = Some(vf_curve());
+        assert!(validate_journal(&v1).is_err());
+        let mut broken = manual_journal();
+        let mut curve = vf_curve(); curve[1].freq_mhz = 1000.0;
+        broken.stock_vf_curve = Some(curve);
+        assert!(validate_journal(&broken).is_err());
+    }
+
+    #[test]
+    fn a_manual_record_clears_only_when_every_recorded_stock_field_matches() {
+        // Record the whole tuple, not the zero/None stock lease: only then can
+        // the scalar comparison decide without the boot full-default check.
+        let mut manual = manual_journal();
+        manual.stock_power_limit = Some(100.0);
+        manual.stock_volt_offset_raw = Some(0.0);
+        manual.stock_vram_freq_offset = Some(2375.0);
+        let stock = LiveRecoveryState {
+            core_offset_mhz: Some(0), power_limit_raw: Some(100.0), volt_offset_raw: Some(0.0),
+            vram_freq_offset_mhz: Some(2375.0), vf_curve: None,
+        };
+        assert_eq!(recovery_action(Some(&manual), &stock), RecoveryAction::Clear);
+        // A live core offset needs the restore.
+        assert_eq!(recovery_action(Some(&manual),
+            &LiveRecoveryState { core_offset_mhz: Some(25), ..stock }), RecoveryAction::RestoreStock);
+        // An unreadable recorded field can never prove stock.
+        assert_eq!(recovery_action(Some(&manual),
+            &LiveRecoveryState { core_offset_mhz: None, ..stock }), RecoveryAction::RestoreStock);
+        // Completed and non-pending manual records clear unconditionally.
+        let completed = Journal { phase: "completed".into(), ..manual.clone() };
+        assert_eq!(recovery_action(Some(&completed),
+            &LiveRecoveryState { core_offset_mhz: Some(150), ..stock }), RecoveryAction::Clear);
+        // A recorded curve competes with the live one; an absent curve does not.
+        let curve = vf_curve();
+        let mut with_curve = manual.clone();
+        with_curve.stock_vf_curve = Some(curve.clone());
+        assert_eq!(recovery_action(Some(&with_curve),
+            &LiveRecoveryState { vf_curve: Some(&curve), ..stock }), RecoveryAction::Clear);
+        assert_eq!(recovery_action(Some(&with_curve),
+            &LiveRecoveryState { vf_curve: None, ..stock }), RecoveryAction::RestoreStock);
+        let mut shifted = curve.clone(); shifted[1].freq_mhz = 2750.0;
+        assert_eq!(recovery_action(Some(&with_curve),
+            &LiveRecoveryState { vf_curve: Some(&shifted), ..stock }), RecoveryAction::RestoreStock);
+    }
+
+    #[test]
+    fn a_manual_record_rejects_temperature_and_fan_restore_values() {
+        let mut manual = manual_journal();
+        manual.stock_temp_limit = Some(90.0);
+        assert!(validate_journal(&manual).is_err(), "temp restore values are not compared in B1");
+        manual.stock_temp_limit = None;
+        manual.stock_fan_mode = Some("auto".into());
+        assert!(validate_journal(&manual).is_err(), "fan restore values are not compared in B1");
+    }
+
+    #[test]
+    fn a_zero_stock_manual_lease_restores_because_scalars_cannot_prove_other_controls() {
+        // Even a live zero core with plausible PL/voltage/VRAM does not prove
+        // the curve/fan/temp are stock: the zero/None lease must restore.
+        let manual = manual_journal();
+        let curve = vf_curve();
+        let live = LiveRecoveryState {
+            core_offset_mhz: Some(0), power_limit_raw: Some(100.0), volt_offset_raw: Some(0.0),
+            vram_freq_offset_mhz: Some(2375.0), vf_curve: Some(&curve),
+        };
+        assert_eq!(recovery_action(Some(&manual), &live), RecoveryAction::RestoreStock);
+        assert!(manual_zero_stock_lease(&manual));
+        // A manual record that records other fields is not a zero/None lease
+        // and keeps the recorded-tuple comparison.
+        let mut lkg = manual.clone();
+        lkg.stock_power_limit = Some(100.0);
+        assert!(!manual_zero_stock_lease(&lkg));
+        assert_eq!(recovery_action(Some(&lkg),
+            &LiveRecoveryState { power_limit_raw: Some(100.0), ..live }), RecoveryAction::Clear);
     }
 }

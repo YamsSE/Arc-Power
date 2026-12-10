@@ -4,6 +4,7 @@ mod protocol;
 mod transport;
 mod lifecycle;
 mod runtime;
+mod native_tuning_safety;
 mod native_uninstall_policy_cli;
 mod overlay_monitors;
 mod registry_apply_helper;
@@ -309,6 +310,10 @@ struct Broker {
     host_events: mpsc::SyncSender<(String, String, Value)>,
     telemetry: Arc<telemetry::TelemetryHub>,
     stability: Option<Arc<arc_power_tauri::backend::stability_runtime::StabilityRuntime>>,
+    /// The one admission owner for every recovery write (boot, shutdown,
+    /// WebView fault, interactive reset and a run revert). It is the same
+    /// handle the Stability runtime's `TuningSafetyIo` seam holds.
+    recovery: native_tuning_safety::NativeRecovery,
     recording: Arc<arc_power_tauri::backend::recording_hub::RecordingHub>,
     recording_status_pill: Option<Arc<recording_status_pill::RecordingStatusPill>>,
     fan_resume: Arc<arc_power_tauri::backend::fan_resume::FanResumeHub>,
@@ -334,6 +339,10 @@ struct Broker {
     /// True when this elevated, non-mock Tauri host owns startup profile apply.
     /// Its report store is initialized before `Broker` is managed.
     native_boot_apply_owner: bool,
+    /// True when the previous session left its `session-open.json` marker, so
+    /// the host knows the last exit never reached `shutdown`. It never causes
+    /// a write on its own; it is evidence attached to the boot report.
+    unclean_previous_session: bool,
 }
 
 #[derive(Clone)]
@@ -1179,13 +1188,79 @@ fn native_stability_sample(target: &Value, telemetry: &telemetry::TelemetryHub,
     let read_error = if sample.is_none() { Some("telemetry sample unavailable") }
         else if !identity_matches { Some("telemetry sample identity mismatch") }
         else { None };
+    let (driver_error, sample_missing) = stability_sample_flags(sample.as_ref(), identity_matches);
     json!({
         "sample":if identity_matches { sample } else { None::<Value> },
         "receivedAtMs":received_at,
         "fpsSample":fps_sample,
         "foregroundProcess":foreground_process,
         "readError":read_error,
+        // The runtime's live driver-error lane. A missing sample is its own
+        // flag so it can wait for a baseline before counting as a fault.
+        "driverError":driver_error,
+        "sampleMissing":sample_missing,
     })
+}
+
+/// IGCL status for a lost device (`ERROR_DEVICE_LOST`). The VRAM resolver
+/// carries the driver status text, so the read is classified by its token.
+const IGCL_DEVICE_LOST: u32 = 0x4000_0003;
+
+/// `true` when a telemetry sample's IGCL read reported a lost device.
+fn stability_sample_reports_device_lost(sample: &Value) -> bool {
+    let token = format!("0x{IGCL_DEVICE_LOST:08x}");
+    let lost = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains(&token) || lower.contains("device lost") || lower.contains("device_lost")
+    };
+    sample.get("vramTempDetail").and_then(Value::as_str).is_some_and(lost)
+        || sample.get("readError").and_then(Value::as_str).is_some_and(lost)
+}
+
+/// The two booleans native_stability_sample publishes:
+/// `(driverError, sampleMissing)`. Identity mismatch and a DEVICE_LOST read are
+/// driver errors; a plain absent sample is only "missing", and the runtime
+/// decides whether it counts once a clean baseline exists.
+fn stability_sample_flags(sample: Option<&Value>, identity_matches: bool) -> (bool, bool) {
+    let sample_missing = sample.is_none();
+    let identity_mismatched = sample.is_some() && !identity_matches;
+    let driver_error = identity_mismatched
+        || sample.is_some_and(stability_sample_reports_device_lost);
+    (driver_error, sample_missing)
+}
+
+#[cfg(test)]
+mod stability_sample_flag_tests {
+    use super::{stability_sample_flags, stability_sample_reports_device_lost};
+    use serde_json::json;
+
+    #[test]
+    fn device_loss_status_text_marks_the_sample() {
+        let igcl_lost = json!({"vramTempStatus":"read-failed",
+            "vramTempDetail":"ctlPowerTelemetryGetV2: IGCL returned 0x40000003"});
+        assert!(stability_sample_reports_device_lost(&igcl_lost));
+        // A compatibility status is not device loss.
+        let unsupported = json!({"vramTempStatus":"unsupported",
+            "vramTempDetail":"ctlPowerTelemetryGetV2: IGCL returned 0x4000000b"});
+        assert!(!stability_sample_reports_device_lost(&unsupported));
+        // An explicit descriptor from the driver is also recognised.
+        assert!(stability_sample_reports_device_lost(&json!({"readError":"ERROR_DEVICE_LOST"})));
+        assert!(!stability_sample_reports_device_lost(&json!({"tempC":60,"powerW":40})));
+    }
+
+    #[test]
+    fn missing_mismatched_and_lost_samples_are_flagged_distinctly() {
+        let clean = json!({"deviceKey":"gpu-a","tempC":60});
+        assert_eq!(stability_sample_flags(Some(&clean), true), (false, false));
+        // No sample at all: missing, not a driver error (the runtime decides
+        // whether a baseline makes it one).
+        assert_eq!(stability_sample_flags(None, false), (false, true));
+        // A sample for another adapter: identity mismatch is a driver error.
+        assert_eq!(stability_sample_flags(Some(&clean), false), (true, false));
+        // A matching sample whose IGCL read lost the device.
+        let lost = json!({"deviceKey":"gpu-a","vramTempDetail":"IGCL returned 0x40000003"});
+        assert_eq!(stability_sample_flags(Some(&lost), true), (true, false));
+    }
 }
 
 /// The `settings-cache` payload: the WHOLE settings snapshot, never a diff, so
@@ -1442,6 +1517,12 @@ impl Broker {
             start_boot_diagnostic(data_root.clone(), build_kind.as_str(), owner);
         }
         let native_store = Arc::new(arc_power_tauri::backend::native_store::NativeStore::new(data_root, mode)?);
+        // Unclean-shutdown evidence is read BEFORE this session overwrites the
+        // marker: a leftover file means the previous host never reached the
+        // end of `shutdown`. Mock sessions neither read nor write it.
+        let unclean_previous_session = if mock_mode { false } else {
+            arc_power_tauri::backend::session_open::previous_session_unclean(native_store.root())
+        };
         let recording_status_pill = if mock_mode { None } else {
             let settings = native_store.settings_store().load_settings();
             if let Err(error) = &settings {
@@ -1458,6 +1539,16 @@ impl Broker {
         let mut random = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut random);
         let session: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        // Written atomically at broker start. A failure is reported but never
+        // blocks startup: the marker is evidence, not a gate.
+        if !mock_mode {
+            if let Err(error) = arc_power_tauri::backend::session_open::open_session(native_store.root(), &session) {
+                eprintln!("[session] the unclean-shutdown marker could not be written: {error}");
+            }
+        }
+        if unclean_previous_session {
+            eprintln!("[session] the previous exit did not complete; boot recovery will report what it found");
+        }
         let contract: Value = serde_json::from_str(CONTRACT).map_err(|e| e.to_string())?;
         let ready = readiness::Readiness::new();
         let (host_events, event_receiver) = mpsc::sync_channel(256);
@@ -1576,6 +1667,21 @@ impl Broker {
             )?)),
             _ => None,
         };
+        // Boot-time TDR policy record. Read-only against HKLM: the only write
+        // is the assessment state file under the app data root, which keeps a
+        // later per-run verdict reboot-aware. Mock runs leave it alone.
+        if !mock_mode {
+            let tdr = arc_power_tauri::backend::tdr_policy::launch_snapshot(native_store.root());
+            if let Some(code) = tdr.code {
+                eprintln!("[tdr] {code}: {}", tdr.detail);
+            }
+        }
+        // The recovery owner is built before the Broker (the runtime is a
+        // field of that Broker) and attached once the Arc exists. Until then
+        // every admission and write method fails closed; boot recovery is
+        // admitted right after attachment and a revert can only run after a
+        // finished run, which is long after attachment.
+        let recovery = native_tuning_safety::NativeRecovery::new();
         let stability = if mock_mode { None } else {
             use arc_power_tauri::backend::stability_runtime::{
                 NativeReportSink, StabilityRuntime, StabilityRuntimeDeps, SystemRunClock,
@@ -1631,6 +1737,12 @@ impl Broker {
                 whea: Some(Box::new(WheaMonitor::new(Box::new(PowerShellWheaReader::system())))),
                 // Read-only: zesDeviceGetState / zesMemoryGetState only.
                 sysman: Some(Box::new(SysmanHealthMonitor::new()) as Box<dyn SysmanLane>),
+                // Read-only TDR verdict, assessed once per run start. The launch
+                // snapshot above already recorded this boot's policy; this source
+                // reuses that record and never writes HKLM.
+                tdr_policy: Some(Box::new(arc_power_tauri::backend::tdr_policy::TdrPolicy::system(
+                    native_store.root()))),
+                tuning: Some(Box::new(recovery.clone())),
                 reports: Box::new(reports),
                 emit: Box::new(move |status| {
                     let _ = emit_app.emit_to(stability_status_target(), "arc-power:broker-event",
@@ -1696,6 +1808,7 @@ impl Broker {
             overlay_measured_devices: std::sync::atomic::AtomicUsize::new(0),
             telemetry,
             stability,
+            recovery: recovery.clone(),
             recording,
             recording_status_pill,
             fan_resume,
@@ -1716,9 +1829,10 @@ impl Broker {
             startup_splash_timeout_elapsed: std::sync::atomic::AtomicBool::new(false),
             startup_main_ready: std::sync::atomic::AtomicBool::new(false),
             last_store_request: std::sync::atomic::AtomicU64::new(0),
-            build_kind, mock_mode, native_boot_apply_owner,
+            build_kind, mock_mode, native_boot_apply_owner, unclean_previous_session,
         });
         let _ = broker.weak_self.set(Arc::downgrade(&broker));
+        recovery.attach(broker.clone());
         if let Some(controller) = broker.arc_sleep.as_ref() {
             controller.start();
         }
@@ -1768,6 +1882,14 @@ impl Broker {
             set_boot_apply_report(arc_power_tauri::backend::host_apply::BootApplyReport::new(
                 arc_power_tauri::backend::host_apply::BootApplyStatus::Starting, false, "Native boot apply is starting"));
         }
+        // ONE admission decision, taken BEFORE the managed state exposes IPC:
+        // boot recovery and the Stability active slot share a single gate, so a
+        // Stability start can no longer slip into a run while boot recovery is
+        // reading or resetting the tuning. Admitted unconditionally (not only
+        // when a journal is pending): a no-journal reconcile is one small read,
+        // and nothing else can hold this gate this early.
+        let boot_session = admit_recovery(&broker,
+            arc_power_tauri::backend::stability_runtime::RecoveryOwner::BootRecovery).ok();
         app.manage(broker.clone());
         if broker.native_boot_apply_owner {
             // Native boot apply runs after the broker is connected. The
@@ -1775,13 +1897,28 @@ impl Broker {
             let boot_broker = broker.clone();
             let boot_app = app.clone();
             std::thread::spawn(move || {
-                // A pending Auto-OC journal means a live sweep may have left an
-                // unverified offset on the GPU. Restore the pre-sweep tuple
-                // before anything else; a failed restore keeps the journal and
-                // the boot gate below.
-                let recovery = recover_auto_oc_journal_bounded(&boot_broker, "boot");
+                // The admitted session is MOVED into the recovery worker, so the
+                // gate cannot be released before the action's decision is
+                // durable. A pending Auto-OC journal means a live sweep may have
+                // left an unverified offset on the GPU. Restore the pre-sweep
+                // tuple before anything else; a failed restore keeps the journal
+                // and the boot gate below.
+                let authority = journal_authority(&boot_session);
+                // Capture the record ONCE, before recovery consumes it: the
+                // terminal report names what was found even after the store is
+                // cleared. No pending record reports `none` and writes nothing.
+                let inspected = arc_power_tauri::backend::auto_oc_journal::inspect_pending(
+                    boot_broker.native_store.auto_oc_journal());
+                let recovery_kind = boot_recovery_kind(&inspected);
+                let recovery_target = boot_recovery_target(&inspected);
+                let recovery = recover_auto_oc_journal_bounded(&boot_broker, authority, boot_session);
                 eprintln!("[auto-oc] journal recovery at boot: {recovery}");
-                if boot_broker.native_store.auto_oc_journal().pending() {
+                // The recovery worker owns the session: a timeout keeps the gate
+                // until it actually finishes, and the still-pending journal keeps
+                // the boot apply blocked below. Only a durable decision (journal
+                // cleared, or kept and logged for the next start) gets here.
+                let journal_pending = boot_broker.native_store.auto_oc_journal().pending();
+                if journal_pending {
                     eprintln!("[auto-oc] pending sweep journal; skipping the boot profile apply");
                     set_boot_apply_failure(
                         arc_power_tauri::backend::host_apply::BootApplyStatus::PreflightBlocked,
@@ -1790,12 +1927,25 @@ impl Broker {
                 } else {
                     host_boot_apply(&boot_broker, &boot_app);
                 }
+                // Attach the recovery evidence to whatever terminal report the
+                // boot path published. With no pending record this is `none`:
+                // nothing was written and the saved tuning was left as-is.
+                if boot_apply_report_store().snapshot().is_some_and(|report| report.is_terminal()) {
+                    update_boot_apply_report(|report| {
+                        report.recovery = Some(boot_recovery_evidence(
+                            recovery_kind, recovery_target, &recovery,
+                            boot_broker.unclean_previous_session));
+                    });
+                }
                 if let Err(error) = arc_power_tauri::backend::services::restore_arc_sync_ranges(&boot_broker.native_store) {
                     eprintln!("[display] saved Arc Sync ranges could not be restored: {error}");
                 }
                 boot_broker.maintenance_native_boot_ready.store(true, std::sync::atomic::Ordering::SeqCst);
             });
         } else {
+            // No native boot recovery runs in this host, so the admission window
+            // closes here instead of refusing starts for work that never happens.
+            drop(boot_session);
             broker.maintenance_native_boot_ready.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         if broker.recording_status_pill.is_some() {
@@ -2142,8 +2292,12 @@ impl Broker {
             // the broker is killed.
             exit_log_write("close-failed", 0);
             // A close after a transport failure can still leave a live sweep
-            // tuple behind; restore it before the process goes away.
-            recover_auto_oc_journal_bounded(&broker, "close-failed");
+            // tuple behind; restore it before the process goes away. The
+            // restore is admitted like every other recovery write.
+            let session = admit_recovery(&broker,
+                arc_power_tauri::backend::stability_runtime::RecoveryOwner::ShutdownRecovery).ok();
+            let authority = journal_authority(&session);
+            recover_auto_oc_journal_bounded(&broker, authority, session);
             broker.shutdown();
             broker.allow_exit.store(true, std::sync::atomic::Ordering::SeqCst);
             app.exit(0);
@@ -2389,9 +2543,14 @@ impl Broker {
         if let Some(sessions) = self.game_sessions.as_ref() { sessions.finish(); }
         if let Some(stability) = self.stability.as_ref() { stability.shutdown(); }
         // The sweep is stopped; put the pre-sweep tuple back before the host
-        // exits, so a crash-recovery journal does not outlive the process.
+        // exits, so a crash-recovery journal does not outlive the process. A
+        // refused admission means a run or another recovery still owns the GPU:
+        // the journal is kept for the next boot instead of raced.
         if let Some(strong) = self.weak_self.get().and_then(|weak| weak.upgrade()) {
-            recover_auto_oc_journal_bounded(&strong, "shutdown");
+            let session = admit_recovery(&strong,
+                arc_power_tauri::backend::stability_runtime::RecoveryOwner::ShutdownRecovery).ok();
+            let authority = journal_authority(&session);
+            recover_auto_oc_journal_bounded(&strong, authority, session);
         }
         // Bounded: a wedged write is detached, never waited out before exit.
         if !native_apply_shutdown(Duration::from_secs(3)) {
@@ -2399,6 +2558,15 @@ impl Broker {
                 "{} pid={} event=apply-worker-detached reason=shutdown",
                 wall_clock_ms(), std::process::id(),
             ));
+        }
+        // Only now is the exit provably clean: journal recovery has run and the
+        // apply worker has drained (or been reported detached). Removing the
+        // marker before recovery would hide a still-pending manual lease from
+        // the next boot.
+        if !self.mock_mode {
+            if let Err(error) = arc_power_tauri::backend::session_open::close_session(self.native_store.root()) {
+                eprintln!("[session] the unclean-shutdown marker could not be removed: {error}");
+            }
         }
         self.rtss_osd.clear();
         // Monitoring log-to-file keeps up to one flush interval of samples in
@@ -3473,6 +3641,44 @@ fn run_native_apply_fifo(broker: &Arc<Broker>, channel: &str, args: &Value) -> N
     }
 }
 
+/// Automatic recovery variant of `run_native_apply_fifo`. A `Submit::Timeout`
+/// leaves the queued job running on the worker; this wrapper waits for the
+/// worker to actually go idle so the caller's write fence spans the real write.
+/// The caller is still bounded by its own timeout; this thread owns the fence.
+fn wait_for_timed_out_worker<Req, Res>(
+    worker: &arc_power_tauri::backend::serial_apply::SerialWorker<Req, Res>,
+) {
+    while !worker.wait_idle(Duration::from_secs(60)) {}
+}
+
+fn run_native_apply_tracked(broker: &Arc<Broker>, channel: &str, args: &Value) -> NativeApplyRun {
+    use arc_power_tauri::backend::serial_apply::{is_worker_thread, Submit};
+    if is_worker_thread() {
+        return run_native_apply_inline(broker, channel, args);
+    }
+    let Some(worker) = native_apply_worker() else {
+        return run_native_apply_inline(broker, channel, args);
+    };
+    let deadline = native_apply_deadline();
+    let job = NativeApplyJob {
+        broker: Arc::clone(broker), channel: channel.to_owned(), args: args.clone(),
+    };
+    match worker.submit(job, deadline) {
+        Submit::Done(Ok(NativeApplyOutcome::Replied(reply))) => NativeApplyRun::Replied(reply),
+        Submit::Done(Ok(NativeApplyOutcome::Declined)) => NativeApplyRun::Declined,
+        Submit::Done(Ok(NativeApplyOutcome::Failed(error))) => NativeApplyRun::Failed(error),
+        Submit::Done(Err(error)) => NativeApplyRun::Failed(error),
+        Submit::Timeout => {
+            // Keep the reset thread (and its write fence) alive until the
+            // queued job actually stops. No timeout here: a wedged write must
+            // keep starts refused rather than let a new run sample a card that
+            // is still being written.
+            wait_for_timed_out_worker(worker);
+            NativeApplyRun::Failed(native_apply_deadline_error(deadline))
+        }
+    }
+}
+
 /// Which shared native apply route claims a proven profile payload. The
 /// renderer's lease branch and the host executor both ask this one predicate,
 /// so they cannot disagree about which route owns a profile.
@@ -3747,169 +3953,53 @@ fn run_host_profile_plan(
     )
 }
 
-/// Build the default-value settings patch used by native `reset-to-defaults`.
-/// Every written value comes from the device's own capability ranges, never a
-/// product constant; an unproven field is simply omitted.
-fn reset_settings_from_capabilities(caps: &Value, state: &Value) -> Value {
-    let mut settings = serde_json::Map::new();
-    if let Some(ranges) = caps.get("ranges").and_then(Value::as_object) {
-        for (key, range) in ranges {
-            if let Some(default) = range.get("default") {
-                if default.is_number() { settings.insert(key.clone(), default.clone()); }
-            }
-        }
-    }
-    if caps.get("fan").and_then(|fan| fan.get("modes")).and_then(Value::as_array)
-        .is_some_and(|modes| modes.iter().any(|mode| mode.as_str() == Some("auto"))) {
-        settings.insert("fanMode".into(), json!("auto"));
-    }
-    if let Some(default_curve) = state.get("vfCurveDefault").filter(|value| !value.is_null()) {
-        settings.insert("vfCurve".into(), default_curve.clone());
-    }
-    Value::Object(settings)
+/// Resolve the renderer's selected ordinal to a recovery target. The ordinal
+/// only picks the row: the target is built from that row's durable device key,
+/// so a reordered inventory can never reset the wrong adapter and an ambiguous
+/// or missing identity fails closed.
+fn recovery_target_for_ordinal(
+    rows: &[Value],
+    device_id: u64,
+) -> Result<arc_power_tauri::backend::tuning_recovery::RecoveryTarget, String> {
+    let row = rows.iter()
+        .find(|row| row.get("id").and_then(Value::as_u64) == Some(device_id))
+        .ok_or_else(|| "reset-to-defaults: selected GPU is no longer available".to_owned())?;
+    let key = row.get("deviceKey").and_then(Value::as_str)
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| "reset-to-defaults: the GPU has no stable device key".to_owned())?;
+    arc_power_tauri::backend::tuning_recovery::RecoveryTarget::resolve_in(rows, key)
+        .map_err(|error| format!("reset-to-defaults: {error}"))
 }
 
-fn native_reset_to_defaults(broker: &Arc<Broker>, device_id: u64) -> Result<Value, String> {
-    use arc_power_tauri::backend::wire::{decode, encode_json};
-    let target = arc_power_tauri::backend::gpu_devices::list_devices_merged()
-        .as_array().and_then(|rows| rows.iter().find(|row| row["id"].as_u64() == Some(device_id)))
-        .cloned().ok_or_else(|| "reset-to-defaults: selected GPU is no longer available".to_owned())?;
-    // The reset is authoritative; drop the A-series derived-frequency guard
-    // before reading the pre-reset state so the verification sees the driver.
-    arc_power_tauri::backend::services::forget_frequency_offset_guard(
-        target["deviceKey"].as_str().unwrap_or(""));
-    let target_args = encode_json(&json!([device_id]))?;
-    let caps_reply = arc_power_tauri::backend::services::invoke("get-capabilities", &target_args,
-        arc_power_tauri::backend::services::ServiceContext {
-            build_kind: broker.build_kind, mock_mode: broker.mock_mode, store: &broker.native_store,
-        }
-    ).ok_or_else(|| "reset-to-defaults: GPU capabilities are unavailable".to_owned())??;
-    let caps = decode(&caps_reply)?.into_json()?;
-    let state_args = encode_json(&json!([device_id]))?;
-    let state_reply = arc_power_tauri::backend::services::invoke("get-current-settings", &state_args,
-        arc_power_tauri::backend::services::ServiceContext {
-            build_kind: broker.build_kind, mock_mode: broker.mock_mode, store: &broker.native_store,
-        }
-    ).ok_or_else(|| "reset-to-defaults: GPU state is unavailable".to_owned())??;
-    let state = decode(&state_reply)?.into_json()?;
-
-    // Electron calls the driver's whole-device OC reset and then verifies the
-    // result. Do the same before falling back to the per-control patch: a
-    // usable reset is the only thing that clears a GPU lock and a custom VF
-    // curve reliably.
-    let driver_reset = (|| -> Result<Option<Value>, String> {
-        let path = arc_power_tauri::backend::gpu_devices::locate_dll()
-            .ok_or_else(|| "reset-to-defaults: Intel graphics runtime was not found".to_owned())?;
-        let _fifo = broker.apply_transactions.acquire_internal("reset-to-defaults", None)?;
-        let _lock = arc_power_tauri::backend::apply_lock::acquire()?;
-        match arc_power_tauri::backend::gpu_capabilities::reset_to_default_for_device(
-            &path, device_id, target["deviceKey"].as_str().unwrap_or(""))? {
-            arc_power_tauri::backend::gpu_capabilities::DriverReset::Unavailable => return Ok(None),
-            arc_power_tauri::backend::gpu_capabilities::DriverReset::Reset => {}
-        }
-        // The driver may need a moment to republish the default controls.
-        let mut mismatch = None;
-        for attempt in 0..6 {
-            if attempt > 0 { std::thread::sleep(std::time::Duration::from_millis(200)); }
-            let Ok(current) = arc_power_tauri::backend::gpu_capabilities::current_settings(&path, device_id) else {
-                continue;
-            };
-            mismatch = reset_mismatch(&caps, &current);
-            if mismatch.is_none() { return Ok(Some(current)); }
-        }
-        let detail = mismatch.unwrap_or_else(|| "the driver did not confirm the reset".into());
-        Err(format!("reset-to-defaults: {detail}; the GPU may be partly reset"))
-    })()?;
-    if let Some(state) = driver_reset {
-        return Ok(json!({"state": state}));
-    }
-
-    // Older drivers may not export the whole-device reset. The per-control
-    // patch remains the compatible fallback; it cannot unlock a GPU lock, so
-    // the verification below still refuses a partial result.
-    let settings = reset_settings_from_capabilities(&caps, &state);
-    let expected = json!({
-        "deviceKey": target["deviceKey"],
-        "physicalTarget": {
-            "deviceKey": target["deviceKey"],
-            "pciVendorId": target["pciVendorId"],
-            "pciDeviceId": target["pciDeviceId"],
-            "bdf": target["bdf"],
-            "luid": target["luid"],
-        },
-    });
-    let args = encode_json(&json!([device_id, settings, {"expectedTarget": expected}]))?;
-    match run_native_apply_fifo(broker, "apply-settings", &args) {
-        NativeApplyRun::Replied(encoded) => {
-            let reply = decode(&encoded)?.into_json()?;
-            let state = reply.get("state").cloned().unwrap_or(reply);
-            if let Some(mismatch) = reset_mismatch(&caps, &state) {
-                return Err(format!("reset-to-defaults: {mismatch}; the GPU may be partly reset"));
-            }
-            Ok(json!({"state": state}))
-        }
-        NativeApplyRun::Declined => Err("reset-to-defaults: native apply declined before any write".into()),
-        NativeApplyRun::Failed(error) => Err(format!("reset-to-defaults: {error}")),
-    }
-}
-
-/// Compare the post-reset controls with the device's own defaults. Returns the
-/// first mismatch instead of reporting a silent no-op as success.
-fn reset_mismatch(caps: &Value, state: &Value) -> Option<String> {
-    let supported = |key: &str| caps.get("controls").and_then(|controls| controls.get(key))
-        .and_then(Value::as_bool) == Some(true);
-    let default = |key: &str| caps.get("ranges").and_then(|ranges| ranges.get(key))
-        .and_then(|range| range.get("default")).and_then(Value::as_f64);
-    let number = |key: &str| state.get(key).and_then(Value::as_f64);
-    let close = |actual: Option<f64>, expected: Option<f64>| match (actual, expected) {
-        (Some(actual), Some(expected)) => (actual - expected).abs() <= 1e-6,
-        (None, None) => true,
-        _ => false,
-    };
-    let checks = [
-        ("gpuFreqOffset", "gpuFreqOffsetMhz", default("gpuFreqOffsetMhz").or(Some(0.0))),
-        ("gpuVoltOffset", "gpuVoltOffsetV", default("gpuVoltOffsetV").or(Some(0.0))),
-        ("powerLimit", "powerLimitW", default("powerLimitW")),
-        ("tempLimit", "tempLimitC", default("tempLimitC")),
-        ("vramFreqOffset", "vramFreqOffsetGts", default("vramFreqOffsetGts").or(Some(0.0))),
-    ];
-    for (control, key, expected) in checks {
-        if supported(control) && !close(number(key), expected) {
-            return Some(format!("{key} did not return to its default"));
-        }
-    }
-    if supported("gpuLock") {
-        let lock = state.get("gpuLock");
-        if lock.is_some_and(|lock| !lock.is_null()) {
-            let voltage = lock.and_then(|lock| lock.get("voltageV")).and_then(Value::as_f64).unwrap_or(0.0);
-            let freq = lock.and_then(|lock| lock.get("freqMhz")).and_then(Value::as_f64).unwrap_or(0.0);
-            if voltage.abs() > 1e-6 || freq.abs() > 1e-6 {
-                return Some("the GPU lock remained applied".into());
-            }
-        }
-    }
-    if caps.get("fan").and_then(|fan| fan.get("canControl")).and_then(Value::as_bool) == Some(true) {
-        if state.get("fanMode").and_then(Value::as_str) != Some("auto") {
-            return Some("the fan mode did not return to auto".into());
-        }
-    }
-    if supported("vfCurve") {
-        let live = state.get("vfCurve").and_then(Value::as_array);
-        let stock = state.get("vfCurveDefault").and_then(Value::as_array);
-        if let Some(stock) = stock {
-            if live.is_none() || live.is_some_and(|live| live.len() != stock.len() || live.iter().zip(stock).any(|(live, stock)| {
-                let near = |key: &str| {
-                    let a = live.get(key).and_then(Value::as_f64).unwrap_or(f64::NAN);
-                    let b = stock.get(key).and_then(Value::as_f64).unwrap_or(f64::NAN);
-                    a.is_finite() && b.is_finite() && (a - b).abs() <= 1.0
-                };
-                !near("voltageV") || !near("freqMhz")
-            })) {
-                return Some("the VF curve did not return to its stock shape".into());
-            }
-        }
-    }
-    None
+/// Interactive `reset-to-defaults`. It resolves the selected adapter once and
+/// drives it back to stock with the SAME `RecoveryHardware` arms every other
+/// recovery uses: no policy, no identity resolution and no stock comparison of
+/// its own. `restore_stock` proves the driver's own defaults, resets (or
+/// patches), and proves the read-back again.
+fn native_reset_to_defaults(
+    broker: &Arc<Broker>,
+    device_id: u64,
+    session: &native_tuning_safety::RecoverySession,
+) -> Result<Value, String> {
+    use arc_power_tauri::backend::tuning_recovery::RecoveryHardware as _;
+    let inventory = arc_power_tauri::backend::gpu_devices::list_devices_merged();
+    let rows = inventory.as_array()
+        .ok_or_else(|| "reset-to-defaults: the native GPU inventory is unavailable".to_owned())?;
+    let reset_target = recovery_target_for_ordinal(rows, device_id)?;
+    let hw = native_tuning_safety::BrokerHardware::new(broker);
+    arc_power_tauri::backend::tuning_recovery::restore_stock(&hw, &reset_target)
+        .map_err(|error| format!("reset-to-defaults: {error}"))?;
+    // The driver is authoritative now: drop any A-series derived-frequency
+    // guard so the next interactive read reports the driver's own value.
+    arc_power_tauri::backend::services::forget_frequency_offset_guard(reset_target.device_key());
+    append_diagnostic("auto-oc.log", &format!(
+        "{} pid={} event=reset-to-defaults seq={} deviceKey={} outcome=stock",
+        wall_clock_ms(), std::process::id(), session.sequence(), reset_target.device_key(),
+    ));
+    // The reset reply carries the RAW post-reset state, exactly the document
+    // the recovery proof just judged.
+    let state = hw.read_state(&reset_target)?;
+    Ok(json!({"state": state}))
 }
 
 fn recording_active_modes(state: &Value) -> (bool, bool) {
@@ -4791,7 +4881,13 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
             .and_then(|items| items.first())
             .and_then(Value::as_u64)
             .ok_or("reset-to-defaults expects one device id")?;
-        let result = native_reset_to_defaults(&broker, device_id);
+        // One admission: a refused admit means a run or another recovery owns
+        // the GPU. Nothing is written and the button reports busy.
+        let result = match admit_recovery(&broker,
+            arc_power_tauri::backend::stability_runtime::RecoveryOwner::InteractiveReset) {
+            Ok(session) => native_reset_to_defaults(&broker, device_id, &session),
+            Err(error) => Err(format!("reset-to-defaults: {error}")),
+        };
         return result.and_then(|value| arc_power_tauri::backend::wire::encode_json(&value));
     }
     if role == "main" && !broker.mock_mode && channel == "apply-settings"
@@ -5017,6 +5113,11 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         let active_invocation = active_invocation.clone();
         return tauri::async_runtime::spawn_blocking(move || {
             let _active_invocation = active_invocation;
+            // Durable manual-apply lease BEFORE the setter: a crash inside the
+            // write leaves evidence the next boot restores, and a clean
+            // shutdown can still find it. Every skip is logged; a skip never
+            // blocks the apply.
+            record_manual_apply_lease(&broker, &args);
             match run_native_apply_fifo(&broker, &channel, &args) {
                 NativeApplyRun::Replied(reply) => Ok(reply),
                 NativeApplyRun::Declined => {
@@ -5051,6 +5152,27 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
                 })
         }).await.map_err(|error| error.to_string())?;
         if let Some(result) = native { return result; }
+    }
+    if !broker.mock_mode && channel == "auto-oc-journal-write" {
+        // A completed Tuning apply can leave a same-device zero/None manual
+        // lease pending. Resolve it through the recovery owner before the
+        // sweep record is written, so Auto Tuning cannot be blocked forever
+        // and a crash during the sweep still restores stock.
+        let broker = broker.clone();
+        let args = args.clone();
+        let active_invocation = active_invocation.clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            let _active_invocation = active_invocation;
+            let record = match arc_power_tauri::backend::wire::decode(&args)? {
+                arc_power_tauri::backend::wire::WireValue::Array(items) if items.len() == 1 =>
+                    items[0].clone().into_json()?,
+                arc_power_tauri::backend::wire::WireValue::Array(_) =>
+                    return Err("auto-oc-journal-write expects one journal record".into()),
+                _ => return Err("Expected argument array".into()),
+            };
+            let written = broker.recovery.write_sweep_journal(&record)?;
+            arc_power_tauri::backend::wire::encode_json(&written)
+        }).await.map_err(|error| error.to_string())?;
     }
     if let Some(result) = arc_power_tauri::backend::services::invoke(&channel, &args,
         arc_power_tauri::backend::services::ServiceContext { build_kind: broker.build_kind, mock_mode: broker.mock_mode, store: &broker.native_store }) {
@@ -5622,94 +5744,296 @@ fn apply_host_operation(app: &tauri::AppHandle, frame: &Value) -> Result<(), Str
 
 /// The native executor for a pending Auto-OC journal: read the live tuple,
 /// apply the pre-sweep patch, and clear the journal only after the read-back
-/// proves the tuple is back.
-struct NativeJournalRecovery<'a> { broker: &'a Arc<Broker> }
-
-fn journal_device(_broker: &Arc<Broker>, device_key: &str) -> Result<(u64, Value), String> {
-    let row = arc_power_tauri::backend::gpu_devices::list_devices_merged()
-        .as_array().and_then(|rows| rows.iter()
-            .find(|row| row["deviceKey"].as_str() == Some(device_key)))
-        .cloned()
-        .ok_or_else(|| format!("the journal's GPU ({device_key}) is not present"))?;
-    let id = row["id"].as_u64().ok_or("the journal's GPU has no stable id")?;
-    Ok((id, row))
+/// proves the tuple is back. It carries the admitted recovery session, so a
+/// journal write can only happen under the one owner that admitted it.
+struct NativeJournalRecovery<'a> {
+    broker: &'a Arc<Broker>,
+    session: &'a native_tuning_safety::RecoverySession,
 }
 
+impl NativeJournalRecovery<'_> {
+    fn hardware(&self) -> native_tuning_safety::BrokerHardware<'_> {
+        native_tuning_safety::BrokerHardware::new(self.broker)
+    }
+
+    /// Resolve the record's durable alias ONCE per step. The alias may be
+    /// stored under its `pnp:` form (and vice versa); ambiguity fails closed,
+    /// and every later read/write keeps the resolved physical identity.
+    fn target(&self, journal: &arc_power_tauri::backend::auto_oc::Journal)
+        -> Result<arc_power_tauri::backend::tuning_recovery::RecoveryTarget, String> {
+        arc_power_tauri::backend::tuning_recovery::RecoveryTarget::resolve(&journal.device_key)
+            .map_err(|error| format!("the journal's GPU cannot be bound: {error}"))
+    }
+}
+
+/// The live curve participates when EITHER curve field is present: a sweep
+/// uses `vf.restoreCurve`, a manual revert lease uses `stockVfCurve`.
+fn journal_needs_live_curve(journal: &arc_power_tauri::backend::auto_oc::Journal) -> bool {
+    journal.vf.is_some() || journal.stock_vf_curve.is_some()
+}
+
+/// Shape one RAW identity-bound state read into the tuple the journal decision
+/// compares. The read comes from `BrokerHardware::read_state`, which bypasses
+/// the renderer's accepted-temperature and frequency-offset adjustments.
 fn journal_live_state(
-    broker: &Arc<Broker>,
+    state: &Value,
     journal: &arc_power_tauri::backend::auto_oc::Journal,
-) -> Result<arc_power_tauri::backend::auto_oc_journal::OwnedLiveRecovery, String> {
-    use arc_power_tauri::backend::wire::{decode, encode_json};
-    let (device_id, _) = journal_device(broker, &journal.device_key)?;
-    let args = encode_json(&json!([device_id]))?;
-    let reply = arc_power_tauri::backend::services::invoke("get-current-settings", &args,
-        arc_power_tauri::backend::services::ServiceContext {
-            build_kind: broker.build_kind, mock_mode: broker.mock_mode, store: &broker.native_store,
-        }).ok_or_else(|| "get-current-settings is unavailable".to_owned())??;
-    let state = decode(&reply)?.into_json()?;
-    // The VF curve only participates for a schema-v2 journal; a v1 journal has
-    // no curve contract and must not be failed by an unreadable one.
-    let curve = if journal.vf.is_some() {
+) -> arc_power_tauri::backend::auto_oc_journal::OwnedLiveRecovery {
+    // The curve participates whenever the record carries one: a sweep uses
+    // `vf.restoreCurve`, and a manual revert lease uses `stockVfCurve`. A v1
+    // journal has no curve contract and must not be failed by an unreadable
+    // one.
+    let curve = if journal_needs_live_curve(journal) {
         state.get("vfCurve").cloned().and_then(|curve| serde_json::from_value(curve).ok())
     } else {
         None
     };
-    Ok(arc_power_tauri::backend::auto_oc_journal::OwnedLiveRecovery {
+    arc_power_tauri::backend::auto_oc_journal::OwnedLiveRecovery {
         core_offset_mhz: state.get("gpuFreqOffsetMhz").and_then(Value::as_f64).map(|value| value.round() as i64),
         power_limit_raw: state.get("powerLimitW").and_then(Value::as_f64),
         volt_offset_raw: state.get("gpuVoltOffsetV").and_then(Value::as_f64),
         vram_freq_offset_mhz: state.get("vramFreqOffsetGts").and_then(Value::as_f64),
         vf_curve: curve,
-    })
+    }
 }
 
 impl arc_power_tauri::backend::auto_oc_journal::JournalRecoveryIo for NativeJournalRecovery<'_> {
     fn read_live(&self, journal: &arc_power_tauri::backend::auto_oc::Journal)
         -> Result<arc_power_tauri::backend::auto_oc_journal::OwnedLiveRecovery, String> {
-        journal_live_state(self.broker, journal)
+        use arc_power_tauri::backend::tuning_recovery::RecoveryHardware as _;
+        let target = self.target(journal)?;
+        let state = self.hardware().read_state(&target)?;
+        Ok(journal_live_state(&state, journal))
     }
 
     fn apply_restore(&self, journal: &arc_power_tauri::backend::auto_oc::Journal) -> Result<(), String> {
-        use arc_power_tauri::backend::wire::encode_json;
-        let (device_id, row) = journal_device(self.broker, &journal.device_key)?;
+        use arc_power_tauri::backend::tuning_recovery::RecoveryHardware as _;
+        let target = self.target(journal)?;
+        append_diagnostic("auto-oc.log", &format!(
+            "{} pid={} event=journal-restore seq={} owner={} runId={} deviceKey={}",
+            wall_clock_ms(), std::process::id(), self.session.sequence(), self.session.reason(),
+            journal.run_id, journal.device_key,
+        ));
+        // A zero/None manual lease is a whole-device stock reset, not a scalar
+        // patch: its recorded tuple cannot express PL/VRAM/curve/fan. A manual
+        // record that records a tuple (a later LKG lease) keeps the recorded
+        // restore patch.
+        if arc_power_tauri::backend::auto_oc::manual_zero_stock_lease(journal) {
+            // Boot recovery owns the same write fence as the in-process
+            // finalizer; it stays held until the direct reset actually stops
+            // even when the bounded recovery caller has already returned.
+            let _fence = native_tuning_safety::acquire_write_fence()?;
+            arc_power_tauri::backend::tuning_recovery::restore_stock(&self.hardware(), &target)?;
+            return Ok(());
+        }
         let settings = arc_power_tauri::backend::auto_oc_journal::journal_restore_settings(journal);
-        let expected = json!({
-            "deviceKey": row["deviceKey"],
-            "physicalTarget": {
-                "deviceKey": row["deviceKey"], "pciVendorId": row["pciVendorId"],
-                "pciDeviceId": row["pciDeviceId"], "bdf": row["bdf"], "luid": row["luid"],
-            },
-        });
-        let args = encode_json(&json!([device_id, settings, {"expectedTarget": expected}]))?;
-        match run_native_apply_fifo(self.broker, "apply-settings", &args) {
-            NativeApplyRun::Replied(_) => Ok(()),
-            NativeApplyRun::Declined => Err("the native apply declined the restore before any write".into()),
-            NativeApplyRun::Failed(error) => Err(error),
+        self.hardware().patch_reset(&target, &settings).map(|_| ())
+    }
+
+    fn clear(&self, journal: &arc_power_tauri::backend::auto_oc::Journal) -> Result<(), String> {
+        let store = self.broker.native_store.auto_oc_journal();
+        if journal.stage.as_deref() == Some("manual") {
+            store.complete_manual_lease(&journal.run_id, &journal.device_key)
+        } else {
+            store.clear_if_matches(journal)
         }
     }
 
-    fn clear(&self) -> Result<(), String> {
-        self.broker.native_store.auto_oc_journal().clear()
+    fn whole_stock_matches(&self, journal: &arc_power_tauri::backend::auto_oc::Journal)
+        -> Result<Option<bool>, String> {
+        if !arc_power_tauri::backend::auto_oc::manual_zero_stock_lease(journal) { return Ok(None); }
+        // The driver's own defaults against one RAW identity-bound read, never
+        // a probe and never the journal's scalar tuple.
+        let target = self.target(journal)?;
+        let verdict = arc_power_tauri::backend::tuning_recovery::prove_stock(
+            &self.hardware(), &target)?;
+        Ok(Some(verdict == arc_power_tauri::backend::tuning_recovery::StockVerdict::Stock))
+    }
+}
+
+/// Admit one recovery through the single owner, logging a refusal. A refusal
+/// means a Stability run or another recovery still owns the GPU: the caller
+/// must skip its action rather than run it alongside that owner.
+fn admit_recovery(
+    broker: &Arc<Broker>,
+    owner: arc_power_tauri::backend::stability_runtime::RecoveryOwner,
+) -> Result<native_tuning_safety::RecoverySession, String> {
+    let label = native_tuning_safety::recovery_owner_label(&owner);
+    match broker.recovery.admit(owner) {
+        Ok(session) => Ok(session),
+        Err(error) => {
+            append_diagnostic("auto-oc.log", &format!(
+                "{} pid={} event=recovery-refused owner={label} error={error}",
+                wall_clock_ms(), std::process::id(),
+            ));
+            eprintln!("[recovery] {label} admission refused: {error}");
+            Err(error)
+        }
+    }
+}
+
+/// The journal authority an admitted session may consume under. Without a
+/// session the recovery is skipped before any journal IO, so the fallback only
+/// has to be the non-consuming one.
+fn journal_authority(
+    session: &Option<native_tuning_safety::RecoverySession>,
+) -> arc_power_tauri::backend::auto_oc_journal::RecoveryAuthority {
+    session.as_ref().map_or(
+        arc_power_tauri::backend::auto_oc_journal::RecoveryAuthority::NonBoot,
+        native_tuning_safety::RecoverySession::authority,
+    )
+}
+
+/// The physical target a manual Tuning-page apply names, or the reason no
+/// lease is written. A profile apply is excluded: its own activation owns
+/// durability, and a payload without physical proof cannot bind a restore.
+fn manual_apply_lease_target(args: &Value) -> Result<(String, Value), &'static str> {
+    let decoded = arc_power_tauri::backend::wire::decode(args)
+        .and_then(|value| value.into_json())
+        .map_err(|_| "undecodable-args")?;
+    let items = decoded.as_array().ok_or("undecodable-args")?;
+    let Some(options) = items.get(2).and_then(Value::as_object) else {
+        return Err("no-physical-target");
+    };
+    if options.get("profileApply").and_then(Value::as_bool) == Some(true) {
+        return Err("profile-apply");
+    }
+    // The lease exists only for a supervised stress test. An ordinary
+    // apply-only Tuning write must never leave a manual lease behind: it would
+    // block Auto Tuning and cause an unwanted boot restore.
+    if options.get("stressTest").and_then(Value::as_bool) != Some(true) {
+        return Err("apply-only");
+    }
+    let Some(expected) = options.get("expectedTarget").and_then(Value::as_object) else {
+        return Err("no-physical-target");
+    };
+    let Some(device_key) = expected.get("deviceKey").and_then(Value::as_str) else {
+        return Err("no-physical-target");
+    };
+    let Some(physical) = expected.get("physicalTarget") else {
+        return Err("no-physical-target");
+    };
+    Ok((device_key.to_owned(), physical.clone()))
+}
+
+/// The manual-apply lease hook. Claimed on the blocking pool immediately
+/// before the setter so the write window is covered; `write_manual_lease` is
+/// atomic, so a pending sweep/manual record is never replaced.
+fn record_manual_apply_lease(broker: &Arc<Broker>, args: &Value) {
+    if broker.mock_mode { return; }
+    let (device_key, physical) = match manual_apply_lease_target(args) {
+        Ok(target) => target,
+        Err(reason) => {
+            append_diagnostic("auto-oc.log", &format!(
+                "{} pid={} event=manual-lease outcome=skipped reason={reason}",
+                wall_clock_ms(), std::process::id(),
+            ));
+            return;
+        }
+    };
+    match broker.recovery.claim_manual_apply_lease(&physical, &device_key) {
+        Ok(()) => append_diagnostic("auto-oc.log", &format!(
+            "{} pid={} event=manual-lease outcome=claimed deviceKey={device_key}",
+            wall_clock_ms(), std::process::id(),
+        )),
+        Err(error) => append_diagnostic("auto-oc.log", &format!(
+            "{} pid={} event=manual-lease outcome=skipped deviceKey={device_key} error={error}",
+            wall_clock_ms(), std::process::id(),
+        )),
+    }
+}
+
+/// The recovery kind a boot report names. A pending `stage:"manual"` lease is
+/// the tuning restore; any other pending record is a sweep restore.
+fn boot_recovery_kind(
+    pending: &arc_power_tauri::backend::auto_oc_journal::PendingJournal,
+) -> &'static str {
+    use arc_power_tauri::backend::auto_oc_journal::PendingJournal;
+    match pending {
+        PendingJournal::Exact(journal)
+            if arc_power_tauri::backend::auto_oc::journal_pending(journal) =>
+            if journal.stage.as_deref() == Some("manual") { "tuning-restored" } else { "sweep-restored" },
+        _ => "none",
+    }
+}
+
+/// The record's durable device key, when a pending record was inspected.
+fn boot_recovery_target(
+    pending: &arc_power_tauri::backend::auto_oc_journal::PendingJournal,
+) -> Option<String> {
+    use arc_power_tauri::backend::auto_oc_journal::PendingJournal;
+    match pending {
+        PendingJournal::Exact(journal)
+            if arc_power_tauri::backend::auto_oc::journal_pending(journal) => Some(journal.device_key.clone()),
+        _ => None,
+    }
+}
+
+/// Split the recovery's one-line code into (`outcome`, `error`). A detail after
+/// ": " is the failure reason; a clean code has none.
+fn boot_recovery_evidence(
+    kind: &'static str,
+    target: Option<String>,
+    recovery: &str,
+    unclean: bool,
+) -> arc_power_tauri::backend::host_apply::BootRecoveryEvidence {
+    let (outcome, error) = match recovery.split_once(": ") {
+        Some((code, detail)) => (code.trim().to_owned(), Some(detail.trim().to_owned())),
+        None => (recovery.trim().to_owned(), None),
+    };
+    arc_power_tauri::backend::host_apply::BootRecoveryEvidence {
+        kind: kind.to_owned(),
+        target,
+        outcome,
+        error,
+        unclean,
     }
 }
 
 /// A recovery whose read or write never returns must not hold boot, close or
 /// shutdown forever. The worker keeps its FIFO turn; the caller reports the
 /// timeout and the journal stays pending for the next start.
-fn recover_auto_oc_journal_bounded(broker: &Arc<Broker>, reason: &str) -> String {
+///
+/// The admitted `session` is MOVED into the worker, so the gate outlives a
+/// timed-out caller: it is released only when the recovery's decision is
+/// durable. `None` (a refused admission) skips the recovery entirely rather
+/// than touching the journal under an owner that is still working.
+fn recover_auto_oc_journal_bounded(
+    broker: &Arc<Broker>,
+    authority: arc_power_tauri::backend::auto_oc_journal::RecoveryAuthority,
+    session: Option<native_tuning_safety::RecoverySession>,
+) -> String {
+    let Some(session) = session else {
+        append_diagnostic("auto-oc.log", &format!(
+            "{} pid={} event=journal-recovery outcome=skipped-admission-refused",
+            wall_clock_ms(), std::process::id(),
+        ));
+        return "skipped: recovery admission was refused; the journal is kept".into();
+    };
+    let reason = session.reason();
     let task_broker = broker.clone();
-    let task_reason = reason.to_owned();
+    // The session is shared, so the gate is released when the LAST holder
+    // drops it: a timed-out caller keeps none of it, and the worker keeps it
+    // until the card is no longer being read or written.
+    let session = std::sync::Arc::new(session);
+    let worker_session = session.clone();
     let (sender, receiver) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("arc-journal-recovery".into()).spawn(move || {
-        let _ = sender.send(recover_auto_oc_journal(&task_broker, &task_reason));
+        let _ = sender.send(recover_auto_oc_journal(&task_broker, reason, authority, worker_session));
     });
-    if spawned.is_err() { return recover_auto_oc_journal(broker, reason); }
-    match receiver.recv_timeout(Duration::from_secs(8)) {
+    if spawned.is_err() { return recover_auto_oc_journal(broker, reason, authority, session); }
+    // A manual whole-stock reset is bounded at 20 s by its owner; boot must
+    // give it room. A clean shutdown DOES consume a manual lease and accepts
+    // the 8 s bound here: a timeout keeps the journal, and the next boot owns
+    // the retry. Only a non-boot, non-shutdown owner skips a manual lease
+    // before this wait.
+    let timeout = if reason == "boot" { Duration::from_secs(35) } else { Duration::from_secs(8) };
+    match receiver.recv_timeout(timeout) {
         Ok(outcome) => outcome,
         Err(_) => {
             append_diagnostic("auto-oc.log", &format!(
-                "{} pid={} event=journal-recovery reason={reason} outcome=timeout-after-8s",
-                wall_clock_ms(), std::process::id(),
+                "{} pid={} event=journal-recovery reason={reason} outcome=timeout-after-{}s",
+                wall_clock_ms(), std::process::id(), timeout.as_secs(),
             ));
             "timeout".into()
         }
@@ -5718,17 +6042,57 @@ fn recover_auto_oc_journal_bounded(broker: &Arc<Broker>, reason: &str) -> String
 
 /// Boot, shutdown and device-loss recovery all enter here. Returns the outcome
 /// code so the caller can log and report it.
-fn recover_auto_oc_journal(broker: &Arc<Broker>, reason: &str) -> String {
-    use arc_power_tauri::backend::auto_oc_journal::reconcile_pending_journal;
+///
+/// The journal is inspected ONCE. A document that cannot be read is reported
+/// immediately: nothing is assumed about it and no write guard or GPU IO is
+/// attempted on evidence that does not exist. Otherwise only the EXACT record
+/// inspected here is reconciled, and only by an authority that owns it. The
+/// admitted session travels with the executor, so the action is attributable
+/// and the gate is held for its whole lifetime.
+fn recover_auto_oc_journal(
+    broker: &Arc<Broker>,
+    reason: &str,
+    authority: arc_power_tauri::backend::auto_oc_journal::RecoveryAuthority,
+    session: std::sync::Arc<native_tuning_safety::RecoverySession>,
+) -> String {
+    use arc_power_tauri::backend::auto_oc_journal::{
+        inspect_pending, reconcile_pending_journal_checked, PendingJournal,
+    };
     if broker.mock_mode { return "skipped-mock".into(); }
     let store = broker.native_store.auto_oc_journal();
-    let pending = match store.read() {
-        Ok(Some(journal)) => arc_power_tauri::backend::auto_oc::journal_pending(&journal),
-        Ok(None) => false,
-        // Fail closed: an unreadable journal is treated as pending.
-        Err(_) => true,
+    let journal = match inspect_pending(&store) {
+        // Fail closed: the record cannot be read, so nothing is inferred from
+        // it and no GPU IO is performed.
+        PendingJournal::Unreadable(error) => {
+            append_diagnostic("auto-oc.log", &format!(
+                "{} pid={} event=journal-recovery reason={reason} outcome=unreadable error={error}",
+                wall_clock_ms(), std::process::id(),
+            ));
+            return format!("unreadable: {error}");
+        }
+        PendingJournal::None => return "no-journal".into(),
+        PendingJournal::Exact(journal) => journal,
     };
-    if !pending { return "no-journal".into(); }
+    if !arc_power_tauri::backend::auto_oc::journal_pending(&journal) { return "no-journal".into(); }
+    // A manual lease belongs to the Stability revert finalizer. The decision
+    // comes from the inspected record, before any write guard or GPU IO, so a
+    // non-boot recovery cannot clear or re-restore a live revert.
+    if !authority.may_consume(&journal) {
+        append_diagnostic("auto-oc.log", &format!(
+            "{} pid={} event=journal-recovery reason={reason} outcome=manual-lease-owned-by-finalizer",
+            wall_clock_ms(), std::process::id(),
+        ));
+        return "skipped: the manual tuning-revert lease is owned by the stability finalizer".into();
+    }
+    // The dedicated reset thread is not the apply worker. Check it before any
+    // read/restore; a timed-out reset can still be writing.
+    if native_tuning_safety::write_in_flight() {
+        append_diagnostic("auto-oc.log", &format!(
+            "{} pid={} event=journal-recovery reason={reason} outcome=tuning-revert-writing",
+            wall_clock_ms(), std::process::id(),
+        ));
+        return "writeStalled: a tuning revert is still writing; the journal is kept".into();
+    }
     // A timed-out write may still be running. Reading the tuple now would verify
     // against a half-applied state and could clear the journal wrongly, so wait
     // for the queue to drain (bounded) and otherwise report `writeStalled`.
@@ -5746,8 +6110,11 @@ fn recover_auto_oc_journal(broker: &Arc<Broker>, reason: &str) -> String {
         Ok(guard) => guard,
         Err(error) => return format!("skipped: {error}"),
     };
-    let io = NativeJournalRecovery { broker };
-    let outcome = reconcile_pending_journal(&store, &io);
+    let io = NativeJournalRecovery { broker, session: session.as_ref() };
+    // Reconcile only the exact record inspected above, under this call site's
+    // authority. A sweep replaced by a newly claimed manual lease between the
+    // read and this call is refused instead of consumed.
+    let outcome = reconcile_pending_journal_checked(&store, &io, &journal, authority);
     let code = outcome.code();
     append_diagnostic("auto-oc.log", &format!(
         "{} pid={} event=journal-recovery reason={reason} outcome={code}",
@@ -5895,8 +6262,13 @@ fn restore_after_webview_process_failure(
         stability.shutdown();
     }
     // Bounded: `get-current-settings` has no timeout, and a wedged driver is
-    // exactly the situation this path exists for.
-    let recovery = recover_auto_oc_journal_bounded(broker, "webview2-process-failed");
+    // exactly the situation this path exists for. A refused admission means a
+    // run or another recovery owns the GPU; the view still reloads and the
+    // journal is kept for the next boot.
+    let session = admit_recovery(broker,
+        arc_power_tauri::backend::stability_runtime::RecoveryOwner::WebViewFaultRecovery).ok();
+    let authority = journal_authority(&session);
+    let recovery = recover_auto_oc_journal_bounded(broker, authority, session);
     append_diagnostic("webview2.log", &format!(
         "{} pid={} event=process-failed-settled kind={} recovery={}",
         wall_clock_ms(), std::process::id(), kind, recovery,
@@ -7101,6 +7473,28 @@ mod tests {
             "the unbounded recovery must not be used here");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn boot_and_shutdown_recover_through_the_bounded_admitted_worker() {
+        const MAIN: &str = include_str!("main.rs");
+        let source = production_source(MAIN);
+        // Boot hands its admitted session to the bounded worker, so a wedged
+        // driver cannot hold the boot thread past the 35 s bound.
+        assert!(source.contains("recover_auto_oc_journal_bounded(&boot_broker, authority, boot_session)"),
+            "boot recovery must run bounded under the admitted session");
+        // Shutdown is the same bounded worker, admitted as a non-boot owner: a
+        // manual lease is skipped BEFORE the wait, so shutdown never waits on
+        // the finalizer's own lease.
+        assert!(source.contains("recover_auto_oc_journal_bounded(&strong, authority, session)"),
+            "shutdown recovery must be admitted and bounded");
+        // The unbounded form exists only INSIDE the bounded worker: its own
+        // call and its spawn-failure fallback. No call site may reach it.
+        let bounded = source.find("fn recover_auto_oc_journal_bounded(").expect("bounded fn");
+        let unbounded = source.find("fn recover_auto_oc_journal(").expect("unbounded fn");
+        assert!(bounded < unbounded, "the bounded worker is defined first");
+        assert_eq!(source[bounded..unbounded].matches("recover_auto_oc_journal(").count(), 2,
+            "only the worker's own call and its spawn-failure fallback use the unbounded form");
+    }
 
     #[test]
     fn only_browser_and_render_process_exits_are_fatal() {
@@ -7713,25 +8107,39 @@ mod tests {
     }
 
     #[test]
-    fn reset_defaults_come_only_from_device_capabilities() {
-        let caps = json!({
-            "ranges": {
-                "powerLimitW": {"min": 100, "max": 250, "default": 200},
-                "gpuFreqOffsetMhz": {"min": -300, "max": 300, "default": 0},
-                "tempLimitC": {"min": 50, "max": 100}
-            },
-            "fan": {"modes": ["auto", "curve", "fixed"]}
-        });
-        let state = json!({"vfCurveDefault": [[0, 900], [1, 2000]]});
-        let patch = reset_settings_from_capabilities(&caps, &state);
-        assert_eq!(patch["powerLimitW"], json!(200));
-        assert_eq!(patch["gpuFreqOffsetMhz"], json!(0));
-        assert!(patch.get("tempLimitC").is_none(), "a missing default must not be guessed");
-        assert_eq!(patch["fanMode"], json!("auto"));
-        assert_eq!(patch["vfCurve"], state["vfCurveDefault"]);
+    fn the_selected_ordinal_resolves_to_one_durable_recovery_target() {
+        let rows = vec![
+            recovery_row(1, 3, "0x00000001:0x00000001"),
+            recovery_row(0, 4, "0x00000002:0x00000002"),
+        ];
+        // The ordinal only picks the row; the target keeps that row's durable
+        // physical identity.
+        let reset_target = recovery_target_for_ordinal(&rows, 1).unwrap();
+        assert_eq!(reset_target.ordinal(), 1);
+        assert_eq!(reset_target.device_key(), "pci:0x00008086:0x0000e20b@3:0.0");
+        // The alias form names the same adapter, so a journal or a run plan
+        // reaches exactly the target the interactive reset resolved.
+        let alias = arc_power_tauri::backend::tuning_recovery::RecoveryTarget::resolve_in(
+            &rows, "pci:0x8086:0xe20b@3:0.0").unwrap();
+        assert_eq!(alias.fingerprint(), reset_target.fingerprint());
+        // A missing ordinal, a row with no durable key and an unenumerable
+        // inventory are all refused before any read or write.
+        assert!(recovery_target_for_ordinal(&rows, 9).is_err());
+        assert!(recovery_target_for_ordinal(&[json!({"id": 0})], 0).is_err());
     }
 
-    #[test]
+    fn recovery_row(id: u64, bus: u32, luid: &str) -> Value {
+        json!({
+            "id": id,
+            "name": "Intel Arc B580",
+            "pciVendorId": "0x00008086",
+            "pciDeviceId": "0x0000e20b",
+            "bdf": {"bus": bus, "device": 0, "function": 0},
+            "luid": luid,
+            "deviceKey": format!("pci:0x00008086:0x0000e20b@{bus}:0.0"),
+            "backendKind": "igcl",
+        })
+    }    #[test]
     fn recording_active_modes_accepts_the_native_and_broker_state_shapes() {
         let native = json!({"activeModes":{"video":true,"replay":false}});
         assert_eq!(recording_active_modes(&native), (true, false));
@@ -7802,4 +8210,197 @@ mod tests {
         assert!(matches!(out, HostApplyExecution::Declined), "an unproven plan writes nothing");
     }
 
-}
+
+    #[test]
+    fn a_swapped_inventory_cannot_prove_the_resolved_recovery_target() {
+        let row_a = recovery_row(1, 3, "0:1");
+        let row_b = recovery_row(0, 4, "0:2");
+        let rows = vec![row_a, row_b.clone()];
+        let target = arc_power_tauri::backend::tuning_recovery::RecoveryTarget::resolve_in(
+            &rows, "pci:0x8086:0xe20b@3:0.0").unwrap();
+        assert_eq!(target.fingerprint().bdf, (3, 0, 0));
+        // A later enumeration that only holds the other adapter cannot prove
+        // this target: the reset and every read-back refuse instead of binding
+        // one card's identity to another card's state.
+        assert!(target.revalidate_in(&[row_b.clone()]).is_err());
+        assert!(arc_power_tauri::backend::services::recovery_identity_matches_row(
+            &target.physical_target(), &row_b).is_err());
+    }    #[test]
+    fn a_manual_lease_requests_the_live_curve_from_its_stock_curve() {
+        let manual: arc_power_tauri::backend::auto_oc::Journal = serde_json::from_value(json!({
+            "schemaVersion": 2, "runId": "run-1", "deviceKey": "pci:0x8086:0xe20b",
+            "phase": "applying", "attempt": 0, "targetMhz": 0, "lastVerifiedMhz": 0,
+            "stage": "manual", "stockFreqOffsetMhz": 0.0,
+            "startedAt": "2026-12-08T00:00:00Z", "updatedAt": "2026-12-08T00:00:01Z",
+            "stockVfCurve": [
+                {"voltageV": 0.7, "freqMhz": 1200.0},
+                {"voltageV": 0.9, "freqMhz": 2800.0}
+            ]
+        })).unwrap();
+        assert!(journal_needs_live_curve(&manual));
+        let curve_only: arc_power_tauri::backend::auto_oc::Journal = serde_json::from_value(json!({
+            "schemaVersion": 2, "runId": "run-1", "deviceKey": "pci:0x8086:0xe20b",
+            "phase": "applying", "attempt": 0, "targetMhz": 0, "lastVerifiedMhz": 0,
+            "stage": "manual", "stockFreqOffsetMhz": 0.0,
+            "startedAt": "2026-12-08T00:00:00Z", "updatedAt": "2026-12-08T00:00:01Z"
+        })).unwrap();
+        assert!(!journal_needs_live_curve(&curve_only));
+    }
+
+    #[test]
+    fn every_recovery_call_site_goes_through_one_admission() {
+        const MAIN: &str = include_str!("main.rs");
+        let source = production_source(MAIN);
+        // Admission is the ONLY way to reach the runtime's recovery gate; no
+        // call site bypasses the owner with a direct begin.
+        assert!(!source.contains("begin_external_recovery"),
+            "every recovery must be admitted through NativeRecovery::admit");
+        // Boot admits BootRecovery exactly once and does it before the managed
+        // state exposes IPC, then hands the session to the worker.
+        assert_eq!(source.matches("RecoveryOwner::BootRecovery").count(), 1);
+        let admitted = source.find("RecoveryOwner::BootRecovery").expect("boot admission");
+        let managed = source.find("app.manage(broker.clone())").expect("app.manage");
+        assert!(admitted < managed, "boot recovery is admitted before IPC is exposed");
+        assert!(source.contains("recover_auto_oc_journal_bounded(&boot_broker, authority, boot_session)"),
+            "the boot worker must run recovery under the admitted session");
+        // Each remaining path names the owner it acts for.
+        assert_eq!(source.matches("RecoveryOwner::ShutdownRecovery").count(), 2,
+            "close-failure and shutdown are both shutdown recoveries");
+        assert_eq!(source.matches("RecoveryOwner::WebViewFaultRecovery").count(), 1);
+        assert_eq!(source.matches("RecoveryOwner::InteractiveReset").count(), 1);
+        // The interactive reset is admitted, and a refused admit reports busy
+        // instead of writing.
+        let reset = source.find("channel == \"reset-to-defaults\"").expect("reset dispatch");
+        let body = &source[reset..];
+        assert!(body.contains("RecoveryOwner::InteractiveReset"));
+        assert!(body.contains("Err(error) => Err(format!(\"reset-to-defaults: {error}\"))"),
+            "a refused admission must surface as the busy/refusal error");
+    }    #[test]
+    fn recovery_inspects_once_and_returns_unreadable_before_any_write_guard() {
+        const MAIN: &str = include_str!("main.rs");
+        let source = production_source(MAIN);
+        let start = source.find("fn recover_auto_oc_journal(").expect("recovery fn");
+        let end = source[start + 1..].find("\nfn ").map(|offset| start + 1 + offset).expect("next fn");
+        let body = &source[start..end];
+        let inspect = body.find("inspect_pending(&store)").expect("one inspection");
+        let unreadable = body.find("PendingJournal::Unreadable").expect("unreadable arm");
+        let guard = body.find("native_tuning_safety::write_in_flight()").expect("write guard");
+        assert!(inspect < unreadable && unreadable < guard,
+            "the journal is inspected once and an unreadable document returns before any write guard");
+        assert!(body.contains("reconcile_pending_journal_checked(&store, &io, &journal, authority)"),
+            "recovery reconciles the exact inspected record under the call site's authority");
+        assert!(!body.contains("manual_lease_recovery_allowed"),
+            "the reason-string permission test is replaced by the authority enum");
+    }
+
+    #[test]
+    fn a_timed_out_fallback_job_is_tracked_until_the_worker_actually_stops() {
+        use arc_power_tauri::backend::serial_apply::Submit;
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let worker = Arc::new(arc_power_tauri::backend::serial_apply::SerialWorker::spawn(
+            "tracked-test",
+            move |_| { let _ = gate.recv(); Ok::<(), String>(()) },
+        ).unwrap());
+        assert!(matches!(worker.submit((), Duration::from_millis(5)), Submit::Timeout));
+        let tracker_worker = worker.clone();
+        let tracker = std::thread::spawn(move || wait_for_timed_out_worker(&*tracker_worker));
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!tracker.is_finished(),
+            "the timed-out fallback keeps the caller tracking the still-running write");
+        let _ = release.send(());
+        tracker.join().unwrap();
+        assert!(worker.wait_idle(Duration::from_secs(1)));
+    }
+
+    fn journal_record(stage: &str) -> arc_power_tauri::backend::auto_oc::Journal {
+        serde_json::from_value(json!({
+            "schemaVersion": 2, "runId": "run-1", "deviceKey": "pci:0x8086:0xe20b",
+            "phase": "applying", "attempt": 0, "targetMhz": 0, "lastVerifiedMhz": 0,
+            "stage": stage, "stockFreqOffsetMhz": 0.0,
+            "startedAt": "2026-12-08T00:00:00Z", "updatedAt": "2026-12-08T00:00:01Z"
+        })).unwrap()
+    }
+
+    #[test]
+    fn boot_recovery_evidence_names_the_restored_kind_or_none() {
+        use arc_power_tauri::backend::auto_oc_journal::PendingJournal;
+        let manual = PendingJournal::Exact(journal_record("manual"));
+        assert_eq!(boot_recovery_kind(&manual), "tuning-restored");
+        assert_eq!(boot_recovery_target(&manual).as_deref(), Some("pci:0x8086:0xe20b"));
+        let sweep = PendingJournal::Exact(journal_record("core"));
+        assert_eq!(boot_recovery_kind(&sweep), "sweep-restored");
+        // No pending record: nothing is written and the saved tuning is left
+        // as-is; only the unclean marker evidence is reported.
+        assert_eq!(boot_recovery_kind(&PendingJournal::None), "none");
+        assert!(boot_recovery_target(&PendingJournal::None).is_none());
+        let evidence = boot_recovery_evidence("none", None, "no-journal", true);
+        assert_eq!(evidence.kind, "none");
+        assert_eq!(evidence.outcome, "no-journal");
+        assert!(evidence.error.is_none());
+        assert!(evidence.unclean);
+        let failed = boot_recovery_evidence("tuning-restored", Some("pci:0x8086:0xe20b".into()),
+            "failed: the driver refused the restore", true);
+        assert_eq!(failed.outcome, "failed");
+        assert_eq!(failed.error.as_deref(), Some("the driver refused the restore"));
+    }
+
+    #[test]
+    fn a_completed_record_is_not_a_pending_boot_restore() {
+        use arc_power_tauri::backend::auto_oc_journal::PendingJournal;
+        let mut completed = journal_record("manual");
+        completed.phase = "completed".into();
+        assert_eq!(boot_recovery_kind(&PendingJournal::Exact(completed)), "none");
+    }
+
+    #[test]
+    fn the_manual_apply_hook_runs_before_the_native_setter_and_skips_profiles() {
+        const MAIN: &str = include_str!("main.rs");
+        let source = production_source(MAIN);
+        let hook = source.find("record_manual_apply_lease(&broker, &args)").expect("lease hook");
+        let setter = source[hook..].find("run_native_apply_fifo(&broker, &channel, &args)")
+            .map(|offset| hook + offset).expect("native setter");
+        assert!(hook < setter, "the lease is written before the setter");
+        assert!(source.contains("Err(\"profile-apply\")"),
+            "a profile apply is excluded before any lease is claimed");
+        let profile = manual_apply_lease_target(&arc_power_tauri::backend::wire::encode_json(&json!([
+            2u64, {"gpuFreqOffsetMhz": 25},
+            {"profileApply": true, "stressTest": true,
+             "expectedTarget": {"deviceKey": "gpu-a", "physicalTarget": {}}}
+        ])).unwrap()).unwrap_err();
+        assert_eq!(profile, "profile-apply");
+        // Only the supervised stress-test opt-in claims a lease; an
+        // apply-only Tuning write leaves no journal behind.
+        for options in [
+            json!({"expectedTarget": {"deviceKey": "gpu-a", "physicalTarget": {"deviceKey": "gpu-a"}}}),
+            json!({"stressTest": false,
+                "expectedTarget": {"deviceKey": "gpu-a", "physicalTarget": {"deviceKey": "gpu-a"}}}),
+        ] {
+            assert_eq!(manual_apply_lease_target(&arc_power_tauri::backend::wire::encode_json(&json!([
+                2u64, {"gpuFreqOffsetMhz": 25}, options
+            ])).unwrap()).unwrap_err(), "apply-only");
+        }
+        assert_eq!(manual_apply_lease_target(&arc_power_tauri::backend::wire::encode_json(&json!([
+            2u64, {"gpuFreqOffsetMhz": 25},
+            {"stressTest": true,
+             "expectedTarget": {"deviceKey": "gpu-a", "physicalTarget": {"deviceKey": "gpu-a"}}}
+        ])).unwrap()), Ok(("gpu-a".to_owned(), json!({"deviceKey": "gpu-a"}))));
+        // The opt-in leads to the durable claim, still before the setter.
+        assert!(source.contains("Ok(()) => append_diagnostic(\"auto-oc.log\", &format!("),
+            "an opted-in apply claims the manual lease");
+    }
+
+    #[test]
+    fn the_boot_worker_restores_the_journal_before_the_profile_apply() {
+        const MAIN: &str = include_str!("main.rs");
+        let source = production_source(MAIN);
+        let start = source.find("let authority = journal_authority(&boot_session);").expect("boot worker");
+        let end = source[start..].find("boot_broker.maintenance_native_boot_ready")
+            .map(|offset| start + offset).expect("boot ready");
+        let body = &source[start..end];
+        let recovery = body.find("recover_auto_oc_journal_bounded(&boot_broker, authority, boot_session)")
+            .expect("journal recovery");
+        let apply = body.find("host_boot_apply(&boot_broker, &boot_app)").expect("profile apply");
+        assert!(recovery < apply, "the pending journal is restored before the saved profile");
+        assert!(body.contains("report.recovery = Some(boot_recovery_evidence("),
+            "the terminal report carries the recovery evidence");
+    }}

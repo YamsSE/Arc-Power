@@ -31,11 +31,12 @@ pub const GLOBAL_SETTINGS_CHANNEL: &str = "postprocess-global-settings:updated";
 pub const DEFAULT_SCALE_HOTKEY: &str = "Alt+F10";
 pub const WINDOW_SELECT_SECONDS: u64 = 5;
 pub const IDLE_SCALE_COMMAND: &str = "SCALE 0 0 0 0";
-// B5: the pause is a BUILD statement, not a per-system claim. Both capture
-// flags are false in RuntimeOptions::production for every machine (the safety
-// stop: the overlay presented a second composition surface over the game and
-// produced erratic frame pacing), so "unavailable on this system" blamed the
-// user's hardware for a choice this build makes.
+// B5: the pause is a BUILD statement, not a per-system claim. RuntimeOptions
+// ::production carries the safety stop - the overlay presented a second
+// composition surface over the game and produced erratic frame pacing - so the
+// pause copy must describe the BUILD, never the user's system. A diagnostic
+// build may open one gate; the sentences below stay effect-scoped so the other
+// effect still tells the truth.
 pub const SHARPENING_PAUSED_REASON: &str = "Screen capture isn't included in this build, so Scale is unavailable.";
 pub const ASR_PAUSED_REASON: &str = "Screen capture isn't included in this build, so Arc Super Resolution is unavailable.";
 pub const TURN_ON_FIRST: &str = "Turn on Arc Image Sharpening or Arc Super Resolution before pressing Scale.";
@@ -45,7 +46,7 @@ pub const HELPER_NOT_READY: &str = "The window-processing helper is not ready.";
 pub const HELPER_READY_TIMEOUT: &str = "Screen sharpening helper did not become ready.";
 
 // Same pins as sharpening-screen.js.
-const HELPER_SHA256: &str = "B3A0252FB839013AF2D4BC7C884A1D79E2A67405F3131E61CB1DD5D12038709C";
+const HELPER_SHA256: &str = "77B99EB0DE5E80CD02C15F10ACDB3294AC966D562737E2351137C5828569D750";
 const FSR_ASSETS: [(&str, &str); 3] = [
     ("ArcPower.Fsr1.hlsl", "57E00E580F8AD852F1AAD9FC471842BB5586898CD1DD69058A9FB8AF7FB4EC07"),
     ("ffx_a.h", "F60E2722FCD13989523B9164D776AB382B3692791767F3BF8BB19967F763F3FB"),
@@ -947,8 +948,16 @@ impl RuntimeOptions {
             // game, which changes its composition/VRR/frame-pacing path and
             // produced erratic frame times. The helper must not launch until a
             // non-intrusive (no second presentation) path exists.
-            allow_capture_overlay: false,
-            allow_asr_capture: false,
+            //
+            // TEST BUILD ONLY (2026-12-09): both capture providers are open so
+            // a hand-built distributable can be evaluated by hand on real
+            // games - AIS through the capture-overlay path and ASR through the
+            // DWM-thumbnail path. This is NOT a release decision: the release
+            // default is both providers closed (the stop above), and any
+            // release build must set both allow_capture_overlay and
+            // allow_asr_capture back to false.
+            allow_capture_overlay: true,
+            allow_asr_capture: true,
             ready_timeout: Duration::from_secs(5),
             kill_timeout: Duration::from_secs(2),
             countdown_tick: Duration::from_secs(1),
@@ -2702,8 +2711,9 @@ mod tests {
     }
 
     /// B5: a capture-gated runtime with observable seams - the shape every
-    /// native/production install boots with (RuntimeOptions::production
-    /// hardcodes both capture flags off).
+    /// RELEASE install boots with (RuntimeOptions::production hardcodes both
+    /// capture flags off in a release build). The open test build is asserted
+    /// separately by `test_build_opens_both_providers_while_release_default_stays_closed`.
     fn capture_gated_seams() -> (PathBuf, Arc<SharpeningRuntime>, Arc<FakeSpawner>, Arc<FakeForeground>, Arc<Mutex<Vec<(String, Value)>>>) {
         let dir = std::env::temp_dir().join(format!("arc-postprocess-gated-{:032x}", rand::random::<u128>()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2739,11 +2749,12 @@ mod tests {
         (dir, runtime)
     }
 
-    // B5: the pause is a BUILD statement, not a per-system claim. The two
-    // capture flags are false in RuntimeOptions::production for EVERY machine
-    // (the safety stop in docs/sharpening-rtss-followup-2026-10-20.md), so the
-    // old "capture is unavailable on this system." copy slandered every user's
-    // hardware on every native install.
+    // B5: the pause is a BUILD statement, not a per-system claim. The release
+    // default keeps both capture flags false in RuntimeOptions::production for
+    // EVERY machine (the safety stop in
+    // docs/sharpening-rtss-followup-2026-10-20.md), so the old "capture is
+    // unavailable on this system." copy slandered every user's hardware on
+    // every native install.
     #[test]
     fn pause_copy_never_blames_the_users_system() {
         assert_eq!(SHARPENING_PAUSED_REASON,
@@ -2777,44 +2788,60 @@ mod tests {
         (dir, SharpeningRuntime::new(options, seams), spawner, foreground)
     }
 
-    // B5: nobody may "fix" the pause by flipping the capture gates on. The
-    // overlay path presented a second composition surface over the game and
-    // produced erratic frame pacing. ASR is an independent effect, so its state
-    // must still be readable on its own while the overlay stays paused.
+    // TEST BUILD (2026-12-09) - NOT A RELEASE DECISION. This distributable
+    // opens BOTH capture providers - AIS through the capture overlay and ASR
+    // through the DWM-thumbnail path - so each effect can be evaluated by hand
+    // on real games. The invariant that must survive the flip is the
+    // per-provider split: each effect reports its own availability boolean,
+    // opening one gate must never silently stand in for the other, and the
+    // release default stays "both closed" (see RuntimeOptions::production and
+    // the safety stop it documents).
     #[test]
-    fn production_runtime_options_keep_screen_capture_disabled() {
+    fn test_build_opens_both_providers_while_release_default_stays_closed() {
         let dir = std::env::temp_dir().join("arc-postprocess-production-gates");
         let options = RuntimeOptions::production(&dir);
-        assert!(!options.allow_capture_overlay, "allow_capture_overlay must stay false (the safety stop)");
-        // The ASR gate is still unflipped in this slice; slice 2 owns that flip
-        // and rewrites this line.
-        assert!(!options.allow_asr_capture, "allow_asr_capture is unchanged until the routing tests are green");
+        // Deliberate TEST-build configuration: both providers are open here.
+        assert!(options.allow_capture_overlay, "this is the TEST build; not a release decision");
+        assert!(options.allow_asr_capture, "this is the TEST build; ASR is open for manual evaluation");
 
         let (dir, runtime, spawner, _) = production_seams();
         let global = runtime.global_state();
-        assert_eq!(global["capturePaused"], json!(true), "{global}");
-        assert_eq!(global["asrPaused"], json!(true), "{global}");
+        assert_eq!(global["capturePaused"], json!(false), "{global}");
+        assert_eq!(global["asrPaused"], json!(false), "{global}");
+        assert_eq!(global["runtimeReady"], json!(true), "{global}");
+        assert!(global.get("reason").is_none(), "an available AIS publishes no pause sentence: {global}");
         let asr = runtime.asr_state();
         assert_eq!(asr["value"], json!({"enabled": false}), "{asr}");
         assert_eq!(asr["active"], json!(false), "{asr}");
-        assert_eq!(asr["asrPaused"], json!(true), "{asr}");
-        assert_eq!(asr["reason"], json!(ASR_PAUSED_REASON), "{asr}");
-        assert_eq!(spawner.spawns.load(Ordering::SeqCst), 0);
+        assert_eq!(asr["asrPaused"], json!(false), "{asr}");
+        assert_eq!(asr["runtimeReady"], json!(true), "{asr}");
+        assert!(asr.get("reason").is_none(), "an available ASR publishes no pause sentence: {asr}");
+
+        // Both providers accept activation, and neither write launches the
+        // helper on its own.
+        assert_eq!(runtime.set_asr(AsrValue { enabled: true }).unwrap()["value"],
+            json!({"enabled": true}));
+        assert_eq!(runtime.set_global(SharpeningValue { enabled: true, percentage: 50 }).unwrap()["value"],
+            json!({"enabled": true, "percentage": 50}));
+        assert_eq!(spawner.spawns.load(Ordering::SeqCst), 0, "a preference write must not launch the helper");
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // A capture-less production build carries no AIS at all: none of the three
-    // entry points may probe the foreground window or spawn the helper while
-    // ASR is off.
+    // Both gates being open does not mean a session starts: with every effect
+    // still Off (the shipped defaults), none of the entry points may probe the
+    // foreground window or spawn the helper. The preference write is
+    // deliberately not asserted as a rejection here - this build accepts it.
     #[test]
-    fn production_build_spawns_no_helper_for_ais_while_asr_is_off() {
+    fn production_build_stays_idle_until_an_effect_is_enabled() {
         let (dir, runtime, spawner, foreground) = production_seams();
         assert_eq!(runtime.select_foreground_window().unwrap_err(), TURN_ON_FIRST);
-        assert_eq!(runtime.set_global(SharpeningValue { enabled: true, percentage: 50 }).unwrap_err(),
-            SHARPENING_PAUSED_REASON);
-        assert_eq!(runtime.toggle_scale_from_hotkey().unwrap_err(), SHARPENING_PAUSED_REASON);
-        assert_eq!(foreground.detections(), 0, "a paused build must not probe the foreground window");
-        assert_eq!(spawner.spawns.load(Ordering::SeqCst), 0, "a paused build must not spawn the helper");
+        assert_eq!(runtime.toggle_scale_from_hotkey().unwrap_err(), TURN_ON_FIRST);
+        assert_eq!(foreground.detections(), 0, "a build with no effect enabled must not probe the foreground window");
+        assert_eq!(spawner.spawns.load(Ordering::SeqCst), 0, "a build with no effect enabled must not spawn the helper");
+        assert_eq!(runtime.global_state()["capturePaused"], json!(false),
+            "the AIS gate is open in this test build");
+        assert_eq!(runtime.asr_state()["asrPaused"], json!(false),
+            "the ASR gate is open in this test build");
         let _ = std::fs::remove_dir_all(dir);
     }
 

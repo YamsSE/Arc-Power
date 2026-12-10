@@ -1,5 +1,6 @@
 {
   "provenance": "stability-pure.js exports with a fixed Date clock; stress-check and WHEA-delta report fields added 2026-11-30",
+  "nativeProvenance": "the final normalizeStabilityReport case is native-additive (probe-budget status fields, probe coverage, probe residency, flat vramTempC and the persisted workload error, 2026-12-09) and is not produced by the JS export pinned in sourceSha256",
   "sourceSha256": "8a56f1a6762718c51a16e4f2275e08c908305d616bf4f2e3e3461b893549ab0a",
   "nowMs": 1794139200123,
   "nowIso": "2026-11-08T12:00:00.123Z",
@@ -480,7 +481,9 @@
       "result": {
         "deviceKey": "gpu-a",
         "cadenceMs": 250,
-        "durationSec": 10
+        "durationSec": 10,
+        "onAbort": "none",
+        "validation": false
       }
     },
     {
@@ -497,8 +500,53 @@
       "result": {
         "deviceKey": "gpu-a",
         "cadenceMs": 401,
-        "durationSec": 45
+        "durationSec": 45,
+        "onAbort": "none",
+        "validation": false
       }
+    },
+    {
+      "op": "normalizeStabilityRequest",
+      "args": [
+        {
+          "deviceKey": "gpu-a",
+          "cadenceMs": 500,
+          "durationSec": 30,
+          "onAbort": "restore-lkg",
+          "validation": "yes"
+        }
+      ],
+      "result": {
+        "deviceKey": "gpu-a",
+        "cadenceMs": 500,
+        "durationSec": 30,
+        "onAbort": "restore-lkg",
+        "validation": false
+      }
+    },
+    {
+      "op": "normalizeStabilityRequest",
+      "args": [
+        {
+          "deviceKey": "gpu-a",
+          "cadenceMs": 500,
+          "durationSec": 30,
+          "onAbort": "restore-everything"
+        }
+      ],
+      "error": "stability abort target is invalid"
+    },
+    {
+      "op": "normalizeStabilityRequest",
+      "args": [
+        {
+          "deviceKey": "gpu-a",
+          "cadenceMs": 500,
+          "durationSec": 30,
+          "onAbort": null
+        }
+      ],
+      "error": "stability abort target is invalid"
     },
     {
       "op": "normalizeStabilityRequest",
@@ -2221,6 +2269,78 @@
         "thresholdBreaches": 0,
         "driverErrorCount": 0,
         "wheaErrorCount": 4
+      }
+    },
+    {
+      "op": "normalizeStabilityReport",
+      "args": [
+        {
+          "deviceKey": "gpu-a",
+          "runId": "probe-report",
+          "startedAt": "2026-11-08T12:00:00.123Z",
+          "endedAt": "2026-11-08T12:00:02.123Z",
+          "outcome": "passed",
+          "sampleCount": 10,
+          "freshSampleCount": 10,
+          "workloadEvidence": true,
+          "missingMetrics": [],
+          "artifactChecks": 3,
+          "workloadProbeInFlight": true,
+          "workloadProbeWaitMs": 240,
+          "workloadErrors": 1,
+          "workloadError": "D3D11 event query GetData failed (0x887a0005)\n  at probe",
+          "vramTempSource": "igcl",
+          "vramTempC": 71.5,
+          "probeCoverage": {
+            "checks": 3,
+            "checksPerSec": 1.5,
+            "windowSec": 2,
+            "elapsedSec": 2,
+            "mode": "lagged-dram",
+            "lagSubmissions": 2,
+            "bandsPerCheck": 4,
+            "verificationTargets": 4
+          }
+        }
+      ],
+      "result": {
+        "runId": "probe-report",
+        "target": {
+          "deviceKey": "gpu-a",
+          "name": null,
+          "id": null
+        },
+        "settingsSnapshot": {},
+        "sampleCount": 10,
+        "missingMetrics": [],
+        "workloadEvidence": true,
+        "outcome": "passed",
+        "effectiveCadenceMs": 250,
+        "effectiveDurationSec": 10,
+        "startedAt": "2026-11-08T12:00:00.123Z",
+        "endedAt": "2026-11-08T12:00:02.123Z",
+        "reason": null,
+        "freshSampleCount": 10,
+        "thresholdBreaches": 0,
+        "driverErrorCount": 0,
+        "wheaErrorCount": 0,
+        "artifactChecks": 3,
+        "workloadProbeInFlight": true,
+        "workloadProbeWaitMs": 240,
+        "workloadErrors": 1,
+        "workloadError": "D3D11 event query GetData failed (0x887a0005)  at probe",
+        "vramTempSource": "igcl",
+        "vramTempC": 71.5,
+        "probeCoverage": {
+          "checks": 3,
+          "checksPerSec": 1.5,
+          "windowSec": 2,
+          "elapsedSec": 2,
+          "mode": "lagged-dram",
+          "lagSubmissions": 2,
+          "bandsPerCheck": 4,
+          "verificationTargets": 4
+        }
       }
     }
   ]

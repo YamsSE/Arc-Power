@@ -5,6 +5,7 @@ use super::device_limits::{device_limits_of, DeviceLimits};
 use super::gpu_devices::{map_adapters, registry_vram_bytes};
 use super::igcl_read_only::{ControlSnapshot, FanProbe, ReadOnlyIgcl};
 use super::igcl_raw::{ctl_fan_properties_t, ctl_oc_control_info_t, ctl_oc_properties_t, ctl_voltage_frequency_point_t};
+use super::tuning_recovery::{RecoveryEvidence, RecoveryWitness};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -339,7 +340,9 @@ fn finalize_ranges_with_witness(ranges: &mut Map<String, Value>, limits: &Device
     witness
 }
 
-fn map_capabilities(snapshot: &ControlSnapshot, device: &Value, oc_mode: &str, waiver: bool, probe: Option<FanProbe>) -> Value {
+// Exposed to the recovery witness tests so the mapping trap and the witness
+// are pinned side by side; production callers stay inside this module.
+pub(crate) fn map_capabilities(snapshot: &ControlSnapshot, device: &Value, oc_mode: &str, waiver: bool, probe: Option<FanProbe>) -> Value {
     let oc = &snapshot.oc;
     let vf = vf_range(oc);
     let lock_supported = snapshot.gpu_lock.is_some() && oc.gpuVoltageOffset.units != 11;
@@ -446,7 +449,7 @@ fn vf_points(points: &Option<Vec<ctl_voltage_frequency_point_t>>) -> Value {
     }
 }
 
-fn map_state(snapshot: &ControlSnapshot, _device: &Value) -> Value {
+pub(crate) fn map_state(snapshot: &ControlSnapshot, _device: &Value) -> Value {
     let oc = &snapshot.oc;
     let read = |value: Option<f64>, info: &ctl_oc_control_info_t| value.map(|value| igcl_to_canonical(value, info.units));
     let lock_supported = snapshot.gpu_lock.is_some() && oc.gpuVoltageOffset.units != 11;
@@ -547,6 +550,22 @@ pub(crate) fn current_settings_for_identity(
     Ok(map_state(&snapshot, &device))
 }
 
+/// RAW stock witness plus state for automatic recovery, from ONE probe-free,
+/// identity-bound snapshot read. The witness is derived from the same
+/// snapshot as the state, so the defaults and the judged values describe the
+/// same physical adapter and the same moment.
+pub(crate) fn recovery_evidence_for_identity(
+    dll_path: &Path,
+    identity: &super::gpu_apply_identity::ApplyIdentity,
+) -> Result<RecoveryEvidence, String> {
+    let (snapshot, device, _) = load_snapshot_for_identity(dll_path, identity, ProbePolicy::Skip)?;
+    let state = map_state(&snapshot, &device);
+    Ok(RecoveryEvidence {
+        witness: RecoveryWitness::from_snapshot(&snapshot, &device),
+        state,
+    })
+}
+
 /// Read capabilities from a pinned physical adapter. The cache/probe key is
 /// computed from this same resolved row, so a reordered ordinal cannot pair
 /// one adapter's capabilities with another adapter's write target.
@@ -561,25 +580,52 @@ pub(crate) fn capabilities_for_identity(
 }
 
 /// Outcome of the driver's whole-device OC reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverReset { Reset, Unavailable }
 
-/// Reset one adapter through `ctlOverclockResetToDefault` and close the
-/// session. Callers hold the shared apply locks and verify the read-back.
-pub fn reset_to_default_for_device(dll_path: &Path, device_id: u64, expected_key: &str) -> Result<DriverReset, String> {
-    let (mut igcl, raw_index, device) = open_for_device(dll_path, device_id)?;
-    if device["deviceKey"].as_str() != Some(expected_key) {
-        let _ = igcl.close();
-        return Err("reset-to-defaults: selected GPU identity changed; refresh and try again".into());
-    }
-    let _ = igcl.apply_waiver(raw_index);
-    let reset = igcl.reset_to_default(raw_index);
-    let _ = igcl.close();
+fn driver_reset_outcome(reset: Result<(), super::igcl_read_only::IgclError>) -> Result<DriverReset, String> {
     match reset {
         Ok(()) => Ok(DriverReset::Reset),
         Err(error) if error.status.is_none() || error.status == Some(0x4000_000a) => Ok(DriverReset::Unavailable),
         Err(error) => Err(error.to_string()),
     }
 }
+
+/// Reset one adapter through `ctlOverclockResetToDefault` and close the
+/// session, binding the write to a resolved inventory row.
+///
+/// The row's canonical physical identity (vendor/device/BDF/LUID/deviceKey) is
+/// matched against a fresh native enumeration: `unique_target_index` proves
+/// the row still names exactly one adapter, `ensure_same_target` proves it is
+/// the same one, and `unique_adapter_index` maps it to the raw IGCL index.
+/// A numeric ordinal is never used to pick the card, and a deviceKey is never
+/// compared after an ordinal pick. Callers hold the shared apply locks and
+/// verify the read-back.
+pub fn reset_to_default_for_identity(dll_path: &Path, row: &Value) -> Result<DriverReset, String> {
+    let expected = super::gpu_apply_identity::identity_from_row(row)
+        .map_err(|error| format!("reset-to-defaults: {error}"))?;
+    let mut igcl = ReadOnlyIgcl::load(dll_path).map_err(|error| error.to_string())?;
+    let reset = (|| -> Result<DriverReset, String> {
+        let adapters = igcl.enumerate_adapters().map_err(|error| error.to_string())?;
+        let sorted = map_adapters(&adapters, registry_vram_bytes);
+        let rows = sorted.as_array()
+            .ok_or_else(|| "reset-to-defaults: native GPU inventory is unavailable".to_owned())?;
+        let index = super::gpu_apply_identity::unique_target_index(rows, &expected)
+            .map_err(|error| format!("reset-to-defaults: {error}"))?;
+        let device = rows[index].clone();
+        let current = super::gpu_apply_identity::identity_from_row(&device)
+            .map_err(|error| format!("reset-to-defaults: {error}"))?;
+        super::gpu_apply_identity::ensure_same_target(&expected, &current)
+            .map_err(|error| format!("reset-to-defaults: {error}"))?;
+        let raw_index = unique_adapter_index(&adapters, &device)
+            .map_err(|error| format!("reset-to-defaults: {error}"))?;
+        let _ = igcl.apply_waiver(raw_index);
+        driver_reset_outcome(igcl.reset_to_default(raw_index))
+    })();
+    let _ = igcl.close();
+    reset
+}
+
 
 /// Read capabilities and run the reversible fan probe when Electron's
 /// success-only cache is missing. This is the native equivalent of Electron's
@@ -610,6 +656,7 @@ pub(crate) fn capabilities_for_identity_without_fan_probe(
     force_fan_read_only(&mut caps);
     Ok(caps)
 }
+
 
 fn force_fan_read_only(caps: &mut Value) {
     if let Some(fan) = caps.get_mut("fan").and_then(Value::as_object_mut) {
@@ -738,5 +785,21 @@ mod tests {
         check(aib_identity(0x1849, 0x6021) == (Some("ASRock"), None), "aib vendor");
         check(aib_identity(0x1849, 0x6001) == (Some("ASRock"), Some("Phantom Gaming")), "aib model");
         check(aib_identity(1, 2) == (None, None), "unknown aib");
+    }
+
+
+    #[test]
+    fn the_identity_reset_refuses_a_forged_key_before_loading_the_driver() {
+        let mut forged = json!({
+            "deviceKey": "pci:0x00008086:0x0000e20b@3:0.0",
+            "pciVendorId": "0x00008086",
+            "pciDeviceId": "0x0000e20b",
+            "bdf": {"bus": 3, "device": 0, "function": 0},
+            "luid": "0x00000001:0x00000001",
+        });
+        forged["deviceKey"] = json!("pci:0x00008086:0x0000e20b@4:0.0");
+        // The DLL path is never opened: the physical identity is refused first.
+        let error = reset_to_default_for_identity(Path::new("Z:\\no-such-igcl.dll"), &forged).unwrap_err();
+        assert!(error.contains("GPU key does not match physical identity"), "{error}");
     }
 }

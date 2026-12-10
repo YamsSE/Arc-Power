@@ -141,7 +141,11 @@
   That is a flag flip and the rejection path predates it; live helper capture
   stays gated until a non-intrusive (no second presentation) path exists, and
   its composition/VRR/frame-pacing impact is unconfirmed (no PresentMon
-  `PresentMode` rows were collected).
+  `PresentMode` rows were collected). The flip-discard presenter is
+  diagnostic-only; the default remains the shipped legacy composition presenter,
+  and the headless evidence is in
+  `docs/sharpening-presenter-flip-2026-12-08.md`; the committed helper and its
+  pins are unchanged.
 - Native Graphics (`graphics.rs`, `shared_memory_override.rs`) owns
   `graphics:get`/`graphics:apply` and the `graphics:state-updated` push (main +
   advanced-overlay) for elevated, non-mock Tauri runs: IGCL 3D features 1/2/7/9/
@@ -220,7 +224,134 @@
   and no active run" is null. The Electron lifecycle service carries the same
   contract for the mock/unelevated path.
   Live GPU stress remains an explicit approval gate; reports list/latest were
-  already native.
+  already native. TDR detection is native and additive: `tdr_policy.rs` reads
+  `TdrLevel` / `TdrDelay` / `TdrDdiDelay` at launch, records the boot epoch in
+  `%APPDATA%\ArcPower\tdr-policy.json` and publishes `tdrPolicy`
+  (`state`, `code`, `rebootPending`, `effective`, `observed`, `reasons`,
+  `detail`) on `registry-catalog` and on run start/status/report, with a
+  warning note in the Stability dialog; the renderer's Auto Tuning start gate
+  reads the catalog verdict and blocks an unsafe, reboot-pending or unknown
+  policy in both entries (Overclock and Undervolt). Revert (the existing
+  consented `tdr-delay` action) is offered for any initially unsafe or
+  reboot-pending verdict - the host does not say which source wrote the
+  registry values - while an unknown verdict shows Proceed anyway / Cancel
+  alone. The restart note appears for a pending change and after a revert
+  whenever the fresh verdict is still unsafe or the catalog could not be
+  re-read. The runtime watchdog aborts a wedged
+  submitter as `workload-stalled` after 3 consecutive non-advancing checks
+  (2 below a 400 ms cadence; cadence 250-2000 ms, default 600 ms), the workload
+  hang deadline is 5000 ms, a device-loss/TDR signal outranks the generic
+  `unavailable` outcome, and the telemetry lane's live `driverError` flag
+  feeds `driverErrorCount`. These are additive read-only reply fields: no
+  bridge method, request payload, or existing reply field changed - the new
+  `tdrPolicy` object is added to the existing `registry-catalog` reply and to
+  run start/status/report. Fake/fixture tested; no live TDR-policy or watchdog
+  pass has been performed.
+  **Renderer abort/revert surfaces (contract B1, B4):** `stability-run-start`
+  accepts additive `onAbort` ('none'|'restore-lkg'|'reset-default') and
+  `validation` fields, and status/report may carry `revertState`,
+  `reverted`, `revertTarget` and `revertError`. The renderer treats every
+  revert field as optional: an older host that ignores the request leaves the
+  surfaces claiming nothing. `pure/stability-outcome.ts` owns the abort
+  vocabulary and `revertSuffix`, so a monitoring abort always names the revert
+  (pending / reverted to stock / reverted to last verified / FAILED) instead of
+  a bare "Aborted". The manual-apply supervised window **shipped in B4b** on B2's
+  native durable lease and is now an **opt-in Stress Test**: the Apply card
+  carries a "Run stress test after apply" box (default OFF, session-only,
+  rendered only while a change is pending; the GPU-lock editor row carries the
+  same box and both share one flag). With it ON, an apply that lands a control
+  starts ONE 30 s `stability-run-start` validation stress test
+  (`onAbort:'restore-lkg'`, `validation:true`, `probeInterval:1`) and shows a
+  cancellable countdown banner ("Keeping this tuning if the next N s stay clean — Revert
+  now" / "Revert now" / "Cancel"). The countdown counts down the host's own
+  `effectiveDurationSec` (from the start reply and every status), never the
+  renderer's requested constant, so a host clamp or lengthening is never
+  contradicted; mid-window the remaining seconds name their window ("… next
+  10 s stay clean (of the 30 s test) …"), and a start reply the host already
+  settled (refused workload, an immediate `not-stressing` abort) settles the
+  window instead of painting a fresh clean-window promise. A host `passed`
+  verdict is kept only when the window also measured enough coverage and load:
+  at least 150 artifact checks (or 4 checks/s) AND at least 50 GB/s of unique
+  DRAM traffic. A weak or unmeasured window is applied-but-unvalidated
+  (`unsoaked`, reset offered), never silently kept; the banner names the
+  measured `N checks, X/s` evidence. This closes the lucky-pass path that
+  could poison `tuning-lkg.json`, and the `restore-lkg` lease still reverts
+  the tuple on the native non-pass. A failed run names
+  the host's own reason: a known `abortReason` through
+  `stabilityAbortReasonCopy` (now including `not-stressing`), otherwise the
+  host's quoted `workloadReason`/`workloadError`, never a bare "error". With
+  it OFF the apply is apply-only: no run,
+  no window, no validation claim. The same boolean rides the apply payload as
+  an additive `stressTest` field (`{expectedTarget, stressTest}`), so the
+  native owner writes the durable manual-apply lease ONLY for a stress-tested
+  apply and an apply-only write leaves no lease behind (no boot restore, no
+  Auto Tuning block). A stock-equalling write never starts the test even when
+  opted in: a reset to default, a payload whose tuning controls all equal
+  their `caps.ranges[key].default` (the same comparison behind
+  `tuningStateIsStock` / Reset to default), or a GPU lock that resolves to the
+  clamped { 0 V, 0 MHz } offset reset. Dismissing the countdown leaves the run
+  guarding the tuning, and dismissing a settled verdict hides that banner for
+  good.
+  `pure/tuning-supervise.ts` is a display-only state machine
+  (`soaking → kept | reverted | revert-failed | unsoaked`); its `validated`
+  flag is true ONLY on the host's authoritative `passed` verdict (never a
+  `warning`, a legacy `completed`, or a missing outcome). The host now
+  transports that verdict: the terminal status publishes the classified
+  `outcome` (`passed|warning|no-workload|unavailable|aborted|cancelled`)
+  while `state` keeps the raw lifecycle value (`completed|aborted`), so the
+  push event, the retained terminal status and the saved report always agree.
+  Before this fix the status carried the raw `completed` and every supervised
+  pass read as "not passed / no revert". A revert renders
+  `revertSuffix`, and a failed revert (or a non-pass with no revert evidence)
+  toasts an error and offers Reset to defaults bound to the ORIGINATING device,
+  announced only after `resetToDefaults` returns a stock `ResetResponse.state`.
+  A refused start (unsafe TDR policy, an active run) degrades to "Tuning kept
+  without a stress test" with `validated:false`. Durability stays native: the manual
+  lease is written before the apply and cleared when the validation run passes,
+  and the renderer never writes or clears the journal, so this page claims
+  validation but never a durability it did not observe. Any supervised
+  **non**-pass reverts the held tuning - LKG, or stock with a `revertError`
+  note when no session LKG exists - whenever a pending same-device manual-apply
+  lease proves the write is still live, including a window that never sampled
+  (immediate unavailable, a refused workload start, an abort before the first
+  tick). A pass never reverts (it records the LKG and completes the lease), an
+  `onAbort:'none'` run never touches the owner, and a revert that cannot
+  complete is `revertState:"failed"` with the lease kept for boot/shutdown,
+  never `"reverted"`. Writes are serialized
+  while the window is open, and every reply is bound to the originating device,
+  apply generation and run id, so a stale answer cannot move a newer window.
+  `pure/tuning-revert.ts` / `pure/journal-slot.ts` remain intentionally absent:
+  the native lease replaced them. Monitoring never claims a revert the
+  host did not report: the verdict row uses the live run or the saved report as
+  one evidence source, and the stress dialog uses only the live run.
+  **Session last-known-good (contract B3, host side):** a validation pass now
+  records the tuple it exercised to `%APPDATA%\ArcPower\tuning-lkg.json`
+  (`schemaVersion: 1`, one entry per canonical device key, LRU-bounded to 8,
+  atomic sidecar replace, corrupt/future documents reported and never
+  overwritten) before the manual lease is cleared, so a supervised
+  `onAbort:'restore-lkg'` window reverts to the last tuning this session
+  verified instead of the driver defaults. The restore is journal-first (a
+  schema-2 manual lease carrying the tuple) and at most two `apply-settings`
+  writes - scalars and fan mode, then the curve alone - verified against every
+  recorded value; no same-session tuple (a previous session, an empty store, a
+  corrupt document) selects stock and carries the reason in `revertError`. A
+  failed record is logged and reported as `lkgError` and never fails the run.
+  No bridge method, request field or journal schema changed; fake/fixture
+  tested with no live GPU pass.
+  The Auto Tuning modal sends `onAbort:'none'` on both the core and VF start
+  paths (the runner owns recovery) and marks a run `validation` only when the
+  TDR gate is genuinely safe and un-overridden (`autoOcValidationRun`); the
+  TDR gate panel names the runner-owned restore. For an opted-in run
+  (`onAbort !== 'none'`), recovery collection polls through `null` and late
+  `running` replies until the host settles it (including the missing-baseline
+  cancellation path), a cancelled run reads its post-cancel result, a settled
+  poll outranks a pending push, and the known outcome is appended once at
+  terminal-message assembly. A reported revert failure is shown on saved
+  Stability badges regardless of the terminal verdict, with error styling
+  driven by `data-revert-severity`; a reverted host result with no target is
+  never given one. Renderer/mock only: until B1/B2 land the host may ignore
+  `onAbort`/`validation` and omit the revert fields; no surface claims a
+  revert, target, or validation it did not receive.
 - Native tweak apply (`registry_catalog.rs`, `registry_apply_helper.rs`) owns
   `registry-catalog` and `registry-apply` in every non-mock Tauri run. The
   catalog response carries an `apply` capability block (available / elevated /
@@ -312,13 +443,15 @@
 - Auto Tuning (formerly Auto-OC) for B-series ships as the renderer-run staged
   sweep plus a pure planning layer (`auto_oc.rs`: preflight refusals, step
   plan, journal validation, state machine), plus a durable
-  `auto-oc-journal.json` that blocks the boot profile apply while pending. The
+  `auto-oc-journal.json` whose pending record the native boot recovery restores
+  through the identity-bound `BrokerHardware` before the profile apply; it
+  blocks that apply only while the record stays unverified. The
   first live pass on a B580 (2026-11-30, driver 32.0.101.9175) verified
-  +25..+150 MHz in 25 MHz steps with a 75 s Stability soak each, zero threshold
+  +25..+150 MHz in 25 MHz steps with a 75 s Stability stress test each, zero threshold
   breaches/WHEA, and a verified restore to 0 MHz; the verified 150 MHz profile
   was saved. A second pass on 2026-12-01 (Auto Tuning, B580) ran the full
   envelope - max PL (raw 114 / 247.4 W), +30 mV voltage, core +25..+150 MHz -
-  with all six core steps passing real 75 s soaks at 67-72 °C and clean
+  with all six core steps passing real 75 s stress tests at 67-72 °C and clean
   WHEA/TDR/artifact; the **Auto Tuning** profile (core +150, PL 114,
   voltage +30, fan Auto) saved, the journal cleared and the stock tuple
   restored (offset 0, PL 100, voltage 0, mode stock). Its PL and voltage stages
@@ -328,8 +461,8 @@
   cancel and boot recovery remain unexercised live. The renderer is a Tuning
   Controls header **Auto Tuning**
   button that opens the compact `auto-oc-modal.ts` floating dialog (staged
-  plan: PL = device maximum with a **5 s** soak, +30 mV voltage or the
-  bounded negative sweep with a **5 s** soak, core +25 MHz steps with a
+  plan: PL = device maximum with a **5 s** stress test, +30 mV voltage or
+  bounded negative sweep with a **5 s** stress test, core +25 MHz steps with a
   **20 s** window each and a **60 s** final validation; preflight chips, one
   progress table, the saved **Auto Tuning** profile); the entry renders in
   every build kind (release included) and its live run is gated by the native
@@ -349,7 +482,10 @@
   **stops**: no VRAM or later stage runs, no profile is applied, the core stage
   is `held` (never `passed`), the phase is `failed`, and the message states
   that the device stopped reporting and that stock core was validated and the
-  pre-sweep settings restored. An
+  pre-sweep settings restored. A `workload-hung`/`workload-stalled` terminal
+  in a standalone PL/voltage or final-validation soak is step-local on the same
+  rule (`isAutoOcSlowWindowOutcome`): that step fails, the stage steps back and
+  the sweep continues, instead of one slow window aborting the whole sweep. An
   artifact/WHEA counter read while the session is still `running` is not
   terminal evidence, so it aborts the sweep and restores the pre-sweep tuple,
   as do thermal/TDR/aborted/timeout/unavailable/no-workload. Saved profiles
@@ -360,10 +496,79 @@
   `activeProfileIds[deviceKey]` and the legacy scalar. A pending journal also
   blocks the compatibility boot paths: `src/main/auto-oc-journal.js` is a
   read-only sidecar probe (fail-closed) used by the window-path boot apply and
-  the `--boot-apply` logon mode, on top of the native `main.rs:1630` gate.
+  the `--boot-apply` logon mode, on top of the native boot recovery
+  (`NativeRecovery::admit(BootRecovery)` -> `reconcile_pending_journal_checked`)
+  that restores the pending tuple first.
+  VF Overclock (the per-point VF-curve lift) was removed from the renderer on
+  2026-12-08 together with its planning module and runner; **Undervolt** (VF
+  curve) and **Overclock** (core offset) remain. The removal is renderer-only -
+  no backend, IPC, preload, fixture or schema change - and legacy curve-only
+  profiles (`vfCurveAutoTuned:true`) still apply unchanged because the VF write
+  is generic.
+
+  Undervolt evidence contract (renderer, 2026-12-09): one Stability session
+  hosts the walk, every candidate window is **24 s** (3 s settle kept) and the
+  session asks the host for `probeInterval: 1` so its windows and its 60 s
+  validation actually record checks. The session is a SHARED sweep, so it never
+  claims `validation:true`. `vfUndervoltSessionSeconds` is computed from the
+  real control flow (two baseline windows, five candidates and five VRAM steps,
+  the `VF_UNDERVOLT_MAX_RETESTS` = 2 same-tuple allowance, the three-window
+  step-back chain and three 60 s validation tuples = 876 s) and **asserted**
+  under the host's 900 s cap instead of being truncated. A soft candidate
+  failure (early session end, workload-error/stalled, artifact-error,
+  not-stressing, coverage/load/reach) does NOT abort: the failed row keeps the
+  native reason, the last passing UV (or stock UV when none passed) is
+  restored, the ladder stops, and a fresh session hosts VRAM + the 60 s
+  combined validation. TDR, driver-fault, WHEA, `sysman-*` and device-removed
+  remain hard aborts. A row can PASS only
+  with three kinds of evidence - a render-integrity check (0 checks =
+  "unverified", never a silent pass), unique-DRAM throughput above the Auto-OC
+  50 GB/s floor (the same `autoOcStressEvidence`), and a peak clock that
+  reached the ACHIEVABLE reference `min(requestedRungMhz, baselinePeakMhz)`
+  within 50 MHz (a requested curve point above the card's boost ceiling is not
+  the bar; a window that cannot hold the clock the card reaches at stock is not
+  credited; no usable baseline peak = unverified) - and a coverage-only failure
+  spends one 60 s same-tuple retest (candidates, VRAM steps and validation
+  tuples alike). A VRAM window that ends the session early is THAT STEP failing:
+  the ladder reverts to the last passing VRAM value, proves it by read-back, and
+  the 60 s combined validation runs on a fresh session. A
+  terminal published before a window's own duration is not evidence, a VRAM step
+  is credited only after its live read-back matches (and a failed step-back is
+  fatal, never swallowed), and the combined curve+VRAM tuple is re-read before
+  the save. A `baseline 1` abort of the
+  slow-window class (`workload-hung`/`workload-stalled`/`workload-error`)
+  cancels the dead session, starts a fresh one and retries baseline 1 ONCE;
+  `tdr`, `driver-fault`, `artifact-error`, `whea` and `sysman-*` are never
+  retried and still fail the run. Rows interpolate the native `abortReason`,
+  `workloadError`, `workloadSubmits`, `workloadErrors` and
+  `workloadThreadFinished` (absent fields simply drop out). `metrics.vramTempC`
+  is shown on VRAM rows as report-only; nothing gates on it. No bridge method
+  was added: the fields are additive on the existing status.
+
+  Host load gate (native, 2026-12-10): a `validation:true` run that ends
+  `passed` is now re-verified in `stability_runtime::finish` before anything is
+  promoted. A window with `checksPerSec < 4`, `workloadUniqueBytesPerSec < 50e9`
+  or `workloadFramesInFlight < 2` - measured over the run's own elapsed time,
+  fail-closed when a figure is missing - aborts as `not-stressing` and records
+  no LKG, so the manual-apply lease is NOT cleared (`record_lkg` /
+  `clear_lease_on_validation_pass` only run for a `passed` verdict). The
+  renderer's own coverage/load floors are unchanged and still apply; this closes
+  the hole where a window the host classified as passed was promoted without
+  them. The interval-1 probe also became an asynchronous readback (ordered
+  copies + a polled query + a map only after it signals, `PROBE_READBACK_SLOTS`
+  = 2), so a probe no longer drains the submit ring; the run status and the
+  report now carry `workloadProbeInterval` and `probeWaitMsMax` (plus
+  `probeCoverage.probeInterval` / `probeWaitMsMax`) so a stalled-probe window is
+  diagnosable from `stability.json` alone.
 - Debug builds accept `ARC_POWER_DEBUG_PORT=<port>` to open the main WebView2
   debugging port for developer hardware runs; release builds ignore it.
-- Auto Tuning ships enabled. The Tuning Controls entry renders in release and
+- Auto Tuning ships enabled on **Intel Arc B570 and B580 only** (renderer
+  model gate, 2026-12-09: `autoTuningModelOf` in `pure/auto-oc-gate.ts` reads
+  the adapter name, then the B580 PCI id `0xE20B`). Every other family hides
+  the entry and shows the one-line requirement note; the modal preflight and
+  the Profiles "Re-run Auto Tuning" action share the same gate. The modal's
+  mode tabs are **Overclock** / **Undervolt** (internal `core` / `vf`), each
+  with one **Auto Tuning** run CTA. The entry renders in release and
   debug builds and the live staged sweep runs when the host is elevated; a mock
   host offers a labelled no-write preview. The old `ARC_POWER_AUTO_OC_PREVIEW`
   and `ARC_POWER_AUTO_OC_LIVE` build/runtime flags, the `option_env!` wiring
@@ -371,7 +576,7 @@
   2026-12-05. What still protects the user is unchanged: preflight refusals,
   the durable journal written before each apply (and the boot apply blocked
   while it is pending), read-back verification with fail-closed restore, a
-  bounded step/soak budget, and abort on thermal/TDR/WHEA/artifact evidence.
+  bounded step/stress-test budget, and abort on thermal/TDR/WHEA/artifact evidence.
 - Native recording owns the Ascent engine (`recording_engine.rs`), capture
   settings/runtime leases, video and Instant Replay lifecycle, replay save with
   verified duration bounding, APM sampling, markers, editor jobs
@@ -484,7 +689,37 @@
   Persisted reports aggregate `vramTempC` in `metricStats` alongside
   `powerW`, `currentTempC`, the clocks and utilization (null samples are
   skipped; an all-null aggregate is omitted), so VRAM thermals are reviewable
-  from the saved report alone. A DXGI TDR remains
+  from the saved report alone; the run's last measured value is also flat as
+  `vramTempC` next to `vramTempSource`. The probe's blocking staging-texture
+  `Map` drains the queue and freezes `workloadSubmits`/`artifactChecks` for
+  its duration, so the workload now publishes `workloadProbeInFlight` and
+  `workloadProbeWaitMs`; the `workload-stalled` watchdog skips that drain
+  while the wait stays inside the 5 s probe budget and still aborts once it is
+  exceeded (a `Map` that never returns). The probe is additionally time-bound:
+  it runs on the submission countdown or when 1500 ms passed since the last
+  recorded check, so a slow submission cadence cannot starve a window of
+  checks. Both keys are additive on the live status and the persisted report.
+  The probe is a **DRAM** probe, not an L2 one: four verification targets are
+  excluded from the sweep, the copies, the clears and the blend rotation, the
+  band is written by a band-height pass, and it is read back two submissions
+  later (one full ~40 GiB sweep of traffic in between). One blocking `Map`
+  reads four lagged bands (3 MiB); `probeCoverage` keeps `checks`/
+  `checksPerSec`/`windowSec`, adds `elapsedSec` (the rate is measured over
+  elapsed time, so an aborted run is no longer 0.0/s) and the residency evidence
+  `mode: "lagged-dram"`, `lagSubmissions`, `bandsPerCheck` and
+  `verificationTargets`. A second, 64 KiB blocking `Map` reads an **exact-ALU
+  compute oracle**: a 256x64 `R8G8B8A8_UINT` target drawn by a pure `uint`
+  chain over `SV_Position.xy` and a per-check seed, copied `UINT -> UINT`
+  with `CopyResource` into its own UINT staging texture (D3D11 has no legal
+  UINT -> UNORM copy, so it can never share the band staging) and compared
+  byte-exactly with the CPU's recomputation. A failed readback is a workload
+  failure, never a mismatch. This is what makes an undervolt/compute miscompute observable:
+  the band only ever proved memory-write integrity, while the previously
+  never-read ALU result could be wrong with no artifact. `probeCoverage` carries
+  `computeOracle: "exact-alu" | "not-measured"` and `aluBands`, the live status
+  carries `workloadProbeComputeOracle`, and a `not-measured` report means the
+  allocation built no oracle - a pass is memory evidence only, never ALU
+  evidence. A DXGI TDR remains
   the primary reason; Display evidence is corroboration. No reset/diagnostics
   API and no ETW session is ever created. The read-only Sysman probe (`zesInit`, BDF
   match, `zesDeviceGetState`, `zesMemoryGetState().health`) is DEFERRED with
@@ -501,7 +736,7 @@
   `headless = false`.
 - Documentation correction, 2026-12-08: the screen post-processing and Graphics
   bullets above contradicted each other about sharpening. They describe two
-  different surfaces �?" `postprocess_sharpening.rs` owns the separate
+  different surfaces — `postprocess_sharpening.rs` owns the separate
   `ArcPower.ScreenSharpen.exe` overlay/ASR helper, while `graphics.rs` owns the
   IGCL 3D feature-7 driver setter (in-process, de-wired from the Graphics page).
   Both screen effects are gated off in the production native Tauri build since

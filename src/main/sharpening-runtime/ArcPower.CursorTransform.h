@@ -9,12 +9,16 @@ class CursorTransform {
   inline static CursorTransform* current_{};
   HWND overlay_{}, target_{}, sprite_{};
   DWORD pid_{};
-  RECT source_{}, viewport_{};
+  // viewport_ is the image the overlay draws (it may overflow the output when
+  // the fill crops); clip_ is the part of it the output can show and therefore
+  // the band the sprite and the transformed pointer stay inside.
+  RECT source_{}, viewport_{}, clip_{};
   POINT visual_{}, mapped_{};
   double preciseX_{}, preciseY_{};
   HHOOK hook_{};
   HCURSOR shape_{};
   HCURSOR capturedShape_{};
+  HCURSOR shapeSource_{}, capturedSource_{};
   bool cursorCaptured_{};
   int width_{32}, height_{32}, hotspotX_{}, hotspotY_{};
   bool active_{}, redrawPending_{}, warping_{};
@@ -111,10 +115,11 @@ class CursorTransform {
         const auto sh = state->source_.bottom - state->source_.top;
         const auto vw = state->viewport_.right - state->viewport_.left;
         const auto vh = state->viewport_.bottom - state->viewport_.top;
+        const RECT& band = IsRectEmpty(&state->clip_) ? state->viewport_ : state->clip_;
         state->preciseX_ = (std::clamp)(state->preciseX_ + static_cast<double>(dx) * vw / sw,
-            static_cast<double>(state->viewport_.left), static_cast<double>(state->viewport_.right - 1));
+            static_cast<double>(band.left), static_cast<double>(band.right - 1));
         state->preciseY_ = (std::clamp)(state->preciseY_ + static_cast<double>(dy) * vh / sh,
-            static_cast<double>(state->viewport_.top), static_cast<double>(state->viewport_.bottom - 1));
+            static_cast<double>(band.top), static_cast<double>(band.bottom - 1));
         state->visual_.x = static_cast<LONG>(state->preciseX_);
         state->visual_.y = static_cast<LONG>(state->preciseY_);
         state->mapped_ = mapPoint(state->visual_, state->viewport_, state->source_);
@@ -138,57 +143,83 @@ class CursorTransform {
   ~CursorTransform() { stop(); }
   bool active() const { return active_; }
   // Capture before showing the overlay, whose cursor handler changes the cursor.
-  bool captureCursor() {
+  // A caller that already knows the game's shape passes it explicitly: the ASR
+  // host may be holding its own invisible blank in GetCursorInfo by then.
+  bool captureCursor(HCURSOR shape = nullptr) {
     if (capturedShape_) { DestroyCursor(capturedShape_); capturedShape_ = nullptr; }
-    cursorCaptured_ = false;
+    cursorCaptured_ = false; capturedSource_ = nullptr;
+    if (shape) {
+      capturedShape_ = reinterpret_cast<HCURSOR>(CopyIcon(shape));
+      if (!capturedShape_) return false;
+      capturedSource_ = shape;
+      cursorCaptured_ = true;
+      return true;
+    }
     CURSORINFO info{sizeof(info)};
     if (!GetCursorInfo(&info)) return false;
     if (info.flags & CURSOR_SHOWING) {
       if (!info.hCursor) return false;
       capturedShape_ = reinterpret_cast<HCURSOR>(CopyIcon(info.hCursor));
       if (!capturedShape_) return false;
+      capturedSource_ = info.hCursor;
     }
     cursorCaptured_ = true;
     return true;
   }
-  bool matches(HWND overlay, HWND target, DWORD pid, const RECT& source, const RECT& viewport) const {
+  // Re-capture the sprite when the game changes its cursor shape (a spinner
+  // that became an arrow, a wait cursor during a load).
+  bool noteShape(HCURSOR source) {
+    if (!source || !active_ || source == shapeSource_) return true;
+    HCURSOR copy = reinterpret_cast<HCURSOR>(CopyIcon(source));
+    if (!copy) return false;
+    if (shape_) DestroyCursor(shape_);
+    shape_ = copy; shapeSource_ = source;
+    if (!applyShapeMetrics()) { stop(); return false; }
+    if (sprite_) { if (!updateSpriteImage()) { stop(); return false; } moveSprite(); }
+    return true;
+  }
+  bool matches(HWND overlay, HWND target, DWORD pid, const RECT& source, const RECT& viewport,
+      const RECT& clip = {}) const {
+    const RECT& band = IsRectEmpty(&clip) ? viewport : clip;
     return active_ && overlay_ == overlay && target_ == target && pid_ == pid &&
-        EqualRect(&source_, &source) && EqualRect(&viewport_, &viewport);
+        EqualRect(&source_, &source) && EqualRect(&viewport_, &viewport) && EqualRect(&clip_, &band);
   }
   bool handleRedraw(UINT message) {
     if (message != kRedraw) return false;
     redrawPending_ = false; if (active_) moveSprite(); return true;
   }
-  bool arm(HWND overlay, HWND target, DWORD pid, const RECT& source, const RECT& viewport) {
+  bool applyShapeMetrics() {
+    if (!shape_) return false;
+    ICONINFO icon{};
+    if (!GetIconInfo(shape_, &icon)) return false;
+    BITMAP bitmap{}; const HBITMAP image = icon.hbmColor ? icon.hbmColor : icon.hbmMask;
+    const bool bitmapValid = image && GetObjectW(image, sizeof(bitmap), &bitmap) && bitmap.bmWidth > 0 && bitmap.bmHeight > 0;
+    if (bitmapValid) {
+      const int sourceHeight = icon.hbmColor ? bitmap.bmHeight : bitmap.bmHeight / 2;
+      const double sx = static_cast<double>(viewport_.right - viewport_.left) / (source_.right - source_.left);
+      const double sy = static_cast<double>(viewport_.bottom - viewport_.top) / (source_.bottom - source_.top);
+      width_ = (std::clamp)(static_cast<int>(bitmap.bmWidth * sx), 1, 128);
+      height_ = (std::clamp)(static_cast<int>(sourceHeight * sy), 1, 128);
+      hotspotX_ = static_cast<int>(icon.xHotspot * sx); hotspotY_ = static_cast<int>(icon.yHotspot * sy);
+    }
+    if (icon.hbmColor) DeleteObject(icon.hbmColor); if (icon.hbmMask) DeleteObject(icon.hbmMask);
+    return bitmapValid;
+  }
+  bool arm(HWND overlay, HWND target, DWORD pid, const RECT& source, const RECT& viewport, const RECT& clip = {}) {
     if (active_) return true;
-    DWORD actual{}; if (!cursorCaptured_ || !overlay || !target || !pid || !valid(source) || !valid(viewport) ||
+    const RECT& band = IsRectEmpty(&clip) ? viewport : clip;
+    DWORD actual{}; if (!cursorCaptured_ || !overlay || !target || !pid || !valid(source) || !valid(viewport) || !valid(band) ||
         GetForegroundWindow() != target || !GetWindowThreadProcessId(target, &actual) || actual != pid) return false;
     POINT original{}; if (!GetCursorPos(&original)) return false;
-    overlay_ = overlay; target_ = target; pid_ = pid; source_ = source; viewport_ = viewport;
+    overlay_ = overlay; target_ = target; pid_ = pid; source_ = source; viewport_ = viewport; clip_ = band;
     visual_ = contains(source_, original) ? mapPoint(original, source_, viewport_)
-        : contains(viewport_, original) ? original
-        : POINT{viewport_.left + (viewport_.right - viewport_.left) / 2,
-                viewport_.top + (viewport_.bottom - viewport_.top) / 2};
+        : contains(band, original) ? original
+        : POINT{band.left + (band.right - band.left) / 2, band.top + (band.bottom - band.top) / 2};
     mapped_ = mapPoint(visual_, viewport_, source_);
     preciseX_ = visual_.x; preciseY_ = visual_.y;
-    shape_ = capturedShape_; capturedShape_ = nullptr; cursorCaptured_ = false;
+    shape_ = capturedShape_; capturedShape_ = nullptr; shapeSource_ = capturedSource_; capturedSource_ = nullptr; cursorCaptured_ = false;
     if (shape_) {
-      ICONINFO icon{};
-      if (!GetIconInfo(shape_, &icon)) { stop(); return false; }
-      {
-        BITMAP bitmap{}; const HBITMAP image = icon.hbmColor ? icon.hbmColor : icon.hbmMask;
-        const bool bitmapValid = image && GetObjectW(image, sizeof(bitmap), &bitmap) && bitmap.bmWidth > 0 && bitmap.bmHeight > 0;
-        if (bitmapValid) {
-          const int sourceHeight = icon.hbmColor ? bitmap.bmHeight : bitmap.bmHeight / 2;
-          const double sx = static_cast<double>(viewport.right - viewport.left) / (source.right - source.left);
-          const double sy = static_cast<double>(viewport.bottom - viewport.top) / (source.bottom - source.top);
-          width_ = (std::clamp)(static_cast<int>(bitmap.bmWidth * sx), 1, 128);
-          height_ = (std::clamp)(static_cast<int>(sourceHeight * sy), 1, 128);
-          hotspotX_ = static_cast<int>(icon.xHotspot * sx); hotspotY_ = static_cast<int>(icon.yHotspot * sy);
-        }
-        if (icon.hbmColor) DeleteObject(icon.hbmColor); if (icon.hbmMask) DeleteObject(icon.hbmMask);
-        if (!bitmapValid) { stop(); return false; }
-      }
+      if (!applyShapeMetrics()) { stop(); return false; }
       if (shape_) {
         WNDCLASSW wc{}; wc.lpfnWndProc = spriteProc; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = kSpriteClass;
         if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) { stop(); return false; }
@@ -213,7 +244,7 @@ class CursorTransform {
     if (sprite_) { DestroyWindow(sprite_); sprite_ = nullptr; }
     if (shape_) { DestroyCursor(shape_); shape_ = nullptr; }
     if (capturedShape_) { DestroyCursor(capturedShape_); capturedShape_ = nullptr; }
-    cursorCaptured_ = false;
+    cursorCaptured_ = false; shapeSource_ = nullptr; capturedSource_ = nullptr; clip_ = {};
     DWORD actualPid = 0;
     const bool targetValid = target_ && IsWindow(target_) && GetAncestor(target_, GA_ROOT) == target_ &&
         GetWindowThreadProcessId(target_, &actualPid) && actualPid == pid_;
@@ -229,6 +260,13 @@ class CursorTransform {
     const RECT letterbox{-1920, 200, 0, 1280};
     const POINT start = mapPoint(POINT{-1920, 200}, letterbox, src);
     const POINT outside = mapPoint(POINT{-2500, 1500}, letterbox, src);
+    // Cover geometry: the image overflows the output at y=-60 and only the
+    // visible band is drawn, so the transform must map through the image while
+    // clamping the pointer to the band.
+    const RECT cover{0, -60, 1920, 1140}, coverSource{0, 66, 1440, 966};
+    const POINT coverTop = mapPoint(POINT{0, 0}, cover, coverSource);
+    const POINT coverBottom = mapPoint(POINT{1919, 1079}, cover, coverSource);
+    const POINT coverUnseen = mapPoint(POINT{0, 1139}, cover, coverSource);
     CursorTransform unarmed;
     DWORD transparent{}, opaque{}, translucent{}, invalid{};
     const bool alphaOk = alphaPixel(0x00000000, 0x00ffffff, transparent) && transparent == 0 &&
@@ -237,9 +275,15 @@ class CursorTransform {
         !alphaPixel(0x00ffffff, 0x00000000, invalid);
     return alphaOk && mid.x == 740 && mid.y == 560 && corner.x == 1379 && corner.y == 919 && reverse.x == 960 && reverse.y == 540 &&
         start.x == 100 && start.y == 200 && outside.x == 100 && outside.y == 919 &&
+        coverTop.x == 0 && coverTop.y == 111 && coverBottom.x == 1439 && coverBottom.y == 920 &&
+        coverUnseen.y > coverBottom.y && cover.right - cover.left == 1920 && cover.bottom - cover.top == 1200 &&
         !unarmed.active() && !unarmed.matches(nullptr, nullptr, 0, src, dst) &&
         shouldHandle(true, false, false, true) && !shouldHandle(true, true, false, true) &&
         !shouldHandle(true, false, true, true) && !shouldHandle(true, false, false, false);
   }
 };
 CursorTransform g_cursorTransform;
+
+// The ASR thumbnail host runs its own window procedure, so it services the
+// sprite redraw here instead of through the overlay's proc.
+bool cursorTransformRedraw(UINT message) { return g_cursorTransform.handleRedraw(message); }

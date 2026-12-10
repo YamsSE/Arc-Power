@@ -388,11 +388,17 @@ Centre stack: `.auto-oc-dial-center` — `place-content: center`, `gap: .3rem`,
 Badge = **mode only**. It never encodes gate state or run state (the preflight
 summary, the gate reason, the disabled Run button and the progress chip already do).
 
-| `scanMode` | `vfTargetMode` | Badge text | `data-mode` |
-| --- | --- | --- | --- |
-| `core` | — | `CORE OFFSET` | `core` |
-| `vf` | `overclock` | `VF OVERCLOCK` | `vf-overclock` |
-| `vf` | `undervolt` | `VF UNDERVOLT` | `vf-undervolt` |
+| `scanMode` | Badge text | `data-mode` |
+| --- | --- | --- |
+| `core` | `Auto Tuning` | `core` |
+| `vf` | `Auto Tuning` | `vf-undervolt` |
+
+The badge names the FEATURE (`Auto Tuning`) on both tabs; the mode-specific id
+stays in `data-mode` for styling and in the mode control/tab labels.
+
+VF Overclock was removed on 2026-12-08, so the `vf` badge has a single text:
+the old `vfTargetMode` sub-control and its `VF OVERCLOCK` / `vf-overclock`
+values are gone from the modal.
 
 - Mode is known synchronously (`scanMode` initialises to `'core'`), so `loading`
   no longer forces `CHECKING`, and `preview`/`READY`/`LOCKED`/`RUNNING` disappear
@@ -451,7 +457,7 @@ New checks:
 | `stepText` | matches `/^\d+ \/ \d+ steps$/` and the numerator is non-decreasing |
 | `tileCount` | 4 tiles, labels `GPU util, Temperature, Core clock, VRAM clock` |
 | `trayTally` | non-empty, contains `passed` once any row resolved |
-| `badgeModeOnly` | `badge === 'CORE OFFSET' && mode === 'core'`; never `READY`, `LOCKED`, `PREVIEW` or `RUNNING` |
+| `badgeModeOnly` | `badge === 'Auto Tuning' && mode === 'core'` (the feature name; the mode stays in `data-mode`); never `READY`, `LOCKED`, `PREVIEW` or `RUNNING` |
 | `singleClose` | `closeCount === 1` |
 | `bandStackedAt640` | at 640 px the band `flex-direction` is `column` |
 | `reducedNoSpring` | under reduced motion `--p` jumps straight to its target on the next frame and `--w` only changes on second boundaries |
@@ -577,9 +583,9 @@ Evidence to keep with the change:
 12. Reduced motion removes the spring (values snap to target), quantizes the window
     ring to whole seconds, keeps the shimmer off, and leaves the probe's
     `reducedNoSpring` check green.
-13. The header badge reads exactly `CORE OFFSET`, `VF OVERCLOCK`, `VF UNDERVOLT` or
-    `VF SEARCH` for the current mode, has `data-mode` set, and never renders
-    `CHECKING`, `READY`, `LOCKED`, `PREVIEW` or `RUNNING`.
+13. The header badge reads exactly `Auto Tuning` on both tabs (the feature
+    name; the mode-specific id stays in `data-mode`), has `data-mode` set, and
+    never renders `CHECKING`, `READY`, `LOCKED`, `PREVIEW` or `RUNNING`.
 14. Exactly one Close button exists in the document (`.auto-oc-close`) and it lives in
     the footer actions row; Esc and the focus trap still work and `focusFirst()`
     still finds it.
@@ -589,6 +595,8 @@ Evidence to keep with the change:
 16. `npx tsc --noEmit` is clean, the runner/status contract is untouched
     (`git diff` shows no change under `src/renderer/auto-oc-runner.ts`,
     `src/renderer/vf-scan-runner.ts` or `src-tauri/`), and no other page or dialog changed appearance.
+    (Superseded 2026-12-08: `src/renderer/vf-scan-runner.ts` was deleted with
+    VF Overclock - see item 13.)
 
 ## v3 follow-up — compact preflight, one-line scope
 
@@ -608,8 +616,7 @@ runner contracts are unchanged.
   expectedTarget))`. The VF preview follows the same rule with `vfRefusal`.
 - **The scope sentence is one spec line per mode**, built by `scopeLine()`:
   - core: `5 s PL+voltage · 20 s per core step · 60 s validation · VRAM 25 MHz → 2500`
-  - VF overclock: `VF points 3 s settle + 8 s window · 60 s validation · VRAM 25 MHz → 2500`
-  - VF undervolt: `UV anchor lift · 8 s windows · 60 s validation`
+  - VF undervolt: `UV anchor lift · 24 s windows · 60 s validation`
   - VF search: `14-row search · 8 s windows · 60 s validation`
 - **Layout evidence**: at 880 px with everything collapsed the modal is
   **581.55 px** (previously 620.27 px, −38.72 px). At 640 px it is 686.36 px and

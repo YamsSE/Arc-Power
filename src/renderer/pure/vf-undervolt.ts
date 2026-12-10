@@ -12,13 +12,63 @@ import { vfUndervoltCandidates, type VfUndervoltCandidate } from './vf-voltage.t
 
 /** Fast candidate window and final validation timings. */
 export const VF_UNDERVOLT_SETTLE_SEC = 3;
-export const VF_UNDERVOLT_WINDOW_SEC = 8;
+/**
+ * The candidate window. It must be at least the host's own minimum run length
+ * (STABILITY_DURATION_MIN_SEC = 10 s, see stability_contract.rs): a shorter
+ * window closes before the native run can reach its terminal status and before
+ * the first render-integrity check is recorded, which made every UV window
+ * report "no sample/artifact proof".
+ *
+ * 24 s is the evidence window, not a longer soak: one window has to cover the
+ * settle of the newly applied curve, at least one full probe readback (the
+ * native gap bound is 1500 ms) and enough samples for a throughput verdict
+ * (AUTO_OC_STRESS_MIN_WINDOW_MS = 3 s of real traffic). 12 s left the walk
+ * deciding on a single probe and on a few seconds of the tuned region.
+ */
+export const VF_UNDERVOLT_WINDOW_SEC = 24;
+/**
+ * Extra polling after the window's own deadline, so a native terminal status
+ * (completed/aborted) that lands just past the deadline is still observed and
+ * preferred over a stale "running" sample.
+ */
+export const VF_UNDERVOLT_TERMINAL_GRACE_MS = 2500;
 export const VF_UNDERVOLT_VALIDATION_SEC = 60;
 /** Stop adding candidates once this much voltage has been removed. */
 export const VF_UNDERVOLT_TARGET_MV = 100;
 /** Hard cap so a pathological curve cannot run forever. */
 export const VF_UNDERVOLT_MAX_CANDIDATES = 5;
 export const VF_UNDERVOLT_BASELINE_ROWS = 1;
+/**
+ * Render-integrity probes per submission on the Undervolt session.
+ *
+ * One, exactly like the Auto-OC VRAM stage. The native readback is already
+ * bounded to PROBE_MAX_GAP_MS = 1500 ms, so a tighter countdown costs no extra
+ * reads on a fast workload and guarantees a check inside a SLOW one: the
+ * 8-submission default could outlast a whole 24 s candidate window on a
+ * throttled workload, and a window with no check at all is not evidence.
+ */
+export const VF_UNDERVOLT_PROBE_INTERVAL = 1;
+/**
+ * How far under the rung a candidate lifted the window's peak clock may sit and
+ * still count as "the tuned V/F region was executed". The card interpolation
+ * between two rungs and the sampling cadence account for a few tens of MHz;
+ * anything further means the window never ran where the curve was changed.
+ */
+export const VF_UNDERVOLT_REACH_TOLERANCE_MHZ = 50;
+/** The host refuses a Stability run longer than this (its own session cap). */
+export const VF_UNDERVOLT_SESSION_MAX_SEC = 900;
+/**
+ * Same-tuple retests one run may spend (candidate, VRAM step and validation
+ * share this allowance).
+ *
+ * The rule is "one retest before a coverage-only rejection", but the allowance
+ * is what makes the worst case PROVABLE: with five candidates and five VRAM
+ * steps, one retest per row plus the step-back chain and the validation tuples
+ * cannot fit the host's 900 s cap (it needs ~1080 s) and the session would end
+ * mid-row. Two retests keep the whole 5/5 plan at 876 s, and the runner refuses
+ * to start past this allowance instead of silently overflowing the session.
+ */
+export const VF_UNDERVOLT_MAX_RETESTS = 2;
 
 export type VfUndervoltRowKind = 'baseline' | 'candidate' | 'vram' | 'validation';
 
@@ -28,32 +78,49 @@ export interface VfUndervoltRow {
   offset: number | null;
   /** Display MHz for a VRAM step row; null for every other kind. */
   vramMhz: number | null;
+  /**
+   * The applied in-curve voltage delta for a combined validation row. The plan
+   * cannot know it before the walk; the runner writes the accepted value onto
+   * the live row, and a replay may supply it up front.
+   */
+  voltageDeltaMv: number | null;
   seconds: number;
   label: string;
+}
+
+/** The final combined tuple, when the caller already knows it (a replay or a
+ *  preview). The live runner fills the same fields once the tuple is applied. */
+export interface VfUndervoltFinalTuple {
+  vramMhz?: number | null;
+  voltageDeltaMv?: number | null;
 }
 
 /** Only rows that actually run in Undervolt mode. */
 export function buildVfUndervoltPlan(
   candidateCount = VF_UNDERVOLT_MAX_CANDIDATES,
   vramSteps: readonly number[] = [],
+  final?: VfUndervoltFinalTuple,
 ): VfUndervoltRow[] {
   const rows: VfUndervoltRow[] = [];
   for (let index = 0; index < VF_UNDERVOLT_BASELINE_ROWS; index += 1) {
     rows.push({ id: 'baseline-' + (index + 1), kind: 'baseline', offset: null,
-      vramMhz: null, seconds: VF_UNDERVOLT_WINDOW_SEC, label: 'Baseline ' + (index + 1) });
+      vramMhz: null, voltageDeltaMv: null, seconds: VF_UNDERVOLT_WINDOW_SEC,
+      label: 'Baseline ' + (index + 1) });
   }
   const count = Math.max(1, Math.floor(candidateCount));
   for (let index = 0; index < count; index += 1) {
     rows.push({ id: 'uv-' + index, kind: 'candidate', offset: -index,
-      vramMhz: null, seconds: VF_UNDERVOLT_WINDOW_SEC,
+      vramMhz: null, voltageDeltaMv: null, seconds: VF_UNDERVOLT_WINDOW_SEC,
       label: 'UV −' + Math.min(100, (index + 1) * 20) + ' mV' });
   }
   for (const value of vramSteps) {
     rows.push({ id: 'vram-' + value, kind: 'vram', offset: null,
-      vramMhz: value, seconds: VF_UNDERVOLT_WINDOW_SEC, label: 'VRAM ' + Math.round(value) + ' MHz' });
+      vramMhz: value, voltageDeltaMv: null, seconds: VF_UNDERVOLT_WINDOW_SEC,
+      label: 'VRAM ' + Math.round(value) + ' MHz' });
   }
   rows.push({ id: 'validation', kind: 'validation', offset: null,
-    vramMhz: null, seconds: VF_UNDERVOLT_VALIDATION_SEC, label: 'Validation 60 s' });
+    vramMhz: final?.vramMhz ?? null, voltageDeltaMv: final?.voltageDeltaMv ?? null,
+    seconds: VF_UNDERVOLT_VALIDATION_SEC, label: 'Validation 60 s' });
   return rows;
 }
 
@@ -66,17 +133,99 @@ export function vfUndervoltCandidatesFor(
   return vfUndervoltCandidates(stock, anchor, VF_UNDERVOLT_MAX_CANDIDATES, range, referenceMhz);
 }
 
-/** Session budget: baselines + candidates + VRAM steps + up to three 60 s
- *  validations (top tuple plus two distinct step-down tuples) + apply margin. */
+/**
+ * The REQUESTED lift point: the frequency the candidate payload asks of the rung
+ * the window operates at (the anchor rung's lift ceiling, capped by the next
+ * stock rung).
+ *
+ * It is read from the REQUESTED curve, never from the applied read-back: a
+ * driver that normalizes the curve downward must not lower the bar it has to
+ * clear. It is NOT the reach target on its own - a requested frequency can sit
+ * above the card's achievable boost ceiling (see vfUndervoltReachTargetMhz).
+ */
+export function vfUndervoltReachMhz(
+  curve: readonly VfCurvePoint[] | null | undefined,
+  anchor: number,
+): number | null {
+  if (!Array.isArray(curve) || curve.length === 0) return null;
+  const index = Math.max(0, Math.min(Math.floor(anchor), curve.length - 1));
+  const value = Number(curve[index]?.freqMhz);
+  return Number.isFinite(value) ? value : null;
+}
+
+/**
+ * The ACHIEVABLE reach target for an Undervolt window.
+ *
+ * An undervolt is validated by HOLDING the clock the card actually reaches, not
+ * by hitting a theoretical curve point above its power/thermal ceiling. The
+ * baseline window's observed PEAK (the best boost the card managed at stock on
+ * this workload) is that ceiling, so the target is the LOWER of the requested
+ * lift point and the achievable peak:
+ *
+ *   reach = min(requestedRungMhz, baselinePeakMhz)
+ *
+ * - requested ABOVE the peak (the reported bug: 2970 requested on a 2850-peak
+ *   card) -> the peak is the bar, so a window that holds ~2900 is validated.
+ * - requested BELOW the peak (a shallow candidate) -> the requested lift is
+ *   still the bar, so a window that never reaches it is not credited.
+ * - no usable baseline peak -> null; the runner reports "unverified" rather
+ *   than fabricating a pass.
+ */
+export function vfUndervoltReachTargetMhz(
+  requestedRungMhz: number | null | undefined,
+  baselinePeakMhz: number | null | undefined,
+): number | null {
+  const requested = typeof requestedRungMhz === 'number' && Number.isFinite(requestedRungMhz)
+    && requestedRungMhz > 0 ? requestedRungMhz : null;
+  const baseline = typeof baselinePeakMhz === 'number' && Number.isFinite(baselinePeakMhz)
+    && baselinePeakMhz > 0 ? baselinePeakMhz : null;
+  // No achievable evidence means no achievable target: the caller must say
+  // "unverified" instead of falling back to the theoretical lift point.
+  if (baseline === null) return null;
+  if (requested === null) return baseline;
+  return Math.min(requested, baseline);
+}
+
+/**
+ * Session budget for ONE session: the baseline windows (first + noise retry),
+ * the candidate ladder, the VRAM steps, the shared same-tuple retest allowance,
+ * the three-window step-back chain and up to three 60 s validations (top tuple
+ * plus two distinct step-down tuples), plus margin.
+ *
+ * The budget is ASSERTED, never truncated: the host refuses a run longer than
+ * VF_UNDERVOLT_SESSION_MAX_SEC, and silently clamping would end the session in
+ * the middle of a window so every later row would read as "no sample".
+ */
 export function vfUndervoltSessionSeconds(
   candidateCount = VF_UNDERVOLT_MAX_CANDIDATES,
   vramStepCount = 0,
 ): number {
   const count = Math.max(1, Math.floor(candidateCount));
   const vram = Math.max(0, Math.floor(vramStepCount));
-  const seconds = 2 * VF_UNDERVOLT_WINDOW_SEC
-    + count * (VF_UNDERVOLT_SETTLE_SEC + VF_UNDERVOLT_WINDOW_SEC + 4)
-    + vram * (VF_UNDERVOLT_SETTLE_SEC + VF_UNDERVOLT_WINDOW_SEC + 4)
-    + 3 * VF_UNDERVOLT_VALIDATION_SEC + 30;
-  return Math.min(900, seconds);
+  // The +4 s per applied window is the apply/restore margin. It also absorbs
+  // the VF_UNDERVOLT_TERMINAL_GRACE_MS a window may poll past its own deadline,
+  // so this one session still covers every window in the walk.
+  //
+  // TWO baseline windows, not three: the slow-window retry cancels the dead
+  // session and budgets its own window in the fresh one, so one session only
+  // ever runs baseline 1 plus the noise retry.
+  const baselineWindows = 2 * (VF_UNDERVOLT_WINDOW_SEC + 4);
+  const appliedWindow = VF_UNDERVOLT_SETTLE_SEC + VF_UNDERVOLT_WINDOW_SEC + 4;
+  // The shared same-tuple retest allowance (candidate/VRAM/validation) plus the
+  // step-back chain of up to three 60 s windows.
+  const retests = VF_UNDERVOLT_MAX_RETESTS * VF_UNDERVOLT_VALIDATION_SEC;
+  const stepBackChain = 3 * VF_UNDERVOLT_VALIDATION_SEC;
+  const validations = 3 * VF_UNDERVOLT_VALIDATION_SEC;
+  const seconds = baselineWindows
+    + count * appliedWindow
+    + vram * appliedWindow
+    + retests
+    + stepBackChain
+    + validations
+    + 30;
+  if (seconds > VF_UNDERVOLT_SESSION_MAX_SEC) {
+    throw new Error('The Undervolt session budget (' + seconds + ' s) exceeds the host cap of '
+      + VF_UNDERVOLT_SESSION_MAX_SEC + ' s; re-derive the plan instead of truncating the session.');
+  }
+  return seconds;
 }

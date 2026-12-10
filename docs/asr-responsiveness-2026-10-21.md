@@ -177,3 +177,188 @@ validation before packaging.
 - [DXGI frame metadata](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/ns-dxgi1_2-dxgi_outdupl_frame_info)
 - [DXGI presentation flags](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-present)
 - [SendMessageTimeout](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagetimeoutw)
+
+## ASR-only ordinary mouse input — probe build, 9 December 2026
+
+The original layered thumbnail was click-through even when showing a menu.
+Windows hit-tested the desktop at the physical hotspot, **not** at the
+corresponding pixel in the thumbnail's source. A 1440×900 client at (240,66)
+fitted to a 1920×1080 output occupies [96,1824) × [0,1080). A click at
+(480,300) used to reach (240,234) in the client, not the displayed (320,250).
+Clicks in the enlarged image but outside the original window could miss the
+game altogether.
+
+The diagnostic build uses the same fitted rectangle for DWM, the host region
+and message mapping. Windows draws the ordinary visible pointer at the output
+hotspot; there is no cursor texture, capture dependency or cursor warp. The
+event's coordinates, not a later pointer sample, determine the recipient and
+its coordinates. Hidden/suppressed system cursors retain click-through input.
+The visibility decision observes the **global** Win32 cursor, not the game's
+intent. In particular a visible-pointer game that clips or polls the physical
+cursor rather than consuming mouse messages is not covered by this proof.
+
+`--probe-mouse-mapping`, `--probe-cursor-transform` and
+`--probe-mouse-dispatcher` cover the fitted edges, centre, offset points,
+outside-image rejection, a one-pixel round-trip tolerance and the button vs.
+wheel coordinate convention. All 11 headless helper probes passed. No game,
+overlay, capture or hardware probe ran. The production gate, executable and
+pins were not changed.
+
+**Manual follow-up only, after separate approval:** use the diagnostic executable
+with stdin, not a packaged build or a gate override. On an Intel SDR 1920×1080
+output, position a windowed game's 1440×900 **client** at (240,66). With ASR
+off, note menu hover/click targets and whether the cursor hides in gameplay.
+Use a controller with the probe process's stdin open; focus the game and write
+`ASR <game-pid> <creation-filetime>` (creation time is the game process's
+`StartTime.ToFileTimeUtc()`). Wait for `ACTIVE <pid> ASR`, not `SCALE`.
+Check hover and single clicks across the fitted image, including a target
+outside the original client, wheel, drag/release into a side bar, menu →
+mouse-look → menu, and Alt-Tab away/back. Send `STOP` and confirm normal
+foreground, pointer, clicks and button release. If visual hover and activation
+disagree, record the game/input mode, cursor flags, message recipient and
+event coordinates; don't infer raw-input compatibility or ship the probe.
+
+The follow-up review added four headless regression checks:
+
+- Release left outside the fitted image, re-enter with right still held: the
+  original child gets one left-up, with right still set. Reconciliation uses
+  each button's message or async key state, not the current pointer position.
+- The thumbnail class has no cursor. Its `WM_SETCURSOR` handler consumes the
+  request and asynchronously asks the mapped game HWND, preserving HTCLIENT,
+  the triggering message and a game's choice of no cursor. The probe verifies
+  routing and the absence of a host arrow, not an actual desktop cursor.
+  **Superseded on 9 December 2026: the host now owns a class cursor and always
+  installs a 1×1 transparent cursor while the block is active. See the fill,
+  cursor and warp section below.**
+- The host accepts double-clicks. The same eligible child receives down / up /
+  double-click / up; a class without `CS_DBLCLKS` gets an ordinary second
+  down. A double-click counts as a held button for release and teardown.
+- A source move during recipient conversion rejects the event. The next
+  refreshed event at (480,300) delivers (320,250), not (220,250). Client
+  bounds are checked before and after the live HWND/DPI conversion.
+
+## ASR fill, cursor ownership and pointer warp — 9 December 2026
+
+Two converging reviews of the ASR-only DWM thumbnail route agreed on the same
+two symptoms and on their causes.
+
+**Stuck "Loading" cursor.** The host class had no cursor, its `WM_SETCURSOR`
+handler consumed the request and returned `TRUE` without calling `SetCursor`,
+and `DefWindowProc` therefore never ran. Nothing replaced the game's last
+shape, so a wait cursor stayed over the enlarged image until Alt-Tab destroyed
+the host.
+
+**One-row misalignment.** The game polls its own absolute cursor while this
+route forwarded a mapped client point. For the fitted image the vertical error
+is `Δy = 0.1667·Hy − 66` measured over the client height (zero at Hy≈396), so
+in the upper half the highlight sat about one row above the pointer. A better
+map cannot fix that: the polled position and the message position have to be
+the same coordinate.
+
+### Fill modes
+
+`--asr-fill=<fit|stretch|cover>` (`ARC_POWER_ASR_FILL`, default **stretch**)
+selects how the client image fills the output. For a 1440×900 client on a
+1920×1080 output:
+
+| mode | image | scale | visible | host region |
+| --- | --- | --- | --- | --- |
+| fit | 1728×1080 at x=96 | 1.2 uniform | the image | the image |
+| stretch | 1920×1080 at (0,0) | 4/3 by 6/5 (11.1% anisotropy) | the output | the output |
+| cover | 1920×1200 at y=−60 | 4/3 uniform | the output, client rows [45,855) | the output |
+
+`fit` keeps the previous behaviour for comparison. The mapping still samples
+pixel centres and stays half-open: `overlay→client cx = sample(ox − image.left,
+Iw, Sw)`, `cy = sample(oy − image.top, Ih, Sh)`, with the symmetric inverse. A
+point outside `visible` is rejected, so a click in a letterbox bar or on the
+cropped band of `cover` no longer reports the nearest client pixel.
+
+### One geometry
+
+`ThumbnailPointerMap` now carries `output`, `image`, `visible = output ∩ image`
+and both per-axis scales, and `hitRegion()` is the output for `stretch` and
+`visible` otherwise. The DWM destination, the host window region, the message
+map and the enlarged pointer sprite all read that one fill. The window-capture
+(SCALE) route uses the same `fill()` for its viewport, hit region and mouse
+geometry. That presenter draws through a D3D viewport and cannot crop a
+negative origin, so `cover` there keeps `fit` geometry and warns once.
+
+### Cursor ownership
+
+- The host class registers the arrow as `wc.hCursor`.
+- `WM_SETCURSOR` always installs a cursor: a 1×1 transparent cursor while the
+  mapped game is the recipient (still forwarded asynchronously), the game's own
+  shape — including "no cursor" — while it is not, and the arrow off the region.
+- The blank is a real cursor handle, never `SetCursor(nullptr)`. A null cursor
+  makes `GetCursorInfo` report `CURSOR_SUPPRESSED`, which is exactly the signal
+  that flips the host to `WS_EX_TRANSPARENT` and stops forwarding; the blank
+  stays `CURSOR_SHOWING`.
+- Our blank is tracked separately from the game's cursor. A blank sample is not
+  evidence either way; a suppressed or null cursor is the game hiding its own;
+  any other handle is the game's shape and refreshes the sprite.
+- The blank is re-asserted after every forwarded cursor message and on every
+  tick (10 ms), because the game's own handler sets its shape asynchronously.
+- The arrow is restored when the host stops, when the pointer leaves the region,
+  and on Alt-Tab (the host is destroyed). A shape this host did not install is
+  never replaced.
+
+### Warp and sprite
+
+The SCALE path's cursor model now also runs for the ASR-only route, which never
+armed it before: `CursorTransform` is armed with `viewport = image` and
+`clip = visible`, the OS pointer is warped to `clientOrigin + client`, and the
+enlarged sprite is drawn from that physical pointer. With the pointer physically
+inside the client, the game's own `GetCursorPos` poll returns the position its
+messages carry. Host messages must therefore read the physical pointer
+(`GetCursorPos` + `ScreenToClient`, the pattern the SCALE route uses) instead of
+re-mapping the post-warp `lParam`, which would apply the transform twice. The
+sprite re-captures its shape when `GetCursorInfo` reports a different handle, so
+a spinner becomes an arrow without restarting the block. While the game hides
+its cursor the host forwards nothing, warps nothing and draws no sprite: that
+pointer belongs to the game.
+
+### DWM fill probe: the question is settled
+
+`--probe-dwm-fill` creates a patterned 1440×900 source (magenta lines every
+144 px across and every 90 px down) and its own full-output host, registers a
+thumbnail to the whole 1920×1080 destination, reads the host's own pixels back
+from the screen, and measures the line spacing and the first line. Three runs
+agreed:
+
+| measure | value |
+| --- | --- |
+| result | **stretched** |
+| column spacing (144 px source) | 192.0 |
+| row spacing (90 px source) | 108.0 |
+| first column / first row | 0 / 0 |
+| lines found | 10 × 10 |
+
+Stretch predicts 192 by 108 from the origin; letterbox predicts 172.8 by 108
+from column 96; cover predicts 192 by 120. **DWM stretches the thumbnail when
+the destination is the whole output**, so `stretch` is a real option and not
+merely a request the compositor ignores.
+
+### Verification
+
+Twelve headless probes pass: `--probe-command-parser`,
+`--probe-mouse-mapping` (now `fit`/`stretch`/`cover` vectors, band rejection,
+one-pixel round-trips and the `--asr-fill` precedence rules),
+`--probe-mouse-dispatcher`, `--probe-cursor-transform` (including the cover
+band clamp), `--probe-fsr-shader`, `--probe-log-timestamp`,
+`--probe-presenter-selection`, `--probe-present-cadence`,
+`--probe-capture-pacing`, `--probe-newest-frame`, `--probe-dda-cadence` and
+`--probe-dwm-fill`. The diagnostic build is
+`ArcPower.ScreenSharpen.probe.exe` SHA256
+`46E97E6E308F31FC49E2D158AD00FE304DC91EDD8881E7F71FCEB06225120B53`. The
+committed helper remains `05155C18…` and its pin is unchanged.
+
+### What this still does not prove
+
+No game ran and no overlay was placed against a real window. The following
+remain unproven until a live run: that a polling game's own `GetCursorPos`
+agrees with the forwarded messages frame by frame; how `ClipCursor` and a
+recentring mouse-look game react to the warp; raw-input and DirectInput
+behaviour; sprite alignment over a moved or resized client; the visual desktop
+cursor itself (the probes verify the handles and decisions, not what the user
+sees); whether a game that inspects cursor visibility draws its own software
+cursor over the blank; and per-game compatibility in general.

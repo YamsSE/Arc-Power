@@ -32,6 +32,23 @@ The entry point is not build-gated. `autoOcEntryVisible` (now in
 `auto-oc-gate` payload, so release, debug and mock hosts all show the button.
 A missing payload leaves it hidden rather than guessing.
 
+The entry IS model-gated (2026-12-09): Auto Tuning is offered only on **Intel
+Arc B570 and B580**. `autoTuningModelOf(name, metadata)` (same module)
+resolves the model from the adapter name after the legal tokens are stripped
+(`Intel(R) Arc(TM) B580 Graphics` -> `B580`), with the verified B580 PCI id
+`0xE20B` as the fallback when the name is generic. Every other family -
+Alchemist, Arc Pro B50 (`0xE275`), a future B7xx - hides the button and
+renders `AUTO_TUNING_UNSUPPORTED_NOTE` in its place ("Auto Tuning is available
+on Intel Arc B570 and B580 graphics only."), so it is explained, never
+silently missing. The modal's preflight repeats the gate
+(`unsupported-model`) and the Profiles page's "Re-run Auto Tuning" toast
+action is only offered on those two models. An unresolved adapter (no name or
+caps yet) shows neither. A B570 is recognized by name only: no B570 PCI
+device id is recorded anywhere in this tree.
+
+The stress-test opt-in on the Tuning page ("Run stress test after apply") is
+NOT model-gated - it stays available for every GPU family.
+
 The payload now decides only whether a LIVE sweep may run. `enabled` is true on
 a real host that is elevated and false on a mock host (`preview: true`) or an
 unelevated host. There is no debug-build term and no environment variable:
@@ -75,6 +92,7 @@ with the change statement (`apply_gates.rs:13-14`).
 | # | Condition | Message |
 | --- | --- | --- |
 | 1 | Not Battlemage: `pciDeviceId` not `0x0000e2*` and the name fails the B-series pattern (`hardware-icons.ts:109`; native twin required) | "Auto Tuning is available on Intel Arc B-series graphics only. Nothing was changed." |
+| 1b | Battlemage, but not B570/B580 (`autoTuningModelOf` in `pure/auto-oc-gate.ts` resolves null: Arc Pro B50, a future B7xx) | Renderer preflight: "Auto Tuning is available on Intel Arc B570 and B580 graphics only." |
 | 2 | `device.integrated`, `device.mobile`, or `intel_integrated_or_mobile(&device)` (`gpu_devices.rs:87`, `:104`, `game_profile_capabilities.rs:80`) | "Auto Tuning does not run on integrated, mobile or hybrid graphics. Nothing was changed." |
 | 3 | `identityAmbiguous` or `deviceKeys.len() > 1` (hybrid or duplicate BDF) | "This GPU could not be identified unambiguously. Nothing was changed." |
 | 4 | `controls.gpuFreqOffset !== true`, no `ranges.gpuFreqOffsetMhz`, or `overclockingSupported === false` | "This GPU does not expose a writable frequency offset. Nothing was changed." |
@@ -154,9 +172,22 @@ Schema **2** adds the VF stage. It requires a `vf` block:
 `{pointIndex, pointVoltageV, targetFreqMhz, voltageTrialMv, step, stockCurve,
 restoreCurve, verifiedCurve}`. The three curves use `{voltageV, freqMhz}` points,
 have equal lengths (2-32), strictly increasing voltage and non-decreasing integer
-MHz. V2 stages are `pl`, `vf` and `validate`; the scalar `targetMhz`/
-`lastVerifiedMhz` stay 0 on a `vf` record. A v1 journal must not carry `vf`;
-both versions reject unknown keys.
+MHz. V2 stages are `pl`, `vf`, `validate`, `vram` and `manual`; the scalar
+`targetMhz`/`lastVerifiedMhz` stay 0 on a `vf` record. A v1 journal must not
+carry `vf`; both versions reject unknown keys.
+
+Schema **2** also carries the Stability Lab's revert lease. A `stage:"manual"`
+record needs no `vf` block and must not carry one; it may carry
+`stockVfCurve` (validated like the other curves) so a later LKG restore can
+return a curve without pretending to be a VF sweep. A manual record rejects
+`stockTempLimit`/`stockFanMode` because B1 recovery cannot compare them.
+Manual leases are host-owned: the generic journal write rejects a manual
+record, only the lease API creates it, and completion requires the unchanged
+`applying` phase. `recovery_action` compares every present stock field against
+the live tuple for a manual record, and `journal_restore_settings` falls back
+to `stockVfCurve` when `vf` is absent. A zero/None stock lease is verified
+against the full supported default set at boot, not just the zero core offset.
+See `docs/tuning-safety-model.md`.
 
 **Written before every apply, never after.** The crash window is the setter: a wedged write
 can take the process with it. Written first, the record is a claim ("we may have set this")
@@ -166,11 +197,20 @@ profile onto an unknown offset.
 
 Boot behavior (implemented):
 
-- **Native:** the boot-apply owner checks the journal before `host_boot_apply`
-  (`main.rs:1630`). A pending journal **skips the saved-profile apply** and publishes
-  `BootApplyStatus::PreflightBlocked` with "An Auto-OC sweep journal is pending; the
-  saved profile was not applied."; the journal is kept and
-  `maintenance_native_boot_ready` is released after the gate.
+- **Native:** before `host_boot_apply`, the boot worker runs journal recovery
+  under its admission (`recover_auto_oc_journal_bounded` ->
+  `reconcile_pending_journal_checked`). The recovery reads the live tuple
+  through `BrokerHardware`, restores the recorded pre-sweep patch - or the
+  driver's whole-device stock reset when the record is a zero/None manual
+  lease - and clears the journal only after the read-back proves the tuple is
+  back. The restore is bound to the record's canonical physical identity and
+  decided by the driver's own defaults (`RecoveryWitness`), never by a
+  successful write. Only a record that is STILL pending afterwards
+  (unreadable, restore failed, a write still in flight, or the bounded wait
+  timed out) **skips the saved-profile apply** and publishes
+  `BootApplyStatus::PreflightBlocked` with "An Auto-OC sweep journal is
+  pending; the saved profile was not applied."; `maintenance_native_boot_ready`
+  is released after the gate either way.
 - **Compatibility:** `src/main/auto-oc-journal.js` is a read-only, fail-closed sidecar
   probe (it never writes or deletes the file). The window-path boot apply (`main.js`)
   and the `--boot-apply` logon mode (`boot-apply-mode.js`) skip their apply while the
@@ -178,15 +218,118 @@ Boot behavior (implemented):
 
 Stacking a profile on an unverified offset is the one outcome that must not happen.
 
-Not implemented yet:
+Recovery (implemented):
 
-- **Automatic stock restore at boot** - no code applies the journal's stock tuple.
-  `auto_oc::recovery_action` is policy-only: it compares the live core offset and the
-  raw stock PL/voltage/frequency tuple against the journal (staged journals; legacy
-  journals fall back to the core-only rule) and returns `Clear`/`RestoreStock`, but
-  nothing calls it at boot.
-- A recovery-specific `PreflightBlocked` message from an automatic restore - there is no
-  automatic restore yet, so the only boot message is the pending-journal skip above.
+- **Automatic stock restore at boot.** The boot gate reconciles the pending
+  record before anything else, so `auto_oc::recovery_action` is no longer
+  policy-only: a host executor applies it. A sweep record restores the tuple
+  it recorded (the pre-sweep scalars plus its curve) with one
+  `apply-settings` call that carries `expectedTarget`, then re-reads and
+  clears. A manual `stage:"manual"` zero/None lease is a whole-device stock
+  reset: `restore_stock` proves the driver's defaults, resets (or patches when
+  the driver exports no reset), and proves the read-back again.
+- **One owner.** Boot, shutdown, close-failure, a WebView fault and the
+  interactive `reset-to-defaults` all take the same admission as a Stability
+  run (`NativeRecovery::admit` -> `RecoverySession`). A refused admission is
+  logged and the action is skipped; nothing touches the journal or the GPU
+  under another owner's gate. Boot admits before IPC is exposed.
+- **Who may consume what.** Boot recovery and a clean shutdown may consume a
+  `stage:"manual"` lease; WebView recovery and the interactive reset restore
+  sweep records and leave a manual lease for whichever owner can still act on
+  it, because the Stability finalizer owns it while the process is alive.
+  Recovery reconciles only the exact record it inspected, so a sweep replaced
+  by a newly claimed lease is refused rather than consumed.
+- **Identity and proof.** The record's durable alias resolves to one canonical
+  physical target; the ordinal is a write hint only and a moved or mismatched
+  adapter fails closed. The stock verdict comes from the driver's RAW defaults
+  (`RecoveryWitness`), so a supported-but-unreadable control is `Unprovable`
+  (never `Stock`), and an unverifiable restore keeps the journal and keeps the
+  boot apply blocked.
+- **Interactive reset.** `reset-to-defaults` drives the SAME `restore_stock`
+  flow and fails closed: a refused admission reports busy without writing, and
+  an `Unprovable` read-back is an error, not a silent success.
+
+**Manual Tuning-page apply (B2 host).** A supervised manual `apply-settings`
+(`stressTest: true` on the options object) is not a sweep, but its setter has
+the same crash window. Before the native setter runs, `bridge_invoke` claims a
+schema-2 `stage:"manual"`, `phase:"applying"` lease with the zero/None stock
+tuple for the target device (one identity-bound read plus one atomic journal
+write). An ordinary apply-only write (`stressTest` absent or false) claims NO
+lease: it cannot block Auto Tuning or cause a boot restore. Profile applies, a
+pending record, an unreadable tuple and a mock host are skipped and logged; the
+setter still runs. The claim goes through `write_manual_lease`, so a pending
+sweep or another manual lease is never overwritten. A Stability run started
+with `validation` that classifies `passed` calls
+`clear_lease_on_validation_pass(deviceKey)`, which completes the lease only for
+the matching canonical device. When the validation fails, the revert finalizer
+adopts that pending lease for the same device and zero/None stock target (one
+store transaction, no clear-then-write window) instead of refusing it, so the
+supervised revert still runs. Both `stock` and `restore-lkg` targets adopt:
+the LKG revert writes the session tuple and completes the adopted record, and
+the device match is canonical identity (an alias spelling is the same card).
+A different device or a tuple-bearing manual lease is refused. If a sweep
+still finds a stale same-device manual-apply lease at its first `pl` or
+`vf` record, it resolves it through the recovery owner first (verified stock
+restore, lease completed), rewrites the sweep's crash-restore target to that
+stock tuple, then writes the sweep journal; a failed resolution keeps the
+lease and fails the sweep loudly. A lease no pass cleared is restored by the
+next clean shutdown (a clean shutdown may now consume a manual lease) or by
+boot recovery.
+
+Two host-side rules make that handoff trustworthy end to end. **Verdict
+transport:** the run's terminal status publishes the CLASSIFIED outcome
+(`passed|warning|no-workload|unavailable|aborted|cancelled`) in `outcome`
+while `state` keeps the raw lifecycle value (`completed|aborted`), so the push
+event, the retained terminal status and the saved report agree. Before this the
+status carried the raw `completed` and the renderer's strict
+`outcome === 'passed'` gate never fired, so a supervised pass read as "not
+passed / no revert". **Supervised non-pass reverts:** a `validation` run with
+an `onAbort` target reverts whenever a pending same-device manual-apply lease
+proves the Tuning-page write is still held - including a window that never
+sampled (immediate unavailable, a refused workload start, an abort before the
+first tick), which the old "wrote or sampled" rule excluded. A pass never
+reverts (it records the LKG and completes the lease), `onAbort:'none'` runs
+(Auto-OC, Stability Lab) never touch the owner, and a revert that cannot
+complete is `revertState:"failed"` with the lease kept for boot/shutdown -
+never `"reverted"`.
+
+**Session last-known-good (B3).** A Stability run started with `validation` that
+classifies `passed` records the tuple it exercised as the SESSION's
+last-known-good tuning (`%APPDATA%\ArcPower\tuning-lkg.json`,
+`schemaVersion: 1`, one entry per canonical `deviceKey`, bounded to 8 adapters
+by `verifiedAt`). The record is written through the same atomic sidecar
+transaction as the journal and is never rewritten when the document is corrupt
+or a future schema; a failed read or write is logged and reported as
+`lkgError`, never as a run failure. An all-stock tuple is not recorded: stock
+is already the fallback end state.
+
+Each entry carries `{runId, sessionId, verifiedAt, outcome:"passed",
+coreOffsetMhz, powerLimitRaw, voltOffsetRaw, vramFreqRaw, fanMode, vfCurve}` in
+the RAW units `get-current-settings` returns, so a restore is exactly the same
+`apply-settings` shape a Tuning-page apply uses. `sessionId` is
+`"<wall-ms>-<pid>"`, and a tuple is only offered to the process that verified
+it: after a restart `restore-lkg` falls back to stock, because nobody re-read
+the card in between.
+
+A failing validation run with `onAbort:"restore-lkg"` then reverts to THAT
+tuple instead of the driver defaults, journal-first: a schema-2
+`stage:"manual"` lease carrying the tuple (`stockFreqOffsetMhz`,
+`stockPowerLimit`, `stockVoltOffsetRaw`, `stockVramFreqOffset`,
+`stockVfCurve`) is written first, then at most TWO `apply-settings` writes on
+the FIFO - the scalars and fan mode, then the curve alone - and the read-back
+must match every recorded value (scalars within the stock tolerance, the curve
+within the recovery tolerances) before the lease is cleared. No same-session
+LKG, a previous session's record or a corrupt document selects stock instead,
+with the reason carried in `revertError` as a note. See
+`docs/tuning-safety-model.md`.
+
+**Unclean-shutdown marker.** `session-open.json` is written atomically at
+broker start and removed only after shutdown journal recovery and the
+apply-worker drain, so the next launch knows whether the previous exit was
+clean. Boot attaches `BootApplyReport.recovery` =
+`{kind: "tuning-restored"|"sweep-restored"|"none", target, outcome, error?,
+unclean}`. No pending record means no restore write: the saved tuning is left
+as-is.
 
 Detection: the file exists, parses, has `schemaVersion == 1` and `phase != "completed"`.
 Unparsable or future-schema content is pending (`AutoOcJournalStore::pending` fails
@@ -202,7 +345,7 @@ only deleted.
 
 | State | Entered when | Exits |
 | --- | --- | --- |
-| `idle` | no run, no journal | `approved` on confirm; a journal found at launch keeps the boot gates blocking (no automatic restore yet) |
+| `idle` | no run, no journal | `approved` on confirm; a journal found at launch is restored at boot, and only a failed restore keeps the boot gates blocking |
 | `approved` | section 2 passed, user confirmed | `applying` after the journal write; `idle` on cancel |
 | `applying` | journal written, setter in flight | `soaking` on verified read-back; `restoring` on refusal or unverified read-back |
 | `soaking` | stability run started | `applying` (pass, under cap); `step_back` (fail, last verified > 0); `restoring` (first-step fail, inconclusive, 85 C, cancel, suspend) |
@@ -214,7 +357,7 @@ only deleted.
 write, cancels the stability run (`stability_runtime.rs:667`), restores stock and lands in `aborted` with
 `reason: "cancelled by user"`. There is no separate `cancelled` state - one terminal shape keeps the
 journal logic single-path. Suspend (`main.rs:1697-1712`, `state == "suspend"`) is a cancel, and resume
-does not resume the sweep; a journal that is still pending keeps the boot gates blocking and is not automatically repaired yet.
+does not resume the sweep; a journal that is still pending is restored at the next boot, and only a restore that does not verify keeps the boot gates blocking.
 
 ## 6. Approval model
 
@@ -302,7 +445,7 @@ New work:
 | Sweep + state machine | new `backend/auto_oc.rs` (`plan`, `classify_step`, `transition`, `run`, `recovery_action` policy-only), plus the optional 85 C request field (`stability_contract.rs:62`, `stability_runtime.rs:1141`) |
 | Device-removed signal | `stability_workload.rs:340-400` -> `workloadError`, `driverError` |
 | Apply / stability seams | `main.rs:3060` wrapped for `auto_oc::new`; `main.rs:1392`, reports via `stability-latest` |
-| Orchestrator / boot / suspend | `Broker` field beside `stability` (`main.rs:210`), dispatch beside `:4462`, pending-journal boot gate at `:1630` before `host_boot_apply` (stock restore not wired), cancel at `:1697-1712` |
+| Orchestrator / boot / suspend | `Broker` field beside `stability` (`main.rs:210`) plus the recovery owner (`Broker::recovery`), dispatch beside `:4462`, pending-journal recovery before `host_boot_apply` (restore wired through `BrokerHardware`), cancel at `:1697-1712` |
 | Profile save / renderer | `profile_write.rs:249`; `src/renderer/pages/tuning.ts` beside the freq card (`:1661`, `:1760`); new `components/auto-oc-dialog.ts` |
 
 New IPC channels: `auto-oc-status`, `auto-oc-start`, `auto-oc-cancel`, and the main-window-only push
@@ -324,12 +467,13 @@ enough on a card whose driver step is larger; whether late-throttling cards need
 after step-back; how `identityAmbiguous` should behave on a docked hybrid laptop; and whether the offset
 survives driver recovery - a TDR may reset it silently, making the recorded `lastVerifiedMhz` a lie.
 
-## VF-curve scan (P2)
+## VF curve (P2)
 
-`src/renderer/pure/vf-scan.ts` owns the bounded VF plan: point selection
-(high voltage first, terminal plateau skipped), integer-MHz targets capped by
-the next point in the pre-apply curve/device maximum, the VF-only profile shape
-and the restore match. The observed clock is informational. **VF profiles are
+`src/renderer/pure/vf-scan.ts` keeps only the helpers shared with the profile
+and restore paths: the lift copy, the apply classification, the VF-only profile
+shape, the restore write plan, the core-offset curve refusal and the restore
+match. VF Overclock's point selection and target planning were removed with the
+mode (2026-12-08). The observed clock is informational. **VF profiles are
 curve-only**: the old scalar `gpuVoltOffsetV` +30 mV intent is expressed as a
 monotone frequency lift derived from the STOCK curve mapping, and the saved
 profile is `{ vfCurve, vfCurveStockReference, powerLimitW, vramFreqOffsetGts,
@@ -342,8 +486,20 @@ Legacy profiles that already contain a curve plus offsets are applied by the
 native bracket (zero offsets → write curve → re-apply the offsets, verifying
 both read-backs).
 `src/renderer/vf-undervolt-runner.ts` owns the curve-only Undervolt walk
-(`k*`, `k*−1`, … max 4) and saves/activates **Auto UV VFCurve**.
-`src/renderer/vf-scan-runner.ts` owns the continuous Overclock session:
+(`k*`, `k*−1`, … max 4) and saves/activates **Auto UV** (legacy
+**Auto UV VFCurve** profiles still apply).
+**Removed (2026-12-08): VF Overclock.** The per-point curve-lift scan
+(`src/renderer/vf-scan-runner.ts`), its scan-planning constants and functions
+in `src/renderer/pure/vf-scan.ts`, and `test/vf-scan-plan.test.ts` were
+deleted. The modal's VF tab now renders the Undervolt plan, progress and
+actions directly, with no mode sub-control. The removal is renderer-only - no
+backend, IPC, preload, fixture or schema change - and legacy curve-only Auto
+Tuning profiles (`vfCurveAutoTuned:true`) still apply unchanged because the VF
+write is generic.
+
+### Removed VF Overclock scan (history)
+
+`src/renderer/vf-scan-runner.ts` owned the continuous Overclock session:
 
 - capture the live/STOCK curves, PL, fan and OC mode and refuse invalid or
   reference-mismatched curves;
@@ -393,9 +549,9 @@ is gone. The two modes therefore have opposite preconditions:
   curve is refused the same way, because the comparison is against the live
   curve. An unreadable curve is left to the existing preflight instead of
   blocking GPUs without VF telemetry.
-- **VF scan** still requires zero core offsets for every curve write (driver
-  constraint); the `offset 0 -> curve -> re-apply offset -> verify` order is
-  unchanged.
+- **VF curve writes** (Undervolt, like the removed VF scan) still require
+  zero core offsets (driver constraint); the `offset 0 -> curve -> re-apply
+  offset -> verify` order is unchanged.
 
 A core sweep also restores the captured pre-run curve (never
 `vfCurveResetToDefault`) on failure/cancel and after a successful activation.
@@ -405,46 +561,102 @@ driver itself produces for a scalar offset.
 
 ### Render-integrity probe, watchdog and fault injection
 
-- The probe no longer draws a private 16 KiB canary. The stress pass shader writes
-  a rotating **64-row band** of the real 3072x3072 targets with an exact pattern
-  and alpha 1 (the SRC_ALPHA blend then stores it byte-exactly); every
-  `ARTIFACT_CHECK_INTERVAL` submissions the workload copies that band from the
-  last-drawn target into a staging texture and compares it byte-for-byte. The
-  band and the probed target rotate, so over a run **every stressed target is
-  checked** (unit-tested with a small target count).
-- Cost: the readback grows from 16 KiB to **3072 x 64 x 4 = 768 KiB** per probe.
-  A VRAM window asks for one probe on **every submission** (interval 1); long /
-  standalone windows keep one probe per 8 submissions. The probe already drained
-  the pipeline with its map; the added cost is the band copy plus the compare.
-  A full-target probe was considered for VRAM and rejected: the target is 36 MiB,
-  so every submission would add a 36 MiB GPU->CPU readback and compare to a
-  memory-bandwidth-bound load, perturbing the window it is meant to measure.
-  The persisted report records `probeCoverage` (`checks`, `checksPerSec`,
-  `windowSec`) so the effective coverage survives with the run.
-- What a pass now means: the stressed surface's band read back byte-exactly,
-  samples and artifact checks advanced **inside** the window, WHEA was readable
-  and clean, no TDR/device-removed event occurred, no thermal breach was seen,
-  and (for VRAM) the memory clock moved by at least half a step with a complete
-  allocation. It still cannot prove that an arbitrary rendered frame has no
-  visual corruption; only the deliberate fault injection can prove the detection
-  chain end to end.
+- The probe no longer draws a private 16 KiB canary, and it no longer reads a
+  band the previous submission had just written. **Four verification targets**
+  are reserved out of every traffic phase (sweep destination and sources,
+  copies, clears and the blend rotation all take their modulus from
+  `targets - reserved`), so nothing folds their bytes between the write and the
+  readback. The stress pass shader writes a rotating **64-row band** with an
+  exact pattern and alpha 1 (the SRC_ALPHA blend stores it byte-exactly) using a
+  **band-height viewport**, so the write is 768 KiB of stores and not a whole
+  3072x3072 pass.
+- The readback is **lagged by two submissions** (`PROBE_LAG_SUBMISSIONS`): the
+  band the previous submission wrote is still in L2, so a check reads the bands
+  from t-2..t-5 instead. At least one full ~40 GiB sweep of DRAM traffic lands
+  between write and read, which is thousands of times L2, so a clean band is
+  evidence the **DRAM read path** carried the bytes — the failure mode a tuned
+  memory clock actually produces. Expected bytes are unchanged: the pattern is
+  band-relative (x, band row, 7x+13row), so the same oracle covers every band.
+- Cost: one check copies and compares **K = 4 bands = 3 MiB** (four stacked
+  3072 x 64 bands) inside **one** blocking `Map`, so the queue is drained once
+  per check, not four times. A VRAM window asks for one check on **every
+  submission** (interval 1), and so does the Auto Tuning **Undervolt session**
+  (its 24 s candidate windows and its 60 s combined validation). The
+  "standalone windows keep 8" rationale was wrong on its own terms: the native
+  wall-clock bound already caps readbacks at one per `PROBE_MAX_GAP_MS`
+  (1500 ms), so an 8-submission countdown saves nothing on a slow workload and
+  makes checks SPARSE on a fast one - a 60 s window can then end with so few
+  checks that the row has no coverage at all. Auto-OC's PL/voltage/final
+  soaks keep the default. A full-target probe was considered for VRAM and rejected: the
+  target is 36 MiB, so every submission would add a 36 MiB GPU->CPU readback and
+  compare to a memory-bandwidth-bound load, perturbing the window it measures.
+  A wrong byte anywhere still raises exactly **one** `artifactErrorCount` and
+  stops the workload through the existing abort path.
+- The persisted report records `probeCoverage`: `checks`, `checksPerSec`,
+  `windowSec`, plus the additive `elapsedSec` (the rate is measured over the
+  run's **elapsed** time, so an aborted window reports a real figure instead of
+  0.0/s), `mode: "lagged-dram"`, `lagSubmissions`, `bandsPerCheck`,
+  `verificationTargets`, and the compute-side pair `computeOracle`
+  (`exact-alu` / `not-measured`) and `aluBands` (1 when the oracle ran, 0 when
+  it did not). The same residency fields (`workloadProbeMode`,
+  `workloadProbeLagSubmissions`, `workloadProbeBandsPerCheck`,
+  `workloadProbeVerificationTargets`, `workloadProbeComputeOracle`) ride the
+  live workload status, and the run's last measured `vramTempC` is flat next to
+  `vramTempSource` on both the status and the report.
+- Abort precedence: a submit thread that has **finished** (or a workload whose
+  `workloadErrors` grew) aborts the run as `workload-error` and carries its
+  own error text, before the progress watchdog can label the same frozen
+  counters `workload-stalled` — the stall label only describes "the counters
+  stopped", which is a symptom. `workload-stalled` is kept for a live thread
+  whose counters froze with no probe in flight past its budget. Evidence found
+  only at the stop (tdr > artifact > hang > exit) **upgrades** a watchdog label,
+  and a TDR always wins. The report now persists `workloadErrors` and the
+  bounded, single-line `workloadError`, so the cause survives offline instead
+  of living only on the submit thread's stderr.
+- What a pass now means: a lagged band on a verification surface — written by
+  the same stress shader, read two submissions later from DRAM — read back byte-exactly,
+  **and** the exact-ALU oracle (a 256x64 `R8G8B8A8_UINT` target drawn inside the
+  same check by a pure `uint` chain over the pixel id and a per-check seed,
+  copied `UINT -> UINT` into its own staging texture and read by a second
+  64 KiB `Map`, then compared byte-exactly against the CPU's recomputation) if
+  the allocation built it. The integer oracle is what turns an undervolt/compute miscompute into an
+  `artifactErrorCount` instead of a silent pass: the old probe only ever proved
+  memory-write integrity. Samples and artifact checks advanced **inside** the
+  window, WHEA was readable and clean, no TDR/device-removed event occurred, no
+  thermal breach was seen, and (for VRAM) the memory clock moved by at least half
+  a step with a complete allocation. `probeCoverage.computeOracle` states
+  `exact-alu` or `not-measured`; a pass whose report says `not-measured` is
+  memory evidence only. It still cannot prove that an arbitrary rendered frame
+  has no visual corruption; only the deliberate fault injection can prove the
+  detection chain end to end.
 - Watchdogs: the submit thread bounds consecutive `Busy` returns (**5 s**) and
   records `workloadHangs`, which aborts with the distinct reason
-  `workload-hung` (never `tdr`). The runtime also aborts with
-  `artifact-progress` when the probe counter does not advance for more than
-  five samples.
+  `workload-hung` (never `tdr`). The runtime aborts with `workload-stalled`
+  when neither `workloadSubmits` nor `artifactChecks` advances for 3 ticks
+  (2 below 400 ms). The probe's readback is asynchronous now (ordered copies,
+  a polled query, and a map only after it signals), so it no longer freezes
+  either counter. The workload still publishes `workloadProbeInFlight` /
+  `workloadProbeWaitMs` for the map window, and an outstanding readback that
+  outstays its **5 s** budget is marked overdue so the runtime aborts
+  `workload-stalled` instead of passing a dead probe silently.
+  The probe is also time-bound: it runs when the submission countdown reaches
+  zero **or** `PROBE_MAX_GAP_MS` (1500 ms) has passed since the last recorded
+  check, so a slow submission rate cannot leave a window with no check.
 - WebView2 process faults (`gpu-process-exited`, `render-process-unresponsive`)
   are recorded on the active run as `renderFaults` (`kind`, `at`, `runId`) and
   finish it as `driver-fault`; the Auto-OC runner fails that row and steps the
   axis back even when the workload counters stayed clean. With no active run
   the event is only a host notice.
 - Debug-only fault injection: `ARC_STABILITY_FAULT_INJECT=1` flips one expected
-  band byte so the whole chain (workload -> counters -> status -> abort -> UI)
-  can be exercised. The env read is compiled out of release builds; a release
-  binary must not contain the variable name.
+  band byte and one expected oracle byte so the whole chain (workload ->
+  counters -> status -> abort -> UI) can be exercised on either half of the
+  readback. The env read is compiled out of release builds; a release binary
+  must not contain the variable name.
 
-The compact Auto Tuning modal has a **Core offset | VF curve** segmented
-control. VF mode shows the VF preflight, the PL/Stock baseline/VF/validation
+The compact Auto Tuning modal has an **Overclock | Undervolt** segmented
+control (the internal modes stay `core` / `vf`; both tabs' run CTA reads
+**Auto Tuning**, and the mock preview reads "Run preview" / "Auto Tuning
+preview"). VF mode shows the VF preflight, the PL/Stock baseline/VF/validation
 plan and the Point/Observed-Δ/Target/Result/°C/Health table (plus PL and
 Validation rows). The mock preview reads the fixture curves and simulates the
 table with no writes; the
@@ -566,7 +778,7 @@ Host: Intel Arc B580, elevated debug host (with the then-required
 `staged-pl-voltage-core+vf-curve` with `preview:false`, driven through the real
 Auto Tuning modal over CDP.
 
-### VF Overclock pass (successful, adopted)
+### VF Overclock pass (successful, adopted — historical, mode removed 2026-12-08)
 
 - Start: stock curve (top 3210 MHz), PL raw 100, offsets 0, OC mode stock, no
   active profile.

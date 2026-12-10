@@ -154,6 +154,11 @@ export interface AutoOcJournal {
   target?: number | null;
   /** Schema-v2 VF block. Absent on v1 records and on scalar-only writes. */
   vf?: AutoOcJournalVf | null;
+  /** Renderer-recorded evidence that the user accepted a blocked TDR policy
+   *  gate for this sweep. Optional; absent in older journals. */
+  tdrPolicyOverride?: boolean;
+  /** The host TDR verdict the override accepted, persisted as evidence. */
+  tdrPolicy?: unknown;
 }
 export interface DriverMonitorStatus {
   schemaVersion: number;
@@ -278,6 +283,12 @@ export interface ArcPowerApi {
    *  only requests to the compatibility broker. */
   applySettings(deviceId: number, settings: Settings, opts?: {
     profileApply?: boolean;
+    /** The Tuning Apply row's opt-in stress test. `true` asks the native
+     *  owner to write the durable manual-apply lease for this write; `false`
+     *  (or absent) is apply-only - no lease, no boot restore, no Auto Tuning
+     *  block. Every other apply caller omits it, so their payload is
+     *  unchanged. */
+    stressTest?: boolean;
     expectedTarget?: {
       deviceKey: string;
       physicalTarget: {
@@ -309,7 +320,16 @@ export interface ArcPowerApi {
   /** 1.0.1 no-Intel round: telemetryStop(null) is the symmetric stop for
    *  the no-device mode. */
   telemetryStop(deviceId: number | null, options?: { expectReplacement?: boolean }): Promise<void>;
-  stabilityRunStart(payload: { deviceKey: string; cadenceMs?: number; durationSec?: number; probeInterval?: number }): Promise<StabilityRunStatus>;
+  stabilityRunStart(payload: {
+    deviceKey: string;
+    cadenceMs?: number;
+    durationSec?: number;
+    probeInterval?: number;
+    /** Contract B1: what the host does when the run aborts. Omitted = 'none'. */
+    onAbort?: 'none' | 'restore-lkg' | 'reset-default';
+    /** True only when this run is a genuine post-change validation soak. */
+    validation?: boolean;
+  }): Promise<StabilityRunStatus>;
   stabilityRunStatus(runId?: string): Promise<StabilityRunStatus | null>;
   stabilityRunCancel(runId?: string): Promise<StabilityReport | StabilityRunStatus | null>;
   stabilityReportsList(): Promise<StabilityReport[]>;
@@ -408,6 +428,15 @@ export interface ArcPowerApi {
     status?: 'starting' | 'disabled' | 'no-active-entries' | 'store-failure'
       | 'inventory-failure' | 'preflight-blocked' | 'applying' | 'partial' | 'completed' | 'failed';
     blocker?: { profileId: string; category: string; reason: string };
+    /** Contract B1 boot recovery: whether an unclean shutdown left tuning
+     *  behind and what the host did with it. Absent on older hosts. */
+    recovery?: {
+      kind: 'tuning-restored' | 'none' | 'failed' | string;
+      /** True when the previous session ended without a clean shutdown. */
+      unclean?: boolean;
+      target?: 'stock' | 'lkg' | null;
+      detail?: string | null;
+    } | null;
     entries?: Array<{
       profileId: string;
       status: 'planned' | 'blocked' | 'not-attempted' | 'applying' | 'partial' | 'completed' | 'failed';

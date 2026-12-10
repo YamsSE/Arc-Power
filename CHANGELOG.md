@@ -46,9 +46,35 @@
   restores a user's exact custom value or removes a value that did not exist;
   the card reports the live default / applied / custom values. Standalone
   Electron (dev) refuses the action instead of writing without a snapshot.
+- **TDR-policy gate before Auto Tuning (Overclock + Undervolt).** Both start
+  paths read the host's TDR verdict (`TdrLevel` / `TdrDelay` / `TdrDdiDelay`,
+  boot-effective values versus the live registry) before planning or writing
+  anything. An unsafe or reboot-pending policy shows an inline warning with a
+  one-click **Revert TDR delay** for the consented tweak plus **Proceed
+  anyway** / **Cancel**, with the restart note only when a change is actually
+  pending; a proceed is recorded in the sweep journal as a TDR-policy override.
+  An **unknown** verdict blocks without offering Revert or a restart claim. A revert that leaves a fresh verdict fully safe continues
+  the start with no forced restart, while a still-unsafe or pending verdict
+  keeps the restart requirement (the state-neutral note, never a "~60 s"
+  claim).
+- **Live driver-error detection and faster fail-safe aborts.** A live
+  `driverError` sample lane (identity mismatch or a lost-device read) feeds
+  `driverErrorCount` on the run report, a workload that stops retiring work
+  aborts as `workload-hung` after a 1500 ms hang deadline, and a progress-stall
+  watchdog aborts as `workload-stalled` after 3 consecutive non-advancing
+  checks (2 below a 400 ms cadence) instead of waiting out the window. Each
+  reason - including `workload-hung` - now has its own "Aborted — …" copy.
 
 ### Changed
 
+- **A TDR is never reported as `unavailable`.** A device-loss/TDR signal
+  recorded earlier in a run now outranks the generic `unavailable` outcome, so
+  the report names the hardware event instead of a vanished adapter, and the
+  Auto Tuning runner fails that row rather than treating the window as
+  inconclusive.
+- **VF Overclock removed.** Auto Tuning no longer offers the VF Overclock mode;
+  Overclock (Core Offset) and Undervolt (VF Curve) remain. Saved curve-only
+  profiles (`vfCurveAutoTuned:true`) still apply unchanged.
 - **The app's own overlay is named Arc Power Overlay.** The hook-free renderer
   and its persisted provider id (`arcpower`) now use the product's own name
   everywhere. A settings file that still stores the former `capframex` id is
@@ -147,6 +173,18 @@
   long catalogues). The controls are 28 px with 13 px text, and the Stability
   Lab row wraps its actions below 1100 px so Cancel is no longer clipped at
   1000/900 px.
+- **The D3D11 soak leaves VRAM for the desktop.** The workload sized its
+  resident set at 80% of the adapter's reported VRAM: **10.19 GB of a 12 GB
+  B580**, leaving ~1.8 GB for the desktop, compositor and WebView2. Residency
+  then paged, frames in flight collapsed to one, and the supervised run read
+  43 °C / 56 W / ~20 GB/s while the new "not stressing" gate failed it — the
+  card looked full and was idle. The target is now `min(60% of total,
+  total - 4 GiB)` with a 2 GiB floor (itself capped at half a small card) and a
+  fixed 4 GiB cap when DXGI reports no dedicated VRAM, i.e. **~7.6 GB on the
+  12 GB B580** with ~4.7 GiB left free so the engine stays fed. An allocation
+  that still cannot reach its target keeps reporting
+  `vramAllocationComplete:false`, and a window that still cannot stress stays
+  inconclusive; neither is a pass, and neither crashes the run.
 
 ### Known limits
 

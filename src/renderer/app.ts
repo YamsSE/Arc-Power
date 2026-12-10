@@ -794,6 +794,36 @@ async function boot() {
       || o.status === 'partial' || o.status === 'failed') {
       toast('warn', 'Boot profile apply', o.detail);
     }
+    // Contract B1 boot recovery: an unclean shutdown is never silent. The
+    // restored case says what came back and offers the Tuning page; a kept
+    // tuning says so; a failed restore is an error with the same action.
+    const recovery = o.recovery ?? null;
+    const openTuning = { label: 'Open Tuning', run: () => { window.location.hash = '#/tuning'; } };
+    if (recovery?.kind === 'tuning-restored') {
+      // Name ONLY the target the host reported; the response may restore the
+      // last verified tuning or, on an older host, name no target at all.
+      const target = recovery.target === 'stock'
+        ? 'stock (driver defaults)'
+        : recovery.target === 'lkg'
+          ? 'your last verified tuning'
+          : null;
+      toast('warn', 'Tuning restored at startup',
+        'The previous session ended unexpectedly; '
+        + (target ? 'tuning was reset to ' + target : 'the saved tuning was restored')
+        + (recovery.detail ? ' (' + recovery.detail + ')' : '') + '. '
+        + 'Open Tuning to reapply a profile or reset the controls.',
+        openTuning);
+    } else if (recovery?.kind === 'none' && recovery.unclean === true) {
+      // No verification field is published, so the copy claims none.
+      toast('info', 'Tuning left as-is',
+        'Your saved tuning was left as-is after the previous session ended unexpectedly. '
+        + 'Open Tuning to check or reset it.');
+    } else if (recovery?.kind === 'failed') {
+      toast('error', 'Tuning recovery failed',
+        (recovery.detail || 'The previous session ended unexpectedly and the saved tuning could not be restored.')
+        + ' Open Tuning to reset the controls manually.',
+        openTuning);
+    }
   }).catch(() => {
     // Degraded: keep the renderer boot sequence alive without a report.
   });
