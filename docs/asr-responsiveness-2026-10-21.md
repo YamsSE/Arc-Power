@@ -196,6 +196,10 @@ its coordinates. Hidden/suppressed system cursors retain click-through input.
 The visibility decision observes the **global** Win32 cursor, not the game's
 intent. In particular a visible-pointer game that clips or polls the physical
 cursor rather than consuming mouse messages is not covered by this proof.
+**Superseded on 10 December 2026:** clicking through on a hidden or suppressed
+pointer was the defect described in "ASR input routing is independent of the
+cursor answer" below; neither the global cursor nor the game's answer decides
+routing any more.
 
 `--probe-mouse-mapping`, `--probe-cursor-transform` and
 `--probe-mouse-dispatcher` cover the fitted edges, centre, offset points,
@@ -285,6 +289,12 @@ negative origin, so `cover` there keeps `fit` geometry and warns once.
 
 ### Cursor ownership
 
+**Superseded on 10 December 2026.** The bullets below describe the previous
+desktop-state model: the host read intent from `GetCursorInfo`, and its own blank
+kept that state reporting `CURSOR_SHOWING`, so a game that hid its cursor never
+changed the host's belief. Intent now comes from the game's own `WM_SETCURSOR`
+reply; see "ASR cursor intent" below.
+
 - The host class registers the arrow as `wc.hCursor`.
 - `WM_SETCURSOR` always installs a cursor: a 1×1 transparent cursor while the
   mapped game is the recipient (still forwarded asynchronously), the game's own
@@ -314,8 +324,8 @@ messages carry. Host messages must therefore read the physical pointer
 re-mapping the post-warp `lParam`, which would apply the transform twice. The
 sprite re-captures its shape when `GetCursorInfo` reports a different handle, so
 a spinner becomes an arrow without restarting the block. While the game hides
-its cursor the host forwards nothing, warps nothing and draws no sprite: that
-pointer belongs to the game.
+its cursor the host still warps and still forwards; only the sprite is omitted
+(see "ASR input routing is independent of the cursor answer" below).
 
 ### DWM fill probe: the question is settled
 
@@ -362,3 +372,241 @@ behaviour; sprite alignment over a moved or resized client; the visual desktop
 cursor itself (the probes verify the handles and decisions, not what the user
 sees); whether a game that inspects cursor visibility draws its own software
 cursor over the blank; and per-game compatibility in general.
+
+## ASR cursor intent, 10 December 2026
+
+### The defect
+
+The host installed a 1×1 blank cursor via `SetCursor` whenever it owned the
+pointer, so the hardware pointer stayed hidden under the enlarged sprite. That
+blank is a real cursor handle and keeps `GetCursorInfo` reporting
+`CURSOR_SHOWING` with a non-null handle. The previous classifier treated a
+sample equal to our blank as "no evidence, keep the previous belief", so it
+could not tell
+
+- the game asking for a cursor (its shape was captured), from
+- our own blank masking the game's "no cursor" state.
+
+Once the game hid its cursor the belief never changed again and the sprite
+persisted: the user saw a scaled cursor in the menu, in gameplay where the game
+wanted none, and after closing the settings menu.
+
+### The authority: the game's own answer
+
+`WM_SETCURSOR` is now forwarded **synchronously** with a bounded timeout:
+`SendMessageTimeoutW` (`SMTO_ABORTIFHUNG | SMTO_BLOCK`, 50 ms). The async
+`SendNotifyMessageW` path cannot return the answer, and an unbounded send could
+let a busy game stall the host loop. The reply is documented and authoritative:
+
+| reply | meaning | host |
+| --- | --- | --- |
+| `TRUE` | the game's handler installed its own cursor | keep the blank, draw the sprite from the current shape |
+| `FALSE` | the game wants the default or no cursor | release the blank, no sprite, **still intercepting, warping and forwarding** |
+| timeout | not evidence | keep the last answer; ask again next poll |
+
+The question is asked from both transition sources:
+
+- on every real `WM_SETCURSOR` the host receives, with that message's own hit
+  test and triggering message, so a mouse move is answered immediately;
+- on a 200 ms poll (5 Hz) with `HTCLIENT` / `WM_MOUSEMOVE`, so loading into
+  gameplay, closing a menu or entering mouse-look is noticed even when the mouse
+  is still. The host tick is 10 ms; asking every tick would be wasteful, and
+  every question already has a 50 ms bound.
+
+While the block owns the pointer the question goes to the child under the
+hotspot, as the system would. While the game owns it the hotspot is in the game's
+own client, so the question goes to the game's window instead of a child mapped
+through the enlarged image. No recipient (pointer outside the mapped image, lost
+foreground, Alt-Tab) is the same answer as `FALSE`: release and restore.
+
+`GetCursorInfo` no longer decides visibility. It only supplies the *shape*,
+sampled right after a `TRUE` reply, before the host re-installs its blank, and it
+refreshes the sprite when the game changes from a spinner to an arrow. A blank,
+suppressed or null sample is not a shape and is never evidence.
+
+### One decision: sprite and blank always agree
+
+`ThumbnailCursorFrame {sprite, blank}` is computed from one answer and one shape,
+and both fields are always equal (`thumbnailCursorFrame`). A blank is therefore
+only ever installed while the sprite replaces it, so no path can leave the user
+with a masked pointer and nothing drawn. `ThumbnailCursorAuthority` keeps the
+last answered intent and the last shape; a timeout erases neither, so the sprite
+returns with the game's current shape instead of restarting the block.
+`applyHostCursor` is the single install site. `thumbnailForwardsInput` takes the
+block's routing state, not this frame: the cursor answer stopped deciding input on
+10 December 2026 (see below).
+
+Restore paths are unchanged and all release both halves: `STOP`, leaving the
+mapped image, Alt-Tab / foreground loss (the host is destroyed), capture loss,
+and `destroyHost`, which clears the authority and releases the blank before the
+host stops being the window under the pointer.
+
+### Probe
+
+`--probe-cursor-transform` now runs `cursor-intent-probe`. A fake game window on
+its own thread answers `WM_SETCURSOR` the way a game does: `TRUE` after
+`SetCursor` with its own shape, `FALSE` without setting one, and a stalled
+handler for the timeout. No game, overlay, capture or GPU work is involved; the
+window is message-only and destroyed.
+
+| case | assertion | result |
+| --- | --- | --- |
+| `TRUE` | answered, wants pointer, sprite drawn, blank installed, input forwarded | pass |
+| `FALSE` | answered, no sprite, blank released, nothing forwarded | pass (that forwarding rule was the defect; superseded below) |
+| `TRUE` again | sprite restored with the current shape and a blank | pass |
+| shape change while `TRUE` | sprite follows the new shape, no mode transition | pass |
+| stalled game | `!answered` well under a second, last answer and sprite kept | pass |
+| blank / suppressed / null sample | never a drawable shape | pass |
+| every answer/shape pair | `sprite == blank`; drawn only for `TRUE` plus a drawable shape | pass |
+| forwarding gate | mouse messages only while a sprite is drawn | pass |
+
+Two mutations confirmed the probe fails when it should: trusting "answered" but
+not the `TRUE`/`FALSE` verdict (the reported defect) and installing the blank
+without the sprite both exit 1. The same twelve headless probes pass
+(`--probe-command-parser`, `--probe-mouse-mapping`, `--probe-mouse-dispatcher`,
+`--probe-cursor-transform`, `--probe-fsr-shader`, `--probe-log-timestamp`,
+`--probe-presenter-selection`, `--probe-present-cadence`,
+`--probe-capture-pacing`, `--probe-newest-frame`, `--probe-dda-cadence`,
+`--probe-dwm-fill`). The diagnostic build is
+`ArcPower.ScreenSharpen.probe.exe` SHA256
+`772785837FB3102BD932CFB7193F5EBE2C767B2059D7C809E9F34191EE0049D6`; the
+committed helper is still `77B99EB0…` and its pin is unchanged. The native build
+is not byte-reproducible (the compiler stamps the image), so that hash names the
+artifact the probes above ran on.
+
+### What a live game can still contradict
+
+No game ran and no overlay was placed against a real window. The first defect of
+this class was exactly a game-specific cursor policy, so these remain open:
+
+- **A game that hides its cursor without ever answering `WM_SETCURSOR` `FALSE`.**
+  If it answers `TRUE` and then calls `SetCursor(nullptr)` (or draws a software
+  cursor and leaves the system one alone), the host keeps the last captured shape
+  and would still draw a sprite. The answer is followed as authoritative; only a
+  live run can show a game that answers dishonestly.
+- **Shape sampling.** The sprite's shape comes from `GetCursorInfo` immediately
+  after a `TRUE` reply. If a game's `SetCursor` is not reflected globally at that
+  moment, no new shape is sampled and the previous one is reused; if none was
+  ever sampled, no sprite is drawn at all (safe: no blank, no masked pointer, but
+  no enlargement either).
+- **Child-owned cursor policy.** The poll asks the game's own window while it
+  owns the pointer. A child window that answers differently from its top-level
+  parent, or a game with several viewport windows, is not covered.
+- A 200 ms poll means a transition can be noticed up to 200 ms late when the
+  mouse is perfectly still; a real cursor message is immediate. A game that stops
+  answering keeps its last answer until it answers again.
+- The probes verify handles and decisions, not what the desktop displays; cursor
+  alignment, `ClipCursor`, raw input and anti-cheat behaviour still need a manual
+  run.
+
+## ASR input routing is independent of the cursor answer — 10 December 2026
+
+### The defect
+
+The cursor fix above wired two unrelated questions into one boolean: whether the
+game wants a pointer drawn, and whether this host should intercept the mouse. A
+game that answered `WM_SETCURSOR` `FALSE` set `WS_EX_TRANSPARENT` on the host,
+stopped warping and stopped forwarding. The host therefore became click-through:
+
+- the game received real mouse messages at the **physical overlay position** and
+  read them as its own client coordinates, so hover highlighted a different card
+  than the one under the pointer;
+- a click outside the game window was delivered to whatever was beneath the
+  host — a desktop or window button under the game — because the enlarged image
+  no longer behaved as a window at all.
+
+Neither symptom is about drawing a cursor. A game's choice not to draw a pointer
+says nothing about whether we should be mapping its input.
+
+### Separate decisions
+
+`ThumbnailCursorFrame {sprite, blank}` still answers only "draw a pointer?" and
+`ThumbnailInputState` answers only "route input?". `thumbnailInputState` is
+derived from block conditions alone — running, host, eligible target,
+foreground, pointer capture — and takes no cursor input, so no answer to
+`WM_SETCURSOR` can change it.
+
+| state | conditions | host |
+| --- | --- | --- |
+| `Active` | running, host, eligible target, foreground, capture | intercepts; never click-through |
+| `NoTarget` | no eligible game window or output | click-through |
+| `Stopped` | block stopped or host destroyed | click-through |
+| `CaptureLost` | the block lost the pointer it maps from | click-through |
+| `NotForeground` | the game is not the foreground window | click-through |
+
+`thumbnailInputExStyle` is the only place that writes `WS_EX_TRANSPARENT`, and it
+takes only a `ThumbnailInputState`. `makeHost` creates the window without the bit
+and applies `Active` before the first frame; `syncPointerMode` re-applies
+`Active` on every tick as a repair; `destroyHost` is the only caller that applies
+a click-through state, immediately before the host is hidden and destroyed. There
+is no path from an active block to the bit.
+
+### Input and the sprite
+
+While active, the pointer is warped into the game's client and every mouse
+message is mapped and forwarded whether or not a sprite is drawn, so the game's
+own `GetCursorPos` poll keeps agreeing with the messages it receives. The only
+thing the cursor answer still decides is the drawing:
+
+| reply | routed | warped | sprite | blank |
+| --- | --- | --- | --- | --- |
+| `TRUE` | yes | yes | drawn from the game's shape | installed |
+| `FALSE` | yes | yes | none | released |
+
+`CursorTransform::drawSprite(shape, wanted)` is that decision: `wanted = false`
+drops the sprite (window and shape) while the hook, the warp and the mapped
+pointer stay armed. `captureCursorWithoutShape` arms the transform with nothing
+to draw, so a false answer no longer has to stop the transform to hide the
+sprite. The gesture is no longer cleared on a false answer either: a held button
+keeps its recipient across the transition.
+
+### Probe
+
+`--probe-cursor-transform` (case `cursor-intent-probe`) extends the intent probe
+with routing and hit-test cases. The fake game window answers `TRUE`, `FALSE` and
+stalls, the map is the production `fit` of a 1440×900 client on a 1920×1080
+output, and the style assertions run against a real host window created with
+`ThumbnailAsrRuntime::hostBaseExStyle()` and driven through
+`ThumbnailAsrRuntime::applyInputState`. No game, overlay, capture or GPU work is
+involved.
+
+| case | assertion | result |
+| --- | --- | --- |
+| `TRUE` | answered, wants pointer, sprite drawn, blank installed, input forwarded | pass |
+| `FALSE` | answered, no sprite, no blank, input still forwarded | pass |
+| `FALSE` mapping | forwarded `lParam` is the mapped client point `(960,516)`, not the overlay position `(960,540)` | pass |
+| `TRUE` again | sprite restored with the current shape and a blank | pass |
+| shape change while `TRUE` | sprite follows the new shape, no mode transition | pass |
+| stalled game | `!answered` well under a second, last answer and sprite kept | pass |
+| active, both answers | real host window has no `WS_EX_TRANSPARENT`; host base style starts clear | pass |
+| inactive states | `NoTarget`, `Stopped`, `CaptureLost`, `NotForeground` each set the bit | pass |
+| hit test, active | a point inside the image returns the host and never the window below | pass |
+| hit test, inactive | the same point returns the window below | pass |
+| recovery | `Active` after a click-through state clears the bit again | pass |
+| every answer/shape pair | `sprite == blank`; drawn only for `TRUE` plus a drawable shape | pass |
+| forwarding gate | mouse messages while routing, never for `WM_SETCURSOR`/`WM_KEYDOWN` | pass |
+
+Three mutations confirmed the probe fails when it should, each rebuilt and run
+separately: making `Active` carry `WS_EX_TRANSPARENT` (the reported defect),
+making the hit test ignore the bit, and forwarding the raw overlay position
+instead of the mapped client point. Each exits 1.
+
+The twelve headless probes pass (`--probe-command-parser`,
+`--probe-log-timestamp`, `--probe-mouse-mapping`, `--probe-mouse-dispatcher`,
+`--probe-cursor-transform`, `--probe-fsr-shader`, `--probe-presenter-selection`,
+`--probe-present-cadence`, `--probe-capture-pacing`, `--probe-newest-frame`,
+`--probe-dda-cadence`, `--probe-dwm-fill`). The diagnostic build is
+`ArcPower.ScreenSharpen.probe.exe` SHA256
+`3FCFDDE42BCF33C59CB5125CFA0B287E7BB5F9EFE77C9F2D7F3E35A8BD559E5F`; the
+committed helper is `1BD73AF7…` and its pin is updated. The native build is
+not byte-reproducible (the compiler stamps the image), so that hash names the
+artifact the probes above ran on.
+
+### What a live run still has to prove
+
+The probe drives the real host window style and the real mapping maths, but not
+a live game. Still open: what the user sees for a `FALSE` game (its own cursor
+is warped into the game's client, so it is drawn at the game's own position, not
+at the enlarged sprite's position); a game that answers `FALSE` and then expects
+raw or relative mouse input, which this route still does not synthesize; and
+per-game compatibility in general.

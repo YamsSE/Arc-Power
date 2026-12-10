@@ -1584,15 +1584,66 @@ bool nativeDwmFillProbe() {
   return true;
 }
 
+// ------------------------------------------------------- cursor intent probe
+// The desktop cannot answer "does the game want a pointer?" because this host's
+// own blank keeps GetCursorInfo showing a handle. A fake game window, on its own
+// thread, answers WM_SETCURSOR the way a game does: TRUE after setting its own
+// shape, FALSE when it wants the default or none. No game, overlay or capture is
+// involved; the window is hidden and destroyed.
+constexpr wchar_t kCursorProbeGameClass[] = L"ArcPowerCursorProbeGameV1";
+
+struct CursorProbeGame {
+  std::atomic<HWND> hwnd{nullptr};
+  std::atomic<bool> wantsPointer{true};
+  std::atomic<bool> stalled{false};
+  std::atomic<HCURSOR> shape{nullptr};
+  std::atomic<unsigned> asked{0};
+  std::thread thread;
+
+  static LRESULT CALLBACK proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_NCCREATE) SetWindowLongPtrW(window, GWLP_USERDATA,
+        reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lparam)->lpCreateParams));
+    auto* self = reinterpret_cast<CursorProbeGame*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (message == WM_SETCURSOR) {
+      if (!self) return FALSE;
+      ++self->asked;
+      if (self->stalled.load()) Sleep(300); // busy past the host's timeout
+      if (!self->wantsPointer.load()) return FALSE; // the default or none
+      if (const HCURSOR drawn = self->shape.load()) SetCursor(drawn);
+      return TRUE; // the game set its own cursor
+    }
+    if (message == WM_DESTROY) { PostQuitMessage(0); return 0; }
+    return DefWindowProcW(window, message, wparam, lparam);
+  }
+  bool start() {
+    thread = std::thread([this] {
+      WNDCLASSEXW wc{sizeof(wc)};
+      wc.lpfnWndProc = proc; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = kCursorProbeGameClass;
+      if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) { PostQuitMessage(0); return; }
+      const HWND created = CreateWindowExW(0, kCursorProbeGameClass, L"", WS_POPUP, 0, 0, 1, 1,
+          HWND_MESSAGE, nullptr, wc.hInstance, this);
+      if (!created) { PostQuitMessage(0); return; }
+      hwnd = created;
+      MSG message{};
+      while (GetMessageW(&message, nullptr, 0, 0) > 0) { TranslateMessage(&message); DispatchMessageW(&message); }
+    });
+    for (int attempt = 0; attempt < 2000 && !hwnd.load(); ++attempt) Sleep(1);
+    return hwnd.load() != nullptr;
+  }
+  void stop() {
+    if (HWND window = hwnd.load()) PostMessageW(window, WM_CLOSE, 0, 0);
+    if (thread.joinable()) thread.join();
+  }
+  ~CursorProbeGame() { stop(); }
+};
+
 bool thumbnailCursorProbe() {
-  // The host used to swallow WM_SETCURSOR without setting anything and its
-  // class had no cursor, so DefWindowProc never ran and the game's last shape
-  // (a wait cursor) stuck. Both halves are pinned here.
+  // The host class still needs a fallback shape for DefWindowProc off the
+  // region, and double-clicks still matter for buttons.
   const auto arrow = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
   const auto wc = ThumbnailAsrRuntime::hostClass();
   if (!wc.hCursor || wc.hCursor != arrow || !(wc.style & CS_DBLCLKS)) return false;
-  // The blank is a real cursor handle, never nullptr: a suppressed cursor is
-  // what the host reads as "the game hid it" to go click-through.
+  // The blank is a real cursor handle, never nullptr, and not the arrow.
   const auto blank = thumbnailBlankCursor();
   if (!blank || blank == arrow) return false;
   ICONINFO icon{};
@@ -1600,34 +1651,191 @@ bool thumbnailCursorProbe() {
   const bool blankShape = icon.xHotspot == 0 && icon.yHotspot == 0 && icon.hbmMask && icon.hbmColor;
   if (icon.hbmColor) DeleteObject(icon.hbmColor);
   if (icon.hbmMask) DeleteObject(icon.hbmMask);
-  // While the game is the recipient the host installs its blank; otherwise the
-  // game's own shape goes back, including "no cursor".
-  const bool decision = thumbnailHostCursor(true) == ThumbnailHostCursor::Blank
-      && thumbnailHostCursor(false) == ThumbnailHostCursor::GameCursor;
-  // A visible blank stays CURSOR_SHOWING, which is what keeps forwarding alive.
-  const bool visible = thumbnailSystemPointerVisible(CURSOR_SHOWING, blank)
-      && !thumbnailSystemPointerVisible(0, blank) && !thumbnailSystemPointerVisible(CURSOR_SUPPRESSED, blank)
-      && !thumbnailSystemPointerVisible(CURSOR_SHOWING, nullptr);
-  // Our blank must never be read as the game's own state, in either direction.
-  const auto blankWhileVisible = thumbnailObserveCursor(CURSOR_SHOWING, blank, blank, true);
-  const auto blankWhileHidden = thumbnailObserveCursor(CURSOR_SHOWING, blank, blank, false);
-  const auto gameSuppressed = thumbnailObserveCursor(CURSOR_SUPPRESSED, arrow, blank, true);
-  const auto gameNull = thumbnailObserveCursor(0, nullptr, blank, true);
-  const auto gameArrow = thumbnailObserveCursor(CURSOR_SHOWING, arrow, blank, false);
-  const bool observed = !blankWhileVisible.known && blankWhileVisible.visible
-      && !blankWhileHidden.known && !blankWhileHidden.visible
-      && gameSuppressed.known && !gameSuppressed.visible && !gameSuppressed.shape
-      && gameNull.known && !gameNull.visible && !gameNull.shape
-      && gameArrow.known && gameArrow.visible && gameArrow.shape == arrow;
+  // GetCursorInfo may only supply the shape. Our blank, a suppressed pointer and
+  // a null handle are not the game's cursor.
+  const HCURSOR shapes[] = {arrow, nullptr, blank};
+  const bool shapeOnly = !thumbnailCursorShape(CURSOR_SHOWING, blank, blank)
+      && !thumbnailCursorShape(CURSOR_SHOWING, nullptr, blank)
+      && !thumbnailCursorShape(CURSOR_SUPPRESSED, arrow, blank)
+      && !thumbnailCursorShape(0, arrow, blank)
+      && thumbnailCursorShape(CURSOR_SHOWING, arrow, blank) == arrow;
+  // Every answer/shape pair: the blank is installed only together with the
+  // sprite, and only a TRUE answer with a drawable shape produces one.
+  bool framesAgree = true;
+  for (const bool answered : {true, false})
+    for (const bool wants : {true, false})
+      for (const HCURSOR shape : shapes) {
+        const auto frame = thumbnailCursorFrame({answered, wants}, shape, blank);
+        const bool drawable = answered && wants && shape && shape != blank;
+        if (frame.sprite != frame.blank || frame.sprite != drawable) framesAgree = false;
+        if (thumbnailHostCursor(frame) != (frame.blank ? ThumbnailHostCursor::Blank : ThumbnailHostCursor::Restore))
+          framesAgree = false;
+      }
+  // The forwarding gate reads the block's routing state, never a cursor frame.
+  const bool routes = !thumbnailInputClickThrough(ThumbnailInputState::Active);
+  const bool forwardGate = thumbnailForwardsInput(routes, WM_MOUSEMOVE)
+      && !thumbnailForwardsInput(false, WM_MOUSEMOVE)
+      && !thumbnailForwardsInput(true, WM_SETCURSOR) && !thumbnailForwardsInput(true, WM_KEYDOWN);
+
+  CursorProbeGame game;
+  if (!game.start()) return false;
+  // The fake game calls SetCursor like a real one: put the desktop's cursor back
+  // when the probe leaves, whatever it was.
+  CURSORINFO saved{sizeof(saved)};
+  const bool savedCursor = GetCursorInfo(&saved) != FALSE && saved.flags == CURSOR_SHOWING && saved.hCursor;
+  struct RestoreCursor { HCURSOR shape; ~RestoreCursor() { if (shape) SetCursor(shape); } }
+      restoreCursor{savedCursor ? saved.hCursor : nullptr};
+  ThumbnailCursorAuthority authority;
+  const LPARAM detail = MAKELPARAM(HTCLIENT, WM_MOUSEMOVE);
+  const auto ask = [&] { return thumbnailAskCursor(game.hwnd.load(), detail); };
+  const auto sprite = [&] { return authority.frame(blank).sprite; };
+
+  // TRUE: the game wants a pointer and drew the arrow.
+  game.wantsPointer = true;
+  game.shape = arrow;
+  ThumbnailCursorAnswer answer = ask();
+  const bool trueAnswered = answer.answered && answer.wantsPointer;
+  authority.observe(answer, arrow);
+  const auto wanted = authority.frame(blank);
+  const bool trueFrame = wanted.sprite && wanted.blank
+      && thumbnailHostCursor(wanted) == ThumbnailHostCursor::Blank
+      && thumbnailForwardsInput(routes, WM_MOUSEMOVE);
+
+  // FALSE: no sprite and the blank released, but the block is still active, so
+  // input is still intercepted and forwarded. Only the drawing changed.
+  game.wantsPointer = false;
+  game.shape = nullptr;
+  answer = ask();
+  const bool falseAnswered = answer.answered && !answer.wantsPointer;
+  authority.observe(answer, nullptr);
+  const auto hidden = authority.frame(blank);
+  const bool falseFrame = !hidden.sprite && !hidden.blank
+      && thumbnailHostCursor(hidden) == ThumbnailHostCursor::Restore
+      && thumbnailForwardsInput(routes, WM_MOUSEMOVE);
+
+  // TRUE again: the sprite returns with the shape the game draws now.
+  game.wantsPointer = true;
+  game.shape = arrow;
+  answer = ask();
+  authority.observe(answer, arrow);
+  const auto restored = authority.frame(blank);
+  const bool restoredFrame = restored.sprite && restored.blank
+      && thumbnailHostCursor(restored) == ThumbnailHostCursor::Blank
+      && thumbnailForwardsInput(routes, WM_MOUSEMOVE);
+
+  // A shape change while TRUE replaces the sprite without a mode transition,
+  // and a blank sample is not a shape to draw.
+  game.shape = blank;
+  answer = ask();
+  authority.observe(answer, nullptr);
+  const bool blankShapeIgnored = sprite();
+  const HCURSOR spinner = static_cast<HCURSOR>(CopyIcon(arrow));
+  authority.observe({true, true}, spinner);
+  const bool shapeChanged = spinner && sprite() && authority.shape() == spinner;
+  if (spinner) DestroyCursor(spinner);
+
+  // A timed-out question is not evidence: the last answer and shape stand.
+  game.stalled = true;
+  const auto started = std::chrono::steady_clock::now();
+  answer = ask();
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - started).count();
+  authority.observe(answer, nullptr);
+  game.stalled = false;
+  const bool timeoutBounded = !answer.answered && elapsed < 1000;
+  const bool timeoutKept = sprite();
+  const bool asked = game.asked.load() >= 5;
+
+  // ---------------------------------------- input routing is a separate decision
+  // A FALSE answer must not change what the block does with the mouse. The
+  // forwarded event carries the mapped point in the game's client, never the raw
+  // overlay position: a game that reads client coordinates from a physical
+  // overlay position highlights the wrong row and clicks the wrong target.
   const auto map = probeThumbnailMap();
-  bool roundTrip = true;
-  for (const POINT hotspot : {POINT{96, 0}, POINT{960, 540}, POINT{240, 66}, POINT{1823, 1079}}) {
-    POINT client{};
-    if (!map.toClient(hotspot, client)) { roundTrip = false; break; }
-    const POINT visual = map.toImage(client);
-    if (std::abs(visual.x - hotspot.x) > 1 || std::abs(visual.y - hotspot.y) > 1) { roundTrip = false; break; }
+  const HWND recipient = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x5a5a));
+  const auto readBounds = [&](RECT& live) { live = map.source; return true; };
+  const auto resolveRecipient = [&](POINT client, POINT& point, bool) {
+    point = {map.source.left + client.x, map.source.top + client.y};
+    return recipient;
+  };
+  const POINT overlayPoint{960, 540};
+  POINT mappedClient{};
+  MouseEvent forwarded{};
+  const bool forwardsWhileHidden = !hidden.sprite && thumbnailForwardsInput(routes, WM_MOUSEMOVE)
+      && thumbnailMouseEvent(map, overlayPoint, false, game.hwnd.load(), 4242, WM_MOUSEMOVE, 0,
+             readBounds, resolveRecipient, forwarded)
+      && map.toClient(overlayPoint, mappedClient)
+      && forwarded.target == recipient
+      && GET_X_LPARAM(forwarded.lparam) == map.source.left + mappedClient.x
+      && GET_Y_LPARAM(forwarded.lparam) == map.source.top + mappedClient.y
+      && forwarded.lparam != MAKELPARAM(overlayPoint.x, overlayPoint.y);
+
+  // The four inactive states are the only ones that may set the hit-test bit, and
+  // none of them is derived from a cursor frame.
+  const bool statesEnumerated = thumbnailInputState({true, true, true, true, true}) == ThumbnailInputState::Active
+      && thumbnailInputState({true, true, false, true, true}) == ThumbnailInputState::NoTarget
+      && thumbnailInputState({true, true, true, false, true}) == ThumbnailInputState::NotForeground
+      && thumbnailInputState({true, true, true, true, false}) == ThumbnailInputState::CaptureLost
+      && thumbnailInputState({true, false, true, true, true}) == ThumbnailInputState::Stopped
+      && thumbnailInputState({false, true, true, true, true}) == ThumbnailInputState::Stopped
+      && !thumbnailInputClickThrough(ThumbnailInputState::Active)
+      && thumbnailInputClickThrough(ThumbnailInputState::NoTarget)
+      && thumbnailInputClickThrough(ThumbnailInputState::Stopped)
+      && thumbnailInputClickThrough(ThumbnailInputState::CaptureLost)
+      && thumbnailInputClickThrough(ThumbnailInputState::NotForeground);
+
+  // A real host window, styled exactly as makeHost creates it, driven through
+  // every state by the same call the runtime uses. The image centre is inside the
+  // host's hit region, so a hit test there lands on the host unless the host is
+  // click-through.
+  RECT region = map.hitRegion();
+  const bool insideRegion = PtInRect(&region, overlayPoint) != FALSE;
+  bool hostStyle = false;
+  WNDCLASSEXW probeHostClass = ThumbnailAsrRuntime::hostClass();
+  if (RegisterClassExW(&probeHostClass) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+    const HWND probeHost = CreateWindowExW(ThumbnailAsrRuntime::hostBaseExStyle(), probeHostClass.lpszClassName,
+        L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, probeHostClass.hInstance, nullptr);
+    if (probeHost) {
+      const auto stateHit = [&](ThumbnailInputState state, bool& clickThrough) {
+        if (!ThumbnailAsrRuntime::applyInputState(probeHost, state)) return ThumbnailHitTest{false, false};
+        const LONG_PTR style = GetWindowLongPtrW(probeHost, GWL_EXSTYLE);
+        clickThrough = (style & WS_EX_TRANSPARENT) != 0;
+        return thumbnailHitTest(clickThrough, insideRegion);
+      };
+      // The base style carries no hit-test bit, so an active host can only have
+      // one if a state set it.
+      const bool createdClear = (GetWindowLongPtrW(probeHost, GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0;
+      bool activeClickThrough{};
+      const ThumbnailHitTest active = stateHit(ThumbnailInputState::Active, activeClickThrough);
+      bool inactiveSetsBit = true;
+      for (const ThumbnailInputState state : {ThumbnailInputState::NoTarget, ThumbnailInputState::Stopped,
+              ThumbnailInputState::CaptureLost, ThumbnailInputState::NotForeground}) {
+        bool clickThrough{};
+        const ThumbnailHitTest hit = stateHit(state, clickThrough);
+        if (!clickThrough || hit.host || !hit.below) inactiveSetsBit = false;
+      }
+      // Active again after a click-through state: no stale bit may survive, and
+      // both cursor answers reach this same state.
+      bool recoveredClickThrough{};
+      const ThumbnailHitTest activeAgain = stateHit(ThumbnailInputState::Active, recoveredClickThrough);
+      const bool activeBothAnswers = wanted.sprite && !hidden.sprite && !activeClickThrough
+          && active.host && !active.below;
+      hostStyle = createdClear && insideRegion && activeBothAnswers
+          && inactiveSetsBit && !recoveredClickThrough && activeAgain.host && !activeAgain.below;
+      DestroyWindow(probeHost);
+    }
   }
-  return blankShape && decision && visible && observed && roundTrip;
+
+  const bool valid = blankShape && shapeOnly && framesAgree && forwardGate && trueAnswered && trueFrame
+      && falseAnswered && falseFrame && restoredFrame && blankShapeIgnored && shapeChanged
+      && timeoutBounded && timeoutKept && asked && forwardsWhileHidden && statesEnumerated && hostStyle;
+  if (!valid) { error("cursor intent probe failed"); return false; }
+  std::cout << "cursor-intent-probe PASS true=answer+shape+sprite+blank answered=" << game.asked.load()
+      << " false=no-sprite+blank-released+still-forwarding shape-change=in-place timeout-kept="
+      << (timeoutBounded && timeoutKept ? 1 : 0)
+      << " blank-never-without-sprite=1 forwarded=mapped-client-point"
+      << " active=not-click-through click-through=inactive-only states=4" << std::endl;
+  return true;
 }
 
 bool nativeMouseMappingProbe() {
@@ -4172,29 +4380,42 @@ void run(bool readCommandInput = true) {
         thumbnailAsr.setFillMode(g_asrFill);
         bool thumbnailActive = thumbnailAsr.tick(command.pid, command.revision, command.expectedCreation);
         // The game polls its own absolute cursor, so the pointer must sit where
-        // this route's messages say it does: warp it into the client and draw
-        // the enlarged sprite from that same physical position. Only while the
-        // game shows its own cursor; a hidden cursor is a mouse-look game's.
+        // this route's messages say it does. That is routing, not drawing: the
+        // warp is armed for as long as the block is active, whether or not the
+        // game's WM_SETCURSOR answer asks for a pointer. Only the sprite follows
+        // that answer, so a FALSE game keeps mapped, warped, forwarded input.
         auto keepWarped = [&]() -> bool {
-          if (!thumbnailActive || !thumbnailAsr.interactive() || !thumbnailAsr.visiblePointer()) return false;
+          if (!thumbnailActive) return false;
           const auto& map = thumbnailAsr.map();
-          // No observed game shape means the sprite could only be blank: fall
-          // back to the un-warped map instead of hiding the pointer.
-          const HCURSOR shape = thumbnailAsr.gameCursor();
-          if (!shape) return false;
-          if (g_cursorTransform.active() && g_cursorTransform.matches(thumbnailAsr.host(), thumbnailAsr.gameWindow(),
-                  command.pid, thumbnailAsr.clientRect(), map.image, map.visible))
-            return true;
-          g_cursorTransform.stop();
-          if (!g_cursorTransform.captureCursor(shape)) {
-            warning("could not capture the game cursor; stopping the thumbnail block");
-            thumbnailAsr.reset();
-            thumbnailActive = false;
-            return false;
+          const bool sprite = thumbnailAsr.sprite();
+          const HCURSOR shape = sprite ? thumbnailAsr.gameCursor() : nullptr;
+          // A frame that draws a sprite always carries a drawable shape; this is
+          // the guard that keeps a shape-less frame from asking for one.
+          if (sprite && !shape) return false;
+          const bool armed = g_cursorTransform.active() && g_cursorTransform.matches(thumbnailAsr.host(),
+              thumbnailAsr.gameWindow(), command.pid, thumbnailAsr.clientRect(), map.image, map.visible);
+          if (!armed) {
+            g_cursorTransform.stop();
+            const bool captured = sprite ? g_cursorTransform.captureCursor(shape)
+                : g_cursorTransform.captureCursorWithoutShape();
+            if (!captured) {
+              warning("could not capture the game cursor; stopping the thumbnail block");
+              thumbnailAsr.reset();
+              thumbnailActive = false;
+              return false;
+            }
+            if (!g_cursorTransform.arm(thumbnailAsr.host(), thumbnailAsr.gameWindow(), command.pid,
+                    thumbnailAsr.clientRect(), map.image, map.visible)) {
+              warning("scaled cursor transform could not start; stopping the thumbnail block");
+              thumbnailAsr.reset();
+              thumbnailActive = false;
+              return false;
+            }
           }
-          if (!g_cursorTransform.arm(thumbnailAsr.host(), thumbnailAsr.gameWindow(), command.pid,
-                  thumbnailAsr.clientRect(), map.image, map.visible)) {
-            warning("scaled cursor transform could not start; stopping the thumbnail block");
+          // The sprite is a drawing of the game's shape: empty while the game
+          // wants no pointer, and it never interrupts the warp above.
+          if (!g_cursorTransform.drawSprite(shape, sprite)) {
+            warning("scaled cursor sprite could not be drawn; stopping the thumbnail block");
             thumbnailAsr.reset();
             thumbnailActive = false;
             return false;

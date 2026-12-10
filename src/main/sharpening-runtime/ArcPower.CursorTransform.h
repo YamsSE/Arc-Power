@@ -94,6 +94,22 @@ class CursorTransform {
     if (blackDC) DeleteDC(blackDC); if (whiteDC) DeleteDC(whiteDC); ReleaseDC(nullptr, screen);
     return ok;
   }
+  bool createSprite() {
+    WNDCLASSW wc{}; wc.lpfnWndProc = spriteProc; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = kSpriteClass;
+    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    sprite_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        kSpriteClass, L"", WS_POPUP, 0, 0, width_, height_, nullptr, nullptr, wc.hInstance, this);
+    if (!sprite_) return false;
+    SetWindowDisplayAffinity(sprite_, WDA_EXCLUDEFROMCAPTURE);
+    return true;
+  }
+  // The sprite is a drawing of the game's shape, never part of routing. Dropping
+  // it keeps the hook, the warp and the mapped pointer exactly as they are.
+  void dropSprite() {
+    if (sprite_) { DestroyWindow(sprite_); sprite_ = nullptr; }
+    if (shape_) { DestroyCursor(shape_); shape_ = nullptr; }
+    shapeSource_ = nullptr;
+  }
   static LRESULT CALLBACK mouseProc(int code, WPARAM message, LPARAM data) {
     auto* state = current_;
     if (code == HC_ACTION && state &&
@@ -166,16 +182,32 @@ class CursorTransform {
     cursorCaptured_ = true;
     return true;
   }
-  // Re-capture the sprite when the game changes its cursor shape (a spinner
-  // that became an arrow, a wait cursor during a load).
-  bool noteShape(HCURSOR source) {
-    if (!source || !active_ || source == shapeSource_) return true;
+  // Arm without a shape: the transform still owns the pointer (it warps it into
+  // the game's client and maps it back) but draws nothing. The game answered
+  // FALSE, so the pointer it shows is the game's own and no sprite may cover it.
+  bool captureCursorWithoutShape() {
+    if (capturedShape_) { DestroyCursor(capturedShape_); capturedShape_ = nullptr; }
+    capturedSource_ = nullptr;
+    cursorCaptured_ = true;
+    return true;
+  }
+  // Decide what is drawn over the enlargement. Routing never reads this: the
+  // warp, the hook and the mapped messages continue while the game wants no
+  // pointer, so "no sprite" is an ordinary armed state instead of a teardown.
+  // A changed shape (a spinner that became an arrow) replaces the drawing only.
+  bool drawSprite(HCURSOR source, bool wanted) {
+    if (!active_) return !wanted;
+    if (!wanted) { dropSprite(); return true; }
+    if (!source) return false;
+    if (source == shapeSource_ && sprite_) return true;
     HCURSOR copy = reinterpret_cast<HCURSOR>(CopyIcon(source));
     if (!copy) return false;
     if (shape_) DestroyCursor(shape_);
     shape_ = copy; shapeSource_ = source;
     if (!applyShapeMetrics()) { stop(); return false; }
-    if (sprite_) { if (!updateSpriteImage()) { stop(); return false; } moveSprite(); }
+    if (!sprite_ && !createSprite()) { stop(); return false; }
+    if (!updateSpriteImage()) { stop(); return false; }
+    moveSprite();
     return true;
   }
   bool matches(HWND overlay, HWND target, DWORD pid, const RECT& source, const RECT& viewport,
@@ -220,14 +252,7 @@ class CursorTransform {
     shape_ = capturedShape_; capturedShape_ = nullptr; shapeSource_ = capturedSource_; capturedSource_ = nullptr; cursorCaptured_ = false;
     if (shape_) {
       if (!applyShapeMetrics()) { stop(); return false; }
-      if (shape_) {
-        WNDCLASSW wc{}; wc.lpfnWndProc = spriteProc; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = kSpriteClass;
-        if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) { stop(); return false; }
-        sprite_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-            kSpriteClass, L"", WS_POPUP, 0, 0, width_, height_, nullptr, nullptr, wc.hInstance, this);
-        if (!sprite_ || !updateSpriteImage()) { stop(); return false; }
-        SetWindowDisplayAffinity(sprite_, WDA_EXCLUDEFROMCAPTURE);
-      }
+      if (!createSprite() || !updateSpriteImage()) { stop(); return false; }
     }
     current_ = this;
     hook_ = SetWindowsHookExW(WH_MOUSE_LL, mouseProc, GetModuleHandleW(nullptr), 0);
@@ -278,6 +303,9 @@ class CursorTransform {
         coverTop.x == 0 && coverTop.y == 111 && coverBottom.x == 1439 && coverBottom.y == 920 &&
         coverUnseen.y > coverBottom.y && cover.right - cover.left == 1920 && cover.bottom - cover.top == 1200 &&
         !unarmed.active() && !unarmed.matches(nullptr, nullptr, 0, src, dst) &&
+        // An unarmed transform draws nothing and never claims otherwise: the
+        // sprite is a drawing only, so routing cannot depend on it.
+        unarmed.drawSprite(nullptr, false) && !unarmed.drawSprite(nullptr, true) &&
         shouldHandle(true, false, false, true) && !shouldHandle(true, true, false, true) &&
         !shouldHandle(true, false, true, true) && !shouldHandle(true, false, false, false);
   }
