@@ -6072,13 +6072,23 @@ mod tests {
         (h, source)
     }
 
+    /// The plan's own unique-bytes rate for the fake reference allocation. The
+    /// load gate compares a window to this, so a fake window has to publish it
+    /// exactly as the real workload does.
+    fn plan_unique_bytes_per_sec() -> f64 {
+        crate::backend::stability_workload::TickWork::plan(283)
+            .plan_unique_bytes_per_sec(283)
+    }
+
     /// A fake workload status that clears the host load gate: ~6 completed
     /// readbacks per second over the harness window, several hundred GB/s of
-    /// unique traffic and a full submission ring. A validation run must publish
-    /// all three, or the gate (correctly) refuses to promote it.
+    /// unique traffic against the plan, and a submission ring above its floor.
+    /// A validation run must publish all of it, or the gate (correctly) refuses
+    /// to promote the window.
     fn stressing_workload_result() -> Value {
         json!({"started":true,"artifactChecks":240,"workloadFramesInFlight":3,
-            "workloadUniqueBytesPerSec":262_000_000_000u64})
+            "workloadUniqueBytesPerSec":262_000_000_000u64,
+            "workloadPlanUniqueBytesPerSec":plan_unique_bytes_per_sec()})
     }
 
     fn finish_active(h: &Harness, outcome: &'static str, reason: &str) -> Value {
@@ -6103,19 +6113,36 @@ mod tests {
     /// abort `not-stressing` WITHOUT recording an LKG or completing the lease.
     #[test]
     fn a_validation_window_that_did_not_stress_the_card_cannot_pass_or_record_lkg() {
+        let plan = plan_unique_bytes_per_sec();
         let cases = [
             ("checksPerSec", json!({"started":true,"artifactChecks":10,
-                "workloadFramesInFlight":3,"workloadUniqueBytesPerSec":262_000_000_000u64})),
+                "workloadFramesInFlight":3,"workloadUniqueBytesPerSec":262_000_000_000u64,
+                "workloadPlanUniqueBytesPerSec":plan})),
+            // The byte floor is a RATIO of the plan, not an absolute number: a
+            // window delivering a third of what it planned is not a load even
+            // though it is far above the old absolute 50 GB/s floor.
             ("workloadUniqueBytesPerSec", json!({"started":true,"artifactChecks":240,
-                "workloadFramesInFlight":3,"workloadUniqueBytesPerSec":9_000_000_000u64})),
+                "workloadFramesInFlight":3,
+                "workloadUniqueBytesPerSec":112_000_000_000u64,
+                "workloadPlanUniqueBytesPerSec":plan * 4.0})),
             ("workloadFramesInFlight", json!({"started":true,"artifactChecks":240,
-                "workloadFramesInFlight":1,"workloadUniqueBytesPerSec":262_000_000_000u64})),
+                "workloadFramesInFlight":1,"workloadUniqueBytesPerSec":262_000_000_000u64,
+                "workloadPlanUniqueBytesPerSec":plan})),
             // The exact regression: interval 1 + a blocking readback left ~0.05
             // checks/s, ~20 GB/s of unique traffic and a drained ring, and the
             // run still recorded an LKG and cleared the lease.
             ("interval-1-stall", json!({"started":true,"artifactChecks":2,"workloadFramesInFlight":1,
                 "workloadUniqueBytesPerSec":20_000_000_000u64,"workloadProbeInterval":1,
-                "workloadProbeWaitMsMax":2_100u64})),
+                "workloadProbeWaitMsMax":2_100u64,
+                "workloadPlanUniqueBytesPerSec":plan})),
+            // The measured-load floor: a window that delivers a quarter of the
+            // plan at a quarter of the applied power limit (~112 GB/s / ~52 W on
+            // a ~217 W limit) used to pass the absolute byte floor and be
+            // recorded as LKG while the card idled.
+            ("meanPowerW", json!({"started":true,"artifactChecks":240,
+                "workloadFramesInFlight":3,
+                "workloadUniqueBytesPerSec":112_000_000_000u64,
+                "workloadPlanUniqueBytesPerSec":plan * 4.0})),
         ];
         for (name, result) in cases {
             let tuning = FakeTuningSafety::new();
