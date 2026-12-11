@@ -3973,7 +3973,8 @@ pub fn native_apply_transaction_candidate(args: &Value) -> bool {
 enum NativeApplyShape {
     /// Direct interactive applies: `opts` is exactly `{expectedTarget}`.
     Direct,
-    /// Strict single-temperature applies that already hold a broker lease.
+    /// Strict single-temperature applies that already hold a broker lease;
+    /// opts is `{expectedTarget}` or `{expectedTarget, stressTest: bool}`.
     LeasedTemperature,
     /// Profile applies (`opts` is exactly `{profileApply: true, expectedTarget}`).
     Profile,
@@ -4061,7 +4062,20 @@ fn native_apply_payload_of_shape(args: &Value, shape: NativeApplyShape) -> Resul
             }
         }
         NativeApplyShape::LeasedTemperature => {
-            if options.len() != 1 { return Ok(None); }
+            // Tuning sends the supervised-apply opt-in with the same
+            // expectedTarget proof as Direct; mirror that admission here so
+            // a lone tempLimitC apply is not rejected for carrying it. It
+            // must be a real boolean; any other extra key keeps its broker
+            // route.
+            let stress_test = options.iter().find(|(key, _)| key == "stressTest");
+            if stress_test.is_some_and(|(_, value)| !matches!(value, WireValue::Bool(_))) {
+                return Ok(None);
+            }
+            let allowed = 1 + usize::from(stress_test.is_some());
+            if options.len() != allowed
+                || options.iter().any(|(key, _)| key != "expectedTarget" && key != "stressTest") {
+                return Ok(None);
+            }
         }
         NativeApplyShape::Profile => {
             // A profile apply is exactly {profileApply: true, expectedTarget};
@@ -6417,6 +6431,53 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         ] {
             assert!(!matches!(native_apply_payload(&rejected), Ok(Some(_))));
         }
+    }
+
+    #[test]
+    fn native_temperature_apply_candidate_accepts_the_tuning_stress_test_option() {
+        let key = "pci:0x00008086:0x0000e20b@3:0.0";
+        let expected = apply_target(key, 3);
+        // Tuning sends {expectedTarget, stressTest} with a lone tempLimitC;
+        // the leased shape must mirror Direct and accept a bool either way.
+        for stress_test in [true, false] {
+            let encoded = encode_json(&json!([0, {"tempLimitC": 90},
+                {"expectedTarget": expected.clone(), "stressTest": stress_test}])).unwrap();
+            let request = native_temperature_apply_candidate(&encoded).unwrap()
+                .expect("leased temperature accepts a bool stressTest");
+            assert_eq!(request.settings.get("tempLimitC").and_then(Value::as_f64), Some(90.0));
+            assert_eq!(request.device_key, key);
+        }
+        // Missing stressTest keeps the existing leased route.
+        let encoded = encode_json(&json!([0, {"tempLimitC": 90},
+            {"expectedTarget": expected.clone()}])).unwrap();
+        assert!(native_temperature_apply_candidate(&encoded).unwrap().is_some());
+        // A non-bool stressTest, any extra option key, or a multi-setting
+        // payload still fails closed to the broker route.
+        for opts in [
+            json!({"expectedTarget": expected.clone(), "stressTest": "yes"}),
+            json!({"expectedTarget": expected.clone(), "stressTest": true, "futureOption": true}),
+        ] {
+            let encoded = encode_json(&json!([0, {"tempLimitC": 90}, opts])).unwrap();
+            assert!(native_temperature_apply_candidate(&encoded).unwrap().is_none(),
+                "non-bool or extra leased options decline");
+        }
+        let mixed = encode_json(&json!([0, {"tempLimitC": 90, "powerLimitW": 100},
+            {"expectedTarget": expected.clone(), "stressTest": false}])).unwrap();
+        assert!(native_temperature_apply_candidate(&mixed).unwrap().is_none(),
+            "settings len != 1 declines");
+        // A non-finite tempLimitC (wire SpecialNumber) must decline.
+        let opts = encode_json(&json!({"expectedTarget": expected.clone(), "stressTest": false})).unwrap();
+        let non_finite = json!({"t": "array", "v": [
+            {"t": "number", "v": 0},
+            {"t": "object", "v": [["tempLimitC", {"t": "number", "v": "Infinity"}]]},
+            opts,
+        ]});
+        assert!(native_temperature_apply_candidate(&non_finite).unwrap().is_none(),
+            "non-finite tempLimitC declines");
+        // The proof is not weakened by the optional key.
+        let bad_target = encode_json(&json!([0, {"tempLimitC": 90},
+            {"expectedTarget": {"deviceKey": "gpu-a", "physicalTarget": {}}, "stressTest": true}])).unwrap();
+        assert!(native_temperature_apply_candidate(&bad_target).is_err());
     }
 
     #[test]

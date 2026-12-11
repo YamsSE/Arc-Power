@@ -4956,6 +4956,11 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
             let active_invocation = active_invocation.clone();
             return tauri::async_runtime::spawn_blocking(move || {
                 let _active_invocation = active_invocation;
+                // Durable manual-apply lease BEFORE the setter, exactly as
+                // the plain FIFO branch does. It self-gates on
+                // stressTest === true, so an apply-only Tuning write
+                // (stressTest false/absent) records nothing.
+                record_manual_apply_lease(&broker, &args);
                 execute_native_temperature_apply(&broker, &target, &args, request)
             }).await.map_err(|error| error.to_string())?;
         }
@@ -8624,6 +8629,37 @@ mod tests {
         // The opt-in leads to the durable claim, still before the setter.
         assert!(source.contains("Ok(()) => append_diagnostic(\"auto-oc.log\", &format!("),
             "an opted-in apply claims the manual lease");
+    }
+
+    #[test]
+    fn the_leased_temperature_branch_records_the_manual_lease_before_execute() {
+        const MAIN: &str = include_str!("main.rs");
+        let source = production_source(MAIN);
+        let branch = source.find("native_temperature_apply_candidate(&args)").expect("leased temperature branch");
+        let lease = source[branch..].find("record_manual_apply_lease(&broker, &args)")
+            .map(|offset| branch + offset).expect("lease recorded in the leased temperature branch");
+        let execute = source[branch..].find("execute_native_temperature_apply(&broker, &target, &args, request)")
+            .map(|offset| branch + offset).expect("native temperature execute");
+        assert!(lease < execute, "the manual lease is recorded before execute_native_temperature_apply");
+        // The profile-lease route must not gain this hook: its slice from
+        // profile_apply_route to execute_native_profile_apply carries no
+        // manual-lease call (the hook self-gates on profileApply anyway).
+        let profile = source.find("profile_apply_route(&args)").expect("profile lease route");
+        let profile_execute = source[profile..].find("execute_native_profile_apply(&broker, &target, &args, request)")
+            .map(|offset| profile + offset).expect("profile execute");
+        assert!(!source[profile..profile_execute].contains("record_manual_apply_lease"),
+            "the profile lease route does not record a manual lease");
+        // stressTest:false / absent records none: manual_apply_lease_target
+        // self-gates to Err("apply-only") unless stressTest === true.
+        for options in [
+            json!({"expectedTarget": {"deviceKey": "gpu-a", "physicalTarget": {"deviceKey": "gpu-a"}}}),
+            json!({"stressTest": false,
+                "expectedTarget": {"deviceKey": "gpu-a", "physicalTarget": {"deviceKey": "gpu-a"}}}),
+        ] {
+            assert_eq!(manual_apply_lease_target(&arc_power_tauri::backend::wire::encode_json(&json!([
+                0u64, {"tempLimitC": 90}, options
+            ])).unwrap()).unwrap_err(), "apply-only");
+        }
     }
 
     #[test]
