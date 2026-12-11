@@ -25,7 +25,7 @@ import { consumeOverlayViewRequest } from '../router.ts';
 import { api } from '../ipc.ts';
 import type { DeviceInfo, FpsSample, StabilityRunStatus, StabilityThreshold, TelemetrySample } from '../types.ts';
 import { getMonitorLogMetrics, getMonitorLogToFile, setLatestFpsSample, setMonitorLogMetrics, setMonitorLogToFile } from '../log-state.ts';
-import { ghzFreq } from '../pure/sysinfo.ts';
+import { cpuClockDisplay } from '../pure/sysinfo.ts';
 import { formatGpuMemoryGb, gpuMemoryLabel } from '../pure/gpu-memory.ts';
 import { chipLabelGpu } from '../pure/chip-label.ts';
 import { deviceHardwareKey, stripVramSuffix } from '../pure/device.ts';
@@ -91,6 +91,7 @@ interface MetricReadout {
   value: string;
   unit: string;
   severity?: ThermalSeverity | null;
+  title?: string;
 }
 
 interface MetricBinding {
@@ -285,6 +286,7 @@ function updateMetricBindings(state: AppState): void {
     const readout = binding.read(state);
     binding.valueNode.textContent = readout.value;
     binding.unitNode.textContent = readout.unit;
+    binding.node.title = readout.title ?? '';
     if (readout.severity) binding.valueNode.dataset.severity = readout.severity;
     else delete binding.valueNode.dataset.severity;
   }
@@ -326,6 +328,7 @@ function metricNode(
     ]),
     graph,
   ]);
+  node.title = readout.title ?? '';
   if (mon) {
     mon.metricBindings.push({ category, label, logMetricId, node, valueNode, unitNode, read });
     if (seriesId && sparkline instanceof HTMLCanvasElement) mon.metricCanvases.set(seriesId, sparkline);
@@ -336,7 +339,7 @@ function metricNode(
 function cpuMetricNodes(state: AppState): HTMLElement[] {
   return [
     metricNode('Util', (s) => ({ value: formatTelemetryValue(systemSample(s)?.cpuUtilPct), unit: '%' }), state, '', 'cpu', systemGraphKey('cpu-util'), 'cpu-util'),
-    metricNode('Core Frequency', (s) => ({ value: ghzFreq(systemSample(s)?.cpuFreqMhz), unit: 'GHz' }), state, '', 'cpu', systemGraphKey('cpu-clock'), 'cpu-clock'),
+    metricNode('Core Frequency', (s) => cpuClockDisplay(systemSample(s)?.cpuFreqMhz, s.sysinfo?.cpu?.maxClockMhz, systemSample(s)?.cpuFreqSource), state, '', 'cpu', systemGraphKey('cpu-clock'), 'cpu-clock'),
     metricNode('Temperature', (s) => { const value = systemSample(s)?.cpuTempC; return { value: formatTelemetryValue(value), unit: '°C', severity: temperatureSeverity(value, 'cpu') }; }, state, '', 'cpu', systemGraphKey('cpu-temp'), 'cpu-temp'),
     metricNode('Power', (s) => ({ value: formatTelemetryValue(systemSample(s)?.cpuPowerW, 1), unit: 'W' }), state, '', 'cpu', systemGraphKey('cpu-power'), 'cpu-power'),
   ];
@@ -1045,6 +1048,26 @@ function stabilityWheaDelta(run: StabilityRunStatus | null | undefined): number 
   return Math.max(0, total - baseline);
 }
 
+/** Describe only an actually sampled WHEA lane as clean. */
+export function stabilityPassedWheaDetail(whea: Partial<NonNullable<StabilityRunStatus['whea']>> | null | undefined, warning?: StabilityRunStatus['wheaWarning']): string {
+  if (whea?.checked !== true || whea.available == null) return 'WHEA: not sampled';
+  if (!whea.available) return `WHEA: ${whea.error ?? 'check unavailable'}`;
+  const count = typeof whea.errorCount === 'number' && Number.isFinite(whea.errorCount)
+    ? whea.errorCount : whea.records;
+  if (typeof count !== 'number' || !Number.isFinite(count) || count < 0) return 'WHEA: not sampled';
+  const baseline = whea.baselineErrorCount ?? 0;
+  if (count > baseline) return `WHEA reported ${count - baseline} new error${count - baseline === 1 ? '' : 's'} during the run`;
+  const baselineCopy = baseline > 0 ? `WHEA: no new errors (${count} pre-existing)` : null;
+  if (warning || whea.coverage?.continuous !== true) {
+    const details = [warning?.stage, warning?.reasonCode].filter(Boolean).join(': ');
+    const coverageCopy = warning || whea.coverage?.continuous === false
+      ? 'WHEA: not sampled for part of the run'
+      : 'WHEA: sampling coverage unknown';
+    return [baselineCopy, coverageCopy + (details ? ` (${details})` : '')].filter(Boolean).join(' — ');
+  }
+  return baselineCopy ?? 'WHEA: no errors during the run';
+}
+
 /**
  * The verdict for an aborted Stability run. A bare "Aborted" hid which safety
  * check fired, so every native abort reason gets explicit text.
@@ -1323,13 +1346,7 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
         : displayOutcome === 'unknown' ? 'This run is no longer tracked by the host'
         : displayOutcome === 'failed' ? `WHEA reported ${wheaCount} new error${wheaCount === 1 ? '' : 's'} during the run`
           : displayOutcome === 'aborted' || displayOutcome === 'cancelled' ? ''
-            : displayOutcome === 'passed' ? (whea?.available
-              // Producers count WHEA since the run started; only a reported
-              // baseline may label a count "pre-existing".
-              ? (Number(whea?.baselineErrorCount ?? 0) > 0
-                ? `WHEA: no new errors (${Number(whea?.errorCount ?? 0)} pre-existing)`
-                : 'WHEA: no errors during the run')
-              : `WHEA: ${whea?.error ?? 'check unavailable'}`)
+            : displayOutcome === 'passed' ? stabilityPassedWheaDetail(whea, run?.wheaWarning)
               : displayOutcome === 'warning' ? run?.reason ?? 'Stability checks reported an issue'
                 : run?.reason ?? (displayOutcome === 'no-workload' ? 'No GPU workload was detected' : 'Stability test unavailable');
     const thresholdDetail = stabilityThresholdText(run?.thresholds);

@@ -9,24 +9,25 @@ import type { VfCurvePoint } from './vf-curve.ts';
 //   1. pl       - the device maximum (the user's safe power envelope), one step
 //   2. voltage  - +30 mV when the range allows positive offsets (one step);
 //                 a negative-only range keeps the bounded -10 mV sweep
-//   3. core     - raise gpuFreqOffsetMhz in +25 MHz steps up to 150 MHz
-//   4. vram     - raise the VRAM clock in 10 MHz steps to min(2450, range.max),
-//                 run last on the same continuous Stability session
+//   3. core     - raise gpuFreqOffsetMhz in +25 MHz steps up to 175 MHz
+//   4. vram     - raise the VRAM clock in 25 MHz steps to min(2500, range.max),
+//                 settle 3 s then run an 8 s window, last on the same continuous
+//                 Stability session
 //
 // Values in a stage plan are DISPLAY units (W, V, MHz). The modal converts a
 // step to the raw apply value with the same controlDisplay() mapping the
 // Tuning page uses. The live sweep stays behind the native gate.
 //
 // Test durations are per stage: the power-limit and voltage steps settle
-// quickly (15 s each), while core runs a 20 s window per step followed by a
-// 60 s final validation at the last passing step.
+// quickly (5 s each, two separate windows), while core runs a 20 s window per
+// step followed by a 60 s final validation at the last passing step.
 
 export const AUTO_OC_CAP_MHZ = 175;
 export const AUTO_OC_STEP_MHZ = 25;
-/** PL and voltage share ONE short window (product decision: ≤5 s total). */
+/** Each short stage gets its own 5 s window (PL and voltage are 10 s total). */
 export const AUTO_OC_PL_SOAK_SEC = 5;
 export const AUTO_OC_VOLT_SOAK_SEC = 5;
-/** The single combined PL + voltage window (both applies, then one soak). */
+/** Legacy 5 s fallback used when a stage plan omits its own soak. */
 export const AUTO_OC_PL_VOLT_SOAK_SEC = 5;
 /** Core step window. */
 export const AUTO_OC_CORE_SOAK_SEC = 20;
@@ -368,7 +369,7 @@ export function planVoltageStage(input: AutoOcStageInput, options: AutoOcPlanOpt
   };
 }
 
-/** Core stage: +25 MHz per step from stock up to min(150 MHz, range max). */
+/** Core stage: +25 MHz per step from stock up to min(175 MHz, range max). */
 export function planCoreStage(range: AutoOcRange | null | undefined, options: AutoOcPlanOptions = {}): AutoOcStagePlan {
   const plan = planAutoOc(range, options);
   const current = 0;
@@ -399,7 +400,8 @@ export interface AutoOcStagedInput {
 }
 
 /**
- * VRAM stage: 10 MHz steps from the live value to min(2450, range.max).
+ * VRAM stage: 25 MHz steps from the live value to min(2500, range.max),
+ * settling 3 s and running an 8 s window per step.
  * The range/current are DISPLAY MHz after the capability unit conversion;
  * a coarser device step raises the product step. The device target is never
  * rounded up, and the live value is the first baseline (never a guessed 0).
@@ -787,7 +789,44 @@ export function preferSettledSoak<T extends AutoOcSoakStatus>(
   return previous;
 }
 
+/** Normalize the additive native count and older stored record arrays. */
+export function normalizeWheaRecords(value: unknown): number | undefined {
+  if (Array.isArray(value)) return value.length;
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined;
+}
+
+/** Display-only advisory: never infer a readable lane from missing fields. */
+export function wheaCoverageWarning(whea: AutoOcSoakStatus['whea'], warning?: AutoOcSoakStatus['wheaWarning']): string | null {
+  if (!warning && whea?.available === true && whea.checked === true && whea.coverage?.continuous !== false) return null;
+  const stage = warning?.stage ?? whea?.stage ?? (whea?.checked === true && whea.available === true ? 'ok' : 'unchecked');
+  const reason = warning?.reasonCode ?? whea?.reasonCode;
+  const messages: Record<string, string> = {
+    'display-baseline': 'the display-driver event baseline could not be read',
+    'whea-query': 'the Event Log query failed',
+    'display-fault': 'display-driver fault events could not be read',
+    identity: 'the GPU identity was unavailable for attribution',
+    process: 'the Event Log query process failed',
+    parse: 'the Event Log query returned malformed output',
+    unsupported: 'this host does not support WHEA monitoring',
+    unchecked: 'the hardware-error log was not checked',
+    ok: 'hardware-error monitoring was interrupted',
+  };
+  const reasons: Record<string, string> = {
+    'channel-unreadable': 'the System event log could not be read',
+    'provider-missing': 'this image has no WHEA provider',
+    'access-denied': 'access to the System event log was denied',
+    'identity-unavailable': 'the GPU identity was unavailable for attribution',
+    'malformed-output': 'the Event Log query returned malformed output',
+    'unsupported-host': 'this host does not support WHEA monitoring',
+  };
+  const message = (reason && reasons[reason]) || messages[stage] || 'hardware-error monitoring was unavailable';
+  return 'WHEA / hardware-error log not readable (' + stage + '): ' + message
+    + '; corrected-error detection was unavailable.';
+}
+
 export interface AutoOcSoakStatus {
+  wheaRecords?: number | readonly unknown[];
+  wheaWarning?: import('../types.ts').WheaWarning | null;
   /** Terminal marker: any value other than 'running' ends the soak. */
   state?: 'running' | 'completed' | 'aborted' | string | null;
   outcome?: string | null;
@@ -805,6 +844,11 @@ export interface AutoOcSoakStatus {
     errorCount?: number | null;
     baselineErrorCount?: number | null;
     available?: boolean | null;
+    checked?: boolean | null;
+    stage?: string | null;
+    reasonCode?: string | null;
+    records?: number | null;
+    coverage?: import('../types.ts').WheaCoverage | null;
     error?: string | null;
   } | null;
   /** False when the VRAM workload never reached its allocation target. */
@@ -998,16 +1042,6 @@ export function classifyAutoOcSoak(
   if (status.state === 'running') {
     return { outcome: 'unavailable', detail: 'The Stability run is still running; a partial window is not a pass.' };
   }
-  // A WHEA monitor that could not be read is not a clean zero: without it the
-  // hardware-error evidence is missing, so the window cannot pass.
-  if (status.whea?.available === false
-    || (typeof status.whea?.error === 'string' && status.whea.error.length > 0)) {
-    return {
-      outcome: 'whea',
-      detail: 'The WHEA monitor was unavailable, so this window is not verified'
-        + (status.whea?.error ? ' (' + status.whea.error + ').' : '.'),
-    };
-  }
   // The Sysman device-health lane is ADVISORY: on cards whose Level Zero
   // `stype` constants are unverified it is permanently unreadable, so gating
   // a window on it made live runs unrunnable. An unavailable lane is recorded
@@ -1108,7 +1142,7 @@ export function classifyAutoOcSoak(
       ? checks / windowSeconds : null;
     return {
       outcome: 'passed',
-      detail: 'No crash, TDR, WHEA or threshold breach in the window; no artifact was observed by the stress probe ('
+      detail: 'No crash, TDR' + (wheaCoverageWarning(status.whea, status.wheaWarning) ? '' : ', WHEA') + ' or threshold breach in the window; no artifact was observed by the stress probe ('
         + checks + ' check' + (checks === 1 ? '' : 's')
         + (rate === null ? '' : ', ' + rate.toFixed(1) + '/s')
         + '). Visually observed corruption is outside this probe\'s coverage.',

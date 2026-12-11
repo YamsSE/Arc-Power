@@ -540,21 +540,43 @@ fn d3d12_target_for_os_adapter(adapter: &os_gpu_inventory::OsAdapter) -> Option<
     })
 }
 
-fn d3d12_targets(rows: &[Value]) -> Vec<D3d12Target> {
+fn d3d12_targets(rows: &[Value], adapters: &[os_gpu_inventory::OsAdapter]) -> Vec<D3d12Target> {
     let raw_rows: Vec<&Value> = rows.iter().filter(|row| {
         row.get("synthetic").and_then(Value::as_bool) != Some(true)
             && row.get("backendKind").and_then(Value::as_str) != Some("os")
     }).collect();
-    if raw_rows.len() > D3D12_MAX_TARGETS { return Vec::new(); }
-
-    // Electron rejects every duplicate BDF instead of letting DXGI's result
-    // land on whichever adapter happened to be enumerated first.
-    let mut by_bdf: HashMap<String, Option<D3d12Target>> = HashMap::new();
-    for row in raw_rows {
-        let Some(target) = d3d12_target_from_row(row) else { continue; };
-        by_bdf.entry(target.bdf.clone()).and_modify(|entry| *entry = None).or_insert(Some(target));
+    if raw_rows.len() > D3D12_MAX_TARGETS || adapters.len() > D3D12_MAX_TARGETS {
+        return Vec::new();
     }
-    by_bdf.into_values().flatten().collect()
+
+    // Reject duplicates within either inventory and conflicts between them.
+    // The same adapter observed once in each inventory is not a duplicate.
+    let mut by_bdf: HashMap<String, (Option<D3d12Target>, bool, bool)> = HashMap::new();
+    for (target, os_source) in raw_rows.into_iter().filter_map(d3d12_target_from_row)
+        .map(|target| (target, false))
+        .chain(adapters.iter().filter_map(d3d12_target_for_os_adapter).map(|target| (target, true)))
+    {
+        let entry = by_bdf.entry(target.bdf.clone()).or_insert_with(|| (Some(target.clone()), false, false));
+        if (os_source && entry.2) || (!os_source && entry.1)
+            || entry.0.as_ref().is_some_and(|existing| existing.key() != target.key())
+        {
+            entry.0 = None;
+        }
+        if os_source { entry.2 = true; } else { entry.1 = true; }
+    }
+    let targets: Vec<_> = by_bdf.into_values().filter_map(|(target, _, _)| target).collect();
+    if targets.len() > D3D12_MAX_TARGETS { Vec::new() } else { targets }
+}
+
+fn claim_d3d12_targets(
+    evidence: &mut D3d12Evidence,
+    rows: &[Value],
+    adapters: &[os_gpu_inventory::OsAdapter],
+) -> Vec<D3d12Target> {
+    if evidence.started { return Vec::new(); }
+    let targets = d3d12_targets(rows, adapters);
+    if !targets.is_empty() { evidence.started = true; }
+    targets
 }
 
 fn d3d12_helper_path() -> Option<PathBuf> {
@@ -677,24 +699,30 @@ fn run_d3d12_helper(path: &Path, targets: &[D3d12Target]) -> Option<HashSet<Stri
     parse_d3d12_output(&output, targets)
 }
 
-fn start_d3d12_evidence(rows: &[Value]) {
-    if !cfg!(windows) { return; }
-    let evidence = D3D12_EVIDENCE.get_or_init(|| Mutex::new(D3d12Evidence::default()));
+fn start_d3d12_evidence_with(
+    evidence: &Mutex<D3d12Evidence>, rows: &[Value], adapters: &[os_gpu_inventory::OsAdapter],
+    launch: impl FnOnce(Vec<D3d12Target>),
+) {
     let targets = {
         let Ok(mut evidence) = evidence.lock() else { return; };
-        if evidence.started { return; }
-        evidence.started = true;
-        d3d12_targets(rows)
+        claim_d3d12_targets(&mut evidence, rows, adapters)
     };
-    if targets.is_empty() { return; }
-    let Some(path) = d3d12_helper_path() else { return; };
-    let evidence = D3D12_EVIDENCE.get().expect("evidence initialized");
-    let _ = std::thread::Builder::new().name("arc-power-rebar-helper".into()).spawn(move || {
-        if let Some(positive_keys) = run_d3d12_helper(&path, &targets) {
-            if let Ok(mut evidence) = evidence.lock() {
-                evidence.positive_keys.extend(positive_keys);
+    if !targets.is_empty() { launch(targets); }
+}
+
+fn start_d3d12_evidence(rows: &[Value], adapters: &[os_gpu_inventory::OsAdapter]) {
+    if !cfg!(windows) { return; }
+    let evidence = D3D12_EVIDENCE.get_or_init(|| Mutex::new(D3d12Evidence::default()));
+    start_d3d12_evidence_with(evidence, rows, adapters, |targets| {
+        let Some(path) = d3d12_helper_path() else { return; };
+        let evidence = D3D12_EVIDENCE.get().expect("evidence initialized");
+        let _ = std::thread::Builder::new().name("arc-power-rebar-helper".into()).spawn(move || {
+            if let Some(positive_keys) = run_d3d12_helper(&path, &targets) {
+                if let Ok(mut evidence) = evidence.lock() {
+                    evidence.positive_keys.extend(positive_keys);
+                }
             }
-        }
+        });
     });
 }
 
@@ -758,38 +786,66 @@ fn baseboard(wmi: Option<&Value>) -> Value {
 fn video_controllers(wmi: Option<&Value>, store: Option<&NativeStore>) -> Value {
     let rows = gpu_devices::list_devices_merged().as_array().cloned().unwrap_or_default();
     let adapters = os_gpu_inventory::enumerate();
+    #[cfg(not(test))]
+    if store.is_some() { start_d3d12_evidence(&rows, &adapters); }
+    let active_names: Vec<String> = windows_display_modes::read_windows_display_modes()
+        .ok()
+        .map(|snapshot| snapshot.outputs.iter().map(|output| output.display_name.clone()).collect())
+        .unwrap_or_default();
+    video_controllers_from_inventory(wmi, store, &rows, adapters, &active_names)
+}
+
+fn video_controllers_from_inventory(
+    wmi: Option<&Value>, store: Option<&NativeStore>, rows: &[Value],
+    adapters: Vec<os_gpu_inventory::OsAdapter>, active_names: &[String],
+) -> Value {
     // Duplicate PNP identities cannot be attributed to one physical adapter.
     let mut pnp_counts: HashMap<String, usize> = HashMap::new();
     for adapter in &adapters {
         *pnp_counts.entry(adapter.pnp.to_ascii_uppercase()).or_default() += 1;
     }
-    #[cfg(not(test))]
-    if store.is_some() { start_d3d12_evidence(&rows); }
     let mut d3d12_target_counts: HashMap<String, usize> = HashMap::new();
     for target in adapters.iter().filter_map(d3d12_target_for_os_adapter) {
         *d3d12_target_counts.entry(target.key()).or_default() += 1;
     }
-    let active_names: Vec<String> = windows_display_modes::read_windows_display_modes()
-        .ok()
-        .map(|snapshot| snapshot.outputs.iter().map(|output| output.display_name.clone()).collect())
-        .unwrap_or_default();
-    let controllers: Vec<Value> = adapters.into_iter().map(|adapter| {
-        let matching_rows: Vec<&Value> = rows.iter().filter(|row| {
-            let vendor = row["pciVendorId"].as_str().and_then(|value| {
-                u32::from_str_radix(value.trim_start_matches("0x"), 16).ok()
-            });
-            let device = row["pciDeviceId"].as_str().and_then(|value| {
-                u32::from_str_radix(value.trim_start_matches("0x"), 16).ok()
-            });
-            let same_pci = vendor == Some(adapter.vendor_id as u32) && device == Some(adapter.device_id as u32);
-            let location_matches = adapter.bdf.map_or(true, |(bus, slot, function)| {
-                row["bdf"]["bus"].as_u64() == Some(bus as u64)
-                    && row["bdf"]["device"].as_u64() == Some(slot as u64)
-                    && row["bdf"]["function"].as_u64() == Some(function as u64)
-            });
-            same_pci && location_matches
-        }).collect();
-        let row = (matching_rows.len() == 1).then(|| matching_rows[0]);
+    // Build the complete candidate graph before selecting any identity. A
+    // missing or all-zero location is not evidence that locations disagree.
+    let candidates: Vec<Vec<usize>> = adapters.iter().map(|adapter| {
+        rows.iter().enumerate().filter_map(|(index, row)| {
+            let same_pci = parse_hex_id(row.get("pciVendorId")) == Some(adapter.vendor_id)
+                && parse_hex_id(row.get("pciDeviceId")) == Some(adapter.device_id);
+            let adapter_bdf = adapter.bdf.filter(|bdf| *bdf != (0, 0, 0));
+            let bdf = &row["bdf"];
+            let row_bdf = bdf.get("bus").and_then(Value::as_u64)
+                .zip(bdf.get("device").and_then(Value::as_u64))
+                .zip(bdf.get("function").and_then(Value::as_u64))
+                .map(|((bus, device), function)| (bus, device, function))
+                .filter(|bdf| *bdf != (0, 0, 0));
+            let location_matches = match (adapter_bdf, row_bdf) {
+                (Some((bus, device, function)), Some(row_bdf)) =>
+                    (bus as u64, device as u64, function as u64) == row_bdf,
+                _ => true,
+            };
+            (same_pci && location_matches).then_some(index)
+        }).collect()
+    }).collect();
+    let mut row_counts = vec![0usize; rows.len()];
+    for indexes in &candidates {
+        for &index in indexes { row_counts[index] += 1; }
+    }
+    let mut key_counts: HashMap<&str, usize> = HashMap::new();
+    for key in rows.iter().filter_map(|row| row.get("deviceKey").and_then(Value::as_str)) {
+        *key_counts.entry(key).or_default() += 1;
+    }
+    let controllers: Vec<Value> = adapters.into_iter().enumerate().map(|(adapter_index, adapter)| {
+        let indexes = &candidates[adapter_index];
+        let row = if indexes.len() == 1 && row_counts[indexes[0]] == 1 {
+            Some(&rows[indexes[0]])
+        } else {
+            None
+        };
+        let device_key = row.and_then(|value| value.get("deviceKey")).and_then(Value::as_str)
+            .filter(|key| !key.trim().is_empty() && key_counts.get(key) == Some(&1));
         let duplicate_pnp = pnp_counts.get(&adapter.pnp.to_ascii_uppercase()).copied() != Some(1);
         // The OS-assigned BAR is the physical fact and the primary source.
         // ConfigMgr is authoritative; WMI is the hardened fallback for hosts
@@ -805,7 +861,7 @@ fn video_controllers(wmi: Option<&Value>, store: Option<&NativeStore>) -> Value 
             super::graphics::RebarDriverEvidence::unavailable("ambiguous-adapter-identity")
         } else {
             match store {
-                Some(native_store) => match row.and_then(|row| row["deviceKey"].as_str()) {
+                Some(native_store) => match device_key {
                     Some(key) => super::graphics::rebar_driver_evidence(native_store, Some(key)),
                     None => super::graphics::RebarDriverEvidence::unavailable("no-unique-device-row"),
                 },
@@ -849,6 +905,7 @@ fn video_controllers(wmi: Option<&Value>, store: Option<&NativeStore>) -> Value 
             "name": adapter.name,
             "vramBytes": vram,
             "pnpDeviceId": adapter.pnp,
+            "deviceKey": device_key,
             "driverVersion": driver_version,
             "displayActive": active_names.iter().any(|name| name == &adapter.name),
             "locationInfo": adapter.bdf.map(|(bus, device, function)| {
@@ -943,10 +1000,98 @@ fn logical_processors() -> Option<u64> { None }
 mod tests {
     use super::*;
 
+    fn fixture_adapter(bdf: Option<(u32, u32, u32)>) -> os_gpu_inventory::OsAdapter {
+        os_gpu_inventory::OsAdapter {
+            name: "Intel Arc B580".into(), pnp: "PCI\\VEN_8086&DEV_E20B".into(),
+            vendor_id: 0x8086, device_id: 0xe20b, subsys: None,
+            subsys_id: None, subsys_vendor_id: None, bdf,
+            vram_bytes: None, gpu_vendor: "intel", integrated: false, mobile: false,
+        }
+    }
+
+    #[test]
+    fn controller_device_key_requires_one_matching_row() {
+        let adapter = fixture_adapter(None);
+        let row = json!({"pciVendorId":"0x8086","pciDeviceId":"0xe20b","deviceKey":"igcl:0"});
+        let one = video_controllers_from_inventory(None, None, &[row.clone()], vec![adapter.clone()], &[]);
+        assert_eq!(one[0]["deviceKey"], "igcl:0");
+        let ambiguous = video_controllers_from_inventory(None, None, &[row.clone(), row], vec![adapter], &[]);
+        assert_eq!(ambiguous[0]["deviceKey"], Value::Null);
+    }
+
+
+    #[test]
+    fn zeroed_igcl_bdf_requires_a_one_to_one_controller_mapping() {
+        let row = json!({"pciVendorId":"0x8086","pciDeviceId":"0xe20b","deviceKey":"igcl:0",
+            "bdf":{"bus":0,"device":0,"function":0}});
+        let first = fixture_adapter(Some((3, 0, 0)));
+        let mut second = fixture_adapter(Some((4, 0, 0)));
+        second.pnp.push_str("2");
+        let one = video_controllers_from_inventory(None, None, &[row.clone()], vec![first.clone()], &[]);
+        assert_eq!(one[0]["deviceKey"], "igcl:0");
+        let two = video_controllers_from_inventory(None, None, &[row.clone()], vec![first, second], &[]);
+        assert_eq!(two[0]["deviceKey"], Value::Null);
+        assert_eq!(two[1]["deviceKey"], Value::Null);
+        let one_to_two = video_controllers_from_inventory(None, None, &[row.clone(), row],
+            vec![fixture_adapter(Some((3, 0, 0)))], &[]);
+        assert_eq!(one_to_two[0]["deviceKey"], Value::Null);
+    }
+
+    #[test]
+    fn shared_or_duplicate_device_keys_are_not_emitted() {
+        let first = fixture_adapter(None);
+        let mut second = fixture_adapter(None);
+        second.pnp.push_str("2");
+        let row = json!({"pciVendorId":"0x8086","pciDeviceId":"0xe20b","deviceKey":"igcl:0"});
+        let two = video_controllers_from_inventory(None, None, &[row], vec![first, second], &[]);
+        assert_eq!(two[0]["deviceKey"], Value::Null);
+        assert_eq!(two[1]["deviceKey"], Value::Null);
+
+        let rows = [
+            json!({"pciVendorId":"0x8086","pciDeviceId":"0xe20b","deviceKey":"same",
+                "bdf":{"bus":3,"device":0,"function":0}}),
+            json!({"pciVendorId":"0x8086","pciDeviceId":"0xe20b","deviceKey":"same",
+                "bdf":{"bus":4,"device":0,"function":0}}),
+        ];
+        let two = video_controllers_from_inventory(None, None, &rows,
+            vec![fixture_adapter(Some((3,0,0))), fixture_adapter(Some((4,0,0)))], &[]);
+        assert_eq!(two[0]["deviceKey"], Value::Null);
+        assert_eq!(two[1]["deviceKey"], Value::Null);
+    }
+
+    #[test]
+    fn d3d12_empty_inventory_can_retry_and_setupapi_supplies_bdf() {
+        let evidence = Mutex::new(D3d12Evidence::default());
+        let zero = json!({"pciVendorId":"0x8086","pciDeviceId":"0xe20b",
+            "bdf":{"bus":0,"device":0,"function":0}});
+        let launched = std::cell::RefCell::new(Vec::new());
+        start_d3d12_evidence_with(&evidence, &[zero.clone()], &[], |_| panic!("empty inventory launched helper"));
+        assert!(!evidence.lock().unwrap().started);
+        assert!(launched.borrow().is_empty());
+        start_d3d12_evidence_with(&evidence, &[zero], &[fixture_adapter(Some((3, 0, 0)))],
+            |targets| { *launched.borrow_mut() = targets; });
+        assert_eq!(launched.borrow().len(), 1);
+        assert_eq!(launched.borrow()[0].bdf, "0000:03:00.0");
+        assert!(evidence.lock().unwrap().started);
+        start_d3d12_evidence_with(&evidence, &[], &[fixture_adapter(Some((3, 0, 0)))],
+            |_| panic!("already started"));
+    }
+
+    #[test]
+    fn d3d12_combines_matching_sources_but_rejects_ambiguous_bdfs() {
+        let adapter = fixture_adapter(Some((3, 0, 0)));
+        let row = json!({"pciVendorId":"0x8086","pciDeviceId":"0xe20b",
+            "bdf":{"bus":3,"device":0,"function":0}});
+        assert_eq!(d3d12_targets(&[row.clone()], &[adapter.clone()]).len(), 1);
+        assert!(d3d12_targets(&[row.clone(), row], &[adapter.clone()]).is_empty());
+        assert!(d3d12_targets(&[], &[adapter.clone(), adapter]).is_empty());
+    }
+
     const GIB: u64 = 1024 * 1024 * 1024;
     const MIB: u64 = 1024 * 1024;
 
     #[test]
+    #[ignore = "enumerates live GPU inventory; run only with explicit approval"]
     fn native_sysinfo_always_has_the_full_envelope() {
         let value = collect(None);
         for key in ["cpu", "ram", "baseboard", "videoControllers"] {

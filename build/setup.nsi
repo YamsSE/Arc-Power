@@ -35,7 +35,7 @@ AllowRootDirInstall false
 CRCCheck on
 
 !ifndef VERSION
-  !error "VERSION is required, for example /DVERSION=1.4.0"
+  !error "VERSION is required, for example /DVERSION=1.4.1"
 !endif
 !ifndef PAYLOAD
   !error "PAYLOAD is required and must point at the staged win-unpacked folder"
@@ -121,6 +121,9 @@ SetFont "Segoe UI" 9
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
+!include "StrFunc.nsh"
+!insertmacro FUNCTION_STRING_StrStr
+!insertmacro FUNCTION_STRING_StrTok
 !include "nsDialogs.nsh"
 !include "WinMessages.nsh"
 !include "WinCore.nsh"
@@ -158,6 +161,43 @@ Var finishDialog
 Var unRemoveDataCheckbox
 Var removeUserData
 Var legacyRegistrationRemoved
+; Legacy per-user install migration state (T6). Candidate values are loaded
+; fresh from the registry by arcPowerLegacyValidateCandidate; the validated
+; pair is copied from the candidate only after every check passes.
+Var legacyCandDisplayName
+Var legacyCandDirRaw
+Var legacyCandDir
+Var legacyCandExe
+Var legacyCandUninstall
+Var legacyCandIcon
+Var legacyValidFlag
+Var legacyFailReason
+Var legacyValidDir
+Var legacyValidExe
+Var legacyState
+Var legacyNotice
+Var legacyHintPid
+Var legacyHintDir
+Var legacyHintUpdate
+Var legacyProbePath
+Var legacyProbeVersion
+Var legacyProbeProduct
+Var legacyCmpA
+Var legacyCmpB
+Var legacyCmpResult
+Var legacyCmpA1
+Var legacyCmpA2
+Var legacyCmpA3
+Var legacyCmpB1
+Var legacyCmpB2
+Var legacyCmpB3
+Var legacyForbiddenDir
+Var legacyForbidden
+Var legacyTokenInput
+Var legacyToken
+Var legacyTokenRest
+Var legacyStopOk
+Var legacyScanFound
 
 ; DPI-matched branding art; filled by the ARC_POWER_ART_BODY hook in .onGUIInit.
 Var arcPowerDpi
@@ -309,7 +349,10 @@ Function finishPageCreate
   ${EndIf}
   ${NSD_CreateLabel} 0 0 100% 40u "Arc Power is installed. Choose the finishing actions below."
   Pop $0
-  ${If} $legacyRegistrationRemoved == 1
+  ${If} $legacyNotice != ""
+    ${NSD_CreateLabel} 0 24u 100% 30u $legacyNotice
+    Pop $0
+  ${ElseIf} $legacyRegistrationRemoved == 1
     ${NSD_CreateLabel} 0 24u 100% 30u "An older Arc Power uninstall registration was removed. Its files outside this installation folder were left in place and can be deleted manually."
     Pop $0
   ${EndIf}
@@ -474,6 +517,10 @@ Function .onInit
   StrCpy $desktopShortcutChecked 1
   StrCpy $launchNowChecked 1
   StrCpy $legacyRegistrationRemoved 0
+  StrCpy $legacyState 0
+  StrCpy $legacyNotice ""
+  StrCpy $legacyValidDir ""
+  StrCpy $legacyValidExe ""
   ; Upgrade in place when the existing registration points at another folder,
   ; but never override an explicit /D= choice.
   ReadRegStr $0 HKLM "${UNINSTALL_KEY}" "InstallLocation"
@@ -623,9 +670,1316 @@ FunctionEnd
 ; ---------------------------------------------------------------------------
 ; Installer section.
 ; ---------------------------------------------------------------------------
+; ---------------------------------------------------------------------------
+; Legacy per-user install migration.
+;
+; A pre-1.4 per-user/custom install (HKCU registration, see tag 1.3.6
+; native_installer/installer.js: key "...\\Uninstall\\Arc Power",
+; DisplayName "Arc Power", exe "Arc Power.exe") updating through this
+; per-machine setup must end installed under $PROGRAMFILES64\\Arc Power
+; (or an explicitly chosen folder), with no launchable validated legacy
+; exe left behind and %APPDATA%\\ArcPower untouched. Order is mandatory:
+; read-only detect/validate -> install -> verify new exe FileVersion ==
+; VERSION -> stop old processes by exact image path -> revalidate ->
+; cleanup -> repoint shortcuts/Run/tasks. Any ambiguity or failure after
+; install keeps the new Program Files install, leaves the legacy files
+; untouched, and surfaces $legacyNotice on the finish page and in the log.
+; Nothing is ever deleted on a name-only or unchecked path: deletion
+; targets are the revalidated normalized folder/exe only, reparse-bearing
+; trees refuse cleanup, and processes are stopped only by full image path.
+; ---------------------------------------------------------------------------
+; Parse the silent-update handoff hints (--update, --update-parent-pid,
+; --update-install-dir). Hints only: GetOptions is case-insensitive and
+; accepts "--name value", "--name=value" (returned with the '=' attached,
+; stripped below) and the "/name" spellings. Values that are not the
+; expected shape are ignored; deletion always requires the registry and
+; exe revalidation in arcPowerLegacyValidateCandidate.
+Function arcPowerLegacyParseHints
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  Push $9
+  StrCpy $legacyHintPid ""
+  StrCpy $legacyHintDir ""
+  StrCpy $legacyHintUpdate 0
+  ${GetParameters} $0
+  StrCpy $1 " $0 "
+  ${StrStr} $2 $1 " --update "
+  ${If} $2 != ""
+    StrCpy $legacyHintUpdate 1
+  ${EndIf}
+  ${StrStr} $2 $1 " /update "
+  ${If} $2 != ""
+    StrCpy $legacyHintUpdate 1
+  ${EndIf}
+  ClearErrors
+  ${GetOptions} $0 "--update-parent-pid" $1
+  ${If} ${Errors}
+    ClearErrors
+    ${GetOptions} $0 "/update-parent-pid" $1
+    ${If} ${Errors}
+      StrCpy $1 ""
+    ${EndIf}
+  ${EndIf}
+  StrCpy $2 $1 1
+  ${If} $2 == "="
+    StrCpy $1 $1 "" 1
+  ${EndIf}
+  StrLen $2 $1
+  ${If} $2 > 0
+    StrCpy $legacyHintPid $1
+    StrCpy $3 0
+    arc_power_hint_pid_loop:
+      StrCpy $4 $1 1 $3
+      StrCmp $4 "" arc_power_hint_pid_done
+      ${StrStr} $5 "0123456789" $4
+      ${If} $5 == ""
+        StrCpy $legacyHintPid ""
+        Goto arc_power_hint_pid_done
+      ${EndIf}
+      IntOp $3 $3 + 1
+      Goto arc_power_hint_pid_loop
+    arc_power_hint_pid_done:
+  ${EndIf}
+  ClearErrors
+  ${GetOptions} $0 "--update-install-dir" $1
+  ${If} ${Errors}
+    ClearErrors
+    ${GetOptions} $0 "/update-install-dir" $1
+    ${If} ${Errors}
+      StrCpy $1 ""
+    ${EndIf}
+  ${EndIf}
+  StrCpy $2 $1 1
+  ${If} $2 == "="
+    StrCpy $1 $1 "" 1
+  ${EndIf}
+  ${If} $1 != ""
+    Push $1
+    Call arcPowerNormalizeInstallLocation
+    Pop $legacyHintDir
+  ${EndIf}
+  Pop $9
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; Strict x.y.z parsing, mirrored with the Rust/JS comparators: exactly
+; three non-empty all-digit components, each at most the u128 maximum.
+; $0 in: version string. $0 out: normalized "a.b.c" with leading zeros
+; stripped, or "" when malformed. Preserves $1-$9.
+Function arcPowerLegacyStrictParse
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  Push $9
+  StrCpy $1 $0
+  StrCpy $0 ""
+  ; A trailing dot would otherwise tokenize as a clean third component.
+  StrCpy $5 $1 1 -1
+  StrCmp $5 "." arc_power_strict_done
+  ClearErrors
+  ${StrTok} $2 $1 "." 0 "0"
+  ClearErrors
+  ${StrTok} $3 $1 "." 1 "0"
+  ClearErrors
+  ${StrTok} $4 $1 "." 2 "0"
+  ClearErrors
+  ${StrTok} $5 $1 "." 3 "0"
+  ${If} $5 != ""
+    Goto arc_power_strict_done
+  ${EndIf}
+  StrCpy $6 $2
+  StrCpy $0 $6
+  Call arcPowerLegacyStrictComponent
+  StrCmp $0 "" arc_power_strict_done
+  StrCpy $2 $0
+  StrCpy $6 $3
+  StrCpy $0 $6
+  Call arcPowerLegacyStrictComponent
+  StrCmp $0 "" arc_power_strict_done
+  StrCpy $3 $0
+  StrCpy $6 $4
+  StrCpy $0 $6
+  Call arcPowerLegacyStrictComponent
+  StrCmp $0 "" arc_power_strict_done
+  StrCpy $4 $0
+  StrCpy $0 "$2.$3.$4"
+  arc_power_strict_done:
+  Pop $9
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+FunctionEnd
+
+; One strict component. Input $6 (the caller also copies it to $0);
+; output $0: stripped digits, or "" when malformed.
+Function arcPowerLegacyStrictComponent
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  Push $9
+  StrCpy $1 $6
+  StrCpy $0 ""
+  StrLen $2 $1
+  ${If} $2 == 0
+    Goto arc_power_comp_done
+  ${EndIf}
+  StrCpy $3 0
+  arc_power_comp_digit_loop:
+    StrCpy $4 $1 1 $3
+    StrCmp $4 "" arc_power_comp_digit_done
+    ${StrStr} $5 "0123456789" $4
+    ${If} $5 == ""
+      Goto arc_power_comp_done
+    ${EndIf}
+    IntOp $3 $3 + 1
+    Goto arc_power_comp_digit_loop
+  arc_power_comp_digit_done:
+  arc_power_comp_strip_loop:
+    StrLen $2 $1
+    IntCmp $2 2 arc_power_comp_strip_one arc_power_comp_stripped arc_power_comp_strip_one
+    arc_power_comp_strip_one:
+    StrCpy $4 $1 1
+    StrCmp $4 "0" 0 arc_power_comp_stripped
+    StrCpy $1 $1 "" 1
+    Goto arc_power_comp_strip_loop
+  arc_power_comp_stripped:
+  StrLen $2 $1
+  ${If} $2 > 39
+    Goto arc_power_comp_done
+  ${EndIf}
+  ${If} $2 == 39
+    ; Equal-length digit strings: the greatest allowed value is the u128
+    ; maximum. Digit rank via StrStr remainder length (shorter = larger).
+    StrCpy $3 "340282366920938463463374607431768211455"
+    StrCpy $4 0
+    arc_power_comp_max_loop:
+      StrCpy $5 $1 1 $4
+      StrCmp $5 "" arc_power_comp_max_ok
+      StrCpy $6 $3 1 $4
+      StrCmp $5 $6 0 arc_power_comp_max_diff
+      IntOp $4 $4 + 1
+      Goto arc_power_comp_max_loop
+    arc_power_comp_max_diff:
+      ${StrStr} $7 "0123456789" $5
+      StrLen $7 $7
+      ${StrStr} $8 "0123456789" $6
+      StrLen $8 $8
+      IntCmp $7 $8 arc_power_comp_max_ok arc_power_comp_done arc_power_comp_max_ok
+    arc_power_comp_max_ok:
+  ${EndIf}
+  StrCpy $0 $1
+  arc_power_comp_done:
+  Pop $9
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+FunctionEnd
+
+; Compare two version strings via the strict parser. Inputs are the
+; $legacyCmpA/$legacyCmpB globals; output $legacyCmpResult is "1", "0",
+; "-1", or "E" (either side malformed). Components compare by stripped
+; length first, then digit-by-digit rank.
+Function arcPowerLegacyVersionCompare
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  Push $9
+  StrCpy $legacyCmpResult "E"
+  StrCpy $0 $legacyCmpA
+  Call arcPowerLegacyStrictParse
+  StrCmp $0 "" arc_power_cmp_done
+  StrCpy $5 $0
+  StrCpy $0 $legacyCmpB
+  Call arcPowerLegacyStrictParse
+  StrCmp $0 "" arc_power_cmp_done
+  StrCpy $6 $0
+  ClearErrors
+  ${StrTok} $legacyCmpA1 $5 "." 0 "0"
+  ClearErrors
+  ${StrTok} $legacyCmpA2 $5 "." 1 "0"
+  ClearErrors
+  ${StrTok} $legacyCmpA3 $5 "." 2 "0"
+  ClearErrors
+  ${StrTok} $legacyCmpB1 $6 "." 0 "0"
+  ClearErrors
+  ${StrTok} $legacyCmpB2 $6 "." 1 "0"
+  ClearErrors
+  ${StrTok} $legacyCmpB3 $6 "." 2 "0"
+  StrCpy $legacyCmpResult "0"
+  StrCpy $9 0
+  arc_power_cmp_pair:
+    IntCmp $9 3 arc_power_cmp_done
+    ; Pair scratch in the probe globals (idle during a compare); tokens
+    ; stay in $1,$2,$3 (A) and $4,$7,$8 (B) until copied.
+    ${If} $9 == 0
+      StrCpy $legacyProbeVersion $legacyCmpA1
+      StrCpy $legacyProbeProduct $legacyCmpB1
+    ${ElseIf} $9 == 1
+      StrCpy $legacyProbeVersion $legacyCmpA2
+      StrCpy $legacyProbeProduct $legacyCmpB2
+    ${Else}
+      StrCpy $legacyProbeVersion $legacyCmpA3
+      StrCpy $legacyProbeProduct $legacyCmpB3
+    ${EndIf}
+    StrLen $0 $legacyProbeVersion
+    StrLen $3 $legacyProbeProduct
+    IntCmp $0 $3 arc_power_cmp_same_len arc_power_cmp_shorter arc_power_cmp_longer
+    arc_power_cmp_longer:
+      StrCpy $legacyCmpResult "1"
+      Goto arc_power_cmp_done
+    arc_power_cmp_shorter:
+      StrCpy $legacyCmpResult "-1"
+      Goto arc_power_cmp_done
+    arc_power_cmp_same_len:
+      StrCpy $3 0
+      arc_power_cmp_char_loop:
+        StrCpy $4 $legacyProbeVersion 1 $3
+        StrCmp $4 "" arc_power_cmp_pair_next
+        StrCpy $5 $legacyProbeProduct 1 $3
+        StrCmp $4 $5 arc_power_cmp_char_next
+        ${StrStr} $6 "0123456789" $4
+        StrLen $6 $6
+        ${StrStr} $7 "0123456789" $5
+        StrLen $7 $7
+        IntOp $6 $6 - $7
+        ${If} $6 < 0
+          StrCpy $legacyCmpResult "1"
+        ${Else}
+          StrCpy $legacyCmpResult "-1"
+        ${EndIf}
+        Goto arc_power_cmp_done
+      arc_power_cmp_char_next:
+        IntOp $3 $3 + 1
+        Goto arc_power_cmp_char_loop
+      arc_power_cmp_pair_next:
+    IntOp $9 $9 + 1
+    Goto arc_power_cmp_pair
+  arc_power_cmp_done:
+  Pop $9
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; Split an exe-valued string ("<exe>" args... or <exe> args...) into the
+; exe token and the untouched remainder. Input $legacyTokenInput;
+; outputs $legacyToken and $legacyTokenRest.
+Function arcPowerLegacyExeToken
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  Push $9
+  StrCpy $legacyToken ""
+  StrCpy $legacyTokenRest ""
+  StrCpy $0 $legacyTokenInput
+  arc_power_token_trim:
+    StrCpy $1 $0 1
+    StrCmp $1 " " 0 arc_power_token_trimmed
+    StrCpy $0 $0 "" 1
+    Goto arc_power_token_trim
+  arc_power_token_trimmed:
+  StrCpy $1 $0 1
+  ${If} $1 == '"'
+    StrLen $9 $0
+    StrCpy $2 1
+    arc_power_token_quote_loop:
+      StrCmp $2 $9 arc_power_token_quote_missing
+      StrCpy $3 $0 1 $2
+      StrCmp $3 '"' arc_power_token_quoted
+      IntOp $2 $2 + 1
+      Goto arc_power_token_quote_loop
+    arc_power_token_quote_missing:
+      StrCpy $legacyToken $0 "" 1
+      Goto arc_power_token_done
+    arc_power_token_quoted:
+      IntOp $3 $2 - 1
+      StrCpy $legacyToken $0 $3 1
+      IntOp $2 $2 + 1
+      StrCpy $legacyTokenRest $0 "" $2
+      Goto arc_power_token_done
+  ${EndIf}
+  StrLen $9 $0
+  StrCpy $2 0
+  arc_power_token_space_loop:
+    StrCmp $2 $9 arc_power_token_unquoted_whole
+    StrCpy $3 $0 1 $2
+    StrCmp $3 " " arc_power_token_unquoted_split
+    IntOp $2 $2 + 1
+    Goto arc_power_token_space_loop
+  arc_power_token_unquoted_whole:
+    StrCpy $legacyToken $0
+    Goto arc_power_token_done
+  arc_power_token_unquoted_split:
+    StrCpy $legacyToken $0 $2
+    StrCpy $legacyTokenRest $0 "" $2
+  arc_power_token_done:
+  Pop $9
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; Probe an exe's string FileVersion and ProductName in one bounded
+; PowerShell call. Input $legacyProbePath; outputs $legacyProbeVersion
+; and $legacyProbeProduct ("" when unreadable).
+; Trim trailing CR/LF/space from the value on the stack. Caller:
+; Push $value / Call arcPowerLegacyTrimTrailing / Pop $result.
+; ExecToStack captured lines keep their trailing CR, so every legacy
+; output pop goes through here before tokenizing or comparing; only
+; trailing characters are trimmed, internal spaces are untouched.
+Function arcPowerLegacyTrimTrailing
+  Exch $0
+  Push $1
+  Push $2
+  arc_power_trim_loop:
+    StrLen $2 $0
+    IntCmp $2 0 arc_power_trim_done
+    StrCpy $1 $0 1 -1
+    StrCmp $1 "$\r" arc_power_trim_char
+    StrCmp $1 "$\n" arc_power_trim_char
+    StrCmp $1 " " arc_power_trim_char
+    Goto arc_power_trim_done
+    arc_power_trim_char:
+      StrCpy $0 $0 -1
+      Goto arc_power_trim_loop
+  arc_power_trim_done:
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+Function arcPowerLegacyProbeExe
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  Push $9
+  StrCpy $legacyProbeVersion ""
+  StrCpy $legacyProbeProduct ""
+  StrCpy $8 ""
+  StrLen $9 $legacyProbePath
+  StrCpy $0 0
+  arc_power_probe_quote_loop:
+    StrCmp $0 $9 arc_power_probe_quote_done
+    StrCpy $1 $legacyProbePath 1 $0
+    StrCpy $8 "$8$1"
+    StrCmp $1 "'" 0 arc_power_probe_quote_next
+      StrCpy $8 "$8'"
+    arc_power_probe_quote_next:
+      IntOp $0 $0 + 1
+      Goto arc_power_probe_quote_loop
+  arc_power_probe_quote_done:
+  StrCpy $1 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "'
+  StrCpy $1 "$1try { $$v=[Diagnostics.FileVersionInfo]::GetVersionInfo('"
+  StrCpy $1 "$1$8"
+  StrCpy $1 "$1'); Write-Output ($$v.FileVersion + '|' + $$v.ProductName) } catch { Write-Output '|' }"
+  ClearErrors
+  nsExec::ExecToStack /TIMEOUT=10000 $1
+  Pop $0
+  Pop $1
+  Push $1
+  Call arcPowerLegacyTrimTrailing
+  Pop $1
+  ${If} $0 != "0"
+    Goto arc_power_probe_done
+  ${EndIf}
+  ClearErrors
+  ${StrTok} $legacyProbeVersion $1 "|" 0 "0"
+  ClearErrors
+  ${StrTok} $legacyProbeProduct $1 "|" 1 "0"
+  arc_power_probe_done:
+  Pop $9
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; Load the elevating user's HKCU registration fresh and validate the
+; candidate it names. Every check is read-only. On success $legacyValidFlag
+; is 1 and $legacyCandDir/$legacyCandExe hold the normalized validated pair;
+; on any failure $legacyFailReason says why and the caller must leave the
+; legacy install untouched. The candidate counts only when: DisplayName is
+; exactly "Arc Power"; InstallLocation is a non-empty absolute existing
+; folder (never a drive root, never %APPDATA%\\ArcPower or beneath it);
+; UninstallString names that folder's Arc Power.exe; DisplayIcon, when
+; present, resolves to that exe or to the 1.3.6 icon inside the same folder
+; (tag 1.3.6 wrote resources\\ArcPowerTaskbar-blue-gradient.ico, or the
+; legacy ArcPowerTaskbar.ico, with a ",0" suffix); neither folder nor exe
+; is a reparse point; the exe's ProductName is Arc Power and its string
+; FileVersion is strict x.y.z strictly older than the packaged VERSION.
+; Runs in current-user context (HKCU and $APPDATA are the elevating user)
+; and restores all-users context on every exit path.
+; Shared forbidden-target gate for a normalized candidate folder. Input
+; $legacyForbiddenDir (normalized); output $legacyForbidden (1/0). Refuses
+; drive roots, the well-known shell roots themselves, %APPDATA%\ArcPower
+; itself and anything beneath it, and any ancestor of %APPDATA%\ArcPower
+; or of the new $INSTDIR. Selects current-user context itself ($APPDATA
+; and friends resolve to the elevating user) and deliberately does not
+; restore it: the caller owns the region and restores, mirroring
+; un.ProfileCleanupDecision. Preserves $0-$9.
+Function arcPowerLegacyIsForbiddenDir
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  Push $9
+  StrCpy $legacyForbidden 0
+  SetShellVarContext current
+  Push $legacyForbiddenDir
+  Call arcPowerNormalizeInstallLocation
+  Pop $legacyForbiddenDir
+  ; Alias spellings fail closed: canonical 1.3.6 registrations use
+  ; backslashes, long names, and no dot segments, so anything else is
+  ; refused here instead of being canonicalized and compared. A forward
+  ; slash anywhere, a "." or ".." segment, or an 8.3-style segment with
+  ; '~' immediately followed by a digit (PROGRA~1) refuses the candidate;
+  ; a '~' not followed by a digit, and dots inside a name (1.3.6), pass.
+  ; Segments ending in a dot or space, and empty segments beyond the
+  ; leading UNC separator pair (double separators), also refuse.
+  ${StrStr} $0 $legacyForbiddenDir "/"
+  ${If} $0 != ""
+    Goto arc_power_forbid_yes
+  ${EndIf}
+  StrCpy $2 $legacyForbiddenDir
+  StrCpy $8 0
+  arc_power_forbid_seg_loop:
+    ${StrTok} $3 $2 "\" 0 "0"
+    ${If} $3 == ""
+      StrCpy $4 $2 1
+      StrCmp $4 "\" 0 arc_power_forbid_seg_done
+      StrCmp $8 2 arc_power_forbid_yes
+      IntOp $8 $8 + 1
+      Goto arc_power_forbid_seg_skip_sep
+    ${EndIf}
+    StrCpy $8 2
+    StrCmp $3 "." arc_power_forbid_yes
+    StrCmp $3 ".." arc_power_forbid_yes
+    StrCpy $4 $3 1 -1
+    StrCmp $4 "." arc_power_forbid_yes
+    StrCmp $4 " " arc_power_forbid_yes
+    StrLen $9 $3
+    StrCpy $4 0
+    arc_power_forbid_tilde_loop:
+      IntCmp $4 $9 arc_power_forbid_seg_next
+      StrCpy $5 $3 1 $4
+      StrCmp $5 "~" 0 arc_power_forbid_tilde_next
+        IntOp $6 $4 + 1
+        IntCmp $6 $9 arc_power_forbid_tilde_next
+        StrCpy $5 $3 1 $6
+        ${StrStr} $7 "0123456789" $5
+        ${If} $7 != ""
+          Goto arc_power_forbid_yes
+        ${EndIf}
+      arc_power_forbid_tilde_next:
+      IntOp $4 $4 + 1
+      Goto arc_power_forbid_tilde_loop
+    arc_power_forbid_seg_next:
+    StrLen $5 $3
+    IntOp $5 $5 + 1
+    StrCpy $2 $2 "" $5
+    Goto arc_power_forbid_seg_loop
+    arc_power_forbid_seg_skip_sep:
+      StrCpy $2 $2 "" 1
+      Goto arc_power_forbid_seg_loop
+  arc_power_forbid_seg_done:
+  ${GetRoot} $legacyForbiddenDir $1
+  Push $1
+  Call arcPowerNormalizeInstallLocation
+  Pop $1
+  StrCmp $1 $legacyForbiddenDir arc_power_forbid_yes
+  StrCpy $8 0
+  arc_power_forbid_loop:
+    IntCmp $8 6 arc_power_forbid_appdata
+    ${If} $8 == 0
+      StrCpy $9 "$PROGRAMFILES64"
+    ${ElseIf} $8 == 1
+      StrCpy $9 "$PROGRAMFILES"
+    ${ElseIf} $8 == 2
+      StrCpy $9 "$APPDATA"
+    ${ElseIf} $8 == 3
+      StrCpy $9 "$LOCALAPPDATA"
+    ${ElseIf} $8 == 4
+      ; No $USERPROFILE constant exists; the profile root is two levels
+      ; above %LOCALAPPDATA% (%USERPROFILE%\AppData\Local).
+      StrCpy $9 "$LOCALAPPDATA"
+      ${GetParent} $9 $9
+      ${GetParent} $9 $9
+    ${Else}
+      StrCpy $9 "$WINDIR"
+    ${EndIf}
+    Push $9
+    Call arcPowerNormalizeInstallLocation
+    Pop $9
+    StrCmp $9 $legacyForbiddenDir arc_power_forbid_yes
+    IntOp $8 $8 + 1
+    Goto arc_power_forbid_loop
+  arc_power_forbid_appdata:
+  Push "$APPDATA\ArcPower"
+  Call arcPowerNormalizeInstallLocation
+  Pop $9
+  StrCmp $legacyForbiddenDir $9 arc_power_forbid_yes
+  StrLen $2 $9
+  IntOp $2 $2 + 1
+  StrCpy $3 $legacyForbiddenDir $2
+  StrCpy $4 "$9\"
+  StrCmp $3 $4 arc_power_forbid_yes
+  StrLen $2 $legacyForbiddenDir
+  IntOp $2 $2 + 1
+  StrCpy $3 $9 $2
+  StrCpy $4 "$legacyForbiddenDir\"
+  StrCmp $3 $4 arc_power_forbid_yes
+  Push "$INSTDIR"
+  Call arcPowerNormalizeInstallLocation
+  Pop $9
+  StrLen $2 $legacyForbiddenDir
+  IntOp $2 $2 + 1
+  StrCpy $3 $9 $2
+  StrCpy $4 "$legacyForbiddenDir\"
+  StrCmp $3 $4 arc_power_forbid_yes
+  Goto arc_power_forbid_done
+  arc_power_forbid_yes:
+  StrCpy $legacyForbidden 1
+  arc_power_forbid_done:
+  Pop $9
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+Function arcPowerLegacyValidateCandidate
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  Push $9
+  StrCpy $legacyValidFlag 0
+  StrCpy $legacyFailReason ""
+  StrCpy $legacyCandDisplayName ""
+  StrCpy $legacyCandDirRaw ""
+  StrCpy $legacyCandDir ""
+  StrCpy $legacyCandExe ""
+  StrCpy $legacyCandUninstall ""
+  StrCpy $legacyCandIcon ""
+  SetShellVarContext current
+  ReadRegStr $legacyCandDisplayName HKCU "${UNINSTALL_KEY}" "DisplayName"
+  ReadRegStr $legacyCandDirRaw HKCU "${UNINSTALL_KEY}" "InstallLocation"
+  ReadRegStr $legacyCandUninstall HKCU "${UNINSTALL_KEY}" "UninstallString"
+  ReadRegStr $legacyCandIcon HKCU "${UNINSTALL_KEY}" "DisplayIcon"
+  StrCmpS $legacyCandDisplayName "Arc Power" arc_power_val_identity_ok
+    StrCpy $legacyFailReason "registration identity"
+    Goto arc_power_val_done
+  arc_power_val_identity_ok:
+  ${If} $legacyCandDirRaw == ""
+    StrCpy $legacyFailReason "install location is missing"
+    Goto arc_power_val_done
+  ${EndIf}
+  StrCpy $1 $legacyCandDirRaw 1 1
+  StrCmp $1 ":" 0 arc_power_val_check_unc
+    StrCpy $1 $legacyCandDirRaw 1 2
+    StrCmp $1 "\" arc_power_val_absolute
+    StrCmp $1 "/" arc_power_val_absolute
+    Goto arc_power_val_not_absolute
+  arc_power_val_check_unc:
+  StrCpy $1 $legacyCandDirRaw 2
+  StrCmp $1 "\\" arc_power_val_absolute
+  arc_power_val_not_absolute:
+    StrCpy $legacyFailReason "install location is not absolute"
+    Goto arc_power_val_done
+  arc_power_val_absolute:
+  Push $legacyCandDirRaw
+  Call arcPowerNormalizeInstallLocation
+  Pop $legacyCandDir
+  StrCpy $legacyForbiddenDir $legacyCandDir
+  Call arcPowerLegacyIsForbiddenDir
+  ${If} $legacyForbidden != 0
+    StrCpy $legacyFailReason "install location is a protected folder"
+    Goto arc_power_val_done
+  ${EndIf}
+  ${If} $legacyHintDir != ""
+    StrCmp $legacyHintDir $legacyCandDir arc_power_val_hint_ok
+      StrCpy $legacyFailReason "install location disagrees with the update handoff"
+      Goto arc_power_val_done
+    arc_power_val_hint_ok:
+  ${EndIf}
+  StrCpy $legacyCandExe "$legacyCandDir\Arc Power.exe"
+  StrCpy $legacyTokenInput $legacyCandUninstall
+  Call arcPowerLegacyExeToken
+  Push $legacyToken
+  Call arcPowerNormalizeInstallLocation
+  Pop $0
+  StrCmp $0 $legacyCandExe arc_power_val_uninstall_ok
+    StrCpy $legacyFailReason "uninstall string does not name the registered executable"
+    Goto arc_power_val_done
+  arc_power_val_uninstall_ok:
+  ${If} $legacyCandIcon != ""
+    Push $legacyCandIcon
+    Call arcPowerNormalizeInstallLocation
+    Pop $0
+    StrCmp $0 $legacyCandExe arc_power_val_icon_ok
+    StrCmp $0 "$legacyCandDir\resources\ArcPowerTaskbar-blue-gradient.ico" arc_power_val_icon_ok
+    StrCmp $0 "$legacyCandDir\resources\ArcPowerTaskbar.ico" arc_power_val_icon_ok
+    StrLen $9 $legacyCandIcon
+    StrCpy $2 $9
+    arc_power_val_icon_scan:
+      IntCmp $2 0 arc_power_val_icon_fail
+      IntOp $3 $2 - 1
+      StrCpy $4 $legacyCandIcon 1 $3
+      StrCmp $4 "," arc_power_val_icon_comma
+      IntOp $2 $2 - 1
+      Goto arc_power_val_icon_scan
+    arc_power_val_icon_comma:
+      IntOp $3 $3 + 1
+      StrCpy $4 $legacyCandIcon "" $3
+      ${If} $4 == ""
+        Goto arc_power_val_icon_fail
+      ${EndIf}
+      StrLen $5 $4
+      StrCpy $6 0
+      arc_power_val_icon_digits:
+        StrCpy $7 $4 1 $6
+        StrCmp $7 "" arc_power_val_icon_digits_done
+        ${StrStr} $8 "0123456789" $7
+        ${If} $8 == ""
+          Goto arc_power_val_icon_fail
+        ${EndIf}
+        IntOp $6 $6 + 1
+        Goto arc_power_val_icon_digits
+      arc_power_val_icon_digits_done:
+      IntOp $3 $2 - 1
+      StrCpy $4 $legacyCandIcon $3
+      Push $4
+      Call arcPowerNormalizeInstallLocation
+      Pop $0
+      StrCmp $0 $legacyCandExe arc_power_val_icon_ok
+      StrCmp $0 "$legacyCandDir\resources\ArcPowerTaskbar-blue-gradient.ico" arc_power_val_icon_ok
+      StrCmp $0 "$legacyCandDir\resources\ArcPowerTaskbar.ico" arc_power_val_icon_ok
+    arc_power_val_icon_fail:
+      StrCpy $legacyFailReason "display icon does not resolve inside the registered folder"
+      Goto arc_power_val_done
+    arc_power_val_icon_ok:
+  ${EndIf}
+  IfFileExists "$legacyCandExe" arc_power_val_exists_ok
+    StrCpy $legacyFailReason "registered executable is missing"
+    Goto arc_power_val_done
+  arc_power_val_exists_ok:
+  System::Call 'kernel32::GetFileAttributesW(w "$legacyCandDir") i .r0'
+  IntOp $0 $0 & 0x400
+  ${If} $0 != 0
+    StrCpy $legacyFailReason "install folder is a reparse point"
+    Goto arc_power_val_done
+  ${EndIf}
+  System::Call 'kernel32::GetFileAttributesW(w "$legacyCandExe") i .r0'
+  IntOp $0 $0 & 0x400
+  ${If} $0 != 0
+    StrCpy $legacyFailReason "registered executable is a reparse point"
+    Goto arc_power_val_done
+  ${EndIf}
+  StrCpy $legacyProbePath $legacyCandExe
+  Call arcPowerLegacyProbeExe
+  StrCmp $legacyProbeProduct "Arc Power" arc_power_val_product_ok
+    StrCpy $legacyFailReason "executable product identity"
+    Goto arc_power_val_done
+  arc_power_val_product_ok:
+  StrCpy $legacyCmpA $legacyProbeVersion
+  StrCpy $legacyCmpB "${VERSION}"
+  Call arcPowerLegacyVersionCompare
+  StrCmp $legacyCmpResult "-1" arc_power_val_version_ok
+    StrCpy $legacyFailReason "executable version is not strictly older"
+    Goto arc_power_val_done
+  arc_power_val_version_ok:
+  StrCpy $legacyValidFlag 1
+  arc_power_val_done:
+  SetShellVarContext all
+  Pop $9
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; Read-only detection, run before anything is installed. Sets $legacyState:
+; 0 = no validated legacy candidate (see $legacyNotice when a registration
+; was present but invalid), 1 = validated out-of-place legacy install to
+; migrate after this install, 2 = validated legacy install already at
+; $INSTDIR (in-place; registration cleanup only, never file deletion).
+Function arcPowerLegacyDetect
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  Push $9
+  StrCpy $legacyState 0
+  StrCpy $legacyNotice ""
+  StrCpy $legacyValidDir ""
+  StrCpy $legacyValidExe ""
+  Call arcPowerLegacyParseHints
+  Call arcPowerLegacyValidateCandidate
+  ${If} $legacyValidFlag == 1
+    StrCpy $legacyValidDir $legacyCandDir
+    StrCpy $legacyValidExe $legacyCandExe
+    Push "$INSTDIR"
+    Call arcPowerNormalizeInstallLocation
+    Pop $0
+    ${If} $0 == $legacyValidDir
+      StrCpy $legacyState 2
+    ${Else}
+      StrCpy $legacyState 1
+    ${EndIf}
+  ${Else}
+    ${If} $legacyCandDisplayName != ""
+    ${OrIf} $legacyCandDirRaw != ""
+      StrCpy $legacyNotice "An older Arc Power install at $legacyCandDirRaw could not be validated and was left unchanged."
+    ${EndIf}
+  ${EndIf}
+  Pop $9
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; Recursive reparse scan for the validated legacy folder. Contract mirrors
+; the purge tree: depth pushed first, folder second; the callee pops folder
+; ($R0) then depth ($R1) and preserves $0-$3. Sets $legacyScanFound to 1 when
+; any entry at any depth is a reparse point (or the depth cap is exceeded:
+; an unscannable tree refuses cleanup exactly like a reparse-bearing one).
+Function arcPowerLegacyScanReparse
+  Pop $R0
+  Pop $R1
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  IntCmp $R1 ${ARC_POWER_PURGE_DEPTH_CAP} arc_power_scan_found arc_power_scan_walk arc_power_scan_found
+  arc_power_scan_walk:
+    ClearErrors
+    FindFirst $0 $1 "$R0\*"
+    IfErrors arc_power_scan_done
+  arc_power_scan_loop:
+    StrCmp $1 "" arc_power_scan_close
+    StrCmp $1 "." arc_power_scan_next
+    StrCmp $1 ".." arc_power_scan_next
+    System::Call 'kernel32::GetFileAttributesW(w "$R0\$1") i .r2'
+    StrCpy $3 $2
+    IntOp $2 $2 & 0x400
+    ${If} $2 != 0
+      StrCpy $legacyScanFound 1
+      Goto arc_power_scan_close
+    ${EndIf}
+    IntOp $3 $3 & 0x10
+    ${If} $3 != 0
+      Push $R0
+      Push $R1
+      IntOp $2 $R1 + 1
+      Push $2
+      Push "$R0\$1"
+      Call arcPowerLegacyScanReparse
+      Pop $R1
+      Pop $R0
+      ${If} $legacyScanFound != 0
+        Goto arc_power_scan_close
+      ${EndIf}
+    ${EndIf}
+  arc_power_scan_next:
+    FindNext $0 $1
+    Goto arc_power_scan_loop
+  arc_power_scan_close:
+    FindClose $0
+    Goto arc_power_scan_done
+  arc_power_scan_found:
+    StrCpy $legacyScanFound 1
+  arc_power_scan_done:
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; Stop old processes by FULL EXACT IMAGE PATH only (never by name: a
+; same-named portable copy elsewhere must survive). One bounded
+; PowerShell script waits for the handoff parent PID only while that
+; PID's image is still the validated legacy exe (PID reuse is ignored),
+; force-stops every exact-path process, and reports "0" only once no
+; exact-path process (and no such parent) remains. Output $legacyStopOk.
+Function arcPowerLegacyStopOld
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  Push $9
+  StrCpy $legacyStopOk 0
+  StrCpy $8 ""
+  StrLen $9 $legacyValidExe
+  StrCpy $0 0
+  arc_power_stop_quote_loop:
+    StrCmp $0 $9 arc_power_stop_quote_done
+    StrCpy $1 $legacyValidExe 1 $0
+    StrCpy $8 "$8$1"
+    StrCmp $1 "'" 0 arc_power_stop_quote_next
+      StrCpy $8 "$8'"
+    arc_power_stop_quote_next:
+      IntOp $0 $0 + 1
+      Goto arc_power_stop_quote_loop
+  arc_power_stop_quote_done:
+  StrCpy $1 $legacyHintPid
+  ${If} $1 == ""
+    StrCpy $1 "0"
+  ${EndIf}
+  StrCpy $2 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "'
+  StrCpy $2 "$2$$target='"
+  StrCpy $2 "$2$8"
+  StrCpy $2 "$2'; $$parent=$1; $$rc=1; $$deadline=(Get-Date).AddSeconds(20); while ((Get-Date) -lt $$deadline) { $$alive=@(); try { $$alive=@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $$_.ExecutablePath -eq $$target }) } catch {}; $$parentAlive=$$false; if ($$parent -gt 0) { try { $$pp=(Get-Process -Id $$parent -ErrorAction SilentlyContinue); if ($$pp -and ($$pp.Path -eq $$target)) { $$parentAlive=$$true } } catch {} }; if (-not $$parentAlive -and $$alive.Count -eq 0) { $$rc=0; break }; foreach ($$p in $$alive) { try { Stop-Process -Id $$p.ProcessId -Force -ErrorAction Stop } catch {} }; Start-Sleep -Milliseconds 250 }; Write-Output $$rc"
+  ClearErrors
+  nsExec::ExecToStack /TIMEOUT=30000 $2
+  Pop $0
+  Pop $1
+  Push $1
+  Call arcPowerLegacyTrimTrailing
+  Pop $1
+  ${If} $0 == "0"
+  ${AndIf} $1 == "0"
+    StrCpy $legacyStopOk 1
+  ${EndIf}
+  Pop $9
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; Double single quotes in the value on the stack (for PowerShell literals).
+; Caller: Push $value / Call / Pop $result.
+Function arcPowerLegacyQuotePath
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  Push $9
+  StrCpy $1 ""
+  StrLen $9 $0
+  StrCpy $2 0
+  arc_power_quote_loop:
+    StrCmp $2 $9 arc_power_quote_done
+    StrCpy $3 $0 1 $2
+    StrCpy $1 "$1$3"
+    StrCmp $3 "'" 0 arc_power_quote_next
+      StrCpy $1 "$1'"
+    arc_power_quote_next:
+      IntOp $2 $2 + 1
+      Goto arc_power_quote_loop
+  arc_power_quote_done:
+  StrCpy $0 $1
+  Pop $9
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Repoint only entries whose target EXACTLY equals the validated legacy
+; exe, for the elevating user: per-user Start Menu and Desktop shortcuts,
+; the Taskbar pin folder, the HKCU Run startup values, and scheduled
+; tasks (queried first; boot-apply tasks are never touched). All-users
+; shortcuts are created by the normal install flow and are not revisited.
+; Runs in current-user context and restores all-users context on exit.
+Function arcPowerLegacyRepoint
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  Push $9
+  SetShellVarContext current
+  StrCpy $8 0
+  arc_power_repoint_dir_loop:
+    IntCmp $8 3 arc_power_repoint_run
+    ${If} $8 == 0
+      StrCpy $9 "$SMPROGRAMS"
+    ${ElseIf} $8 == 1
+      StrCpy $9 "$DESKTOP"
+    ${Else}
+      StrCpy $9 "$APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\Taskbar"
+    ${EndIf}
+    ClearErrors
+    FindFirst $0 $1 "$9\*.lnk"
+    ${If} ${Errors}
+      IntOp $8 $8 + 1
+      Goto arc_power_repoint_dir_loop
+    ${EndIf}
+    arc_power_repoint_lnk_loop:
+      StrCmp $1 "" arc_power_repoint_lnk_close
+      StrCmp $1 "." arc_power_repoint_lnk_next
+      StrCmp $1 ".." arc_power_repoint_lnk_next
+      StrCpy $2 "$9\$1"
+      Push $2
+      Call arcPowerLegacyQuotePath
+      Pop $3
+      StrCpy $4 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { Write-Output ([string](New-Object -ComObject WScript.Shell).CreateShortcut('''
+      StrCpy $4 "$4$3"
+      StrCpy $4 "$4'')).TargetPath) } catch { Write-Output '' }"
+      ClearErrors
+      nsExec::ExecToStack /TIMEOUT=10000 $4
+      Pop $3
+      Pop $5
+      Push $5
+      Call arcPowerLegacyTrimTrailing
+      Pop $5
+      ${If} $3 != "0"
+        StrCpy $5 ""
+      ${EndIf}
+      Push $5
+      Call arcPowerNormalizeInstallLocation
+      Pop $5
+      StrCmp $5 $legacyValidExe 0 arc_power_repoint_lnk_next
+        Delete "$2"
+        CreateShortCut "$2" "$INSTDIR\Arc Power.exe" "" "$INSTDIR\Arc Power.exe" 0 "" "" "Arc Power"
+        DetailPrint "Repointed shortcut $2 to $INSTDIR\Arc Power.exe."
+      arc_power_repoint_lnk_next:
+        FindNext $0 $1
+        Goto arc_power_repoint_lnk_loop
+    arc_power_repoint_lnk_close:
+      FindClose $0
+      IntOp $8 $8 + 1
+      Goto arc_power_repoint_dir_loop
+  arc_power_repoint_run:
+  StrCpy $8 0
+  arc_power_repoint_run_loop:
+    IntCmp $8 3 arc_power_repoint_tasks
+    ${If} $8 == 0
+      StrCpy $9 "ArcPower"
+    ${ElseIf} $8 == 1
+      StrCpy $9 "ArcPowerRTSS"
+    ${Else}
+      StrCpy $9 "Arc Power"
+    ${EndIf}
+    ReadRegStr $1 HKCU "${RUN_KEY}" $9
+    ${If} $1 != ""
+      StrCpy $legacyTokenInput $1
+      Call arcPowerLegacyExeToken
+      Push $legacyToken
+      Call arcPowerNormalizeInstallLocation
+      Pop $0
+      StrCmp $0 $legacyValidExe 0 arc_power_repoint_run_next
+        StrCpy $2 '"$INSTDIR\Arc Power.exe"'
+        StrCpy $2 "$2$legacyTokenRest"
+        WriteRegStr HKCU "${RUN_KEY}" $9 $2
+        DetailPrint "Repointed startup entry $9 to $INSTDIR\Arc Power.exe."
+      arc_power_repoint_run_next:
+    ${EndIf}
+    IntOp $8 $8 + 1
+    Goto arc_power_repoint_run_loop
+  arc_power_repoint_tasks:
+  StrCpy $8 0
+  arc_power_repoint_task_loop:
+    IntCmp $8 3 arc_power_repoint_done
+    ${If} $8 == 0
+      StrCpy $9 "ArcPowerStartup"
+    ${ElseIf} $8 == 1
+      StrCpy $9 "ArcPowerAppOnBoot"
+    ${Else}
+      StrCpy $9 "ArcPowerApplyOnBoot"
+    ${EndIf}
+    Push $9
+    Call arcPowerLegacyQuotePath
+    Pop $2
+    StrCpy $3 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { $$t=Get-ScheduledTask -TaskName '''
+    StrCpy $3 "$3$2"
+    StrCpy $3 "$3' -ErrorAction Stop; Write-Output ([string]::Join('|', @($$t.Actions | ForEach-Object { $$_.Execute }))) } catch { Write-Output '<none>' }"
+    ClearErrors
+    nsExec::ExecToStack /TIMEOUT=15000 $3
+    Pop $4
+    Pop $5
+    Push $5
+    Call arcPowerLegacyTrimTrailing
+    Pop $5
+    ${If} $4 != "0"
+      StrCpy $5 ""
+    ${EndIf}
+    StrCpy $legacyTokenInput $5
+    StrCpy $6 0
+    StrCpy $legacyStopOk 0
+    arc_power_repoint_task_scan:
+      ClearErrors
+      ${StrTok} $7 $legacyTokenInput "|" $6 "0"
+      ${If} $7 == ""
+        Goto arc_power_repoint_task_scanned
+      ${EndIf}
+      Push $7
+      Call arcPowerNormalizeInstallLocation
+      Pop $7
+      StrCmp $7 $legacyValidExe arc_power_repoint_task_match
+      IntOp $6 $6 + 1
+      Goto arc_power_repoint_task_scan
+      arc_power_repoint_task_match:
+        StrCpy $legacyStopOk 1
+        Goto arc_power_repoint_task_scanned
+    arc_power_repoint_task_scanned:
+    ${If} $legacyStopOk == 1
+      Push $legacyValidExe
+      Call arcPowerLegacyQuotePath
+      Pop $4
+      Push "$INSTDIR\Arc Power.exe"
+      Call arcPowerLegacyQuotePath
+      Pop $7
+    StrCpy $3 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { $$t=Get-ScheduledTask -TaskName '''
+      StrCpy $3 "$3$2"
+    StrCpy $3 "$3'; foreach ($$a in $$t.Actions) { if ($$a.Execute -eq '"
+      StrCpy $3 "$3$4"
+    StrCpy $3 "$3') { $$a.Execute='"
+      StrCpy $3 "$3$7"
+    StrCpy $3 "$3' } }; Set-ScheduledTask -TaskName '"
+      StrCpy $3 "$3$2"
+    StrCpy $3 "$3' -Action $$t.Actions | Out-Null; Write-Output '0' } catch { Write-Output '1' }"
+      ClearErrors
+      nsExec::ExecToStack /TIMEOUT=15000 $3
+      Pop $4
+      Pop $5
+      Push $5
+      Call arcPowerLegacyTrimTrailing
+      Pop $5
+      ${If} $4 == "0"
+      ${AndIf} $5 == "0"
+        DetailPrint "Repointed scheduled task $9 to $INSTDIR\Arc Power.exe."
+      ${Else}
+        DetailPrint "Scheduled task $9 still points at the removed legacy install; repoint it manually."
+      ${EndIf}
+    ${EndIf}
+    IntOp $8 $8 + 1
+    Goto arc_power_repoint_task_loop
+  arc_power_repoint_done:
+  SetShellVarContext all
+  Pop $9
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; Post-install migration for a validated out-of-place legacy install:
+; stop exact-image processes -> revalidate -> reparse scan -> forbidden
+; target recheck -> delete the HKCU registration -> purge the validated
+; folder -> repoint entries. Every failure keeps the new install, leaves
+; the legacy files untouched as far as still possible, and records
+; $legacyNotice for the finish page and the install log.
+Function arcPowerLegacyMigrate
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  Push $9
+  Call arcPowerLegacyStopOld
+  ${If} $legacyStopOk != 1
+    StrCpy $legacyNotice "An older Arc Power install at $legacyValidDir is still running and could not be stopped, so its files were left unchanged. The new installation is in $INSTDIR."
+    Goto arc_power_migrate_done
+  ${EndIf}
+  Call arcPowerLegacyValidateCandidate
+  ${If} $legacyValidFlag != 1
+  ${OrIf} $legacyCandDir != $legacyValidDir
+  ${OrIf} $legacyCandExe != $legacyValidExe
+    StrCpy $legacyNotice "An older Arc Power install at $legacyValidDir could not be revalidated after installation, so its files were left unchanged."
+    Goto arc_power_migrate_done
+  ${EndIf}
+  StrCpy $legacyScanFound 0
+  Push 0
+  Push $legacyValidDir
+  Call arcPowerLegacyScanReparse
+  ${If} $legacyScanFound != 0
+    StrCpy $legacyNotice "An older Arc Power install at $legacyValidDir contains a reparse point, so it was left unchanged and can be removed manually after checking $legacyValidDir."
+    Goto arc_power_migrate_done
+  ${EndIf}
+  SetShellVarContext current
+  StrCpy $legacyForbiddenDir $legacyValidDir
+  Call arcPowerLegacyIsForbiddenDir
+  ${If} $legacyForbidden != 0
+    Goto arc_power_migrate_forbidden
+  ${EndIf}
+  Push "$INSTDIR"
+  Call arcPowerNormalizeInstallLocation
+  Pop $1
+  StrCmp $legacyValidDir $1 arc_power_migrate_forbidden
+  SetShellVarContext all
+  Goto arc_power_migrate_cleanup
+  arc_power_migrate_forbidden:
+    SetShellVarContext all
+    StrCpy $legacyNotice "An older Arc Power install at $legacyValidDir failed its final safety check, so it was left unchanged."
+    Goto arc_power_migrate_done
+  arc_power_migrate_cleanup:
+  ClearErrors
+  DeleteRegKey HKCU "${UNINSTALL_KEY}"
+  ${If} ${Errors}
+    StrCpy $legacyNotice "The older Arc Power registration at $legacyValidDir could not be removed, so its files were left unchanged."
+    Goto arc_power_migrate_done
+  ${EndIf}
+  Push 0
+  Push $legacyValidDir
+  Call arcPowerPurgeTree
+  RMDir "$legacyValidDir"
+  IfFileExists "$legacyValidExe" arc_power_migrate_exe_left
+  Goto arc_power_migrate_repoint
+  arc_power_migrate_exe_left:
+    StrCpy $legacyNotice "An older Arc Power executable could not be removed at $legacyValidExe and was left in place; remove $legacyValidDir manually after closing Arc Power."
+  arc_power_migrate_repoint:
+  Call arcPowerLegacyRepoint
+  ${If} $legacyNotice == ""
+    DetailPrint "Migrated the older Arc Power install at $legacyValidDir to $INSTDIR."
+  ${EndIf}
+  arc_power_migrate_done:
+  ${If} $legacyNotice != ""
+    DetailPrint $legacyNotice
+  ${EndIf}
+  Pop $9
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
 Section "Install"
   SetShellVarContext all
   SetRegView 64
+  ; Legacy migration detection is read-only and runs before anything
+  ; is installed (see arcPowerLegacyDetect).
+  Call arcPowerLegacyDetect
 
   ; The cache is disposable; durable %APPDATA%\ArcPower profiles are not.
   Call arcPowerPurgeUserCache
@@ -649,6 +2003,15 @@ Section "Install"
     MessageBox MB_ICONSTOP "Could not copy the Arc Power resources to $INSTDIR\resources. Close Arc Power and try again."
     Abort
   install_files_ok:
+  ; Mandatory post-install verification: the exe that will launch must
+  ; report exactly the packaged VERSION. Fail closed here, before any
+  ; legacy process is stopped or any legacy file is touched.
+  StrCpy $legacyProbePath "$INSTDIR\Arc Power.exe"
+  Call arcPowerLegacyProbeExe
+  StrCmpS $legacyProbeVersion "${VERSION}" install_version_verified
+    MessageBox MB_ICONSTOP "The installed Arc Power executable did not verify (expected version ${VERSION}). Setup will close without migrating any older installation."
+    Abort
+  install_version_verified:
 
   ; Non-native-only payloads stage the Electron compatibility service beside
   ; the host. Native-only payloads do not contain this folder.
@@ -693,50 +2056,8 @@ Section "Install"
     CreateShortCut "$DESKTOP\Arc Power.lnk" "$INSTDIR\Arc Power.exe" "" "$INSTDIR\Arc Power.exe" 0 "" "" "Arc Power"
   install_desktop_shortcut_done:
 
-  ; An older Arc Power install leaves an HKCU uninstall registration behind: the
-  ; 1.4.0 per-user install under ${LOCALAPPDATA}\Programs, and a moved or
-  ; redirected install whose InstallLocation is this same folder spelled with an
-  ; extended-length ("\\?\") prefix or a trailing separator. Only the
-  ; registration is ours to remove, never the folder or its files. A missing
-  ; value, a custom folder, another user's profile or any other location is left
-  ; alone. Under elevation HKCU and ${LOCALAPPDATA} resolve to the elevating user,
-  ; so a standard user who authenticated as a different administrator is
-  ; untouched; that conservative miss is preferable to deleting a stranger's key.
-  StrCpy $legacyRegistrationRemoved 0
-  ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
-  ${If} $0 == ""
-    Goto install_legacy_registration_done
-  ${EndIf}
-  ; $1 = recorded location, $2 = this install folder, $3 = the 1.4.0 per-user
-  ; folder. All three are normalized so every spelling of one folder compares
-  ; equal (StrCmp is case-insensitive, like the registry path comparison).
-  Push $0
-  Call arcPowerNormalizeInstallLocation
-  Pop $1
-  Push "$INSTDIR"
-  Call arcPowerNormalizeInstallLocation
-  Pop $2
-  ; $LOCALAPPDATA follows SetShellVarContext exactly like $APPDATA: under "all"
-  ; it does not resolve to the user's profile, so the 1.4.0 per-user spelling
-  ; can never match there. Switch for that spelling and the two comparisons, and
-  ; restore "all" on both paths before any other work runs. The HKCU delete is a
-  ; registry operation on the elevating account and stays outside the region.
-  SetShellVarContext current
-  Push "$LOCALAPPDATA\Programs\Arc Power"
-  Call arcPowerNormalizeInstallLocation
-  Pop $3
-  StrCmp $1 $2 install_legacy_registration_remove
-  StrCmp $1 $3 install_legacy_registration_remove
-  SetShellVarContext all
-  Goto install_legacy_registration_done
-  install_legacy_registration_remove:
-    SetShellVarContext all
-    ClearErrors
-    DeleteRegKey HKCU "${UNINSTALL_KEY}"
-    IfErrors install_legacy_registration_done
-    StrCpy $legacyRegistrationRemoved 1
-    DetailPrint "Removed a stale Arc Power uninstall registration for $1; its files were left in place."
-  install_legacy_registration_done:
+  ; The stale HKCU registration is handled by the legacy migration phase
+  ; after the HKLM registration below (stop + revalidate first).
 
   ; EstimatedSize is in KB and must be written as a DWORD.
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
@@ -752,6 +2073,21 @@ Section "Install"
   WriteRegDWORD HKLM "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINSTALL_KEY}" "NoRepair" 1
   WriteRegDWORD HKLM "${UNINSTALL_KEY}" "EstimatedSize" "$0"
+  ; Legacy migration phase: an in-place validated install only sheds
+  ; the stale HKCU registration; a validated out-of-place legacy
+  ; install migrates now (stop -> revalidate -> cleanup -> repoint).
+  ${If} $legacyState == 2
+    ClearErrors
+    DeleteRegKey HKCU "${UNINSTALL_KEY}"
+    ${IfNot} ${Errors}
+      StrCpy $legacyRegistrationRemoved 1
+    ${EndIf}
+  ${ElseIf} $legacyState == 1
+    Call arcPowerLegacyMigrate
+  ${EndIf}
+  ${If} $legacyNotice != ""
+    DetailPrint $legacyNotice
+  ${EndIf}
 SectionEnd
 
 ; ---------------------------------------------------------------------------

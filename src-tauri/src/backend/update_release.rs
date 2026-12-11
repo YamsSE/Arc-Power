@@ -1,7 +1,7 @@
 //! Pure release selection for the native updater (and compatibility fallback).
 //! The input is fetched release JSON plus trusted build/version metadata; this
 //! module performs no network, filesystem, or renderer-facing work.
-use super::arc_sleep_policy::{js_number, js_trim};
+use super::arc_sleep_policy::js_trim;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 use url::Url;
@@ -57,15 +57,30 @@ fn parse_release_tag(value: Option<&Value>) -> Option<String> {
     captures.get(1).map(|value| value.as_str().to_owned())
 }
 
-fn newer_version(latest: &str, current: &str) -> bool {
-    let latest: Vec<f64> = latest.split('.').map(|part| js_number(Some(&Value::String(part.into())))).collect();
-    let current: Vec<f64> = current.split('.').map(|part| js_number(Some(&Value::String(part.into())))).collect();
-    for index in 0..latest.len().max(current.len()) {
-        let left = latest.get(index).copied().unwrap_or(0.0);
-        let right = current.get(index).copied().unwrap_or(0.0);
-        if left != right { return !((left - right) <= 0.0); }
+/// Strict x.y.z only: exactly three non-empty all-digit components that
+/// fit u128. Anything else (v prefix, whitespace, sign, missing/extra
+/// components, overflow) is malformed and can never be "newer".
+pub(crate) fn parse_strict_version(value: &str) -> Option<[u128; 3]> {
+    let mut components = [0u128; 3];
+    let mut parts = value.split('.');
+    for component in components.iter_mut() {
+        let part = parts.next()?;
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) { return None; }
+        *component = part.parse::<u128>().ok()?;
     }
-    false
+    if parts.next().is_some() { return None; }
+    Some(components)
+}
+
+/// True only when both versions are strict x.y.z and `latest` is numerically
+/// greater. Malformed input on either side is not newer and is diagnosed;
+/// components compare as integers, never through f64.
+fn newer_version(latest: &str, current: &str) -> bool {
+    let (Some(latest), Some(current)) = (parse_strict_version(latest), parse_strict_version(current)) else {
+        eprintln!("[update-release-select] malformed version in release check (latest={latest:?}, current={current:?}); treating the release as not newer");
+        return false;
+    };
+    latest > current
 }
 
 fn array_string(value: &Value) -> String {
@@ -196,6 +211,57 @@ mod tests {
         assert_eq!(select(&untrusted, &json!("portable"), &json!("1.2.5")).unwrap(), unavailable());
         let missing = release("https://github.com/YamsSE/Arc-Power/releases/download/v1.3.0/Arc-Power_Portable.exe", Value::Null);
         assert!(select(&missing, &json!("portable"), &json!("1.2.5")).unwrap_err().contains("SHA-256"));
+    }
+
+
+    #[test]
+    fn newer_version_requires_strict_well_formed_versions_on_both_sides() {
+        assert!(newer_version("1.4.1", "1.4.0"));
+        assert!(!newer_version("1.4.0", "1.4.0"));
+        assert!(!newer_version("1.3.9", "1.4.0"));
+        assert!(newer_version("2.0.0", "1.9.9"));
+        assert!(!newer_version("1.9.9", "2.0.0"));
+        assert!(!newer_version("01.4.0", "1.4.0"));
+        // 9007199254740993 is 2^53 + 1: an f64 comparator calls these equal.
+        assert!(newer_version("1.9007199254740993.0", "1.9007199254740992.0"));
+        assert!(!newer_version("1.9007199254740992.0", "1.9007199254740993.0"));
+        assert!(!newer_version("1.9007199254740993.0", "1.9007199254740993.0"));
+        // u128 boundary: max is well-formed, max + 1 overflows to malformed.
+        assert!(newer_version("340282366920938463463374607431768211455.0.0", "1.0.0"));
+        assert!(!newer_version("340282366920938463463374607431768211455.0.0", "340282366920938463463374607431768211455.0.0"));
+        assert!(!newer_version("340282366920938463463374607431768211456.0.0", "1.0.0"));
+        assert!(!newer_version("1.0.0", "340282366920938463463374607431768211456.0.0"));
+        assert!(!newer_version("340282366920938463463374607431768211456.0.0", "340282366920938463463374607431768211456.0.0"));
+        let malformed = [
+            "v1.4.0", "", "1.4", "1.4.0.1", " 1.4.0", "1.4.0 ", "+1.4.0", "-1.4.0",
+            "1.4.x", "1..0", "99999999999999999999999999999999999999999999999999.0.0",
+        ];
+        for bad in malformed {
+            assert!(!newer_version(bad, "1.4.0"), "candidate {bad:?} must not be newer");
+            assert!(!newer_version("1.4.0", bad), "current {bad:?} must not make a release newer");
+            assert!(!newer_version(bad, bad), "malformed {bad:?} must never be newer than itself");
+        }
+    }
+
+    #[test]
+    fn select_treats_malformed_current_version_as_unavailable_never_available() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let value = release("https://github.com/YamsSE/Arc-Power/releases/download/v1.3.0/Arc-Power_Portable.exe", json!(digest));
+        assert_eq!(select(&value, &json!("portable"), &json!("1.2.5")).unwrap()["available"], true);
+        for current in ["v1.2.0", "", "1.2", "1.2.5.1", " 1.2.5", "1.2.5 ", "+1.2.5", "1.2.x"] {
+            assert_eq!(
+                select(&value, &json!("portable"), &json!(current)).unwrap(),
+                unavailable(),
+                "current {current:?} must be unavailable, never available"
+            );
+        }
+        // An overflowing candidate component is malformed, not newer.
+        let mut overflow = value.clone();
+        overflow["tag_name"] = json!(format!("v{}.0.0", "9".repeat(50)));
+        assert_eq!(select(&overflow, &json!("portable"), &json!("1.2.5")).unwrap(), unavailable());
+        // The pre-existing non-string current-version error contract is preserved.
+        assert!(select(&value, &json!("portable"), &Value::Null).is_err());
+        assert!(select(&value, &json!("portable"), &json!(125)).is_err());
     }
 
     #[test]

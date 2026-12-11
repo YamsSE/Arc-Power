@@ -13,7 +13,7 @@ import { dashboardNeedsFullRender } from '../pure/status.ts';
 import type { DashboardSig } from '../pure/status.ts';
 import { buildDeviceSelect } from '../components/device-select.ts';
 import { decodeDriverVersion, shaderUnits } from '../pure/driver.ts';
-import { cpuCardRows, ghzFreqText, rebarState, vramRowValue } from '../pure/sysinfo.ts';
+import { cpuCardRows, cpuClockDisplay, isRealGpuController, rebarState, vramRowValue } from '../pure/sysinfo.ts';
 import { formatGpuMemoryGb } from '../pure/gpu-memory.ts';
 import { cpuIconKeyOf, cpuIconPath, gpuIconKeyOf, gpuIconPath } from '../pure/hardware-icons.ts';
 import { deviceHardwareKey } from '../pure/device.ts';
@@ -37,9 +37,9 @@ import { dashboardSparklinePaths, nearestDashboardTelemetryPoint } from '../pure
  *  (" @ 4.3 GHz" joins the static cores/threads
  *  half); a null/non-finite/<= 0 sample -> honest '-' (never a fake number,
  *  matching the Monitoring tile's ghzFreq contract). */
-function liveFreqRowText(sample: TelemetrySample | null): string {
-  const text = ghzFreqText(sample?.cpuFreqMhz);
-  return text === '-' ? ' @ - GHz' : ` @ ${text}`;
+function liveFreqRowText(sample: TelemetrySample | null, baseMhz: number | null | undefined): string {
+  const clock = cpuClockDisplay(sample?.cpuFreqMhz, baseMhz, sample?.cpuFreqSource);
+  return ` @ ${clock.value} ${clock.unit}`;
 }
 
 /** M17c: the Board partner row value - '<AIB vendor> (<model>)' from the
@@ -582,7 +582,7 @@ function updateDashboardPulse(ctx: PageContext): void {
 function dashboardGpuCard(device: AppState['devices'][number], index: number, total: number, state: AppState, visible = true): HTMLElement {
   const displayName = dashboardGpuDisplayName(device);
   const sample = dashboardSampleFor(state, device);
-  const rebar = rebarState(device.osController ? { rebarActive: device.osController.rebarActive } : null);
+  const rebar = rebarState(device.osController);
   const aib = aibOf(device.pciSubsysVendorId, device.pciSubsysId)
     ?? aibOfPnpDeviceId(device.osController?.pnpDeviceId);
   const isAmd = device.gpuVendor === 'amd'
@@ -649,7 +649,7 @@ function dashboardGpuCard(device: AppState['devices'][number], index: number, to
       el('div', { class: 'kv', 'data-label': 'VRAM' }, [el('span', { class: 'dashboard-vram-value' }, [
         el('span', { text: vramRowValue(device.vramBytes, device.memType) }),
         el('span', { class: 'dashboard-vram-separator', 'aria-hidden': 'true', text: '·' }),
-        el('span', { class: `chip rebar-pill rebar-pill-compact status-${rebar.level}`, text: rebar.label }),
+        el('span', { class: `chip rebar-pill rebar-pill-compact status-${rebar.level}`, text: rebar.label, title: rebar.title }),
       ])]),
       ...(sharedMemoryBytesOf(device, null) !== null
         ? [el('div', { class: 'kv', 'data-label': 'Shared GPU Memory' }, [el('span', { text: `${formatGpuMemoryGb(sharedMemoryBytesOf(device, null))} GB` })])]
@@ -859,7 +859,10 @@ export const dashboardPage: Page = {
       pnpDeviceId?: string | null;
       driverVersion?: string | null;
       rebarActive?: boolean | null;
-    } | null = device?.osController ?? (!device ? s.osGpu : null);
+      rebarSource?: string | null;
+      rebarBarBytes?: number | null;
+      rebarDriver?: string | null;
+    } | null = device?.osController ?? (!device ? s.sysinfo?.videoControllers?.find((c) => c.name && isRealGpuController(c)) ?? s.osGpu : null);
     const rebarController = osController
       ? { ...osController, rebarActive: osController.rebarActive ?? null }
       : null;
@@ -935,7 +938,7 @@ export const dashboardPage: Page = {
             el('div', { class: 'kv', 'data-label': 'Cores / Clock' }, [
               el('span', { class: 'kv-cores-clock' }, [
                 el('span', { text: sysRows.coresClock }),
-                el('span', { class: 'kv-live-freq', text: liveFreqRowText(s.latestSample) }),
+                el('span', { class: 'kv-live-freq', text: liveFreqRowText(s.latestSample, s.sysinfo?.cpu?.maxClockMhz), title: cpuClockDisplay(s.latestSample?.cpuFreqMhz, s.sysinfo?.cpu?.maxClockMhz, s.latestSample?.cpuFreqSource).title }),
               ]),
             ]),
             // M4-H (C2)/M4J (B)/M4L (A): the Memory row gains the RAM TYPE
@@ -1006,7 +1009,7 @@ export const dashboardPage: Page = {
                   el('div', { class: 'kv', 'data-label': 'VRAM' }, [el('span', { class: 'dashboard-vram-value' }, [
                     el('span', { text: vramRowValue(s.vendorInfo?.vramBytes ?? s.osGpu?.vramBytes, null) }),
                     el('span', { class: 'dashboard-vram-separator', 'aria-hidden': 'true', text: '·' }),
-                    el('span', { class: `chip rebar-pill rebar-pill-compact status-${osRebar.level}`, text: osRebar.label }),
+                    el('span', { class: `chip rebar-pill rebar-pill-compact status-${osRebar.level}`, text: osRebar.label, title: osRebar.title }),
                   ])]),
                   ...(sharedMemoryBytesOf(null, s.osGpu) !== null
                     ? [el('div', { class: 'kv', 'data-label': 'Shared GPU Memory' }, [el('span', { text: `${formatGpuMemoryGb(sharedMemoryBytesOf(null, s.osGpu))} GB` })])]
@@ -1068,7 +1071,11 @@ export const dashboardPage: Page = {
     // frequency, GHz always) tracks the telemetry tick in place - same
     // pattern as the GPU clocks row.
     const liveFreq = container.querySelector<HTMLElement>('.sysinfo-card .kv-live-freq');
-    if (liveFreq) liveFreq.textContent = liveFreqRowText(ctx.store.get().latestSample);
+    if (liveFreq) {
+      const state = ctx.store.get();
+      liveFreq.textContent = liveFreqRowText(state.latestSample, state.sysinfo?.cpu?.maxClockMhz);
+      liveFreq.title = cpuClockDisplay(state.latestSample?.cpuFreqMhz, state.sysinfo?.cpu?.maxClockMhz, state.latestSample?.cpuFreqSource).title;
+    }
     updateDashboardPulse(ctx);
   },
 

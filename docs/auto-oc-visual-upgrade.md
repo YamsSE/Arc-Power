@@ -1,5 +1,7 @@
 # Auto Tuning: dial visual upgrade, credit progress, and modal chrome
 
+> 2026-12-10: Corrected the scope line to separate 5 s PL and voltage windows; VF search is historical (removed with VF Overclock on 2026-12-08).
+
 Purpose: replace the dial's step-count readout and inner bar with an honest
 **credit** dial driven by one rAF spring, restructure the progress surface into a
 header band / body / footer tray with a stage chip and telemetry tiles, and stop
@@ -615,9 +617,9 @@ runner contracts are unchanged.
   `Run preview`; the enable predicate is now `!refusal && (preview || (gate &&
   expectedTarget))`. The VF preview follows the same rule with `vfRefusal`.
 - **The scope sentence is one spec line per mode**, built by `scopeLine()`:
-  - core: `5 s PL+voltage · 20 s per core step · 60 s validation · VRAM 25 MHz → 2500`
+  - core: `5 s PL · 5 s voltage · 20 s per core step · 60 s validation · VRAM 25 MHz → 2500`
   - VF undervolt: `UV anchor lift · 24 s windows · 60 s validation`
-  - VF search: `14-row search · 8 s windows · 60 s validation`
+  - VF search: `14-row search · 8 s windows · 60 s validation` (historical; removed with VF Overclock on 2026-12-08)
 - **Layout evidence**: at 880 px with everything collapsed the modal is
   **581.55 px** (previously 620.27 px, −38.72 px). At 640 px it is 686.36 px and
   its actions sit at 792 px inside a 900 px viewport; expanding preflight reaches

@@ -40,7 +40,7 @@ pub fn enumerate() -> Vec<OsAdapter> {
         if !real_controller(&name, &pnp) { continue; }
         let Some(hardware) = registry_string(handle, &info, SPDRP_HARDWAREID) else { continue; };
         let Some((vendor_id, device_id, subsys)) = parse_hardware_id(&hardware) else { continue; };
-        let bdf = registry_string(handle, &info, SPDRP_LOCATION_INFORMATION).and_then(|value| parse_location(&value));
+        let bdf = device_bdf(handle, &info);
         let vram_bytes = registry_memory(vendor_id, device_id, subsys.as_deref());
         let gpu_vendor = vendor_name(vendor_id);
         // Vendor-aware so an AMD APU row reports integrated (the Intel-only
@@ -108,10 +108,7 @@ pub(crate) fn enumerate_for_alias_validation() -> Result<Vec<OsAdapter>, String>
             if !pnp_matches_pci(&pnp, vendor_id, device_id) {
                 return Err(format!("SetupAPI PNP and PCI identities disagree for {pnp}"));
             }
-            let location = checked_registry_string(handle, &info, SPDRP_LOCATION_INFORMATION)?;
-            let bdf = parse_location(&location)
-                .filter(|(bus, device, function)| *bus <= 255 && *device <= 31 && *function <= 7
-                    && (*bus, *device, *function) != (0, 0, 0))
+            let bdf = device_bdf(handle, &info)
                 .ok_or_else(|| format!("SetupAPI returned an incomplete PCI location for {pnp}"))?;
             let gpu_vendor = vendor_name(vendor_id);
             let (subsys_id, subsys_vendor_id) = split_subsys(subsys.as_deref());
@@ -234,6 +231,40 @@ fn registry_string(handle: isize, info: &windows_sys::Win32::Devices::DeviceAndD
     (end > 0).then(|| String::from_utf16_lossy(&units[..end]))
 }
 
+#[cfg(windows)]
+fn device_bdf(handle: isize, info: &windows_sys::Win32::Devices::DeviceAndDriverInstallation::SP_DEVINFO_DATA) -> Option<(u32, u32, u32)> {
+    use windows_sys::Win32::{Devices::{DeviceAndDriverInstallation::*, Properties::*}, Foundation::DEVPROPKEY};
+    fn property(handle: isize, info: &SP_DEVINFO_DATA, key: &DEVPROPKEY, expected: u32) -> Option<Vec<u8>> {
+        let mut kind = 0;
+        let mut required = 0;
+        unsafe { SetupDiGetDevicePropertyW(handle, info, key, &mut kind, std::ptr::null_mut(), 0, &mut required, 0); }
+        if required == 0 || required > 8192 { return None; }
+        let mut bytes = vec![0; required as usize];
+        let mut actual = 0;
+        if unsafe { SetupDiGetDevicePropertyW(handle, info, key, &mut kind, bytes.as_mut_ptr(), required, &mut actual, 0) } == 0
+            || kind != expected || actual == 0 || actual > required { return None; }
+        bytes.truncate(actual as usize);
+        Some(bytes)
+    }
+    let bus = property(handle, info, &DEVPKEY_Device_BusNumber, DEVPROP_TYPE_UINT32)
+        .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok()).map(u32::from_le_bytes);
+    let paths = property(handle, info, &DEVPKEY_Device_LocationPaths, DEVPROP_TYPE_STRING_LIST)
+        .and_then(|bytes| {
+            if bytes.len() < 4 || bytes.len() % 2 != 0 { return None; }
+            let units: Vec<u16> = bytes.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+            if !units.ends_with(&[0, 0]) { return None; }
+            units[..units.len() - 2].split(|u| *u == 0).map(String::from_utf16).collect::<Result<Vec<_>, _>>().ok()
+        }).unwrap_or_default();
+    let mut address = [0u8; 4];
+    let mut kind = 0;
+    let mut actual = 0;
+    let address = if unsafe { SetupDiGetDeviceRegistryPropertyW(handle, info, SPDRP_ADDRESS, &mut kind, address.as_mut_ptr(), 4, &mut actual) } != 0
+        && kind == 4 && actual == 4 { Some(u32::from_le_bytes(address)) } else { None };
+    let text = registry_string(handle, info, SPDRP_LOCATION_INFORMATION);
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    select_bdf(&paths, bus, address, text.as_deref())
+}
+
 fn real_controller(name: &str, pnp: &str) -> bool {
     let lowered = name.to_ascii_lowercase();
     if ["basic", "microsoft", "virtual", "remote", "displaylink", "indirect", "mirror"]
@@ -278,6 +309,33 @@ fn parse_location(value: &str) -> Option<(u32, u32, u32)> {
     let regex = LOCATION.get_or_init(|| regex::Regex::new(r"(?i)bus\s*(\d+)\s*,?\s*device\s*(\d+)\s*,?\s*function\s*(\d+)").unwrap());
     let captures = regex.captures(value)?;
     Some((captures[1].parse().ok()?, captures[2].parse().ok()?, captures[3].parse().ok()?))
+}
+
+fn valid_bdf(bdf: (u32, u32, u32)) -> Option<(u32, u32, u32)> {
+    (bdf.0 <= 255 && bdf.1 <= 31 && bdf.2 <= 7 && bdf != (0, 0, 0)).then_some(bdf)
+}
+
+fn select_bdf(paths: &[&str], bus: Option<u32>, address: Option<u32>, text: Option<&str>) -> Option<(u32, u32, u32)> {
+    // PCI(XXYY) is device/function relative to its parent, never a bus number.
+    // SPDRP_ADDRESS encodes device in the high word and function in the low word.
+    static PCI_SEGMENT: OnceLock<regex::Regex> = OnceLock::new();
+    let segment = PCI_SEGMENT.get_or_init(|| regex::Regex::new(r"(?i)^PCI\(([0-9a-f]{2})([0-9a-f]{2})\)$").unwrap());
+    if let Some(bus) = bus {
+        let mut found = None;
+        for path in paths {
+            let Some(captures) = path.rsplit('#').next().and_then(|part| segment.captures(part)) else { continue; };
+            let Some(bdf) = u32::from_str_radix(&captures[1], 16).ok()
+                .zip(u32::from_str_radix(&captures[2], 16).ok())
+                .and_then(|(device, function)| valid_bdf((bus, device, function))) else { continue; };
+            if found.is_some_and(|previous| previous != bdf) { return None; }
+            found = Some(bdf);
+        }
+        if found.is_some() { return found; }
+        if let Some(bdf) = address.and_then(|value| valid_bdf((bus, value >> 16, value & 0xffff))) {
+            return Some(bdf);
+        }
+    }
+    text.and_then(parse_location).and_then(valid_bdf)
 }
 
 fn pnp_matches_pci(pnp: &str, vendor_id: u16, device_id: u16) -> bool {
@@ -349,6 +407,24 @@ pub fn registry_memory(_vendor_id: u16, _device_id: u16, _subsys: Option<&str>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bdf_sources_are_locale_independent_and_fail_closed() {
+        let localized = Some("PCI-Bus 3, Gerät 0, Funktion 0");
+        assert_eq!(select_bdf(&["PCIROOT(0)#PCI(0300)"], Some(0), None, localized), Some((0, 3, 0)));
+        assert_eq!(select_bdf(&["PCIROOT(0)#PCI(0300)#PCI(0000)"], Some(3), None, localized), Some((3, 0, 0)));
+        assert_eq!(select_bdf(&["PCIROOT(0)#PCI(0300)#PCI(0201)"], Some(5), Some(0x001e0000), Some("bus 9 device 1 function 0")), Some((5, 2, 1)));
+        assert_eq!(select_bdf(&["PCIROOT(0)#PCI(0300)", "PCIROOT(0)#PCI(0400)"], Some(1), Some(0x001e0000), None), None);
+        // Behind a bridge, the last segment is 0:0, not the bridge's 3:0.
+        assert_eq!(select_bdf(&["PCIROOT(0)#PCI(0300)#PCI(0000)"], Some(0), None, localized), None);
+        assert_eq!(select_bdf(&["PCIROOT(0)#PCI(0300)"], None, None, localized), None);
+        assert_eq!(select_bdf(&[], Some(3), Some(0x001e0000), localized), Some((3, 30, 0)));
+        assert_eq!(select_bdf(&[], Some(3), Some(0x00001e00), localized), None);
+        assert_eq!(select_bdf(&[], None, None, Some("PCI bus 1, device 0, function 0")), Some((1, 0, 0)));
+        assert_eq!(select_bdf(&[], None, None, Some("bus 0 device 0 function 0")), None);
+        assert_eq!(select_bdf(&[], None, None, Some("bus 256 device 0 function 0")), None);
+        assert_eq!(select_bdf(&["PCIROOT(0)#PCI(2000)"], Some(1), None, localized), None);
+        assert_eq!(select_bdf(&[], Some(1), Some(0x00010008), localized), None);
+    }
     #[test]
     fn hardware_and_location_parsing_is_case_insensitive() {
         assert_eq!(parse_hardware_id("PCI\\VEN_10DE&DEV_2684&SUBSYS_146219da&REV_A1"),

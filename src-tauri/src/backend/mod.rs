@@ -51,6 +51,7 @@ pub mod windows_display_modes;
 pub mod shared_memory_override;
 pub mod lock_apply;
 pub mod legacy_igcl;
+pub mod launch_redirect;
 pub mod lhm_bridge;
 pub mod pawnio;
 pub mod cpu_frequency;

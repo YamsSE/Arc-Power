@@ -21,7 +21,7 @@ import {
 } from './pure/vf-undervolt.ts';
 import {
   AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC, CURVE_SWEEP_STRESS_FRACTION, AUTO_OC_VRAM_STEP_MHZ, AUTO_OC_VRAM_TARGET_MHZ,
-  autoOcStressEvidence, isAutoOcRetryableWindowAbortReason, planVramStage,
+  autoOcStressEvidence, isAutoOcRetryableWindowAbortReason, planVramStage, wheaCoverageWarning, normalizeWheaRecords,
   type AutoOcStageInput, type AutoOcStressEvidence,
 } from './pure/auto-oc.ts';
 import {
@@ -46,7 +46,14 @@ export interface VfUndervoltWindow {
   artifactErrorCount?: number | null;
   vramAllocationComplete?: boolean | null;
   wheaErrorCount?: number | null;
+  wheaRecords?: number | readonly unknown[];
   wheaAvailable?: boolean | null;
+  wheaChecked?: boolean | null;
+  wheaStage?: string | null;
+  wheaReasonCode?: string | null;
+  wheaError?: string | null;
+  wheaCoverage?: import('./types.ts').WheaCoverage | null;
+  wheaWarning?: import('./types.ts').WheaWarning | null;
   sysmanAvailable?: boolean | null;
   sysmanError?: string | null;
   driverFaultCount?: number | null;
@@ -175,6 +182,8 @@ export interface VfUndervoltApi {
 }
 
 export interface VfUndervoltRowResult {
+  /** Host-reported record count; absent when the host did not report it. */
+  wheaRecords?: number;
   id: string;
   kind: 'baseline' | 'candidate' | 'vram' | 'validation';
   offset: number | null;
@@ -211,6 +220,8 @@ export interface VfUndervoltRowResult {
 }
 
 export interface VfUndervoltStatus {
+  wheaWarningText?: string | null;
+  wheaWarning?: import('./types.ts').WheaWarning | null;
   phase: 'idle' | 'running' | 'restoring' | 'completed' | 'failed' | 'cancelled';
   rows: VfUndervoltRowResult[];
   activeIndex: number;
@@ -249,7 +260,7 @@ export interface VfUndervoltOptions {
   abortTemperatureC?: number;
 }
 
-const SYS_LANE_ADVISORY = 'Device-health lane unavailable (advisory); WHEA/TDR/artifact checks still gate this window.';
+const SYS_LANE_ADVISORY = 'Device-health lane unavailable (advisory); observed WHEA/TDR/artifact faults still gate this window.';
 
 function mean(values: number[]): number | null {
   const finite = values.filter((value) => Number.isFinite(value));
@@ -319,6 +330,7 @@ export async function runVfUndervolt(
   const pollMs = options.pollMs ?? 1000;
   const abortC = options.abortTemperatureC ?? 85;
   const rows: VfUndervoltRowResult[] = [];
+  const noWheaRows = new Set<string>();
   const status: VfUndervoltStatus = {
     phase: 'running', rows, activeIndex: -1, baselineMeanMhz: null, noiseMhz: null, meanNoiseMhz: null, clockRangeMhz: null, anchorIndex: null,
     winner: null, winnerMeanMhz: null, voltageDeltaMv: null, voltageMeasured: false,
@@ -334,6 +346,7 @@ export async function runVfUndervolt(
   }));
   const emit = (): void => {
     for (const row of status.rows) {
+      if (noWheaRows.has(row.id) && !row.detail.includes('no WHEA coverage')) row.detail += ' · no WHEA coverage';
       if ((row.state === 'failed' || row.state === 'unverified') && !row.causes?.length) row.causes = [{ kind: 'other' }];
       row.vramDeltaMhz = row.observedVramMhz !== null && row.vramMhz !== null
         ? row.observedVramMhz - row.vramMhz : null;
@@ -389,6 +402,16 @@ export async function runVfUndervolt(
   const laneNote = (): string => laneAdvisory ? ' · ' + laneAdvisory : '';
   const noteLane = (sample: VfUndervoltWindow | null): void => {
     if (!sample) return;
+    const activeRow = status.rows[status.activeIndex];
+    const records = normalizeWheaRecords(sample.wheaRecords);
+    if (activeRow && records !== undefined) activeRow.wheaRecords = records;
+    const warning = wheaCoverageWarning({ available: sample.wheaAvailable, checked: sample.wheaChecked,
+      stage: sample.wheaStage, reasonCode: sample.wheaReasonCode, error: sample.wheaError, coverage: sample.wheaCoverage }, sample.wheaWarning);
+    if (warning) {
+      if (!status.wheaWarningText || (status.wheaWarningText.includes('(unchecked)') && !warning.includes('(unchecked)'))) status.wheaWarningText = warning;
+      if (activeRow) noWheaRows.add(activeRow.id);
+    }
+    if (sample.wheaWarning) status.wheaWarning ??= sample.wheaWarning;
     if (sample.sysmanAvailable === false
       || (typeof sample.sysmanError === 'string' && sample.sysmanError.length > 0)) {
       laneAdvisory = SYS_LANE_ADVISORY;
@@ -433,7 +456,6 @@ export async function runVfUndervolt(
     const failure = (detail: string, causes: RowCause[] = [{ kind: 'other' }]) => ({ detail, causes });
     if (!last) return failure('the Stability session returned no sample.');
     const reason = String(last.abortReason ?? '');
-    if (last.wheaAvailable === false) return failure('WHEA was unavailable, so the window is not verified.');
     // Preserve all named, attributable hardware events without using prose.
     const events: RowCause[] = [];
     if ((!input.vramEvidence && Number(last.artifactErrorCount ?? 0) > 0) || reason === 'artifact-error') events.push({ kind: 'artifact' });

@@ -364,19 +364,79 @@ function portableParentExecutableFile() {
   }
 }
 
-function installedRegistryMatchesExecutable() {
-  if (!app.isPackaged || process.platform !== 'win32') return false;
-  const registration = readInstalledRegistryRegistration();
-  if (!registration?.InstallLocation) return false;
-  return path.resolve(registration.InstallLocation).toLowerCase() === path.dirname(process.execPath).toLowerCase();
+// HKLM-first installed-build classification. The per-machine NSIS setup
+// registers under HKLM; HKCU is the legacy per-user spelling. A hive counts
+// only when its InstallLocation is the running executable's directory, the
+// executable named there exists, and its FileVersion is strict x.y.z. A
+// present-but-invalid HKLM entry is diagnosed and falls through to HKCU.
+// Classification only: nothing here deletes or repairs a registration. The
+// classifier is pure (readers injected) so fixtures can pin it, apart from
+// the module-scope `path` it resolves with.
+function classifyInstalledRegistryRegistration({ readRegistration, executablePath, executableExists, executableFileVersion } = {}) {
+  const diagnostics = [];
+  for (const source of ['HKLM', 'HKCU']) {
+    let registration = null;
+    try { registration = readRegistration?.(source); } catch { registration = null; }
+    if (!registration) continue;
+    const invalid = (reason) => diagnostics.push(`${source} registration present but invalid for installed-build classification: ${reason}; falling through to the next source`);
+    const installLocation = typeof registration.InstallLocation === 'string' ? registration.InstallLocation.trim() : '';
+    if (!installLocation) { invalid('InstallLocation is missing'); continue; }
+    if (path.resolve(installLocation).toLowerCase() !== path.dirname(path.resolve(executablePath)).toLowerCase()) {
+      invalid(`InstallLocation ${installLocation} is not the running executable directory`);
+      continue;
+    }
+    const candidateExe = path.join(path.resolve(installLocation), path.basename(executablePath));
+    if (!executableExists(candidateExe)) { invalid(`executable does not exist: ${candidateExe}`); continue; }
+    const fileVersion = executableFileVersion(candidateExe);
+    if (typeof fileVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(fileVersion)) {
+      invalid(`executable FileVersion is not strict x.y.z: ${JSON.stringify(fileVersion ?? null)}`);
+      continue;
+    }
+    return { source, registration, executablePath: candidateExe, fileVersion, diagnostics };
+  }
+  return { source: null, registration: null, executablePath: null, fileVersion: null, diagnostics };
 }
 
-function readInstalledRegistryRegistration() {
-  if (!app.isPackaged || process.platform !== 'win32') return null;
+function installedExecutableFileVersion(executablePath) {
+  if (!executablePath || process.platform !== 'win32') return null;
   try {
     const output = execFileSync('powershell.exe', [
       '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-      '-Command', "try { $entry = Get-ItemProperty -LiteralPath 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Arc Power' -ErrorAction Stop; [pscustomobject]@{ DisplayName = [string]$entry.DisplayName; DisplayVersion = [string]$entry.DisplayVersion; InstallLocation = [string]$entry.InstallLocation; DisplayIcon = [string]$entry.DisplayIcon; UninstallString = [string]$entry.UninstallString } | ConvertTo-Json -Compress } catch {}",
+      '-Command', `[Diagnostics.FileVersionInfo]::GetVersionInfo('${String(executablePath).replaceAll("'", "''")}').FileVersion`,
+    ], { encoding: 'utf8', windowsHide: true, timeout: 2000 });
+    const text = String(output).trim();
+    return text || null;
+  } catch {
+    return null;
+  }
+}
+
+function installedRegistryMatchesExecutable() {
+  if (!app.isPackaged || process.platform !== 'win32') return false;
+  const classification = classifyInstalledRegistryRegistration({
+    readRegistration: (source) => readInstalledRegistryRegistration(source),
+    executablePath: process.execPath,
+    executableExists: (candidate) => { try { return fs.existsSync(candidate); } catch { return false; } },
+    executableFileVersion: installedExecutableFileVersion,
+  });
+  for (const diagnostic of classification.diagnostics) {
+    console.warn(`[installed-registry] ${diagnostic}`);
+  }
+  return classification.source !== null;
+}
+
+function readInstalledRegistryRegistration(hive = 'HKCU') {
+  if (!app.isPackaged || process.platform !== 'win32') return null;
+  // The NSIS setup registers per-machine in the 64-bit HKLM view (SetRegView
+  // 64); this packaged process is 64-bit, so the default PowerShell view
+  // reads the same key. The hive is chosen from internal literals only.
+  const hivePath = hive === 'HKLM'
+    ? 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Arc Power'
+    : 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Arc Power';
+  try {
+    const output = execFileSync('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-Command', `try { $entry = Get-ItemProperty -LiteralPath '${hivePath}' -ErrorAction Stop; [pscustomobject]@{ DisplayName = [string]$entry.DisplayName; DisplayVersion = [string]$entry.DisplayVersion; InstallLocation = [string]$entry.InstallLocation; DisplayIcon = [string]$entry.DisplayIcon; UninstallString = [string]$entry.UninstallString } | ConvertTo-Json -Compress } catch {}`,
     ], { encoding: 'utf8', windowsHide: true, timeout: 2000 });
     const text = String(output).trim();
     return text ? JSON.parse(text) : null;

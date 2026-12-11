@@ -913,7 +913,14 @@ fn build_text(settings: &Settings, latest: &BTreeMap<String, Value>, stats: &Fps
 
     let mut cpu_fields = Vec::new();
     if enabled("cpu-util") { cpu_fields.push(format!("{}%", number(latest.values().find_map(|sample| sample.get("cpuUtilPct").and_then(Value::as_f64)), 0, "-"))); }
-    if enabled("cpu-clock") { cpu_fields.push(format!("{}GHz", number(latest.values().find_map(|sample| sample.get("cpuFreqMhz").and_then(Value::as_f64)).map(|value| value / 1000.0), 1, "-"))); }
+    if enabled("cpu-clock") {
+        let clock = latest.values().find_map(|sample| sample.get("cpuFreqMhz").and_then(Value::as_f64).map(|value| (sample, value)));
+        let marker = match clock {
+            Some((sample, value)) if value > 0.0 && matches!(sample.get("cpuFreqSource").and_then(Value::as_str), Some("pdh-estimate" | "power-information" | "registry-base")) => "~",
+            _ => "",
+        };
+        cpu_fields.push(format!("{}{}GHz", marker, number(clock.map(|(_, value)| value / 1000.0), 1, "-")));
+    }
     if enabled("cpu-temp") { cpu_fields.push(temperature(latest.values().find_map(|sample| sample.get("cpuTempC").and_then(Value::as_f64)), &settings.temperature_unit)); }
     if enabled("cpu-power") { cpu_fields.push(format!("{}W", number(latest.values().find_map(|sample| sample.get("cpuPowerW").and_then(Value::as_f64)), 1, "-"))); }
     // Row labels own naming now: the CPU heading is the compact model name
@@ -1065,6 +1072,26 @@ impl RtssOsdHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn estimated_cpu_clock_is_marked_only_for_positive_values() {
+        let settings = Settings { stats: ["cpu-clock".to_string()].into_iter().collect(), ..Settings::default() };
+        for source in [Some("pdh-estimate"), Some("power-information"), Some("registry-base"), Some("lhm-msr"), None] {
+            let mut latest = BTreeMap::new();
+            latest.insert("cpu".into(), json!({"cpuFreqMhz": 2435, "cpuFreqSource": source}));
+            let text = build_text(&settings, &latest, &FpsStats::default(), false, None);
+            let expected = if matches!(source, Some("pdh-estimate" | "power-information" | "registry-base")) { "~2.4GHz" } else { "2.4GHz" };
+            assert!(text.contains(expected), "{text}");
+            if source.is_none() || source == Some("lhm-msr") { assert!(!text.contains('~')); }
+        }
+        for value in [json!(null), json!(0), json!(-100)] {
+            let mut latest = BTreeMap::new();
+            latest.insert("cpu".into(), json!({"cpuFreqMhz": value, "cpuFreqSource": "pdh-estimate"}));
+            let marked = build_text(&settings, &latest, &FpsStats::default(), false, None);
+            latest.insert("cpu".into(), json!({"cpuFreqMhz": value}));
+            assert_eq!(marked, build_text(&settings, &latest, &FpsStats::default(), false, None));
+        }
+    }
 
     #[test]
     fn legacy_overlay_renderer_keeps_the_rtss_lane_hidden() {
