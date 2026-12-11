@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="docs/branding/Arc-Power-Main-Logo-Navy.png?v=1.4.0" alt="Arc Power" width="540">
+  <img src="docs/branding/Arc-Power-Main-Logo-Navy.png?v=1.4.1" alt="Arc Power" width="540">
 </p>
 
 <p align="center">
   <a href="https://discord.gg/nXAjasHy6e"><img src="https://api.iconify.design/simple-icons/discord.svg?color=%235865F2" alt="Join the Arc Power Discord" title="Join the Arc Power Discord" width="22" height="22"></a>
 </p>
 
-# Arc Power Ver. 1.4.0
+# Arc Power Ver. 1.4.1
 
 Arc Power is an open source Windows application for Intel Arc GPU tuning, monitoring, and control. Version 1.4.0 adds **Auto Tuning** for Arc B570 and B580 - one supervised run to a stable overclock and undervolt - and a new **Overlay Editor** for the in-game overlay, alongside a UI refresh across the app.
 
@@ -70,7 +70,7 @@ Build the Tauri renderer and compile the Windows release host with your Rust and
 npm ci --prefix src-tauri/frontend-deps
 node scripts/build-tauri-frontend.mjs
 cargo build --manifest-path src-tauri/Cargo.toml --locked --release
-npm run dist -- src-tauri/target/release/arc-power-tauri.exe dist-tauri/1.4.0
+npm run dist -- src-tauri/target/release/arc-power-tauri.exe dist-tauri/1.4.1
 ```
 
 ## First steps

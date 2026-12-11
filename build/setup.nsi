@@ -35,7 +35,7 @@ AllowRootDirInstall false
 CRCCheck on
 
 !ifndef VERSION
-  !error "VERSION is required, for example /DVERSION=1.4.0"
+  !error "VERSION is required, for example /DVERSION=1.4.1"
 !endif
 !ifndef PAYLOAD
   !error "PAYLOAD is required and must point at the staged win-unpacked folder"

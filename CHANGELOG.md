@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.1 — 2026-12-11
+
+### Fixed
+
+- **Stability Lab and Auto Tuning no longer stop solely because WHEA cannot be sampled.** When Windows hardware-error events can’t be read, the run can continue and reports the coverage gap instead of treating it as a clean result. WHEA events that are successfully read still count against the run. The stress-test dialog and affected Tuning and Undervolt steps show when coverage was missing.
+- **AMD CPU clocks could read too low.** The sensor bridge now reports the highest measured core clock instead of averaging core sensors together with effective-clock readings. Dashboard and Monitoring use the same display, and the monitor log records which source supplied the reading.
+- **Estimated CPU clocks are now marked in overlays.** The RTSS OSD and Arc Power Overlay prefix fallback readings with `~` (for example, `~2.4 GHz`). Direct core-clock readings stay unmarked.
+- **ReBAR could be reported on the wrong GPU.** ReBAR evidence now requires a unique adapter match, and PCI location matching no longer depends on localised Windows text. If Arc Power can’t identify the adapter reliably, it shows **ReBAR ?** instead of borrowing another GPU’s result. The tooltip shows the available evidence.
+- **Temperature limit could not be applied from Tuning in native-only builds.** Applying a temperature limit was rejected before reaching the driver, so the setting was never written. It now uses the native leased temperature path, including the optional supervised stress-test lease.
+- **Updating from 1.3.6 could leave the old version behind.** The installer now migrates a validated legacy install into the standard Program Files location, removes it only after the new install is verified, and repoints shortcuts and startup entries. Launching a stale shortcut now opens the newer installed build instead of the old version again.
+
 ## 1.4.0 — 2026-12-10
 
 ### Added
