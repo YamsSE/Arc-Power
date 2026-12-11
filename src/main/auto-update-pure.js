@@ -8,13 +8,36 @@ const ASSET_NAMES = Object.freeze({
   portable: 'Arc-Power_Portable.exe',
 });
 
+/**
+ * Strict x.y.z parts as BigInt, or null when malformed. Only a string of
+ * exactly three non-empty all-digit components counts: no v prefix,
+ * whitespace, sign, missing/extra components, or non-string input. BigInt
+ * keeps huge components exact where Number would silently round them.
+ */
+// 2^128 - 1: components above the Rust parser's u128 range are malformed
+// here too, so both comparators agree on exactly which versions are valid.
+const MAX_STRICT_VERSION_COMPONENT = 340282366920938463463374607431768211455n;
+
+function strictVersionParts(value) {
+  if (typeof value !== 'string' || !/^\d+\.\d+\.\d+$/.test(value)) return null;
+  const parts = value.split('.').map((part) => BigInt(part));
+  return parts.some((part) => part > MAX_STRICT_VERSION_COMPONENT) ? null : parts;
+}
+
+/**
+ * -1/0/1 for strict x.y.z inputs on both sides (the sign contract callers
+ * used). Malformed input on either side returns NaN — as a Number-parsing
+ * comparator did before — so callers must treat a non-positive result,
+ * NaN included, as "not newer"; `compareVersions(x, y) > 0` is the only
+ * safe newer-check.
+ */
 export function compareVersions(a, b) {
-  const pa = String(a).split('.').map(Number);
-  const pb = String(b).split('.').map(Number);
-  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
-    const na = pa[i] ?? 0;
-    const nb = pb[i] ?? 0;
-    if (na !== nb) return na - nb;
+  const pa = strictVersionParts(a);
+  const pb = strictVersionParts(b);
+  if (!pa || !pb) return NaN;
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] < pb[i]) return -1;
+    if (pa[i] > pb[i]) return 1;
   }
   return 0;
 }

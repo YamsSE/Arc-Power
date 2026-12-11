@@ -57,6 +57,14 @@ export async function checkForUpdates({ buildKind = 'portable', selectReleaseNat
       || !(selection.assetSize === null || (Number.isSafeInteger(selection.assetSize) && selection.assetSize > 0))) {
       throw new Error('Native updater returned invalid trusted release metadata');
     }
+    // The native selector is not trusted on its own say-so: re-verify with
+    // the strict comparator that the selection is actually newer than the
+    // running build before any asset metadata is cached as trusted. A stale,
+    // equal, or malformed selection is unavailable, never an update.
+    if (!(compareVersions(selection.version, currentVersion) > 0)) {
+      console.warn(`[update] native release selection ${JSON.stringify(selection.version)} is not strictly newer than current version ${JSON.stringify(currentVersion)}; treating the update as unavailable`);
+      return { available: false };
+    }
     latestVersion = selection.version;
     expectedSha256 = selection.expectedSha256;
     asset = {
@@ -68,7 +76,10 @@ export async function checkForUpdates({ buildKind = 'portable', selectReleaseNat
   } else {
     latestVersion = parseReleaseTag(response.tag_name);
     if (!latestVersion) return { available: false };
-    if (compareVersions(latestVersion, currentVersion) <= 0) return { available: false };
+    if (!(compareVersions(latestVersion, currentVersion) > 0)) {
+      console.warn(`[update] release version ${JSON.stringify(latestVersion)} is not strictly newer than current version ${JSON.stringify(currentVersion)}; treating the update as unavailable`);
+      return { available: false };
+    }
     asset = selectReleaseAsset(response, buildKind);
     if (!asset) return { available: false };
     expectedSha256 = parseSha256Digest(asset.assetDigest);

@@ -312,11 +312,145 @@ export function stageNativeDistribution({ nativeExecutable, compatibilityDirecto
   return { unpacked, provenance };
 }
 
-export function buildNativePortable(options, { runBuilder = spawnSync } = {}) {
+/// D5 release version-consistency gate. Every version source that reaches a
+/// shipped artifact must agree exactly, and each must be strict x.y.z:
+/// package.json, the Cargo.toml [package] version (dependency versions are
+/// never the crate version), tauri.conf.json, the NSIS VERSION define in
+/// build/setup.nsi, and the staged executable's FileVersion. The gate runs
+/// after the packaged-exe staging proof and before NSIS packaging, so a
+/// mismatch fails closed with nothing published.
+const RELEASE_VERSION_PATTERN = /^\d+\.\d+\.\d+$/;
+
+/// Read the NSIS VERSION source value from build/setup.nsi text. The setup
+/// takes VERSION from the compiler command line (/DVERSION=...), so its
+/// only in-file literal is a !define VERSION or the example in the !ifndef
+/// guard. Either counts only when ${VERSION} actually drives the FileVersion
+/// version key and the registered DisplayVersion; an unconsumed literal (or
+/// a setup that stopped consuming the define) reads as null and fails.
+export function readNsisVersionDefine(setupText) {
+  const text = String(setupText ?? '');
+  const consumesVersion = /VIAddVersionKey[^\n]*"FileVersion"\s*"\$\{VERSION\}"/.test(text)
+    && /WriteRegStr\s+HKLM[^\n]*"DisplayVersion"\s*"\$\{VERSION\}"/.test(text);
+  if (!consumesVersion) return null;
+  const defined = text.match(/!define\s+VERSION\s+"?([^"\s]+)"?/)?.[1];
+  if (defined) return defined;
+  return text.match(/\/DVERSION=([^\s"]+)/)?.[1] ?? null;
+}
+
+/// Read a PE string FileVersion through Windows FileVersionInfo (the same
+/// source the sharpening postprocess probe uses). Returns null when the
+/// file is missing or carries no FileVersion, which the gate treats as a
+/// failed source, never as a pass.
+export function readExecutableFileVersion(file) {
+  const target = path.resolve(file);
+  if (process.platform !== 'win32' || !existsSync(target)) return null;
+  try {
+    const result = spawnSync('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-Command', `[Diagnostics.FileVersionInfo]::GetVersionInfo('${target.replaceAll("'", "''")}').FileVersion`,
+    ], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+    if (result.status !== 0) return null;
+    const text = String(result.stdout ?? '').trim();
+    return text || null;
+  } catch {
+    return null;
+  }
+}
+
+/// Gather every release version source under `root` plus the staged
+/// executable's FileVersion. Missing or unparseable sources read as null so
+/// the assertion can print each one instead of dying on the first read.
+export function readReleaseVersionSources({ root, stagedExecutable, readFileVersion } = {}) {
+  const base = root ? path.resolve(root) : projectRoot;
+  const readText = (relative) => {
+    const file = path.join(base, relative);
+    return existsSync(file) ? readFileSync(file, 'utf8') : null;
+  };
+  const jsonVersion = (relative) => {
+    const text = readText(relative);
+    if (text === null) return null;
+    try {
+      const version = JSON.parse(text).version;
+      return typeof version === 'string' ? version : null;
+    } catch {
+      return null;
+    }
+  };
+  const cargoText = readText('src-tauri/Cargo.toml');
+  let cargoVersion = null;
+  if (cargoText !== null) {
+    const section = cargoText.split(/^\[package\]\s*$/m)[1]?.split(/^\[/m)[0] ?? '';
+    cargoVersion = section.match(/^version\s*=\s*"([^"]+)"/m)?.[1] ?? null;
+  }
+  const nsiText = readText('build/setup.nsi');
+  const staged = stagedExecutable ? path.resolve(stagedExecutable) : null;
+  const stagedVersion = staged
+    ? (readFileVersion ? readFileVersion(staged) : readExecutableFileVersion(staged))
+    : null;
+  return {
+    root: base,
+    packageVersion: jsonVersion('package.json'),
+    cargoVersion,
+    tauriVersion: jsonVersion('src-tauri/tauri.conf.json'),
+    nsisVersion: nsiText === null ? null : readNsisVersionDefine(nsiText),
+    stagedExeFileVersion: typeof stagedVersion === 'string' ? stagedVersion : null,
+    stagedExecutable: staged,
+  };
+}
+
+/// Fail closed unless every source is strict x.y.z and all five agree.
+/// The failure prints every source and value so the odd one out is visible
+/// without re-running probes. Returns the agreed version.
+export function assertReleaseVersionConsistency(sources) {
+  const entries = [
+    ['package.json version', sources.packageVersion],
+    ['src-tauri/Cargo.toml [package] version', sources.cargoVersion],
+    ['src-tauri/tauri.conf.json version', sources.tauriVersion],
+    ['build/setup.nsi VERSION define', sources.nsisVersion],
+    [`staged executable FileVersion (${sources.stagedExecutable ?? 'unknown path'})`, sources.stagedExeFileVersion],
+  ];
+  const problems = [];
+  for (const [label, value] of entries) {
+    if (typeof value !== 'string' || !RELEASE_VERSION_PATTERN.test(value)) {
+      problems.push(`${label} is missing or not strict x.y.z: ${JSON.stringify(value ?? null)}`);
+    }
+  }
+  const wellFormed = new Set(entries
+    .map(([, value]) => value)
+    .filter((value) => typeof value === 'string' && RELEASE_VERSION_PATTERN.test(value)));
+  if (problems.length === 0 && wellFormed.size !== 1) {
+    problems.push(`release versions disagree: ${[...wellFormed].join(', ')}`);
+  }
+  if (problems.length > 0) {
+    throw new Error([
+      'Release version sources are inconsistent; refusing to package:',
+      ...entries.map(([label, value]) => `  ${label}: ${JSON.stringify(value ?? null)}`),
+      ...problems.map((problem) => `  - ${problem}`),
+      'Make package.json, the Cargo.toml [package] version, tauri.conf.json, the NSIS VERSION define and the staged executable FileVersion agree, then rebuild the host and stage again.',
+    ].join('\n'));
+  }
+  return entries[0][1];
+}
+
+/// Gate a staged distribution: read all five sources and require agreement.
+export function assertPackagedReleaseVersion({ root, stagedExecutable, readFileVersion } = {}) {
+  return assertReleaseVersionConsistency(readReleaseVersionSources({ root, stagedExecutable, readFileVersion }));
+}
+
+export function buildNativePortable(options, { runBuilder = spawnSync, readFileVersion } = {}) {
   if (process.platform !== 'win32') throw new Error('Windows is required to build the native distribution wrappers');
   const { unpacked, provenance } = stageNativeDistribution(options);
   const output = path.resolve(options.outputDirectory);
-  const packageVersion = JSON.parse(readFileSync(path.join(projectRoot, 'package.json'), 'utf8')).version;
+  // D5 gate: the packaged-exe staging proof inside stageNativeDistribution
+  // is done; refuse here, before NSIS packaging (compileSetup below), the
+  // portable wrapper, asset staging into the output, or any publish step.
+  // The agreed version also becomes the NSIS /DVERSION= value, so the define
+  // the compiler receives is the gated one, not a fresh re-read.
+  const packageVersion = assertPackagedReleaseVersion({
+    root: options.projectRoot,
+    stagedExecutable: path.join(unpacked, 'Arc Power.exe'),
+    readFileVersion,
+  });
   const changelog = path.join(projectRoot, 'CHANGELOG.md');
   if (existsSync(changelog)) {
     cpSync(changelog, path.join(output, 'CHANGELOG.md'));
