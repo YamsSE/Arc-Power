@@ -6552,6 +6552,22 @@ fn main() {
     // Only one Arc Power instance may own the tray, overlays, hotkeys and
     // recording engine. Mock runs (smoke/UI tests) are exempt so parallel
     // harnesses still work; a second real launch exits quietly.
+    // Launch redirect guard (D2): a stale build must hand off to a strictly
+    // newer registered Arc Power before it can claim the single-instance
+    // mutex below or start the broker/backend. The internal worker modes
+    // above (portable update, registry helper, installer handoff, relaunch
+    // waiter, boot-apply) dispatch and exit before this point, and the
+    // guard itself skips portable, mock, and already-redirected launches.
+    // A spawn failure fails closed: starting the stale UI would silently
+    // hide the newer registered build.
+    match arc_power_tauri::backend::launch_redirect::run_early_launch_redirect_guard(&launch_args) {
+        arc_power_tauri::backend::launch_redirect::LaunchRedirectOutcome::Continue => {}
+        arc_power_tauri::backend::launch_redirect::LaunchRedirectOutcome::Redirected => std::process::exit(0),
+        arc_power_tauri::backend::launch_redirect::LaunchRedirectOutcome::Failed(error) => {
+            eprintln!("Arc Power launch redirect failed: {error}");
+            std::process::exit(1);
+        }
+    }
     let test_launch = launch_args.iter().any(|arg| arg == "--mock");
     let _instance_guard = if test_launch { None } else { acquire_single_instance() };
     if !test_launch && _instance_guard.is_none() {

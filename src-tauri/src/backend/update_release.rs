@@ -60,7 +60,7 @@ fn parse_release_tag(value: Option<&Value>) -> Option<String> {
 /// Strict x.y.z only: exactly three non-empty all-digit components that
 /// fit u128. Anything else (v prefix, whitespace, sign, missing/extra
 /// components, overflow) is malformed and can never be "newer".
-fn parse_strict_version(value: &str) -> Option<[u128; 3]> {
+pub(crate) fn parse_strict_version(value: &str) -> Option<[u128; 3]> {
     let mut components = [0u128; 3];
     let mut parts = value.split('.');
     for component in components.iter_mut() {
