@@ -116,4 +116,4 @@ For diagnostics, enable Log to file in Settings. Telemetry logs are saved in you
 - [Third-party notices](THIRD_PARTY_NOTICES.txt)
 
 Arc Power is not affiliated with or endorsed by Intel Corporation. OBS integration is powered by [Ascent OBS](https://github.com/judehek/ascent-obs).
-Arc Power is Developed with the Help of AI Tools, Authored and Reviewed by @YamsSE and @SixPie174632251
+Arc Power is Developed with the Help of AI Tools, Authored and Reviewed by [@YamsSE](https://github.com/YamsSE) and [@SixPie174632251](https://github.com/SixPie174632251)
