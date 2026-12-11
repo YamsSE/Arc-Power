@@ -488,8 +488,7 @@ fn spawn_lane<R: Runtime>(
         // but each lane keeps its own resolved VRAM source.
         let mut vram_resolver = VramTempResolver::default();
         let mut vram_note: Option<String> = None;
-        // The CPU-frequency source label is a host diagnostic, not a sample
-        // key; log it when it changes instead of once per tick.
+        // Log source transitions as well as publishing the source on each sample.
         let mut cpu_freq_note: Option<CpuFreqSource> = None;
         while !thread_stop.load(Ordering::Acquire) {
             let (mut sample, cpu_freq_source) = compose_sample(&lhm, &mut cpu_frequency, target.as_ref(), device_id, device_key.as_deref(), generation);
@@ -572,21 +571,30 @@ fn compose_sample(lhm: &Arc<Mutex<LhmTelemetry>>, cpu_frequency: &mut CpuFrequen
     (sample, source)
 }
 
-/// Fill a missing CPU clock from the ordered source chain. LHM's MSR average
+/// Fill a missing CPU clock from the ordered source chain. LHM's MSR maximum
 /// wins whenever the sample already carries a positive `cpuFreqMhz`; otherwise
 /// the PDH estimate, `NtPowerInformation` and finally the labelled registry
 /// base clock are tried in that order. When every source is absent the field
 /// stays absent rather than becoming a fabricated zero.
 ///
-/// Returns the source that supplied the value for the host log. This is a
-/// diagnostic only: no extra key is added to the telemetry sample.
+/// Publish the source alongside the value and return it for the host log.
 fn apply_cpu_frequency(sample: &mut Value, cpu_frequency: &mut CpuFrequency) -> Option<CpuFreqSource> {
-    let measured = sample.get("cpuFreqMhz").and_then(Value::as_f64).is_some_and(|mhz| mhz > 0.0);
-    if measured { return Some(CpuFreqSource::LhmMsr); }
-    let reading = cpu_frequency.sample_reading()?;
+    let measured = sample.get("cpuFreqMhz").and_then(Value::as_f64).filter(|mhz| mhz.is_finite() && *mhz > 0.0);
+    let reading = measured.map(|mhz| (mhz, CpuFreqSource::LhmMsr))
+        .or_else(|| cpu_frequency.sample_reading().map(|reading| (reading.mhz, reading.source)));
     let sample = sample.as_object_mut()?;
-    sample.insert("cpuFreqMhz".into(), json!(reading.mhz));
-    Some(reading.source)
+    match reading {
+        Some((mhz, source)) => {
+            sample.insert("cpuFreqMhz".into(), json!(mhz));
+            sample.insert("cpuFreqSource".into(), json!(source.label()));
+            Some(source)
+        }
+        None => {
+            sample.remove("cpuFreqMhz");
+            sample.remove("cpuFreqSource");
+            None
+        }
+    }
 }
 
 /// Fill `gpuMemUsedBytes` from the D3DKMT segment reader when the field is
@@ -849,7 +857,7 @@ mod tests {
         }
         let rows = || Some(vec![ProcessorMhz { number: 0, current_mhz: 4200, max_mhz: 4200 }]);
 
-        // 1. All four present: the LHM MSR average already in the sample wins.
+        // 1. All four present: the LHM MSR maximum already in the sample wins.
         let mut sample = json!({"cpuFreqMhz": 4000.0});
         let mut freq = CpuFrequency::with_sources(
             Some(4192),
@@ -858,6 +866,7 @@ mod tests {
         );
         assert_eq!(apply_cpu_frequency(&mut sample, &mut freq), Some(CpuFreqSource::LhmMsr));
         assert_eq!(sample["cpuFreqMhz"], 4000.0);
+        assert_eq!(sample["cpuFreqSource"], "lhm-msr");
 
         // 2. MSR absent and PDH absent: power-info supplies the clock.
         let mut sample = json!({});
@@ -868,6 +877,7 @@ mod tests {
         );
         assert_eq!(apply_cpu_frequency(&mut sample, &mut freq), Some(CpuFreqSource::PowerInformation));
         assert_eq!(sample["cpuFreqMhz"], 4200.0);
+        assert_eq!(sample["cpuFreqSource"], "power-information");
 
         // 3. MSR, PDH and power-info absent: the labelled base clock.
         let mut sample = json!({});
@@ -878,12 +888,14 @@ mod tests {
         );
         assert_eq!(apply_cpu_frequency(&mut sample, &mut freq), Some(CpuFreqSource::RegistryBase));
         assert_eq!(sample["cpuFreqMhz"], 4192.0);
+        assert_eq!(sample["cpuFreqSource"], "registry-base");
 
         // 4. All four absent: the field is omitted, never 0.
         let mut sample = json!({});
         let mut freq = CpuFrequency::with_sources(None, None, None);
         assert_eq!(apply_cpu_frequency(&mut sample, &mut freq), None);
         assert!(sample.get("cpuFreqMhz").is_none());
+        assert!(sample.get("cpuFreqSource").is_none());
 
         // An LHM zero is not a measurement: the chain replaces it.
         let mut zeroed = json!({"cpuFreqMhz": 0.0});
@@ -894,6 +906,7 @@ mod tests {
         );
         assert_eq!(apply_cpu_frequency(&mut zeroed, &mut freq), Some(CpuFreqSource::PdhEstimate));
         assert_eq!(zeroed["cpuFreqMhz"], 4192.0);
+        assert_eq!(zeroed["cpuFreqSource"], "pdh-estimate");
     }
 
     #[test]

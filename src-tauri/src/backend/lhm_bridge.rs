@@ -176,9 +176,6 @@ fn is_fresh(sensor: &Value) -> bool { sensor.get("fresh") != Some(&Value::Bool(f
 fn first_value(sensors: &[&Value], predicate: impl Fn(&Value) -> bool) -> Option<f64> {
     sensors.iter().filter(|sensor| predicate(sensor)).find_map(|sensor| sensor_value(sensor))
 }
-fn average(values: &[f64]) -> Option<f64> {
-    (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
-}
 fn sensors_of(row: &Value) -> Vec<&Value> {
     row.get("sensors").and_then(Value::as_array).map(|rows| rows.iter().collect()).unwrap_or_default()
 }
@@ -222,7 +219,7 @@ fn is_cpu_core_clock(sensor: &Value) -> bool {
     // "Bus Speed"; a 100 MHz FSB must never become the CPU clock ("0.1 GHz").
     if sensor_type(sensor) != "clock" { return false; }
     let name = sensor_name(sensor);
-    name.contains("cpu core") || name.contains("core #")
+    !name.contains("(effective)") && (name.contains("cpu core") || name.contains("core #"))
 }
 
 fn map_system(hardware: &[&Value], out: &mut Map<String, Value>) {
@@ -239,9 +236,9 @@ fn map_system(hardware: &[&Value], out: &mut Map<String, Value>) {
         if let Some(value) = cpu_temp {
             out.insert("cpuTempC".into(), json!(value));
         }
-        let clocks: Vec<f64> = sensors.iter().filter(|sensor| is_cpu_core_clock(sensor))
-            .filter_map(|sensor| sensor_value(sensor)).filter(|value| *value > 0.0).collect();
-        if let Some(value) = average(&clocks) { out.insert("cpuFreqMhz".into(), json!(value)); }
+        let clock = sensors.iter().filter(|sensor| is_cpu_core_clock(sensor))
+            .filter_map(|sensor| sensor_value(sensor)).filter(|value| *value > 0.0).reduce(f64::max);
+        if let Some(value) = clock { out.insert("cpuFreqMhz".into(), json!(value)); }
         // Without the PawnIO kernel driver LHM's MSR power sensor still exists
         // but reads 0.0. Publish nothing rather than a fabricated "0.0 W"
         // (src/main/sys-stats.js:305 does the same for its power meter).
@@ -403,7 +400,7 @@ mod tests {
         let mapped = map_snapshot(&payload(), Some(&target));
         assert_eq!(mapped["cpuUtilPct"], 23.0);
         assert_eq!(mapped["cpuTempC"], 55.0);
-        assert_eq!(mapped["cpuFreqMhz"], 4100.0);
+        assert_eq!(mapped["cpuFreqMhz"], 4200.0);
         assert_eq!(mapped["cpuPowerW"], 65.0);
         assert_eq!(mapped["memoryUsedBytes"], 12.0 * 1024_f64.powi(3));
         assert_eq!(mapped["gpuUtilPct"], 42.0);
@@ -516,6 +513,17 @@ mod tests {
         assert_eq!(map_snapshot(&payload(), None)["cpuPowerW"], 65.0, "a positive value passes through unchanged");
     }
     #[test]
+    fn ryzen_uses_max_real_core_clock_excluding_effective_clocks() {
+        let mut fixture = payload();
+        let mut sensors = Vec::new();
+        for (index, mhz) in [4000.0, 4100.0, 4200.0, 4300.0, 4400.0, 4350.0].iter().enumerate() {
+            sensors.push(json!({"type":"Clock","name":format!("Core #{}", index + 1),"value":mhz}));
+            sensors.push(json!({"type":"Clock","name":format!("Core #{} (EfFeCtIvE)", index + 1),"value":if index == 0 { 9000.0 } else { 400.0 }}));
+        }
+        fixture["hardware"][0]["sensors"] = json!(sensors);
+        assert_eq!(map_snapshot(&fixture, None)["cpuFreqMhz"], 4400.0);
+    }
+    #[test]
     fn bus_speed_and_zero_core_clocks_never_become_the_cpu_clock() {
         // LHM exposes the FSB as a plain "Bus Speed" clock sensor. The broad
         // clock fallback turned its 100 MHz into "0.1 GHz".
@@ -523,11 +531,12 @@ mod tests {
         fixture["hardware"][0]["sensors"] = json!([
             {"type":"Load","name":"CPU Total","value":12.0},
             {"type":"Clock","name":"Bus Speed","value":100.0},
-            {"type":"Clock","name":"CPU Core #1","value":0.0}
+            {"type":"Clock","name":"CPU Core #1","value":0.0},
+            {"type":"Clock","name":"Core #2","value":-50.0}
         ]);
         let mapped = map_snapshot(&fixture, None);
         assert!(mapped.get("cpuFreqMhz").is_none(), "a bus-speed or zero core clock is not a CPU frequency");
-        // AMD-style core names still average into the reported clock.
+        // AMD-style core names still contribute to the reported clock.
         fixture["hardware"][0]["sensors"].as_array_mut().unwrap()
             .push(json!({"type":"Clock","name":"Core #1","value":3800.0}));
         assert_eq!(map_snapshot(&fixture, None)["cpuFreqMhz"], 3800.0);

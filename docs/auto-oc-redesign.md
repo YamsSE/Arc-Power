@@ -1,5 +1,7 @@
 # Auto Tuning: modal, staged PL/voltage/core, stress checks
 
+> 2026-12-10: Corrected the staged constants to the shipped code: core cap 175 MHz, separate 5 s PL and voltage windows (10 s total), VRAM 25 MHz steps to 2500 MHz with a 3 s settle and 8 s window; removed stale VF Overclock claims.
+
 Status: renderer half implemented (2026-12-01); native owned sweep still gated off.
 Supersedes the card-only surface.
 
@@ -10,9 +12,9 @@ Implemented now (renderer):
   range allows positive offsets (one step, capped by `range.max`; a
   negative-only range keeps the bounded -10 mV sweep to
   max(range.min, -0.2 V)), and **core offset +25 MHz steps to
-  min(200, range.max)**. Every candidate snaps to the device step grid so the
+  min(175, range.max)** (first step +25 MHz). Every candidate snaps to the device step grid so the
   planned value is the value the setter verifies. Soak windows are **per
-  stage**: PL+voltage share **one 5 s** window, core **20 s** per step, and the VRAM path runs **25 MHz to 2500 MHz** in 8 s windows followed by **one combined 60 s validation** of the full tuple (carried on the stage plan and used for the Stability run's `durationSec`). It classifies the
+  stage**: PL and voltage each get their **own 5 s** window (10 s total), core **20 s** per step, and the VRAM path runs **25 MHz to 2500 MHz** in 8 s windows (3 s settle) followed by **one combined 60 s validation** of the full tuple (carried on the stage plan and used for the Stability run's `durationSec`). It classifies the
   TDR/artifact/WHEA/thermal soak failures and gates a "passed" verdict on
   `artifactChecks > 0` - no artifact probe, no pass.
   WHEA: the current native and Electron monitors count records **since the run
@@ -94,14 +96,15 @@ the final message.
 
 The gate scope string is `staged-pl-voltage-core+vf-curve` (PL + scalar
 voltage + core offset + VF curve). The Auto Tuning button is present in every
-build kind, and a release build can run the core or VF sweep when Arc Power is
-elevated. The VF mode additionally requires a valid STOCK/LIVE reference, zero
-core offsets, Auto fan, no active profile, idle Arc Sleep/Stability Lab, and the
-live gate. A mock host remains write-free. The shipped default is enabled.
+build kind, and a release build can run the staged core sweep when Arc Power is
+elevated. **VF Overclock was removed on 2026-12-08**; the VF tab now offers
+Undervolt only, so the VF overclock details below are historical. A mock host
+remains write-free. The shipped default is enabled.
 
-The VF clock is informational. After PL, the runner captures an 8 s STOCK
-baseline and records each step's observed max clock and delta; a target/clock
-difference never fails or holds a point. A point passes on an accepted
+**Historical VF Overclock (removed 2026-12-08):** the VF clock was
+informational. After PL, the removed runner captured an 8 s STOCK baseline and
+recorded each step's observed max clock and delta; a target/clock difference
+never failed or held a point. A point passes on an accepted
 read-back, no new TDR/WHEA/artifact/threshold and <=85 C, and the sweep
 continues to the remaining points and the 60 s validation. The VF PL target is
 the app's device-limits/advanced ceiling, with the reported caps ceiling as a
@@ -246,12 +249,12 @@ live status and the persisted report, and a dead workload thread or grown
 ## Stages and defaults
 
 1. **PL stage** (stock core/voltage): one target, the **device maximum**
-   `range.max` (the user-approved power envelope). Applied together with the voltage step, then **one 5 s** window.
+   `range.max` (the user-approved power envelope). Applied alone, then its **own 5 s** window; the voltage step runs after this window and before core.
    Skipped when the live value is already at max. A failure keeps the live PL
    and continues; a thermal abort (>85 °C) stops the sweep and restores stock.
 2. **Voltage stage** (stock core, chosen PL): positive offsets are part of the
-   feature. If `controls.gpuVoltOffset` and `range.max > 0`, the target is
-   **+30 mV** capped by `range.max` - applied with the PL step, then the same **5 s** window. A negative-only
+   feature. If `controls.gpuVoltOffset` and `range.max > 0`, the target is a
+   single **+30 mV** step capped by `range.max` - applied **after the PL window and before the core ramp**, then its **own 5 s** window; the value is retained for the rest of the run and saved in the resulting profile. A negative-only
    range keeps the bounded **-10 mV** sweep from the live value to
    `max(range.min, -200 mV)`. This -200 mV is Auto Tuning's sweep bound for
    every family, not the slider floor: the exposed floor is Alchemist
@@ -259,7 +262,7 @@ live status and the persisted report, and a dead workload thread or grown
    Stock / -800 mV Advanced**. A failure steps back to the last good value and
    continues to core.
 3. **Core stage** (chosen PL/voltage): raise `gpuFreqOffsetMhz` in **+25 MHz**
-   steps to `min(200, range.max)`. The whole ramp runs inside **one continuous
+   steps (first step +25 MHz) to `min(175, range.max)`. The whole ramp runs inside **one continuous
    Stability session** - `start` once before the first step, every step windows
    that same run, `stop` once after the last step - so a step can never collide
    with the previous run's terminal-but-still-active native slot. Each step
@@ -278,7 +281,7 @@ live status and the persisted report, and a dead workload thread or grown
    shared-surface rule below).
 
 Each stage journals before every apply, verifies every read-back, soaks for its
-own window (PL+voltage 5 s combined, core 20 s windows) and returns the captured
+own window (PL and voltage 5 s each, 10 s total, core 20 s windows) and returns the captured
 pre-sweep tuple on every exit path. Every standalone soak (PL, voltage, a final
 validation that does not feed VRAM) is **joined** - cancelled/awaited once it
 reports a terminal state - so the next `start` never races the previous native
@@ -404,12 +407,13 @@ when the sensor exists, otherwise the derived effect is labelled.
 
 ## VRAM stage (Phase C)
 
-- Both tabs run one shared final stage after the core/VF validation: raise the
-  VRAM clock from the live value to `min(2500, range.max)` in **25 MHz** steps.
+- The core and Undervolt paths run one shared final VRAM stage after their own
+  validation: raise the VRAM clock from the live value to `min(2500, range.max)`
+  in **25 MHz** steps.
   The capability range/units are read at runtime: a whole-MHz range is used
   as-is and a GTS-shaped range converts x1000; the product never assumes the
   sample B580 range.
-- Each 8 s step journals → applies `{ vramFreqOffsetGts }` → verifies read-back
+- Each step journals → applies `{ vramFreqOffsetGts }` → verifies read-back
   → settles 3 s → runs an 8 s window (samples > 0, artifact delta > 0, no
   TDR/WHEA/threshold, ≤85 °C). The observed memory clock is informational.
 - A VRAM step fails when the observed memory clock does not move by at least
@@ -445,7 +449,8 @@ when the sensor exists, otherwise the derived effect is labelled.
 ## Live run (2026-12-01, Arc B580, earlier 75 s-step build)
 
 - **Envelope:** maximum power limit (raw 114 / 247.4 W), **+30 mV** voltage,
-  core **+25 / +50 / +75 / +100 / +125 / +150 / +175 / +200 MHz**.
+  core **+25 / +50 / +75 / +100 / +125 / +150 / +175 / +200 MHz**
+  (historical; the shipped cap is +175 MHz).
 - All six core steps passed real 75 s Stability soaks at 67-72 °C with WHEA,
   TDR and artifact checks clean (that build used 75 s steps; the shipped plan
   uses 20 s windows - see the re-validation below).
@@ -473,8 +478,10 @@ Auto Tuning modal over CDP.
 - PL stage read back **247.4 W** (raw 114); voltage stage **+30 mV**.
 - All four points were adopted; final curve top **3240 MHz**
   (1020/1730/2090/2450/2950/2990/3080/3200/3240/3240).
-- Final validation **60 samples / 51 artifact checks**; VRAM 7 x 10 MHz steps
-  plus the combined 60 s validation at **2445 MHz (60 samples / 49 checks)**.
+- Final validation **60 samples / 51 artifact checks**; the then-current VRAM
+  ladder (seven earlier-generation steps) reached **2445 MHz** plus the combined
+  60 s validation (60 samples / 49 checks). The shipped stage uses **25 MHz
+  steps to 2500 MHz** with a 3 s settle and an 8 s window.
 - Applied: adopted curve, +30 mV, PL 247.4 W, VRAM 2445, OC mode advanced,
   profile `auto-tuning-pci-0x00008086-0x0000e20b-3-0.0-vf` active; journal
   null.

@@ -333,6 +333,9 @@ export interface DeviceInfo {
     driverVersion: string | null;
     displayActive?: boolean | null;
     rebarActive: boolean | null;
+    rebarSource?: string | null;
+    rebarBarBytes?: number | null;
+    rebarDriver?: string | null;
     luid?: unknown;
   } | null;
   osLuid?: unknown;
@@ -589,6 +592,10 @@ export interface VideoControllerInfo {
    *  cross-check (any >= 1 GiB range from either). The PCIe row was
    *  REMOVED (the unpopulated 1/1 pattern made it a permanent '-'). */
   rebarActive: boolean | null;
+  deviceKey?: string | null;
+  rebarSource?: string | null;
+  rebarBarBytes?: number | null;
+  rebarDriver?: string | null;
 }
 
 /**
@@ -674,6 +681,7 @@ export interface TelemetrySample {
   cpuUtilPct?: number | null;
   cpuTempC?: number | null;
   cpuFreqMhz?: number | null;
+  cpuFreqSource?: 'lhm-msr' | 'pdh-estimate' | 'power-information' | 'registry-base' | null;
   gpuMemUsedBytes?: number | null;
   /** Live GPUAdapterMemory usage source for the selected adapter. */
   gpuMemorySource?: 'dedicated' | 'shared' | null;
@@ -728,9 +736,20 @@ export interface StabilityMetricLimits {
   gpuUtilPct: number;
   vramUsedBytes: number;
 }
+export interface WheaCoverage {
+  samples: number; failures: number; firstFailureAtUnix: number | null;
+  lastFailureAtUnix: number | null; continuous: boolean;
+}
+export interface WheaWarning {
+  code: 'whea-unreadable'; stage: string; reasonCode: string | null; message: string;
+}
 export interface StabilityWheaStatus {
   available: boolean;
-  checked: boolean;
+  checked?: boolean;
+  stage?: string;
+  reasonCode?: string | null;
+  records?: number;
+  coverage?: WheaCoverage;
   errorCount: number;
   /** The monitor's lifetime total when the run started; a delta of zero means
    *  every recorded WHEA event predates this run. */
@@ -770,6 +789,8 @@ export interface StabilityTdrPolicy {
 }
 
 export interface StabilityRunStatus {
+  /** Native count or a legacy report's record list. */
+  wheaRecords?: number | readonly unknown[];
   runId: string;
   state: StabilityRunState;
   /** False on the explicit `unknown` reply; absent on a real run status. */
@@ -841,6 +862,7 @@ export interface StabilityRunStatus {
   metrics?: StabilityLiveMetrics;
   limits?: StabilityMetricLimits;
   whea?: StabilityWheaStatus;
+  wheaWarning?: WheaWarning | null;
   outcome: StabilityOutcome | null;
   reason: string | null;
   /** The TDR policy in force when this run started. Absent on hosts that do
@@ -859,6 +881,9 @@ export interface StabilityRunStatus {
   endedAt: string | null;
 }
 export interface StabilityReport {
+  /** Native count or a legacy report's record list. */
+  wheaRecords?: number | readonly unknown[];
+  wheaWarning?: WheaWarning | null;
   runId: string;
   target: { id: number | null; deviceKey: string; name: string | null };
   settingsSnapshot: Record<string, unknown>;

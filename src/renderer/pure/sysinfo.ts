@@ -66,6 +66,18 @@ export function ghzFreqText(mhz: number | null | undefined): string {
   return value === '-' ? '-' : `${value} GHz`;
 }
 
+/** Shared clock presentation; never invent a live frequency or source. */
+export function cpuClockDisplay(mhz: number | null | undefined, baseMhz: number | null | undefined, source: import('../types.ts').TelemetrySample['cpuFreqSource']): { value: string; unit: string; title: string } {
+  const value = ghzFreq(mhz);
+  const base = ghzFreq(baseMhz);
+  const estimated = value !== '-' && (source === 'pdh-estimate' || source === 'power-information' || source === 'registry-base');
+  return {
+    value,
+    unit: value === '-' || base === '-' ? 'GHz' : `GHz · base ${base} GHz`,
+    title: estimated ? `Estimated CPU clock (${source})` : '',
+  };
+}
+
 /**
  * M4N (B.1): a byte count as GB with one decimal ('3.0' from 2971324416) -
  * the monitoring VRAM tile value (the M4M MiB tile's GB replacement).
@@ -264,17 +276,23 @@ export function vramRowValue(vramBytes: number | null | undefined, memType: stri
 
 /**
  * M4-D: the ReBAR verdict for the GPU card pill. True -> green
- * "ReBAR on"; false -> red "ReBAR off"; null -> grey "ReBAR -".
+ * "ReBAR on"; false -> red "ReBAR off"; null -> grey "ReBAR ?" with diagnostic details.
  */
 export interface RebarState {
   label: string;
   level: 'ok' | 'error' | 'unknown';
+  title: string;
 }
 
-export function rebarState(controller: Pick<VideoControllerInfo, 'rebarActive'> | null | undefined): RebarState {
-  if (controller?.rebarActive === true) return { label: 'ReBAR on', level: 'ok' };
-  if (controller?.rebarActive === false) return { label: 'ReBAR off', level: 'error' };
-  return { label: 'ReBAR -', level: 'unknown' };
+export function rebarState(controller: Pick<VideoControllerInfo, 'rebarActive' | 'rebarSource' | 'rebarBarBytes' | 'rebarDriver'> | null | undefined): RebarState {
+  if (controller?.rebarActive === true) return { label: 'ReBAR on', level: 'ok', title: '' };
+  if (controller?.rebarActive === false) return { label: 'ReBAR off', level: 'error', title: '' };
+  const details = [
+    controller?.rebarSource ? `source: ${controller.rebarSource}` : null,
+    typeof controller?.rebarBarBytes === 'number' ? `BAR: ${controller.rebarBarBytes} bytes` : null,
+    controller?.rebarDriver ? `driver: ${controller.rebarDriver}` : null,
+  ].filter(Boolean);
+  return { label: 'ReBAR ?', level: 'unknown', title: details.length ? `ReBAR unknown — ${details.join('; ')}` : 'ReBAR unknown — not yet read or unavailable' };
 }
 
 /**

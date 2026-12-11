@@ -1,11 +1,14 @@
 # Auto Tuning for Battlemage / B-series
 
+> 2026-12-10: Corrected the staged constants to the shipped code (core 175 MHz, VRAM 25 MHz to 2500 MHz) and labelled the removed VF Overclock scan details as historical.
+
 Status: the renderer-run staged sweep is the core live path; the pure VF
-planner, the continuous-session VF runner and the modal's VF mode are
-implemented. VF live follows the same native gate; a mock host stays
-write-free. `src-tauri/src/backend/auto_oc.rs` implements the ten preflight
-refusals, the bounded step plan, the journal validation and the sweep state
-machine, with unit tests; there is no native orchestrator, so the renderer-run
+planner and the continuous-session Undervolt runner are implemented, while the
+VF Overclock mode was removed on 2026-12-08. VF live follows the same native
+gate; a mock host stays write-free.
+`src-tauri/src/backend/auto_oc.rs` implements the ten preflight refusals, the
+bounded step plan, the journal validation and the sweep state machine, with unit
+tests; there is no native orchestrator, so the renderer-run
 sweep is the only live path. The renderer surface is the Tuning Controls
 header's Auto Tuning entry point, which opens the `auto-oc-modal.ts` dialog:
 preflight, the staged PL/voltage/core plan, per-step progress and the saved
@@ -504,7 +507,8 @@ write is generic.
 - capture the live/STOCK curves, PL, fan and OC mode and refuse invalid or
   reference-mismatched curves;
 - apply the app's PL ceiling, report the actual read-back as the driver max
-  (a clamp is **passed**, not a refusal), and run its 15 s window;
+  (a clamp is **passed**, not a refusal), and run its historical 15 s
+  `vf-scan-runner` window (the shipped staged PL window is 5 s);
 - capture an 8 s STOCK clock baseline, then start exactly one Stability session
   for the scan (`VF_SCAN_BUDGET_SEC + VF_SCAN_FINAL_SOAK_SEC + 120` = 780 s,
   600 ms cadence) and reuse it for every point and the final validation;
@@ -653,10 +657,11 @@ driver itself produces for a scalar offset.
   readback. The env read is compiled out of release builds; a release binary
   must not contain the variable name.
 
-The compact Auto Tuning modal has an **Overclock | Undervolt** segmented
-control (the internal modes stay `core` / `vf`; both tabs' run CTA reads
-**Auto Tuning**, and the mock preview reads "Run preview" / "Auto Tuning
-preview"). VF mode shows the VF preflight, the PL/Stock baseline/VF/validation
+**Historical (VF Overclock removed 2026-12-08; the VF tab now offers Undervolt
+only).** The compact Auto Tuning modal had an **Overclock | Undervolt**
+segmented control (the internal modes were `core` / `vf`; both tabs' run CTA
+read **Auto Tuning**, and the mock preview read "Run preview" / "Auto Tuning
+preview"). VF mode showed the VF preflight, the PL/Stock baseline/VF/validation
 plan and the Point/Observed-Δ/Target/Result/°C/Health table (plus PL and
 Validation rows). The mock preview reads the fixture curves and simulates the
 table with no writes; the
@@ -673,7 +678,7 @@ was stock mode, zero core offsets, fan Auto, no active profile, and STOCK==LIVE
 (10-point table, 1020-3210 MHz).
 
 **First run (strict-clock pass/fail).** The PL stage applied the then-reported
-247.4 W (raw 114) and passed its 15 s window. Point #8 (1095 mV), target
+247.4 W (raw 114) and passed its historical 15 s `vf-scan-runner` window. Point #8 (1095 mV), target
 3120 MHz, observed a 2833 MHz maximum; the 50 MHz clock gate marked it failed.
 The absolute restore setter returned `invalid-argument` and the immediate
 read-back missed the then-strict 2 mV verdict (now 150 mV). A later read showed STOCK frequencies
@@ -787,8 +792,9 @@ Auto Tuning modal over CDP.
 - All four points were adopted; the final curve top was **3240 MHz**
   (`vfCurve` 1020/1730/2090/2450/2950/2990/3080/3200/3240/3240).
 - Final validation: **60 samples / 51 artifact checks**, passed.
-- VRAM: 7 x 10 MHz steps (2435..2445, the 2450 target is not a whole step from
-  2445) plus the **combined 60 s validation** at **2445 MHz (60 samples / 49 checks)**.
+- VRAM: the shipped ladder is **25 MHz steps to 2500 MHz** (3 s settle, 8 s
+  window each); this earlier run used the pre-change ladder to **2445 MHz** plus
+  the **combined 60 s validation** (60 samples / 49 checks).
 - Applied tuple: adopted curve, `gpuVoltOffsetV` +30 mV, PL **247.4 W**,
   VRAM 2445 MHz, OC mode advanced, profile
   `auto-tuning-pci-0x00008086-0x0000e20b-3-0.0-vf` active; journal null.
@@ -798,8 +804,8 @@ Auto Tuning modal over CDP.
 - Start: **stock curve** (the previous failed core run had reset it), +30 mV,
   PL 247.4 W, VRAM 2445 MHz, OC mode stock, no active profile, journal null.
 - PL and voltage stages were skipped by the plan (already at max / +30 mV);
-  VRAM was skipped as already at the 2450 MHz target (2445 is within half a
-  step).
+  VRAM was skipped under the then-current target (2445 was within half a step).
+  The shipped target is 2500 MHz.
 - The whole ramp ran in **one continuous Stability session** - the per-step
   `start`/`stop` collision (`A Stability Lab run is already active` at step 2)
   is gone.

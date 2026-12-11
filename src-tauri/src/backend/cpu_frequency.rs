@@ -1,7 +1,7 @@
 //! CPU-frequency source chain for the native telemetry lane.
 //!
 //! Precedence, highest first:
-//! 1. LHM's MSR core-clock average, when the composed sample already carries a
+//! 1. LHM's MSR core-clock maximum, when the composed sample already carries a
 //!    positive `cpuFreqMhz` (handled by the caller in `telemetry.rs`);
 //! 2. the PDH `% Processor Performance` estimate
 //!    (`round(base × percent / 100)`, ports src/main/sys-stats.js:320-323);
@@ -28,11 +28,10 @@ use windows_sys::Win32::System::Performance::{
 #[cfg(windows)]
 const COUNTER_PATH: &str = r"\Processor Information(_Total)\% Processor Performance";
 
-/// Which source produced a reading. Only host logs/diagnostics consume it; it
-/// is not a telemetry wire key.
+/// Which source produced a reading, published as `cpuFreqSource`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CpuFreqSource {
-    /// LHM's MSR core-clock average, already in the sample.
+    /// LHM's MSR core-clock maximum, already in the sample.
     LhmMsr,
     /// The PDH `% Processor Performance` estimate.
     PdhEstimate,

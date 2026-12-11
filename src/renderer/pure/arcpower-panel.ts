@@ -7,6 +7,7 @@
 
 import {
   apiLabelOf,
+  cpuClockEstimateMarker,
   formatOverlayTemperature,
   normalizeOverlayStats,
   type OverlayRowCategory,
@@ -30,6 +31,7 @@ export interface ArcPowerPanelSample {
   fanRpm?: number[] | null;
   cpuUtilPct?: number | null;
   cpuFreqMhz?: number | null;
+  cpuFreqSource?: import('../types.ts').TelemetrySample['cpuFreqSource'];
   cpuTempC?: number | null;
   cpuPowerW?: number | null;
   memoryUsedBytes?: number | null;
@@ -174,7 +176,7 @@ export function arcpowerPanelModel(input: ArcPowerPanelInput): ArcPowerPanelMode
   const fpsTitle = input.rowLabels?.fps ?? null;
 
   const cpuRows: ArcPowerPanelRow[] = [];
-  if (enabled.has('cpu-clock')) cpuRows.push({ label: 'CPU clock', values: [capValue(cpu?.cpuFreqMhz, 'MHz')] });
+  if (enabled.has('cpu-clock')) cpuRows.push({ label: 'CPU clock', values: [cpuClockEstimateMarker(cpu?.cpuFreqMhz, cpu?.cpuFreqSource) + capValue(cpu?.cpuFreqMhz, 'MHz')] });
   if (enabled.has('cpu-util')) cpuRows.push({ label: 'CPU util', values: [capValue(cpu?.cpuUtilPct, '%')] });
   if (enabled.has('cpu-power')) {
     const values = [capValue(cpu?.cpuPowerW, 'W', 1)];

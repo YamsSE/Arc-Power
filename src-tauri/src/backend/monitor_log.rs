@@ -20,13 +20,13 @@ const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 /// A wedged disk must not grow the pending buffer without bound.
 const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 
-const COLUMNS: [(&str, usize); 22] = [
+const COLUMNS: [(&str, usize); 23] = [
     ("timestamp", 19), ("gpuClockMhz", 11), ("memClockMhz", 11), ("tempC", 5),
     ("powerW", 6), ("utilPct", 7), ("fanRpm", 6), ("cpuUtilPct", 10),
     ("cpuTempC", 8), ("cpuFreqMhz", 10), ("gpuMemUsedGb", 12), ("fps", 3),
     ("gpuVoltageV", 11), ("vramTempC", 9), ("cpuPowerW", 9), ("memoryUsedGb", 13),
     ("memoryCapacityGb", 16), ("frameTimeMs", 11), ("avgFps", 7), ("low1Pct", 7),
-    ("low01Pct", 8), ("p99", 5),
+    ("low01Pct", 8), ("p99", 5), ("cpuFreqSource", 17),
 ];
 
 pub(crate) fn monitor_log_header() -> String {
@@ -447,23 +447,24 @@ mod tests {
             "avgFps": 59.9,
             "low1Pct": 55.5,
             "low01Pct": 50.1,
-            "p99": 17.2
+            "p99": 17.2,
+            "cpuFreqSource": "power-information"
         }))
     }
 
     #[test]
-    fn header_and_line_match_electron_oracle() {
+    fn header_and_line_append_cpu_frequency_source_to_electron_columns() {
         assert_eq!(monitor_log_header(),
-            "          timestamp | gpuClockMhz | memClockMhz | tempC | powerW | utilPct | fanRpm | cpuUtilPct | cpuTempC | cpuFreqMhz | gpuMemUsedGb | fps | gpuVoltageV | vramTempC | cpuPowerW |  memoryUsedGb | memoryCapacityGb | frameTimeMs |  avgFps | low1Pct | low01Pct |   p99");
+            "          timestamp | gpuClockMhz | memClockMhz | tempC | powerW | utilPct | fanRpm | cpuUtilPct | cpuTempC | cpuFreqMhz | gpuMemUsedGb | fps | gpuVoltageV | vramTempC | cpuPowerW |  memoryUsedGb | memoryCapacityGb | frameTimeMs |  avgFps | low1Pct | low01Pct |   p99 |     cpuFreqSource");
         assert_eq!(format_sample_with_timestamp(&fixed_sample(), "2023-11-14 22:13:20"),
-            "2023-11-14 22:13:20 |        2400 |      1187.5 |    60 |   38.8 |      42 | 1200;0 |          - |        - |          - |          3.0 |  60 |         1.1 |        72 |      88.5 |          12.4 |             34.4 |        16.7 |    59.9 |    55.5 |     50.1 |  17.2");
+            "2023-11-14 22:13:20 |        2400 |      1187.5 |    60 |   38.8 |      42 | 1200;0 |          - |        - |          - |          3.0 |  60 |         1.1 |        72 |      88.5 |          12.4 |             34.4 |        16.7 |    59.9 |    55.5 |     50.1 |  17.2 | power-information");
     }
 
     #[test]
     fn cells_handle_missing_empty_and_nonfinite_values() {
         let sample = sample_entries(json!({"fanRpm": [], "powerW": 3.0, "fps": 1.25, "cpuUtilPct": "n/a"}));
         assert_eq!(format_sample_with_timestamp(&sample, "-"),
-            "                  - |           - |           - |     - |      3 |       - |      - |        n/a |        - |          - |            - | 1.3 |           - |         - |         - |             - |                - |           - |       - |       - |        - |     -");
+            "                  - |           - |           - |     - |      3 |       - |      - |        n/a |        - |          - |            - | 1.3 |           - |         - |         - |             - |                - |           - |       - |       - |        - |     - |                 -");
     }
 
     #[test]
