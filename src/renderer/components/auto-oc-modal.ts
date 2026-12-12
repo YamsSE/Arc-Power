@@ -9,7 +9,7 @@ import { api } from '../ipc.ts';
 import { toast } from './toast.ts';
 import type { PageContext } from '../router.ts';
 import type {
-  ApplyResponse, AutoOcGate, Capabilities, DeviceInfo, DeviceState, Settings, StabilityRunStatus,
+  ApplyResponse, AutoOcGate, Capabilities, DeviceInfo, DeviceState, Settings, StabilityLoadProfile, StabilityRunStatus,
   StabilityTdrPolicy, TelemetrySample, VfCurveRange,
 } from '../types.ts';
 import type { AutoOcJournal, AutoOcJournalVf } from '../arcpower.d.ts';
@@ -203,6 +203,9 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
   let lastProfile: AutoOcProfile | null = null;
   let lastMessage = '';
   let scanMode: 'core' | 'vf' = 'core';
+  // Optional VRAM stage, ON by default for every run this modal opens.
+  // Per-open state only: never persisted, so reopening always starts checked.
+  let includeVram = true;
   let undervoltStatus: VfUndervoltStatus | null = null;
   let undervoltRun = false;
   let undervoltCancelled = false;
@@ -446,7 +449,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
 
   /** The pure planner owns the raw <-> display conversion (unit-tested). */
   function buildPlanFrom(capabilities: Capabilities | null, state: DeviceState | null, name: string): AutoOcStagedPlan {
-    return buildAutoOcStagedPlan(capabilities, state, name);
+    return buildAutoOcStagedPlan(capabilities, state, name, { includeVram });
   }
 
   async function refresh(): Promise<void> {
@@ -764,7 +767,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
             + formatStep(stage, value) + ': ' + JSON.stringify(control ?? response?.result ?? response));
         }
       },
-      startSoak: async (seconds: number, options?: { probeInterval?: number; validation?: boolean }) => {
+      startSoak: async (seconds: number, options?: { probeInterval?: number; validation?: boolean; loadProfile?: StabilityLoadProfile }) => {
         const run = await api.stabilityRunStart({
           deviceKey, cadenceMs: AUTO_OC_CADENCE_MS, durationSec: seconds,
           // The runner owns recovery, so the host never reverts this run.
@@ -776,6 +779,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
           validation: options?.validation === true
             && autoOcValidationRun(tdrOverride, tdrState.lastVerdict),
           ...(options?.probeInterval === undefined ? {} : { probeInterval: options.probeInterval }),
+          ...(options?.loadProfile === undefined ? {} : { loadProfile: options.loadProfile }),
         });
         return run.runId;
       },
@@ -941,8 +945,9 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       vramMhz: typeof currentState.vramFreqOffsetGts === 'number' && Number.isFinite(currentState.vramFreqOffsetGts)
         ? units.vram.toDisplay(currentState.vramFreqOffsetGts)
         : null,
+      vramExcluded: !includeVram,
       vram: {
-        supported: autoOcStageSupported(caps, 'vram'),
+        supported: includeVram && autoOcStageSupported(caps, 'vram'),
         current: typeof currentState?.vramFreqOffsetGts === 'number'
           ? units.vram.toDisplay(currentState.vramFreqOffsetGts)
           : null,
@@ -1362,6 +1367,29 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     }
   }
 
+  /** The VRAM stage tickbox, shared by both modes. Unchecked skips the VRAM
+   *  stage entirely (no writes, no plan rows); the final 60 s validation
+   *  still runs on the remaining tuple. */
+  function vramControl(): HTMLElement {
+    const input = el('input', {
+      type: 'checkbox',
+      class: 'auto-oc-vram-option-input',
+      checked: includeVram,
+      disabled: running || undervoltRun,
+      'aria-label': 'Include VRAM overclock',
+      onChange: (event: Event) => {
+        includeVram = (event.target as HTMLInputElement).checked;
+        plan = buildPlanFrom(caps, currentState, deviceName);
+        progressPlan = plan;
+        paint();
+      },
+    });
+    return el('label', { class: 'auto-oc-vram-option' }, [
+      input,
+      el('span', { text: 'Include VRAM overclock' }),
+    ]);
+  }
+
   function modeControl(): HTMLElement {
     const group = el('div', {
       class: 'auto-oc-mode',
@@ -1455,6 +1483,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
   }
 
   function paintUndervolt(): void {
+    body.append(vramControl());
     const view = ensureProgressView('undervolt');
     body.append(el('div', { class: 'auto-oc-modal-section auto-oc-progress-section' }, [view.root]));
     syncUndervoltProgress();
@@ -1569,7 +1598,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       profileSaved: true, profileActivated: true, activationStatus: 'success', activationMessage: null,
       journalCleared: true, restored: false, fatal: null,
       claim: 'Tuning Finished: Following Settings found as Stable: stock clock, '
-        + Math.round(vram) + ' MHz VRAM @ -' + VF_UNDERVOLT_TARGET_MV + ' mV',
+        + (includeVram ? Math.round(vram) + ' MHz VRAM' : 'stock VRAM') + ' @ -' + VF_UNDERVOLT_TARGET_MV + ' mV',
       message: 'Preview only — simulated, no GPU writes.',
     };
   }
@@ -2224,6 +2253,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     }
 
     body.append(modeControl());
+    body.append(vramControl());
     if (tdrGateNote) body.append(el('p', { class: 'auto-oc-modal-note', text: tdrGateNote }));
     if (scanMode === 'vf') {
       paintVf();
@@ -2268,6 +2298,9 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
           profile?.gpuVoltOffsetV !== undefined ? Math.round(profile.gpuVoltOffsetV * 1000) : 30,
         ) }),
         el('p', { class: 'auto-oc-modal-note', text: TUNING_FINISHED_CAVEAT }),
+        ...(status.vramExcluded
+          ? [el('p', { class: 'auto-oc-modal-note', text: 'VRAM overclock excluded — VRAM left unchanged.' })]
+          : []),
       ]));
     } else if (status) {
       body.append(el('p', { class: 'auto-oc-modal-note', text: resultLine(status, preview) }));
@@ -2313,7 +2346,9 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     if (run.applied) {
       return 'Profile saved · verified settings active · OC mode advanced'
         + (run.finalValidatedMhz !== null ? ' · core +' + run.finalValidatedMhz + ' MHz' : '')
-        + (typeof run.vramEffectiveMhz === 'number'
+        + (run.vramExcluded
+          ? ' · VRAM untouched (not tuned)'
+          : typeof run.vramEffectiveMhz === 'number'
           ? ' · VRAM ' + run.vramEffectiveMhz + ' MHz'
             + (run.vramValidated
               ? ' confirmed'

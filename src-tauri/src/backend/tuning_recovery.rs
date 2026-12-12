@@ -12,8 +12,8 @@
 use super::auto_oc::{self, VF_RECOVERY_ORIGIN_TOLERANCE_V, VF_RECOVERY_SHAPE_TOLERANCE_V};
 use super::gpu_capabilities::DriverReset;
 use super::gpu_units::igcl_to_canonical;
-use super::igcl_read_only::ControlSnapshot;
 use super::igcl_raw::{ctl_oc_control_info_t, ctl_voltage_frequency_point_t};
+use super::igcl_read_only::ControlSnapshot;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -139,8 +139,8 @@ impl RecoveryWitness {
                 ControlRead::Unsupported
             },
         );
-        let vf_supported =
-            oc.gpuVFCurveVoltageLimit.bSupported != 0 && oc.gpuVFCurveFrequencyLimit.bSupported != 0;
+        let vf_supported = oc.gpuVFCurveVoltageLimit.bSupported != 0
+            && oc.gpuVFCurveFrequencyLimit.bSupported != 0;
         let stock_vf = if vf_supported {
             vf_points(snapshot.vf_stock.as_deref())
         } else {
@@ -206,7 +206,11 @@ impl RecoveryWitness {
         }
         let mut judged = false;
         for &control in &CONTROL_KEYS {
-            let read = self.controls.get(control).copied().unwrap_or(ControlRead::Unsupported);
+            let read = self
+                .controls
+                .get(control)
+                .copied()
+                .unwrap_or(ControlRead::Unsupported);
             let ControlRead::Supported { default } = read else {
                 continue;
             };
@@ -318,9 +322,7 @@ fn prove_lock(state: &Value) -> Option<StockVerdict> {
             if zero_voltage && zero_frequency {
                 None
             } else {
-                Some(StockVerdict::NotStock(format!(
-                    "gpuLock is set ({lock})"
-                )))
+                Some(StockVerdict::NotStock(format!("gpuLock is set ({lock})")))
             }
         }
     }
@@ -430,7 +432,9 @@ impl RecoveryTarget {
         if alias.is_empty() {
             return Err("recovery target: a GPU alias is required".to_owned());
         }
-        let exact: Vec<usize> = rows.iter().enumerate()
+        let exact: Vec<usize> = rows
+            .iter()
+            .enumerate()
             .filter(|(_, row)| row_has_alias_token(row, alias))
             .map(|(index, _)| index)
             .collect();
@@ -438,38 +442,56 @@ impl RecoveryTarget {
             1 => exact[0],
             0 => {
                 let Some(identity) = alias_identity(alias) else {
-                    return Err(format!("recovery target '{alias}' is not a recognized GPU identity"));
+                    return Err(format!(
+                        "recovery target '{alias}' is not a recognized GPU identity"
+                    ));
                 };
-                let matches: Vec<usize> = rows.iter().enumerate()
+                let matches: Vec<usize> = rows
+                    .iter()
+                    .enumerate()
                     .filter(|(_, row)| row_matches_alias(row, &identity))
                     .map(|(index, _)| index)
                     .collect();
                 match matches.len() {
-                    0 => return Err(format!(
-                        "recovery target '{alias}' no longer resolves to an enumerated GPU"
-                    )),
+                    0 => {
+                        return Err(format!(
+                            "recovery target '{alias}' no longer resolves to an enumerated GPU"
+                        ))
+                    }
                     1 => matches[0],
-                    count => return Err(format!(
-                        "recovery target '{alias}' is ambiguous across {count} adapters"
-                    )),
+                    count => {
+                        return Err(format!(
+                            "recovery target '{alias}' is ambiguous across {count} adapters"
+                        ))
+                    }
                 }
             }
-            count => return Err(format!(
-                "recovery target '{alias}' is ambiguous across {count} adapters"
-            )),
+            count => {
+                return Err(format!(
+                    "recovery target '{alias}' is ambiguous across {count} adapters"
+                ))
+            }
         };
         let row = rows[index].clone();
         let physical = canonical_identity(&row)
             .map_err(|error| format!("recovery target '{alias}': {error}"))?;
-        let ordinal = row.get("id").and_then(Value::as_u64)
+        let ordinal = row
+            .get("id")
+            .and_then(Value::as_u64)
             .ok_or_else(|| format!("recovery target '{alias}' has no stable inventory ordinal"))?;
-        Ok(Self { alias: alias.to_owned(), row, physical, ordinal })
+        Ok(Self {
+            alias: alias.to_owned(),
+            row,
+            physical,
+            ordinal,
+        })
     }
 
     /// Resolve against the merged native inventory.
     pub fn resolve(alias: &str) -> Result<Self, String> {
         let rows = super::gpu_devices::list_devices_merged();
-        let rows = rows.as_array()
+        let rows = rows
+            .as_array()
             .ok_or_else(|| "recovery target: the native GPU inventory is unavailable".to_owned())?;
         Self::resolve_in(rows, alias)
     }
@@ -481,7 +503,9 @@ impl RecoveryTarget {
         let mut matched = 0usize;
         let mut last_error = None;
         for row in rows {
-            let Some(current) = canonical_row(row) else { continue; };
+            let Some(current) = canonical_row(row) else {
+                continue;
+            };
             if current.get("deviceKey").and_then(Value::as_str) != Some(self.device_key()) {
                 continue;
             }
@@ -492,8 +516,11 @@ impl RecoveryTarget {
         }
         match matched {
             1 => Ok(()),
-            0 => Err(self.changed(last_error.as_deref()
-                .unwrap_or("the adapter is no longer enumerated"))),
+            0 => Err(self.changed(
+                last_error
+                    .as_deref()
+                    .unwrap_or("the adapter is no longer enumerated"),
+            )),
             _ => Err(self.changed("more than one adapter now claims this physical identity")),
         }
     }
@@ -501,7 +528,8 @@ impl RecoveryTarget {
     /// Revalidate against the merged native inventory.
     pub fn revalidate(&self) -> Result<(), String> {
         let rows = super::gpu_devices::list_devices_merged();
-        let rows = rows.as_array()
+        let rows = rows
+            .as_array()
             .ok_or_else(|| "recovery target: the native GPU inventory is unavailable".to_owned())?;
         self.revalidate_in(rows)
     }
@@ -550,7 +578,11 @@ impl RecoveryTarget {
             device_key: self.physical.device_key.clone(),
             pci_vendor_id: self.physical.vendor,
             pci_device_id: self.physical.device,
-            bdf: (self.physical.bus, self.physical.slot, self.physical.function),
+            bdf: (
+                self.physical.bus,
+                self.physical.slot,
+                self.physical.function,
+            ),
             luid: self.physical.luid.clone(),
         }
     }
@@ -576,41 +608,64 @@ impl RecoveryTarget {
 /// alias that cannot be resolved (or is ambiguous) is NOT the same device, so
 /// adoption never widens by accident.
 pub fn same_physical_device_in(rows: &[Value], left: &str, right: &str) -> bool {
-    if left == right { return true; }
-    let (Ok(left), Ok(right)) =
-        (RecoveryTarget::resolve_in(rows, left), RecoveryTarget::resolve_in(rows, right))
-    else {
+    if left == right {
+        return true;
+    }
+    let (Ok(left), Ok(right)) = (
+        RecoveryTarget::resolve_in(rows, left),
+        RecoveryTarget::resolve_in(rows, right),
+    ) else {
         return false;
     };
     super::services::recovery_identity_matches_row(
-        &left.physical_target(), &right.physical_target()).is_ok()
+        &left.physical_target(),
+        &right.physical_target(),
+    )
+    .is_ok()
 }
 
 /// The same proof against the merged native inventory. An exact string match
 /// needs no enumeration, so the common case performs no device read.
 pub fn same_physical_device(left: &str, right: &str) -> bool {
-    if left == right { return true; }
+    if left == right {
+        return true;
+    }
     let rows = super::gpu_devices::list_devices_merged();
-    let Some(rows) = rows.as_array() else { return false; };
+    let Some(rows) = rows.as_array() else {
+        return false;
+    };
     same_physical_device_in(rows, left, right)
 }
 
 fn row_has_alias_token(row: &Value, alias: &str) -> bool {
     row.get("deviceKey").and_then(Value::as_str) == Some(alias)
-        || row.get("deviceKeys").and_then(Value::as_array)
+        || row
+            .get("deviceKeys")
+            .and_then(Value::as_array)
             .is_some_and(|keys| keys.iter().any(|key| key.as_str() == Some(alias)))
 }
 
 /// A durable GPU key parsed into the identity it can prove.
 enum AliasIdentity {
-    Pnp { pnp: String, vendor: Option<u32>, device: Option<u32> },
+    Pnp {
+        pnp: String,
+        vendor: Option<u32>,
+        device: Option<u32>,
+    },
     Luid(String),
-    Pci { vendor: Option<u32>, device: Option<u32>, bdf: Option<(u32, u32, u32)> },
+    Pci {
+        vendor: Option<u32>,
+        device: Option<u32>,
+        bdf: Option<(u32, u32, u32)>,
+    },
 }
 
 fn parse_hex_u32(text: &str) -> Option<u32> {
     let text = text.trim();
-    let text = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
+    let text = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
     u32::from_str_radix(text, 16).ok()
 }
 
@@ -624,8 +679,13 @@ fn pnp_vendor_device(pnp: &str) -> (Option<u32>, Option<u32>) {
     let upper = pnp.to_ascii_uppercase();
     let field = |prefix: &str| -> Option<u32> {
         let start = upper.find(prefix)? + prefix.len();
-        let digits: String = upper[start..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
-        if digits.len() < 4 { return None; }
+        let digits: String = upper[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_hexdigit())
+            .collect();
+        if digits.len() < 4 {
+            return None;
+        }
         u32::from_str_radix(&digits[..4], 16).ok()
     };
     (field("VEN_"), field("DEV_"))
@@ -654,16 +714,30 @@ fn parse_alias_bdf(text: &str) -> Option<(u32, u32, u32)> {
 fn alias_identity(alias: &str) -> Option<AliasIdentity> {
     if let Some(pnp) = alias.strip_prefix("pnp:") {
         let (vendor, device) = pnp_vendor_device(pnp);
-        return Some(AliasIdentity::Pnp { pnp: normalize_pnp(pnp), vendor, device });
+        return Some(AliasIdentity::Pnp {
+            pnp: normalize_pnp(pnp),
+            vendor,
+            device,
+        });
     }
     if let Some(rest) = alias.strip_prefix("pci:") {
         let (ids, bdf_text) = rest.split_once('@').unwrap_or((rest, ""));
         let mut ids = ids.split(':');
         let vendor = ids.next().and_then(parse_hex_u32);
         let device = ids.next().and_then(parse_hex_u32);
-        if vendor.is_none() || device.is_none() { return None; }
-        let bdf = if bdf_text.trim().is_empty() { None } else { Some(parse_alias_bdf(bdf_text)?) };
-        return Some(AliasIdentity::Pci { vendor, device, bdf });
+        if vendor.is_none() || device.is_none() {
+            return None;
+        }
+        let bdf = if bdf_text.trim().is_empty() {
+            None
+        } else {
+            Some(parse_alias_bdf(bdf_text)?)
+        };
+        return Some(AliasIdentity::Pci {
+            vendor,
+            device,
+            bdf,
+        });
     }
     if let Some(luid) = alias.strip_prefix("luid:") {
         let luid = luid.trim().to_ascii_lowercase();
@@ -683,30 +757,65 @@ fn row_bdf(row: &Value) -> Option<(u32, u32, u32)> {
 
 fn row_matches_alias(row: &Value, alias: &AliasIdentity) -> bool {
     match alias {
-        AliasIdentity::Pnp { pnp, vendor, device } => {
-            let pnp_matches = row.get("pnpDeviceId").and_then(Value::as_str)
+        AliasIdentity::Pnp {
+            pnp,
+            vendor,
+            device,
+        } => {
+            let pnp_matches = row
+                .get("pnpDeviceId")
+                .and_then(Value::as_str)
                 .is_some_and(|candidate| normalize_pnp(candidate) == *pnp)
-                || row.get("deviceKeys").and_then(Value::as_array).is_some_and(|keys| {
-                    keys.iter().any(|key| key.as_str()
-                        .and_then(|key| key.strip_prefix("pnp:"))
-                        .is_some_and(|candidate| normalize_pnp(candidate) == *pnp))
-                });
-            if pnp_matches { return true; }
+                || row
+                    .get("deviceKeys")
+                    .and_then(Value::as_array)
+                    .is_some_and(|keys| {
+                        keys.iter().any(|key| {
+                            key.as_str()
+                                .and_then(|key| key.strip_prefix("pnp:"))
+                                .is_some_and(|candidate| normalize_pnp(candidate) == *pnp)
+                        })
+                    });
+            if pnp_matches {
+                return true;
+            }
             // The PNP id embeds the model ids; use them when the exact PNP
             // token is gone (a renamed or composite device node).
             match (vendor, device) {
                 (Some(vendor), Some(device)) => {
-                    row.get("pciVendorId").and_then(Value::as_str).and_then(parse_hex_u32) == Some(*vendor)
-                        && row.get("pciDeviceId").and_then(Value::as_str).and_then(parse_hex_u32) == Some(*device)
+                    row.get("pciVendorId")
+                        .and_then(Value::as_str)
+                        .and_then(parse_hex_u32)
+                        == Some(*vendor)
+                        && row
+                            .get("pciDeviceId")
+                            .and_then(Value::as_str)
+                            .and_then(parse_hex_u32)
+                            == Some(*device)
                 }
                 _ => false,
             }
         }
-        AliasIdentity::Luid(luid) => row.get("luid").and_then(Value::as_str)
+        AliasIdentity::Luid(luid) => row
+            .get("luid")
+            .and_then(Value::as_str)
             .is_some_and(|candidate| candidate.trim().to_ascii_lowercase() == *luid),
-        AliasIdentity::Pci { vendor, device, bdf } => {
-            if row.get("pciVendorId").and_then(Value::as_str).and_then(parse_hex_u32) != *vendor
-                || row.get("pciDeviceId").and_then(Value::as_str).and_then(parse_hex_u32) != *device {
+        AliasIdentity::Pci {
+            vendor,
+            device,
+            bdf,
+        } => {
+            if row
+                .get("pciVendorId")
+                .and_then(Value::as_str)
+                .and_then(parse_hex_u32)
+                != *vendor
+                || row
+                    .get("pciDeviceId")
+                    .and_then(Value::as_str)
+                    .and_then(parse_hex_u32)
+                    != *device
+            {
                 return false;
             }
             match (bdf, row_bdf(row)) {
@@ -737,7 +846,9 @@ fn canonical_row(row: &Value) -> Option<Value> {
         return Some(canonical);
     }
     canonical["deviceKey"] = json!(super::gpu_devices::device_key(&canonical));
-    super::gpu_apply_identity::identity_from_row(&canonical).ok().map(|_| canonical)
+    super::gpu_apply_identity::identity_from_row(&canonical)
+        .ok()
+        .map(|_| canonical)
 }
 
 /// The read/write seam for automatic recovery.
@@ -791,7 +902,10 @@ fn unprovable_restore(reason: &str) -> String {
 /// revalidate, reset, and prove again. A driver reset that reports success is
 /// necessary to choose the fallback arm but never sufficient: every arm ends
 /// with a read-back verdict, and `Unprovable` is always an error.
-pub fn restore_stock(hw: &dyn RecoveryHardware, t: &RecoveryTarget) -> Result<StockVerdict, String> {
+pub fn restore_stock(
+    hw: &dyn RecoveryHardware,
+    t: &RecoveryTarget,
+) -> Result<StockVerdict, String> {
     let RecoveryEvidence { witness, state } = hw.evidence(t)?;
     match witness.prove(&state, t.device_key()) {
         StockVerdict::Stock => return Ok(StockVerdict::Stock),
@@ -811,7 +925,23 @@ pub fn restore_stock(hw: &dyn RecoveryHardware, t: &RecoveryTarget) -> Result<St
                 revalidate_with(hw, t)?;
                 let state = hw.read_state(t)?;
                 match witness.prove(&state, t.device_key()) {
-                    StockVerdict::Stock => return Ok(StockVerdict::Stock),
+                    StockVerdict::Stock => {
+                        // Confirmation capture: a second consecutive verified
+                        // read-back before the VF cleanup latch may clear.
+                        // A single prove_stock read never clears it.
+                        revalidate_with(hw, t)?;
+                        let confirm_state = hw.read_state(t)?;
+                        match witness.prove(&confirm_state, t.device_key()) {
+                            StockVerdict::Stock => {
+                                super::vf_apply::clear_cleanup_latch_for_device(t.device_key());
+                                return Ok(StockVerdict::Stock);
+                            }
+                            StockVerdict::Unprovable(reason) => {
+                                return Err(unprovable_restore(&reason))
+                            }
+                            StockVerdict::NotStock(reason) => last = reason,
+                        }
+                    }
                     StockVerdict::Unprovable(reason) => return Err(unprovable_restore(&reason)),
                     StockVerdict::NotStock(reason) => last = reason,
                 }
@@ -864,10 +994,15 @@ pub fn restore_lkg(
     if let Some(settings) = tuple.settings() {
         hw.patch_reset(t, &settings)?;
     }
-    if tuple.vf_curve.is_none() { return Ok(()); }
+    if tuple.vf_curve.is_none() {
+        return Ok(());
+    }
     let state = hw.read_state(t)?;
-    let curve_of = |key: &str| state.get(key)
-        .and_then(|value| serde_json::from_value::<Vec<super::vf_curve::VfCurvePoint>>(value.clone()).ok());
+    let curve_of = |key: &str| {
+        state.get(key).and_then(|value| {
+            serde_json::from_value::<Vec<super::vf_curve::VfCurvePoint>>(value.clone()).ok()
+        })
+    };
     let live = curve_of("vfCurve");
     let stock = curve_of("vfCurveDefault");
     if let Some(settings) = tuple.curve_settings(live.as_deref(), stock.as_deref())? {
@@ -889,19 +1024,26 @@ pub fn restore_lkg(
 pub fn reset_settings_from_witness(witness: &RecoveryWitness, state: &Value) -> Value {
     let mut settings = serde_json::Map::new();
     for &control in &CONTROL_KEYS {
-        let Some(ControlRead::Supported { default: Some(default) }) =
-            witness.control(control).copied()
+        let Some(ControlRead::Supported {
+            default: Some(default),
+        }) = witness.control(control).copied()
         else {
             continue;
         };
-        if matches!(control, "gpuLock" | "vfCurve" | "fan") { continue; }
+        if matches!(control, "gpuLock" | "vfCurve" | "fan") {
+            continue;
+        }
         if default.is_finite() {
             settings.insert(control.to_owned(), json!(default));
         }
     }
-    if matches!(witness.control("vfCurve"), Some(ControlRead::Supported { .. })) {
+    if matches!(
+        witness.control("vfCurve"),
+        Some(ControlRead::Supported { .. })
+    ) {
         if let Some(default) = state.get("vfCurveDefault").filter(|value| !value.is_null()) {
             settings.insert("vfCurve".to_owned(), default.clone());
+            settings.insert("vfCurveResetToDefault".to_owned(), json!(true));
         }
     }
     if witness.fan == FanSupport::Supported {
@@ -1100,7 +1242,9 @@ mod tests {
         let witness = RecoveryWitness::from_snapshot(&snapshot, &device);
         assert_eq!(
             witness.control("powerLimitW"),
-            Some(&ControlRead::Supported { default: Some(247.4) }),
+            Some(&ControlRead::Supported {
+                default: Some(247.4)
+            }),
             "the witness must keep the driver's own default"
         );
         assert_ne!(
@@ -1211,8 +1355,11 @@ mod tests {
         for unlocked in [Value::Null, json!({"voltageV": 0.0, "freqMhz": 0})] {
             let mut state_unlocked = state.clone();
             state_unlocked["gpuLock"] = unlocked.clone();
-            assert_eq!(witness.prove(&state_unlocked, device_key()), StockVerdict::Stock,
-                "{unlocked}");
+            assert_eq!(
+                witness.prove(&state_unlocked, device_key()),
+                StockVerdict::Stock,
+                "{unlocked}"
+            );
         }
         let mut absent = state.clone();
         absent.as_object_mut().unwrap().remove("gpuLock");
@@ -1316,7 +1463,10 @@ mod tests {
         }
 
         fn entry_for(&self, step: &str) -> Value {
-            self.seen.lock().expect("fake seen").iter()
+            self.seen
+                .lock()
+                .expect("fake seen")
+                .iter()
                 .find(|entry| entry["step"].as_str() == Some(step))
                 .cloned()
                 .unwrap_or_else(|| panic!("{step} was never called"))
@@ -1383,11 +1533,26 @@ mod tests {
         // read but before any write.
         hardware.swap_after_evidence = Some(vec![row_b]);
         let error = restore_stock(&hardware, &target).unwrap_err();
-        assert!(error.contains(KEY_A), "the error must name the identity: {error}");
-        assert!(error.contains("identity"), "the error must say why: {error}");
-        assert_eq!(hardware.writes(), 0, "a swapped target must never be written");
         assert!(
-            hardware.seen.lock().unwrap().iter().all(|entry| entry["step"] != json!("driver_reset")),
+            error.contains(KEY_A),
+            "the error must name the identity: {error}"
+        );
+        assert!(
+            error.contains("identity"),
+            "the error must say why: {error}"
+        );
+        assert_eq!(
+            hardware.writes(),
+            0,
+            "a swapped target must never be written"
+        );
+        assert!(
+            hardware
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|entry| entry["step"] != json!("driver_reset")),
             "the reset must not run once revalidation failed"
         );
     }
@@ -1400,7 +1565,10 @@ mod tests {
 
         // Control: the driver reset succeeds and the read-back proves stock.
         let reset = FakeHardware::new(&row_a);
-        assert!(matches!(prove_stock(&reset, &target), Ok(StockVerdict::NotStock(_))));
+        assert!(matches!(
+            prove_stock(&reset, &target),
+            Ok(StockVerdict::NotStock(_))
+        ));
         assert_eq!(restore_stock(&reset, &target).unwrap(), StockVerdict::Stock);
         assert_eq!(reset.writes(), 1, "one driver reset, no per-control patch");
         assert_eq!(reset.entry_for("evidence")["target"], expected);
@@ -1412,10 +1580,17 @@ mod tests {
         // come from the witness.
         let mut fallback = FakeHardware::new(&row_a);
         fallback.reset = DriverReset::Unavailable;
-        assert_eq!(restore_stock(&fallback, &target).unwrap(), StockVerdict::Stock);
+        assert_eq!(
+            restore_stock(&fallback, &target).unwrap(),
+            StockVerdict::Stock
+        );
         assert_eq!(fallback.writes(), 1, "the fallback writes once");
         for step in ["evidence", "driver_reset", "patch_reset"] {
-            assert_eq!(fallback.entry_for(step)["target"], expected, "{step} re-resolved the target");
+            assert_eq!(
+                fallback.entry_for(step)["target"],
+                expected,
+                "{step} re-resolved the target"
+            );
         }
         let patch = fallback.entry_for("patch_reset");
         assert_eq!(patch["settings"]["powerLimitW"], json!(100.0));
@@ -1424,7 +1599,11 @@ mod tests {
         // Every call in both runs is bound to the one resolved target.
         for hardware in [&reset, &fallback] {
             for entry in hardware.seen.lock().unwrap().iter() {
-                assert_eq!(entry["target"], expected, "{} re-resolved the target", entry["step"]);
+                assert_eq!(
+                    entry["target"], expected,
+                    "{} re-resolved the target",
+                    entry["step"]
+                );
             }
         }
 
@@ -1436,7 +1615,12 @@ mod tests {
         assert_eq!(restore_stock(&stock, &target).unwrap(), StockVerdict::Stock);
         assert_eq!(stock.writes(), 0);
         assert!(
-            stock.seen.lock().unwrap().iter().all(|entry| entry["step"] != json!("driver_reset")),
+            stock
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|entry| entry["step"] != json!("driver_reset")),
             "a stock target must not reset"
         );
     }
@@ -1467,22 +1651,29 @@ mod tests {
         assert_eq!(target.fingerprint().luid.as_deref(), Some(LUID_A));
         target.revalidate_in(&[board]).unwrap();
         assert_eq!(target.fingerprint().pci_vendor_id, 0x8086);
-        assert_eq!(target.expected_target(), json!({
-            "deviceKey": KEY_A,
-            "physicalTarget": {
+        assert_eq!(
+            target.expected_target(),
+            json!({
                 "deviceKey": KEY_A,
-                "pciVendorId": "0x00008086",
-                "pciDeviceId": "0x0000e20b",
-                "bdf": {"bus": 3, "device": 0, "function": 0},
-                "luid": LUID_A,
-            },
-        }), "the apply-settings expectedTarget must carry the canonical identity");
+                "physicalTarget": {
+                    "deviceKey": KEY_A,
+                    "pciVendorId": "0x00008086",
+                    "pciDeviceId": "0x0000e20b",
+                    "bdf": {"bus": 3, "device": 0, "function": 0},
+                    "luid": LUID_A,
+                },
+            }),
+            "the apply-settings expectedTarget must carry the canonical identity"
+        );
 
         // A model-only alias cannot separate two same-model adapters.
         let rows = vec![recovery_row(0, 3, LUID_A), recovery_row(1, 4, LUID_B)];
         let hardware = FakeHardware::new(&rows[0]);
         let error = RecoveryTarget::resolve_in(&rows, "pci:0x00008086:0x0000e20b").unwrap_err();
-        assert!(error.contains("ambiguous"), "a model-only alias must fail closed: {error}");
+        assert!(
+            error.contains("ambiguous"),
+            "a model-only alias must fail closed: {error}"
+        );
         assert_eq!(hardware.writes(), 0);
     }
 
@@ -1492,11 +1683,18 @@ mod tests {
         // The canonical key and the legacy model-only spelling resolve to the
         // same fingerprint; the journal compares identity, not text.
         assert!(same_physical_device_in(&rows, KEY_A, "pci:0x8086:0xe20b"));
-        assert!(same_physical_device_in(&rows, "pci:0x8086:0xe20b",
-            "pnp:PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000"));
+        assert!(same_physical_device_in(
+            &rows,
+            "pci:0x8086:0xe20b",
+            "pnp:PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000"
+        ));
         // A different adapter, an unknown alias and an exact-string match.
         let other = recovery_row(1, 4, LUID_B);
-        assert!(!same_physical_device_in(&rows, KEY_A, other["deviceKey"].as_str().unwrap()));
+        assert!(!same_physical_device_in(
+            &rows,
+            KEY_A,
+            other["deviceKey"].as_str().unwrap()
+        ));
         assert!(!same_physical_device_in(&rows, KEY_A, "pci:0x8086:0xe20c"));
         assert!(same_physical_device_in(&rows, KEY_A, KEY_A));
     }
@@ -1515,11 +1713,59 @@ mod tests {
         assert_eq!(patch["vramFreqOffsetGts"], json!(0.0));
         assert_eq!(patch["fanMode"], json!("auto"));
         assert_eq!(patch["vfCurve"], state["vfCurveDefault"]);
-        assert!(patch.get("gpuLock").is_none(), "a per-control patch cannot clear a lock");
+        assert!(
+            patch.get("gpuLock").is_none(),
+            "a per-control patch cannot clear a lock"
+        );
 
         // An exposed-but-unreadable default is omitted, never guessed.
         let trap = RecoveryWitness::from_snapshot(&trap_snapshot(), &row);
         let partial = reset_settings_from_witness(&trap, &state);
         assert!(partial.get("powerLimitW").is_none());
+    }
+
+    #[test]
+    fn restore_stock_driver_reset_clears_cleanup_latch() {
+        let row_a = recovery_row(1, 3, LUID_A);
+        let target = RecoveryTarget::resolve_in(&[row_a.clone()], KEY_A).unwrap();
+        let key = target.device_key().to_string();
+        crate::backend::vf_apply::set_cleanup_latch_for_device(&key);
+        assert!(crate::backend::vf_apply::cleanup_latched_for_device(&key));
+        let hardware = FakeHardware::new(&row_a);
+        assert_eq!(
+            restore_stock(&hardware, &target).unwrap(),
+            StockVerdict::Stock
+        );
+        assert!(
+            !crate::backend::vf_apply::cleanup_latched_for_device(&key),
+            "verified driver-reset recovery must clear the latch"
+        );
+    }
+
+    #[test]
+    fn restore_stock_failed_recovery_keeps_cleanup_latch() {
+        let row_b = recovery_row(0, 4, LUID_B);
+        let alias = row_b["deviceKey"].as_str().unwrap().to_string();
+        let target = RecoveryTarget::resolve_in(&[row_b.clone()], &alias).unwrap();
+        let key = target.device_key().to_string();
+        crate::backend::vf_apply::set_cleanup_latch_for_device(&key);
+        let mut hardware = FakeHardware::new(&row_b);
+        hardware.reset_state = hardware.evidence.state.clone();
+        assert!(restore_stock(&hardware, &target).is_err());
+        assert!(
+            crate::backend::vf_apply::cleanup_latched_for_device(&key),
+            "unverified recovery must leave the latch set"
+        );
+        crate::backend::vf_apply::clear_cleanup_latch_for_device(&key);
+    }
+
+    #[test]
+    fn patch_reset_settings_carry_vf_reset_intent() {
+        let row = recovery_row(1, 3, LUID_A);
+        let snapshot = readable_snapshot();
+        let witness = RecoveryWitness::from_snapshot(&snapshot, &row);
+        let state = map_state(&snapshot, &row);
+        let patch = reset_settings_from_witness(&witness, &state);
+        assert_eq!(patch["vfCurveResetToDefault"], json!(true));
     }
 }

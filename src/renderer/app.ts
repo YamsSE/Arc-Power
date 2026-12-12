@@ -9,6 +9,7 @@ import { Store, currentPage, NAV_LABELS, PAGE_IDS } from './router.ts';
 import type { Page, PageId } from './router.ts';
 import { displayVersion, GpuHeader } from './components/header.ts';
 import { setErrorDiagnosticsHandler, toast } from './components/toast.ts';
+import { lastVfDiagnostic } from './pure/vf-apply-outcome.ts';
 import { headerNeedsRender } from './pure/header-slots.ts';
 import { initTitlebar, initUpdaterControl, startupUpdateCheck } from './components/titlebar.ts';
 import { promptWaiverAtBoot } from './components/waiver-dialog.ts';
@@ -928,7 +929,11 @@ async function boot() {
   setErrorDiagnosticsHandler(async ({ kind, title, message }) => {
     const snapshot = await api.diagnosticsText();
     const header = `[${kind}] ${title}${message ? `: ${message}` : ''}`;
-    await api.clipboardCopyText(`${header}\n\n${snapshot}`);
+    const vfDiagnostic = lastVfDiagnostic();
+    const vfText = vfDiagnostic
+      ? `\n\nLast VF diagnostic:\n${JSON.stringify(vfDiagnostic).slice(0, 2048)}`
+      : '';
+    await api.clipboardCopyText(`${header}\n\n${snapshot}${vfText}`);
   });
 
   // App version in the sidebar footer. Failure degrades to the 0.0.0

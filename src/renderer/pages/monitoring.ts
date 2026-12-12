@@ -60,7 +60,8 @@ import {
 } from '../pure/telemetry-visuals.ts';
 import {
   STABILITY_ABORT_REASON_COPY, STABILITY_CADENCE_DEFAULT_MS, stabilityAbortReasonCopy,
-  stabilityDialogOutcome, stabilityLabBadgeView, stabilityLabStatusView, stabilityRevertView, stabilityStressRevertView,
+  stabilityDialogOutcome, stabilityLabBadgeView, stabilityLabStatusView, stabilityRevertView,
+  stabilitySegmentOutcome, stabilityStressRevertView,
 } from '../pure/stability-outcome.ts';
 import { TDR_RESTART_NOTE } from '../pure/tdr-policy.ts';
 import { formatTelemetryValue } from '../pure/telemetry-value.ts';
@@ -1425,6 +1426,15 @@ function updateStabilityLabPanel(root: HTMLElement, state: AppState): void {
   // no longer tracks (state 'unknown') must never read as this report's
   // verdict, and a finished run keeps its terminal status instead of "Ready".
   const view = stabilityLabStatusView(run, report?.outcome, sampleCount, thresholdBreaches);
+  // Autonomous (segmented) runs are summarized fail-closed from their segment
+  // evidence: inconclusive/absent evidence can never read as passed here.
+  const segmentOutcome = (report?.segmentEvidence !== undefined || run?.loadProfile === 'autonomous' || typeof run?.mode === 'string')
+    ? stabilitySegmentOutcome(report?.segmentEvidence, report?.outcome ?? run?.outcome ?? null, {
+      loadProfile: run?.loadProfile ?? null, mode: run?.mode ?? null, sampleCount, thresholdBreaches,
+    })
+    : null;
+  const showSegmentSummary = segmentOutcome?.segmented === true && report !== null
+    && run?.state !== 'running' && run?.state !== 'unknown';
   if (status) {
     // Reported revert failures show even on a cancelled terminal, and the same
     // evidence drives the text and the error styling (data-revert-severity).
@@ -1433,14 +1443,31 @@ function updateStabilityLabPanel(root: HTMLElement, state: AppState): void {
     status.dataset.outcome = view.tone;
     status.dataset.revert = badge.state ?? 'none';
     status.dataset.revertSeverity = badge.severity;
+    if (showSegmentSummary && segmentOutcome) {
+      const revertSuffixText = badge.text.startsWith(view.text) ? badge.text.slice(view.text.length) : '';
+      status.textContent = segmentOutcome.label + revertSuffixText;
+      status.dataset.outcome = segmentOutcome.verdict;
+    }
   }
   if (counters) counters.textContent = run ? (run.state === 'unknown' ? 'No live data for this run' : `${run.sampleCount} samples · ${run.freshSampleCount} fresh · ${run.workloadEvidence ? 'GPU workload active' : run.workloadStatus === 'unavailable' ? 'workload unavailable' : run.workloadStatus === 'monitor-only' ? 'monitoring only' : run.workloadStatus === 'running' ? 'workload started · waiting for GPU utilization' : 'starting GPU workload'}`) : report ? `${report.sampleCount} samples · ${report.workloadEvidence ? 'workload evidence' : 'no workload evidence'}` : 'No run yet';
+  if (counters && run?.state === 'running' && (run.mode || run.segmentIndex !== undefined)) {
+    const segmentParts = [
+      run.mode ? 'mode ' + run.mode : '',
+      typeof run.segmentIndex === 'number' ? 'segment ' + run.segmentIndex : '',
+    ].filter(Boolean);
+    if (segmentParts.length > 0) counters.textContent = counters.textContent + ' · ' + segmentParts.join(' · ');
+  }
   if (note) {
     note.textContent = view.note ?? run?.reason
       ?? (run?.workloadStatus === 'unavailable' ? `GPU workload unavailable: ${run.workloadReason ?? 'the selected adapter could not be opened'}`
         : run?.workloadStatus === 'monitor-only' ? 'Monitoring the selected GPU without a built-in workload.'
           : run?.workloadStatus === 'running' ? (run.workloadEvidence ? `GPU workload active on ${run.target?.name ?? 'the selected GPU'}.` : `Workload started on ${run.target?.name ?? 'the selected GPU'}; waiting for utilization telemetry.`)
             : report?.reason ?? 'Runs stay tied to the selected physical GPU.');
+    if (showSegmentSummary && segmentOutcome) {
+      note.textContent = segmentOutcome.copy
+        + ' Segments: ' + segmentOutcome.passCount + ' passed · '
+        + segmentOutcome.failCount + ' failed · ' + segmentOutcome.inconclusiveCount + ' inconclusive.';
+    }
   }
   if (start) start.disabled = active;
   if (cancel) cancel.disabled = !active;
@@ -1457,6 +1484,18 @@ function renderStabilityLabPanel(state: AppState, ctx: PageContext): HTMLElement
     ariaLabel: 'Stability Lab GPU',
   });
   if (selected) select.value = selected.deviceKey ?? deviceHardwareKey(selected);
+  // Load profile: Autonomous (mixed load) is preselected for the test
+  // distributable; Soak remains selectable for A/B (its payload carries no
+  // loadProfile, byte-identical to older hosts);
+  // 'curve-sweep' is VF-internal only and is deliberately not offered here.
+  const loadProfile = buildDropdown('', [
+    { value: 'soak', label: 'Soak' },
+    { value: 'autonomous', label: 'Autonomous (mixed load)' },
+  ], {
+    className: 'stability-lab-load-profile',
+    ariaLabel: 'Stability Lab load profile',
+  });
+  loadProfile.value = 'autonomous';
   const cadence = el('input', { class: 'stability-lab-cadence', type: 'number', min: '250', max: '2000', step: '50', value: String(STABILITY_CADENCE_DEFAULT_MS), 'aria-label': 'Sampling interval in milliseconds' }) as HTMLInputElement;
   const duration = el('input', { class: 'stability-lab-duration', type: 'number', min: '10', max: '900', step: '10', value: '30', 'aria-label': 'Run duration in seconds' }) as HTMLInputElement;
   const start = el('button', { class: 'btn btn-primary', type: 'button', text: 'Start Test', dataset: { stabilityStart: 'true' } }) as HTMLButtonElement;
@@ -1471,6 +1510,7 @@ function renderStabilityLabPanel(state: AppState, ctx: PageContext): HTMLElement
       el('label', { text: 'GPU' }, [select]),
       el('label', { text: 'Interval (ms)' }, [cadence]),
       el('label', { text: 'Duration (s)' }, [duration]),
+      el('label', { text: 'Load' }, [loadProfile]),
       el('div', { class: 'stability-lab-actions' }, [start, cancel]),
     ]),
     el('p', { class: 'card-note', dataset: { stabilityCounters: 'true' }, text: 'No run yet' }),
@@ -1492,6 +1532,9 @@ function renderStabilityLabPanel(state: AppState, ctx: PageContext): HTMLElement
         cadenceMs: Number(cadence.value),
         durationSec: Number(duration.value),
         onAbort: 'none',
+        // Autonomous (the default) asks for the segmented profile; an
+        // explicit Soak choice sends nothing, so its payload is unchanged.
+        ...(loadProfile.value === 'autonomous' ? { loadProfile: 'autonomous' as const } : {}),
       });
       dismissedStabilityRunId = null;
       ctx.store.set({ stabilityRun: nextRun });

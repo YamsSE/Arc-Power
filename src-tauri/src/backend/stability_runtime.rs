@@ -454,6 +454,13 @@ struct RunState {
     node_peaks: std::collections::BTreeMap<u32, f64>,
     /// Power, temperature, clock and utilization summary for the whole run.
     metric_stats: [MetricAggregate; AGGREGATE_METRICS.len()],
+    /// Autonomous profile: the string the workload target carries is
+    /// "autonomous" while `load_profile` stays the Soak enum (the workload
+    /// enum is T2's surface; this flag is how status/report name the run).
+    autonomous: bool,
+    schedule_seed: u64,
+    /// Per-segment sampler aggregates, in the order segments were observed.
+    segments: Vec<SegmentAgg>,
     /// The per-sample utilization series, one entry per sample (null when the
     /// sample carried no reading). Node percentages have been misread three
     /// times; the raw series is what makes the next review decode the run
@@ -535,6 +542,251 @@ impl MetricAggregate {
         }
         json!({"count":self.count,"min":self.min,"mean":self.sum / self.count as f64,"max":self.max})
     }
+}
+
+/// Map a run-level abort reason onto the segment gate that failed, or `None`
+/// when the reason is not a hard segment failure. This is a naming map over
+/// the EXISTING abort vocabulary (`abort_reason_for`, `workload_abort_reason`,
+/// the stall watchdog), never a new reason.
+fn segment_gate_for_abort(reason: &str) -> Option<&'static str> {
+    match reason {
+        "tdr" => Some("tdr"),
+        "artifact-error" => Some("artifact"),
+        "whea" => Some("whea"),
+        "gpu-temperature" => Some("gpu-temperature"),
+        "sysman-reset-required" | "sysman-memory-degraded" => Some("sysman-reset"),
+        "workload-hung" => Some("workload-hung"),
+        "workload-stalled" => Some("workload-stalled"),
+        "workload-error" => Some("workload-error"),
+        "driver-fault" => Some("driver-fault"),
+        _ => None,
+    }
+}
+
+/// The fail-closed verdict for one autonomous segment. A hard abort fails
+/// the segment (and, through the classifier, the whole run). Anything that
+/// was not actually measured — no samples, no completed artifact checks,
+/// no power/utilization reading, an idle segment, or a segment whose mode
+/// the workload never published — is `inconclusive`, never a fabricated
+/// pass: an idle or burst gap that ran no checks cannot claim checks.
+/// The copy engine is judged by its own utilization, not probe checks:
+/// its segments run no render-integrity probes by design (not-measured),
+/// so a pass requires a measured copy-engine peak at or above this floor
+/// AND workload-reported copies inside the segment. Anything else — no
+/// engine reading, a peak below the floor, or zero copies — is
+/// inconclusive, never a fabricated pass.
+const COPY_ENGINE_MIN_PEAK_UTIL_PCT: f64 = 50.0;
+/// Short autonomous runs (core steps, quick checks) take the Auto-Tuning
+/// subset schedule; longer windows take the full schedule.
+const AUTONOMOUS_SUBSET_MAX_DURATION_SEC: u32 = 20;
+
+fn autonomous_segment_verdict(mode: &str, hard_abort: Option<&'static str>, samples: u64,
+    artifact_checks: u64, has_power: bool, has_util: bool,
+    copy_peak_util: Option<f64>, segment_copies: Option<u64>) -> (&'static str, Option<&'static str>) {
+    if let Some(gate) = hard_abort { return ("fail", Some(gate)); }
+    if mode == "copy-engine" {
+        let judged = matches!((copy_peak_util, segment_copies),
+            (Some(peak), Some(copies)) if peak >= COPY_ENGINE_MIN_PEAK_UTIL_PCT && copies > 0);
+        return if judged { ("pass", None) } else { ("inconclusive", Some("copy-evidence")) };
+    }
+    if mode == "idle" || mode == "unknown" || samples == 0 || artifact_checks == 0 || !has_power || !has_util {
+        return ("inconclusive", Some("not-measured"));
+    }
+    ("pass", None)
+}
+
+/// One autonomous segment's runtime-side telemetry aggregate. The workload
+/// owns what a segment MEANS (its plan and expectations); the runtime owns
+/// what the sampler MEASURED during it, so the report can show both without
+/// either side inventing the other's numbers.
+#[derive(Clone, Debug)]
+struct SegmentAgg {
+    mode: String,
+    index: u64,
+    started_ms: f64,
+    segment_elapsed_ms: Option<f64>,
+    samples: u64,
+    power: MetricAggregate,
+    util: MetricAggregate,
+    freq: MetricAggregate,
+    voltage: MetricAggregate,
+    throttle_raw: Option<u32>,
+    throttle_seen: bool,
+    /// Artifact checks completed inside this segment: the workload's
+    /// cumulative counter minus its value when the segment opened. Zero is
+    /// an honest not-measured, never a claim that a probe ran.
+    artifact_checks: u64,
+    checks_baseline: u64,
+    /// Latest measured rate from the workload's per-segment unique-byte
+    /// counter over this segment's elapsed time; `None` when the seam
+    /// publishes no such counter (never fabricated from run totals).
+    unique_bytes_per_sec: Option<f64>,
+    /// Internal-only copy-engine evidence (never on the wire): the peak
+    /// copy-engine utilization the sampler reported during this segment,
+    /// and the workload's latest per-segment copy count. `None` means the
+    /// lane never published the reading — absent, not zero.
+    copy_engine_peak: Option<f64>,
+    segment_copies: Option<u64>,
+}
+
+impl SegmentAgg {
+    fn new(mode: String, index: u64, started_ms: f64, checks_baseline: u64) -> Self {
+        Self { mode, index, started_ms, segment_elapsed_ms: None, samples: 0,
+            power: MetricAggregate::default(), util: MetricAggregate::default(),
+            freq: MetricAggregate::default(), voltage: MetricAggregate::default(),
+            throttle_raw: None, throttle_seen: false, artifact_checks: 0, checks_baseline,
+            unique_bytes_per_sec: None, copy_engine_peak: None, segment_copies: None }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn observe(&mut self, power: Option<f64>, util: Option<f64>, freq: Option<f64>, voltage: Option<f64>,
+        throttle_raw: Option<u32>, throttle_seen: bool, cumulative_checks: u64, elapsed_ms: Option<f64>, segment_checks: Option<u64>) {
+        self.samples += 1;
+        self.power.observe(power);
+        self.util.observe(util);
+        self.freq.observe(freq);
+        self.voltage.observe(voltage);
+        if let Some(raw) = throttle_raw {
+            self.throttle_raw = Some(self.throttle_raw.map_or(raw, |acc| acc | raw));
+        }
+        self.throttle_seen |= throttle_seen || self.throttle_raw.is_some_and(|raw| raw > 0);
+        // The workload's own per-segment counter is authoritative when it
+        // publishes one; the cumulative delta is the fallback for seams
+        // that only carry the run-total counter.
+        self.artifact_checks = segment_checks.unwrap_or_else(|| cumulative_checks.saturating_sub(self.checks_baseline));
+        if let Some(elapsed) = elapsed_ms.filter(|v| v.is_finite() && *v >= 0.0) { self.segment_elapsed_ms = Some(elapsed); }
+    }
+    fn mean(agg: &MetricAggregate) -> Option<f64> {
+        (agg.count > 0).then(|| agg.sum / agg.count as f64).filter(|v| v.is_finite())
+    }
+    fn to_json(&self, ended_ms: f64, hard_abort: Option<&'static str>) -> Value {
+        let (verdict, failing_gate) = autonomous_segment_verdict(&self.mode, hard_abort,
+            self.samples, self.artifact_checks, self.power.count > 0, self.util.count > 0,
+            self.copy_engine_peak, self.segment_copies);
+        let dwell = self.segment_elapsed_ms.unwrap_or_else(|| (ended_ms - self.started_ms).max(0.0));
+        json!({
+            "mode": self.mode,
+            "segmentIndex": self.index,
+            "dwellMs": dwell,
+            "meanPowerW": Self::mean(&self.power),
+            "maxPowerW": (self.power.count > 0).then_some(self.power.max),
+            "meanUtilPct": Self::mean(&self.util),
+            "maxUtilPct": (self.util.count > 0).then_some(self.util.max),
+            "freqMinMhz": (self.freq.count > 0).then_some(self.freq.min),
+            "freqMaxMhz": (self.freq.count > 0).then_some(self.freq.max),
+            "voltageMinV": (self.voltage.count > 0).then_some(self.voltage.min),
+            "voltageMaxV": (self.voltage.count > 0).then_some(self.voltage.max),
+            "throttleReasonsRaw": self.throttle_raw,
+            "throttleSeen": self.throttle_seen,
+            "artifactChecks": self.artifact_checks,
+            "uniqueBytesPerSec": self.unique_bytes_per_sec,
+            "verdict": verdict,
+            "failingGate": failing_gate,
+        })
+    }
+}
+
+/// The finished segment evidence for an autonomous run. A workload that
+/// publishes its own per-segment rows (plan-relative expectations included)
+/// keeps them; the runtime only fills readings the workload did not carry
+/// from its own sampler aggregate, matched by segment index. Without
+/// workload rows the runtime aggregate is the evidence. The hard-abort
+/// gate applies to the LAST segment only: that is where an abort happened.
+fn autonomous_evidence(state: &RunState, snapshot: &Value, hard_abort: Option<&'static str>, ended_ms: f64) -> Value {
+    let last = state.segments.len().saturating_sub(1);
+    let own: Vec<Value> = state.segments.iter().enumerate()
+        .map(|(i, seg)| seg.to_json(ended_ms, if i == last { hard_abort } else { None })).collect();
+    let Some(rows) = snapshot.get("segmentEvidence").and_then(Value::as_array).filter(|rows| !rows.is_empty()) else {
+        return Value::Array(own);
+    };
+    let filled: Vec<Value> = rows.iter().enumerate().map(|(i, row)| {
+        let mut entry = row.clone();
+        let agg = own.get(i).filter(|_| snapshot_index_matches(row, i))
+            .or_else(|| own.iter().find(|agg| agg.get("segmentIndex") == row.get("segmentIndex")));
+        if let Some(agg) = agg {
+            if let (Some(map), Some(agg_map)) = (entry.as_object_mut(), agg.as_object()) {
+                for (key, value) in agg_map {
+                    match map.get(key) {
+                        None | Some(Value::Null) => { map.insert(key.clone(), value.clone()); }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        entry
+    }).collect();
+    Value::Array(filled)
+}
+
+fn snapshot_index_matches(row: &Value, position: usize) -> bool {
+    row.get("segmentIndex").and_then(Value::as_u64).is_none_or(|index| index as usize == position)
+}
+
+/// Fold one tick's sample into the current autonomous segment and return
+/// the `(currentMode, segmentElapsedMs)` stamp for that sample. The segment
+/// identity comes from the workload status (`mode`/`currentMode` +
+/// `segmentIndex`, the names T2 publishes); the readings come from the
+/// sampler. A segment change opens a new aggregate whose artifact-check
+/// baseline is the workload's cumulative counter at that moment, so the
+/// segment count is measured, never assumed. Raw throttle bits are carried
+/// only when a lane actually published a number: the sampler's throttle
+/// object proves presence, and no bit meaning is decoded here.
+/// The copy engine's utilization in one sampler reading — the same
+/// `engines[]` rows `record_engine_peaks` folds into the run-level peaks.
+fn copy_engine_util(detail: &Value) -> Option<f64> {
+    detail.get("engines").and_then(Value::as_array).and_then(|rows| rows.iter()
+        .find(|row| row.get("name").and_then(Value::as_str).is_some_and(|name| name.eq_ignore_ascii_case("copy")))
+        .and_then(|row| row.get("utilPct").and_then(Value::as_f64))
+        .filter(|value| value.is_finite()))
+}
+
+fn record_autonomous_segment(state: &mut RunState, health: &Value, metrics: &Value,
+    normalized: &Value, engine_detail: &Value, now_ms: f64) -> Option<(String, f64)> {
+    if !state.autonomous { return None; }
+    let sample = normalized.get("sample").cloned().unwrap_or(Value::Null);
+    let mode = health.get("currentMode").and_then(Value::as_str)
+        .or_else(|| health.get("mode").and_then(Value::as_str))
+        .map(str::to_owned);
+    let index = health.get("segmentIndex").and_then(Value::as_u64)
+        .or_else(|| health.get("currentSegmentIndex").and_then(Value::as_u64))
+        .or_else(|| state.segments.last().map(|seg| seg.index))
+        .unwrap_or(state.segments.len() as u64);
+    let mode = mode.unwrap_or_else(|| state.segments.last()
+        .filter(|seg| seg.index == index).map(|seg| seg.mode.clone())
+        .unwrap_or_else(|| "unknown".to_owned()));
+    let cumulative_checks = workload_count(health, "artifactChecks");
+    let needs_new = state.segments.last().is_none_or(|seg| seg.mode != mode || seg.index != index);
+    if needs_new {
+        state.segments.push(SegmentAgg::new(mode.clone(), index, now_ms, cumulative_checks));
+    }
+    let raw_in = |value: &Value, key: &str| value.get(key).and_then(Value::as_u64)
+        .filter(|raw| *raw <= u32::MAX as u64).map(|raw| raw as u32);
+    let throttle_raw = raw_in(&sample, "throttleReasonsRaw").or_else(|| raw_in(&sample, "throttleRaw"))
+        .or_else(|| raw_in(metrics, "throttleReasonsRaw")).or_else(|| raw_in(health, "throttleReasonsRaw"));
+    let object_seen = |value: Option<&Value>| value.and_then(Value::as_object)
+        .is_some_and(|map| map.values().any(|v| !matches!(v, Value::Null | Value::Bool(false))));
+    let throttle_seen = health.get("throttleSeen").and_then(Value::as_bool).unwrap_or(false)
+        || object_seen(metrics.get("throttle")) || object_seen(sample.get("throttle"));
+    let elapsed_field = health.get("segmentElapsedMs").and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let power = normalized.get("powerW").and_then(Value::as_f64).or_else(|| metrics.get("powerW").and_then(Value::as_f64));
+    let util = metrics.get("gpuUtilPct").and_then(Value::as_f64).or_else(|| normalized.get("utilPct").and_then(Value::as_f64));
+    let seg = state.segments.last_mut()?;
+    let segment_checks = health.get("segmentChecks").and_then(Value::as_u64);
+    seg.observe(power, util, metrics.get("gpuClockMhz").and_then(Value::as_f64),
+        metrics.get("gpuVoltageV").and_then(Value::as_f64), throttle_raw, throttle_seen,
+        cumulative_checks, elapsed_field, segment_checks);
+    if let Some(peak) = copy_engine_util(engine_detail) {
+        seg.copy_engine_peak = Some(seg.copy_engine_peak.map_or(peak, |current| current.max(peak)));
+    }
+    if let Some(copies) = health.get("segmentCopies").and_then(Value::as_u64) {
+        seg.segment_copies = Some(copies);
+    }
+    if let Some(unique) = health.get("segmentUniqueBytes").and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0) {
+        let elapsed_s = seg.segment_elapsed_ms.unwrap_or_else(|| (now_ms - seg.started_ms).max(0.0)) / 1000.0;
+        if elapsed_s > 0.0 { seg.unique_bytes_per_sec = Some(unique / elapsed_s); }
+    }
+    let elapsed = seg.segment_elapsed_ms.unwrap_or_else(|| (now_ms - seg.started_ms).max(0.0));
+    Some((seg.mode.clone(), elapsed))
 }
 
 fn record_metric_aggregates(stats: &mut [MetricAggregate; AGGREGATE_METRICS.len()], metrics: &Value) {
@@ -972,6 +1224,8 @@ impl StabilityRuntime {
             _ => None,
         };
         let validation = request["validation"].as_bool().unwrap_or(false);
+        let autonomous = request["loadProfile"] == "autonomous";
+        let schedule_seed = request["scheduleSeed"].as_u64().unwrap_or(1);
         let load_profile = if request["loadProfile"] == "curve-sweep" { WorkloadProfile::CurveSweep } else { WorkloadProfile::Soak };
         // A validation run is only meaningful under a policy that cannot reset
         // the driver mid-window. Assess it BEFORE the active slot is taken, so
@@ -1118,6 +1372,9 @@ impl StabilityRuntime {
                     engine_peaks: std::collections::BTreeMap::new(),
                     node_peaks: std::collections::BTreeMap::new(),
                     metric_stats: [MetricAggregate::default(); AGGREGATE_METRICS.len()],
+                    autonomous,
+                    schedule_seed,
+                    segments: Vec::new(),
                     util_series: Vec::new(),
                     util_samples: Vec::new(),
                     telemetry_status: "starting",
@@ -1153,6 +1410,14 @@ impl StabilityRuntime {
         // validations keep the cheap one. The workload clamps it again.
         target["probeInterval"] = request.get("probeInterval").cloned().unwrap_or(json!(8));
         target["workloadProfile"] = request["loadProfile"].clone();
+        if autonomous {
+            target["scheduleSeed"] = json!(schedule_seed);
+            // Short autonomous runs take the Auto-Tuning subset schedule
+            // (ramp-steps -> alu-compute -> dram-sweep); longer windows
+            // take the full schedule. Explicit either way so a stale
+            // target field can never flip the selection.
+            target["autonomousSubset"] = json!(duration_sec <= AUTONOMOUS_SUBSET_MAX_DURATION_SEC);
+        }
         target["durationSec"] = json!(duration_sec);
         let settings = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || (self.inner.settings_snapshot)(&target))).unwrap_or(Value::Null);
@@ -1624,6 +1889,34 @@ impl RuntimeInner {
             None => "none",
         });
         status["validation"] = json!(state.validation);
+        // Autonomous surface, additive and autonomous-only so existing
+        // status shapes stay byte-identical: the segment the workload is
+        // in, how far into it, and the seed that built the schedule.
+        // Per-segment counters the workload status already carries are
+        // copied through under their own names; nothing is invented here.
+        if state.autonomous {
+            let seg = state.segments.last();
+            status["mode"] = health_mode(&workload).map_or_else(
+                || seg.map_or(Value::Null, |seg| json!(seg.mode.clone())),
+                |mode| json!(mode));
+            status["segmentIndex"] = workload.get("segmentIndex").and_then(Value::as_u64)
+                .or_else(|| workload.get("currentSegmentIndex").and_then(Value::as_u64))
+                .map_or_else(|| seg.map_or(Value::Null, |seg| json!(seg.index)), |index| json!(index));
+            status["segmentElapsedMs"] = workload.get("segmentElapsedMs").cloned()
+                .filter(|value| value.as_f64().is_some_and(f64::is_finite))
+                .unwrap_or_else(|| seg.map_or(Value::Null, |seg| json!(seg.segment_elapsed_ms.unwrap_or_else(|| (self.clock.now_ms() - seg.started_ms).max(0.0)))));
+            status["scheduleSeed"] = json!(state.schedule_seed);
+            if let Some(schedule) = workload.get("autonomousSchedule") {
+                status["autonomousSchedule"] = schedule.clone();
+            }
+            if let Some(map) = workload.as_object() {
+                for (key, value) in map {
+                    if key.starts_with("segment") && !["segmentIndex", "segmentElapsedMs", "segmentEvidence"].contains(&key.as_str()) {
+                        status[key.clone()] = value.clone();
+                    }
+                }
+            }
+        }
         status
     }
 
@@ -1885,7 +2178,7 @@ impl RuntimeInner {
         let mut abort_reason = None;
         if let Ok(mut state) = run.state.lock() {
             let source = normalized.get("sample").cloned().unwrap_or_else(|| json!({}));
-            let metrics = metrics_of(&source, &normalized);
+            let mut metrics = metrics_of(&source, &normalized);
             if let Some(source) = metrics.get("vramTempSource").and_then(Value::as_str) {
                 state.vram_temp_source = Some(source.to_owned());
             }
@@ -1893,6 +2186,10 @@ impl RuntimeInner {
                 state.curve_coverage.observe(level, clock);
                 let seq = state.sample_count;
                 record_curve_sample(&mut state.curve_samples, seq, level, clock);
+            }
+            if let Some((mode, elapsed)) = record_autonomous_segment(&mut state, &health, &metrics, &normalized, &engine_detail, received_ms) {
+                metrics["currentMode"] = json!(mode);
+                metrics["segmentElapsedMs"] = json!(elapsed);
             }
             state.metrics = metrics.clone();
             {
@@ -2230,7 +2527,16 @@ impl RuntimeInner {
             if outcome != "aborted" && outcome != "cancelled" {
                 state.reason = append_whea_reason(state.reason.clone(), whea_delta);
             }
-            let mut verdict = classify_stability_run(&json!({
+            // Autonomous segment evidence is built BEFORE the verdict so
+            // the classifier itself enforces fail-closed segment outcomes:
+            // a failed segment aborts, an inconclusive one can never pass.
+            // The hard gate names the segment the abort landed in.
+            let hard_gate = state.abort_reason.as_deref().and_then(segment_gate_for_abort)
+                .or_else(|| state.reason.as_deref().and_then(segment_gate_for_abort))
+                .or_else(|| observed_reason.and_then(segment_gate_for_abort))
+                .or_else(|| (whea_delta > 0.0).then_some("whea"));
+            let segment_evidence = autonomous_evidence(&state, &workload_snapshot, hard_gate, self.clock.now_ms());
+            let mut verdict_input = json!({
                 "sampleCount":state.sample_count,
                 "freshSampleCount":state.fresh_sample_count,
                 "missingMetrics":state.missing_metrics.clone(),
@@ -2267,7 +2573,9 @@ impl RuntimeInner {
                 "cancelled":outcome=="cancelled",
                 "aborted":outcome=="aborted",
                 "unavailable":outcome=="unavailable",
-            }));
+            });
+            if state.autonomous { verdict_input["segmentEvidence"] = segment_evidence.clone(); }
+            let mut verdict = classify_stability_run(&verdict_input);
             // ---- Host load gate -------------------------------------------------
             // A supervised window only promotes the tuning it exercised when the
             // window actually loaded the card. The renderer has its own floors,
@@ -2303,8 +2611,10 @@ impl RuntimeInner {
                 // cannot.
                 let load = ValidationLoad {
                     artifact_checks: checks,
-                    plan_intensity_fraction: if state.load_profile == WorkloadProfile::CurveSweep
-                        && workload_snapshot.get("workloadProfile").and_then(Value::as_str) == Some("curve-sweep") {
+                    plan_intensity_fraction: if (state.load_profile == WorkloadProfile::CurveSweep
+                        && workload_snapshot.get("workloadProfile").and_then(Value::as_str) == Some("curve-sweep"))
+                        || (state.autonomous
+                        && workload_snapshot.get("workloadProfile").and_then(Value::as_str) == Some("autonomous")) {
                         workload_snapshot.get("workloadPlanIntensity").and_then(Value::as_f64)
                             .filter(|value| value.is_finite() && (0.25..=1.0).contains(value)).unwrap_or(1.0)
                     } else { 1.0 },
@@ -2509,6 +2819,10 @@ impl RuntimeInner {
                 "workloadCopies":workload_count(&workload_snapshot, "workloadCopies"),
             });
             add_curve_evidence(&mut report_input, &state, &workload_snapshot);
+            if state.autonomous {
+                report_input["segmentEvidence"] = segment_evidence.clone();
+                report_input["scheduleSeed"] = json!(state.schedule_seed);
+            }
             report_input["metrics"] = state.metrics.clone();
             // Diagnostics for a run that died with the host: how long the
             // stop/cleanup took, how many writes hit a lost device, and the exit
@@ -3320,17 +3634,29 @@ fn record_curve_sample(samples: &mut std::collections::VecDeque<Value>, seq: u64
     samples.push_back(json!({"s":seq,"l":level.as_str(),"f":clock}));
 }
 
+/// The profile name every surface carries for this run. Autonomous keeps
+/// its own name even though the workload enum stays Soak internally: the
+/// string on the workload target is what T2's controller dispatches on.
+fn load_profile_name(state: &RunState) -> &'static str {
+    if state.autonomous { "autonomous" }
+    else if state.load_profile == WorkloadProfile::CurveSweep { "curve-sweep" } else { "soak" }
+}
+
+fn health_mode(workload: &Value) -> Option<String> {
+    workload.get("currentMode").and_then(Value::as_str).or_else(|| workload.get("mode").and_then(Value::as_str)).map(str::to_owned)
+}
+
 fn curve_coverage_json(state: &RunState, workload: &Value) -> Value {
     let applicable = state.load_profile == WorkloadProfile::CurveSweep && state.workload_started && state.workload_active;
     let cycle = workload.get("workloadCycleMs").and_then(Value::as_f64)
         .filter(|value| value.is_finite() && *value >= 0.0).unwrap_or(0.0);
     let mut coverage = state.curve_coverage.to_json(applicable, cycle, plan_intensity(workload));
-    coverage["profile"] = json!(if state.load_profile == WorkloadProfile::CurveSweep { "curve-sweep" } else { "soak" });
+    coverage["profile"] = json!(load_profile_name(state));
     coverage
 }
 
 fn add_curve_evidence(output: &mut Value, state: &RunState, workload: &Value) {
-    let profile = if state.load_profile == WorkloadProfile::CurveSweep { "curve-sweep" } else { "soak" };
+    let profile = load_profile_name(state);
     output["loadProfile"] = json!(profile);
     // Coverage is cumulative; per-window verdicts must be derived from curveSamples by the renderer.
     output["curveCoverage"] = curve_coverage_json(state, workload);
@@ -6421,6 +6747,217 @@ mod tests {
             assert_eq!(report["outcome"], "passed");
             assert_eq!(tuning.recorded().len(), 1);
             assert_eq!(tuning.validation_clears(), 1);
+        }
+    }
+
+    #[test]
+    fn autonomous_run_threads_profile_and_seed_and_aggregates_segment_evidence() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), stressing_workload_result());
+        let h = harness_build(static_resolver(Some(target("gpu-a"))), move |_| {
+            let mut sample = good_sample();
+            sample["sample"]["gpuVoltageV"] = json!(0.95);
+            sample["sample"]["throttle"] = json!({"power":true});
+            sample["sample"]["throttleReasonsRaw"] = json!(8);
+            sample
+        }, json!({}), Some(workload.clone()), log,
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, None, None, None);
+        let mut payload = start_payload(500, 30);
+        payload["loadProfile"] = json!("autonomous");
+        payload["scheduleSeed"] = json!(7);
+        let started = h.runtime.start(&payload).unwrap();
+        assert_eq!(started["loadProfile"], "autonomous");
+        assert_eq!(started["scheduleSeed"], json!(7));
+        let start_target = workload.start_target.lock().unwrap().clone().unwrap();
+        assert_eq!(start_target["workloadProfile"], "autonomous");
+        assert_eq!(start_target["scheduleSeed"], json!(7));
+        {
+            let mut status = workload.status.lock().unwrap();
+            status["currentMode"] = json!("load");
+            status["segmentIndex"] = json!(0);
+            status["segmentElapsedMs"] = json!(1200);
+            status["artifactChecks"] = json!(10);
+        }
+        let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+        assert!(matches!(h.runtime.inner.tick_body(&run), TickOutcome::Continue));
+        {
+            let mut status = workload.status.lock().unwrap();
+            status["artifactChecks"] = json!(14);
+            status["segmentElapsedMs"] = json!(2400);
+        }
+        assert!(matches!(h.runtime.inner.tick_body(&run), TickOutcome::Continue));
+        let live = h.runtime.status(None).unwrap();
+        assert_eq!(live["mode"], "load");
+        assert_eq!(live["segmentIndex"], json!(0));
+        assert_eq!(live["segmentElapsedMs"], json!(2400));
+        assert_eq!(live["scheduleSeed"], json!(7));
+        assert_eq!(live["metrics"]["currentMode"], "load");
+        assert!(live["metrics"]["segmentElapsedMs"].as_f64().is_some_and(|v| v >= 0.0));
+        let report = h.runtime.inner.finish(&run, "completed", None);
+        assert_eq!(report["loadProfile"], "autonomous");
+        assert_eq!(report["scheduleSeed"], json!(7));
+        assert_eq!(report["segmentEvidence"].as_array().unwrap().len(), 1);
+        let segment = &report["segmentEvidence"][0];
+        assert_eq!(segment["mode"], "load");
+        assert_eq!(segment["segmentIndex"], json!(0));
+        assert_eq!(segment["meanPowerW"], json!(150.0));
+        assert_eq!(segment["maxUtilPct"], json!(95.0));
+        assert_eq!(segment["voltageMinV"], json!(0.95));
+        assert_eq!(segment["voltageMaxV"], json!(0.95));
+        assert_eq!(segment["throttleReasonsRaw"], json!(8));
+        assert_eq!(segment["throttleSeen"], json!(true));
+        assert_eq!(segment["artifactChecks"], json!(4));
+        assert_eq!(segment["uniqueBytesPerSec"], Value::Null);
+        assert_eq!(segment["verdict"], "pass");
+        assert_eq!(report["outcome"], "passed");
+    }
+
+    #[test]
+    fn autonomous_idle_segment_is_inconclusive_and_never_passes() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), stressing_workload_result());
+        let h = harness_build(static_resolver(Some(target("gpu-a"))), |_| good_sample(),
+            json!({}), Some(workload.clone()), log,
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, None, None, None);
+        let mut payload = start_payload(500, 30);
+        payload["loadProfile"] = json!("autonomous");
+        h.runtime.start(&payload).unwrap();
+        {
+            let mut status = workload.status.lock().unwrap();
+            status["currentMode"] = json!("idle");
+            status["segmentIndex"] = json!(0);
+            status["artifactChecks"] = json!(3);
+        }
+        let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+        assert!(matches!(h.runtime.inner.tick_body(&run), TickOutcome::Continue),
+            "an idle tick with advancing submits is not a stall");
+        let report = h.runtime.inner.finish(&run, "completed", None);
+        assert_eq!(report["scheduleSeed"], json!(1));
+        let segment = &report["segmentEvidence"][0];
+        assert_eq!(segment["verdict"], "inconclusive");
+        assert_eq!(segment["failingGate"], "not-measured");
+        assert_eq!(segment["artifactChecks"], json!(0));
+        assert_eq!(report["outcome"], "warning");
+    }
+
+    #[test]
+    fn copy_engine_segment_passes_on_peak_util_and_copies() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), stressing_workload_result());
+        let engine_detail = json!({"engines":[{"name":"3d","utilPct":10},{"name":"copy","utilPct":80}],"nodes":[]});
+        let h = harness_build(static_resolver(Some(target("gpu-a"))), |_| good_sample(),
+            json!({}), Some(workload.clone()), log,
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, engine_detail, None, None, None);
+        let mut payload = start_payload(500, 30);
+        payload["loadProfile"] = json!("autonomous");
+        h.runtime.start(&payload).unwrap();
+        {
+            let mut status = workload.status.lock().unwrap();
+            status["currentMode"] = json!("copy-engine");
+            status["segmentIndex"] = json!(0);
+            status["artifactChecks"] = json!(5);
+            status["segmentCopies"] = json!(42);
+        }
+        let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+        assert!(matches!(h.runtime.inner.tick_body(&run), TickOutcome::Continue));
+        assert!(matches!(h.runtime.inner.tick_body(&run), TickOutcome::Continue));
+        let report = h.runtime.inner.finish(&run, "completed", None);
+        let segment = &report["segmentEvidence"][0];
+        assert_eq!(segment["mode"], "copy-engine");
+        assert_eq!(segment["verdict"], "pass", "copy is judged by copy-engine util + copies, not artifact checks: {segment}");
+        assert_eq!(segment["failingGate"], Value::Null);
+        assert_eq!(report["outcome"], "passed");
+    }
+
+    #[test]
+    fn copy_engine_segment_is_inconclusive_without_peak_util_or_copies() {
+        for (label, engine_detail, copies) in [
+            ("peak below threshold", json!({"engines":[{"name":"copy","utilPct":20}],"nodes":[]}), json!(42)),
+            ("no copies issued", json!({"engines":[{"name":"copy","utilPct":80}],"nodes":[]}), json!(0)),
+            ("no engine data", Value::Null, json!(42)),
+        ] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let workload = FakeWorkload::new(log.clone(), stressing_workload_result());
+            let h = harness_build(static_resolver(Some(target("gpu-a"))), |_| good_sample(),
+                json!({}), Some(workload.clone()), log,
+                json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+                None, engine_detail, None, None, None);
+            let mut payload = start_payload(500, 30);
+            payload["loadProfile"] = json!("autonomous");
+            h.runtime.start(&payload).unwrap();
+            {
+                let mut status = workload.status.lock().unwrap();
+                status["currentMode"] = json!("copy-engine");
+                status["segmentIndex"] = json!(0);
+                status["artifactChecks"] = json!(5);
+                status["segmentCopies"] = copies;
+            }
+            let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+            assert!(matches!(h.runtime.inner.tick_body(&run), TickOutcome::Continue), "{label}");
+            let report = h.runtime.inner.finish(&run, "completed", None);
+            let segment = &report["segmentEvidence"][0];
+            assert_eq!(segment["verdict"], "inconclusive", "{label}: {segment}");
+            assert_eq!(segment["failingGate"], "copy-evidence", "{label}");
+            assert_eq!(report["outcome"], "warning", "{label}: an inconclusive copy segment can never pass");
+        }
+    }
+
+    #[test]
+    fn copy_engine_segment_fails_on_hard_abort() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), stressing_workload_result());
+        let engine_detail = json!({"engines":[{"name":"copy","utilPct":80}],"nodes":[]});
+        let h = harness_build(static_resolver(Some(target("gpu-a"))), |_| good_sample(),
+            json!({}), Some(workload.clone()), log,
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, engine_detail, None, None, None);
+        let mut payload = start_payload(500, 30);
+        payload["loadProfile"] = json!("autonomous");
+        h.runtime.start(&payload).unwrap();
+        {
+            let mut status = workload.status.lock().unwrap();
+            status["currentMode"] = json!("copy-engine");
+            status["segmentIndex"] = json!(0);
+            status["artifactChecks"] = json!(5);
+            status["segmentCopies"] = json!(42);
+        }
+        let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+        assert!(matches!(h.runtime.inner.tick_body(&run), TickOutcome::Continue));
+        workload.status.lock().unwrap()["tdrCount"] = json!(1);
+        assert!(matches!(h.runtime.inner.tick_body(&run), TickOutcome::Finish("aborted", _)));
+        let report = h.runtime.inner.finish(&run, "aborted", Some("tdr".into()));
+        let segment = &report["segmentEvidence"][0];
+        assert_eq!(segment["verdict"], "fail", "{segment}");
+        assert_eq!(segment["failingGate"], "tdr");
+        assert_eq!(report["outcome"], "aborted");
+    }
+
+    #[test]
+    fn autonomous_subset_threads_only_for_short_autonomous_runs() {
+        for (profile, duration, expected) in [
+            ("autonomous", 20u64, Some(true)),
+            ("autonomous", 21u64, Some(false)),
+            ("autonomous", 60u64, Some(false)),
+            ("soak", 20u64, None),
+            ("curve-sweep", 20u64, None),
+        ] {
+            let h = default_harness();
+            let workload = h.workload.clone().unwrap();
+            let mut payload = start_payload(500, duration);
+            payload["loadProfile"] = json!(profile);
+            h.runtime.start(&payload).unwrap();
+            let start_target = workload.start_target.lock().unwrap().clone().unwrap();
+            match expected {
+                Some(value) => assert_eq!(start_target["autonomousSubset"], json!(value), "{profile} {duration}s"),
+                None => assert!(start_target.get("autonomousSubset").is_none(), "{profile} {duration}s must carry no subset key: {start_target}"),
+            }
+            if profile == "autonomous" {
+                assert_eq!(start_target["workloadProfile"], "autonomous");
+                assert_eq!(start_target["scheduleSeed"], json!(1));
+            }
         }
     }
 
