@@ -1029,7 +1029,7 @@ function renderAudioSettings(): HTMLElement {
   ]);
 }
 
-function renderHotkeys(): HTMLElement {
+function renderRecordingFilesAndHotkeys(): HTMLElement {
   const working = settingsForRender();
   const make = (key: 'toggle' | 'saveClip' | 'screenshot', label: string, description: string): HTMLElement => {
     const current = working?.hotkeys[key] ?? '';
@@ -1064,15 +1064,56 @@ function renderHotkeys(): HTMLElement {
       ]),
     ]);
   };
-  return el('section', { class: 'recording-panel' }, [
+  const location = el('input', {
+    class: 'recording-input',
+    type: 'text',
+    value: working?.location ?? '',
+    placeholder: 'Choose a capture folder',
+  }) as HTMLInputElement;
+  location.addEventListener('change', () => stagePatch({ location: location.value }));
+  const locationValue = working?.location ?? '';
+  const pendingLocation = settingsDirty && !sameRecordingPath(locationValue, storageInfo?.location);
+  const spaceText = !locationValue
+    ? 'Choose a folder'
+    : pendingLocation
+      ? 'Apply to check this drive'
+      : !storageInfo
+        ? 'Checking space…'
+        : storageInfo.freeBytes === null
+          ? 'Space unavailable'
+          : `${formatBytes(storageInfo.freeBytes)} free${storageInfo.totalBytes === null ? '' : ` of ${formatBytes(storageInfo.totalBytes)}`}`;
+  return el('section', { class: 'recording-panel recording-recording-settings-card', 'aria-label': 'Save location and hotkeys' }, [
     el('div', { class: 'recording-panel-heading recording-panel-heading-compact' }, [
-      el('div', {}, [el('span', { class: 'recording-eyebrow', text: 'Shortcuts' }), el('h2', { class: 'recording-panel-title', text: 'Hotkeys' })]),
+      el('div', {}, [el('span', { class: 'recording-eyebrow', text: 'FILES & SHORTCUTS' }), el('h2', { class: 'recording-panel-title', text: 'Save location & hotkeys' })]),
       el('span', { class: 'recording-panel-badge', text: 'Global' }),
     ]),
-    el('p', { class: 'recording-panel-note', text: 'Works from any window.' }),
-    make('toggle', 'Start / stop recording', 'Begin or finish video capture. Instant Replay continues independently.'),
-    make('saveClip', 'Save Instant Replay', 'Export the configured Instant Replay window.'),
-    make('screenshot', 'Screenshot', 'Save the selected display or window as a PNG.'),
+    el('p', { class: 'recording-panel-note', text: 'Where recordings and clips are saved, and the keys that work from any window.' }),
+    el('div', { class: 'recording-merged-subgroup' }, [
+      el('div', { class: 'recording-merged-subgroup-heading' }, [
+        el('h3', { text: 'Save location' }),
+        el('div', { class: 'recording-storage-heading-meta' }, [
+          el('div', { class: 'recording-storage-space' }, [
+            el('span', { class: 'recording-field-label', text: 'Available space' }),
+            el('strong', { text: spaceText }),
+          ]),
+          el('span', { class: 'recording-panel-badge', text: 'Recordings and clips' }),
+        ]),
+      ]),
+      el('div', { class: 'recording-storage-controls' }, [
+        field('Recording folder', el('div', { class: 'recording-input-row' }, [location, button('Browse', () => void chooseFolder(), 'btn btn-secondary'), button('Open folder', () => void api.recordingOpenFolder().catch((err) => toast('error', 'Recording folder', messageOf(err))), 'btn btn-secondary', !locationValue)])),
+        renderRecordingPillSetting(),
+      ]),
+    ]),
+    el('div', { class: 'recording-merged-divider', 'aria-hidden': 'true' }),
+    el('div', { class: 'recording-merged-subgroup' }, [
+      el('div', { class: 'recording-merged-subgroup-heading' }, [
+        el('h3', { text: 'Hotkeys' }),
+      ]),
+      el('p', { class: 'recording-panel-note', text: 'Works from any window. Click a key to swap it, or NONE to turn it off.' }),
+      make('toggle', 'Start / stop recording', 'Begin or finish video capture. Instant Replay continues independently.'),
+      make('saveClip', 'Save Instant Replay', 'Export the configured Instant Replay window.'),
+      make('screenshot', 'Screenshot', 'Save the selected display or window as a PNG.'),
+    ]),
   ]);
 }
 
@@ -1101,49 +1142,11 @@ function renderFirstCaptureSetup(): HTMLElement | null {
   ]);
 }
 
-function renderStorage(): HTMLElement {
-  const working = settingsForRender();
-  const location = el('input', {
-    class: 'recording-input',
-    type: 'text',
-    value: working?.location ?? '',
-    placeholder: 'Choose a capture folder',
-  }) as HTMLInputElement;
-  location.addEventListener('change', () => stagePatch({ location: location.value }));
-  const locationValue = working?.location ?? '';
-  const pendingLocation = settingsDirty && !sameRecordingPath(locationValue, storageInfo?.location);
-  const spaceText = !locationValue
-    ? 'Choose a folder'
-    : pendingLocation
-      ? 'Apply to check this drive'
-      : !storageInfo
-        ? 'Checking space…'
-        : storageInfo.freeBytes === null
-          ? 'Space unavailable'
-          : `${formatBytes(storageInfo.freeBytes)} free${storageInfo.totalBytes === null ? '' : ` of ${formatBytes(storageInfo.totalBytes)}`}`;
-  return el('section', { class: 'recording-panel recording-storage-panel' }, [
-    el('div', { class: 'recording-panel-heading recording-panel-heading-compact' }, [
-      el('div', {}, [el('span', { class: 'recording-eyebrow', text: 'Files' }), el('h2', { class: 'recording-panel-title', text: 'Save location' })]),
-      el('div', { class: 'recording-storage-heading-meta' }, [
-        el('div', { class: 'recording-storage-space' }, [
-          el('span', { class: 'recording-field-label', text: 'Available space' }),
-          el('strong', { text: spaceText }),
-        ]),
-        el('span', { class: 'recording-panel-badge', text: 'Recordings and clips' }),
-      ]),
-    ]),
-    el('div', { class: 'recording-storage-controls' }, [
-      field('Recording folder', el('div', { class: 'recording-input-row' }, [location, button('Browse', () => void chooseFolder(), 'btn btn-secondary'), button('Open folder', () => void api.recordingOpenFolder().catch((err) => toast('error', 'Recording folder', messageOf(err))), 'btn btn-secondary', !locationValue)])),
-      renderRecordingPillSetting(),
-    ]),
-  ]);
-}
-
 function renderManualView(): HTMLElement {
   return el('div', { class: 'recording-content recording-manual-content' }, [
     renderFirstCaptureSetup(),
     renderCapturePanel(),
-    el('div', { class: 'recording-panel-column' }, [renderQualitySettings(), renderReplaySettings(), renderHotkeys(), renderStorage()]),
+    el('div', { class: 'recording-panel-column' }, [renderQualitySettings(), renderReplaySettings(), renderRecordingFilesAndHotkeys()]),
   ]);
 }
 
