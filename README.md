@@ -10,6 +10,8 @@
 
 Arc Power is an open source Windows application for Intel Arc GPU tuning, monitoring, and control. Version 1.4.0 adds **Auto Tuning** for Arc B570 and B580 - one supervised run to a stable overclock and undervolt - and a new **Overlay Editor** for the in-game overlay, alongside a UI refresh across the app.
 
+Arc Power is a free, non-profit tool, built and maintained at our own expense — there are no paid tiers or ads, only optional support through [Ko-fi](https://ko-fi.com/arcpower) for anyone who wants to help cover the costs.
+
 ## Version 1.4.0 highlights
 
 - **Auto Tuning, for Intel Arc B570 and B580.** One supervised run finds a stable overclock and undervolt: power limit to the accepted maximum, a +30 mV voltage offset, core in 25 MHz steps to +175 MHz, then VRAM in 25 MHz steps to 2500 MHz, validated in a single 60 s run.
