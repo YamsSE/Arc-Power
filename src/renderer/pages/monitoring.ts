@@ -1,14 +1,16 @@
 // Arc Power - Monitoring page (M2b-B/M168): a compact Metrics surface fed by
-// the telemetry IPC push. FPS, CPU, system memory, and every physical GPU get
+// the telemetry IPC push. CPU, system memory, and every physical GPU get
 // their own independently collapsible readout panel; GPU history remains in
 // one rolling Canvas trend per signal and per adapter with the same 60-sample
 // pulse window as Dashboard (about 35 seconds at the stock 600 ms cadence).
 // Trend cards start collapsed so the page stays dense on entry.
-// FPS comes from the fps-poll IPC channel (the ETW/PresentMon lane first -
-// the foreground program's per-frame present stream; the DXGI
-// frame-statistics / output-duplication adapter as the fallback); when no
-// present data is being captured the page shows "FPS unavailable"
-// gracefully - never an error.
+// There is no FPS card: while Monitoring is mounted, pollFps still polls the
+// fps-poll IPC channel (the ETW/PresentMon lane first - the foreground
+// program's per-frame present stream; the DXGI frame-statistics /
+// output-duplication adapter as the fallback) invisibly, feeding only the
+// shared latest sample the monitor-log FPS columns and the overlay-settings
+// preview read. When no present data is being captured the sample is null
+// and those consumers degrade honestly - never an error.
 //
 // M168: the former two-group readout is replaced by the Metrics panel grid;
 // each panel owns its own dropdown and all fields stay bound to the matching
@@ -64,14 +66,11 @@ import { TDR_RESTART_NOTE } from '../pure/tdr-policy.ts';
 import { formatTelemetryValue } from '../pure/telemetry-value.ts';
 
 const FPS_POLL_MS = 1000;
-// M4-D2 (plan-review M5): the PresentMon mention is gone - the FPS source is
-// the DXGI frame-statistics/duplication adapter; unavailable -> honest '-'.
-// M17c: the preferred source is the ETW/PresentMon lane (the foreground
-// program's per-frame present stream); the DXGI desktop-presentation tier
-// is the fallback. The unavailable note covers BOTH sources being silent
-// (the 'FPS unavailable' ui-verify prefix is pinned).
-const FPS_UNAVAILABLE_NOTE = 'FPS unavailable - no present data is being captured for the foreground program.';
-const FPS_CHECKING_NOTE = 'Checking FPS…';
+// Retained invisible poll (no FPS card on this page): pollFps feeds only the
+// shared latest FPS sample (log-state) for the monitor-log FPS columns and
+// the overlay-settings preview. M4-D2/M17c source lane is unchanged - the
+// ETW/PresentMon lane first, the DXGI desktop-presentation tier as fallback;
+// both silent -> a null sample, never an error.
 
 interface MonState {
   deviceId: number | null;
@@ -82,10 +81,7 @@ interface MonState {
   graphCeilings: Map<string, number>;
   rangeNodes: Map<string, { min: HTMLElement; max: HTMLElement }>;
   metricGraphs: Map<string, MetricGraphOverlay>;
-  fpsTileValue: HTMLElement | null;
-  fpsNote: HTMLElement | null;
   metricBindings: MetricBinding[];
-  fpsBindings: FpsBinding[];
 }
 
 interface MetricReadout {
@@ -103,16 +99,6 @@ interface MetricBinding {
   valueNode: HTMLElement;
   unitNode: HTMLElement;
   read: (state: AppState) => MetricReadout;
-}
-
-interface FpsBinding {
-  category: 'fps';
-  label: string;
-  node: HTMLElement;
-  id: 'fps' | 'frame-time' | 'average' | 'low-1' | 'low-01' | 'p99';
-  seriesId: string;
-  valueNode: HTMLElement;
-  unitNode: HTMLElement;
 }
 
 let mon: MonState | null = null;
@@ -152,9 +138,6 @@ function clearMonitoringGraphBindings(): void {
   mon.rangeNodes.clear();
   mon.metricGraphs.clear();
   mon.metricBindings = [];
-  mon.fpsBindings = [];
-  mon.fpsTileValue = null;
-  mon.fpsNote = null;
 }
 
 function cssVar(name: string): string {
@@ -254,10 +237,6 @@ function refreshMonitoringGraphCeilings(state: AppState): void {
   if (state.devices.length === 0 && state.osGpu) {
     seedGpuVramCeiling('vendor', state.osGpu.vramBytes, state.osGpu.sharedMemoryBytes, true);
   }
-}
-
-function fpsGraphKey(id: FpsBinding['id']): string {
-  return `fps-${id}`;
 }
 
 function graphSegment(seriesId: string): string {
@@ -398,64 +377,6 @@ function gpuMemoryMetricNodes(device: DeviceInfo | null, state: AppState): HTMLE
     metricNode('Memory clock', (s) => ({ value: formatTelemetryValue(readSample(s)?.memClockMhz), unit: 'MHz' }), state, '', category, gpuGraphKey(device ? deviceKeyOf(device) : 'vendor', 'mem-clock'), 'gpu-memory-clock'),
     metricNode('VramTemp', (s) => { const value = readSample(s)?.vramTempC; return { value: formatTelemetryValue(value), unit: '°C', severity: temperatureSeverity(value, 'vram') }; }, state, '', category, gpuGraphKey(device ? deviceKeyOf(device) : 'vendor', 'vram-temp'), 'gpu-vram-temperature'),
   ];
-}
-
-function fpsMetricNode(label: string, id: FpsBinding['id'], unit: string): HTMLElement {
-  const valueNode = el('div', { class: 'telemetry-metric-value stat-value', text: '-' });
-  const unitNode = el('div', { class: 'telemetry-metric-unit stat-unit', text: unit });
-  const seriesId = fpsGraphKey(id);
-  const canvas = el('canvas', { class: 'telemetry-metric-sparkline' });
-  const min = el('strong', { text: '—' });
-  const max = el('strong', { text: '—' });
-  const graph = el('div', { class: 'telemetry-metric-graph' }, [
-    graphSurface(seriesId, label, canvas),
-    el('div', { class: 'telemetry-graph-range', 'aria-label': `${label} graph range` }, [
-      el('span', {}, [el('span', { class: 'telemetry-graph-range-label', text: 'Min' }), min]),
-      el('span', {}, [el('span', { class: 'telemetry-graph-range-label', text: 'Max' }), max]),
-    ]),
-  ]);
-  const node = el('div', { class: `telemetry-metric stat-tile${id === 'fps' ? ' mon-fps-tile' : ''}`, dataset: { metricId: `fps:${label}` } }, [
-    el('div', { class: 'telemetry-metric-copy' }, [
-      el('div', { class: 'telemetry-metric-value-line' }, [valueNode, unitNode]),
-      el('div', { class: 'telemetry-metric-label stat-label', text: label }),
-    ]),
-    graph,
-  ]);
-  if (mon) {
-    mon.fpsBindings.push({ category: 'fps', label, node, id, seriesId, valueNode, unitNode });
-    mon.rangeNodes.set(seriesId, { min, max });
-    mon.metricCanvases.set(seriesId, canvas);
-  }
-  return node;
-}
-
-function refreshFpsMetrics(sample: FpsSample | null): void {
-  if (!mon) return;
-  const values: Record<FpsBinding['id'], { value: string; unit: string }> = {
-    fps: { value: formatTelemetryValue(sample?.fps), unit: 'FPS' },
-    'frame-time': { value: formatTelemetryValue(sample?.frameTimeMs, 1), unit: 'ms' },
-    average: { value: formatTelemetryValue(sample?.avgFps), unit: 'FPS' },
-    'low-1': { value: formatTelemetryValue(sample?.low1Pct), unit: 'FPS' },
-    'low-01': { value: formatTelemetryValue(sample?.low01Pct), unit: 'FPS' },
-    p99: { value: formatTelemetryValue(sample?.p99), unit: 'FPS' },
-  };
-  const rawValue = (id: FpsBinding['id']): number | undefined => {
-    if (!sample) return undefined;
-    switch (id) {
-      case 'fps': return sample.fps ?? undefined;
-      case 'frame-time': return sample.frameTimeMs ?? undefined;
-      case 'average': return sample.avgFps ?? undefined;
-      case 'low-1': return sample.low1Pct ?? undefined;
-      case 'low-01': return sample.low01Pct ?? undefined;
-      case 'p99': return sample.p99 ?? undefined;
-    }
-  };
-  const now = Date.now() / 1000;
-  for (const binding of mon.fpsBindings) {
-    binding.valueNode.textContent = values[binding.id].value;
-    binding.unitNode.textContent = values[binding.id].unit;
-    pushMetricSeries(binding.seriesId, now, rawValue(binding.id));
-  }
 }
 
 function monitoringSeriesColor(seriesId: string, accentColor = cssVar('--accent')): string {
@@ -660,16 +581,6 @@ async function pollFps(): Promise<void> {
   // Monitoring page is not the current page (the BOOT-level subscription
   // does the logging).
   setLatestFpsSample(sample as unknown as Record<string, unknown> | null);
-  refreshFpsMetrics(sample);
-  if (mon.fpsTileValue && mon.fpsNote) {
-    if (sample && sample.fps !== null && Number.isFinite(sample.fps)) {
-      mon.fpsTileValue.textContent = String(Math.round(sample.fps));
-      mon.fpsNote.textContent = sample.frameTimeMs !== null ? `Frame time ${sample.frameTimeMs.toFixed(1)} ms` : '';
-    } else {
-      mon.fpsTileValue.textContent = '-';
-      mon.fpsNote.textContent = FPS_UNAVAILABLE_NOTE;
-    }
-  }
 }
 
 export const monitoringPage: Page = {
@@ -691,10 +602,7 @@ export const monitoringPage: Page = {
       graphCeilings: new Map(),
       rangeNodes: new Map(),
       metricGraphs: new Map(),
-      fpsTileValue: null,
-      fpsNote: null,
       metricBindings: [],
-      fpsBindings: [],
     };
 
     // M9: the old #/overlay hash + the Settings-button path arrive with the
@@ -758,8 +666,8 @@ export const monitoringPage: Page = {
     container.append(pageShell);
     // M9: the view switch re-renders ONLY the sub-view container - the
     // telemetry series (module-level mon.series) survive the round trip,
-    // and every monitoring-view rebuild re-registers the metric canvases +
-    // the FPS tile + the note (the S2 contract in renderMonitoringView).
+    // and every monitoring-view rebuild re-registers the metric canvases
+    // (the S2 contract in renderMonitoringView).
     const renderMonView = (): void => {
       if (!viewContainer) return;
       if (monView === 'overlay') {
@@ -850,8 +758,8 @@ export const monitoringPage: Page = {
 };
 
 /** M9: the monitoring sub-view build. Every rebuild re-registers the live
- *  metric canvases, FPS tile and note so navigation never leaves detached
- *  controls receiving updates. */
+ *  metric canvases so navigation never leaves detached controls receiving
+ *  updates. */
 function telemetryPanel(
   key: string,
   title: string,
@@ -955,7 +863,15 @@ function renderTrackingPanel(state: AppState): HTMLElement {
     byCategory.set(category, list);
   };
   mon.metricBindings.forEach((binding) => add(binding.category, binding.label, binding.logMetricId));
-  mon.fpsBindings.forEach((binding) => add(binding.category, binding.label, binding.id === 'fps' ? 'fps' : binding.id === 'frame-time' ? 'frame-time' : binding.id === 'average' ? 'fps-average' : binding.id === 'low-1' ? 'fps-1-low' : binding.id === 'low-01' ? 'fps-0.1-low' : 'fps-p99'));
+  // FPS log metrics are static now that the FPS card is gone: same ids/labels
+  // as the former tiles, so monitorLogMetrics persistence and log columns
+  // seeded by older settings load unchanged.
+  add('fps', 'Frame rate', 'fps');
+  add('fps', 'Frame time', 'frame-time');
+  add('fps', 'Average', 'fps-average');
+  add('fps', '1% low', 'fps-1-low');
+  add('fps', '0.1% low', 'fps-0.1-low');
+  add('fps', 'P99', 'fps-p99');
   const groups: Array<{ key: string; title: string; subtitle: string }> = [
     { key: 'fps', title: 'FPS', subtitle: 'Frame pacing' },
     { key: 'cpu', title: 'CPU', subtitle: 'Processor' },
@@ -1657,9 +1573,6 @@ function renderMonitoringView(container: HTMLElement, ctx: PageContext): void {
   m.rangeNodes = new Map();
   m.metricGraphs = new Map();
   m.metricBindings = [];
-  m.fpsBindings = [];
-  const fpsNote = el('p', { class: 'card-note mon-fps-note', text: FPS_CHECKING_NOTE });
-  m.fpsNote = fpsNote;
 
   const monitoringSummary = el('div', { class: 'monitoring-summary-strip' }, [
     el('div', { class: 'monitoring-summary-live' }, [el('span', { class: 'status-dot status-ok' }), el('strong', { text: 'Live telemetry' })]),
@@ -1685,25 +1598,12 @@ function renderMonitoringView(container: HTMLElement, ctx: PageContext): void {
     const badge = shortGpuNameFromName(s.osGpu.name);
     appendGpuPair(null, 0, badge);
   }
-  // CPU/GPU/system rows stay above the frame-pacing cards: FPS is the last
-  // group in Metrics, not the first.
-  panels.append(telemetryPanel('fps', 'FPS & frame pacing', 'Present data', [
-    fpsMetricNode('Frame rate', 'fps', 'FPS'),
-    fpsMetricNode('Frame time', 'frame-time', 'ms'),
-    fpsMetricNode('Average', 'average', 'FPS'),
-    fpsMetricNode('1% low', 'low-1', 'FPS'),
-    fpsMetricNode('0.1% low', 'low-01', 'FPS'),
-    fpsMetricNode('P99', 'p99', 'FPS'),
-  ], true, 'mon-readout-fps'));
-  m.fpsTileValue = panels.querySelector('.mon-fps-tile .stat-value') as HTMLElement;
-
   const readout = el('section', { class: 'card arc-surface-card telemetry-metrics-card' }, [
     el('div', { class: 'telemetry-section-heading' }, [
       el('div', {}, [el('h2', { class: 'card-title', text: 'Metrics' }), el('p', { class: 'card-note', text: 'Choose a section to expand its complete live readout.' })]),
       el('span', { class: 'telemetry-live-badge', text: `${gpuOrder.count} GPU${gpuOrder.count === 1 ? '' : 's'}` }),
     ]),
     panels,
-    fpsNote,
   ]);
 
   // The strip stays in the left column's track but outside the metrics

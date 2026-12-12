@@ -59,8 +59,9 @@
 //      raw backend message);
 //   8. startup (Run-value) channels: startup-get derivation + startup-set
 //      round trip + validation;
-//   9. M2b-B Monitoring: readout grid + 5 collapsible Canvas segments (first
-//      expanded), FPS shows "FPS unavailable" (mock fps-poll -> null);
+//   9. M2b-B Monitoring: readout grid + collapsible Canvas segments (first
+//      expanded); no FPS card (the invisible fps-poll still feeds the log
+//      FPS columns and the overlay-settings preview);
 //   9b. the 1 s FPS poll stops when navigating away from Monitoring (M2b
 //      review F4, via the main-side poll counter);
 //  10. M2b-B Profiles: create/save/rename/delete/load round trip, ocOnBoot
@@ -4114,7 +4115,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (pairSnapshot.length !== panelCounts.gpu || pairSnapshot.some((pair) => pair.panels !== 2)) {
     fail(`M170: each GPU must have one compact GPU/memory card pair: ${gpuPairs}`);
   }
-  step('mon-panels', `Metrics has compact FPS, CPU, System memory, GPU and GPU memory panels (${panelCounts.gpu} GPU pair${panelCounts.gpu === 1 ? '' : 's'})`);
+  step('mon-panels', `Metrics has compact CPU, System memory, GPU and GPU memory panels (${panelCounts.gpu} GPU pair${panelCounts.gpu === 1 ? '' : 's'})`);
   const trackingSnapshot = await js(`JSON.stringify({ groups: Array.from(document.querySelectorAll('.telemetry-tracking-group')).map((g) => g.querySelector('.telemetry-tracking-group-copy strong')?.textContent ?? ''), miniGraphs: document.querySelectorAll('.telemetry-metric canvas.telemetry-metric-sparkline').length, logCard: !!document.querySelector('.telemetry-tracking-card[data-log-card="true"]') })`);
   const tracking = JSON.parse(trackingSnapshot);
   if (tracking.groups.length < 5 || (panelCounts.gpu > 1 && !tracking.groups.includes('GPU 2')) || !tracking.logCard) {
@@ -4220,17 +4221,16 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     step('mon-no-power', 'M4-I (C2): RID_MOCK_NO_POWER_METER=1 - the CPU Power tile reads "-" (no PowerMeter -> honest)');
   }
 
-  if (process.env.RID_MOCK_FPS === '1') {
-    // M4-D2: RID_MOCK_FPS=1 -> the FPS tile shows the FIXED mock value.
-    if (!(await waitFor(win, `(${tileOf('fps', 'Frame rate')}) === '60'`, 8000))) {
-      fail(`FPS tile is '${await js(tileOf('fps', 'Frame rate'))}' (expected '60' - the RID_MOCK_FPS fixed sample)`);
+  // FPS card removed (Alternative A): in either mock mode Monitoring renders
+  // no FPS panel, tiles, or note. The retained invisible poll is pinned by
+  // the 9b lifecycle pin below (fps-poll ticks on Monitoring / stops on leave).
+  {
+    const fpsCard = await js(`JSON.stringify({ panel: !!document.querySelector('#mon-readout-fps'), panelByKey: !!document.querySelector('.telemetry-panel[data-telemetry-panel="fps"]'), note: !!document.querySelector('.mon-fps-note'), tile: !!document.querySelector('.mon-fps-tile'), title: Array.from(document.querySelectorAll('.telemetry-panel-title')).some((x) => (x.textContent ?? '').includes('FPS & frame pacing')) })`);
+    const fpsCardProbe = JSON.parse(fpsCard);
+    if (fpsCardProbe.panel || fpsCardProbe.panelByKey || fpsCardProbe.note || fpsCardProbe.tile || fpsCardProbe.title) {
+      fail(`FPS & frame pacing card must be absent from Monitoring: ${fpsCard}`);
     }
-    step('mon-fps-mock', `RID_MOCK_FPS=1: FPS tile reads the fixed mock value (60)`);
-  } else {
-    if (!(await waitFor(win, `(document.querySelector('.mon-fps-note')?.textContent ?? '').includes('FPS unavailable')`, 5000))) {
-      fail('FPS did not degrade to "FPS unavailable" (mock fps-poll -> null)');
-    }
-    step('mon-fps', `FPS unavailable shown gracefully: '${await js(`document.querySelector('.mon-fps-note')?.textContent ?? ''`)}'`);
+    step('mon-fps-card-absent', 'FPS & frame pacing card absent from Monitoring (no #mon-readout-fps panel, .mon-fps-note, tile, or title)');
   }
   // M171: Logging lives on Monitoring now; Settings must no longer render a
   // second, conflicting toggle.
@@ -4249,12 +4249,9 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   }
   step('mon-canvas', `${graphSnapshot.canvases} per-metric canvas graphs rendered and sized from live telemetry pushes`);
 
-  // M207d: select the first graph with a live numeric range. The FPS panel is
-  // rendered before CPU and GPU telemetry, but with RID_MOCK_FPS unset its
-  // series are intentionally empty (including Frame time and the percentile
-  // rows). Keeping the selection range-driven preserves FPS graph coverage in
-  // the enabled matrix while falling through to the always-populated CPU/GPU
-  // path in the default matrix.
+  // M207d: select the first graph with a live numeric range. Keeping the
+  // selection range-driven falls through to the always-populated CPU/GPU
+  // path (there is no FPS panel any more).
   const populatedGraphSurfaceProbe = `(() => {
     const surfaces = Array.from(document.querySelectorAll('.telemetry-metric-graph-surface'));
     return surfaces.find((surface) => {
@@ -4501,10 +4498,9 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   // --- M9: the Monitoring | Overlay view switch (the S2 re-registration) ----
   // The view pill renders 'Monitoring | Overlay' at the page top; the
   // round trip (monitoring -> overlay -> monitoring) must return the
-  // readout grid AND keep the FPS tile LIVE - every monitoring-view
-  // rebuild re-registers the canvases + the FPS tile + the note (the S2
-  // contract), so the poll writes into the live view, never into the
-  // detached nodes a clear() orphaned.
+  // readout grid - every monitoring-view rebuild re-registers the canvases
+  // (the S2 contract), so telemetry writes into the live view, never into
+  // the detached nodes a clear() orphaned.
   const viewLabels = await js(`Array.from(document.querySelectorAll('.mon-view-btn')).map((b) => (b.textContent ?? '').trim()).join('|')`);
   if (viewLabels !== 'Monitoring|Overlay') fail(`M9: the Monitoring view pill must read 'Monitoring|Overlay' (got '${viewLabels}')`);
   // M207d lifecycle: instrument the canvas clear path before replacing the
@@ -4546,18 +4542,15 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (!(await waitFor(win, `document.querySelectorAll('#mon-readout-gpu .stat-tile').length >= 6 && document.querySelectorAll('#mon-readout-gpu-memory .stat-tile').length >= 3`, 8000))) {
     fail('M168: switching back to the Monitoring view did not return the GPU readout');
   }
-  // The FPS tile is LIVE after the round trip (the S2 re-registration - the
-  // poll writes into the re-registered tile, never the detached one).
-  if (process.env.RID_MOCK_FPS === '1') {
-    if (!(await waitFor(win, `(${tileOf('fps', 'Frame rate')}) === '60'`, 8000))) {
-      fail(`M9 (S2): the FPS tile is '${await js(tileOf('fps', 'Frame rate'))}' after the view round trip (expected '60' - the poll must write into the re-registered tile)`);
+  // The FPS card stays absent after the round trip (the S2 re-registration
+  // must not resurrect it).
+  {
+    const fpsCardAfter = await js(`JSON.stringify({ panel: !!document.querySelector('#mon-readout-fps'), note: !!document.querySelector('.mon-fps-note'), title: Array.from(document.querySelectorAll('.telemetry-panel-title')).some((x) => (x.textContent ?? '').includes('FPS & frame pacing')) })`);
+    const fpsCardAfterProbe = JSON.parse(fpsCardAfter);
+    if (fpsCardAfterProbe.panel || fpsCardAfterProbe.note || fpsCardAfterProbe.title) {
+      fail(`M9 (S2): the FPS card reappeared after the view round trip: ${fpsCardAfter}`);
     }
-    step('m9-mon-view-switch', `M9: the Monitoring|Overlay pill round-tripped; the readout grid returned + the FPS tile stays live (S2 re-registration, ${await js(tileOf('fps', 'Frame rate'))} FPS)`);
-  } else {
-    if (!(await waitFor(win, `(document.querySelector('.mon-fps-note')?.textContent ?? '').includes('FPS unavailable')`, 5000))) {
-      fail('M9 (S2): the FPS note did not re-render after the view round trip');
-    }
-    step('m9-mon-view-switch', 'M9: the Monitoring|Overlay pill round-tripped; the readout grid returned + the FPS note stays live (S2 re-registration)');
+    step('m9-mon-view-switch', 'M9: the Monitoring|Overlay pill round-tripped; the readout grid returned + the FPS card stays absent (S2 re-registration)');
   }
   if (!(await waitFor(win, `!!(${populatedGraphSurfaceProbe})`, 8000))) {
     fail('M207d: Monitoring did not render a populated graph surface after view re-entry');

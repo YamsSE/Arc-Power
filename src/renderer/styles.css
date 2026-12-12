@@ -2588,7 +2588,6 @@ input[type="number"] {
 .overlay-layout-name { flex:1 1 180px; min-width:140px; }
 .telemetry-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
 .telemetry-panel { min-width: 0; padding: 0; overflow: hidden; border-color: color-mix(in srgb, var(--accent) 24%, var(--border)); background: linear-gradient(145deg, color-mix(in srgb, var(--bg-elev) 92%, var(--accent) 8%), var(--bg-elev)); }
-.telemetry-panel[data-telemetry-panel="fps"] { grid-column: 1 / -1; }
 .telemetry-gpu-pair { min-width: 0; grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
 .telemetry-panel-head { appearance: none; width: 100%; min-height: 38px; display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 0; color: var(--text); background: transparent; font: 650 13.5px var(--font); text-align: left; cursor: pointer; }
 .telemetry-panel-head:hover, .telemetry-panel-head:focus-visible { background: color-mix(in srgb, var(--accent-soft) 70%, transparent); outline: none; }
@@ -2599,7 +2598,6 @@ input[type="number"] {
 .telemetry-panel-body { border-top: 1px solid var(--border); padding: 7px; }
 .telemetry-panel-body[hidden] { display: none; }
 .telemetry-metric-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 6px; }
-.telemetry-panel[data-telemetry-panel="fps"] .telemetry-metric-grid { grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); }
 .telemetry-metric { min-width: 0; min-height: 96px; display: grid; grid-template-columns: minmax(104px, .78fr) minmax(0, 1.22fr); align-items: center; gap: 8px; padding: 6px 7px; border: 1px solid color-mix(in srgb, var(--border) 86%, var(--accent)); border-radius: 6px; background: color-mix(in srgb, var(--bg-inset) 82%, var(--bg-elev)); }
 .telemetry-metric-copy { min-width: 0; display: grid; grid-template-rows: auto auto; align-items: end; }
 .telemetry-metric-graph { --telemetry-graph-height: 80px; --telemetry-graph-plot-top: 5px; --telemetry-graph-plot-bottom: 13px; min-width: 0; display: grid; align-content: center; gap: 2px; overflow: visible; }
@@ -2671,7 +2669,6 @@ input[type="number"] {
   .telemetry-tracking-card { position: static; }
 }
 @media (max-width: 760px) {
-  .telemetry-panel[data-telemetry-panel="fps"] .telemetry-metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .telemetry-gpu-pair { grid-template-columns: 1fr; }
 }
 @media (max-width: 620px) {
@@ -2685,18 +2682,14 @@ input[type="number"] {
    available width instead of the outer window width. */
 @container monitoring-metrics (max-width: 680px) {
   .telemetry-metrics { grid-template-columns: 1fr; }
-  .telemetry-panel[data-telemetry-panel="fps"] .telemetry-metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .telemetry-gpu-pair { grid-template-columns: 1fr; }
 }
 
 @container monitoring-metrics (max-width: 360px) {
-  .telemetry-panel[data-telemetry-panel="fps"] .telemetry-metric-grid,
   .telemetry-metric-grid { grid-template-columns: 1fr; }
   .telemetry-metric { grid-template-columns: minmax(92px, .78fr) minmax(0, 1.22fr); }
   .telemetry-metric-graph { --telemetry-graph-height: 68px; }
 }
-
-.mon-fps-note { margin: 6px 0 0; }
 
 /* M4-D2 (§11): the Monitoring page is COMPACT - tighter tile grid (smaller
    min tile width + gap) and tighter tiles (smaller padding/value). The
