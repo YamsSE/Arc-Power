@@ -41,6 +41,63 @@ function formatStrictVersion(version: StrictVersion): string {
   return version.major + '.' + version.minor + '.' + version.patch;
 }
 
+/**
+ * Normalized current-app version for the manual Settings "What's new" path:
+ * strict x.y.z only (no v-prefix), '0.0.0' rejected as not-a-version, leading
+ * zeros normalized away. null when the running version cannot be named.
+ */
+export function normalizeCurrentVersion(value: unknown): string | null {
+  const parsed = parseStrictVersion(value);
+  if (!parsed || isZeroVersion(parsed)) return null;
+  return formatStrictVersion(parsed);
+}
+
+/** GitHub by-tag name for a version input, or null when it cannot be named. */
+export function changelogTagForVersion(value: unknown): string | null {
+  const normalized = normalizeCurrentVersion(value);
+  return normalized ? 'v' + normalized : null;
+}
+
+/** Human text for the manual-open failure dialog (never shown at boot). */
+export function manualChangelogErrorText(current: unknown): string {
+  const normalized = normalizeCurrentVersion(current);
+  const head = normalized
+    ? "Couldn't load release notes for v" + normalized + '.'
+    : "Couldn't load release notes for this version.";
+  return head + ' Release notes may not be published for this version yet. Check your connection and try again.';
+}
+
+export type ManualChangelogResolution =
+  | { kind: 'release'; version: string; name: string | null; body: string; htmlUrl: string | null }
+  | { kind: 'error'; version: string; errorText: string };
+
+/**
+ * Manual-open resolution (Settings button, non-mock): only a payload whose
+ * normalized version equals the running version may be shown as that
+ * version's notes. A null/non-string body becomes '' (the dialog's empty
+ * state, per the B1 boot fix); every other failure - invalid current,
+ * missing/malformed payload, or a version mismatch - resolves to the error
+ * presentation and never leaks another version's notes.
+ */
+export function resolveManualChangelog(currentInput: unknown, payload: unknown): ManualChangelogResolution {
+  const current = normalizeCurrentVersion(currentInput);
+  if (!current) {
+    return { kind: 'error', version: '0.0.0', errorText: manualChangelogErrorText(null) };
+  }
+  const error = (): ManualChangelogResolution => ({ kind: 'error', version: current, errorText: manualChangelogErrorText(current) });
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return error();
+  const record = payload as Record<string, unknown>;
+  const payloadVersion = normalizeCurrentVersion(record.version);
+  if (!payloadVersion || payloadVersion !== current) return error();
+  return {
+    kind: 'release',
+    version: current,
+    name: typeof record.name === 'string' ? record.name : null,
+    body: typeof record.body === 'string' ? record.body : '',
+    htmlUrl: validateReleaseHtmlUrl(record.htmlUrl),
+  };
+}
+
 function isZeroVersion(version: StrictVersion): boolean {
   return version.major === 0 && version.minor === 0 && version.patch === 0;
 }

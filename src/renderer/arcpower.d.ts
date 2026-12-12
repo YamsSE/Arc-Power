@@ -633,8 +633,12 @@ export interface ArcPowerApi {
   trayMenuCommand(command: TrayMenuCommand): Promise<void>;
   /** M25: check GitHub Releases for a newer version. */
   updateCheck(intent?: 'startup' | 'manual'): Promise<{ available: boolean; version?: string; assetUrl?: string; assetName?: string; assetSize?: number | null }>;
-  /** First-launch changelog for the latest GitHub release, or null when unavailable. */
-  changelogLatest(): Promise<ChangelogLatest | null>;
+  /**
+   * Changelog for the latest GitHub release (boot), or - when a version is
+   * given - for that exact release tag (Settings "What's new"). Null when
+   * unavailable (network/404/invalid/mismatch are host-side nulls).
+   */
+  changelogLatest(version?: string): Promise<ChangelogLatest | null>;
   /** M25: download a release asset to temp. */
   updateDownload(assetUrl: string): Promise<{ ok: boolean; token: string }>;
   /** M25: receive live byte-based progress while a release asset downloads. */

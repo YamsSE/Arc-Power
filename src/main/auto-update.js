@@ -158,6 +158,38 @@ export async function fetchLatestChangelog() {
   }
 }
 
+/** By-tag endpoint for a version/tag input, or null when it cannot be named. */
+export function changelogByTagApiUrl(version) {
+  const normalized = parseReleaseTag(version);
+  return normalized ? `https://api.github.com/repos/${OWNER}/${REPO}/releases/tags/v${normalized}` : null;
+}
+
+/**
+ * Fetch the release matching one exact version (Settings "What's new",
+ * non-mock). Same transport constraints as fetchLatestChangelog (15s, 1 MiB,
+ * UA, no redirect follow in fetchJson's status handling). The mock opt-in
+ * returns the fixture only when it names the requested version - never the
+ * network. A payload naming a different version resolves to null here too;
+ * the renderer re-validates before showing anything.
+ */
+export async function fetchChangelogByTag(version) {
+  const normalized = parseReleaseTag(version);
+  if (!normalized) return null;
+  if (process.env.RID_MOCK_CHANGELOG === '1') {
+    const fixture = mockChangelogFixture();
+    return fixture.version === normalized ? fixture : null;
+  }
+  const url = changelogByTagApiUrl(normalized);
+  if (!url) return null;
+  try {
+    const release = await fetchJson(url, MAX_NATIVE_RELEASE_BYTES);
+    const payload = buildChangelogLatest(release);
+    return payload && payload.version === normalized ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
 
 function assertBoundedReleaseMetadata(release) {
   const pending = [[release, 0]];

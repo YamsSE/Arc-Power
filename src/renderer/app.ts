@@ -676,7 +676,7 @@ function openChangelogPreview(): void {
   });
 }
 
-async function markChangelogVersionSeen(version: string): Promise<void> {
+export async function markChangelogVersionSeen(version: string): Promise<void> {
   try {
     await api.profilesSettingsSave({ lastSeenChangelogVersion: version });
   } catch (err) {

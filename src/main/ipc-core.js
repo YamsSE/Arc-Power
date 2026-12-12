@@ -5054,10 +5054,23 @@ export function createIpcHandlers({
       // the network. Packaged builds fetch through the dedicated helper
       // (never the updater result/cache).
       'changelog:latest': async (...args) => {
-        assertNoPayload(args, 'changelog:latest');
+        // Optional single version/tag argument (Settings "What's new" asks
+        // for the running version's exact release); no-arg stays the boot
+        // latest-release fetch. Anything else is a contract error.
+        let requestedVersion = null;
+        if (args.length === 1) {
+          if (typeof args[0] !== 'string' || args[0].length === 0) {
+            throw new Error('changelog:latest expects no payload or one version string');
+          }
+          requestedVersion = args[0];
+        } else if (args.length !== 0) {
+          throw new Error('changelog:latest expects no payload or one version string');
+        }
         if (process.env.RID_MOCK_CHANGELOG !== '1' && buildKind === 'dev') return null;
-        const { fetchLatestChangelog } = await import('./auto-update.js');
-        return fetchLatestChangelog();
+        const { fetchLatestChangelog, fetchChangelogByTag } = await import('./auto-update.js');
+        return requestedVersion === null
+          ? fetchLatestChangelog()
+          : fetchChangelogByTag(requestedVersion);
       },
 
       // M25: download an update asset and return only its opaque main-process receipt.

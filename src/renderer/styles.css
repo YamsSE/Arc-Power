@@ -8922,6 +8922,10 @@ input[type="number"] {
   font-size: 13px;
 }
 .changelog-empty { margin: 14px 0 4px; color: var(--text-muted); }
+.changelog-load-error {
+  margin: 14px 0 4px;
+  color: var(--text);
+} 
 .changelog-truncated { margin: 12px 0 0; color: var(--text-dim); font-size: 13px; }
 .changelog-error {
   margin: 0;

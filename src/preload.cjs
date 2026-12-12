@@ -377,7 +377,9 @@ contextBridge.exposeInMainWorld('arcPower', {
   trayMenuCommand: (command) => ipcRenderer.invoke('tray-menu-command', command),
   // M25: auto-update IPC (GitHub Releases check/download/install).
   updateCheck: (intent = 'startup') => ipcRenderer.invoke('update:check', { intent }),
-  changelogLatest: () => ipcRenderer.invoke('changelog:latest'),
+  changelogLatest: (version) => version === undefined
+    ? ipcRenderer.invoke('changelog:latest')
+    : ipcRenderer.invoke('changelog:latest', version),
   updateDownload: (assetUrl) => ipcRenderer.invoke('update:download', assetUrl),
   updateInstall: (token) => ipcRenderer.invoke('update:install', token),
 });

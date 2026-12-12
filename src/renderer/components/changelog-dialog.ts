@@ -19,6 +19,12 @@ export interface ChangelogDialogOptions {
   mode: 'release' | 'preview';
   /** Preview fixture notice line; rendered above the notes when present. */
   notice?: string | null;
+  /**
+   * Manual-open load failure (Settings non-mock path only): when present,
+   * the body shows this instead of parsed notes - no GitHub button unless a
+   * validated htmlUrl is also supplied. Boot never passes this.
+   */
+  errorText?: string | null;
   /** Fires exactly once on Got it / x / Esc in release mode only. */
   onExplicitDismiss?: () => void;
   /** Injected bridge call; defaults to window.arcPower.openExternal. */
@@ -145,8 +151,13 @@ export function openChangelogDialog(opts: ChangelogDialogOptions): Promise<void>
   if (noticeText) {
     bodyRegion.append(el('p', { class: 'changelog-notice', text: noticeText }));
   }
-  const parsedBody = parseReleaseBody(opts.body ?? '');
-  if (parsedBody.blocks.length === 0) {
+  const errorText = typeof opts.errorText === 'string' ? opts.errorText.trim() : '';
+  const parsedBody = errorText ? { blocks: [], truncated: false } : parseReleaseBody(opts.body ?? '');
+  if (errorText) {
+    bodyRegion.append(el('p', {
+      class: 'changelog-load-error', role: 'alert', text: errorText,
+    }));
+  } else if (parsedBody.blocks.length === 0) {
     bodyRegion.append(el('p', {
       class: 'changelog-empty', text: 'No notes were published for this release.',
     }));
@@ -198,6 +209,8 @@ export function openChangelogDialog(opts: ChangelogDialogOptions): Promise<void>
   let subtitle: string;
   if (opts.mode === 'preview') {
     subtitle = 'Example preview — sample release notes below';
+  } else if (typeof opts.errorText === 'string' && opts.errorText.trim() !== '') {
+    subtitle = 'Release notes could not be loaded.';
   } else if (typeof opts.previousVersion === 'string' && opts.previousVersion.trim() !== '') {
     subtitle = 'Updated to Arc Power ' + displayVersion((opts.version ?? '').trim());
   } else if (typeof opts.name === 'string' && opts.name.trim() !== '') {

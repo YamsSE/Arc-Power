@@ -18,13 +18,13 @@ import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
 import { showRecordingHotkeyDialog } from '../components/recording-hotkey-dialog.ts';
 import { openChangelogDialog, isChangelogDialogOpen } from '../components/changelog-dialog.ts';
-import { PREVIEW_CHANGELOG } from '../pure/changelog.ts';
+import { PREVIEW_CHANGELOG, normalizeCurrentVersion, resolveManualChangelog } from '../pure/changelog.ts';
 // M5 (N3): displayVersion is imported ALIASED - the settings page used to
 // define its OWN `displayVersion` local (the version-row formatter); the
 // alias keeps the header's pure helper without a name collision.
 import { displayVersion as displayVersionLine } from '../components/header.ts';
 import { displayBuildCommit } from '../pure/build-commit.ts';
-import { applyTheme } from '../app.ts';
+import { applyTheme, markChangelogVersionSeen } from '../app.ts';
 import { isValidTheme, reconcileThemeSave, THEMES, type Theme } from '../pure/theme.ts';
 import { HIDEABLE_TABS, HIDDEN_TABS_EVENT, readHiddenTabs, writeHiddenTabs } from '../pure/hidden-tabs.ts';
 import type { StartupGetState } from '../types.ts';
@@ -119,6 +119,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
   let startupCheckPending = false;
   let startupIntentKnown = true;
   let maintenancePending = false;
+  let whatsNewPending = false;
   try {
     // The persisted Settings-tab fields ride in the profiles envelope
     // (settings.json via ProfileStore - the same read the Profiles page uses).
@@ -340,30 +341,19 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         el('div', { class: 'kv', 'data-label': 'Version' }, [el('span', { class: 'settings-version', text: versionDisplay })]),
         el('div', { class: 'kv', 'data-label': 'Commit' }, [el('span', { class: 'settings-version', title: commitDisplay.title, text: commitDisplay.label })]),
       ]),
-      // Mock-only preview entry (canonical reachable preview path on both
-      // hosts): fixture payload only - never calls api.changelogLatest()
-      // and passes no onExplicitDismiss, so dismissing this preview
-      // writes nothing. Absent entirely in non-mock builds. Full-width
-      // button below the Version/Commit rows (see .changelog-preview-btn).
-      ...(isMockBackend ? [
-        el('button', {
-          type: 'button',
-          class: 'btn btn-ghost changelog-preview-btn',
-          text: "What's New",
-          onClick: () => {
-            if (isChangelogDialogOpen()) return;
-            if (document.querySelector('#modal-root [aria-modal="true"]')) return;
-            void openChangelogDialog({
-              version: PREVIEW_CHANGELOG.version,
-              name: PREVIEW_CHANGELOG.name,
-              body: PREVIEW_CHANGELOG.body,
-              htmlUrl: PREVIEW_CHANGELOG.htmlUrl,
-              mode: 'preview',
-              notice: PREVIEW_CHANGELOG.notice,
-            }).catch(() => { /* preview surface only */ });
-          },
-        }),
-      ] : []),
+      // "What's new" is always present. Mock keeps the exact preview
+      // behavior (fixture only, no fetch, no dismiss write - see
+      // onWhatsNewClick); every other backend fetches the running
+      // version's own release by tag and shows it - or an honest error
+      // dialog - in release mode. Full-width button below the
+      // Version/Commit rows (see .changelog-preview-btn).
+      el('button', {
+        type: 'button',
+        class: 'btn btn-ghost changelog-preview-btn',
+        text: "What's New",
+        disabled: whatsNewPending,
+        onClick: () => void onWhatsNewClick(),
+      }),
     ]);
 
     type HotkeyRow = {
@@ -683,6 +673,80 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       }
     }
   };
+  // Settings "What's new" (manual open). Mock: the canonical preview
+  // fixture exactly as before - no api.changelogLatest() call and no
+  // onExplicitDismiss, so no network and no settings write. Non-mock:
+  // fetch the RUNNING version's own release by tag (changelogLatest with
+  // the normalized current version); resolveManualChangelog refuses any
+  // other version's notes. Fetch failure opens the dialog's error
+  // presentation instead of staying silent. Explicit dismiss in release
+  // mode marks the current version seen (exactly once; same guarded
+  // write as boot, harmless when already current).
+  const onWhatsNewClick = async (): Promise<void> => {
+    if (whatsNewPending || isChangelogDialogOpen()) return;
+    if (document.querySelector('#modal-root [aria-modal="true"]')) return;
+    if (isMockBackend) {
+      void openChangelogDialog({
+        version: PREVIEW_CHANGELOG.version,
+        name: PREVIEW_CHANGELOG.name,
+        body: PREVIEW_CHANGELOG.body,
+        htmlUrl: PREVIEW_CHANGELOG.htmlUrl,
+        mode: 'preview',
+        notice: PREVIEW_CHANGELOG.notice,
+      }).catch(() => { /* preview surface only */ });
+      return;
+    }
+    whatsNewPending = true;
+    const button = root.querySelector<HTMLButtonElement>('.changelog-preview-btn');
+    if (button) button.disabled = true;
+    try {
+      let current = normalizeCurrentVersion(ctx.store.get().appVersion ?? s.appVersion);
+      if (!current) {
+        try {
+          const versionInfo = await api.appVersion();
+          current = normalizeCurrentVersion(versionInfo?.version);
+        } catch { /* fall through to the error presentation */ }
+      }
+      if (!alive()) return;
+      let payload: Awaited<ReturnType<typeof api.changelogLatest>> = null;
+      if (current) {
+        try {
+          payload = await api.changelogLatest(current);
+        } catch { payload = null; }
+      }
+      if (!alive() || isChangelogDialogOpen()) return;
+      const resolved = resolveManualChangelog(current, payload);
+      let dismissMarked = false;
+      const onExplicitDismiss = resolved.version !== '0.0.0'
+        ? () => {
+            if (dismissMarked) return;
+            dismissMarked = true;
+            void markChangelogVersionSeen(resolved.version);
+          }
+        : undefined;
+      await openChangelogDialog(resolved.kind === 'release' ? {
+        version: resolved.version,
+        name: resolved.name,
+        body: resolved.body,
+        htmlUrl: resolved.htmlUrl,
+        mode: 'release',
+        onExplicitDismiss,
+      } : {
+        version: resolved.version,
+        name: null,
+        body: '',
+        htmlUrl: null,
+        mode: 'release',
+        errorText: resolved.errorText,
+        onExplicitDismiss,
+      }).catch(() => { /* dialog surface only */ });
+    } finally {
+      whatsNewPending = false;
+      const enabled = root.querySelector<HTMLButtonElement>('.changelog-preview-btn');
+      if (enabled) enabled.disabled = false;
+    }
+  };
+
   // 1.0.1 Themes: one swatch selected - apply IMMEDIATELY (the <html>
   // attribute + the canvas recolor via app.ts) and persist through
   // profiles-settings-save. A failed save rolls back only when its request

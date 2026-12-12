@@ -161,8 +161,8 @@ fn invoke_inner<'a>(
         // First-launch changelog. Registered here so it resolves before the
         // Electron-broker fallthrough; every failure answers wire null.
         "changelog:latest" => Some((|| {
-            no_payload(channel, args)?;
-            encode_json(&changelog_latest_payload(context.mock_mode).unwrap_or(Value::Null))
+            let requested = changelog_requested_version(args)?;
+            encode_json(&changelog_latest_payload(context.mock_mode, requested.as_deref()).unwrap_or(Value::Null))
         })()),
         "diagnostics-text" => Some((|| {
             no_payload(channel, args)?;
@@ -5061,6 +5061,7 @@ fn stock_waiver(settings: &Value, device_key: &str) -> Option<bool> {
 
 
 const CHANGELOG_RELEASE_API: &str = "https://api.github.com/repos/YamsSE/Arc-Power/releases/latest";
+const CHANGELOG_RELEASE_TAG_API: &str = "https://api.github.com/repos/YamsSE/Arc-Power/releases/tags/";
 const CHANGELOG_MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 const CHANGELOG_MAX_BODY_BYTES: usize = 256 * 1024;
 
@@ -5115,7 +5116,7 @@ pub fn mock_changelog_fixture() -> Value {
 /// Real latest-release fetch mirroring the updater transport constraints:
 /// 15s timeout, Arc-Power UA, GitHub Accept header, no redirects, a 1 MiB
 /// response cap. Any failure resolves to None (wire null at the boundary).
-pub fn fetch_latest_changelog() -> Option<Value> {
+fn fetch_changelog_from_url(url: &str) -> Option<Value> {
     use std::io::Read;
     let client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -5123,7 +5124,7 @@ pub fn fetch_latest_changelog() -> Option<Value> {
         .user_agent(format!("Arc-Power/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .ok()?;
-    let mut response = client.get(CHANGELOG_RELEASE_API)
+    let mut response = client.get(url)
         .header(reqwest::header::ACCEPT, "application/vnd.github.v3+json")
         .send()
         .ok()?;
@@ -5142,18 +5143,73 @@ pub fn fetch_latest_changelog() -> Option<Value> {
     changelog_payload_from_release(&release)
 }
 
+pub fn fetch_latest_changelog() -> Option<Value> {
+    fetch_changelog_from_url(CHANGELOG_RELEASE_API)
+}
+
+/// By-tag endpoint for a version/tag input, or None when it cannot be named
+/// strictly (the digits-and-dots normalized form is URL-safe by construction).
+pub fn changelog_by_tag_url(version: &str) -> Option<String> {
+    let normalized = changelog_version(version)?;
+    Some(format!("{CHANGELOG_RELEASE_TAG_API}v{normalized}"))
+}
+
+/// Fetch the release matching one exact version. The payload must name that
+/// exact normalized version; any mismatch resolves to None (wire null).
+pub fn fetch_changelog_by_tag(version: &str) -> Option<Value> {
+    let normalized = changelog_version(version)?;
+    let url = changelog_by_tag_url(&normalized)?;
+    let payload = fetch_changelog_from_url(&url)?;
+    if payload.get("version").and_then(Value::as_str) == Some(normalized.as_str()) {
+        Some(payload)
+    } else {
+        None
+    }
+}
+
+/// Optional version argument for changelog:latest: no payload (boot latest),
+/// one version/tag string, or one {version: string} object (Settings manual).
+/// Anything else is a contract error the renderer surfaces as load failure.
+fn changelog_requested_version(args: &Value) -> Result<Option<String>, String> {
+    let WireValue::Array(items) = decode(args)? else { return Err("Expected argument array".into()); };
+    match items.as_slice() {
+        [] => Ok(None),
+        [WireValue::String(text)] => changelog_version(text)
+            .ok_or_else(|| "changelog:latest version must be a strict version or tag".to_owned())
+            .map(Some),
+        [WireValue::Object(entries)] => {
+            let text = entries.iter()
+                .find(|(key, _)| key == "version")
+                .and_then(|(_, value)| if let WireValue::String(text) = value { Some(text.as_str()) } else { None })
+                .ok_or_else(|| "changelog:latest object payload must carry a version string".to_owned())?;
+            changelog_version(text)
+                .ok_or_else(|| "changelog:latest version must be a strict version or tag".to_owned())
+                .map(Some)
+        }
+        _ => Err("changelog:latest expects no payload or one version".into()),
+    }
+}
+
 /// The changelog channel payload: the fixture only in mock mode under the
 /// RID_MOCK_CHANGELOG=1 opt-in, a real fetch otherwise, and None (zero
 /// network) for default mock runs.
-fn changelog_latest_payload(mock_mode: bool) -> Option<Value> {
+fn changelog_latest_payload(mock_mode: bool, requested: Option<&str>) -> Option<Value> {
     if mock_mode {
         if std::env::var("RID_MOCK_CHANGELOG").ok().as_deref() == Some("1") {
-            Some(mock_changelog_fixture())
+            let fixture = mock_changelog_fixture();
+            // By-tag mock answers the fixture only for its own version.
+            match requested {
+                Some(version) if fixture.get("version").and_then(Value::as_str) != Some(version) => None,
+                _ => Some(fixture),
+            }
         } else {
             None
         }
     } else {
-        fetch_latest_changelog()
+        match requested {
+            Some(version) => fetch_changelog_by_tag(version),
+            None => fetch_latest_changelog(),
+        }
     }
 }
 
@@ -10813,6 +10869,55 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         if std::env::var("RID_MOCK_CHANGELOG").ok().as_deref() != Some("1") {
             assert_eq!(decoded, Value::Null);
         }
+    }
+
+    #[test]
+    fn changelog_by_tag_url_normalizes_and_rejects() {
+        assert_eq!(
+            changelog_by_tag_url("1.4.1").as_deref(),
+            Some("https://api.github.com/repos/YamsSE/Arc-Power/releases/tags/v1.4.1")
+        );
+        assert_eq!(changelog_by_tag_url("v1.4.1"), changelog_by_tag_url("1.4.1"));
+        assert!(changelog_by_tag_url("release-1").is_none());
+        assert!(changelog_by_tag_url("").is_none());
+        assert!(changelog_by_tag_url("1.2").is_none());
+        assert!(changelog_by_tag_url("../latest").is_none());
+    }
+
+    #[test]
+    fn changelog_requested_version_parses_optional_payload() {
+        let none = changelog_requested_version(&encode_json(&json!([])).unwrap()).unwrap();
+        assert_eq!(none, None);
+        let by_string = changelog_requested_version(&encode_json(&json!(["1.4.1"])).unwrap()).unwrap();
+        assert_eq!(by_string.as_deref(), Some("1.4.1"));
+        let by_tag = changelog_requested_version(&encode_json(&json!(["v1.4.1"])).unwrap()).unwrap();
+        assert_eq!(by_tag.as_deref(), Some("1.4.1"));
+        let by_object = changelog_requested_version(&encode_json(&json!([{"version": "v2.0.0"}])).unwrap()).unwrap();
+        assert_eq!(by_object.as_deref(), Some("2.0.0"));
+        assert!(changelog_requested_version(&encode_json(&json!(["bogus"])).unwrap()).is_err());
+        assert!(changelog_requested_version(&encode_json(&json!([7])).unwrap()).is_err());
+        assert!(changelog_requested_version(&encode_json(&json!(["1.4.1", "1.4.2"])).unwrap()).is_err());
+        assert!(changelog_requested_version(&encode_json(&json!([{}])).unwrap()).is_err());
+    }
+
+    #[test]
+    fn changelog_channel_by_tag_in_mock_never_networks() {
+        // Default/by-tag mock must answer wire null (or the fixture under the
+        // opt-in, only for its own version) without touching the network.
+        let (_root, store) = fixture();
+        let context = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
+        let result = invoke("changelog:latest", &encode_json(&json!(["1.4.1"])).unwrap(), context)
+            .expect("changelog channel is native-owned");
+        let decoded = decode(&result.unwrap()).unwrap().into_json().unwrap();
+        if std::env::var("RID_MOCK_CHANGELOG").ok().as_deref() != Some("1") {
+            assert_eq!(decoded, Value::Null);
+        } else if decoded != Value::Null {
+            assert_eq!(decoded["version"], mock_changelog_fixture()["version"]);
+        }
+        // Invalid requested versions are contract errors, never fetches.
+        let (_root2, store2) = fixture();
+        let context2 = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store2 };
+        assert!(invoke("changelog:latest", &encode_json(&json!(["bogus"])).unwrap(), context2).unwrap().is_err());
     }
 
     fn the_elevation_predicates_stay_identical() {
