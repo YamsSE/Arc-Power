@@ -184,6 +184,16 @@ pub fn check_intent(args_value: &Value) -> Result<&'static str, String> {
     parse_check_intent(&args(args_value)?)
 }
 
+/// Latest-release changelog payload, independent of check()/the updater
+/// asset cache. The fetch itself lives in the backend library
+/// (services::fetch_latest_changelog) because update_hub is binary-crate
+/// only and the channel is registered in services::invoke; this wrapper
+/// keeps the update transport surface discoverable behind one name.
+#[allow(dead_code)]
+pub fn fetch_latest_changelog() -> Option<Value> {
+    arc_power_tauri::backend::services::fetch_latest_changelog()
+}
+
 fn allowed_download_url(value: &str) -> Option<String> {
     let parsed = Url::parse(value).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();

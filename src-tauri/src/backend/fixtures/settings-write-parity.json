@@ -10641,7 +10641,145 @@
         "rtssOnBoot": false,
         "overlayRenderer": "rtss"
       }
-    }
+    },
+    {
+      "lastSeenChangelogVersion": "1.4.1"
+    },
+    {
+      "lastSeenChangelogVersion": 42
+    },
+    {
+      "persisted": {
+        "memorySavingMode": true,
+        "arcSleep": {
+          "idleEnabled": true,
+          "adaptiveEnabled": true,
+          "idleAfterSeconds": 123,
+          "idleFps": 30,
+          "adaptiveMinFps": 80,
+          "adaptiveMaxFps": 160,
+          "adaptiveTargetLoadPct": 85
+        },
+        "monitorLogMetrics": [
+          "fps"
+        ],
+        "activeProfileIds": {
+          "gpu1": "p1"
+        },
+        "ocModes": {
+          "gpu1": "advanced"
+        },
+        "rtssOnBoot": true,
+        "recordingToastsEnabled": true,
+        "overlayRenderer": "arcpower",
+        "arcSleepFrameLimitBase": {
+          "enabled": true,
+          "value": 70
+        },
+        "arcSleepJournal": {
+          "state": "latest",
+          "nested": {
+            "x": 1
+          }
+        },
+        "arcSleepPendingBaseDisable": true,
+        "arcSleepPendingBaseDisableExpected": {
+          "limit": 99,
+          "denominator": 1,
+          "limiterEnabled": true
+        },
+        "lastSeenChangelogVersion": "1.4.1"
+      },
+      "cache": {
+        "memorySavingMode": true,
+        "arcSleep": {
+          "idleEnabled": true,
+          "adaptiveEnabled": true,
+          "idleAfterSeconds": 123,
+          "idleFps": 30,
+          "adaptiveMinFps": 80,
+          "adaptiveMaxFps": 160,
+          "adaptiveTargetLoadPct": 85
+        },
+        "arcSleepFrameLimitBase": {
+          "enabled": true,
+          "value": 70
+        },
+        "arcSleepJournal": {
+          "state": "latest",
+          "nested": {
+            "x": 1
+          }
+        },
+        "arcSleepPendingBaseDisable": true,
+        "arcSleepPendingBaseDisableExpected": {
+          "limit": 99,
+          "denominator": 1,
+          "limiterEnabled": true
+        },
+        "activeProfileIds": {
+          "gpu1": "p1"
+        },
+        "ocModes": {
+          "gpu1": "advanced"
+        },
+        "monitorLogMetrics": [
+          "fps"
+        ],
+        "rtssOnBoot": true,
+        "overlayRenderer": "arcpower",
+        "lastSeenChangelogVersion": "1.4.1"
+      }
+    },
+    [
+      "schemaVersion",
+      "waiverAccepted",
+      "ocOnBoot",
+      "activeProfileId",
+      "ocMode",
+      "advancedModeAccepted",
+      "startWithWindows",
+      "startMinimized",
+      "closeToTray",
+      "monitorLogToFile",
+      "deviceId",
+      "deviceKey",
+      "theme",
+      "memorySavingMode",
+      "overlayEnabled",
+      "overlayHotkeyLetter",
+      "postprocessScaleHotkey",
+      "overlayPosition",
+      "overlayScale",
+      "overlayColor",
+      "overlayLabelColor",
+      "overlayValueColor",
+      "overlayTemperatureUnit",
+      "overlayDeviceKeys",
+      "overlayStats",
+      "overlayBgEnabled",
+      "overlayBgColor",
+      "overlayBgOpacity",
+      "overlayChipNames",
+      "overlayPollMs",
+      "overlayTheme",
+      "overlayRecordingPill",
+      "advancedOverlayEnabled",
+      "advancedOverlayHotkeyLetter",
+      "advancedOverlayPosition",
+      "arcSleep",
+      "monitorLogMetrics",
+      "activeProfileIds",
+      "ocModes",
+      "rtssOnBoot",
+      "lastSeenChangelogVersion",
+      "recordingToastsEnabled",
+      "overlayRenderer",
+      "arcSleepFrameLimitBase",
+      "arcSleepJournal",
+      "arcSleepPendingBaseDisable",
+      "arcSleepPendingBaseDisableExpected"
+    ]
   ],
   "fixtures": [
     {
@@ -13036,6 +13174,22 @@
       "patch": 2,
       "mode": "invalid",
       "expectedChanges": 182,
+      "persistedKeys": 4
+    },
+    {
+      "settings": 184,
+      "cached": 1,
+      "patch": 2,
+      "mode": "stock",
+      "expectedChanges": 186,
+      "persistedKeys": 187
+    },
+    {
+      "settings": 185,
+      "cached": 1,
+      "patch": 2,
+      "mode": "stock",
+      "expectedChanges": 3,
       "persistedKeys": 4
     }
   ]

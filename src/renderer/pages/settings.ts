@@ -17,6 +17,8 @@ import type { Page, PageContext } from '../router.ts';
 import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
 import { showRecordingHotkeyDialog } from '../components/recording-hotkey-dialog.ts';
+import { openChangelogDialog, isChangelogDialogOpen } from '../components/changelog-dialog.ts';
+import { PREVIEW_CHANGELOG } from '../pure/changelog.ts';
 // M5 (N3): displayVersion is imported ALIASED - the settings page used to
 // define its OWN `displayVersion` local (the version-row formatter); the
 // alias keeps the header's pure helper without a name collision.
@@ -91,6 +93,9 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
   const root = container.querySelector<HTMLElement>('#settings-root');
   if (!root) return;
   const s = ctx.store.get();
+  // Mock-only changelog preview gate: the store health signal app.ts sets
+  // right after api.health() at boot (same snapshot pattern as appVersion).
+  const isMockBackend = s.health?.backend === 'mock';
   const versionDisplay = s.appVersion && s.appVersion !== '0.0.0' ? displayVersionLine(s.appVersion) : '-';
   const commitDisplay = displayBuildCommit(s.buildCommit);
 
@@ -358,6 +363,30 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         el('div', { class: 'kv', 'data-label': 'Version' }, [el('span', { class: 'settings-version', text: versionDisplay })]),
         el('div', { class: 'kv', 'data-label': 'Commit' }, [el('span', { class: 'settings-version', title: commitDisplay.title, text: commitDisplay.label })]),
       ]),
+      // Mock-only preview entry (canonical reachable preview path on both
+      // hosts): fixture payload only - never calls api.changelogLatest()
+      // and passes no onExplicitDismiss, so dismissing this preview
+      // writes nothing. Absent entirely in non-mock builds. Full-width
+      // button below the Version/Commit rows (see .changelog-preview-btn).
+      ...(isMockBackend ? [
+        el('button', {
+          type: 'button',
+          class: 'btn btn-ghost changelog-preview-btn',
+          text: "What's New",
+          onClick: () => {
+            if (isChangelogDialogOpen()) return;
+            if (document.querySelector('#modal-root [aria-modal="true"]')) return;
+            void openChangelogDialog({
+              version: PREVIEW_CHANGELOG.version,
+              name: PREVIEW_CHANGELOG.name,
+              body: PREVIEW_CHANGELOG.body,
+              htmlUrl: PREVIEW_CHANGELOG.htmlUrl,
+              mode: 'preview',
+              notice: PREVIEW_CHANGELOG.notice,
+            }).catch(() => { /* preview surface only */ });
+          },
+        }),
+      ] : []),
     ]);
 
     type HotkeyRow = {

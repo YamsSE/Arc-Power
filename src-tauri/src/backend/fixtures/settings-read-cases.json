@@ -8676,5 +8676,26 @@
       "ocModes": {},
       "monitorLogMetrics": []
     }
+  },
+  {
+    "input": {
+      "lastSeenChangelogVersion": "1.4.1",
+      "theme": "light"
+    },
+    "mode": "stock",
+    "overrides": {
+      "theme": "light",
+      "lastSeenChangelogVersion": "1.4.1"
+    }
+  },
+  {
+    "input": {
+      "lastSeenChangelogVersion": 42,
+      "theme": "light"
+    },
+    "mode": "stock",
+    "overrides": {
+      "theme": "light"
+    }
   }
 ]

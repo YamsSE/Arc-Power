@@ -14,6 +14,7 @@
     "recordingToastsEnabled",
     "overlayRecordingPill",
     "rtssOnBoot",
+    "lastSeenChangelogVersion",
     "postprocessScaleHotkey",
     "advancedOverlayEnabled",
     "advancedOverlayHotkeyLetter",
@@ -6140,6 +6141,584 @@
         "gpu-a": "advanced"
       },
       "rtssOnBoot": true,
+      "recordingToastsEnabled": true,
+      "overlayRenderer": "arcpower",
+      "arcSleepFrameLimitBase": {
+        "enabled": true,
+        "value": 75
+      },
+      "arcSleepJournal": {
+        "deviceKey": "gpu-a",
+        "before": 75
+      },
+      "arcSleepPendingBaseDisable": false,
+      "arcSleepPendingBaseDisableExpected": null
+    },
+    {
+      "waiverAccepted": true,
+      "ocOnBoot": false,
+      "activeProfileId": "p1",
+      "activeProfileIds": {
+        "gpu-a": "p1"
+      },
+      "ocMode": "advanced",
+      "ocModes": {
+        "gpu-a": "advanced"
+      },
+      "advancedModeAccepted": true,
+      "startWithWindows": false,
+      "rtssOnBoot": true,
+      "lastSeenChangelogVersion": "1.4.1",
+      "startMinimized": true,
+      "closeToTray": true,
+      "arcSleep": {
+        "idleEnabled": true,
+        "adaptiveEnabled": false,
+        "idleAfterSeconds": 600,
+        "idleFps": 45,
+        "adaptiveMinFps": 75,
+        "adaptiveMaxFps": 180,
+        "adaptiveTargetLoadPct": 90
+      },
+      "monitorLogToFile": true,
+      "monitorLogMetrics": [
+        "fps",
+        "gpu-util"
+      ],
+      "deviceId": 1,
+      "deviceKey": "gpu-a",
+      "theme": "midnight",
+      "overlayEnabled": true,
+      "overlayHotkeyLetter": "Alt+F8",
+      "postprocessScaleHotkey": "Alt+F10",
+      "overlayPosition": "top-right",
+      "overlayRenderer": "arcpower",
+      "overlayScale": 1.5,
+      "overlayColor": "#123456",
+      "overlayLabelColor": "#abcdef",
+      "overlayValueColor": "#fedcba",
+      "overlayTemperatureUnit": "F",
+      "overlayStats": [
+        "fps",
+        "gpu-util"
+      ],
+      "overlayDeviceKeys": [
+        "gpu-a"
+      ],
+      "overlayBgEnabled": true,
+      "overlayBgColor": "#0a0b0c",
+      "overlayBgOpacity": 0.75,
+      "overlayChipNames": true,
+      "overlayPollMs": 900,
+      "overlayTheme": "classic",
+      "overlayRecordingPill": true,
+      "recordingToastsEnabled": true,
+      "memorySavingMode": true,
+      "advancedOverlayEnabled": true,
+      "advancedOverlayHotkeyLetter": "Alt+F9",
+      "advancedOverlayPosition": "left"
+    },
+    [
+      "waiverAccepted",
+      "ocOnBoot",
+      "activeProfileId",
+      "activeProfileIds",
+      "ocMode",
+      "ocModes",
+      "advancedModeAccepted",
+      "startWithWindows",
+      "rtssOnBoot",
+      "lastSeenChangelogVersion",
+      "startMinimized",
+      "closeToTray",
+      "arcSleep",
+      "monitorLogToFile",
+      "monitorLogMetrics",
+      "deviceId",
+      "deviceKey",
+      "theme",
+      "overlayEnabled",
+      "overlayHotkeyLetter",
+      "postprocessScaleHotkey",
+      "overlayPosition",
+      "overlayRenderer",
+      "overlayScale",
+      "overlayColor",
+      "overlayLabelColor",
+      "overlayValueColor",
+      "overlayTemperatureUnit",
+      "overlayStats",
+      "overlayDeviceKeys",
+      "overlayBgEnabled",
+      "overlayBgColor",
+      "overlayBgOpacity",
+      "overlayChipNames",
+      "overlayPollMs",
+      "overlayTheme",
+      "overlayRecordingPill",
+      "recordingToastsEnabled",
+      "memorySavingMode",
+      "advancedOverlayEnabled",
+      "advancedOverlayHotkeyLetter",
+      "advancedOverlayPosition"
+    ],
+    {
+      "schemaVersion": 3,
+      "waiverAccepted": true,
+      "ocOnBoot": false,
+      "activeProfileId": "p1",
+      "ocMode": "advanced",
+      "advancedModeAccepted": true,
+      "startWithWindows": false,
+      "startMinimized": true,
+      "closeToTray": true,
+      "monitorLogToFile": true,
+      "deviceId": 1,
+      "deviceKey": "gpu-a",
+      "theme": "midnight",
+      "memorySavingMode": true,
+      "overlayEnabled": true,
+      "overlayHotkeyLetter": "Alt+F8",
+      "postprocessScaleHotkey": "Alt+F10",
+      "overlayPosition": "top-right",
+      "overlayScale": 1.5,
+      "overlayColor": "#123456",
+      "overlayLabelColor": "#abcdef",
+      "overlayValueColor": "#fedcba",
+      "overlayTemperatureUnit": "F",
+      "overlayDeviceKeys": [
+        "gpu-a"
+      ],
+      "overlayStats": [
+        "fps",
+        "gpu-util"
+      ],
+      "overlayBgEnabled": true,
+      "overlayBgColor": "#0a0b0c",
+      "overlayBgOpacity": 0.75,
+      "overlayChipNames": true,
+      "overlayPollMs": 900,
+      "overlayTheme": "classic",
+      "overlayRecordingPill": true,
+      "advancedOverlayEnabled": true,
+      "advancedOverlayHotkeyLetter": "Alt+F9",
+      "advancedOverlayPosition": "left",
+      "arcSleep": {
+        "idleEnabled": true,
+        "adaptiveEnabled": false,
+        "idleAfterSeconds": 600,
+        "idleFps": 45,
+        "adaptiveMinFps": 75,
+        "adaptiveMaxFps": 180,
+        "adaptiveTargetLoadPct": 90
+      },
+      "monitorLogMetrics": [
+        "fps",
+        "gpu-util"
+      ],
+      "activeProfileIds": {
+        "gpu-a": "p1"
+      },
+      "ocModes": {
+        "gpu-a": "advanced"
+      },
+      "rtssOnBoot": true,
+      "lastSeenChangelogVersion": "1.4.1",
+      "recordingToastsEnabled": true,
+      "overlayRenderer": "arcpower",
+      "arcSleepFrameLimitBase": {
+        "enabled": true,
+        "value": 75
+      },
+      "arcSleepJournal": {
+        "deviceKey": "gpu-a",
+        "before": 75
+      },
+      "arcSleepPendingBaseDisable": false,
+      "arcSleepPendingBaseDisableExpected": null
+    },
+    [
+      "schemaVersion",
+      "waiverAccepted",
+      "ocOnBoot",
+      "activeProfileId",
+      "ocMode",
+      "advancedModeAccepted",
+      "startWithWindows",
+      "startMinimized",
+      "closeToTray",
+      "monitorLogToFile",
+      "deviceId",
+      "deviceKey",
+      "theme",
+      "memorySavingMode",
+      "overlayEnabled",
+      "overlayHotkeyLetter",
+      "postprocessScaleHotkey",
+      "overlayPosition",
+      "overlayScale",
+      "overlayColor",
+      "overlayLabelColor",
+      "overlayValueColor",
+      "overlayTemperatureUnit",
+      "overlayDeviceKeys",
+      "overlayStats",
+      "overlayBgEnabled",
+      "overlayBgColor",
+      "overlayBgOpacity",
+      "overlayChipNames",
+      "overlayPollMs",
+      "overlayTheme",
+      "overlayRecordingPill",
+      "advancedOverlayEnabled",
+      "advancedOverlayHotkeyLetter",
+      "advancedOverlayPosition",
+      "arcSleep",
+      "monitorLogMetrics",
+      "activeProfileIds",
+      "ocModes",
+      "rtssOnBoot",
+      "lastSeenChangelogVersion",
+      "recordingToastsEnabled",
+      "overlayRenderer",
+      "arcSleepFrameLimitBase",
+      "arcSleepJournal",
+      "arcSleepPendingBaseDisable",
+      "arcSleepPendingBaseDisableExpected"
+    ],
+    {
+      "waiverAccepted": false,
+      "ocOnBoot": false,
+      "activeProfileId": null,
+      "ocMode": "advanced",
+      "advancedModeAccepted": false,
+      "startWithWindows": false,
+      "lastSeenChangelogVersion": "1.4.1",
+      "startMinimized": false,
+      "closeToTray": false,
+      "arcSleep": {
+        "idleEnabled": false,
+        "adaptiveEnabled": false,
+        "idleAfterSeconds": 300,
+        "idleFps": 30,
+        "adaptiveMinFps": 60,
+        "adaptiveMaxFps": 144,
+        "adaptiveTargetLoadPct": 85
+      },
+      "monitorLogToFile": false,
+      "deviceId": null,
+      "deviceKey": null,
+      "theme": "light",
+      "overlayEnabled": false,
+      "overlayHotkeyLetter": "Alt+F8",
+      "postprocessScaleHotkey": "Alt+F10",
+      "overlayPosition": "top-left",
+      "overlayScale": 1,
+      "overlayColor": "#ffffff",
+      "overlayLabelColor": "#ffffff",
+      "overlayValueColor": "#ffffff",
+      "overlayTemperatureUnit": "C",
+      "overlayStats": [
+        "cpu-util",
+        "cpu-temp",
+        "cpu-power",
+        "memory-util",
+        "gpu-util",
+        "gpu-temp",
+        "gpu-power",
+        "gpu-vram",
+        "fps",
+        "api",
+        "frametime"
+      ],
+      "overlayDeviceKeys": null,
+      "overlayBgEnabled": false,
+      "overlayBgColor": "#000000",
+      "overlayBgOpacity": 0.5,
+      "overlayChipNames": false,
+      "overlayPollMs": 600,
+      "overlayTheme": "classic",
+      "overlayRecordingPill": false,
+      "recordingToastsEnabled": false,
+      "memorySavingMode": false,
+      "advancedOverlayEnabled": false,
+      "advancedOverlayHotkeyLetter": "Alt+F9",
+      "advancedOverlayPosition": "right"
+    },
+    [
+      "waiverAccepted",
+      "ocOnBoot",
+      "activeProfileId",
+      "ocMode",
+      "advancedModeAccepted",
+      "startWithWindows",
+      "lastSeenChangelogVersion",
+      "startMinimized",
+      "closeToTray",
+      "arcSleep",
+      "monitorLogToFile",
+      "deviceId",
+      "deviceKey",
+      "theme",
+      "overlayEnabled",
+      "overlayHotkeyLetter",
+      "postprocessScaleHotkey",
+      "overlayPosition",
+      "overlayScale",
+      "overlayColor",
+      "overlayLabelColor",
+      "overlayValueColor",
+      "overlayTemperatureUnit",
+      "overlayStats",
+      "overlayDeviceKeys",
+      "overlayBgEnabled",
+      "overlayBgColor",
+      "overlayBgOpacity",
+      "overlayChipNames",
+      "overlayPollMs",
+      "overlayTheme",
+      "overlayRecordingPill",
+      "recordingToastsEnabled",
+      "memorySavingMode",
+      "advancedOverlayEnabled",
+      "advancedOverlayHotkeyLetter",
+      "advancedOverlayPosition"
+    ],
+    {
+      "schemaVersion": 3,
+      "waiverAccepted": false,
+      "ocOnBoot": false,
+      "activeProfileId": null,
+      "ocMode": "advanced",
+      "advancedModeAccepted": false,
+      "startWithWindows": false,
+      "startMinimized": false,
+      "closeToTray": false,
+      "monitorLogToFile": false,
+      "deviceId": null,
+      "deviceKey": null,
+      "theme": "light",
+      "memorySavingMode": false,
+      "overlayEnabled": false,
+      "overlayHotkeyLetter": "Alt+F8",
+      "postprocessScaleHotkey": "Alt+F10",
+      "overlayPosition": "top-left",
+      "overlayScale": 1,
+      "overlayColor": "#ffffff",
+      "overlayLabelColor": "#ffffff",
+      "overlayValueColor": "#ffffff",
+      "overlayTemperatureUnit": "C",
+      "overlayDeviceKeys": null,
+      "overlayStats": [
+        "cpu-util",
+        "cpu-temp",
+        "cpu-power",
+        "memory-util",
+        "gpu-util",
+        "gpu-temp",
+        "gpu-power",
+        "gpu-vram",
+        "fps",
+        "api",
+        "frametime"
+      ],
+      "overlayBgEnabled": false,
+      "overlayBgColor": "#000000",
+      "overlayBgOpacity": 0.5,
+      "overlayChipNames": false,
+      "overlayPollMs": 600,
+      "overlayTheme": "classic",
+      "overlayRecordingPill": false,
+      "advancedOverlayEnabled": false,
+      "advancedOverlayHotkeyLetter": "Alt+F9",
+      "advancedOverlayPosition": "right",
+      "arcSleep": {
+        "idleEnabled": false,
+        "adaptiveEnabled": false,
+        "idleAfterSeconds": 300,
+        "idleFps": 30,
+        "adaptiveMinFps": 60,
+        "adaptiveMaxFps": 144,
+        "adaptiveTargetLoadPct": 85
+      },
+      "lastSeenChangelogVersion": "1.4.1",
+      "recordingToastsEnabled": false,
+      "arcSleepFrameLimitBase": null,
+      "arcSleepJournal": null,
+      "arcSleepPendingBaseDisable": false,
+      "arcSleepPendingBaseDisableExpected": null
+    },
+    [
+      "schemaVersion",
+      "waiverAccepted",
+      "ocOnBoot",
+      "activeProfileId",
+      "ocMode",
+      "advancedModeAccepted",
+      "startWithWindows",
+      "startMinimized",
+      "closeToTray",
+      "monitorLogToFile",
+      "deviceId",
+      "deviceKey",
+      "theme",
+      "memorySavingMode",
+      "overlayEnabled",
+      "overlayHotkeyLetter",
+      "postprocessScaleHotkey",
+      "overlayPosition",
+      "overlayScale",
+      "overlayColor",
+      "overlayLabelColor",
+      "overlayValueColor",
+      "overlayTemperatureUnit",
+      "overlayDeviceKeys",
+      "overlayStats",
+      "overlayBgEnabled",
+      "overlayBgColor",
+      "overlayBgOpacity",
+      "overlayChipNames",
+      "overlayPollMs",
+      "overlayTheme",
+      "overlayRecordingPill",
+      "advancedOverlayEnabled",
+      "advancedOverlayHotkeyLetter",
+      "advancedOverlayPosition",
+      "arcSleep",
+      "lastSeenChangelogVersion",
+      "recordingToastsEnabled",
+      "arcSleepFrameLimitBase",
+      "arcSleepJournal",
+      "arcSleepPendingBaseDisable",
+      "arcSleepPendingBaseDisableExpected"
+    ],
+    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": false,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"memorySavingMode\": true,\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null,\n  \"lastSeenChangelogVersion\": \"1.3.0\"\n}",
+    {
+      "waiverAccepted": true,
+      "ocOnBoot": false,
+      "activeProfileId": "p1",
+      "activeProfileIds": {
+        "gpu-a": "p1"
+      },
+      "ocMode": "advanced",
+      "ocModes": {
+        "gpu-a": "advanced"
+      },
+      "advancedModeAccepted": true,
+      "startWithWindows": false,
+      "rtssOnBoot": true,
+      "lastSeenChangelogVersion": "1.3.0",
+      "startMinimized": true,
+      "closeToTray": true,
+      "arcSleep": {
+        "idleEnabled": true,
+        "adaptiveEnabled": false,
+        "idleAfterSeconds": 600,
+        "idleFps": 45,
+        "adaptiveMinFps": 75,
+        "adaptiveMaxFps": 180,
+        "adaptiveTargetLoadPct": 90
+      },
+      "monitorLogToFile": true,
+      "monitorLogMetrics": [
+        "fps",
+        "gpu-util"
+      ],
+      "deviceId": 1,
+      "deviceKey": "gpu-a",
+      "theme": "dark",
+      "overlayEnabled": true,
+      "overlayHotkeyLetter": "Alt+F8",
+      "postprocessScaleHotkey": "Alt+F10",
+      "overlayPosition": "top-right",
+      "overlayRenderer": "arcpower",
+      "overlayScale": 1.5,
+      "overlayColor": "#123456",
+      "overlayLabelColor": "#abcdef",
+      "overlayValueColor": "#fedcba",
+      "overlayTemperatureUnit": "F",
+      "overlayStats": [
+        "fps",
+        "gpu-util"
+      ],
+      "overlayDeviceKeys": [
+        "gpu-a"
+      ],
+      "overlayBgEnabled": true,
+      "overlayBgColor": "#0a0b0c",
+      "overlayBgOpacity": 0.75,
+      "overlayChipNames": true,
+      "overlayPollMs": 900,
+      "overlayTheme": "classic",
+      "overlayRecordingPill": true,
+      "recordingToastsEnabled": true,
+      "memorySavingMode": true,
+      "advancedOverlayEnabled": true,
+      "advancedOverlayHotkeyLetter": "Alt+F9",
+      "advancedOverlayPosition": "left"
+    },
+    {
+      "schemaVersion": 3,
+      "waiverAccepted": true,
+      "ocOnBoot": false,
+      "activeProfileId": "p1",
+      "ocMode": "advanced",
+      "advancedModeAccepted": true,
+      "startWithWindows": false,
+      "startMinimized": true,
+      "closeToTray": true,
+      "monitorLogToFile": true,
+      "deviceId": 1,
+      "deviceKey": "gpu-a",
+      "theme": "dark",
+      "memorySavingMode": true,
+      "overlayEnabled": true,
+      "overlayHotkeyLetter": "Alt+F8",
+      "postprocessScaleHotkey": "Alt+F10",
+      "overlayPosition": "top-right",
+      "overlayScale": 1.5,
+      "overlayColor": "#123456",
+      "overlayLabelColor": "#abcdef",
+      "overlayValueColor": "#fedcba",
+      "overlayTemperatureUnit": "F",
+      "overlayDeviceKeys": [
+        "gpu-a"
+      ],
+      "overlayStats": [
+        "fps",
+        "gpu-util"
+      ],
+      "overlayBgEnabled": true,
+      "overlayBgColor": "#0a0b0c",
+      "overlayBgOpacity": 0.75,
+      "overlayChipNames": true,
+      "overlayPollMs": 900,
+      "overlayTheme": "classic",
+      "overlayRecordingPill": true,
+      "advancedOverlayEnabled": true,
+      "advancedOverlayHotkeyLetter": "Alt+F9",
+      "advancedOverlayPosition": "left",
+      "arcSleep": {
+        "idleEnabled": true,
+        "adaptiveEnabled": false,
+        "idleAfterSeconds": 600,
+        "idleFps": 45,
+        "adaptiveMinFps": 75,
+        "adaptiveMaxFps": 180,
+        "adaptiveTargetLoadPct": 90
+      },
+      "monitorLogMetrics": [
+        "fps",
+        "gpu-util"
+      ],
+      "activeProfileIds": {
+        "gpu-a": "p1"
+      },
+      "ocModes": {
+        "gpu-a": "advanced"
+      },
+      "rtssOnBoot": true,
+      "lastSeenChangelogVersion": "1.3.0",
       "recordingToastsEnabled": true,
       "overlayRenderer": "arcpower",
       "arcSleepFrameLimitBase": {
@@ -14865,6 +15444,168 @@
       "expectedPersisted": 11,
       "expectedPersistedKeys": 11,
       "expectedError": "profiles-settings-save: patch must be an object"
+    },
+    {
+      "name": "lastSeenChangelogVersion patch persists on baseline",
+      "mode": "advanced",
+      "initialSettingsJson": 0,
+      "initialProfilesJson": 1,
+      "wire": {
+        "t": "array",
+        "v": [
+          {
+            "t": "object",
+            "v": [
+              [
+                "lastSeenChangelogVersion",
+                {
+                  "t": "string",
+                  "v": "1.4.1"
+                }
+              ]
+            ]
+          }
+        ]
+      },
+      "rejected": false,
+      "delegate": false,
+      "registration": {
+        "mode": "run",
+        "error": null,
+        "calls": [
+          false
+        ]
+      },
+      "expectedNext": 109,
+      "expectedNextKeys": 110,
+      "expectedPersisted": 111,
+      "expectedPersistedKeys": 112,
+      "expectedError": null
+    },
+    {
+      "name": "lastSeenChangelogVersion patch on legacy document keeps siblings",
+      "mode": "advanced",
+      "initialSettingsJson": 6,
+      "initialProfilesJson": 1,
+      "wire": {
+        "t": "array",
+        "v": [
+          {
+            "t": "object",
+            "v": [
+              [
+                "lastSeenChangelogVersion",
+                {
+                  "t": "string",
+                  "v": "1.4.1"
+                }
+              ],
+              [
+                "theme",
+                {
+                  "t": "string",
+                  "v": "light"
+                }
+              ]
+            ]
+          }
+        ]
+      },
+      "rejected": false,
+      "delegate": false,
+      "registration": {
+        "mode": "run",
+        "error": null,
+        "calls": [
+          false
+        ]
+      },
+      "expectedNext": 113,
+      "expectedNextKeys": 114,
+      "expectedPersisted": 115,
+      "expectedPersistedKeys": 116,
+      "expectedError": null
+    },
+    {
+      "name": "non-string lastSeenChangelogVersion patch keeps current string",
+      "mode": "advanced",
+      "initialSettingsJson": 117,
+      "initialProfilesJson": 1,
+      "wire": {
+        "t": "array",
+        "v": [
+          {
+            "t": "object",
+            "v": [
+              [
+                "lastSeenChangelogVersion",
+                {
+                  "t": "number",
+                  "v": 42
+                }
+              ],
+              [
+                "theme",
+                {
+                  "t": "string",
+                  "v": "dark"
+                }
+              ]
+            ]
+          }
+        ]
+      },
+      "rejected": false,
+      "delegate": false,
+      "registration": {
+        "mode": "run",
+        "error": null,
+        "calls": [
+          false
+        ]
+      },
+      "expectedNext": 118,
+      "expectedNextKeys": 110,
+      "expectedPersisted": 119,
+      "expectedPersistedKeys": 112,
+      "expectedError": null
+    },
+    {
+      "name": "non-string lastSeenChangelogVersion patch on legacy document stays absent",
+      "mode": "advanced",
+      "initialSettingsJson": 6,
+      "initialProfilesJson": 1,
+      "wire": {
+        "t": "array",
+        "v": [
+          {
+            "t": "object",
+            "v": [
+              [
+                "lastSeenChangelogVersion",
+                {
+                  "t": "number",
+                  "v": 42
+                }
+              ]
+            ]
+          }
+        ]
+      },
+      "rejected": false,
+      "delegate": false,
+      "registration": {
+        "mode": "run",
+        "error": null,
+        "calls": [
+          false
+        ]
+      },
+      "expectedNext": 7,
+      "expectedNextKeys": 8,
+      "expectedPersisted": 9,
+      "expectedPersistedKeys": 10,
+      "expectedError": null
     }
   ]
 }

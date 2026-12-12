@@ -219,6 +219,15 @@ export type TrayMenuCommand =
   | { op: 'action'; id: string }
   | { op: 'dismiss' };
 
+/** Latest-release changelog payload for the first-launch window. */
+export interface ChangelogLatest {
+  version: string;
+  name: string | null;
+  body: string | null;
+  htmlUrl: string | null;
+  publishedAt: string | null;
+}
+
 export interface ArcPowerApi {
   health(): Promise<HealthReport>;
   listDevices(): Promise<DeviceInfo[]>;
@@ -623,6 +632,8 @@ export interface ArcPowerApi {
   trayMenuCommand(command: TrayMenuCommand): Promise<void>;
   /** M25: check GitHub Releases for a newer version. */
   updateCheck(intent?: 'startup' | 'manual'): Promise<{ available: boolean; version?: string; assetUrl?: string; assetName?: string; assetSize?: number | null }>;
+  /** First-launch changelog for the latest GitHub release, or null when unavailable. */
+  changelogLatest(): Promise<ChangelogLatest | null>;
   /** M25: download a release asset to temp. */
   updateDownload(assetUrl: string): Promise<{ ok: boolean; token: string }>;
   /** M25: receive live byte-based progress while a release asset downloads. */

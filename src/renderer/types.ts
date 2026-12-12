@@ -1143,6 +1143,8 @@ export interface ProfileSettingsState {
   startWithWindows: boolean;
   /** Independent RTSS startup preference (absent on old files -> false). */
   rtssOnBoot?: boolean;
+  /** First-launch changelog version last shown to the user (absent on old files). */
+  lastSeenChangelogVersion?: string;
   startMinimized: boolean;
   /** M4-D: closing the window hides it to the tray instead of quitting. */
   closeToTray: boolean;

@@ -97,6 +97,68 @@ export async function checkForUpdates({ buildKind = 'portable', selectReleaseNat
   };
 }
 
+const MAX_CHANGELOG_BODY_BYTES = 256 * 1024;
+const CHANGELOG_MOCK_FALLBACK_VERSION = '1.4.1';
+
+/**
+ * Build the first-launch changelog payload from a GitHub latest-release
+ * object. Returns null for any shape or version failure; a body over the
+ * extracted-size cap fails the payload, while an html_url outside the
+ * Arc Power repository nulls only that field.
+ */
+export function buildChangelogLatest(release) {
+  if (!release || typeof release !== 'object' || Array.isArray(release)) return null;
+  const version = parseReleaseTag(release.tag_name);
+  if (!version) return null;
+  const body = typeof release.body === 'string' ? release.body : null;
+  if (body !== null && Buffer.byteLength(body, 'utf8') > MAX_CHANGELOG_BODY_BYTES) return null;
+  const htmlUrl = typeof release.html_url === 'string'
+    && release.html_url.startsWith('https://github.com/YamsSE/Arc-Power/')
+    ? release.html_url
+    : null;
+  return {
+    version,
+    name: typeof release.name === 'string' ? release.name : null,
+    body,
+    htmlUrl,
+    publishedAt: typeof release.published_at === 'string' ? release.published_at : null,
+  };
+}
+
+/** Mock-only fixture; never touches the network. */
+export function mockChangelogFixture(version = null) {
+  let resolved = parseReleaseTag(version);
+  if (!resolved) {
+    try { resolved = parseReleaseTag(app.getVersion()); } catch { resolved = null; }
+  }
+  if (!resolved) resolved = CHANGELOG_MOCK_FALLBACK_VERSION;
+  return {
+    version: resolved,
+    name: `Arc Power ${resolved}`,
+    body: 'Mock changelog body for first-launch verification.',
+    htmlUrl: `https://github.com/YamsSE/Arc-Power/releases/tag/v${resolved}`,
+    publishedAt: '2026-01-01T00:00:00Z',
+  };
+}
+
+/**
+ * Fetch the latest-release changelog. The RID_MOCK_CHANGELOG=1 opt-in
+ * returns the fixture and never touches the network; every failure,
+ * timeout, redirect, or oversized/invalid payload resolves to null.
+ * Deliberately independent of checkForUpdates so updater returns and its
+ * trusted-asset cache stay untouched.
+ */
+export async function fetchLatestChangelog() {
+  if (process.env.RID_MOCK_CHANGELOG === '1') return mockChangelogFixture();
+  try {
+    const release = await fetchJson(API_URL, MAX_NATIVE_RELEASE_BYTES);
+    return buildChangelogLatest(release);
+  } catch {
+    return null;
+  }
+}
+
+
 function assertBoundedReleaseMetadata(release) {
   const pending = [[release, 0]];
   let visited = 0;

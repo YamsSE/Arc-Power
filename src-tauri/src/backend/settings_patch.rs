@@ -174,7 +174,7 @@ fn overlay_device_keys(value: &Value) -> Value {
 
 /// Settings-domain keys with no main-process reaction, so a native
 /// read-modify-write is observationally identical to the Electron handler.
-pub const PHASE1_KEYS: [&str; 35] = [
+pub const PHASE1_KEYS: [&str; 36] = [
     "startWithWindows",
     "ocOnBoot",
     "activeProfileId",
@@ -190,6 +190,7 @@ pub const PHASE1_KEYS: [&str; 35] = [
     // Phase 2 tranche 1: these already have a native writer and a native
     // post-save reaction (Scale hotkey reload, Advanced Overlay poll).
     "rtssOnBoot",
+    "lastSeenChangelogVersion",
     "postprocessScaleHotkey",
     "advancedOverlayEnabled",
     "advancedOverlayHotkeyLetter",
@@ -1006,6 +1007,13 @@ fn next_envelope(cur: &Value, patch: &Map<String, Value>) -> Value {
     next.insert("startWithWindows".into(), flag("startWithWindows"));
     if patch.contains_key("rtssOnBoot") || cur.get("rtssOnBoot").is_some() {
         next.insert("rtssOnBoot".into(), flag("rtssOnBoot"));
+    }
+    if patch.get("lastSeenChangelogVersion").and_then(Value::as_str).is_some()
+        || cur.get("lastSeenChangelogVersion").and_then(Value::as_str).is_some() {
+        next.insert("lastSeenChangelogVersion".into(),
+            patch.get("lastSeenChangelogVersion").and_then(Value::as_str)
+                .map(|version| json!(version))
+                .unwrap_or_else(|| current("lastSeenChangelogVersion")));
     }
     next.insert("startMinimized".into(), flag("startMinimized"));
     next.insert("closeToTray".into(), flag("closeToTray"));
@@ -2081,7 +2089,7 @@ mod tests {
     #[test]
     fn phase1_and_delegated_key_lists_cover_the_handler_patch_keys() {
         assert_eq!(PHASE1_KEYS.iter().filter(|key| DELEGATED_KEYS.contains(key)).count(), 0);
-        assert_eq!(PHASE1_KEYS.len() + DELEGATED_KEYS.len(), 35);
+        assert_eq!(PHASE1_KEYS.len() + DELEGATED_KEYS.len(), 36);
         for key in DELEGATED_KEYS { assert!(!PHASE1_KEYS.contains(&key)); }
     }
 

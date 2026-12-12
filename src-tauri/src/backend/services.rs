@@ -158,6 +158,12 @@ fn invoke_inner<'a>(
             no_payload(channel, args)?;
             encode_json(&json!({"version":env!("CARGO_PKG_VERSION"),"commit":option_env!("ARC_POWER_BUILD_COMMIT").unwrap_or("unknown")}))
         })()),
+        // First-launch changelog. Registered here so it resolves before the
+        // Electron-broker fallthrough; every failure answers wire null.
+        "changelog:latest" => Some((|| {
+            no_payload(channel, args)?;
+            encode_json(&changelog_latest_payload(context.mock_mode).unwrap_or(Value::Null))
+        })()),
         "diagnostics-text" => Some((|| {
             no_payload(channel, args)?;
             encode_json(&json!(super::diagnostics::text(context.build_kind, context.store.root(), process_is_elevated())))
@@ -4860,6 +4866,104 @@ fn stock_waiver(settings: &Value, device_key: &str) -> Option<bool> {
         .unwrap_or("stock");
     if mode != "stock" { return None; }
     Some(settings["waiverAccepted"].as_bool().unwrap_or(false))
+}
+
+
+const CHANGELOG_RELEASE_API: &str = "https://api.github.com/repos/YamsSE/Arc-Power/releases/latest";
+const CHANGELOG_MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
+const CHANGELOG_MAX_BODY_BYTES: usize = 256 * 1024;
+
+/// Strict version from a GitHub tag: one optional trailing line terminator
+/// and an optional "v" prefix normalize away, then strict x.y.z must parse.
+fn changelog_version(tag: &str) -> Option<String> {
+    let tag = tag.strip_suffix("\r\n")
+        .or_else(|| tag.strip_suffix('\n'))
+        .or_else(|| tag.strip_suffix('\r'))
+        .or_else(|| tag.strip_suffix('\u{2028}'))
+        .or_else(|| tag.strip_suffix('\u{2029}'))
+        .unwrap_or(tag);
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    super::update_release::parse_strict_version(version).map(|_| version.to_owned())
+}
+
+/// Build the changelog payload from a GitHub latest-release object. An
+/// invalid version or an oversized body fails the payload; an html_url
+/// outside this repository nulls only that field.
+pub fn changelog_payload_from_release(release: &Value) -> Option<Value> {
+    let version = changelog_version(release.get("tag_name")?.as_str()?)?;
+    let body = release.get("body").and_then(Value::as_str);
+    if body.is_some_and(|body| body.len() > CHANGELOG_MAX_BODY_BYTES) {
+        return None;
+    }
+    let html_url = release.get("html_url").and_then(Value::as_str)
+        .filter(|url| url.starts_with("https://github.com/YamsSE/Arc-Power/"))
+        .map(str::to_owned);
+    Some(json!({
+        "version": version,
+        "name": release.get("name").and_then(Value::as_str).map(str::to_owned),
+        "body": body.map(str::to_owned),
+        "htmlUrl": html_url,
+        "publishedAt": release.get("published_at").and_then(Value::as_str).map(str::to_owned),
+    }))
+}
+
+/// Mock-only fixture; never touches the network. The version is the mock
+/// runtime app version when it parses strictly, else the packaged fallback.
+pub fn mock_changelog_fixture() -> Value {
+    let version = changelog_version(env!("CARGO_PKG_VERSION"))
+        .unwrap_or_else(|| "1.4.1".to_owned());
+    json!({
+        "version": version,
+        "name": format!("Arc Power {version}"),
+        "body": "Mock changelog body for first-launch verification.",
+        "htmlUrl": format!("https://github.com/YamsSE/Arc-Power/releases/tag/v{version}"),
+        "publishedAt": "2026-01-01T00:00:00Z",
+    })
+}
+
+/// Real latest-release fetch mirroring the updater transport constraints:
+/// 15s timeout, Arc-Power UA, GitHub Accept header, no redirects, a 1 MiB
+/// response cap. Any failure resolves to None (wire null at the boundary).
+pub fn fetch_latest_changelog() -> Option<Value> {
+    use std::io::Read;
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent(format!("Arc-Power/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .ok()?;
+    let mut response = client.get(CHANGELOG_RELEASE_API)
+        .header(reqwest::header::ACCEPT, "application/vnd.github.v3+json")
+        .send()
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    if response.content_length().is_some_and(|length| length > CHANGELOG_MAX_RESPONSE_BYTES) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    response.take(CHANGELOG_MAX_RESPONSE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > CHANGELOG_MAX_RESPONSE_BYTES {
+        return None;
+    }
+    let release: Value = serde_json::from_slice(&bytes).ok()?;
+    changelog_payload_from_release(&release)
+}
+
+/// The changelog channel payload: the fixture only in mock mode under the
+/// RID_MOCK_CHANGELOG=1 opt-in, a real fetch otherwise, and None (zero
+/// network) for default mock runs.
+fn changelog_latest_payload(mock_mode: bool) -> Option<Value> {
+    if mock_mode {
+        if std::env::var("RID_MOCK_CHANGELOG").ok().as_deref() == Some("1") {
+            Some(mock_changelog_fixture())
+        } else {
+            None
+        }
+    } else {
+        fetch_latest_changelog()
+    }
 }
 
 fn no_payload(channel: &str, args: &Value) -> Result<(), String> {
@@ -10257,6 +10361,46 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
     }
 
     #[test]
+    fn changelog_payload_normalizes_and_validates_release() {
+        let payload = changelog_payload_from_release(&json!({
+            "tag_name": "v1.4.1",
+            "name": "Arc Power 1.4.1",
+            "body": "notes",
+            "html_url": "https://github.com/YamsSE/Arc-Power/releases/tag/v1.4.1",
+            "published_at": "2026-01-01T00:00:00Z",
+        })).unwrap();
+        assert_eq!(payload["version"], "1.4.1");
+        assert_eq!(payload["name"], "Arc Power 1.4.1");
+        assert_eq!(payload["htmlUrl"], "https://github.com/YamsSE/Arc-Power/releases/tag/v1.4.1");
+        // Invalid tag fails the whole payload.
+        assert!(changelog_payload_from_release(&json!({"tag_name": "release-1"})).is_none());
+        // Foreign html_url nulls only that field.
+        let foreign = changelog_payload_from_release(&json!({
+            "tag_name": "1.4.1", "html_url": "https://example.com/x",
+        })).unwrap();
+        assert_eq!(foreign["htmlUrl"], Value::Null);
+        assert_eq!(foreign["version"], "1.4.1");
+        // Non-string optional fields become null without failing.
+        let sparse = changelog_payload_from_release(&json!({"tag_name": "v2.0.0", "body": 7})).unwrap();
+        assert_eq!(sparse["body"], Value::Null);
+        assert_eq!(sparse["name"], Value::Null);
+    }
+
+    #[test]
+    fn changelog_channel_defaults_to_null_in_mock_mode_without_network() {
+        // Default mock (opt-in env absent in the test runner) must answer
+        // wire null from the native seam and never delegate to the broker.
+        let (_root, store) = fixture();
+        let context = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
+        let result = invoke("changelog:latest", &encode_json(&json!([])).unwrap(), context)
+            .expect("changelog channel is native-owned");
+        let value = result.unwrap();
+        let decoded = decode(&value).unwrap().into_json().unwrap();
+        if std::env::var("RID_MOCK_CHANGELOG").ok().as_deref() != Some("1") {
+            assert_eq!(decoded, Value::Null);
+        }
+    }
+
     fn the_elevation_predicates_stay_identical() {
         // The boot-apply owner (arc_sleep_system::host_elevated) decides what
         // startup-get may claim, and the service gate (process_is_elevated)

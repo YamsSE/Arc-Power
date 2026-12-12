@@ -185,6 +185,7 @@ pub fn normalize_settings(data: Option<&Value>, oc_mode_default: &str) -> Value 
     for (key, modes) in [("activeProfileIds", false), ("ocModes", true)] { if get(key).is_some() { out.insert(key.into(), normalized_map(get(key), modes)); } }
     if get("monitorLogMetrics").is_some() { out.insert("monitorLogMetrics".into(), filtered_strings(get("monitorLogMetrics"), Some(LOG_METRICS), json!(LOG_METRICS))); }
     if get("rtssOnBoot").is_some() { out.insert("rtssOnBoot".into(), json!(true_value(get("rtssOnBoot")))); }
+    if let Some(version) = get("lastSeenChangelogVersion").and_then(Value::as_str) { out.insert("lastSeenChangelogVersion".into(), json!(version)); }
     if get("overlayRenderer").is_some() { out.insert("overlayRenderer".into(), overlay_renderer(get("overlayRenderer"))); }
     Value::Object(out)
 }
@@ -243,6 +244,18 @@ mod tests {
         assert_eq!(output["monitorLogMetrics"], json!([]));
         assert_eq!(output["rtssOnBoot"], false);
         assert_eq!(output["overlayRenderer"], "rtss");
+    }
+
+    #[test]
+    fn last_seen_changelog_version_round_trips_verbatim_or_stays_absent() {
+        let old = normalize_settings(Some(&json!({"theme": "light"})), "stock");
+        assert!(old.get("lastSeenChangelogVersion").is_none(), "absent stays absent for old files");
+        let kept = normalize_settings(Some(&json!({"lastSeenChangelogVersion": " 1.4.1 ", "theme": "light"})), "stock");
+        assert_eq!(kept["lastSeenChangelogVersion"], " 1.4.1 ", "strings are kept verbatim (no trim)");
+        assert_eq!(kept["theme"], "light");
+        let dropped = normalize_settings(Some(&json!({"lastSeenChangelogVersion": 42, "theme": "light"})), "stock");
+        assert!(dropped.get("lastSeenChangelogVersion").is_none(), "non-strings drop without dropping siblings");
+        assert_eq!(dropped["theme"], "light");
     }
 
     #[test]

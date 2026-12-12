@@ -12,6 +12,8 @@ import { setErrorDiagnosticsHandler, toast } from './components/toast.ts';
 import { headerNeedsRender } from './pure/header-slots.ts';
 import { initTitlebar, initUpdaterControl, startupUpdateCheck } from './components/titlebar.ts';
 import { promptWaiverAtBoot } from './components/waiver-dialog.ts';
+import { openChangelogDialog, isChangelogDialogOpen } from './components/changelog-dialog.ts';
+import { decideChangelog, parseStrictVersion, validateReleaseHtmlUrl, PREVIEW_CHANGELOG } from './pure/changelog.ts';
 import { dashboardPage } from './pages/dashboard.ts';
 import { tuningPage } from './pages/tuning.ts';
 import { graphicsPage } from './pages/graphics.ts';
@@ -609,6 +611,132 @@ function renderSidebar() {
   updateSidebarVersion();
 }
 
+// --- First-launch changelog wiring (Slice 3) ---------------------------------
+// Pure decision/rendering lives in pure/changelog.ts + changelog-dialog.ts;
+// this block only drives boot-time timing, the modal queue, and mark-seen.
+let resolveBootWaiverSettled: () => void = () => {};
+const bootWaiverSettled = new Promise<void>((resolve) => { resolveBootWaiverSettled = resolve; });
+let bootWaiverSettledDone = false;
+/** Resolved once the boot waiver branch has fully completed (all outcomes). */
+function settleBootWaiver(): void {
+  if (bootWaiverSettledDone) return;
+  bootWaiverSettledDone = true;
+  resolveBootWaiverSettled();
+}
+
+type QueuedChangelogDialog = Parameters<typeof openChangelogDialog>[0];
+let pendingChangelogDialog: QueuedChangelogDialog | null = null;
+let changelogDialogOpenerRunning = false;
+
+function isOtherModalOpen(): boolean {
+  try {
+    return document.querySelector('#modal-root [aria-modal="true"], #auto-oc-modal-root [aria-modal="true"]') !== null;
+  } catch { return false; }
+}
+
+async function openQueuedChangelogDialog(): Promise<void> {
+  if (changelogDialogOpenerRunning) return;
+  changelogDialogOpenerRunning = true;
+  try {
+    await bootWaiverSettled;
+    while (pendingChangelogDialog) {
+      const opts = pendingChangelogDialog;
+      // Never two aria-modal overlays: wait out the waiver / any other modal.
+      if (isChangelogDialogOpen() || isOtherModalOpen()) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 200));
+        continue;
+      }
+      pendingChangelogDialog = null;
+      await openChangelogDialog(opts).catch(() => { /* dialog surface only */ });
+    }
+  } catch {
+    // The queue must never reject into boot.
+  } finally {
+    changelogDialogOpenerRunning = false;
+  }
+}
+
+function queueChangelogDialog(opts: QueuedChangelogDialog): void {
+  // Second trigger while the changelog is open = no-op.
+  if (isChangelogDialogOpen()) return;
+  pendingChangelogDialog = opts;
+  void openQueuedChangelogDialog();
+}
+
+function openChangelogPreview(): void {
+  // Preview entry (query flag): fixture only. This path intentionally never
+  // calls api.changelogLatest() and passes no onExplicitDismiss, so a preview
+  // dismiss writes nothing and performs no network fetch.
+  queueChangelogDialog({
+    version: PREVIEW_CHANGELOG.version,
+    name: PREVIEW_CHANGELOG.name,
+    body: PREVIEW_CHANGELOG.body,
+    htmlUrl: PREVIEW_CHANGELOG.htmlUrl,
+    mode: 'preview',
+    notice: PREVIEW_CHANGELOG.notice,
+  });
+}
+
+async function markChangelogVersionSeen(version: string): Promise<void> {
+  try {
+    await api.profilesSettingsSave({ lastSeenChangelogVersion: version });
+  } catch (err) {
+    console.warn('[changelog] could not save lastSeenChangelogVersion', err);
+  }
+}
+
+let changelogBootStarted = false;
+async function runBootChangelog(
+  input: { current: unknown; lastSeen: unknown },
+  firstPaint: Promise<void>,
+): Promise<void> {
+  if (changelogBootStarted) return;
+  changelogBootStarted = true;
+  try {
+    await firstPaint;
+    const decision = decideChangelog({ current: input.current, lastSeen: input.lastSeen });
+    if (decision.action === 'noop') return;
+    if (decision.action === 'seed') {
+      if (input.lastSeen !== decision.version) await markChangelogVersionSeen(decision.version);
+      return;
+    }
+    // fetch: exactly once. Failure/null/malformed -> no window, NO mark-seen
+    // (the next launch retries instead of permanently swallowing the notes).
+    let payload: Awaited<ReturnType<typeof api.changelogLatest>>;
+    try {
+      payload = await api.changelogLatest();
+    } catch { return; }
+    if (!payload || typeof payload !== 'object') return;
+    const parsed = parseStrictVersion(payload.version);
+    if (!parsed || (parsed.major === 0 && parsed.minor === 0 && parsed.patch === 0)) return;
+    const payloadVersion = parsed.major + '.' + parsed.minor + '.' + parsed.patch;
+    if (payloadVersion !== decision.version) {
+      // A different release than the running build: silently seed current so
+      // a later matching release still shows exactly once.
+      await markChangelogVersionSeen(decision.version);
+      return;
+    }
+    let dismissMarked = false;
+    queueChangelogDialog({
+      version: decision.version,
+      previousVersion: decision.previousVersion,
+      name: typeof payload.name === 'string' ? payload.name : null,
+      body: typeof payload.body === 'string' ? payload.body : '',
+      // The dialog re-validates too; validate here so only the pinned
+      // github.com/YamsSE/Arc-Power shape can ever carry a link button.
+      htmlUrl: validateReleaseHtmlUrl(payload.htmlUrl),
+      mode: 'release',
+      onExplicitDismiss: () => {
+        if (dismissMarked) return;
+        dismissMarked = true;
+        void markChangelogVersionSeen(decision.version);
+      },
+    });
+  } catch (err) {
+    console.warn('[changelog] boot check failed; continuing startup', err);
+  }
+}
+
 async function boot() {
   // M17d (Run E): the --profile-boot harness marks. The main process passes
   // the flag via the window load query (the sandboxed renderer has no env
@@ -619,6 +747,12 @@ async function boot() {
     if (profileBoot) console.log(`[profile-boot] renderer:${name}`);
   };
   if (profileBoot) requestAnimationFrame(() => requestAnimationFrame(() => pb('first-paint')));
+  // First-launch changelog: same double-rAF first-paint precedent, awaited by
+  // the detached boot check so it never extends the boot-critical path.
+  const firstPaint = new Promise<void>((resolve) => {
+    if (typeof requestAnimationFrame !== 'function') { resolve(); return; }
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  });
 
   // M4-D: the integrated title bar (frameless window) - the window
   // buttons + the maximized-state icon subscription. Static markup, wired
@@ -669,6 +803,32 @@ async function boot() {
   }
   store.set({ health });
 
+  // Changelog preview query gate (mock only, R7). Parsed only after health
+  // resolves, and only in mock builds; in every other build the flag is
+  // ignored entirely (no fetch, no write, no window).
+  //
+  // Exact preview entry points:
+  // - Canonical, reachable today on BOTH hosts: launch mock, then
+  //   Settings -> Maintenance & version -> "What's new" (settings.ts).
+  //   Electron mock: `npm start -- --mock` (main.js: --mock flag).
+  //   Tauri mock: `powershell -File ./scripts/run-tauri.ps1 -Mock`.
+  // - Query entry: this parser accepts ?changelogPreview=<strict x.y.z> only
+  //   when the host injects it into the renderer URL. Verified hosts do NOT
+  //   inject it yet: Electron's loadFile query carries only theme/profileBoot
+  //   (src/main/main.js createWindow) and Tauri loads renderer/index.html
+  //   without a query (src-tauri/src/main.rs main window builder). Mirroring
+  //   the profileBoot injection needs a host change outside this slice; until
+  //   then the Settings button above is the canonical preview path.
+  if (health.backend === 'mock') {
+    try {
+      const rawPreview = new URLSearchParams(window.location.search).get('changelogPreview');
+      const parsedPreview = rawPreview ? parseStrictVersion(rawPreview) : null;
+      if (parsedPreview && !(parsedPreview.major === 0 && parsedPreview.minor === 0 && parsedPreview.patch === 0)) {
+        openChangelogPreview();
+      }
+    } catch { /* a malformed query never blocks boot */ }
+  }
+
   // 1.0.1 Themes (M3): the persisted UI theme + the M4-D2 log-to-file
   // toggle ride the SAME profiles envelope read, hoisted right after health
   // so the theme applies EARLY (the first paint is already on the persisted
@@ -676,8 +836,12 @@ async function boot() {
   // below sees the log toggle in time. A read failure degrades to the dark
   // default + logging off (never blocks boot).
   let persistedTheme = 'dark';
+  let changelogLastSeen: unknown;
+  let changelogEnvelopeLoaded = false;
   try {
     const env = await api.profilesList();
+    changelogLastSeen = env.settings.lastSeenChangelogVersion;
+    changelogEnvelopeLoaded = true;
     persistedTheme = isValidTheme(env.settings.theme) ? env.settings.theme : 'dark';
     setMonitorLogToFile(env.settings.monitorLogToFile === true);
     setMonitorLogMetrics(env.settings.monitorLogMetrics);
@@ -702,6 +866,8 @@ async function boot() {
   } catch (err) {
     store.set({ bootError: `Device enumeration failed: ${err instanceof Error ? err.message : String(err)}` });
     toast('error', 'No devices', err instanceof Error ? err.message : String(err));
+    // Boot ends here: no waiver branch will run, release the changelog queue.
+    settleBootWaiver();
     return;
   }
   store.set({ devices, latestSamples: {} });
@@ -766,13 +932,23 @@ async function boot() {
 
   // App version in the sidebar footer. Failure degrades to the 0.0.0
   // placeholder while keeping updater behavior available.
+  let bootAppVersion: string | undefined;
   try {
     const v = await api.appVersion();
-    store.set({ appVersion: v?.version ?? '0.0.0', buildCommit: normalizeBuildCommit(v?.commit) });
+    bootAppVersion = v?.version ?? '0.0.0';
+    store.set({ appVersion: bootAppVersion, buildCommit: normalizeBuildCommit(v?.commit) });
   } catch {
+    bootAppVersion = '0.0.0';
     store.set({ appVersion: '0.0.0', buildCommit: 'unknown' });
   }
   updateSidebarVersion();
+
+  // First-launch changelog (detached): only once the version + the profiles
+  // envelope are in hand; the helper awaits first paint itself and swallows
+  // every failure so GPU bootstrap/splash are never blocked.
+  if (changelogEnvelopeLoaded) {
+    void runBootChangelog({ current: bootAppVersion, lastSeen: changelogLastSeen }, firstPaint);
+  }
 
 
   // M4-E: the distribution kind (app:build-info IPC) - the Settings
@@ -1103,6 +1279,9 @@ async function boot() {
     // S1: the noIntel store flag lands AFTER the null-mode start (and in
     // the same set as osGpu so the dashboard GPU card re-renders once).
     store.set({ noIntel: true, osGpu });
+    // No caps read on this path, so no boot waiver branch will ever run:
+    // settle the changelog queue signal here.
+    settleBootWaiver();
     console.log('[renderer] boot complete - no Intel GPU');
     pb('boot-complete');
   } else if (focusUnavailable || deviceId === null) {
@@ -1112,10 +1291,12 @@ async function boot() {
     try { await api.telemetryStart(null); } catch { /* OS telemetry is best effort */ }
     await configureDashboardTelemetry(null, []);
     store.set({ noIntel: false, osGpu: null, vendorInfo: null });
+    settleBootWaiver();
     console.log('[renderer] boot complete - no safe automatic GPU focus');
     pb('boot-complete');
   } else {
     pb('pre-caps');
+    let onCapsRan = false;
     const bootDevice = await bootFocusedDevice({
       deviceId: deviceId as number,
       devices: store.get().devices,
@@ -1123,6 +1304,7 @@ async function boot() {
       configureTelemetry: async (id, devices) => { await configureDashboardTelemetry(id, devices); },
       acceptSample: acceptTelemetrySample,
       onCaps: (caps, state) => {
+        onCapsRan = true;
         const live = store.get();
         const waiverDevice = live.devices.find((device) => device.id === deviceId);
         const liveDevice = live.devices.find((device) => device.id === deviceId);
@@ -1151,14 +1333,25 @@ async function boot() {
           && store.get().deviceId === deviceId
           && store.get().devices.find((device) => device.id === deviceId)?.deviceKey === waiverDevice.deviceKey) {
           void (async () => {
-            const decision = await promptWaiverAtBoot(deviceId as number, caps.deviceName || 'this GPU', waiverDevice);
-            if (decision !== 'accepted') return;
-            const after = store.get();
-            if (after.deviceId === deviceId && after.devices.find((device) => device.id === deviceId)?.deviceKey === waiverDevice.deviceKey
-              && after.caps && after.caps.deviceKey === waiverDevice.deviceKey && after.caps.waiverAccepted !== true) {
-              store.set({ caps: { ...after.caps, waiverAccepted: true } });
+            try {
+              const decision = await promptWaiverAtBoot(deviceId as number, caps.deviceName || 'this GPU', waiverDevice);
+              if (decision !== 'accepted') return;
+              const after = store.get();
+              if (after.deviceId === deviceId && after.devices.find((device) => device.id === deviceId)?.deviceKey === waiverDevice.deviceKey
+                && after.caps && after.caps.deviceKey === waiverDevice.deviceKey && after.caps.waiverAccepted !== true) {
+                store.set({ caps: { ...after.caps, waiverAccepted: true } });
+              }
+            } catch {
+              // promptWaiverAtBoot surfaces its own save errors; the queue
+              // signal must still settle so the changelog is never stranded.
+            } finally {
+              settleBootWaiver();
             }
           })();
+        } else {
+          // Waiver already accepted / not required / stale target: the boot
+          // waiver branch completed vacuously - release the queue now.
+          settleBootWaiver();
         }
       },
       onBootError: (message) => {
@@ -1167,6 +1360,8 @@ async function boot() {
       },
       onTelemetryError: (message) => toast('warn', 'Telemetry unavailable', message),
     });
+    // Caps read failed before onCaps ran: no waiver branch will run.
+    if (!onCapsRan) settleBootWaiver();
     const selected = store.get().devices.find((d) => d.id === deviceId) ?? null;
     // M30: `noIntel` is the machine-level empty-inventory mode, not a
     // selected-device capability. An OS-only AMD/NVIDIA row beside an IGCL

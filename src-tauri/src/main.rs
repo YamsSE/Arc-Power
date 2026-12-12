@@ -5194,6 +5194,22 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
             }
         }).await.map_err(|error| error.to_string())?;
     }
+    if role == "main" && !broker.mock_mode && channel == "changelog:latest" {
+        // The non-mock fetch is a blocking HTTP call (15s timeout); keep it
+        // off the async runtime workers like sysinfo:get below. Mock mode
+        // falls through to the synchronous services arm (fixture or null).
+        let store = broker.native_store.clone();
+        let build_kind = broker.build_kind;
+        let task_channel = channel.clone();
+        let task_args = args.clone();
+        let native = tauri::async_runtime::spawn_blocking(move || {
+            arc_power_tauri::backend::services::invoke(&task_channel, &task_args,
+                arc_power_tauri::backend::services::ServiceContext {
+                    build_kind, mock_mode: false, store: &store,
+                })
+        }).await.map_err(|error| error.to_string())?;
+        if let Some(result) = native { return result; }
+    }
     if !broker.mock_mode && channel == "sysinfo:get" {
         // The first CIM collection can take seconds (and now has a hard 10 s
         // process deadline). Keep it off the async runtime workers so other

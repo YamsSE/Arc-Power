@@ -5052,6 +5052,17 @@ export function createIpcHandlers({
         return checkForUpdates({ buildKind });
       },
 
+      // First-launch changelog: fixture only under the RID_MOCK_CHANGELOG=1
+      // opt-in; the dev/mock broker otherwise answers null without touching
+      // the network. Packaged builds fetch through the dedicated helper
+      // (never the updater result/cache).
+      'changelog:latest': async (...args) => {
+        assertNoPayload(args, 'changelog:latest');
+        if (process.env.RID_MOCK_CHANGELOG !== '1' && buildKind === 'dev') return null;
+        const { fetchLatestChangelog } = await import('./auto-update.js');
+        return fetchLatestChangelog();
+      },
+
       // M25: download an update asset and return only its opaque main-process receipt.
       'update:download': async (assetUrl) => {
         if (typeof assetUrl !== 'string' || !assetUrl.startsWith('https://')) {
@@ -6306,6 +6317,13 @@ export function createIpcHandlers({
                 rtssOnBoot: patch.rtssOnBoot === undefined
                   ? cur.rtssOnBoot === true
                   : patch.rtssOnBoot === true,
+              }
+            : {}),
+          ...(typeof patch.lastSeenChangelogVersion === 'string' || typeof cur.lastSeenChangelogVersion === 'string'
+            ? {
+                lastSeenChangelogVersion: typeof patch.lastSeenChangelogVersion === 'string'
+                  ? patch.lastSeenChangelogVersion
+                  : cur.lastSeenChangelogVersion,
               }
             : {}),
           startMinimized: patch.startMinimized === undefined

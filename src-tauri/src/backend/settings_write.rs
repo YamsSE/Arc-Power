@@ -93,6 +93,11 @@ pub fn prepare_settings_write(
         persisted.insert("rtssOnBoot".into(), value.clone());
         effective.insert("rtssOnBoot".into(), value);
     }
+    if let Some(value) = settings.get("lastSeenChangelogVersion").filter(|value| value.is_string())
+        .or_else(|| cached.get("lastSeenChangelogVersion").filter(|value| value.is_string())) {
+        persisted.insert("lastSeenChangelogVersion".into(), value.clone());
+        effective.insert("lastSeenChangelogVersion".into(), value.clone());
+    }
     if let Some(value) = settings.get("recordingToastsEnabled").or_else(|| cached.get("recordingToastsEnabled")) {
         // Intentionally not copied to effective: the original cache rebuild
         // spreads settings, so an omitted inherited true becomes false in cache.
@@ -159,7 +164,7 @@ mod tests {
         let fixture_data: Value = serde_json::from_str(include_str!("fixtures/settings-write-parity.json")).unwrap();
         let values = fixture_data["values"].as_array().unwrap();
         let fixtures = fixture_data["fixtures"].as_array().unwrap();
-        assert_eq!(fixtures.len(), 300);
+        assert_eq!(fixtures.len(), 302);
         for (index, fixture) in fixtures.iter().enumerate() {
             let get = |key: &str| &values[fixture[key].as_u64().unwrap() as usize];
             let result = prepare_settings_write(get("settings"), get("cached"), Some(get("patch")), fixture["mode"].as_str().unwrap());
@@ -202,6 +207,28 @@ mod tests {
         assert_eq!(patched.persisted["arcSleep"]["idleEnabled"], false);
         assert_eq!(patched.persisted["arcSleep"]["idleAfterSeconds"], 720);
         assert_eq!(patched.persisted["arcSleepPendingBaseDisableExpected"], Value::Null);
+    }
+
+    #[test]
+    fn last_seen_changelog_version_persists_and_caches_as_string_only() {
+        let result = prepare_settings_write(
+            &json!({"lastSeenChangelogVersion": "1.4.1", "theme": "light"}),
+            &json!({}), None, "stock").unwrap();
+        assert_eq!(result.persisted["lastSeenChangelogVersion"], "1.4.1");
+        assert_eq!(result.cache["lastSeenChangelogVersion"], "1.4.1");
+        assert_eq!(result.persisted["theme"], "light");
+        // Non-string patch values drop the field but keep siblings, and a
+        // cached string survives an unrelated snapshot that omits the key.
+        let dropped = prepare_settings_write(
+            &json!({"lastSeenChangelogVersion": 42, "theme": "light"}),
+            &json!({}), None, "stock").unwrap();
+        assert!(dropped.persisted.get("lastSeenChangelogVersion").is_none());
+        assert_eq!(dropped.persisted["theme"], "light");
+        let inherited = prepare_settings_write(
+            &json!({"theme": "light"}),
+            &json!({"lastSeenChangelogVersion": "1.3.0"}), None, "stock").unwrap();
+        assert_eq!(inherited.persisted["lastSeenChangelogVersion"], "1.3.0");
+        assert_eq!(inherited.cache["lastSeenChangelogVersion"], "1.3.0");
     }
 
     #[test]
