@@ -3673,7 +3673,7 @@ input[type="number"] {
 }
 
 /* Tweaks animate a clipped height; their inner content fades with the row. */
-.tweak-card { padding: 0; overflow: hidden; }
+.tweak-card { padding: 0; overflow: hidden; transition: background-color .14s ease, box-shadow .14s ease; }
 .tweak-title {
   appearance: none;
   display: flex;
@@ -3688,11 +3688,33 @@ input[type="number"] {
   font: inherit;
   text-align: left;
 }
-.tweak-title:hover { background: var(--bg-inset); }
-.tweak-title:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* Full-bleed hover: the fill is painted on the CARD itself, triggered by
+   the title button's state via :has(), so it covers the entire tweak box
+   edge-to-edge at the card's own outer radius - collapsed (the title band
+   is the card) and expanded (the whole card behind the body) alike. The
+   title stays the only interactive toggle and nothing moves: the body
+   paints above the card background and keeps its 14px/16px inset, and the
+   collapsed body stays 0px. Accent 6% over the card tone (var(--bg-elev))
+   keeps the approved subtle tint identical over the expanded body. */
+.tweak-card:has(> .tweak-title:hover) {
+  background-color: color-mix(in srgb, var(--accent) 6%, var(--bg-elev));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border-strong) 45%, transparent);
+}
+.tweak-title:focus-visible { outline: none; }
+.tweak-card:has(> .tweak-title:focus-visible) {
+  background-color: color-mix(in srgb, var(--accent) 9%, var(--bg-elev));
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.tweak-card:has(> .tweak-title:active) {
+  background-color: color-mix(in srgb, var(--accent) 12%, var(--bg-elev));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 38%, transparent);
+}
 /* No auto margin here: the badge group above owns the free space, so the
    chevron stays flush right and the chip columns keep a fixed right edge. */
-.tweak-chevron { flex: 0 0 auto; width: 12px; color: var(--text-muted); font-size: 12px; }
+.tweak-chevron { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border: 1px solid transparent; border-radius: 50%; background: transparent; color: var(--text-muted); font-size: 12px; line-height: 1; transition: color .14s ease, background-color .14s ease, border-color .14s ease; }
+.tweak-title:hover .tweak-chevron,
+.tweak-title:focus-visible .tweak-chevron { color: var(--text); background: color-mix(in srgb, var(--accent) 10%, transparent); border-color: color-mix(in srgb, var(--accent) 32%, transparent); }
+.tweak-title:active .tweak-chevron { background: color-mix(in srgb, var(--accent) 16%, transparent); }
 .tweak-collapse-body { height: auto; overflow: hidden; transition: height .2s ease-in-out; }
 .tweak-collapse-body.is-collapsed { height: 0; }
 .tweak-collapse-inner {
@@ -3705,7 +3727,8 @@ input[type="number"] {
 }
 .tweak-collapse-body.is-collapsed .tweak-collapse-inner { opacity: 0; }
 @media (prefers-reduced-motion: reduce) {
-  .tweak-collapse-body, .tweak-collapse-inner { transition: none; }
+  .tweak-collapse-body, .tweak-collapse-inner,
+  .tweak-card, .tweak-chevron { transition: none; }
 }
 .tweak-collapse-inner > .card-body, .tweak-collapse-inner > .card-footer { min-height: 0; overflow: hidden; }
 .profile-name { font-weight: 650; font-size: 14.5px; }
