@@ -1,0 +1,2785 @@
+{
+  "phase": "before",
+  "widths": {
+    "1000": {
+      "controls": {
+        "rest": {
+          "hover": false,
+          "focusVisible": false,
+          "active": false,
+          "activeElement": false,
+          "ariaExpanded": "true",
+          "ariaLabel": "Collapse Tuning Controls",
+          "togglesInCard": 1,
+          "card": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 970,
+              "bottom": 786.66,
+              "width": 758,
+              "height": 441.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "10px",
+            "borderColor": "rgb(232, 235, 242)",
+            "padding": "0px"
+          },
+          "headingRow": {
+            "top": 345.08,
+            "left": 212,
+            "right": 970,
+            "bottom": 401.66,
+            "width": 758,
+            "height": 56.58
+          },
+          "toggle": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 958,
+              "bottom": 400.66,
+              "width": 746,
+              "height": 55.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "bgImage": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "radius": "5px",
+            "boxShadow": "none",
+            "color": "rgb(232, 235, 242)",
+            "outline": "0px none rgb(232, 235, 242) offset 0px",
+            "padding": "2px 8px 10px 0px",
+            "transition": "all",
+            "cursor": "pointer"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "opacity": "1",
+            "boxShadow": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "transition": "all"
+          },
+          "title": {
+            "rect": {
+              "top": 347.08,
+              "left": 212,
+              "right": 922,
+              "bottom": 370.27,
+              "width": 710,
+              "height": 23.19
+            },
+            "color": "rgb(232, 235, 242)",
+            "fontSize": "16px"
+          },
+          "desc": {
+            "rect": {
+              "top": 373.27,
+              "left": 212,
+              "right": 922,
+              "bottom": 390.66,
+              "width": 710,
+              "height": 17.39
+            },
+            "color": "rgb(139, 147, 168)",
+            "fontSize": "12px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 352.08,
+              "left": 936,
+              "right": 950,
+              "bottom": 364.08,
+              "width": 14,
+              "height": 12
+            },
+            "color": "rgb(139, 147, 168)",
+            "opacity": "0.5",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "border": "0px none rgb(139, 147, 168)",
+            "boxShadow": "none",
+            "fontSize": "12px",
+            "transition": "all",
+            "text": "▾"
+          },
+          "followingBody": {
+            "top": 401.66,
+            "left": 212,
+            "right": 970,
+            "bottom": 786.66,
+            "width": 758,
+            "height": 385
+          },
+          "firstBodyChild": {
+            "top": 401.66,
+            "left": 212,
+            "right": 970,
+            "bottom": 786.66,
+            "width": 758,
+            "height": 385
+          },
+          "inset": {
+            "left": 0,
+            "right": 12,
+            "top": 0
+          },
+          "tokens": {
+            "bgElev": "#151923",
+            "bgInset": "#1b2130",
+            "border": "#252c3d",
+            "accentSoft": "rgba(76, 194, 255, 0.12)",
+            "radiusRow": "max(6px, calc(10px - 16px))",
+            "radiusSm": "max(6px, calc(max(6px, calc(10px - 16px)) - 8px))",
+            "radiusMin": "6px"
+          }
+        },
+        "hover": {
+          "hover": true,
+          "focusVisible": false,
+          "active": false,
+          "activeElement": false,
+          "ariaExpanded": "true",
+          "ariaLabel": "Collapse Tuning Controls",
+          "togglesInCard": 1,
+          "card": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 970,
+              "bottom": 786.66,
+              "width": 758,
+              "height": 441.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "10px",
+            "borderColor": "rgb(232, 235, 242)",
+            "padding": "0px"
+          },
+          "headingRow": {
+            "top": 345.08,
+            "left": 212,
+            "right": 970,
+            "bottom": 401.66,
+            "width": 758,
+            "height": 56.58
+          },
+          "toggle": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 958,
+              "bottom": 400.66,
+              "width": 746,
+              "height": 55.58
+            },
+            "bg": "rgb(27, 33, 48)",
+            "bgImage": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "radius": "5px",
+            "boxShadow": "none",
+            "color": "rgb(232, 235, 242)",
+            "outline": "0px none rgb(232, 235, 242) offset 0px",
+            "padding": "2px 8px 10px 0px",
+            "transition": "all",
+            "cursor": "pointer"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "opacity": "1",
+            "boxShadow": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "transition": "all"
+          },
+          "title": {
+            "rect": {
+              "top": 347.08,
+              "left": 212,
+              "right": 922,
+              "bottom": 370.27,
+              "width": 710,
+              "height": 23.19
+            },
+            "color": "rgb(232, 235, 242)",
+            "fontSize": "16px"
+          },
+          "desc": {
+            "rect": {
+              "top": 373.27,
+              "left": 212,
+              "right": 922,
+              "bottom": 390.66,
+              "width": 710,
+              "height": 17.39
+            },
+            "color": "rgb(139, 147, 168)",
+            "fontSize": "12px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 352.08,
+              "left": 936,
+              "right": 950,
+              "bottom": 364.08,
+              "width": 14,
+              "height": 12
+            },
+            "color": "rgb(232, 235, 242)",
+            "opacity": "1",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "border": "0px none rgb(232, 235, 242)",
+            "boxShadow": "none",
+            "fontSize": "12px",
+            "transition": "all",
+            "text": "▾"
+          },
+          "followingBody": {
+            "top": 401.66,
+            "left": 212,
+            "right": 970,
+            "bottom": 786.66,
+            "width": 758,
+            "height": 385
+          },
+          "firstBodyChild": {
+            "top": 401.66,
+            "left": 212,
+            "right": 970,
+            "bottom": 786.66,
+            "width": 758,
+            "height": 385
+          },
+          "inset": {
+            "left": 0,
+            "right": 12,
+            "top": 0
+          },
+          "tokens": {
+            "bgElev": "#151923",
+            "bgInset": "#1b2130",
+            "border": "#252c3d",
+            "accentSoft": "rgba(76, 194, 255, 0.12)",
+            "radiusRow": "max(6px, calc(10px - 16px))",
+            "radiusSm": "max(6px, calc(max(6px, calc(10px - 16px)) - 8px))",
+            "radiusMin": "6px"
+          }
+        },
+        "focusVisible": {
+          "hover": false,
+          "focusVisible": true,
+          "active": false,
+          "activeElement": true,
+          "ariaExpanded": "true",
+          "ariaLabel": "Collapse Tuning Controls",
+          "togglesInCard": 1,
+          "card": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 970,
+              "bottom": 786.66,
+              "width": 758,
+              "height": 441.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "10px",
+            "borderColor": "rgb(232, 235, 242)",
+            "padding": "0px"
+          },
+          "headingRow": {
+            "top": 345.08,
+            "left": 212,
+            "right": 970,
+            "bottom": 401.66,
+            "width": 758,
+            "height": 56.58
+          },
+          "toggle": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 958,
+              "bottom": 400.66,
+              "width": 746,
+              "height": 55.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "bgImage": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "radius": "5px",
+            "boxShadow": "none",
+            "color": "rgb(232, 235, 242)",
+            "outline": "2px solid rgb(76, 194, 255) offset -2px",
+            "padding": "2px 8px 10px 0px",
+            "transition": "all",
+            "cursor": "pointer"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "opacity": "1",
+            "boxShadow": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "transition": "all"
+          },
+          "title": {
+            "rect": {
+              "top": 347.08,
+              "left": 212,
+              "right": 922,
+              "bottom": 370.27,
+              "width": 710,
+              "height": 23.19
+            },
+            "color": "rgb(232, 235, 242)",
+            "fontSize": "16px"
+          },
+          "desc": {
+            "rect": {
+              "top": 373.27,
+              "left": 212,
+              "right": 922,
+              "bottom": 390.66,
+              "width": 710,
+              "height": 17.39
+            },
+            "color": "rgb(139, 147, 168)",
+            "fontSize": "12px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 352.08,
+              "left": 936,
+              "right": 950,
+              "bottom": 364.08,
+              "width": 14,
+              "height": 12
+            },
+            "color": "rgb(232, 235, 242)",
+            "opacity": "1",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "border": "0px none rgb(232, 235, 242)",
+            "boxShadow": "none",
+            "fontSize": "12px",
+            "transition": "all",
+            "text": "▾"
+          },
+          "followingBody": {
+            "top": 401.66,
+            "left": 212,
+            "right": 970,
+            "bottom": 786.66,
+            "width": 758,
+            "height": 385
+          },
+          "firstBodyChild": {
+            "top": 401.66,
+            "left": 212,
+            "right": 970,
+            "bottom": 786.66,
+            "width": 758,
+            "height": 385
+          },
+          "inset": {
+            "left": 0,
+            "right": 12,
+            "top": 0
+          },
+          "tokens": {
+            "bgElev": "#151923",
+            "bgInset": "#1b2130",
+            "border": "#252c3d",
+            "accentSoft": "rgba(76, 194, 255, 0.12)",
+            "radiusRow": "max(6px, calc(10px - 16px))",
+            "radiusSm": "max(6px, calc(max(6px, calc(10px - 16px)) - 8px))",
+            "radiusMin": "6px"
+          }
+        },
+        "pressed": {
+          "hover": true,
+          "focusVisible": false,
+          "active": true,
+          "activeElement": true,
+          "ariaExpanded": "true",
+          "ariaLabel": "Collapse Tuning Controls",
+          "togglesInCard": 1,
+          "card": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 970,
+              "bottom": 786.66,
+              "width": 758,
+              "height": 441.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "10px",
+            "borderColor": "rgb(232, 235, 242)",
+            "padding": "0px"
+          },
+          "headingRow": {
+            "top": 345.08,
+            "left": 212,
+            "right": 970,
+            "bottom": 401.66,
+            "width": 758,
+            "height": 56.58
+          },
+          "toggle": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 958,
+              "bottom": 400.66,
+              "width": 746,
+              "height": 55.58
+            },
+            "bg": "rgb(27, 33, 48)",
+            "bgImage": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "radius": "5px",
+            "boxShadow": "none",
+            "color": "rgb(232, 235, 242)",
+            "outline": "0px none rgb(232, 235, 242) offset 0px",
+            "padding": "2px 8px 10px 0px",
+            "transition": "all",
+            "cursor": "pointer"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "opacity": "1",
+            "boxShadow": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "transition": "all"
+          },
+          "title": {
+            "rect": {
+              "top": 347.08,
+              "left": 212,
+              "right": 922,
+              "bottom": 370.27,
+              "width": 710,
+              "height": 23.19
+            },
+            "color": "rgb(232, 235, 242)",
+            "fontSize": "16px"
+          },
+          "desc": {
+            "rect": {
+              "top": 373.27,
+              "left": 212,
+              "right": 922,
+              "bottom": 390.66,
+              "width": 710,
+              "height": 17.39
+            },
+            "color": "rgb(139, 147, 168)",
+            "fontSize": "12px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 352.08,
+              "left": 936,
+              "right": 950,
+              "bottom": 364.08,
+              "width": 14,
+              "height": 12
+            },
+            "color": "rgb(232, 235, 242)",
+            "opacity": "1",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "border": "0px none rgb(232, 235, 242)",
+            "boxShadow": "none",
+            "fontSize": "12px",
+            "transition": "all",
+            "text": "▾"
+          },
+          "followingBody": {
+            "top": 401.66,
+            "left": 212,
+            "right": 970,
+            "bottom": 786.66,
+            "width": 758,
+            "height": 385
+          },
+          "firstBodyChild": {
+            "top": 401.66,
+            "left": 212,
+            "right": 970,
+            "bottom": 786.66,
+            "width": 758,
+            "height": 385
+          },
+          "inset": {
+            "left": 0,
+            "right": 12,
+            "top": 0
+          },
+          "tokens": {
+            "bgElev": "#151923",
+            "bgInset": "#1b2130",
+            "border": "#252c3d",
+            "accentSoft": "rgba(76, 194, 255, 0.12)",
+            "radiusRow": "max(6px, calc(10px - 16px))",
+            "radiusSm": "max(6px, calc(max(6px, calc(10px - 16px)) - 8px))",
+            "radiusMin": "6px"
+          }
+        },
+        "afterPressRelease": {
+          "hover": false,
+          "focusVisible": false,
+          "active": false,
+          "activeElement": true,
+          "ariaExpanded": "true",
+          "ariaLabel": "Collapse Tuning Controls",
+          "togglesInCard": 1,
+          "card": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 970,
+              "bottom": 786.66,
+              "width": 758,
+              "height": 441.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "10px",
+            "borderColor": "rgb(232, 235, 242)",
+            "padding": "0px"
+          },
+          "headingRow": {
+            "top": 345.08,
+            "left": 212,
+            "right": 970,
+            "bottom": 401.66,
+            "width": 758,
+            "height": 56.58
+          },
+          "toggle": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 958,
+              "bottom": 400.66,
+              "width": 746,
+              "height": 55.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "bgImage": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "radius": "5px",
+            "boxShadow": "none",
+            "color": "rgb(232, 235, 242)",
+            "outline": "0px none rgb(232, 235, 242) offset 0px",
+            "padding": "2px 8px 10px 0px",
+            "transition": "all",
+            "cursor": "pointer"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "opacity": "1",
+            "boxShadow": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "transition": "all"
+          },
+          "title": {
+            "rect": {
+              "top": 347.08,
+              "left": 212,
+              "right": 922,
+              "bottom": 370.27,
+              "width": 710,
+              "height": 23.19
+            },
+            "color": "rgb(232, 235, 242)",
+            "fontSize": "16px"
+          },
+          "desc": {
+            "rect": {
+              "top": 373.27,
+              "left": 212,
+              "right": 922,
+              "bottom": 390.66,
+              "width": 710,
+              "height": 17.39
+            },
+            "color": "rgb(139, 147, 168)",
+            "fontSize": "12px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 352.08,
+              "left": 936,
+              "right": 950,
+              "bottom": 364.08,
+              "width": 14,
+              "height": 12
+            },
+            "color": "rgb(139, 147, 168)",
+            "opacity": "0.5",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "border": "0px none rgb(139, 147, 168)",
+            "boxShadow": "none",
+            "fontSize": "12px",
+            "transition": "all",
+            "text": "▾"
+          },
+          "followingBody": {
+            "top": 401.66,
+            "left": 212,
+            "right": 970,
+            "bottom": 786.66,
+            "width": 758,
+            "height": 385
+          },
+          "firstBodyChild": {
+            "top": 401.66,
+            "left": 212,
+            "right": 970,
+            "bottom": 786.66,
+            "width": 758,
+            "height": 385
+          },
+          "inset": {
+            "left": 0,
+            "right": 12,
+            "top": 0
+          },
+          "tokens": {
+            "bgElev": "#151923",
+            "bgInset": "#1b2130",
+            "border": "#252c3d",
+            "accentSoft": "rgba(76, 194, 255, 0.12)",
+            "radiusRow": "max(6px, calc(10px - 16px))",
+            "radiusSm": "max(6px, calc(max(6px, calc(10px - 16px)) - 8px))",
+            "radiusMin": "6px"
+          }
+        },
+        "deltas": {
+          "hoverVsRest": {
+            "toggle": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "title": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "desc": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "chevron": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "followingBodyTop": 0
+          },
+          "focusVsRest": {
+            "toggle": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "followingBodyTop": 0
+          }
+        }
+      },
+      "fan": {
+        "rest": {
+          "hover": false,
+          "focusVisible": false,
+          "active": false,
+          "activeElement": false,
+          "ariaExpanded": "true",
+          "ariaLabel": "Collapse Fan Curve — Manual",
+          "togglesInCard": 1,
+          "card": {
+            "rect": {
+              "top": 515.66,
+              "left": 212,
+              "right": 970,
+              "bottom": 1236.56,
+              "width": 758,
+              "height": 720.91
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "10px",
+            "borderColor": "rgb(232, 235, 242)",
+            "padding": "0px"
+          },
+          "headingRow": {
+            "top": 515.66,
+            "left": 212,
+            "right": 970,
+            "bottom": 572.23,
+            "width": 758,
+            "height": 56.58
+          },
+          "toggle": {
+            "rect": {
+              "top": 515.66,
+              "left": 212,
+              "right": 970,
+              "bottom": 571.23,
+              "width": 758,
+              "height": 55.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "bgImage": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "radius": "5px",
+            "boxShadow": "none",
+            "color": "rgb(232, 235, 242)",
+            "outline": "0px none rgb(232, 235, 242) offset 0px",
+            "padding": "2px 8px 10px 0px",
+            "transition": "all",
+            "cursor": "pointer"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "opacity": "1",
+            "boxShadow": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "transition": "all"
+          },
+          "title": {
+            "rect": {
+              "top": 517.66,
+              "left": 212,
+              "right": 934,
+              "bottom": 540.84,
+              "width": 722,
+              "height": 23.19
+            },
+            "color": "rgb(232, 235, 242)",
+            "fontSize": "16px"
+          },
+          "desc": {
+            "rect": {
+              "top": 543.84,
+              "left": 212,
+              "right": 934,
+              "bottom": 561.23,
+              "width": 722,
+              "height": 17.39
+            },
+            "color": "rgb(139, 147, 168)",
+            "fontSize": "12px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 522.66,
+              "left": 948,
+              "right": 962,
+              "bottom": 534.66,
+              "width": 14,
+              "height": 12
+            },
+            "color": "rgb(139, 147, 168)",
+            "opacity": "0.5",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "border": "0px none rgb(139, 147, 168)",
+            "boxShadow": "none",
+            "fontSize": "12px",
+            "transition": "all",
+            "text": "▾"
+          },
+          "followingBody": {
+            "top": 572.23,
+            "left": 212,
+            "right": 970,
+            "bottom": 1236.56,
+            "width": 758,
+            "height": 664.33
+          },
+          "firstBodyChild": {
+            "top": 572.23,
+            "left": 212,
+            "right": 970,
+            "bottom": 1236.56,
+            "width": 758,
+            "height": 664.33
+          },
+          "inset": {
+            "left": 0,
+            "right": 0,
+            "top": 0
+          },
+          "tokens": {
+            "bgElev": "#151923",
+            "bgInset": "#1b2130",
+            "border": "#252c3d",
+            "accentSoft": "rgba(76, 194, 255, 0.12)",
+            "radiusRow": "max(6px, calc(10px - 16px))",
+            "radiusSm": "max(6px, calc(max(6px, calc(10px - 16px)) - 8px))",
+            "radiusMin": "6px"
+          }
+        },
+        "hover": {
+          "hover": true,
+          "focusVisible": false,
+          "active": false,
+          "activeElement": false,
+          "ariaExpanded": "true",
+          "ariaLabel": "Collapse Fan Curve — Manual",
+          "togglesInCard": 1,
+          "card": {
+            "rect": {
+              "top": 515.66,
+              "left": 212,
+              "right": 970,
+              "bottom": 1236.56,
+              "width": 758,
+              "height": 720.91
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "10px",
+            "borderColor": "rgb(232, 235, 242)",
+            "padding": "0px"
+          },
+          "headingRow": {
+            "top": 515.66,
+            "left": 212,
+            "right": 970,
+            "bottom": 572.23,
+            "width": 758,
+            "height": 56.58
+          },
+          "toggle": {
+            "rect": {
+              "top": 515.66,
+              "left": 212,
+              "right": 970,
+              "bottom": 571.23,
+              "width": 758,
+              "height": 55.58
+            },
+            "bg": "rgb(27, 33, 48)",
+            "bgImage": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "radius": "5px",
+            "boxShadow": "none",
+            "color": "rgb(232, 235, 242)",
+            "outline": "0px none rgb(232, 235, 242) offset 0px",
+            "padding": "2px 8px 10px 0px",
+            "transition": "all",
+            "cursor": "pointer"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "opacity": "1",
+            "boxShadow": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "transition": "all"
+          },
+          "title": {
+            "rect": {
+              "top": 517.66,
+              "left": 212,
+              "right": 934,
+              "bottom": 540.84,
+              "width": 722,
+              "height": 23.19
+            },
+            "color": "rgb(232, 235, 242)",
+            "fontSize": "16px"
+          },
+          "desc": {
+            "rect": {
+              "top": 543.84,
+              "left": 212,
+              "right": 934,
+              "bottom": 561.23,
+              "width": 722,
+              "height": 17.39
+            },
+            "color": "rgb(139, 147, 168)",
+            "fontSize": "12px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 522.66,
+              "left": 948,
+              "right": 962,
+              "bottom": 534.66,
+              "width": 14,
+              "height": 12
+            },
+            "color": "rgb(232, 235, 242)",
+            "opacity": "1",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "border": "0px none rgb(232, 235, 242)",
+            "boxShadow": "none",
+            "fontSize": "12px",
+            "transition": "all",
+            "text": "▾"
+          },
+          "followingBody": {
+            "top": 572.23,
+            "left": 212,
+            "right": 970,
+            "bottom": 1236.56,
+            "width": 758,
+            "height": 664.33
+          },
+          "firstBodyChild": {
+            "top": 572.23,
+            "left": 212,
+            "right": 970,
+            "bottom": 1236.56,
+            "width": 758,
+            "height": 664.33
+          },
+          "inset": {
+            "left": 0,
+            "right": 0,
+            "top": 0
+          },
+          "tokens": {
+            "bgElev": "#151923",
+            "bgInset": "#1b2130",
+            "border": "#252c3d",
+            "accentSoft": "rgba(76, 194, 255, 0.12)",
+            "radiusRow": "max(6px, calc(10px - 16px))",
+            "radiusSm": "max(6px, calc(max(6px, calc(10px - 16px)) - 8px))",
+            "radiusMin": "6px"
+          }
+        },
+        "focusVisible": {
+          "hover": false,
+          "focusVisible": true,
+          "active": false,
+          "activeElement": true,
+          "ariaExpanded": "true",
+          "ariaLabel": "Collapse Fan Curve — Manual",
+          "togglesInCard": 1,
+          "card": {
+            "rect": {
+              "top": 515.66,
+              "left": 212,
+              "right": 970,
+              "bottom": 1236.56,
+              "width": 758,
+              "height": 720.91
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "10px",
+            "borderColor": "rgb(232, 235, 242)",
+            "padding": "0px"
+          },
+          "headingRow": {
+            "top": 515.66,
+            "left": 212,
+            "right": 970,
+            "bottom": 572.23,
+            "width": 758,
+            "height": 56.58
+          },
+          "toggle": {
+            "rect": {
+              "top": 515.66,
+              "left": 212,
+              "right": 970,
+              "bottom": 571.23,
+              "width": 758,
+              "height": 55.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "bgImage": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "radius": "5px",
+            "boxShadow": "none",
+            "color": "rgb(232, 235, 242)",
+            "outline": "2px solid rgb(76, 194, 255) offset -2px",
+            "padding": "2px 8px 10px 0px",
+            "transition": "all",
+            "cursor": "pointer"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "opacity": "1",
+            "boxShadow": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "transition": "all"
+          },
+          "title": {
+            "rect": {
+              "top": 517.66,
+              "left": 212,
+              "right": 934,
+              "bottom": 540.84,
+              "width": 722,
+              "height": 23.19
+            },
+            "color": "rgb(232, 235, 242)",
+            "fontSize": "16px"
+          },
+          "desc": {
+            "rect": {
+              "top": 543.84,
+              "left": 212,
+              "right": 934,
+              "bottom": 561.23,
+              "width": 722,
+              "height": 17.39
+            },
+            "color": "rgb(139, 147, 168)",
+            "fontSize": "12px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 522.66,
+              "left": 948,
+              "right": 962,
+              "bottom": 534.66,
+              "width": 14,
+              "height": 12
+            },
+            "color": "rgb(232, 235, 242)",
+            "opacity": "1",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "border": "0px none rgb(232, 235, 242)",
+            "boxShadow": "none",
+            "fontSize": "12px",
+            "transition": "all",
+            "text": "▾"
+          },
+          "followingBody": {
+            "top": 572.23,
+            "left": 212,
+            "right": 970,
+            "bottom": 1236.56,
+            "width": 758,
+            "height": 664.33
+          },
+          "firstBodyChild": {
+            "top": 572.23,
+            "left": 212,
+            "right": 970,
+            "bottom": 1236.56,
+            "width": 758,
+            "height": 664.33
+          },
+          "inset": {
+            "left": 0,
+            "right": 0,
+            "top": 0
+          },
+          "tokens": {
+            "bgElev": "#151923",
+            "bgInset": "#1b2130",
+            "border": "#252c3d",
+            "accentSoft": "rgba(76, 194, 255, 0.12)",
+            "radiusRow": "max(6px, calc(10px - 16px))",
+            "radiusSm": "max(6px, calc(max(6px, calc(10px - 16px)) - 8px))",
+            "radiusMin": "6px"
+          }
+        },
+        "deltas": {
+          "hoverVsRest": {
+            "toggle": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "title": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "desc": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "chevron": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "followingBodyTop": 0
+          },
+          "focusVsRest": {
+            "toggle": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "followingBodyTop": 0
+          }
+        }
+      },
+      "tweaks": {
+        "rest": {
+          "hover": false,
+          "focusVisible": false,
+          "active": false,
+          "ariaExpanded": "false",
+          "card": {
+            "rect": {
+              "top": 267.39,
+              "left": 212,
+              "right": 980,
+              "bottom": 349.39,
+              "width": 768,
+              "height": 82
+            },
+            "bg": "rgb(21, 25, 35)",
+            "radius": "10px",
+            "overflow": "hidden"
+          },
+          "toggle": {
+            "rect": {
+              "top": 268.39,
+              "left": 213,
+              "right": 979,
+              "bottom": 336.39,
+              "width": 766,
+              "height": 68
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "boxShadow": "none",
+            "padding": "12px 16px",
+            "outline": "0px none rgb(232, 235, 242) offset 0px"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 293.69,
+              "left": 951,
+              "right": 963,
+              "bottom": 311.08,
+              "width": 12,
+              "height": 17.39
+            },
+            "color": "rgb(139, 147, 168)",
+            "opacity": "1",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px"
+          },
+          "inset": {
+            "left": 1,
+            "right": 1,
+            "top": 1
+          }
+        },
+        "hover": {
+          "hover": true,
+          "focusVisible": false,
+          "active": false,
+          "ariaExpanded": "false",
+          "card": {
+            "rect": {
+              "top": 267.39,
+              "left": 212,
+              "right": 980,
+              "bottom": 349.39,
+              "width": 768,
+              "height": 82
+            },
+            "bg": "rgb(21, 25, 35)",
+            "radius": "10px",
+            "overflow": "hidden"
+          },
+          "toggle": {
+            "rect": {
+              "top": 268.39,
+              "left": 213,
+              "right": 979,
+              "bottom": 336.39,
+              "width": 766,
+              "height": 68
+            },
+            "bg": "rgb(27, 33, 48)",
+            "radius": "0px",
+            "boxShadow": "none",
+            "padding": "12px 16px",
+            "outline": "0px none rgb(232, 235, 242) offset 0px"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 293.69,
+              "left": 951,
+              "right": 963,
+              "bottom": 311.08,
+              "width": 12,
+              "height": 17.39
+            },
+            "color": "rgb(232, 235, 242)",
+            "opacity": "1",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px"
+          },
+          "inset": {
+            "left": 1,
+            "right": 1,
+            "top": 1
+          }
+        },
+        "focusVisible": {
+          "hover": false,
+          "focusVisible": true,
+          "active": false,
+          "ariaExpanded": "false",
+          "card": {
+            "rect": {
+              "top": 267.39,
+              "left": 212,
+              "right": 980,
+              "bottom": 349.39,
+              "width": 768,
+              "height": 82
+            },
+            "bg": "rgb(21, 25, 35)",
+            "radius": "10px",
+            "overflow": "hidden"
+          },
+          "toggle": {
+            "rect": {
+              "top": 268.39,
+              "left": 213,
+              "right": 979,
+              "bottom": 336.39,
+              "width": 766,
+              "height": 68
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "boxShadow": "none",
+            "padding": "12px 16px",
+            "outline": "2px solid rgb(76, 194, 255) offset -2px"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 293.69,
+              "left": 951,
+              "right": 963,
+              "bottom": 311.08,
+              "width": 12,
+              "height": 17.39
+            },
+            "color": "rgb(232, 235, 242)",
+            "opacity": "1",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px"
+          },
+          "inset": {
+            "left": 1,
+            "right": 1,
+            "top": 1
+          }
+        }
+      },
+      "keyboardToggle": {
+        "beforeKey": "true",
+        "afterKey": {
+          "aria": "false",
+          "focusRetained": true,
+          "bodyH": 0
+        },
+        "restored": {
+          "aria": "true",
+          "focusRetained": true,
+          "bodyH": 385
+        }
+      }
+    },
+    "1600": {
+      "controls": {
+        "rest": {
+          "hover": false,
+          "focusVisible": false,
+          "active": false,
+          "activeElement": false,
+          "ariaExpanded": "true",
+          "ariaLabel": "Collapse Tuning Controls",
+          "togglesInCard": 1,
+          "card": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 1570,
+              "bottom": 786.66,
+              "width": 1358,
+              "height": 441.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "10px",
+            "borderColor": "rgb(232, 235, 242)",
+            "padding": "0px"
+          },
+          "headingRow": {
+            "top": 345.08,
+            "left": 212,
+            "right": 1570,
+            "bottom": 401.66,
+            "width": 1358,
+            "height": 56.58
+          },
+          "toggle": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 1558,
+              "bottom": 400.66,
+              "width": 1346,
+              "height": 55.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "bgImage": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "radius": "5px",
+            "boxShadow": "none",
+            "color": "rgb(232, 235, 242)",
+            "outline": "0px none rgb(232, 235, 242) offset 0px",
+            "padding": "2px 8px 10px 0px",
+            "transition": "all",
+            "cursor": "pointer"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "opacity": "1",
+            "boxShadow": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "transition": "all"
+          },
+          "title": {
+            "rect": {
+              "top": 347.08,
+              "left": 212,
+              "right": 1522,
+              "bottom": 370.27,
+              "width": 1310,
+              "height": 23.19
+            },
+            "color": "rgb(232, 235, 242)",
+            "fontSize": "16px"
+          },
+          "desc": {
+            "rect": {
+              "top": 373.27,
+              "left": 212,
+              "right": 1522,
+              "bottom": 390.66,
+              "width": 1310,
+              "height": 17.39
+            },
+            "color": "rgb(139, 147, 168)",
+            "fontSize": "12px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 352.08,
+              "left": 1536,
+              "right": 1550,
+              "bottom": 364.08,
+              "width": 14,
+              "height": 12
+            },
+            "color": "rgb(139, 147, 168)",
+            "opacity": "0.5",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "border": "0px none rgb(139, 147, 168)",
+            "boxShadow": "none",
+            "fontSize": "12px",
+            "transition": "all",
+            "text": "▾"
+          },
+          "followingBody": {
+            "top": 401.66,
+            "left": 212,
+            "right": 1570,
+            "bottom": 786.66,
+            "width": 1358,
+            "height": 385
+          },
+          "firstBodyChild": {
+            "top": 401.66,
+            "left": 212,
+            "right": 1570,
+            "bottom": 786.66,
+            "width": 1358,
+            "height": 385
+          },
+          "inset": {
+            "left": 0,
+            "right": 12,
+            "top": 0
+          },
+          "tokens": {
+            "bgElev": "#151923",
+            "bgInset": "#1b2130",
+            "border": "#252c3d",
+            "accentSoft": "rgba(76, 194, 255, 0.12)",
+            "radiusRow": "max(6px, calc(10px - 16px))",
+            "radiusSm": "max(6px, calc(max(6px, calc(10px - 16px)) - 8px))",
+            "radiusMin": "6px"
+          }
+        },
+        "hover": {
+          "hover": true,
+          "focusVisible": false,
+          "active": false,
+          "activeElement": false,
+          "ariaExpanded": "true",
+          "ariaLabel": "Collapse Tuning Controls",
+          "togglesInCard": 1,
+          "card": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 1570,
+              "bottom": 786.66,
+              "width": 1358,
+              "height": 441.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "10px",
+            "borderColor": "rgb(232, 235, 242)",
+            "padding": "0px"
+          },
+          "headingRow": {
+            "top": 345.08,
+            "left": 212,
+            "right": 1570,
+            "bottom": 401.66,
+            "width": 1358,
+            "height": 56.58
+          },
+          "toggle": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 1558,
+              "bottom": 400.66,
+              "width": 1346,
+              "height": 55.58
+            },
+            "bg": "rgb(27, 33, 48)",
+            "bgImage": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "radius": "5px",
+            "boxShadow": "none",
+            "color": "rgb(232, 235, 242)",
+            "outline": "0px none rgb(232, 235, 242) offset 0px",
+            "padding": "2px 8px 10px 0px",
+            "transition": "all",
+            "cursor": "pointer"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "opacity": "1",
+            "boxShadow": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "transition": "all"
+          },
+          "title": {
+            "rect": {
+              "top": 347.08,
+              "left": 212,
+              "right": 1522,
+              "bottom": 370.27,
+              "width": 1310,
+              "height": 23.19
+            },
+            "color": "rgb(232, 235, 242)",
+            "fontSize": "16px"
+          },
+          "desc": {
+            "rect": {
+              "top": 373.27,
+              "left": 212,
+              "right": 1522,
+              "bottom": 390.66,
+              "width": 1310,
+              "height": 17.39
+            },
+            "color": "rgb(139, 147, 168)",
+            "fontSize": "12px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 352.08,
+              "left": 1536,
+              "right": 1550,
+              "bottom": 364.08,
+              "width": 14,
+              "height": 12
+            },
+            "color": "rgb(232, 235, 242)",
+            "opacity": "1",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "border": "0px none rgb(232, 235, 242)",
+            "boxShadow": "none",
+            "fontSize": "12px",
+            "transition": "all",
+            "text": "▾"
+          },
+          "followingBody": {
+            "top": 401.66,
+            "left": 212,
+            "right": 1570,
+            "bottom": 786.66,
+            "width": 1358,
+            "height": 385
+          },
+          "firstBodyChild": {
+            "top": 401.66,
+            "left": 212,
+            "right": 1570,
+            "bottom": 786.66,
+            "width": 1358,
+            "height": 385
+          },
+          "inset": {
+            "left": 0,
+            "right": 12,
+            "top": 0
+          },
+          "tokens": {
+            "bgElev": "#151923",
+            "bgInset": "#1b2130",
+            "border": "#252c3d",
+            "accentSoft": "rgba(76, 194, 255, 0.12)",
+            "radiusRow": "max(6px, calc(10px - 16px))",
+            "radiusSm": "max(6px, calc(max(6px, calc(10px - 16px)) - 8px))",
+            "radiusMin": "6px"
+          }
+        },
+        "focusVisible": {
+          "hover": false,
+          "focusVisible": true,
+          "active": false,
+          "activeElement": true,
+          "ariaExpanded": "true",
+          "ariaLabel": "Collapse Tuning Controls",
+          "togglesInCard": 1,
+          "card": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 1570,
+              "bottom": 786.66,
+              "width": 1358,
+              "height": 441.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "10px",
+            "borderColor": "rgb(232, 235, 242)",
+            "padding": "0px"
+          },
+          "headingRow": {
+            "top": 345.08,
+            "left": 212,
+            "right": 1570,
+            "bottom": 401.66,
+            "width": 1358,
+            "height": 56.58
+          },
+          "toggle": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 1558,
+              "bottom": 400.66,
+              "width": 1346,
+              "height": 55.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "bgImage": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "radius": "5px",
+            "boxShadow": "none",
+            "color": "rgb(232, 235, 242)",
+            "outline": "2px solid rgb(76, 194, 255) offset -2px",
+            "padding": "2px 8px 10px 0px",
+            "transition": "all",
+            "cursor": "pointer"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "opacity": "1",
+            "boxShadow": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "transition": "all"
+          },
+          "title": {
+            "rect": {
+              "top": 347.08,
+              "left": 212,
+              "right": 1522,
+              "bottom": 370.27,
+              "width": 1310,
+              "height": 23.19
+            },
+            "color": "rgb(232, 235, 242)",
+            "fontSize": "16px"
+          },
+          "desc": {
+            "rect": {
+              "top": 373.27,
+              "left": 212,
+              "right": 1522,
+              "bottom": 390.66,
+              "width": 1310,
+              "height": 17.39
+            },
+            "color": "rgb(139, 147, 168)",
+            "fontSize": "12px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 352.08,
+              "left": 1536,
+              "right": 1550,
+              "bottom": 364.08,
+              "width": 14,
+              "height": 12
+            },
+            "color": "rgb(232, 235, 242)",
+            "opacity": "1",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "border": "0px none rgb(232, 235, 242)",
+            "boxShadow": "none",
+            "fontSize": "12px",
+            "transition": "all",
+            "text": "▾"
+          },
+          "followingBody": {
+            "top": 401.66,
+            "left": 212,
+            "right": 1570,
+            "bottom": 786.66,
+            "width": 1358,
+            "height": 385
+          },
+          "firstBodyChild": {
+            "top": 401.66,
+            "left": 212,
+            "right": 1570,
+            "bottom": 786.66,
+            "width": 1358,
+            "height": 385
+          },
+          "inset": {
+            "left": 0,
+            "right": 12,
+            "top": 0
+          },
+          "tokens": {
+            "bgElev": "#151923",
+            "bgInset": "#1b2130",
+            "border": "#252c3d",
+            "accentSoft": "rgba(76, 194, 255, 0.12)",
+            "radiusRow": "max(6px, calc(10px - 16px))",
+            "radiusSm": "max(6px, calc(max(6px, calc(10px - 16px)) - 8px))",
+            "radiusMin": "6px"
+          }
+        },
+        "pressed": {
+          "hover": true,
+          "focusVisible": false,
+          "active": true,
+          "activeElement": true,
+          "ariaExpanded": "true",
+          "ariaLabel": "Collapse Tuning Controls",
+          "togglesInCard": 1,
+          "card": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 1570,
+              "bottom": 786.66,
+              "width": 1358,
+              "height": 441.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "10px",
+            "borderColor": "rgb(232, 235, 242)",
+            "padding": "0px"
+          },
+          "headingRow": {
+            "top": 345.08,
+            "left": 212,
+            "right": 1570,
+            "bottom": 401.66,
+            "width": 1358,
+            "height": 56.58
+          },
+          "toggle": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 1558,
+              "bottom": 400.66,
+              "width": 1346,
+              "height": 55.58
+            },
+            "bg": "rgb(27, 33, 48)",
+            "bgImage": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "radius": "5px",
+            "boxShadow": "none",
+            "color": "rgb(232, 235, 242)",
+            "outline": "0px none rgb(232, 235, 242) offset 0px",
+            "padding": "2px 8px 10px 0px",
+            "transition": "all",
+            "cursor": "pointer"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "opacity": "1",
+            "boxShadow": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "transition": "all"
+          },
+          "title": {
+            "rect": {
+              "top": 347.08,
+              "left": 212,
+              "right": 1522,
+              "bottom": 370.27,
+              "width": 1310,
+              "height": 23.19
+            },
+            "color": "rgb(232, 235, 242)",
+            "fontSize": "16px"
+          },
+          "desc": {
+            "rect": {
+              "top": 373.27,
+              "left": 212,
+              "right": 1522,
+              "bottom": 390.66,
+              "width": 1310,
+              "height": 17.39
+            },
+            "color": "rgb(139, 147, 168)",
+            "fontSize": "12px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 352.08,
+              "left": 1536,
+              "right": 1550,
+              "bottom": 364.08,
+              "width": 14,
+              "height": 12
+            },
+            "color": "rgb(232, 235, 242)",
+            "opacity": "1",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "border": "0px none rgb(232, 235, 242)",
+            "boxShadow": "none",
+            "fontSize": "12px",
+            "transition": "all",
+            "text": "▾"
+          },
+          "followingBody": {
+            "top": 401.66,
+            "left": 212,
+            "right": 1570,
+            "bottom": 786.66,
+            "width": 1358,
+            "height": 385
+          },
+          "firstBodyChild": {
+            "top": 401.66,
+            "left": 212,
+            "right": 1570,
+            "bottom": 786.66,
+            "width": 1358,
+            "height": 385
+          },
+          "inset": {
+            "left": 0,
+            "right": 12,
+            "top": 0
+          },
+          "tokens": {
+            "bgElev": "#151923",
+            "bgInset": "#1b2130",
+            "border": "#252c3d",
+            "accentSoft": "rgba(76, 194, 255, 0.12)",
+            "radiusRow": "max(6px, calc(10px - 16px))",
+            "radiusSm": "max(6px, calc(max(6px, calc(10px - 16px)) - 8px))",
+            "radiusMin": "6px"
+          }
+        },
+        "afterPressRelease": {
+          "hover": false,
+          "focusVisible": false,
+          "active": false,
+          "activeElement": true,
+          "ariaExpanded": "true",
+          "ariaLabel": "Collapse Tuning Controls",
+          "togglesInCard": 1,
+          "card": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 1570,
+              "bottom": 786.66,
+              "width": 1358,
+              "height": 441.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "10px",
+            "borderColor": "rgb(232, 235, 242)",
+            "padding": "0px"
+          },
+          "headingRow": {
+            "top": 345.08,
+            "left": 212,
+            "right": 1570,
+            "bottom": 401.66,
+            "width": 1358,
+            "height": 56.58
+          },
+          "toggle": {
+            "rect": {
+              "top": 345.08,
+              "left": 212,
+              "right": 1558,
+              "bottom": 400.66,
+              "width": 1346,
+              "height": 55.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "bgImage": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "radius": "5px",
+            "boxShadow": "none",
+            "color": "rgb(232, 235, 242)",
+            "outline": "0px none rgb(232, 235, 242) offset 0px",
+            "padding": "2px 8px 10px 0px",
+            "transition": "all",
+            "cursor": "pointer"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "opacity": "1",
+            "boxShadow": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "transition": "all"
+          },
+          "title": {
+            "rect": {
+              "top": 347.08,
+              "left": 212,
+              "right": 1522,
+              "bottom": 370.27,
+              "width": 1310,
+              "height": 23.19
+            },
+            "color": "rgb(232, 235, 242)",
+            "fontSize": "16px"
+          },
+          "desc": {
+            "rect": {
+              "top": 373.27,
+              "left": 212,
+              "right": 1522,
+              "bottom": 390.66,
+              "width": 1310,
+              "height": 17.39
+            },
+            "color": "rgb(139, 147, 168)",
+            "fontSize": "12px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 352.08,
+              "left": 1536,
+              "right": 1550,
+              "bottom": 364.08,
+              "width": 14,
+              "height": 12
+            },
+            "color": "rgb(139, 147, 168)",
+            "opacity": "0.5",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "border": "0px none rgb(139, 147, 168)",
+            "boxShadow": "none",
+            "fontSize": "12px",
+            "transition": "all",
+            "text": "▾"
+          },
+          "followingBody": {
+            "top": 401.66,
+            "left": 212,
+            "right": 1570,
+            "bottom": 786.66,
+            "width": 1358,
+            "height": 385
+          },
+          "firstBodyChild": {
+            "top": 401.66,
+            "left": 212,
+            "right": 1570,
+            "bottom": 786.66,
+            "width": 1358,
+            "height": 385
+          },
+          "inset": {
+            "left": 0,
+            "right": 12,
+            "top": 0
+          },
+          "tokens": {
+            "bgElev": "#151923",
+            "bgInset": "#1b2130",
+            "border": "#252c3d",
+            "accentSoft": "rgba(76, 194, 255, 0.12)",
+            "radiusRow": "max(6px, calc(10px - 16px))",
+            "radiusSm": "max(6px, calc(max(6px, calc(10px - 16px)) - 8px))",
+            "radiusMin": "6px"
+          }
+        },
+        "deltas": {
+          "hoverVsRest": {
+            "toggle": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "title": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "desc": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "chevron": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "followingBodyTop": 0
+          },
+          "focusVsRest": {
+            "toggle": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "followingBodyTop": 0
+          }
+        }
+      },
+      "fan": {
+        "rest": {
+          "hover": false,
+          "focusVisible": false,
+          "active": false,
+          "activeElement": false,
+          "ariaExpanded": "true",
+          "ariaLabel": "Collapse Fan Curve — Manual",
+          "togglesInCard": 1,
+          "card": {
+            "rect": {
+              "top": 515.66,
+              "left": 212,
+              "right": 1570,
+              "bottom": 1236.56,
+              "width": 1358,
+              "height": 720.91
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "10px",
+            "borderColor": "rgb(232, 235, 242)",
+            "padding": "0px"
+          },
+          "headingRow": {
+            "top": 515.66,
+            "left": 212,
+            "right": 1570,
+            "bottom": 572.23,
+            "width": 1358,
+            "height": 56.58
+          },
+          "toggle": {
+            "rect": {
+              "top": 515.66,
+              "left": 212,
+              "right": 1570,
+              "bottom": 571.23,
+              "width": 1358,
+              "height": 55.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "bgImage": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "radius": "5px",
+            "boxShadow": "none",
+            "color": "rgb(232, 235, 242)",
+            "outline": "0px none rgb(232, 235, 242) offset 0px",
+            "padding": "2px 8px 10px 0px",
+            "transition": "all",
+            "cursor": "pointer"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "opacity": "1",
+            "boxShadow": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "transition": "all"
+          },
+          "title": {
+            "rect": {
+              "top": 517.66,
+              "left": 212,
+              "right": 1534,
+              "bottom": 540.84,
+              "width": 1322,
+              "height": 23.19
+            },
+            "color": "rgb(232, 235, 242)",
+            "fontSize": "16px"
+          },
+          "desc": {
+            "rect": {
+              "top": 543.84,
+              "left": 212,
+              "right": 1534,
+              "bottom": 561.23,
+              "width": 1322,
+              "height": 17.39
+            },
+            "color": "rgb(139, 147, 168)",
+            "fontSize": "12px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 522.66,
+              "left": 1548,
+              "right": 1562,
+              "bottom": 534.66,
+              "width": 14,
+              "height": 12
+            },
+            "color": "rgb(139, 147, 168)",
+            "opacity": "0.5",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "border": "0px none rgb(139, 147, 168)",
+            "boxShadow": "none",
+            "fontSize": "12px",
+            "transition": "all",
+            "text": "▾"
+          },
+          "followingBody": {
+            "top": 572.23,
+            "left": 212,
+            "right": 1570,
+            "bottom": 1236.56,
+            "width": 1358,
+            "height": 664.33
+          },
+          "firstBodyChild": {
+            "top": 572.23,
+            "left": 212,
+            "right": 1570,
+            "bottom": 1236.56,
+            "width": 1358,
+            "height": 664.33
+          },
+          "inset": {
+            "left": 0,
+            "right": 0,
+            "top": 0
+          },
+          "tokens": {
+            "bgElev": "#151923",
+            "bgInset": "#1b2130",
+            "border": "#252c3d",
+            "accentSoft": "rgba(76, 194, 255, 0.12)",
+            "radiusRow": "max(6px, calc(10px - 16px))",
+            "radiusSm": "max(6px, calc(max(6px, calc(10px - 16px)) - 8px))",
+            "radiusMin": "6px"
+          }
+        },
+        "hover": {
+          "hover": true,
+          "focusVisible": false,
+          "active": false,
+          "activeElement": false,
+          "ariaExpanded": "true",
+          "ariaLabel": "Collapse Fan Curve — Manual",
+          "togglesInCard": 1,
+          "card": {
+            "rect": {
+              "top": 515.66,
+              "left": 212,
+              "right": 1570,
+              "bottom": 1236.56,
+              "width": 1358,
+              "height": 720.91
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "10px",
+            "borderColor": "rgb(232, 235, 242)",
+            "padding": "0px"
+          },
+          "headingRow": {
+            "top": 515.66,
+            "left": 212,
+            "right": 1570,
+            "bottom": 572.23,
+            "width": 1358,
+            "height": 56.58
+          },
+          "toggle": {
+            "rect": {
+              "top": 515.66,
+              "left": 212,
+              "right": 1570,
+              "bottom": 571.23,
+              "width": 1358,
+              "height": 55.58
+            },
+            "bg": "rgb(27, 33, 48)",
+            "bgImage": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "radius": "5px",
+            "boxShadow": "none",
+            "color": "rgb(232, 235, 242)",
+            "outline": "0px none rgb(232, 235, 242) offset 0px",
+            "padding": "2px 8px 10px 0px",
+            "transition": "all",
+            "cursor": "pointer"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "opacity": "1",
+            "boxShadow": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "transition": "all"
+          },
+          "title": {
+            "rect": {
+              "top": 517.66,
+              "left": 212,
+              "right": 1534,
+              "bottom": 540.84,
+              "width": 1322,
+              "height": 23.19
+            },
+            "color": "rgb(232, 235, 242)",
+            "fontSize": "16px"
+          },
+          "desc": {
+            "rect": {
+              "top": 543.84,
+              "left": 212,
+              "right": 1534,
+              "bottom": 561.23,
+              "width": 1322,
+              "height": 17.39
+            },
+            "color": "rgb(139, 147, 168)",
+            "fontSize": "12px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 522.66,
+              "left": 1548,
+              "right": 1562,
+              "bottom": 534.66,
+              "width": 14,
+              "height": 12
+            },
+            "color": "rgb(232, 235, 242)",
+            "opacity": "1",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "border": "0px none rgb(232, 235, 242)",
+            "boxShadow": "none",
+            "fontSize": "12px",
+            "transition": "all",
+            "text": "▾"
+          },
+          "followingBody": {
+            "top": 572.23,
+            "left": 212,
+            "right": 1570,
+            "bottom": 1236.56,
+            "width": 1358,
+            "height": 664.33
+          },
+          "firstBodyChild": {
+            "top": 572.23,
+            "left": 212,
+            "right": 1570,
+            "bottom": 1236.56,
+            "width": 1358,
+            "height": 664.33
+          },
+          "inset": {
+            "left": 0,
+            "right": 0,
+            "top": 0
+          },
+          "tokens": {
+            "bgElev": "#151923",
+            "bgInset": "#1b2130",
+            "border": "#252c3d",
+            "accentSoft": "rgba(76, 194, 255, 0.12)",
+            "radiusRow": "max(6px, calc(10px - 16px))",
+            "radiusSm": "max(6px, calc(max(6px, calc(10px - 16px)) - 8px))",
+            "radiusMin": "6px"
+          }
+        },
+        "focusVisible": {
+          "hover": false,
+          "focusVisible": true,
+          "active": false,
+          "activeElement": true,
+          "ariaExpanded": "true",
+          "ariaLabel": "Collapse Fan Curve — Manual",
+          "togglesInCard": 1,
+          "card": {
+            "rect": {
+              "top": 515.66,
+              "left": 212,
+              "right": 1570,
+              "bottom": 1236.56,
+              "width": 1358,
+              "height": 720.91
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "10px",
+            "borderColor": "rgb(232, 235, 242)",
+            "padding": "0px"
+          },
+          "headingRow": {
+            "top": 515.66,
+            "left": 212,
+            "right": 1570,
+            "bottom": 572.23,
+            "width": 1358,
+            "height": 56.58
+          },
+          "toggle": {
+            "rect": {
+              "top": 515.66,
+              "left": 212,
+              "right": 1570,
+              "bottom": 571.23,
+              "width": 1358,
+              "height": 55.58
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "bgImage": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "radius": "5px",
+            "boxShadow": "none",
+            "color": "rgb(232, 235, 242)",
+            "outline": "2px solid rgb(76, 194, 255) offset -2px",
+            "padding": "2px 8px 10px 0px",
+            "transition": "all",
+            "cursor": "pointer"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "opacity": "1",
+            "boxShadow": "none",
+            "border": "0px none rgb(232, 235, 242)",
+            "transition": "all"
+          },
+          "title": {
+            "rect": {
+              "top": 517.66,
+              "left": 212,
+              "right": 1534,
+              "bottom": 540.84,
+              "width": 1322,
+              "height": 23.19
+            },
+            "color": "rgb(232, 235, 242)",
+            "fontSize": "16px"
+          },
+          "desc": {
+            "rect": {
+              "top": 543.84,
+              "left": 212,
+              "right": 1534,
+              "bottom": 561.23,
+              "width": 1322,
+              "height": 17.39
+            },
+            "color": "rgb(139, 147, 168)",
+            "fontSize": "12px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 522.66,
+              "left": 1548,
+              "right": 1562,
+              "bottom": 534.66,
+              "width": 14,
+              "height": 12
+            },
+            "color": "rgb(232, 235, 242)",
+            "opacity": "1",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "border": "0px none rgb(232, 235, 242)",
+            "boxShadow": "none",
+            "fontSize": "12px",
+            "transition": "all",
+            "text": "▾"
+          },
+          "followingBody": {
+            "top": 572.23,
+            "left": 212,
+            "right": 1570,
+            "bottom": 1236.56,
+            "width": 1358,
+            "height": 664.33
+          },
+          "firstBodyChild": {
+            "top": 572.23,
+            "left": 212,
+            "right": 1570,
+            "bottom": 1236.56,
+            "width": 1358,
+            "height": 664.33
+          },
+          "inset": {
+            "left": 0,
+            "right": 0,
+            "top": 0
+          },
+          "tokens": {
+            "bgElev": "#151923",
+            "bgInset": "#1b2130",
+            "border": "#252c3d",
+            "accentSoft": "rgba(76, 194, 255, 0.12)",
+            "radiusRow": "max(6px, calc(10px - 16px))",
+            "radiusSm": "max(6px, calc(max(6px, calc(10px - 16px)) - 8px))",
+            "radiusMin": "6px"
+          }
+        },
+        "deltas": {
+          "hoverVsRest": {
+            "toggle": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "title": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "desc": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "chevron": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "followingBodyTop": 0
+          },
+          "focusVsRest": {
+            "toggle": {
+              "top": 0,
+              "left": 0,
+              "width": 0,
+              "height": 0
+            },
+            "followingBodyTop": 0
+          }
+        }
+      },
+      "tweaks": {
+        "rest": {
+          "hover": false,
+          "focusVisible": false,
+          "active": false,
+          "ariaExpanded": "false",
+          "card": {
+            "rect": {
+              "top": 267.39,
+              "left": 212,
+              "right": 1580,
+              "bottom": 349.39,
+              "width": 1368,
+              "height": 82
+            },
+            "bg": "rgb(21, 25, 35)",
+            "radius": "10px",
+            "overflow": "hidden"
+          },
+          "toggle": {
+            "rect": {
+              "top": 268.39,
+              "left": 213,
+              "right": 1579,
+              "bottom": 336.39,
+              "width": 1366,
+              "height": 68
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "boxShadow": "none",
+            "padding": "12px 16px",
+            "outline": "0px none rgb(232, 235, 242) offset 0px"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 293.69,
+              "left": 1551,
+              "right": 1563,
+              "bottom": 311.08,
+              "width": 12,
+              "height": 17.39
+            },
+            "color": "rgb(139, 147, 168)",
+            "opacity": "1",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px"
+          },
+          "inset": {
+            "left": 1,
+            "right": 1,
+            "top": 1
+          }
+        },
+        "hover": {
+          "hover": true,
+          "focusVisible": false,
+          "active": false,
+          "ariaExpanded": "false",
+          "card": {
+            "rect": {
+              "top": 267.39,
+              "left": 212,
+              "right": 1580,
+              "bottom": 349.39,
+              "width": 1368,
+              "height": 82
+            },
+            "bg": "rgb(21, 25, 35)",
+            "radius": "10px",
+            "overflow": "hidden"
+          },
+          "toggle": {
+            "rect": {
+              "top": 268.39,
+              "left": 213,
+              "right": 1579,
+              "bottom": 336.39,
+              "width": 1366,
+              "height": 68
+            },
+            "bg": "rgb(27, 33, 48)",
+            "radius": "0px",
+            "boxShadow": "none",
+            "padding": "12px 16px",
+            "outline": "0px none rgb(232, 235, 242) offset 0px"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 293.69,
+              "left": 1551,
+              "right": 1563,
+              "bottom": 311.08,
+              "width": 12,
+              "height": 17.39
+            },
+            "color": "rgb(232, 235, 242)",
+            "opacity": "1",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px"
+          },
+          "inset": {
+            "left": 1,
+            "right": 1,
+            "top": 1
+          }
+        },
+        "focusVisible": {
+          "hover": false,
+          "focusVisible": true,
+          "active": false,
+          "ariaExpanded": "false",
+          "card": {
+            "rect": {
+              "top": 267.39,
+              "left": 212,
+              "right": 1580,
+              "bottom": 349.39,
+              "width": 1368,
+              "height": 82
+            },
+            "bg": "rgb(21, 25, 35)",
+            "radius": "10px",
+            "overflow": "hidden"
+          },
+          "toggle": {
+            "rect": {
+              "top": 268.39,
+              "left": 213,
+              "right": 1579,
+              "bottom": 336.39,
+              "width": 1366,
+              "height": 68
+            },
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px",
+            "boxShadow": "none",
+            "padding": "12px 16px",
+            "outline": "2px solid rgb(76, 194, 255) offset -2px"
+          },
+          "pseudoBefore": {
+            "content": "none",
+            "position": "static",
+            "top": "auto",
+            "right": "auto",
+            "bottom": "auto",
+            "left": "auto",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px"
+          },
+          "chevron": {
+            "rect": {
+              "top": 293.69,
+              "left": 1551,
+              "right": 1563,
+              "bottom": 311.08,
+              "width": 12,
+              "height": 17.39
+            },
+            "color": "rgb(232, 235, 242)",
+            "opacity": "1",
+            "bg": "rgba(0, 0, 0, 0)",
+            "radius": "0px"
+          },
+          "inset": {
+            "left": 1,
+            "right": 1,
+            "top": 1
+          }
+        }
+      },
+      "keyboardToggle": {
+        "beforeKey": "true",
+        "afterKey": {
+          "aria": "false",
+          "focusRetained": true,
+          "bodyH": 0
+        },
+        "restored": {
+          "aria": "true",
+          "focusRetained": true,
+          "bodyH": 385
+        }
+      }
+    }
+  }
+}

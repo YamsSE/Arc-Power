@@ -128,6 +128,48 @@ function modeFromCaps(capsMode: FanMode | null, modes: string[]): FanMode {
   return 'fixed';
 }
 
+// Tuning-page fan heading state: the editor's CURRENT selected mode and
+// whether its draft differs from the last applied/rendered editor state.
+// The Tuning page collapses the whole fan section as one unit (heading
+// toggle owned there), so the collapsed heading surfaces both facts
+// ("Fan Curve \u2014 Manual" + a pending-changes dot) from these exports
+// instead of the user having to remember what was selected. Draft edits
+// dispatch 'arcpower:fan-draft-changed' (only when mode/dirty actually
+// flip) so the heading repaints without a store round trip; the other
+// host (the advanced overlay) ignores it.
+let activeFanEditorMode: FanMode | null = null;
+let fanEditorBaseSignature: string | null = null;
+let fanEditorDraftSignature: string | null = null;
+let lastNotifiedFanDraftKey = '';
+
+export function currentFanEditorMode(): FanMode | null {
+  return activeFanEditorMode;
+}
+
+export function fanEditorDraftDirty(): boolean {
+  return fanEditorBaseSignature !== null
+    && fanEditorDraftSignature !== null
+    && fanEditorDraftSignature !== fanEditorBaseSignature;
+}
+
+function fanDraftSignature(editor: EditorState): string {
+  return fanStateSignature({
+    fanMode: editor.mode,
+    fanCurve: editor.points,
+    fixedFanPct: editor.fixedPct,
+  } as DeviceState);
+}
+
+function syncFanEditorDraftState(editor: EditorState): void {
+  activeFanEditorMode = editor.mode;
+  fanEditorDraftSignature = fanDraftSignature(editor);
+  const key = `${editor.mode}|${fanEditorDraftDirty()}`;
+  if (key !== lastNotifiedFanDraftKey) {
+    lastNotifiedFanDraftKey = key;
+    document.dispatchEvent(new CustomEvent('arcpower:fan-draft-changed'));
+  }
+}
+
 /**
  * M4-D2: render the fan sub-view into `container` (a fresh element owned by
  * the Tuning page - cleared + re-created on every view switch). Handles the
@@ -145,6 +187,12 @@ export function renderFanEditor(container: HTMLElement, ctx: PageContext): void 
   activeEditingCleanup = null;
   activeFanResumeCleanup?.();
   activeFanResumeCleanup = null;
+  // No editable editor until one renders below: the Tuning heading falls
+  // back to the store fanMode for the read-only / no-fan states.
+  activeFanEditorMode = null;
+  fanEditorBaseSignature = null;
+  fanEditorDraftSignature = null;
+  lastNotifiedFanDraftKey = '';
   clear(container);
 
   if (!caps || !state) {
@@ -487,6 +535,21 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
 
   const card = el('section', { class: 'card fan-card' });
   const body = el('div', { class: 'fan-body' });
+  // Persistent split (survives every redraw, which only clears the two
+  // hosts below): the mode row (chips + fan Apply) and the curve/fixed/auto
+  // editor block. Neither is a collapse region any more - the Tuning page
+  // collapses the WHOLE fan section (this card included) as one unit from
+  // its heading toggle, by hiding the host element around this card. The
+  // editor draft (`editor.points` / `fixedPct` / `mode`) is closure state
+  // that collapse never touches, so pending changes survive it.
+  const modeRow = el('div', { class: 'fan-mode-row' });
+  const editorInner = el('div', { class: 'fan-editor-inner' });
+  body.append(modeRow, editorInner);
+  // The draft baseline is the editor's seeded initial state: editing away
+  // from it (mode switch, drag, preset, fixed slider) is exactly the
+  // pending-change signal the Tuning heading dot reads.
+  fanEditorBaseSignature = fanDraftSignature(editor);
+  fanEditorDraftSignature = fanEditorBaseSignature;
   if (resumeRow) card.append(resumeRow.element);
   card.append(body);
   container.append(card);
@@ -631,8 +694,9 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
   };
 
   const redraw = () => {
-    clear(body);
-    body.append(
+    clear(modeRow);
+    clear(editorInner);
+    modeRow.append(
       el('div', { class: 'chips fan-mode-toggle' }, toggleModes.map((m) => {
         const supported = modes.includes(m);
         return el('button', {
@@ -651,16 +715,20 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
           },
         });
       })),
-      // M4-C: the honest note whenever the Fixed tab is disabled - the chip
-      // is visible, but this GPU refuses fixed writes.
-      ...(fixedSupported ? [] : [el('p', { class: 'card-note fan-fixed-note', text: 'Fixed speed is not supported on this GPU.' })]),
     );
+    // M4-C: the honest note whenever the Fixed tab is disabled - the chip
+    // is visible, but this GPU refuses fixed writes. The note travels with
+    // the editor block; the disabled Fixed chip itself stays in the mode
+    // row above, visible in every collapse state.
+    if (!fixedSupported) {
+      editorInner.append(el('p', { class: 'card-note fan-fixed-note', text: 'Fixed speed is not supported on this GPU.' }));
+    }
 
     if (editor.mode === 'auto') {
       // M4-C (round-1 fix, defensive): only the curve branch may re-show
       // the readout - the non-curve branches always start with it cleared.
       resetReadout();
-      body.append(
+      editorInner.append(
         el('div', { class: 'fan-auto-note', text: 'Auto mode: the driver controls the fan automatically. Apply to switch modes.' }),
       );
     } else if (editor.mode === 'fixed') {
@@ -669,7 +737,7 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
         // M4-C (defensive): the disabled chip cannot be selected, but a
         // modeFromCaps fallback could land here - never offer the slider on
         // a card that cannot write it.
-        body.append(
+        editorInner.append(
           el('div', { class: 'fan-auto-note', text: 'Fixed speed is not supported on this GPU. The mode toggle cannot enable it.' }),
         );
       } else {
@@ -682,10 +750,11 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
           oninput: (e: Event) => {
             editor.fixedPct = Number((e.target as HTMLInputElement).value);
             valueNode.textContent = `${editor.fixedPct} %`;
+            syncFanEditorDraftState(editor);
           },
         });
         const valueNode = el('span', { class: 'oc-value', text: `${editor.fixedPct} %` });
-        body.append(
+        editorInner.append(
           el('div', { class: 'fan-fixed-row' }, [range, valueNode]),
           el('p', { class: 'card-note', text: 'Fixed mode: the fan spins at a constant speed. Apply to activate.' }),
         );
@@ -894,6 +963,7 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
           maxPoints,
         );
         editor.selectedIdx = idx;
+        syncFanEditorDraftState(editor);
         const moved = editor.points[idx];
         // The clamped value is the honest one - reflect it back into the box.
         if (field === 't' && String(input.value) !== String(moved.t)) input.value = String(moved.t);
@@ -915,7 +985,7 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
 
       const maxReached = editor.points.length >= maxPoints;
 
-      body.append(
+      editorInner.append(
         el('p', { class: 'card-note fan-curve-help', text: 'Hover a point to inspect it; click a point to edit fan speed or temperature.' }),
         stage,
         el('div', { class: 'fan-axis' }, [
@@ -978,7 +1048,12 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
       renderDots();
     }
 
-    body.append(
+    // Fan Apply lives in the mode row at the top of the card. The whole
+    // fan section collapses from the Tuning heading (owner decision), so
+    // this button hides with it while collapsed - the pending draft it
+    // would apply is closure state that survives, and the heading dot +
+    // mode suffix say so.
+    modeRow.append(
       el('div', { class: 'page-actions fan-apply-row' }, [
         el('button', {
           class: 'btn btn-primary',
@@ -987,6 +1062,7 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
         }),
       ]),
     );
+    syncFanEditorDraftState(editor);
   };
 
   const applyFan = async () => {
@@ -1060,6 +1136,10 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
       // the store flag on a failed apply.
       if (result.ok) {
         waiverRetryCount = 0;
+        // The applied draft becomes the new baseline: the heading pending
+        // dot clears until the next edit (a failed apply keeps it lit).
+        fanEditorBaseSignature = fanEditorDraftSignature;
+        syncFanEditorDraftState(editor);
         ctx.store.set({ caps: { ...caps, waiverAccepted: true } });
       } else {
         const freshCaps = await api.getCapabilities(deviceId);

@@ -8618,3 +8618,132 @@ input[type="number"] {
   .tuning-supervise { grid-template-columns: minmax(0, 1fr); }
   .tuning-supervise-actions { justify-content: flex-end; }
 }
+
+/* Tuning collapsible sections (Tuning Controls + Fan Curve).
+   Same symmetric 200ms height+opacity pattern as the Tweaks rows
+   (.tweak-collapse-body): display:none only at rest via .is-hidden on the
+   inner, prefers-reduced-motion removes the transition. The whole heading
+   (title + subtitle) is the toggle button; the 12px chevron brightens on
+   hover/focus. No inset changes: the inners add no padding (the existing
+   stack / fan-body frames own the 14px/16px card insets), and no existing
+   font sizes change. */
+.tuning-fan-section { margin-top: 14px; }
+/* The surface is a flex column whose heading carries order:1 and the stack
+   order:2 (styles.css .tuning-control-surface rules); the collapse body
+   takes the stack's slot so the heading stays on top. */
+.tuning-control-surface > .tuning-collapse-body { order: 2; }
+/* Whole-heading toggle. The button owns the title + subtitle block (and the
+   heading's padding), so hovering/clicking anywhere on that block toggles -
+   not just the chevron. The Auto Tuning action stays a SIBLING of the
+   heading button (it is its own control, never nested). The hover fill is
+   painted on the heading row itself (see the rules below), so no state
+   change moves anything. */
+.tuning-control-heading-actions { display: flex; align-items: flex-start; gap: 8px; flex: 0 0 auto; margin-left: auto; }
+/* A heading whose title block cannot fit beside its action note wraps the
+   action onto its own line instead of squeezing the title into a 45px
+   column. At normal widths nothing wraps, so 1600px is unchanged. */
+.tuning-control-heading { padding: 0; flex-wrap: wrap; border-radius: var(--radius-card) var(--radius-card) 0 0; transition: background-color .14s ease, box-shadow .14s ease; }
+.tuning-section-heading { display: flex; flex: 1 1 auto; min-width: 0; margin: 0; }
+/* Full-bleed hover: the fill is painted on the HEADING ROW (the
+   .tuning-control-heading container), triggered by the toggle button's
+   state via :has(), so it spans the full heading box edge-to-edge - left,
+   right, top and bottom incl. the area beside the Auto Tuning sibling and
+   over the 1px bottom divider (background-clip: border-box). Corner
+   radius follows the surface it sits at the top of: --radius-card on the
+   top corners only, square at the divider, so the fill is a flush strip,
+   not a floating pill. No state resizes or moves anything: paint only.
+   The toggle's left padding is 16px (was 10px, +6px) so title and subtitle
+   sit comfortably inside the full-bleed fill instead of near its edge,
+   matching the 16px card frame; right padding is unchanged so the chevron
+   does not move, and vertical padding still sums to the old 12px (6+6), so
+   the row height and hit area are unchanged. */
+.tuning-section-toggle {
+  flex: 1 1 auto;
+  display: inline-flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+  min-width: 0;
+  min-height: 20px;
+  margin: 0;
+  padding: 6px 10px 6px 16px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+}
+/* Chevron right-track alignment: in Tuning Controls the toggle's right
+   track is the 12px flex gap to the heading-actions sibling plus the
+   toggle's 10px right padding - a 22px inset from the heading edge. Fan
+   Curve has no sibling, so the same 22px track is spelled out here; the
+   Auto Tuning action is untouched and Fan's hit area (the toggle box) is
+   unchanged - only its inner right padding grows. */
+.tuning-fan-heading .tuning-section-toggle { padding-right: 22px; }
+.tuning-section-toggle:focus-visible { outline: none; }
+.tuning-control-heading:has(.tuning-section-toggle:hover) {
+  background-color: color-mix(in srgb, var(--accent) 6%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border-strong) 45%, transparent);
+}
+.tuning-control-heading:has(.tuning-section-toggle:focus-visible) {
+  background-color: color-mix(in srgb, var(--accent) 9%, transparent);
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.tuning-control-heading:has(.tuning-section-toggle:active) {
+  background-color: color-mix(in srgb, var(--accent) 12%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 38%, transparent);
+}
+.tuning-section-heading-copy { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; }
+.tuning-section-heading-copy .card-title { display: block; }
+.tuning-section-heading-copy .tuning-control-description { display: block; transition: color .14s ease; }
+.tuning-section-toggle:hover .tuning-control-description,
+.tuning-section-toggle:focus-visible .tuning-control-description { color: color-mix(in srgb, var(--text-muted) 80%, var(--text)); }
+/* The chevron sits in a fixed circular affordance whose box is identical
+   in every state (only colour/border/background animate), so brightening
+   it on hover/focus never reflows the row. */
+.tuning-section-chevron { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; margin-top: 1px; border: 1px solid transparent; border-radius: 50%; background: transparent; opacity: .55; color: var(--text-muted); font-size: 12px; line-height: 1; text-align: center; transition: opacity .14s ease, color .14s ease, background-color .14s ease, border-color .14s ease; }
+.tuning-section-toggle:hover .tuning-section-chevron,
+.tuning-section-toggle:focus-visible .tuning-section-chevron { opacity: 1; color: var(--text); background: color-mix(in srgb, var(--accent) 10%, transparent); border-color: color-mix(in srgb, var(--accent) 32%, transparent); }
+.tuning-section-toggle:active .tuning-section-chevron { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.tuning-collapse-body { height: auto; overflow: hidden; transition: height .2s ease-in-out; }
+.tuning-collapse-body.is-collapsed { height: 0; }
+.tuning-collapse-inner { min-height: 0; overflow: hidden; opacity: 1; transition: opacity .2s ease-in-out; }
+.tuning-collapse-body.is-collapsed .tuning-collapse-inner { opacity: 0; }
+.tuning-collapse-body.is-hidden .tuning-collapse-inner { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .tuning-collapse-body, .tuning-collapse-inner,
+  .tuning-control-heading, .tuning-section-chevron,
+  .tuning-section-heading-copy .tuning-control-description { transition: none; }
+}
+/* Fan heading pending indicator: a small accent dot after the mode
+   suffix ("Fan Curve \u2014 Manual") while the editor draft is unapplied;
+   the sr-only text next to it carries the same fact for assistive tech. */
+.tuning-pending-dot { display: inline-block; width: 7px; height: 7px; margin-left: 7px; border-radius: 50%; background: var(--accent); vertical-align: middle; }
+.tuning-pending-dot[hidden] { display: none; }
+.tuning-section-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* Fan split: the mode row (chips + fan Apply) above the editor block
+   inside .fan-body. The whole fan section collapses from the Tuning
+   heading, so neither part is a collapse region. The editor-inner grid
+   replicates .fan-body's two columns so the stage/actions/presets keep
+   their placement; the mode row owns the divider the toggle used to span. */
+.fan-body > .fan-mode-row, .fan-body > .fan-editor-inner { grid-column: 1 / -1; }
+.fan-mode-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.fan-mode-row .fan-mode-toggle { margin: 0; padding-bottom: 0; border-bottom: 0; }
+.fan-mode-row .fan-apply-row { margin: 0; flex: 0 0 auto; justify-content: flex-end; }
+.fan-editor-inner { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px 16px; }
+.tuning-control-surface .fan-editor-inner { gap: 9px 14px; }
+@media (max-width: 470px) {
+  .fan-editor-inner { grid-template-columns: 1fr; }
+  .fan-editor-inner .fan-actions, .fan-editor-inner .fan-presets { grid-column: 1; }
+}

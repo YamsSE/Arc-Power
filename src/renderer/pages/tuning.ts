@@ -52,6 +52,7 @@ import { el, clear, svgEl } from '../dom.ts';
 import type { Page, PageContext } from '../router.ts';
 import { consumeFanViewRequest, currentPage } from '../router.ts';
 import { tuningVfCurveSupported } from '../pure/tuning-surface.ts';
+import { readTuningSectionCollapsed, writeTuningSectionCollapsed } from '../pure/tuning-sections.ts';
 import { api } from '../ipc.ts';
 import { snapToRange, normalizedPosition, formatControlValue, formatControlDriverValue, controlDisplay, controlDisplayRange, controlValueFromDisplay, controlValueToDisplay, isOffGrid } from '../pure/slider.ts';
 import { chipState } from '../pure/chip.ts';
@@ -68,7 +69,7 @@ import { createAutoOcOpenButton } from '../components/auto-oc-modal.ts';
 import { selectDevice } from '../app.ts';
 import { activeDeviceLabel } from '../pure/device.ts';
 import { gpuApplyTargetOptions } from '../pure/gpu-apply-target.ts';
-import { renderFanEditor, updateFanReadout, currentFanSignature } from './fan-editor.ts';
+import { renderFanEditor, updateFanReadout, currentFanSignature, currentFanEditorMode, fanEditorDraftDirty } from './fan-editor.ts';
 import { isAlchemistGpuName, isBattlemageGpuName } from '../pure/hardware-icons.ts';
 import { discardVfCurveDraft, observeVfCurveSnapshot, verifiedVfCurveApplySnapshot, vfCurveEditorContextIsCurrent, vfCurveVoltageOriginShiftMv } from '../pure/vf-curve-recovery.ts';
 import { vfCurveVoltageViewport } from '../pure/vf-curve-viewport.ts';
@@ -274,6 +275,26 @@ let sysmanVoltageRefreshToken = 0;
 const pl2SetByDevice = new Map<number, { landed: boolean; valueW: number; ceilingW?: number; requestedW?: number }>();
 let tuningTelemetryNodes: { fan: HTMLElement; temperature: HTMLElement; power: HTMLElement } | null = null;
 let fanEditorHost: HTMLElement | null = null;
+// Collapsible sections (persisted via pure/tuning-sections.ts, default
+// expanded): the Tuning Controls body and the fan-curve editor block are
+// independent - neither toggle reads or writes the other's state. The
+// fan mode row + fan Apply live OUTSIDE the fan collapse body (fan-editor.ts),
+// and the global Apply bar lives outside the controls collapse body (below),
+// so collapsing never strands an Apply. Collapsing only toggles classes /
+// ARIA on the existing DOM - it never re-renders, so slider, typed and
+// curve drafts survive a collapse/expand round trip untouched.
+let tuningControlsBody: HTMLElement | null = null;
+let tuningControlsToggle: HTMLButtonElement | null = null;
+let fanSectionToggle: HTMLButtonElement | null = null;
+let fanSectionBody: HTMLElement | null = null;
+let fanHeadingModeNode: HTMLElement | null = null;
+let fanPendingDotNode: HTMLElement | null = null;
+let fanPendingSrNode: HTMLElement | null = null;
+let fanStoreMode: string | null = null;
+let fanDraftEventWired = false;
+let tuningControlsCollapsedState = false;
+let fanEditorCollapsedState = false;
+const collapseWiredBodies = new WeakSet<HTMLElement>();
 let applying = false;
 /**
  * The ONE write slot for this page.
@@ -473,6 +494,15 @@ function resetPageState(state: DeviceState, caps: Capabilities) {
   sysmanLimitsNode = null;
   tuningTelemetryNodes = null;
   fanEditorHost = null;
+  // Collapse refs die with the DOM; the persisted STATES survive (they are
+  // re-read from storage on the next render).
+  tuningControlsBody = null;
+  tuningControlsToggle = null;
+  fanSectionToggle = null;
+  fanSectionBody = null;
+  fanHeadingModeNode = null;
+  fanPendingDotNode = null;
+  fanPendingSrNode = null;
   viewContainer = null;
   // The DOM is thrown away, never the window: a running stress test survives a
   // caps-change re-render (and a navigation away), so only the host reference
@@ -484,6 +514,145 @@ function resetPageState(state: DeviceState, caps: Capabilities) {
   superviseMessageNode = null;
   superviseProgressNode = null;
   superviseProgressFill = null;
+}
+
+// --- Collapsible sections (Tweaks pattern, tweaks.ts tweakCard): symmetric
+// 200ms height + opacity, display:none (is-hidden on the inner) only at rest,
+// aria-expanded flips in the click handler, focus is rescued out of a
+// collapsing body onto its toggle, and prefers-reduced-motion settles now.
+function settleTuningCollapse(body: HTMLElement, collapsed: boolean): void {
+  body.classList.toggle('is-hidden', collapsed);
+  body.setAttribute('aria-hidden', String(collapsed));
+  body.toggleAttribute('inert', collapsed);
+  body.style.height = '';
+}
+
+function wireTuningCollapse(body: HTMLElement): void {
+  if (collapseWiredBodies.has(body)) return;
+  collapseWiredBodies.add(body);
+  body.addEventListener('transitionend', (event) => {
+    if (event.target === body && event.propertyName === 'height') {
+      settleTuningCollapse(body, body.classList.contains('is-collapsed'));
+    }
+  });
+  body.addEventListener('transitioncancel', (event) => {
+    if (event.target === body && event.propertyName === 'height' && matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      settleTuningCollapse(body, body.classList.contains('is-collapsed'));
+    }
+  });
+}
+
+function paintTuningSectionToggle(toggle: HTMLButtonElement | null, name: string, collapsed: boolean): void {
+  if (!toggle) return;
+  toggle.setAttribute('aria-expanded', String(!collapsed));
+  const label = `${collapsed ? 'Expand' : 'Collapse'} ${name}`;
+  toggle.setAttribute('aria-label', label);
+  toggle.title = label;
+  const chevron = toggle.querySelector<HTMLElement>('.tuning-section-chevron');
+  if (chevron) chevron.textContent = collapsed ? '\u25B8' : '\u25BE';
+}
+
+function setTuningSectionCollapsed(
+  body: HTMLElement | null,
+  toggle: HTMLButtonElement | null,
+  name: string,
+  collapsed: boolean,
+  animate: boolean,
+): void {
+  if (!body) {
+    paintTuningSectionToggle(toggle, name, collapsed);
+    return;
+  }
+  wireTuningCollapse(body);
+  if (!animate) {
+    body.classList.toggle('is-collapsed', collapsed);
+    settleTuningCollapse(body, collapsed);
+    paintTuningSectionToggle(toggle, name, collapsed);
+    return;
+  }
+  if (collapsed && body.contains(document.activeElement)) toggle?.focus();
+  const height = body.getBoundingClientRect().height;
+  body.style.height = `${height}px`;
+  body.classList.remove('is-hidden');
+  body.toggleAttribute('inert', false);
+  void body.offsetHeight;
+  body.classList.toggle('is-collapsed', collapsed);
+  paintTuningSectionToggle(toggle, name, collapsed);
+  if (!collapsed) body.setAttribute('aria-hidden', 'false');
+  const target = collapsed ? 0 : body.scrollHeight;
+  body.style.height = `${target}px`;
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches || Math.abs(height - target) < 1) {
+    settleTuningCollapse(body, collapsed);
+  }
+}
+
+// The whole Fan Curve section collapses as one unit. Because the mode row
+// hides with it, the heading carries the active mode ("Fan Curve \u2014
+// Manual") plus a pending-changes dot while the editor draft differs from
+// its last applied state - derived live from fan-editor.ts, never from
+// remembered clicks. The store fanMode is the fallback for the read-only /
+// no-editor states. Collapsing never touches the draft itself.
+const FAN_MODE_LABELS: Record<string, string> = { auto: 'Auto', curve: 'Manual', fixed: 'Fixed' };
+
+function fanModeLabel(): string {
+  const mode = currentFanEditorMode() ?? fanStoreMode;
+  return mode ? (FAN_MODE_LABELS[mode] ?? mode) : '';
+}
+
+function fanToggleName(): string {
+  const label = fanModeLabel();
+  return label ? `Fan Curve \u2014 ${label}` : 'Fan Curve';
+}
+
+function paintFanHeadingState(): void {
+  const label = fanModeLabel();
+  if (fanHeadingModeNode) fanHeadingModeNode.textContent = label ? ` \u2014 ${label}` : '';
+  const dirty = fanEditorDraftDirty();
+  if (fanPendingDotNode) fanPendingDotNode.hidden = !dirty;
+  if (fanPendingSrNode) fanPendingSrNode.hidden = !dirty;
+  paintTuningSectionToggle(fanSectionToggle, fanToggleName(), fanEditorCollapsedState);
+}
+
+function applyFanEditorCollapseState(animate = false): void {
+  setTuningSectionCollapsed(fanSectionBody, fanSectionToggle, fanToggleName(), fanEditorCollapsedState, animate);
+}
+
+interface TuningSectionToggleOptions {
+  name: string;
+  controlsId: string;
+  collapsed: boolean;
+  title: string;
+  description: string;
+  /** Extra inline nodes after the title text (fan mode suffix + pending dot). */
+  titleExtra?: Array<HTMLElement | null>;
+  onClick: () => void;
+}
+
+/** One real button carries the whole heading (title + subtitle). The title
+ *  block is the button's label, so the hit area is the heading row rather
+ *  than the 20px chevron, and assistive tech still hears a single toggle
+ *  ("Collapse Tuning Controls") with the aria-expanded state. */
+function tuningSectionToggleButton(options: TuningSectionToggleOptions): HTMLButtonElement {
+  const { name, controlsId, collapsed, title, description, titleExtra = [], onClick } = options;
+  const label = `${collapsed ? 'Expand' : 'Collapse'} ${name}`;
+  return el('button', {
+    class: 'tuning-section-toggle',
+    type: 'button',
+    'aria-expanded': String(!collapsed),
+    'aria-controls': controlsId,
+    'aria-label': label,
+    title: label,
+    onClick,
+  }, [
+    el('span', { class: 'tuning-section-heading-copy' }, [
+      el('span', { class: 'card-title tuning-section-title' }, [
+        el('span', { text: title }),
+        ...titleExtra,
+      ]),
+      el('span', { class: 'tuning-control-description', text: description }),
+    ]),
+    el('span', { class: 'tuning-section-chevron', text: collapsed ? '\u25B8' : '\u25BE', 'aria-hidden': 'true' }),
+  ]);
 }
 
 function vfCurveDirty(): boolean {
@@ -1576,6 +1745,12 @@ export const tuningPage: Page = {
     // The supervised window outlives any single render; its reset action uses
     // the shared store, never a captured device selection.
     superviseCtx = ctx;
+    // Fan draft edits (mode switch / drag / preset) repaint the fan
+    // heading mode + pending dot without a store round trip.
+    if (!fanDraftEventWired) {
+      fanDraftEventWired = true;
+      document.addEventListener('arcpower:fan-draft-changed', () => paintFanHeadingState());
+    }
     const caps = s.caps;
     const state = s.state;
     clear(container);
@@ -3158,29 +3333,91 @@ export const tuningPage: Page = {
       const orderedControls = controlOrder.filter((key) => controls.includes(key));
       fanEditorHost = el('div', { class: 'tuning-fan-editor-host', 'aria-label': 'Fan tuning and hibernation settings' });
       renderFanEditor(fanEditorHost, ctx);
+      // Two INDEPENDENT collapsible sections. Each toggle flips + persists
+      // only its own state (default expanded). Collapsing never re-renders:
+      // the bodies below are the same DOM the controls/editor already built,
+      // so drafts (slider, typed value, curve points) survive untouched.
+      tuningControlsCollapsedState = readTuningSectionCollapsed('controls');
+      fanEditorCollapsedState = readTuningSectionCollapsed('fanEditor');
+      const controlsToggle = tuningSectionToggleButton({
+        name: 'Tuning Controls',
+        controlsId: 'tuning-controls-collapse-body',
+        collapsed: tuningControlsCollapsedState,
+        title: 'Tuning Controls',
+        description: 'Only controls and ranges supported by this GPU are shown.',
+        onClick: () => {
+          tuningControlsCollapsedState = !tuningControlsCollapsedState;
+          writeTuningSectionCollapsed('controls', tuningControlsCollapsedState);
+          setTuningSectionCollapsed(tuningControlsBody, tuningControlsToggle, 'Tuning Controls', tuningControlsCollapsedState, true);
+        },
+      });
+      tuningControlsToggle = controlsToggle;
+      fanStoreMode = ctx.store.get().state?.fanMode ?? null;
+      const fanHeadingModeNodeLocal = el('span', { class: 'fan-heading-mode', text: '' });
+      fanHeadingModeNode = fanHeadingModeNodeLocal;
+      const fanPendingDot = el('span', { class: 'tuning-pending-dot', hidden: true, title: 'Unapplied fan changes', 'aria-hidden': 'true' });
+      fanPendingDotNode = fanPendingDot;
+      const fanPendingSr = el('span', { class: 'tuning-section-sr-only', hidden: true, text: ' unapplied changes' });
+      fanPendingSrNode = fanPendingSr;
+      const fanToggle = tuningSectionToggleButton({
+        name: fanToggleName(),
+        controlsId: 'fan-section-collapse-body',
+        collapsed: fanEditorCollapsedState,
+        title: 'Fan Curve',
+        description: 'Fan mode and curve settings for this GPU.',
+        titleExtra: [fanHeadingModeNodeLocal, fanPendingDot, fanPendingSr],
+        onClick: () => {
+          fanEditorCollapsedState = !fanEditorCollapsedState;
+          writeTuningSectionCollapsed('fanEditor', fanEditorCollapsedState);
+          applyFanEditorCollapseState(true);
+        },
+      });
+      fanSectionToggle = fanToggle;
+      // M25: the Advanced (VRAM overclocking) section is REMOVED - VRAM now
+      // lives in the main card stack (CONTROL_ORDER) below Core-Offset on
+      // Battlemage devices. The gpuLock editor + vfCurve/vramVoltOffset rows
+      // are gone per the user (profiles can still apply those values via the
+      // state machinery - documented).
+      tuningControlsBody = el('div', { class: 'tuning-collapse-body', id: 'tuning-controls-collapse-body' }, [
+        el('div', { class: 'tuning-collapse-inner' }, [
+          controls.length > 0
+            ? el('div', { class: 'card-stack oc-stack' }, orderedControls.map(buildCard))
+            : el('div', { class: 'card', text: 'No overclocking controls are available on this device.' }),
+        ]),
+      ]);
+      const controlsHeading = el('h2', { class: 'tuning-section-heading' }, [controlsToggle]);
       const controlSurface = el('section', { class: 'card tuning-control-surface', 'aria-label': 'Tuning Controls' }, [
         el('div', { class: 'tuning-control-heading' }, [
-          el('div', {}, [
-            el('h2', { class: 'card-title', text: 'Tuning Controls' }),
-            el('p', { class: 'tuning-control-description', text: 'Only controls and ranges supported by this GPU are shown.' }),
+          controlsHeading,
+          el('div', { class: 'tuning-control-heading-actions' }, [
+            // Auto Tuning opens an in-app floating modal. The entry point is
+            // present in every build kind; the native gate decides live runs.
+            // It stays a SIBLING of the heading toggle: two independent
+            // controls, never a nested button.
+            createAutoOcOpenButton(ctx),
           ]),
-          // Auto Tuning opens an in-app floating modal. The entry point is
-          // present in every build kind; the native gate decides live runs.
-          createAutoOcOpenButton(ctx),
         ]),
-        controls.length > 0
-          ? el('div', { class: 'card-stack oc-stack' }, orderedControls.map(buildCard))
-          : el('div', { class: 'card', text: 'No overclocking controls are available on this device.' }),
-        // Global Apply lives on the right, directly above the Arc
-        // Hibernation Fix card (the fan editor host). The old footer row is gone.
+        tuningControlsBody,
+        // Global Apply stays OUTSIDE the collapsible body, in its existing
+        // slot directly above the fan section: collapsing Tuning Controls
+        // can never hide a pending Apply (the bar itself is display:none
+        // while clean, exactly as before). The old footer row is gone.
         generalActions,
-        fanEditorHost,
-
-        // M25: the Advanced (VRAM overclocking) section is REMOVED - VRAM
-        // now lives in the main card stack (CONTROL_ORDER) below Core-Offset
-        // on Battlemage devices. The gpuLock editor + vfCurve/vramVoltOffset
-        // rows are gone per the user (profiles can still apply those values
-        // via the state machinery - documented).
+      ]);
+      // The fan editor is its own section (same flat surface + heading
+      // grammar as Tuning Controls, reusing the tuning-control-surface class
+      // so the scoped fan-card CSS keeps applying). The WHOLE section
+      // collapses as one unit - mode row, curve editor, Arc Hibernation
+      // Fix and the fan Apply button - leaving only this heading: the
+      // heading suffix + pending dot (paintFanHeadingState) carry the
+      // active mode and unapplied-change signal while collapsed.
+      fanSectionBody = el('div', { class: 'tuning-collapse-body', id: 'fan-section-collapse-body' }, [
+        el('div', { class: 'tuning-collapse-inner' }, [fanEditorHost]),
+      ]);
+      const fanHeading = el('h2', { class: 'tuning-section-heading' }, [fanToggle]);
+      const fanSection = el('section', { class: 'card tuning-control-surface tuning-fan-section', 'aria-label': 'Fan Curve' }, [
+        el('div', { class: 'tuning-control-heading tuning-fan-heading' }, [fanHeading]),
+        fanSectionBody,
       ]);
       // B4b: the supervised window renders inside the control surface, above
       // the heading (order 0), and repaints from the live state on every
@@ -3193,7 +3430,12 @@ export const tuningPage: Page = {
       });
       controlSurface.prepend(superviseHost);
       paintSupervise();
-      viewContainer.append(controlSurface);
+      viewContainer.append(controlSurface, fanSection);
+      // Restore the persisted collapse states on this fresh DOM (no
+      // animation - a re-render must land in its settled state).
+      setTuningSectionCollapsed(tuningControlsBody, tuningControlsToggle, 'Tuning Controls', tuningControlsCollapsedState, false);
+      applyFanEditorCollapseState(false);
+      paintFanHeadingState();
       lockCurrentNode = viewContainer.querySelector<HTMLElement>('.gpu-lock-current');
       // M17f: the power-limit card's sysman read-out - the boot one-shot
       // fetch (per-apply refreshes happen in the apply paths).
@@ -3710,7 +3952,9 @@ export const tuningPage: Page = {
       ]),
     ]);
 
-    // The tuning controls and fan editor now share a single page surface.
+    // The tuning controls and the fan editor are two sibling sections in
+    // one page stack (see renderTuningSurface), each independently
+    // collapsible.
     viewContainer = el('div', { class: 'tuning-view' });
     container.append(
       tuningHero,
@@ -3736,6 +3980,8 @@ export const tuningPage: Page = {
       viewContainer.style.opacity = snapshotUnavailable ? '0.65' : '';
     }
     if (snapshotUnavailable) return;
+    fanStoreMode = s.state?.fanMode ?? null;
+    paintFanHeadingState();
     // M3-C-F: a mode toggle / featureset swap changed the capability
     // SURFACE - full re-render (ranges/units change; the in-place refresh
     // cannot). Content comparison: the page's own post-apply caps re-set
@@ -3751,6 +3997,11 @@ export const tuningPage: Page = {
     const storeSig = fanStateSignature(s.state);
     if (currentSig !== null && currentSig !== storeSig && fanEditorHost) {
       renderFanEditor(fanEditorHost, ctx);
+      // The re-render recreated the editor (the collapse body around the
+      // host survives): re-land it in the persisted state, settled, and
+      // repaint the heading mode from the refreshed editor.
+      applyFanEditorCollapseState(false);
+      paintFanHeadingState();
       updateFanReadout(container, ctx);
     }
     // M3-C-F: refresh the cards IN PLACE when the store's state slot changed
