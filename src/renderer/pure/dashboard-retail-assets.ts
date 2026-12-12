@@ -34,10 +34,10 @@ function nvidiaAsset(model: string): string | null {
   ];
   for (const [high, mid] of tiers) {
     if (hasModel(high, model) && new RegExp(`\\brtx\\s+${high}\\b`).test(model)) {
-      return `${ASSET_ROOT}nvidia-rtx-${high}-reference.png`;
+      return `${ASSET_ROOT}nvidia-rtx-${high}-reference.webp`;
     }
     if (hasModel(mid, model) && new RegExp(`\\brtx\\s+${mid}\\b`).test(model)) {
-      return `${ASSET_ROOT}nvidia-rtx-${mid}-reference.png`;
+      return `${ASSET_ROOT}nvidia-rtx-${mid}-reference.webp`;
     }
   }
   return null;
@@ -105,8 +105,8 @@ export function dashboardRetailAssetPath(input: DashboardRetailAssetInput): stri
   const isIntel = gpuVendor === 'intel' || model.includes('intel') || model.includes('arc');
   const isNvidia = gpuVendor === 'nvidia' || model.includes('nvidia') || model.includes('rtx') || model.includes('gtx');
 
-  if (isAmd && input.mobile === true) return `${ASSET_ROOT}amd-radeon-mobile-module.png`;
-  if (isAmd && input.integrated === true) return `${ASSET_ROOT}amd-radeon-igpu-chip.png`;
+  if (isAmd && input.mobile === true) return `${ASSET_ROOT}amd-radeon-mobile-module.webp`;
+  if (isAmd && input.integrated === true) return `${ASSET_ROOT}amd-radeon-igpu-chip.webp`;
 
   if (isIntel) {
     // V70 is a Crescent Island family variant, but no verified variant art
@@ -116,27 +116,27 @@ export function dashboardRetailAssetPath(input: DashboardRetailAssetInput): stri
     // Intel's compute runtime lists 0x674C in the Crescent Island (CRI)
     // family; use the D270 image when the driver exposes only this PCI ID.
     if (isIntelD270(input)) {
-      return `${ASSET_ROOT}intel-gpu-d270.png`;
+      return `${ASSET_ROOT}intel-gpu-d270.webp`;
     }
     // Check the integrated flag before the broad Arc-family fallback. Intel
     // iGPU names can contain "Arc", but they must use the chip portrait.
     if (input.integrated === true || isIntelIntegratedModel(normalizedModel)) {
-      return `${ASSET_ROOT}intel-igpu-chip.png`;
+      return `${ASSET_ROOT}intel-igpu-chip.webp`;
     }
     if (/\barc\s+pro\b|\bpro\s+arc\b/.test(normalizedModel)) {
-      if (hasModel('b50', normalizedModel)) return `${ASSET_ROOT}intel-arc-pro-b50.png`;
-      if (hasModel('a60', normalizedModel)) return `${ASSET_ROOT}intel-arc-pro-reference.png`;
+      if (hasModel('b50', normalizedModel)) return `${ASSET_ROOT}intel-arc-pro-b50.webp`;
+      if (hasModel('a60', normalizedModel)) return `${ASSET_ROOT}intel-arc-pro-reference.webp`;
       // An unknown Pro SKU must not be presented as the A60; the caller keeps
       // its generic GPU fallback until a verified model portrait is available.
       return null;
     }
-    if (hasModel('a310', model) || hasModel('a380', model)) return `${ASSET_ROOT}intel-arc-a310-a380-reference.png`;
-    if (hasModel('a750', model)) return `${ASSET_ROOT}intel-arc-a750.png`;
-    if (hasModel('a770', model)) return `${ASSET_ROOT}intel-arc-a770.png`;
+    if (hasModel('a310', model) || hasModel('a380', model)) return `${ASSET_ROOT}intel-arc-a310-a380-reference.webp`;
+    if (hasModel('a750', model)) return `${ASSET_ROOT}intel-arc-a750.webp`;
+    if (hasModel('a770', model)) return `${ASSET_ROOT}intel-arc-a770.webp`;
     if (hasModel('b570', model)) {
-      if (aibVendor === 'acer') return `${ASSET_ROOT}intel-arc-b570-acer.png`;
-      if (aibVendor === 'asrock') return `${ASSET_ROOT}intel-arc-b570-asrock.png`;
-      if (aibVendor === 'sparkle' || aibVendorId === 0x172f) return `${ASSET_ROOT}intel-arc-b570-sparkle.png`;
+      if (aibVendor === 'acer') return `${ASSET_ROOT}intel-arc-b570-acer.webp`;
+      if (aibVendor === 'asrock') return `${ASSET_ROOT}intel-arc-b570-asrock.webp`;
+      if (aibVendor === 'sparkle' || aibVendorId === 0x172f) return `${ASSET_ROOT}intel-arc-b570-sparkle.webp`;
       // Do not invent a partner-board portrait when the subsystem vendor is
       // unknown. The existing SVG fallback is intentionally more honest than
       // presenting an unverified reference design as the detected hardware.
@@ -149,35 +149,35 @@ export function dashboardRetailAssetPath(input: DashboardRetailAssetInput): stri
       // neutral illustration rather than assuming the shroud (see SOURCES.md).
       if (aibVendor === 'asrock') {
         return isAsrockChallenger(model, input.aibModel)
-          ? `${ASSET_ROOT}intel-arc-b580-asrock.png`
+          ? `${ASSET_ROOT}intel-arc-b580-asrock.webp`
           : null;
       }
-      return `${ASSET_ROOT}intel-arc-b580.png`;
+      return `${ASSET_ROOT}intel-arc-b580.webp`;
     }
-    if (/\barc\b/.test(model)) return `${ASSET_ROOT}intel-arc-a770.png`;
+    if (/\barc\b/.test(model)) return `${ASSET_ROOT}intel-arc-a770.webp`;
   }
 
   if (isNvidia) {
     const tierAsset = nvidiaAsset(model);
     if (tierAsset) return tierAsset;
-    if (/\brtx\b/.test(model)) return `${ASSET_ROOT}nvidia-rtx-reference.png`;
-    if (/\bgtx\b/.test(model)) return `${ASSET_ROOT}nvidia-gtx-reference.png`;
+    if (/\brtx\b/.test(model)) return `${ASSET_ROOT}nvidia-rtx-reference.webp`;
+    if (/\bgtx\b/.test(model)) return `${ASSET_ROOT}nvidia-gtx-reference.webp`;
   }
 
-  if (/\bvega\b/.test(model)) return `${ASSET_ROOT}amd-radeon-vega-reference.png`;
+  if (/\bvega\b/.test(model)) return `${ASSET_ROOT}amd-radeon-vega-reference.webp`;
   // RDNA4: only the XFX subsystem-vendor decode (SUBSYS_88111EAE -> 0x1EAE ->
   // aibVendor 'xfx') has verified board art, the XFX MERCURY RX 9070 XT
   // portrait (see assets/dashboard/gpu/SOURCES.md). Every other partner board
   // keeps the neutral illustration instead of borrowing another vendor's image.
   if (isAmdRx9070Xt(input)) {
-    if (aibVendor === 'xfx') return `${ASSET_ROOT}amd-radeon-rx-9070-xt-xfx.png`;
+    if (aibVendor === 'xfx') return `${ASSET_ROOT}amd-radeon-rx-9070-xt-xfx.webp`;
     return null;
   }
   // The former RX 7000/9000 image depicts a Sapphire partner board. Use the
   // neutral GPU illustration until a verified reference image is available.
   if (/\brx\s*?(?:7|9)\d{3}\b/.test(model)) return null;
-  if (/\brx\s*?[56]\d{3}\b/.test(model)) return `${ASSET_ROOT}amd-radeon-rx-5000-6000-reference.png`;
-  if (/\brx\s*?[45]\d{2}\b/.test(model)) return `${ASSET_ROOT}amd-radeon-rx-480-580-reference.png`;
-  if (/\br9\s*[23]\d{2}\b/.test(model)) return `${ASSET_ROOT}amd-radeon-r9-200-300-reference.png`;
+  if (/\brx\s*?[56]\d{3}\b/.test(model)) return `${ASSET_ROOT}amd-radeon-rx-5000-6000-reference.webp`;
+  if (/\brx\s*?[45]\d{2}\b/.test(model)) return `${ASSET_ROOT}amd-radeon-rx-480-580-reference.webp`;
+  if (/\br9\s*[23]\d{2}\b/.test(model)) return `${ASSET_ROOT}amd-radeon-r9-200-300-reference.webp`;
   return null;
 }

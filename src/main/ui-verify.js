@@ -1268,17 +1268,19 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   }
   // M4-D2 (§6): the LIVE frequency half of the Cores/Clock row - the mock
   // telemetry pushes cpuFreqMhz=4300 -> the row reads "20 Cores / 28
-  // Threads @ 4.3 GHz" (GHz ALWAYS, 1 decimal), updated IN PLACE on ticks
+  // Threads @ 4.3 GHz · base 5.6 GHz" (GHz ALWAYS, 1 decimal; the base
+  // suffix is cpuClockDisplay's maxClockMhz half, shown when valid),
+  // updated IN PLACE on ticks
   // (the waitFor also covers the telemetry landing). f390ae9 dropped the
   // ' / ' separator before the '@' (the live half is a styled span, not a
   // slash-joined field) while ui-verify was already dead, so the pin had
   // stayed on the retired ' / @ 4.3 GHz' shape.
-  if (!(await waitFor(win, `(document.querySelector('.sysinfo-card .kv[data-label="Cores / Clock"]')?.textContent ?? '').trim() === '20 Cores / 28 Threads @ 4.3 GHz'`, 8000))) {
-    fail(`M4-D2: the Cores / Clock row is '${await js(`document.querySelector('.sysinfo-card .kv[data-label="Cores / Clock"]')?.textContent ?? ''`)}' (expected the static '20 Cores / 28 Threads' + the LIVE ' @ 4.3 GHz' from the mock cpuFreqMhz 4300)`);
+  if (!(await waitFor(win, `(document.querySelector('.sysinfo-card .kv[data-label="Cores / Clock"]')?.textContent ?? '').trim() === '20 Cores / 28 Threads @ 4.3 GHz · base 5.6 GHz'`, 8000))) {
+    fail(`M4-D2: the Cores / Clock row is '${await js(`document.querySelector('.sysinfo-card .kv[data-label="Cores / Clock"]')?.textContent ?? ''`)}' (expected the static '20 Cores / 28 Threads' + the LIVE ' @ 4.3 GHz · base 5.6 GHz' from the mock cpuFreqMhz 4300 / maxClockMhz 5600)`);
   }
   const liveFreqText = await js(`document.querySelector('.sysinfo-card .kv-live-freq')?.textContent ?? ''`);
-  if (liveFreqText !== ' @ 4.3 GHz') fail(`M4-D2: the live-freq span is '${liveFreqText}' (expected ' @ 4.3 GHz')`);
-  step('m4j-cpu-card', `CPU & Memory card first in the card-grid: '${sysRows['CPU']}', '20 Cores / 28 Threads @ 4.3 GHz', '${sysRows['Memory']}', Mainboard '${sysRows['Mainboard']}' (Cache row removed)`);
+  if (liveFreqText !== ' @ 4.3 GHz · base 5.6 GHz') fail(`M4-D2: the live-freq span is '${liveFreqText}' (expected ' @ 4.3 GHz · base 5.6 GHz')`);
+  step('m4j-cpu-card', `CPU & Memory card first in the card-grid: '${sysRows['CPU']}', '20 Cores / 28 Threads @ 4.3 GHz · base 5.6 GHz', '${sysRows['Memory']}', Mainboard '${sysRows['Mainboard']}' (Cache row removed)`);
 
   // --- M4-I (A4): the sysinfo-card and the device-card kv rows start at
   // the SAME vertical position (the CPU card's title margin-box vs the GPU
@@ -1338,7 +1340,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     };
   }))`));
   const incompletePulseVisual = pulseVisual.filter((lane) => !lane.slot
-    || !/\/gpu\/[a-z0-9-]+\.png$/i.test(lane.src)
+    || !/\/gpu\/[a-z0-9-]+\.webp$/i.test(lane.src)
     || !/GPU retail artwork$/.test(lane.alt)
     || lane.metrics.join(',') !== lanePulseLabels.join(','));
   if (!pulseVisual.length || incompletePulseVisual.length) {
@@ -4175,12 +4177,13 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     fail(`CPU Util tile is '${await js(tileOf('cpu', 'Util'))}' (expected '42' - the mock cpuUtilPct)`);
   }
   // M4N (B.2): the CPU Core Frequency tile reads the mock cpuFreqMhz 4300
-  // as '4.3' GHz (the shared ghzFreq helper) - the value + the unit.
+  // as '4.3' GHz · base 5.6 GHz (cpuClockDisplay: the value + the unit,
+  // incl. the base suffix from the fixture maxClockMhz 5600).
   if (!(await waitFor(win, `(() => {
     const tile = Array.from(document.querySelectorAll('#mon-readout-cpu .stat-tile')).find((t) => (t.querySelector('.stat-label')?.textContent ?? '') === 'Core Frequency');
-    return !!tile && (tile.querySelector('.stat-value')?.textContent ?? '') === '4.3' && (tile.querySelector('.stat-unit')?.textContent ?? '') === 'GHz';
+    return !!tile && (tile.querySelector('.stat-value')?.textContent ?? '') === '4.3' && (tile.querySelector('.stat-unit')?.textContent ?? '') === 'GHz · base 5.6 GHz';
   })()`, 8000))) {
-    fail(`CPU Core Frequency tile is not '4.3' GHz: '${await js(tileOf('cpu', 'Core Frequency'))}'`);
+    fail(`CPU Core Frequency tile is not '4.3' GHz · base 5.6 GHz: '${await js(tileOf('cpu', 'Core Frequency'))}'`);
   }
   // M4-I (C1): the mock temp VARIES 61/62 - the exact-value pin accepts both
   // (under RID_MOCK_FROZEN_TEMP=1 the shared frozenDrop already reports '-'
@@ -4196,7 +4199,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   // tempCBase + 8 + tick%10 -> 44..53 °C - the temp is pattern-matched).
   if ((await js(tileOf('gpu', 'Voltage'))) !== '0.652') fail(`Voltage tile is '${await js(tileOf('gpu', 'Voltage'))}' (expected '0.652' V - the mock gpuVoltageV)`);
   if (!/^\d+$/.test(await js(tileOf('gpu-memory', 'VramTemp')))) fail(`VramTemp tile is '${await js(tileOf('gpu-memory', 'VramTemp'))}' (expected the 44..53 °C ramp)`);
-  step('mon-readout', `monitoring readout panels: CPU '${cpuLabels}', GPU '${gpuLabels}', GPU memory '${gpuMemoryLabels}'; CPU Util 42 % / Core Frequency 4.3 GHz / CPU temp ${cpuTemp} °C / VRAM 3.0 GB / Voltage 0.652 V / VramTemp ${await js(tileOf('gpu-memory', 'VramTemp'))} °C (compact)`);
+  step('mon-readout', `monitoring readout panels: CPU '${cpuLabels}', GPU '${gpuLabels}', GPU memory '${gpuMemoryLabels}'; CPU Util 42 % / Core Frequency 4.3 GHz · base 5.6 GHz / CPU temp ${cpuTemp} °C / VRAM 3.0 GB / Voltage 0.652 V / VramTemp ${await js(tileOf('gpu-memory', 'VramTemp'))} °C (compact)`);
 
   // M4-I (C1): RID_MOCK_FROZEN_TEMP=1 -> the mock temp is CONSTANT, so the
   // shared frozenDrop reports null after 5 identical samples - the CPU
@@ -5092,7 +5095,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   const tweakIds = await js(`Array.from(document.querySelectorAll('.tweak-card')).map((c) => c.dataset.tweak).join(',')`);
   if (tweakIds !== 'mpo,hags,game-dvr,wu-driver-exclusion,power-plan,tdr-delay') fail(`tweak cards are '${tweakIds}'`);
   // The shared compact card layout keeps the collapsible content aligned with
-  // the title while removing only its vertical padding in the closed state.
+  // the title while clipping the body to height 0 in the closed state.
   const tweakLayoutProbe = await js(`(() => {
     const card = document.querySelector('.tweak-card[data-tweak="mpo"]');
     const title = card?.querySelector('.tweak-title');
@@ -5101,8 +5104,12 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     if (!title || !body || !inner) return 'no-nodes';
     const titleStyle = getComputedStyle(title);
     const innerStyle = getComputedStyle(inner);
+    const bodyStyle = getComputedStyle(body);
     return JSON.stringify({
       collapsed: body.classList.contains('is-collapsed'),
+      bodyHeight: bodyStyle.height,
+      bodyOverflow: bodyStyle.overflow,
+      bodyRectHeight: body.getBoundingClientRect().height,
       expandedAttr: title.getAttribute('aria-expanded'),
       titleInlineStart: titleStyle.paddingInlineStart,
       titleInlineEnd: titleStyle.paddingInlineEnd,
@@ -5116,12 +5123,17 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   const tweakLayout = JSON.parse(tweakLayoutProbe);
   // The alignment contract is "the collapsed body shares the TITLE's inline
   // padding" - not one hardcoded pixel value (the card padding is a shared
-  // spacing token). The closed state zeroes the vertical padding only.
+  // spacing token). The closed state clips the body (height 0, overflow
+  // hidden) instead of zeroing the inner frame padding, which the expanded
+  // pin below still expects at 14px: clipped inside a 0-height body it
+  // occupies no space and cannot misalign the title.
   if (!tweakLayout.collapsed || tweakLayout.expandedAttr !== 'false'
     || tweakLayout.innerInlineStart !== tweakLayout.titleInlineStart
     || tweakLayout.innerInlineEnd !== tweakLayout.titleInlineEnd
-    || tweakLayout.innerTop !== '0px' || tweakLayout.innerBottom !== '0px') {
-    fail(`collapsed tweak card content is not aligned with the title padding: ${tweakLayoutProbe}`);
+    || tweakLayout.bodyHeight !== '0px' || tweakLayout.bodyOverflow !== 'hidden'
+    || tweakLayout.bodyRectHeight !== 0
+    || tweakLayout.innerTop !== '14px' || tweakLayout.innerBottom !== '14px') {
+    fail(`collapsed tweak card is not clipped/aligned as designed (height-0 body, title-aligned inline padding): ${tweakLayoutProbe}`);
   }
   await js(`document.querySelector('.tweak-card[data-tweak="mpo"] .tweak-title').click()`);
   const tweakOpenLayout = await waitFor(win, `(() => {
@@ -7265,7 +7277,8 @@ export async function runFeaturesetVerify(win, fsId, backend = null) {
 //   3. the health rows read 'No Intel Driver Found' (warn) + the GTX 980
 //      name (warn) - NEVER the raw IGCL/error text (body-wide pin);
 //   4. the CPU & Memory card renders the mock CPU fixture + the LIVE freq
-//      half ('/ @ 4.3 GHz' from the no-device telemetry push);
+//      half ('@ 4.3 GHz · base 5.6 GHz' from the no-device telemetry push
+//      + the fixture maxClockMhz);
 //   5. the GPU card shows the GTX 980 name + the 'Non supported GPU' note
 //      with the REAL rows: Board Partner 'Gigabyte' (the PNP SUBSYS
 //      decode - the M17c round-1-N3 absence pin INVERTS), Driver version,
@@ -7630,11 +7643,12 @@ export async function runNoIntelVerify(win) {
   if (rows['Cache'] !== undefined || rows['Caches'] !== undefined) {
     fail(`M4J: the no-Intel Cache row is still rendered (removed - got ${Object.keys(rows).join(',')})`);
   }
-  // The LIVE freq half from the no-device telemetry push (cpuFreqMhz 4300).
-  if (!(await waitFor(win, `(document.querySelector('.sysinfo-card .kv[data-label="Cores / Clock"]')?.textContent ?? '').trim() === '20 Cores / 28 Threads / @ 4.3 GHz'`, 8000))) {
-    fail(`1.0.1: the Cores / Clock row is '${await js(`document.querySelector('.sysinfo-card .kv[data-label="Cores / Clock"]')?.textContent ?? ''`)}' (expected the static bundle + the LIVE '/ @ 4.3 GHz')`);
+  // The LIVE freq half from the no-device telemetry push (cpuFreqMhz 4300,
+  // fixture maxClockMhz 5600 -> the '· base 5.6 GHz' suffix).
+  if (!(await waitFor(win, `(document.querySelector('.sysinfo-card .kv[data-label="Cores / Clock"]')?.textContent ?? '').trim() === '20 Cores / 28 Threads @ 4.3 GHz · base 5.6 GHz'`, 8000))) {
+    fail(`1.0.1: the Cores / Clock row is '${await js(`document.querySelector('.sysinfo-card .kv[data-label="Cores / Clock"]')?.textContent ?? ''`)}' (expected the static bundle + the LIVE '@ 4.3 GHz · base 5.6 GHz')`);
   }
-  step('cpu-card', `CPU & Memory card renders: '${rows['CPU']}', '20 Cores / 28 Threads / @ 4.3 GHz' (live from the no-device push), '${rows['Memory']}', Mainboard '${rows['Mainboard']}' (Cache row removed)`);
+  step('cpu-card', `CPU & Memory card renders: '${rows['CPU']}', '20 Cores / 28 Threads @ 4.3 GHz · base 5.6 GHz' (live from the no-device push + fixture maxClockMhz), '${rows['Memory']}', Mainboard '${rows['Mainboard']}' (Cache row removed)`);
 
   // --- 5. the GPU card (M4-H + M4-I + M17d): title 'GPU' + the OS GPU in
   // --- the 'GPU' kv row, 'Non supported GPU' note, and the REAL rows the
