@@ -106,8 +106,6 @@ export const DEFAULT_RECORDING_SETTINGS = Object.freeze({
   },
   captureColorMode: 'auto',
   showCursor: false,
-  // Retained for legacy recording settings; the user preference lives in Settings.
-  memorySavingMode: false,
   replayLengthSec: 30,
   instantReplayAutoStart: false,
   replayMarkersEnabled: true,
@@ -485,7 +483,6 @@ export function normalizeRecordingSettings(raw = {}) {
       ? source.captureColorMode
       : DEFAULT_RECORDING_SETTINGS.captureColorMode,
     showCursor: source.showCursor === true,
-    memorySavingMode: source.memorySavingMode === true,
     replayLengthSec: Math.min(3600, Math.max(5, replayLength)),
     audio: normalizeRecordingAudioSettings({ ...DEFAULT_RECORDING_SETTINGS.audio, ...(source.audio ?? {}) }),
     hotkeys: {

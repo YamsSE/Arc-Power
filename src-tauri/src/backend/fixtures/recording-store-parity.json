@@ -4368,7 +4368,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -4428,7 +4427,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -4481,7 +4479,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -4538,7 +4535,6 @@
             },
             "captureColorMode": "auto",
             "showCursor": false,
-            "memorySavingMode": false,
             "replayLengthSec": 30,
             "audio": {
               "microphone": {
@@ -4588,7 +4584,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -4663,7 +4658,6 @@
             },
             "captureColorMode": "auto",
             "showCursor": false,
-            "memorySavingMode": false,
             "replayLengthSec": 30,
             "audio": {
               "microphone": {
@@ -4713,7 +4707,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -4784,7 +4777,6 @@
             },
             "captureColorMode": "auto",
             "showCursor": false,
-            "memorySavingMode": false,
             "replayLengthSec": 30,
             "audio": {
               "microphone": {
@@ -4834,7 +4826,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -4894,7 +4885,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -4966,7 +4956,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -5046,7 +5035,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -5133,7 +5121,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -5234,7 +5221,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -5345,7 +5331,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -5457,7 +5442,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -5591,7 +5575,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -5763,7 +5746,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -5933,7 +5915,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -6042,7 +6023,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -6168,7 +6148,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -6294,7 +6273,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -6373,7 +6351,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -6452,7 +6429,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -6538,7 +6514,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -6627,7 +6602,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -6694,7 +6668,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -6747,7 +6720,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -6804,7 +6776,6 @@
             },
             "captureColorMode": "auto",
             "showCursor": false,
-            "memorySavingMode": false,
             "replayLengthSec": 30,
             "audio": {
               "microphone": {
@@ -6854,7 +6825,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -6915,7 +6885,6 @@
             },
             "captureColorMode": "auto",
             "showCursor": false,
-            "memorySavingMode": false,
             "replayLengthSec": 30,
             "audio": {
               "microphone": {
@@ -6965,7 +6934,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -7022,7 +6990,6 @@
             },
             "captureColorMode": "auto",
             "showCursor": false,
-            "memorySavingMode": false,
             "replayLengthSec": 30,
             "audio": {
               "microphone": {
@@ -7072,7 +7039,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -7161,7 +7127,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -7225,7 +7190,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -7339,7 +7303,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -7431,7 +7394,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -7506,7 +7468,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -7566,7 +7527,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -7647,7 +7607,6 @@
             },
             "captureColorMode": "auto",
             "showCursor": false,
-            "memorySavingMode": false,
             "replayLengthSec": 30,
             "audio": {
               "microphone": {
@@ -7719,7 +7678,6 @@
             },
             "captureColorMode": "auto",
             "showCursor": false,
-            "memorySavingMode": false,
             "replayLengthSec": 30,
             "audio": {
               "microphone": {
@@ -7769,7 +7727,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -7830,7 +7787,6 @@
             },
             "captureColorMode": "auto",
             "showCursor": false,
-            "memorySavingMode": false,
             "replayLengthSec": 30,
             "audio": {
               "microphone": {
@@ -7880,7 +7836,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -7939,7 +7894,6 @@
             },
             "captureColorMode": "auto",
             "showCursor": false,
-            "memorySavingMode": false,
             "replayLengthSec": 30,
             "audio": {
               "microphone": {
@@ -7989,7 +7943,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -8050,7 +8003,6 @@
             },
             "captureColorMode": "auto",
             "showCursor": false,
-            "memorySavingMode": false,
             "replayLengthSec": 30,
             "audio": {
               "microphone": {
@@ -8100,7 +8052,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -8159,7 +8110,6 @@
             },
             "captureColorMode": "auto",
             "showCursor": false,
-            "memorySavingMode": false,
             "replayLengthSec": 30,
             "audio": {
               "microphone": {
@@ -8209,7 +8159,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -8268,7 +8217,6 @@
             },
             "captureColorMode": "auto",
             "showCursor": false,
-            "memorySavingMode": false,
             "replayLengthSec": 30,
             "audio": {
               "microphone": {
@@ -8318,7 +8266,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -8377,7 +8324,6 @@
             },
             "captureColorMode": "auto",
             "showCursor": false,
-            "memorySavingMode": false,
             "replayLengthSec": 30,
             "audio": {
               "microphone": {
@@ -8427,7 +8373,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -8486,7 +8431,6 @@
             },
             "captureColorMode": "auto",
             "showCursor": false,
-            "memorySavingMode": false,
             "replayLengthSec": 30,
             "audio": {
               "microphone": {
@@ -8536,7 +8480,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -8920,7 +8863,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -9003,7 +8945,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -9105,7 +9046,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {
@@ -9188,7 +9128,6 @@
               },
               "captureColorMode": "auto",
               "showCursor": false,
-              "memorySavingMode": false,
               "replayLengthSec": 30,
               "audio": {
                 "microphone": {

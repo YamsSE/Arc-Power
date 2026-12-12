@@ -24,7 +24,7 @@ import { profilesPage } from './pages/profiles.ts';
 import { tweaksPage } from './pages/tweaks.ts';
 import { settingsPage } from './pages/settings.ts';
 import { driverLibraryPage } from './pages/driver-library.ts';
-import { getLatestFpsSample, getMonitorLogToFile, filterMonitorLogSample, setMonitorLogMetrics, setMonitorLogToFile } from './log-state.ts';
+import { getLatestFpsSample, getMonitorLogToFile, filterMonitorLogSample, setMonitorLogMetrics, setMonitorLogToFile, setMonitorLogDir, setLastMonitorLogFile } from './log-state.ts';
 import { deviceHardwareKey, resolveBootDevice, resolveFeaturesetSwapSelection } from './pure/device.ts';
 import { mergeRebarByStableIdentity } from './pure/rebar-refresh.ts';
 import { HIDDEN_TABS_EVENT, isTabHidden, readHiddenTabs } from './pure/hidden-tabs.ts';
@@ -57,7 +57,6 @@ const INITIAL_RECORDING_STATUS: RecordingEngineState = {
   available: false,
   running: false,
   mode: null,
-  memorySavingMode: false,
   startedAt: null,
   error: CAPTURE_ENGINE_IDLE_MESSAGE,
   encoders: [],
@@ -845,9 +844,11 @@ async function boot() {
     persistedTheme = isValidTheme(env.settings.theme) ? env.settings.theme : 'dark';
     setMonitorLogToFile(env.settings.monitorLogToFile === true);
     setMonitorLogMetrics(env.settings.monitorLogMetrics);
+    setMonitorLogDir(env.settings.monitorLogDir);
   } catch {
     setMonitorLogToFile(false);
     setMonitorLogMetrics(undefined);
+    setMonitorLogDir(undefined);
   }
   applyTheme(persistedTheme);
 
@@ -1198,6 +1199,13 @@ async function boot() {
         ...getLatestFpsSample(),
         memoryCapacityBytes: live.sysinfo?.ram.totalBytes ?? null,
       }) as unknown as TelemetrySample & { fps?: number | null })
+        .then((result) => {
+          if (result?.file) {
+            setLastMonitorLogFile(result.file);
+            const node = document.querySelector<HTMLElement>('[data-monitor-log-path]');
+            if (node) { node.textContent = result.file; node.title = result.file; }
+          }
+        })
         .catch(() => { /* a failed append never breaks the UI */ });
     }
   };

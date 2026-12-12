@@ -476,6 +476,7 @@ export interface ArcPowerApi {
    *  optional fps rides along (the renderer's latest FPS, best-effort -
    *  the sample itself carries the rest of the 12 fields). */
   monitorLogAppend(sample: TelemetrySample & { fps?: number | null }): Promise<{ ok: boolean; error?: string; file?: string }>;
+  monitorLogChooseFolder(): Promise<{ canceled: boolean; dir: string }>;
   profilesList(): Promise<ProfilesEnvelope>;
   profilesSave(profile: Partial<Profile> & { id: string; name: string; settings: Settings; ocOnBoot: boolean }): Promise<ProfilesEnvelope>;
   /** Update settings only if the opened profile snapshot and GPU owner are still current; never upserts. */

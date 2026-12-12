@@ -3,8 +3,8 @@
 //!
 //! `ipc-core.js` treats the channel as a read-modify-write of the persisted
 //! settings document plus a set of main-process reactions: the startup
-//! registration, the Scale-hotkey re-registration, the overlay re-render, the
-//! memory-saving probe and the recorded senders of the recording-pill/toast
+//! registration, the Scale-hotkey re-registration, the overlay re-render and
+//! the recorded senders of the recording-pill/toast
 //! preferences. Rust owns the persistence half for the keys that never reach
 //! those reactions. Every other patch - including a mixed patch that carries
 //! one React-owned key - delegates the WHOLE patch before any read or write.
@@ -24,8 +24,8 @@
 //! after the settings write persists but answers an error, so it pushes nothing.
 //!
 //! The reply is the handler's `next` envelope, never the normalized store
-//! cache. The two intentionally differ (`memorySavingMode` inheritance, the
-//! `recordingToastsEnabled` cache rebuild, an unvalidated `activeProfileId`)
+//! cache. The two intentionally differ (the `recordingToastsEnabled` cache
+//! rebuild, an unvalidated `activeProfileId`)
 //! and the renderer replays `next` into its own view.
 //!
 //! Two further payloads stay delegated even with native keys only: a value the
@@ -182,6 +182,7 @@ pub const PHASE1_KEYS: [&str; 36] = [
     "theme",
     "monitorLogToFile",
     "monitorLogMetrics",
+    "monitorLogDir",
     "arcSleep",
     "startMinimized",
     "closeToTray",
@@ -195,7 +196,6 @@ pub const PHASE1_KEYS: [&str; 36] = [
     "advancedOverlayEnabled",
     "advancedOverlayHotkeyLetter",
     "advancedOverlayPosition",
-    "memorySavingMode",
     // Phase 2 tranche 3: the remaining overlay fields. Their Electron
     // validators are mirrored above, so the whole settings domain is native.
     "overlayEnabled",
@@ -1026,6 +1026,11 @@ fn next_envelope(cur: &Value, patch: &Map<String, Value>) -> Value {
         };
         next.insert("monitorLogMetrics".into(), metrics);
     }
+    {
+        let dir = super::settings::valid_monitor_log_dir(patch.get("monitorLogDir"))
+            .or_else(|| super::settings::valid_monitor_log_dir(cur.get("monitorLogDir")));
+        if let Some(dir) = dir { next.insert("monitorLogDir".into(), json!(dir)); }
+    }
     next.insert("deviceId".into(), whole_non_negative(cur.get("deviceId")));
     next.insert("deviceKey".into(), match cur.get("deviceKey") {
         Some(Value::String(key)) if !key.is_empty() => current("deviceKey"),
@@ -1060,7 +1065,6 @@ fn next_envelope(cur: &Value, patch: &Map<String, Value>) -> Value {
     next.insert("overlayTheme".into(), current("overlayTheme"));
     next.insert("overlayRecordingPill".into(), flag("overlayRecordingPill"));
     next.insert("recordingToastsEnabled".into(), flag("recordingToastsEnabled"));
-    next.insert("memorySavingMode".into(), flag("memorySavingMode"));
     next.insert("advancedOverlayEnabled".into(), current("advancedOverlayEnabled"));
     next.insert("advancedOverlayHotkeyLetter".into(), current("advancedOverlayHotkeyLetter"));
     next.insert("advancedOverlayPosition".into(), current("advancedOverlayPosition"));

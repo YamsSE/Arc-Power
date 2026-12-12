@@ -24,7 +24,8 @@ import type { AppState, Page, PageContext } from '../router.ts';
 import { consumeOverlayViewRequest } from '../router.ts';
 import { api } from '../ipc.ts';
 import type { DeviceInfo, FpsSample, StabilityRunStatus, StabilityThreshold, TelemetrySample } from '../types.ts';
-import { getMonitorLogMetrics, getMonitorLogToFile, setLatestFpsSample, setMonitorLogMetrics, setMonitorLogToFile } from '../log-state.ts';
+import { effectiveMonitorLogPath, getMonitorLogMetrics, getMonitorLogToFile, setLatestFpsSample, setMonitorLogDir, setMonitorLogMetrics, setMonitorLogToFile } from '../log-state.ts';
+import { toast } from '../components/toast.ts';
 import { cpuClockDisplay } from '../pure/sysinfo.ts';
 import { formatGpuMemoryGb, gpuMemoryLabel } from '../pure/gpu-memory.ts';
 import { chipLabelGpu } from '../pure/chip-label.ts';
@@ -977,6 +978,7 @@ function renderTrackingPanel(state: AppState): HTMLElement {
     .filter(({ entries }) => entries.length > 0)
     .map(({ group, entries }) => trackingGroup(group.key, group.title, group.subtitle, entries));
 
+  const badge = el('span', { class: 'telemetry-tracking-live', text: getMonitorLogToFile() ? 'Logging' : 'Ready' });
   const logButton = el('button', {
     class: 'btn btn-primary telemetry-log-button',
     type: 'button',
@@ -988,10 +990,46 @@ function renderTrackingPanel(state: AppState): HTMLElement {
         await api.profilesSettingsSave({ monitorLogToFile: next });
         setMonitorLogToFile(next);
         logButton.textContent = next ? 'Stop logging' : 'Start logging';
-      } catch {
+        badge.textContent = next ? 'Logging' : 'Ready';
+        if (next) toast('success', 'Logging to file started', effectiveMonitorLogPath());
+        else toast('info', 'Logging to file stopped', effectiveMonitorLogPath());
+      } catch (err) {
         logButton.textContent = 'Logging unavailable';
+        toast('error', 'Log to file could not be changed', err instanceof Error ? err.message : String(err));
       } finally {
         logButton.disabled = false;
+      }
+    },
+  });
+  const initialLogPath = effectiveMonitorLogPath();
+  const pathValue = el('span', {
+    class: 'telemetry-monitor-log-path-value',
+    title: initialLogPath,
+    text: initialLogPath,
+    dataset: { monitorLogPath: '' },
+  });
+  const refreshLogPath = (): void => {
+    const path = effectiveMonitorLogPath();
+    pathValue.textContent = path;
+    pathValue.title = path;
+  };
+  const changeButton = el('button', {
+    class: 'btn telemetry-monitor-log-change',
+    type: 'button',
+    text: 'Change\u2026',
+    onClick: async () => {
+      changeButton.disabled = true;
+      try {
+        const result = await api.monitorLogChooseFolder();
+        if (!result || result.canceled || !result.dir) return;
+        await api.profilesSettingsSave({ monitorLogDir: result.dir });
+        setMonitorLogDir(result.dir);
+        refreshLogPath();
+        toast('info', 'Log folder changed', effectiveMonitorLogPath());
+      } catch (err) {
+        toast('error', 'Log folder could not be changed', err instanceof Error ? err.message : String(err));
+      } finally {
+        changeButton.disabled = false;
       }
     },
   });
@@ -999,9 +1037,14 @@ function renderTrackingPanel(state: AppState): HTMLElement {
   return el('aside', { class: 'card arc-surface-card telemetry-tracking-card', dataset: { logCard: 'true' } }, [
     el('div', { class: 'telemetry-tracking-heading' }, [
       el('div', {}, [el('h2', { class: 'card-title', text: 'Log to file' }), el('p', { class: 'card-note', text: 'Choose the metrics written to the telemetry log.' })]),
-      el('span', { class: 'telemetry-tracking-live', text: getMonitorLogToFile() ? 'Logging' : 'Ready' }),
+      badge,
     ]),
     logButton,
+    el('div', { class: 'telemetry-monitor-log-path-row' }, [
+      el('span', { class: 'telemetry-monitor-log-path-label', text: 'Log folder' }),
+      pathValue,
+      changeButton,
+    ]),
     el('div', { class: 'telemetry-sampling-row' }, [
       el('span', { text: 'Sampling interval' }),
       el('strong', { text: `${(TELEMETRY_POLL_MS_DEFAULT / 1000).toFixed(1)} s` }),

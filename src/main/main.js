@@ -60,7 +60,7 @@ import { collectHealth } from './health.js';
 import { registerIpc } from './ipc.js';
 import { guardMainFrameIpcHandler } from './restricted-renderer-ipc.js';
 import { seedWaiverState, probeWaiverState, seedOcMode, resolveBootDeviceId, resolvePreferredDevice, clampOverlayScale, overlayHotkeysCollide, validateOverlayHotkeyLetter, validatePostprocessScaleHotkey, waiverProbeDue, pushRecordingActionResult } from './ipc-core.js';
-import { ProfileStore, activeProfileEntries, OVERLAY_POSITIONS, OVERLAY_STAT_IDS, OVERLAY_STATS_DEFAULT, normalizeOverlayRenderer } from './store/profile-store.js';
+import { ProfileStore, activeProfileEntries, OVERLAY_POSITIONS, OVERLAY_STAT_IDS, OVERLAY_STATS_DEFAULT, normalizeOverlayRenderer, normalizeMonitorLogDir } from './store/profile-store.js';
 import { setBrokerApplyTransactionDelegate } from './apply-lock.js';
 import { NativeProfileStore } from './store/tauri-native-store.js';
 import { NativeOverlayLayoutStore } from './store/tauri-native-layout-store.js';
@@ -2266,14 +2266,11 @@ async function main() {
   // or Instant Replay captures are an implicit demand of their own; once
   // neither exists, the engine can close its child again.
   let recordingRuntimeDemand = 0;
-  const recordingMemorySavingEnabled = () => {
-    try { return store.loadSettingsSync()?.memorySavingMode === true; } catch { return false; }
-  };
   const recordingEngine = createAscentEngine({
-    // A disabled Memory Saving Mode is an explicit warm-runtime lease. It
-    // keeps the child alive even when no page/capture lease is held, while
-    // active captures and the Recording page still use the normal demand.
-    getRuntimeDemand: () => recordingRuntimeDemand + (recordingMemorySavingEnabled() ? 0 : 1),
+    // The capture runtime stays warm: a permanent +1 lease keeps the child
+    // alive even when no page/capture lease is held, while active captures
+    // and the Recording page still add their own demand on top.
+    getRuntimeDemand: () => recordingRuntimeDemand + 1,
     onEncoderDemoted: (encoderId, _error, context = {}) => recordingStore.demoteEncoder(
       context.selectionId ?? encoderId,
       context.adapterTarget ?? null,
@@ -2402,14 +2399,6 @@ async function main() {
       });
     },
   });
-  // Memory Saving Mode is a Recorder preference, not a separate process
-  // switch. Keep the runtime lazy in either mode; when the user turns the
-  // mode off, an already-started runtime remains warm after the last page or
-  // capture demand is released. Turning it back on closes it at the next idle
-  // boundary. A failed/corrupt sidecar must never make the runtime immortal.
-  const recordingMemorySavingModeEnabled = () => {
-    try { return recordingStore.loadSync()?.settings?.memorySavingMode === true; } catch { return false; }
-  };
   // Serialize page-lease transitions with idle shutdown. Without this queue,
   // a Recording page could re-enter while the previous page's Ascent child
   // was still closing, receive the old ready state, and skip its new probe.
@@ -2433,33 +2422,19 @@ async function main() {
   const releaseRecordingRuntime = (event) => enqueueRecordingRuntimeTransition(async () => {
     recordingRuntimeLeases.delete(recordingRuntimeLeaseKey(event));
     recordingRuntimeDemand = recordingRuntimeLeases.size;
-    if (recordingMemorySavingModeEnabled()) await recordingEngine.shutdownIfIdle?.();
+    await recordingEngine.shutdownIfIdle?.();
     return recordingEngine.getState();
   });
   const clearRecordingRuntimeDemand = () => enqueueRecordingRuntimeTransition(async () => {
-    const hadPageDemand = recordingRuntimeLeases.size > 0;
     recordingRuntimeLeases.clear();
     recordingRuntimeDemand = 0;
-    // The first renderer load can overlap explicit Instant Replay auto-start;
-    // with no page lease to clear, do not tear down that boot-time capture.
-    if (hadPageDemand && recordingMemorySavingModeEnabled()) await recordingEngine.shutdownIfIdle?.();
+    await recordingEngine.shutdownIfIdle?.();
     return recordingEngine.getState();
   });
   const shutdownRecordingRuntimeIfIdle = () => enqueueRecordingRuntimeTransition(async () => {
-    if (recordingMemorySavingModeEnabled()) await recordingEngine.shutdownIfIdle?.();
+    await recordingEngine.shutdownIfIdle?.();
     return recordingEngine.getState();
   });
-  const applyRecordingMemorySavingSettings = async (enabled) => {
-    if (enabled === false) {
-      // Turning the preference off is an immediate request to keep the
-      // runtime ready. The mock/UI verifier remains deterministic and does
-      // not spawn the bundled child as a side effect of saving Settings.
-      if (!mock && !uiVerify) await recordingEngine.probe();
-      return recordingEngine.getState();
-    }
-    await shutdownRecordingRuntimeIfIdle();
-    return recordingEngine.getState();
-  };
   const recordingLifecycle = createRecordingLifecycleService({ recordingStore, recordingEngine });
   const mockGameDir = mock && process.env.RID_MOCK_GAME_SCAN === '1'
     ? path.join(os.tmpdir(), 'arcpower-mock-games')
@@ -3116,6 +3091,7 @@ async function main() {
   // the directory (ui-verify); the default is <Documents>\Arc Power.
   const monitorLog = createMonitorLog({
     getDocumentsDir: () => app.getPath('documents'),
+    getLogDir: () => { try { return normalizeMonitorLogDir(store.loadSettingsSync()?.monitorLogDir); } catch { return undefined; } },
   });
   // The writer buffers at most one flush interval of samples; quit must land
   // them before the process exits.
@@ -4877,7 +4853,6 @@ async function main() {
     onAdvancedOverlaySettings,
     onPostprocessScaleHotkeySettings: registerPostprocessScaleHotkey,
     getPostprocessScaleHotkeyState,
-    onRecordingMemorySavingSettings: applyRecordingMemorySavingSettings,
     // M5: the overlay settings reaction (the rebuildTray pattern) - called
     // by profiles-settings-save when an overlay field changed.
     onOverlaySettings,
@@ -4998,12 +4973,20 @@ async function main() {
       });
       return result.canceled ? null : (result.filePaths[0] ?? null);
     },
+    chooseMonitorLogDirectory: async (defaultDir) => {
+      if (mock) return null;
+      const result = await dialog.showOpenDialog(...(tauriBrokerMode ? [] : [win]), {
+        title: 'Choose log folder',
+        properties: ['openDirectory', 'createDirectory'],
+        ...(typeof defaultDir === 'string' && defaultDir ? { defaultPath: defaultDir } : {}),
+      });
+      return result.canceled ? null : (result.filePaths[0] ?? null);
+    },
     openRecordingFolder: async (directory) => { await shell.openPath(directory); },
     recordingCaptureTargets: (refresh = false) => readRecordingCaptureTargets(refresh === true),
     refreshRecordingHotkeys: () => recordingHotkeys.register(),
     getRecordingHotkeyState: () => recordingHotkeys.getState(),
     onRecordingActionResult: showRecordingActionToast,
-    getRecordingMemorySavingMode: recordingMemorySavingEnabled,
     // M143: keep the pill on the same authoritative engine subscription as
     // the main renderer and desktop notifications. Instant Replay save
     // progress is carried by the engine state envelope.
@@ -5095,10 +5078,9 @@ async function main() {
   }
   if (tauriService) await tauriService.ready();
 
-  // Keep the bundled capture runtime out of the idle process tree when
-  // Memory Saving Mode is enabled. With that setting off, probe once at boot
-  // and keep the child warm so the user's explicit latency preference is
-  // honored. Instant Replay auto-start remains a separate boot-time demand.
+  // Probe the bundled capture runtime once at boot and keep the child
+  // warm (the permanent +1 demand lease). Instant Replay auto-start remains
+  // a separate boot-time demand.
   // The native Tauri host owns recording startup in normal runs. Electron's
   // capture engine is only the compatibility/mock fallback now.
   if (!uiVerify && (!tauriService || mock)) {
@@ -5114,9 +5096,7 @@ async function main() {
       throw lastError ?? new Error('Recording runtime probe failed');
     };
     void recordingStore.settings().then(async (settings) => {
-      const keepWarm = recordingMemorySavingEnabled() === false;
       const autoStart = settings?.instantReplayAutoStart === true;
-      if (!keepWarm && !autoStart) return null;
       let probeState;
       try {
         probeState = await probeWithRetry();
@@ -5133,12 +5113,6 @@ async function main() {
       }
     }).catch((error) => {
       console.log(`[recording] auto-start settings check unavailable: ${error?.message ?? String(error)}`);
-      return null;
-    }).finally(() => {
-      // Re-check the preference after the asynchronous probe/auto-start. A
-      // user or profile migration may have changed it while the child was
-      // starting; the demand lease then decides whether cleanup is allowed.
-      if (recordingMemorySavingEnabled()) return Promise.resolve(shutdownRecordingRuntimeIfIdle()).catch(() => null);
       return null;
     });
   }

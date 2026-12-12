@@ -49,7 +49,7 @@ pub fn prepare_settings_write(
     for key in [
         "waiverAccepted", "ocOnBoot", "activeProfileId", "ocMode", "advancedModeAccepted",
         "startWithWindows", "startMinimized", "closeToTray", "monitorLogToFile",
-        "deviceId", "deviceKey", "theme", "memorySavingMode", "overlayEnabled",
+        "deviceId", "deviceKey", "theme", "overlayEnabled",
         "overlayHotkeyLetter", "postprocessScaleHotkey", "overlayPosition", "overlayScale",
         "overlayColor", "overlayLabelColor", "overlayValueColor", "overlayTemperatureUnit",
         "overlayDeviceKeys", "overlayStats", "overlayBgEnabled", "overlayBgColor",
@@ -61,9 +61,6 @@ pub fn prepare_settings_write(
     }
     // Save uses ?? null here; read normalization accepts strings only.
     persisted.insert("activeProfileId".into(), settings.get("activeProfileId").cloned().unwrap_or(Value::Null));
-    let memory_saving = json!(is_true(settings.get("memorySavingMode").or_else(|| cached.get("memorySavingMode"))));
-    persisted.insert("memorySavingMode".into(), memory_saving.clone());
-
     let mut arc_sleep = cached.get("arcSleep").cloned().unwrap_or(Value::Null);
     if let Some(patch) = arc_sleep_patch.and_then(|p| p.get("arcSleep")) {
         // Object spread only contributes named policy keys from JSON objects;
@@ -81,7 +78,20 @@ pub fn prepare_settings_write(
     // Inherited values are normalized on persist for maps/metrics, while a
     // cached renderer value is persisted as-is, matching the existing writer.
     let mut effective = Map::new();
-    for key in ["monitorLogMetrics", "activeProfileIds", "ocModes"] {
+    for key in ["monitorLogMetrics"] {
+        if let Some(value) = settings.get(key).or_else(|| cached.get(key)) {
+            let value = normalized_field(key, value, oc_mode_default);
+            persisted.insert(key.into(), value.clone());
+            effective.insert(key.into(), value);
+        }
+    }
+    if let Some(dir) = super::settings::valid_monitor_log_dir(settings.get("monitorLogDir"))
+        .or_else(|| super::settings::valid_monitor_log_dir(cached.get("monitorLogDir"))) {
+        let value = json!(dir);
+        persisted.insert("monitorLogDir".into(), value.clone());
+        effective.insert("monitorLogDir".into(), value);
+    }
+    for key in ["activeProfileIds", "ocModes"] {
         if let Some(value) = settings.get(key).or_else(|| cached.get(key)) {
             let value = normalized_field(key, value, oc_mode_default);
             persisted.insert(key.into(), value.clone());
@@ -133,7 +143,6 @@ pub fn prepare_settings_write(
 
     let mut cache_input = settings.as_object().cloned().unwrap_or_default();
     for (key, value) in effective { cache_input.insert(key, value); }
-    cache_input.insert("memorySavingMode".into(), memory_saving);
     cache_input.insert("arcSleep".into(), arc_sleep);
     for key in ["arcSleepFrameLimitBase", "arcSleepJournal", "arcSleepPendingBaseDisable", "arcSleepPendingBaseDisableExpected"] {
         cache_input.insert(key.into(), persisted[key].clone());

@@ -1124,7 +1124,7 @@ keys are `rtssOnBoot`; the 17 remaining `overlay*` keys (`overlayEnabled`,
 `overlayTemperatureUnit`, `overlayStats`, `overlayDeviceKeys`,
 `overlayBgEnabled`, `overlayBgColor`, `overlayBgOpacity`, `overlayChipNames`,
 `overlayPollMs`, `overlayTheme`); `postprocessScaleHotkey`,
-`memorySavingMode`, `advancedOverlayEnabled`,
+`advancedOverlayEnabled`,
 `advancedOverlayHotkeyLetter` and `advancedOverlayPosition`. Any patch
 containing a delegated or unknown key delegates WHOLE before the store is read
 or written. A frame the tagged codec rejects, and a value it cannot reduce to
@@ -1145,7 +1145,7 @@ settings fresh at boot. The four promoted boolean keys use patch-aware
 `=== true` coercion in `next`; if a key is absent, its stored value is retained.
 
 The reply remains the handler's `next` envelope, never the normalized store
-cache: the two intentionally differ (`memorySavingMode` inheritance, the
+cache: the two intentionally differ (the
 `recordingToastsEnabled` rebuild, an unvalidated `activeProfileId`), and the
 renderer replays `next` into its own view, so the native envelope keeps
 Electron's keys and key order.

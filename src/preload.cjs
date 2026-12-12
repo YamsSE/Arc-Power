@@ -155,6 +155,7 @@ contextBridge.exposeInMainWorld('arcPower', {
   // M4-D2/M4J: append one full telemetry sample as an aligned fixed-width
   // line (Log to file - monitor-YYYYMMDD.txt).
   monitorLogAppend: (sample) => ipcRenderer.invoke('monitor-log-append', sample),
+  monitorLogChooseFolder: () => ipcRenderer.invoke('monitor-log-choose-folder'),
   profilesList: () => ipcRenderer.invoke('profiles-list'),
   profilesSave: (profile) => ipcRenderer.invoke('profiles-save', profile),
   profilesUpdateSettings: (request) => ipcRenderer.invoke('profiles-update-settings', request),

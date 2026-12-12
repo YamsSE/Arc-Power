@@ -372,7 +372,12 @@ fn invoke_inner<'a>(
             let WireValue::Object(sample) = &args[0] else {
                 return Err("monitor-log-append: sample must be a plain object".into());
             };
-            encode_json(&super::monitor_log::append(sample))
+            let persisted = if std::env::var_os("RID_MOCK_LOG_DIR").is_some_and(|value| !value.is_empty()) {
+                None
+            } else {
+                monitor_log_dir_setting(context.store)
+            };
+            encode_json(&super::monitor_log::append(sample, persisted.as_deref()))
         })()),
         "stream-connect" => Some((|| {
             let payload = optional_object(args)?.unwrap_or_else(|| json!({}));
@@ -448,6 +453,24 @@ fn invoke_inner<'a>(
             let default = recording_folder_path(context.store).ok();
             encode_json(&recording_folder_selection(context.store, super::dialogs::pick_folder(default.as_deref())?)?)
         })()),
+        "monitor-log-choose-folder" => Some((|| {
+            no_payload(channel, args)?;
+            let persisted = monitor_log_dir_setting(context.store);
+            let effective = super::monitor_log::effective_log_dir(persisted.as_deref())?;
+            let dir = effective.to_string_lossy().into_owned();
+            if context.mock_mode {
+                return encode_json(&json!({"canceled": true, "dir": dir}));
+            }
+            match super::dialogs::pick_folder_titled(Some(&dir), "Select a log folder")? {
+                Some(selected) => {
+                    let location = super::recording_paths::recording_absolute_path(
+                        Some(&json!(selected)), "location",
+                        &super::recording_paths::SystemWin32Paths)?;
+                    encode_json(&json!({"canceled": false, "dir": location}))
+                }
+                None => encode_json(&json!({"canceled": true, "dir": dir})),
+            }
+        })()),
         "game-catalog-add" => Some((|| {
             no_payload(channel, args)?;
             let reply = match super::dialogs::pick_executable(None)? {
@@ -505,8 +528,8 @@ fn invoke_inner<'a>(
         // The settings patch owns the settings-domain keys, the four cache
         // flags, Advanced Overlay fields whose panel/hotkey reactions are
         // native, and the RTSS boot preference. Remaining callback-owned
-        // patches (classic overlay, Scale hotkey, memory saving, unknown
-        // keys) delegate WHOLE before any read or write.
+        // patches (classic overlay, unknown keys) delegate WHOLE before
+        // any read or write.
         "profiles-settings-save" if !context.mock_mode => {
             // `settings_patch` owns a plain-JSON reply. Every other native
             // channel returns wire-encoded values, and the renderer bridge
@@ -5190,6 +5213,11 @@ pub fn recording_settings(store: &NativeStore) -> Result<Value, String> {
     Ok(response.get("result").cloned().unwrap_or(response))
 }
 
+pub(crate) fn monitor_log_dir_setting(store: &NativeStore) -> Option<String> {
+    let settings = native_json(store, "load-settings", json!([])).ok()?;
+    super::settings::valid_monitor_log_dir(settings.get("monitorLogDir"))
+}
+
 pub fn recording_folder_path(store: &NativeStore) -> Result<String, String> {
     let settings = recording_settings(store)?;
     super::recording_paths::recording_absolute_path(settings.get("location"), "location",
@@ -6800,6 +6828,19 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         assert_eq!(valid["graphicsState"]["unavailable"]["code"], json!("unsupported-vendor"));
         assert_eq!(valid["perControl"]["frameLimit"]["errorCode"], json!("unsupported"));
         assert_eq!(valid["ok"], json!(false));
+    }
+
+    #[test]
+    fn monitor_log_choose_folder_in_mock_mode_cancels_without_a_dialog() {
+        let (root, store) = fixture();
+        let mock_context = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
+        let reply = invoke("monitor-log-choose-folder", &encode_json(&json!([])).unwrap(), mock_context).unwrap().unwrap();
+        let decoded = decode(&reply).unwrap().into_json().unwrap();
+        assert_eq!(decoded["canceled"], json!(true));
+        assert!(decoded["dir"].as_str().is_some_and(|dir| !dir.is_empty()), "mock reply carries the effective dir");
+        let payload_context = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
+        assert!(invoke("monitor-log-choose-folder", &encode_json(&json!([true])).unwrap(), payload_context).unwrap().is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

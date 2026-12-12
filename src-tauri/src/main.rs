@@ -5132,7 +5132,7 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         };
         return arc_power_tauri::backend::wire::encode_json(&result);
     }
-    if !broker.mock_mode && (matches!(channel.as_str(), "intel-driver-download-start" | "intel-driver-install" | "registry-catalog" | "registry-apply" | "recording-choose-folder" | "game-catalog-add")
+    if !broker.mock_mode && (matches!(channel.as_str(), "intel-driver-download-start" | "intel-driver-install" | "registry-catalog" | "registry-apply" | "recording-choose-folder" | "monitor-log-choose-folder" | "game-catalog-add")
         || arc_power_tauri::backend::postprocess_sharpening::is_channel(&channel)) {
         // Long-running native work runs on the blocking pool: driver
         // transfers/installs can hold a worker for the 30-minute budget, and
@@ -5255,9 +5255,6 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
                 // must never turn a successful save into a failure.
                 push_settings_cache(broker.as_ref());
                 publish_recording_pill_settings(window.app_handle(), broker.as_ref());
-                // memorySavingMode is now native; the recording hub must update
-                // its own meta and idle-shutdown state from the saved settings.
-                broker.recording.on_settings_saved();
                 let _ = arc_power_tauri::backend::postprocess_sharpening::reload_host_registration(
                     Duration::from_millis(750));
                 if let Some(service) = broker.advanced_overlay.as_ref() { service.poll(); }

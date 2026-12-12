@@ -61,7 +61,7 @@ report is diagnostic only and does not change apply policy.
 All 35 `profiles-settings-save` keys are native. The remaining 17 overlay keys
 were ported with their Electron validators (position, renderer, hex colors,
 stats, device keys, hotkey letter, booleans, scale/opacity/poll clamps, theme,
-collision order), plus `memorySavingMode` with a native recording-hub reaction.
+collision order).
 The parity fixture has 230 cases. Only unknown keys and values the tagged codec
 cannot reduce to plain JSON still delegate.
 

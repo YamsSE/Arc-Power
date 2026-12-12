@@ -59,6 +59,7 @@ const MAIN_RENDERER_ONLY_CHANNELS = new Set([
   'profiles-delete',
   'profiles-rename',
   'profiles-import',
+  'monitor-log-choose-folder',
   'game-catalog-add',
   'game-catalog-sync',
   'game-settings-save',

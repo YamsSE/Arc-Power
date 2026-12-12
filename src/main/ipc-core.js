@@ -50,7 +50,7 @@ import { amdComputeUnitsOf } from '../shared/amd-static-info.ts';
 import { normalizeArcSleepSettings } from './arc-sleep-policy.js';
 import { executeApply, withCapabilityFlags, createNullOldIgcl, ocModeRefusal, refusalPerControl, extendedUnavailableRefusal, extendedUnavailablePerControl, extendedRangesFor, tempCapabilityRefusal, tempCapabilityPerControl, isSysmanPrimaryPowerRequest, wcUnitControls, EXTENDED_UNAVAILABLE_MSG, OC_MODES, OC_MODE_ADVANCED, ALCHEMIST_NEGATIVE_VOLT_OFFSET_MIN_V, applyStateMayHaveChanged } from './apply-routing.js';
 import { isElevated as detectElevated } from './elevation.js';
-import { THEMES, OVERLAY_POSITIONS, OVERLAY_STAT_IDS, OVERLAY_STATS_DEFAULT, OVERLAY_POLL_MS_DEFAULT, OVERLAY_RENDERERS, normalizeOverlayRenderer, normalizeMonitorLogMetrics, activeProfileEntries, normalizeActiveProfileIds, normalizeProfileGpuKey } from './store/profile-store.js';
+import { THEMES, OVERLAY_POSITIONS, OVERLAY_STAT_IDS, OVERLAY_STATS_DEFAULT, OVERLAY_POLL_MS_DEFAULT, OVERLAY_RENDERERS, normalizeOverlayRenderer, normalizeMonitorLogMetrics, normalizeMonitorLogDir, activeProfileEntries, normalizeActiveProfileIds, normalizeProfileGpuKey } from './store/profile-store.js';
 // M17c: the vendor-telemetry lane (non-Intel GPU readouts - NVML/ADL via
 // koffi, hook = the no-device telemetry path, mock fixtures under
 // RID_MOCK_VENDOR).
@@ -75,7 +75,7 @@ const require = createRequire(import.meta.url);
 // when no electron app exists (tests).
 const PKG_VERSION = require('../../package.json').version ?? '0.0.0';
 
-const RECORDING_PATCH_KEYS = new Set(['location', 'runtimePath', 'mode', 'fps', 'resolution', 'encoderId', 'rateControl', 'bitrateKbps', 'maxBitrateKbps', 'rateControlQuality', 'captureTarget', 'captureColorMode', 'showCursor', 'memorySavingMode', 'replayLengthSec', 'instantReplayAutoStart', 'replayMarkersEnabled', 'hotkeys', 'audio']);
+const RECORDING_PATCH_KEYS = new Set(['location', 'runtimePath', 'mode', 'fps', 'resolution', 'encoderId', 'rateControl', 'bitrateKbps', 'maxBitrateKbps', 'rateControlQuality', 'captureTarget', 'captureColorMode', 'showCursor', 'replayLengthSec', 'instantReplayAutoStart', 'replayMarkersEnabled', 'hotkeys', 'audio']);
 export { recordingAbsolutePath };
 
 const execFileAsync = promisify(execFile);
@@ -240,7 +240,6 @@ function recordingPatch(patch) {
   if (patch.rateControl === 'ICQ' && patch.rateControlQuality !== undefined && patch.rateControlQuality > 51) throw new Error('recording-settings-save: ICQ quality must be an integer from 1 to 51');
   if (patch.captureColorMode !== undefined && !RECORDING_CAPTURE_COLOR_MODES.includes(patch.captureColorMode)) throw new Error('recording-settings-save: invalid capture color mode');
   if (patch.showCursor !== undefined && typeof patch.showCursor !== 'boolean') throw new Error('recording-settings-save: show cursor must be a boolean');
-  if (patch.memorySavingMode !== undefined && typeof patch.memorySavingMode !== 'boolean') throw new Error('recording-settings-save: memory saving mode must be a boolean');
   if (patch.instantReplayAutoStart !== undefined && typeof patch.instantReplayAutoStart !== 'boolean') throw new Error('recording-settings-save: auto-start must be a boolean');
   if (patch.replayMarkersEnabled !== undefined && typeof patch.replayMarkersEnabled !== 'boolean') throw new Error('recording-settings-save: replay markers must be a boolean');
   if (patch.captureTarget !== undefined) {
@@ -1532,7 +1531,6 @@ export async function resolveBootDeviceId(backend, store, { getPnpLocationSnapsh
  *                                  // advancedOverlay* field; main.js applies
  *                                  // geometry/visibility/hotkey + sends
  *                                  // 'advanced-overlay:settings' to the panel.
- *   onRecordingMemorySavingSettings?: (enabled: boolean) => Promise<unknown>, // keep the capture runtime warm/idle after a settings change
  * }} ctx
  */
 export function createIpcHandlers({
@@ -1683,8 +1681,6 @@ export function createIpcHandlers({
   onAdvancedOverlaySettings = async () => {},
   onPostprocessScaleHotkeySettings = async () => ({ registered: false }),
   getPostprocessScaleHotkeyState = async () => ({ registered: false }),
-  onRecordingMemorySavingSettings = async () => {},
-  getRecordingMemorySavingMode = () => false,
   // M23: the panel's custom close op - the dedicated 'advanced-overlay:close'
   // channel's handler (the DEFAULT is a no-op; main.js wires it to the panel
   // handle's session hide - the main window is never closed by the panel).
@@ -1718,6 +1714,7 @@ export function createIpcHandlers({
   recordingLifecycle = null,
   recordingEditor = null,
   chooseRecordingDirectory = async () => null,
+  chooseMonitorLogDirectory = async () => null,
   openRecordingFolder = async () => {},
   refreshRecordingHotkeys = async () => null,
   getRecordingHotkeyState = () => ({ registered: {}, conflicts: {}, error: null }),
@@ -5128,6 +5125,27 @@ export function createIpcHandlers({
         return monitorLog.append(sample);
       },
 
+      // Monitoring "Log to file" folder picker: the host resolves the
+      // effective directory; the renderer never sends a path per sample.
+      // The injected chooser defaults to null (tests/mock never dialog).
+      'monitor-log-choose-folder': async (...args) => {
+        assertNoPayload(args, 'monitor-log-choose-folder');
+        let effectiveDir = '';
+        try {
+          const fromWriter = typeof monitorLog?.resolveDir === 'function'
+            ? monitorLog.resolveDir()
+            : (typeof monitorLog?.getDir === 'function' ? monitorLog.getDir() : undefined);
+          effectiveDir = (typeof fromWriter === 'string' && fromWriter)
+            || normalizeMonitorLogDir(store?.loadSettingsSync?.()?.monitorLogDir)
+            || process.env.RID_MOCK_LOG_DIR
+            || '';
+        } catch { effectiveDir = ''; }
+        const selected = normalizeMonitorLogDir(await chooseMonitorLogDirectory(effectiveDir || undefined));
+        if (selected === undefined) return { canceled: true, dir: effectiveDir };
+        fs.mkdirSync(selected, { recursive: true });
+        return { canceled: false, dir: selected };
+      },
+
       // M99: Recording remains a narrow main-owned surface. Renderer input
       // is only a normalized settings patch or an opaque clip id; paths and
       // child-process arguments are resolved here.
@@ -5140,17 +5158,12 @@ export function createIpcHandlers({
         if (nextPatch.location) fs.mkdirSync(nextPatch.location, { recursive: true });
         const settings = recordingStore?.saveSettings ? await recordingStore.saveSettings(nextPatch) : normalizeRecordingSettings(nextPatch);
         const hotkeys = await refreshRecordingHotkeys() ?? getRecordingHotkeyState();
-        // Re-enabling Memory Saving Mode must take effect at the next idle
-        // boundary, including when the runtime was kept warm while the
-        // Recorder page was closed. Active capture still vetoes shutdown in
-        // the engine, so changing the setting never interrupts a recording.
-        if (nextPatch.memorySavingMode === true) await Promise.resolve(recordingRuntimeShutdownIfIdle()).catch(() => {});
         return { settings, hotkeys };
       },
       'recording-runtime-probe': async (...args) => {
         assertNoPayload(args, 'recording-runtime-probe');
-        if (!recordingEngine?.probe) return { available: false, running: false, mode: null, startedAt: null, error: 'Bundled ascent-obs runtime is unavailable', encoders: [], audioInputs: [], audioOutputs: [], memorySavingMode: getRecordingMemorySavingMode() === true, hotkeys: getRecordingHotkeyState() };
-        return { ...(await recordingEngine.probe()), memorySavingMode: getRecordingMemorySavingMode() === true, hotkeys: getRecordingHotkeyState() };
+        if (!recordingEngine?.probe) return { available: false, running: false, mode: null, startedAt: null, error: 'Bundled ascent-obs runtime is unavailable', encoders: [], audioInputs: [], audioOutputs: [], hotkeys: getRecordingHotkeyState() };
+        return { ...(await recordingEngine.probe()), hotkeys: getRecordingHotkeyState() };
       },
       'recording-runtime-acquire': async (...args) => {
         assertNoPayload(args, 'recording-runtime-acquire');
@@ -5162,7 +5175,7 @@ export function createIpcHandlers({
       },
       'recording-status': async (...args) => {
         assertNoPayload(args, 'recording-status');
-        return { ...(recordingEngine?.getState?.() ?? { available: false, running: false, mode: null, startedAt: null, error: 'Bundled ascent-obs runtime is unavailable', encoders: [], audioInputs: [], audioOutputs: [] }), memorySavingMode: getRecordingMemorySavingMode() === true, hotkeys: getRecordingHotkeyState() };
+        return { ...(recordingEngine?.getState?.() ?? { available: false, running: false, mode: null, startedAt: null, error: 'Bundled ascent-obs runtime is unavailable', encoders: [], audioInputs: [], audioOutputs: [] }), hotkeys: getRecordingHotkeyState() };
       },
       'recording-start': async (...args) => {
         assertNoPayload(args, 'recording-start');
@@ -6280,6 +6293,7 @@ export function createIpcHandlers({
           throw new Error('profiles-settings-save: patch must be an object');
         }
         const cur = await store.loadSettings();
+        const monitorLogDir = normalizeMonitorLogDir(patch.monitorLogDir) ?? normalizeMonitorLogDir(cur.monitorLogDir);
         const next = {
           waiverAccepted: cur.waiverAccepted,
           ocOnBoot: patch.ocOnBoot === undefined ? cur.ocOnBoot : patch.ocOnBoot === true,
@@ -6349,6 +6363,7 @@ export function createIpcHandlers({
                   : normalizeMonitorLogMetrics(patch.monitorLogMetrics),
               }
             : {}),
+          ...(monitorLogDir !== undefined ? { monitorLogDir } : {}),
           // M4-F (S3): the persisted GPU selection is NEVER chosen by the
           // profiles patch - the envelope carries it read-modify-write so
           // a Settings/Profiles save can never clobber device-set's write
@@ -6462,12 +6477,6 @@ export function createIpcHandlers({
           recordingToastsEnabled: patch.recordingToastsEnabled === undefined
             ? cur.recordingToastsEnabled === true
             : patch.recordingToastsEnabled === true,
-          // The capture-runtime retention preference is global, but it rides
-          // this read-modify-write envelope so unrelated settings saves
-          // cannot reset it. Missing legacy values default to a warm runtime.
-          memorySavingMode: patch.memorySavingMode === undefined
-            ? cur.memorySavingMode === true
-            : patch.memorySavingMode === true,
           // M23: the ADVANCED-overlay fields (the Overlay view's Advanced
           // card persists them through this channel - the M5 overlaySettings
           // pattern, new keys). The letter REJECTS with an honest error when
@@ -6572,15 +6581,6 @@ export function createIpcHandlers({
             await onPostprocessScaleHotkeySettings({ postprocessScaleHotkey: next.postprocessScaleHotkey });
           } catch (err) {
             console.log(`[postprocess] Scale hotkey reaction failed: ${err.message}`);
-          }
-        }
-        if (patch.memorySavingMode !== undefined && next.memorySavingMode !== cur.memorySavingMode) {
-          try {
-            await onRecordingMemorySavingSettings(next.memorySavingMode);
-          } catch (err) {
-            // The preference is durable even when a probe/idle close is
-            // unavailable; the next runtime transition will reconcile it.
-            console.log(`[recording] memory-saving setting reaction failed: ${err.message}`);
           }
         }
         const hasExplicitStartupIntent = ['startWithWindows', 'ocOnBoot', 'activeProfileId', 'activeProfileIds']

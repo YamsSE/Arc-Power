@@ -155,7 +155,8 @@ function pruneExpiredDayFiles(dir, date) {
  * file opens; a file removed under us is recreated with its header on the
  * next flush. Never throws - every IO failure degrades to { ok: false }.
  * @param {{
- *   dir?: string,          // default: RID_MOCK_LOG_DIR ?? <Documents>\Arc Power
+ *   dir?: string,          // explicit test dep wins over everything
+ *   getLogDir?: () => string|null|undefined, // persisted monitorLogDir (host-resolved; below env) 
  *   getDocumentsDir?: () => string,  // injectable (tests/electron)
  *   now?: () => Date,      // injectable clock
  *   flushIntervalMs?: number, // default 1000; 0 disables the timer (tests)
@@ -165,7 +166,8 @@ export function createMonitorLog(deps = {}) {
   const getDocumentsDir = deps.getDocumentsDir ?? (() => {
     throw new Error('no documents dir provider');
   });
-  const dir = deps.dir ?? null; // explicit dir wins (RID_MOCK_LOG_DIR / tests)
+  const dir = deps.dir ?? null; // explicit dir wins (tests)
+  const getLogDir = typeof deps.getLogDir === 'function' ? deps.getLogDir : null;
   const now = deps.now ?? (() => new Date());
   const flushIntervalMs = deps.flushIntervalMs ?? FLUSH_INTERVAL_MS;
   let current = null; // { path, fd }
@@ -176,6 +178,8 @@ export function createMonitorLog(deps = {}) {
     if (dir) return dir;
     const envDir = process.env.RID_MOCK_LOG_DIR;
     if (envDir) return envDir;
+    const configured = getLogDir ? getLogDir() : undefined;
+    if (typeof configured === 'string' && configured) return configured;
     return path.join(getDocumentsDir(), 'Arc Power');
   };
 
@@ -251,6 +255,8 @@ export function createMonitorLog(deps = {}) {
     },
     /** Flush buffered lines without closing the day-file. */
     flush,
+    /** Effective log directory (explicit > env > getLogDir > Documents). */
+    resolveDir,
     /** Flush and close; the app calls this from its quit path. */
     close() {
       if (timer) { clearInterval(timer); timer = null; }

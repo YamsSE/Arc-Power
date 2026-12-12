@@ -2642,7 +2642,11 @@ input[type="number"] {
 .telemetry-tracking-heading .card-title { margin: 0; }
 .telemetry-tracking-heading .card-note { margin: 3px 0 0; }
 .telemetry-tracking-live { margin-left: auto; padding: 3px 7px; border: 1px solid color-mix(in srgb, var(--success) 42%, var(--border)); border-radius: 999px; color: var(--success); font: 650 11px var(--mono); }
-.telemetry-log-button { width: 100%; margin: 10px 0; }
+.telemetry-log-button { width: 100%; margin: 10px 0 6px; }
+.telemetry-monitor-log-path-row { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 0 0 10px; }
+.telemetry-monitor-log-path-label { flex: 0 0 auto; color: var(--text-muted); font-size: 12px; }
+.telemetry-monitor-log-path-value { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font: 500 11px var(--mono); }
+.telemetry-monitor-log-change { flex: 0 0 auto; }
 .telemetry-sampling-row { display: flex; align-items: center; justify-content: space-between; padding: 8px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); color: var(--text-muted); font-size: 12px; }
 .telemetry-sampling-row strong { color: var(--text); font: 650 12px var(--mono); }
 .telemetry-tracking-label { margin: 12px 0 5px; color: var(--text-muted); font-size: 12px; font-weight: 650; text-transform: uppercase; letter-spacing: .06em; }
@@ -5810,8 +5814,8 @@ input[type="number"] {
 .settings-group-heading h2 { margin: 0; color: var(--text); font-size: 14px; font-weight: 650; letter-spacing: 0; }
 .settings-group-heading p { margin: 3px 0 0; color: var(--text-dim); font-size: 11px; line-height: 1.35; }
 .settings-group-index { flex: 0 0 auto; color: var(--text-dim); font: 600 11px var(--mono); }
-.settings-preferences-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; align-items: stretch; }
-.settings-maintenance-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(240px, .75fr); gap: 9px; align-items: start; }
+.settings-preferences-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; align-items: stretch; }
+.settings-maintenance-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(240px, .75fr); gap: 9px; align-items: stretch; }
 .settings-hotkeys-group { margin-top: 4px; }
 .settings-hotkeys-card.recording-panel { width: 100%; }
 .settings-root .settings-group .settings-card {
@@ -5827,8 +5831,6 @@ input[type="number"] {
 .settings-root .settings-group .settings-card .settings-row { min-height: 31px; padding: 4px 5px; border: 0; border-radius: 3px; background: transparent; }
 .settings-root .settings-group .settings-card .settings-row:hover { background: color-mix(in srgb, var(--accent) 4%, transparent); }
 .settings-root .settings-group .settings-card > .card-note { margin: 3px 0 0; color: var(--text-dim); font-size: 11px; line-height: 1.4; }
-.settings-root .settings-group .settings-memory-card { display: flex; grid-column: auto; flex-direction: column; align-items: stretch; gap: 0; }
-.settings-root .settings-memory-card .settings-row { width: 100%; }
 .settings-root .overlay-card .overlay-open-row { margin-top: 5px; border-top: 1px solid var(--border); padding-top: 8px; }
 .settings-root .overlay-settings-button { min-height: 30px; padding: 5px 10px; border-radius: 4px; font-size: 12px; }
 .settings-root .maintenance-descriptions { gap: 3px; }
@@ -5883,13 +5885,11 @@ input[type="number"] {
 }
 @media (max-width: 900px) {
   .settings-preferences-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .settings-root .settings-group .settings-memory-card { grid-column: auto; }
   .settings-maintenance-grid { grid-template-columns: minmax(0, 1.5fr) minmax(190px, .8fr); }
 }
 @media (max-width: 640px) {
   .settings-preferences-grid,
   .settings-maintenance-grid { grid-template-columns: minmax(0, 1fr); }
-  .settings-root .settings-group .settings-memory-card { grid-column: auto; }
 }
 
 /* Overlay: simplify the hierarchy to behavior, appearance, telemetry, then
@@ -5994,7 +5994,6 @@ input[type="number"] {
 @media (max-width: 640px) {
   .settings-root .settings-preferences-grid,
   .settings-root .settings-maintenance-grid { grid-template-columns: minmax(0, 1fr); }
-  .settings-root .settings-group .settings-memory-card { grid-column: 1; }
   .overlay-settings-workspace { grid-template-columns: minmax(0, 1fr); }
 }
 

@@ -312,8 +312,8 @@ impl RecordingEngine {
     pub fn save_replay_clip(&self, store: &NativeStore, path: &str, head_duration: i64, thumbnail_folder: &str) -> EngineResult<Value> {
         self.inner.save_replay_clip(store, path, head_duration, thumbnail_folder)
     }
-    pub fn shutdown_if_idle(&self, store: &NativeStore, memory_saving: bool) -> EngineResult<Value> {
-        self.inner.shutdown_if_idle(store, memory_saving)
+    pub fn shutdown_if_idle(&self, store: &NativeStore) -> EngineResult<Value> {
+        self.inner.shutdown_if_idle(store)
     }
     pub fn shutdown(&self, store: &NativeStore) -> EngineResult<Value> { self.inner.shutdown(store) }
 }
@@ -1395,9 +1395,9 @@ impl EngineInner {
         Err(EngineError::message("Replay clip could not be limited to the requested duration"))
     }
 
-    fn shutdown_if_idle(self: &Arc<Self>, _store: &NativeStore, memory_saving: bool) -> EngineResult<Value> {
+    fn shutdown_if_idle(self: &Arc<Self>, _store: &NativeStore) -> EngineResult<Value> {
         let _lifecycle = self.lifecycle.lock().unwrap();
-        if !memory_saving || self.demand.load(Ordering::Acquire) > 0 { return Ok(self.snapshot()); }
+        if self.demand.load(Ordering::Acquire) > 0 { return Ok(self.snapshot()); }
         let should_close = {
             let core = self.core.lock().unwrap();
             core.active.is_empty() && core.starting.is_empty() && core.replay_capture.is_none() && !core.replay_save_in_flight

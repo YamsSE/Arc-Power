@@ -102,7 +102,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
   // M6-amd3: the shrunk Overlay card is BUTTON-ONLY (the enable toggle
   // moved to the Overlay view - M6 the #/overlay page, M9 the Monitoring
   // page's Overlay view; the old #/overlay page is gone).
-  let persisted: { startWithWindows: boolean; startMinimized: boolean; closeToTray: boolean; memorySavingMode: boolean; ocOnBoot: boolean; activeProfileId: string | null; theme: Theme };
+  let persisted: { startWithWindows: boolean; startMinimized: boolean; closeToTray: boolean; ocOnBoot: boolean; activeProfileId: string | null; theme: Theme };
   // One row per global shortcut. Overlay chords use 'None' for off; recording
   // accelerators use '' - that is what each backing store expects.
   const hotkeys: Record<string, string> = {
@@ -128,7 +128,6 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       startWithWindows: envelope.settings.startWithWindows === true,
       startMinimized: envelope.settings.startMinimized === true,
       closeToTray: envelope.settings.closeToTray === true,
-      memorySavingMode: envelope.settings.memorySavingMode === true,
       ocOnBoot: envelope.settings.ocOnBoot === true,
       activeProfileId: envelope.settings.activeProfileId,
       // 1.0.1: the persisted theme (the store normalizes - an unexpected
@@ -289,28 +288,6 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         text: persisted.closeToTray
           ? 'The close button hides the app to the tray - use the tray menu\'s Quit to exit fully.'
           : 'The close button quits the app.',
-      }),
-    ]);
-
-    const memorySavingCard = el('section', { class: 'card settings-card settings-memory-card arc-surface-card' }, [
-      el('h2', { class: 'card-title', text: 'Memory Saving Mode' }),
-      el('div', { class: 'settings-row' }, [
-        el('label', { class: 'boot-toggle' }, [
-          el('input', {
-            type: 'checkbox',
-            class: 'settings-checkbox',
-            dataset: { setting: 'memorySavingMode' },
-            checked: persisted.memorySavingMode,
-            onchange: (ev: Event) => void onMemorySavingToggle((ev.target as HTMLInputElement).checked),
-          }),
-          el('span', { text: 'Unload the capture runtime when it is idle' }),
-        ]),
-      ]),
-      el('p', {
-        class: 'card-note settings-state',
-        text: persisted.memorySavingMode
-          ? 'On - saves RAM by loading the recording runtime only when needed.'
-          : 'Off - keeps the capture runtime ready for faster recording starts and uses more RAM.',
       }),
     ]);
 
@@ -498,16 +475,16 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       el('p', { class: 'recording-panel-note', text: 'Hide tabs you do not use. Dashboard, Tuning and Settings always stay visible.' }),
       ...HIDEABLE_TABS.map(navigationRow),
     ]);
-    const settingCards = [startWithCard, startMinimizedCard, closeToTrayCard, memorySavingCard, maintenanceCard, themeCard, aboutCard, hotkeysCard, navigationCard];
+    const settingCards = [startWithCard, startMinimizedCard, closeToTrayCard, maintenanceCard, themeCard, aboutCard, hotkeysCard, navigationCard];
     const preferencesGroup = el('section', { class: 'settings-group settings-preferences-group' }, [
       el('div', { class: 'settings-group-heading' }, [
         el('div', {}, [
           el('h2', { text: 'Startup & behavior' }),
-          el('p', { text: 'Choose how Arc Power opens and manages capture memory.' }),
+          el('p', { text: 'Choose how Arc Power opens.' }),
         ]),
         el('span', { class: 'settings-group-index', text: '01' }),
       ]),
-      el('div', { class: 'settings-preferences-grid' }, [startWithCard, startMinimizedCard, closeToTrayCard, memorySavingCard]),
+      el('div', { class: 'settings-preferences-grid' }, [startWithCard, startMinimizedCard, closeToTrayCard]),
     ]);
     const interfaceGroup = el('section', { class: 'settings-group settings-interface-group' }, [
       el('div', { class: 'settings-group-heading' }, [
@@ -554,7 +531,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     // and cards then sit on shared subgrid rows).
     const hotkeysRow = el('div', { class: 'settings-hotkeys-row' }, [hotkeysGroup, navigationGroup]);
     const settingGroups = [
-      { node: preferencesGroup, cards: [startWithCard, startMinimizedCard, closeToTrayCard, memorySavingCard] },
+      { node: preferencesGroup, cards: [startWithCard, startMinimizedCard, closeToTrayCard] },
       { node: interfaceGroup, cards: [themeCard] },
       { node: maintenanceGroup, cards: [maintenanceCard, aboutCard] },
       { node: hotkeysGroup, cards: [hotkeysCard] },
@@ -675,28 +652,6 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       return;
     }
     await refresh();
-  };
-
-  const onMemorySavingToggle = async (checked: boolean): Promise<void> => {
-    if (!alive()) return;
-    const previous = persisted.memorySavingMode;
-    const box = root.querySelector<HTMLInputElement>('.settings-checkbox[data-setting="memorySavingMode"]');
-    persisted.memorySavingMode = checked;
-    render();
-    try {
-      const result = await api.profilesSettingsSave({ memorySavingMode: checked });
-      if (!alive()) return;
-      persisted.memorySavingMode = result.memorySavingMode === true;
-      toast(checked ? 'success' : 'info', checked ? 'Memory Saving Mode enabled' : 'Memory Saving Mode disabled', checked
-        ? 'The capture runtime will unload when idle.'
-        : 'The capture runtime will stay ready for faster starts.');
-    } catch (err) {
-      if (!alive()) return;
-      persisted.memorySavingMode = previous;
-      if (box) box.checked = previous;
-      toast('error', 'Memory Saving Mode could not be changed', err instanceof Error ? err.message : String(err));
-    }
-    render();
   };
 
   const onMaintenanceAction = async (action: 'clear-cache' | 'reset' | 'reset-with-drivers'): Promise<void> => {

@@ -83,7 +83,7 @@ npm run dist -- src-tauri/target/release/arc-power-tauri.exe dist-tauri/1.4.1
 4. Visit Graphics for supported display and frame options, or Tweaks for reversible Windows settings.
 5. Open Monitoring, then Overlay to configure the in-game display and its shortcuts.
 
-Profiles can save, load, rename, and delete tuning configurations. Enable Start at boot to apply the active profile when Arc Power starts. Settings include Windows startup behavior, themes, telemetry logging, cache maintenance, and Memory Saving Mode, which is off by default.
+Profiles can save, load, rename, and delete tuning configurations. Enable Start at boot to apply the active profile when Arc Power starts. Settings include Windows startup behavior, themes, telemetry logging, and cache maintenance.
 
 The default overlay shortcuts are **CTRL+O** for the Arc Power overlay and **CTRL+P** for the advanced panel. Change them in Overlay settings if another application uses the same shortcut.
 

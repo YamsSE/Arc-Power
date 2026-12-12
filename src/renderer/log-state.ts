@@ -11,6 +11,8 @@
 //     page's 1 s poll updates it; the log line carries it best-effort).
 
 let monitorLogToFile = false;
+let monitorLogDir: string | null = null;
+let lastMonitorLogFile: string | null = null;
 let latestFps: number | null = null;
 let latestFpsSample: Record<string, number | null> = { fps: null, frameTimeMs: null, avgFps: null, low1Pct: null, low01Pct: null, p99: null };
 
@@ -39,6 +41,41 @@ export function setMonitorLogMetrics(metrics: string[] | null | undefined): void
     return;
   }
   monitorLogMetrics = new Set(metrics.filter((metric) => (MONITOR_LOG_METRICS as readonly string[]).includes(metric)));
+}
+
+function validMonitorLogDir(v: unknown): string | null {
+  return typeof v === 'string' && /^[A-Za-z]:[\\/]|^\\\\/.test(v) ? v : null;
+}
+
+export function setMonitorLogDir(v: string | null | undefined): void {
+  const next = validMonitorLogDir(v);
+  if (next !== monitorLogDir) lastMonitorLogFile = null;
+  monitorLogDir = next;
+}
+
+export function getMonitorLogDir(): string | null {
+  return monitorLogDir;
+}
+
+export function setLastMonitorLogFile(file: string | null | undefined): void {
+  lastMonitorLogFile = typeof file === 'string' && file ? file : null;
+}
+
+export function getLastMonitorLogFile(): string | null {
+  return lastMonitorLogFile;
+}
+
+export function monitorLogFileName(date: Date = new Date()): string {
+  const p = (n: number): string => String(n).padStart(2, '0');
+  return `monitor-${date.getFullYear()}${p(date.getMonth() + 1)}${p(date.getDate())}.txt`;
+}
+
+/** The path shown on the Monitoring card: the last appended file when
+ *  known, else the persisted folder (or the Documents default text). */
+export function effectiveMonitorLogPath(): string {
+  if (lastMonitorLogFile) return lastMonitorLogFile;
+  const name = monitorLogFileName();
+  return monitorLogDir ? monitorLogDir + '\\' + name : 'Documents\\Arc Power\\' + name;
 }
 
 export function getMonitorLogMetrics(): string[] {

@@ -10,6 +10,7 @@ import { createRegistryApply } from './registry-apply.js';
 import { createDxgiFpsAdapter } from './fps-dxgi.js';
 import { createSysStats } from './sys-stats.js';
 import { createMonitorLog } from './monitor-log.js';
+import { normalizeMonitorLogDir } from './store/profile-store.js';
 import { isElevated as isElevatedReal } from './elevation.js';
 import { createGameTuningController } from './game-tuning.js';
 import { createRtssStartup } from './rtss-startup.js';
@@ -87,13 +88,13 @@ import { isAuthorizedRestrictedRendererIpc, isRestrictedRendererIpcChannel } fro
  *   recordingRuntimeRelease?: (event?: object) => Promise<object>|object,
  *   recordingRuntimeShutdownIfIdle?: () => Promise<object>|object,
  *   chooseRecordingDirectory?: () => Promise<string|null>,
+ *   chooseMonitorLogDirectory?: (defaultDir?: string) => Promise<string|null>,
  *   openRecordingFolder?: (directory: string) => Promise<unknown>,
  *   recordingCaptureTargets?: (refresh?: boolean) => Promise<{ displays: object[], windows: object[] }>,
  *   refreshRecordingHotkeys?: () => Promise<unknown>,
  *   getRecordingHotkeyState?: () => object,
  *   onRecordingActionResult?: (result: object) => void,
  *   onRecordingState?: (state: object, previous: object | null) => void,
- *   getRecordingMemorySavingMode?: () => boolean,
  *   recordingEditor?: object,
  *   stabilityLab?: object,
  *   stabilityStore?: object,
@@ -105,7 +106,7 @@ import { isAuthorizedRestrictedRendererIpc, isRestrictedRendererIpcChannel } fro
  * }} ctx
  * @returns {() => Promise<void>}
  */
-export function registerIpc({ backend, store, getWindow, startup = createStartup(), rtssStartup = createRtssStartup(), driverInfo = createDriverInfo(), driverMonitor = null, sysinfo, windowOps, openExternal = async () => {}, registryCatalog = createRegistryCatalog(), registryApply = createRegistryApply(REGISTRY_CATALOG, { isElevated: isElevatedReal }), fpsAdapter = createDxgiFpsAdapter(), fpsLane = null, rtssOverlay = null, rtssFrameLimiter = null, foregroundApi = { detect: async () => null }, memoryUtil = { detect: async () => null }, sysStats = createSysStats(), monitorLog = createMonitorLog({ getDocumentsDir: () => app.getPath('documents') }), appLifecycle = { clearCacheAndRestart: async () => ({ ok: false, restarting: false }) }, rebuildTray = async () => {}, oldIgcl, applyRunner = null, isElevated, buildKind = 'dev', buildCommit = 'unknown', portableWrapperPath = null, startupUpdateCheck = null, bootApplyOutcome = () => null, mock = null, getOverlayWindow = () => null, overlayOps = { getState: async () => ({ exists: false, visible: false, bounds: null, position: 'top-left', scale: 1, enabled: false, hotkeyRegistered: false }), toggle: async () => {} }, onOverlaySettings = async () => {}, getAdvancedOverlayWindow = () => null, advancedOverlayOps = { getState: async () => ({ exists: false, visible: false, position: 'right', scale: 1, enabled: false, hotkeyRegistered: false }), toggle: async () => {} }, advancedOverlayClose = async () => {}, onAdvancedOverlaySettings = async () => {}, sysmanPowerLimits = null, gameProfiles = null, gameScan = null, chooseGameExecutable = async () => null, gameArtwork = async () => null, recordingStore = null, recordingCopyFile = async () => false, recordingEngine = null, recordingLifecycle = null, recordingEditor = null, stabilityLab = null, stabilityStore = null, stabilityWorkload = null, overlayLayoutStore = null, obsStream = null, applyOverlayLayout = async () => {}, chooseRecordingDirectory = async () => null, openRecordingFolder = async () => {}, refreshRecordingHotkeys = async () => null, getRecordingHotkeyState = () => ({ registered: {}, conflicts: {}, error: null }), recordingCaptureTargets = null, onRecordingActionResult = () => {}, onRecordingState = () => {}, getRecordingMemorySavingMode = () => false, nativeTelemetry = false, nativeFanResume = false, nativeArcSleep = false }) {
+export function registerIpc({ backend, store, getWindow, startup = createStartup(), rtssStartup = createRtssStartup(), driverInfo = createDriverInfo(), driverMonitor = null, sysinfo, windowOps, openExternal = async () => {}, registryCatalog = createRegistryCatalog(), registryApply = createRegistryApply(REGISTRY_CATALOG, { isElevated: isElevatedReal }), fpsAdapter = createDxgiFpsAdapter(), fpsLane = null, rtssOverlay = null, rtssFrameLimiter = null, foregroundApi = { detect: async () => null }, memoryUtil = { detect: async () => null }, sysStats = createSysStats(), monitorLog = createMonitorLog({ getDocumentsDir: () => app.getPath('documents'), getLogDir: () => { try { return normalizeMonitorLogDir(store?.loadSettingsSync?.()?.monitorLogDir); } catch { return undefined; } } }), appLifecycle = { clearCacheAndRestart: async () => ({ ok: false, restarting: false }) }, rebuildTray = async () => {}, oldIgcl, applyRunner = null, isElevated, buildKind = 'dev', buildCommit = 'unknown', portableWrapperPath = null, startupUpdateCheck = null, bootApplyOutcome = () => null, mock = null, getOverlayWindow = () => null, overlayOps = { getState: async () => ({ exists: false, visible: false, bounds: null, position: 'top-left', scale: 1, enabled: false, hotkeyRegistered: false }), toggle: async () => {} }, onOverlaySettings = async () => {}, getAdvancedOverlayWindow = () => null, advancedOverlayOps = { getState: async () => ({ exists: false, visible: false, position: 'right', scale: 1, enabled: false, hotkeyRegistered: false }), toggle: async () => {} }, advancedOverlayClose = async () => {}, onAdvancedOverlaySettings = async () => {}, sysmanPowerLimits = null, gameProfiles = null, gameScan = null, chooseGameExecutable = async () => null, gameArtwork = async () => null, recordingStore = null, recordingCopyFile = async () => false, recordingEngine = null, recordingLifecycle = null, recordingEditor = null, stabilityLab = null, stabilityStore = null, stabilityWorkload = null, overlayLayoutStore = null, obsStream = null, applyOverlayLayout = async () => {}, chooseRecordingDirectory = async () => null, chooseMonitorLogDirectory = async () => null, openRecordingFolder = async () => {}, refreshRecordingHotkeys = async () => null, getRecordingHotkeyState = () => ({ registered: {}, conflicts: {}, error: null }), recordingCaptureTargets = null, onRecordingActionResult = () => {}, onRecordingState = () => {}, nativeTelemetry = false, nativeFanResume = false, nativeArcSleep = false }) {
   let maintenancePending = false;
   const pendingIpcRequests = new Set();
   const waitForPendingRequests = async ({ timeoutMs = 15_000 } = {}) => {
@@ -243,8 +244,6 @@ export function registerIpc({ backend, store, getWindow, startup = createStartup
     advancedOverlayOps,
     advancedOverlayClose,
     onAdvancedOverlaySettings,
-    onRecordingMemorySavingSettings: arguments[0]?.onRecordingMemorySavingSettings,
-    getRecordingMemorySavingMode,
     sysmanPowerLimits,
     gameProfiles,
     postprocessSharpening,
@@ -269,6 +268,7 @@ export function registerIpc({ backend, store, getWindow, startup = createStartup
     obsStream,
     applyOverlayLayout,
     chooseRecordingDirectory,
+    chooseMonitorLogDirectory,
     openRecordingFolder,
     refreshRecordingHotkeys,
     getRecordingHotkeyState,
@@ -378,12 +378,9 @@ export function registerIpc({ backend, store, getWindow, startup = createStartup
     });
   }
   void fanResumeController.initialize().catch(() => {});
-  const recordingStateWithSettings = (state) => state && typeof state === 'object'
-    ? { ...state, memorySavingMode: getRecordingMemorySavingMode() === true }
-    : state;
-  let previousRecordingState = recordingStateWithSettings(recordingEngine?.getState?.() ?? null);
+  let previousRecordingState = recordingEngine?.getState?.() ?? null;
   const unsubscribeRecordingState = recordingEngine?.subscribe?.((state) => {
-    const enrichedState = recordingStateWithSettings(state);
+    const enrichedState = state;
     pushRecordingState({ getWindow, state: enrichedState, getHotkeyState: getRecordingHotkeyState });
     // The Advanced Overlay has its own renderer and therefore does not see
     // the main window's recording-state push. Forward the same normalized
@@ -587,13 +584,6 @@ export function registerIpc({ backend, store, getWindow, startup = createStartup
         if (win && !win.isDestroyed()) win.webContents.send(RECORDING_PILL_SETTINGS_CHANNEL, payload);
         const advancedOverlayWin = getAdvancedOverlayWindow();
         if (advancedOverlayWin && !advancedOverlayWin.isDestroyed()) advancedOverlayWin.webContents.send(RECORDING_PILL_SETTINGS_CHANNEL, payload);
-      }
-      if (channel === 'profiles-settings-save' && out && typeof out.memorySavingMode === 'boolean') {
-        const state = recordingStateWithSettings(recordingEngine?.getState?.() ?? null);
-        const win = getWindow();
-        if (win && !win.isDestroyed()) win.webContents.send(RECORDING_STATE_CHANNEL, { ...state, hotkeys: getRecordingHotkeyState() });
-        const advancedOverlayWin = getAdvancedOverlayWindow();
-        if (advancedOverlayWin && !advancedOverlayWin.isDestroyed()) advancedOverlayWin.webContents.send(RECORDING_STATE_CHANNEL, { ...state, hotkeys: getRecordingHotkeyState() });
       }
       // M24 (Part B): the cross-window settings sync - an apply/reset from
       // ANY renderer (the main window OR the advanced-overlay panel) pushes

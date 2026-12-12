@@ -144,11 +144,25 @@ fn arc_sleep(value: Option<&Value>) -> Value {
 /// missing-settings envelope. Optional additive fields stay absent unless the
 /// input contained them. Non-object JSON matches JS boxed-property defaults.
 /// oc_mode_default follows ProfileStore constructor normalization.
+pub(crate) fn is_absolute_win32_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        || value.starts_with("\\\\")
+}
+
+/// The additive log directory: only a non-empty absolute Win32 path string
+/// survives; anything else is treated as unset (the Documents default).
+pub(crate) fn valid_monitor_log_dir(value: Option<&Value>) -> Option<String> {
+    value.and_then(Value::as_str)
+        .filter(|text| is_absolute_win32_path(text))
+        .map(str::to_owned)
+}
+
 pub fn normalize_settings(data: Option<&Value>, oc_mode_default: &str) -> Value {
     let data = data.filter(|v| !v.is_null());
     let get = |key| data.and_then(Value::as_object).and_then(|v| v.get(key));
     let mut out = Map::new();
-    for key in ["waiverAccepted", "ocOnBoot", "advancedModeAccepted", "startWithWindows", "startMinimized", "closeToTray", "monitorLogToFile", "memorySavingMode", "overlayEnabled", "overlayBgEnabled", "overlayChipNames", "overlayRecordingPill", "recordingToastsEnabled", "arcSleepPendingBaseDisable", "advancedOverlayEnabled"] {
+    for key in ["waiverAccepted", "ocOnBoot", "advancedModeAccepted", "startWithWindows", "startMinimized", "closeToTray", "monitorLogToFile", "overlayEnabled", "overlayBgEnabled", "overlayChipNames", "overlayRecordingPill", "recordingToastsEnabled", "arcSleepPendingBaseDisable", "advancedOverlayEnabled"] {
         out.insert(key.into(), json!(true_value(get(key))));
     }
     out.insert("activeProfileId".into(), get("activeProfileId").filter(|v| v.is_string()).cloned().unwrap_or(Value::Null));
@@ -184,6 +198,7 @@ pub fn normalize_settings(data: Option<&Value>, oc_mode_default: &str) -> Value 
     out.insert("arcSleepPendingBaseDisableExpected".into(), expected);
     for (key, modes) in [("activeProfileIds", false), ("ocModes", true)] { if get(key).is_some() { out.insert(key.into(), normalized_map(get(key), modes)); } }
     if get("monitorLogMetrics").is_some() { out.insert("monitorLogMetrics".into(), filtered_strings(get("monitorLogMetrics"), Some(LOG_METRICS), json!(LOG_METRICS))); }
+    if let Some(dir) = valid_monitor_log_dir(get("monitorLogDir")) { out.insert("monitorLogDir".into(), json!(dir)); }
     if get("rtssOnBoot").is_some() { out.insert("rtssOnBoot".into(), json!(true_value(get("rtssOnBoot")))); }
     if let Some(version) = get("lastSeenChangelogVersion").and_then(Value::as_str) { out.insert("lastSeenChangelogVersion".into(), json!(version)); }
     if get("overlayRenderer").is_some() { out.insert("overlayRenderer".into(), overlay_renderer(get("overlayRenderer"))); }
@@ -244,6 +259,16 @@ mod tests {
         assert_eq!(output["monitorLogMetrics"], json!([]));
         assert_eq!(output["rtssOnBoot"], false);
         assert_eq!(output["overlayRenderer"], "rtss");
+    }
+
+    #[test]
+    fn monitor_log_dir_keeps_only_absolute_win32_paths() {
+        assert!(normalize_settings(Some(&json!({"theme": "light"})), "stock").get("monitorLogDir").is_none(), "absent stays absent for old files");
+        assert_eq!(normalize_settings(Some(&json!({"monitorLogDir": "C:\\Logs\\ArcPower"})), "stock")["monitorLogDir"], json!("C:\\Logs\\ArcPower"));
+        assert_eq!(normalize_settings(Some(&json!({"monitorLogDir": "\\\\server\\share\\logs"})), "stock")["monitorLogDir"], json!("\\\\server\\share\\logs"));
+        for garbage in [json!("relative\\path"), json!(""), json!(42), json!(null), json!(["C:\\Logs"])] {
+            assert!(normalize_settings(Some(&json!({"monitorLogDir": garbage})), "stock").get("monitorLogDir").is_none(), "garbage {garbage} is treated as unset");
+        }
     }
 
     #[test]

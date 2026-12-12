@@ -8,6 +8,7 @@
     "theme",
     "monitorLogToFile",
     "monitorLogMetrics",
+    "monitorLogDir",
     "arcSleep",
     "startMinimized",
     "closeToTray",
@@ -19,7 +20,6 @@
     "advancedOverlayEnabled",
     "advancedOverlayHotkeyLetter",
     "advancedOverlayPosition",
-    "memorySavingMode",
     "overlayEnabled",
     "overlayHotkeyLetter",
     "overlayPosition",
@@ -39,7 +39,7 @@
     "overlayTheme"
   ],
   "values": [
-    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": false,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"memorySavingMode\": true,\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
+    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": false,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"monitorLogDir\": \"C:\\\\Logs\\\\ArcPower\",\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
     "{\n  \"schemaVersion\": 3,\n  \"profiles\": [\n    {\n      \"id\": \"p1\",\n      \"deviceKey\": \"gpu-a\"\n    },\n    {\n      \"id\": \"p2\",\n      \"deviceKey\": null\n    },\n    {\n      \"id\": \"p3\"\n    }\n  ]\n}",
     {
       "waiverAccepted": true,
@@ -71,6 +71,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -99,7 +100,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -119,6 +119,7 @@
       "arcSleep",
       "monitorLogToFile",
       "monitorLogMetrics",
+      "monitorLogDir",
       "deviceId",
       "deviceKey",
       "theme",
@@ -142,7 +143,6 @@
       "overlayTheme",
       "overlayRecordingPill",
       "recordingToastsEnabled",
-      "memorySavingMode",
       "advancedOverlayEnabled",
       "advancedOverlayHotkeyLetter",
       "advancedOverlayPosition"
@@ -161,7 +161,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -201,6 +200,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -235,7 +235,6 @@
       "deviceId",
       "deviceKey",
       "theme",
-      "memorySavingMode",
       "overlayEnabled",
       "overlayHotkeyLetter",
       "postprocessScaleHotkey",
@@ -259,6 +258,7 @@
       "advancedOverlayPosition",
       "arcSleep",
       "monitorLogMetrics",
+      "monitorLogDir",
       "activeProfileIds",
       "ocModes",
       "rtssOnBoot",
@@ -323,7 +323,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": false,
-      "memorySavingMode": false,
       "advancedOverlayEnabled": false,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "right"
@@ -361,7 +360,6 @@
       "overlayTheme",
       "overlayRecordingPill",
       "recordingToastsEnabled",
-      "memorySavingMode",
       "advancedOverlayEnabled",
       "advancedOverlayHotkeyLetter",
       "advancedOverlayPosition"
@@ -380,7 +378,6 @@
       "deviceId": null,
       "deviceKey": null,
       "theme": "dark",
-      "memorySavingMode": false,
       "overlayEnabled": false,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -443,7 +440,6 @@
       "deviceId",
       "deviceKey",
       "theme",
-      "memorySavingMode",
       "overlayEnabled",
       "overlayHotkeyLetter",
       "postprocessScaleHotkey",
@@ -503,6 +499,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -531,7 +528,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -550,7 +546,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -590,6 +585,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -640,6 +636,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -668,7 +665,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -687,7 +683,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -727,6 +722,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -777,6 +773,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -805,7 +802,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -824,7 +820,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -864,6 +859,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -914,6 +910,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -942,7 +939,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -961,7 +957,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -1001,6 +996,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -1051,6 +1047,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -1079,7 +1076,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -1098,7 +1094,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -1138,6 +1133,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -1188,6 +1184,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -1216,7 +1213,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -1235,7 +1231,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -1275,6 +1270,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -1325,6 +1321,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -1353,7 +1350,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -1372,7 +1368,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -1412,6 +1407,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-b": "p2"
       },
@@ -1460,6 +1456,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -1488,7 +1485,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -1507,7 +1503,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -1547,6 +1542,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {},
       "ocModes": {
         "gpu-a": "advanced"
@@ -1597,6 +1593,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -1625,7 +1622,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -1684,7 +1680,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": false,
-      "memorySavingMode": false,
       "advancedOverlayEnabled": false,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "right"
@@ -1723,7 +1718,6 @@
       "overlayTheme",
       "overlayRecordingPill",
       "recordingToastsEnabled",
-      "memorySavingMode",
       "advancedOverlayEnabled",
       "advancedOverlayHotkeyLetter",
       "advancedOverlayPosition"
@@ -1742,7 +1736,6 @@
       "deviceId": null,
       "deviceKey": null,
       "theme": "dark",
-      "memorySavingMode": false,
       "overlayEnabled": false,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -1806,7 +1799,6 @@
       "deviceId",
       "deviceKey",
       "theme",
-      "memorySavingMode",
       "overlayEnabled",
       "overlayHotkeyLetter",
       "postprocessScaleHotkey",
@@ -1866,6 +1858,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "red",
@@ -1894,7 +1887,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -1913,7 +1905,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "red",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -1953,6 +1944,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -2003,6 +1995,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "light",
@@ -2031,7 +2024,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -2050,7 +2042,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "light",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -2090,6 +2081,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -2139,6 +2131,7 @@
       "monitorLogMetrics": [
         "fps"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -2167,7 +2160,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -2186,7 +2178,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -2225,6 +2216,7 @@
       "monitorLogMetrics": [
         "fps"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -2272,6 +2264,7 @@
       },
       "monitorLogToFile": true,
       "monitorLogMetrics": [],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -2300,7 +2293,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -2319,7 +2311,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -2356,6 +2347,7 @@
         "adaptiveTargetLoadPct": 90
       },
       "monitorLogMetrics": [],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -2425,6 +2417,7 @@
         "fps-0.1-low",
         "fps-p99"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -2453,7 +2446,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -2472,7 +2464,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -2531,6 +2522,7 @@
         "fps-0.1-low",
         "fps-p99"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -2607,7 +2599,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": false,
-      "memorySavingMode": false,
       "advancedOverlayEnabled": false,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "right"
@@ -2646,7 +2637,6 @@
       "overlayTheme",
       "overlayRecordingPill",
       "recordingToastsEnabled",
-      "memorySavingMode",
       "advancedOverlayEnabled",
       "advancedOverlayHotkeyLetter",
       "advancedOverlayPosition"
@@ -2665,7 +2655,6 @@
       "deviceId": null,
       "deviceKey": null,
       "theme": "dark",
-      "memorySavingMode": false,
       "overlayEnabled": false,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -2731,7 +2720,6 @@
       "deviceId",
       "deviceKey",
       "theme",
-      "memorySavingMode",
       "overlayEnabled",
       "overlayHotkeyLetter",
       "postprocessScaleHotkey",
@@ -2778,7 +2766,7 @@
       "startMinimized": true,
       "closeToTray": true,
       "arcSleep": {
-        "idleEnabled": false,
+        "idleEnabled": true,
         "adaptiveEnabled": false,
         "idleAfterSeconds": 600,
         "idleFps": 45,
@@ -2791,6 +2779,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "D:/Logs/ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -2819,7 +2808,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -2838,7 +2826,482 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
+      "overlayEnabled": true,
+      "overlayHotkeyLetter": "Alt+F8",
+      "postprocessScaleHotkey": "Alt+F10",
+      "overlayPosition": "top-right",
+      "overlayScale": 1.5,
+      "overlayColor": "#123456",
+      "overlayLabelColor": "#abcdef",
+      "overlayValueColor": "#fedcba",
+      "overlayTemperatureUnit": "F",
+      "overlayDeviceKeys": [
+        "gpu-a"
+      ],
+      "overlayStats": [
+        "fps",
+        "gpu-util"
+      ],
+      "overlayBgEnabled": true,
+      "overlayBgColor": "#0a0b0c",
+      "overlayBgOpacity": 0.75,
+      "overlayChipNames": true,
+      "overlayPollMs": 900,
+      "overlayTheme": "classic",
+      "overlayRecordingPill": true,
+      "advancedOverlayEnabled": true,
+      "advancedOverlayHotkeyLetter": "Alt+F9",
+      "advancedOverlayPosition": "left",
+      "arcSleep": {
+        "idleEnabled": true,
+        "adaptiveEnabled": false,
+        "idleAfterSeconds": 600,
+        "idleFps": 45,
+        "adaptiveMinFps": 75,
+        "adaptiveMaxFps": 180,
+        "adaptiveTargetLoadPct": 90
+      },
+      "monitorLogMetrics": [
+        "fps",
+        "gpu-util"
+      ],
+      "monitorLogDir": "D:/Logs/ArcPower",
+      "activeProfileIds": {
+        "gpu-a": "p1"
+      },
+      "ocModes": {
+        "gpu-a": "advanced"
+      },
+      "rtssOnBoot": true,
+      "recordingToastsEnabled": true,
+      "overlayRenderer": "arcpower",
+      "arcSleepFrameLimitBase": {
+        "enabled": true,
+        "value": 75
+      },
+      "arcSleepJournal": {
+        "deviceKey": "gpu-a",
+        "before": 75
+      },
+      "arcSleepPendingBaseDisable": false,
+      "arcSleepPendingBaseDisableExpected": null
+    },
+    {
+      "waiverAccepted": true,
+      "ocOnBoot": false,
+      "activeProfileId": "p1",
+      "activeProfileIds": {
+        "gpu-a": "p1"
+      },
+      "ocMode": "advanced",
+      "ocModes": {
+        "gpu-a": "advanced"
+      },
+      "advancedModeAccepted": true,
+      "startWithWindows": false,
+      "rtssOnBoot": true,
+      "startMinimized": true,
+      "closeToTray": true,
+      "arcSleep": {
+        "idleEnabled": true,
+        "adaptiveEnabled": false,
+        "idleAfterSeconds": 600,
+        "idleFps": 45,
+        "adaptiveMinFps": 75,
+        "adaptiveMaxFps": 180,
+        "adaptiveTargetLoadPct": 90
+      },
+      "monitorLogToFile": true,
+      "monitorLogMetrics": [
+        "fps",
+        "gpu-util"
+      ],
+      "monitorLogDir": "\\\\server\\share\\logs",
+      "deviceId": 1,
+      "deviceKey": "gpu-a",
+      "theme": "midnight",
+      "overlayEnabled": true,
+      "overlayHotkeyLetter": "Alt+F8",
+      "postprocessScaleHotkey": "Alt+F10",
+      "overlayPosition": "top-right",
+      "overlayRenderer": "arcpower",
+      "overlayScale": 1.5,
+      "overlayColor": "#123456",
+      "overlayLabelColor": "#abcdef",
+      "overlayValueColor": "#fedcba",
+      "overlayTemperatureUnit": "F",
+      "overlayStats": [
+        "fps",
+        "gpu-util"
+      ],
+      "overlayDeviceKeys": [
+        "gpu-a"
+      ],
+      "overlayBgEnabled": true,
+      "overlayBgColor": "#0a0b0c",
+      "overlayBgOpacity": 0.75,
+      "overlayChipNames": true,
+      "overlayPollMs": 900,
+      "overlayTheme": "classic",
+      "overlayRecordingPill": true,
+      "recordingToastsEnabled": true,
+      "advancedOverlayEnabled": true,
+      "advancedOverlayHotkeyLetter": "Alt+F9",
+      "advancedOverlayPosition": "left"
+    },
+    {
+      "schemaVersion": 3,
+      "waiverAccepted": true,
+      "ocOnBoot": false,
+      "activeProfileId": "p1",
+      "ocMode": "advanced",
+      "advancedModeAccepted": true,
+      "startWithWindows": false,
+      "startMinimized": true,
+      "closeToTray": true,
+      "monitorLogToFile": true,
+      "deviceId": 1,
+      "deviceKey": "gpu-a",
+      "theme": "midnight",
+      "overlayEnabled": true,
+      "overlayHotkeyLetter": "Alt+F8",
+      "postprocessScaleHotkey": "Alt+F10",
+      "overlayPosition": "top-right",
+      "overlayScale": 1.5,
+      "overlayColor": "#123456",
+      "overlayLabelColor": "#abcdef",
+      "overlayValueColor": "#fedcba",
+      "overlayTemperatureUnit": "F",
+      "overlayDeviceKeys": [
+        "gpu-a"
+      ],
+      "overlayStats": [
+        "fps",
+        "gpu-util"
+      ],
+      "overlayBgEnabled": true,
+      "overlayBgColor": "#0a0b0c",
+      "overlayBgOpacity": 0.75,
+      "overlayChipNames": true,
+      "overlayPollMs": 900,
+      "overlayTheme": "classic",
+      "overlayRecordingPill": true,
+      "advancedOverlayEnabled": true,
+      "advancedOverlayHotkeyLetter": "Alt+F9",
+      "advancedOverlayPosition": "left",
+      "arcSleep": {
+        "idleEnabled": true,
+        "adaptiveEnabled": false,
+        "idleAfterSeconds": 600,
+        "idleFps": 45,
+        "adaptiveMinFps": 75,
+        "adaptiveMaxFps": 180,
+        "adaptiveTargetLoadPct": 90
+      },
+      "monitorLogMetrics": [
+        "fps",
+        "gpu-util"
+      ],
+      "monitorLogDir": "\\\\server\\share\\logs",
+      "activeProfileIds": {
+        "gpu-a": "p1"
+      },
+      "ocModes": {
+        "gpu-a": "advanced"
+      },
+      "rtssOnBoot": true,
+      "recordingToastsEnabled": true,
+      "overlayRenderer": "arcpower",
+      "arcSleepFrameLimitBase": {
+        "enabled": true,
+        "value": 75
+      },
+      "arcSleepJournal": {
+        "deviceKey": "gpu-a",
+        "before": 75
+      },
+      "arcSleepPendingBaseDisable": false,
+      "arcSleepPendingBaseDisableExpected": null
+    },
+    {
+      "waiverAccepted": false,
+      "ocOnBoot": false,
+      "activeProfileId": null,
+      "ocMode": "advanced",
+      "advancedModeAccepted": false,
+      "startWithWindows": false,
+      "startMinimized": false,
+      "closeToTray": false,
+      "arcSleep": {
+        "idleEnabled": false,
+        "adaptiveEnabled": false,
+        "idleAfterSeconds": 300,
+        "idleFps": 30,
+        "adaptiveMinFps": 60,
+        "adaptiveMaxFps": 144,
+        "adaptiveTargetLoadPct": 85
+      },
+      "monitorLogToFile": false,
+      "monitorLogDir": "C:\\Logs\\ArcPower",
+      "deviceId": null,
+      "deviceKey": null,
+      "theme": "dark",
+      "overlayEnabled": false,
+      "overlayHotkeyLetter": "Alt+F8",
+      "postprocessScaleHotkey": "Alt+F10",
+      "overlayPosition": "top-left",
+      "overlayScale": 1,
+      "overlayColor": "#ffffff",
+      "overlayLabelColor": "#ffffff",
+      "overlayValueColor": "#ffffff",
+      "overlayTemperatureUnit": "C",
+      "overlayStats": [
+        "cpu-util",
+        "cpu-temp",
+        "cpu-power",
+        "memory-util",
+        "gpu-util",
+        "gpu-temp",
+        "gpu-power",
+        "gpu-vram",
+        "fps",
+        "api",
+        "frametime"
+      ],
+      "overlayDeviceKeys": null,
+      "overlayBgEnabled": false,
+      "overlayBgColor": "#000000",
+      "overlayBgOpacity": 0.5,
+      "overlayChipNames": false,
+      "overlayPollMs": 600,
+      "overlayTheme": "classic",
+      "overlayRecordingPill": false,
+      "recordingToastsEnabled": false,
+      "advancedOverlayEnabled": false,
+      "advancedOverlayHotkeyLetter": "Alt+F9",
+      "advancedOverlayPosition": "right"
+    },
+    [
+      "waiverAccepted",
+      "ocOnBoot",
+      "activeProfileId",
+      "ocMode",
+      "advancedModeAccepted",
+      "startWithWindows",
+      "startMinimized",
+      "closeToTray",
+      "arcSleep",
+      "monitorLogToFile",
+      "monitorLogDir",
+      "deviceId",
+      "deviceKey",
+      "theme",
+      "overlayEnabled",
+      "overlayHotkeyLetter",
+      "postprocessScaleHotkey",
+      "overlayPosition",
+      "overlayScale",
+      "overlayColor",
+      "overlayLabelColor",
+      "overlayValueColor",
+      "overlayTemperatureUnit",
+      "overlayStats",
+      "overlayDeviceKeys",
+      "overlayBgEnabled",
+      "overlayBgColor",
+      "overlayBgOpacity",
+      "overlayChipNames",
+      "overlayPollMs",
+      "overlayTheme",
+      "overlayRecordingPill",
+      "recordingToastsEnabled",
+      "advancedOverlayEnabled",
+      "advancedOverlayHotkeyLetter",
+      "advancedOverlayPosition"
+    ],
+    {
+      "schemaVersion": 3,
+      "waiverAccepted": false,
+      "ocOnBoot": false,
+      "activeProfileId": null,
+      "ocMode": "advanced",
+      "advancedModeAccepted": false,
+      "startWithWindows": false,
+      "startMinimized": false,
+      "closeToTray": false,
+      "monitorLogToFile": false,
+      "deviceId": null,
+      "deviceKey": null,
+      "theme": "dark",
+      "overlayEnabled": false,
+      "overlayHotkeyLetter": "Alt+F8",
+      "postprocessScaleHotkey": "Alt+F10",
+      "overlayPosition": "top-left",
+      "overlayScale": 1,
+      "overlayColor": "#ffffff",
+      "overlayLabelColor": "#ffffff",
+      "overlayValueColor": "#ffffff",
+      "overlayTemperatureUnit": "C",
+      "overlayDeviceKeys": null,
+      "overlayStats": [
+        "cpu-util",
+        "cpu-temp",
+        "cpu-power",
+        "memory-util",
+        "gpu-util",
+        "gpu-temp",
+        "gpu-power",
+        "gpu-vram",
+        "fps",
+        "api",
+        "frametime"
+      ],
+      "overlayBgEnabled": false,
+      "overlayBgColor": "#000000",
+      "overlayBgOpacity": 0.5,
+      "overlayChipNames": false,
+      "overlayPollMs": 600,
+      "overlayTheme": "classic",
+      "overlayRecordingPill": false,
+      "advancedOverlayEnabled": false,
+      "advancedOverlayHotkeyLetter": "Alt+F9",
+      "advancedOverlayPosition": "right",
+      "arcSleep": {
+        "idleEnabled": false,
+        "adaptiveEnabled": false,
+        "idleAfterSeconds": 300,
+        "idleFps": 30,
+        "adaptiveMinFps": 60,
+        "adaptiveMaxFps": 144,
+        "adaptiveTargetLoadPct": 85
+      },
+      "monitorLogDir": "C:\\Logs\\ArcPower",
+      "recordingToastsEnabled": false,
+      "arcSleepFrameLimitBase": null,
+      "arcSleepJournal": null,
+      "arcSleepPendingBaseDisable": false,
+      "arcSleepPendingBaseDisableExpected": null
+    },
+    [
+      "schemaVersion",
+      "waiverAccepted",
+      "ocOnBoot",
+      "activeProfileId",
+      "ocMode",
+      "advancedModeAccepted",
+      "startWithWindows",
+      "startMinimized",
+      "closeToTray",
+      "monitorLogToFile",
+      "deviceId",
+      "deviceKey",
+      "theme",
+      "overlayEnabled",
+      "overlayHotkeyLetter",
+      "postprocessScaleHotkey",
+      "overlayPosition",
+      "overlayScale",
+      "overlayColor",
+      "overlayLabelColor",
+      "overlayValueColor",
+      "overlayTemperatureUnit",
+      "overlayDeviceKeys",
+      "overlayStats",
+      "overlayBgEnabled",
+      "overlayBgColor",
+      "overlayBgOpacity",
+      "overlayChipNames",
+      "overlayPollMs",
+      "overlayTheme",
+      "overlayRecordingPill",
+      "advancedOverlayEnabled",
+      "advancedOverlayHotkeyLetter",
+      "advancedOverlayPosition",
+      "arcSleep",
+      "monitorLogDir",
+      "recordingToastsEnabled",
+      "arcSleepFrameLimitBase",
+      "arcSleepJournal",
+      "arcSleepPendingBaseDisable",
+      "arcSleepPendingBaseDisableExpected"
+    ],
+    {
+      "waiverAccepted": true,
+      "ocOnBoot": false,
+      "activeProfileId": "p1",
+      "activeProfileIds": {
+        "gpu-a": "p1"
+      },
+      "ocMode": "advanced",
+      "ocModes": {
+        "gpu-a": "advanced"
+      },
+      "advancedModeAccepted": true,
+      "startWithWindows": false,
+      "rtssOnBoot": true,
+      "startMinimized": true,
+      "closeToTray": true,
+      "arcSleep": {
+        "idleEnabled": false,
+        "adaptiveEnabled": false,
+        "idleAfterSeconds": 600,
+        "idleFps": 45,
+        "adaptiveMinFps": 75,
+        "adaptiveMaxFps": 180,
+        "adaptiveTargetLoadPct": 90
+      },
+      "monitorLogToFile": true,
+      "monitorLogMetrics": [
+        "fps",
+        "gpu-util"
+      ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
+      "deviceId": 1,
+      "deviceKey": "gpu-a",
+      "theme": "midnight",
+      "overlayEnabled": true,
+      "overlayHotkeyLetter": "Alt+F8",
+      "postprocessScaleHotkey": "Alt+F10",
+      "overlayPosition": "top-right",
+      "overlayRenderer": "arcpower",
+      "overlayScale": 1.5,
+      "overlayColor": "#123456",
+      "overlayLabelColor": "#abcdef",
+      "overlayValueColor": "#fedcba",
+      "overlayTemperatureUnit": "F",
+      "overlayStats": [
+        "fps",
+        "gpu-util"
+      ],
+      "overlayDeviceKeys": [
+        "gpu-a"
+      ],
+      "overlayBgEnabled": true,
+      "overlayBgColor": "#0a0b0c",
+      "overlayBgOpacity": 0.75,
+      "overlayChipNames": true,
+      "overlayPollMs": 900,
+      "overlayTheme": "classic",
+      "overlayRecordingPill": true,
+      "recordingToastsEnabled": true,
+      "advancedOverlayEnabled": true,
+      "advancedOverlayHotkeyLetter": "Alt+F9",
+      "advancedOverlayPosition": "left"
+    },
+    {
+      "schemaVersion": 3,
+      "waiverAccepted": true,
+      "ocOnBoot": false,
+      "activeProfileId": "p1",
+      "ocMode": "advanced",
+      "advancedModeAccepted": true,
+      "startWithWindows": false,
+      "startMinimized": true,
+      "closeToTray": true,
+      "monitorLogToFile": true,
+      "deviceId": 1,
+      "deviceKey": "gpu-a",
+      "theme": "midnight",
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -2878,6 +3341,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -2928,6 +3392,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -2956,7 +3421,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -2975,7 +3439,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -3015,6 +3478,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -3065,6 +3529,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -3093,7 +3558,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -3112,7 +3576,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -3152,6 +3615,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -3202,6 +3666,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -3230,7 +3695,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -3249,7 +3713,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -3289,6 +3752,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -3362,7 +3826,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": false,
-      "memorySavingMode": false,
       "advancedOverlayEnabled": false,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "right"
@@ -3381,7 +3844,6 @@
       "deviceId": null,
       "deviceKey": null,
       "theme": "dark",
-      "memorySavingMode": false,
       "overlayEnabled": false,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -3460,6 +3922,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -3488,7 +3951,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -3507,7 +3969,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -3547,6 +4008,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -3597,6 +4059,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -3625,7 +4088,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -3644,7 +4106,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -3684,6 +4145,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -3704,7 +4166,7 @@
       "arcSleepPendingBaseDisable": false,
       "arcSleepPendingBaseDisableExpected": null
     },
-    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": false,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": false,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"memorySavingMode\": true,\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
+    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": false,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": false,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"monitorLogDir\": \"C:\\\\Logs\\\\ArcPower\",\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
     {
       "waiverAccepted": true,
       "ocOnBoot": false,
@@ -3735,6 +4197,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -3763,7 +4226,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -3782,7 +4244,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -3822,6 +4283,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -3842,7 +4304,7 @@
       "arcSleepPendingBaseDisable": false,
       "arcSleepPendingBaseDisableExpected": null
     },
-    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": false,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": false,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"memorySavingMode\": true,\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
+    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": false,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": false,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"monitorLogDir\": \"C:\\\\Logs\\\\ArcPower\",\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
     {
       "waiverAccepted": true,
       "ocOnBoot": false,
@@ -3873,6 +4335,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -3901,7 +4364,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -3920,7 +4382,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -3960,6 +4421,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -3980,7 +4442,7 @@
       "arcSleepPendingBaseDisable": false,
       "arcSleepPendingBaseDisableExpected": null
     },
-    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": false,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"memorySavingMode\": true,\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": false,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
+    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": false,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": false,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"monitorLogDir\": \"C:\\\\Logs\\\\ArcPower\",\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
     {
       "waiverAccepted": true,
       "ocOnBoot": false,
@@ -4011,6 +4473,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -4039,7 +4502,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": false,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -4058,7 +4520,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -4098,6 +4559,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -4118,7 +4580,7 @@
       "arcSleepPendingBaseDisable": false,
       "arcSleepPendingBaseDisableExpected": null
     },
-    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": false,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"memorySavingMode\": true,\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": false,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
+    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": false,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": false,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"monitorLogDir\": \"C:\\\\Logs\\\\ArcPower\",\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
     {
       "waiverAccepted": true,
       "ocOnBoot": false,
@@ -4149,6 +4611,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -4177,7 +4640,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -4196,7 +4658,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -4236,6 +4697,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -4256,7 +4718,7 @@
       "arcSleepPendingBaseDisable": false,
       "arcSleepPendingBaseDisableExpected": null
     },
-    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": false,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"memorySavingMode\": true,\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": false,\n  \"recordingToastsEnabled\": false,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
+    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": false,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": false,\n  \"recordingToastsEnabled\": false,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"monitorLogDir\": \"C:\\\\Logs\\\\ArcPower\",\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
     {
       "waiverAccepted": true,
       "ocOnBoot": false,
@@ -4287,6 +4749,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "light",
@@ -4315,7 +4778,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -4334,7 +4796,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "light",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -4374,6 +4835,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -4424,6 +4886,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -4452,7 +4915,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -4471,7 +4933,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -4511,6 +4972,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -4560,6 +5022,7 @@
       "monitorLogMetrics": [
         "fps"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "red",
@@ -4588,7 +5051,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -4607,7 +5069,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "red",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -4646,6 +5107,7 @@
       "monitorLogMetrics": [
         "fps"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -4722,7 +5184,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": false,
-      "memorySavingMode": false,
       "advancedOverlayEnabled": false,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "right"
@@ -4741,7 +5202,6 @@
       "deviceId": null,
       "deviceKey": null,
       "theme": "dark",
-      "memorySavingMode": false,
       "overlayEnabled": false,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -4794,7 +5254,7 @@
       "arcSleepPendingBaseDisableExpected": null
     },
     "{\n  \"schemaVersion\": 3,\n  \"profiles\": []\n}",
-    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": false,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": true,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"memorySavingMode\": true,\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
+    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": false,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": true,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"monitorLogDir\": \"C:\\\\Logs\\\\ArcPower\",\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
     {
       "waiverAccepted": true,
       "ocOnBoot": true,
@@ -4825,6 +5285,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -4853,7 +5314,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -4872,7 +5332,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -4912,6 +5371,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -4932,7 +5392,7 @@
       "arcSleepPendingBaseDisable": false,
       "arcSleepPendingBaseDisableExpected": null
     },
-    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": true,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"memorySavingMode\": true,\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
+    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": true,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"monitorLogDir\": \"C:\\\\Logs\\\\ArcPower\",\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
     {
       "waiverAccepted": true,
       "ocOnBoot": true,
@@ -4963,6 +5423,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "light",
@@ -4991,7 +5452,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -5010,7 +5470,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "light",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -5050,6 +5509,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -5070,7 +5530,7 @@
       "arcSleepPendingBaseDisable": false,
       "arcSleepPendingBaseDisableExpected": null
     },
-    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": true,\n  \"activeProfileId\": \"ghost\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"memorySavingMode\": true,\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
+    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": true,\n  \"activeProfileId\": \"ghost\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"monitorLogDir\": \"C:\\\\Logs\\\\ArcPower\",\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
     {
       "waiverAccepted": true,
       "ocOnBoot": true,
@@ -5101,6 +5561,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -5129,7 +5590,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -5148,7 +5608,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -5188,6 +5647,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -5238,6 +5698,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "light",
@@ -5266,7 +5727,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -5285,7 +5745,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "light",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -5325,6 +5784,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -5345,7 +5805,7 @@
       "arcSleepPendingBaseDisable": false,
       "arcSleepPendingBaseDisableExpected": null
     },
-    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": true,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"memorySavingMode\": true,\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-b\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
+    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": true,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-b\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"monitorLogDir\": \"C:\\\\Logs\\\\ArcPower\",\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
     {
       "waiverAccepted": true,
       "ocOnBoot": true,
@@ -5376,6 +5836,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -5404,7 +5865,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -5423,7 +5883,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -5463,6 +5922,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-b": "p1"
       },
@@ -5513,6 +5973,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "light",
@@ -5541,7 +6002,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -5560,7 +6020,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "light",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -5600,6 +6059,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-b": "p1"
       },
@@ -5620,7 +6080,7 @@
       "arcSleepPendingBaseDisable": false,
       "arcSleepPendingBaseDisableExpected": null
     },
-    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": true,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"memorySavingMode\": true,\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"ghost\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
+    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": true,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"ghost\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"monitorLogDir\": \"C:\\\\Logs\\\\ArcPower\",\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null\n}",
     {
       "waiverAccepted": true,
       "ocOnBoot": true,
@@ -5651,6 +6111,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -5679,7 +6140,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -5698,7 +6158,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -5738,6 +6197,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "ghost"
       },
@@ -5788,6 +6248,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "light",
@@ -5816,7 +6277,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -5835,7 +6295,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "light",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -5875,6 +6334,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "ghost"
       },
@@ -5949,7 +6409,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": false,
-      "memorySavingMode": false,
       "advancedOverlayEnabled": false,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "right"
@@ -5968,7 +6427,6 @@
       "deviceId": null,
       "deviceKey": null,
       "theme": "yellow",
-      "memorySavingMode": false,
       "overlayEnabled": false,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -6047,6 +6505,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -6075,7 +6534,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Control+O",
       "advancedOverlayPosition": "left"
@@ -6094,7 +6552,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -6134,6 +6591,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -6185,6 +6643,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
@@ -6213,7 +6672,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -6234,6 +6692,7 @@
       "arcSleep",
       "monitorLogToFile",
       "monitorLogMetrics",
+      "monitorLogDir",
       "deviceId",
       "deviceKey",
       "theme",
@@ -6257,7 +6716,6 @@
       "overlayTheme",
       "overlayRecordingPill",
       "recordingToastsEnabled",
-      "memorySavingMode",
       "advancedOverlayEnabled",
       "advancedOverlayHotkeyLetter",
       "advancedOverlayPosition"
@@ -6276,7 +6734,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "midnight",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -6316,6 +6773,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -6351,7 +6809,6 @@
       "deviceId",
       "deviceKey",
       "theme",
-      "memorySavingMode",
       "overlayEnabled",
       "overlayHotkeyLetter",
       "postprocessScaleHotkey",
@@ -6375,6 +6832,7 @@
       "advancedOverlayPosition",
       "arcSleep",
       "monitorLogMetrics",
+      "monitorLogDir",
       "activeProfileIds",
       "ocModes",
       "rtssOnBoot",
@@ -6440,7 +6898,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": false,
       "recordingToastsEnabled": false,
-      "memorySavingMode": false,
       "advancedOverlayEnabled": false,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "right"
@@ -6479,7 +6936,6 @@
       "overlayTheme",
       "overlayRecordingPill",
       "recordingToastsEnabled",
-      "memorySavingMode",
       "advancedOverlayEnabled",
       "advancedOverlayHotkeyLetter",
       "advancedOverlayPosition"
@@ -6498,7 +6954,6 @@
       "deviceId": null,
       "deviceKey": null,
       "theme": "light",
-      "memorySavingMode": false,
       "overlayEnabled": false,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -6562,7 +7017,6 @@
       "deviceId",
       "deviceKey",
       "theme",
-      "memorySavingMode",
       "overlayEnabled",
       "overlayHotkeyLetter",
       "postprocessScaleHotkey",
@@ -6592,7 +7046,7 @@
       "arcSleepPendingBaseDisable",
       "arcSleepPendingBaseDisableExpected"
     ],
-    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": false,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"memorySavingMode\": true,\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null,\n  \"lastSeenChangelogVersion\": \"1.3.0\"\n}",
+    "{\n  \"schemaVersion\": 3,\n  \"waiverAccepted\": true,\n  \"ocOnBoot\": false,\n  \"activeProfileId\": \"p1\",\n  \"ocMode\": \"advanced\",\n  \"advancedModeAccepted\": true,\n  \"startWithWindows\": false,\n  \"startMinimized\": true,\n  \"closeToTray\": true,\n  \"monitorLogToFile\": true,\n  \"deviceId\": 1,\n  \"deviceKey\": \"gpu-a\",\n  \"theme\": \"midnight\",\n  \"overlayEnabled\": true,\n  \"overlayHotkeyLetter\": \"Alt+F8\",\n  \"postprocessScaleHotkey\": \"Alt+F10\",\n  \"overlayPosition\": \"top-right\",\n  \"overlayScale\": 1.5,\n  \"overlayColor\": \"#123456\",\n  \"overlayLabelColor\": \"#abcdef\",\n  \"overlayValueColor\": \"#fedcba\",\n  \"overlayTemperatureUnit\": \"F\",\n  \"overlayStats\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"overlayDeviceKeys\": [\n    \"gpu-a\"\n  ],\n  \"overlayBgEnabled\": true,\n  \"overlayBgColor\": \"#0a0b0c\",\n  \"overlayBgOpacity\": 0.75,\n  \"overlayChipNames\": true,\n  \"overlayPollMs\": 900,\n  \"overlayTheme\": \"classic\",\n  \"overlayRecordingPill\": true,\n  \"recordingToastsEnabled\": true,\n  \"advancedOverlayEnabled\": true,\n  \"advancedOverlayHotkeyLetter\": \"Alt+F9\",\n  \"advancedOverlayPosition\": \"left\",\n  \"activeProfileIds\": {\n    \"gpu-a\": \"p1\"\n  },\n  \"ocModes\": {\n    \"gpu-a\": \"advanced\"\n  },\n  \"monitorLogMetrics\": [\n    \"fps\",\n    \"gpu-util\"\n  ],\n  \"monitorLogDir\": \"C:\\\\Logs\\\\ArcPower\",\n  \"rtssOnBoot\": true,\n  \"overlayRenderer\": \"capframex\",\n  \"arcSleep\": {\n    \"idleEnabled\": true,\n    \"adaptiveEnabled\": false,\n    \"idleAfterSeconds\": 600,\n    \"idleFps\": 45,\n    \"adaptiveMinFps\": 75,\n    \"adaptiveMaxFps\": 180,\n    \"adaptiveTargetLoadPct\": 90\n  },\n  \"arcSleepFrameLimitBase\": {\n    \"enabled\": true,\n    \"value\": 75\n  },\n  \"arcSleepJournal\": {\n    \"deviceKey\": \"gpu-a\",\n    \"before\": 75\n  },\n  \"arcSleepPendingBaseDisable\": false,\n  \"arcSleepPendingBaseDisableExpected\": null,\n  \"lastSeenChangelogVersion\": \"1.3.0\"\n}",
     {
       "waiverAccepted": true,
       "ocOnBoot": false,
@@ -6624,6 +7078,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "dark",
@@ -6652,7 +7107,6 @@
       "overlayTheme": "classic",
       "overlayRecordingPill": true,
       "recordingToastsEnabled": true,
-      "memorySavingMode": true,
       "advancedOverlayEnabled": true,
       "advancedOverlayHotkeyLetter": "Alt+F9",
       "advancedOverlayPosition": "left"
@@ -6671,7 +7125,6 @@
       "deviceId": 1,
       "deviceKey": "gpu-a",
       "theme": "dark",
-      "memorySavingMode": true,
       "overlayEnabled": true,
       "overlayHotkeyLetter": "Alt+F8",
       "postprocessScaleHotkey": "Alt+F10",
@@ -6711,6 +7164,7 @@
         "fps",
         "gpu-util"
       ],
+      "monitorLogDir": "C:\\Logs\\ArcPower",
       "activeProfileIds": {
         "gpu-a": "p1"
       },
@@ -8334,6 +8788,338 @@
       "expectedError": null
     },
     {
+      "name": "monitorLogDir absolute",
+      "mode": "advanced",
+      "initialSettingsJson": 0,
+      "initialProfilesJson": 1,
+      "wire": {
+        "t": "array",
+        "v": [
+          {
+            "t": "object",
+            "v": [
+              [
+                "monitorLogDir",
+                {
+                  "t": "string",
+                  "v": "C:\\Logs\\ArcPower"
+                }
+              ]
+            ]
+          }
+        ]
+      },
+      "rejected": false,
+      "delegate": false,
+      "registration": {
+        "mode": "run",
+        "error": null,
+        "calls": [
+          false
+        ]
+      },
+      "expectedNext": 2,
+      "expectedNextKeys": 3,
+      "expectedPersisted": 4,
+      "expectedPersistedKeys": 5,
+      "expectedError": null
+    },
+    {
+      "name": "monitorLogDir forward slash",
+      "mode": "advanced",
+      "initialSettingsJson": 0,
+      "initialProfilesJson": 1,
+      "wire": {
+        "t": "array",
+        "v": [
+          {
+            "t": "object",
+            "v": [
+              [
+                "monitorLogDir",
+                {
+                  "t": "string",
+                  "v": "D:/Logs/ArcPower"
+                }
+              ]
+            ]
+          }
+        ]
+      },
+      "rejected": false,
+      "delegate": false,
+      "registration": {
+        "mode": "run",
+        "error": null,
+        "calls": [
+          false
+        ]
+      },
+      "expectedNext": 47,
+      "expectedNextKeys": 3,
+      "expectedPersisted": 48,
+      "expectedPersistedKeys": 5,
+      "expectedError": null
+    },
+    {
+      "name": "monitorLogDir UNC",
+      "mode": "advanced",
+      "initialSettingsJson": 0,
+      "initialProfilesJson": 1,
+      "wire": {
+        "t": "array",
+        "v": [
+          {
+            "t": "object",
+            "v": [
+              [
+                "monitorLogDir",
+                {
+                  "t": "string",
+                  "v": "\\\\server\\share\\logs"
+                }
+              ]
+            ]
+          }
+        ]
+      },
+      "rejected": false,
+      "delegate": false,
+      "registration": {
+        "mode": "run",
+        "error": null,
+        "calls": [
+          false
+        ]
+      },
+      "expectedNext": 49,
+      "expectedNextKeys": 3,
+      "expectedPersisted": 50,
+      "expectedPersistedKeys": 5,
+      "expectedError": null
+    },
+    {
+      "name": "monitorLogDir relative",
+      "mode": "advanced",
+      "initialSettingsJson": 0,
+      "initialProfilesJson": 1,
+      "wire": {
+        "t": "array",
+        "v": [
+          {
+            "t": "object",
+            "v": [
+              [
+                "monitorLogDir",
+                {
+                  "t": "string",
+                  "v": "Logs\\ArcPower"
+                }
+              ]
+            ]
+          }
+        ]
+      },
+      "rejected": false,
+      "delegate": false,
+      "registration": {
+        "mode": "run",
+        "error": null,
+        "calls": [
+          false
+        ]
+      },
+      "expectedNext": 2,
+      "expectedNextKeys": 3,
+      "expectedPersisted": 4,
+      "expectedPersistedKeys": 5,
+      "expectedError": null
+    },
+    {
+      "name": "monitorLogDir empty",
+      "mode": "advanced",
+      "initialSettingsJson": 0,
+      "initialProfilesJson": 1,
+      "wire": {
+        "t": "array",
+        "v": [
+          {
+            "t": "object",
+            "v": [
+              [
+                "monitorLogDir",
+                {
+                  "t": "string",
+                  "v": ""
+                }
+              ]
+            ]
+          }
+        ]
+      },
+      "rejected": false,
+      "delegate": false,
+      "registration": {
+        "mode": "run",
+        "error": null,
+        "calls": [
+          false
+        ]
+      },
+      "expectedNext": 2,
+      "expectedNextKeys": 3,
+      "expectedPersisted": 4,
+      "expectedPersistedKeys": 5,
+      "expectedError": null
+    },
+    {
+      "name": "monitorLogDir number",
+      "mode": "advanced",
+      "initialSettingsJson": 0,
+      "initialProfilesJson": 1,
+      "wire": {
+        "t": "array",
+        "v": [
+          {
+            "t": "object",
+            "v": [
+              [
+                "monitorLogDir",
+                {
+                  "t": "number",
+                  "v": 42
+                }
+              ]
+            ]
+          }
+        ]
+      },
+      "rejected": false,
+      "delegate": false,
+      "registration": {
+        "mode": "run",
+        "error": null,
+        "calls": [
+          false
+        ]
+      },
+      "expectedNext": 2,
+      "expectedNextKeys": 3,
+      "expectedPersisted": 4,
+      "expectedPersistedKeys": 5,
+      "expectedError": null
+    },
+    {
+      "name": "monitorLogDir null",
+      "mode": "advanced",
+      "initialSettingsJson": 0,
+      "initialProfilesJson": 1,
+      "wire": {
+        "t": "array",
+        "v": [
+          {
+            "t": "object",
+            "v": [
+              [
+                "monitorLogDir",
+                {
+                  "t": "null"
+                }
+              ]
+            ]
+          }
+        ]
+      },
+      "rejected": false,
+      "delegate": false,
+      "registration": {
+        "mode": "run",
+        "error": null,
+        "calls": [
+          false
+        ]
+      },
+      "expectedNext": 2,
+      "expectedNextKeys": 3,
+      "expectedPersisted": 4,
+      "expectedPersistedKeys": 5,
+      "expectedError": null
+    },
+    {
+      "name": "monitorLogDir absolute on a legacy document",
+      "mode": "advanced",
+      "initialSettingsJson": 6,
+      "initialProfilesJson": 1,
+      "wire": {
+        "t": "array",
+        "v": [
+          {
+            "t": "object",
+            "v": [
+              [
+                "monitorLogDir",
+                {
+                  "t": "string",
+                  "v": "C:\\Logs\\ArcPower"
+                }
+              ]
+            ]
+          }
+        ]
+      },
+      "rejected": false,
+      "delegate": false,
+      "registration": {
+        "mode": "run",
+        "error": null,
+        "calls": [
+          false
+        ]
+      },
+      "expectedNext": 51,
+      "expectedNextKeys": 52,
+      "expectedPersisted": 53,
+      "expectedPersistedKeys": 54,
+      "expectedError": null
+    },
+    {
+      "name": "monitorLogDir relative on a legacy document",
+      "mode": "advanced",
+      "initialSettingsJson": 6,
+      "initialProfilesJson": 1,
+      "wire": {
+        "t": "array",
+        "v": [
+          {
+            "t": "object",
+            "v": [
+              [
+                "monitorLogDir",
+                {
+                  "t": "string",
+                  "v": "relative\\path"
+                }
+              ]
+            ]
+          }
+        ]
+      },
+      "rejected": false,
+      "delegate": false,
+      "registration": {
+        "mode": "run",
+        "error": null,
+        "calls": [
+          false
+        ]
+      },
+      "expectedNext": 7,
+      "expectedNextKeys": 8,
+      "expectedPersisted": 9,
+      "expectedPersistedKeys": 10,
+      "expectedError": null
+    },
+    {
       "name": "arcSleep idle off",
       "mode": "advanced",
       "initialSettingsJson": 0,
@@ -8372,9 +9158,9 @@
           false
         ]
       },
-      "expectedNext": 47,
+      "expectedNext": 55,
       "expectedNextKeys": 3,
-      "expectedPersisted": 48,
+      "expectedPersisted": 56,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -8462,9 +9248,9 @@
           false
         ]
       },
-      "expectedNext": 49,
+      "expectedNext": 57,
       "expectedNextKeys": 3,
-      "expectedPersisted": 50,
+      "expectedPersisted": 58,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -8514,9 +9300,9 @@
           false
         ]
       },
-      "expectedNext": 51,
+      "expectedNext": 59,
       "expectedNextKeys": 3,
-      "expectedPersisted": 52,
+      "expectedPersisted": 60,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -8559,9 +9345,9 @@
           false
         ]
       },
-      "expectedNext": 53,
+      "expectedNext": 61,
       "expectedNextKeys": 3,
-      "expectedPersisted": 54,
+      "expectedPersisted": 62,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -8759,9 +9545,9 @@
           false
         ]
       },
-      "expectedNext": 55,
+      "expectedNext": 63,
       "expectedNextKeys": 8,
-      "expectedPersisted": 56,
+      "expectedPersisted": 64,
       "expectedPersistedKeys": 10,
       "expectedError": null
     },
@@ -8803,9 +9589,9 @@
           false
         ]
       },
-      "expectedNext": 57,
+      "expectedNext": 65,
       "expectedNextKeys": 3,
-      "expectedPersisted": 58,
+      "expectedPersisted": 66,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -8848,9 +9634,9 @@
           false
         ]
       },
-      "expectedNext": 57,
+      "expectedNext": 65,
       "expectedNextKeys": 3,
-      "expectedPersisted": 58,
+      "expectedPersisted": 66,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -8965,9 +9751,9 @@
           false
         ]
       },
-      "expectedNext": 59,
+      "expectedNext": 67,
       "expectedNextKeys": 3,
-      "expectedPersisted": 60,
+      "expectedPersisted": 68,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -9002,9 +9788,9 @@
           false
         ]
       },
-      "expectedNext": 59,
+      "expectedNext": 67,
       "expectedNextKeys": 3,
-      "expectedPersisted": 60,
+      "expectedPersisted": 68,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -9039,9 +9825,9 @@
           false
         ]
       },
-      "expectedNext": 59,
+      "expectedNext": 67,
       "expectedNextKeys": 3,
-      "expectedPersisted": 60,
+      "expectedPersisted": 68,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -9075,16 +9861,16 @@
           false
         ]
       },
-      "expectedNext": 59,
+      "expectedNext": 67,
       "expectedNextKeys": 3,
-      "expectedPersisted": 60,
+      "expectedPersisted": 68,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "start minimized true over a stored false",
       "mode": "advanced",
-      "initialSettingsJson": 61,
+      "initialSettingsJson": 69,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -9149,9 +9935,9 @@
           false
         ]
       },
-      "expectedNext": 59,
+      "expectedNext": 67,
       "expectedNextKeys": 3,
-      "expectedPersisted": 60,
+      "expectedPersisted": 68,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -9223,9 +10009,9 @@
           false
         ]
       },
-      "expectedNext": 62,
+      "expectedNext": 70,
       "expectedNextKeys": 3,
-      "expectedPersisted": 63,
+      "expectedPersisted": 71,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -9260,9 +10046,9 @@
           false
         ]
       },
-      "expectedNext": 62,
+      "expectedNext": 70,
       "expectedNextKeys": 3,
-      "expectedPersisted": 63,
+      "expectedPersisted": 71,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -9297,9 +10083,9 @@
           false
         ]
       },
-      "expectedNext": 62,
+      "expectedNext": 70,
       "expectedNextKeys": 3,
-      "expectedPersisted": 63,
+      "expectedPersisted": 71,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -9333,16 +10119,16 @@
           false
         ]
       },
-      "expectedNext": 62,
+      "expectedNext": 70,
       "expectedNextKeys": 3,
-      "expectedPersisted": 63,
+      "expectedPersisted": 71,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "close to tray true over a stored false",
       "mode": "advanced",
-      "initialSettingsJson": 64,
+      "initialSettingsJson": 72,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -9407,9 +10193,9 @@
           false
         ]
       },
-      "expectedNext": 62,
+      "expectedNext": 70,
       "expectedNextKeys": 3,
-      "expectedPersisted": 63,
+      "expectedPersisted": 71,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -9481,9 +10267,9 @@
           false
         ]
       },
-      "expectedNext": 65,
+      "expectedNext": 73,
       "expectedNextKeys": 3,
-      "expectedPersisted": 66,
+      "expectedPersisted": 74,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -9518,9 +10304,9 @@
           false
         ]
       },
-      "expectedNext": 65,
+      "expectedNext": 73,
       "expectedNextKeys": 3,
-      "expectedPersisted": 66,
+      "expectedPersisted": 74,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -9555,9 +10341,9 @@
           false
         ]
       },
-      "expectedNext": 65,
+      "expectedNext": 73,
       "expectedNextKeys": 3,
-      "expectedPersisted": 66,
+      "expectedPersisted": 74,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -9591,16 +10377,16 @@
           false
         ]
       },
-      "expectedNext": 65,
+      "expectedNext": 73,
       "expectedNextKeys": 3,
-      "expectedPersisted": 66,
+      "expectedPersisted": 74,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "overlay recording pill true over a stored false",
       "mode": "advanced",
-      "initialSettingsJson": 67,
+      "initialSettingsJson": 75,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -9665,9 +10451,9 @@
           false
         ]
       },
-      "expectedNext": 65,
+      "expectedNext": 73,
       "expectedNextKeys": 3,
-      "expectedPersisted": 66,
+      "expectedPersisted": 74,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -9739,9 +10525,9 @@
           false
         ]
       },
-      "expectedNext": 68,
+      "expectedNext": 76,
       "expectedNextKeys": 3,
-      "expectedPersisted": 69,
+      "expectedPersisted": 77,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -9776,9 +10562,9 @@
           false
         ]
       },
-      "expectedNext": 68,
+      "expectedNext": 76,
       "expectedNextKeys": 3,
-      "expectedPersisted": 69,
+      "expectedPersisted": 77,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -9813,9 +10599,9 @@
           false
         ]
       },
-      "expectedNext": 68,
+      "expectedNext": 76,
       "expectedNextKeys": 3,
-      "expectedPersisted": 69,
+      "expectedPersisted": 77,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -9849,16 +10635,16 @@
           false
         ]
       },
-      "expectedNext": 68,
+      "expectedNext": 76,
       "expectedNextKeys": 3,
-      "expectedPersisted": 69,
+      "expectedPersisted": 77,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "recording toasts true over a stored false",
       "mode": "advanced",
-      "initialSettingsJson": 70,
+      "initialSettingsJson": 78,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -9923,9 +10709,9 @@
           false
         ]
       },
-      "expectedNext": 68,
+      "expectedNext": 76,
       "expectedNextKeys": 3,
-      "expectedPersisted": 69,
+      "expectedPersisted": 77,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -10011,16 +10797,16 @@
           true
         ]
       },
-      "expectedNext": 71,
+      "expectedNext": 79,
       "expectedNextKeys": 3,
-      "expectedPersisted": 72,
+      "expectedPersisted": 80,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "pill and toasts together over stored false",
       "mode": "advanced",
-      "initialSettingsJson": 73,
+      "initialSettingsJson": 81,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -10099,9 +10885,9 @@
           true
         ]
       },
-      "expectedNext": 74,
+      "expectedNext": 82,
       "expectedNextKeys": 3,
-      "expectedPersisted": 75,
+      "expectedPersisted": 83,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -10158,9 +10944,9 @@
           true
         ]
       },
-      "expectedNext": 76,
+      "expectedNext": 84,
       "expectedNextKeys": 3,
-      "expectedPersisted": 77,
+      "expectedPersisted": 85,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -10214,9 +11000,9 @@
           false
         ]
       },
-      "expectedNext": 78,
+      "expectedNext": 86,
       "expectedNextKeys": 3,
-      "expectedPersisted": 79,
+      "expectedPersisted": 87,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -10274,9 +11060,9 @@
           false
         ]
       },
-      "expectedNext": 80,
+      "expectedNext": 88,
       "expectedNextKeys": 30,
-      "expectedPersisted": 81,
+      "expectedPersisted": 89,
       "expectedPersistedKeys": 32,
       "expectedError": null
     },
@@ -10580,7 +11366,7 @@
       "name": "startup matrix no intent \"{\"startWithWindows\":false,\"ocOnBoot\":false}\" none run",
       "mode": "advanced",
       "initialSettingsJson": 0,
-      "initialProfilesJson": 82,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -10617,7 +11403,7 @@
       "name": "startup matrix no intent \"{\"startWithWindows\":false,\"ocOnBoot\":false}\" none run unrelated save",
       "mode": "advanced",
       "initialSettingsJson": 0,
-      "initialProfilesJson": 82,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -10654,7 +11440,7 @@
       "name": "startup matrix no intent \"{\"startWithWindows\":false,\"ocOnBoot\":false}\" none run failing",
       "mode": "advanced",
       "initialSettingsJson": 0,
-      "initialProfilesJson": 82,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -10691,7 +11477,7 @@
       "name": "startup matrix no intent \"{\"startWithWindows\":false,\"ocOnBoot\":false}\" none run failing unrelated save",
       "mode": "advanced",
       "initialSettingsJson": 0,
-      "initialProfilesJson": 82,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -10728,7 +11514,7 @@
       "name": "startup matrix no intent \"{\"startWithWindows\":false,\"ocOnBoot\":false}\" none task",
       "mode": "advanced",
       "initialSettingsJson": 0,
-      "initialProfilesJson": 82,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -10765,7 +11551,7 @@
       "name": "startup matrix no intent \"{\"startWithWindows\":false,\"ocOnBoot\":false}\" none task unrelated save",
       "mode": "advanced",
       "initialSettingsJson": 0,
-      "initialProfilesJson": 82,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -10802,7 +11588,7 @@
       "name": "startup matrix no intent \"{\"startWithWindows\":false,\"ocOnBoot\":false}\" none task failing",
       "mode": "advanced",
       "initialSettingsJson": 0,
-      "initialProfilesJson": 82,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -10839,7 +11625,7 @@
       "name": "startup matrix no intent \"{\"startWithWindows\":false,\"ocOnBoot\":false}\" none task failing unrelated save",
       "mode": "advanced",
       "initialSettingsJson": 0,
-      "initialProfilesJson": 82,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -10875,7 +11661,7 @@
     {
       "name": "startup matrix start with windows \"{\"startWithWindows\":true,\"ocOnBoot\":false}\" active run",
       "mode": "advanced",
-      "initialSettingsJson": 83,
+      "initialSettingsJson": 91,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -10903,16 +11689,16 @@
           true
         ]
       },
-      "expectedNext": 84,
+      "expectedNext": 92,
       "expectedNextKeys": 3,
-      "expectedPersisted": 85,
+      "expectedPersisted": 93,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix start with windows \"{\"startWithWindows\":true,\"ocOnBoot\":false}\" active run unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 83,
+      "initialSettingsJson": 91,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -10940,16 +11726,16 @@
           true
         ]
       },
-      "expectedNext": 74,
+      "expectedNext": 82,
       "expectedNextKeys": 3,
-      "expectedPersisted": 75,
+      "expectedPersisted": 83,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix start with windows \"{\"startWithWindows\":true,\"ocOnBoot\":false}\" active run failing",
       "mode": "advanced",
-      "initialSettingsJson": 83,
+      "initialSettingsJson": 91,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -10977,16 +11763,16 @@
           true
         ]
       },
-      "expectedNext": 84,
+      "expectedNext": 92,
       "expectedNextKeys": 3,
-      "expectedPersisted": 85,
+      "expectedPersisted": 93,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix start with windows \"{\"startWithWindows\":true,\"ocOnBoot\":false}\" active run failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 83,
+      "initialSettingsJson": 91,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -11014,16 +11800,16 @@
           true
         ]
       },
-      "expectedNext": 74,
+      "expectedNext": 82,
       "expectedNextKeys": 3,
-      "expectedPersisted": 75,
+      "expectedPersisted": 83,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix start with windows \"{\"startWithWindows\":true,\"ocOnBoot\":false}\" active task",
       "mode": "advanced",
-      "initialSettingsJson": 83,
+      "initialSettingsJson": 91,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -11051,16 +11837,16 @@
           true
         ]
       },
-      "expectedNext": 84,
+      "expectedNext": 92,
       "expectedNextKeys": 3,
-      "expectedPersisted": 85,
+      "expectedPersisted": 93,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix start with windows \"{\"startWithWindows\":true,\"ocOnBoot\":false}\" active task unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 83,
+      "initialSettingsJson": 91,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -11088,16 +11874,16 @@
           true
         ]
       },
-      "expectedNext": 74,
+      "expectedNext": 82,
       "expectedNextKeys": 3,
-      "expectedPersisted": 75,
+      "expectedPersisted": 83,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix start with windows \"{\"startWithWindows\":true,\"ocOnBoot\":false}\" active task failing",
       "mode": "advanced",
-      "initialSettingsJson": 83,
+      "initialSettingsJson": 91,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -11127,14 +11913,14 @@
       },
       "expectedNext": 11,
       "expectedNextKeys": 11,
-      "expectedPersisted": 85,
+      "expectedPersisted": 93,
       "expectedPersistedKeys": 5,
       "expectedError": "startup-set: administrator approval is required"
     },
     {
       "name": "startup matrix start with windows \"{\"startWithWindows\":true,\"ocOnBoot\":false}\" active task failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 83,
+      "initialSettingsJson": 91,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -11162,17 +11948,17 @@
           true
         ]
       },
-      "expectedNext": 74,
+      "expectedNext": 82,
       "expectedNextKeys": 3,
-      "expectedPersisted": 75,
+      "expectedPersisted": 83,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix start with windows \"{\"startWithWindows\":true,\"ocOnBoot\":false}\" none run",
       "mode": "advanced",
-      "initialSettingsJson": 83,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 91,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -11199,17 +11985,17 @@
           true
         ]
       },
-      "expectedNext": 84,
+      "expectedNext": 92,
       "expectedNextKeys": 3,
-      "expectedPersisted": 85,
+      "expectedPersisted": 93,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix start with windows \"{\"startWithWindows\":true,\"ocOnBoot\":false}\" none run unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 83,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 91,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -11236,17 +12022,17 @@
           true
         ]
       },
-      "expectedNext": 74,
+      "expectedNext": 82,
       "expectedNextKeys": 3,
-      "expectedPersisted": 75,
+      "expectedPersisted": 83,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix start with windows \"{\"startWithWindows\":true,\"ocOnBoot\":false}\" none run failing",
       "mode": "advanced",
-      "initialSettingsJson": 83,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 91,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -11273,17 +12059,17 @@
           true
         ]
       },
-      "expectedNext": 84,
+      "expectedNext": 92,
       "expectedNextKeys": 3,
-      "expectedPersisted": 85,
+      "expectedPersisted": 93,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix start with windows \"{\"startWithWindows\":true,\"ocOnBoot\":false}\" none run failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 83,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 91,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -11310,17 +12096,17 @@
           true
         ]
       },
-      "expectedNext": 74,
+      "expectedNext": 82,
       "expectedNextKeys": 3,
-      "expectedPersisted": 75,
+      "expectedPersisted": 83,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix start with windows \"{\"startWithWindows\":true,\"ocOnBoot\":false}\" none task",
       "mode": "advanced",
-      "initialSettingsJson": 83,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 91,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -11347,17 +12133,17 @@
           true
         ]
       },
-      "expectedNext": 84,
+      "expectedNext": 92,
       "expectedNextKeys": 3,
-      "expectedPersisted": 85,
+      "expectedPersisted": 93,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix start with windows \"{\"startWithWindows\":true,\"ocOnBoot\":false}\" none task unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 83,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 91,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -11384,17 +12170,17 @@
           true
         ]
       },
-      "expectedNext": 74,
+      "expectedNext": 82,
       "expectedNextKeys": 3,
-      "expectedPersisted": 75,
+      "expectedPersisted": 83,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix start with windows \"{\"startWithWindows\":true,\"ocOnBoot\":false}\" none task failing",
       "mode": "advanced",
-      "initialSettingsJson": 83,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 91,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -11423,15 +12209,15 @@
       },
       "expectedNext": 11,
       "expectedNextKeys": 11,
-      "expectedPersisted": 85,
+      "expectedPersisted": 93,
       "expectedPersistedKeys": 5,
       "expectedError": "startup-set: administrator approval is required"
     },
     {
       "name": "startup matrix start with windows \"{\"startWithWindows\":true,\"ocOnBoot\":false}\" none task failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 83,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 91,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -11458,16 +12244,16 @@
           true
         ]
       },
-      "expectedNext": 74,
+      "expectedNext": 82,
       "expectedNextKeys": 3,
-      "expectedPersisted": 75,
+      "expectedPersisted": 83,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot without a profile \"{\"ocOnBoot\":true}\" active run",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -11504,7 +12290,7 @@
     {
       "name": "startup matrix ocOnBoot without a profile \"{\"ocOnBoot\":true}\" active run unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -11532,16 +12318,16 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot without a profile \"{\"ocOnBoot\":true}\" active run failing",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -11578,7 +12364,7 @@
     {
       "name": "startup matrix ocOnBoot without a profile \"{\"ocOnBoot\":true}\" active run failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -11606,16 +12392,16 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot without a profile \"{\"ocOnBoot\":true}\" active task",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -11652,7 +12438,7 @@
     {
       "name": "startup matrix ocOnBoot without a profile \"{\"ocOnBoot\":true}\" active task unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -11680,16 +12466,16 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot without a profile \"{\"ocOnBoot\":true}\" active task failing",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -11726,7 +12512,7 @@
     {
       "name": "startup matrix ocOnBoot without a profile \"{\"ocOnBoot\":true}\" active task failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -11754,17 +12540,17 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot without a profile \"{\"ocOnBoot\":true}\" none run",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -11800,8 +12586,8 @@
     {
       "name": "startup matrix ocOnBoot without a profile \"{\"ocOnBoot\":true}\" none run unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -11828,17 +12614,17 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot without a profile \"{\"ocOnBoot\":true}\" none run failing",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -11874,8 +12660,8 @@
     {
       "name": "startup matrix ocOnBoot without a profile \"{\"ocOnBoot\":true}\" none run failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -11902,17 +12688,17 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot without a profile \"{\"ocOnBoot\":true}\" none task",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -11948,8 +12734,8 @@
     {
       "name": "startup matrix ocOnBoot without a profile \"{\"ocOnBoot\":true}\" none task unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -11976,17 +12762,17 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot without a profile \"{\"ocOnBoot\":true}\" none task failing",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -12022,8 +12808,8 @@
     {
       "name": "startup matrix ocOnBoot without a profile \"{\"ocOnBoot\":true}\" none task failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -12050,16 +12836,16 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with the legacy scalar \"{\"ocOnBoot\":true,\"activeProfileId\":\"p1\"}\" active run",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -12096,7 +12882,7 @@
     {
       "name": "startup matrix ocOnBoot with the legacy scalar \"{\"ocOnBoot\":true,\"activeProfileId\":\"p1\"}\" active run unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -12124,16 +12910,16 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with the legacy scalar \"{\"ocOnBoot\":true,\"activeProfileId\":\"p1\"}\" active run failing",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -12170,7 +12956,7 @@
     {
       "name": "startup matrix ocOnBoot with the legacy scalar \"{\"ocOnBoot\":true,\"activeProfileId\":\"p1\"}\" active run failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -12198,16 +12984,16 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with the legacy scalar \"{\"ocOnBoot\":true,\"activeProfileId\":\"p1\"}\" active task",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -12244,7 +13030,7 @@
     {
       "name": "startup matrix ocOnBoot with the legacy scalar \"{\"ocOnBoot\":true,\"activeProfileId\":\"p1\"}\" active task unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -12272,16 +13058,16 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with the legacy scalar \"{\"ocOnBoot\":true,\"activeProfileId\":\"p1\"}\" active task failing",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -12318,7 +13104,7 @@
     {
       "name": "startup matrix ocOnBoot with the legacy scalar \"{\"ocOnBoot\":true,\"activeProfileId\":\"p1\"}\" active task failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -12346,17 +13132,17 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with the legacy scalar \"{\"ocOnBoot\":true,\"activeProfileId\":\"p1\"}\" none run",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -12392,8 +13178,8 @@
     {
       "name": "startup matrix ocOnBoot with the legacy scalar \"{\"ocOnBoot\":true,\"activeProfileId\":\"p1\"}\" none run unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -12420,17 +13206,17 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with the legacy scalar \"{\"ocOnBoot\":true,\"activeProfileId\":\"p1\"}\" none run failing",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -12466,8 +13252,8 @@
     {
       "name": "startup matrix ocOnBoot with the legacy scalar \"{\"ocOnBoot\":true,\"activeProfileId\":\"p1\"}\" none run failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -12494,17 +13280,17 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with the legacy scalar \"{\"ocOnBoot\":true,\"activeProfileId\":\"p1\"}\" none task",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -12540,8 +13326,8 @@
     {
       "name": "startup matrix ocOnBoot with the legacy scalar \"{\"ocOnBoot\":true,\"activeProfileId\":\"p1\"}\" none task unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -12568,17 +13354,17 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with the legacy scalar \"{\"ocOnBoot\":true,\"activeProfileId\":\"p1\"}\" none task failing",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -12614,8 +13400,8 @@
     {
       "name": "startup matrix ocOnBoot with the legacy scalar \"{\"ocOnBoot\":true,\"activeProfileId\":\"p1\"}\" none task failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -12642,16 +13428,16 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing legacy profile \"{\"ocOnBoot\":true,\"activeProfileId\":\"ghost\"}\" active run",
       "mode": "advanced",
-      "initialSettingsJson": 89,
+      "initialSettingsJson": 97,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -12679,16 +13465,16 @@
           true
         ]
       },
-      "expectedNext": 90,
+      "expectedNext": 98,
       "expectedNextKeys": 3,
-      "expectedPersisted": 91,
+      "expectedPersisted": 99,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing legacy profile \"{\"ocOnBoot\":true,\"activeProfileId\":\"ghost\"}\" active run unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 89,
+      "initialSettingsJson": 97,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -12716,16 +13502,16 @@
           true
         ]
       },
-      "expectedNext": 92,
+      "expectedNext": 100,
       "expectedNextKeys": 3,
-      "expectedPersisted": 93,
+      "expectedPersisted": 101,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing legacy profile \"{\"ocOnBoot\":true,\"activeProfileId\":\"ghost\"}\" active run failing",
       "mode": "advanced",
-      "initialSettingsJson": 89,
+      "initialSettingsJson": 97,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -12753,16 +13539,16 @@
           true
         ]
       },
-      "expectedNext": 90,
+      "expectedNext": 98,
       "expectedNextKeys": 3,
-      "expectedPersisted": 91,
+      "expectedPersisted": 99,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing legacy profile \"{\"ocOnBoot\":true,\"activeProfileId\":\"ghost\"}\" active run failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 89,
+      "initialSettingsJson": 97,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -12790,16 +13576,16 @@
           true
         ]
       },
-      "expectedNext": 92,
+      "expectedNext": 100,
       "expectedNextKeys": 3,
-      "expectedPersisted": 93,
+      "expectedPersisted": 101,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing legacy profile \"{\"ocOnBoot\":true,\"activeProfileId\":\"ghost\"}\" active task",
       "mode": "advanced",
-      "initialSettingsJson": 89,
+      "initialSettingsJson": 97,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -12827,16 +13613,16 @@
           true
         ]
       },
-      "expectedNext": 90,
+      "expectedNext": 98,
       "expectedNextKeys": 3,
-      "expectedPersisted": 91,
+      "expectedPersisted": 99,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing legacy profile \"{\"ocOnBoot\":true,\"activeProfileId\":\"ghost\"}\" active task unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 89,
+      "initialSettingsJson": 97,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -12864,16 +13650,16 @@
           true
         ]
       },
-      "expectedNext": 92,
+      "expectedNext": 100,
       "expectedNextKeys": 3,
-      "expectedPersisted": 93,
+      "expectedPersisted": 101,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing legacy profile \"{\"ocOnBoot\":true,\"activeProfileId\":\"ghost\"}\" active task failing",
       "mode": "advanced",
-      "initialSettingsJson": 89,
+      "initialSettingsJson": 97,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -12903,14 +13689,14 @@
       },
       "expectedNext": 11,
       "expectedNextKeys": 11,
-      "expectedPersisted": 91,
+      "expectedPersisted": 99,
       "expectedPersistedKeys": 5,
       "expectedError": "startup-set: administrator approval is required"
     },
     {
       "name": "startup matrix ocOnBoot with a missing legacy profile \"{\"ocOnBoot\":true,\"activeProfileId\":\"ghost\"}\" active task failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 89,
+      "initialSettingsJson": 97,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -12938,17 +13724,17 @@
           true
         ]
       },
-      "expectedNext": 92,
+      "expectedNext": 100,
       "expectedNextKeys": 3,
-      "expectedPersisted": 93,
+      "expectedPersisted": 101,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing legacy profile \"{\"ocOnBoot\":true,\"activeProfileId\":\"ghost\"}\" none run",
       "mode": "advanced",
-      "initialSettingsJson": 89,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 97,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -12975,17 +13761,17 @@
           true
         ]
       },
-      "expectedNext": 90,
+      "expectedNext": 98,
       "expectedNextKeys": 3,
-      "expectedPersisted": 91,
+      "expectedPersisted": 99,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing legacy profile \"{\"ocOnBoot\":true,\"activeProfileId\":\"ghost\"}\" none run unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 89,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 97,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -13012,17 +13798,17 @@
           true
         ]
       },
-      "expectedNext": 92,
+      "expectedNext": 100,
       "expectedNextKeys": 3,
-      "expectedPersisted": 93,
+      "expectedPersisted": 101,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing legacy profile \"{\"ocOnBoot\":true,\"activeProfileId\":\"ghost\"}\" none run failing",
       "mode": "advanced",
-      "initialSettingsJson": 89,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 97,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -13049,17 +13835,17 @@
           true
         ]
       },
-      "expectedNext": 90,
+      "expectedNext": 98,
       "expectedNextKeys": 3,
-      "expectedPersisted": 91,
+      "expectedPersisted": 99,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing legacy profile \"{\"ocOnBoot\":true,\"activeProfileId\":\"ghost\"}\" none run failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 89,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 97,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -13086,17 +13872,17 @@
           true
         ]
       },
-      "expectedNext": 92,
+      "expectedNext": 100,
       "expectedNextKeys": 3,
-      "expectedPersisted": 93,
+      "expectedPersisted": 101,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing legacy profile \"{\"ocOnBoot\":true,\"activeProfileId\":\"ghost\"}\" none task",
       "mode": "advanced",
-      "initialSettingsJson": 89,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 97,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -13123,17 +13909,17 @@
           true
         ]
       },
-      "expectedNext": 90,
+      "expectedNext": 98,
       "expectedNextKeys": 3,
-      "expectedPersisted": 91,
+      "expectedPersisted": 99,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing legacy profile \"{\"ocOnBoot\":true,\"activeProfileId\":\"ghost\"}\" none task unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 89,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 97,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -13160,17 +13946,17 @@
           true
         ]
       },
-      "expectedNext": 92,
+      "expectedNext": 100,
       "expectedNextKeys": 3,
-      "expectedPersisted": 93,
+      "expectedPersisted": 101,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing legacy profile \"{\"ocOnBoot\":true,\"activeProfileId\":\"ghost\"}\" none task failing",
       "mode": "advanced",
-      "initialSettingsJson": 89,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 97,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -13199,15 +13985,15 @@
       },
       "expectedNext": 11,
       "expectedNextKeys": 11,
-      "expectedPersisted": 91,
+      "expectedPersisted": 99,
       "expectedPersistedKeys": 5,
       "expectedError": "startup-set: administrator approval is required"
     },
     {
       "name": "startup matrix ocOnBoot with a missing legacy profile \"{\"ocOnBoot\":true,\"activeProfileId\":\"ghost\"}\" none task failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 89,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 97,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -13234,16 +14020,16 @@
           true
         ]
       },
-      "expectedNext": 92,
+      "expectedNext": 100,
       "expectedNextKeys": 3,
-      "expectedPersisted": 93,
+      "expectedPersisted": 101,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with the profile map \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"p1\"}}\" active run",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -13280,7 +14066,7 @@
     {
       "name": "startup matrix ocOnBoot with the profile map \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"p1\"}}\" active run unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -13308,16 +14094,16 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with the profile map \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"p1\"}}\" active run failing",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -13354,7 +14140,7 @@
     {
       "name": "startup matrix ocOnBoot with the profile map \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"p1\"}}\" active run failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -13382,16 +14168,16 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with the profile map \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"p1\"}}\" active task",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -13428,7 +14214,7 @@
     {
       "name": "startup matrix ocOnBoot with the profile map \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"p1\"}}\" active task unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -13456,16 +14242,16 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with the profile map \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"p1\"}}\" active task failing",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -13502,7 +14288,7 @@
     {
       "name": "startup matrix ocOnBoot with the profile map \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"p1\"}}\" active task failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
+      "initialSettingsJson": 94,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -13530,17 +14316,17 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with the profile map \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"p1\"}}\" none run",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -13576,8 +14362,8 @@
     {
       "name": "startup matrix ocOnBoot with the profile map \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"p1\"}}\" none run unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -13604,17 +14390,17 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with the profile map \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"p1\"}}\" none run failing",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -13650,8 +14436,8 @@
     {
       "name": "startup matrix ocOnBoot with the profile map \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"p1\"}}\" none run failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -13678,17 +14464,17 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with the profile map \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"p1\"}}\" none task",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -13724,8 +14510,8 @@
     {
       "name": "startup matrix ocOnBoot with the profile map \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"p1\"}}\" none task unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -13752,17 +14538,17 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with the profile map \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"p1\"}}\" none task failing",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -13798,8 +14584,8 @@
     {
       "name": "startup matrix ocOnBoot with the profile map \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"p1\"}}\" none task failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 86,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 94,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -13826,16 +14612,16 @@
           true
         ]
       },
-      "expectedNext": 87,
+      "expectedNext": 95,
       "expectedNextKeys": 3,
-      "expectedPersisted": 88,
+      "expectedPersisted": 96,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a foreign adapter \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-b\":\"p1\"}}\" active run",
       "mode": "advanced",
-      "initialSettingsJson": 94,
+      "initialSettingsJson": 102,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -13863,16 +14649,16 @@
           true
         ]
       },
-      "expectedNext": 95,
+      "expectedNext": 103,
       "expectedNextKeys": 3,
-      "expectedPersisted": 96,
+      "expectedPersisted": 104,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a foreign adapter \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-b\":\"p1\"}}\" active run unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 94,
+      "initialSettingsJson": 102,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -13900,16 +14686,16 @@
           true
         ]
       },
-      "expectedNext": 97,
+      "expectedNext": 105,
       "expectedNextKeys": 3,
-      "expectedPersisted": 98,
+      "expectedPersisted": 106,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a foreign adapter \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-b\":\"p1\"}}\" active run failing",
       "mode": "advanced",
-      "initialSettingsJson": 94,
+      "initialSettingsJson": 102,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -13937,16 +14723,16 @@
           true
         ]
       },
-      "expectedNext": 95,
+      "expectedNext": 103,
       "expectedNextKeys": 3,
-      "expectedPersisted": 96,
+      "expectedPersisted": 104,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a foreign adapter \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-b\":\"p1\"}}\" active run failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 94,
+      "initialSettingsJson": 102,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -13974,16 +14760,16 @@
           true
         ]
       },
-      "expectedNext": 97,
+      "expectedNext": 105,
       "expectedNextKeys": 3,
-      "expectedPersisted": 98,
+      "expectedPersisted": 106,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a foreign adapter \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-b\":\"p1\"}}\" active task",
       "mode": "advanced",
-      "initialSettingsJson": 94,
+      "initialSettingsJson": 102,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -14011,16 +14797,16 @@
           true
         ]
       },
-      "expectedNext": 95,
+      "expectedNext": 103,
       "expectedNextKeys": 3,
-      "expectedPersisted": 96,
+      "expectedPersisted": 104,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a foreign adapter \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-b\":\"p1\"}}\" active task unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 94,
+      "initialSettingsJson": 102,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -14048,16 +14834,16 @@
           true
         ]
       },
-      "expectedNext": 97,
+      "expectedNext": 105,
       "expectedNextKeys": 3,
-      "expectedPersisted": 98,
+      "expectedPersisted": 106,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a foreign adapter \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-b\":\"p1\"}}\" active task failing",
       "mode": "advanced",
-      "initialSettingsJson": 94,
+      "initialSettingsJson": 102,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -14087,14 +14873,14 @@
       },
       "expectedNext": 11,
       "expectedNextKeys": 11,
-      "expectedPersisted": 96,
+      "expectedPersisted": 104,
       "expectedPersistedKeys": 5,
       "expectedError": "startup-set: administrator approval is required"
     },
     {
       "name": "startup matrix ocOnBoot with a foreign adapter \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-b\":\"p1\"}}\" active task failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 94,
+      "initialSettingsJson": 102,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -14122,17 +14908,17 @@
           true
         ]
       },
-      "expectedNext": 97,
+      "expectedNext": 105,
       "expectedNextKeys": 3,
-      "expectedPersisted": 98,
+      "expectedPersisted": 106,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a foreign adapter \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-b\":\"p1\"}}\" none run",
       "mode": "advanced",
-      "initialSettingsJson": 94,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 102,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -14159,17 +14945,17 @@
           true
         ]
       },
-      "expectedNext": 95,
+      "expectedNext": 103,
       "expectedNextKeys": 3,
-      "expectedPersisted": 96,
+      "expectedPersisted": 104,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a foreign adapter \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-b\":\"p1\"}}\" none run unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 94,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 102,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -14196,17 +14982,17 @@
           true
         ]
       },
-      "expectedNext": 97,
+      "expectedNext": 105,
       "expectedNextKeys": 3,
-      "expectedPersisted": 98,
+      "expectedPersisted": 106,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a foreign adapter \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-b\":\"p1\"}}\" none run failing",
       "mode": "advanced",
-      "initialSettingsJson": 94,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 102,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -14233,17 +15019,17 @@
           true
         ]
       },
-      "expectedNext": 95,
+      "expectedNext": 103,
       "expectedNextKeys": 3,
-      "expectedPersisted": 96,
+      "expectedPersisted": 104,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a foreign adapter \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-b\":\"p1\"}}\" none run failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 94,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 102,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -14270,17 +15056,17 @@
           true
         ]
       },
-      "expectedNext": 97,
+      "expectedNext": 105,
       "expectedNextKeys": 3,
-      "expectedPersisted": 98,
+      "expectedPersisted": 106,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a foreign adapter \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-b\":\"p1\"}}\" none task",
       "mode": "advanced",
-      "initialSettingsJson": 94,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 102,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -14307,17 +15093,17 @@
           true
         ]
       },
-      "expectedNext": 95,
+      "expectedNext": 103,
       "expectedNextKeys": 3,
-      "expectedPersisted": 96,
+      "expectedPersisted": 104,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a foreign adapter \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-b\":\"p1\"}}\" none task unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 94,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 102,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -14344,17 +15130,17 @@
           true
         ]
       },
-      "expectedNext": 97,
+      "expectedNext": 105,
       "expectedNextKeys": 3,
-      "expectedPersisted": 98,
+      "expectedPersisted": 106,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a foreign adapter \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-b\":\"p1\"}}\" none task failing",
       "mode": "advanced",
-      "initialSettingsJson": 94,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 102,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -14383,15 +15169,15 @@
       },
       "expectedNext": 11,
       "expectedNextKeys": 11,
-      "expectedPersisted": 96,
+      "expectedPersisted": 104,
       "expectedPersistedKeys": 5,
       "expectedError": "startup-set: administrator approval is required"
     },
     {
       "name": "startup matrix ocOnBoot with a foreign adapter \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-b\":\"p1\"}}\" none task failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 94,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 102,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -14418,16 +15204,16 @@
           true
         ]
       },
-      "expectedNext": 97,
+      "expectedNext": 105,
       "expectedNextKeys": 3,
-      "expectedPersisted": 98,
+      "expectedPersisted": 106,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing mapped profile \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"ghost\"}}\" active run",
       "mode": "advanced",
-      "initialSettingsJson": 99,
+      "initialSettingsJson": 107,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -14455,16 +15241,16 @@
           true
         ]
       },
-      "expectedNext": 100,
+      "expectedNext": 108,
       "expectedNextKeys": 3,
-      "expectedPersisted": 101,
+      "expectedPersisted": 109,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing mapped profile \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"ghost\"}}\" active run unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 99,
+      "initialSettingsJson": 107,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -14492,16 +15278,16 @@
           true
         ]
       },
-      "expectedNext": 102,
+      "expectedNext": 110,
       "expectedNextKeys": 3,
-      "expectedPersisted": 103,
+      "expectedPersisted": 111,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing mapped profile \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"ghost\"}}\" active run failing",
       "mode": "advanced",
-      "initialSettingsJson": 99,
+      "initialSettingsJson": 107,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -14529,16 +15315,16 @@
           true
         ]
       },
-      "expectedNext": 100,
+      "expectedNext": 108,
       "expectedNextKeys": 3,
-      "expectedPersisted": 101,
+      "expectedPersisted": 109,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing mapped profile \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"ghost\"}}\" active run failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 99,
+      "initialSettingsJson": 107,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -14566,16 +15352,16 @@
           true
         ]
       },
-      "expectedNext": 102,
+      "expectedNext": 110,
       "expectedNextKeys": 3,
-      "expectedPersisted": 103,
+      "expectedPersisted": 111,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing mapped profile \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"ghost\"}}\" active task",
       "mode": "advanced",
-      "initialSettingsJson": 99,
+      "initialSettingsJson": 107,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -14603,16 +15389,16 @@
           true
         ]
       },
-      "expectedNext": 100,
+      "expectedNext": 108,
       "expectedNextKeys": 3,
-      "expectedPersisted": 101,
+      "expectedPersisted": 109,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing mapped profile \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"ghost\"}}\" active task unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 99,
+      "initialSettingsJson": 107,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -14640,16 +15426,16 @@
           true
         ]
       },
-      "expectedNext": 102,
+      "expectedNext": 110,
       "expectedNextKeys": 3,
-      "expectedPersisted": 103,
+      "expectedPersisted": 111,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing mapped profile \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"ghost\"}}\" active task failing",
       "mode": "advanced",
-      "initialSettingsJson": 99,
+      "initialSettingsJson": 107,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -14679,14 +15465,14 @@
       },
       "expectedNext": 11,
       "expectedNextKeys": 11,
-      "expectedPersisted": 101,
+      "expectedPersisted": 109,
       "expectedPersistedKeys": 5,
       "expectedError": "startup-set: administrator approval is required"
     },
     {
       "name": "startup matrix ocOnBoot with a missing mapped profile \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"ghost\"}}\" active task failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 99,
+      "initialSettingsJson": 107,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -14714,17 +15500,17 @@
           true
         ]
       },
-      "expectedNext": 102,
+      "expectedNext": 110,
       "expectedNextKeys": 3,
-      "expectedPersisted": 103,
+      "expectedPersisted": 111,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing mapped profile \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"ghost\"}}\" none run",
       "mode": "advanced",
-      "initialSettingsJson": 99,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 107,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -14751,17 +15537,17 @@
           true
         ]
       },
-      "expectedNext": 100,
+      "expectedNext": 108,
       "expectedNextKeys": 3,
-      "expectedPersisted": 101,
+      "expectedPersisted": 109,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing mapped profile \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"ghost\"}}\" none run unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 99,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 107,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -14788,17 +15574,17 @@
           true
         ]
       },
-      "expectedNext": 102,
+      "expectedNext": 110,
       "expectedNextKeys": 3,
-      "expectedPersisted": 103,
+      "expectedPersisted": 111,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing mapped profile \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"ghost\"}}\" none run failing",
       "mode": "advanced",
-      "initialSettingsJson": 99,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 107,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -14825,17 +15611,17 @@
           true
         ]
       },
-      "expectedNext": 100,
+      "expectedNext": 108,
       "expectedNextKeys": 3,
-      "expectedPersisted": 101,
+      "expectedPersisted": 109,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing mapped profile \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"ghost\"}}\" none run failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 99,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 107,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -14862,17 +15648,17 @@
           true
         ]
       },
-      "expectedNext": 102,
+      "expectedNext": 110,
       "expectedNextKeys": 3,
-      "expectedPersisted": 103,
+      "expectedPersisted": 111,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing mapped profile \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"ghost\"}}\" none task",
       "mode": "advanced",
-      "initialSettingsJson": 99,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 107,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -14899,17 +15685,17 @@
           true
         ]
       },
-      "expectedNext": 100,
+      "expectedNext": 108,
       "expectedNextKeys": 3,
-      "expectedPersisted": 101,
+      "expectedPersisted": 109,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing mapped profile \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"ghost\"}}\" none task unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 99,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 107,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -14936,17 +15722,17 @@
           true
         ]
       },
-      "expectedNext": 102,
+      "expectedNext": 110,
       "expectedNextKeys": 3,
-      "expectedPersisted": 103,
+      "expectedPersisted": 111,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
     {
       "name": "startup matrix ocOnBoot with a missing mapped profile \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"ghost\"}}\" none task failing",
       "mode": "advanced",
-      "initialSettingsJson": 99,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 107,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -14975,15 +15761,15 @@
       },
       "expectedNext": 11,
       "expectedNextKeys": 11,
-      "expectedPersisted": 101,
+      "expectedPersisted": 109,
       "expectedPersistedKeys": 5,
       "expectedError": "startup-set: administrator approval is required"
     },
     {
       "name": "startup matrix ocOnBoot with a missing mapped profile \"{\"ocOnBoot\":true,\"activeProfileIds\":{\"gpu-a\":\"ghost\"}}\" none task failing unrelated save",
       "mode": "advanced",
-      "initialSettingsJson": 99,
-      "initialProfilesJson": 82,
+      "initialSettingsJson": 107,
+      "initialProfilesJson": 90,
       "wire": {
         "t": "array",
         "v": [
@@ -15010,9 +15796,9 @@
           true
         ]
       },
-      "expectedNext": 102,
+      "expectedNext": 110,
       "expectedNextKeys": 3,
-      "expectedPersisted": 103,
+      "expectedPersisted": 111,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -15020,7 +15806,7 @@
       "name": "startup matrix with an unreadable profile list",
       "mode": "advanced",
       "initialSettingsJson": 0,
-      "initialProfilesJson": 104,
+      "initialProfilesJson": 112,
       "wire": {
         "t": "array",
         "v": [
@@ -15084,9 +15870,9 @@
           false
         ]
       },
-      "expectedNext": 105,
+      "expectedNext": 113,
       "expectedNextKeys": 8,
-      "expectedPersisted": 106,
+      "expectedPersisted": 114,
       "expectedPersistedKeys": 10,
       "expectedError": null
     },
@@ -15135,7 +15921,7 @@
       "expectedError": null
     },
     {
-      "name": "mixed phase-1 and memory saving",
+      "name": "mixed phase-1 arcSleep patch",
       "mode": "advanced",
       "initialSettingsJson": 0,
       "initialProfilesJson": 1,
@@ -15158,13 +15944,6 @@
                       }
                     ]
                   ]
-                }
-              ],
-              [
-                "memorySavingMode",
-                {
-                  "t": "boolean",
-                  "v": true
                 }
               ]
             ]
@@ -15305,9 +16084,9 @@
           false
         ]
       },
-      "expectedNext": 107,
+      "expectedNext": 115,
       "expectedNextKeys": 3,
-      "expectedPersisted": 108,
+      "expectedPersisted": 116,
       "expectedPersistedKeys": 5,
       "expectedError": null
     },
@@ -15476,10 +16255,10 @@
           false
         ]
       },
-      "expectedNext": 109,
-      "expectedNextKeys": 110,
-      "expectedPersisted": 111,
-      "expectedPersistedKeys": 112,
+      "expectedNext": 117,
+      "expectedNextKeys": 118,
+      "expectedPersisted": 119,
+      "expectedPersistedKeys": 120,
       "expectedError": null
     },
     {
@@ -15520,16 +16299,16 @@
           false
         ]
       },
-      "expectedNext": 113,
-      "expectedNextKeys": 114,
-      "expectedPersisted": 115,
-      "expectedPersistedKeys": 116,
+      "expectedNext": 121,
+      "expectedNextKeys": 122,
+      "expectedPersisted": 123,
+      "expectedPersistedKeys": 124,
       "expectedError": null
     },
     {
       "name": "non-string lastSeenChangelogVersion patch keeps current string",
       "mode": "advanced",
-      "initialSettingsJson": 117,
+      "initialSettingsJson": 125,
       "initialProfilesJson": 1,
       "wire": {
         "t": "array",
@@ -15564,10 +16343,10 @@
           false
         ]
       },
-      "expectedNext": 118,
-      "expectedNextKeys": 110,
-      "expectedPersisted": 119,
-      "expectedPersistedKeys": 112,
+      "expectedNext": 126,
+      "expectedNextKeys": 118,
+      "expectedPersisted": 127,
+      "expectedPersistedKeys": 120,
       "expectedError": null
     },
     {

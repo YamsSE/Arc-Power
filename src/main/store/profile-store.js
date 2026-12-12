@@ -130,6 +130,11 @@ const MONITOR_LOG_METRICS = [
   'fps', 'frame-time', 'fps-average', 'fps-1-low', 'fps-0.1-low', 'fps-p99',
 ];
 
+/** Additive log directory: only a non-empty absolute Win32 path survives. */
+export function normalizeMonitorLogDir(v) {
+  return typeof v === 'string' && /^[A-Za-z]:[\\/]|^\\\\/.test(v) ? v : undefined;
+}
+
 function normalizeMonitorLogMetrics(v) {
   if (!Array.isArray(v)) return [...MONITOR_LOG_METRICS];
   const allowed = new Set(MONITOR_LOG_METRICS);
@@ -550,7 +555,7 @@ export class ProfileStore {
    * files -> the defaults (off / 'P' / 'right'; the M5 overlaySettings
    * pattern, NO schema bump - NO scale key, the panel is a fixed compact
    * size).
-   * @returns {Promise<{ waiverAccepted: boolean, ocOnBoot: boolean, activeProfileId: string|null, activeProfileIds?: Record<string,string>, ocMode: 'stock'|'advanced', ocModes?: Record<string,'stock'|'advanced'>, advancedModeAccepted: boolean, startWithWindows: boolean, rtssOnBoot?: boolean, lastSeenChangelogVersion?: string, startMinimized: boolean, closeToTray: boolean, monitorLogToFile: boolean, monitorLogMetrics?: string[], deviceId: number|null, theme: 'dark'|'midnight'|'light', memorySavingMode: boolean, overlayEnabled: boolean, overlayRenderer?: 'rtss'|'arcpower', overlayHotkeyLetter: string, overlayPosition: string, overlayScale: number, overlayColor: string, overlayLabelColor: string, overlayValueColor: string, overlayTemperatureUnit: 'C'|'F', overlayStats: string[], overlayBgEnabled: boolean, overlayBgColor: string, overlayBgOpacity: number, overlayChipNames: boolean, overlayPollMs: number, overlayTheme: 'classic'|'arc', overlayRecordingPill: boolean, recordingToastsEnabled: boolean, advancedOverlayEnabled: boolean, advancedOverlayHotkeyLetter: string, advancedOverlayPosition: 'left'|'right' }>}
+   * @returns {Promise<{ waiverAccepted: boolean, ocOnBoot: boolean, activeProfileId: string|null, activeProfileIds?: Record<string,string>, ocMode: 'stock'|'advanced', ocModes?: Record<string,'stock'|'advanced'>, advancedModeAccepted: boolean, startWithWindows: boolean, rtssOnBoot?: boolean, lastSeenChangelogVersion?: string, startMinimized: boolean, closeToTray: boolean, monitorLogToFile: boolean, monitorLogMetrics?: string[], monitorLogDir?: string, deviceId: number|null, theme: 'dark'|'midnight'|'light', overlayEnabled: boolean, overlayRenderer?: 'rtss'|'arcpower', overlayHotkeyLetter: string, overlayPosition: string, overlayScale: number, overlayColor: string, overlayLabelColor: string, overlayValueColor: string, overlayTemperatureUnit: 'C'|'F', overlayStats: string[], overlayBgEnabled: boolean, overlayBgColor: string, overlayBgOpacity: number, overlayChipNames: boolean, overlayPollMs: number, overlayTheme: 'classic'|'arc', overlayRecordingPill: boolean, recordingToastsEnabled: boolean, advancedOverlayEnabled: boolean, advancedOverlayHotkeyLetter: string, advancedOverlayPosition: 'left'|'right' }>}
    */
   async loadSettings() {
     const data = this._readMigrated(this.settingsPath, 'settings');
@@ -587,9 +592,6 @@ export class ProfileStore {
         deviceId: null,
         deviceKey: null,
         theme: 'dark',
-        // The default keeps the capture runtime warm after first start.
-        // The additive field needs no schema migration.
-        memorySavingMode: false,
         // M5: the software-overlay settings. Absent on old files -> the
         // defaults (enabled off, letter 'O', top-left, scale 1.0 - the same
         // absent-field mechanism, NO schema bump).
@@ -661,9 +663,6 @@ export class ProfileStore {
       deviceId: Number.isInteger(data.deviceId) && data.deviceId >= 0 ? data.deviceId : null,
       deviceKey: typeof data.deviceKey === 'string' && data.deviceKey.length > 0 ? data.deviceKey : null,
       theme: THEMES.includes(data.theme) ? data.theme : 'dark',
-      // Missing legacy values keep the runtime warm. Preserve an explicitly
-      // saved true opt-in to memory saving.
-      memorySavingMode: data.memorySavingMode === true,
       overlayEnabled: data.overlayEnabled === true,
       overlayHotkeyLetter: data.overlayHotkeyLetter === 'None' ? 'None' : typeof data.overlayHotkeyLetter === 'string'
         && (/^[A-Za-z]$/.test(data.overlayHotkeyLetter) || /^(?:Control|Alt|Shift)(?:\+(?:Control|Alt|Shift)){0,2}\+(?:[A-Za-z0-9]|F(?:[1-9]|1[0-9]|2[0-4]))$/.test(data.overlayHotkeyLetter))
@@ -751,6 +750,7 @@ export class ProfileStore {
     // Monitoring log selection is additive for the same reason: old settings
     // default to every field, while an explicit [] means log nothing.
     if (data.monitorLogMetrics !== undefined) out.monitorLogMetrics = normalizeMonitorLogMetrics(data.monitorLogMetrics);
+    if (normalizeMonitorLogDir(data.monitorLogDir) !== undefined) out.monitorLogDir = normalizeMonitorLogDir(data.monitorLogDir);
     // RTSS startup is additive. Keep the field absent for legacy settings
     // envelopes until the user explicitly changes the new setting, while
     // every consumer treats an absent value as disabled.
@@ -763,7 +763,7 @@ export class ProfileStore {
   }
 
   /**
-   * @param {{ waiverAccepted?: boolean, ocOnBoot?: boolean, activeProfileId?: string|null, activeProfileIds?: Record<string,string>, ocMode?: 'stock'|'advanced', ocModes?: Record<string,'stock'|'advanced'>, advancedModeAccepted?: boolean, startWithWindows?: boolean, rtssOnBoot?: boolean, lastSeenChangelogVersion?: string, startMinimized?: boolean, closeToTray?: boolean, monitorLogToFile?: boolean, monitorLogMetrics?: string[], deviceId?: number|null, theme?: 'dark'|'midnight'|'light', memorySavingMode?: boolean, overlayEnabled?: boolean, overlayRenderer?: 'rtss'|'arcpower', overlayHotkeyLetter?: string, overlayPosition?: string, overlayScale?: number, overlayColor?: string, overlayTemperatureUnit?: 'C'|'F', overlayStats?: string[], overlayDeviceKeys?: string[]|null, overlayBgEnabled?: boolean, overlayBgColor?: string, overlayBgOpacity?: number, overlayChipNames?: boolean, overlayPollMs?: number, overlayTheme?: 'classic'|'arc', overlayRecordingPill?: boolean, recordingToastsEnabled?: boolean, advancedOverlayEnabled?: boolean, advancedOverlayHotkeyLetter?: string, advancedOverlayPosition?: 'left'|'right' }} settings
+   * @param {{ waiverAccepted?: boolean, ocOnBoot?: boolean, activeProfileId?: string|null, activeProfileIds?: Record<string,string>, ocMode?: 'stock'|'advanced', ocModes?: Record<string,'stock'|'advanced'>, advancedModeAccepted?: boolean, startWithWindows?: boolean, rtssOnBoot?: boolean, lastSeenChangelogVersion?: string, startMinimized?: boolean, closeToTray?: boolean, monitorLogToFile?: boolean, monitorLogMetrics?: string[], monitorLogDir?: string, deviceId?: number|null, theme?: 'dark'|'midnight'|'light', overlayEnabled?: boolean, overlayRenderer?: 'rtss'|'arcpower', overlayHotkeyLetter?: string, overlayPosition?: string, overlayScale?: number, overlayColor?: string, overlayTemperatureUnit?: 'C'|'F', overlayStats?: string[], overlayDeviceKeys?: string[]|null, overlayBgEnabled?: boolean, overlayBgColor?: string, overlayBgOpacity?: number, overlayChipNames?: boolean, overlayPollMs?: number, overlayTheme?: 'classic'|'arc', overlayRecordingPill?: boolean, recordingToastsEnabled?: boolean, advancedOverlayEnabled?: boolean, advancedOverlayHotkeyLetter?: string, advancedOverlayPosition?: 'left'|'right' }} settings
    */
   _enqueueSettingsWrite(write) {
     const result = this._settingsWriteQueue.then(write);
@@ -817,9 +817,6 @@ export class ProfileStore {
       // as 'dark' (the channel already guards patch.theme, so the store
       // fallback only ever sees absent fields on direct callers).
       theme: THEMES.includes(settings.theme) ? settings.theme : 'dark',
-      memorySavingMode: settings.memorySavingMode !== undefined
-        ? settings.memorySavingMode === true
-        : this._settingsCache?.memorySavingMode === true,
       // M5: the software-overlay settings - validated on save like the
       // theme (the channel validates first; the store fallback covers
       // direct callers).
@@ -901,6 +898,8 @@ export class ProfileStore {
       ? normalizeMonitorLogMetrics(settings.monitorLogMetrics)
       : this._settingsCache?.monitorLogMetrics;
     if (monitorLogMetrics !== undefined) persisted.monitorLogMetrics = normalizeMonitorLogMetrics(monitorLogMetrics);
+    const monitorLogDir = normalizeMonitorLogDir(settings.monitorLogDir) ?? normalizeMonitorLogDir(this._settingsCache?.monitorLogDir);
+    if (monitorLogDir !== undefined) persisted.monitorLogDir = monitorLogDir;
     // M152: read-modify-write callers that predate the map (including the
     // existing IPC settings patch) must not erase active profiles for other
     // adapters. An explicit map, including {}, is authoritative; omission
@@ -923,10 +922,6 @@ export class ProfileStore {
         ? this._settingsCache.lastSeenChangelogVersion
         : undefined;
     if (lastSeenChangelogVersion !== undefined) persisted.lastSeenChangelogVersion = lastSeenChangelogVersion;
-    const memorySavingMode = settings.memorySavingMode !== undefined
-      ? settings.memorySavingMode === true
-      : this._settingsCache?.memorySavingMode === true;
-    persisted.memorySavingMode = memorySavingMode;
     const recordingToastsEnabled = settings.recordingToastsEnabled !== undefined
       ? settings.recordingToastsEnabled === true
       : this._settingsCache?.recordingToastsEnabled;
@@ -961,9 +956,9 @@ export class ProfileStore {
       ...(activeProfileMap !== undefined ? { activeProfileIds: activeProfileMap } : {}),
       ...(ocModeMap !== undefined ? { ocModes: ocModeMap } : {}),
       ...(monitorLogMetrics !== undefined ? { monitorLogMetrics } : {}),
+      ...(monitorLogDir !== undefined ? { monitorLogDir } : {}),
       ...(rtssOnBoot !== undefined ? { rtssOnBoot } : {}),
       ...(lastSeenChangelogVersion !== undefined ? { lastSeenChangelogVersion } : {}),
-      memorySavingMode,
       ...(overlayRenderer !== undefined ? { overlayRenderer } : {}),
       arcSleep: persisted.arcSleep,
       ...(arcSleepFrameLimitBase !== undefined ? { arcSleepFrameLimitBase } : {}),
