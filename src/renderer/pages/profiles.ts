@@ -44,8 +44,9 @@ import { loadProfilesDeviceState, profilesDeviceStateAvailable } from '../pure/p
 import { artworkInitials, artworkTone, fallbackArtworkKey, GAME_ARTWORK_FALLBACK_SRC, gameArtworkModel, isDataImage, isSafeArtworkKey, MAX_GAME_ARTWORK_DATA_LENGTH } from '../pure/game-artwork.ts';
 import { profileDraftFanMode, profileEditControlSupported, profileEditFanModeOptions, profileEditGpuLockVisible, profileEditUnavailableReason, profileEditVisibleScalarKeys, profileEditorShouldCloseOnEscape, profileEditorTabbables, profileEditorTabWrapTargetIndex, profileFanSettingsFromDraft, PROFILE_EDIT_SETTING_KEYS, validateProfileEditSettings } from '../pure/profile-editor.ts';
 import { effectiveFanModes } from '../pure/fan-modes.ts';
-import { addPointAtMidGap, curveDomain, fanCurvePresets, MIN_CURVE_POINTS, movePoint, removePoint, tempToX, xToTemp } from '../pure/curve.ts';
+import { addPointAtMidGap, curveDomain, fanCurvePresets, MIN_CURVE_POINTS, movePoint, removePoint } from '../pure/curve.ts';
 import { fanAxis, fanCurvePlot } from '../components/fan-curve-view.ts';
+import { createFanPlotInteraction } from '../components/fan-plot-interaction.ts';
 import { createScalarNumberInput, createScalarSliderRangeInput, scalarDisplayUnit, scalarSliderRange } from '../components/scalar-slider.ts';
 import type { AppState } from '../router.ts';
 import type { Capabilities, DeviceInfo, DeviceState, FanMode, FlipMode, FrameGenOverride, GameCatalogAttention, GameCatalogEntry, GameGpuProfile, GameProfileCapabilities, GameProfileGraphics, GameSession, GameSettingsRecord, LowLatency, Profile, ProfilesEnvelope, RangeInfo, Settings, StartupGetState } from '../types.ts';
@@ -1583,87 +1584,39 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       const domain = curveDomain(fanPoints);
       const stage = el('div', { class: 'fan-stage profile-editor-fan-stage' });
       let selected = Math.max(0, fanPoints.length - 1);
-      let editingFanPointIndex: number | null = null;
-      let fanReadoutVisible = false;
-      let fanDragActive = false;
-      let fanDragMoved = false;
-      let fanPointerInsideReadout = false;
       let fanEditingCleanup: (() => void) | null = null;
-      let fanDragCleanup: (() => void) | null = null;
       let activeFanPlot: HTMLElement | null = null;
-      let activeFanDots: HTMLElement | null = null;
-      let activeFanReadout: HTMLElement | null = null;
-      const fanReadoutContains = (node: EventTarget | null): boolean =>
-        !!activeFanReadout && !!node && node instanceof Node
-          && (node === activeFanReadout || activeFanReadout.contains(node));
-      const stopFanEditing = (): void => {
-        editingFanPointIndex = null;
-        fanEditingCleanup?.();
-        fanEditingCleanup = null;
-      };
-      const hideFanReadout = (): void => {
-        if (activeFanReadout) activeFanReadout.hidden = true;
-        fanReadoutVisible = false;
-        fanPointerInsideReadout = false;
-      };
-      const resetFanReadout = (): void => {
-        fanDragCleanup?.();
-        fanDragCleanup = null;
-        hideFanReadout();
-        fanDragActive = false;
-        fanDragMoved = false;
-        stopFanEditing();
-      };
+      const fanCaps = loadedCaps;
+      // The shared dot interaction (components/fan-plot-interaction.ts):
+      // dots layer, hover/click readout, drag vs click, editing lifecycle.
+      // This adapter keeps only the profile-draft semantics: typed edits
+      // replace the SVG + sync dots in place (updateFanPoint below), drag
+      // moves mark the draft touched and rebuild the stage, and starting
+      // an edit rebuilds the plot (startEditingRedraw).
+      const interaction = createFanPlotInteraction({
+        getPoints: () => fanPoints,
+        setPoints: (points) => { fanPoints = points; },
+        getSelectedIndex: () => selected,
+        setSelectedIndex: (idx) => { selected = idx; },
+        domain: () => domain,
+        isConnected: () => fanBody.isConnected,
+        // Profiles dismisses only when the click lands OUTSIDE a dot or
+        // the readout popup itself (narrower than the fan editor's
+        // layer-wide '.fan-dots' rule - preserved as-is).
+        dismissSelector: '.fan-dot, .fan-dot-readout',
+        connectedCheckFirst: true,
+        guardZeroRect: true,
+        dragClearsEditing: true,
+        startEditingRedraw: () => redrawFan(),
+        onEditPoint: (idx, _raw, input, field) => updateFanPoint(idx, field, input),
+        onDragMove: () => { fanTouched = true; },
+        dragRedraw: () => redrawFan(),
+        registerEditingCleanup: (cleanup) => { fanEditingCleanup = cleanup; },
+        inputAriaLabels: { speed: 'Fan speed percent', t: 'Fan temperature' },
+      });
+      const resetFanReadout = (): void => interaction.reset();
       cleanupEditorUi = resetFanReadout;
-      const showFanReadout = (index: number, editable: boolean): void => {
-        const point = fanPoints[index];
-        const readout = activeFanReadout;
-        if (!point || !readout) return;
-        readout.classList.toggle('fan-dot-readout-editing', editable);
-        const label = readout.querySelector<HTMLElement>('.fan-dot-readout-label');
-        const speedInput = readout.querySelector<HTMLInputElement>('input[data-readout-field="speed"]');
-        const tempInput = readout.querySelector<HTMLInputElement>('input[data-readout-field="t"]');
-        if (label) label.textContent = `${point.speedPct}% @ ${point.t} °C · #${index}`;
-        if (speedInput) speedInput.value = String(point.speedPct);
-        if (tempInput) tempInput.value = String(point.t);
-        readout.dataset['idx'] = String(index);
-        readout.hidden = false;
-        const layer = readout.parentElement;
-        const rect = layer?.getBoundingClientRect();
-        if (rect && rect.width > 0 && rect.height > 0) {
-          const box = readout.getBoundingClientRect();
-          const dotX = rect.width * tempToX(point.t, domain) / 100;
-          const dotY = rect.height * (100 - point.speedPct) / 100;
-          const flipBelow = dotY - 8 - box.height < 0 && dotY + 10 + box.height <= rect.height;
-          readout.classList.toggle('fan-dot-readout-below', flipBelow);
-          readout.style.left = `${Math.min(Math.max(box.width / 2, dotX), rect.width - box.width / 2)}px`;
-          readout.style.top = `${dotY}px`;
-        } else {
-          readout.classList.remove('fan-dot-readout-below');
-          readout.style.left = `${tempToX(point.t, domain)}%`;
-          readout.style.top = `${100 - point.speedPct}%`;
-        }
-        fanReadoutVisible = true;
-      };
-      const startFanEditing = (index: number): void => {
-        fanEditingCleanup?.();
-        selected = index;
-        editingFanPointIndex = index;
-        fanReadoutVisible = true;
-        const guard = (event: PointerEvent): void => {
-          if (!fanBody.isConnected) {
-            stopFanEditing();
-            return;
-          }
-          if (event.target instanceof Element && event.target.closest('.fan-dot, .fan-dot-readout')) return;
-          stopFanEditing();
-          hideFanReadout();
-        };
-        document.addEventListener('pointerdown', guard);
-        fanEditingCleanup = () => document.removeEventListener('pointerdown', guard);
-        redrawFan();
-      };
-      const updateFanPoint = (index: number, fieldName: 't' | 'speed', input: HTMLInputElement): void => {
+      function updateFanPoint(index: number, fieldName: 't' | 'speed', input: HTMLInputElement): void {
         if (input.value.trim() === '') return;
         const raw = Number(input.value);
         const point = fanPoints[index];
@@ -1673,150 +1626,26 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
           : point.t;
         const nextSpeed = fieldName === 'speed' ? raw : point.speedPct;
         fanTouched = true;
-        fanPoints = movePoint(fanPoints, index,
-          nextTemp,
-          nextSpeed);
+        fanPoints = movePoint(fanPoints, index, nextTemp, nextSpeed);
         selected = index;
         const updated = fanPoints[index];
         if (fieldName === 't') input.value = String(updated.t);
         else input.value = String(updated.speedPct);
         const svg = activeFanPlot?.querySelector('svg');
-        svg?.replaceWith(fanCurvePlot(fanPoints, loadedCaps.fan.maxRpm, true, domain));
-        activeFanDots?.querySelectorAll<HTMLElement>('.fan-dot').forEach((dot, dotIndex) => {
-          const next = fanPoints[dotIndex];
-          if (!next) return;
-          dot.dataset['t'] = String(next.t);
-          dot.dataset['speed'] = String(next.speedPct);
-          dot.style.left = tempToX(next.t, domain) + '%';
-          dot.style.top = (100 - next.speedPct) + '%';
-          dot.classList.toggle('fan-dot-selected', dotIndex === selected);
-        });
-        if (fanReadoutVisible) showFanReadout(index, editingFanPointIndex !== null);
-      };
-      const redrawFan = (): void => {
+        svg?.replaceWith(fanCurvePlot(fanPoints, fanCaps.fan.maxRpm, true, domain));
+        interaction.syncAllDots();
+        if (interaction.isReadoutVisible()) interaction.showReadout(index, interaction.isEditing());
+      }
+      function redrawFan(): void {
         clear(stage);
         activeFanPlot = null;
-        activeFanDots = null;
-        activeFanReadout = null;
         if (fanMode !== 'curve') return;
-        const maxRpm = loadedCaps.fan.maxRpm;
         const plot = el('div', { class: 'fan-plot' });
         activeFanPlot = plot;
-        plot.append(fanCurvePlot(fanPoints, maxRpm, true, domain));
-        const dotsLayer = el('div', { class: 'fan-dots' });
-        activeFanDots = dotsLayer;
-        fanPoints.forEach((point, index) => {
-          const dot = el('div', {
-            class: 'fan-dot' + (index === selected ? ' fan-dot-selected' : ''),
-            role: 'button',
-            tabindex: '0',
-            'aria-label': 'Fan point ' + (index + 1) + ': ' + point.speedPct + '% at ' + point.t + ' C',
-            dataset: { t: String(point.t), speed: String(point.speedPct), idx: String(index) },
-          });
-          dot.style.left = tempToX(point.t, domain) + '%';
-          dot.style.top = (100 - point.speedPct) + '%';
-          dot.addEventListener('pointerover', () => {
-            if (editingFanPointIndex === null) showFanReadout(index, false);
-          });
-          dot.addEventListener('pointerout', (event: PointerEvent) => {
-            if (fanDragActive || editingFanPointIndex !== null) return;
-            if (fanReadoutContains(event.relatedTarget) || fanPointerInsideReadout) return;
-            hideFanReadout();
-          });
-          dot.addEventListener('pointerdown', (event: PointerEvent) => {
-            event.preventDefault();
-            selected = index;
-            fanDragActive = true;
-            fanDragMoved = false;
-            fanReadoutVisible = true;
-            const rect = plot.getBoundingClientRect();
-            const startX = event.clientX;
-            const startY = event.clientY;
-            const cleanupDrag = (): void => {
-              window.removeEventListener('pointermove', onMove);
-              window.removeEventListener('pointerup', onUp);
-              window.removeEventListener('pointercancel', onCancel);
-              if (fanDragCleanup === cleanupDrag) fanDragCleanup = null;
-            };
-            const onMove = (moveEvent: PointerEvent): void => {
-              if (!fanDragMoved && (Math.abs(moveEvent.clientX - startX) > 4 || Math.abs(moveEvent.clientY - startY) > 4)) fanDragMoved = true;
-              if (!fanDragMoved || !rect.width || !rect.height) return;
-              const xPct = Math.min(100, Math.max(0, ((moveEvent.clientX - rect.left) / rect.width) * 100));
-              const yPct = Math.min(100, Math.max(0, ((moveEvent.clientY - rect.top) / rect.height) * 100));
-              fanPoints = movePoint(fanPoints, index, xToTemp(xPct, domain), 100 - yPct);
-              fanTouched = true;
-              selected = index;
-              editingFanPointIndex = null;
-              redrawFan();
-            };
-            const onUp = (): void => {
-              cleanupDrag();
-              fanDragActive = false;
-              if (fanDragMoved) {
-                stopFanEditing();
-                hideFanReadout();
-              } else {
-                startFanEditing(index);
-              }
-            };
-            const onCancel = (): void => {
-              cleanupDrag();
-              fanDragActive = false;
-              stopFanEditing();
-              hideFanReadout();
-            };
-            fanDragCleanup?.();
-            fanDragCleanup = cleanupDrag;
-            window.addEventListener('pointermove', onMove);
-            window.addEventListener('pointerup', onUp);
-            window.addEventListener('pointercancel', onCancel);
-          });
-          dot.addEventListener('keydown', (event: KeyboardEvent) => {
-            if (event.key !== 'Enter' && event.key !== ' ') return;
-            event.preventDefault();
-            startFanEditing(index);
-            activeFanReadout?.querySelector<HTMLInputElement>('input[data-readout-field="speed"]')?.focus();
-          });
-          dotsLayer.append(dot);
-        });
-        const speedInput = el('input', {
-          type: 'number', class: 'fan-readout-input', dataset: { readoutField: 'speed' },
-          min: 0, max: 100, step: 1,
-          'aria-label': 'Fan speed percent',
-          oninput: (event: Event) => updateFanPoint(Number(activeFanReadout?.dataset['idx'] ?? selected), 'speed', event.target as HTMLInputElement),
-        }) as HTMLInputElement;
-        const tempInput = el('input', {
-          type: 'number', class: 'fan-readout-input', dataset: { readoutField: 't' },
-          min: domain.minT, max: domain.maxT, step: 1,
-          'aria-label': 'Fan temperature',
-          oninput: (event: Event) => updateFanPoint(Number(activeFanReadout?.dataset['idx'] ?? selected), 't', event.target as HTMLInputElement),
-        }) as HTMLInputElement;
-        const readout = el('div', { class: 'fan-dot-readout', hidden: true }, [
-            el('span', { class: 'fan-dot-readout-label' }),
-            el('div', { class: 'fan-dot-readout-fields' }, [
-              el('label', { class: 'fan-dot-readout-field' }, [el('span', { class: 'fan-dot-readout-field-label', text: 'Fan %' }), speedInput]),
-              el('label', { class: 'fan-dot-readout-field' }, [el('span', { class: 'fan-dot-readout-field-label', text: 'Temp' }), tempInput]),
-            ]),
-          ]);
-        readout.addEventListener('pointerenter', () => { fanPointerInsideReadout = true; });
-        readout.addEventListener('pointerleave', () => {
-          fanPointerInsideReadout = false;
-          if (fanDragActive || editingFanPointIndex !== null) return;
-          if (!readout.contains(document.activeElement)) hideFanReadout();
-        });
-        readout.addEventListener('focusout', (event: FocusEvent) => {
-          if (fanReadoutContains(event.relatedTarget) || fanPointerInsideReadout || fanDragActive || editingFanPointIndex !== null) return;
-          hideFanReadout();
-        });
-        activeFanReadout = readout;
-        dotsLayer.append(readout);
-        plot.append(dotsLayer);
+        plot.append(fanCurvePlot(fanPoints, fanCaps.fan.maxRpm, true, domain));
         stage.append(plot, fanAxis());
-        if (fanReadoutVisible) {
-          const readoutIndex = editingFanPointIndex ?? selected;
-          showFanReadout(readoutIndex, editingFanPointIndex !== null);
-        }
-      };
+        interaction.attach(plot, plot);
+      }
       const modeRow = el('div', { class: 'chips fan-mode-toggle' });
       const renderModeRow = (): void => {
         clear(modeRow);
