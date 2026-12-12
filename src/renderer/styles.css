@@ -998,13 +998,13 @@ html { font-size: 14px; }
 .monitoring-summary-note { color: var(--text-dim); }
 /* The category/tag pair is a two-column table of identical pills. Both
    tracks are the same fixed width (--tweak-pill-w), sized from the widest
-   label, "Restart required": 81px of text at the frozen 11px/550 type
+   label, "Restart Required": 81px of text at the frozen 11px/550 type
    scale plus 12px padding and a 1px border on each side (107px), rounded
    up to 108px. A shared fixed width keeps all twelve pills the same size
    at every viewport width, and each label is centred in its pill so a
    short tag like "Policy" no longer hugs the left edge. The two tracks are
    deliberately equal rather than max-content: if a future label is longer
-   than "Restart required", bump --tweak-pill-w so both columns move
+   than "Restart Required", bump --tweak-pill-w so both columns move
    together instead of letting one chip clip. The auto left margin pushes
    the pair flush against the chevron, so every row's status column starts
    and ends on the same x and the free space belongs to the title column. */
@@ -7422,8 +7422,16 @@ input[type="number"] {
   min-width: 0;
   max-width: 100%;
 }
+/* margin-top 10px drops the note onto the Tuning Controls title line: 6px
+   matches the toggle's top padding (the title starts below the heading's
+   top edge, where the note sat), +4px more optically aligns the first-line
+   baselines - at equal tops the smaller note font still read high beside
+   the larger bold title (measured baseline delta was ~6px). The second
+   note line then pairs with the subtitle. The supported-adapter Auto
+   Tuning button shares this entry slot but carries no such margin and
+   keeps its existing title-row placement. */
 .auto-oc-entry-note {
-  margin: 0;
+  margin: 10px 0 0;
   max-width: min(320px, 46vw);
   color: var(--text-muted);
   font-size: 11.5px;
@@ -7432,7 +7440,7 @@ input[type="number"] {
 }
 .auto-oc-entry-note[hidden] { display: none; }
 @media (max-width: 640px) {
-  .auto-oc-entry-note { max-width: 100%; font-size: 11px; text-align: left; }
+  .auto-oc-entry-note { max-width: 100%; font-size: 11px; text-align: left; margin-top: 0; }
 }
 .auto-oc-mode {
   display: inline-flex; gap: 2px; width: max-content; padding: 2px;
@@ -8712,7 +8720,19 @@ input[type="number"] {
    heading button (it is its own control, never nested). The hover fill is
    painted on the heading row itself (see the rules below), so no state
    change moves anything. */
-.tuning-control-heading-actions { display: flex; align-items: flex-start; gap: 8px; flex: 0 0 auto; margin-left: auto; }
+/* The actions block (Auto Tuning note/button) sits immediately LEFT of the
+   chevron: its right margin reserves the chevron track at the far right -
+   22px inset + 22px chevron + 12px gap to the chevron = 56px - so the note's
+   right edge is exactly 12px left of the chevron while the chevron keeps
+   Fan Curve's 22px inset. The chevron span itself is pinned to that track
+   (see the :not(.tuning-fan-heading) rules below); it stays inside the
+   toggle button, so click/hover/focus semantics are unchanged. */
+.tuning-control-heading-actions { display: flex; align-items: flex-start; gap: 8px; flex: 0 0 auto; margin-left: auto; margin-right: 56px; }
+@media (max-width: 640px) {
+  /* The actions wrap onto their own line here, so the reserved chevron
+     track (margin-right above) no longer applies. */
+  .tuning-control-heading-actions { margin-right: 0; }
+}
 /* A heading whose title block cannot fit beside its action note wraps the
    action onto its own line instead of squeezing the title into a 45px
    column. At normal widths nothing wraps, so 1600px is unchanged. */
@@ -8749,13 +8769,20 @@ input[type="number"] {
   font: inherit;
   text-align: left;
 }
-/* Chevron right-track alignment: in Tuning Controls the toggle's right
-   track is the 12px flex gap to the heading-actions sibling plus the
-   toggle's 10px right padding - a 22px inset from the heading edge. Fan
-   Curve has no sibling, so the same 22px track is spelled out here; the
-   Auto Tuning action is untouched and Fan's hit area (the toggle box) is
-   unchanged - only its inner right padding grows. */
+/* Chevron right-track alignment (22px inset from the heading's right edge
+   in BOTH headings; Fan's chevron does not move). Fan Curve has no actions
+   sibling, so its track is the toggle's 22px right padding. In Tuning
+   Controls the actions sibling (note/button) would otherwise push the
+   in-flow chevron left of that track, so the Controls chevron is pinned
+   absolute to the same 22px track (top 6px + its 1px margin = the 7px
+   offset the in-flow chevron had from the toggle's 6px padding) and the
+   actions block reserves chevron+gap (see the margin-right
+   on .tuning-control-heading-actions). The span stays a child of the
+   toggle button: clicks on it still toggle, and :hover/:focus-visible
+   still reach it through the button, so the semantics are unchanged. */
 .tuning-fan-heading .tuning-section-toggle { padding-right: 22px; }
+.tuning-control-heading:not(.tuning-fan-heading) { position: relative; }
+.tuning-control-heading:not(.tuning-fan-heading) .tuning-section-chevron { position: absolute; right: 22px; top: 6px; }
 .tuning-section-toggle:focus-visible { outline: none; }
 .tuning-control-heading:has(.tuning-section-toggle:hover) {
   background-color: color-mix(in srgb, var(--accent) 6%, transparent);

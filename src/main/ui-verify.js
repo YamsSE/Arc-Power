@@ -1090,7 +1090,7 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (!(await waitFor(win, `document.querySelector('.card-grid .device-card:not([hidden]) .kv[data-label="Compute"]')?.textContent?.trim() === ${JSON.stringify(expectedCompute)}`, 5000))) {
     fail(`the Compute row is '${await js(`document.querySelector('.card-grid .device-card:not([hidden]) .kv[data-label="Compute"]')?.textContent?.trim() ?? ''`)}' (expected '${expectedCompute}' from ${computeProbe.deviceName})`);
   }
-  // M17c/M17d: the Board partner row BELOW the Driver version row - '<AIB vendor>
+  // M17c/M17d: the Board Partner row BELOW the Driver version row - '<AIB vendor>
   // (<model>)' from the caps AIB fields (the a770 mock's 0x1849/0x6001
   // pairing decodes ASRock / Phantom Gaming - M17d FLIP: the model drops
   // the trailing VRAM-amount token, the user's exact request).
@@ -1099,13 +1099,13 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
     const kvs = Array.from(card?.querySelectorAll('.kv') ?? []);
     const gpuIdx = kvs.findIndex((k) => (k.getAttribute('data-label') ?? '') === 'GPU');
     const driverIdx = kvs.findIndex((k) => (k.getAttribute('data-label') ?? '') === 'Installed Driver Version');
-    const aibIdx = kvs.findIndex((k) => (k.getAttribute('data-label') ?? '') === 'Board partner');
+    const aibIdx = kvs.findIndex((k) => (k.getAttribute('data-label') ?? '') === 'Board Partner');
     const aibRow = kvs[aibIdx];
     return driverIdx === gpuIdx + 1 && aibIdx === driverIdx + 1 && !!aibRow && (aibRow.textContent ?? '').trim() === 'ASRock (Phantom Gaming)';
   })()`, 5000))) {
-    fail(`M17c: the Board partner row is '${await js(`document.querySelector('.card-grid .device-card .kv[data-label="Board partner"]')?.textContent ?? ''`)}' (expected 'ASRock (Phantom Gaming)' directly below Installed Driver Version)`);
+    fail(`M17c: the Board Partner row is '${await js(`document.querySelector('.card-grid .device-card .kv[data-label="Board Partner"]')?.textContent ?? ''`)}' (expected 'ASRock (Phantom Gaming)' directly below Installed Driver Version)`);
   }
-  step('m17c-board-partner', 'M17c/M17d: Board partner renders directly below Installed Driver Version - ASRock (Phantom Gaming) (the 0x1849/0x6001 decode, the VRAM amount stripped)');
+  step('m17c-board-partner', 'M17c/M17d: Board Partner renders directly below Installed Driver Version - ASRock (Phantom Gaming) (the 0x1849/0x6001 decode, the VRAM amount stripped)');
   // The waiver status row lives in the HEALTH card (below), not on the
   // device card: no 'OC waiver' text in any device-card kv row.
   if (await js(`Array.from(document.querySelectorAll('.card-grid .kv')).some((k) => (k.textContent ?? '').includes('OC waiver'))`)) fail('M4-A: the device card still shows the waiver status (the row lives in the GPU Status card)');
@@ -6707,7 +6707,7 @@ export async function runFeaturesetVerify(win, fsId, backend = null) {
   // model is unit-tested in pure/status.ts, so the featureset variants no
   // longer assert a rendered health card.
 
-  // M17c/M17d: the Board partner row per featureset (the dashboard device
+  // M17c/M17d: the Board Partner row per featureset (the dashboard device
   // card). a750 -> 'ASRock' (subsys vendor 0x1849 + the FIXTURE-ONLY
   // variant id 0x0A75 - step-4 N7: the a750 mock never reuses the A770's
   // observed 0x6001, so the model decodes null and the row is vendor-only);
@@ -6723,15 +6723,15 @@ export async function runFeaturesetVerify(win, fsId, backend = null) {
     : '-';
   if (!(await waitFor(win, `(() => {
     const row = Array.from(document.querySelectorAll('.card-grid .device-card .kv'))
-      .find((k) => (k.getAttribute('data-label') ?? '') === 'Board partner');
+      .find((k) => (k.getAttribute('data-label') ?? '') === 'Board Partner');
     return row && (row.textContent ?? '').trim() === '${aibExpected}';
   })()`, 5000))) {
-    fail(`M17c ('${fsId}'): the Board partner row is '${await js(`document.querySelector('.card-grid .device-card .kv[data-label="Board partner"]')?.textContent ?? ''`)}' (expected '${aibExpected}')`);
+    fail(`M17c ('${fsId}'): the Board Partner row is '${await js(`document.querySelector('.card-grid .device-card .kv[data-label="Board Partner"]')?.textContent ?? ''`)}' (expected '${aibExpected}')`);
   }
-  if (aibExpected === '-' && !(await js(`document.querySelector('.card-grid .device-card .kv[data-label="Board partner"] span')?.classList.contains('text-unknown')`))) {
-    fail(`M17c ('${fsId}'): the unknown Board partner '-' must render the honest grey (text-unknown)`);
+  if (aibExpected === '-' && !(await js(`document.querySelector('.card-grid .device-card .kv[data-label="Board Partner"] span')?.classList.contains('text-unknown')`))) {
+    fail(`M17c ('${fsId}'): the unknown Board Partner '-' must render the honest grey (text-unknown)`);
   }
-  step('board-partner', `M17c ('${fsId}'): Board partner row '${aibExpected}' (${aibExpected === '-' ? 'the honest grey unknown fallback' : 'the caps AIB decode'})`);
+  step('board-partner', `M17c ('${fsId}'): Board Partner row '${aibExpected}' (${aibExpected === '-' ? 'the honest grey unknown fallback' : 'the caps AIB decode'})`);
 
   // --- tuning surface per featureset (M4-D2: #/overclocking -> #/tuning) ---
   await gotoOverclocking();
@@ -7267,7 +7267,7 @@ export async function runFeaturesetVerify(win, fsId, backend = null) {
 //   4. the CPU & Memory card renders the mock CPU fixture + the LIVE freq
 //      half ('/ @ 4.3 GHz' from the no-device telemetry push);
 //   5. the GPU card shows the GTX 980 name + the 'Non supported GPU' note
-//      with the REAL rows: Board partner 'Gigabyte' (the PNP SUBSYS
+//      with the REAL rows: Board Partner 'Gigabyte' (the PNP SUBSYS
 //      decode - the M17c round-1-N3 absence pin INVERTS), Driver version,
 //      Compute '2048 Cores' (the deviceInfo() seam), the LIVE Clocks
 //      ('1965 MHz Core / 7010 MHz Memory' - the vendor lane sample), VRAM
@@ -7287,7 +7287,7 @@ export async function runFeaturesetVerify(win, fsId, backend = null) {
  * M17c (round-3 N2): the laptop-sysinfo variant (RID_MOCK_LAPTOP=1) - the
  * mock sysinfo fixture + the caps AIB decode BOTH serve the PORTABLE shape
  * (the MSI Claw: 'Micro-Star International Co., Ltd.' + a portable
- * chassis): the Dashboard Board partner row reads 'MSI (Claw 8 AI+)' (the
+ * chassis): the Dashboard Board Partner row reads 'MSI (Claw 8 AI+)' (the
  * laptop-manufacturer branch - the subsystem decode is overridden on
  * portable systems). The close-to-tray probe is the LAST step.
  * @param {import('electron').BrowserWindow} win
@@ -7311,7 +7311,7 @@ export async function runLaptopSysinfoVerify(win) {
   await bootWaiverStep(win, js, waitFor);
   step('waiver-boot', 'boot waiver prompt handled (cancelled - the unaccepted session)');
 
-  // --- 2. the Board partner row reads the LAPTOP MANUFACTURER ---------------
+  // --- 2. the Board Partner row reads the LAPTOP MANUFACTURER ---------------
   // The laptop branch overrides the subsystem decode on portable systems:
   // aibVendor = the CLEANED manufacturer (Micro-Star -> MSI), aibModel =
   // the system Model (Claw 8 AI+).
@@ -7320,11 +7320,11 @@ export async function runLaptopSysinfoVerify(win) {
     const card = document.querySelector('.card-grid .device-card');
     const kvs = Array.from(card?.querySelectorAll('.kv') ?? []);
     const gpuIdx = kvs.findIndex((k) => (k.getAttribute('data-label') ?? '') === 'GPU');
-    const aibIdx = kvs.findIndex((k) => (k.getAttribute('data-label') ?? '') === 'Board partner');
+    const aibIdx = kvs.findIndex((k) => (k.getAttribute('data-label') ?? '') === 'Board Partner');
     const aibRow = kvs[aibIdx];
     return aibIdx === gpuIdx + 1 && !!aibRow && (aibRow.textContent ?? '').trim() === 'MSI (Claw 8 AI+)';
   })()`, 10000))) {
-    fail(`M17c: the laptop Board partner row is '${await js(`document.querySelector('.card-grid .device-card .kv[data-label="Board partner"]')?.textContent ?? ''`)}' (expected 'MSI (Claw 8 AI+)' - the cleaned laptop manufacturer + model)`);
+    fail(`M17c: the laptop Board Partner row is '${await js(`document.querySelector('.card-grid .device-card .kv[data-label="Board Partner"]')?.textContent ?? ''`)}' (expected 'MSI (Claw 8 AI+)' - the cleaned laptop manufacturer + model)`);
   }
   // The caps payload carries the laptop-branch identity (the same payload
   // the device-limits table + the renderer pin key on).
@@ -7332,7 +7332,7 @@ export async function runLaptopSysinfoVerify(win) {
   if (caps.aibVendor !== 'MSI' || caps.aibModel !== 'Claw 8 AI+') {
     fail(`M17c: the laptop caps AIB fields are ${JSON.stringify({ aibVendor: caps.aibVendor, aibModel: caps.aibModel })} (expected 'MSI' / 'Claw 8 AI+')`);
   }
-  step('laptop-board-partner', `Board partner row 'MSI (Claw 8 AI+)' (the laptop-manufacturer branch - the cleaned MSI + the system Model; caps carry the same identity)`);
+  step('laptop-board-partner', `Board Partner row 'MSI (Claw 8 AI+)' (the laptop-manufacturer branch - the cleaned MSI + the system Model; caps carry the same identity)`);
 
   // --- 3. the close-to-tray REAL close probe - the LAST step ----------------
   await runCloseToTrayProbe(win);
@@ -7415,16 +7415,16 @@ export async function runSyntheticOsVerify(win) {
   if (dashboardRows.ReBAR !== 'ReBAR off') fail(`M30 synthetic OS: ReBAR readout is '${dashboardRows.ReBAR}' (expected 'ReBAR off')`);
   if (!dashboardRows.Clocks || dashboardRows.Clocks === '-') fail(`M30 synthetic OS: Clocks readout is empty: ${JSON.stringify(dashboardRows)}`);
   if (nvidia) {
-    if (dashboardRows['Board partner'] !== 'Gigabyte') fail(`M30 synthetic OS: NVIDIA Board partner is '${dashboardRows['Board partner']}' (expected 'Gigabyte')`);
+    if (dashboardRows['Board Partner'] !== 'Gigabyte') fail(`M30 synthetic OS: NVIDIA Board Partner is '${dashboardRows['Board Partner']}' (expected 'Gigabyte')`);
     if (dashboardRows.Compute !== '2048 Cores') fail(`M30 synthetic OS: NVIDIA Compute readout is '${dashboardRows.Compute}' (expected '2048 Cores')`);
     if (dashboardRows.Clocks !== '1965 MHz Core / 7010 MHz Memory') fail(`M30 synthetic OS: NVIDIA Clocks readout is '${dashboardRows.Clocks}' (expected live NVML clocks)`);
-  } else if (dashboardRows['Board partner'] !== 'MSI') {
-    fail(`M30 synthetic OS: AMD Board partner is '${dashboardRows['Board partner']}' (expected 'MSI')`);
+  } else if (dashboardRows['Board Partner'] !== 'MSI') {
+    fail(`M30 synthetic OS: AMD Board Partner is '${dashboardRows['Board Partner']}' (expected 'MSI')`);
   }
   if (await js(`!!document.querySelector('.device-select')`)) {
     fail('M30 synthetic OS: a selector is visible with only one GPU');
   }
-  step('dashboard', `M30 synthetic OS: Dashboard shows '${expectedName}', Driver '${dashboardRows['Installed Driver Version']}', Board partner '${dashboardRows['Board partner']}', VRAM '${dashboardRows.VRAM}', Clocks '${dashboardRows.Clocks}', ReBAR '${dashboardRows.ReBAR}'; selector hidden`);
+  step('dashboard', `M30 synthetic OS: Dashboard shows '${expectedName}', Driver '${dashboardRows['Installed Driver Version']}', Board Partner '${dashboardRows['Board Partner']}', VRAM '${dashboardRows.VRAM}', Clocks '${dashboardRows.Clocks}', ReBAR '${dashboardRows.ReBAR}'; selector hidden`);
 
   await js(`location.hash = '#/tuning'`);
   if (!(await waitFor(win, `(document.querySelector('.page-title')?.textContent ?? '').trim() === 'Tuning'`, 5000))) {
@@ -7638,7 +7638,7 @@ export async function runNoIntelVerify(win) {
 
   // --- 5. the GPU card (M4-H + M4-I + M17d): title 'GPU' + the OS GPU in
   // --- the 'GPU' kv row, 'Non supported GPU' note, and the REAL rows the
-  // --- OS + the vendor lane have: Board partner (the PNP SUBSYS decode -
+  // --- OS + the vendor lane have: Board Partner (the PNP SUBSYS decode -
   // --- 'Gigabyte' for SUBSYS_36811458 - works for ANY GPU), Driver version
   // --- (the videoControllers driverVersion field), Compute (the
   // --- deviceInfo() core count - '2048 Cores'), Clocks LIVE (the vendor
@@ -7660,11 +7660,11 @@ export async function runNoIntelVerify(win) {
     const card = document.querySelector('.card-grid .device-card');
     const kvs = Array.from(card?.querySelectorAll('.kv') ?? []);
     const gpuIdx = kvs.findIndex((k) => (k.getAttribute('data-label') ?? '') === 'GPU');
-    const aibIdx = kvs.findIndex((k) => (k.getAttribute('data-label') ?? '') === 'Board partner');
+    const aibIdx = kvs.findIndex((k) => (k.getAttribute('data-label') ?? '') === 'Board Partner');
     const aibRow = kvs[aibIdx];
     return aibIdx === gpuIdx + 1 && !!aibRow && (aibRow.textContent ?? '').trim() === 'Gigabyte';
   })()`, 10000))) {
-    fail(`M17d: the no-Intel Board partner row is '${await js(`document.querySelector('.device-card .kv[data-label="Board partner"]')?.textContent ?? ''`)}' (expected 'Gigabyte' directly below the GPU row - the SUBSYS_36811458 -> 0x1458 decode)`);
+    fail(`M17d: the no-Intel Board Partner row is '${await js(`document.querySelector('.device-card .kv[data-label="Board Partner"]')?.textContent ?? ''`)}' (expected 'Gigabyte' directly below the GPU row - the SUBSYS_36811458 -> 0x1458 decode)`);
   }
   const driverRowKv = await js(`document.querySelector('.device-card .kv[data-label="Installed Driver Version"]')?.textContent ?? ''`);
   if (!driverRowKv.includes('31.0.15.6262')) {
@@ -7695,7 +7695,7 @@ export async function runNoIntelVerify(win) {
   }
   const gpuCardText = await js(`document.querySelector('.device-card')?.textContent ?? ''`);
   if (!gpuCardText.includes('Non supported GPU')) fail('1.0.1: the GPU card is missing the "Non supported GPU" note');
-  step('gpu-card', `GPU card: title 'GPU', name row 'NVIDIA GeForce GTX 980', Board partner 'Gigabyte' below the GPU row (the SUBSYS_36811458 -> 0x1458 decode - the round-1-N3 absence pin REVERSED), Driver version row '${driverRowKv.trim()}', Compute '${computeRowKv.trim()}', Clocks live '1965 MHz Core / 7010 MHz Memory', VRAM '${vramRowKv.trim()}' (the NVML total), ReBAR 'ReBAR off' (real), 'Non supported GPU' note`);
+  step('gpu-card', `GPU card: title 'GPU', name row 'NVIDIA GeForce GTX 980', Board Partner 'Gigabyte' below the GPU row (the SUBSYS_36811458 -> 0x1458 decode - the round-1-N3 absence pin REVERSED), Driver version row '${driverRowKv.trim()}', Compute '${computeRowKv.trim()}', Clocks live '1965 MHz Core / 7010 MHz Memory', VRAM '${vramRowKv.trim()}' (the NVML total), ReBAR 'ReBAR off' (real), 'Non supported GPU' note`);
 
   // M7b (fix 1): the no-Intel sysinfo FIXTURE carries a 'Microsoft Basic
   // Display Adapter' FIRST + a DisplayLink dock (the fixture path bypasses

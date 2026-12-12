@@ -5284,7 +5284,7 @@ async function main() {
     } else if (process.env.RID_MOCK_LAPTOP === '1') {
       // M17c: the laptop-sysinfo variant - the mock sysinfo fixture +
       // the caps AIB decode both serve the PORTABLE shape (the MSI Claw):
-      // the Dashboard Board partner row reads 'MSI (Claw 8 AI+)' (the
+      // the Dashboard Board Partner row reads 'MSI (Claw 8 AI+)' (the
       // laptop-manufacturer branch, round-3 N2).
       await runLaptopSysinfoVerify(win);
     } else if (fsVariant && fsVariant !== 'a770') {

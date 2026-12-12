@@ -65,7 +65,7 @@ import { ensureWaiver } from '../components/waiver-dialog.ts';
 import { showAdvancedModeConfirm } from '../components/confirm-dialog.ts';
 import { toast } from '../components/toast.ts';
 import { buildDeviceSelect } from '../components/device-select.ts';
-import { createAutoOcOpenButton } from '../components/auto-oc-modal.ts';
+import { AUTO_OC_ENTRY_NOTE_ID, createAutoOcOpenButton } from '../components/auto-oc-modal.ts';
 import { selectDevice } from '../app.ts';
 import { activeDeviceLabel } from '../pure/device.ts';
 import { gpuApplyTargetOptions } from '../pure/gpu-apply-target.ts';
@@ -627,6 +627,9 @@ interface TuningSectionToggleOptions {
   description: string;
   /** Extra inline nodes after the title text (fan mode suffix + pending dot). */
   titleExtra?: Array<HTMLElement | null>;
+  /** Id of a sibling element describing this toggle (the Auto Tuning
+   *  availability note on Tuning Controls); never its accessible name. */
+  describedBy?: string | null;
   onClick: () => void;
 }
 
@@ -635,7 +638,7 @@ interface TuningSectionToggleOptions {
  *  than the 20px chevron, and assistive tech still hears a single toggle
  *  ("Collapse Tuning Controls") with the aria-expanded state. */
 function tuningSectionToggleButton(options: TuningSectionToggleOptions): HTMLButtonElement {
-  const { name, controlsId, collapsed, title, description, titleExtra = [], onClick } = options;
+  const { name, controlsId, collapsed, title, description, titleExtra = [], describedBy = null, onClick } = options;
   const label = `${collapsed ? 'Expand' : 'Collapse'} ${name}`;
   return el('button', {
     class: 'tuning-section-toggle',
@@ -643,6 +646,7 @@ function tuningSectionToggleButton(options: TuningSectionToggleOptions): HTMLBut
     'aria-expanded': String(!collapsed),
     'aria-controls': controlsId,
     'aria-label': label,
+    ...(describedBy ? { 'aria-describedby': describedBy } : {}),
     title: label,
     onClick,
   }, [
@@ -3355,12 +3359,20 @@ export const tuningPage: Page = {
       // so drafts (slider, typed value, curve points) survive untouched.
       tuningControlsCollapsedState = readTuningSectionCollapsed('controls');
       fanEditorCollapsedState = readTuningSectionCollapsed('fanEditor');
+      // The Auto Tuning entry (note or button) is built first so a visible
+      // availability note can be referenced as the toggle's description.
+      // It stays a SIBLING of the toggle in the heading actions: the
+      // aria-label keeps the toggle's accessible name ("Collapse Tuning
+      // Controls") unpolluted, and the note is never a nested control.
+      const autoOcEntry = createAutoOcOpenButton(ctx);
+      const autoOcNote = autoOcEntry.querySelector<HTMLElement>('.auto-oc-entry-note');
       const controlsToggle = tuningSectionToggleButton({
         name: 'Tuning Controls',
         controlsId: 'tuning-controls-collapse-body',
         collapsed: tuningControlsCollapsedState,
         title: 'Tuning Controls',
         description: 'Only controls and ranges supported by this GPU are shown.',
+        describedBy: autoOcNote && !autoOcNote.hidden ? AUTO_OC_ENTRY_NOTE_ID : null,
         onClick: () => {
           tuningControlsCollapsedState = !tuningControlsCollapsedState;
           writeTuningSectionCollapsed('controls', tuningControlsCollapsedState);
@@ -3410,7 +3422,7 @@ export const tuningPage: Page = {
             // present in every build kind; the native gate decides live runs.
             // It stays a SIBLING of the heading toggle: two independent
             // controls, never a nested button.
-            createAutoOcOpenButton(ctx),
+            autoOcEntry,
           ]),
         ]),
         tuningControlsBody,
