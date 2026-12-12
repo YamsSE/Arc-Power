@@ -162,6 +162,20 @@
   in `pages/graphics.ts`), so persisted values stay readable but are not
   applied from that page. Fake-seam tested; the live Graphics-tab pass and a
   real RTSS limiter apply/restore remain desktop gates.
+- B390 / Panther Lake (fix landed, hardware verification pending - Task 0 B390
+  diagnostics; B390 is not claimed supported): the native IGCL locate now
+  prefers the exact active integrated-GPU package (and the iigd_dch DriverStore
+  family Panther Lake iGPUs install), so graphics reads can locate the active
+  IGCL package instead of vanishing; locate/enumerate failures are logged once
+  per process to the graphics diagnostic. All Panther Lake tuning writes are
+  held by design (laptop iGPU, PCI 8086:B080/B081/B082/B084/B090 guard gating
+  every apply core and the services.rs routes, including waiver-accept,
+  reset-to-defaults, the fan-resume waiver and the fan probe) - driver-reported
+  readings stay read-only. Recorder fixes landed in the native engine and the
+  Electron pure twins: adapter LUID is threaded/resolved from the selected GPU
+  (incl. the Rust array-LUID [low, high] parity shape) before START, start
+  retries are bounded to retryable engine rejections, and unresolved-LUID /
+  encoder errors surface instead of failing silently.
 - Native Display (`display.rs`, `display_apply.rs`, `display_wire_format_apply.rs`,
   `display_scaling_apply.rs`, `display_scaling_state.rs`,
   `display_retro_scaling_apply.rs`, `display_color_state.rs`,

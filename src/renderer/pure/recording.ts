@@ -139,6 +139,9 @@ type RecordingGpuLike = Pick<DeviceInfo, 'name' | 'pciVendorId' | 'gpuVendor' | 
   bdf?: Partial<RecordingAdapterBdf> | null;
   osController?: { luid?: unknown } | null;
   osLuid?: unknown;
+  luid?: unknown;
+  adapterLuid?: unknown;
+  utilizationLuid?: unknown;
 };
 type RecordingEncoderLike = Pick<RecordingEncoderState, 'type' | 'description' | 'probeValid' | 'startTested' | 'startSupported'> & {
   deviceKey?: string | null;
@@ -221,22 +224,57 @@ function integerOf(value: unknown): number | null {
   return Number.isSafeInteger(number) ? number : null;
 }
 
-function luidOf(value: unknown): string | null {
-  if (typeof value === 'string' && value.trim()) return value.trim();
-  if (typeof value === 'number' || typeof value === 'bigint') return String(value);
-  if (Array.isArray(value) && value.length >= 2) {
-    const low = luidOf(value[0]);
-    const high = luidOf(value[1]);
-    return low && high ? `${high}:${low}` : null;
+function luidPartOf(value: unknown): number | null {
+  if (typeof value === 'bigint') {
+    const number = Number(value);
+    return Number.isSafeInteger(number) ? number : null;
   }
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? value : null;
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (!/^-?(?:0x)?[0-9a-f]+$/i.test(text)) return null;
+  const base = /^-?0x/i.test(text) || /[a-f]/i.test(text) ? 16 : 10;
+  const number = Number.parseInt(text, base);
+  return Number.isSafeInteger(number) ? number : null;
+}
+
+function formatLuidOf(low: unknown, high: unknown): string | null {
+  const lowPart = luidPartOf(low);
+  const highPart = luidPartOf(high);
+  if (lowPart === null || highPart === null) return null;
+  const hex = (part: number) => `0x${(part >>> 0).toString(16).padStart(8, '0').toUpperCase()}`;
+  return `${hex(highPart)}:${hex(lowPart)}`;
+}
+
+/** Normalize a DXGI LUID to Ascent's hex pair, or null when malformed.
+ *  A bare number/string is not a LUID and is never coerced into one. */
+function luidOf(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const match = value.trim().match(/^(-?(?:0x)?[0-9a-f]+):(-?(?:0x)?[0-9a-f]+)$/i);
+    return match ? formatLuidOf(match[2], match[1]) : null;
+  }
+  if (Array.isArray(value) && value.length >= 2) return formatLuidOf(value[0], value[1]);
   if (!value || typeof value !== 'object') return null;
   const record = value as Record<string, unknown>;
   const low = record.low ?? record.LowPart ?? record.lowPart;
   const high = record.high ?? record.HighPart ?? record.highPart;
-  if (low !== undefined && high !== undefined) {
-    const lowText = luidOf(low);
-    const highText = luidOf(high);
-    return lowText && highText ? `${highText}:${lowText}` : null;
+  if (low === undefined || high === undefined) return null;
+  return formatLuidOf(low, high);
+}
+
+/** Unified LUID precedence: first normalizable candidate wins, malformed
+ *  values are skipped. OS-only adapters may only carry utilizationLuid. */
+function deviceLuidOf(device: RecordingGpuLike): string | null {
+  const candidates: unknown[] = [
+    device?.osLuid,
+    device?.osController?.luid,
+    device?.luid,
+    device?.adapterLuid,
+    device?.utilizationLuid,
+  ];
+  for (const candidate of candidates) {
+    const luid = luidOf(candidate);
+    if (luid) return luid;
   }
   return null;
 }
@@ -260,7 +298,7 @@ export function recordingAdapterTargetOf(device: RecordingGpuLike): RecordingAda
   if (deviceKey) target.deviceKey = deviceKey;
   const bdf = bdfOf(device?.bdf);
   if (bdf) target.bdf = bdf;
-  const luid = luidOf(device?.osLuid ?? device?.osController?.luid);
+  const luid = deviceLuidOf(device);
   if (luid) target.luid = luid;
   return Object.keys(target).length ? target : null;
 }
@@ -281,13 +319,16 @@ function normalizedTarget(value: unknown): RecordingAdapterTarget | null {
 }
 
 function compactTargetOf(target: RecordingAdapterTarget): Record<string, unknown> {
-  // The runtime resolves encoder hardware through the DXGI LUID. Keep BDF and
-  // deviceKey as app-side identity evidence, but never reduce a concrete
-  // encoder choice to an ordinal or to a BDF that the recording runtime cannot
-  // resolve by itself.
+  // The runtime resolves encoder hardware through the DXGI LUID, so a LUID
+  // pins the adapter on its own. Without one, keep BOTH app-side identity
+  // fields (deviceKey and BDF) for start-time inventory resolution instead
+  // of reducing the choice to a BDF alone; the start path resolves that
+  // evidence to a LUID and never sends a BDF-only target to the runtime.
   if (target.luid) return { l: target.luid };
-  if (target.bdf) return { b: [target.bdf.domain, target.bdf.bus, target.bdf.device, target.bdf.function] };
-  return { k: target.deviceKey };
+  const compact: Record<string, unknown> = {};
+  if (target.deviceKey) compact.k = target.deviceKey;
+  if (target.bdf) compact.b = [target.bdf.domain, target.bdf.bus, target.bdf.device, target.bdf.function];
+  return compact;
 }
 
 function base64UrlEncode(value: string): string {
@@ -497,7 +538,24 @@ export function recordingGpuEncoderRows(
   return rows.length ? rows : [{ deviceKey: null, deviceName: 'Detected GPU', encoderLabels: labels }];
 }
 
+function isGenericRecordingErrorDetail(message: string): boolean {
+  const normalized = message.trim().toLowerCase();
+  return normalized === ''
+    || ['error', 'failed', 'failure', 'command failed', 'ascent command failed', 'recording failed',
+      'recording engine command failed', 'engine error', 'unknown error', 'unknown'].includes(normalized);
+}
+
 export function recordingMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  return message.replace(/ascent(?:-obs)?/gi, 'recording engine');
+  const cleaned = message.replace(/ascent(?:-obs)?/gi, 'recording engine');
+  const rawCode = (error as { code?: unknown } | null)?.code;
+  const code = typeof rawCode === 'number' && Number.isFinite(rawCode)
+    ? Math.trunc(rawCode)
+    : typeof rawCode === 'string' && /^-?\d+$/.test(rawCode.trim())
+      ? Number.parseInt(rawCode.trim(), 10)
+      : null;
+  if (code !== null && isGenericRecordingErrorDetail(cleaned)) {
+    return `Recording failed (engine error ${code})`;
+  }
+  return cleaned;
 }

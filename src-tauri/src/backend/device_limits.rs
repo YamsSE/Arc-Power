@@ -32,6 +32,61 @@ pub struct DeviceLimits {
 
 fn limit(max: Option<f64>) -> ControlLimit { ControlLimit { max, ..ControlLimit::default() } }
 
+/// D-PTL held-write message, shared by every native tuning apply core: Panther
+/// Lake laptop iGPUs report driver state for display, but their tuning
+/// parameters cannot be changed, so no write is sent and the control answers
+/// with this held (unsupported) refusal instead.
+pub const PANTHER_LAKE_TUNING_HELD_MESSAGE: &str = "Tuning writes are not yet validated for Panther Lake: this laptop iGPU's parameters cannot be changed. Driver-reported readings are shown read-only.";
+
+/// Panther Lake iGPU PCI device ids (8086:B080/B081/B082/B084/B090 - the
+/// family Task 1 fixtures use), as normalized 4-hex-digit device ids.
+pub const PANTHER_LAKE_PCI_DEVICE_IDS: [&str; 5] = ["b080", "b081", "b082", "b084", "b090"];
+
+/// Normalize a PCI id rendering ("0x0000B080", "B080", 0xb080 as text) to its
+/// last-4-hex-digit form; empty for anything that is not 1-8 hex digits.
+fn normalize_pci_id(value: Option<&str>) -> String {
+    let Some(value) = value else { return String::new() };
+    let text = value.trim().to_ascii_lowercase();
+    let text = text.strip_prefix("0x").unwrap_or(&text);
+    if text.is_empty() || text.len() > 8 || !text.chars().all(|c| c.is_ascii_hexdigit()) {
+        return String::new();
+    }
+    let padded = format!("{text:0>4}");
+    padded[padded.len().saturating_sub(4)..].to_owned()
+}
+
+fn pci_id_of(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => normalize_pci_id(Some(text)),
+        Some(Value::Number(number)) => number.as_u64().map(|n| normalize_pci_id(Some(&format!("{n:x}")))).unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// True for a Panther Lake adapter: PCI device id in the B080 family, keyed on
+/// PCI only - the marketing name is never consulted (a "B390"-named device on
+/// a Battlemage-shaped e2xx PCI id is NOT Panther Lake). A present vendor id
+/// must be Intel (8086); caps rows carry the device id without a vendor
+/// field, so an absent vendor is accepted.
+pub fn is_panther_lake_pci(pci_vendor_id: Option<&str>, pci_device_id: Option<&str>) -> bool {
+    if !PANTHER_LAKE_PCI_DEVICE_IDS.contains(&normalize_pci_id(pci_device_id).as_str()) {
+        return false;
+    }
+    let vendor = normalize_pci_id(pci_vendor_id);
+    vendor.is_empty() || vendor == "8086"
+}
+
+/// The device-row/caps form of is_panther_lake_pci: reads pciDeviceId
+/// (or deviceId) and pciVendorId from a device or caps JSON object.
+pub fn is_panther_lake_device(device: &Value) -> bool {
+    let mut device_id = pci_id_of(device.get("pciDeviceId"));
+    if device_id.is_empty() {
+        device_id = pci_id_of(device.get("deviceId"));
+    }
+    let vendor = pci_id_of(device.get("pciVendorId"));
+    is_panther_lake_pci(Some(&vendor), Some(&device_id))
+}
+
 #[cfg(test)]
 fn volt(min: f64, max: Option<f64>, step: f64, unclamp: bool) -> ControlLimit {
     ControlLimit { min: Some(min), max, step: Some(step), unclamp }
@@ -133,6 +188,16 @@ pub fn device_limits_of(pci_device_id: Option<&str>, aib_vendor: Option<&str>, a
         A310_PCI_DEVICE_ID => A310_ROW,
         A580_PCI_DEVICE_ID if advanced => A580_ADVANCED,
         A580_PCI_DEVICE_ID => A580_STOCK,
+        // D-PTL: Panther Lake laptop iGPUs get NO tuning row - never the
+        // Battlemage default (PL/TL ceilings, -0.500/-0.800 V floor). The
+        // 0 V volt min offers no negative offset; listed stays false so no
+        // legacy/extended path opens, and every apply core holds PTL writes.
+        _ if is_panther_lake_pci(None, pci_device_id) => DeviceLimits {
+            listed: false,
+            power_limit_w: None,
+            temp_limit_c: None,
+            gpu_volt_offset_v: Some(ControlLimit { min: Some(0.0), max: None, step: Some(0.001), unclamp: false }),
+        },
         _ => default_limits_of(advanced),
     }
 }
@@ -159,6 +224,7 @@ pub fn identity_of(device: &Value) -> (Option<String>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn pl(limits: &DeviceLimits) -> Option<f64> { limits.power_limit_w.and_then(|value| value.max) }
     fn tl(limits: &DeviceLimits) -> Option<f64> { limits.temp_limit_c.and_then(|value| value.max) }
@@ -214,5 +280,35 @@ mod tests {
         let advanced = default_limits_of(true);
         assert_eq!((pl(&advanced), tl(&advanced)), (Some(315.0), Some(115.0)));
         assert_eq!(advanced.gpu_volt_offset_v, Some(volt(-0.8, None, 0.001, false)));
+    }
+
+    #[test]
+    fn panther_lake_rows_never_take_the_battlemage_default() {
+        for pci in ["0x0000b080", "0x0000b082", "0x0000b081", "0x0000b084", "0x0000b090"] {
+            for advanced in [false, true] {
+                let limits = device_limits_of(Some(pci), None, advanced);
+                assert!(!limits.listed, "{pci} advanced={advanced}");
+                assert_eq!(limits.power_limit_w, None, "{pci}: no Battlemage PL ceiling");
+                assert_eq!(limits.temp_limit_c, None, "{pci}: no Battlemage TL ceiling");
+                assert_eq!(
+                    limits.gpu_volt_offset_v,
+                    Some(ControlLimit { min: Some(0.0), max: None, step: Some(0.001), unclamp: false }),
+                    "{pci}: no negative volt offset offered",
+                );
+            }
+        }
+        // Detection is PCI-keyed: family ids match, Battlemage e2xx and a
+        // non-Intel vendor never do, whatever the marketing name says.
+        for id in PANTHER_LAKE_PCI_DEVICE_IDS {
+            assert!(is_panther_lake_pci(Some("0x00008086"), Some(&format!("0x0000{id}"))), "{id}");
+            assert!(is_panther_lake_pci(None, Some(id)), "{id} without vendor (caps row)");
+        }
+        assert!(!is_panther_lake_pci(Some("0x00008086"), Some("0x0000e20b")), "B390 name on e20b PCI is not PTL");
+        assert!(!is_panther_lake_pci(Some("0x000010de"), Some("0x0000b080")), "non-Intel vendor");
+        assert!(is_panther_lake_device(&json!({"pciDeviceId": "0x0000b080", "pciVendorId": "0x00008086"})));
+        assert!(!is_panther_lake_device(&json!({"pciDeviceId": "0x0000e20b", "pciVendorId": "0x00008086"})));
+        // B580 keeps its default row byte-identically (pinned above too).
+        let b580 = device_limits_of(Some("0x0000e20b"), None, false);
+        assert_eq!((pl(&b580), tl(&b580)), (Some(252.0), Some(90.0)));
     }
 }

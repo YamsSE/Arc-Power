@@ -348,7 +348,7 @@ export function findZeLoaderDll() {
     const store = 'C:\\Windows\\System32\\DriverStore\\FileRepository';
     if (fs.statSync(store).isDirectory()) {
       for (const dir of fs.readdirSync(store)) {
-        if (dir.startsWith('iigd_dch_d.inf_amd64_')) candidates.push(path.join(store, dir, 'ze_loader.dll'));
+        if (dir.startsWith('iigd_dch_d.inf_amd64_') || dir.startsWith('iigd_dch.inf_amd64_')) candidates.push(path.join(store, dir, 'ze_loader.dll'));
       }
     }
   } catch {

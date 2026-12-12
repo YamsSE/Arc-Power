@@ -105,8 +105,27 @@ export function gpuIconKeyOf(name: unknown, vendor?: unknown, metadata?: unknown
   return null;
 }
 
-/** Return true for Intel Arc B-series/Battlemage adapter names. */
+/** Panther Lake iGPU PCI device ids (8086:B080/B081/B082/B084/B090 - the
+ *  family Task 1 fixtures use). PCI family is authoritative for D-PTL: the
+ *  "B390" marketing name alone is NEVER sufficient, so a B390-named device on
+ *  a Battlemage-shaped PCI id (e2xx) is not Panther Lake. */
+const PANTHER_LAKE_PCI_DEVICE_IDS: ReadonlySet<string> = new Set(['b080', 'b081', 'b082', 'b084', 'b090']);
+
+/** Return true for a Panther Lake (laptop iGPU) adapter, keyed on its PCI
+ *  device id only - the name is ignored. A present vendor id must be Intel
+ *  (8086); caps rows carry the device id without a vendor field, so an
+ *  absent vendor is accepted (see device-limits.ts). */
+export function isPantherLakeGpu(_name: unknown, metadata?: unknown): boolean {
+  const pci = gpuPciMetadataOf(metadata);
+  if (!PANTHER_LAKE_PCI_DEVICE_IDS.has(pci.device)) return false;
+  return pci.vendor === '' || pci.vendor === '8086';
+}
+
+/** Return true for Intel Arc B-series/Battlemage adapter names. Panther Lake
+ *  PCI identity wins over the name check (D-PTL): a B080-family device named
+ *  "B390" is a laptop iGPU, not Battlemage, and gets no Battlemage semantics. */
 export function isBattlemageGpuName(name: unknown, metadata?: unknown): boolean {
+  if (isPantherLakeGpu(name, metadata)) return false;
   const value = textOf(name);
   const pci = gpuPciMetadataOf(metadata);
   return value.includes('battlemage') || /\bb\d{2,4}\b/.test(value) || (pci.vendor === '8086' && pci.device.startsWith('e2'));

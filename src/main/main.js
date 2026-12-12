@@ -79,8 +79,7 @@ import { createWheaMonitor } from './whea-check.js';
 import { OverlayLayoutStore } from './overlay-layout-store.js';
 import { createObsStreamService } from './obs-stream.js';
 import { createAscentEngine, resolveAscentRuntime } from './recording-engine.js';
-import { formatDxgiLuid, recordingAbsolutePath, recordingRuntimeEncoderIdForTarget, resolveRecordingRuntimeCandidates } from './recording-pure.js';
-import { normalizeDxgiLuid } from './recording-pure.js';
+import { formatDxgiLuid, normalizeRecordingLuid, recordingAbsolutePath, recordingDeviceLuid, recordingRuntimeEncoderIdForTarget, resolveRecordingRuntimeCandidates } from './recording-pure.js';
 import { listRecordingCaptureTargets, mergeRecordingDisplayMetadata, recordingCaptureSelection } from './recording-capture.js';
 import { createRecordingCaptureTargetsReader, recordingCaptureSelectionForStart } from './recording-target-inventory.js';
 import { trimRecordingClipToDuration } from './recording-clip.js';
@@ -192,6 +191,7 @@ function copyFileToWindowsClipboard(filePath) {
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
 // About-row build commit for the app-version payload: the full git hash of
 // this tree, captured once at startup. Tracked modifications append
 // '-dirty' (untracked build output does not count); any failure degrades
@@ -2286,7 +2286,7 @@ async function main() {
       if (!target || typeof target !== 'object') return target;
       const devices = await backend.listDevices();
       const targetUnavailable = (reason) => {
-        const error = new Error(`Recording adapter target could not be resolved to a DXGI LUID${reason ? `: ${reason}` : ''}.`);
+        const error = new Error(`Recording adapter target could not be resolved to a DXGI LUID${reason ? `: ${reason}` : ''}. Try Automatic instead, or select another GPU.`);
         error.code = 'ENCODER_TARGET_UNAVAILABLE';
         return error;
       };
@@ -2303,30 +2303,27 @@ async function main() {
         const func = Number(value.function ?? value.func ?? 0);
         return [bus, device, func].every(Number.isInteger) ? `${bus}:${device}.${func}` : null;
       };
-      const luidText = (value) => {
-        if (typeof value === 'string' && value.trim()) return value.trim();
-        if (!value || typeof value !== 'object') return null;
-        const low = Number(value.low ?? value.LowPart ?? value.lowPart);
-        const high = Number(value.high ?? value.HighPart ?? value.highPart);
-        return Number.isSafeInteger(low) && Number.isSafeInteger(high) ? `${high >>> 0}:${low >>> 0}` : null;
-      };
+      // Shared normalized precedence (osLuid/osController.luid -> luid ->
+      // adapterLuid -> utilizationLuid): first normalizable candidate wins,
+      // malformed candidates are skipped and never passed through raw.
       const wantedBdf = bdfText(target.bdf);
-      const wantedLuid = luidText(target.luid ?? target.adapterLuid ?? target.adapter_luid);
+      const wantedLuid = recordingDeviceLuid(target) ?? normalizeRecordingLuid(target.adapter_luid) ?? normalizeRecordingLuid(target.l);
       const matches = devices.filter((device) => {
         const keyMatch = typeof target.deviceKey === 'string'
           && typeof device.deviceKey === 'string'
           && target.deviceKey === device.deviceKey;
         const bdfMatch = wantedBdf !== null && bdfText(device.bdf) === wantedBdf;
-        const deviceLuid = luidText(device.osLuid ?? device.osController?.luid ?? device.luid ?? device.adapterLuid);
+        const deviceLuid = recordingDeviceLuid(device);
         const luidMatch = wantedLuid !== null && deviceLuid === wantedLuid;
         return keyMatch || bdfMatch || luidMatch;
       });
       if (matches.length !== 1) throw targetUnavailable(matches.length === 0 ? 'the selected GPU is no longer present' : 'the physical identity is ambiguous');
       const device = matches[0];
+      const inventoryLuid = recordingDeviceLuid(device);
       const deviceId = typeof device.pciDeviceId === 'string'
         ? device.pciDeviceId.match(/0x0*([0-9a-fA-F]{1,4})$/)?.[1]
         : null;
-      if (!deviceId) throw targetUnavailable('the selected GPU has no PCI device id');
+      if (!deviceId && !inventoryLuid) throw targetUnavailable('the selected GPU has no PCI device id');
       // The raw IGCL device list does not always carry displayActive. Resolve
       // it from the same physical adapter's display-output route before
       // choosing the QSV runtime variant. A replay that captures the primary
@@ -2346,7 +2343,6 @@ async function main() {
       // for many adapters. Prefer that direct physical proof: resolving it
       // again by PCI/BDF can miss a provider-enriched BDF and previously left
       // the recording runtime free to fall back to adapter 0 (the display GPU).
-      const inventoryLuid = normalizeDxgiLuid(device.osLuid ?? device.osController?.luid ?? device.luid ?? device.adapterLuid);
       const runtimeEncoderId = recordingRuntimeEncoderIdForTarget(encoderId, displayActive);
       if (inventoryLuid) return {
         luid: inventoryLuid,

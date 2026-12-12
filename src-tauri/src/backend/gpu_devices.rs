@@ -1,7 +1,8 @@
 //! Read-only GPU inventory mapped to the existing DeviceInfo contract.
 //! Enumeration is opt-in: `list_devices` is only called by the live probe or
 //! after the caller supplies the trusted IntelControlLib.dll path.
-use super::igcl_read_only::{AdapterInfo, ReadOnlyIgcl};
+use super::driver_package::{discover_active_intel_display_packages, DiscoveryStatus};
+use super::igcl_read_only::{AdapterInfo, IgclError, ReadOnlyIgcl};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -151,14 +152,79 @@ pub fn map_adapters(adapters: &[AdapterInfo], vram: impl Fn(&AdapterInfo) -> Opt
     }).collect())
 }
 
-pub fn list_devices(dll_path: &Path) -> Result<Value, String> {
-    let mut igcl = ReadOnlyIgcl::load(dll_path).map_err(|error| error.to_string())?;
+fn list_devices_detailed(dll_path: &Path) -> Result<Value, IgclError> {
+    let mut igcl = ReadOnlyIgcl::load(dll_path)?;
     let adapters = match igcl.enumerate_adapters() {
         Ok(adapters) => adapters,
-        Err(error) => { let _ = igcl.close(); return Err(error.to_string()); }
+        Err(error) => { let _ = igcl.close(); return Err(error); }
     };
-    igcl.close().map_err(|error| error.to_string())?;
+    igcl.close()?;
     Ok(map_adapters(&adapters, registry_vram_bytes))
+}
+
+pub fn list_devices(dll_path: &Path) -> Result<Value, String> {
+    list_devices_detailed(dll_path).map_err(|error| error.to_string())
+}
+
+/// Distinct once-per-process graphics-diagnostic codes for locate/enumerate
+/// failures (REQ-G2). The enumerate-error code embeds the IGCL status so
+/// different driver refusals stay distinguishable in the support bundle.
+pub(crate) const DLL_NOT_FOUND_CODE: &str = "dll-not-found";
+pub(crate) const ENUMERATE_EMPTY_CODE: &str = "enumerate-empty";
+
+pub(crate) fn enumerate_failure_code(status: Option<u32>) -> String {
+    match status {
+        Some(status) => format!("enumerate-error:0x{status:08x}"),
+        None => "enumerate-error:unknown".to_owned(),
+    }
+}
+
+/// INF basename (never a full path) for a located DLL's package directory,
+/// for diagnostic logging. Falls back to the package folder name itself.
+fn inf_basename_for_dll(dll_path: &Path) -> Option<String> {
+    let parent = dll_path.parent()?;
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        let mut infs: Vec<String> = entries.flatten().filter_map(|entry| {
+            let path = entry.path();
+            path.extension().and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("inf"))
+                .then(|| entry.file_name().to_string_lossy().into_owned())
+        }).collect();
+        infs.sort();
+        if let Some(inf) = infs.into_iter().next() { return Some(inf); }
+    }
+    parent.file_name().map(|name| name.to_string_lossy().into_owned())
+}
+
+fn log_igcl_probe_failure(code: &str, driver: &str, message: &str) {
+    super::graphics::log_graphics_unavailable(code, "igcl-enumeration", "unknown adapter", driver, message);
+}
+
+/// Locate + enumerate for the merged inventory. Failures are logged once per
+/// process with distinct codes instead of being swallowed into an empty row
+/// set (REQ-G2); the synthetic OS presentation downstream is unchanged.
+fn locate_and_enumerate() -> Option<Value> {
+    let path = locate_dll()?;
+    match list_devices_detailed(&path) {
+        Ok(devices) => {
+            if devices.as_array().is_some_and(|rows| rows.is_empty()) {
+                let driver = inf_basename_for_dll(&path).unwrap_or_else(|| "unknown".to_owned());
+                log_igcl_probe_failure(ENUMERATE_EMPTY_CODE, &driver,
+                    "enumerate-empty: IGCL enumerated zero adapters");
+            }
+            Some(devices)
+        }
+        Err(error) => {
+            let code = enumerate_failure_code(error.status);
+            let status = error.status.map(|s| format!("0x{s:08x}")).unwrap_or_else(|| "unknown".to_owned());
+            let driver = inf_basename_for_dll(&path).unwrap_or_else(|| "unknown".to_owned());
+            // Operation + status + INF basename only: a driver detail string
+            // could embed a full DLL path, which must never reach the log.
+            log_igcl_probe_failure(&code, &driver,
+                &format!("enumerate-error operation={} status={status}", error.operation));
+            None
+        }
+    }
 }
 
 /// Which IGCL decision the process-wide OS display inventory proves.
@@ -244,11 +310,7 @@ fn denied_igcl_row_with(
 /// This preserves native control/capability routing for Intel adapters while
 /// making non-Intel and hybrid inventory visible to the renderer.
 pub fn list_devices_merged() -> Value {
-    let mut rows: Vec<Value> = igcl_rows_for_inventory(os_display_vendors().as_deref(), || {
-        locate_dll().and_then(|path| list_devices(&path).ok())
-    });
-    let append_all = rows.is_empty();
-    let mut os_rows = Vec::new();
+    let mut rows: Vec<Value> = igcl_rows_for_inventory(os_display_vendors().as_deref(), locate_and_enumerate);
     // This complete snapshot is used only to prove backwards-compatible
     // aliases. A partial display inventory is useful for showing OS-only
     // rows, but cannot establish that an alias is unique.
@@ -258,19 +320,7 @@ pub fn list_devices_merged() -> Value {
     let os_adapters = super::os_gpu_inventory::enumerate();
     // One cached DXGI snapshot per inventory pass; every OS row selects from it.
     let dxgi_adapters = super::adapter_luid::adapters_snapshot();
-    for adapter in os_adapters {
-        if !append_all && adapter.vendor_id == 0x8086 { continue; }
-        if rows.iter().any(|row| os_matches_igcl(&adapter, row)) { continue; }
-        let utilization_luid = super::adapter_luid::select_luid(
-            adapter.vendor_id,
-            adapter.device_id,
-            adapter.subsys_id,
-            adapter.subsys_vendor_id,
-            &dxgi_adapters,
-        ).map(super::adapter_luid::format_luid);
-        os_rows.push(os_row(&adapter, rows.len() + os_rows.len(), utilization_luid));
-    }
-    rows.extend(os_rows);
+    rows = merge_os_rows(rows, os_adapters, &dxgi_adapters);
     let mut next_index: HashMap<String, u32> = HashMap::new();
     for row in rows.iter_mut() {
         let vendor = row.get("gpuVendor").and_then(Value::as_str).map(str::to_owned)
@@ -289,6 +339,32 @@ pub fn list_devices_merged() -> Value {
         row["vendorCount"] = json!(count);
     }
     Value::Array(rows)
+}
+
+/// Append synthetic OS rows for adapters IGCL did not already claim. An
+/// empty IGCL row set appends every OS adapter; a non-empty one suppresses
+/// Intel OS duplicates by PCI+BDF identity (REQ-G3/G4). Extracted for tests.
+fn merge_os_rows(
+    mut rows: Vec<Value>,
+    os_adapters: Vec<super::os_gpu_inventory::OsAdapter>,
+    dxgi_adapters: &[super::adapter_luid::DxgiAdapter],
+) -> Vec<Value> {
+    let append_all = rows.is_empty();
+    let mut os_rows = Vec::new();
+    for adapter in os_adapters {
+        if !append_all && adapter.vendor_id == 0x8086 { continue; }
+        if rows.iter().any(|row| os_matches_igcl(&adapter, row)) { continue; }
+        let utilization_luid = super::adapter_luid::select_luid(
+            adapter.vendor_id,
+            adapter.device_id,
+            adapter.subsys_id,
+            adapter.subsys_vendor_id,
+            dxgi_adapters,
+        ).map(super::adapter_luid::format_luid);
+        os_rows.push(os_row(&adapter, rows.len() + os_rows.len(), utilization_luid));
+    }
+    rows.extend(os_rows);
+    rows
 }
 
 fn vendor_id_of(row: &Value) -> u16 {
@@ -445,22 +521,100 @@ fn os_row(
     })
 }
 
-fn driver_store_dll() -> Option<PathBuf> {
-    let root = Path::new(r"C:\Windows\System32\DriverStore\FileRepository");
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in std::fs::read_dir(root).ok()?.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with("iigd_dch_d.inf_amd64_") { continue; }
-        let path = entry.path().join("IntelControlLib.dll");
-        if !path.is_file() { continue; }
-        let modified = std::fs::metadata(&path).and_then(|metadata| metadata.modified()).ok();
-        match (modified, &best) {
-            (Some(modified), Some((best_time, _))) if modified <= *best_time => {}
-            (Some(modified), _) => best = Some((modified, path)),
-            (None, None) => best = Some((std::time::UNIX_EPOCH, path)),
-            (None, Some(_)) => {}
+const DRIVER_STORE_ROOT: &str = r"C:\Windows\System32\DriverStore\FileRepository";
+/// Both Intel display package families: Panther Lake iGPUs install the
+/// non-"_d" iigd_dch package, Battlemage/Alchemist the iigd_dch_d one.
+const DRIVER_STORE_PREFIXES: &[&str] = &["iigd_dch.inf_amd64_", "iigd_dch_d.inf_amd64_"];
+
+/// The exact active-package answer (REQ-G1 step 1), cached once per process.
+/// `dll` is only `Some` for a complete (Available) discovery; a partial one
+/// fails closed and contributes at most its driver version as a DriverStore
+/// preference, never a guessed DLL path.
+#[derive(Clone, Debug, Default)]
+struct ActivePackage {
+    dll: Option<PathBuf>,
+    version: Option<String>,
+    inf_basename: Option<String>,
+}
+
+fn active_package() -> ActivePackage {
+    static CACHED: OnceLock<ActivePackage> = OnceLock::new();
+    CACHED.get_or_init(|| {
+        let Ok(discovery) = discover_active_intel_display_packages() else {
+            return ActivePackage::default();
+        };
+        if discovery.status == DiscoveryStatus::Available {
+            if let Some(package) = discovery.packages.first() {
+                let basename = package.store_inf.file_name()
+                    .map(|name| name.to_string_lossy().into_owned());
+                if package.dll_path.is_file() {
+                    return ActivePackage {
+                        dll: Some(package.dll_path.clone()),
+                        version: Some(package.version.clone()),
+                        inf_basename: basename,
+                    };
+                }
+            }
+        }
+        let first = discovery.packages.first();
+        ActivePackage {
+            dll: None,
+            version: first.map(|package| package.version.clone()),
+            inf_basename: first.and_then(|package| package.store_inf.file_name()
+                .map(|name| name.to_string_lossy().into_owned())),
+        }
+    }).clone()
+}
+
+/// The `DriverVer` version declared by a package folder's INF, if any.
+fn inf_driver_version(dir: &Path) -> Option<String> {
+    let mut infs: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("inf")))
+        .collect();
+    infs.sort();
+    for inf in infs {
+        let Ok(bytes) = std::fs::read(&inf) else { continue; };
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            let Some((lhs, rhs)) = line.split_once('=') else { continue; };
+            if !lhs.trim().eq_ignore_ascii_case("DriverVer") { continue; }
+            let version = rhs.rsplit(',').next().unwrap_or("").trim().trim_matches('"').trim();
+            if !version.is_empty() { return Some(version.to_owned()); }
         }
     }
-    best.map(|(_, path)| path)
+    None
+}
+
+fn driver_store_dll_in(root: &Path, active_version: Option<&str>) -> Option<PathBuf> {
+    struct Candidate { path: PathBuf, modified: std::time::SystemTime, version: Option<String> }
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !DRIVER_STORE_PREFIXES.iter().any(|prefix| name.starts_with(prefix)) { continue; }
+        let dir = entry.path();
+        let path = dir.join("IntelControlLib.dll");
+        if !path.is_file() { continue; }
+        let modified = std::fs::metadata(&path).and_then(|metadata| metadata.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        // The INF is only read when an active version exists to match
+        // against; the common no-version scan stays a directory listing.
+        let version = active_version.map(|_| inf_driver_version(&dir)).flatten();
+        candidates.push(Candidate { version, path, modified });
+    }
+    // Active-driver-version match beats folder mtime (REQ-G1 step 2): a stale
+    // but newer package folder must not shadow the installed driver.
+    if active_version.is_some() {
+        let matched = candidates.iter()
+            .filter(|candidate| candidate.version.as_deref()
+                .is_some_and(|version| version.eq_ignore_ascii_case(active_version.unwrap_or_default())));
+        if let Some(best) = matched.max_by(|a, b| a.modified.cmp(&b.modified).then_with(|| a.path.cmp(&b.path))) {
+            return Some(best.path.clone());
+        }
+    }
+    candidates.into_iter()
+        .max_by(|a, b| a.modified.cmp(&b.modified).then_with(|| a.path.cmp(&b.path)))
+        .map(|candidate| candidate.path)
 }
 
 /// Locate the trusted IGCL runtime.
@@ -471,13 +625,8 @@ fn driver_store_dll() -> Option<PathBuf> {
 /// display inventory is non-empty and proves there is no Intel adapter, IGCL
 /// cannot succeed: report the runtime as absent instead of loading it. An
 /// empty/unavailable inventory keeps the historical behaviour.
-pub fn locate_dll() -> Option<PathBuf> {
-    if read_gate(os_display_vendors().as_deref()) == IgclReadGate::NoIntelAdapter {
-        return None;
-    }
+fn bundled_dll_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(path) = std::env::var_os("ARC_POWER_IGCL_DLL") { candidates.push(PathBuf::from(path)); }
-    if let Some(path) = driver_store_dll() { candidates.push(path); }
     if let Some(root) = std::env::current_exe().ok().and_then(|path| path.parent().map(Path::to_path_buf)) {
         candidates.push(root.join("compatibility-backend/resources/app.asar.unpacked/src/main/backend/igcl2023/IntelControlLib.dll"));
         candidates.push(root.join("resources/app.asar.unpacked/src/main/backend/igcl2023/IntelControlLib.dll"));
@@ -485,7 +634,40 @@ pub fn locate_dll() -> Option<PathBuf> {
     }
     candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
         .join("src/main/backend/igcl2023/IntelControlLib.dll"));
-    candidates.into_iter().find(|path| path.is_file())
+    candidates
+}
+
+/// Locate order (REQ-G1): explicit env override, then the exact active
+/// package, then the DriverStore scan (both prefixes, active-version
+/// preferred), then the bundled 2023 DLL as the final fallback.
+fn locate_dll_with(
+    env_override: Option<PathBuf>,
+    active: &ActivePackage,
+    store_root: &Path,
+    bundled: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(path) = env_override.filter(|path| path.is_file()) { return Some(path); }
+    if let Some(path) = active.dll.as_ref().filter(|path| path.is_file()) { return Some(path.clone()); }
+    if let Some(path) = driver_store_dll_in(store_root, active.version.as_deref()) { return Some(path); }
+    bundled.iter().find(|path| path.is_file()).cloned()
+}
+
+pub fn locate_dll() -> Option<PathBuf> {
+    if read_gate(os_display_vendors().as_deref()) == IgclReadGate::NoIntelAdapter {
+        return None;
+    }
+    let env_override = std::env::var_os("ARC_POWER_IGCL_DLL").map(PathBuf::from);
+    let active = active_package();
+    let located = locate_dll_with(env_override, &active, Path::new(DRIVER_STORE_ROOT), &bundled_dll_candidates());
+    if located.is_none() {
+        // Logged here (not at every caller) so the reason reaches
+        // graphics-diagnostic.log once per process instead of vanishing
+        // into each caller's own fallback (REQ-G2).
+        let driver = active.inf_basename.as_deref().unwrap_or("unknown");
+        log_igcl_probe_failure(DLL_NOT_FOUND_CODE, driver,
+            "dll-not-found: no IGCL runtime located via active package, DriverStore, or bundled fallback");
+    }
+    located
 }
 
 #[cfg(test)]
@@ -721,6 +903,160 @@ mod tests {
         assert_eq!(devices[0]["pciSubsysVendorId"], Value::Null);
         assert_eq!(devices[0]["pciSubsysId"], Value::Null);
     }
+    // --- B390 (Panther Lake iGPU) locate / merge fixtures (REQ-G1..G4) ---
+
+    fn store_fixture_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("arcpower-b390-store-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn make_store_package(root: &Path, folder: &str, inf_name: &str, version: Option<&str>) -> PathBuf {
+        let dir = root.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dll = dir.join("IntelControlLib.dll");
+        std::fs::write(&dll, b"fixture").unwrap();
+        if let Some(version) = version {
+            std::fs::write(dir.join(inf_name), format!("[Version]\nDriverVer=01/02/2024,{version}\n")).unwrap();
+        }
+        dll
+    }
+
+    fn b390_adapter(device_id: u32) -> AdapterInfo {
+        let mut adapter = adapter("Intel(R) Arc(TM) B390 Graphics", device_id, true);
+        adapter.bdf = AdapterBdf { bus: 0, device: 2, function: 0 };
+        adapter
+    }
+
+    fn os_adapter(name: &str, vendor_id: u16, device_id: u16, bdf: Option<(u32, u32, u32)>, vendor: &'static str) -> crate::backend::os_gpu_inventory::OsAdapter {
+        crate::backend::os_gpu_inventory::OsAdapter {
+            name: name.into(),
+            pnp: format!("PCI\\VEN_{vendor_id:04X}&DEV_{device_id:04X}"),
+            vendor_id, device_id, subsys: None, subsys_id: None, subsys_vendor_id: None,
+            bdf, vram_bytes: None, gpu_vendor: vendor.into(), integrated: false, mobile: false,
+        }
+    }
+
+    #[test]
+    fn driver_store_scan_accepts_iigd_dch_prefix_for_b390() {
+        // Acceptance: injected DriverStore root with the non-"_d" package
+        // (Panther Lake iGPU installs) locates its IntelControlLib.dll.
+        let root = store_fixture_root("plain");
+        let expected = make_store_package(&root, "iigd_dch.inf_amd64_fixture", "iigd_dch.inf", Some("32.0.101.9999"));
+        assert_eq!(driver_store_dll_in(&root, None), Some(expected));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn driver_store_scan_still_locates_b580_iigd_dch_d_prefix() {
+        let root = store_fixture_root("dchd");
+        let expected = make_store_package(&root, "iigd_dch_d.inf_amd64_fixture", "iigd_dch_d.inf", Some("32.0.101.6078"));
+        assert_eq!(driver_store_dll_in(&root, None), Some(expected));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn active_version_matched_package_beats_newer_stale_folder() {
+        // Acceptance: both prefixes present; the version-matched package was
+        // written first (older mtime) and must still win over the stale one.
+        let root = store_fixture_root("version");
+        let matched = make_store_package(&root, "iigd_dch_d.inf_amd64_matched", "iigd_dch_d.inf", Some("32.0.101.9999"));
+        let _stale = make_store_package(&root, "iigd_dch.inf_amd64_stale", "iigd_dch.inf", Some("32.0.101.1111"));
+        assert_eq!(driver_store_dll_in(&root, Some("32.0.101.9999")), Some(matched));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn locate_prefers_exact_active_package_then_store_then_bundled() {
+        let root = store_fixture_root("order");
+        let store_dll = make_store_package(&root, "iigd_dch.inf_amd64_fixture", "iigd_dch.inf", Some("32.0.101.9999"));
+        let bundled_dir = store_fixture_root("bundled");
+        let bundled = bundled_dir.join("IntelControlLib.dll");
+        std::fs::write(&bundled, b"bundled").unwrap();
+        let active_dir = store_fixture_root("active");
+        let active_dll = active_dir.join("IntelControlLib.dll");
+        std::fs::write(&active_dll, b"active").unwrap();
+
+        // (1) Exact active package wins over store and bundled.
+        let active = ActivePackage { dll: Some(active_dll.clone()), version: Some("32.0.101.9999".into()), inf_basename: Some("oem42.inf".into()) };
+        assert_eq!(locate_dll_with(None, &active, &root, &[bundled.clone()]), Some(active_dll.clone()));
+
+        // (2) Without an exact package (partial/unavailable discovery fails
+        // closed with no dll), the version-matched store package beats bundled.
+        let partial = ActivePackage { dll: None, version: Some("32.0.101.9999".into()), inf_basename: None };
+        assert_eq!(locate_dll_with(None, &partial, &root, &[bundled.clone()]), Some(store_dll));
+
+        // (3) Bundled 2023 DLL is the last resort only.
+        let empty_root = store_fixture_root("empty");
+        let none_active = ActivePackage::default();
+        assert_eq!(locate_dll_with(None, &none_active, &empty_root, &[bundled.clone()]), Some(bundled));
+
+        for dir in [&root, &bundled_dir, &active_dir, &empty_root] { let _ = std::fs::remove_dir_all(dir); }
+    }
+
+    #[test]
+    fn fake_b390_igcl_row_is_non_synthetic_and_os_duplicate_is_suppressed() {
+        let igcl_rows = map_adapters(&[b390_adapter(0xb080)], |_| None).as_array().unwrap().clone();
+        assert_eq!(igcl_rows[0]["pciDeviceId"], json!("0x0000b080"));
+        assert_eq!(igcl_rows[0].get("synthetic"), None, "IGCL rows are never synthetic");
+        assert_eq!(igcl_rows[0]["bdf"], json!({"bus":0,"device":2,"function":0}));
+        let os = os_adapter("Intel(R) Arc(TM) B390 Graphics", 0x8086, 0xb080, Some((0, 2, 0)), "intel");
+        assert!(os_matches_igcl(&os, &igcl_rows[0]));
+        let merged = merge_os_rows(igcl_rows, vec![os], &[]);
+        assert_eq!(merged.len(), 1, "the OS duplicate must not add a second row: {merged:?}");
+        assert_eq!(merged[0].get("synthetic"), None);
+    }
+
+    #[test]
+    fn nvidia_only_stays_synthetic_and_hybrid_keeps_both_rows() {
+        let nvidia = os_adapter("NVIDIA GeForce RTX 4070", 0x10de, 0x2684, Some((1, 0, 0)), "nvidia");
+        let merged = merge_os_rows(Vec::new(), vec![nvidia.clone()], &[]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0]["synthetic"], json!(true));
+        assert_eq!(merged[0]["backendKind"], json!("os"));
+
+        let igcl_rows = map_adapters(&[b390_adapter(0xb080)], |_| None).as_array().unwrap().clone();
+        let duplicate = os_adapter("Intel(R) Arc(TM) B390 Graphics", 0x8086, 0xb080, Some((0, 2, 0)), "intel");
+        let merged = merge_os_rows(igcl_rows, vec![duplicate, nvidia], &[]);
+        assert_eq!(merged.len(), 2, "hybrid keeps the Intel IGCL row and the NVIDIA OS row: {merged:?}");
+        let intel = merged.iter().find(|row| row["pciDeviceId"] == json!("0x0000b080")).unwrap();
+        assert_eq!(intel.get("synthetic"), None, "hybrid Intel iGPU stays non-synthetic");
+        let nvidia_row = merged.iter().find(|row| row["pciVendorId"] == json!("0x000010de")).unwrap();
+        assert_eq!(nvidia_row["synthetic"], json!(true));
+    }
+
+    #[test]
+    fn b390_family_pci_ids_map_with_their_real_device_ids() {
+        for device_id in [0xb080u32, 0xb081, 0xb082, 0xb084, 0xb090] {
+            let rows = map_adapters(&[b390_adapter(device_id)], |_| None);
+            assert_eq!(rows[0]["pciVendorId"], json!("0x00008086"), "{device_id:#x}");
+            assert_eq!(rows[0]["pciDeviceId"], json!(format!("0x{device_id:08x}")), "{device_id:#x}");
+            assert_eq!(rows[0]["integrated"], json!(true), "{device_id:#x}");
+        }
+    }
+
+    #[test]
+    fn locate_failure_codes_are_distinct() {
+        assert_eq!(DLL_NOT_FOUND_CODE, "dll-not-found");
+        assert_eq!(ENUMERATE_EMPTY_CODE, "enumerate-empty");
+        assert_eq!(enumerate_failure_code(Some(0x4000_0009)), "enumerate-error:0x40000009");
+        assert_eq!(enumerate_failure_code(Some(0x4000_000a)), "enumerate-error:0x4000000a");
+        assert_eq!(enumerate_failure_code(None), "enumerate-error:unknown");
+        let codes = [DLL_NOT_FOUND_CODE, ENUMERATE_EMPTY_CODE, &enumerate_failure_code(Some(0x4000_0009))[..]];
+        let unique: HashSet<&str> = codes.iter().copied().collect();
+        assert_eq!(unique.len(), 3, "dll-not-found / enumerate-error / enumerate-empty must stay distinct");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inf_basename_logging_never_carries_a_full_path() {
+        let dll = Path::new(r"C:\Users\someone\secret\iigd_dch.inf_amd64_fixture\IntelControlLib.dll");
+        let basename = inf_basename_for_dll(dll).unwrap();
+        assert_eq!(basename, "iigd_dch.inf_amd64_fixture");
+        assert!(!basename.contains('\\') && !basename.contains("someone"), "{basename}");
+    }
+
     #[test]
     #[ignore = "live read-only IGCL enumeration; requires the trusted IntelControlLib.dll"]
     fn live_enumeration_when_requested() {

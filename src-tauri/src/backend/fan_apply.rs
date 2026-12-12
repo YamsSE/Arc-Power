@@ -223,6 +223,14 @@ pub fn apply_fan(settings: &Value, caps: &Value, backend: &mut dyn FanBackend) -
         .filter(|key| settings.get(**key).is_some_and(|value| !value.is_null()))
         .copied().collect();
     if requested.is_empty() { return json!({"ok": true, "perControl": per}); }
+    // D-PTL: fan writes are held for Panther Lake laptop iGPUs - no backend
+    // setter (table, fixed, or default re-entry) runs for a PTL adapter.
+    if super::device_limits::is_panther_lake_device(caps) {
+        for control in requested {
+            fail(&mut per, &mut ok, control, "unsupported", super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE);
+        }
+        return json!({"ok": ok, "perControl": per});
+    }
     let can_control = fan.get("canControl") == Some(&Value::Bool(true));
     if !can_control {
         for control in requested { fail(&mut per, &mut ok, control, "unsupported", "fan control is read-only on this device (canControl=false)"); }
@@ -417,6 +425,23 @@ mod tests {
             if self.stale_reads > 0 { self.stale_reads -= 1; Ok(self.stale.clone()) }
             else { self.inner.read_config() }
         }
+    }
+
+    #[test]
+    fn panther_lake_fan_writes_are_held_without_backend_writes() {
+        let mut ptl = caps();
+        ptl["pciDeviceId"] = json!("0x0000b082");
+        let mut backend = Mock::default();
+        let result = apply_fan(&json!({"fanMode":"curve","fanCurve":curve()}), &ptl, &mut backend);
+        assert_eq!(result["ok"], false);
+        for control in ["fanMode", "fanCurve"] {
+            assert_eq!(result["perControl"][control]["errorCode"], "unsupported", "{control}: {result}");
+            assert!(
+                result["perControl"][control]["message"].as_str().unwrap_or_default().contains("not yet validated for Panther Lake"),
+                "{control}: {result}",
+            );
+        }
+        assert!(backend.writes.is_empty(), "no fan setter may run for Panther Lake: {:?}", backend.writes);
     }
 
     #[test]

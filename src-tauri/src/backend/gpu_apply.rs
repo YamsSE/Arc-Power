@@ -159,6 +159,19 @@ pub fn apply_scalars(
     let Some(settings) = settings.as_object() else {
         return json!({"ok": false, "perControl": {}});
     };
+    // D-PTL: scalar tuning writes are held for Panther Lake laptop iGPUs -
+    // every present control refuses before the backend setter can run. This
+    // also blocks the Sysman negative-voltage route in services, which only
+    // proceeds after this clear verifies read-back-equal.
+    if super::device_limits::is_panther_lake_device(caps) {
+        for control in SCALAR_CONTROLS {
+            let canonical = control.canonical();
+            if settings.get(canonical).is_some_and(|value| !value.is_null()) {
+                fail(&mut per_control, &mut ok, canonical, "unsupported", super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE.to_owned());
+            }
+        }
+        return json!({"ok": ok, "perControl": per_control});
+    }
     for control in SCALAR_CONTROLS {
         let canonical = control.canonical();
         let Some(value) = settings.get(canonical) else { continue; };
@@ -390,6 +403,35 @@ mod tests {
         assert_eq!(set_value(ScalarControl::GpuVoltOffset), 450.0);
         assert_eq!(set_value(ScalarControl::PowerLimit), 114.0);
         assert_eq!(set_value(ScalarControl::VramFreqOffset), 1.5);
+    }
+
+    #[test]
+    fn panther_lake_scalars_are_held_without_backend_writes() {
+        let mut ptl = caps();
+        ptl["pciDeviceId"] = json!("0x0000b080");
+        ptl["deviceName"] = json!("Intel(R) Arc(TM) B390 Graphics");
+        let mut mock = Mock::default();
+        let result = apply_scalars(
+            &json!({"gpuFreqOffsetMhz": 50, "gpuVoltOffsetV": -0.1, "powerLimitW": 100, "tempLimitC": 80}),
+            &ptl, &units(), &mut mock, true,
+        );
+        assert_eq!(result["ok"], false);
+        for control in ["gpuFreqOffsetMhz", "gpuVoltOffsetV", "powerLimitW", "tempLimitC"] {
+            assert_eq!(result["perControl"][control]["errorCode"], "unsupported", "{control}: {result}");
+            assert!(
+                result["perControl"][control]["message"].as_str().unwrap_or_default().contains("not yet validated for Panther Lake"),
+                "{control}: {result}",
+            );
+        }
+        assert!(mock.sets.is_empty(), "no scalar setter may run for Panther Lake: {:?}", mock.sets);
+        // Name trap: a B390 name on Battlemage e20b PCI keeps writing.
+        let mut trap = caps();
+        trap["pciDeviceId"] = json!("0x0000e20b");
+        trap["deviceName"] = json!("Intel(R) Arc(TM) B390 Graphics");
+        let mut mock = Mock::default();
+        let result = apply_scalars(&json!({"powerLimitW": 100}), &trap, &units(), &mut mock, true);
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(mock.sets.len(), 1);
     }
 
     #[test]

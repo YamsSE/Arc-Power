@@ -733,25 +733,45 @@ fn invoke_inner<'a>(
             if caps["overclockingSupported"].as_bool() == Some(false) {
                 return Some(encode_json(&json!({"accepted": false, "required": false})));
             }
+            // D-PTL: accepting the OC waiver is itself a tuning write (the
+            // IGCL waiver setter plus the persisted waiverAccepted flag), so
+            // Panther Lake is held before either. This channel's reply shape
+            // {accepted, required} cannot carry the held ok/errorCode/message
+            // verdict, so the held refusal uses this channel's existing
+            // Err(String) refusal shape (the same one an apply_waiver failure
+            // or waiver_read_failure already returns): the exact held message
+            // as the error text. The renderer treats a waiverAccept error as
+            // a cancelled gate and proceeds with no write. The identity and
+            // caps already resolved above prove PTL here. Non-PTL success
+            // reply {accepted: true, required: true} is unchanged.
+            let panther_lake = is_panther_lake_target(&caps, &identity);
             let (mut igcl, raw_index, _) = match super::gpu_capabilities::open_for_identity(&path, &identity) {
                 Ok(session) => session,
                 Err(error) => return waiver_read_failure(context.build_kind, &error),
             };
-            let status = igcl.apply_waiver(raw_index);
-            let _ = igcl.close();
-            if let Err(error) = status { return Some(Err(error.to_string())); }
-            Some(super::settings_patch::with_save_queue(|| {
-                let mut settings = native_json(context.store, "load-settings", json!([]))?;
-                if !settings.is_object() { settings = json!({}); }
-                settings["waiverAccepted"] = json!(true);
-                native_json(context.store, "save-settings", json!([settings]))?;
-                encode_json(&json!({"accepted": true, "required": true}))
-            }))
+            let store = context.store;
+            match gated_waiver_accept(panther_lake, || {
+                let status = igcl.apply_waiver(raw_index);
+                let _ = igcl.close();
+                status.map_err(|error| error.to_string())?;
+                super::settings_patch::with_save_queue(|| {
+                    let mut settings = native_json(store, "load-settings", json!([]))?;
+                    if !settings.is_object() { settings = json!({}); }
+                    settings["waiverAccepted"] = json!(true);
+                    native_json(store, "save-settings", json!([settings]))?;
+                    Ok(())
+                })
+            }) {
+                Ok(reply) => Some(encode_json(&reply)),
+                Err(error) => Some(Err(error)),
+            }
         }
         "apply-settings" if !context.mock_mode && !process_is_elevated() => {
             match native_apply_payload(args) {
                 Err(error) => Some(Err(error)),
-                Ok(_) => None,
+                // B-1: a PTL proof is held here too; None would forward the
+                // write to the compatibility broker (no PTL predicate).
+                Ok(_) => panther_lake_held_decline(panther_lake_identity_in_args(args)),
             }
         }
         "apply-settings" if !context.mock_mode && process_is_elevated() => {
@@ -768,6 +788,11 @@ fn invoke_inner<'a>(
                 None => match native_apply_payload_with_temperature(args, temperature_lease.is_some()) {
                     Ok(Some(payload)) => payload,
                     Ok(None) => {
+                        // B-1: shape-declined payloads whose proof is PTL are
+                        // held here; the compat broker has no PTL predicate.
+                        if panther_lake_identity_in_args(args) {
+                            return Some(Err(super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE.to_owned()));
+                        }
                         if !matches!(context.build_kind, BuildKind::Dev) {
                             if let Some(reason) = native_direct_apply_decline_reason(args) { return Some(Err(reason.into())); }
                         }
@@ -776,15 +801,18 @@ fn invoke_inner<'a>(
                     Err(error) => return Some(Err(error)),
                 },
             };
+            // B-1: PTL PCI proof from the payload identity, computed before
+            // any early broker delegation below can return None.
+            let panther_lake_early = is_panther_lake_identity(&expected_identity);
             let requested_temperature = requested_settings.get("tempLimitC")
                 .and_then(Value::as_f64).filter(|value| value.is_finite());
             let leased_temperature = temperature_lease.is_some() && requested_temperature.is_some();
-            if temperature_lease.is_some() && !leased_temperature { return None; }
+            if temperature_lease.is_some() && !leased_temperature { return panther_lake_held_decline(panther_lake_early); }
             // A profile is never an excuse for a second, unleased temperature
             // writer: an unleased profile temperature keeps its compatibility
             // broker route (lease begin/finish publication included).
             if profile_apply && requested_temperature.is_some() && temperature_lease.is_none() {
-                return None;
+                return panther_lake_held_decline(panther_lake_early);
             }
             // The caller's selected key and PCI/BDF proof must match this
             // inventory snapshot before any capability read or write.
@@ -795,9 +823,9 @@ fn invoke_inner<'a>(
                     Err(error) => return Some(Err(error)),
                 }
             };
-            let path = match super::gpu_devices::locate_dll() { Some(path) => path, None => return None };
+            let path = match super::gpu_devices::locate_dll() { Some(path) => path, None => return panther_lake_held_decline(panther_lake_early) };
             if let Err(error) = validate_apply_target(&path, device_id, &expected_identity) {
-                return if leased_temperature { None } else { Some(Err(error)) };
+                return if leased_temperature { panther_lake_held_decline(panther_lake_early) } else { Some(Err(error)) };
             }
             if leased_temperature || profile_apply {
                 // Duplicate rows or a conflicting LUID are ambiguous identity:
@@ -805,10 +833,10 @@ fn invoke_inner<'a>(
                 // adapter.
                 let fresh_identity = match refusal_cache_identity_for_device_id(&path, device_id) {
                     Ok(identity) => identity,
-                    Err(_) => return None,
+                    Err(_) => return panther_lake_held_decline(panther_lake_early),
                 };
                 if super::gpu_apply_identity::ensure_same_target(&expected_identity, &fresh_identity).is_err() {
-                    return None;
+                    return panther_lake_held_decline(panther_lake_early);
                 }
             }
             let (stored_mode, waiver) = match native_mode_waiver_for_key(context.store, &expected_identity.device_key) {
@@ -831,8 +859,8 @@ fn invoke_inner<'a>(
                         Err(error) => return Some(Err(error)),
                     }
                 }
-                Err(error) if native_capability_error_deferable(&error) => return None,
-                Err(_error) if leased_temperature => return None,
+                Err(error) if native_capability_error_deferable(&error) => return panther_lake_held_decline(panther_lake_early),
+                Err(_error) if leased_temperature => return panther_lake_held_decline(panther_lake_early),
                 Err(error) => return Some(Err(error)),
             };
             if leased_temperature {
@@ -847,16 +875,16 @@ fn invoke_inner<'a>(
                 };
                 let cache_identity = match refusal_cache_identity_for_device_id(&path, device_id) {
                     Ok(identity) => identity,
-                    Err(_) => return None,
+                    Err(_) => return panther_lake_held_decline(panther_lake_early),
                 };
                 if super::gpu_apply_identity::ensure_same_target(&expected_identity, &cache_identity).is_err() {
-                    return None;
+                    return panther_lake_held_decline(panther_lake_early);
                 }
                 let cache = match super::profile_apply_preflight::ProfileTempCeilings::snapshot_for_device(
                     &cache_identity.device_key,
                 ) {
                     Ok(cache) => cache,
-                    Err(_) => return None,
+                    Err(_) => return panther_lake_held_decline(panther_lake_early),
                 };
                 let current_ceiling = cache.get("ceilings").and_then(|ceilings| ceilings.get("tempLimitC"))
                     .and_then(Value::as_f64);
@@ -864,7 +892,7 @@ fn invoke_inner<'a>(
                 if cache.get("status").and_then(Value::as_str) != Some("available")
                     || cache_generation != Some(lease.cache_generation)
                     || current_ceiling != lease.learned_ceiling {
-                    return None;
+                    return panther_lake_held_decline(panther_lake_early);
                 }
                 // The lease snapshots capabilities using the stored mode;
                 // profile applies separately use advanced mode for write gating.
@@ -873,7 +901,7 @@ fn invoke_inner<'a>(
                         caps.get("ranges").and_then(|ranges| ranges.get("tempLimitC")),
                         &lease.range,
                     ) {
-                    return None;
+                    return panther_lake_held_decline(panther_lake_early);
                 }
                 caps["ranges"]["tempLimitC"] = lease.range.clone();
                 if let Some(ceiling) = lease.learned_ceiling {
@@ -916,6 +944,12 @@ fn invoke_inner<'a>(
                 pci_device_id: limits_pci_device_id.as_deref(),
                 aib_vendor: limits_aib_vendor.as_deref(),
             };
+            // D-PTL follow-up: the caps row plus the inventory-validated
+            // expected identity identify a Panther Lake target once for every
+            // services-owned routing gate below (Sysman power pair, Sysman
+            // voltage apply/clear, legacy extended W/C, and the in-transaction
+            // IGCL waiver). Reads are unaffected; only tuning writes are held.
+            let panther_lake = is_panther_lake_target(&caps, &expected_identity);
             if let Some(refusal) = super::apply_gates::oc_mode_refusal(&mode, &requested_settings, ranges, Some(limits)) {
                 let state = super::gpu_capabilities::current_settings_for_identity(&path, &expected_identity).ok().unwrap_or(Value::Null);
                 let result = json!({"ok": false, "perControl": super::apply_gates::refusal_per_control(&refusal)});
@@ -1034,7 +1068,7 @@ fn invoke_inner<'a>(
                     &expected_identity.device_key, &settings, &caps,
                 ) {
                     Ok(plan) => plan,
-                    Err(_) => return None,
+                    Err(_) => return panther_lake_held_decline(panther_lake),
                 };
                 let refused_count = plan.refused_per_control.as_object().map(|map| map.len()).unwrap_or(0);
                 let routed_count = plan.routed_settings.as_object().map(|map| map.len()).unwrap_or(0);
@@ -1075,7 +1109,7 @@ fn invoke_inner<'a>(
             let ranges = caps.get("ranges");
             let mut sysman_context = if sysman_power_requested || voltage_request.is_some() {
                 let (bus, device, function) = (expected_identity.bus, expected_identity.slot, expected_identity.function);
-                let mut session = match super::sysman::SysmanSession::load() { Ok(session) => session, Err(_) => return None };
+                let mut session = match super::sysman::SysmanSession::load() { Ok(session) => session, Err(_) => return panther_lake_held_decline(panther_lake) };
                 let bdf = super::sysman::Bdf { domain: 0, bus, device, function };
                 let Some(mut device) = session.device(bdf) else {
                     return Some(Err("the requested GPU has no unique Sysman domain match".into()));
@@ -1097,7 +1131,7 @@ fn invoke_inner<'a>(
             };
             let snapshot = match igcl.controls_snapshot(raw_index) {
                 Ok(snapshot) => snapshot,
-                Err(_) => { let _ = igcl.close(); return None; }
+                Err(_) => { let _ = igcl.close(); return panther_lake_held_decline(panther_lake); }
             };
             // The legacy Sysman undervolt extends the V/F curve and can make
             // the IGCL frequency-offset getter report a derived positive value
@@ -1133,11 +1167,17 @@ fn invoke_inner<'a>(
                 }
             }
             let target_names = legacy_targets.iter().map(|(key, _)| *key).collect::<Vec<_>>();
-            if !super::apply_gates::unsupported_legacy_targets(&target_names, &caps).is_empty() {
+            if !panther_lake
+                && !super::apply_gates::unsupported_legacy_targets(&target_names, &caps).is_empty() {
                 let _ = igcl.close();
                 return None;
             }
-            let legacy_context = if legacy_targets.is_empty() { None } else {
+            // PTL legacy targets are held below without loading the legacy
+            // runtime (or delegating to the broker, which could write): the
+            // targets stay in legacy_targets so scalar routing still removes
+            // them, and the synthetic held verdict is emitted at the legacy
+            // apply point.
+            let legacy_context = if panther_lake || legacy_targets.is_empty() { None } else {
                 let legacy_path = match super::legacy_igcl::locate_dll() { Some(path) => path, None => return None };
                 let legacy = match super::legacy_igcl::LegacyIgcl::load(&legacy_path) { Ok(legacy) => legacy, Err(_) => return None };
                 let (index, pci_fallback) = match legacy.unique_index_for_identity(&expected_identity) {
@@ -1157,11 +1197,11 @@ fn invoke_inner<'a>(
             if leased_temperature_control && !temp_legacy_requested
                 && caps.get("controls").and_then(|controls| controls.get("tempLimit")) != Some(&Value::Bool(true)) {
                 let _ = igcl.close();
-                return None;
+                return panther_lake_held_decline(panther_lake);
             }
             if leased_temperature_control && !temp_legacy_requested && igcl.scalar_backend(raw_index).is_none() {
                 let _ = igcl.close();
-                return None;
+                return panther_lake_held_decline(panther_lake);
             }
             // The broker FIFO is already held. Acquire the cross-process GPU
             // mutex only after every identity/capability/runtime preflight.
@@ -1183,7 +1223,9 @@ fn invoke_inner<'a>(
                     return Some(Err(error));
                 }
             }
-            if waiver {
+            // A PTL apply sends no tuning write at all, including the waiver
+            // setter that normally precedes them in this transaction.
+            if waiver && !panther_lake {
                 if let Err(error) = igcl.apply_waiver(raw_index) {
                     let _ = igcl.close();
                     return Some(Err(error.to_string()));
@@ -1199,7 +1241,7 @@ fn invoke_inner<'a>(
             let mut voltage_cleanup_failure: Option<Value> = None;
             if positive_voltage {
                 if let Some((session, bdf)) = sysman_context.as_mut() {
-                    let result = sysman_voltage_clear(session, *bdf, waiver);
+                    let result = sysman_voltage_clear(session, *bdf, waiver, panther_lake);
                     if result.get("ok") != Some(&Value::Bool(true)) {
                         voltage_cleanup_failure = Some(result);
                     }
@@ -1263,7 +1305,7 @@ fn invoke_inner<'a>(
                 if negative_voltage && !lock_nonzero {
                     if applied["perControl"]["gpuVoltOffsetV"].get("readBackEqual") == Some(&Value::Bool(true)) {
                         let offset_v = settings.get("gpuVoltOffsetV").and_then(Value::as_f64).unwrap_or(0.0);
-                        let mut result = sysman_voltage_apply(session, *bdf, offset_v, waiver);
+                        let mut result = sysman_voltage_apply(session, *bdf, offset_v, waiver, panther_lake);
                         if result.get("ok") != Some(&Value::Bool(true)) {
                             // The IGCL offset was already cleared and verified
                             // before entering Sysman. Even a Sysman preflight
@@ -1282,7 +1324,7 @@ fn invoke_inner<'a>(
                     // A zero request resets both writers. A lock-owned pair
                     // also clears any stale Sysman undervolt instead of
                     // layering the requested offset under the lock.
-                    let result = sysman_voltage_clear(session, *bdf, waiver);
+                    let result = sysman_voltage_clear(session, *bdf, waiver, panther_lake);
                     let ok = result.get("ok") == Some(&Value::Bool(true));
                     if negative_voltage && lock_nonzero {
                         applied["perControl"]["gpuVoltOffsetV"] = if ok {
@@ -1299,7 +1341,7 @@ fn invoke_inner<'a>(
                 let mut legacy_result = json!({"ok": true, "perControl": {}});
                 for (key, value) in legacy_targets {
                     let result = if key == "powerLimitW" {
-                        super::legacy_igcl::apply_extended_power(&mut legacy, legacy_index, value, super::legacy_igcl::DELAYED_VERIFY_MS)
+                        gated_legacy_extended_apply(&mut legacy, key, legacy_index, value, panther_lake, super::legacy_igcl::DELAYED_VERIFY_MS)
                     } else {
                         let target = super::gpu_units::clamp_and_snap(value, super::gpu_units::Range {
                             min: super::legacy_igcl::EXTENDED_TL_MIN_C,
@@ -1307,7 +1349,7 @@ fn invoke_inner<'a>(
                             step: 1.0,
                         });
                         if leased_temperature { *attempted_temperature = Some(target); }
-                        let result = super::legacy_igcl::apply_extended_temp(&mut legacy, legacy_index, target, super::legacy_igcl::DELAYED_VERIFY_MS);
+                        let result = gated_legacy_extended_apply(&mut legacy, key, legacy_index, target, panther_lake, super::legacy_igcl::DELAYED_VERIFY_MS);
                         if result.get("ok") == Some(&Value::Bool(true)) {
                             remember_accepted_temperature(&expected_identity.device_key, target);
                         }
@@ -1317,13 +1359,31 @@ fn invoke_inner<'a>(
                     legacy_result["perControl"][key] = result;
                 }
                 merge_per_control(&mut applied, &legacy_result);
+            } else if panther_lake && !legacy_targets.is_empty() {
+                // D-PTL: split/profile routing generated legacy W/C targets
+                // the scalar/Sysman gates do not own. Hold each with the
+                // shared message; no legacy runtime is loaded and no setter
+                // runs. The leased-temperature attempted value mirrors the
+                // legacy loop above minus the setter.
+                let mut legacy_result = json!({"ok": false, "perControl": {}});
+                for (key, value) in &legacy_targets {
+                    if *key == "tempLimitC" && leased_temperature {
+                        *attempted_temperature = Some(super::gpu_units::clamp_and_snap(*value, super::gpu_units::Range {
+                            min: super::legacy_igcl::EXTENDED_TL_MIN_C,
+                            max: super::legacy_igcl::EXTENDED_TL_MAX_C,
+                            step: 1.0,
+                        }));
+                    }
+                    legacy_result["perControl"][*key] = panther_lake_held();
+                }
+                merge_per_control(&mut applied, &legacy_result);
             }
             if let (Some((mut session, bdf)), Some(watts)) = (
                 sysman_context.take(),
                 sysman_power_requested.then(|| power_value.unwrap_or(315.0)),
             ) {
                 let result = match session.device(bdf) {
-                    Some(mut device) => super::sysman_power::apply_power_pair(&mut device, watts),
+                    Some(mut device) => gated_sysman_power_apply(&mut device, watts, panther_lake),
                     None => json!({"ok": false, "errorCode": "unsupported", "message": "the requested GPU has no unique Sysman power-domain match"}),
                 };
                 let mut sysman_result = json!({"ok": true, "perControl": {}});
@@ -4812,12 +4872,118 @@ pub fn read_power_limits_for_device(device_id: u64) -> Value {
     }
 }
 
+/// D-PTL held verdict, identical in shape to the Task 6 apply-core gates
+/// (graphics/gpu_apply/fan_apply/vf_apply/lock_apply/game_profile_apply):
+/// every services-owned tuning write to a Panther Lake target answers with
+/// this refusal and sends no setter call to its backend.
+fn panther_lake_held() -> Value {
+    json!({"ok": false, "errorCode": "unsupported", "message": super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE})
+}
+
+/// B-1 decline conversion: an early apply-settings decline that would
+/// otherwise return None (forwarding the write to the compatibility broker,
+/// which has no PTL predicate) answers with the held refusal for a Panther
+/// Lake target instead. Non-PTL declines keep the exact None delegation.
+fn panther_lake_held_decline(panther_lake: bool) -> Option<Result<Value, String>> {
+    if panther_lake {
+        Some(Err(super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE.to_owned()))
+    } else {
+        None
+    }
+}
+
+/// PCI-only PTL proof from an inventory-validated apply identity.
+fn is_panther_lake_identity(identity: &super::gpu_apply_identity::ApplyIdentity) -> bool {
+    super::device_limits::is_panther_lake_pci(
+        Some(&format!("{:x}", identity.vendor)),
+        Some(&format!("{:x}", identity.device)),
+    )
+}
+
+/// Shape-independent PTL proof read straight from a raw apply-settings
+/// payload's expectedTarget physical proof. Used on the payload-declined
+/// and unelevated routes, where no NativeApplyPayload exists yet but the
+/// proof may still identify a Panther Lake target that must not delegate.
+fn panther_lake_identity_in_args(args: &Value) -> bool {
+    let Ok(decoded) = decode(args) else { return false };
+    let WireValue::Array(items) = decoded else { return false };
+    let Some(options) = items.get(2) else { return false };
+    let WireValue::Object(options) = options else { return false };
+    let Some((_, proof_value)) = options.iter().find(|(key, _)| key == "expectedTarget") else { return false };
+    if matches!(proof_value, WireValue::Undefined | WireValue::Null) { return false; }
+    let Ok(expected) = proof_value.clone().into_json() else { return false };
+    let Some(proof) = expected.get("physicalTarget") else { return false };
+    let Ok(identity) = super::gpu_apply_identity::identity_from_row(proof) else { return false };
+    is_panther_lake_identity(&identity)
+}
+
+/// Gated waiver-accept write segment (IGCL waiver setter + persisted
+/// waiverAccepted). Panther Lake returns the held message as this channel's
+/// Err refusal without invoking the closure, so neither the setter nor the
+/// settings save runs; the non-PTL success reply is unchanged.
+fn gated_waiver_accept<F>(panther_lake: bool, apply_and_persist: F) -> Result<Value, String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    if panther_lake {
+        return Err(super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE.to_owned());
+    }
+    apply_and_persist()?;
+    Ok(json!({"accepted": true, "required": true}))
+}
+
+/// Panther Lake identity for services routing. The caps row and the
+/// inventory-validated expected identity are two views of the same proof
+/// (both already required to agree before this apply runs); either one
+/// proving PTL via the shared device_limits predicate holds the write. PCI
+/// only - marketing names are never consulted, and a non-PTL PCI keeps the
+/// existing route byte-identically.
+fn is_panther_lake_target(caps: &Value, identity: &super::gpu_apply_identity::ApplyIdentity) -> bool {
+    super::device_limits::is_panther_lake_device(caps) || is_panther_lake_identity(identity)
+}
+
+fn gated_sysman_power_apply(
+    backend: &mut dyn super::sysman_power::SysmanPower,
+    watts: f64,
+    panther_lake: bool,
+) -> Value {
+    if panther_lake { return panther_lake_held(); }
+    super::sysman_power::apply_power_pair(backend, watts)
+}
+
+fn gated_sysman_voltage_clear(
+    backend: &mut dyn super::sysman_voltage::SysmanVoltage,
+    waiver: bool,
+    panther_lake: bool,
+) -> Value {
+    if panther_lake { return panther_lake_held(); }
+    super::sysman_voltage::clear_voltage_offset(backend, waiver)
+}
+
+fn gated_legacy_extended_apply(
+    backend: &mut dyn super::legacy_igcl::LegacyBackend,
+    key: &str,
+    index: usize,
+    value: f64,
+    panther_lake: bool,
+    delayed_verify_ms: u64,
+) -> Value {
+    if panther_lake { return panther_lake_held(); }
+    if key == "powerLimitW" {
+        super::legacy_igcl::apply_extended_power(backend, index, value, delayed_verify_ms)
+    } else {
+        super::legacy_igcl::apply_extended_temp(backend, index, value, delayed_verify_ms)
+    }
+}
+
 fn sysman_voltage_apply(
     session: &mut super::sysman::SysmanSession,
     bdf: super::sysman::Bdf,
     offset_v: f64,
     waiver: bool,
+    panther_lake: bool,
 ) -> Value {
+    if panther_lake { return panther_lake_held(); }
     let request = super::sysman_voltage::VoltageRequest {
         offset_v, target_v: None, frequency_target_mhz: None, waiver_accepted: waiver,
     };
@@ -4849,14 +5015,16 @@ fn sysman_voltage_clear(
     session: &mut super::sysman::SysmanSession,
     bdf: super::sysman::Bdf,
     waiver: bool,
+    panther_lake: bool,
 ) -> Value {
+    if panther_lake { return panther_lake_held(); }
     let Some(mut device) = session.device(bdf) else {
         return json!({
             "ok": false, "errorCode": "unsupported",
             "message": "the requested GPU has no unique Sysman frequency-domain match",
         });
     };
-    super::sysman_voltage::clear_voltage_offset(&mut device, waiver)
+    gated_sysman_voltage_clear(&mut device, waiver, panther_lake)
 }
 
 #[cfg(test)]
@@ -5242,6 +5410,183 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let combined = format!("{detail}{}", igcl_cleared_note(detail));
         assert_eq!(combined.to_ascii_lowercase().matches("state may have changed").count(), 1);
         assert!(combined.ends_with(" The IGCL voltage offset was cleared first."));
+    }
+
+    #[test]
+    fn panther_lake_target_uses_caps_and_identity_pci_only() {
+        let identity = |vendor: u32, device: u32| super::super::gpu_apply_identity::ApplyIdentity {
+            device_key: format!("pci:0x{vendor:08x}:0x{device:08x}@3:0.0"),
+            vendor, device, bus: 3, slot: 0, function: 0, luid: None,
+        };
+        // Caps row proves PTL even when the identity row cannot (and vice versa).
+        assert!(is_panther_lake_target(
+            &json!({"pciDeviceId": "0x0000b080", "pciVendorId": "0x00008086"}),
+            &identity(0x8086, 0xe20b)));
+        assert!(is_panther_lake_target(&json!({}), &identity(0x8086, 0xb082)));
+        // B580 (e20b) is not PTL by either source.
+        assert!(!is_panther_lake_target(
+            &json!({"pciDeviceId": "0x0000e20b", "pciVendorId": "0x00008086"}),
+            &identity(0x8086, 0xe20b)));
+        // A non-Intel vendor on a PTL-shaped device id is not PTL.
+        assert!(!is_panther_lake_target(
+            &json!({"pciDeviceId": "0x0000b080", "pciVendorId": "0x000010de"}),
+            &identity(0x10de, 0xb080)));
+        // The held shape is exactly the Task 6 gate shape.
+        assert_eq!(panther_lake_held(), json!({
+            "ok": false, "errorCode": "unsupported",
+            "message": super::super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE,
+        }));
+    }
+
+    #[test]
+    fn panther_lake_held_decline_converts_only_ptl_declines() {
+        // B-1: PTL early declines become the held refusal (never None); every
+        // non-PTL decline keeps delegating byte-identically (None).
+        assert_eq!(
+            panther_lake_held_decline(true),
+            Some(Err(super::super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE.to_owned())));
+        assert_eq!(panther_lake_held_decline(false), None);
+        let identity = |vendor: u32, device: u32| super::super::gpu_apply_identity::ApplyIdentity {
+            device_key: format!("pci:0x{vendor:08x}:0x{device:08x}@3:0.0"),
+            vendor, device, bus: 3, slot: 0, function: 0, luid: None,
+        };
+        assert!(is_panther_lake_identity(&identity(0x8086, 0xb080)));
+        assert!(!is_panther_lake_identity(&identity(0x8086, 0xe20b)));
+        assert!(!is_panther_lake_identity(&identity(0x10de, 0xb080)));
+    }
+
+    #[test]
+    fn panther_lake_identity_in_args_reads_raw_proof_regardless_of_shape() {
+        let ptl_row = json!({"deviceKey":"pci:0x00008086:0x0000b080@3:0.0",
+            "pciVendorId":"0x00008086","pciDeviceId":"0x0000b080",
+            "bdf":{"bus":3,"device":0,"function":0},"luid":"0x00000001:0x00000002"});
+        // An extra option declines every native shape, but the PTL proof in
+        // the raw payload must still be recognized (never delegated).
+        let ptl_args = encode_json(&json!([0, {"powerLimitW":240}, {
+            "expectedTarget": {"deviceKey":"pci:0x00008086:0x0000b080@3:0.0","physicalTarget":ptl_row},
+            "futureOption": true}])).unwrap();
+        assert!(panther_lake_identity_in_args(&ptl_args));
+        let b580_args = encode_json(&json!([0, {"powerLimitW":240}, {
+            "expectedTarget": apply_target("pci:0x00008086:0x0000e20b@3:0.0", 3),
+            "futureOption": true}])).unwrap();
+        assert!(!panther_lake_identity_in_args(&b580_args));
+        let no_proof = encode_json(&json!([0, {"powerLimitW":240}])).unwrap();
+        assert!(!panther_lake_identity_in_args(&no_proof));
+        let bad_proof = encode_json(&json!([0, {"powerLimitW":240}, {
+            "expectedTarget": {"deviceKey":"gpu-a","physicalTarget":{}}}])).unwrap();
+        assert!(!panther_lake_identity_in_args(&bad_proof));
+    }
+
+    #[test]
+    fn panther_lake_sysman_power_apply_is_held_with_zero_setter_calls() {
+        struct FakePower {
+            limits: super::super::sysman_power::PowerLimits,
+            reads: usize, sets: usize,
+        }
+        impl super::super::sysman_power::SysmanPower for FakePower {
+            fn read_limits(&mut self) -> Result<super::super::sysman_power::PowerLimits, u32> {
+                self.reads += 1; Ok(self.limits)
+            }
+            fn set_limits(&mut self, sustained_w: f64, burst_w: f64, interval_ms: i32) -> u32 {
+                self.sets += 1;
+                self.limits.sustained_w = sustained_w;
+                self.limits.burst_w = burst_w;
+                self.limits.interval_ms = interval_ms;
+                0
+            }
+        }
+        let before = super::super::sysman_power::PowerLimits {
+            sustained_enabled: 1, sustained_w: 190.0, burst_enabled: 1,
+            burst_w: 205.0, peak_w: 300.0, interval_ms: 2500,
+        };
+        let mut ptl = FakePower { limits: before, reads: 0, sets: 0 };
+        let held = gated_sysman_power_apply(&mut ptl, 320.0, true);
+        assert_eq!(held, panther_lake_held());
+        assert_eq!((ptl.reads, ptl.sets), (0, 0), "PTL held before any backend call");
+
+        let mut b580 = FakePower { limits: before, reads: 0, sets: 0 };
+        let applied = gated_sysman_power_apply(&mut b580, 315.0, false);
+        assert_eq!(applied["ok"], json!(true));
+        assert_eq!(applied["sustainedW"], json!(315.0));
+        assert_eq!(b580.sets, 1, "non-PTL advanced PL still reaches the setter once");
+    }
+
+    #[test]
+    fn panther_lake_sysman_voltage_clear_is_held_with_zero_setter_calls() {
+        struct FakeVoltage { reads: usize, sets: usize }
+        impl super::super::sysman_voltage::SysmanVoltage for FakeVoltage {
+            fn read_voltage(&mut self) -> Result<super::super::sysman_voltage::VoltageReading, u32> {
+                self.reads += 1;
+                Ok(super::super::sysman_voltage::VoltageReading::default())
+            }
+            fn max_frequency_mhz(&self) -> f64 { 2400.0 }
+            fn read_capabilities(&mut self) -> Option<super::super::sysman_voltage::VoltageCapabilities> { None }
+            fn set_mode(&mut self, _mode: u32) -> u32 { self.sets += 1; 0 }
+            fn set_frequency_target(&mut self, _mhz: f64) -> u32 { self.sets += 1; 0 }
+            fn set_voltage_target(&mut self, _target: f64, _offset: f64) -> u32 { self.sets += 1; 0 }
+            fn apply_waiver(&mut self) -> Option<u32> { self.sets += 1; Some(0) }
+        }
+        let mut ptl = FakeVoltage { reads: 0, sets: 0 };
+        let held = gated_sysman_voltage_clear(&mut ptl, true, true);
+        assert_eq!(held, panther_lake_held());
+        assert_eq!((ptl.reads, ptl.sets), (0, 0), "PTL zero-clear held before any backend call");
+
+        // Non-PTL: an already-clear offset still clears untouched (existing path).
+        let mut b580 = FakeVoltage { reads: 0, sets: 0 };
+        let cleared = gated_sysman_voltage_clear(&mut b580, false, false);
+        assert_eq!(cleared, json!({"ok": true, "readBackEqual": true}));
+        assert_eq!(b580.sets, 0);
+    }
+
+    #[test]
+    fn panther_lake_legacy_extended_apply_is_held_with_zero_setter_calls() {
+        struct FakeLegacy { power_w: f64, temp_c: f64, sets: usize }
+        impl super::super::legacy_igcl::LegacyBackend for FakeLegacy {
+            fn set_power_limit_mw(&mut self, _index: usize, milliwatts: f64) -> Result<(), u32> {
+                self.sets += 1; self.power_w = milliwatts / 1000.0; Ok(())
+            }
+            fn get_power_limit_w(&mut self, _index: usize) -> Result<f64, u32> { Ok(self.power_w) }
+            fn set_temp_limit_c(&mut self, _index: usize, celsius: f64) -> Result<(), u32> {
+                self.sets += 1; self.temp_c = celsius; Ok(())
+            }
+            fn get_temp_limit_c(&mut self, _index: usize) -> Result<f64, u32> { Ok(self.temp_c) }
+        }
+        let mut ptl = FakeLegacy { power_w: 190.0, temp_c: 90.0, sets: 0 };
+        for key in ["powerLimitW", "tempLimitC"] {
+            let held = gated_legacy_extended_apply(&mut ptl, key, 0, 320.0, true, 0);
+            assert_eq!(held, panther_lake_held(), "{key}");
+        }
+        assert_eq!(ptl.sets, 0, "PTL legacy extended writes held before any setter");
+        assert_eq!((ptl.power_w, ptl.temp_c), (190.0, 90.0));
+
+        // Non-PTL regression: power still applies through the legacy setter.
+        let mut b580 = FakeLegacy { power_w: 190.0, temp_c: 90.0, sets: 0 };
+        let applied = gated_legacy_extended_apply(&mut b580, "powerLimitW", 0, 250.0, false, 0);
+        assert_eq!(applied["ok"], json!(true));
+        assert_eq!(b580.sets, 1);
+        assert_eq!(b580.power_w, 250.0);
+    }
+
+    #[test]
+    fn panther_lake_waiver_accept_is_held_with_zero_setter_calls() {
+        // PTL: held before the IGCL waiver setter and before the settings
+        // save that persists waiverAccepted - the closure never runs.
+        let mut calls = 0usize;
+        let held = gated_waiver_accept(true, || { calls += 1; Ok(()) }).unwrap_err();
+        assert_eq!(held, super::super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE);
+        assert_eq!(calls, 0, "PTL waiver held before any setter/persist");
+
+        // Non-PTL: applied+persisted exactly once, success reply unchanged.
+        let mut calls = 0usize;
+        let accepted = gated_waiver_accept(false, || { calls += 1; Ok(()) }).unwrap();
+        assert_eq!(accepted, json!({"accepted": true, "required": true}));
+        assert_eq!(calls, 1);
+
+        // Non-PTL failure passthrough is unchanged (the channel's Err shape).
+        let mut calls = 0usize;
+        let failed = gated_waiver_accept(false, || { calls += 1; Err("boom".to_owned()) }).unwrap_err();
+        assert_eq!(failed, "boom");
+        assert_eq!(calls, 1);
     }
 
     #[test]
@@ -6838,6 +7183,34 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
             "profile applies retain broker-side preparation");
         assert!(invoke("apply-settings", &broker_profile, context(&store)).is_none(),
             "profile temperature applies retain broker FIFO and refusal-cache publication");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn panther_lake_apply_settings_never_delegates_on_early_declines() {
+        // B-1: PTL proof must convert the pre-gate broker delegations to the
+        // held refusal; None would forward the write to the compatibility
+        // broker, which has no PTL predicate.
+        let (root, store) = fixture();
+        let ptl_expected = json!({"deviceKey":"pci:0x00008086:0x0000b080@3:0.0","physicalTarget":{
+            "deviceKey":"pci:0x00008086:0x0000b080@3:0.0","pciVendorId":"0x00008086","pciDeviceId":"0x0000b080",
+            "bdf":{"bus":3,"device":0,"function":0},"luid":"0x00000001:0x00000002"}});
+        let held = super::super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE;
+        // Profile + temperature with no lease (pre-gate return None today).
+        let profile_args = encode_json(&json!([0, {"tempLimitC": 88},
+            {"profileApply": true, "expectedTarget": ptl_expected.clone()}])).unwrap();
+        assert_eq!(
+            invoke("apply-settings", &profile_args, context(&store)).expect("PTL must not delegate"),
+            Err(held.to_owned()),
+            "profile+temp no-lease PTL decline must be held, never None");
+        // Leased call carrying no temperature control (pre-gate return None today).
+        let leased_args = encode_json(&json!([0, {"powerLimitW": 240},
+            {"expectedTarget": ptl_expected}])).unwrap();
+        let (reply, _) = invoke_with_temperature_lease(
+            "apply-settings", &leased_args, context(&store), &WireValue::Null)
+            .expect("PTL must not delegate");
+        assert_eq!(reply, Err(held.to_owned()),
+            "leased no-temperature PTL decline must be held, never None");
         std::fs::remove_dir_all(root).unwrap();
     }
 

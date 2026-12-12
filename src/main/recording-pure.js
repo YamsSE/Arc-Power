@@ -152,6 +152,91 @@ export function normalizeDxgiLuid(value) {
   return high === null || low === null ? null : formatDxgiLuid({ high, low });
 }
 
+/** One LUID part, gated like TS luidPartOf but stricter on bare strings:
+ *  numbers keep the safe-integer check; strings must be decimal digits or
+ *  0x-prefixed hex. Every other type (boolean, null, object) and every
+ *  other string form ("", "1e3", ...) is rejected, never Number()-coerced. */
+function recordingLuidPart(value) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? value : null;
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (!/^-?(?:0x[0-9a-f]+|\d+)$/i.test(text)) return null;
+  const number = Number.parseInt(text, /^-?0x/i.test(text) ? 16 : 10);
+  return Number.isSafeInteger(number) ? number : null;
+}
+
+/** Normalize any LUID-bearing shape (hex/dec pair, {low,high}, [low,high])
+ *  to Ascent's hex pair. Malformed values return null, never coerced. */
+export function normalizeRecordingLuid(value) {
+  if (typeof value === 'string') return normalizeDxgiLuid(value);
+  if (Array.isArray(value) && value.length >= 2) {
+    const low = recordingLuidPart(value[0]);
+    const high = recordingLuidPart(value[1]);
+    return low === null || high === null ? null : formatDxgiLuid({ low, high });
+  }
+  if (value && typeof value === 'object') {
+    const low = value.low ?? value.LowPart ?? value.lowPart;
+    const high = value.high ?? value.HighPart ?? value.highPart;
+    if (low === undefined || high === undefined) return null;
+    const lowNumber = recordingLuidPart(low);
+    const highNumber = recordingLuidPart(high);
+    return lowNumber === null || highNumber === null
+      ? null
+      : formatDxgiLuid({ low: lowNumber, high: highNumber });
+  }
+  return null;
+}
+
+/** Unified device LUID precedence: osLuid/osController.luid -> luid ->
+ *  adapterLuid -> utilizationLuid. First normalizable candidate wins. */
+export function recordingDeviceLuid(device) {
+  if (!device || typeof device !== 'object') return null;
+  const candidates = [device.osLuid, device.osController?.luid, device.luid, device.adapterLuid, device.utilizationLuid];
+  for (const candidate of candidates) {
+    const luid = normalizeRecordingLuid(candidate);
+    if (luid) return luid;
+  }
+  return null;
+}
+
+/** Probe-usable encoder ids from a vid_encs/state inventory: raw valid==true
+ *  rows and processed probeValid rows, excluding start-rejected rows. */
+export function recordingProbeUsableEncoderIds(encoders) {
+  const usable = new Set();
+  for (const encoder of Array.isArray(encoders) ? encoders : []) {
+    if (!encoder || typeof encoder.type !== 'string' || !encoder.type) continue;
+    if (encoder.startTested === true && encoder.startSupported === false) continue;
+    if (encoder.probeValid === false) continue;
+    if (encoder.valid === true || encoder.probeValid === true) usable.add(encoder.type);
+  }
+  return usable;
+}
+
+/** Resolve the runtime encoder id, validating a proposed _soft variant
+ *  against the probe-usable set when an inventory is supplied. Falls back
+ *  to the texture/display id when usable; otherwise fails specifically. */
+export function recordingValidatedRuntimeEncoderId(encoderId, displayActive, encoders) {
+  const proposed = recordingRuntimeEncoderIdForTarget(encoderId, displayActive);
+  if (!Array.isArray(encoders)) return proposed;
+  const usable = recordingProbeUsableEncoderIds(encoders);
+  if (usable.has(proposed)) return proposed;
+  if (proposed !== encoderId && usable.has(encoderId)) return encoderId;
+  const error = new Error(`Runtime encoder '${proposed}' is not reported usable by the recording runtime. Usable encoders: ${[...usable].join(', ') || 'none'}.`);
+  error.code = 'UNSUPPORTED_ENCODER';
+  throw error;
+}
+
+/** The only adapter_target shape ever sent to Ascent: a resolved LUID. */
+export function recordingAdapterTargetPayload(target) {
+  if (!target || typeof target !== 'object') return null;
+  const candidates = [target.luid, target.adapterLuid, target.adapter_luid, target.utilizationLuid, target.l, target.osLuid, target.osController?.luid];
+  for (const candidate of candidates) {
+    const luid = normalizeRecordingLuid(candidate);
+    if (luid) return { luid };
+  }
+  return null;
+}
+
 export function recordingBitrateRange(resolution = DEFAULT_RECORDING_SETTINGS.resolution) {
   return RECORDING_BITRATE_RANGES[resolution] ?? RECORDING_BITRATE_RANGES.default;
 }

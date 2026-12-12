@@ -20,6 +20,11 @@ pub fn apply_gpu_lock(settings: &Value, caps: &Value, backend: &mut dyn LockBack
     let Some(lock) = settings.get("gpuLock").filter(|value| !value.is_null()) else {
         return json!({"ok": true, "perControl": {}});
     };
+    // D-PTL: GPU lock writes (including a {0,0} unlock write) are held for
+    // Panther Lake laptop iGPUs - no lock setter runs for a PTL adapter.
+    if super::device_limits::is_panther_lake_device(caps) {
+        return fail("unsupported", super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE);
+    }
     let (Some(voltage), Some(frequency)) = (
         lock.get("voltageV").and_then(Value::as_f64).filter(|value| value.is_finite()),
         lock.get("freqMhz").and_then(Value::as_f64).filter(|value| value.is_finite()),
@@ -76,6 +81,20 @@ mod tests {
     impl LockBackend for Mock {
         fn set_lock(&mut self, voltage_mv: i64, freq_mhz: i64) -> u32 { self.sets.push((voltage_mv, freq_mhz)); self.set_result }
         fn get_lock(&mut self) -> Result<(f64, f64), u32> { if let Some(result) = self.get_result { Err(result) } else { Ok(self.read) } }
+    }
+
+    #[test]
+    fn panther_lake_lock_writes_are_held_without_backend_writes() {
+        let mut ptl = caps();
+        ptl["pciDeviceId"] = json!("0x0000b084");
+        let mut backend = Mock::default();
+        let result = apply_gpu_lock(&json!({"gpuLock": {"voltageV": 0.95, "freqMhz": 2400}}), &ptl, &mut backend);
+        assert_eq!(result["perControl"]["gpuLock"]["errorCode"], "unsupported", "{result}");
+        assert!(
+            result["perControl"]["gpuLock"]["message"].as_str().unwrap_or_default().contains("not yet validated for Panther Lake"),
+            "{result}",
+        );
+        assert!(backend.sets.is_empty(), "no lock setter may run for Panther Lake");
     }
 
     #[test]

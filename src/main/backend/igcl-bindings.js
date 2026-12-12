@@ -881,7 +881,8 @@ export function findIgclDll(opts = {}) {
   // igfx package) accepts any UID - that is what the probe uses.
   //
   // The DriverStore keeps packages from every install, so there can be
-  // several iigd_dch_d.inf_amd64_* folders. Selection order:
+  // several iigd_dch_d.inf_amd64_* (discrete) / iigd_dch.inf_amd64_*
+  // (integrated) folders. Selection order:
   //   1. the package whose INF DriverVer matches the ACTIVE display driver
   //      version (read from the display class registry key, preferring the
   //      discrete-GPU block - see activeDriverVersion()) - the newest
@@ -911,14 +912,19 @@ export function findIgclDll(opts = {}) {
   try {
     if (fs.statSync(store).isDirectory()) {
       for (const dir of fs.readdirSync(store)) {
-        if (!dir.startsWith('iigd_dch_d.inf_amd64_')) continue;
+        const infName = dir.startsWith('iigd_dch_d.inf_amd64_')
+          ? 'iigd_dch_d.inf'
+          : dir.startsWith('iigd_dch.inf_amd64_')
+            ? 'iigd_dch.inf'
+            : null;
+        if (!infName) continue;
         const p = `${store}\\${dir}\\IntelControlLib.dll`;
         if (!requireFSSync(p)) continue;
         candidates.push({
           path: p,
           dir,
           mtime: fs.statSync(p).mtimeMs,
-          driverVer: driverVerFromInf(`${store}\\${dir}\\iigd_dch_d.inf`),
+          driverVer: driverVerFromInf(path.join(store, dir, infName)),
         });
       }
     }

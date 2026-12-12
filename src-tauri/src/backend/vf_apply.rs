@@ -359,6 +359,15 @@ pub fn apply_vf_curve_with_offsets(
     apply_offsets: &mut dyn FnMut(f64, f64) -> Value,
     options: &VfVerifyOptions,
 ) -> Value {
+    // D-PTL: the legacy VF bracket is held whole for Panther Lake - neither
+    // the offset zero/restore writes nor the curve write may run.
+    if super::device_limits::is_panther_lake_device(caps) {
+        let held = |control: &str| json!({control: {"ok": false, "errorCode": "unsupported", "message": super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE}});
+        let mut per_control = held("vfCurve");
+        per_control.as_object_mut().unwrap().extend(held("gpuFreqOffsetMhz").as_object().unwrap().clone());
+        per_control.as_object_mut().unwrap().extend(held("gpuVoltOffsetV").as_object().unwrap().clone());
+        return json!({"ok": false, "perControl": per_control});
+    }
     let requested_frequency = settings.get("gpuFreqOffsetMhz").and_then(Value::as_f64);
     let requested_voltage = settings.get("gpuVoltOffsetV").and_then(Value::as_f64);
     let Ok((original_frequency, original_voltage)) = backend.read_offsets() else {
@@ -414,6 +423,8 @@ pub fn apply_vf_curve_with_offsets(
 
 /// Battlemage-class adapter detection for driver-normalized VF acceptance.
 pub fn is_battlemage(caps: &Value) -> bool {
+    // D-PTL: Panther Lake PCI identity wins over the name tokens below.
+    if super::device_limits::is_panther_lake_device(caps) { return false; }
     let name = caps.get("deviceName").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
     ["b580", "b570", "b50", "b60", "battlemage"].iter().any(|token| name.contains(token))
 }
@@ -489,6 +500,11 @@ fn restore_previous_curve(
 
 /// Apply one custom VF curve. Returns `{ok, perControl:{vfCurve:...}}`.
 pub fn apply_vf_curve(settings: &Value, caps: &Value, backend: &mut dyn VfBackend, options: &VfVerifyOptions) -> Value {
+    // D-PTL: VF curve writes are held for Panther Lake laptop iGPUs before
+    // any driver read/write in this function can run.
+    if super::device_limits::is_panther_lake_device(caps) {
+        return fail("unsupported", super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE);
+    }
     let Some(range_value) = caps.get("vfCurveRange") else {
         return fail("unsupported", "custom VF curve not supported on this device");
     };
@@ -1148,6 +1164,31 @@ mod tests {
         assert_eq!(entry["residualState"]["vfCurve"], "applied");
         assert_eq!(entry["residualState"]["coreOffsets"], "unverified");
         assert_eq!(backend.writes.len(), 1, "the curve write is reported, but the profile is not committed");
+    }
+
+    #[test]
+    fn panther_lake_vf_writes_are_held_without_backend_writes() {
+        let mut ptl = caps();
+        ptl["pciDeviceId"] = json!("0x0000b080");
+        ptl["deviceName"] = json!("Intel(R) Arc(TM) B390 Graphics");
+        assert!(!is_battlemage(&ptl), "PTL PCI wins over the B390 name");
+        let mut backend = Mock::default();
+        let result = apply_vf_curve(&json!({"vfCurve": points()}), &ptl, &mut backend, &opts(true));
+        assert_eq!(result["perControl"]["vfCurve"]["errorCode"], "unsupported", "{result}");
+        assert!(
+            result["perControl"]["vfCurve"]["message"].as_str().unwrap_or_default().contains("not yet validated for Panther Lake"),
+            "{result}",
+        );
+        assert!(backend.writes.is_empty(), "no VF write may run for Panther Lake");
+
+        let mut offsets_called = false;
+        let mut apply_offsets = |_: f64, _: f64| { offsets_called = true; json!({"ok": true, "perControl": {}}) };
+        let bracket = apply_vf_curve_with_offsets(
+            &json!({"vfCurve": points()}), &ptl, &mut backend, &mut apply_offsets, &opts(true),
+        );
+        assert_eq!(bracket["perControl"]["vfCurve"]["errorCode"], "unsupported", "{bracket}");
+        assert!(!offsets_called, "the offset bracket must not run for Panther Lake");
+        assert!(backend.writes.is_empty());
     }
 
     #[test]
