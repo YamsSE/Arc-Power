@@ -156,7 +156,7 @@ fn invoke_inner<'a>(
     match channel {
         "app-version" => Some((|| {
             no_payload(channel, args)?;
-            encode_json(&json!({"version":env!("CARGO_PKG_VERSION")}))
+            encode_json(&json!({"version":env!("CARGO_PKG_VERSION"),"commit":option_env!("ARC_POWER_BUILD_COMMIT").unwrap_or("unknown")}))
         })()),
         "diagnostics-text" => Some((|| {
             no_payload(channel, args)?;
@@ -5368,10 +5368,12 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn version_keeps_existing_frontend_shape() {
+    fn version_payload_carries_version_and_commit() {
         let (root, store) = fixture();
         let result = invoke("app-version", &json!({"t":"array","v":[]}), context(&store)).unwrap().unwrap();
-        assert_eq!(decode(&result).unwrap().into_json().unwrap(), json!({"version":"1.4.0"}));
+        let payload = decode(&result).unwrap().into_json().unwrap();
+        assert_eq!(payload["version"], json!(env!("CARGO_PKG_VERSION")));
+        assert!(payload["commit"].as_str().is_some_and(|commit| !commit.is_empty()));
         assert!(invoke("app-version", &json!({"t":"array","v":[{"t":"undefined"}]}), context(&store)).unwrap().is_err());
         let elevated = invoke("app-elevated", &json!({"t":"array","v":[]}), context(&store)).unwrap().unwrap();
         let elevated = decode(&elevated).unwrap().into_json().unwrap();

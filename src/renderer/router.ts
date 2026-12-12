@@ -140,6 +140,10 @@ export interface AppState {
   driverDate: string | null;
   /** M2C-B B3: app version for the header line (app:version IPC). */
   appVersion: string;
+  /** About-row build commit (same app-version payload): full git hash,
+   *  '<hash>-dirty', or 'unknown'. Optional so older snapshots/fixtures
+   *  without the field stay valid; the About card normalizes absence. */
+  buildCommit?: string;
   /** M4-E: distribution kind (app:build-info IPC) - 'installed' | 'portable'
    *  | 'dev'; drives the Settings start-with-Windows hint text. */
   buildKind: 'installed' | 'portable' | 'dev';
@@ -200,6 +204,7 @@ const INITIAL: AppState = {
   lastApply: null,
   driverDate: null,
   appVersion: '0.0.0',
+  buildCommit: 'unknown',
   buildKind: 'dev',
   elevated: false,
   workerApply: false,

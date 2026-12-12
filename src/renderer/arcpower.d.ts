@@ -401,8 +401,9 @@ export interface ArcPowerApi {
   /** Subscribe to bounded package-download progress from the main process. */
   onIntelDriverDownloadProgress(callback: (progress: IntelDriverDownloadProgress) => void): () => void;
   driverInfo(): Promise<{ driverDate: string | null }>;
-  /** M2C-B B3: the app version for the header line ("Arc Power Ver. X.XX"). */
-  appVersion(): Promise<{ version: string }>;
+  /** M2C-B B3: the app version for the header line ("Arc Power Ver. X.XX")
+   *  plus the build commit (full git hash, '-dirty', or 'unknown'). */
+  appVersion(): Promise<{ version: string; commit: string }>;
   /** Version/platform/GPU/log snapshot for the error-toast diagnostics copy. */
   diagnosticsText(): Promise<string>;
   /** Native clipboard writer for text (no WebView clipboard permissions). */

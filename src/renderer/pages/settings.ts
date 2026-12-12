@@ -21,6 +21,7 @@ import { showRecordingHotkeyDialog } from '../components/recording-hotkey-dialog
 // define its OWN `displayVersion` local (the version-row formatter); the
 // alias keeps the header's pure helper without a name collision.
 import { displayVersion as displayVersionLine } from '../components/header.ts';
+import { displayBuildCommit } from '../pure/build-commit.ts';
 import { applyTheme } from '../app.ts';
 import { isValidTheme, reconcileThemeSave, THEMES, type Theme } from '../pure/theme.ts';
 import { HIDEABLE_TABS, HIDDEN_TABS_EVENT, readHiddenTabs, writeHiddenTabs } from '../pure/hidden-tabs.ts';
@@ -91,6 +92,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
   if (!root) return;
   const s = ctx.store.get();
   const versionDisplay = s.appVersion && s.appVersion !== '0.0.0' ? displayVersionLine(s.appVersion) : '-';
+  const commitDisplay = displayBuildCommit(s.buildCommit);
 
   // M6-amd3: the shrunk Overlay card is BUTTON-ONLY (the enable toggle
   // moved to the Overlay view - M6 the #/overlay page, M9 the Monitoring
@@ -354,6 +356,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       el('h2', { class: 'card-title', text: 'About' }),
       el('div', { class: 'card-body kv-grid' }, [
         el('div', { class: 'kv', 'data-label': 'Version' }, [el('span', { class: 'settings-version', text: versionDisplay })]),
+        el('div', { class: 'kv', 'data-label': 'Commit' }, [el('span', { class: 'settings-version', title: commitDisplay.title, text: commitDisplay.label })]),
       ]),
     ]);
 

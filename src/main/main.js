@@ -192,6 +192,26 @@ function copyFileToWindowsClipboard(filePath) {
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+// About-row build commit for the app-version payload: the full git hash of
+// this tree, captured once at startup. Tracked modifications append
+// '-dirty' (untracked build output does not count); any failure degrades
+// to 'unknown', never blank. Mock mode injects a deterministic fixture
+// instead (same literal as src/renderer/pure/build-commit.ts).
+const MOCK_BUILD_COMMIT = '0123456789abcdef0123456789abcdef01234567';
+let cachedBuildCommit = null;
+function computeBuildCommit() {
+  if (cachedBuildCommit) return cachedBuildCommit;
+  try {
+    const cwd = path.resolve(__dirname, '..', '..');
+    const hash = execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim();
+    if (!/^[0-9a-f]{40}$/i.test(hash)) throw new Error('unexpected rev-parse output');
+    const dirty = execFileSync('git', ['status', '--porcelain', '--untracked-files=no'], { cwd, encoding: 'utf8' }).trim().length > 0;
+    cachedBuildCommit = dirty ? `${hash}-dirty` : hash;
+  } catch {
+    cachedBuildCommit = 'unknown';
+  }
+  return cachedBuildCommit;
+}
 // M99: the renderer never receives file:// URLs. This privileged scheme is
 // registered before ready so Electron treats it as a secure media origin.
 protocol.registerSchemesAsPrivileged([{
@@ -4901,6 +4921,9 @@ async function main() {
     // packaged PORTABLE build (PORTABLE_EXECUTABLE_DIR set) reports
     // 'portable' too - never 'dev' (deriveBuildKind pin).
     buildKind: startupBuildKind,
+    // About-row build commit (app-version payload): real git hash in
+    // product/dev, deterministic fixture in mock.
+    buildCommit: mock ? MOCK_BUILD_COMMIT : computeBuildCommit(),
     portableWrapperPath,
     startupUpdateCheck: ({ buildKind, intent }) => startupUpdate
       ? startupUpdate.check({ buildKind, intent })

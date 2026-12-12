@@ -28,6 +28,7 @@ import { mergeRebarByStableIdentity } from './pure/rebar-refresh.ts';
 import { HIDDEN_TABS_EVENT, isTabHidden, readHiddenTabs } from './pure/hidden-tabs.ts';
 import { isValidTheme } from './pure/theme.ts';
 import { primaryVideoController } from './pure/sysinfo.ts';
+import { normalizeBuildCommit } from './pure/build-commit.ts';
 import type { RecordingEngineState, TelemetrySample } from './types.ts';
 import { closeDropdownMenus } from './components/dropdown.ts';
 
@@ -767,9 +768,9 @@ async function boot() {
   // placeholder while keeping updater behavior available.
   try {
     const v = await api.appVersion();
-    store.set({ appVersion: v?.version ?? '0.0.0' });
+    store.set({ appVersion: v?.version ?? '0.0.0', buildCommit: normalizeBuildCommit(v?.commit) });
   } catch {
-    store.set({ appVersion: '0.0.0' });
+    store.set({ appVersion: '0.0.0', buildCommit: 'unknown' });
   }
   updateSidebarVersion();
 

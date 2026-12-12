@@ -1475,6 +1475,7 @@ export async function resolveBootDeviceId(backend, store, { getPnpLocationSnapsh
  *   monitorLog?: { append: (sample: object) => Promise<{ ok: boolean, error?: string }> },  // M4-D2: log-to-file writer (monitor-YYYYMMDD.txt)
  *   rebuildTray?: () => Promise<unknown>,
  *   appVersion?: string,
+ *   buildCommit?: string,  // About-row build commit (app-version payload); main.js injects it (mock = fixture), default 'unknown'
  *   appLifecycle?: { maintenanceAndRestart?: (action: 'clear-cache'|'reset'|'reset-with-drivers') => Promise<{ ok: boolean, restarting: boolean }>, clearCacheAndRestart: () => Promise<{ ok: boolean, restarting: boolean }> },
  *   buildKind?: 'installed' | 'portable' | 'dev' | 'unknown',  // M4-E: app:build-info
  *   portableWrapperPath?: string | null,  // M98: validated portable wrapper target shared by classification and replacement
@@ -1630,6 +1631,7 @@ export function createIpcHandlers({
   memoryUtil = { detect: async () => null },
   rebuildTray = async () => {},
   appVersion = PKG_VERSION,
+  buildCommit = 'unknown',
   // M52: injected app lifecycle seam; default/test action does not exit.
   appLifecycle = { maintenanceAndRestart: async () => ({ ok: false, restarting: false }), clearCacheAndRestart: async () => ({ ok: false, restarting: false }) },
   // M4-E: the distribution kind for the app:build-info channel ('dev' in
@@ -4962,10 +4964,11 @@ export function createIpcHandlers({
 
       // App version for the header line (M2C-B B3, read-only): the product
       // path injects electron's app.getVersion(); the default reads
-      // package.json so tests and --ui-verify never need electron.
+      // package.json so tests and --ui-verify never need electron. The
+      // commit rides the same payload (full hash, '-dirty', or 'unknown').
       'app-version': async (...args) => {
         assertNoPayload(args, 'app-version');
-        return { version: appVersion };
+        return { version: appVersion, commit: buildCommit };
       },
 
       // M4-E (build kind, read-only): which distribution this process is -
