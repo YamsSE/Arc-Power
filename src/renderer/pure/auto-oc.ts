@@ -713,6 +713,51 @@ export function isAutoOcAbortOutcome(outcome: AutoOcSoakOutcome | string): boole
 }
 
 /**
+ * TDR recovery copy (Policy A). The winner/last-verified and pre-sweep
+ * variants are the exact step-row details for a recovered first TDR; the
+ * baseline variant is the fatal detail when no proven prior exists (the
+ * stock/pre-sweep settings themselves are not stable on this GPU).
+ */
+export const AUTO_OC_TDR_RECOVERY_LAST_VERIFIED_DETAIL =
+  'TDR/device-removed occurred; recovered by restoring the last verified settings and retesting them.';
+export const AUTO_OC_TDR_RECOVERY_PRESWEEP_DETAIL =
+  'TDR/device-removed occurred; recovered by restoring the pre-sweep settings and retesting them.';
+export const AUTO_OC_TDR_BASELINE_UNSTABLE_DETAIL =
+  'TDR/device-removed occurred on the baseline pre-sweep settings; the stock/pre-sweep settings are not stable on this GPU, so the sweep is aborting.';
+
+export interface AutoOcTdrEvidenceInput {
+  outcome?: string | null;
+  abortReason?: string | null;
+  /** New-session TDR delta for this window (NOT a lifetime total). */
+  tdrDelta?: number | null;
+  causes?: ReadonlyArray<{ kind: string }> | null;
+}
+
+/**
+ * The recoverable-TDR predicate, intercepted BEFORE abort handling at every
+ * enumerated site. Evidence ONLY: a classified tdr outcome (the classifier
+ * already gates on abortReason tdr or a positive delta), a native abortReason
+ * of tdr, a positive new-session tdr delta, or a runner cause recorded from
+ * that same evidence. A bare aborted with none of those is NOT TDR and keeps
+ * today's handling.
+ *
+ * tdr deliberately STAYS in AUTO_OC_ABORT_OUTCOMES as a fail-safe: any
+ * unintercepted path, and every second TDR after the single recovery is
+ * spent, still aborts and restores exactly as before.
+ */
+export function isAutoOcRecoverableTdrOutcome(
+  input: AutoOcTdrEvidenceInput | string,
+): boolean {
+  if (typeof input === 'string') return input === 'tdr';
+  if (input.outcome === 'tdr') return true;
+  if (input.abortReason === 'tdr') return true;
+  if (typeof input.tdrDelta === 'number' && input.tdrDelta > 0) return true;
+  if (input.outcome !== 'passed'
+    && (input.causes ?? []).some((cause) => cause.kind === 'tdr')) return true;
+  return false;
+}
+
+/**
  * Outcomes that end the current STEP without ending the sweep on the continuous
  * core ramp: a slow window, a render-integrity mismatch, or a WHEA record.
  * These are evidence about the SETTING under test, not about the host.

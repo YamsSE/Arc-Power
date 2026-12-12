@@ -15,7 +15,8 @@ import {
   AUTO_OC_FINAL_VALIDATION_SEC, AUTO_OC_FINAL_VALIDATION_STEP_DOWNS, AUTO_OC_PL_VOLT_SOAK_SEC, AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC,
   AUTO_OC_VRAM_SETTLE_SEC, AUTO_OC_VRAM_SOAK_SEC,
   autoOcStressEvidence, classifyAutoOcSoak, isAutoOcAbortOutcome, isAutoOcSlowWindowOutcome, wheaCoverageWarning, normalizeWheaRecords,
-  isAutoOcSoftStepOutcome,
+  isAutoOcSoftStepOutcome, isAutoOcRecoverableTdrOutcome,
+  AUTO_OC_TDR_RECOVERY_LAST_VERIFIED_DETAIL, AUTO_OC_TDR_RECOVERY_PRESWEEP_DETAIL, AUTO_OC_TDR_BASELINE_UNSTABLE_DETAIL,
   renderFaultEvidence, vramSessionSeconds, vramValidationAttempts, vramValidationSessionSeconds,
   type AutoOcRenderFault, type AutoOcSoakOutcome, type AutoOcSoakStatus, type AutoOcStageName, type AutoOcStagePlan,
   type AutoOcStagedPlan, type AutoOcStressEvidence,
@@ -441,6 +442,16 @@ export async function runAutoOc(
   const cancelled = (): boolean => options.isCancelled();
   let cancelledByUser = false;
   let aborted = false;
+  // Policy A TDR recovery: ONE global recovery for the whole sweep, claimed
+  // at classification (before any re-apply) so a second TDR anywhere - in the
+  // re-apply session, the 60 s retest, or any later stage - hard-stops with
+  // today's aborted+restore.
+  let tdrRecoveryUsed = false;
+  const isTdrEvidence = (input: {
+    outcome?: string | null; abortReason?: string | null; tdrDelta?: number | null; causes?: RowCause[] | null;
+  }): boolean => isAutoOcRecoverableTdrOutcome(input);
+  const tdrRecoveryDetail = (kind: 'winner' | 'presweep'): string =>
+    kind === 'winner' ? AUTO_OC_TDR_RECOVERY_LAST_VERIFIED_DETAIL : AUTO_OC_TDR_RECOVERY_PRESWEEP_DETAIL;
   let endedEarly = false;
   let fatalError = false;
   // The most recent terminal soak status's revert fields, when the host
@@ -728,7 +739,7 @@ export async function runAutoOc(
       if (!causes.length) causes.push({ kind: 'other' });
     }
     return {
-      ...verdict, causes,
+      ...verdict, causes, abortReason: latest?.abortReason ?? null,
       detail: verdict.outcome === 'passed' && laneUnavailable
         ? verdict.detail + ' ' + SYS_LANE_ADVISORY
         : verdict.detail,
@@ -760,6 +771,8 @@ export async function runAutoOc(
     stress?: AutoOcStressEvidence;
     /** One-line evidence shown on the row. */
     evidence?: string;
+    /** Native abort reason of the terminal status (tdr evidence lane). */
+    abortReason?: string | null;
   }
 
   /**
@@ -909,6 +922,8 @@ export async function runAutoOc(
     inheritedFrom?: number;
     /** WebView2 process-failure evidence that failed this window. */
     renderFault?: AutoOcRenderFault | null;
+    /** Native abort reason of the terminal sample (tdr evidence lane). */
+    abortReason?: string | null;
     /** The evidence timestamp predates this window, so it belongs to the row
      *  that was active when the event landed (the previous row). */
     faultBeforeWindow?: boolean;
@@ -945,7 +960,7 @@ export async function runAutoOc(
           };
         }
         return {
-          outcome: 'aborted', detail: label + ' session ended before the window could start.',
+          outcome: 'aborted', abortReason: sample.abortReason ?? null, detail: label + ' session ended before the window could start.',
           tempC: null, memMhz: null, samples: 0, artifacts: 0, whea: 0, tdr: 0, artifactErrors: 0, thresholds: 0, wheaUnavailable: false, allocationComplete: null,
         };
       }
@@ -1113,6 +1128,7 @@ export async function runAutoOc(
         return causes;
       })(),
       outcome,
+      abortReason: terminalSample?.abortReason ?? null,
       detail: sysmanUnavailable && outcome === 'passed'
         ? (detail.length > 0 ? detail + ' ' : '') + SYS_LANE_ADVISORY
         : detail,
@@ -1265,7 +1281,8 @@ export async function runAutoOc(
     if (corePassing.length === 0) return { verdict: 'failed', runId: null };
     // Highest passing step first, then up to two bounded step-downs.
     const candidates = [...corePassing].reverse().slice(0, 1 + AUTO_OC_FINAL_VALIDATION_STEP_DOWNS);
-    for (const value of candidates) {
+    for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex += 1) {
+      const value = candidates[candidateIndex];
       if (cancelled()) return { verdict: 'cancelled', runId: null };
       const row = status.steps.length;
       status.steps.push({
@@ -1345,6 +1362,54 @@ export async function runAutoOc(
         }
         try { await api.cancelSoak(sessionId); } catch { /* already final */ }
         if (result.outcome === 'cancelled') return { verdict: 'cancelled', runId: null };
+        // Policy A: a first TDR here steps down to the next previous passing
+        // value for its own fresh 60 s window (the loop re-apply is the
+        // recovery re-apply, and the new session re-baselines tdrCount).
+        if (isTdrEvidence({ outcome: result.outcome, abortReason: result.abortReason, tdrDelta: result.tdr, causes: result.causes }) && !tdrRecoveryUsed) {
+          if (candidateIndex + 1 < candidates.length) {
+            tdrRecoveryUsed = true;
+            const copy = tdrRecoveryDetail('winner');
+            setStep(row, { outcome: 'tdr', detail: copy, causes: [{ kind: 'tdr' }] });
+            status.failure = { stage: 'core', at: value, outcome: 'tdr', detail: copy };
+            continue;
+          }
+          const prior = baseline.gpuFreqOffsetMhz;
+          if (prior === null || !Number.isFinite(prior)) {
+            const detail = AUTO_OC_TDR_BASELINE_UNSTABLE_DETAIL;
+            status.abortReason = 'tdr: ' + detail;
+            status.failure = { stage: 'core', at: value, outcome: 'tdr', detail };
+            setStep(row, { outcome: 'tdr', detail, causes: [{ kind: 'tdr' }] });
+            return { verdict: 'aborted', runId: null };
+          }
+          tdrRecoveryUsed = true;
+          const copy = tdrRecoveryDetail('presweep');
+          setStep(row, { outcome: 'tdr', detail: copy, causes: [{ kind: 'tdr' }] });
+          status.failure = { stage: 'core', at: value, outcome: 'tdr', detail: copy };
+          try {
+            await api.journal({ phase: 'step-back', stage: 'core', target: prior, lastVerifiedMhz: status.lastVerifiedMhz });
+            await api.applyControl('core', prior);
+          } catch (error) {
+            fatalError = true;
+            const detail = error instanceof Error ? error.message : String(error);
+            status.failure = { stage: 'core', at: value, outcome: 'tdr', detail };
+            return { verdict: 'aborted', runId: null };
+          }
+          const retest = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The final validation TDR recovery retest', true);
+          if (isTdrEvidence({ outcome: retest.outcome, abortReason: retest.abortReason, tdrDelta: retest.tdr, causes: retest.causes })) {
+            status.abortReason = 'tdr: ' + retest.detail;
+            status.failure = { stage: 'core', at: value, outcome: 'tdr', detail: retest.detail };
+            return { verdict: 'aborted', runId: null };
+          }
+          if (retest.outcome === 'cancelled') return { verdict: 'cancelled', runId: null };
+          if (retest.outcome === 'passed') {
+            winners.core = prior;
+            status.lastVerifiedMhz = prior;
+            status.validated = true;
+            status.finalValidatedMhz = prior;
+            return { verdict: 'passed', runId: null };
+          }
+          return { verdict: 'failed', runId: null };
+        }
         if (result.outcome === 'aborted') {
           status.failure = { stage: 'core', at: value, outcome: 'aborted', detail: result.detail };
           return { verdict: 'aborted', runId: null };
@@ -1362,6 +1427,7 @@ export async function runAutoOc(
       let result: {
         outcome: AutoOcSoakOutcome; detail: string; causes?: RowCause[]; tempC: number | null; vramTempC: number | null;
         whea: number; tdr: number; artifact: number;
+        abortReason?: string | null;
         renderFault?: AutoOcRenderFault | null;
         /** One-line load evidence when the window measured any. */
         evidence?: string;
@@ -1398,6 +1464,55 @@ export async function runAutoOc(
       // A slow window (workload-hung/stalled) ends THIS validation row, not the
       // sweep: it falls through and the next step-down candidate gets its own
       // 60 s window.
+      // Policy A: a first TDR in final validation steps down to the next
+      // previous passing value and retests it for 60 s (the loop re-apply +
+      // fresh soak re-baselines tdrCount). A second TDR falls through to the
+      // abort block below.
+      if (isTdrEvidence({ outcome: result.outcome, abortReason: result.abortReason, tdrDelta: result.tdr, causes: result.causes }) && !tdrRecoveryUsed) {
+        if (candidateIndex + 1 < candidates.length) {
+          tdrRecoveryUsed = true;
+          const copy = tdrRecoveryDetail('winner');
+          setStep(row, { outcome: 'tdr', detail: copy, causes: [{ kind: 'tdr' }] });
+          status.failure = { stage: 'core', at: value, outcome: 'tdr', detail: copy };
+          continue;
+        }
+        const prior = baseline.gpuFreqOffsetMhz;
+        if (prior === null || !Number.isFinite(prior)) {
+          const detail = AUTO_OC_TDR_BASELINE_UNSTABLE_DETAIL;
+          status.abortReason = 'tdr: ' + detail;
+          status.failure = { stage: 'core', at: value, outcome: 'tdr', detail };
+          setStep(row, { outcome: 'tdr', detail, causes: [{ kind: 'tdr' }] });
+          return { verdict: 'aborted', runId: null };
+        }
+        tdrRecoveryUsed = true;
+        const copy = tdrRecoveryDetail('presweep');
+        setStep(row, { outcome: 'tdr', detail: copy, causes: [{ kind: 'tdr' }] });
+        status.failure = { stage: 'core', at: value, outcome: 'tdr', detail: copy };
+        try {
+          await api.journal({ phase: 'step-back', stage: 'core', target: prior, lastVerifiedMhz: status.lastVerifiedMhz });
+          await api.applyControl('core', prior);
+        } catch (error) {
+          fatalError = true;
+          const detail = error instanceof Error ? error.message : String(error);
+          status.failure = { stage: 'core', at: value, outcome: 'tdr', detail };
+          return { verdict: 'aborted', runId: null };
+        }
+        const retest = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The final validation TDR recovery retest', true);
+        if (isTdrEvidence({ outcome: retest.outcome, abortReason: retest.abortReason, tdrDelta: retest.tdr, causes: retest.causes })) {
+          status.abortReason = 'tdr: ' + retest.detail;
+          status.failure = { stage: 'core', at: value, outcome: 'tdr', detail: retest.detail };
+          return { verdict: 'aborted', runId: null };
+        }
+        if (retest.outcome === 'cancelled') return { verdict: 'cancelled', runId: null };
+        if (retest.outcome === 'passed') {
+          winners.core = prior;
+          status.lastVerifiedMhz = prior;
+          status.validated = true;
+          status.finalValidatedMhz = prior;
+          return { verdict: 'passed', runId: null };
+        }
+        return { verdict: 'failed', runId: null };
+      }
       if (isAutoOcAbortOutcome(result.outcome) && !isAutoOcSlowWindowOutcome(result.outcome)) {
         status.abortReason = result.outcome + ': ' + result.detail;
         status.failure = { stage: 'core', at: value, outcome: result.outcome, detail: result.detail };
@@ -1627,6 +1742,61 @@ export async function runAutoOc(
         break;
       }
       if (window.outcome === 'cancelled') { cancelledByUser = true; return false; }
+      // Policy A: a first VRAM TDR restores the prior VRAM value (winner, or
+      // stock pre-sweep on the first step), re-applies it with the existing
+      // read-back, and retests it on a FRESH 60 s soak. The TDR step is not
+      // retried or advanced past; the existing last-good + combined
+      // validation flow continues after a passing (or non-TDR-failed) retest.
+      if (isTdrEvidence({ outcome: window.outcome, abortReason: window.abortReason, tdrDelta: window.tdr, causes: window.causes }) && !tdrRecoveryUsed) {
+        const prior = anyPassed ? winner : (typeof stock === 'number' && Number.isFinite(stock) ? stock : null);
+        if (prior === null || prior === undefined || !Number.isFinite(prior)) {
+          const detail = AUTO_OC_TDR_BASELINE_UNSTABLE_DETAIL;
+          status.abortReason = 'tdr: ' + detail;
+          status.failure = { stage: 'vram', at: value, outcome: 'tdr', detail };
+          setStep(index, { outcome: 'tdr', detail, causes: [{ kind: 'tdr' }] });
+          fatalError = true;
+          return false;
+        }
+        tdrRecoveryUsed = true;
+        const copy = tdrRecoveryDetail(anyPassed ? 'winner' : 'presweep');
+        setStep(index, { outcome: 'tdr', detail: copy, causes: [{ kind: 'tdr' }] });
+        status.failure = { stage: 'vram', at: value, outcome: 'tdr', detail: copy };
+        status.message = copy;
+        emit();
+        try { await api.cancelSoak(runId); } catch { /* already final */ }
+        if (!await applyVramValue(prior)) return false;
+        winner = prior;
+        let retest: SoakWindowResult;
+        try {
+          retest = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The VRAM TDR recovery retest', true);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          status.abortReason = 'tdr: ' + detail;
+          status.failure = { stage: 'vram', at: value, outcome: 'tdr', detail };
+          fatalError = true;
+          return false;
+        }
+        if (isTdrEvidence({ outcome: retest.outcome, abortReason: retest.abortReason, tdrDelta: retest.tdr, causes: retest.causes })) {
+          status.abortReason = 'tdr: ' + retest.detail;
+          status.failure = { stage: 'vram', at: value, outcome: 'tdr', detail: retest.detail };
+          setStep(index, { outcome: 'tdr', detail: retest.detail, causes: [{ kind: 'tdr' }] });
+          fatalError = true;
+          return false;
+        }
+        if (retest.outcome === 'cancelled') { cancelledByUser = true; return false; }
+        vramStopped = copy;
+        break;
+      }
+      // Second TDR (recovery already spent in an earlier stage): hard stop.
+      // The health-outcome path below must not soften it into a step-back.
+      if (isTdrEvidence({ outcome: window.outcome, abortReason: window.abortReason, tdrDelta: window.tdr, causes: window.causes }) && tdrRecoveryUsed) {
+        const detail = window.detail || 'TDR/device-removed occurred during the VRAM window.';
+        status.abortReason = 'tdr: ' + detail;
+        status.failure = { stage: 'vram', at: value, outcome: 'tdr', detail };
+        setStep(index, { outcome: 'tdr', detail, causes: [{ kind: 'tdr' }] });
+        fatalError = true;
+        return false;
+      }
       if (window.outcome === 'aborted') {
         const detail = window.detail || 'The stability session could not start the VRAM window.';
         status.abortReason = detail;
@@ -1847,6 +2017,36 @@ export async function runAutoOc(
               + (blamed?.label ?? 'the previous row') + '.',
           });
         }
+        // Policy A (combined validation): a first TDR steps down to the next
+        // candidate tuple; a second TDR hard-stops. With no next candidate
+        // the tuple itself is the baseline, so the stock-unstable copy applies.
+        if (isTdrEvidence({ outcome: result.outcome, abortReason: result.abortReason, tdrDelta: result.tdr, causes: result.causes })) {
+          const failedRow = status.steps.length - 1;
+          if (!tdrRecoveryUsed && index + 1 < list.length) {
+            tdrRecoveryUsed = true;
+            const copy = tdrRecoveryDetail('winner');
+            setStep(failedRow, { outcome: 'tdr', detail: copy, causes: [{ kind: 'tdr' }] });
+            status.failure = { stage: 'core', at: candidate.c, outcome: 'tdr', detail: copy };
+            lastDetail = copy;
+            status.message = copy;
+            emit();
+            continue;
+          }
+          if (!tdrRecoveryUsed) {
+            const detail = AUTO_OC_TDR_BASELINE_UNSTABLE_DETAIL;
+            status.abortReason = 'tdr: ' + detail;
+            status.failure = { stage: 'core', at: candidate.c, outcome: 'tdr', detail };
+            setStep(failedRow, { outcome: 'tdr', detail, causes: [{ kind: 'tdr' }] });
+            status.keptMessage = detail;
+            status.message = detail;
+            fatalError = true;
+            return false;
+          }
+          status.abortReason = 'tdr: ' + result.detail;
+          status.failure = { stage: 'core', at: candidate.c, outcome: 'tdr', detail: result.detail };
+          fatalError = true;
+          return false;
+        }
         if (result.outcome !== 'passed') {
           lastDetail = result.detail;
           const infrastructure = result.samples <= 0
@@ -2048,6 +2248,55 @@ export async function runAutoOc(
         cancelledByUser = true;
         setStage(stage, { state: 'held', winner: stagePlan.current ?? null });
         return false;
+      }
+      // Policy A: a first TDR steps this stage back to its pre-sweep value,
+      // re-applies it (existing read-back in applyControl), and retests it on
+      // a FRESH 60 s soak (soak re-baselines tdrCount at the new session).
+      // A second TDR, or a failed recovery re-apply, hard-stops below.
+      if (isTdrEvidence({ outcome: result.outcome, abortReason: result.abortReason, tdrDelta: result.tdr, causes: result.causes }) && !tdrRecoveryUsed) {
+        const prior = stagePlan.current;
+        if (prior === null || !Number.isFinite(prior)) {
+          const detail = AUTO_OC_TDR_BASELINE_UNSTABLE_DETAIL;
+          status.abortReason = 'tdr: ' + detail;
+          status.failure = { stage, at: value, outcome: 'tdr', detail };
+          setStep(index, { outcome: 'tdr', detail, causes: [{ kind: 'tdr' }] });
+          aborted = true;
+          setStage(stage, { state: 'failed', winner: null });
+          return false;
+        }
+        tdrRecoveryUsed = true;
+        const copy = tdrRecoveryDetail('presweep');
+        setStep(index, { outcome: 'tdr', detail: copy, causes: [{ kind: 'tdr' }] });
+        status.failure = { stage, at: value, outcome: 'tdr', detail: copy };
+        try {
+          await api.journal({ phase: 'step-back', stage, target: prior, lastVerifiedMhz: status.lastVerifiedMhz });
+          await api.applyControl(stage, prior);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          status.abortReason = 'tdr: ' + detail;
+          status.failure = { stage, at: value, outcome: 'tdr', detail };
+          aborted = true;
+          setStage(stage, { state: 'failed', winner: prior });
+          return false;
+        }
+        winners[stage] = prior;
+        const retest = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The ' + stageLabel(stage) + ' TDR recovery retest', true);
+        if (isTdrEvidence({ outcome: retest.outcome, abortReason: retest.abortReason, tdrDelta: retest.tdr, causes: retest.causes })) {
+          status.abortReason = 'tdr: ' + retest.detail;
+          status.failure = { stage, at: value, outcome: 'tdr', detail: retest.detail };
+          aborted = true;
+          setStage(stage, { state: 'failed', winner: prior });
+          return false;
+        }
+        if (retest.outcome === 'cancelled') {
+          cancelledByUser = true;
+          setStage(stage, { state: 'held', winner: prior });
+          return false;
+        }
+        // Passed or non-TDR failed: existing step-down already happened (the
+        // stage sits at its pre-sweep value); the sweep continues.
+        setStage(stage, { state: 'held', winner: prior, detail: retest.outcome === 'passed' ? copy : retest.detail });
+        continue;
       }
       // A slow window is step-local here too: it ends the PL/voltage step, the
       // stage steps back to its pre-sweep value, and the sweep continues.
@@ -2290,6 +2539,65 @@ export async function runAutoOc(
         }
         if (outcome === 'cancelled') { cancelledByUser = true; break; }
         status.failure = { stage, at: value, outcome, detail: result.detail };
+        // Policy A: a first TDR on the ramp steps back to the winner (or, on
+        // the first step, the proven pre-sweep baseline), re-applies it, and
+        // retests it on a FRESH 60 s soak. The TDR step is neither retried
+        // nor advanced past; after the retest the existing flow continues
+        // (final validation / VRAM). A second TDR hard-stops below.
+        if (isTdrEvidence({ outcome, abortReason: result.abortReason, tdrDelta: result.tdr, causes: result.causes }) && !tdrRecoveryUsed) {
+          const hasWinner = stage === 'core' && corePassing.length > 0;
+          const prior = hasWinner ? corePassing[corePassing.length - 1]
+            : stage === 'core' ? baseline.gpuFreqOffsetMhz : winner;
+          if (prior === null || prior === undefined || !Number.isFinite(prior)) {
+            const detail = AUTO_OC_TDR_BASELINE_UNSTABLE_DETAIL;
+            status.abortReason = 'tdr: ' + detail;
+            status.failure = { stage, at: value, outcome: 'tdr', detail };
+            setStep(index, { outcome: 'tdr', detail, causes: [{ kind: 'tdr' }] });
+            aborted = true;
+            stageFailed = true;
+            break;
+          }
+          tdrRecoveryUsed = true;
+          const copy = tdrRecoveryDetail(hasWinner ? 'winner' : 'presweep');
+          setStep(index, { outcome: 'tdr', detail: copy, causes: [{ kind: 'tdr' }] });
+          status.failure = { stage, at: value, outcome: 'tdr', detail: copy };
+          status.message = copy;
+          emit();
+          // Free the continuous-session slot before the fresh retest session.
+          if (coreSessionId) {
+            try { await api.cancelSoak(coreSessionId); } catch { /* already final */ }
+            coreSessionId = null;
+          }
+          let retest: SoakWindowResult;
+          try {
+            await api.journal({ phase: 'step-back', stage, target: prior, lastVerifiedMhz: status.lastVerifiedMhz });
+            await api.applyControl(stage, prior);
+            retest = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The core TDR recovery retest', true);
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            status.abortReason = 'tdr: ' + detail;
+            status.failure = { stage, at: value, outcome: 'tdr', detail };
+            aborted = true;
+            stageFailed = true;
+            break;
+          }
+          if (isTdrEvidence({ outcome: retest.outcome, abortReason: retest.abortReason, tdrDelta: retest.tdr, causes: retest.causes })) {
+            status.abortReason = 'tdr: ' + retest.detail;
+            status.failure = { stage, at: value, outcome: 'tdr', detail: retest.detail };
+            aborted = true;
+            stageFailed = true;
+            break;
+          }
+          if (retest.outcome === 'cancelled') { cancelledByUser = true; break; }
+          winner = prior;
+          winners[stage] = prior;
+          if (stage === 'core') {
+            status.lastVerifiedMhz = prior;
+            if (!corePassing.includes(prior)) corePassing.push(prior);
+          }
+          stageFailed = true;
+          break;
+        }
         if (isAutoOcAbortOutcome(outcome)) {
           // A soft health stop ends THIS step, not the sweep: the last passing
           // value goes to the 60 s validation. Hard ends (driver-fault, a
