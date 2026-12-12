@@ -669,7 +669,7 @@ function sharedMemoryBytesOf(
 function hardwareIcon(path: string | null, alt: string, kind: 'cpu' | 'gpu'): HTMLElement | null {
   if (!path) return null;
   return el('img', {
-    class: `hardware-card-icon hardware-card-icon-${kind}${path.endsWith('/intel-arc-alchemist.png') ? ' hardware-card-icon-alchemist' : ''}`,
+    class: `hardware-card-icon hardware-card-icon-${kind}${path.endsWith('/intel-arc-alchemist.webp') ? ' hardware-card-icon-alchemist' : ''}`,
     src: path,
     alt,
     loading: 'eager',
