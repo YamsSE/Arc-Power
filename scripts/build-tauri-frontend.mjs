@@ -25,9 +25,10 @@ await fs.rm(path.join(output, 'renderer/out/tauri-aux.js'), { force: true });
 const preload = await fs.readFile(path.join(root, 'src/preload.cjs'), 'utf8');
 const invokeChannels = [...new Set([...preload.matchAll(/ipcRenderer\.invoke\('([^']+)'/g)].map((match) => match[1]))].sort();
 const eventChannels = [...new Set([...preload.matchAll(/ipcRenderer\.on\('([^']+)'/g)].map((match) => match[1]))].sort();
-// 167 invokes / 23 events: the custom tray menu adds one private command
-// channel and one host push. Both are role-authorized only for tray-menu.
-if (invokeChannels.length !== 167 || eventChannels.length !== 23) throw new Error(`Preload contract changed: ${invokeChannels.length} invokes, ${eventChannels.length} events; review migration coverage`);
+// 168 invokes / 23 events: the custom tray menu adds one private command
+// channel and one host push (role-authorized only for tray-menu);
+// changelog:latest adds the first-launch changelog channel.
+if (invokeChannels.length !== 168 || eventChannels.length !== 23) throw new Error(`Preload contract changed: ${invokeChannels.length} invokes, ${eventChannels.length} events; review migration coverage`);
 await fs.mkdir(path.join(root, 'src-tauri/generated'), { recursive: true });
 await fs.writeFile(path.join(root, 'src-tauri/generated/bridge-contract.json'), JSON.stringify({
   invokeChannels, eventChannels: [...new Set([...eventChannels, ...Object.values(TAURI_ROLE_EVENTS).flat()])].sort(),

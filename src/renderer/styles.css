@@ -5842,6 +5842,45 @@ input[type="number"] {
 .settings-root .settings-about-card { display: flex; flex-direction: column; justify-content: flex-start; }
 .settings-root .settings-about-card .card-body { margin-top: 4px; }
 .settings-root .settings-about-card .kv { min-height: 27px; align-items: center; }
+/* What's New sits below the Version/Commit rows with a minimum gap even
+   when the stretched card leaves margin-top:auto no free space. :has keeps
+   the non-mock card (no button) free of the extra inset. */
+.settings-root .settings-about-card:has(> .changelog-preview-btn) .card-body { padding-bottom: 20px; }
+.settings-root .settings-about-card .changelog-preview-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 100%;
+  height: 42px;
+  min-height: 42px;
+  margin-top: auto;
+  border-radius: var(--radius-control);
+  text-align: center;
+  line-height: 1;
+  transition: background-color .14s ease, border-color .14s ease, color .14s ease;
+}
+.settings-root .settings-about-card .changelog-preview-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.settings-root .settings-about-card .changelog-preview-btn:focus-visible {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.settings-root .settings-about-card .changelog-preview-btn:active:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  border-color: var(--accent-strong);
+  color: var(--accent-strong);
+  transform: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .settings-root .settings-about-card .changelog-preview-btn { transition: none; }
+}
 @media (max-width: 900px) {
   .settings-preferences-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .settings-root .settings-group .settings-memory-card { grid-column: auto; }
