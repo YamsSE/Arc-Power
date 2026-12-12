@@ -4,7 +4,7 @@ import { api } from '../ipc.ts';
 import { intelDriverKind, type IntelDriverKind, type IntelDriverRelease } from '../pure/intel-driver-updates.ts';
 import { decodeDriverVersion } from '../pure/driver.ts';
 import {
-  catalogRollbackTarget, parseDriverTransitions, rollbackTargetFor, shouldOfferRollback,
+  catalogRollbackTarget, parseDriverTransitions, rollbackErrorCopy, rollbackTargetFor, shouldOfferRollback,
   type DriverVersionTransition,
 } from '../pure/driver-rollback.ts';
 import { showIntelDriverUpdateDialog } from '../components/intel-driver-update-dialog.ts';
@@ -55,6 +55,7 @@ export const driverLibraryPage: Page = {
     let requestId = 0;
     let detailsLoading = false;
     let detailsError = false;
+    let detailsErrorCopy: string | null = null;
     const releaseCache = new Map<string, IntelDriverRelease>();
     let catalogError = false;
     let catalogOpenError = false;
@@ -112,6 +113,7 @@ export const driverLibraryPage: Page = {
       deleteErrorVersion = null;
       detailsLoading = !selected;
       detailsError = false;
+      detailsErrorCopy = null;
       const request = ++requestId;
       render();
       if (selected) {
@@ -135,10 +137,11 @@ export const driverLibraryPage: Page = {
         detailsLoading = false;
         render();
         updateDownloaded(release);
-      }).catch(() => {
+      }).catch((err) => {
         if (!root.isConnected || request !== requestId || selectedVersion !== version) return;
         detailsLoading = false;
         detailsError = true;
+        detailsErrorCopy = rollbackErrorCopy(version, err);
         render();
       });
     };
@@ -162,7 +165,7 @@ export const driverLibraryPage: Page = {
         showIntelDriverUpdateDialog(releaseKind, installed, release, false, () => {
           if (root.isConnected) render();
         });
-      }).catch(() => {
+      }).catch((err) => {
         if (!root.isConnected) return;
         if (kind !== releaseKind || selectedInstalledVersion() !== installed) {
           rollbackBusy = false;
@@ -170,7 +173,7 @@ export const driverLibraryPage: Page = {
           return;
         }
         rollbackBusy = false;
-        rollbackError = `Could not load Intel driver ${version}. Check your connection and try again.`;
+        rollbackError = rollbackErrorCopy(version, err);
         render();
       });
     };
@@ -246,7 +249,7 @@ export const driverLibraryPage: Page = {
       clear(details);
       if (!selected) {
         details.append(el('p', { class: 'driver-library-empty', text: selectedVersion
-          ? (detailsLoading ? 'Loading this release from Intel…' : detailsError ? 'Could not load this release. Select it again to retry.' : 'Select a driver version to review its release notes and download options.')
+          ? (detailsLoading ? 'Loading this release from Intel…' : detailsError ? (detailsErrorCopy ?? 'Could not load this release. Select it again to retry.') : 'Select a driver version to review its release notes and download options.')
           : 'Select a driver version to review its release notes and download options.' }));
         return;
       }

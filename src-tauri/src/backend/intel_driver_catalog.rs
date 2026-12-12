@@ -1,8 +1,8 @@
 //! Native port of the read-only metadata half of `src/main/intel-driver-update.js`.
 //!
-//! Four fixed `www.intel.com` pages are tried first, followed by the matching
-//! four fixed official `www.intel.cn` regional pages if the US page is
-//! unavailable. Release-detail URLs are accepted only in Intel's numeric
+//! Four fixed `www.intel.com` pages (US/English only; EU locales on
+//! intel.com redirect to country domains and are not used) are the only
+//! catalog sources. Release-detail URLs are accepted only in Intel's numeric
 //! detail shape for the matching Arc or Arc Pro product root. Query strings,
 //! fragments, ports, userinfo, other hosts, and prefix/substring lookalikes are
 //! rejected. Metadata requests never follow redirects and are bounded to 8
@@ -16,7 +16,7 @@
 //! in-flight wait so concurrent callers share one two-page fetch. The parsed
 //! catalog sources live exactly as long as the value they produced, so
 //! `resolve_release` maps a listed version to its URL without downloading the
-//! catalog pages again, and the eight fixed landing pages share validated HTML
+//! catalog pages again, and the four fixed landing pages share validated HTML
 //! for at most 60 seconds so the startup update check warms the library. That
 //! page window is never longer than the shortest catalog TTL, so a catalog
 //! refresh is never served an HTML body older than the fetch it replaces.
@@ -37,10 +37,6 @@ pub const ARC_OFFICIAL_PAGE_URL: &str = "https://www.intel.com/content/www/us/en
 pub const ARC_HISTORICAL_PAGE_URL: &str = "https://www.intel.com/content/www/us/en/download/857252/historical-intel-arc-graphics-drivers.html";
 pub const PRO_OFFICIAL_PAGE_URL: &str = "https://www.intel.com/content/www/us/en/download/741626/intel-arc-pro-graphics-windows.html";
 pub const PRO_HISTORICAL_PAGE_URL: &str = "https://www.intel.com/content/www/us/en/download/857390/historical-intel-arc-pro-graphics-drivers.html";
-pub const ARC_REGIONAL_OFFICIAL_PAGE_URL: &str = "https://www.intel.cn/content/www/cn/zh/download/785597/intel-arc-graphics-windows.html";
-pub const ARC_REGIONAL_HISTORICAL_PAGE_URL: &str = "https://www.intel.cn/content/www/cn/zh/download/857252/historical-intel-arc-graphics-drivers.html";
-pub const PRO_REGIONAL_OFFICIAL_PAGE_URL: &str = "https://www.intel.cn/content/www/cn/zh/download/741626/intel-arc-pro-graphics-windows.html";
-pub const PRO_REGIONAL_HISTORICAL_PAGE_URL: &str = "https://www.intel.cn/content/www/cn/zh/download/857390/historical-intel-arc-pro-graphics-drivers.html";
 
 const FETCH_TIMEOUT_SECS: u64 = 8;
 pub const MAX_METADATA_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -48,7 +44,7 @@ const CHECK_CACHE_TTL_MS: f64 = 15.0 * 60.0 * 1000.0;
 const NEGATIVE_CACHE_TTL_MS: f64 = 60.0 * 1000.0;
 const CATALOG_CACHE_TTL_MS: f64 = 15.0 * 60.0 * 1000.0;
 const PARTIAL_CATALOG_CACHE_TTL_MS: f64 = 60.0 * 1000.0;
-/// Validated HTML for the eight fixed landing pages, so the startup
+/// Validated HTML for the four fixed landing pages, so the startup
 /// `intel-driver-update-check` warms `library()` instead of refetching the
 /// same official page. It is deliberately no longer than the shortest catalog
 /// TTL: every catalog refresh happens at or after this window, so a refresh
@@ -64,12 +60,17 @@ const MAX_CATALOG_RELEASES: usize = 100;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const DOWNLOAD_FILE_NAME: &str = "gfx_win_101.exe";
 
-/// An explicit, stable desktop-Chrome User-Agent for Intel's public pages.
-/// The product token follows the crate version so the release recorded in the
-/// binary and the value sent over the network cannot drift apart.
+/// User-Agent for Intel's public pages. Intel's Akamai edge returns 403 for
+/// browser-shaped UAs (desktop Chrome, plain Chrome), for a bare product
+/// token, and for the reqwest/undici defaults, but returns 200 for known
+/// non-browser HTTP-library tokens (`curl`, `node-fetch`, `python-requests`,
+/// `Go-http-client` were all verified live against every catalog root).
+/// The product token leads for attribution and the library-class token
+/// follows; the version follows the crate so binary and wire cannot drift.
 pub const INTEL_FETCH_USER_AGENT: &str = concat!(
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 ArcPower/",
+    "ArcPower/",
     env!("CARGO_PKG_VERSION"),
+    " node-fetch",
 );
 
 #[derive(Clone, Copy)]
@@ -86,17 +87,9 @@ pub fn pages(kind: &str) -> Option<IntelPages> {
     }
 }
 
-pub fn regional_pages(kind: &str) -> Option<IntelPages> {
-    match kind {
-        "arc" => Some(IntelPages { official: ARC_REGIONAL_OFFICIAL_PAGE_URL, historical: ARC_REGIONAL_HISTORICAL_PAGE_URL }),
-        "pro" => Some(IntelPages { official: PRO_REGIONAL_OFFICIAL_PAGE_URL, historical: PRO_REGIONAL_HISTORICAL_PAGE_URL }),
-        _ => None,
-    }
-}
-
 fn has_safe_page_authority(url: &Url) -> bool {
     url.scheme() == "https"
-        && matches!(url.host_str(), Some("www.intel.com" | "www.intel.cn"))
+        && url.host_str() == Some("www.intel.com")
         && url.port().is_none()
         && url.username().is_empty()
         && url.password().is_none()
@@ -115,14 +108,13 @@ fn same_page_identity(left: &Url, right: &Url) -> bool {
 fn is_fixed_official_page(url: &Url) -> bool {
     ["arc", "pro"].iter().any(|kind| {
         let Some(primary) = pages(kind) else { return false; };
-        let Some(regional) = regional_pages(kind) else { return false; };
-        [primary.official, primary.historical, regional.official, regional.historical].iter().any(|known| {
+        [primary.official, primary.historical].iter().any(|known| {
             Url::parse(known).ok().is_some_and(|known| same_page_identity(url, &known))
         })
     })
 }
 
-/// Accepts only one of the eight fixed official Intel landing pages and
+/// Accepts only one of the four fixed official Intel landing pages and
 /// requires the response URL to match its host and path exactly.
 pub fn valid_official_url(value: &str, expected_url: &str) -> bool {
     let (Ok(parsed), Ok(expected)) = (Url::parse(value), Url::parse(expected_url)) else { return false; };
@@ -131,36 +123,31 @@ pub fn valid_official_url(value: &str, expected_url: &str) -> bool {
 
 fn release_url(value: &str, kind: &str) -> Option<Url> {
     let pages = pages(kind)?;
-    let regional = regional_pages(kind)?;
     let base = Url::parse(pages.official).ok()?;
     let url = base.join(value).ok()?;
     if !has_safe_page_authority(&url) { return None; }
     let path = url.path();
-    let mut roots = Vec::new();
-    for root_url in [pages.official, pages.historical, regional.official, regional.historical] {
+    // Any slug under a matched product root is accepted (D1): the numeric
+    // root ID, numeric detail ID, https/intel.com/no-query authority, and
+    // the us/en locale still gate the URL, but Intel renames detail slugs
+    // between templates and roots, so the slug itself is not pinned.
+    let mut root_ids = Vec::new();
+    for root_url in [pages.official, pages.historical] {
         let root = Url::parse(root_url).ok()?;
         let id = regex::Regex::new(r"/download/(\d+)/").ok()?.captures(root.path())
             .and_then(|captures| captures.get(1)).map(|m| m.as_str().to_owned());
-        let slug = regex::Regex::new(r"/download/\d+/([^/]+\.html)$").ok()?.captures(root.path())
-            .and_then(|captures| captures.get(1)).map(|m| m.as_str().to_ascii_lowercase());
-        let locale = if root.path().contains("/us/en/") { "us/en" } else { "cn/zh" };
         if same_page_identity(&url, &root) { return Some(url); }
-        roots.push((root.host_str().unwrap_or_default().to_owned(), locale.to_owned(), id, slug));
+        root_ids.push(id);
     }
-    let detail = regex::Regex::new(r"^/content/www/(us/en|cn/zh)/download/(\d+)/(\d+)/([^/]+\.html)$").ok()?;
+    let detail = regex::Regex::new(r"^/content/www/us/en/download/(\d+)/(\d+)/([^/]+\.html)$").ok()?;
     let captures = detail.captures(path)?;
-    let locale = captures.get(1)?.as_str();
-    let id = captures.get(2)?.as_str();
-    let slug = captures.get(4)?.as_str().to_ascii_lowercase();
-    roots.iter().any(|(root_host, root_locale, root_id, root_slug)| {
-        url.host_str() == Some(root_host.as_str()) && root_locale == locale
-            && root_id.as_deref() == Some(id) && root_slug.as_deref() == Some(slug.as_str())
-    })
+    let id = captures.get(1)?.as_str();
+    root_ids.iter().any(|root_id| root_id.as_deref() == Some(id))
         .then_some(url)
 }
 
 /// Mirrors `validIntelDriverReleaseUrl`, including relative resolution against
-/// the official page and the numeric detail-ID/slug allowlist.
+/// the official page and the numeric root/detail-ID allowlist (any slug).
 pub fn valid_intel_driver_release_url(value: &str, kind: &str) -> bool { release_url(value, kind).is_some() }
 
 fn attr_value(tag: &str, name: &str) -> Option<String> {
@@ -300,6 +287,19 @@ fn driver_version_key(value: &str) -> Option<[u64; 4]> {
     Some(key)
 }
 
+fn teaser_version(text: &str) -> Option<String> {
+    // New Intel template: the current release is announced in a teaser
+    // span ("Version 32.0.101.9261 WHQL Certified") with no DownloadVersion
+    // meta and no "Intel Graphics Driver ..." sentence. Exact
+    // version-shaped token only, with the usual boundary checks.
+    let regex = regex::Regex::new(r"(?i)\bVersion\s+(\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5})").ok()?;
+    for captures in regex.captures_iter(text) {
+        let matched = captures.get(1)?;
+        if version_boundary_ok(text, matched.end()) { return Some(matched.as_str().to_owned()); }
+    }
+    None
+}
+
 fn body_version(text: &str) -> Option<String> {
     let regex = regex::Regex::new(r"(?i)Intel(?:®)?\s+Graphics\s+Driver\s+(\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5})").ok()?;
     for captures in regex.captures_iter(text) {
@@ -323,27 +323,94 @@ fn release_selector_html(source: &str) -> Option<&str> {
     None
 }
 
-fn extract_release_options(source: &str, kind: &str, base_url: &str) -> Vec<(String, String)> {
-    let Some(select) = release_selector_html(source) else { return Vec::new(); };
-    let option = regex::Regex::new(r"(?is)<option\b([^>]*)>([\s\S]*?)</option\s*>").unwrap();
-    let version_regex = regex::Regex::new(r"\b(\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5})\b").unwrap();
-    let mut options: Vec<(String, String)> = Vec::new();
-    let mut positions: HashMap<String, usize> = HashMap::new();
-    for captures in option.captures_iter(select) {
-        let Some(value) = captures.get(1).and_then(|attributes| attr_value(attributes.as_str(), "value")) else { continue; };
-        let text = decode_html_text(captures.get(2).map(|m| m.as_str()).unwrap_or(""));
-        let Some(version) = version_regex.captures(&text).and_then(|captures| captures.get(1)).map(|m| m.as_str().to_owned()) else { continue; };
-        let Ok(base) = Url::parse(base_url) else { continue; };
-        let Ok(url) = base.join(&value) else { continue; };
-        if !valid_intel_driver_release_url(url.as_str(), kind) { continue; }
-        // JavaScript's Map keeps the first version position and the last
-        // duplicate value.
-        if let Some(position) = positions.get(&version).copied() { options[position].1 = url.to_string(); }
-        else { positions.insert(version.clone(), options.len()); options.push((version, url.to_string())); }
-    }
-    options
+/// Parsed release entries from one catalog page, across both Intel
+/// mechanisms: the legacy version select and the newer
+/// cmp-previous-versions table. Either mechanism may be present on any
+/// root; absence of one is not an error when the other parses fully.
+#[derive(Default)]
+struct ParsedReleaseEntries {
+    options: Vec<(String, String)>,
+    select_found: bool,
+    select_count: usize,
+    table_found: bool,
+    table_row_count: usize,
+    dropped_invalid_version: usize,
+    dropped_invalid_url: usize,
 }
 
+fn release_table_html(source: &str) -> Option<&str> {
+    let open = regex::Regex::new(r"(?is)<table\b([^>]*)>").unwrap();
+    for captures in open.captures_iter(source) {
+        let Some(attributes) = captures.get(1) else { continue; };
+        let class = attr_value(attributes.as_str(), "class").unwrap_or_default();
+        if !class.split_whitespace().any(|token| token == "cmp-previous-versions__table") { continue; }
+        let start = captures.get(0).unwrap().end();
+        let rest = &source[start..];
+        if let Some(close) = regex::Regex::new(r"(?i)</table\s*>").unwrap().find(rest) {
+            return Some(&rest[..close.start()]);
+        }
+    }
+    None
+}
+
+fn parse_release_entries(source: &str, kind: &str, base_url: &str) -> ParsedReleaseEntries {
+    let mut parsed = ParsedReleaseEntries::default();
+    let version_regex = regex::Regex::new(r"\b(\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5})\b").unwrap();
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    if let Some(select) = release_selector_html(source) {
+        parsed.select_found = true;
+        let option = regex::Regex::new(r"(?is)<option\b([^>]*)>([\s\S]*?)</option\s*>").unwrap();
+        for captures in option.captures_iter(select) {
+            let text = decode_html_text(captures.get(2).map(|m| m.as_str()).unwrap_or(""));
+            if !version_regex.is_match(&text) { continue; }
+            parsed.select_count += 1;
+            let Some(value) = captures.get(1).and_then(|attributes| attr_value(attributes.as_str(), "value")) else {
+                parsed.dropped_invalid_url += 1; continue;
+            };
+            let version = version_regex.captures(&text).and_then(|captures| captures.get(1)).map(|m| m.as_str().to_owned()).unwrap();
+            candidates.push((version, value));
+        }
+    }
+    if let Some(table) = release_table_html(source) {
+        parsed.table_found = true;
+        let row = regex::Regex::new(r"(?is)<tr\b[^>]*>([\s\S]*?)</tr\s*>").unwrap();
+        for captures in row.captures_iter(table) {
+            let row_html = captures.get(1).map(|m| m.as_str()).unwrap_or("");
+            let cell = regex::Regex::new(r#"(?is)<td\b[^>]*data-label\s*=\s*"Version"[^>]*>([\s\S]*?)</td\s*>"#).unwrap();
+            let Some(cell_match) = cell.captures(row_html) else { continue; };
+            let text = decode_html_text(cell_match.get(1).map(|m| m.as_str()).unwrap_or(""));
+            let anchor = regex::Regex::new(r"(?is)<a\b([^>]*)>").unwrap();
+            let href = anchor.captures(row_html).and_then(|captures| captures.get(1))
+                .and_then(|attributes| attr_value(attributes.as_str(), "href"));
+            if !version_regex.is_match(&text) {
+                parsed.dropped_invalid_version += 1;
+                continue;
+            }
+            parsed.table_row_count += 1;
+            let Some(href) = href.filter(|value| !value.trim().is_empty()) else {
+                parsed.dropped_invalid_url += 1; continue;
+            };
+            let version = version_regex.captures(&text).and_then(|captures| captures.get(1)).map(|m| m.as_str().to_owned()).unwrap();
+            candidates.push((version, href));
+        }
+    }
+    let Ok(base) = Url::parse(base_url) else {
+        parsed.dropped_invalid_url += candidates.len();
+        return parsed;
+    };
+    let mut positions: HashMap<String, usize> = HashMap::new();
+    for (version, value) in candidates {
+        let Ok(url) = base.join(&value) else { parsed.dropped_invalid_url += 1; continue; };
+        if !valid_intel_driver_release_url(url.as_str(), kind) { parsed.dropped_invalid_url += 1; continue; }
+        if let Some(position) = positions.get(&version).copied() { parsed.options[position].1 = url.to_string(); }
+        else { positions.insert(version.clone(), parsed.options.len()); parsed.options.push((version, url.to_string())); }
+    }
+    parsed
+}
+
+fn extract_release_options(source: &str, kind: &str, base_url: &str) -> Vec<(String, String)> {
+    parse_release_entries(source, kind, base_url).options
+}
 #[derive(Clone)]
 struct Block {
     start: usize,
@@ -589,7 +656,8 @@ fn extract_changelog(source: &str) -> Vec<Value> {
 pub fn parse_intel_driver_metadata(source: &str) -> Value {
     let text = strip_markup(source);
     let version = meta_attribute(source, "DownloadVersion").and_then(|value| version_at_start(&value))
-        .or_else(|| body_version(&text));
+        .or_else(|| body_version(&text))
+        .or_else(|| teaser_version(&text));
     let Some(version) = version else { return Value::Null; };
     let mut release_date = meta_attribute(source, "lastModifieddate").and_then(|value| normalized_date(&value));
     if release_date.is_none() {
@@ -609,33 +677,38 @@ pub fn parse_intel_driver_metadata(source: &str) -> Value {
 }
 
 fn release_size_bytes(source: &str) -> Option<u64> {
+    // Legacy "Size:" label first (the existing path, unchanged), then the
+    // new template's cmp-button-list EXE meta ("EXE</span> 862.6 MB"),
+    // which carries no "Size:" label at all.
+    if let Some(bytes) = legacy_release_size_bytes(source) { return Some(bytes); }
+    exe_meta_release_size_bytes(source)
+}
+
+fn size_match_to_bytes(value_text: &str, unit_text: &str) -> Option<u64> {
+    let value = value_text.parse::<f64>().ok()?;
+    let unit = unit_text.to_ascii_lowercase();
+    let multiplier = if unit.starts_with('g') { 1024f64.powi(3) } else if unit.starts_with('m') { 1024f64.powi(2) } else if unit.starts_with('k') { 1024.0 } else { 1.0 };
+    let bytes = (value * multiplier).round();
+    (bytes.is_finite() && bytes > 0.0 && bytes <= 9_007_199_254_740_991.0).then_some(bytes as u64)
+}
+
+fn legacy_release_size_bytes(source: &str) -> Option<u64> {
     let size = regex::Regex::new(r"(?i)\bSize\b\s*:?\s*(?:<[^>]*>\s*)*(\d+(?:\.\d+)?)\s*(GB|MB|KB|bytes?)\b").ok()?;
     let captures = size.captures(source)?;
-    let value = captures.get(1)?.as_str().parse::<f64>().ok()?;
-    let unit = captures.get(2)?.as_str().to_ascii_lowercase();
-    let multiplier = if unit.starts_with('g') { 1024f64.powi(3) } else if unit.starts_with('m') { 1024f64.powi(2) } else if unit.starts_with('k') { 1024.0 } else { 1.0 };
-    let bytes = (value * multiplier).round();
-    (bytes.is_finite() && bytes > 0.0 && bytes <= 9_007_199_254_740_991.0).then_some(bytes as u64)
+    size_match_to_bytes(captures.get(1)?.as_str(), captures.get(2)?.as_str())
 }
 
-fn regional_release_size_bytes(source: &str) -> Option<u64> {
-    let text = decode_html_text(source);
-    let size = regex::Regex::new(r"(?i)(?:文件大小|大小)\s*[:：]\s*(\d+(?:\.\d+)?)\s*(GB|MB|KB|bytes?)\b").ok()?;
-    let captures = size.captures(&text)?;
-    let value = captures.get(1)?.as_str().parse::<f64>().ok()?;
-    let unit = captures.get(2)?.as_str().to_ascii_lowercase();
-    let multiplier = if unit.starts_with('g') { 1024f64.powi(3) } else if unit.starts_with('m') { 1024f64.powi(2) } else if unit.starts_with('k') { 1024.0 } else { 1.0 };
-    let bytes = (value * multiplier).round();
-    (bytes.is_finite() && bytes > 0.0 && bytes <= 9_007_199_254_740_991.0).then_some(bytes as u64)
+fn exe_meta_release_size_bytes(source: &str) -> Option<u64> {
+    let size = regex::Regex::new(r"(?is)cmp-button-list__meta-type[^>]*>\s*EXE\s*</span>\s*(\d+(?:\.\d+)?)\s*(GB|MB|KB|bytes?)\b").ok()?;
+    let captures = size.captures(source)?;
+    size_match_to_bytes(captures.get(1)?.as_str(), captures.get(2)?.as_str())
 }
-
 fn parse_release_metadata(kind: &str, official_page_url: &str, source: &str) -> Result<Value, String> {
     if !valid_intel_driver_release_url(official_page_url, kind) { return Err("Intel release URL is not allowed".into()); }
     let metadata = parse_intel_driver_metadata(source);
     if metadata.is_null() { return Err("Intel driver metadata was not found".into()); }
     let mut metadata = metadata.as_object().cloned().ok_or("Intel driver metadata was not found")?;
-    let regional = Url::parse(official_page_url).ok().is_some_and(|url| url.host_str() == Some("www.intel.cn"));
-    let size = if regional { regional_release_size_bytes(source).or_else(|| release_size_bytes(source)) } else { release_size_bytes(source) };
+    let size = release_size_bytes(source);
     metadata.insert("sizeBytes".into(), size.map(|bytes| json!(bytes)).unwrap_or(Value::Null));
     metadata.insert("officialPageUrl".into(), Value::String(official_page_url.to_owned()));
     Ok(Value::Object(metadata))
@@ -771,7 +844,7 @@ impl IntelDriverCatalog {
             || valid_intel_driver_release_url(expected_url, "arc")
             || valid_intel_driver_release_url(expected_url, "pro");
         if url != expected_url || !valid_expected { return Err("Intel metadata request failed validation".into()); }
-        // Only the eight fixed landing pages share their HTML across channels;
+        // Only the four fixed landing pages share their HTML across channels;
         // detail pages stay per-request so the body count stays fixed and small.
         let shared_page = valid_official_url(expected_url, expected_url);
         if shared_page {
@@ -798,17 +871,10 @@ impl IntelDriverCatalog {
         Ok(page.body)
     }
 
-    fn page_candidates(kind: &str, index: usize) -> Result<[&'static str; 2], String> {
+    fn page_candidates(kind: &str, index: usize) -> Result<[&'static str; 1], String> {
         let primary = pages(kind).ok_or("invalid Intel driver catalog kind")?;
-        let regional = regional_pages(kind).ok_or("invalid Intel driver catalog kind")?;
-        Ok(if index == 0 {
-            [primary.official, regional.official]
-        } else {
-            [primary.historical, regional.historical]
-        })
-    }
-
-    fn cached_check(&self, kind: &str, now: f64) -> Option<Value> {
+        Ok([if index == 0 { primary.official } else { primary.historical }])
+    }    fn cached_check(&self, kind: &str, now: f64) -> Option<Value> {
         let state = self.state.lock().ok()?;
         if let Some((value, at)) = state.check.get(kind) {
             if now - *at < CHECK_CACHE_TTL_MS { return Some(value.clone()); }
@@ -854,37 +920,59 @@ impl IntelDriverCatalog {
     }
 
     fn catalog_source_for_html(kind: &str, page_url: &str, index: usize, html: &str) -> CatalogSource {
-            let selector = release_selector_html(&html);
-            let option_count = selector.map(|selector| {
-                regex::Regex::new(r"(?is)<option\b([^>]*)>([\s\S]*?)</option\s*>").unwrap()
-                    .captures_iter(selector)
-                    .filter(|captures| regex::Regex::new(r"\b\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5}\b").unwrap()
-                        .is_match(&decode_html_text(captures.get(2).map(|m| m.as_str()).unwrap_or(""))))
-                    .count()
-            }).unwrap_or(0);
-            let options = extract_release_options(&html, kind, page_url);
-            let partial = selector.is_none() || option_count == 0 || options.len() < option_count;
+            let parsed = parse_release_entries(html, kind, page_url);
+            let seen_any = parsed.select_count + parsed.table_row_count + parsed.dropped_invalid_version > 0;
+            // Partial when no mechanism found any entry, or when entries
+            // were seen but some were dropped (invalid version or URL).
+            // Absence of one mechanism alone is not partial.
+            let partial = !seen_any
+                || parsed.dropped_invalid_version > 0
+                || parsed.dropped_invalid_url > 0;
             let latest = if index == 0 {
-                let metadata = parse_intel_driver_metadata(&html);
+                let metadata = parse_intel_driver_metadata(html);
                 if metadata.is_null() { None } else { Some(metadata) }
             } else { None };
-            CatalogSource { page_url: page_url.to_owned(), options, latest, partial }
+            let (outcome, reason) = if !partial {
+                ("ok", "ok")
+            } else if parsed.options.is_empty() && latest.is_none() {
+                ("failed", "no_parseable_entries")
+            } else {
+                ("partial", "ok")
+            };
+            let diagnostics = SourceDiagnostics {
+                outcome,
+                reason,
+                bytes: html.len(),
+                select_found: parsed.select_found,
+                table_found: parsed.table_found,
+                select_count: parsed.select_count,
+                table_row_count: parsed.table_row_count,
+                accepted: parsed.options.len(),
+                dropped_invalid_version: parsed.dropped_invalid_version,
+                dropped_invalid_url: parsed.dropped_invalid_url,
+                root_id: catalog_root_id(page_url),
+            };
+            CatalogSource { page_url: page_url.to_owned(), options: parsed.options, latest, partial, diagnostics }
     }
 
     fn catalog_source(&self, kind: &str, index: usize) -> CatalogSource {
-        let candidates = Self::page_candidates(kind, index).unwrap_or(["", ""]);
-        let mut last = None;
-        for page_url in candidates {
-            let Ok(html) = self.fetch_html(page_url, page_url) else { continue; };
-            let source = Self::catalog_source_for_html(kind, page_url, index, &html);
-            // Use a regional page only when the primary source has no usable
-            // version entries. This preserves the existing US-first ordering.
-            if !source.options.is_empty() || source.latest.is_some() { return source; }
-            last = Some(source);
-        }
-        last.unwrap_or(CatalogSource { page_url: String::new(), options: Vec::new(), latest: None, partial: true })
+        let candidates = Self::page_candidates(kind, index).unwrap_or([""]);
+        let page_url = candidates[0];
+        let source = match self.fetch_html(page_url, page_url) {
+            Ok(html) => Self::catalog_source_for_html(kind, page_url, index, &html),
+            Err(error) => {
+                let diagnostics = SourceDiagnostics {
+                    outcome: "failed",
+                    reason: classify_fetch_error(&error),
+                    root_id: catalog_root_id(page_url),
+                    ..SourceDiagnostics::default()
+                };
+                CatalogSource { page_url: page_url.to_owned(), options: Vec::new(), latest: None, partial: true, diagnostics }
+            }
+        };
+        log_source_diagnostics(kind, &source.diagnostics);
+        source
     }
-
     fn fetch_sources(&self, kind: &str) -> Vec<CatalogSource> {
         vec![self.catalog_source(kind, 0), self.catalog_source(kind, 1)]
     }
@@ -929,7 +1017,8 @@ impl IntelDriverCatalog {
         let partial = sources.iter().any(|source| source.partial) || options.len() > MAX_CATALOG_RELEASES;
         let versions: Vec<Value> = options.iter().take(MAX_CATALOG_RELEASES).map(|(version, _)| Value::String(version.clone())).collect();
         if versions.is_empty() { return Err("Intel driver catalog contains no readable versions".into()); }
-        let value = json!({"versions": versions, "partial": partial});
+        let source_diagnostics: Vec<Value> = sources.iter().map(|source| source.diagnostics.to_json(kind)).collect();
+        let value = json!({"versions": versions, "partial": partial, "sourceDiagnostics": source_diagnostics});
         Ok((value, if partial { PARTIAL_CATALOG_CACHE_TTL_MS } else { CATALOG_CACHE_TTL_MS }, sources))
     }
 
@@ -1011,12 +1100,75 @@ impl IntelDriverCatalog {
     }
 }
 
+#[derive(Clone, Default)]
+struct SourceDiagnostics {
+    outcome: &'static str,
+    reason: &'static str,
+    bytes: usize,
+    select_found: bool,
+    table_found: bool,
+    select_count: usize,
+    table_row_count: usize,
+    accepted: usize,
+    dropped_invalid_version: usize,
+    dropped_invalid_url: usize,
+    root_id: String,
+}
+
+impl SourceDiagnostics {
+    fn to_json(&self, kind: &str) -> Value {
+        json!({
+            "kind": kind,
+            "rootId": self.root_id,
+            "outcome": self.outcome,
+            "reason": self.reason,
+            "bytes": self.bytes,
+            "selectFound": self.select_found,
+            "tableFound": self.table_found,
+            "selectCount": self.select_count,
+            "tableRowCount": self.table_row_count,
+            "accepted": self.accepted,
+            "droppedByReason": {
+                "invalidVersion": self.dropped_invalid_version,
+                "invalidUrl": self.dropped_invalid_url,
+            },
+        })
+    }
+}
+
+fn catalog_root_id(page_url: &str) -> String {
+    regex::Regex::new(r"/download/(\d+)/").ok()
+        .and_then(|regex| regex.captures(page_url))
+        .and_then(|captures| captures.get(1))
+        .map(|matched| matched.as_str().to_owned())
+        .unwrap_or_default()
+}
+
+fn classify_fetch_error(error: &str) -> &'static str {
+    if error.contains("too large") { "too_large" }
+    else if error.contains("timed out") || error.contains("timeout") { "timeout" }
+    else if error.contains("redirect") { "redirect_blocked" }
+    else if error.contains("validation") { "http_status" }
+    else { "network_error" }
+}
+
+fn log_source_diagnostics(kind: &str, diagnostics: &SourceDiagnostics) {
+    // Structured one line per attempted source; carries counts and the
+    // numeric root id only (no page body, no query URLs, no secrets).
+    eprintln!("[intel-catalog] source kind={} root={} outcome={} reason={} bytes={} select_found={} select_count={} table_found={} table_row_count={} accepted={} dropped_invalid_version={} dropped_invalid_url={}",
+        kind, diagnostics.root_id, diagnostics.outcome, diagnostics.reason, diagnostics.bytes,
+        diagnostics.select_found, diagnostics.select_count, diagnostics.table_found,
+        diagnostics.table_row_count, diagnostics.accepted,
+        diagnostics.dropped_invalid_version, diagnostics.dropped_invalid_url);
+}
+
 #[derive(Clone)]
 struct CatalogSource {
     page_url: String,
     options: Vec<(String, String)>,
     latest: Option<Value>,
     partial: bool,
+    diagnostics: SourceDiagnostics,
 }
 
 /// Local download-status contract for Phase 1: exact path, lstat/regular file
@@ -1035,8 +1187,8 @@ pub fn driver_download_status(root: &Path, kind: &str, version: &str) -> Value {
 }
 
 /// The versionless page-open target is the US/English page, matching
-/// Electron's `INTEL_DRIVER_PAGES[kind].officialPageUrl`. The `www.intel.cn`
-/// pages exist only as a catalog-refresh fallback.
+/// Electron's `INTEL_DRIVER_PAGES[kind].officialPageUrl`. Intel `.cn`
+/// regional pages are not used (US/English intel.com only).
 pub fn official_download_page(kind: &str) -> Result<&'static str, String> {
     pages(kind).map(|pages| pages.official).ok_or("intel-driver-download-page-open: invalid kind".into())
 }
@@ -1078,7 +1230,8 @@ mod tests {
 
     #[test]
     fn fetch_user_agent_tracks_the_crate_version_instead_of_a_pinned_release() {
-        assert!(INTEL_FETCH_USER_AGENT.ends_with(concat!("ArcPower/", env!("CARGO_PKG_VERSION"))));
+        assert!(INTEL_FETCH_USER_AGENT.starts_with(concat!("ArcPower/", env!("CARGO_PKG_VERSION"))));
+        assert!(INTEL_FETCH_USER_AGENT.ends_with(" node-fetch"));
     }
 
     fn page(version: &str, date: &str) -> String {
@@ -1100,6 +1253,11 @@ mod tests {
     fn selector(options: &[(&str, &str)], latest: &str) -> String {
         format!("<meta name=\"DownloadVersion\" content=\"{latest}\"><select id=\"version-driver-select\">{}</select>",
             options.iter().map(|(version, url)| format!("<option value=\"{url}\">Intel Graphics Driver {version}</option>")).collect::<String>())
+    }
+
+    fn table(rows: &[(&str, &str)]) -> String {
+        format!("<table class=\"cmp-previous-versions__table\"><tbody>{}</tbody></table>",
+            rows.iter().map(|(version, url)| format!("<tr><td data-label=\"Version\">{version}</td><td data-label=\"Release Date\">1/1/2026</td><td data-label=\"ID\">1</td><td data-label=\"Link\"><a href=\"{url}\" class=\"cmp-previous-versions__link\">Download</a></td></tr>")).collect::<String>())
     }
 
     #[test]
@@ -1162,15 +1320,14 @@ mod tests {
     #[test]
     fn release_url_allowlist_rejects_host_userinfo_port_query_hash_and_wrong_slug() {
         let detail = "https://www.intel.com/content/www/us/en/download/785597/123456/intel-arc-graphics-windows.html";
-        let regional_detail = "https://www.intel.cn/content/www/cn/zh/download/785597/123456/intel-arc-graphics-windows.html";
         assert!(valid_intel_driver_release_url(detail, "arc"));
-        assert!(valid_intel_driver_release_url(regional_detail, "arc"));
+        // D1: any slug under a matched product root is accepted.
+        assert!(valid_intel_driver_release_url("https://www.intel.com/content/www/us/en/download/785597/123456/renamed-detail-page.html", "arc"));
+        assert!(valid_intel_driver_release_url("https://www.intel.com/content/www/us/en/download/857252/222222/historical-intel-arc-graphics-drivers.html", "arc"));
         assert!(valid_intel_driver_release_url(ARC_HISTORICAL_PAGE_URL, "arc"));
-        assert!(valid_intel_driver_release_url(ARC_REGIONAL_HISTORICAL_PAGE_URL, "arc"));
         assert!(valid_intel_driver_release_url(PRO_OFFICIAL_PAGE_URL, "pro"));
-        assert!(valid_intel_driver_release_url(PRO_REGIONAL_OFFICIAL_PAGE_URL, "pro"));
-        assert!(valid_intel_driver_release_url(PRO_REGIONAL_HISTORICAL_PAGE_URL, "pro"));
         assert!(valid_intel_driver_release_url("https://www.intel.com/content/www/us/en/download/741626/123456/intel-arc-pro-graphics-windows.html", "pro"));
+        assert!(valid_intel_driver_release_url("https://www.intel.com/content/www/us/en/download/741626/123456/renamed-pro-detail.html", "pro"));
         for value in [
             "http://www.intel.com/content/www/us/en/download/785597/123456/intel-arc-graphics-windows.html",
             "https://www.intel.com.evil.example/content/www/us/en/download/785597/123456/intel-arc-graphics-windows.html",
@@ -1179,20 +1336,18 @@ mod tests {
             "https://www.intel.com/content/www/us/en/download/785597/123456/intel-arc-graphics-windows.html?redirect=1",
             "https://www.intel.com/content/www/us/en/download/785597/123456/intel-arc-graphics-windows.html#x",
             "https://www.intel.com/content/www/us/en/download/999999/123456/intel-arc-graphics-windows.html",
-            "https://www.intel.com/content/www/us/en/download/785597/123456/wrong.html",
+            "https://www.intel.com/content/www/us/en/download/785597/notanumber/intel-arc-graphics-windows.html",
             "https://evil.example/content/www/us/en/download/785597/123456/intel-arc-graphics-windows.html",
-            "https://www.intel.cn/content/www/cn/zh/download/999999/123456/intel-arc-graphics-windows.html",
+            "https://www.intel.cn/content/www/cn/zh/download/785597/123456/intel-arc-graphics-windows.html",
             "https://www.intel.cn/content/www/us/en/download/785597/123456/intel-arc-graphics-windows.html",
-            "https://www.intel.cn/content/www/cn/zh/download/785597/123456/intel-arc-pro-graphics-windows.html",
-            "https://www.intel.cn/content/www/cn/zh/download/785597/123456/intel-arc-graphics-windows.html?redirect=1",
+            "https://www.intel.com/content/www/cn/zh/download/785597/123456/intel-arc-graphics-windows.html",
         ] { assert!(!valid_intel_driver_release_url(value, "arc"), "{value}"); }
         assert!(!valid_intel_driver_release_url(detail, "pro"));
         assert!(!valid_intel_driver_release_url(detail, "other"));
         assert!(!valid_official_url(&(ARC_OFFICIAL_PAGE_URL.to_owned() + "?x=1"), ARC_OFFICIAL_PAGE_URL));
-        assert!(valid_official_url(ARC_REGIONAL_OFFICIAL_PAGE_URL, ARC_REGIONAL_OFFICIAL_PAGE_URL));
+        assert!(!valid_official_url("https://www.intel.cn/content/www/cn/zh/download/785597/intel-arc-graphics-windows.html", "https://www.intel.cn/content/www/cn/zh/download/785597/intel-arc-graphics-windows.html"));
         assert!(!valid_official_url("https://www.intel.cn/content/www/cn/zh/download/785597/extra.html", "https://www.intel.cn/content/www/cn/zh/download/785597/extra.html"));
     }
-
     fn catalog_pages() -> HashMap<String, String> {
         let detail = "https://www.intel.com/content/www/us/en/download/785597/123456/intel-arc-graphics-windows.html";
         HashMap::from([
@@ -1215,7 +1370,10 @@ mod tests {
             fake_fetch(catalog_pages(), calls.clone()),
             fake_now(Arc::new(Mutex::new(500.0))),
         );
-        assert_eq!(service.library("arc").unwrap(), json!({"versions":["32.0.101.9000","32.0.101.8826","32.0.101.7000"],"partial":false}));
+        let catalog = service.library("arc").unwrap();
+        assert_eq!(catalog["versions"], json!(["32.0.101.9000","32.0.101.8826","32.0.101.7000"]));
+        assert_eq!(catalog["partial"], false);
+        assert_eq!(catalog["sourceDiagnostics"].as_array().unwrap().len(), 2);
         let release = service.resolve_release("arc", "32.0.101.7000").unwrap();
         assert_eq!(release["version"], "32.0.101.7000");
         assert_eq!(release["officialPageUrl"], "https://www.intel.com/content/www/us/en/download/785597/123456/intel-arc-graphics-windows.html");
@@ -1252,11 +1410,11 @@ mod tests {
             fake_now(Arc::new(Mutex::new(0.0))),
         );
         assert_eq!(service.check()["arc"]["version"], "32.0.101.9000");
-        assert_eq!(calls.lock().unwrap().len(), 3, "check probes the official page of each kind plus the pro fallback");
+        assert_eq!(calls.lock().unwrap().len(), 2, "check probes the official page of each kind");
         service.library("arc").unwrap();
         let fetched = calls.lock().unwrap().clone();
-        assert_eq!(fetched.len(), 4, "the library reuses the official page check already downloaded");
-        assert_eq!(fetched[3], ARC_HISTORICAL_PAGE_URL);
+        assert_eq!(fetched.len(), 3, "the library reuses the official page check already downloaded");
+        assert_eq!(fetched[2], ARC_HISTORICAL_PAGE_URL);
         assert_eq!(fetched.iter().filter(|url| *url == ARC_OFFICIAL_PAGE_URL).count(), 1);
     }
 
@@ -1274,28 +1432,72 @@ mod tests {
     }
 
     #[test]
-    fn regional_fallback_uses_only_fixed_pages_and_resolves_product_release() {
-        let version = "32.0.101.7000";
-        let detail = "https://www.intel.cn/content/www/cn/zh/download/785597/123456/intel-arc-graphics-windows.html";
-        let mut fixtures = HashMap::from([
-            (ARC_REGIONAL_OFFICIAL_PAGE_URL.to_owned(), selector(&[(version, detail)], version)),
-            (detail.to_owned(), format!("<meta name=\"DownloadVersion\" content=\"{version}\"><p>Intel Graphics Driver {version}</p><div>大小&#xff1a;862.6 MB</div>")),
+    fn catalog_parses_previous_versions_table_and_promotes_teaser_latest() {
+        // T0 shape: Arc official page carries the previous-versions table
+        // only (no select, no DownloadVersion meta); the current 9261 is
+        // announced by a teaser span and is not a table row. The historical
+        // page still uses the select mechanism.
+        let official = format!(
+            "<span class=\"cmp-teaser__required-info\">Version 32.0.101.9261 WHQL Certified</span>{}",
+            table(&[
+                ("32.0.101.8864", "/content/www/us/en/download/785597/923907/intel-arc-graphics-windows.html"),
+                ("32.0.101.9175 WHQL Certified", "/content/www/us/en/download/785597/932449/intel-arc-graphics-windows.html"),
+            ]));
+        let historical = selector(&[
+            ("32.0.101.8826", "/content/www/us/en/download/857252/926935/historical-intel-arc-graphics-drivers.html"),
+        ], "32.0.101.8826");
+        let detail9175 = "https://www.intel.com/content/www/us/en/download/785597/932449/intel-arc-graphics-windows.html";
+        let detail_body = "<span class=\"cmp-teaser__required-info\">Version 32.0.101.9175 WHQL Certified</span><p>Intel Graphics Driver 32.0.101.9175 WHQL Certified</p><p><span class=\"cmp-button-list__meta-type\">EXE</span> 862.6 MB</p>".to_owned();
+        let pages = HashMap::from([
+            (ARC_OFFICIAL_PAGE_URL.to_owned(), official),
+            (ARC_HISTORICAL_PAGE_URL.to_owned(), historical),
+            (detail9175.to_owned(), detail_body),
         ]);
-        let history = format!("<meta name=\"DownloadVersion\" content=\"{version}\"><select id=\"version-driver-select\"><option value=\"https://www.intel.cn/content/www/cn/zh/download/857252/222222/historical-intel-arc-graphics-drivers.html\">Intel Graphics Driver {version}</option></select>");
-        fixtures.insert(ARC_REGIONAL_HISTORICAL_PAGE_URL.to_owned(), history);
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let service = IntelDriverCatalog::with_fetcher(fake_fetch(fixtures, calls.clone()), fake_now(Arc::new(Mutex::new(500.0))));
-        assert_eq!(service.library("arc").unwrap(), json!({"versions":[version],"partial":false}));
-        let release = service.resolve_release("arc", version).unwrap();
-        assert_eq!(release["version"], version);
-        assert_eq!(release["officialPageUrl"], detail);
+        let service = IntelDriverCatalog::with_fetcher(fake_fetch(pages, calls.clone()), fake_now(Arc::new(Mutex::new(500.0))));
+        let catalog = service.library("arc").unwrap();
+        let versions: Vec<&str> = catalog["versions"].as_array().unwrap().iter().map(|value| value.as_str().unwrap()).collect();
+        assert_eq!(versions.first(), Some(&"32.0.101.9261"), "teaser latest is promoted first: {versions:?}");
+        assert!(versions.contains(&"32.0.101.9175"), "table row 9175 present: {versions:?}");
+        assert_eq!(catalog["partial"], false);
+        let diagnostics = catalog["sourceDiagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), 2);
+        assert_eq!(diagnostics[0]["tableFound"], true);
+        assert_eq!(diagnostics[0]["tableRowCount"], 2);
+        assert_eq!(diagnostics[0]["selectFound"], false);
+        assert_eq!(diagnostics[0]["accepted"], 2);
+        assert_eq!(diagnostics[0]["outcome"], "ok");
+        assert_eq!(diagnostics[0]["rootId"], "785597");
+        assert_eq!(diagnostics[1]["selectFound"], true);
+        assert_eq!(diagnostics[1]["outcome"], "ok");
+        let release = service.resolve_release("arc", "32.0.101.9175").unwrap();
+        assert_eq!(release["version"], "32.0.101.9175");
+        assert_eq!(release["officialPageUrl"], detail9175);
         assert_eq!(release["sizeBytes"], json!((862.6f64 * 1024f64.powi(2)).round() as u64));
-        let calls = calls.lock().unwrap();
-        assert!(calls.contains(&ARC_OFFICIAL_PAGE_URL.to_owned()));
-        assert!(calls.contains(&ARC_REGIONAL_OFFICIAL_PAGE_URL.to_owned()));
-        assert!(!calls.iter().any(|url| url.contains("evil")));
+        assert!(calls.lock().unwrap().iter().all(|url| !url.contains("intel.cn")));
     }
 
+    #[test]
+    fn catalog_marks_malformed_table_row_partial_but_keeps_good_rows() {
+        let official = table(&[
+            ("32.0.101.9175", "/content/www/us/en/download/785597/932449/intel-arc-graphics-windows.html"),
+            ("not-a-version", "/content/www/us/en/download/785597/932450/intel-arc-graphics-windows.html"),
+        ]);
+        let historical = selector(&[
+            ("32.0.101.8826", "/content/www/us/en/download/857252/926935/historical-intel-arc-graphics-drivers.html"),
+        ], "32.0.101.8826");
+        let pages = HashMap::from([
+            (ARC_OFFICIAL_PAGE_URL.to_owned(), official),
+            (ARC_HISTORICAL_PAGE_URL.to_owned(), historical),
+        ]);
+        let service = IntelDriverCatalog::with_fetcher(fake_fetch(pages, Arc::new(Mutex::new(Vec::new()))), fake_now(Arc::new(Mutex::new(500.0))));
+        let catalog = service.library("arc").unwrap();
+        assert_eq!(catalog["partial"], true);
+        let versions: Vec<&str> = catalog["versions"].as_array().unwrap().iter().map(|value| value.as_str().unwrap()).collect();
+        assert!(versions.contains(&"32.0.101.9175"), "good rows kept: {versions:?}");
+        assert_eq!(catalog["sourceDiagnostics"][0]["droppedByReason"]["invalidVersion"], 1);
+        assert_eq!(catalog["sourceDiagnostics"][0]["outcome"], "partial");
+    }
     #[test]
     fn catalog_marks_a_missing_history_source_partial() {
         let version = "32.0.101.8805";
@@ -1303,7 +1505,10 @@ mod tests {
             (version, "/content/www/us/en/download/741626/123456/intel-arc-pro-graphics-windows.html"),
         ], version))]);
         let service = IntelDriverCatalog::with_fetcher(fake_fetch(pages, Arc::new(Mutex::new(Vec::new()))), fake_now(Arc::new(Mutex::new(0.0))));
-        assert_eq!(service.library("pro").unwrap(), json!({"versions":[version],"partial":true}));
+        let catalog = service.library("pro").unwrap();
+        assert_eq!(catalog["versions"], json!([version]));
+        assert_eq!(catalog["partial"], true);
+        assert_eq!(catalog["sourceDiagnostics"][1]["outcome"], "failed");
     }
 
     #[test]
@@ -1369,6 +1574,7 @@ mod tests {
             ],
             latest: None,
             partial: false,
+            diagnostics: SourceDiagnostics::default(),
         }];
         let versions: Vec<String> = IntelDriverCatalog::merged_options(&sources).into_iter().map(|(version, _)| version).collect();
         // A three-segment value pads to .0, a five-digit build outranks the
@@ -1386,6 +1592,7 @@ mod tests {
             options: vec![("32.0.101.9175".to_owned(), "x".to_owned())],
             latest: Some(json!({"version": "32.0.101.5000"})),
             partial: false,
+            diagnostics: SourceDiagnostics::default(),
         }];
         let versions: Vec<String> = IntelDriverCatalog::merged_options(&page_latest).into_iter().map(|(version, _)| version).collect();
         assert_eq!(versions, ["32.0.101.9175", "32.0.101.5000"]);
@@ -1417,21 +1624,21 @@ mod tests {
         };
         let service = IntelDriverCatalog::with_fetcher(fetch, fake_now(now.clone()));
         assert_eq!(service.check(), json!({"arc":null,"pro":null}));
-        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(service.check(), json!({"arc":null,"pro":null}));
-        assert_eq!(calls.load(Ordering::SeqCst), 4, "the negative backoff suppresses a retry");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the negative backoff suppresses a retry");
         *now.lock().unwrap() = 161_000.0;
         fail.store(false, Ordering::SeqCst);
         let recovered = service.check();
         assert_eq!(recovered["arc"]["version"], "32.0.101.9030");
         assert_eq!(recovered["pro"]["version"], "32.0.101.8805");
-        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
         *now.lock().unwrap() = 200_000.0;
         assert_eq!(service.check()["arc"]["version"], "32.0.101.9030");
-        assert_eq!(calls.load(Ordering::SeqCst), 6, "fresh success stays cached");
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "fresh success stays cached");
         *now.lock().unwrap() = 1_200_000.0;
         assert_eq!(service.check()["arc"]["version"], "32.0.101.9030");
-        assert_eq!(calls.load(Ordering::SeqCst), 8, "the 15-minute success cache expires");
+        assert_eq!(calls.load(Ordering::SeqCst), 6, "the 15-minute success cache expires");
     }
 
     #[test]
@@ -1456,15 +1663,17 @@ mod tests {
             (version, "/content/www/us/en/download/741626/123456/intel-arc-pro-graphics-windows.html"),
         ], version))]);
         let partial = IntelDriverCatalog::with_fetcher(fake_fetch(pages, partial_calls.clone()), fake_now(partial_now.clone()));
-        assert_eq!(partial.library("pro").unwrap(), json!({"versions":[version],"partial":true}));
+        let partial_catalog = partial.library("pro").unwrap();
+        assert_eq!(partial_catalog["versions"], json!([version]));
+        assert_eq!(partial_catalog["partial"], true);
         partial.library("pro").unwrap();
-        assert_eq!(partial_calls.lock().unwrap().len(), 3, "a partial catalog is cached");
+        assert_eq!(partial_calls.lock().unwrap().len(), 2, "a partial catalog is cached");
         *partial_now.lock().unwrap() = 59_999.0;
         partial.library("pro").unwrap();
-        assert_eq!(partial_calls.lock().unwrap().len(), 3);
+        assert_eq!(partial_calls.lock().unwrap().len(), 2);
         *partial_now.lock().unwrap() = 60_001.0;
         partial.library("pro").unwrap();
-        assert_eq!(partial_calls.lock().unwrap().len(), 6, "the partial catalog TTL is 60s");
+        assert_eq!(partial_calls.lock().unwrap().len(), 4, "the partial catalog TTL is 60s");
     }
 
     #[test]

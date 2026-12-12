@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
-import { INTEL_DRIVER_PAGES, validIntelDriverReleaseUrl } from './intel-driver-update.js';
+import { INTEL_DRIVER_PAGES, INTEL_FETCH_USER_AGENT, validIntelDriverReleaseUrl } from './intel-driver-update.js';
 import { openSafeRecordingFile, revalidateSafeRecordingFile } from './recording-media.js';
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024;
@@ -33,7 +33,17 @@ export function parseIntelDownloadPage(source, kind) {
   if (!validKind(kind)) throw new Error('invalid kind');
   const versionText = meta(source, 'DownloadVersion')?.trim() ?? '';
   const versionMatch = versionText.match(/^(\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5})(?:(?:\s+-\s+Q\d{1,2}\.\d{2}\.R\d+)|(?:(?:\s+-\s+|\s+)(?:WHQL(?:\s+Certified)?|Non-WHQL|Beta)))?$/i);
-  const version = versionMatch?.[1] ?? null;
+  let version = versionMatch?.[1] ?? null;
+  // New-template detail pages dropped the DownloadVersion meta: accept
+  // the teaser span ("Version 32.0.101.9175 WHQL Certified") or the body
+  // sentence ("Intel Graphics Driver 32.0.101.9175 ...") instead. Only a
+  // full four-part token with clean boundaries qualifies; the installer
+  // tail cross-check below and the caller's equality check still apply.
+  if (!VERSION_RE.test(version ?? '')) {
+    version = source.match(/\bVersion\s+(\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5})(?!\d)(?!\.\d)/i)?.[1]
+      ?? source.match(/Intel(?:\u00AE)?\s+Graphics\s+Driver\s+(\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5})(?!\d)(?!\.\d)/i)?.[1]
+      ?? null;
+  }
   if (!VERSION_RE.test(version ?? '')) throw new Error('Intel release page has an invalid driver version');
   const hrefs = [];
   for (const match of source.matchAll(/\b(?:data-href|href)\s*=\s*(["'])(.*?)\1/gi)) hrefs.push(match[2].replaceAll('&amp;', '&'));
@@ -45,7 +55,9 @@ export function parseIntelDownloadPage(source, kind) {
     .find((href) => allowedMirrorUrl(href));
   if (!url) throw new Error('Intel release page has no valid installer link');
   if (path.posix.basename(new URL(url).pathname).match(INSTALLER_RE)?.[1] !== version.split('.').at(-1)) throw new Error('Intel installer link version does not match the page version');
-  const sizeMatch = source.match(/\bSize\b\s*:?\s*(?:<[^>]*>\s*)*(\d+(?:\.\d+)?)\s*(GB|MB|KB|bytes?)\b/i);
+  const sizeMatch = source.match(/\bSize\b\s*:?\s*(?:<[^>]*>\s*)*(\d+(?:\.\d+)?)\s*(GB|MB|KB|bytes?)\b/i)
+    // New template: cmp-button-list EXE meta ("EXE</span> 862.6 MB").
+    ?? source.match(/cmp-button-list__meta-type[^>]*>\s*EXE\s*<\/span>\s*(\d+(?:\.\d+)?)\s*(GB|MB|KB|bytes?)\b/i);
   if (!sizeMatch) throw new Error('Intel release page has no valid installer size');
   const unit = sizeMatch[2].toLowerCase();
   const multiplier = unit.startsWith('g') ? 1024 ** 3 : unit.startsWith('m') ? 1024 ** 2 : unit.startsWith('k') ? 1024 : 1;
@@ -92,7 +104,7 @@ export function createIntelDriverDownloadService({ appDataPath, appApi, intelDri
     let url = initialUrl;
     for (let i = 0; i <= 5; i++) {
       if (!(hosts.includes('downloadmirror.intel.com') ? allowedMirrorUrl(url) : safeUrl(url, hosts))) throw new Error('Intel download URL is not allowed');
-      const response = await fetchImpl(url, { signal, redirect: 'manual' });
+      const response = await fetchImpl(url, { signal, redirect: 'manual', headers: { 'User-Agent': INTEL_FETCH_USER_AGENT } });
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers?.get?.('location');
         try { await response.body?.cancel?.(); } catch { /* ignore */ }
