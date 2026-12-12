@@ -42,7 +42,7 @@ function liveFreqRowText(sample: TelemetrySample | null, baseMhz: number | null 
   return ` @ ${clock.value} ${clock.unit}`;
 }
 
-/** M17c: the Board partner row value - '<AIB vendor> (<model>)' from the
+/** M17c: the Board Partner row value - '<AIB vendor> (<model>)' from the
  *  caps AIB fields; unknown (both null) -> '-' (the honest grey). */
 function boardPartnerText(caps: { aibVendor?: string | null; aibModel?: string | null } | null | undefined): string {
   const vendor = caps?.aibVendor;
@@ -630,7 +630,7 @@ function dashboardGpuCard(device: AppState['devices'][number], index: number, to
     el('div', { class: 'card-body kv-grid' }, [
       el('div', { class: 'kv', 'data-label': 'GPU' }, [el('span', { text: displayName })]),
       ...(driverRow ? [driverRow] : []),
-      el('div', { class: 'kv', 'data-label': 'Board partner' }, [el('span', {
+      el('div', { class: 'kv', 'data-label': 'Board Partner' }, [el('span', {
         class: aib ? undefined : 'text-unknown',
         text: aib ? (aib.model ? `${aib.vendor} (${aib.model})` : aib.vendor) : '-',
       })]),
@@ -986,7 +986,7 @@ export const dashboardPage: Page = {
                 // and vendor rows, with every unavailable field honest.
                 el('div', { class: 'card-body kv-grid' }, [
                   el('div', { class: 'kv', 'data-label': 'GPU' }, [el('span', { text: s.osGpu?.name ?? '-' })]),
-                  el('div', { class: 'kv', 'data-label': 'Board partner' }, [
+                  el('div', { class: 'kv', 'data-label': 'Board Partner' }, [
                     el('span', {
                       class: osAib ? undefined : 'text-unknown',
                       text: osAib ? (osAib.model ? `${osAib.vendor} (${osAib.model})` : osAib.vendor) : '-',

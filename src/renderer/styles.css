@@ -998,13 +998,13 @@ html { font-size: 14px; }
 .monitoring-summary-note { color: var(--text-dim); }
 /* The category/tag pair is a two-column table of identical pills. Both
    tracks are the same fixed width (--tweak-pill-w), sized from the widest
-   label, "Restart required": 81px of text at the frozen 11px/550 type
+   label, "Restart Required": 81px of text at the frozen 11px/550 type
    scale plus 12px padding and a 1px border on each side (107px), rounded
    up to 108px. A shared fixed width keeps all twelve pills the same size
    at every viewport width, and each label is centred in its pill so a
    short tag like "Policy" no longer hugs the left edge. The two tracks are
    deliberately equal rather than max-content: if a future label is longer
-   than "Restart required", bump --tweak-pill-w so both columns move
+   than "Restart Required", bump --tweak-pill-w so both columns move
    together instead of letting one chip clip. The auto left margin pushes
    the pair flush against the chevron, so every row's status column starts
    and ends on the same x and the free space belongs to the title column. */

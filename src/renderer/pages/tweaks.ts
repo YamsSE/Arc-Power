@@ -41,11 +41,11 @@ const ACTION_LABEL = { enable: 'Enable', disable: 'Disable', revert: 'Revert' } 
 type ApplyAction = keyof typeof ACTION_LABEL;
 
 const TWEAK_META: Record<string, { category: string; risk: string }> = {
-  mpo: { category: 'Display', risk: 'Test carefully' },
-  hags: { category: 'Scheduling', risk: 'Restart required' },
+  mpo: { category: 'Display', risk: 'Test Carefully' },
+  hags: { category: 'Scheduling', risk: 'Restart Required' },
   'game-dvr': { category: 'Recording', risk: 'System-wide' },
   'wu-driver-exclusion': { category: 'Drivers', risk: 'Policy' },
-  'tdr-delay': { category: 'Stability', risk: 'Restart required' },
+  'tdr-delay': { category: 'Stability', risk: 'Restart Required' },
 };
 
 /** One elevated apply is in flight - all apply buttons disable until it returns. */
