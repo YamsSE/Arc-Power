@@ -192,6 +192,15 @@ export function rgbProfileSummary(profile: Pick<RgbStoredProfile, 'zones' | 'eff
   return parts.join(' · ');
 }
 
+/** Boot-result failure line for the RGB page, or null when the slot
+ *  is empty/applied (only `failed` renders a line — B6). */
+export function rgbBootFailureLine(result: { status: string; profileName: string; effect: boolean } | null | undefined): string | null {
+  if (!result || result.status !== 'failed') return null;
+  return result.effect
+    ? `The startup profile could not be started at the last start: “${result.profileName}”. Press Play below, or check the controller cable.`
+    : `The startup profile could not be sent at the last start: “${result.profileName}”. Press Apply zones below, or check the controller cable.`;
+}
+
 /** Payload-JSON equality between staged zones and a stored profile. */
 export function stagedEqualsProfile(zones: RgbZonesState, profile: Pick<RgbStoredProfile, 'zones'>): boolean {
   return JSON.stringify(rgbZonesPayload(zones)) === JSON.stringify(rgbZonesPayload(profile.zones));
