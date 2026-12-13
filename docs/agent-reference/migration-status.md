@@ -37,6 +37,10 @@
   maintenance quiesce, and detached install handoff with whole-app exit.
   Downloads/installs are fixture/seam tested; live Intel download and installer
   execution remain gated. No `runas` is used. Mock runs stay on Electron.
+- Intel LE native RGB (`intel_le_rgb.rs`) owns the five `intel-rgb-*` /
+  `intel-rgb-effect-*` channels: per-zone static applies and host-streamed
+  Breathe/Rainbow over USB HID. Fake-transport/fake-clock tested; live
+  apply/stream/persistence remain [hardware] unverified.
 - Native telemetry owns renderer sampling in the Tauri host: the LHM bridge
   and mapper (`lhm_bridge.rs`), IGCL power telemetry, main and overlay lanes,
   and `telemetry-start` / `telemetry-stop` / `telemetry-latest` /

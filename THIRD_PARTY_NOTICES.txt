@@ -214,3 +214,22 @@ back to the built-in DXGI sampler.
 - Arc Power compiles the included shader source at runtime; no LSFG or
   Lossless Scaling binaries or source are used.
 
+## OpenRGB — Intel Arc A770 LE controller protocol
+
+- Component: `src-tauri/src/backend/intel_le_rgb.rs` — the Intel Arc A770
+  LE native RGB (USB HID) controller seam. The USB report builders, LED
+  zone tables, logo-LED rule, and send sequence are reimplemented from
+  the OpenRGB protocol constants and structures; no OpenRGB code is
+  bundled or copied.
+- Upstream source: https://gitlab.com/CalcProgrammer1/OpenRGB
+- Files consulted: `Controllers/IntelArcA770LEController/IntelArcA770LEController.cpp`,
+  `Controllers/IntelArcA770LEController/IntelArcA770LEController.h`,
+  `Controllers/IntelArcA770LEController/RGBController_IntelArcA770LE.cpp`,
+  `Controllers/IntelArcA770LEController/IntelArcA770LEControllerDetect.cpp`
+- Copyright: Adam Honse (CalcProgrammer1), 01 Nov 2022.
+- License: GPL-2.0-or-later (upstream, noted for attribution). The
+  protocol facts above were reimplemented from upstream; no OpenRGB
+  code was copied or bundled, so its GPL terms are not triggered by
+  this component.
+  Fetched 2026-12-13.
+

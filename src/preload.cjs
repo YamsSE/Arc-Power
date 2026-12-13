@@ -121,6 +121,17 @@ contextBridge.exposeInMainWorld('arcPower', {
   // via shell.openExternal (STRICTLY validated in ipc-core.js: https: +
   // github.com + the /YamsSE/Arc-Power path).
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
+  // RGB MVP: the renderer supplies only a vendor key, never a path or URL;
+  // the native seam resolves the app (or its fixed page) host-side.
+  rgbVendorStatus: (vendor) => ipcRenderer.invoke('rgb-vendor-status', vendor),
+  rgbVendorOpen: (vendor) => ipcRenderer.invoke('rgb-vendor-open', vendor),
+  // Intel A770 LE native RGB: no path/serial ever crosses the bridge;
+  // the native seam enumerates the controller host-side.
+  intelRgbStatus: () => ipcRenderer.invoke('intel-rgb-status'),
+  intelRgbSet: (payload) => ipcRenderer.invoke('intel-rgb-set', payload),
+  intelRgbEffectPlay: (payload) => ipcRenderer.invoke('intel-rgb-effect-play', payload),
+  intelRgbEffectStop: () => ipcRenderer.invoke('intel-rgb-effect-stop'),
+  intelRgbEffectStatus: () => ipcRenderer.invoke('intel-rgb-effect-status'),
   intelDriverUpdateCheck: () => ipcRenderer.invoke('intel-driver-update-check'),
   intelDriverLibrary: (kind) => ipcRenderer.invoke('intel-driver-library', kind),
   intelDriverRelease: (kind, version) => ipcRenderer.invoke('intel-driver-release', kind, version),

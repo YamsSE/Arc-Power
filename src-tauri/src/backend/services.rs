@@ -325,6 +325,17 @@ fn invoke_inner<'a>(
                 driver_date.as_deref(), now)?;
             encode_json(&result)
         })()),
+        // RGB MVP vendor launch: claimed unconditionally (no mock guard);
+        // mock/non-Windows hosts get the module's honest error instead of
+        // falling through to the compatibility service.
+        "rgb-vendor-status" | "rgb-vendor-open" => Some((|| {
+            encode_json(&super::rgb_vendor::invoke(channel, args, context.mock_mode)?)
+        })()),
+        // Intel A770 LE native RGB: claimed unconditionally beside the
+        // vendor seam; the module answers mock/non-Windows honestly.
+        "intel-rgb-status" | "intel-rgb-set" | "intel-rgb-effect-play" | "intel-rgb-effect-stop" | "intel-rgb-effect-status" => Some((|| {
+            encode_json(&super::intel_le_rgb::invoke(channel, args, context.mock_mode)?)
+        })()),
         "intel-driver-update-check" if !context.mock_mode => Some((|| {
             no_payload_exact(channel, args)?;
             encode_json(&intel_catalog()?.check())

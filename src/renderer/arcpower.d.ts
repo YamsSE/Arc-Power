@@ -76,6 +76,7 @@ import type {
 } from './types.ts';
 import type { IntelDriverChangelogEntry } from './pure/intel-driver-updates.ts';
 import type { DriverVersionTransition } from './pure/driver-rollback.ts';
+import type { RgbEffectPlayPayload, RgbWireZones } from './pure/rgb-support.ts';
 
 export interface DeviceSelectionPayload {
   deviceId: number;
@@ -417,6 +418,25 @@ export interface ArcPowerApi {
    *  (shell.openExternal in main). STRICTLY validated: https: + github.com
    *  + the '/YamsSE/Arc-Power' path - anything else rejects. */
   openExternal(url: string): Promise<void>;
+  /** RGB MVP: whether the board maker's RGB app is installed. The native
+   *  seam scans only the vendor's Program Files root; no path is exposed. */
+  rgbVendorStatus(vendor: 'intel' | 'asrock' | 'acer'): Promise<{ installed: boolean }>;
+  /** RGB MVP: launch the vendor RGB app when installed, else open its
+   *  fixed vendor page. Renderer-supplied paths/URLs are never accepted. */
+  rgbVendorOpen(vendor: 'intel' | 'asrock' | 'acer'): Promise<{ opened: 'app' | 'page' }>;
+  /** Intel A770 LE native RGB: controller presence only; no path or
+   *  serial is exposed. Zero reports are sent by this status call. */
+  intelRgbStatus(): Promise<{ state: 'native-ready' | 'controller-not-found' | 'controller-ambiguous' }>;
+  /** Intel A770 LE native RGB: send one colour (or black for Off)
+   *  directly to the controller. Rejects on any send failure. */
+  intelRgbSet(payload: { zones: RgbWireZones }): Promise<{ applied: true }>;
+  /** Intel A770 LE effects: play blocks until frame 0 lands, then
+   *  streams host-side until Stop/page-leave/first failure. */
+  intelRgbEffectPlay(payload: RgbEffectPlayPayload): Promise<{ playing: true; effect: 'breathe' | 'rainbow' }>;
+  /** Stop streaming and restore the pre-Play static lighting once. */
+  intelRgbEffectStop(): Promise<{ playing: false; restored: boolean }>;
+  /** Effect stream state; never writes. */
+  intelRgbEffectStatus(): Promise<{ state: 'stopped' | 'playing' | 'failed'; effect: 'breathe' | 'rainbow' | null }>;
   /** Read latest Intel Arc consumer/iGPU and Arc Pro driver metadata. */
   intelDriverUpdateCheck(): Promise<{
     arc: { version: string; releaseDate: string | null; officialPageUrl: string; changelog: string[]; changelogSections?: IntelDriverChangelogEntry[] } | null;

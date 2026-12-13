@@ -141,6 +141,8 @@ pub mod game_profile_store;
 pub mod recording_store;
 pub mod store_context;
 pub mod native_system;
+pub mod rgb_vendor;
+pub mod intel_le_rgb;
 pub mod driver_monitor;
 pub mod registry_catalog;
 pub mod intel_driver_catalog;

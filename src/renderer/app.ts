@@ -25,6 +25,7 @@ import { profilesPage } from './pages/profiles.ts';
 import { tweaksPage } from './pages/tweaks.ts';
 import { settingsPage } from './pages/settings.ts';
 import { driverLibraryPage } from './pages/driver-library.ts';
+import { rgbPage } from './pages/rgb.ts';
 import { getLatestFpsSample, getMonitorLogToFile, filterMonitorLogSample, setMonitorLogMetrics, setMonitorLogToFile, setMonitorLogDir, setLastMonitorLogFile } from './log-state.ts';
 import { deviceHardwareKey, resolveBootDevice, resolveFeaturesetSwapSelection } from './pure/device.ts';
 import { mergeRebarByStableIdentity } from './pure/rebar-refresh.ts';
@@ -48,6 +49,7 @@ const PAGES: Record<PageId, Page> = {
   profiles: profilesPage,
   tweaks: tweaksPage,
   'driver-library': driverLibraryPage,
+  rgb: rgbPage,
   settings: settingsPage,
 };
 
@@ -624,6 +626,7 @@ function createUpdaterControl(): HTMLButtonElement {
 // that Dashboard is the current page (no aria-current, no .active class).
 const DERIVED_NAV_PARENT: Partial<Record<PageId, PageId>> = {
   'driver-library': 'dashboard',
+  rgb: 'dashboard',
 };
 
 function renderSidebar() {
@@ -635,7 +638,7 @@ function renderSidebar() {
   // Settings stays at the foot of the navigation. Tweaks and the Driver
   // Library remain discoverable from the main menu as well as their existing
   // contextual entry points.
-  const navIds = PAGE_IDS.filter((id) => id !== 'settings' && id !== 'driver-library'
+  const navIds = PAGE_IDS.filter((id) => id !== 'settings' && id !== 'driver-library' && id !== 'rgb'
     && !readHiddenTabs().has(id));
   nav.append(
     el('div', { class: 'sidebar-brand' }, [
