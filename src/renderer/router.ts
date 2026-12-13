@@ -137,6 +137,10 @@ export interface AppState {
   latestSamples: Record<string, TelemetrySample>;
   /** M3-A: the last OC apply outcome (dashboard "OC working" health row). */
   lastApply: LastApply | null;
+  /** Intel LE RGB: failed startup-profile send/stream at this launch
+   *  (per-launch memory only; the RGB page shows it until the next
+   *  successful manual Apply/Play). Success is silent: null. */
+  rgbStartupResult: { status: 'failed'; profileName: string; effect: boolean; at: number } | null;
   /** Display-driver registry date ("7-5-2026") from the driver-info IPC. */
   driverDate: string | null;
   /** M2C-B B3: app version for the header line (app:version IPC). */
@@ -203,6 +207,7 @@ const INITIAL: AppState = {
   latestSample: null,
   latestSamples: {},
   lastApply: null,
+  rgbStartupResult: null,
   driverDate: null,
   appVersion: '0.0.0',
   buildCommit: 'unknown',

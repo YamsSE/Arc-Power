@@ -33,6 +33,7 @@ import { gameArtworkModel } from '../pure/game-artwork.ts';
 import { TELEMETRY_HISTORY_POINTS, TELEMETRY_PULSE_COLORS } from '../pure/telemetry-visuals.ts';
 import { dashboardSharedStartIndex, dashboardSparklinePaths, dashboardTelemetryPointAt } from '../pure/dashboard-telemetry-graph.ts';
 import type { DashboardSparklineSummary } from '../pure/dashboard-telemetry-graph.ts';
+import { rgbIconVisibleFor } from '../pure/rgb-support.ts';
 
 /** M4-D2 (§6): the "Cores / clock" bundled row's LIVE half - the current
  *  CPU frequency from the telemetry tick, ALWAYS in GHz with 1 decimal
@@ -815,10 +816,9 @@ function updateDashboardPulse(ctx: PageContext): void {
   );
 }
 
-/** RGB MVP entry point: an unconditional icon on every GPU card head,
- *  routed to that card's RGB page. Deliberately outside the Intel-only
- *  driverRow above - an unlisted board still gets the icon and the page
- *  answers with its not-supported state and zero controls. */
+/** RGB entry point: rendered only on Intel Arc A770 LE cards
+ *  (rgbIconVisibleFor gate at both call sites), routed to that card's
+ *  RGB page. Deliberately outside the Intel-only driverRow above. */
 function rgbLaunchButton(deviceId: number): HTMLElement {
   return el('button', {
     class: 'rgb-launch', type: 'button', title: 'RGB lighting', 'aria-label': 'RGB lighting',
@@ -875,7 +875,7 @@ function dashboardGpuCard(device: AppState['devices'][number], index: number, to
         el('h2', { class: 'card-title', text: gpuSectionLabel(index, total) }),
         hardwareIcon(gpuIconPath(gpuIconKeyOf(device.name, device.gpuVendor, device)), `${displayName} icon`, 'gpu'),
       ]),
-      el('div', { class: 'device-card-actions' }, [rgbLaunchButton(device.id)]),
+      ...(rgbIconVisibleFor(device) ? [el('div', { class: 'device-card-actions' }, [rgbLaunchButton(device.id)])] : []),
     ]),
     el('div', { class: 'card-body kv-grid' }, [
       el('div', { class: 'kv', 'data-label': 'GPU' }, [el('span', { text: displayName })]),
@@ -1227,7 +1227,7 @@ export const dashboardPage: Page = {
                     el('h2', { class: 'card-title', text: gpuSectionLabel(0, gpuOrder.count) }),
                     hardwareIcon(gpuIcon, `${gpuName || 'GPU'} icon`, 'gpu'),
                   ]),
-                  ...(device ? [el('div', { class: 'device-card-actions' }, [rgbLaunchButton(device.id)])] : []),
+                  ...(device && rgbIconVisibleFor(device) ? [el('div', { class: 'device-card-actions' }, [rgbLaunchButton(device.id)])] : []),
                 ]),
                 // M4-I (D3)/M17d: the no-Intel branch renders the real OS
                 // and vendor rows, with every unavailable field honest.

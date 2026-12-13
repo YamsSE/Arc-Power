@@ -336,6 +336,11 @@ fn invoke_inner<'a>(
         "intel-rgb-status" | "intel-rgb-set" | "intel-rgb-effect-play" | "intel-rgb-effect-stop" | "intel-rgb-effect-status" => Some((|| {
             encode_json(&super::intel_le_rgb::invoke(channel, args, context.mock_mode)?)
         })()),
+        // Intel LE RGB profiles: dedicated sidecar store beside the
+        // intel-rgb claim; the module answers mock honestly itself.
+        "rgb-profile-list" | "rgb-profile-save" | "rgb-profile-rename" | "rgb-profile-delete" | "rgb-profile-set-startup" => Some((|| {
+            encode_json(&super::rgb_profile_store::invoke(channel, args, context.store.root(), context.mock_mode)?)
+        })()),
         "intel-driver-update-check" if !context.mock_mode => Some((|| {
             no_payload_exact(channel, args)?;
             encode_json(&intel_catalog()?.check())

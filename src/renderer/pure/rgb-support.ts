@@ -338,6 +338,17 @@ function shortDeviceId(value: unknown): string | null {
  * null payload value (the backend's zero-subsys encoding), not an absent
  * field.
  */
+/**
+ * Dashboard RGB entry-point gate: shown ONLY on the Intel Arc A770
+ * Limited Edition card (the `intel-arc-rgb` matrix row, exact triple
+ * incl. explicit-null subsys). Intel implementation only for now —
+ * revisitable when another board ever gains native control. Page and
+ * deep-link behaviour are unchanged; this gates the icon only.
+ */
+export function rgbIconVisibleFor(device: RgbDeviceIdentity | null | undefined): boolean {
+  return rgbBoardFor(device)?.controller === 'intel-arc-rgb';
+}
+
 export function rgbBoardFor(device: RgbDeviceIdentity | null | undefined): RgbBoard | null {
   try {
     if (!device || typeof device !== 'object') return null;
@@ -556,7 +567,7 @@ export function rgbView(
       state: 'supported',
       title: board.vendorApp,
       board: board.name,
-      description: 'Colours are sent directly to the RGB controller. They are not saved and may not survive a restart. Effects are not saved and may not survive a restart. The logo LED is white-only. In effects it stays white and changes only in brightness.',
+      description: 'Colours are sent directly to the graphics-card controller — the Intel app is not needed. They are not stored on the card and may not survive a restart. Effects are not stored on the card either. Saved profiles are stored in Arc Power on this PC. The logo LED is white-only. In effects it stays white and changes only in brightness.',
       actions: [
         { id: 'intel-apply-zones', label: 'Apply zones' },
         { id: 'intel-off', label: 'Off' },

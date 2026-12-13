@@ -26,6 +26,8 @@ import { tweaksPage } from './pages/tweaks.ts';
 import { settingsPage } from './pages/settings.ts';
 import { driverLibraryPage } from './pages/driver-library.ts';
 import { rgbPage } from './pages/rgb.ts';
+import { rgbStartupDecision } from './pure/rgb-profiles.ts';
+import { rgbEffectPlayPayload, rgbZonesPayload } from './pure/rgb-support.ts';
 import { getLatestFpsSample, getMonitorLogToFile, filterMonitorLogSample, setMonitorLogMetrics, setMonitorLogToFile, setMonitorLogDir, setLastMonitorLogFile } from './log-state.ts';
 import { deviceHardwareKey, resolveBootDevice, resolveFeaturesetSwapSelection } from './pure/device.ts';
 import { mergeRebarByStableIdentity } from './pure/rebar-refresh.ts';
@@ -809,6 +811,64 @@ async function runBootChangelog(
   }
 }
 
+let rgbStartupHookRan = false;
+
+/**
+ * Intel LE startup RGB profile (detached, once per launch): sends the
+ * startup profile's static zones once, or — user override — STREAMS
+ * its effect when the profile is effect-armed with targets (restore
+ * snapshot = the profile's own static zones). Skips silently when
+ * unavailable, no LE board, or no startup profile. Failure records
+ * rgbStartupResult + exactly one warn toast; success is silent.
+ */
+async function applyStartupRgbProfile(devices: Array<{ id: number; pciDeviceId?: unknown; pciSubsysVendorId?: unknown; pciSubsysId?: unknown }>): Promise<void> {
+  if (rgbStartupHookRan) return;
+  rgbStartupHookRan = true;
+  let list;
+  try {
+    list = await api.rgbProfileList();
+  } catch {
+    return;
+  }
+  const decision = rgbStartupDecision({ devices, list });
+  if (decision.action === 'skip') return;
+  const profile = decision.profile;
+  const isEffect = decision.action === 'play-effect';
+  const fail = (): void => {
+    store.set({ rgbStartupResult: { status: 'failed', profileName: profile.name, effect: isEffect, at: Date.now() } });
+    toast('warn', 'Startup RGB profile not applied', isEffect
+      ? `“${profile.name}” could not be started at startup. Open the RGB page to apply it manually.`
+      : `“${profile.name}” could not be sent to the card at startup. Open the RGB page to apply it manually.`);
+  };
+  let ready = false;
+  try {
+    const status = await api.intelRgbStatus();
+    ready = (status as { state?: unknown } | null)?.state === 'native-ready';
+  } catch {
+    ready = false;
+  }
+  if (!ready) {
+    fail();
+    return;
+  }
+  try {
+    if (isEffect) {
+      await api.intelRgbEffectPlay(rgbEffectPlayPayload({
+        effect: profile.effect.kind,
+        colourHex: profile.effect.colourHex,
+        speed: profile.effect.speed,
+        targets: profile.effect.targets,
+        zones: profile.zones,
+        restoreZones: profile.zones,
+      }));
+    } else {
+      await api.intelRgbSet({ zones: rgbZonesPayload(profile.zones) });
+    }
+  } catch {
+    fail();
+  }
+}
+
 async function boot() {
   // M17d (Run E): the --profile-boot harness marks. The main process passes
   // the flag via the window load query (the sandboxed renderer has no env
@@ -995,6 +1055,9 @@ async function boot() {
     store.set({ deviceId });
   };
   if (!noDevice) await resolveFocusedDevice(devices);
+  // Intel LE startup RGB profile: detached fire-and-forget beside the
+  // boot-apply pattern; never blocks paint, page render never sends.
+  void applyStartupRgbProfile(devices);
 
   // Every error toast offers "Copy diagnostics": version, platform, GPU,
   // startup state and the log tails, with the toast text at the top.

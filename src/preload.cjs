@@ -132,6 +132,13 @@ contextBridge.exposeInMainWorld('arcPower', {
   intelRgbEffectPlay: (payload) => ipcRenderer.invoke('intel-rgb-effect-play', payload),
   intelRgbEffectStop: () => ipcRenderer.invoke('intel-rgb-effect-stop'),
   intelRgbEffectStatus: () => ipcRenderer.invoke('intel-rgb-effect-status'),
+  // Intel LE RGB profiles live in Arc Power (host sidecar), never on
+  // the card; these wrappers carry names/zones only, no file paths.
+  rgbProfileList: () => ipcRenderer.invoke('rgb-profile-list'),
+  rgbProfileSave: (payload) => ipcRenderer.invoke('rgb-profile-save', payload),
+  rgbProfileRename: (payload) => ipcRenderer.invoke('rgb-profile-rename', payload),
+  rgbProfileDelete: (payload) => ipcRenderer.invoke('rgb-profile-delete', payload),
+  rgbProfileSetStartup: (payload) => ipcRenderer.invoke('rgb-profile-set-startup', payload),
   intelDriverUpdateCheck: () => ipcRenderer.invoke('intel-driver-update-check'),
   intelDriverLibrary: (kind) => ipcRenderer.invoke('intel-driver-library', kind),
   intelDriverRelease: (kind, version) => ipcRenderer.invoke('intel-driver-release', kind, version),

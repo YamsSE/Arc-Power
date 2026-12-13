@@ -12,6 +12,7 @@
 // staged-state visualisation only — its animation never writes.
 import { el, svgEl } from '../dom.ts';
 import { api } from '../ipc.ts';
+import { toast } from '../components/toast.ts';
 import type { Page } from '../router.ts';
 import {
   RGB_EFFECT_FAILED_COPY,
@@ -37,6 +38,14 @@ import {
   type RgbZoneId,
   type RgbZonesState,
 } from '../pure/rgb-support.ts';
+import {
+  rgbProfileSaveInput,
+  rgbProfileSummary,
+  stagedEqualsProfile,
+  validateRgbProfileName,
+  type RgbProfileListData,
+  type RgbStoredProfile,
+} from '../pure/rgb-profiles.ts';
 
 let rgbRenderGeneration = 0;
 let rgbEffectPollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -117,10 +126,28 @@ export const rgbPage: Page = {
     let previewOverride: RgbZonesState | null = null;
     let highlightedZone: RgbZoneId | null = null;
 
+    let profilesList: RgbStoredProfile[] = [];
+    let startupRgbProfileId: string | null = null;
+    let profilesAvailable = false;
+    let profilesLoadState: 'loading' | 'ready' | 'unavailable' | 'failed' = 'loading';
+    let profilesBusy = false;
+    let selectedProfileId: string | null = null;
+    let formMode: { mode: 'save' } | { mode: 'rename'; id: string } | null = null;
+    let formName = '';
+    let formError: string | null = null;
+    let overwriteCandidate: RgbStoredProfile | null = null;
+    let deleteCandidateId: string | null = null;
+
     function clearPreset(): void {
       selectedPresetId = null;
       previewOverride = null;
       highlightedZone = null;
+    }
+
+    /** Manual-edit funnel: any staged edit also deselects the profile. */
+    function clearSelection(): void {
+      clearPreset();
+      selectedProfileId = null;
     }
 
     function clearPoll(): void {
@@ -160,6 +187,7 @@ export const rgbPage: Page = {
         await api.intelRgbSet({ zones: rgbZonesPayload(zones) });
         remember(zones);
         previewOverride = null;
+        ctx.store.set({ rgbStartupResult: null });
       } catch {
         sendFailed = true;
       } finally {
@@ -190,6 +218,7 @@ export const rgbPage: Page = {
         }));
         previewSnapshot = snapshot;
         previewOverride = null;
+        ctx.store.set({ rgbStartupResult: null });
         effectUiState = 'playing';
         rgbLeaveEffectPlaying = true;
         schedulePoll();
@@ -234,6 +263,7 @@ export const rgbPage: Page = {
       effectTargets = [...preset.effect.targets];
       effectArmed = preset.effectArmed;
       selectedPresetId = preset.id;
+      selectedProfileId = null;
       previewOverride = null;
       draw();
     }
@@ -509,7 +539,7 @@ export const rgbPage: Page = {
               'aria-label': def.label + ' on',
               disabled: availInputsOff,
               onChange: (event: Event) => {
-                clearPreset();
+                clearSelection();
                 const checked = (event.target as HTMLInputElement).checked;
                 if (def.kind === 'white') zoneState.logo.on = checked;
                 else rgbZone!.on = checked;
@@ -531,7 +561,7 @@ export const rgbPage: Page = {
               'aria-label': def.label + ' colour',
               disabled: availInputsOff,
               onInput: (event: Event) => {
-                clearPreset();
+                clearSelection();
                 const input = event.target as HTMLInputElement;
                 rgbZone!.colourHex = input.value;
                 const hexSpan = input.parentElement?.querySelector('.rgb-zone-hex');
@@ -556,7 +586,7 @@ export const rgbPage: Page = {
             'aria-label': def.kind === 'white' ? 'Logo brightness (white only)' : def.label + ' brightness',
             disabled: availInputsOff,
             onInput: (event: Event) => {
-              clearPreset();
+              clearSelection();
               const input = event.target as HTMLInputElement;
               const value = Number.parseInt(input.value, 10);
               if (def.kind === 'white') zoneState.logo.brightness = value;
@@ -575,7 +605,7 @@ export const rgbPage: Page = {
             'aria-label': def.label + ' in effect',
             disabled: availInputsOff,
             onChange: (event: Event) => {
-              clearPreset();
+              clearSelection();
               const checked = (event.target as HTMLInputElement).checked;
               effectTargets = checked
                 ? [...effectTargets, def.id]
@@ -588,6 +618,358 @@ export const rgbPage: Page = {
       ]);
     }
 
+    function profilesSection(): HTMLElement {
+      const gateOff = effectUiState === 'playing' || nativeBusy || profilesBusy;
+      const bootResult = ctx.store.get().rgbStartupResult;
+      const startupProfile = startupRgbProfileId
+        ? profilesList.find((p) => p.id === startupRgbProfileId)
+        : undefined;
+      const startupIsEffect = startupProfile !== undefined
+        && startupProfile.effectArmed !== 'static'
+        && startupProfile.effect.targets.length > 0;
+      const focusAfter = (selector: string): void => {
+        setTimeout(() => { container.querySelector<HTMLElement>(selector)?.focus(); }, 0);
+      };
+      const applyEnvelope = (env: { profiles?: RgbStoredProfile[]; startupRgbProfileId?: string | null; available?: boolean }): void => {
+        profilesList = Array.isArray(env.profiles) ? env.profiles : [];
+        startupRgbProfileId = typeof env.startupRgbProfileId === 'string' ? env.startupRgbProfileId : null;
+        profilesAvailable = env.available !== false;
+        profilesLoadState = profilesAvailable ? 'ready' : 'unavailable';
+      };
+      const stageProfile = (profile: RgbStoredProfile): void => {
+        zoneState = cloneZones(profile.zones);
+        effectKind = profile.effect.kind;
+        effectArmed = profile.effectArmed;
+        effectColourHex = profile.effect.colourHex;
+        effectSpeed = profile.effect.speed;
+        effectTargets = [...profile.effect.targets];
+        selectedProfileId = profile.id;
+        selectedPresetId = null;
+        previewOverride = null;
+      };
+      async function submitProfileForm(): Promise<void> {
+        const mode = formMode;
+        if (!mode || profilesBusy) return;
+        const excludeId = mode.mode === 'rename' ? mode.id : overwriteCandidate?.id;
+        const validation = validateRgbProfileName(formName, profilesList, excludeId);
+        if (!validation.ok) {
+          if (validation.reason === 'duplicate' && mode.mode === 'save') {
+            overwriteCandidate = profilesList.find((p) => p.id === validation.duplicateId) ?? null;
+            formError = null;
+            draw();
+            if (overwriteCandidate) focusAfter('.rgb-overwrite-cancel');
+          } else {
+            formError = validation.reason === 'empty'
+              ? 'Enter a name for this profile.'
+              : validation.reason === 'too-long'
+                ? 'Use 40 characters or fewer.'
+                : 'That name is already used.';
+            draw();
+          }
+          return;
+        }
+        formError = null;
+        profilesBusy = true;
+        draw();
+        try {
+          if (mode.mode === 'save') {
+            const input = rgbProfileSaveInput({
+              name: validation.name,
+              zones: zoneState,
+              effectArmed,
+              effect: { kind: effectKind, colourHex: effectColourHex, speed: effectSpeed, targets: [...effectTargets] },
+              board: board ? { subsysVendor: board.subsysVendor, subsysId: board.subsysId, deviceId: board.deviceId } : undefined,
+              id: overwriteCandidate?.id,
+            });
+            const env = await api.rgbProfileSave({
+              name: input.name,
+              zones: rgbZonesPayload(input.zones),
+              effectArmed: input.effectArmed,
+              effect: input.effect,
+              ...(input.board ? { board: input.board } : {}),
+              ...(input.id ? { id: input.id } : {}),
+            });
+            applyEnvelope(env);
+            selectedProfileId = env.profile.id;
+            formMode = null;
+            overwriteCandidate = null;
+            toast('success', 'Profile saved', `“${validation.name}” is stored in Arc Power on this PC.`);
+            draw();
+            focusAfter(`[data-profile-row="${env.profile.id}"]`);
+          } else {
+            const env = await api.rgbProfileRename({ id: mode.id, name: validation.name });
+            applyEnvelope(env);
+            formMode = null;
+            toast('success', 'Profile renamed', `“${validation.name}”`);
+            draw();
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (message.includes('duplicate-name') && mode.mode === 'save') {
+            overwriteCandidate = profilesList.find((p) => p.name.trim().toLowerCase() === validation.name.toLowerCase()) ?? null;
+            draw();
+            if (overwriteCandidate) focusAfter('.rgb-overwrite-cancel');
+          } else {
+            formError = message;
+            toast('error', mode.mode === 'save' ? 'Profile could not be saved' : 'Profile could not be renamed', message);
+            draw();
+          }
+        } finally {
+          profilesBusy = false;
+          draw();
+        }
+      }
+      async function confirmDeleteProfile(profile: RgbStoredProfile): Promise<void> {
+        if (profilesBusy) return;
+        profilesBusy = true;
+        draw();
+        try {
+          const env = await api.rgbProfileDelete({ id: profile.id });
+          applyEnvelope(env);
+          if (selectedProfileId === profile.id) selectedProfileId = null;
+          deleteCandidateId = null;
+          toast('success', 'Profile deleted', `“${profile.name}” was removed from Arc Power on this PC.`);
+          draw();
+          focusAfter('.rgb-profiles-heading');
+        } catch (err) {
+          toast('error', 'Profile could not be deleted', err instanceof Error ? err.message : String(err));
+          draw();
+        } finally {
+          profilesBusy = false;
+          draw();
+        }
+      }
+      async function setStartup(id: string | null, profile: RgbStoredProfile | null): Promise<void> {
+        if (profilesBusy) return;
+        profilesBusy = true;
+        draw();
+        try {
+          const env = await api.rgbProfileSetStartup({ id });
+          applyEnvelope(env);
+          if (id && profile) {
+            const streams = profile.effectArmed !== 'static' && profile.effect.targets.length > 0;
+            toast('success', 'Startup profile set', streams
+              ? `“${profile.name}” will be applied and its effect will start playing when Arc Power starts.`
+              : `“${profile.name}” static colours will be sent when Arc Power starts.`);
+          } else {
+            toast('success', 'Startup profile off', 'No RGB profile will be applied when Arc Power starts.');
+          }
+          draw();
+        } catch (err) {
+          toast('error', 'Startup profile could not be updated', err instanceof Error ? err.message : String(err));
+          draw();
+        } finally {
+          profilesBusy = false;
+          draw();
+        }
+      }
+      const stagedMatchesApplied = JSON.stringify(rgbZonesPayload(zoneState)) === JSON.stringify(rgbZonesPayload(lastAppliedZones));
+      const saveHint = stagedMatchesApplied
+        ? 'These are the colours currently shown in the controls — and on the card.'
+        : 'Save stores the colours and effect currently shown in the controls — not what is on the card right now. Press Apply zones first if you want this profile to match the card.';
+      const formEl = formMode ? el('div', { class: 'rgb-profile-form' }, [
+        el('input', {
+          class: 'rgb-profile-input',
+          type: 'text',
+          value: formName,
+          'aria-label': 'Profile name',
+          'aria-invalid': formError ? 'true' : undefined,
+          autofocus: true,
+          disabled: profilesBusy || undefined,
+          onInput: (event: Event) => {
+            formName = (event.target as HTMLInputElement).value;
+            if (formError) formError = null;
+          },
+          onKeydown: (event: KeyboardEvent) => {
+            if (event.key === 'Enter') { event.preventDefault(); void submitProfileForm(); }
+            if (event.key === 'Escape') {
+              formMode = null; formError = null; overwriteCandidate = null; draw();
+              focusAfter('.rgb-profile-save-btn');
+            }
+          },
+        }),
+        el('p', { class: 'rgb-native-note', text: formMode.mode === 'rename' ? 'Renaming only changes the name — colours, effect and startup setting stay the same.' : saveHint }),
+        ...(formError ? [el('p', { class: 'rgb-profile-form-error', role: 'alert', text: formError })] : []),
+        ...(formMode.mode === 'save' && overwriteCandidate ? [
+          el('div', { class: 'rgb-confirm-box' }, [
+            el('p', { class: 'rgb-confirm-title', text: `Overwrite “${overwriteCandidate.name}”?` }),
+            el('p', {
+              class: 'rgb-native-note',
+              text: `A profile called “${overwriteCandidate.name}” already exists. Saving will replace its colours and effect with the colours currently shown in the controls. This cannot be undone.` + (startupRgbProfileId === overwriteCandidate.id ? ' This is your startup profile.' : ''),
+            }),
+            el('div', { class: 'rgb-zone-row' }, [
+              el('button', {
+                class: 'btn btn-danger', type: 'button', text: 'Overwrite profile',
+                disabled: profilesBusy || undefined,
+                onClick: () => { void submitProfileForm(); },
+              }),
+              el('button', {
+                class: 'btn rgb-overwrite-cancel', type: 'button', text: 'Cancel',
+                onClick: () => { overwriteCandidate = null; draw(); focusAfter('.rgb-profile-input'); },
+              }),
+            ]),
+          ]),
+        ] : []),
+        el('div', { class: 'rgb-zone-row' }, [
+          el('button', {
+            class: 'btn btn-primary', type: 'button', text: formMode.mode === 'rename' ? 'Save name' : 'Save profile',
+            disabled: profilesBusy || undefined,
+            onClick: () => { void submitProfileForm(); },
+          }),
+          el('button', {
+            class: 'btn', type: 'button', text: 'Cancel',
+            onClick: () => { formMode = null; formError = null; overwriteCandidate = null; draw(); focusAfter('.rgb-profile-save-btn'); },
+          }),
+        ]),
+      ]) : null;
+      const rowFor = (profile: RgbStoredProfile): HTMLElement => {
+        const isStartup = startupRgbProfileId === profile.id;
+        const isSelected = selectedProfileId === profile.id;
+        const isPlaying = isSelected && effectUiState === 'playing';
+        const swatchFor = (zoneId: RgbZoneId): string => {
+          if (zoneId === 'logo') return profile.zones.logo.on ? '#ffffff' : 'var(--border)';
+          const zone = profile.zones[zoneId];
+          return zone.on ? validatedHex(zone.colourHex) : 'var(--border)';
+        };
+        const actionBtn = (label: string, disabled: boolean, onClick: () => void): HTMLElement => el('button', {
+          class: 'btn rgb-profile-action', type: 'button', text: label,
+          disabled: disabled ? true : undefined,
+          onClick,
+        });
+        return el('li', {
+          class: 'rgb-profile-row' + (isSelected ? ' is-selected' : ''),
+          'data-profile-row': profile.id,
+          tabindex: '-1',
+        }, [
+          el('span', { class: 'rgb-profile-swatches' }, RGB_ZONES.map((def) => el('span', {
+            class: 'rgb-profile-swatch',
+            style: 'background:' + swatchFor(def.id),
+            'aria-hidden': 'true',
+          }))),
+          el('div', { class: 'rgb-profile-info' }, [
+            el('span', { class: 'rgb-profile-name-row' }, [
+              el('span', { class: 'rgb-profile-name', text: profile.name }),
+              ...(isStartup ? [el('span', { class: 'badge', text: 'Startup' })] : []),
+              ...(isPlaying ? [el('span', { class: 'badge', text: 'Playing' })] : []),
+            ]),
+            el('p', { class: 'rgb-profile-summary', text: rgbProfileSummary(profile) }),
+            ...(isStartup && profile.effectArmed !== 'static' && profile.effect.targets.length > 0
+              ? [el('p', { class: 'rgb-effect-hint', text: 'Startup sends its static colours and starts its effect. Press Stop on this page to stop it.' })]
+              : []),
+          ]),
+          ...(deleteCandidateId === profile.id ? [
+            el('div', { class: 'rgb-confirm-box' }, [
+              el('p', { class: 'rgb-confirm-title', text: `Delete “${profile.name}”?` }),
+              el('p', {
+                class: 'rgb-native-note',
+                text: 'It will be removed from Arc Power on this PC. This cannot be undone.' + (isStartup ? ' It is also your startup profile — startup apply will be turned off.' : ''),
+              }),
+              el('div', { class: 'rgb-zone-row' }, [
+                el('button', {
+                  class: 'btn btn-danger', type: 'button', text: 'Delete',
+                  disabled: profilesBusy || undefined,
+                  onClick: () => { void confirmDeleteProfile(profile); },
+                }),
+                el('button', {
+                  class: 'btn', type: 'button', text: 'Cancel', 'data-delete-cancel': profile.id,
+                  onClick: () => { deleteCandidateId = null; draw(); },
+                }),
+              ]),
+            ]),
+          ] : [
+            el('div', { class: 'rgb-profile-actions' }, [
+              actionBtn('Load', gateOff, () => { stageProfile(profile); draw(); }),
+              actionBtn('Apply', gateOff, () => {
+                stageProfile(profile);
+                const snapshot = cloneZones(profile.zones);
+                void applyZones(snapshot, (applied) => { lastAppliedZones = cloneZones(applied); });
+              }),
+              ...(profile.effectArmed !== 'static' ? [
+                actionBtn('Play', gateOff || profile.effect.targets.length === 0, () => {
+                  stageProfile(profile);
+                  void playEffect();
+                }),
+              ] : []),
+              actionBtn('Rename', gateOff, () => {
+                formMode = { mode: 'rename', id: profile.id };
+                formName = profile.name;
+                formError = null;
+                overwriteCandidate = null;
+                draw();
+                focusAfter('.rgb-profile-input');
+              }),
+              actionBtn('Delete', gateOff, () => {
+                deleteCandidateId = profile.id;
+                draw();
+                focusAfter(`[data-delete-cancel="${profile.id}"]`);
+              }),
+              el('label', { class: 'rgb-zone-on' }, [
+                el('input', {
+                  type: 'checkbox',
+                  checked: isStartup || undefined,
+                  'aria-label': `Apply ${profile.name} on startup`,
+                  disabled: profilesBusy || undefined,
+                  onChange: (event: Event) => {
+                    const checked = (event.target as HTMLInputElement).checked;
+                    void setStartup(checked ? profile.id : null, checked ? profile : null);
+                  },
+                }),
+                el('span', { text: 'Apply on startup' }),
+              ]),
+            ]),
+          ]),
+        ]);
+      };
+      return el('div', { class: 'rgb-profiles-section' }, [
+        el('div', { class: 'rgb-panel-heading-row' }, [
+          el('h3', { class: 'rgb-panel-heading rgb-profiles-heading', tabindex: '-1', text: 'Your profiles' }),
+          el('span', { class: 'badge', text: 'Yours' }),
+        ]),
+        el('p', { class: 'rgb-native-note', text: 'Saved looks are stored in Arc Power on this PC — not on your graphics card. Colours are sent directly to the card when you press Apply or Play, so the Intel app is not needed.' }),
+        el('p', { class: 'rgb-native-note', text: 'When Arc Power starts, the startup profile is applied once — its static colours are sent, and its effect starts playing if it has one. Press Stop on this page to stop the effect. This does not start Arc Power with Windows; that is the separate Start with Windows setting.' }),
+        ...(startupProfile ? [
+          el('p', {
+            class: 'rgb-native-note',
+            text: startupIsEffect
+              ? `Startup profile: ${startupProfile.name} — it will be applied and its effect will start playing when Arc Power starts.`
+              : `Startup profile: ${startupProfile.name} — its static colours will be sent when Arc Power starts.`,
+          }),
+        ] : []),
+        ...(bootResult ? [
+          el('p', {
+            class: 'rgb-profile-boot-failed',
+            text: bootResult.effect
+              ? `The startup profile could not be started at the last start: “${bootResult.profileName}”. Press Play below, or check the controller cable.`
+              : `The startup profile could not be sent at the last start: “${bootResult.profileName}”. Press Apply zones below, or check the controller cable.`,
+          }),
+        ] : []),
+        ...(profilesLoadState === 'failed'
+          ? [el('p', { class: 'rgb-native-note', text: 'Saved profiles are unavailable right now — your colours and effects still work from the controls.' })]
+          : profilesLoadState === 'unavailable'
+            ? [el('p', { class: 'rgb-native-note', text: 'Saved profiles are not available in mock mode.' })]
+            : profilesLoadState === 'loading'
+              ? [el('p', { class: 'rgb-native-note', text: 'Loading profiles…' })]
+              : profilesList.length === 0
+                ? [el('p', { class: 'rgb-profile-empty', text: 'No saved profiles yet. Set colours or an effect in the controls, then press “Save staged colours as profile”.' })]
+                : [el('ul', { class: 'rgb-profile-list' }, profilesList.map(rowFor))]),
+        ...(formEl ? [formEl] : []),
+        ...(formMode === null ? [
+          el('button', {
+            class: 'btn rgb-profile-save-btn', type: 'button', text: 'Save staged colours as profile',
+            disabled: gateOff ? true : undefined,
+            onClick: () => {
+              formMode = { mode: 'save' };
+              formName = '';
+              formError = null;
+              overwriteCandidate = null;
+              draw();
+              focusAfter('.rgb-profile-input');
+            },
+          }),
+        ] : []),
+        el('p', { class: 'rgb-native-note', text: 'Your profiles are stored in Arc Power on this PC, not on your graphics card. Import/export of RGB profiles is not available yet.' }),
+      ]);
+    }
     function draw(): void {
       if (generation !== rgbRenderGeneration) return;
       const view = rgbView(device, vendorStatus, nativeStatus, effectUiState);
@@ -606,13 +988,21 @@ export const rgbPage: Page = {
       const stagedText = JSON.stringify(rgbZonesPayload(zoneState)) === JSON.stringify(rgbZonesPayload(lastAppliedZones))
         ? 'Applied to controller.'
         : 'Staged changes — not sent yet. Press Apply zones or Play.';
+      const selectedProfile = selectedProfileId ? profilesList.find((p) => p.id === selectedProfileId) : undefined;
+      const profileStatusText = !selectedProfile
+        ? stagedText
+        : stagedEqualsProfile(zoneState, selectedProfile)
+          ? `Profile applied — “${selectedProfile.name}” colours are on the card.`
+          : selectedProfile.effectArmed !== 'static'
+            ? `Profile staged — “${selectedProfile.name}” is ready. Press Play to stream its effect.`
+            : `Profile staged — “${selectedProfile.name}” is shown in the controls, not sent yet. Press Apply zones or Play.`;
       const statusText = nativeBusy
         ? 'Sending…'
         : playing
-          ? 'Playing preview — inputs locked until Stop.'
+          ? (selectedProfile ? `Playing “${selectedProfile.name}” — inputs locked until Stop.` : 'Playing preview — inputs locked until Stop.')
           : failed
             ? 'Last send failed — check the lighting, then try again.'
-            : stagedText;
+            : profileStatusText;
       const bannerText = playing
         ? RGB_EFFECT_PLAYING_COPY
         : failed
@@ -632,7 +1022,7 @@ export const rgbPage: Page = {
           'aria-label': label,
           disabled: inputsOff,
           onChange: () => {
-            clearPreset();
+            clearSelection();
             effectArmed = value;
             if (value !== 'static') effectKind = value;
             draw();
@@ -678,7 +1068,10 @@ export const rgbPage: Page = {
               ]),
               ...(activeTab === 'themes' ? [
                 el('div', { class: 'rgb-themes-panel' }, [
-                  el('h3', { class: 'rgb-panel-heading', text: 'Built-in presets' }),
+                  el('div', { class: 'rgb-panel-heading-row' }, [
+                    el('h3', { class: 'rgb-panel-heading', text: 'Built-in presets' }),
+                    el('span', { class: 'badge', text: 'Built-in' }),
+                  ]),
                   el('p', { class: 'rgb-native-note', text: 'Choosing a preset only fills in the controls. Nothing is sent until you press Apply zones or Play.' }),
                   el('div', { class: 'rgb-preset-grid' }, RGB_PRESETS.map((preset) => el('button', {
                     class: 'rgb-preset-tile' + (selectedPresetId === preset.id ? ' is-selected' : ''),
@@ -719,7 +1112,7 @@ export const rgbPage: Page = {
                         'aria-label': 'Effect colour',
                         disabled: effectKind === 'rainbow' || effectArmed === 'static' || !avail.inputs ? true : undefined,
                         onInput: (event: Event) => {
-                          clearPreset();
+                          clearSelection();
                           effectColourHex = (event.target as HTMLInputElement).value;
                         },
                       }),
@@ -737,7 +1130,7 @@ export const rgbPage: Page = {
                         'aria-label': 'Effect speed',
                         disabled: effectInputsOff,
                         onInput: (event: Event) => {
-                          clearPreset();
+                          clearSelection();
                           effectSpeed = Number.parseInt((event.target as HTMLInputElement).value, 10);
                         },
                       }),
@@ -754,7 +1147,7 @@ export const rgbPage: Page = {
                           'aria-label': def.label + ' applies',
                           disabled: effectInputsOff,
                           onChange: (event: Event) => {
-                            clearPreset();
+                            clearSelection();
                             const checked = (event.target as HTMLInputElement).checked;
                             effectTargets = checked
                               ? [...effectTargets, def.id]
@@ -777,6 +1170,7 @@ export const rgbPage: Page = {
               ]),
               el('p', { class: 'rgb-native-note', text: 'Off sends black to every LED.' }),
             ] : []),
+            ...(view.showNativeControls ? [profilesSection()] : []),
             el('div', { class: 'rgb-actions' }, [
               ...view.actions.map((action) => {
                 if (action.id === 'intel-apply-zones') {
@@ -875,15 +1269,59 @@ export const rgbPage: Page = {
             nativeStatus = 'unknown';
             draw();
           });
-        void api.intelRgbEffectStatus()
-          .then((status) => {
-            const reported = (status as { state?: unknown } | null)?.state;
-            effectUiState = reported === 'playing' ? 'playing' : reported === 'failed' ? 'failed' : 'stopped';
-            rgbLeaveEffectPlaying = effectUiState === 'playing';
+        const syncEffectStatus = (): void => {
+          void api.intelRgbEffectStatus()
+            .then((status) => {
+              if (generation !== rgbRenderGeneration) return;
+              const reported = (status as { state?: unknown } | null)?.state;
+              effectUiState = reported === 'playing' ? 'playing' : reported === 'failed' ? 'failed' : 'stopped';
+              rgbLeaveEffectPlaying = effectUiState === 'playing';
+              if (effectUiState === 'playing' && !previewSnapshot) {
+                const effectId = (status as { effect?: unknown } | null)?.effect;
+                const startupProfile = startupRgbProfileId
+                  ? profilesList.find((p) => p.id === startupRgbProfileId)
+                  : undefined;
+                if (startupProfile && (effectId === undefined || startupProfile.effect.kind === effectId)) {
+                  previewSnapshot = {
+                    zones: cloneZones(startupProfile.zones),
+                    effect: startupProfile.effect.kind,
+                    speed: startupProfile.effect.speed,
+                    targets: [...startupProfile.effect.targets],
+                  };
+                } else {
+                  // Not identifiable as the startup profile: best-effort
+                  // snapshot from staged controls (preview-only, never writes).
+                  previewSnapshot = {
+                    zones: cloneZones(zoneState),
+                    effect: effectKind,
+                    speed: effectSpeed,
+                    targets: [...effectTargets],
+                  };
+                }
+              }
+              if (effectUiState !== 'playing') previewSnapshot = null;
+              draw();
+              if (effectUiState === 'playing') schedulePoll();
+            })
+            .catch(() => {});
+        };
+        void api.rgbProfileList()
+          .then((env) => {
+            if (generation !== rgbRenderGeneration) return;
+            const data = env as RgbProfileListData | null;
+            profilesList = Array.isArray(data?.profiles) ? data.profiles : [];
+            startupRgbProfileId = typeof data?.startupRgbProfileId === 'string' ? data.startupRgbProfileId : null;
+            profilesAvailable = data?.available === true;
+            profilesLoadState = profilesAvailable ? 'ready' : 'unavailable';
             draw();
-            if (effectUiState === 'playing') schedulePoll();
           })
-          .catch(() => {});
+          .catch(() => {
+            if (generation !== rgbRenderGeneration) return;
+            profilesAvailable = false;
+            profilesLoadState = 'failed';
+            draw();
+          })
+          .finally(() => { syncEffectStatus(); });
       }
     }
   },

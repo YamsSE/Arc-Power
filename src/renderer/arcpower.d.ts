@@ -77,6 +77,7 @@ import type {
 import type { IntelDriverChangelogEntry } from './pure/intel-driver-updates.ts';
 import type { DriverVersionTransition } from './pure/driver-rollback.ts';
 import type { RgbEffectPlayPayload, RgbWireZones } from './pure/rgb-support.ts';
+import type { RgbProfileListData, RgbProfileSaveInput, RgbStoredProfile } from './pure/rgb-profiles.ts';
 
 export interface DeviceSelectionPayload {
   deviceId: number;
@@ -437,6 +438,13 @@ export interface ArcPowerApi {
   intelRgbEffectStop(): Promise<{ playing: false; restored: boolean }>;
   /** Effect stream state; never writes. */
   intelRgbEffectStatus(): Promise<{ state: 'stopped' | 'playing' | 'failed'; effect: 'breathe' | 'rainbow' | null }>;
+  /** Intel LE RGB profiles (stored in Arc Power on this PC, never on
+   *  the card). Mock sessions report available:false, never persist. */
+  rgbProfileList(): Promise<RgbProfileListData>;
+  rgbProfileSave(payload: { name: string; zones: RgbWireZones; effectArmed: 'static' | 'breathe' | 'rainbow'; effect: { kind: 'breathe' | 'rainbow'; colourHex: string; speed: number; targets: string[] }; board?: { subsysVendor: number; subsysId: number | null; deviceId: string }; id?: string }): Promise<{ profile: RgbStoredProfile } & RgbProfileListData>;
+  rgbProfileRename(payload: { id: string; name: string }): Promise<RgbProfileListData>;
+  rgbProfileDelete(payload: { id: string }): Promise<RgbProfileListData>;
+  rgbProfileSetStartup(payload: { id: string | null }): Promise<RgbProfileListData>;
   /** Read latest Intel Arc consumer/iGPU and Arc Pro driver metadata. */
   intelDriverUpdateCheck(): Promise<{
     arc: { version: string; releaseDate: string | null; officialPageUrl: string; changelog: string[]; changelogSections?: IntelDriverChangelogEntry[] } | null;
