@@ -864,6 +864,9 @@ async function applyStartupRgbProfile(devices: Array<{ id: number; pciDeviceId?:
     } else {
       await api.intelRgbSet({ zones: rgbZonesPayload(profile.zones) });
     }
+    // Success is silent, but the applied zones seed the RGB page's
+    // acknowledged state so it can honestly say "applied" later.
+    store.set({ rgbStartupResult: { status: 'applied', profileName: profile.name, effect: isEffect, zones: profile.zones, at: Date.now() } });
   } catch {
     fail();
   }
@@ -1055,9 +1058,6 @@ async function boot() {
     store.set({ deviceId });
   };
   if (!noDevice) await resolveFocusedDevice(devices);
-  // Intel LE startup RGB profile: detached fire-and-forget beside the
-  // boot-apply pattern; never blocks paint, page render never sends.
-  void applyStartupRgbProfile(devices);
 
   // Every error toast offers "Copy diagnostics": version, platform, GPU,
   // startup state and the log tails, with the toast text at the top.
@@ -1228,6 +1228,11 @@ async function boot() {
       // Keep the first safe selection when the late preference probe fails.
     }
   }
+  // Intel LE startup RGB profile: dispatched ONCE against the SETTLED
+  // inventory (post-recovery freshDevices), detached fire-and-forget;
+  // never blocks paint, page render never sends. An initially empty
+  // first snapshot can still recover to an LE board above.
+  void applyStartupRgbProfile(freshDevices);
   // 1.0.1 no-Intel round: the OS GPU - the sysinfo PRIMARY non-basic video
   // controller (mirror matchVideoController's pick for a model-less device
   // name; pure helper). Set on the no-Intel path only (the Intel path

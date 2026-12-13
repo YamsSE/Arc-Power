@@ -344,6 +344,17 @@ pub fn selection_for(candidates: &[Candidate]) -> Selection {
     }
 }
 
+/// `HIDP_STATUS_SUCCESS` (hidpi.h / windows crate): HidP_GetCaps
+/// returns NTSTATUS, whose success value is 0x00110000 — NOT 0.
+pub const HIDP_STATUS_SUCCESS_VALUE: i32 = 0x0011_0000;
+
+/// Pure HidP_GetCaps acceptance predicate: NTSTATUS success AND the
+/// controller usage page. (All other HID APIs used here return
+/// BOOLEAN, whose handling stays `if ret` / `if !ret` as written.)
+pub fn caps_accepted(status: i32, usage_page: u16) -> bool {
+    status == HIDP_STATUS_SUCCESS_VALUE && usage_page == CONTROLLER_USAGE_PAGE
+}
+
 /// Extract `DevicePath` from a `SP_DEVICE_INTERFACE_DETAIL_DATA_W`
 /// word buffer. The struct starts with the u32 `cbSize` (two u16 units:
 /// 8, 0 on 64-bit), so the null-terminated wide path starts at unit 2.
@@ -495,7 +506,7 @@ mod windows_transport {
     };
     use windows::Win32::Devices::HumanInterfaceDevice::{
         HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetPreparsedData, HidD_GetSerialNumberString,
-        HidD_SetOutputReport, HidP_GetCaps, HIDD_ATTRIBUTES, HIDP_CAPS, PHIDP_PREPARSED_DATA,
+        HidD_SetOutputReport, HidP_GetCaps, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS, PHIDP_PREPARSED_DATA,
         GUID_DEVINTERFACE_HID,
     };
     use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
@@ -506,6 +517,9 @@ mod windows_transport {
         CreateFileW as SysCreateFileW, FILE_SHARE_READ as SYS_FILE_SHARE_READ,
         FILE_SHARE_WRITE as SYS_FILE_SHARE_WRITE, OPEN_EXISTING as SYS_OPEN_EXISTING,
     };
+
+    // Tie the pure predicate constant to the windows crate value.
+    const _: () = assert!(HIDP_STATUS_SUCCESS.0 == HIDP_STATUS_SUCCESS_VALUE);
 
     /// Production session: HidD_SetOutputReport only (D8) - no read-drain,
     /// no hidapi. UNVERIFIED-on-hardware vs OpenRGB's hid_read-after-write.
@@ -583,7 +597,7 @@ mod windows_transport {
         unsafe {
             let _ = HidD_FreePreparsedData(preparsed);
         }
-        if status.0 != 0 || caps.UsagePage != CONTROLLER_USAGE_PAGE {
+        if !caps_accepted(status.0, caps.UsagePage) {
             return None;
         }
         // Some(serial) = controller confirmed; outer None = not ours.
@@ -2029,6 +2043,16 @@ mod tests {
             *slot = None;
         }
         assert_eq!(effect_snapshot(), (EffectState::Stopped, None));
+    }
+
+    #[test]
+    fn caps_accepted_requires_real_hidp_success_and_usage_page() {
+        // HIDP_STATUS_SUCCESS = 0x00110000 (not 0); 0xC0110001 is
+        // HIDP_STATUS_INVALID_PREPARSED_DATA.
+        assert!(caps_accepted(0x0011_0000, CONTROLLER_USAGE_PAGE));
+        assert!(!caps_accepted(0x0011_0000, 0x0001), "wrong usage page rejected");
+        assert!(!caps_accepted(0, CONTROLLER_USAGE_PAGE), "NTSTATUS 0 is not HIDP success");
+        assert!(!caps_accepted(0xC011_0001u32 as i32, CONTROLLER_USAGE_PAGE), "error NTSTATUS rejected");
     }
 
     #[test]

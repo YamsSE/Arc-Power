@@ -23,9 +23,12 @@ import {
   defaultRgbZonesState,
   rgbBoardFor,
   rgbControlAvailability,
-  rgbEffectPlayPayload,
+  buildFrozenPlayRequest,
+  createRgbPlayCoordinator,
   rgbHexToChannels,
+  rgbPollDecision,
   rgbTargetDeviceId,
+  rgbZonesEqual,
   rgbView,
   rgbZonesPayload,
   type RgbEffectArmed,
@@ -39,6 +42,7 @@ import {
   type RgbZonesState,
 } from '../pure/rgb-support.ts';
 import {
+  rgbBootFailureLine,
   rgbProfileSaveInput,
   rgbProfileSummary,
   stagedEqualsProfile,
@@ -50,6 +54,7 @@ import {
 let rgbRenderGeneration = 0;
 let rgbEffectPollTimer: ReturnType<typeof setTimeout> | null = null;
 let rgbLeaveEffectPlaying = false;
+const rgbPlayCoordinator = createRgbPlayCoordinator({ invokeStop: () => api.intelRgbEffectStop() });
 
 const NATIVE_SEND_FAILED = 'The colour could not be sent to the RGB controller. It may already be partly applied — check the lighting, then try again.';
 
@@ -112,7 +117,16 @@ export const rgbPage: Page = {
     let sendFailed = false;
     let nativeBusy = false;
     let zoneState: RgbZonesState = defaultRgbZonesState();
-    let lastAppliedZones: RgbZonesState = defaultRgbZonesState();
+    // Acknowledged zones: null (unknown) until a write is acked or a
+    // successful boot apply seeded it. Status copy never claims
+    // "applied" from staged defaults alone.
+    let ackedZones: RgbZonesState | null = (() => {
+      const boot = ctx.store.get().rgbStartupResult;
+      return boot?.status === 'applied' ? cloneZones(boot.zones) : null;
+    })();
+    let playRestoreUsed: RgbZonesState | null = null;
+    let playingEffectId: RgbEffectId | null = null;
+    let lastDrawnStatusText = '';
     let effectKind: RgbEffectId = 'breathe';
     let effectArmed: RgbEffectArmed = 'static';
     let effectColourHex = '#ffffff';
@@ -168,7 +182,34 @@ export const rgbPage: Page = {
         const status = await api.intelRgbEffectStatus();
         if (generation !== rgbRenderGeneration) return;
         const reported = (status as { state?: unknown } | null)?.state;
-        effectUiState = reported === 'playing' ? 'playing' : reported === 'failed' ? 'failed' : 'stopped';
+        const nextState: RgbEffectState = reported === 'playing' ? 'playing' : reported === 'failed' ? 'failed' : 'stopped';
+        const effectRaw = (status as { effect?: unknown } | null)?.effect;
+        const nextEffect: RgbEffectId | null = effectRaw === 'breathe' || effectRaw === 'rainbow' ? effectRaw : null;
+        const prevState = effectUiState;
+        const prevEffect = playingEffectId;
+        const prevText = lastDrawnStatusText;
+        effectUiState = nextState;
+        playingEffectId = nextEffect;
+        const decision = rgbPollDecision({
+          prevState,
+          nextState,
+          prevEffect,
+          nextEffect,
+          statusTextChanged: computeStatusText() !== prevText,
+        });
+        if (decision === 'noop') {
+          // Unchanged: no redraw — CSS animations and focus survive.
+          if (effectUiState === 'playing') schedulePoll();
+          return;
+        }
+        if (decision === 'status-only') {
+          const line = container.querySelector('.rgb-status-line');
+          const text = computeStatusText();
+          if (line) line.textContent = text;
+          lastDrawnStatusText = text;
+          if (effectUiState === 'playing') schedulePoll();
+          return;
+        }
         if (effectUiState !== 'playing') previewSnapshot = null;
         rgbLeaveEffectPlaying = effectUiState === 'playing';
         draw();
@@ -177,7 +218,9 @@ export const rgbPage: Page = {
         // One failed sync surfaces via the next user action; no poll storm.
       }
     }
-
+    // Single-shot write: completing after leave only updates dead
+    // closure state (draw is generation-guarded) — no orphan stream,
+    // unlike Play. No change needed for the pending-ack race here.
     async function applyZones(zones: RgbZonesState, remember: (applied: RgbZonesState) => void): Promise<void> {
       if (nativeBusy) return;
       nativeBusy = true;
@@ -200,38 +243,55 @@ export const rgbPage: Page = {
       if (nativeBusy) return;
       nativeBusy = true;
       playFailedCopy = false;
+      const ackGen = generation;
+      // Restore snapshot for Stop: last ACKED zones, or (unknown yet)
+      // the staged zones at Play click — the best honest snapshot.
+      // Captured by value (clone); ackedZones is also replaced (never
+      // mutated) on later successful applies, so no aliasing risk.
+      const restoreUsed = ackedZones ? cloneZones(ackedZones) : cloneZones(zoneState);
+      playRestoreUsed = restoreUsed;
+      // Freeze the ENTIRE Play payload synchronously at click time:
+      // the deferred invokePlay must never re-read mutable controls
+      // that the user may edit while this attempt queues (B7).
+      const frozen = buildFrozenPlayRequest({
+        effectKind,
+        effectColourHex,
+        effectSpeed,
+        effectTargets,
+        zones: zoneState,
+        restoreZones: restoreUsed,
+      });
       const snapshot: PreviewSnapshot = {
         zones: cloneZones(zoneState),
-        effect: effectKind,
-        speed: effectSpeed,
-        targets: [...effectTargets],
+        effect: frozen.effectId,
+        speed: frozen.payload.speed,
+        targets: [...frozen.payload.targets],
       };
       draw();
       try {
-        await api.intelRgbEffectPlay(rgbEffectPlayPayload({
-          effect: effectKind,
-          targets: effectTargets,
-          speed: effectSpeed,
-          colourHex: effectColourHex,
-          zones: zoneState,
-          restoreZones: lastAppliedZones,
-        }));
-        previewSnapshot = snapshot;
-        previewOverride = null;
-        ctx.store.set({ rgbStartupResult: null });
-        effectUiState = 'playing';
-        rgbLeaveEffectPlaying = true;
-        schedulePoll();
-      } catch {
-        effectUiState = 'stopped';
-        rgbLeaveEffectPlaying = false;
-        playFailedCopy = true;
+        await rgbPlayCoordinator.run(ackGen, () => ackGen === rgbRenderGeneration, {
+          invokePlay: () => api.intelRgbEffectPlay(frozen.payload),
+          onAdopt: () => {
+            previewSnapshot = snapshot;
+            previewOverride = null;
+            ctx.store.set({ rgbStartupResult: null });
+            effectUiState = 'playing';
+            playingEffectId = frozen.effectId;
+            rgbLeaveEffectPlaying = true;
+            schedulePoll();
+          },
+          onCurrentReject: () => {
+            effectUiState = 'stopped';
+            playingEffectId = null;
+            rgbLeaveEffectPlaying = false;
+            playFailedCopy = true;
+          },
+        });
       } finally {
         nativeBusy = false;
         draw();
       }
     }
-
     async function stopEffect(): Promise<void> {
       if (nativeBusy) return;
       nativeBusy = true;
@@ -240,12 +300,14 @@ export const rgbPage: Page = {
       try {
         await api.intelRgbEffectStop();
         effectUiState = 'stopped';
+        playingEffectId = null;
         previewSnapshot = null;
-        previewOverride = cloneZones(lastAppliedZones);
+        previewOverride = cloneZones(playRestoreUsed ?? ackedZones ?? zoneState);
         rgbLeaveEffectPlaying = false;
         playFailedCopy = false;
       } catch {
         effectUiState = 'failed';
+        playingEffectId = null;
         previewSnapshot = null;
         rgbLeaveEffectPlaying = false;
         schedulePoll();
@@ -254,7 +316,6 @@ export const rgbPage: Page = {
         draw();
       }
     }
-
     function applyPreset(preset: RgbPreset): void {
       zoneState = cloneZones(preset.zones);
       effectKind = preset.effect.kind;
@@ -621,6 +682,7 @@ export const rgbPage: Page = {
     function profilesSection(): HTMLElement {
       const gateOff = effectUiState === 'playing' || nativeBusy || profilesBusy;
       const bootResult = ctx.store.get().rgbStartupResult;
+      const bootFailureLine = rgbBootFailureLine(bootResult);
       const startupProfile = startupRgbProfileId
         ? profilesList.find((p) => p.id === startupRgbProfileId)
         : undefined;
@@ -763,7 +825,7 @@ export const rgbPage: Page = {
           draw();
         }
       }
-      const stagedMatchesApplied = JSON.stringify(rgbZonesPayload(zoneState)) === JSON.stringify(rgbZonesPayload(lastAppliedZones));
+      const stagedMatchesApplied = ackedZones !== null && rgbZonesEqual(zoneState, ackedZones);
       const saveHint = stagedMatchesApplied
         ? 'These are the colours currently shown in the controls — and on the card.'
         : 'Save stores the colours and effect currently shown in the controls — not what is on the card right now. Press Apply zones first if you want this profile to match the card.';
@@ -882,7 +944,7 @@ export const rgbPage: Page = {
               actionBtn('Apply', gateOff, () => {
                 stageProfile(profile);
                 const snapshot = cloneZones(profile.zones);
-                void applyZones(snapshot, (applied) => { lastAppliedZones = cloneZones(applied); });
+                void applyZones(snapshot, (applied) => { ackedZones = cloneZones(applied); });
               }),
               ...(profile.effectArmed !== 'static' ? [
                 actionBtn('Play', gateOff || profile.effect.targets.length === 0, () => {
@@ -935,12 +997,10 @@ export const rgbPage: Page = {
               : `Startup profile: ${startupProfile.name} — its static colours will be sent when Arc Power starts.`,
           }),
         ] : []),
-        ...(bootResult ? [
+        ...(bootFailureLine ? [
           el('p', {
             class: 'rgb-profile-boot-failed',
-            text: bootResult.effect
-              ? `The startup profile could not be started at the last start: “${bootResult.profileName}”. Press Play below, or check the controller cable.`
-              : `The startup profile could not be sent at the last start: “${bootResult.profileName}”. Press Apply zones below, or check the controller cable.`,
+            text: bootFailureLine,
           }),
         ] : []),
         ...(profilesLoadState === 'failed'
@@ -970,6 +1030,26 @@ export const rgbPage: Page = {
         el('p', { class: 'rgb-native-note', text: 'Your profiles are stored in Arc Power on this PC, not on your graphics card. Import/export of RGB profiles is not available yet.' }),
       ]);
     }
+    function computeStatusText(): string {
+      const stagedText = ackedZones !== null && rgbZonesEqual(zoneState, ackedZones)
+        ? 'Applied to controller.'
+        : 'Staged changes — not sent yet. Press Apply zones or Play.';
+      const selected = selectedProfileId ? profilesList.find((p) => p.id === selectedProfileId) : undefined;
+      const profileText = !selected
+        ? stagedText
+        : ackedZones !== null && stagedEqualsProfile(ackedZones, selected) && stagedEqualsProfile(zoneState, selected)
+          ? `Profile applied — “${selected.name}” colours are on the card.`
+          : selected.effectArmed !== 'static'
+            ? `Profile staged — “${selected.name}” is ready. Press Play to stream its effect.`
+            : `Profile staged — “${selected.name}” is shown in the controls, not sent yet. Press Apply zones or Play.`;
+      return nativeBusy
+        ? 'Sending…'
+        : effectUiState === 'playing'
+          ? (selected ? `Playing “${selected.name}” — inputs locked until Stop.` : 'Playing preview — inputs locked until Stop.')
+          : effectUiState === 'failed' || playFailedCopy
+            ? 'Last send failed — check the lighting, then try again.'
+            : profileText;
+    }
     function draw(): void {
       if (generation !== rgbRenderGeneration) return;
       const view = rgbView(device, vendorStatus, nativeStatus, effectUiState);
@@ -985,25 +1065,8 @@ export const rgbPage: Page = {
       const playEnabled = avail.play && effectArmed !== 'static';
       const playing = effectUiState === 'playing';
       const failed = effectUiState === 'failed' || playFailedCopy;
-      const stagedText = JSON.stringify(rgbZonesPayload(zoneState)) === JSON.stringify(rgbZonesPayload(lastAppliedZones))
-        ? 'Applied to controller.'
-        : 'Staged changes — not sent yet. Press Apply zones or Play.';
-      const selectedProfile = selectedProfileId ? profilesList.find((p) => p.id === selectedProfileId) : undefined;
-      const profileStatusText = !selectedProfile
-        ? stagedText
-        : stagedEqualsProfile(zoneState, selectedProfile)
-          ? `Profile applied — “${selectedProfile.name}” colours are on the card.`
-          : selectedProfile.effectArmed !== 'static'
-            ? `Profile staged — “${selectedProfile.name}” is ready. Press Play to stream its effect.`
-            : `Profile staged — “${selectedProfile.name}” is shown in the controls, not sent yet. Press Apply zones or Play.`;
-      const statusText = nativeBusy
-        ? 'Sending…'
-        : playing
-          ? (selectedProfile ? `Playing “${selectedProfile.name}” — inputs locked until Stop.` : 'Playing preview — inputs locked until Stop.')
-          : failed
-            ? 'Last send failed — check the lighting, then try again.'
-            : profileStatusText;
-      const bannerText = playing
+      const statusText = computeStatusText();
+      lastDrawnStatusText = statusText;      const bannerText = playing
         ? RGB_EFFECT_PLAYING_COPY
         : failed
           ? RGB_EFFECT_FAILED_COPY
@@ -1182,7 +1245,7 @@ export const rgbPage: Page = {
                     disabled: avail.apply ? undefined : true,
                     onClick: () => {
                       const snapshot = cloneZones(zoneState);
-                      void applyZones(snapshot, (applied) => { lastAppliedZones = cloneZones(applied); });
+                      void applyZones(snapshot, (applied) => { ackedZones = cloneZones(applied); });
                     },
                   });
                 }
@@ -1195,7 +1258,7 @@ export const rgbPage: Page = {
                     disabled: avail.off ? undefined : true,
                     onClick: () => {
                       const off = allOffZones(zoneState);
-                      void applyZones(off, (applied) => { lastAppliedZones = cloneZones(applied); });
+                      void applyZones(off, (applied) => { ackedZones = cloneZones(applied); });
                     },
                   });
                 }
@@ -1276,6 +1339,8 @@ export const rgbPage: Page = {
               const reported = (status as { state?: unknown } | null)?.state;
               effectUiState = reported === 'playing' ? 'playing' : reported === 'failed' ? 'failed' : 'stopped';
               rgbLeaveEffectPlaying = effectUiState === 'playing';
+              const syncedEffect = (status as { effect?: unknown } | null)?.effect;
+              playingEffectId = syncedEffect === 'breathe' || syncedEffect === 'rainbow' ? syncedEffect : null;
               if (effectUiState === 'playing' && !previewSnapshot) {
                 const effectId = (status as { effect?: unknown } | null)?.effect;
                 const startupProfile = startupRgbProfileId
@@ -1335,6 +1400,10 @@ export const rgbPage: Page = {
     if (rgbLeaveEffectPlaying) {
       rgbLeaveEffectPlaying = false;
       void api.intelRgbEffectStop().catch(() => {});
+    } else {
+      // Any Play still in flight belongs to the departed visit: mark
+      // every pending owner so its ack cleans up instead of adopting.
+      rgbPlayCoordinator.markAllDeparted();
     }
   },
 };

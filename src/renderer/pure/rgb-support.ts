@@ -444,6 +444,87 @@ export function rgbZonesPayload(zones: RgbZonesState): RgbWireZones {
   };
 }
 
+/** Payload-JSON equality of two zone states (the acked-applied test). */
+export function rgbZonesEqual(a: RgbZonesState, b: RgbZonesState): boolean {
+  return JSON.stringify(rgbZonesPayload(a)) === JSON.stringify(rgbZonesPayload(b));
+}
+
+/**
+ * Per-request Play ownership coordinator (B2). A module-level
+ * lifecycle chain encompasses each whole attempt: wait for turn ->
+ * recheck departed/stale -> invoke Play -> ack handling (adopt, or
+ * Stop cleanup when departed) -> cleanup completion. The chain
+ * advances only when an attempt fully settles, so a later Play can
+ * never invoke (or be orphaned by) an earlier attempt's cleanup.
+ * Backend identity settlement remains a backstop; this renderer
+ * serialization is primary — the backend cannot stop a stream the
+ * renderer never sends Stop for.
+ */
+export interface RgbPlayAttempt {
+  invokePlay: () => Promise<unknown>;
+  onAdopt: () => void;
+  onCurrentReject?: () => void;
+}
+
+export interface RgbPlayCoordinator {
+  run(gen: number, isCurrent: () => boolean, attempt: RgbPlayAttempt): Promise<void>;
+  markAllDeparted(): void;
+  pendingCount(): number;
+}
+
+export function createRgbPlayCoordinator(deps: { invokeStop: () => Promise<unknown> }): RgbPlayCoordinator {
+  let chain: Promise<void> = Promise.resolve();
+  const pending = new Set<{ gen: number; departed: boolean }>();
+  return {
+    pendingCount: () => pending.size,
+    markAllDeparted: () => {
+      for (const owner of pending) owner.departed = true;
+    },
+    run: (gen, isCurrent, attempt) => {
+      const owner = { gen, departed: false };
+      pending.add(owner);
+      const settled = (async (): Promise<void> => {
+        await chain;
+        if (owner.departed || !isCurrent()) return;
+        let outcome: 'adopt' | 'cleanup' | 'reject-current';
+        try {
+          await attempt.invokePlay();
+          outcome = owner.departed || !isCurrent() ? 'cleanup' : 'adopt';
+        } catch {
+          outcome = owner.departed || !isCurrent() ? 'cleanup' : 'reject-current';
+        }
+        if (outcome === 'adopt') {
+          attempt.onAdopt();
+        } else if (outcome === 'cleanup') {
+          try { await deps.invokeStop(); } catch { /* departed cleanup is best-effort */ }
+        } else {
+          attempt.onCurrentReject?.();
+        }
+      })();
+      chain = settled.then(() => undefined, () => undefined);
+      return settled.finally(() => { pending.delete(owner); });
+    },
+  };
+}
+
+export type RgbPollDecision = 'noop' | 'status-only' | 'draw';
+
+/**
+ * Poll redraw discipline (B5): an unchanged effect status must not
+ * redraw (that would restart CSS animations and drop focus). Only a
+ * changed status line mutates its text node; state/effect changes draw.
+ */
+export function rgbPollDecision(input: {
+  prevState: RgbEffectState;
+  nextState: RgbEffectState;
+  prevEffect: RgbEffectId | null;
+  nextEffect: RgbEffectId | null;
+  statusTextChanged: boolean;
+}): RgbPollDecision {
+  if (input.prevState !== input.nextState || input.prevEffect !== input.nextEffect) return 'draw';
+  return input.statusTextChanged ? 'status-only' : 'noop';
+}
+
 export interface RgbEffectPlayRequest {
   effect: RgbEffectId;
   targets: readonly RgbZoneId[];
@@ -477,6 +558,39 @@ export function rgbEffectPlayPayload(request: RgbEffectPlayRequest): RgbEffectPl
     payload.colour = { r: channels[0], g: channels[1], b: channels[2] };
   }
   return payload;
+}
+
+export interface RgbFrozenPlayRequest {
+  payload: RgbEffectPlayPayload;
+  effectId: RgbEffectId;
+}
+
+/**
+ * Freeze a Play request at click time (B7): materializes the full
+ * wire payload synchronously from the click-time control values, so
+ * a coordinator-queued invocation can never observe post-click edits
+ * to the mutable page state. The builders allocate fresh objects
+ * throughout (targets copied, zone objects rebuilt from primitives),
+ * so the frozen payload shares no references with the sources.
+ */
+export function buildFrozenPlayRequest(input: {
+  effectKind: RgbEffectId;
+  effectColourHex: string;
+  effectSpeed: number;
+  effectTargets: readonly RgbZoneId[];
+  zones: RgbZonesState;
+  restoreZones: RgbZonesState;
+}): RgbFrozenPlayRequest {
+  const effectId = input.effectKind;
+  const payload = rgbEffectPlayPayload({
+    effect: effectId,
+    targets: [...input.effectTargets],
+    speed: input.effectSpeed,
+    colourHex: input.effectColourHex,
+    zones: input.zones,
+    restoreZones: input.restoreZones,
+  });
+  return { payload, effectId };
 }
 
 export interface RgbControlAvailability {

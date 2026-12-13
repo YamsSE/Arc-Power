@@ -15,6 +15,7 @@ import type {
   TelemetrySample,
   VendorDeviceInfo,
 } from './types.ts';
+import type { RgbZonesState } from './pure/rgb-support.ts';
 
 // M6: the old #/overlay page (the Overlay Settings page) MOVED into the
 // Monitoring page as a sub-view in M9 - the PageId is gone; the old hash
@@ -137,10 +138,15 @@ export interface AppState {
   latestSamples: Record<string, TelemetrySample>;
   /** M3-A: the last OC apply outcome (dashboard "OC working" health row). */
   lastApply: LastApply | null;
-  /** Intel LE RGB: failed startup-profile send/stream at this launch
-   *  (per-launch memory only; the RGB page shows it until the next
-   *  successful manual Apply/Play). Success is silent: null. */
-  rgbStartupResult: { status: 'failed'; profileName: string; effect: boolean; at: number } | null;
+  /** Intel LE RGB startup outcome for this launch (per-launch memory
+   *  only): `failed` renders the page failure line until the next
+   *  successful manual Apply/Play; `applied` carries the zones the
+   *  boot send/stream acknowledged so the page seeds its acked state
+   *  honestly (never claims applied from staged defaults). */
+  rgbStartupResult:
+    | { status: 'failed'; profileName: string; effect: boolean; at: number }
+    | { status: 'applied'; profileName: string; effect: boolean; zones: RgbZonesState; at: number }
+    | null;
   /** Display-driver registry date ("7-5-2026") from the driver-info IPC. */
   driverDate: string | null;
   /** M2C-B B3: app version for the header line (app:version IPC). */

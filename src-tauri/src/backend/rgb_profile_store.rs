@@ -163,13 +163,6 @@ fn sanitize_effect(value: Option<&Value>) -> StoredEffect {
         .to_owned();
     let speed = clamp_int(object.and_then(|o| o.get("speed")), 1.0, 10.0, 5.0);
     let mut seen = HashSet::new();
-    if let Some(list) = object.and_then(|o| o.get("targets")).and_then(Value::as_array) {
-        for item in list {
-            if let Some(name) = item.as_str() {
-                let _ = name;
-            }
-        }
-    }
     let raw_targets: Vec<String> = object
         .and_then(|o| o.get("targets"))
         .and_then(Value::as_array)
@@ -245,6 +238,9 @@ fn sanitize_envelope(value: &Value) -> Envelope {
     let mut seen_names = HashSet::new();
     if let Some(list) = object.get("profiles").and_then(Value::as_array) {
         for entry in list {
+            if profiles.len() >= MAX_PROFILES {
+                break;
+            }
             let Some(profile) = sanitize_profile(entry) else { continue };
             if !seen_ids.insert(profile.id.clone()) {
                 continue;
@@ -837,6 +833,26 @@ mod tests {
         assert!(kept.get("board").is_none(), "malformed board dropped, entry kept");
         assert_eq!(profiles[1]["createdAt"], "2026-02-02T00:00:00.000Z", "missing timestamp filled from sibling");
         assert_eq!(listed["startupRgbProfileId"], Value::Null, "dangling startup id cleared");
+    }
+
+    #[test]
+    fn sanitize_bounds_oversized_sidecar_to_twenty() {
+        let temp = Temp::new();
+        let mut profiles = Vec::new();
+        for i in 0..23 {
+            profiles.push(json!({
+                "id": format!("p{i}"), "name": format!("Profile {i}"),
+                "createdAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-01T00:00:00.000Z"
+            }));
+        }
+        let doc = json!({"schemaVersion": 1, "startupRgbProfileId": "p22", "profiles": profiles});
+        std::fs::write(temp.file_path(), serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        let empty = json!({"t": "array", "v": []});
+        let listed = invoke("rgb-profile-list", &empty, &temp.0, false).unwrap();
+        let kept = listed["profiles"].as_array().unwrap();
+        assert_eq!(kept.len(), 20, "first 20 survivors retained");
+        assert_eq!(kept[19]["id"], "p19");
+        assert_eq!(listed["startupRgbProfileId"], Value::Null, "startup id pointing past the cap is dropped");
     }
 
     #[test]
