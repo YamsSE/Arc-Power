@@ -8958,7 +8958,6 @@ input[type="number"] {
   align-items: flex-start;
   justify-content: space-between;
   gap: 14px;
-  width: 100%;
   min-width: 0;
   min-height: 0;
   margin: 0;
@@ -8995,6 +8994,10 @@ input[type="number"] {
 .recording-section-heading .recording-section-toggle:hover .recording-panel-note,
 .recording-section-heading .recording-section-toggle:focus-visible .recording-panel-note { color: color-mix(in srgb, var(--text-muted) 80%, var(--text)); }
 .recording-section-heading > .recording-panel-badge { margin-right: 56px; }
+/* Audio summary sibling of the toggle: a full-width second line inside
+   the heading row (visible while collapsed, by design), re-inset by the
+   same 16px as the heading copy because the heading spans the panel frame. */
+.recording-section-heading > .recording-audio-summary { flex: 1 1 100%; margin: 9px 0 0 16px; }
 @media (max-width: 700px) {
   .recording-section-heading > .recording-panel-badge { margin-right: 0; }
 }
