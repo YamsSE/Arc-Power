@@ -569,7 +569,7 @@ function renderCapturePanel(): HTMLElement {
   const replayLength = working?.replayLengthSec ?? DEFAULT_REPLAY_LENGTH_SEC;
   let collapsed = readRecordingSectionCollapsed('capture');
   const body = el('div', {
-    class: collapsed ? 'recording-collapse-body is-hidden' : 'recording-collapse-body',
+    class: collapsed ? 'recording-collapse-body recording-panel is-hidden' : 'recording-collapse-body recording-panel',
     id: 'recording-capture-collapse-body',
     ...(collapsed ? { hidden: true } : {}),
   }, [
@@ -615,7 +615,7 @@ function renderCapturePanel(): HTMLElement {
     ]),
     chevron,
   ]);
-  return el('section', { class: 'recording-panel recording-capture-panel' }, [
+  return el('section', { class: 'recording-section recording-capture-panel' }, [
     el('div', { class: 'recording-panel-heading recording-section-heading' }, [toggle]),
     body,
   ]);
@@ -894,18 +894,18 @@ function renderQualitySettings(): HTMLElement {
   const resolution = select(selectedResolution, RESOLUTIONS, 'Resolution', (value) => stagePatch({ resolution: value }));
   let qualityCollapsed = readRecordingSectionCollapsed('quality');
   const qualityBody = el('div', {
-    class: 'recording-collapse-body' + (qualityCollapsed ? ' is-hidden' : ''),
+    class: 'recording-collapse-body recording-panel' + (qualityCollapsed ? ' is-hidden' : ''),
     id: 'recording-quality-collapse-body',
     hidden: qualityCollapsed,
   }, [
     el('div', { class: 'recording-settings-grid' }, [
     fieldGroup('Frame rate', fps),
-      field('Resolution', resolution),
       field('Encoder', encoder),
-      field('Rate control', rateControlSelect),
       ...(rateControl === 'CBR' || rateControl === 'VBR' ? [field('Bitrate (Kbps)', bitrate)] : []),
-      ...(rateControl === 'VBR' ? [field('Maximum bitrate (Kbps)', maxBitrate)] : []),
       ...(rateControl === 'CQP' || rateControl === 'ICQ' ? [field(rateControl === 'CQP' ? 'Quantizer' : 'Quality', rateQuality)] : []),
+      field('Resolution', resolution),
+      field('Rate control', rateControlSelect),
+      ...(rateControl === 'VBR' ? [field('Maximum bitrate (Kbps)', maxBitrate)] : []),
     ]),
     renderGpuEncoderInventory(),
     el('div', { class: 'recording-quality-meta' }, [
@@ -950,7 +950,7 @@ function renderQualitySettings(): HTMLElement {
     ]),
     el('span', { class: 'recording-section-chevron', text: qualityCollapsed ? '\u25B8' : '\u25BE', 'aria-hidden': 'true' }),
   ]);
-  return el('section', { class: 'recording-panel recording-quality-panel' }, [
+  return el('section', { class: 'recording-section recording-quality-panel' }, [
     el('div', { class: 'recording-panel-heading recording-panel-heading-compact recording-section-heading' }, [
       qualityToggle,
       el('span', { class: 'recording-panel-badge', text: 'Applies to video and clips' }),
@@ -983,7 +983,7 @@ function renderReplaySettings(): HTMLElement {
     text: replayCollapsed ? '\u25B8' : '\u25BE',
   });
   const replayBody = el('div', {
-    class: replayCollapsed ? 'recording-collapse-body is-hidden' : 'recording-collapse-body',
+    class: replayCollapsed ? 'recording-collapse-body recording-panel is-hidden' : 'recording-collapse-body recording-panel',
     id: 'recording-replay-collapse-body',
     ...(replayCollapsed ? { hidden: true } : {}),
   }, [
@@ -1012,7 +1012,7 @@ function renderReplaySettings(): HTMLElement {
     replayBody.classList.toggle('is-hidden', replayCollapsed);
     replayBody.hidden = replayCollapsed;
   });
-  return el('section', { class: 'recording-panel recording-replay-settings' }, [
+  return el('section', { class: 'recording-section recording-replay-settings' }, [
     el('div', { class: 'recording-panel-heading recording-panel-heading-compact recording-section-heading' }, [
       replayToggle,
       el('span', { class: 'recording-panel-badge', text: '5–3600 seconds' }),
@@ -1118,7 +1118,7 @@ function renderAudioSettings(): HTMLElement {
     ]),
   ]);
   const audioBody = el('div', {
-    class: audioCollapsed ? 'recording-collapse-body is-hidden' : 'recording-collapse-body',
+    class: audioCollapsed ? 'recording-collapse-body recording-panel is-hidden' : 'recording-collapse-body recording-panel',
     id: 'recording-audio-collapse-body',
     hidden: audioCollapsed,
   }, [audioSections]);
@@ -1150,7 +1150,7 @@ function renderAudioSettings(): HTMLElement {
     ]),
     audioChevron,
   ]);
-  return el('section', { class: 'recording-panel recording-audio-panel' }, [
+  return el('section', { class: 'recording-section recording-audio-panel' }, [
     el('div', { class: 'recording-panel-heading recording-panel-heading-compact recording-section-heading' }, [
       audioToggle,
       el('div', { class: 'recording-audio-summary' }, [
@@ -1217,7 +1217,7 @@ function renderRecordingFilesAndHotkeys(): HTMLElement {
           ? 'Space unavailable'
           : `${formatBytes(storageInfo.freeBytes)} free${storageInfo.totalBytes === null ? '' : ` of ${formatBytes(storageInfo.totalBytes)}`}`;
   let filesCollapsed = readRecordingSectionCollapsed('files');
-  const body = el('div', { class: `recording-collapse-body${filesCollapsed ? ' is-hidden' : ''}`, id: 'recording-files-collapse-body' }, [
+  const body = el('div', { class: `recording-collapse-body recording-panel${filesCollapsed ? ' is-hidden' : ''}`, id: 'recording-files-collapse-body' }, [
     el('div', { class: 'recording-merged-subgroup' }, [
       el('div', { class: 'recording-merged-subgroup-heading' }, [
         el('h3', { text: 'Save location' }),
@@ -1270,7 +1270,7 @@ function renderRecordingFilesAndHotkeys(): HTMLElement {
     ]),
     chevron,
   ]) as HTMLButtonElement;
-  return el('section', { class: 'recording-panel recording-recording-settings-card', 'aria-label': 'Save location and hotkeys' }, [
+  return el('section', { class: 'recording-section recording-recording-settings-card', 'aria-label': 'Save location and hotkeys' }, [
     el('div', { class: 'recording-panel-heading recording-panel-heading-compact recording-section-heading' }, [
       toggle,
       el('span', { class: 'recording-panel-badge', text: 'Global' }),

@@ -3971,8 +3971,8 @@ input[type="number"] {
 .recording-replay-toggle-copy strong { color: var(--text); font: 650 13px var(--font); }
 .recording-replay-toggle-card .recording-check-row { flex: 0 0 auto; white-space: nowrap; }
 .recording-capture-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
-.recording-capture-target-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(160px, .42fr) auto; align-items: end; gap: 10px; margin-top: 12px; padding-top: 11px; border-top: 1px solid color-mix(in srgb, var(--border) 55%, transparent); }
-.recording-target-refresh { align-self: end; white-space: nowrap; }
+.recording-capture-target-row { display: grid; grid-template-columns: minmax(0, min(58%, 768px)) 180px auto; justify-content: start; align-items: end; gap: 10px 16px; margin-top: 12px; padding-top: 11px; border-top: 1px solid color-mix(in srgb, var(--border) 55%, transparent); }
+.recording-target-refresh { align-self: start; margin-top: 25px; white-space: nowrap; }
 .btn-recording-stop { background: color-mix(in srgb, var(--danger) 86%, #6b1020); border-color: var(--danger); color: #fff; font-weight: 650; }
 .btn-recording-stop:hover:not(:disabled) { background: var(--danger); border-color: var(--danger); }
 .recording-inline-note, .recording-inline-error { color: var(--text-dim); font-size: 12px; }
@@ -6682,10 +6682,19 @@ input[type="number"] {
   filter: blur(9px);
 }
 
-/* Keep video encoding controls and inventory legible as the Recording panel
-   narrows inside the app window. */
+/* Quality fields form a compact two-row cluster at the panel's left:
+   Frame rate | Encoder | Bitrate-or-Quality, then Resolution | Rate
+   control. Fields shrink toward their floor as the panel narrows and
+   stack on small windows instead of stretching across the panel. */
 .recording-quality-panel .recording-settings-grid {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+  grid-template-columns: repeat(3, minmax(min(100%, 210px), 232px));
+  justify-content: start;
+}
+.recording-quality-panel .recording-fps-control:has(> .recording-fps-custom[hidden]) {
+  grid-template-columns: minmax(0, 1fr);
+}
+@media (max-width: 700px) {
+  .recording-quality-panel .recording-settings-grid { grid-template-columns: 1fr; }
 }
 .recording-quality-panel .recording-encoder-row {
   align-items: flex-start;
@@ -8922,36 +8931,42 @@ input[type="number"] {
   .tuning-section-heading-copy .tuning-control-description { transition: none; }
 }
 /* Recording collapsible sections (Capture Controls, Quality, Replay
-   length, Save location & hotkeys, Microphone and sound source).
-   Mirrors the Tuning collapsible sections above, with the contract
-   class names: the heading container is the existing
-   .recording-panel-heading row plus .recording-section-heading, the
-   whole heading copy (eyebrow + title + optional note) sits inside
-   the real <button> toggle, and the chevron span stays inside that
-   button (pinned absolute to the container, as the Tuning Controls
-   chevron is) so hover/focus/click semantics are unchanged. The
-   body is simple display:none via .is-hidden: no height animation,
-   so re-renders cannot strand a collapsed body at a measured height.
-   Full-bleed geometry: .recording-panel carries the standard
-   14px/16px frame (--card-pad-y/--card-pad-x), so the heading row
-   extends over that frame with negative margins and re-insets its
-   content with matching padding -- .recording-section-heading-copy
-   padding-left: 16px on the left, the container's own 14px top
-   padding on top. Text positions and the expanded panel height are
-   therefore unchanged; only the hover/focus/active paint (on the
-   container, via :has()) now spans the panel edge-to-edge, and the
-   chevron is added at Tuning's 22px right track. The badge sibling
-   reserves that track (margin-right: 56px = 22px inset + 22px
-   chevron + 12px gap), exactly as .tuning-control-heading-actions
-   does. */
+   length, Save location & hotkeys, Microphone and sound source) in the
+   Fan Curve heading grammar: the outer <section> is a FLAT wrapper (no
+   border, padding or background -- the capture panel's old gradient is
+   matched by the body card's flat --bg-elev fill), the heading row sits
+   flat above the body card with a 1px divider under it and a 10px gap
+   to the card, and the collapse body itself carries the bordered
+   .recording-panel card frame (14px/16px, --bg-elev). The whole heading
+   copy (eyebrow kicker + title + optional note subtitle) stays inside
+   the real <button> toggle and the chevron span stays inside that
+   button, pinned absolute to the title row at Tuning's 22px right
+   track; hover/focus/active paint is on the heading container via
+   :has() (full-bleed across the flat row, paint only, no movement).
+   Body visibility stays simple display:none via .is-hidden (no height
+   animation). Heading texts and badges are unchanged; the badge
+   sibling reserves the chevron track (margin-right: 56px = 22px inset
+   + 22px chevron + 12px gap). The audio summary sits in the heading
+   row right of the title, before that same chevron track, so it stays
+   visible while collapsed without displacing the chevron. */
+.recording-section { min-width: 0; }
+.recording-section.recording-capture-panel { border: 0; background: transparent; box-shadow: none; }
+.recording-section > .recording-collapse-body.recording-panel { margin-top: 0; }
+/* The body card frame owns the top inset now; the first body child's
+   own top margin (profile strip, settings grid, audio sections, merged
+   subgroup) would otherwise double it. */
+.recording-section > .recording-collapse-body > :first-child { margin-top: 0; }
 .recording-section-heading {
   position: relative;
-  margin: -14px -16px 0;
-  padding: 14px 0 0;
+  margin: 0 0 10px;
+  padding: 6px 0 8px;
+  border-bottom: 1px solid var(--border);
   flex-wrap: wrap;
-  border-radius: 5px 5px 0 0;
   transition: background-color .14s ease, box-shadow .14s ease;
 }
+/* Collapsed: no body card follows, so the divider meets the next
+   section's normal column gap instead of gap + 10px. */
+.recording-section:has(> .recording-collapse-body.is-hidden) > .recording-section-heading { margin-bottom: 0; }
 .recording-section-heading .recording-section-toggle {
   flex: 1 1 auto;
   display: flex;
@@ -8990,30 +9005,35 @@ input[type="number"] {
   min-width: 0;
   padding-left: 16px;
 }
-.recording-section-heading .recording-section-heading-copy .recording-panel-note { transition: color .14s ease; }
+.recording-section-heading .recording-eyebrow { line-height: 1.3; }
+.recording-section-heading .recording-panel-title { margin: 2px 0 0; font-size: 15px; font-weight: 600; }
+.recording-section-heading .recording-section-heading-copy .recording-panel-note { margin-top: 3px; transition: color .14s ease; }
 .recording-section-heading .recording-section-toggle:hover .recording-panel-note,
 .recording-section-heading .recording-section-toggle:focus-visible .recording-panel-note { color: color-mix(in srgb, var(--text-muted) 80%, var(--text)); }
 .recording-section-heading > .recording-panel-badge { margin-right: 56px; }
-/* Audio summary sibling of the toggle: a full-width second line inside
-   the heading row (visible while collapsed, by design), re-inset by the
-   same 16px as the heading copy because the heading spans the panel frame. */
-.recording-section-heading > .recording-audio-summary { flex: 1 1 100%; margin: 9px 0 0 16px; }
+/* Audio summary sibling of the toggle: in the heading row, right of
+   the title and before the reserved chevron track (margin-right 56px,
+   centred like the badges), visible expanded and collapsed. */
+.recording-section-heading > .recording-audio-summary {
+  flex: 0 1 auto;
+  margin: 0 56px 0 auto;
+  align-self: center;
+  border-bottom: 0;
+}
 @media (max-width: 700px) {
   .recording-section-heading > .recording-panel-badge { margin-right: 0; }
+  .recording-section-heading > .recording-audio-summary { flex: 1 1 100%; margin: 9px 0 0 16px; }
 }
-/* Chevron vertical placement: pinned right:22px like the Tuning
-   Controls chevron, with its top at the title line-box top measured
-   from the container top (the panel's inner top edge): container top
-   padding 14px (--card-pad-y) + eyebrow line (11px at the inherited
-   1.45 line-height, ~16px) + .recording-panel-title margin-top 3px
-   = 33px. Its centre (33 + 11 = 44px) therefore sits ~1-2px below
-   the ~18-20px title line's centre. The span stays a child of the
-   toggle button, and its box is identical in every state (paint
-   only on hover/focus/active), so nothing reflows. */
+/* Chevron vertical placement: pinned right:22px like Tuning, its top
+   at the title line-box top (heading padding-top 6px + eyebrow line
+   11px at line-height 1.3, ~14px + title margin-top 2px = ~22px, so
+   top:21px puts its centre on the title centre). The span stays a
+   child of the toggle button, and its box is identical in every
+   state (paint only on hover/focus/active), so nothing reflows. */
 .recording-section-heading .recording-section-chevron {
   position: absolute;
   right: 22px;
-  top: 33px;
+  top: 21px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -9032,7 +9052,7 @@ input[type="number"] {
 .recording-section-heading .recording-section-toggle:hover .recording-section-chevron,
 .recording-section-heading .recording-section-toggle:focus-visible .recording-section-chevron { opacity: 1; color: var(--text); background: color-mix(in srgb, var(--accent) 10%, transparent); border-color: color-mix(in srgb, var(--accent) 32%, transparent); }
 .recording-section-heading .recording-section-toggle:active .recording-section-chevron { background: color-mix(in srgb, var(--accent) 16%, transparent); }
-.recording-panel .recording-collapse-body.is-hidden { display: none; }
+.recording-section > .recording-collapse-body.is-hidden { display: none; }
 @media (prefers-reduced-motion: reduce) {
   .recording-section-heading,
   .recording-section-heading .recording-section-chevron,
