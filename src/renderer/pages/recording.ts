@@ -1094,37 +1094,72 @@ function renderAudioSettings(): HTMLElement {
   });
   const processCount = audio.customProcesses.filter(Boolean).length;
   const sourceLabel = audio.sourceMode === 'custom' ? `${processCount}/3 processes` : 'Full PC';
+  let audioCollapsed = readRecordingSectionCollapsed('audio');
+  const audioSections = el('div', { class: 'recording-audio-sections' }, [
+    el('div', { class: 'recording-audio-section' }, [
+      el('h3', { text: 'Microphone' }),
+      el('label', { class: 'recording-check-row' }, [microphoneEnabled, el('span', { text: 'Include microphone' })]),
+      field('Device', microphoneDevice),
+      field('Volume', volumeControl(audio.microphone.volume, 'Microphone volume', (value) => stagePatch({ audio: { microphone: { volume: value } } }, false))),
+      el('label', { class: 'recording-check-row' }, [microphoneMono, el('span', { text: 'Force mono' })]),
+    ]),
+    el('div', { class: 'recording-audio-section' }, [
+      el('h3', { text: 'Sound source' }),
+      field('Capture source', sourceMode, 'Full PC or up to 3 processes.'),
+      el('label', { class: 'recording-check-row' }, [systemEnabled, el('span', { text: 'Include full PC audio' })]),
+      field('Output device', systemDevice),
+      field('Output volume', volumeControl(audio.system.volume, 'System audio volume', (value) => stagePatch({ audio: { system: { volume: value } } }, false))),
+      el('div', { class: 'recording-process-fields' }, [
+        el('span', { class: 'recording-field-label', text: 'Processes (up to 3)' }),
+        ...processSelects,
+        button(recordingProcessesBusy ? 'Refreshing…' : 'Refresh process list', () => void refreshRecordingProcesses(), 'btn btn-secondary recording-process-refresh', recordingProcessesBusy),
+        el('span', { class: 'recording-field-note', text: recordingProcesses.length ? `${recordingProcesses.length} running processes available.` : 'Refresh to load running processes.' }),
+      ]),
+    ]),
+  ]);
+  const audioBody = el('div', {
+    class: audioCollapsed ? 'recording-collapse-body is-hidden' : 'recording-collapse-body',
+    id: 'recording-audio-collapse-body',
+    hidden: audioCollapsed,
+  }, [audioSections]);
+  const audioChevron = el('span', { class: 'recording-section-chevron', text: audioCollapsed ? '\u25B8' : '\u25BE', 'aria-hidden': 'true' });
+  const audioToggle = el('button', {
+    class: 'recording-section-toggle',
+    type: 'button',
+    'aria-expanded': String(!audioCollapsed),
+    'aria-controls': 'recording-audio-collapse-body',
+    'aria-label': audioCollapsed ? 'Expand Audio' : 'Collapse Audio',
+    title: audioCollapsed ? 'Expand Audio' : 'Collapse Audio',
+    onClick: () => {
+      const focusInsideBody = audioBody.contains(document.activeElement);
+      audioCollapsed = !audioCollapsed;
+      writeRecordingSectionCollapsed('audio', audioCollapsed);
+      audioBody.classList.toggle('is-hidden', audioCollapsed);
+      audioBody.hidden = audioCollapsed;
+      const label = audioCollapsed ? 'Expand Audio' : 'Collapse Audio';
+      audioToggle.setAttribute('aria-expanded', String(!audioCollapsed));
+      audioToggle.setAttribute('aria-label', label);
+      audioToggle.title = label;
+      audioChevron.textContent = audioCollapsed ? '\u25B8' : '\u25BE';
+      if (audioCollapsed && focusInsideBody) audioToggle.focus();
+    },
+  }, [
+    el('span', { class: 'recording-section-heading-copy' }, [
+      el('span', { class: 'recording-eyebrow', text: 'Audio capture' }),
+      el('span', { class: 'recording-panel-title', text: 'Microphone and sound source' }),
+    ]),
+    audioChevron,
+  ]);
   return el('section', { class: 'recording-panel recording-audio-panel' }, [
-    el('div', { class: 'recording-panel-heading recording-panel-heading-compact' }, [
-      el('div', {}, [el('span', { class: 'recording-eyebrow', text: 'Audio capture' }), el('h2', { class: 'recording-panel-title', text: 'Microphone and sound source' })]),
-    ]),
-    el('div', { class: 'recording-audio-summary' }, [
-      el('div', { class: 'recording-audio-summary-item' }, [el('span', { text: 'Microphone' }), el('strong', { class: audio.microphone.enabled ? 'text-ok' : undefined, text: audio.microphone.enabled ? 'On' : 'Off' })]),
-      el('div', { class: 'recording-audio-summary-item' }, [el('span', { text: 'Source' }), el('strong', { text: sourceLabel })]),
-      el('div', { class: 'recording-audio-summary-item' }, [el('span', { text: 'Profile' }), el('strong', { class: settingsDirty ? 'text-warn' : 'text-ok', text: settingsDirty ? 'Unsaved' : 'Applied' })]),
-    ]),
-    el('div', { class: 'recording-audio-sections' }, [
-      el('div', { class: 'recording-audio-section' }, [
-        el('h3', { text: 'Microphone' }),
-        el('label', { class: 'recording-check-row' }, [microphoneEnabled, el('span', { text: 'Include microphone' })]),
-        field('Device', microphoneDevice),
-        field('Volume', volumeControl(audio.microphone.volume, 'Microphone volume', (value) => stagePatch({ audio: { microphone: { volume: value } } }, false))),
-        el('label', { class: 'recording-check-row' }, [microphoneMono, el('span', { text: 'Force mono' })]),
-      ]),
-      el('div', { class: 'recording-audio-section' }, [
-        el('h3', { text: 'Sound source' }),
-        field('Capture source', sourceMode, 'Full PC or up to 3 processes.'),
-        el('label', { class: 'recording-check-row' }, [systemEnabled, el('span', { text: 'Include full PC audio' })]),
-        field('Output device', systemDevice),
-        field('Output volume', volumeControl(audio.system.volume, 'System audio volume', (value) => stagePatch({ audio: { system: { volume: value } } }, false))),
-        el('div', { class: 'recording-process-fields' }, [
-          el('span', { class: 'recording-field-label', text: 'Processes (up to 3)' }),
-          ...processSelects,
-          button(recordingProcessesBusy ? 'Refreshing…' : 'Refresh process list', () => void refreshRecordingProcesses(), 'btn btn-secondary recording-process-refresh', recordingProcessesBusy),
-          el('span', { class: 'recording-field-note', text: recordingProcesses.length ? `${recordingProcesses.length} running processes available.` : 'Refresh to load running processes.' }),
-        ]),
+    el('div', { class: 'recording-panel-heading recording-panel-heading-compact recording-section-heading' }, [
+      audioToggle,
+      el('div', { class: 'recording-audio-summary' }, [
+        el('div', { class: 'recording-audio-summary-item' }, [el('span', { text: 'Microphone' }), el('strong', { class: audio.microphone.enabled ? 'text-ok' : undefined, text: audio.microphone.enabled ? 'On' : 'Off' })]),
+        el('div', { class: 'recording-audio-summary-item' }, [el('span', { text: 'Source' }), el('strong', { text: sourceLabel })]),
+        el('div', { class: 'recording-audio-summary-item' }, [el('span', { text: 'Profile' }), el('strong', { class: settingsDirty ? 'text-warn' : 'text-ok', text: settingsDirty ? 'Unsaved' : 'Applied' })]),
       ]),
     ]),
+    audioBody,
   ]);
 }
 
