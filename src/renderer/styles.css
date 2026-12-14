@@ -5533,13 +5533,6 @@ input[type="number"] {
 .recording-clips-content,
 .recording-manual-content { width: 100%; min-width: 0; }
 .recording-panel-column { width: 100%; min-width: 0; }
-.recording-panel.recording-capture-panel,
-.recording-panel.recording-replay-settings {
-  width: 100%;
-  background-color: var(--bg-elev);
-  background-image: none;
-}
-.recording-panel.recording-replay-settings { min-height: 0; }
 .recording-library-panel { width: 100%; }
 
 @media (max-width: 900px) {
@@ -6687,7 +6680,7 @@ input[type="number"] {
    control. Fields shrink toward their floor as the panel narrows and
    stack on small windows instead of stretching across the panel. */
 .recording-quality-panel .recording-settings-grid {
-  grid-template-columns: repeat(3, minmax(min(100%, 210px), 232px));
+  grid-template-columns: repeat(3, minmax(0, 232px));
   justify-content: start;
 }
 .recording-quality-panel .recording-fps-control:has(> .recording-fps-custom[hidden]) {
