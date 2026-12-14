@@ -1266,6 +1266,7 @@ function renderRecordingFilesAndHotkeys(): HTMLElement {
     el('span', { class: 'recording-section-heading-copy' }, [
       el('span', { class: 'recording-eyebrow', text: 'FILES & SHORTCUTS' }),
       el('h2', { class: 'recording-panel-title', text: 'Save location & hotkeys' }),
+      el('span', { class: 'recording-panel-note', text: 'Where recordings and clips are saved, and the keys that work from any window.' }),
     ]),
     chevron,
   ]) as HTMLButtonElement;
@@ -1274,7 +1275,6 @@ function renderRecordingFilesAndHotkeys(): HTMLElement {
       toggle,
       el('span', { class: 'recording-panel-badge', text: 'Global' }),
     ]),
-    el('p', { class: 'recording-panel-note', text: 'Where recordings and clips are saved, and the keys that work from any window.' }),
     body,
   ]);
 }
