@@ -97,6 +97,11 @@ interface VfModalFacts {
   elevated: boolean;
   gateEnabled: boolean;
 }
+/** Id of the unsupported-model note in the Tuning Controls header. The
+ *  heading toggle references it via aria-describedby (sibling pattern: the
+ *  note stays outside the toggle button, so it never becomes a nested
+ *  interactive element nor part of the toggle's accessible name). */
+export const AUTO_OC_ENTRY_NOTE_ID = 'auto-oc-entry-note';
 /**
  * The Tuning Controls header's Auto Tuning entry point.
  *
@@ -121,6 +126,7 @@ export function createAutoOcOpenButton(ctx: PageContext): HTMLElement {
   });
   button.addEventListener('click', () => showAutoOcModal(ctx, button));
   const note = el('p', {
+    id: AUTO_OC_ENTRY_NOTE_ID,
     class: 'auto-oc-entry-note',
     text: AUTO_TUNING_UNSUPPORTED_NOTE,
     hidden: model !== null || !hasIdentity,

@@ -6200,7 +6200,36 @@ input[type="number"] {
    there leaves the natural height unchanged. */
 .tuning-control-surface .oc-stack:has(> .oc-card[data-control="gpuVoltOffsetV"] .voltage-offset-warning)
   .oc-card[data-control="tempLimitC"] { align-self: stretch; }
+/* Core Clock row-mate equalisation (measured @1600 and @1000, native mock):
+   the Core card is the shorter card in its row on both GPU lines - on
+   Alchemist its row-mate Power Limit carries the PL1/PL2 sysman line in an
+   implicit extra row (140.1px vs Core 120px), and on Battlemage the VF-mode
+   container compaction shrinks Core's own rows (114px vs VRAM clock 120px).
+   Stretch Core to the row height like tempLimitC above: its fixed rows keep
+   their offsets and only the empty space below the Reset footer grows. In a
+   single-column stack, or when the VF-curve / GPU-lock editor expands the
+   card to its own full-width row, stretch leaves the natural height
+   unchanged. */
+.tuning-control-surface .oc-card[data-control="gpuFreqOffsetMhz"] { align-self: stretch; }
 .tuning-control-surface .oc-card[data-control="powerLimitW"] { grid-column: 1 / -1; }
+/* Alchemist (DG2 A-series) has no VRAM card, so row 1's right slot is
+   empty: there Power Limit takes that slot beside Core Clock instead of
+   spanning full width (DOM order Core -> Power auto-places it; no
+   reordering). Battlemage keeps the full-width span above. In the
+   single-column stack (<=900px) this is a no-op: powerLimitW is already
+   grid-column:auto there. */
+.tuning-control-surface .oc-stack.oc-stack-alchemist-power-half .oc-card[data-control="powerLimitW"] { grid-column: auto; }
+/* At 901-1000px the stack is still two columns, so each card is ~375px
+   wide there; Power Limit's full-width internal template (120px / 102px /
+   72px minimums) leaves its slider track at 0px in the half-width slot
+   (measured). Mirror the <=1000px compaction the half-width sibling
+   cards already use. Below 900px the stack is single-column (this rule
+   cannot match) and the existing <=760px Power Limit rules govern. */
+@media (min-width: 901px) and (max-width: 1000px) {
+  .tuning-control-surface .oc-stack.oc-stack-alchemist-power-half .oc-card[data-control="powerLimitW"] {
+    grid-template-columns: minmax(105px, 22%) minmax(0, 1fr) 94px 62px;
+  }
+}
 .tuning-control-surface .oc-card:has(.vf-curve-editor:not([hidden])) { grid-column: 1 / -1; }
 .tuning-control-surface .oc-card[hidden] { display: none; }
 .tuning-control-surface .oc-card-head,
@@ -6346,6 +6375,7 @@ input[type="number"] {
 }
 @media (max-width: 760px) {
   .tuning-control-surface .oc-card { grid-template-columns: minmax(105px, 24%) minmax(0, 1fr) 80px; gap: 2px 8px; }
+  .tuning-control-surface .oc-slider { grid-column: 2; }
   .tuning-control-surface .tuning-diff { display: none; }
   .tuning-control-surface .oc-range { grid-column: 1 / -1; }
   .tuning-control-surface .oc-card:has(.oc-freq-mode-row) .oc-freq-mode-row { grid-column: 2; }
@@ -6367,8 +6397,40 @@ input[type="number"] {
 
 /* Keep Power Limit's value field on the same alignment as the other cards,
    while leaving its slider a longer inline track. */
+/* Slider lengthening (measured @1600, native mock): the meta column only
+   carries the 'In sync' chip (41px wide) and the title column dwarfed its
+   labels ('Power limit' 69px, driver line 84px), so both shrink and the 1fr
+   slider absorbs the freed width; the value unit then ends ~13px before the
+   Reset button (was 26.7px with the 102px meta column). Redline refinement
+   (measured before @1600: unit-to-Reset gap 12.69px, slider-to-value gap
+   10px, Reset hover does not move the button): the meta column shrinks
+   88px -> 81px, shifting the value field/unit 7px right toward the Reset
+   button's left edge (unit stays ~5.7px left of it) while the 1fr slider
+   absorbs the 7px; the 41px 'In sync' chip still fits the 81px column.
+   Second owner correction (red-line reference crop): a further +30px
+   step to a 51px meta column overshot - the unit crossed the Reset
+   button's left edge in x (signed gap ResetLeft - unitRight -24.31px,
+   measured native mock @1600/@1000, every card). The red line is a
+   guide: the unit must stop just before the Reset button. So the meta
+   column is restored 51px -> 81px here and in every governing template
+   (both >1000px rules, the <=1000px companion, and the A770 Power Limit
+   half-width rule at 901-1000px above), shifting every value field/unit
+   30px left while the 1fr slider absorbs the freed width (track still
+   ends 10px before the value field, thumb visible at max); the signed
+   gap is then +5.69px and the 41px 'In sync' chip fits the 81px column.
+   Final owner correction (red-line reference crop): the 81px
+   position proved too far left - the owner's red line sits right of
+   the unit (78px from the card's right edge in the reference rects,
+   midway between the 81px unit right edge at 103px from the card
+   right and the 'In sync' chip's left edge at 53px), while the 51px
+   step overshot it. The meta column therefore settles at 62px in
+   every governing template: the unit stops 6px before that line
+   (signed unit-to-Reset-left gap -13.31px; rows are separate, no
+   rect overlap), the 1fr slider absorbs the 19px, and the 41px
+   'In sync' chip still fits the 62px column with ~21px spare.
+   Value input/unit sizes are unchanged. */
 .tuning-control-surface .oc-card[data-control="powerLimitW"] {
-  grid-template-columns: minmax(120px, 11%) minmax(0, 1fr) 102px minmax(72px, 102px);
+  grid-template-columns: minmax(114px, 9%) minmax(0, 1fr) 102px 62px;
   grid-template-rows: 22px 30px 17px 27px;
 }
 .tuning-control-surface .oc-card[data-control="powerLimitW"] .tuning-diff { grid-column: 4; grid-row: 1; }
@@ -6387,6 +6449,7 @@ input[type="number"] {
     grid-template-columns: minmax(105px, 22%) minmax(0, 1fr) 94px;
   }
   .tuning-control-surface .oc-card[data-control="powerLimitW"] .tuning-diff { display: none; }
+  .tuning-control-surface .oc-card[data-control="powerLimitW"] .oc-slider { grid-column: 2; }
   .tuning-control-surface .oc-card[data-control="powerLimitW"] .oc-value-field { grid-column: 3; }
 }
 @media (max-width: 520px) {
@@ -6398,12 +6461,43 @@ input[type="number"] {
 
 /* Align every tuning value field to a dedicated column wide enough for its
    numeric input, unit slot and gap. This keeps the slider track separate. */
+/* Slider lengthening (measured @1600/1000, native mock): the longest title
+   ('Temperature limit', 109.6px) and driver line (103.1px) fit the 114px
+   title minimum, and the meta column only carries the 'In sync' chip (41px),
+   so both columns shrink from 23% / 102px and the 1fr slider absorbs the
+   freed width; the value unit then ends ~13px before the Reset button (was
+   26.7px). At <=1000px the meta column shrinks 94px -> 86px the same way
+   (unit-to-Reset gap 18.7px -> ~10.7px, slider 28px -> ~36px). Redline
+   refinement (measured before @1600/@1000: gaps 12.69px / 10.69px,
+   slider-to-value gap 10px, Reset hover does not move the button): the
+   meta column shrinks 88px -> 81px (>1000px) and 86px -> 81px (<=1000px,
+   mirrored in the A770 Power Limit half-width rule above), shifting the
+   value field/unit right (+7px / +5px; the B580 full-width Power Limit
+   @1000 follows the >1000px Power Limit rule, +7px) so the unit ends
+   ~5.7px left of the Reset button's left edge at both widths, while the
+   1fr slider absorbs the shift and the title minimums stay unchanged;
+   the 41px 'In sync' chip still fits the 81px column. Second owner
+   correction (see the Power Limit note above): the +30px step to a
+   51px meta column overshot (signed gap -24.31px, unit crossing the
+   Reset button's left edge in x), so both templates here (and the A770
+   Power Limit half-width rule) restore 51px -> 81px, shifting every
+   value field/unit 30px left into the freed width (the 1fr slider
+   absorbs it, so the <=1000px stubs lose the same ~30px) for a signed
+   gap of +5.69px - the unit stops just before the Reset button - and
+   the 41px 'In sync' chip fits the 81px column (native mock). Final
+   owner correction (see the Power Limit note above): the 81px
+   position proved too far left of the owner's red line (78px from
+   the card's right edge), so the meta column settles at 62px in
+   both templates here (and the A770 Power Limit half-width rule),
+   placing the unit 6px before that line (signed unit-to-Reset-left
+   gap -13.31px, no rect overlap) with the 41px 'In sync' chip still
+   fitting the 62px column (native mock @1600/@1000). */
 .tuning-control-surface .oc-card:not([data-control="powerLimitW"]) {
-  grid-template-columns: minmax(120px, 23%) minmax(0, 1fr) 102px minmax(72px, 102px);
+  grid-template-columns: minmax(114px, 18%) minmax(0, 1fr) 102px 62px;
 }
 @media (max-width: 1000px) {
-  .tuning-control-surface .oc-card:not([data-control="powerLimitW"]) {
-    grid-template-columns: minmax(105px, 22%) minmax(0, 1fr) 94px minmax(72px, 94px);
+.tuning-control-surface .oc-card:not([data-control="powerLimitW"]) {
+    grid-template-columns: minmax(105px, 22%) minmax(0, 1fr) 94px 62px;
   }
 }
 @media (max-width: 760px) {
@@ -7408,7 +7502,19 @@ input[type="number"] {
 
 /* -------------------------------------------------------------------------
    Auto Tuning modal + its Tuning Controls header entry point. */
-.auto-oc-open { flex: none; align-self: center; }
+/* Auto Tuning entry button (measured @1600, native mock B580):
+   vertically centred in the heading bar. The heading rect is 56.58px
+   tall (top 194.08, centre 222.37); at margin-top: 6px the 30px-tall
+   .btn-sm button (5px/11px padding, flex:none, align-self:center)
+   sat at top 200.08 / centre 215.08, i.e. centre -7.29px from the
+   heading centre. The entry top stays pinned at the heading top, so
+   margin-top: 13.29px (= (56.58-30)/2) puts the button top at 207.37
+   with its centre exactly on the heading centre (222.37). The entry
+   slot (13.29+30 = 43.29px) still fits inside the 56.58px heading.
+   Size is unchanged (.btn-sm defaults, 30px, 5px/11px padding); only
+   margin-top changes, so the centre now sits below the title/chevron
+   centres - heading-centre alignment wins over those rows. */
+.auto-oc-open { flex: none; align-self: center; margin-top: 13.29px; }
 /* The header entry: the button on a supported adapter, otherwise the one-line
    model note. The wrapper keeps both aligned with the heading's top row. */
 .auto-oc-entry {
@@ -7420,8 +7526,18 @@ input[type="number"] {
   min-width: 0;
   max-width: 100%;
 }
+/* margin-top 13px drops the note onto the Tuning Controls title line: 6px
+   matches the toggle's top padding (the title starts below the heading's
+   top edge, where the note sat), +4px was the first optical step, and +3px
+   more levels the first-line baselines - measured before this last step the
+   note baseline still sat ~3.6px above the title baseline (cap ~0.6px
+   above the title cap), so +3px brings the baselines level (residual <1px)
+   with the smaller note caps below the title caps on the shared baseline.
+   The second note line then pairs with the subtitle. The supported-adapter
+   Auto Tuning button shares this entry slot but carries no such margin and
+   keeps its existing title-row placement. */
 .auto-oc-entry-note {
-  margin: 0;
+  margin: 13px 0 0;
   max-width: min(320px, 46vw);
   color: var(--text-muted);
   font-size: 11.5px;
@@ -7430,7 +7546,7 @@ input[type="number"] {
 }
 .auto-oc-entry-note[hidden] { display: none; }
 @media (max-width: 640px) {
-  .auto-oc-entry-note { max-width: 100%; font-size: 11px; text-align: left; }
+  .auto-oc-entry-note { max-width: 100%; font-size: 11px; text-align: left; margin-top: 0; }
 }
 .auto-oc-mode {
   display: inline-flex; gap: 2px; width: max-content; padding: 2px;
@@ -8707,7 +8823,19 @@ input[type="number"] {
    heading button (it is its own control, never nested). The hover fill is
    painted on the heading row itself (see the rules below), so no state
    change moves anything. */
-.tuning-control-heading-actions { display: flex; align-items: flex-start; gap: 8px; flex: 0 0 auto; margin-left: auto; }
+/* The actions block (Auto Tuning note/button) sits immediately LEFT of the
+   chevron: its right margin reserves the chevron track at the far right -
+   22px inset + 22px chevron + 12px gap to the chevron = 56px - so the note's
+   right edge is exactly 12px left of the chevron while the chevron keeps
+   Fan Curve's 22px inset. The chevron span itself is pinned to that track
+   (see the :not(.tuning-fan-heading) rules below); it stays inside the
+   toggle button, so click/hover/focus semantics are unchanged. */
+.tuning-control-heading-actions { display: flex; align-items: flex-start; gap: 8px; flex: 0 0 auto; margin-left: auto; margin-right: 56px; }
+@media (max-width: 640px) {
+  /* The actions wrap onto their own line here, so the reserved chevron
+     track (margin-right above) no longer applies. */
+  .tuning-control-heading-actions { margin-right: 0; }
+}
 /* A heading whose title block cannot fit beside its action note wraps the
    action onto its own line instead of squeezing the title into a 45px
    column. At normal widths nothing wraps, so 1600px is unchanged. */
@@ -8744,13 +8872,20 @@ input[type="number"] {
   font: inherit;
   text-align: left;
 }
-/* Chevron right-track alignment: in Tuning Controls the toggle's right
-   track is the 12px flex gap to the heading-actions sibling plus the
-   toggle's 10px right padding - a 22px inset from the heading edge. Fan
-   Curve has no sibling, so the same 22px track is spelled out here; the
-   Auto Tuning action is untouched and Fan's hit area (the toggle box) is
-   unchanged - only its inner right padding grows. */
+/* Chevron right-track alignment (22px inset from the heading's right edge
+   in BOTH headings; Fan's chevron does not move). Fan Curve has no actions
+   sibling, so its track is the toggle's 22px right padding. In Tuning
+   Controls the actions sibling (note/button) would otherwise push the
+   in-flow chevron left of that track, so the Controls chevron is pinned
+   absolute to the same 22px track (top 6px + its 1px margin = the 7px
+   offset the in-flow chevron had from the toggle's 6px padding) and the
+   actions block reserves chevron+gap (see the margin-right
+   on .tuning-control-heading-actions). The span stays a child of the
+   toggle button: clicks on it still toggle, and :hover/:focus-visible
+   still reach it through the button, so the semantics are unchanged. */
 .tuning-fan-heading .tuning-section-toggle { padding-right: 22px; }
+.tuning-control-heading:not(.tuning-fan-heading) { position: relative; }
+.tuning-control-heading:not(.tuning-fan-heading) .tuning-section-chevron { position: absolute; right: 22px; top: 6px; }
 .tuning-section-toggle:focus-visible { outline: none; }
 .tuning-control-heading:has(.tuning-section-toggle:hover) {
   background-color: color-mix(in srgb, var(--accent) 6%, transparent);
