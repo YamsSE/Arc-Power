@@ -11,6 +11,7 @@ import { showRecordingHotkeyDialog } from '../components/recording-hotkey-dialog
 import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
 import { parseRecordingEncoderSelection, recordingBitrateRange, recordingEncoderCodecIsAv1, recordingEncoderIdIsGlobal, recordingEncoderNameForId, recordingEncoderSelectionLabel, recordingGlobalEncoderOptions, recordingGpuEncoderOptions, recordingGpuEncoderRows, recordingMessage, recordingPhysicalSelectionForId } from '../pure/recording.ts';
 import { clampRecordingEditorRange, normalizeRecordingEditorClipName, recordingEditorResumePosition, recordingEditorSelectionFromRatios, recordingEditorSeekTargetMs, recordingEditorTimelineMsFromRatio } from '../pure/recording-editor.ts';
+import { readRecordingSectionCollapsed, writeRecordingSectionCollapsed } from '../pure/recording-sections.ts';
 
 const TABS: Array<[RecordingTab, string, string]> = [
   ['manual', 'Manual Recording', 'Capture a full video when you choose.'],
@@ -566,14 +567,12 @@ function renderRecordingPillSetting(): HTMLElement {
 function renderCapturePanel(): HTMLElement {
   const working = settingsForRender();
   const replayLength = working?.replayLengthSec ?? DEFAULT_REPLAY_LENGTH_SEC;
-  return el('section', { class: 'recording-panel recording-capture-panel' }, [
-    el('div', { class: 'recording-panel-heading' }, [
-      el('div', {}, [
-        el('span', { class: 'recording-eyebrow', text: 'Capture controls' }),
-        el('h2', { class: 'recording-panel-title', text: 'Record or save a moment' }),
-      ]),
-    ]),
-    el('p', { class: 'recording-panel-note', text: `Full recording or ${replayLength}-second Instant Replay window.` }),
+  let collapsed = readRecordingSectionCollapsed('capture');
+  const body = el('div', {
+    class: collapsed ? 'recording-collapse-body is-hidden' : 'recording-collapse-body',
+    id: 'recording-capture-collapse-body',
+    ...(collapsed ? { hidden: true } : {}),
+  }, [
     working ? el('div', { class: 'recording-profile-strip' }, [
       el('div', { class: 'recording-profile-copy' }, [
         el('span', { class: 'recording-field-label', text: 'Capture profile' }),
@@ -586,6 +585,39 @@ function renderCapturePanel(): HTMLElement {
     renderCaptureCursorSetting(),
     status.error && status.available ? el('p', { class: 'recording-inline-error', text: messageOf(status.error) }) : null,
     status.hotkeys.error ? el('p', { class: 'recording-inline-error', text: `Shortcut registration issue: ${messageOf(status.hotkeys.error)}` }) : null,
+  ]);
+  const chevron = el('span', {
+    class: 'recording-section-chevron',
+    'aria-hidden': 'true',
+    text: collapsed ? '\u25B8' : '\u25BE',
+  });
+  let toggle: HTMLButtonElement | null = null;
+  toggle = el('button', {
+    class: 'recording-section-toggle',
+    type: 'button',
+    'aria-expanded': String(!collapsed),
+    'aria-controls': 'recording-capture-collapse-body',
+    'aria-label': collapsed ? 'Expand Capture Controls' : 'Collapse Capture Controls',
+    onClick: () => {
+      collapsed = !collapsed;
+      writeRecordingSectionCollapsed('capture', collapsed);
+      body.classList.toggle('is-hidden', collapsed);
+      body.hidden = collapsed;
+      toggle?.setAttribute('aria-expanded', String(!collapsed));
+      toggle?.setAttribute('aria-label', collapsed ? 'Expand Capture Controls' : 'Collapse Capture Controls');
+      chevron.textContent = collapsed ? '\u25B8' : '\u25BE';
+    },
+  }, [
+    el('span', { class: 'recording-section-heading-copy' }, [
+      el('span', { class: 'recording-eyebrow', text: 'Capture controls' }),
+      el('h2', { class: 'recording-panel-title', text: 'Record or save a moment' }),
+      el('p', { class: 'recording-panel-note', text: `Full recording or ${replayLength}-second Instant Replay window.` }),
+    ]),
+    chevron,
+  ]);
+  return el('section', { class: 'recording-panel recording-capture-panel' }, [
+    el('div', { class: 'recording-panel-heading recording-section-heading' }, [toggle]),
+    body,
   ]);
 }
 
