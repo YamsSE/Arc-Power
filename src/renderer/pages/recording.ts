@@ -1181,12 +1181,8 @@ function renderRecordingFilesAndHotkeys(): HTMLElement {
         : storageInfo.freeBytes === null
           ? 'Space unavailable'
           : `${formatBytes(storageInfo.freeBytes)} free${storageInfo.totalBytes === null ? '' : ` of ${formatBytes(storageInfo.totalBytes)}`}`;
-  return el('section', { class: 'recording-panel recording-recording-settings-card', 'aria-label': 'Save location and hotkeys' }, [
-    el('div', { class: 'recording-panel-heading recording-panel-heading-compact' }, [
-      el('div', {}, [el('span', { class: 'recording-eyebrow', text: 'FILES & SHORTCUTS' }), el('h2', { class: 'recording-panel-title', text: 'Save location & hotkeys' })]),
-      el('span', { class: 'recording-panel-badge', text: 'Global' }),
-    ]),
-    el('p', { class: 'recording-panel-note', text: 'Where recordings and clips are saved, and the keys that work from any window.' }),
+  let filesCollapsed = readRecordingSectionCollapsed('files');
+  const body = el('div', { class: `recording-collapse-body${filesCollapsed ? ' is-hidden' : ''}`, id: 'recording-files-collapse-body' }, [
     el('div', { class: 'recording-merged-subgroup' }, [
       el('div', { class: 'recording-merged-subgroup-heading' }, [
         el('h3', { text: 'Save location' }),
@@ -1213,6 +1209,38 @@ function renderRecordingFilesAndHotkeys(): HTMLElement {
       make('saveClip', 'Save Instant Replay', 'Export the configured Instant Replay window.'),
       make('screenshot', 'Screenshot', 'Save the selected display or window as a PNG.'),
     ]),
+  ]);
+  body.hidden = filesCollapsed;
+  const chevron = el('span', { class: 'recording-section-chevron', 'aria-hidden': 'true', text: filesCollapsed ? '▸' : '▾' });
+  const toggle = el('button', {
+    class: 'recording-section-toggle',
+    type: 'button',
+    'aria-expanded': String(!filesCollapsed),
+    'aria-controls': 'recording-files-collapse-body',
+    'aria-label': `${filesCollapsed ? 'Expand' : 'Collapse'} Save location & hotkeys`,
+    onClick: () => {
+      filesCollapsed = !filesCollapsed;
+      writeRecordingSectionCollapsed('files', filesCollapsed);
+      toggle.setAttribute('aria-expanded', String(!filesCollapsed));
+      toggle.setAttribute('aria-label', `${filesCollapsed ? 'Expand' : 'Collapse'} Save location & hotkeys`);
+      chevron.textContent = filesCollapsed ? '▸' : '▾';
+      body.classList.toggle('is-hidden', filesCollapsed);
+      body.hidden = filesCollapsed;
+    },
+  }, [
+    el('span', { class: 'recording-section-heading-copy' }, [
+      el('span', { class: 'recording-eyebrow', text: 'FILES & SHORTCUTS' }),
+      el('h2', { class: 'recording-panel-title', text: 'Save location & hotkeys' }),
+    ]),
+    chevron,
+  ]) as HTMLButtonElement;
+  return el('section', { class: 'recording-panel recording-recording-settings-card', 'aria-label': 'Save location and hotkeys' }, [
+    el('div', { class: 'recording-panel-heading recording-panel-heading-compact recording-section-heading' }, [
+      toggle,
+      el('span', { class: 'recording-panel-badge', text: 'Global' }),
+    ]),
+    el('p', { class: 'recording-panel-note', text: 'Where recordings and clips are saved, and the keys that work from any window.' }),
+    body,
   ]);
 }
 
