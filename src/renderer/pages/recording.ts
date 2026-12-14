@@ -892,11 +892,12 @@ function renderQualitySettings(): HTMLElement {
     stagePatch({ rateControlQuality: value }, false);
   });
   const resolution = select(selectedResolution, RESOLUTIONS, 'Resolution', (value) => stagePatch({ resolution: value }));
-  return el('section', { class: 'recording-panel recording-quality-panel' }, [
-    el('div', { class: 'recording-panel-heading recording-panel-heading-compact' }, [
-      el('div', {}, [el('span', { class: 'recording-eyebrow', text: 'Video profile' }), el('h2', { class: 'recording-panel-title', text: 'Quality' })]),
-      el('span', { class: 'recording-panel-badge', text: 'Applies to video and clips' }),
-    ]),
+  let qualityCollapsed = readRecordingSectionCollapsed('quality');
+  const qualityBody = el('div', {
+    class: 'recording-collapse-body' + (qualityCollapsed ? ' is-hidden' : ''),
+    id: 'recording-quality-collapse-body',
+    hidden: qualityCollapsed,
+  }, [
     el('div', { class: 'recording-settings-grid' }, [
     fieldGroup('Frame rate', fps),
       field('Resolution', resolution),
@@ -924,6 +925,37 @@ function renderQualitySettings(): HTMLElement {
       : `Bitrate guidance varies by resolution (${bitrateRange.label}); use it as a starting point for ${rateControl}. ${status.running
       ? 'Active capture uses the applied profile.'
       : 'Apply changes before capture.'}` }),
+  ]);
+  const qualityToggle = el('button', {
+    class: 'recording-section-toggle',
+    type: 'button',
+    'aria-expanded': String(!qualityCollapsed),
+    'aria-controls': 'recording-quality-collapse-body',
+    'aria-label': qualityCollapsed ? 'Expand Video Profile' : 'Collapse Video Profile',
+    onClick: (event: Event) => {
+      qualityCollapsed = !qualityCollapsed;
+      writeRecordingSectionCollapsed('quality', qualityCollapsed);
+      qualityBody.classList.toggle('is-hidden', qualityCollapsed);
+      qualityBody.hidden = qualityCollapsed;
+      const toggle = event.currentTarget as HTMLButtonElement;
+      toggle.setAttribute('aria-expanded', String(!qualityCollapsed));
+      toggle.setAttribute('aria-label', qualityCollapsed ? 'Expand Video Profile' : 'Collapse Video Profile');
+      const chevron = toggle.querySelector<HTMLElement>('.recording-section-chevron');
+      if (chevron) chevron.textContent = qualityCollapsed ? '\u25B8' : '\u25BE';
+    },
+  }, [
+    el('span', { class: 'recording-section-heading-copy' }, [
+      el('span', { class: 'recording-eyebrow', text: 'Video profile' }),
+      el('h2', { class: 'recording-panel-title', text: 'Quality' }),
+    ]),
+    el('span', { class: 'recording-section-chevron', text: qualityCollapsed ? '\u25B8' : '\u25BE', 'aria-hidden': 'true' }),
+  ]);
+  return el('section', { class: 'recording-panel recording-quality-panel' }, [
+    el('div', { class: 'recording-panel-heading recording-panel-heading-compact recording-section-heading' }, [
+      qualityToggle,
+      el('span', { class: 'recording-panel-badge', text: 'Applies to video and clips' }),
+    ]),
+    qualityBody,
   ]);
 }
 
