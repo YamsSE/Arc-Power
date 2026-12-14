@@ -976,13 +976,48 @@ function renderReplaySettings(): HTMLElement {
     el('div', { class: 'recording-replay-toggle-copy' }, [el('strong', { text: title }), el('span', { class: 'recording-field-note', text: note })]),
     el('label', { class: 'recording-check-row' }, [input]),
   ]);
-  return el('section', { class: 'recording-panel recording-replay-settings' }, [
-    el('div', { class: 'recording-panel-heading recording-panel-heading-compact' }, [
-      el('div', {}, [el('span', { class: 'recording-eyebrow', text: 'Instant Replay window' }), el('h2', { class: 'recording-panel-title', text: 'Replay length' })]),
-      el('span', { class: 'recording-panel-badge', text: '5–3600 seconds' }),
-    ]),
+  let replayCollapsed = readRecordingSectionCollapsed('replay');
+  const replayChevron = el('span', {
+    class: 'recording-section-chevron',
+    'aria-hidden': 'true',
+    text: replayCollapsed ? '\u25B8' : '\u25BE',
+  });
+  const replayBody = el('div', {
+    class: replayCollapsed ? 'recording-collapse-body is-hidden' : 'recording-collapse-body',
+    id: 'recording-replay-collapse-body',
+    ...(replayCollapsed ? { hidden: true } : {}),
+  }, [
     field('Seconds to keep available', replay, 'Saved when you press Save Instant Replay.'),
     toggleCard('Auto-start Instant Replay after launch', 'Start the rolling buffer once Arc Power finishes launching.', autoStart),
+  ]);
+  const replayToggle = el('button', {
+    class: 'recording-section-toggle',
+    type: 'button',
+    'aria-expanded': String(!replayCollapsed),
+    'aria-controls': 'recording-replay-collapse-body',
+    'aria-label': replayCollapsed ? 'Expand Replay Length' : 'Collapse Replay Length',
+  }, [
+    el('span', { class: 'recording-section-heading-copy' }, [
+      el('span', { class: 'recording-eyebrow', text: 'Instant Replay window' }),
+      el('h2', { class: 'recording-panel-title', text: 'Replay length' }),
+    ]),
+    replayChevron,
+  ]);
+  replayToggle.addEventListener('click', () => {
+    replayCollapsed = !replayCollapsed;
+    writeRecordingSectionCollapsed('replay', replayCollapsed);
+    replayToggle.setAttribute('aria-expanded', String(!replayCollapsed));
+    replayToggle.setAttribute('aria-label', replayCollapsed ? 'Expand Replay Length' : 'Collapse Replay Length');
+    replayChevron.textContent = replayCollapsed ? '\u25B8' : '\u25BE';
+    replayBody.classList.toggle('is-hidden', replayCollapsed);
+    replayBody.hidden = replayCollapsed;
+  });
+  return el('section', { class: 'recording-panel recording-replay-settings' }, [
+    el('div', { class: 'recording-panel-heading recording-panel-heading-compact recording-section-heading' }, [
+      replayToggle,
+      el('span', { class: 'recording-panel-badge', text: '5–3600 seconds' }),
+    ]),
+    replayBody,
   ]);
 }
 
