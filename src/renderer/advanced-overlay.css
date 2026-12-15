@@ -1,14 +1,9 @@
 /* Arc Power - M23 the ADVANCED overlay stylesheet (the interactive side
-   panel). The panel reads as a sibling of the main window: it uses the app's
-   design tokens (--bg-panel, --bg-elev, --accent #4cc2ff, --accent-strong,
-   the radius/shadow language from styles.css) and LOADS the shared component
-   rules the reused renderFanEditor + the OC/graphics cards emit (.fan-*,
-   .oc-*, .graphics-*, .chip*, .btn*, .card*, the toast + modal surfaces) -
-   a copy of those rules from styles.css (the panel is a standalone window
-   with its own stylesheet; the CSP style-src 'self' allows exactly one
-   self-hosted stylesheet). M23 Part B §Design: the panel defaults to the
-   dark design language (the HUD precedent - a floating surface over games);
-   following the app Theme setting is a deferred nice-to-have. */
+   panel). advanced-overlay.html loads styles.css first (the shared design
+   tokens and component rules); this sheet then holds only the panel-
+   specific overrides that differ from styles.css. Byte-identical copies
+   of styles.css rules are not kept here where they could never change
+   the computed styles. */
 
 :root {
   --bg: #0f1116;
@@ -151,8 +146,6 @@
   --bg-panel: #211b08;
   --control-bg: #141107;
 }
-
-* { box-sizing: border-box; }
 
 html, body {
   margin: 0;
@@ -338,28 +331,9 @@ html, body {
 
 .adv-view-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
 .adv-view-heading .adv-view-title { margin: 0; }
-.device-select {
-  appearance: none;
-  background: var(--control-bg);
-  color: var(--accent);
-  border: 1px solid rgba(var(--accent-rgb), 0.35);
-  border-radius: 999px;
-  padding: 3px 10px;
-  font-family: inherit;
-  font-size: 11.5px;
-  max-width: 220px;
-  cursor: pointer;
-}
-.device-select:hover { border-color: var(--accent); }
 /* Match the main window's rounded GPU selector and remove the warm native
    focus ring on Windows. The option popup remains OS-owned, but the selected
    option uses the panel's Arc accent instead of a yellow system highlight. */
-.device-select:focus,
-.device-select:focus-visible {
-  outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px rgba(var(--accent-rgb), 0.2);
-}
 .adv-view-heading .device-select { min-width: 150px; max-width: 210px; }
 .adv-view-title {
   margin: 0 0 8px;
@@ -502,9 +476,6 @@ html, body {
 .adv-recording-actions .btn { min-width: 0; padding: 7px 8px; font-size: 11.5px; }
 .adv-recording-actions .btn:last-child { grid-column: 1 / -1; }
 
-.btn-recording-stop { background: color-mix(in srgb, var(--danger) 86%, #6b1020); border-color: var(--danger); color: #fff; font-weight: 650; }
-.btn-recording-stop:hover:not(:disabled) { background: var(--danger); border-color: var(--danger); }
-
 .adv-recording-warning,
 .adv-recording-error {
   margin: 8px 0 0;
@@ -548,32 +519,8 @@ html, body {
 }
 
 .adv-recording-select { cursor: pointer; text-align: left; }
-.adv-recording-select-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .adv-recording-select:focus,
 .adv-recording-number:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px rgba(var(--accent-rgb), .16); }
-.adv-recording-select-menu {
-  position: fixed;
-  z-index: 2147483647;
-  max-height: min(320px, calc(100vh - 16px));
-  overflow-y: auto;
-  padding: 4px;
-  border: 1px solid var(--accent);
-  border-radius: var(--radius-sm);
-  background: var(--bg-panel);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, .56);
-}
-.adv-recording-select-option {
-  min-height: 28px;
-  padding: 6px 8px;
-  border-radius: 4px;
-  color: var(--text);
-  cursor: pointer;
-  font-size: 11.5px;
-  line-height: 1.35;
-  white-space: nowrap;
-}
-.adv-recording-select-option.is-active,
-.adv-recording-select-option:hover { background: var(--accent); color: var(--on-accent); }
 .adv-recording-number { font-family: var(--mono); }
 
 /* M180 shared renderer-owned dropdown surface. Menus remain inside this
@@ -595,29 +542,9 @@ html, body {
   user-select: none;
   cursor: pointer;
 }
-.shared-dropdown::after { content: '▾'; color: var(--text-muted); flex: 0 0 auto; }
-.shared-dropdown:hover { border-color: var(--accent); }
 .shared-dropdown:focus,
 .shared-dropdown:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px rgba(var(--accent-rgb), .16); }
-.shared-dropdown.is-disabled { color: var(--text-dim); cursor: not-allowed; opacity: .72; }
-.shared-dropdown-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.shared-dropdown-menu {
-  position: fixed;
-  z-index: 2147483647;
-  max-height: min(320px, calc(100vh - 16px));
-  overflow-y: auto;
-  padding: 4px;
-  border: 1px solid var(--accent);
-  border-radius: var(--radius-sm);
-  background: var(--bg-panel);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, .56);
-}
 .shared-dropdown-option { min-height: 28px; padding: 6px 8px; border-radius: 4px; color: var(--text); font-size: 11.5px; line-height: 1.35; white-space: nowrap; cursor: pointer; }
-.shared-dropdown-option.is-active,
-.shared-dropdown-option:hover,
-.shared-dropdown-option[aria-selected="true"] { background: var(--accent); color: var(--on-accent); }
-.shared-dropdown-option.is-disabled { color: var(--text-dim); cursor: not-allowed; }
-.shared-dropdown-option.is-disabled:hover { background: transparent; color: var(--text-dim); }
 .shared-dropdown-group { padding: 6px 8px 3px; color: var(--text-muted); font-size: 9px; font-weight: 700; text-transform: uppercase; }
 
 .adv-recording-check-grid {
@@ -685,9 +612,10 @@ html, body {
 .adv-device { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ========================================================================
-   The shared component rules (copied from styles.css - the surfaces the
-   reused fan editor + the OC/graphics cards emit must render styled in
-   the panel, never unstyled).
+   Panel overrides of the shared component rules. styles.css (loaded
+   first) provides the shared surfaces the reused fan editor + the
+   OC/graphics cards emit; only declarations that differ from styles.css
+   are kept below.
    ======================================================================== */
 
 .card {
@@ -699,62 +627,13 @@ html, body {
   margin-bottom: 10px;
 }
 
-.card-title { margin: 0 0 12px; font-family: var(--font-display); font-size: 15px; font-weight: 600; }
-
-.card-stack { display: flex; flex-direction: column; gap: 14px; }
-
 .card-note { color: var(--text-dim); font-size: 10px; margin: 6px 0 0; line-height: 1.35; }
 
-.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chips { gap: 8px; }
 
-.chip {
-  display: inline-flex;
-  align-items: center;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: var(--bg-inset);
-  border: 1px solid var(--border);
-  color: var(--text-muted);
-  font-size: 12px;
-  white-space: nowrap;
-}
+.chip { font-size: 12px; }
 
-.chip-btn {
-  cursor: pointer;
-  color: var(--text);
-  transition: border-color 0.12s, background 0.12s;
-}
-.chip-btn:hover { border-color: var(--accent); }
-.chip-active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
-
-.chip-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-.chip-btn:disabled:hover { border-color: var(--border); }
-
-.chip-ok { color: var(--success); border-color: rgba(52, 211, 153, 0.45); background: rgba(52, 211, 153, 0.08); }
-
-.btn {
-  appearance: none;
-  border: 1px solid var(--border-strong);
-  background: var(--control-bg);
-  color: var(--text);
-  border-radius: var(--radius-sm);
-  padding: 8px 16px;
-  font-family: inherit;
-  font-size: 13.5px;
-  cursor: pointer;
-  transition: background 0.12s, border-color 0.12s, color 0.12s;
-}
-.btn:hover:not(:disabled) { border-color: var(--accent); }
-.btn:disabled { opacity: 0.45; cursor: not-allowed; }
-
-.btn-primary { background: var(--accent-strong); border-color: var(--accent-strong); color: var(--on-accent); font-weight: 650; }
-.btn-primary:hover:not(:disabled) { background: var(--accent); border-color: var(--accent); }
-
-.btn-ghost { background: transparent; }
-.btn-ghost:hover:not(:disabled) { background: var(--control-bg); }
-
-.btn-danger { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 650; }
-.btn-danger:hover:not(:disabled) { background: #dc2626; border-color: #dc2626; }
+.btn { font-size: 13.5px; }
 
 .btn-sm { padding: 5px 11px; font-size: 12.5px; }
 
@@ -771,25 +650,8 @@ html, body {
   max-width: 380px;
 }
 
-.toast {
-  background: var(--bg-elev);
-  border: 1px solid var(--border-strong);
-  border-left: 3px solid var(--text-dim);
-  border-radius: var(--radius-sm);
-  box-shadow: var(--shadow);
-  padding: 11px 14px;
-  cursor: pointer;
-  animation: toast-in 0.18s ease-out;
-}
-@keyframes toast-in { from { transform: translateY(6px); opacity: 0; } to { transform: none; opacity: 1; } }
-
-.toast-success { border-left-color: var(--success); }
-.toast-error { border-left-color: var(--error); }
-.toast-warn { border-left-color: var(--warn); }
-.toast-info { border-left-color: var(--accent); }
-
-.toast-title { font-weight: 650; font-size: 13.5px; }
-.toast-message { color: var(--text-muted); font-size: 12.5px; margin-top: 2px; }
+/* Keep the panel toast on the compact control radius: later styles.css sections re-aim .toast at the card radius. */
+.toast { border-radius: var(--radius-sm); }
 
 /* ------------------------------------------------------------------ modal */
 
@@ -817,79 +679,7 @@ html, body {
 
 .modal-text { color: var(--text-muted); font-size: 13px; line-height: 1.5; margin: 0 0 16px; }
 
-.modal-actions { display: flex; justify-content: flex-end; gap: 10px; }
-
-.text-error { color: var(--error); }
-
 /* ------------------------------------------------------------ OC cards ---- */
-
-.oc-card-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 10px;
-}
-.oc-card-head .card-title { margin: 0; }
-
-.oc-slider-row {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-}
-
-.oc-slider {
-  position: relative;
-  flex: 1;
-  height: 28px;
-  display: flex;
-  align-items: center;
-}
-
-.oc-track-fill {
-  position: absolute;
-  left: 0;
-  top: 50%;
-  transform: translateY(-50%);
-  height: 4px;
-  border-radius: 2px;
-  background: linear-gradient(90deg, var(--accent-strong), var(--accent));
-  pointer-events: none;
-}
-
-.oc-slider input[type="range"] {
-  appearance: none;
-  -webkit-appearance: none;
-  width: 100%;
-  height: 4px;
-  border-radius: 2px;
-  background: var(--border-strong);
-  outline: none;
-  margin: 0;
-}
-
-.oc-slider input[type="range"]::-webkit-slider-thumb {
-  appearance: none;
-  -webkit-appearance: none;
-  position: relative;
-  z-index: 1;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: var(--accent-strong);
-  border: 2px solid var(--accent);
-  cursor: pointer;
-}
-.oc-slider input[type="range"]::-moz-range-thumb {
-  position: relative;
-  z-index: 1;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: var(--accent-strong);
-  border: 2px solid var(--accent);
-  cursor: pointer;
-}
 
 .oc-value-field {
   display: inline-flex;
@@ -910,8 +700,6 @@ html, body {
   font-variant-numeric: tabular-nums;
   text-align: center;
 }
-.oc-value-input:hover { border-color: var(--accent); }
-.oc-value-input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px rgba(var(--accent-rgb), .16); }
 .oc-value-input::-webkit-inner-spin-button,
 .oc-value-input::-webkit-outer-spin-button {
   -webkit-appearance: none;
@@ -996,8 +784,6 @@ html, body {
   margin-bottom: 8px;
 }
 
-.fan-rpm { font-family: var(--mono); font-size: 15px; color: var(--accent); font-weight: 650; }
-
 .fan-stage {
   position: relative;
   display: flex;
@@ -1011,64 +797,7 @@ html, body {
   overflow: hidden;
 }
 
-.fan-plot {
-  position: relative;
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-}
-
-.fan-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
-
-.fan-grid-bg { fill: var(--bg-inset); }
-.fan-grid-h, .fan-grid-v { stroke: var(--border); stroke-width: 0.4; vector-effect: non-scaling-stroke; }
-.fan-maxline { stroke: var(--border-strong); stroke-width: 0.4; stroke-dasharray: 2 2; vector-effect: non-scaling-stroke; }
-.fan-polyline {
-  stroke: var(--accent);
-  stroke-width: 0.6;
-  fill: none;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  vector-effect: non-scaling-stroke;
-}
-
-.fan-yaxis {
-  position: relative;
-  width: 38px;
-  flex-shrink: 0;
-  border-left: 1px solid var(--border);
-  background: var(--bg-elev);
-}
-
-.fan-yaxis-tick {
-  position: absolute;
-  right: 8px;
-  transform: translateY(-50%);
-  color: var(--text-dim);
-  font-size: 11px;
-  font-family: var(--mono);
-  line-height: 1;
-}
-
-.fan-yaxis-tick-edge-top { transform: translateY(0); }
-.fan-yaxis-tick-edge-bottom { transform: translateY(-100%); }
-
-.fan-dots { position: absolute; inset: 0; pointer-events: none; }
-
-.fan-dot {
-  position: absolute;
-  width: 14px;
-  height: 14px;
-  transform: translate(-50%, -50%);
-  border-radius: 50%;
-  background: var(--bg-elev);
-  border: 2px solid var(--accent);
-  cursor: grab;
-  touch-action: none;
-  pointer-events: auto;
-}
-.fan-dot:hover { background: var(--accent-soft); }
-.fan-dot-selected { background: var(--accent); }
+.fan-yaxis-tick { font-size: 11px; }
 
 .fan-dot-readout {
   position: absolute;
@@ -1091,24 +820,6 @@ html, body {
   align-items: flex-start;
 }
 
-.fan-dot-readout-editing {
-  pointer-events: auto;
-}
-
-.fan-dot-readout-label {
-  color: var(--accent);
-  font-weight: 650;
-}
-
-.fan-dot-readout-fields {
-  display: none;
-}
-
-.fan-dot-readout-editing .fan-dot-readout-fields {
-  display: flex;
-  gap: 8px;
-}
-
 .fan-dot-readout-field {
   display: inline-flex;
   align-items: center;
@@ -1128,25 +839,6 @@ html, body {
   font-size: 11.5px;
 }
 
-.fan-readout-input:focus { outline: none; border-color: var(--accent); }
-
-.fan-dot-readout-below {
-  transform: translate(-50%, 0);
-  margin-top: 10px;
-}
-
-.fan-marker {
-  position: absolute;
-  width: 12px;
-  height: 12px;
-  transform: translate(-50%, -50%);
-  border-radius: 50%;
-  background: var(--warn);
-  border: 2px solid #fff;
-  pointer-events: auto;
-  z-index: 1;
-  box-shadow: 0 0 8px rgba(251, 191, 36, 0.7);
-}
 .fan-marker-tooltip {
   position: absolute;
   left: 50%;
@@ -1165,11 +857,6 @@ html, body {
   opacity: 0;
   transition: opacity 100ms ease;
 }
-.fan-marker:hover .fan-marker-tooltip,
-.fan-marker:focus-visible .fan-marker-tooltip { visibility: visible; opacity: 1; }
-.fan-marker-tooltip-below .fan-marker-tooltip { top: calc(100% + 8px); bottom: auto; }
-.fan-marker-tooltip-left .fan-marker-tooltip { left: 6px; transform: none; }
-.fan-marker-tooltip-right .fan-marker-tooltip { left: auto; right: 6px; transform: none; }
 
 .fan-axis {
   display: flex;
@@ -1180,58 +867,9 @@ html, body {
   padding: 6px 2px 0;
 }
 
-.fan-axis-mid { color: var(--text-dim); }
-
-.fan-actions {
-  display: flex;
-  gap: 10px;
-  margin-top: 14px;
-}
+.fan-actions { gap: 10px; margin-top: 14px; }
 
 .fan-presets { margin-top: 8px; }
-
-.fan-auto-note {
-  padding: 22px;
-  border: 1px dashed var(--border-strong);
-  border-radius: var(--radius-sm);
-  color: var(--text-muted);
-  text-align: center;
-}
-
-.fan-fixed-row {
-  display: flex;
-  align-items: center;
-  gap: 18px;
-  padding: 14px 0;
-}
-
-.fan-fixed-row input[type="range"] {
-  flex: 1;
-  appearance: none;
-  -webkit-appearance: none;
-  height: 4px;
-  border-radius: 2px;
-  background: var(--border-strong);
-  outline: none;
-}
-.fan-fixed-row input[type="range"]::-webkit-slider-thumb {
-  appearance: none;
-  -webkit-appearance: none;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: var(--text);
-  border: 2px solid var(--accent);
-  cursor: pointer;
-}
-.fan-fixed-row input[type="range"]::-moz-range-thumb {
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: var(--text);
-  border: 2px solid var(--accent);
-  cursor: pointer;
-}
 
 .fan-mode-toggle { margin-bottom: 8px; }
 .fan-apply-row { margin-top: 10px; }
@@ -1252,11 +890,6 @@ html, body {
 .oc-range { font-size: 10px; }
 .oc-chip-status { font-size: 10.5px; padding: 1px 8px; }
 
-.oc-chip-status[hidden],
-.oc-chip-apply[hidden],
-.graphics-fps-slider-row[hidden],
-.oc-slider-row[hidden] { display: none; }
-
 .oc-chip-apply {
   font-size: 11px;
   padding: 2px 9px;
@@ -1267,10 +900,10 @@ html, body {
 /* ------------------------------------------------- Graphics cards ------- */
 
 .graphics-stack { gap: 8px; }
-.graphics-card { padding: 10px 14px; }
+
 .graphics-card .card-title { font-size: 13.5px; }
+
 .graphics-card .card-note { margin-top: 6px; }
-.graphics-unsupported .card-note { color: var(--text-dim); font-style: italic; }
 .graphics-control { margin-top: 4px; }
 .graphics-select {
   appearance: none;
@@ -1285,30 +918,11 @@ html, body {
   cursor: pointer;
 }
 .graphics-select { display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left; }
-.graphics-select:focus { outline: none; border-color: var(--accent-strong); }
 
 /* Native selects can still receive the Windows yellow focus ring in the
    overlay window. Keep the selection border aligned with Arc Power's blue
    recording controls across every theme and overlay panel. */
-select:focus,
-select:focus-visible {
-  outline: none;
-  border-color: #38c5ff !important;
-  box-shadow: 0 0 0 2px rgba(56, 197, 255, .2) !important;
-}
 .graphics-select::after { color: var(--text-muted); }
-.graphics-fps-row {
-  margin-top: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.graphics-fps-slider-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.graphics-slider { flex: 1; accent-color: var(--accent-strong); }
 .graphics-fps-value {
   font-family: var(--mono);
   font-size: 12.5px;
@@ -1345,11 +959,7 @@ select:focus-visible {
 
 .shared-dropdown { transition: background-color 140ms cubic-bezier(.2, .7, .2, 1), border-color 140ms cubic-bezier(.2, .7, .2, 1); }
 .shared-dropdown-option { transition: background-color 140ms cubic-bezier(.2, .7, .2, 1), color 140ms cubic-bezier(.2, .7, .2, 1); }
-.shared-dropdown-menu { animation: shared-dropdown-menu-in 150ms cubic-bezier(.2, .7, .2, 1) both; }
-@keyframes shared-dropdown-menu-in {
-  from { opacity: 0; transform: translateY(-3px); }
-  to { opacity: 1; transform: translateY(0); }
-}
+
 .btn:active:not(:disabled),
 .chip-btn:active:not(:disabled),
 .adv-tab:active { transform: translateY(1px); }
@@ -1384,10 +994,6 @@ select:focus-visible {
 /* A segment inside the capsule track is inset uniformly, so its concentric
    radius is its own half-height (999px clamps to it). */
 .adv-oc-mode-btn:not(.adv-tab) { border-radius: var(--radius-pill); }
-.adv-recording-select-menu,
-.shared-dropdown-menu { border-radius: var(--radius-menu); }
-.adv-recording-select-option,
-.shared-dropdown-menu .shared-dropdown-option { border-radius: var(--radius-menu-option); }
 .chip,
 .device-select,
 .adv-oc-mode-toggle { border-radius: var(--radius-pill); }
