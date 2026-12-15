@@ -8841,7 +8841,52 @@ input[type="number"] {
 /* A heading whose title block cannot fit beside its action note wraps the
    action onto its own line instead of squeezing the title into a 45px
    column. At normal widths nothing wraps, so 1600px is unchanged. */
-.tuning-control-heading { padding: 0; flex-wrap: wrap; border-radius: var(--radius-card) var(--radius-card) 0 0; transition: background-color .14s ease, box-shadow .14s ease; }
+.tuning-control-heading { padding: 0; }
+/* Shared collapsible-section system (components/collapsible-section.ts):
+   the ONE heading/toggle/copy/chevron paint for Tuning and Recording.
+   Elements carry these shared classes alongside their page classes;
+   page-scoped rules keep only genuinely page-specific declarations
+   (Tuning chevron pin + toggle padding, Recording absolute chevron +
+   curved heading corners + instant body). Paint only - no state
+   resizes or moves anything. */
+.collapsible-section-heading { flex-wrap: wrap; border-radius: var(--radius-card) var(--radius-card) 0 0; transition: background-color .14s ease, box-shadow .14s ease; }
+.collapsible-section-toggle {
+  flex: 1 1 auto;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  min-width: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+}
+.collapsible-section-toggle:focus-visible { outline: none; }
+.collapsible-section-heading:has(.collapsible-section-toggle:hover) {
+  background-color: color-mix(in srgb, var(--accent) 6%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border-strong) 45%, transparent);
+}
+.collapsible-section-heading:has(.collapsible-section-toggle:focus-visible) {
+  background-color: color-mix(in srgb, var(--accent) 9%, transparent);
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.collapsible-section-heading:has(.collapsible-section-toggle:active) {
+  background-color: color-mix(in srgb, var(--accent) 12%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 38%, transparent);
+}
+.collapsible-section-heading-copy { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; }
+.collapsible-section-toggle:hover .collapsible-section-trailing,
+.collapsible-section-toggle:focus-visible .collapsible-section-trailing { color: color-mix(in srgb, var(--text-muted) 80%, var(--text)); }
+.collapsible-section-chevron { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border: 1px solid transparent; border-radius: 50%; background: transparent; opacity: .55; color: var(--text-muted); font-size: 12px; line-height: 1; text-align: center; transition: opacity .14s ease, color .14s ease, background-color .14s ease, border-color .14s ease; }
+.collapsible-section-toggle:hover .collapsible-section-chevron,
+.collapsible-section-toggle:focus-visible .collapsible-section-chevron { opacity: 1; color: var(--text); background: color-mix(in srgb, var(--accent) 10%, transparent); border-color: color-mix(in srgb, var(--accent) 32%, transparent); }
+.collapsible-section-toggle:active .collapsible-section-chevron { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+@media (prefers-reduced-motion: reduce) {
+  .collapsible-section-heading, .collapsible-section-chevron { transition: none; }
+}
 .tuning-section-heading { display: flex; flex: 1 1 auto; min-width: 0; margin: 0; }
 /* Full-bleed hover: the fill is painted on the HEADING ROW (the
    .tuning-control-heading container), triggered by the toggle button's
@@ -8856,23 +8901,13 @@ input[type="number"] {
    matching the 16px card frame; right padding is unchanged so the chevron
    does not move, and vertical padding still sums to the old 12px (6+6), so
    the row height and hit area are unchanged. */
+/* Page-specific toggle layout; the common toggle paint is the shared
+   .collapsible-section-toggle rule above. */
 .tuning-section-toggle {
-  flex: 1 1 auto;
   display: inline-flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 14px;
   width: 100%;
-  min-width: 0;
   min-height: 20px;
-  margin: 0;
   padding: 6px 10px 6px 16px;
-  border: 0;
-  background: transparent;
-  color: var(--text);
-  cursor: pointer;
-  font: inherit;
-  text-align: left;
 }
 /* Chevron right-track alignment (22px inset from the heading's right edge
    in BOTH headings; Fan's chevron does not move). Fan Curve has no actions
@@ -8888,31 +8923,16 @@ input[type="number"] {
 .tuning-fan-heading .tuning-section-toggle { padding-right: 22px; }
 .tuning-control-heading:not(.tuning-fan-heading) { position: relative; }
 .tuning-control-heading:not(.tuning-fan-heading) .tuning-section-chevron { position: absolute; right: 22px; top: 6px; }
-.tuning-section-toggle:focus-visible { outline: none; }
-.tuning-control-heading:has(.tuning-section-toggle:hover) {
-  background-color: color-mix(in srgb, var(--accent) 6%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border-strong) 45%, transparent);
-}
-.tuning-control-heading:has(.tuning-section-toggle:focus-visible) {
-  background-color: color-mix(in srgb, var(--accent) 9%, transparent);
-  box-shadow: inset 0 0 0 2px var(--accent);
-}
-.tuning-control-heading:has(.tuning-section-toggle:active) {
-  background-color: color-mix(in srgb, var(--accent) 12%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 38%, transparent);
-}
-.tuning-section-heading-copy { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; }
+/* Shared copy layout is .collapsible-section-heading-copy above; the
+   Tuning title/description display rules stay page-specific. */
 .tuning-section-heading-copy .card-title { display: block; }
 .tuning-section-heading-copy .tuning-control-description { display: block; transition: color .14s ease; }
-.tuning-section-toggle:hover .tuning-control-description,
-.tuning-section-toggle:focus-visible .tuning-control-description { color: color-mix(in srgb, var(--text-muted) 80%, var(--text)); }
 /* The chevron sits in a fixed circular affordance whose box is identical
    in every state (only colour/border/background animate), so brightening
    it on hover/focus never reflows the row. */
-.tuning-section-chevron { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; margin-top: 1px; border: 1px solid transparent; border-radius: 50%; background: transparent; opacity: .55; color: var(--text-muted); font-size: 12px; line-height: 1; text-align: center; transition: opacity .14s ease, color .14s ease, background-color .14s ease, border-color .14s ease; }
-.tuning-section-toggle:hover .tuning-section-chevron,
-.tuning-section-toggle:focus-visible .tuning-section-chevron { opacity: 1; color: var(--text); background: color-mix(in srgb, var(--accent) 10%, transparent); border-color: color-mix(in srgb, var(--accent) 32%, transparent); }
-.tuning-section-toggle:active .tuning-section-chevron { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+/* Page-specific chevron placement; the common chevron paint is the
+   shared .collapsible-section-chevron rule above. */
+.tuning-section-chevron { flex: 0 0 auto; margin-top: 1px; }
 .tuning-collapse-body { height: auto; overflow: hidden; transition: height .2s ease-in-out; }
 .tuning-collapse-body.is-collapsed { height: 0; }
 .tuning-collapse-inner { min-height: 0; overflow: hidden; opacity: 1; transition: opacity .2s ease-in-out; }
@@ -8920,7 +8940,6 @@ input[type="number"] {
 .tuning-collapse-body.is-hidden .tuning-collapse-inner { display: none; }
 @media (prefers-reduced-motion: reduce) {
   .tuning-collapse-body, .tuning-collapse-inner,
-  .tuning-control-heading, .tuning-section-chevron,
   .tuning-section-heading-copy .tuning-control-description { transition: none; }
 }
 /* Recording collapsible sections (Capture Controls, Quality, Replay
@@ -8949,60 +8968,43 @@ input[type="number"] {
    own top margin (profile strip, settings grid, audio sections, merged
    subgroup) would otherwise double it. */
 .recording-section > .recording-collapse-body > :first-child { margin-top: 0; }
+/* Curved heading edges, same token as the Tuning (.tuning-control-heading)
+   heading: var(--radius-card) on the top corners, square at the divider
+   in both states. overflow:hidden clips the :has() hover/focus/active
+   paint (and the inset ring) to that curve so no square fill spills past
+   the corners; the chevron, badges and audio summary all paint inside
+   the heading box, so nothing is clipped in practice. Paint only - the
+   radius, like the fills, never moves layout or the chevron track. */
+/* Page-specific heading frame; flex-wrap, the top radius and the paint
+   transition come from the shared .collapsible-section-heading rule,
+   while overflow:hidden (curved-corner clipping) stays here. */
 .recording-section-heading {
   position: relative;
   margin: 0 0 10px;
   padding: 6px 0 8px;
   border-bottom: 1px solid var(--border);
-  flex-wrap: wrap;
-  transition: background-color .14s ease, box-shadow .14s ease;
+  overflow: hidden;
 }
 /* Collapsed: no body card follows, so the divider meets the next
-   section's normal column gap instead of gap + 10px. */
+   section's normal column gap instead of gap + 10px. The heading keeps
+   the shared top-only radius in this state too (10px top corners,
+   square bottom corners): the 1px bottom divider must run straight
+   edge-to-edge, never curve up at its ends. */
 .recording-section:has(> .recording-collapse-body.is-hidden) > .recording-section-heading { margin-bottom: 0; }
+/* Page-specific toggle layout; the common toggle paint is the shared
+   .collapsible-section-toggle rule (Tuning block above). */
 .recording-section-heading .recording-section-toggle {
-  flex: 1 1 auto;
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 14px;
-  min-width: 0;
   min-height: 0;
-  margin: 0;
   padding: 0;
-  border: 0;
   appearance: none;
-  background: transparent;
-  color: var(--text);
-  cursor: pointer;
-  font: inherit;
-  text-align: left;
 }
-.recording-section-heading .recording-section-toggle:focus-visible { outline: none; }
-.recording-section-heading:has(.recording-section-toggle:hover) {
-  background-color: color-mix(in srgb, var(--accent) 6%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border-strong) 45%, transparent);
-}
-.recording-section-heading:has(.recording-section-toggle:focus-visible) {
-  background-color: color-mix(in srgb, var(--accent) 9%, transparent);
-  box-shadow: inset 0 0 0 2px var(--accent);
-}
-.recording-section-heading:has(.recording-section-toggle:active) {
-  background-color: color-mix(in srgb, var(--accent) 12%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 38%, transparent);
-}
-.recording-section-heading .recording-section-heading-copy {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  min-width: 0;
-  padding-left: 16px;
-}
+/* Shared copy layout is .collapsible-section-heading-copy above; the
+   Recording copy keeps its left inset and page typography here. */
+.recording-section-heading .recording-section-heading-copy { padding-left: 16px; }
 .recording-section-heading .recording-eyebrow { line-height: 1.3; }
 .recording-section-heading .recording-panel-title { margin: 2px 0 0; font-size: 15px; font-weight: 600; }
 .recording-section-heading .recording-section-heading-copy .recording-panel-note { margin-top: 3px; transition: color .14s ease; }
-.recording-section-heading .recording-section-toggle:hover .recording-panel-note,
-.recording-section-heading .recording-section-toggle:focus-visible .recording-panel-note { color: color-mix(in srgb, var(--text-muted) 80%, var(--text)); }
 .recording-section-heading > .recording-panel-badge { margin-right: 56px; }
 /* Audio summary sibling of the toggle: in the heading row, right of
    the title and before the reserved chevron track (margin-right 56px,
@@ -9023,32 +9025,15 @@ input[type="number"] {
    top:21px puts its centre on the title centre). The span stays a
    child of the toggle button, and its box is identical in every
    state (paint only on hover/focus/active), so nothing reflows. */
+/* Page-specific chevron pin (see the placement note above); the common
+   chevron paint is the shared .collapsible-section-chevron rule. */
 .recording-section-heading .recording-section-chevron {
   position: absolute;
   right: 22px;
   top: 21px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  border: 1px solid transparent;
-  border-radius: 50%;
-  background: transparent;
-  opacity: .55;
-  color: var(--text-muted);
-  font-size: 12px;
-  line-height: 1;
-  text-align: center;
-  transition: opacity .14s ease, color .14s ease, background-color .14s ease, border-color .14s ease;
 }
-.recording-section-heading .recording-section-toggle:hover .recording-section-chevron,
-.recording-section-heading .recording-section-toggle:focus-visible .recording-section-chevron { opacity: 1; color: var(--text); background: color-mix(in srgb, var(--accent) 10%, transparent); border-color: color-mix(in srgb, var(--accent) 32%, transparent); }
-.recording-section-heading .recording-section-toggle:active .recording-section-chevron { background: color-mix(in srgb, var(--accent) 16%, transparent); }
 .recording-section > .recording-collapse-body.is-hidden { display: none; }
 @media (prefers-reduced-motion: reduce) {
-  .recording-section-heading,
-  .recording-section-heading .recording-section-chevron,
   .recording-section-heading .recording-section-heading-copy .recording-panel-note { transition: none; }
 }
 

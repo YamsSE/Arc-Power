@@ -9,6 +9,7 @@ import { showRecordingClipDeleteConfirm } from '../components/recording-delete-d
 import { showRecordingShareDialog, type RecordingShareDialogHandle } from '../components/recording-share-dialog.ts';
 import { showRecordingHotkeyDialog } from '../components/recording-hotkey-dialog.ts';
 import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
+import { collapsibleSectionBody, collapsibleSectionToggleButton, setCollapsibleSectionCollapsed } from '../components/collapsible-section.ts';
 import { parseRecordingEncoderSelection, recordingBitrateRange, recordingEncoderCodecIsAv1, recordingEncoderIdIsGlobal, recordingEncoderNameForId, recordingEncoderSelectionLabel, recordingGlobalEncoderOptions, recordingGpuEncoderOptions, recordingGpuEncoderRows, recordingMessage, recordingPhysicalSelectionForId } from '../pure/recording.ts';
 import { clampRecordingEditorRange, normalizeRecordingEditorClipName, recordingEditorResumePosition, recordingEditorSelectionFromRatios, recordingEditorSeekTargetMs, recordingEditorTimelineMsFromRatio } from '../pure/recording-editor.ts';
 import { readRecordingSectionCollapsed, writeRecordingSectionCollapsed, type RecordingSectionId } from '../pure/recording-sections.ts';
@@ -564,32 +565,13 @@ function renderRecordingPillSetting(): HTMLElement {
   ]);
 }
 
-// Shared collapsible-section scaffold for the five Recording panels,
-// mirroring the Tuning builder (tuningSectionToggleButton /
-// paintTuningSectionToggle / setTuningSectionCollapsed in tuning.ts): one
-// real button carries the whole heading copy plus the chevron, and the
+// Shared collapsible-section scaffold for the five Recording panels:
+// the builder, paint and setter live in
+// components/collapsible-section.ts; the thin adapters below only pin
+// the Recording instant mode and its persistence callback. One real
+// button carries the whole heading copy plus the chevron, and the
 // setter is the single place that persists state, paints aria/title/
 // chevron, and rescues focus out of a collapsing body.
-interface RecordingSectionToggleOptions {
-  id: RecordingSectionId;
-  name: string;
-  eyebrow: string;
-  title: string;
-  note?: string;
-  collapsed: boolean;
-  onToggle: () => void;
-}
-
-function paintRecordingSectionToggle(toggle: HTMLButtonElement | null, name: string, collapsed: boolean): void {
-  if (!toggle) return;
-  toggle.setAttribute('aria-expanded', String(!collapsed));
-  const label = collapsed ? 'Expand ' + name : 'Collapse ' + name;
-  toggle.setAttribute('aria-label', label);
-  toggle.title = label;
-  const chevron = toggle.querySelector<HTMLElement>('.recording-section-chevron');
-  if (chevron) chevron.textContent = collapsed ? '\u25B8' : '\u25BE';
-}
-
 function setRecordingSectionCollapsed(
   body: HTMLElement,
   toggle: HTMLButtonElement | null,
@@ -597,39 +579,19 @@ function setRecordingSectionCollapsed(
   name: string,
   collapsed: boolean,
 ): void {
-  writeRecordingSectionCollapsed(id, collapsed);
-  body.classList.toggle('is-hidden', collapsed);
-  body.hidden = collapsed;
-  paintRecordingSectionToggle(toggle, name, collapsed);
-  if (collapsed && body.contains(document.activeElement)) toggle?.focus();
-}
-
-function recordingSectionToggleButton(options: RecordingSectionToggleOptions): HTMLButtonElement {
-  const label = options.collapsed ? 'Expand ' + options.name : 'Collapse ' + options.name;
-  return el('button', {
-    class: 'recording-section-toggle',
-    type: 'button',
-    'aria-expanded': String(!options.collapsed),
-    'aria-controls': 'recording-' + options.id + '-collapse-body',
-    'aria-label': label,
-    title: label,
-    onClick: options.onToggle,
-  }, [
-    el('span', { class: 'recording-section-heading-copy' }, [
-      el('span', { class: 'recording-eyebrow', text: options.eyebrow }),
-      el('span', { class: 'recording-panel-title', text: options.title }),
-      options.note ? el('span', { class: 'recording-panel-note', text: options.note }) : null,
-    ]),
-    el('span', { class: 'recording-section-chevron', 'aria-hidden': 'true', text: options.collapsed ? '\u25B8' : '\u25BE' }),
-  ]);
+  setCollapsibleSectionCollapsed(body, toggle, name, collapsed, {
+    mode: 'instant',
+    persist: () => writeRecordingSectionCollapsed(id, collapsed),
+  });
 }
 
 function recordingCollapseBody(id: RecordingSectionId, collapsed: boolean, children: Array<HTMLElement | null>): HTMLElement {
-  return el('div', {
-    class: 'recording-collapse-body recording-panel' + (collapsed ? ' is-hidden' : ''),
+  return collapsibleSectionBody({
     id: 'recording-' + id + '-collapse-body',
+    className: 'recording-collapse-body recording-panel' + (collapsed ? ' is-hidden' : ''),
     hidden: collapsed,
-  }, children);
+    children,
+  });
 }
 
 function renderCapturePanel(): HTMLElement {
@@ -650,20 +612,23 @@ function renderCapturePanel(): HTMLElement {
     status.error && status.available ? el('p', { class: 'recording-inline-error', text: messageOf(status.error) }) : null,
     status.hotkeys.error ? el('p', { class: 'recording-inline-error', text: `Shortcut registration issue: ${messageOf(status.hotkeys.error)}` }) : null,
   ]);
-  const toggle = recordingSectionToggleButton({
-    id: 'capture',
+  const toggle = collapsibleSectionToggleButton({
     name: 'Capture Controls',
-    eyebrow: 'Capture controls',
-    title: 'Record or save a moment',
-    note: `Full recording or ${replayLength}-second Instant Replay window.`,
+    controlsId: 'recording-capture-collapse-body',
     collapsed,
+    toggleClass: 'recording-section-toggle',
+    headingCopyClass: 'recording-section-heading-copy',
+    chevronClass: 'recording-section-chevron',
+    eyebrow: { text: 'Capture controls', className: 'recording-eyebrow' },
+    title: { text: 'Record or save a moment', className: 'recording-panel-title' },
+    trailing: { text: `Full recording or ${replayLength}-second Instant Replay window.`, className: 'recording-panel-note' },
     onToggle: () => {
       collapsed = !collapsed;
       setRecordingSectionCollapsed(body, toggle, 'capture', 'Capture Controls', collapsed);
     },
   });
   return el('section', { class: 'recording-section recording-capture-panel' }, [
-    el('div', { class: 'recording-panel-heading recording-section-heading' }, [toggle]),
+    el('div', { class: 'recording-panel-heading recording-section-heading collapsible-section-heading' }, [toggle]),
     body,
   ]);
 }
@@ -969,19 +934,22 @@ function renderQualitySettings(): HTMLElement {
       ? 'Active capture uses the applied profile.'
       : 'Apply changes before capture.'}` }),
   ]);
-  const qualityToggle = recordingSectionToggleButton({
-    id: 'quality',
+  const qualityToggle = collapsibleSectionToggleButton({
     name: 'Video Profile',
-    eyebrow: 'Video profile',
-    title: 'Quality',
+    controlsId: 'recording-quality-collapse-body',
     collapsed: qualityCollapsed,
+    toggleClass: 'recording-section-toggle',
+    headingCopyClass: 'recording-section-heading-copy',
+    chevronClass: 'recording-section-chevron',
+    eyebrow: { text: 'Video profile', className: 'recording-eyebrow' },
+    title: { text: 'Quality', className: 'recording-panel-title' },
     onToggle: () => {
       qualityCollapsed = !qualityCollapsed;
       setRecordingSectionCollapsed(qualityBody, qualityToggle, 'quality', 'Video Profile', qualityCollapsed);
     },
   });
   return el('section', { class: 'recording-section recording-quality-panel' }, [
-    el('div', { class: 'recording-panel-heading recording-panel-heading-compact recording-section-heading' }, [
+    el('div', { class: 'recording-panel-heading recording-panel-heading-compact recording-section-heading collapsible-section-heading' }, [
       qualityToggle,
       el('span', { class: 'recording-panel-badge', text: 'Applies to video and clips' }),
     ]),
@@ -1011,19 +979,22 @@ function renderReplaySettings(): HTMLElement {
     field('Seconds to keep available', replay, 'Saved when you press Save Instant Replay.'),
     toggleCard('Auto-start Instant Replay after launch', 'Start the rolling buffer once Arc Power finishes launching.', autoStart),
   ]);
-  const replayToggle = recordingSectionToggleButton({
-    id: 'replay',
+  const replayToggle = collapsibleSectionToggleButton({
     name: 'Replay Length',
-    eyebrow: 'Instant Replay window',
-    title: 'Replay length',
+    controlsId: 'recording-replay-collapse-body',
     collapsed: replayCollapsed,
+    toggleClass: 'recording-section-toggle',
+    headingCopyClass: 'recording-section-heading-copy',
+    chevronClass: 'recording-section-chevron',
+    eyebrow: { text: 'Instant Replay window', className: 'recording-eyebrow' },
+    title: { text: 'Replay length', className: 'recording-panel-title' },
     onToggle: () => {
       replayCollapsed = !replayCollapsed;
       setRecordingSectionCollapsed(replayBody, replayToggle, 'replay', 'Replay Length', replayCollapsed);
     },
   });
   return el('section', { class: 'recording-section recording-replay-settings' }, [
-    el('div', { class: 'recording-panel-heading recording-panel-heading-compact recording-section-heading' }, [
+    el('div', { class: 'recording-panel-heading recording-panel-heading-compact recording-section-heading collapsible-section-heading' }, [
       replayToggle,
       el('span', { class: 'recording-panel-badge', text: '5–3600 seconds' }),
     ]),
@@ -1128,19 +1099,22 @@ function renderAudioSettings(): HTMLElement {
     ]),
   ]);
   const audioBody = recordingCollapseBody('audio', audioCollapsed, [audioSections]);
-  const audioToggle = recordingSectionToggleButton({
-    id: 'audio',
+  const audioToggle = collapsibleSectionToggleButton({
     name: 'Audio',
-    eyebrow: 'Audio capture',
-    title: 'Microphone and sound source',
+    controlsId: 'recording-audio-collapse-body',
     collapsed: audioCollapsed,
+    toggleClass: 'recording-section-toggle',
+    headingCopyClass: 'recording-section-heading-copy',
+    chevronClass: 'recording-section-chevron',
+    eyebrow: { text: 'Audio capture', className: 'recording-eyebrow' },
+    title: { text: 'Microphone and sound source', className: 'recording-panel-title' },
     onToggle: () => {
       audioCollapsed = !audioCollapsed;
       setRecordingSectionCollapsed(audioBody, audioToggle, 'audio', 'Audio', audioCollapsed);
     },
   });
   return el('section', { class: 'recording-section recording-audio-panel' }, [
-    el('div', { class: 'recording-panel-heading recording-panel-heading-compact recording-section-heading' }, [
+    el('div', { class: 'recording-panel-heading recording-panel-heading-compact recording-section-heading collapsible-section-heading' }, [
       audioToggle,
       el('div', { class: 'recording-audio-summary' }, [
         el('div', { class: 'recording-audio-summary-item' }, [el('span', { text: 'Microphone' }), el('strong', { class: audio.microphone.enabled ? 'text-ok' : undefined, text: audio.microphone.enabled ? 'On' : 'Off' })]),
@@ -1234,20 +1208,23 @@ function renderRecordingFilesAndHotkeys(): HTMLElement {
       make('screenshot', 'Screenshot', 'Save the selected display or window as a PNG.'),
     ]),
   ]);
-  const toggle = recordingSectionToggleButton({
-    id: 'files',
+  const toggle = collapsibleSectionToggleButton({
     name: 'Save location & hotkeys',
-    eyebrow: 'FILES & SHORTCUTS',
-    title: 'Save location & hotkeys',
-    note: 'Where recordings and clips are saved, and the keys that work from any window.',
+    controlsId: 'recording-files-collapse-body',
     collapsed: filesCollapsed,
+    toggleClass: 'recording-section-toggle',
+    headingCopyClass: 'recording-section-heading-copy',
+    chevronClass: 'recording-section-chevron',
+    eyebrow: { text: 'FILES & SHORTCUTS', className: 'recording-eyebrow' },
+    title: { text: 'Save location & hotkeys', className: 'recording-panel-title' },
+    trailing: { text: 'Where recordings and clips are saved, and the keys that work from any window.', className: 'recording-panel-note' },
     onToggle: () => {
       filesCollapsed = !filesCollapsed;
       setRecordingSectionCollapsed(body, toggle, 'files', 'Save location & hotkeys', filesCollapsed);
     },
   });
   return el('section', { class: 'recording-section recording-recording-settings-card', 'aria-label': 'Save location and hotkeys' }, [
-    el('div', { class: 'recording-panel-heading recording-panel-heading-compact recording-section-heading' }, [
+    el('div', { class: 'recording-panel-heading recording-panel-heading-compact recording-section-heading collapsible-section-heading' }, [
       toggle,
       el('span', { class: 'recording-panel-badge', text: 'Global' }),
     ]),
