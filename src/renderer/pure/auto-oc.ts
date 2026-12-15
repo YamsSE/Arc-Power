@@ -98,6 +98,7 @@ export type AutoOcSkipReason =
   | 'no-negative-range'
   | 'at-ceiling'
   | 'unknown-current'
+  | 'excluded'
   | 'degenerate';
 
 export interface AutoOcPlan {
@@ -176,6 +177,8 @@ export interface AutoOcPlanOptions {
   stepMhz?: number;
   vramTargetMhz?: number;
   vramStepMhz?: number;
+  /** False excludes the VRAM stage by user choice: no steps, no writes. */
+  includeVram?: boolean;
 }
 
 function round(value: number, decimals: number): number {
@@ -213,6 +216,7 @@ export function autoOcSkipDetail(
   reason: AutoOcSkipReason,
   details: { targetMv?: number; capMhz?: number; vramTargetMhz?: number } = {},
 ): string {
+  if (reason === 'excluded') return 'VRAM overclock excluded - the current VRAM clock is kept unchanged.';
   if (reason === 'unsupported' || reason === 'no-range') return 'Not exposed by this GPU - the current value is kept.';
   if (reason === 'degenerate') return 'The device range is degenerate - the current value is kept.';
   if (reason === 'no-negative-range') return 'No negative voltage range - the current value is kept.';
@@ -246,7 +250,7 @@ function skipped(
 ): AutoOcStagePlan {
   return {
     stage, label, units, control,
-    supported: reason !== 'unsupported' && reason !== 'no-range',
+    supported: reason !== 'unsupported' && reason !== 'no-range' && reason !== 'excluded',
     skipReason: reason,
     current,
     steps: [],
@@ -410,6 +414,7 @@ export function planVramStage(input: AutoOcStageInput, options: AutoOcPlanOption
   const targetCap = Math.max(0, Number(options.vramTargetMhz ?? AUTO_OC_VRAM_TARGET_MHZ));
   const requestedStep = Math.max(1, Math.abs(Number(options.vramStepMhz ?? AUTO_OC_VRAM_STEP_MHZ)));
   const current = Number.isFinite(input.current) ? Number(input.current) : null;
+  if (options.includeVram === false) return skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'excluded', current, requestedStep);
   if (!input.supported || !input.range) return skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'unsupported', current, requestedStep);
   const min = Number(input.range.min);
   const max = Number(input.range.max);
@@ -801,6 +806,125 @@ export function isAutoOcSlowWindowOutcome(outcome: AutoOcSoakOutcome | string): 
 /** The native abort reasons that are the SAME slow-window stop. */
 export function isAutoOcSlowWindowAbortReason(reason: string | null | undefined): boolean {
   return reason === 'workload-hung' || reason === 'workload-stalled';
+}
+
+/** What a VRAM window's failure means for the sweep. Shared by every runner
+ *  so the same VRAM evidence is handled identically in Core, VF and Undervolt. */
+export type VramFailureAction = 'pass' | 'step-back' | 'tdr-recovery' | 'fatal' | 'cancelled';
+
+export interface VramFailureEvidence {
+  outcome?: string | null;
+  abortReason?: string | null;
+  /** Window-local deltas (never lifetime totals). */
+  artifactDelta?: number | null;
+  wheaDelta?: number | null;
+  tdrDelta?: number | null;
+  thresholdDelta?: number | null;
+  driverFaultDelta?: number | null;
+  samples?: number | null;
+  checks?: number | null;
+  allocationComplete?: boolean | null;
+  /** The host ended the session during this window. */
+  sessionEnded?: boolean | null;
+  /** False when no session ever started running (start refused / never ran). */
+  sessionStarted?: boolean | null;
+  tempC?: number | null;
+  abortTemperatureC?: number | null;
+  causes?: ReadonlyArray<{ kind: string }> | null;
+}
+
+/** Native abort reasons that are evidence about the value under test (or an
+ *  inconclusive window): the step fails, the sweep steps back one VRAM step
+ *  and validates the kept tuple for 60 s. Never a blanket fatal. */
+export const VRAM_STEP_BACK_ABORT_REASONS: readonly string[] = [
+  'artifact-error', 'artifact-progress', 'whea', 'gpu-temperature', 'not-stressing',
+  'workload-hung', 'workload-stalled', 'workload-error', 'driver-fault',
+  'sysman-reset-required', 'sysman-memory-degraded',
+];
+
+/** One rung of the bounded failure-escalation ladder for a tuple
+ * (primary tuning axis, VRAM). Rung 0 is the tuple under test; each
+ * following rung reduces exactly one axis by one step. */
+export interface EscalationRung {
+  primary: number;
+  vram: number | null;
+  rung: 'top' | 'vram-1' | 'vram-2' | 'primary-1' | 'primary-2';
+}
+
+/**
+ * The bounded escalation ladder for consecutive failures (TDR or soft
+ * artifact/health) in one recovery chain:
+ *   1st failure -> VRAM one step back (last verified value), 60 s retest;
+ *   2nd consecutive -> VRAM one additional step back (or stock floor);
+ *   3rd consecutive -> primary axis one step back, VRAM kept reduced.
+ * A caller walks the rungs in order, one 60 s window per distinct tuple;
+ * a passing 60 s window resets the caller's consecutive-failure count,
+ * and exhausting the ladder falls back to the existing restore path.
+ * When VRAM is excluded, unavailable, or already at its floor, the
+ * ladder steps the primary axis instead (two bounded primary rungs).
+ * Floors are never crossed and consecutive duplicates are removed.
+ */
+export function planEscalationLadder(input: {
+  primary: number; primaryFloor: number; primaryStep: number;
+  vram: number | null; vramFloor: number | null; vramStep: number;
+  vramAvailable: boolean;
+}): EscalationRung[] {
+  const out: EscalationRung[] = [];
+  const push = (primary: number, vram: number | null, rung: EscalationRung['rung']): void => {
+    const last = out[out.length - 1];
+    if (last && last.primary === primary && last.vram === vram) return;
+    out.push({ primary, vram, rung });
+  };
+  let primary = input.primary;
+  let vram = input.vram;
+  push(primary, vram, 'top');
+  const vramUsable = input.vramAvailable && vram !== null && input.vramFloor !== null && vram > input.vramFloor + 1e-9;
+  const stepPrimary = (): boolean => {
+    if (!(primary > input.primaryFloor + 1e-9)) return false;
+    primary = Math.max(input.primaryFloor, primary - Math.max(1, input.primaryStep));
+    return true;
+  };
+  if (vramUsable) {
+    const floor = input.vramFloor as number;
+    vram = Math.max(floor, (vram as number) - Math.max(1, input.vramStep));
+    push(primary, vram, 'vram-1');
+    if (vram > floor + 1e-9) {
+      vram = Math.max(floor, vram - Math.max(1, input.vramStep));
+      push(primary, vram, 'vram-2');
+    }
+    if (stepPrimary()) push(primary, vram, 'primary-1');
+  } else {
+    if (stepPrimary()) push(primary, vram, 'primary-1');
+    if (stepPrimary()) push(primary, vram, 'primary-2');
+  }
+  return out;
+}
+
+export function classifyVramFailure(evidence: VramFailureEvidence): VramFailureAction {
+  const outcome = String(evidence.outcome ?? '');
+  if (outcome === 'cancelled') return 'cancelled';
+  if (evidence.sessionStarted === false) return 'fatal';
+  const reason = evidence.abortReason ?? null;
+  const causes = evidence.causes ?? [];
+  const tdr = outcome === 'tdr' || reason === 'tdr' || reason === 'device-removed'
+    || (typeof evidence.tdrDelta === 'number' && evidence.tdrDelta > 0)
+    || causes.some((cause) => cause.kind === 'tdr');
+  if (tdr) return 'tdr-recovery';
+  if (outcome === 'passed') return 'pass';
+  if (reason !== null && VRAM_STEP_BACK_ABORT_REASONS.includes(reason)) return 'step-back';
+  const positive = (value: number | null | undefined): boolean => typeof value === 'number' && value > 0;
+  if (positive(evidence.artifactDelta) || positive(evidence.wheaDelta)
+    || positive(evidence.thresholdDelta) || positive(evidence.driverFaultDelta)) return 'step-back';
+  const softCauses = new Set(['artifact', 'whea', 'threshold', 'driver-fault', 'allocation-incomplete', 'load-collapse', 'unmeasured-throughput', 'clock-loss', 'early-session-end', 'reach-shortfall']);
+  if (outcome !== 'passed' && causes.some((cause) => softCauses.has(cause.kind))) return 'step-back';
+  if (typeof evidence.tempC === 'number' && typeof evidence.abortTemperatureC === 'number'
+    && evidence.tempC > evidence.abortTemperatureC) return 'step-back';
+  if (evidence.allocationComplete === false) return 'step-back';
+  if (['failed', 'warning', 'health', 'thermal', 'thermal-abort', 'hung', 'workload-hung', 'driver-fault', 'artifact', 'whea'].includes(outcome)) return 'step-back';
+  // A bare generic abort with no attributable evidence (and no soft delta or
+  // cause) is an honest infrastructure stop, named by its detail; it is never
+  // silently relabelled as VRAM instability.
+  return 'fatal';
 }
 
 /**

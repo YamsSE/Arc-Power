@@ -110,6 +110,14 @@ fn truthy(value:&Value)->bool {match value {Value::Null=>false,Value::Bool(b)=>*
 fn spread(value:&Value)->Map<String,Value> {match value{Value::Object(map)=>map.clone(),Value::Array(items)=>items.iter().enumerate().map(|(i,v)|(i.to_string(),v.clone())).collect(),_=>Map::new()}}
 
 fn clamp(value:Option<&Value>,minimum:u32,maximum:u32)->Option<u32> {let n=js_number(value);n.is_finite().then(||js_round(n).clamp(minimum as f64,maximum as f64)as u32)}
+/// A workload schedule seed: a positive whole number. Zero is refused rather
+/// than silently remapped, so a caller typo cannot masquerade as seed 1.
+pub fn normalize_schedule_seed(value:Option<&Value>)->Option<u64> {
+    let value=value?;
+    if let Some(seed)=value.as_u64() { return (seed>=1).then_some(seed); }
+    let number=value.as_f64().filter(|n|n.is_finite()&&*n>=1.0&&n.fract()==0.0&&*n<=u64::MAX as f64)?;
+    Some(number as u64)
+}
 pub fn clamp_cadence_ms(value:Option<&Value>)->Option<u32>{clamp(value,STABILITY_CADENCE_MIN_MS,STABILITY_CADENCE_MAX_MS)}
 pub fn clamp_duration_sec(value:Option<&Value>)->Option<u32>{clamp(value,STABILITY_DURATION_MIN_SEC,STABILITY_DURATION_MAX_SEC)}
 pub fn normalize_stability_request(payload:&Value)->Result<Value,String> {
@@ -139,8 +147,14 @@ pub fn normalize_stability_request(payload:&Value)->Result<Value,String> {
     };
     let load_profile=match payload.get("loadProfile") {
         None=>"soak",
-        Some(Value::String(value)) if ["soak","curve-sweep"].contains(&value.as_str())=>value.as_str(),
+        Some(Value::String(value)) if ["soak","curve-sweep","autonomous"].contains(&value.as_str())=>value.as_str(),
         Some(_)=>return Err("stability load profile is invalid".into()),
+    };
+    // The autonomous schedule seed. Echoed only for an autonomous run or an
+    // explicit caller value, so an omitted profile stays byte-identical.
+    let schedule_seed=match payload.get("scheduleSeed") {
+        None=>None,
+        Some(value)=>Some(normalize_schedule_seed(Some(value)).ok_or("stability schedule seed is invalid")?),
     };
     // Only a real boolean opts a run into the validation gate; a string or a
     // number is not a claim that the caller understood the gate.
@@ -148,6 +162,9 @@ pub fn normalize_stability_request(payload:&Value)->Result<Value,String> {
     let mut normalized=json!({"deviceKey":key,"cadenceMs":cadence,"durationSec":duration,
         "onAbort":on_abort,"validation":validation,"loadProfile":load_profile});
     if let Some(probe)=probe { normalized["probeInterval"]=json!(probe); }
+    if load_profile=="autonomous"||schedule_seed.is_some() {
+        normalized["scheduleSeed"]=json!(schedule_seed.unwrap_or(1));
+    }
     Ok(normalized)
 }
 pub fn normalize_timestamp_ms(value:Option<&Value>,fallback:Option<&Value>,clock:&impl StabilityClock)->f64 {
@@ -171,8 +188,18 @@ pub fn normalize_stability_sample(input:&Value,now_ms:Option<&Value>,clock:&impl
     let read_error=raw.get("readError").and_then(Value::as_str).filter(|s|!s.is_empty()).map(|s|slice(s,240)).transpose()?;
     let driver_error=raw.get("driverError")==Some(&Value::Bool(true))||sample.get("driverError")==Some(&Value::Bool(true));
     let mut normalized=spread(sample);normalized.insert("utilPct".into(),json!(util));normalized.insert("temperatureC".into(),json!(temp));normalized.insert("powerW".into(),json!(power));
-    Ok(json!({"sampledAtMs":received,"receivedAtMs":received,"sourceTimestampMs":source,"sample":normalized,"utilPct":util,"temperatureC":temp,"powerW":power,
-        "fps":fps,"present":fps.is_some_and(|f|f>=30.0),"foreground":foreground,"readError":read_error,"driverError":driver_error}))
+    let mut out=json!({"sampledAtMs":received,"receivedAtMs":received,"sourceTimestampMs":source,"sample":normalized,"utilPct":util,"temperatureC":temp,"powerW":power,
+        "fps":fps,"present":fps.is_some_and(|f|f>=30.0),"foreground":foreground,"readError":read_error,"driverError":driver_error});
+    // Autonomous segment stamping, additive and only when the sampler carried
+    // it: the segment a sample belongs to and how far into that segment it
+    // landed. Absent stays absent, so legacy samples keep their exact shape.
+    if let Some(mode)=sample.get("currentMode").and_then(Value::as_str).or_else(||raw.get("currentMode").and_then(Value::as_str)) {
+        if let Ok(mode)=slice(mode,64) { out["currentMode"]=json!(mode); }
+    }
+    if let Some(elapsed)=finite(sample.get("segmentElapsedMs")).or_else(||finite(raw.get("segmentElapsedMs"))).filter(|v|*v>=0.0) {
+        out["segmentElapsedMs"]=json!(elapsed);
+    }
+    Ok(out)
 }
 pub fn workload_evidence_of(counters:&Value)->bool {
     let count=numeric_or_zero(counters.get("sampleCount")).max(0.0);
@@ -181,6 +208,70 @@ pub fn workload_evidence_of(counters:&Value)->bool {
     if count==0.0{return false;}let required=(count*0.8).ceil();
     numeric_or_zero(counters.get("foregroundCount"))>0.0&&(numeric_or_zero(counters.get("presentEvidenceCount"))>=required||util>=required)
 }
+/// The whole-run outcome a segment-evidence array forces, in the existing
+/// outcome vocabulary: any `fail` aborts, any other non-pass (including an
+/// unrecognised verdict) is a warning, and an all-pass or absent array
+/// forces nothing. Absent/empty is legacy: no segment claim was made.
+pub fn segment_evidence_outcome(value:Option<&Value>)->Option<&'static str> {
+    let rows=value?.as_array()?;
+    if rows.is_empty() { return None; }
+    if rows.iter().any(|row|row.get("verdict").and_then(Value::as_str)==Some("fail")) { return Some("aborted"); }
+    if rows.iter().any(|row|row.get("verdict").and_then(Value::as_str)!=Some("pass")) { return Some("warning"); }
+    None
+}
+fn profile_name(value:Option<&Value>)->&'static str {
+    match value.and_then(Value::as_str) {
+        Some("autonomous")=>"autonomous",
+        Some("curve-sweep")=>"curve-sweep",
+        _=>"soak",
+    }
+}
+/// Whitelist one persisted segment-evidence row. Unknown verdicts become
+/// `inconclusive` (never a pass) and unknown fields are dropped; a missing
+/// numeric reading stays null instead of being zero-filled, so an idle or
+/// burst segment that measured nothing cannot claim a check it never ran.
+fn clean_segment_evidence(value:&Value)->Result<Option<Value>,String> {
+    let Some(rows)=value.as_array() else { return Ok(None); };
+    let num=|row:&Value,key:&str| finite(row.get(key)).filter(|n|*n>=0.0);
+    let mut clean=Vec::new();
+    for row in rows.iter().take(512) {
+        if !row.is_object() { continue; }
+        let mode=row.get("mode").and_then(Value::as_str).map(|m|slice(m,64)).transpose()?;
+        let throttle_raw=row.get("throttleReasonsRaw").and_then(Value::as_u64)
+            .filter(|raw|*raw<=u32::MAX as u64)
+            .or_else(||finite(row.get("throttleReasonsRaw")).filter(|n|*n>=0.0&&*n<=u32::MAX as f64&&n.fract()==0.0).map(|n|n as u64));
+        let throttle_seen=row.get("throttleSeen").and_then(Value::as_bool)
+            .unwrap_or(throttle_raw.is_some_and(|raw|raw>0));
+        let verdict=row.get("verdict").and_then(Value::as_str)
+            .filter(|v|["pass","fail","inconclusive"].contains(v)).unwrap_or("inconclusive");
+        let failing=row.get("failingGate").and_then(Value::as_str).map(|g|slice(g,80)).transpose()?;
+        let artifact_checks=match row.get("artifactChecks") {
+            Some(Value::Null)|None=>Value::Null,
+            Some(other)=>finite(Some(other)).map(|n|json!(js_round(n).max(0.0) as u64)).unwrap_or(Value::Null),
+        };
+        let mut entry=json!({
+            "mode":mode,
+            "segmentIndex":num(row,"segmentIndex").map(|n|json!(js_round(n).max(0.0) as u64)),
+            "dwellMs":num(row,"dwellMs"),
+            "meanPowerW":num(row,"meanPowerW"),"maxPowerW":num(row,"maxPowerW"),
+            "meanUtilPct":num(row,"meanUtilPct"),"maxUtilPct":num(row,"maxUtilPct"),
+            "freqMinMhz":num(row,"freqMinMhz"),"freqMaxMhz":num(row,"freqMaxMhz"),
+            "voltageMinV":num(row,"voltageMinV"),"voltageMaxV":num(row,"voltageMaxV"),
+            "throttleReasonsRaw":throttle_raw,
+            "throttleSeen":throttle_seen,
+            "artifactChecks":artifact_checks,
+            "uniqueBytesPerSec":num(row,"uniqueBytesPerSec"),
+            "verdict":verdict,
+            "failingGate":failing,
+        });
+        if let Some(fell)=row.get("freqFellDuringIdle").and_then(Value::as_bool) {
+            entry["freqFellDuringIdle"]=json!(fell);
+        }
+        clean.push(entry);
+    }
+    Ok(Some(Value::Array(clean)))
+}
+
 pub fn classify_stability_run(input:&Value)->Value {
     let count=numeric_or_zero(input.get("sampleCount")).max(0.0);
     let missing=numeric_or_zero(nullish(input,&["missingSampleCount","missingMetricsCount"])).max(0.0);
@@ -207,6 +298,11 @@ pub fn classify_stability_run(input:&Value)->Value {
         else if input.get("sysmanResetRequired")==Some(&Value::Bool(true))
             ||input.get("sysmanMemoryDegraded")==Some(&Value::Bool(true))
             ||input.get("driverFaultCount").is_some_and(|value|numeric_or_zero(Some(value))>0.0){"aborted"}
+        // Per-segment verdicts are fail-closed: a failed segment aborts the
+        // whole run, and any other non-pass (inconclusive, unknown, or a
+        // row with no verdict at all) can never be reported as passed.
+        else if segment_evidence_outcome(input.get("segmentEvidence"))==Some("aborted"){"aborted"}
+        else if segment_evidence_outcome(input.get("segmentEvidence"))==Some("warning"){"warning"}
         // Zero artifact checks means the integrity probe never ran; that is
         // "not measured", never a pass.
         // A MISSING key is a legacy caller (absence = unknown, not zero); the
@@ -331,10 +427,13 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
     // their exact shape. Never persist unrecognised metrics or coverage keys.
     let count=|value:Option<&Value>| finite(value).map(|n|js_round(n).max(0.0) as u64).unwrap_or(0);
     if ["loadProfile","workloadProfile","workloadLevel","workloadLevelTicks",
-        "workloadCycleMs","workloadPlanIntensity","curveCoverage"].iter().any(|key|report.get(*key).is_some()) {
+        "workloadCycleMs","workloadPlanIntensity","curveCoverage","segmentEvidence","scheduleSeed"].iter().any(|key|report.get(*key).is_some()) {
         for key in ["loadProfile","workloadProfile"] {
-            let profile=if report.get(key).and_then(Value::as_str)==Some("curve-sweep") {"curve-sweep"} else {"soak"};
-            normalized[key]=json!(profile);
+            // A missing workloadProfile mirrors the loadProfile: every
+            // producer that set only the request name meant the same run,
+            // and the autonomous legacy rows pin exactly that shape.
+            let value=if key=="workloadProfile" { report.get(key).or_else(||report.get("loadProfile")) } else { report.get(key) };
+            normalized[key]=json!(profile_name(value));
         }
         let level=report.get("workloadLevel").and_then(Value::as_str)
             .filter(|level|["h","m","l"].contains(level));
@@ -347,6 +446,28 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
         normalized["workloadCycleMs"]=json!(finite(report.get("workloadCycleMs")));
         normalized["workloadPlanIntensity"]=json!(finite(report.get("workloadPlanIntensity")));
     }
+    // The schedule seed is echoed for an autonomous report (default 1 when
+    // the row predates the field) or whenever a valid one was persisted.
+    // A legacy report without either stays without the key, byte-identical.
+    let report_seed=normalize_schedule_seed(report.get("scheduleSeed"));
+    if report_seed.is_some() {
+        normalized["scheduleSeed"]=json!(report_seed.unwrap());
+    } else if normalized.get("loadProfile").and_then(Value::as_str)==Some("autonomous") {
+        normalized["scheduleSeed"]=json!(1);
+    }
+    if let Some(evidence)=report.get("segmentEvidence") {
+        if let Some(clean)=clean_segment_evidence(evidence)? {
+            // Fail-closed at the persistence boundary too: a stored pass
+            // whose segments say otherwise is downgraded, never preserved.
+            if normalized.get("outcome").and_then(Value::as_str)==Some("passed") {
+                match segment_evidence_outcome(Some(&clean)) {
+                    Some(forced)=>{ normalized["outcome"]=json!(forced); }
+                    None=>{}
+                }
+            }
+            normalized["segmentEvidence"]=clean;
+        }
+    }
     if let Some(samples)=report.get("curveSamples").and_then(Value::as_array) {
         let clean: Vec<Value>=samples.iter().filter_map(|sample| {
             let seq=sample.get("s")?.as_u64()?;
@@ -357,7 +478,7 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
         normalized["curveSamples"]=json!(&clean[clean.len().saturating_sub(512)..]);
     }
     if let Some(coverage)=report.get("curveCoverage").filter(|value|value.is_object()) {
-        let profile=if coverage.get("profile").and_then(Value::as_str)==Some("curve-sweep") {"curve-sweep"} else {"soak"};
+        let profile=profile_name(coverage.get("profile"));
         let samples=coverage.get("samples");
         let reason=coverage.get("reason").and_then(Value::as_str)
             .filter(|reason|["not-swept","no-samples","too-few-samples","levels-too-few","spread-too-small"].contains(reason));
@@ -897,6 +1018,74 @@ mod tests {
         assert_eq!(report["metrics"],json!({"gpuVoltageV":null}));
         let old=normalize_stability_report(&json!({"deviceKey":"gpu-a"}),&clock).unwrap().unwrap();
         assert!(old.get("loadProfile").is_none() && old.get("curveCoverage").is_none() && old.get("metrics").is_none());
+    }
+
+    #[test]
+    fn autonomous_request_normalizes_with_default_seed_and_omitted_stays_soak() {
+        let mut request=json!({"deviceKey":"gpu-a","cadenceMs":500,"durationSec":30});
+        let omitted=normalize_stability_request(&request).unwrap();
+        assert_eq!(omitted["loadProfile"],"soak");
+        assert!(omitted.get("scheduleSeed").is_none(), "omitted profile must stay byte-identical: {omitted}");
+        request["loadProfile"]=json!("autonomous");
+        let defaulted=normalize_stability_request(&request).unwrap();
+        assert_eq!(defaulted["loadProfile"],"autonomous");
+        assert_eq!(defaulted["scheduleSeed"],json!(1));
+        request["scheduleSeed"]=json!(42);
+        assert_eq!(normalize_stability_request(&request).unwrap()["scheduleSeed"],json!(42));
+        request["loadProfile"]=json!("soak");
+        assert_eq!(normalize_stability_request(&request).unwrap()["scheduleSeed"],json!(42));
+        for value in [json!(0),json!(-1),json!(1.5),json!("42"),json!(null),json!({})] {
+            request["scheduleSeed"]=value;
+            assert_eq!(normalize_stability_request(&request).unwrap_err(),"stability schedule seed is invalid");
+        }
+    }
+
+    #[test]
+    fn autonomous_report_segment_evidence_is_additive_and_legacy_loads() {
+        let clock=Clock{ms:1000.0,iso:"fixed".into()};
+        let element=json!({"mode":"load","segmentIndex":2,"dwellMs":30000,"meanPowerW":150.0,"maxPowerW":180.0,
+            "meanUtilPct":90.0,"maxUtilPct":99.0,"freqMinMhz":2200.0,"freqMaxMhz":2600.0,"voltageMinV":0.9,"voltageMaxV":1.0,
+            "throttleReasonsRaw":8,"throttleSeen":true,"artifactChecks":12,"uniqueBytesPerSec":123456.0,
+            "verdict":"pass","failingGate":null,"freqFellDuringIdle":false,"extra":"dropped"});
+        let input=json!({"deviceKey":"gpu-a","loadProfile":"autonomous","outcome":"passed","segmentEvidence":[element]});
+        let report=normalize_stability_report(&input,&clock).unwrap().unwrap();
+        assert_eq!(report["loadProfile"],"autonomous");
+        assert_eq!(report["workloadProfile"],"autonomous");
+        assert_eq!(report["scheduleSeed"],json!(1));
+        assert_eq!(report["outcome"],"passed");
+        let clean=report["segmentEvidence"][0].clone();
+        assert!(clean.get("extra").is_none());
+        assert_eq!(clean["throttleReasonsRaw"],json!(8));
+        assert_eq!(clean["throttleSeen"],json!(true));
+        assert_eq!(clean["artifactChecks"],json!(12));
+        assert_eq!(normalize_stability_report(&report,&clock).unwrap().unwrap(),report);
+        let mut inconclusive=input.clone();
+        inconclusive["segmentEvidence"][0]["verdict"]=json!("inconclusive");
+        inconclusive["segmentEvidence"][0]["failingGate"]=json!("not-measured");
+        let report=normalize_stability_report(&inconclusive,&clock).unwrap().unwrap();
+        assert_eq!(report["outcome"],"warning", "an inconclusive segment can never be a pass");
+        let mut failed=input.clone();
+        failed["segmentEvidence"][0]["verdict"]=json!("fail");
+        let report=normalize_stability_report(&failed,&clock).unwrap().unwrap();
+        assert_eq!(report["outcome"],"aborted", "a failed segment can never be a pass");
+        let legacy=normalize_stability_report(&json!({"deviceKey":"gpu-a","outcome":"passed"}),&clock).unwrap().unwrap();
+        assert!(legacy.get("segmentEvidence").is_none() && legacy.get("scheduleSeed").is_none() && legacy.get("loadProfile").is_none());
+    }
+
+    #[test]
+    fn segment_verdicts_gate_the_classified_outcome() {
+        let clean=json!({"sampleCount":10,"workloadEvidence":true,"artifactChecks":5,
+            "segmentEvidence":[{"mode":"load","segmentIndex":0,"verdict":"pass"}]});
+        assert_eq!(classify_stability_run(&clean)["outcome"],json!("passed"));
+        let mut inconclusive=clean.clone();
+        inconclusive["segmentEvidence"][0]["verdict"]=json!("inconclusive");
+        assert_eq!(classify_stability_run(&inconclusive)["outcome"],json!("warning"));
+        let mut failed=clean.clone();
+        failed["segmentEvidence"][0]["verdict"]=json!("fail");
+        assert_eq!(classify_stability_run(&failed)["outcome"],json!("aborted"));
+        let mut unknown=clean.clone();
+        unknown["segmentEvidence"][0]["verdict"]=json!("mystery");
+        assert_ne!(classify_stability_run(&unknown)["outcome"],json!("passed"));
     }
 
     #[test]

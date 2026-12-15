@@ -1815,6 +1815,8 @@ input[type="number"] {
   padding: 5px 2px 0;
 }
 .vf-curve-actions { display: flex; gap: 8px; margin-top: 8px; }
+.vf-latch-banner { display: flex; gap: 8px; align-items: center; padding: 8px 10px; margin-top: 8px; border: 1px solid var(--warn); border-radius: 6px; color: var(--text); background: color-mix(in srgb, var(--warn) 12%, transparent); }
+.vf-latch-banner[hidden] { display: none; }
 
 .oc-meta {
   display: flex;
@@ -7388,6 +7390,9 @@ input[type="number"] {
 }
 .auto-oc-mode-button[aria-pressed="true"] { background: var(--accent); color: #0b0e14; }
 .auto-oc-mode-button:disabled { opacity: 0.55; cursor: default; }
+.auto-oc-vram-option { display: inline-flex; align-items: center; gap: 0.45rem; margin-top: 0.4rem; font-size: 0.8rem; color: var(--text); cursor: pointer; width: max-content; }
+.auto-oc-vram-option-input { accent-color: var(--accent); margin: 0; }
+.auto-oc-vram-option-input:disabled { cursor: default; }
 .auto-oc-vf-deltas { display: grid; gap: 0.15rem; font-size: 0.76rem; }
 .auto-oc-vf-delta { font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace; }
 .auto-oc-vf-disabled { color: var(--warn); font-size: 0.78rem; margin: 0; }

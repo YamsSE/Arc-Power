@@ -75,6 +75,7 @@ import { gpuApplyTargetOptions } from '../pure/gpu-apply-target.ts';
 import { renderFanEditor, updateFanReadout, currentFanSignature, currentFanEditorMode, fanEditorDraftDirty } from './fan-editor.ts';
 import { isAlchemistGpuName, isBattlemageGpuName } from '../pure/hardware-icons.ts';
 import { discardVfCurveDraft, observeVfCurveSnapshot, verifiedVfCurveApplySnapshot, vfCurveEditorContextIsCurrent, vfCurveVoltageOriginShiftMv } from '../pure/vf-curve-recovery.ts';
+import { classifyVfApplyOutcome } from '../pure/vf-apply-outcome.ts';
 import { vfCurveVoltageViewport } from '../pure/vf-curve-viewport.ts';
 import { renderVfCurvePlot } from '../components/vf-curve-view.ts';
 import { createScalarSliderRangeInput } from '../components/scalar-slider.ts';
@@ -247,6 +248,7 @@ let vfCurveWasApplied = false;
 // but require an explicit read before allowing any curve operation.
 let vfCurveStale = false;
 let vfCurveObservedLive: DeviceState['vfCurve'] = null;
+let vfLatchActive = false;
 let vfCurveObservedStock: DeviceState['vfCurveDefault'] = null;
 let vfCurveRefreshBusy = false;
 let vfCurveRefreshGeneration = 0;
@@ -579,7 +581,8 @@ function vfCurveDirty(): boolean {
 }
 
 function canApplyVfCurve(): boolean {
-  return !vfCurveStale && !vfCurveRefreshBusy && (vfCurveNativeApplyDraft !== null
+  const latchBlocks = vfLatchActive && vfCurveNativeApplyDraft === null;
+  return !latchBlocks && !vfCurveStale && !vfCurveRefreshBusy && (vfCurveNativeApplyDraft !== null
     || vfCurveDisplaySource === 'live'
     || vfCurveDisplaySource === 'draft'
     || vfCurveDisplaySource === 'draft-unverified');
@@ -1412,6 +1415,9 @@ async function startSupervisedSoak(deviceId: number, deviceKey: string): Promise
       // the manual lease it wrote for this apply when the run passes.
       onAbort: 'restore-lkg',
       validation: true,
+      // This supervised window is the same 60 s final validation Auto Tuning
+      // runs, so it asks for the autonomous profile too.
+      loadProfile: 'autonomous',
     });
   } catch (caught) {
     if (!owns() || supervise.phase !== 'soaking') return;
@@ -2185,6 +2191,14 @@ export const tuningPage: Page = {
         curveHelpNode.textContent += ' The final two points share a linked frequency plateau: editing either frequency moves both points.';
       }
       const curveNoteNode = el('p', { class: 'card-note vf-curve-status', role: 'status' });
+      const vfLatchBannerNode = el('div', { class: 'vf-latch-banner', hidden: true }, [
+        document.createTextNode('VF cleanup latch is active — recovery required before further VF writes. '),
+        el('button', {
+          class: 'btn btn-ghost btn-sm',
+          text: 'Recover to stock',
+          onClick: () => { resetAllBtn.click(); },
+        }),
+      ]);
       let refreshOriginNote = '';
       const refreshCurveButton = el('button', {
         class: 'btn btn-ghost btn-sm',
@@ -2318,6 +2332,7 @@ export const tuningPage: Page = {
         void refreshCurveFromDriver();
       });
       const updateNote = (): void => {
+        vfLatchBannerNode.hidden = !vfLatchActive;
         if (vfCurveDisplaySource !== 'live' || vfCurveStale) refreshOriginNote = '';
         refreshCurveButton.disabled = applying || vfCurveDirty() || vfCurveRefreshBusy;
         discardCurveButton.hidden = !vfCurveDirty();
@@ -2351,6 +2366,7 @@ export const tuningPage: Page = {
           removePointButton,
         ]),
         el('div', { class: 'vf-curve-actions' }, [refreshCurveButton, discardCurveButton]),
+        vfLatchBannerNode,
         curveNoteNode,
       );
       updateNote();
@@ -3468,6 +3484,10 @@ export const tuningPage: Page = {
       // lock). The LOCK apply is composed by the lock editor itself (the
       // lock-mode branch - the floating apply is force-hidden in Lock mode).
       if (only === 'vfCurve' && !canApplyVfCurve()) {
+        if (vfLatchActive && vfCurveNativeApplyDraft === null) {
+          toast('error', 'VF cleanup latch active', 'Recover to stock before applying VF changes.');
+          return;
+        }
         if (vfCurveStale) {
           toast('info', 'VF curve snapshot is stale', 'Refresh from driver before applying this curve.');
           return;
@@ -3497,7 +3517,9 @@ export const tuningPage: Page = {
         }
         const curveRequested = keys.includes('vfCurve');
         if (curveRequested && !canApplyVfCurve()) {
-          if (vfCurveStale) {
+          if (vfLatchActive && vfCurveNativeApplyDraft === null) {
+            toast('error', 'VF cleanup latch active', 'Recover to stock before applying VF changes.');
+          } else if (vfCurveStale) {
             toast('info', 'VF curve snapshot is stale', 'Refresh from driver before applying this curve.');
           } else {
             toast('info', 'LIVE VF curve unavailable', 'The STOCK curve is shown as a reference. A verified LIVE curve or an explicit STOCK reset is required before applying.');
@@ -3682,6 +3704,13 @@ export const tuningPage: Page = {
         }
         for (const [key, per] of Object.entries(result.perControl)) {
           const range = caps.ranges[key];
+          const vfOutcome = key === 'vfCurve'
+            ? classifyVfApplyOutcome(per, settings.vfCurve, per.readBackCurve)
+            : null;
+          if (vfOutcome?.latched) {
+            vfLatchActive = true;
+            updateVfCurveEditorNote?.();
+          }
           if (!per.ok) {
             // Keep the requested draft on a failed or unverified write.
             // F3 instant: refusals carry the composed actionable message;
@@ -3717,6 +3746,8 @@ export const tuningPage: Page = {
             if (notRestoredVoltage) delete applied[key];
             if (unverified) {
               toast('warn', `${CONTROL_LABELS[key] ?? key} unverified`, unverifiedApplyText(per));
+            } else if (vfOutcome?.rejectText) {
+              toast('error', 'VF curve not applied', vfOutcome.rejectText);
             } else if (!driverKeptCurve) {
               toast(
                 driverAdjustedCurve ? 'warn' : 'error',
@@ -3729,7 +3760,7 @@ export const tuningPage: Page = {
               false,
               unverified ? 'Unverified' : driverKeptCurve ? keptNotice : driverAdjustedCurve ? 'Draft kept; LIVE differs' : 'Not applied',
               unverified ? 'neutral' : driverKeptCurve ? 'neutral' : driverAdjustedCurve,
-              notRestoredVoltage ?? (unverified
+              vfOutcome?.rejectText ?? notRestoredVoltage ?? (unverified
                 ? 'The driver accepted the write but its read-back could not confirm it. The value may or may not be applied; refresh after the driver settles and re-check this card.'
                 : driverKeptCurve ? 'Intel’s driver kept the current LIVE curve. Your requested draft is still editable; it has not been confirmed as applied.' : undefined),
               notRestoredVoltage ? 'Explain voltage result' : 'Explain Intel curve result',
@@ -3766,6 +3797,12 @@ export const tuningPage: Page = {
                 vfCurveNativeApplyDraft = null;
                 vfCurveWasApplied = per.alreadyActive !== true;
                 redrawVfCurveEditor?.();
+              }
+              const vfOutcome = classifyVfApplyOutcome(per, settings.vfCurve, readBackCurve);
+              vfLatchActive = vfOutcome.latched;
+              updateVfCurveEditorNote?.();
+              if (vfOutcome.notice && !batchToast) {
+                toast('info', 'VF curve applied', vfOutcome.notice);
               }
             }
             // M17e/M22: the (0,0) unlock entries RODE the M17e-era offset
