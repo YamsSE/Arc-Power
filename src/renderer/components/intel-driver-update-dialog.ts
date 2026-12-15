@@ -207,4 +207,3 @@ export function showIntelDriverUpdateDialog(
   if (downloaded) return;
   cancel.focus();
 }
-

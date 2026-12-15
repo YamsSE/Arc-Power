@@ -30,8 +30,10 @@
 //     trapTabKey directly with their existing focusable rules.
 //   - Opening a confirm while one is open settles the previous promise
 //     false. Previously the replaced dialog's DOM vanished and its
-//     promise hung forever. settleOnRemoval extends the same settlement
-//     to external replacement of the root children (intel install).
+//     promise hung forever. Removal cleanup (on by default) extends the
+//     same settlement to external replacement of the root children by
+//     any other dialog (e.g. the intel update dialog) - settling false
+//     and removing the keydown listener, so the stale trap never lives on.
 
 import { el } from '../dom.ts';
 
@@ -75,6 +77,8 @@ export interface ShowConfirmModalOptions {
   /**
    * Settle false when this overlay is removed from the root by anyone
    * else (MutationObserver on root childList, exact overlay node).
+   * Default true for every shared confirmation; set false only to opt
+   * out explicitly.
    */
   settleOnRemoval?: boolean;
 }
@@ -83,9 +87,9 @@ let activeConfirm: { settleFalse: () => void } | null = null;
 
 /**
  * Show a Cancel/Confirm modal in the shared root; resolves true only from
- * an explicit Confirm click, false from Cancel, replacement, or (with
- * settleOnRemoval) external removal of the overlay. Single settlement:
- * later clicks/removals are no-ops.
+ * an explicit Confirm click, false from Cancel, replacement, or external
+ * removal of the overlay (on by default; settleOnRemoval: false opts out).
+ * Single settlement: later clicks/removals are no-ops.
  */
 export function showConfirmModal(options: ShowConfirmModalOptions): Promise<boolean> {
   // Replacement: a still-open confirm settles as cancelled, never hangs.
@@ -166,7 +170,7 @@ export function showConfirmModal(options: ShowConfirmModalOptions): Promise<bool
     root.replaceChildren();
     root.append(overlay);
     document.addEventListener('keydown', onKeyDown, true);
-    if (options.settleOnRemoval && typeof MutationObserver !== 'undefined') {
+    if (options.settleOnRemoval !== false && typeof MutationObserver !== 'undefined') {
       const overlayNode = overlay;
       observer = new MutationObserver((records) => {
         if (records.some((record) => Array.from(record.removedNodes).includes(overlayNode))) {
@@ -190,9 +194,13 @@ export interface TrapTabOptions {
 
 /**
  * Tab-trap one step: when Tab (with or without Shift) would leave panel
- * - or focus is already outside it - wrap to the opposite end and prevent
- * the default. Returns true when the trap handled the event. Non-Tab keys
- * are ignored (Escape stays with each dialog's own handler).
+ * - or focus is already outside it, on the panel itself, or absent from
+ * the computed focusables - wrap to the opposite end and prevent the
+ * default. The panel/absent case mirrors the pre-unification profile
+ * editor semantics (profileEditorTabWrapTargetIndex with a null active
+ * index): plain Tab wraps to the first focusable, Shift+Tab to the last.
+ * Returns true when the trap handled the event. Non-Tab keys are ignored
+ * (Escape stays with each dialog's own handler).
  */
 export function trapTabKey(panel: HTMLElement, event: KeyboardEvent, options: TrapTabOptions = {}): boolean {
   if (event.key !== 'Tab') return false;
@@ -217,12 +225,17 @@ export function trapTabKey(panel: HTMLElement, event: KeyboardEvent, options: Tr
   const first = focusable[0];
   const last = focusable[focusable.length - 1];
   const current = document.activeElement;
-  if (event.shiftKey && (current === first || !panel.contains(current))) {
+  // Index-based, like the old profile trap: the panel itself (tabindex
+  // -1, initially focused by the profile editor) and any other element
+  // absent from the focusable list (index -1) wrap too - panel.contains()
+  // alone misses the panel-focused initial state, letting Shift+Tab out.
+  const currentIndex = focusable.indexOf(current as HTMLElement);
+  if (event.shiftKey && (currentIndex === 0 || currentIndex < 0)) {
     event.preventDefault();
     last.focus();
     return true;
   }
-  if (!event.shiftKey && (current === last || !panel.contains(current))) {
+  if (!event.shiftKey && (currentIndex === focusable.length - 1 || currentIndex < 0)) {
     event.preventDefault();
     first.focus();
     return true;
