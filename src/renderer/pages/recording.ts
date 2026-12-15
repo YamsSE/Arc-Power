@@ -7,6 +7,7 @@ import type { DeviceInfo, RecordingAudioDevice, RecordingCaptureTarget, Recordin
 import { toast } from '../components/toast.ts';
 import { showRecordingClipDeleteConfirm } from '../components/recording-delete-dialog.ts';
 import { showRecordingShareDialog, type RecordingShareDialogHandle } from '../components/recording-share-dialog.ts';
+import { buildRecordingPlayerTransport, formatTime } from '../components/recording-player-transport.ts';
 import { showRecordingHotkeyDialog } from '../components/recording-hotkey-dialog.ts';
 import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
 import { collapsibleSectionBody, collapsibleSectionToggleButton, setCollapsibleSectionCollapsed } from '../components/collapsible-section.ts';
@@ -21,9 +22,6 @@ const TABS: Array<[RecordingTab, string, string]> = [
 ];
 const DEFAULT_REPLAY_LENGTH_SEC = 30;
 const CAPTURE_ENGINE_IDLE_MESSAGE = 'Capture engine idle until recording is requested';
-const PLAYBACK_SPEED_PRESETS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2];
-const PLAYBACK_SPEED_MIN = 0.1;
-const PLAYBACK_SPEED_MAX = 4;
 type ClipLibraryFilter = 'all' | 'clips' | 'recordings';
 type ClipLibrarySort = 'newest' | 'oldest';
 
@@ -1141,16 +1139,6 @@ function renderAudioView(): HTMLElement {
   return el('div', { class: 'recording-content recording-audio-content' }, [renderAudioSettings()]);
 }
 
-function formatTime(seconds: number): string {
-  const safe = Number.isFinite(seconds) && seconds >= 0 ? Math.floor(seconds) : 0;
-  const hours = Math.floor(safe / 3600);
-  const minutes = Math.floor((safe % 3600) / 60);
-  const remainder = safe % 60;
-  return hours > 0
-    ? `${hours}:${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`
-    : `${minutes}:${String(remainder).padStart(2, '0')}`;
-}
-
 function formatPreciseTime(milliseconds: number): string {
   const safe = Math.max(0, Math.round(Number.isFinite(milliseconds) ? milliseconds : 0));
   const minutes = Math.floor(safe / 60_000);
@@ -1170,21 +1158,6 @@ function parseTimeInput(value: string): number {
   }
   const seconds = Number(text);
   return Number.isFinite(seconds) ? Math.max(0, Math.round(seconds * 1000)) : 0;
-}
-
-function playbackSpeedLabel(rate: number): string {
-  if (Math.abs(rate - 1) < 0.001) return 'Normal';
-  return `${Number(rate.toFixed(2))}x`;
-}
-
-function playerIconButton(label: string, icon: string, onClick: () => void, className = ''): HTMLButtonElement {
-  return el('button', {
-    class: `recording-player-icon-button${className ? ` ${className}` : ''}`,
-    type: 'button',
-    title: label,
-    'aria-label': label,
-    onClick: (event: Event) => { event.preventDefault(); onClick(); },
-  }, [el('span', { class: `recording-player-icon recording-player-icon-${icon}`, 'aria-hidden': 'true' })]) as HTMLButtonElement;
 }
 
 function previewVideo(clip: RecordingClip, hoverTarget: HTMLElement, onDuration: (seconds: number) => void): HTMLElement {
@@ -2059,178 +2032,6 @@ function renderPlayerView(): HTMLElement {
     const requestedId = playerClip.id;
     void api.recordingClipUrl(requestedId).then((url) => {
       if (!player.isConnected || playerClip?.id !== requestedId) return;
-      const video = el('video', { class: 'recording-video', preload: 'metadata', playsinline: true, src: url }) as HTMLVideoElement;
-      let playbackRate = 1;
-      let speedButton: HTMLButtonElement | null = null;
-      const speedPopover = el('div', { class: 'recording-player-speed-popover', hidden: true, role: 'dialog', 'aria-label': 'Playback speed' }) as HTMLDivElement;
-      const speedCustomInput = el('input', {
-        class: 'recording-player-speed-input',
-        type: 'number',
-        min: PLAYBACK_SPEED_MIN,
-        max: PLAYBACK_SPEED_MAX,
-        step: 0.05,
-        value: '1.0',
-        'aria-label': 'Custom playback speed',
-      }) as HTMLInputElement;
-      const updateSpeedMenu = () => {
-        for (const option of speedPopover.querySelectorAll<HTMLButtonElement>('[data-playback-rate]')) {
-          const rate = Number(option.dataset.playbackRate);
-          const active = Math.abs(rate - playbackRate) < 0.001;
-          option.classList.toggle('active', active);
-          option.setAttribute('aria-pressed', String(active));
-          const check = option.querySelector('.recording-player-speed-check');
-          if (check) check.textContent = active ? '✓' : '';
-        }
-        speedCustomInput.value = playbackRate.toFixed(2).replace(/0+$/, '').replace(/\.$/, '.0');
-        if (speedButton) {
-          speedButton.title = `Playback speed: ${playbackSpeedLabel(playbackRate)}`;
-          speedButton.setAttribute('aria-label', `Playback speed: ${playbackSpeedLabel(playbackRate)}`);
-        }
-      };
-      const setPlaybackRate = (value: number, close = true) => {
-        if (!Number.isFinite(value)) return;
-        playbackRate = Math.min(PLAYBACK_SPEED_MAX, Math.max(PLAYBACK_SPEED_MIN, value));
-        video.playbackRate = playbackRate;
-        updateSpeedMenu();
-        if (close) speedPopover.hidden = true;
-      };
-      speedPopover.append(
-        el('div', { class: 'recording-player-speed-heading', text: 'PLAYBACK SPEED' }),
-        el('div', { class: 'recording-player-speed-divider' }),
-        ...PLAYBACK_SPEED_PRESETS.map((rate) => el('button', {
-          class: 'recording-player-speed-option',
-          type: 'button',
-          dataset: { playbackRate: String(rate) },
-          'aria-pressed': 'false',
-          onClick: () => setPlaybackRate(rate),
-        }, [el('span', { text: playbackSpeedLabel(rate) }), el('span', { class: 'recording-player-speed-check', 'aria-hidden': 'true' })])),
-        el('div', { class: 'recording-player-speed-divider' }),
-        el('div', { class: 'recording-player-speed-custom' }, [
-          el('span', { text: 'Custom:' }),
-          speedCustomInput,
-          el('button', {
-            class: 'recording-player-speed-apply',
-            type: 'button',
-            text: 'Apply',
-            onClick: () => setPlaybackRate(Number(speedCustomInput.value)),
-          }),
-        ]),
-      );
-      const playButton = playerIconButton('Play', 'play', () => {
-        if (video.paused) void video.play().catch(() => {});
-        else video.pause();
-      }, 'recording-player-play');
-      const inlineSeek = el('input', { class: 'recording-player-seek recording-player-seek-inline', type: 'range', min: 0, max: 1000, step: 1, value: 0, 'aria-label': 'Seek clip' }) as HTMLInputElement;
-      const elapsed = el('span', { class: 'recording-player-time', text: '0:00' });
-      const duration = el('span', { class: 'recording-player-time', text: '0:00' });
-      const updatePlayButton = () => {
-        playButton.title = video.paused ? 'Play' : 'Pause';
-        playButton.setAttribute('aria-label', video.paused ? 'Play' : 'Pause');
-        const icon = playButton.querySelector('.recording-player-icon');
-        if (icon) icon.className = `recording-player-icon recording-player-icon-${video.paused ? 'play' : 'pause'}`;
-      };
-      const applyPlaybackBoundary = () => {
-        if (constrainedPlaybackEndMs === null || video.currentTime * 1000 < constrainedPlaybackEndMs - 8) return;
-        const endMs = constrainedPlaybackEndMs;
-        constrainedPlaybackEndMs = null;
-        playbackEndedAtSelection = true;
-        video.currentTime = endMs / 1000;
-        video.pause();
-      };
-      const updateTimeline = () => {
-        applyPlaybackBoundary();
-        elapsed.textContent = formatTime(video.currentTime);
-        duration.textContent = formatTime(video.duration);
-        const progress = video.duration > 0 ? Math.min(100, Math.max(0, (video.currentTime / video.duration) * 100)) : 0;
-        const value = String(Math.round(progress * 10));
-        inlineSeek.value = value;
-        inlineSeek.style.setProperty('--progress', `${progress}%`);
-        (editorPanel as RecordingEditorElement | null)?.updateDuration?.(video.duration * 1000);
-        (editorPanel as RecordingEditorElement | null)?.updatePlayback?.(video.currentTime * 1000);
-        trackerPanel?.updateDuration?.(video.duration * 1000);
-        trackerPanel?.updatePlayback?.(video.currentTime * 1000);
-      };
-      video.addEventListener('play', () => {
-        // The editor owns a bounded playback pass. If the player was parked
-        // outside the selected range, resume at whichever boundary is nearest
-        // to that parked position, then stop at END. This keeps a timeline
-        // click useful without letting an accidental outside click play the
-        // whole source clip.
-        if (creationMode) {
-          const range = editorPanel?.getSelection?.();
-          const currentMs = Math.round(video.currentTime * 1000);
-          if (range) {
-            const restartFromEnd = playbackEndedAtSelection && currentMs >= range.endMs - 8;
-            const resume = restartFromEnd
-              ? { positionMs: range.startMs, constrainedEndMs: range.endMs }
-              : recordingEditorResumePosition(currentMs, range.startMs, range.endMs);
-            if (resume.positionMs !== currentMs) video.currentTime = resume.positionMs / 1000;
-            playbackEndedAtSelection = false;
-            constrainedPlaybackEndMs = resume.constrainedEndMs;
-          } else {
-            constrainedPlaybackEndMs = null;
-          }
-        } else {
-          constrainedPlaybackEndMs = null;
-        }
-        updatePlayButton();
-      });
-      video.addEventListener('pause', updatePlayButton);
-      video.addEventListener('loadedmetadata', updateTimeline);
-      video.addEventListener('timeupdate', updateTimeline);
-      video.addEventListener('ended', updatePlayButton);
-      video.addEventListener('click', () => {
-        if (video.paused) void video.play().catch(() => {});
-        else video.pause();
-      });
-      video.addEventListener('keydown', (event) => {
-        const keyboardEvent = event as KeyboardEvent;
-        if (keyboardEvent.key !== ' ' && keyboardEvent.key.toLowerCase() !== 'k') return;
-        keyboardEvent.preventDefault();
-        if (video.paused) void video.play().catch(() => {});
-        else video.pause();
-      });
-      const seekTo = (control: HTMLInputElement) => {
-        if (video.duration > 0) {
-          const targetMs = recordingEditorSeekTargetMs(Number(control.value), video.duration * 1000);
-          const range = creationMode ? editorPanel?.getSelection?.() : null;
-          playbackEndedAtSelection = false;
-          if (!range || (targetMs >= range.startMs && targetMs <= range.endMs)) constrainedPlaybackEndMs = null;
-          video.currentTime = targetMs / 1000;
-          updateTimeline();
-        }
-      };
-      inlineSeek.addEventListener('input', () => seekTo(inlineSeek));
-      let muteButton: HTMLButtonElement;
-      const updateMuteButton = () => {
-        if (!muteButton) return;
-        const muted = video.muted || video.volume === 0;
-        muteButton.title = muted ? 'Unmute' : 'Mute';
-        muteButton.setAttribute('aria-label', muted ? 'Unmute' : 'Mute');
-        const icon = muteButton.querySelector('.recording-player-icon');
-        if (icon) icon.className = `recording-player-icon recording-player-icon-${muted ? 'muted' : 'volume'}`;
-      };
-      muteButton = playerIconButton('Mute', 'volume', () => {
-        video.muted = !video.muted;
-        updateMuteButton();
-      }, 'recording-player-mute');
-      const volume = el('input', { class: 'recording-player-volume', type: 'range', min: 0, max: 1, step: 0.01, value: 1, 'aria-label': 'Clip volume' }) as HTMLInputElement;
-      volume.addEventListener('input', () => { video.volume = Number(volume.value); video.muted = video.volume === 0; updateMuteButton(); });
-      video.addEventListener('volumechange', updateMuteButton);
-      const fullscreen = playerIconButton('Fullscreen', 'fullscreen', () => {
-        const fullscreenTarget = player as HTMLElement & { requestFullscreen?: () => Promise<void> };
-        if (document.fullscreenElement === player) void document.exitFullscreen?.();
-        else void fullscreenTarget.requestFullscreen?.();
-      }, 'recording-player-fullscreen');
-      speedButton = playerIconButton('Playback speed: Normal', 'settings', () => {
-        speedPopover.hidden = !speedPopover.hidden;
-        if (!speedPopover.hidden) speedCustomInput.focus();
-      }, 'recording-player-speed-button');
-      const speedControl = el('div', { class: 'recording-player-speed-control' }, [speedButton, speedPopover]);
-      player.addEventListener('click', (event) => {
-        const target = event.target as Node | null;
-        if (target && !speedControl.contains(target)) speedPopover.hidden = true;
-      });
       const playerBrand = el('a', {
         class: 'recording-player-brand',
         href: 'https://github.com/YamsSE/Arc-Power',
@@ -2245,27 +2046,79 @@ function renderPlayerView(): HTMLElement {
         el('img', { class: 'recording-player-brand-logo', src: '../assets/ArcPowerIcon.png', alt: 'Arc Power logo' }),
         el('span', { text: 'Arc Power' }),
       ]) as HTMLAnchorElement;
+      const applyPlaybackBoundary = (video: HTMLVideoElement) => {
+        if (constrainedPlaybackEndMs === null || video.currentTime * 1000 < constrainedPlaybackEndMs - 8) return;
+        const endMs = constrainedPlaybackEndMs;
+        constrainedPlaybackEndMs = null;
+        playbackEndedAtSelection = true;
+        video.currentTime = endMs / 1000;
+        video.pause();
+      };
       clear(player);
-      player.append(
-        video,
-        el('div', { class: 'recording-player-overlay' }, [
-          el('div', { class: 'recording-player-progress' }, [inlineSeek]),
-          el('div', { class: 'recording-player-controls' }, [
-            playButton,
-            muteButton,
-            volume,
-            el('div', { class: 'recording-player-time-pair' }, [elapsed, el('span', { text: '/' }), duration]),
-            el('span', { class: 'recording-player-controls-spacer' }),
-            playerBrand,
-            speedControl,
-            fullscreen,
-          ]),
-        ]),
-      );
-      updatePlayButton();
-      updateMuteButton();
-      updateSpeedMenu();
-      playerVideo = video;
+      const transport = buildRecordingPlayerTransport({
+        src: url,
+        stage: player,
+        videoClassName: 'recording-video',
+        seekClassName: 'recording-player-seek recording-player-seek-inline',
+        seekAriaLabel: 'Seek clip',
+        volumeAriaLabel: 'Clip volume',
+        playButtonClassName: 'recording-player-play',
+        muteButtonClassName: 'recording-player-mute',
+        fullscreenButtonClassName: 'recording-player-fullscreen',
+        speedButtonClassName: 'recording-player-speed-button',
+        preventDefaultButtonClick: true,
+        customSpeed: true,
+        fullscreenTarget: player,
+        dismissTarget: player,
+        beforeSpeedControls: [playerBrand],
+        onPlayState: (playing, video) => {
+          if (!playing) return;
+          // The editor owns a bounded playback pass. If the player was parked
+          // outside the selected range, resume at whichever boundary is nearest
+          // to that parked position, then stop at END. This keeps a timeline
+          // click useful without letting an accidental outside click play the
+          // whole source clip.
+          if (creationMode) {
+            const range = editorPanel?.getSelection?.();
+            const currentMs = Math.round(video.currentTime * 1000);
+            if (range) {
+              const restartFromEnd = playbackEndedAtSelection && currentMs >= range.endMs - 8;
+              const resume = restartFromEnd
+                ? { positionMs: range.startMs, constrainedEndMs: range.endMs }
+                : recordingEditorResumePosition(currentMs, range.startMs, range.endMs);
+              if (resume.positionMs !== currentMs) video.currentTime = resume.positionMs / 1000;
+              playbackEndedAtSelection = false;
+              constrainedPlaybackEndMs = resume.constrainedEndMs;
+            } else {
+              constrainedPlaybackEndMs = null;
+            }
+          } else {
+            constrainedPlaybackEndMs = null;
+          }
+        },
+        onBeforeTimeline: applyPlaybackBoundary,
+        onTimeline: (video) => {
+          (editorPanel as RecordingEditorElement | null)?.updateDuration?.(video.duration * 1000);
+          (editorPanel as RecordingEditorElement | null)?.updatePlayback?.(video.currentTime * 1000);
+          trackerPanel?.updateDuration?.(video.duration * 1000);
+          trackerPanel?.updatePlayback?.(video.currentTime * 1000);
+        },
+        onTimelineSeek: (value, durationMs) => {
+          const targetMs = recordingEditorSeekTargetMs(value, durationMs);
+          const range = creationMode ? editorPanel?.getSelection?.() : null;
+          playbackEndedAtSelection = false;
+          if (!range || (targetMs >= range.startMs && targetMs <= range.endMs)) constrainedPlaybackEndMs = null;
+          return targetMs;
+        },
+      });
+      transport.video.addEventListener('keydown', (event) => {
+        const keyboardEvent = event as KeyboardEvent;
+        if (keyboardEvent.key !== ' ' && keyboardEvent.key.toLowerCase() !== 'k') return;
+        keyboardEvent.preventDefault();
+        if (transport.video.paused) void transport.video.play().catch(() => {});
+        else transport.video.pause();
+      });
+      playerVideo = transport.video;
       if (creationMode) setCreationMode(true);
     }).catch((err) => {
       if (!player.isConnected || playerClip?.id !== requestedId) return;
