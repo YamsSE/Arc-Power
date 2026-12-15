@@ -293,6 +293,79 @@ const chipNodes = new Map<string, HTMLElement>();
 // M9: the per-card Apply button (the chip state machine) - visible ONLY
 // while that card is dirty; clicking it applies THAT card only.
 const chipApplyNodes = new Map<string, HTMLButtonElement>();
+
+// R6: the shared chip surface every card registers (the Tuning factory's
+// single registration precedent) - status span + per-card Apply, looked up
+// from the finished host. Map clears/painters are unchanged.
+function registerChipPair(key: string, host: HTMLElement): void {
+  chipNodes.set(key, host.querySelector<HTMLElement>('.oc-chip-status') as HTMLElement);
+  chipApplyNodes.set(key, host.querySelector<HTMLButtonElement>('.oc-chip-apply') as HTMLButtonElement);
+}
+
+/** The per-card Apply chip button (visible only while dirty); the shared applying guard lives here. */
+function chipApplyButton(onApply: () => void): HTMLButtonElement {
+  return el('button', {
+    class: 'chip chip-btn oc-chip-apply',
+    hidden: true,
+    text: 'Apply',
+    onClick: () => { if (applying) return; onApply(); },
+  });
+}
+
+/** The honest no-control display row: title + reason (root title only when
+ *  titleAttr is given), plus optional heading extra / pre-note / children. */
+function readonlyDisplayControl(
+  key: string,
+  title: string,
+  reason: string,
+  opts: { titleAttr?: string; className?: string; headingExtra?: HTMLElement; beforeNote?: HTMLElement[]; children?: HTMLElement[] } = {},
+): HTMLElement {
+  const { titleAttr, className, headingExtra, beforeNote, children } = opts;
+  const heading = headingExtra
+    ? el('div', { class: 'display-control-heading' }, [el('h3', { class: 'display-control-title', text: title }), headingExtra])
+    : el('h3', { class: 'display-control-title', text: title });
+  return el('div', {
+    class: className ?? 'display-control display-control-readonly',
+    dataset: { control: key },
+    ...(titleAttr === undefined ? {} : { title: titleAttr }),
+  }, [heading, ...(beforeNote ?? []), el('p', { class: 'card-note', text: reason }), ...(children ?? [])]);
+}
+
+/** One writable Display-view row shell: heading, note, middle children,
+ *  then the chip actions (status span + chip Apply + reset). */
+function displayControlRow(opts: {
+  key: string; title: string; note?: string; headingControl?: HTMLElement; headingExtra?: HTMLElement;
+  bareTitle?: boolean; noteAfterChildren?: boolean; children?: HTMLElement[]; rootClass?: string;
+  onApply: () => void; onReset: () => void; resetText?: string; resetDisabled?: boolean;
+}): HTMLElement {
+  const { key, title, note: noteText, headingControl, headingExtra, bareTitle, noteAfterChildren, children, rootClass, onApply, onReset, resetText, resetDisabled } = opts;
+  const heading = bareTitle
+    ? el('h3', { class: 'display-control-title', text: title })
+    : el('div', { class: 'display-control-heading' }, [
+        el('h3', { class: 'display-control-title', text: title }),
+        ...(headingControl ? [el('div', { class: 'graphics-control display-inline-control' }, [headingControl])] : []),
+        ...(headingExtra ? [headingExtra] : []),
+      ]);
+  const note = noteText === undefined ? null : el('p', { class: 'card-note', text: noteText });
+  const actions = el('div', { class: 'graphics-card-actions' }, [
+    el('span', { class: 'chip oc-chip-status', hidden: true }),
+    chipApplyButton(onApply),
+    el('button', {
+      class: 'btn btn-ghost btn-sm',
+      text: resetText ?? 'Reset to default',
+      ...(resetDisabled === undefined ? {} : { disabled: resetDisabled }),
+      onClick: onReset,
+    }),
+  ]);
+  return el('div', { class: rootClass ?? 'display-control', dataset: { control: key } }, [
+    heading,
+    ...(noteAfterChildren ? [] : note ? [note] : []),
+    ...(children ?? []),
+    ...(noteAfterChildren && note ? [note] : []),
+    actions,
+  ]);
+}
+
 const valueNodes = new Map<string, HTMLElement>();
 const sliderNodes = new Map<string, HTMLInputElement>();
 // M17c: the FPS-limiter slider-ROW (slider + value text) - the whole row
@@ -1112,15 +1185,7 @@ function renderCards(view: HTMLElement, ctx: PageContext): void {
       presetRow,
       el('div', { class: 'graphics-card-actions' }, [
         el('span', { class: 'chip oc-chip-status', hidden: true }),
-        el('button', {
-          class: 'chip chip-btn oc-chip-apply',
-          hidden: true,
-          text: 'Apply',
-          onClick: () => {
-            if (applying) return;
-            void apply(ctx, ['enduranceGaming', ...(hasPreset ? ['enduranceGamingMode'] : [])]);
-          },
-        }),
+        chipApplyButton(() => { void apply(ctx, ['enduranceGaming', ...(hasPreset ? ['enduranceGamingMode'] : [])]); }),
         el('button', {
           class: 'btn btn-ghost btn-sm',
           text: 'Reset to default',
@@ -1142,8 +1207,7 @@ function renderCards(view: HTMLElement, ctx: PageContext): void {
         }),
       ]),
     ]);
-    chipNodes.set('enduranceGaming', card.querySelector<HTMLElement>('.oc-chip-status') as HTMLElement);
-    chipApplyNodes.set('enduranceGaming', card.querySelector<HTMLButtonElement>('.oc-chip-apply') as HTMLButtonElement);
+    registerChipPair('enduranceGaming', card);
     refreshEnduranceChip();
     return card;
   };
@@ -1191,19 +1255,7 @@ function renderCards(view: HTMLElement, ctx: PageContext): void {
       el('p', { class: 'card-note', text: CARD_NOTES[key] }),
       el('div', { class: 'graphics-card-actions' }, [
         el('span', { class: 'chip oc-chip-status', hidden: true }),
-        // M9: the per-card Apply button (the chip state machine) - a
-        // small-chip button visible ONLY while this card is dirty; it
-        // applies THAT card only (the same graphics:apply channel with the
-        // single key).
-        el('button', {
-          class: 'chip chip-btn oc-chip-apply',
-          hidden: true,
-          text: 'Apply',
-          onClick: () => {
-            if (applying) return;
-            void apply(ctx, key);
-          },
-        }),
+        chipApplyButton(() => { void apply(ctx, key); }),
         el('button', {
           class: 'btn btn-ghost btn-sm',
           text: 'Reset to default',
@@ -1219,8 +1271,7 @@ function renderCards(view: HTMLElement, ctx: PageContext): void {
         }),
       ]),
     ]);
-    chipNodes.set(key, card.querySelector<HTMLElement>('.oc-chip-status') as HTMLElement);
-    chipApplyNodes.set(key, card.querySelector<HTMLButtonElement>('.oc-chip-apply') as HTMLButtonElement);
+    registerChipPair(key, card);
     refreshChip(key);
     return card;
   };
@@ -1298,17 +1349,7 @@ function renderCards(view: HTMLElement, ctx: PageContext): void {
       ]),
       el('div', { class: 'graphics-card-actions' }, [
         el('span', { class: 'chip oc-chip-status', hidden: true }),
-        // M9: the per-card Apply button (the chip state machine) - same
-        // single-key apply as the dropdown cards.
-        el('button', {
-          class: 'chip chip-btn oc-chip-apply',
-          hidden: true,
-          text: 'Apply',
-          onClick: () => {
-            if (applying) return;
-            void apply(ctx, 'frameLimit');
-          },
-        }),
+        chipApplyButton(() => { void apply(ctx, 'frameLimit'); }),
         el('button', {
           class: 'btn btn-ghost btn-sm',
           text: 'Reset to default',
@@ -1332,8 +1373,7 @@ function renderCards(view: HTMLElement, ctx: PageContext): void {
         }),
       ]),
     ]);
-    chipNodes.set('frameLimit', card.querySelector<HTMLElement>('.oc-chip-status') as HTMLElement);
-    chipApplyNodes.set('frameLimit', card.querySelector<HTMLButtonElement>('.oc-chip-apply') as HTMLButtonElement);
+    registerChipPair('frameLimit', card);
     refreshChip('frameLimit');
     return card;
   };
@@ -1394,15 +1434,7 @@ function renderCards(view: HTMLElement, ctx: PageContext): void {
       el('div', { class: 'graphics-fps-row' }, [sliderRow]),
       el('div', { class: 'graphics-card-actions' }, [
         el('span', { class: 'chip oc-chip-status', hidden: true }),
-        el('button', {
-          class: 'chip chip-btn oc-chip-apply',
-          hidden: true,
-          text: 'Apply',
-          onClick: () => {
-            if (applying) return;
-            void apply(ctx, 'sharedMemoryOverride');
-          },
-        }),
+        chipApplyButton(() => { void apply(ctx, 'sharedMemoryOverride'); }),
         el('button', {
           class: 'btn btn-ghost btn-sm',
           text: 'Reset to default',
@@ -1418,8 +1450,7 @@ function renderCards(view: HTMLElement, ctx: PageContext): void {
         }),
       ]),
     ]);
-    chipNodes.set('sharedMemoryOverride', card.querySelector<HTMLElement>('.oc-chip-status') as HTMLElement);
-    chipApplyNodes.set('sharedMemoryOverride', card.querySelector<HTMLButtonElement>('.oc-chip-apply') as HTMLButtonElement);
+    registerChipPair('sharedMemoryOverride', card);
     refreshChip('sharedMemoryOverride');
     return card;
   };
@@ -1449,10 +1480,7 @@ function renderCards(view: HTMLElement, ctx: PageContext): void {
       el('p', { class: 'card-note', text: CARD_NOTES.prebuiltShaderDownload }),
       el('div', { class: 'graphics-card-actions' }, [
         el('span', { class: 'chip oc-chip-status', hidden: true }),
-        el('button', {
-          class: 'chip chip-btn oc-chip-apply', hidden: true, text: 'Apply',
-          onClick: () => { if (!applying) void apply(ctx, 'prebuiltShaderDownload'); },
-        }),
+        chipApplyButton(() => { void apply(ctx, 'prebuiltShaderDownload'); }),
         el('button', {
           class: 'btn btn-ghost btn-sm', text: 'Reset to default',
           onClick: () => {
@@ -1464,8 +1492,7 @@ function renderCards(view: HTMLElement, ctx: PageContext): void {
         }),
       ]),
     ]);
-    chipNodes.set('prebuiltShaderDownload', card.querySelector<HTMLElement>('.oc-chip-status') as HTMLElement);
-    chipApplyNodes.set('prebuiltShaderDownload', card.querySelector<HTMLButtonElement>('.oc-chip-apply') as HTMLButtonElement);
+    registerChipPair('prebuiltShaderDownload', card);
     refreshChip('prebuiltShaderDownload');
     return card;
   };
@@ -1589,10 +1616,7 @@ function buildDisplayDropdownRow(
     const allowed = key === 'globalVrrMode' && options.length > 0
       ? `IGS options: ${options.map((option) => labels[option] ?? option).join(', ')}. `
       : '';
-    return el('div', { class: 'display-control display-control-readonly', dataset: { control: key } }, [
-      el('h3', { class: 'display-control-title', text: title }),
-      el('p', { class: 'card-note', text: `${allowed}${capability?.reason ?? 'Not supported on this GPU.'}` }),
-    ]);
+    return readonlyDisplayControl(key, title, `${allowed}${capability?.reason ?? 'Not supported on this GPU.'}`);
   }
   const current = ((displayDraft as Record<string, unknown>)[key] as string | undefined) ?? options[0];
   const select = buildDropdown(current, options.map((o) => ({ value: o, label: labels[o] ?? o })), {
@@ -1605,43 +1629,19 @@ function buildDisplayDropdownRow(
     },
   });
   selectNodes.set(key, select);
-  const row = el('div', { class: 'display-control', dataset: { control: key } }, [
-    el('div', { class: 'display-control-heading' }, [
-      el('h3', { class: 'display-control-title', text: title }),
-      el('div', { class: 'graphics-control display-inline-control' }, [select]),
-    ]),
-    el('p', { class: 'card-note', text: note }),
-    el('div', { class: 'graphics-card-actions' }, [
-      el('span', { class: 'chip oc-chip-status', hidden: true }),
-      // M9: the per-card Apply button (the chip state machine) - a
-      // small-chip button visible ONLY while this row is dirty; it applies
-      // THAT control only (the same display:apply channel with the single
-      // key).
-      el('button', {
-        class: 'chip chip-btn oc-chip-apply',
-        hidden: true,
-        text: 'Apply',
-        onClick: () => {
-          if (applying) return;
-          void applyDisplay(ctx, key);
-        },
-      }),
-      el('button', {
-        class: 'btn btn-ghost btn-sm',
-        text: 'Reset to default',
-        onClick: () => {
-          const defaultValue = resetOption(key, options, DISPLAY_RESET_DEFAULTS);
-          if (defaultValue === null) return;
-          (displayDraft as Record<string, unknown>)[key] = defaultValue;
-          const sel = selectNodes.get(key);
-          if (sel) sel.value = defaultValue;
-          refreshDisplayChip(key);
-        },
-      }),
-    ]),
-  ]);
-  chipNodes.set(key, row.querySelector<HTMLElement>('.oc-chip-status') as HTMLElement);
-  chipApplyNodes.set(key, row.querySelector<HTMLButtonElement>('.oc-chip-apply') as HTMLButtonElement);
+  const row = displayControlRow({
+    key, title, note, headingControl: select,
+    onApply: () => void applyDisplay(ctx, key),
+    onReset: () => {
+      const defaultValue = resetOption(key, options, DISPLAY_RESET_DEFAULTS);
+      if (defaultValue === null) return;
+      (displayDraft as Record<string, unknown>)[key] = defaultValue;
+      const sel = selectNodes.get(key);
+      if (sel) sel.value = defaultValue;
+      refreshDisplayChip(key);
+    },
+  });
+  registerChipPair(key, row);
   refreshDisplayChip(key);
   return row;
 }
@@ -1654,10 +1654,7 @@ function buildDisplayScalingModeRow(ctx: PageContext): HTMLElement {
   const options = scalingModeViewOptionsForDisplay(display);
   const supported = display !== null && isDisplayControlSupported(display, 'scalingMode') && options.includes(displayScalingViewDraft as 'gpu-scaling' | 'display-scaling' | 'retro-scaling');
   if (!supported) {
-    return el('div', { class: 'display-control display-control-readonly', dataset: { control: 'scalingMode' } }, [
-      el('h3', { class: 'display-control-title', text: 'Scaling Mode' }),
-      el('p', { class: 'card-note', text: 'Not supported on this GPU.' }),
-    ]);
+    return readonlyDisplayControl('scalingMode', 'Scaling Mode', 'Not supported on this GPU.');
   }
   const select = buildDropdown(displayScalingViewDraft, IGS_SCALING_MODE_OPTIONS.filter((option) => options.includes(option as 'gpu-scaling' | 'display-scaling' | 'retro-scaling')).map((option) => ({
     value: option,
@@ -1713,32 +1710,24 @@ function buildDisplayScalingModeRow(ctx: PageContext): HTMLElement {
     },
   });
   selectNodes.set('scalingMode', select);
-  const row = el('div', { class: 'display-control', dataset: { control: 'scalingMode' } }, [
-    el('div', { class: 'display-control-heading' }, [
-      el('h3', { class: 'display-control-title', text: 'Scaling Mode' }),
-      el('div', { class: 'graphics-control display-inline-control' }, [select]),
-    ]),
-    el('p', { class: 'card-note', text: scalingStateNoteOf(display) }),
-    el('div', { class: 'graphics-card-actions' }, [
-      el('span', { class: 'chip oc-chip-status', hidden: true }),
-      el('button', { class: 'chip chip-btn oc-chip-apply', hidden: true, text: 'Apply', onClick: () => { if (!applying) void applyDisplay(ctx, 'scalingMode'); } }),
-      el('button', { class: 'btn btn-ghost btn-sm', text: 'Reset to default', onClick: () => {
-        markDisplayScalingDraftChanged();
-        displayScalingViewDraft = options.includes('display-scaling') ? 'display-scaling' : options[0];
-        displayDraft.scalingMode = rawScalingForView(display!, displayScalingViewDraft);
-        delete displayDraft.scalingCustom;
-        if (display.scalingMethod?.value?.enabled === true && display.scalingMethod.value.method !== null) {
-          displayDraft.scalingMethod = { enabled: false, method: display.scalingMethod.value.method };
-        } else {
-          delete displayDraft.scalingMethod;
-        }
-        select.value = displayScalingViewDraft;
-        refreshDisplayChip('scalingMode');
-      } }),
-    ]),
-  ]);
-  chipNodes.set('scalingMode', row.querySelector<HTMLElement>('.oc-chip-status') as HTMLElement);
-  chipApplyNodes.set('scalingMode', row.querySelector<HTMLButtonElement>('.oc-chip-apply') as HTMLButtonElement);
+  const row = displayControlRow({
+    key: 'scalingMode', title: 'Scaling Mode', note: scalingStateNoteOf(display), headingControl: select,
+    onApply: () => void applyDisplay(ctx, 'scalingMode'),
+    onReset: () => {
+      markDisplayScalingDraftChanged();
+      displayScalingViewDraft = options.includes('display-scaling') ? 'display-scaling' : options[0];
+      displayDraft.scalingMode = rawScalingForView(display!, displayScalingViewDraft);
+      delete displayDraft.scalingCustom;
+      if (display.scalingMethod?.value?.enabled === true && display.scalingMethod.value.method !== null) {
+        displayDraft.scalingMethod = { enabled: false, method: display.scalingMethod.value.method };
+      } else {
+        delete displayDraft.scalingMethod;
+      }
+      select.value = displayScalingViewDraft;
+      refreshDisplayChip('scalingMode');
+    },
+  });
+  registerChipPair('scalingMode', row);
   refreshDisplayChip('scalingMode');
   return row;
 }
@@ -1754,10 +1743,9 @@ function buildDisplayScalingMethodRow(ctx: PageContext): HTMLElement {
       ? isDisplayControlSupported(display, 'scalingMethod')
       : isDisplayControlSupported(display, 'scalingMode'));
   if (!supported) {
-    return el('div', { class: 'display-control display-control-readonly', dataset: { control: 'displayScalingMethod' }, title: DISPLAY_SCALING_METHOD_NOTE }, [
-      el('h3', { class: 'display-control-title', text: 'Scaling Method' }),
-      el('p', { class: 'card-note', text: 'Not supported on this GPU.' }),
-    ]);
+    return readonlyDisplayControl('displayScalingMethod', 'Scaling Method', 'Not supported on this GPU.', {
+      titleAttr: DISPLAY_SCALING_METHOD_NOTE,
+    });
   }
   const methodSelect = buildDropdown(displayScalingMethodDraft, methodOptions.map((option) => ({
     value: option,
@@ -1806,39 +1794,31 @@ function buildDisplayScalingMethodRow(ctx: PageContext): HTMLElement {
   };
   customX.addEventListener('change', setCustom);
   customY.addEventListener('change', setCustom);
-  const row = el('div', { class: 'display-control', dataset: { control: 'displayScalingMethod' } }, [
-    el('div', { class: 'display-control-heading' }, [
-      el('h3', { class: 'display-control-title', text: 'Scaling Method' }),
-      el('div', { class: 'graphics-control display-inline-control' }, [methodSelect]),
-    ]),
-    el('p', { class: 'card-note', text: DISPLAY_SCALING_METHOD_NOTE }),
-    el('div', { class: 'graphics-control display-custom-scaling-row' }, [customX, customY]),
-    el('div', { class: 'graphics-card-actions' }, [
-      el('span', { class: 'chip oc-chip-status', hidden: true }),
-      el('button', { class: 'chip chip-btn oc-chip-apply', hidden: true, text: 'Apply', onClick: () => { if (!applying) void applyDisplay(ctx, 'displayScalingMethod'); } }),
-      el('button', { class: 'btn btn-ghost btn-sm', text: 'Reset to default', onClick: () => {
-        markDisplayScalingDraftChanged();
-        displayScalingMethodDraft = methodOptions[0] ?? 'maintain-display-scaling';
-        if (view === 'gpu-scaling') {
-          displayDraft.scalingMode = displayScalingMethodDraft as DisplaySettings['scalingMode'];
-          delete displayDraft.scalingCustom;
-          delete displayDraft.scalingMethod;
-        } else if (view === 'retro-scaling') {
-          displayDraft.scalingMethod = { enabled: true, method: displayScalingMethodDraft as NonNullable<DisplaySettings['scalingMethod']>['method'] };
-        } else {
-          displayDraft.displayScalingMethod = displayScalingMethodDraft as DisplaySettings['displayScalingMethod'];
-          displayDraft.scalingMode = displayScalingMethodDraft === 'custom' ? 'custom' : 'identity';
-          delete displayDraft.scalingCustom;
-        }
-        methodSelect.value = displayScalingMethodDraft;
-        customX.hidden = view !== 'display-scaling' || displayScalingMethodDraft !== 'custom';
-        customY.hidden = view !== 'display-scaling' || displayScalingMethodDraft !== 'custom';
-        refreshDisplayChip('displayScalingMethod');
-      } }),
-    ]),
-  ]);
-  chipNodes.set('displayScalingMethod', row.querySelector<HTMLElement>('.oc-chip-status') as HTMLElement);
-  chipApplyNodes.set('displayScalingMethod', row.querySelector<HTMLButtonElement>('.oc-chip-apply') as HTMLButtonElement);
+  const row = displayControlRow({
+    key: 'displayScalingMethod', title: 'Scaling Method', note: DISPLAY_SCALING_METHOD_NOTE, headingControl: methodSelect,
+    children: [el('div', { class: 'graphics-control display-custom-scaling-row' }, [customX, customY])],
+    onApply: () => void applyDisplay(ctx, 'displayScalingMethod'),
+    onReset: () => {
+      markDisplayScalingDraftChanged();
+      displayScalingMethodDraft = methodOptions[0] ?? 'maintain-display-scaling';
+      if (view === 'gpu-scaling') {
+        displayDraft.scalingMode = displayScalingMethodDraft as DisplaySettings['scalingMode'];
+        delete displayDraft.scalingCustom;
+        delete displayDraft.scalingMethod;
+      } else if (view === 'retro-scaling') {
+        displayDraft.scalingMethod = { enabled: true, method: displayScalingMethodDraft as NonNullable<DisplaySettings['scalingMethod']>['method'] };
+      } else {
+        displayDraft.displayScalingMethod = displayScalingMethodDraft as DisplaySettings['displayScalingMethod'];
+        displayDraft.scalingMode = displayScalingMethodDraft === 'custom' ? 'custom' : 'identity';
+        delete displayDraft.scalingCustom;
+      }
+      methodSelect.value = displayScalingMethodDraft;
+      customX.hidden = view !== 'display-scaling' || displayScalingMethodDraft !== 'custom';
+      customY.hidden = view !== 'display-scaling' || displayScalingMethodDraft !== 'custom';
+      refreshDisplayChip('displayScalingMethod');
+    },
+  });
+  registerChipPair('displayScalingMethod', row);
   refreshDisplayChip('displayScalingMethod');
   return row;
 }
@@ -1850,10 +1830,8 @@ function buildWireFormatRow(ctx: PageContext): HTMLElement {
   const display = selectedDisplay();
   const supported = display !== null && isDisplayControlSupported(display, 'wireFormat');
   if (!supported) {
-    return el('div', { class: 'display-control display-control-readonly', dataset: { control: 'wireFormat' } }, [
-      el('h3', { class: 'display-control-title', text: 'Color Format' }),
-      el('p', { class: 'card-note', text: DISPLAY_WIRE_READONLY_NOTE }),
-      el('div', { class: 'display-wire-format-readonly' }, [
+    return readonlyDisplayControl('wireFormat', 'Color Format', DISPLAY_WIRE_READONLY_NOTE, {
+      children: [el('div', { class: 'display-wire-format-readonly' }, [
         el('div', { class: 'display-info-row' }, [
           el('span', { class: 'display-info-label', text: 'Color Format' }),
           el('span', { class: 'display-info-value', text: display?.colorFormat ?? '-' }),
@@ -1862,8 +1840,8 @@ function buildWireFormatRow(ctx: PageContext): HTMLElement {
           el('span', { class: 'display-info-label', text: 'Color Depth' }),
           el('span', { class: 'display-info-value', text: display?.colorDepth !== null && display?.colorDepth !== undefined ? `${display.colorDepth} bpc` : '-' }),
         ]),
-      ]),
-    ]);
+      ])],
+    });
   }
   const wf: NonNullable<DisplaySettings['wireFormat']> = displayDraft.wireFormat ?? displayWireFormatDefault(display!)!;
   const modelOptions = display!.supportedOptions.wireFormats.filter((o) => DISPLAY_WIRE_FORMAT_OPTIONS.includes(o as NonNullable<DisplaySettings['wireFormat']>['model']));
@@ -1897,10 +1875,9 @@ function buildWireFormatRow(ctx: PageContext): HTMLElement {
   });
   selectNodes.set('wireFormat', modelSelect);
   selectNodes.set('wireFormatDepth', depthSelect);
-  const row = el('div', { class: 'display-control', dataset: { control: 'wireFormat' } }, [
-    el('h3', { class: 'display-control-title', text: 'Color Format' }),
-    el('p', { class: 'card-note', text: 'Choose the display output color format.' }),
-    el('div', { class: 'graphics-control display-wire-format-row' }, [
+  const row = displayControlRow({
+    key: 'wireFormat', title: 'Color Format', note: 'Choose the display output color format.', bareTitle: true,
+    children: [el('div', { class: 'graphics-control display-wire-format-row' }, [
       el('label', { class: 'display-wire-format-field' }, [
         el('span', { class: 'display-wire-format-field-label', text: 'Color Format' }),
         modelSelect,
@@ -1909,36 +1886,20 @@ function buildWireFormatRow(ctx: PageContext): HTMLElement {
         el('span', { class: 'display-wire-format-field-label', text: 'Color Depth' }),
         depthSelect,
       ]),
-    ]),
-    el('div', { class: 'graphics-card-actions' }, [
-      el('span', { class: 'chip oc-chip-status', hidden: true }),
-      el('button', {
-        class: 'chip chip-btn oc-chip-apply',
-        hidden: true,
-        text: 'Apply',
-        onClick: () => {
-          if (applying) return;
-          void applyDisplay(ctx, 'wireFormat');
-        },
-      }),
-      el('button', {
-        class: 'btn btn-ghost btn-sm',
-        text: 'Reset to default',
-        onClick: () => {
-          const defaultWireFormat = displayWireFormatDefault(display!);
-          if (!defaultWireFormat) return;
-          displayDraft.wireFormat = defaultWireFormat;
-          const m = selectNodes.get('wireFormat');
-          if (m) m.value = defaultWireFormat.model;
-          const d = selectNodes.get('wireFormatDepth');
-          if (d) d.value = String(defaultWireFormat.depth);
-          refreshDisplayChip('wireFormat');
-        },
-      }),
-    ]),
-  ]);
-  chipNodes.set('wireFormat', row.querySelector<HTMLElement>('.oc-chip-status') as HTMLElement);
-  chipApplyNodes.set('wireFormat', row.querySelector<HTMLButtonElement>('.oc-chip-apply') as HTMLButtonElement);
+    ])],
+    onApply: () => void applyDisplay(ctx, 'wireFormat'),
+    onReset: () => {
+      const defaultWireFormat = displayWireFormatDefault(display!);
+      if (!defaultWireFormat) return;
+      displayDraft.wireFormat = defaultWireFormat;
+      const m = selectNodes.get('wireFormat');
+      if (m) m.value = defaultWireFormat.model;
+      const d = selectNodes.get('wireFormatDepth');
+      if (d) d.value = String(defaultWireFormat.depth);
+      refreshDisplayChip('wireFormat');
+    },
+  });
+  registerChipPair('wireFormat', row);
   refreshDisplayChip('wireFormat');
   return row;
 }
@@ -1983,14 +1944,11 @@ function displaySupportText(capability: DisplayCapability<boolean> | undefined):
 
 function buildDisplayReadonlyRow<T>(title: string, capability: DisplayCapability<T> | undefined, fallbackReason: string): HTMLElement {
   const reason = capability?.reason ?? fallbackReason;
-  return el('div', { class: 'display-control display-control-readonly', dataset: { control: title.replace(/\s+/g, '-').toLowerCase() }, title: reason }, [
-    el('div', { class: 'display-control-heading' }, [
-      el('h3', { class: 'display-control-title', text: title }),
-      el('span', { class: 'display-readonly-badge', text: capability?.controllable === true ? 'Read-only' : 'Read-only' }),
-    ]),
-    el('div', { class: 'display-readonly-value', text: displayCapabilityText(capability) }),
-    el('p', { class: 'card-note', text: reason }),
-  ]);
+  return readonlyDisplayControl(title.replace(/\s+/g, '-').toLowerCase(), title, reason, {
+    titleAttr: reason,
+    headingExtra: el('span', { class: 'display-readonly-badge', text: capability?.controllable === true ? 'Read-only' : 'Read-only' }),
+    beforeNote: [el('div', { class: 'display-readonly-value', text: displayCapabilityText(capability) })],
+  });
 }
 
 function buildVariableRefreshRateRow(ctx: PageContext): HTMLElement {
@@ -2015,25 +1973,17 @@ function buildVariableRefreshRateRow(ctx: PageContext): HTMLElement {
     },
   });
   selectNodes.set('variableRefreshRate', select);
-  const row = el('div', { class: 'display-control', dataset: { control: 'variableRefreshRate' } }, [
-    el('div', { class: 'display-control-heading' }, [
-      el('h3', { class: 'display-control-title', text: 'Variable Refresh Rate' }),
-      el('div', { class: 'graphics-control display-inline-control' }, [select]),
-    ]),
-    el('p', { class: 'card-note', text: DISPLAY_VRR_NOTE }),
-    el('div', { class: 'graphics-card-actions' }, [
-      el('span', { class: 'chip oc-chip-status', hidden: true }),
-      el('button', { class: 'chip chip-btn oc-chip-apply', hidden: true, text: 'Apply', onClick: () => { if (!applying) void applyDisplay(ctx, 'variableRefreshRate'); } }),
-      el('button', { class: 'btn btn-ghost btn-sm', text: 'Reset to default', onClick: () => {
-        const value = display?.variableRefreshRate?.value ?? true;
-        displayDraft.variableRefreshRate = value;
-        select.value = value ? 'enabled' : 'disabled';
-        refreshDisplayChip('variableRefreshRate');
-      } }),
-    ]),
-  ]);
-  chipNodes.set('variableRefreshRate', row.querySelector<HTMLElement>('.oc-chip-status') as HTMLElement);
-  chipApplyNodes.set('variableRefreshRate', row.querySelector<HTMLButtonElement>('.oc-chip-apply') as HTMLButtonElement);
+  const row = displayControlRow({
+    key: 'variableRefreshRate', title: 'Variable Refresh Rate', note: DISPLAY_VRR_NOTE, headingControl: select,
+    onApply: () => void applyDisplay(ctx, 'variableRefreshRate'),
+    onReset: () => {
+      const value = display?.variableRefreshRate?.value ?? true;
+      displayDraft.variableRefreshRate = value;
+      select.value = value ? 'enabled' : 'disabled';
+      refreshDisplayChip('variableRefreshRate');
+    },
+  });
+  registerChipPair('variableRefreshRate', row);
   refreshDisplayChip('variableRefreshRate');
   return row;
 }
@@ -2151,47 +2101,43 @@ function buildArcSyncRangeRow(ctx: PageContext): HTMLElement {
   };
   minInput.addEventListener('input', onEdit);
   maxInput.addEventListener('input', onEdit);
-  const row = el('div', { class: 'display-control', dataset: { control: 'arcSyncRange' } }, [
-    el('div', { class: 'display-control-heading' }, [
-      el('h3', { class: 'display-control-title', text: 'Arc Sync Range' }),
-      el('span', { class: 'display-readonly-value', text: currentText }),
-    ]),
-    el('p', { class: 'card-note', text: note }),
-    el('div', { class: 'graphics-control display-custom-scaling-row' }, [
-      minInput,
-      el('span', { class: 'display-readonly-value', text: '-' }),
-      maxInput,
-      el('span', { class: 'display-readonly-value', text: 'Hz' }),
-    ]),
-    el('p', { class: 'card-note', text: supportedText }),
-    validation,
-    el('div', { class: 'graphics-card-actions' }, [
-      el('span', { class: 'chip oc-chip-status', hidden: true }),
-      el('button', { class: 'chip chip-btn oc-chip-apply', hidden: true, text: 'Apply', onClick: () => { if (!applying) void applyDisplay(ctx, 'arcSyncRange'); } }),
-      el('button', { class: 'btn btn-ghost btn-sm', text: 'Restore default', disabled: reason !== null, onClick: () => {
-        // `null` is the restore request: the driver's RECOMMENDED profile with
-        // its own monitor window.
-        displayDraft.arcSyncRange = null;
-        arcSyncRangeInvalid = false;
-        // Show the window the driver will restore to, not the supported
-        // ceiling: bounds.minHz is the floor of what is admissible, not the
-        // default range. Fall back only to the last driver-owned range.
-        const restoreTo = display?.displayKey ? arcSyncDriverDefaults.get(display.displayKey) : undefined;
-        if (restoreTo) {
-          minInput.value = String(restoreTo.minHz);
-          maxInput.value = String(restoreTo.maxHz);
-        }
-        validation.hidden = true;
-        validation.textContent = '';
-        refreshDisplayChip('arcSyncRange');
-      } }),
-    ]),
-  ]);
+  const row = displayControlRow({
+    key: 'arcSyncRange', title: 'Arc Sync Range', note, headingExtra: el('span', { class: 'display-readonly-value', text: currentText }),
+    children: [
+      el('div', { class: 'graphics-control display-custom-scaling-row' }, [
+        minInput,
+        el('span', { class: 'display-readonly-value', text: '-' }),
+        maxInput,
+        el('span', { class: 'display-readonly-value', text: 'Hz' }),
+      ]),
+      el('p', { class: 'card-note', text: supportedText }),
+      validation,
+    ],
+    onApply: () => void applyDisplay(ctx, 'arcSyncRange'),
+    resetText: 'Restore default',
+    resetDisabled: reason !== null,
+    onReset: () => {
+      // `null` is the restore request: the driver's RECOMMENDED profile with
+      // its own monitor window.
+      displayDraft.arcSyncRange = null;
+      arcSyncRangeInvalid = false;
+      // Show the window the driver will restore to, not the supported
+      // ceiling: bounds.minHz is the floor of what is admissible, not the
+      // default range. Fall back only to the last driver-owned range.
+      const restoreTo = display?.displayKey ? arcSyncDriverDefaults.get(display.displayKey) : undefined;
+      if (restoreTo) {
+        minInput.value = String(restoreTo.minHz);
+        maxInput.value = String(restoreTo.maxHz);
+      }
+      validation.hidden = true;
+      validation.textContent = '';
+      refreshDisplayChip('arcSyncRange');
+    },
+  });
   // A gated row has no status/Apply surface: its chip would read "Applied"
   // next to an explanation of why the control cannot be used.
   if (reason === null) {
-    chipNodes.set('arcSyncRange', row.querySelector<HTMLElement>('.oc-chip-status') as HTMLElement);
-    chipApplyNodes.set('arcSyncRange', row.querySelector<HTMLButtonElement>('.oc-chip-apply') as HTMLButtonElement);
+    registerChipPair('arcSyncRange', row);
     refreshDisplayChip('arcSyncRange');
   }
   return row;
@@ -2211,13 +2157,10 @@ function buildDisplaySlider(ctx: PageContext, key: DisplayColorKey, title: strin
   const uiRange = key === 'hue' ? { min: fallbackMin, max: fallbackMax, step: 1, default: 0 } : { min: 0, max: 100, step: 1, default: 50 };
   const value = colorUiValue(key, nativeValue, { min, max, step, default: range?.default });
   if (!supported) {
-    return el('div', { class: 'display-control display-slider-row display-control-readonly', dataset: { control: key } }, [
-      el('div', { class: 'display-control-heading' }, [
-        el('h3', { class: 'display-control-title', text: title }),
-        el('span', { class: 'display-readonly-value', text: typeof settingValue === 'number' ? String(settingValue) : 'Not available' }),
-      ]),
-      el('p', { class: 'card-note', text: note }),
-    ]);
+    return readonlyDisplayControl(key, title, note, {
+      className: 'display-control display-slider-row display-control-readonly',
+      headingExtra: el('span', { class: 'display-readonly-value', text: typeof settingValue === 'number' ? String(settingValue) : 'Not available' }),
+    });
   }
   const slider = el('input', {
     class: 'graphics-slider', type: 'range', min: uiRange.min, max: uiRange.max, step: uiRange.step, value, 'aria-label': title,
@@ -2240,27 +2183,22 @@ function buildDisplaySlider(ctx: PageContext, key: DisplayColorKey, title: strin
       refreshDisplayChip(key);
     },
   });
-  const row = el('div', { class: 'display-control display-slider-row', dataset: { control: key } }, [
-    el('div', { class: 'display-control-heading' }, [el('h3', { class: 'display-control-title', text: title })]),
-    el('div', { class: 'display-slider-line' }, [numberInput, slider]),
-    el('p', { class: 'card-note', text: note }),
-    el('div', { class: 'graphics-card-actions' }, [
-      el('span', { class: 'chip oc-chip-status', hidden: true }),
-      el('button', { class: 'chip chip-btn oc-chip-apply', hidden: true, text: 'Apply', onClick: () => { if (!applying) void applyDisplay(ctx, key); } }),
-      el('button', { class: 'btn btn-ghost btn-sm', text: 'Reset to default', onClick: () => {
-        const resetNative = range
-          ? snapDisplayColorValue(range.default ?? nativeValue, range)
-          : nativeValue;
-        const resetUi = colorUiValue(key, resetNative, { min, max, step, default: range?.default });
-        (displayDraft as Record<string, unknown>)[key] = resetNative;
-        slider.value = String(resetUi);
-        numberInput.value = String(resetUi);
-        refreshDisplayChip(key);
-      } }),
-    ]),
-  ]);
-  chipNodes.set(key, row.querySelector<HTMLElement>('.oc-chip-status') as HTMLElement);
-  chipApplyNodes.set(key, row.querySelector<HTMLButtonElement>('.oc-chip-apply') as HTMLButtonElement);
+  const row = displayControlRow({
+    key, title, note, noteAfterChildren: true, rootClass: 'display-control display-slider-row',
+    children: [el('div', { class: 'display-slider-line' }, [numberInput, slider])],
+    onApply: () => void applyDisplay(ctx, key),
+    onReset: () => {
+      const resetNative = range
+        ? snapDisplayColorValue(range.default ?? nativeValue, range)
+        : nativeValue;
+      const resetUi = colorUiValue(key, resetNative, { min, max, step, default: range?.default });
+      (displayDraft as Record<string, unknown>)[key] = resetNative;
+      slider.value = String(resetUi);
+      numberInput.value = String(resetUi);
+      refreshDisplayChip(key);
+    },
+  });
+  registerChipPair(key, row);
   refreshDisplayChip(key);
   return row;
 }
