@@ -41,6 +41,8 @@ import { api } from './ipc.ts';
 import { toast } from './components/toast.ts';
 import { buildDropdown, closeDropdownMenus, type DropdownElement } from './components/dropdown.ts';
 import { ensureWaiver } from './components/waiver-dialog.ts';
+import { buildDeviceSelect } from './components/device-select.ts';
+import { paintOcChip } from './components/paint-oc-chip.ts';
 import { Store } from './router.ts';
 import type { PageContext } from './router.ts';
 import type { Capabilities, DeviceInfo, DeviceState, GraphicsSettings, GraphicsState, OcMode, RecordingCaptureTarget, RecordingCaptureTargets, RecordingEngineState, RecordingSettings, RecordingSettingsPatch, StreamScene, StreamStatus, TelemetrySample, VoltageOffsetRead } from './types.ts';
@@ -65,8 +67,6 @@ import {
   normalizeDeviceKey,
   resolveBootDevice,
   resolveSelectionDevice,
-  showDeviceSelector,
-  deviceSelectorOptions,
   telemetryMatchesSelection,
 } from './pure/device.ts';
 import { chipState } from './pure/chip.ts';
@@ -682,7 +682,7 @@ async function renderTuning(): Promise<void> {
   const caps = s.caps;
   const state = s.state;
   const view = el('div', { class: 'adv-view tuning-view' });
-  const deviceSelect = buildAdvancedDeviceSelect((id) => {
+  const deviceSelect = buildDeviceSelect(store, (id) => {
     const selected = store.get().devices.find((device) => device.id === id);
     if (selected?.deviceKey) {
       void api.deviceSelectionRequest(selected.deviceKey);
@@ -965,15 +965,7 @@ async function renderTuning(): Promise<void> {
       const driver = hiddenNegativeControls.has(k) && k === 'gpuVoltOffsetV'
         && typeof rawDriver === 'number' && rawDriver < 0 && !(k in applied) ? 0 : rawDriver;
       const st = chipState(k, values, applied, driver, true);
-      chip.hidden = st !== 'applied';
-      if (st === 'applied') {
-        chip.textContent = 'Applied';
-        chip.className = 'chip oc-chip-status chip-ok';
-      } else {
-        chip.textContent = '';
-        chip.className = 'chip oc-chip-status';
-      }
-      chipApply.hidden = st !== 'dirty';
+      paintOcChip(chip, chipApply, st);
     };
     const card = el('section', { class: 'card oc-card', dataset: { control: key } }, [
       el('div', { class: 'oc-card-head' }, [
@@ -1160,15 +1152,7 @@ async function renderTuning(): Promise<void> {
       const driver = hiddenNegativeControls.has(key) && key === 'gpuVoltOffsetV'
         && typeof rawDriver === 'number' && rawDriver < 0 && !(key in applied) ? 0 : rawDriver;
       const st = chipState(key, values, applied, driver, true);
-      chip.hidden = st !== 'applied';
-      if (st === 'applied') {
-        chip.textContent = 'Applied';
-        chip.className = 'chip oc-chip-status chip-ok';
-      } else {
-        chip.textContent = '';
-        chip.className = 'chip oc-chip-status';
-      }
-      btn.hidden = st !== 'dirty';
+      paintOcChip(chip, btn, st);
     }
     updateFloating();
   };
@@ -1309,32 +1293,6 @@ function recordingQuickGroupedSelect<T extends string>(
     className: 'adv-recording-select',
     ariaLabel,
     onChange: (next) => onChange(next as T),
-  });
-}
-
-function buildAdvancedDeviceSelect(onSwitch: (id: number) => void): HTMLElement | null {
-  const s = store.get();
-  if (!showDeviceSelector(s.devices)) return null;
-  const options = deviceSelectorOptions(s.devices, s.deviceId);
-  const keyCounts = new Map<string, number>();
-  for (const device of s.devices) {
-    if (typeof device.deviceKey === 'string' && device.deviceKey.length > 0) {
-      keyCounts.set(device.deviceKey, (keyCounts.get(device.deviceKey) ?? 0) + 1);
-    }
-  }
-  return buildDropdown(String(s.deviceId ?? ''), options.map((option) => {
-    const device = s.devices.find((candidate) => candidate.id === option.id);
-    const stable = typeof device?.deviceKey === 'string'
-      && device.deviceKey.length > 0
-      && keyCounts.get(device.deviceKey) === 1;
-    return { value: String(option.id), label: option.label, disabled: !stable };
-  }), {
-    className: 'device-select',
-    ariaLabel: 'Select GPU',
-    onChange: (value) => {
-      const id = Number(value);
-      if (Number.isInteger(id)) onSwitch(id);
-    },
   });
 }
 
@@ -1880,15 +1838,7 @@ function renderGraphicsCards(view: HTMLElement): void {
     const btn = card.querySelector<HTMLButtonElement>('.oc-chip-apply');
     if (!chip || !btn) return;
     const st = chipState(key, graphicsDraft as Record<string, unknown>, graphicsApplied as Record<string, unknown>, state.values[key as keyof GraphicsState['values']], graphicsSupportedOf(state, key));
-    chip.hidden = st !== 'applied';
-    if (st === 'applied') {
-      chip.textContent = 'Applied';
-      chip.className = 'chip oc-chip-status chip-ok';
-    } else {
-      chip.textContent = '';
-      chip.className = 'chip oc-chip-status';
-    }
-    btn.hidden = st !== 'dirty';
+    paintOcChip(chip, btn, st);
   };
 
   const buildDropdownCard = (key: string): HTMLElement => {

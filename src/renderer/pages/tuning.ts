@@ -65,6 +65,7 @@ import { ensureWaiver } from '../components/waiver-dialog.ts';
 import { showAdvancedModeConfirm } from '../components/confirm-dialog.ts';
 import { toast } from '../components/toast.ts';
 import { buildDeviceSelect } from '../components/device-select.ts';
+import { paintOcChip } from '../components/paint-oc-chip.ts';
 import { AUTO_OC_ENTRY_NOTE_ID, createAutoOcOpenButton } from '../components/auto-oc-modal.ts';
 import { collapsibleSectionBody, collapsibleSectionToggleButton, paintCollapsibleSectionToggle, setCollapsibleSectionCollapsed } from '../components/collapsible-section.ts';
 import { selectDevice } from '../app.ts';
@@ -773,11 +774,7 @@ function refreshChip(key: string) {
   // An unreadable control can prove nothing about the driver, so it never
   // shows the green "Applied" chip nor offers its own Apply.
   if (currentState === null || unknownControls.has(key)) {
-    chip.hidden = true;
-    chip.textContent = '';
-    chip.className = 'chip oc-chip-status';
-    const unknownApply = chipApplyNodes.get(key);
-    if (unknownApply) unknownApply.hidden = true;
+    paintOcChip(chip, chipApplyNodes.get(key) ?? null, 'none');
     const unknownCurveReset = cards.get(key)?.querySelector<HTMLButtonElement>('[data-vf-reset]');
     if (unknownCurveReset) unknownCurveReset.disabled = true;
     updateFloating();
@@ -788,12 +785,9 @@ function refreshChip(key: string) {
     const curveReset = cards.get(key)?.querySelector<HTMLButtonElement>('[data-vf-reset]');
     if (curveReset) curveReset.disabled = applying || vfCurveDefault === null || vfCurveStale || vfCurveRefreshBusy;
     const dirty = vfCurveDirty();
-    chip.hidden = !(!dirty && vfCurveWasApplied);
-    chip.textContent = !dirty && vfCurveWasApplied ? 'Applied' : '';
-    chip.className = !dirty && vfCurveWasApplied ? 'chip oc-chip-status chip-ok' : 'chip oc-chip-status';
+    paintOcChip(chip, chipApplyNodes.get(key) ?? null, dirty ? 'dirty' : vfCurveWasApplied ? 'applied' : 'none');
     const curveApply = chipApplyNodes.get(key);
     if (curveApply) {
-      curveApply.hidden = !dirty;
       curveApply.disabled = applying || vfCurveStale || vfCurveRefreshBusy;
       curveApply.title = vfCurveStale
         ? 'Refresh the VF curve from the driver before applying.'
@@ -806,19 +800,7 @@ function refreshChip(key: string) {
   const driverValue = hiddenNegativeControls.has(key) && key === 'gpuVoltOffsetV'
     && typeof rawDriverValue === 'number' && rawDriverValue < 0 && !(key in applied) ? 0 : rawDriverValue;
   const state = chipState(key, values, applied, driverValue, true);
-  chip.hidden = state !== 'applied';
-  if (state === 'applied') {
-    chip.textContent = 'Applied';
-    chip.className = 'chip oc-chip-status chip-ok';
-  } else {
-    // M9 review finding 3: leaving 'applied' must reset the className -
-    // the hidden ('none') + button ('dirty') states never carry a stale
-    // chip-ok (green) class.
-    chip.textContent = '';
-    chip.className = 'chip oc-chip-status';
-  }
-  const btn = chipApplyNodes.get(key);
-  if (btn) btn.hidden = state !== 'dirty';
+  paintOcChip(chip, chipApplyNodes.get(key) ?? null, state);
   updateFloating();
 }
 

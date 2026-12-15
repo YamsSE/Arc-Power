@@ -47,6 +47,7 @@ import { toast } from '../components/toast.ts';
 import { applyFailureText, CONTROL_LABELS, errorMessage } from '../pure/errors.ts';
 import { buildDeviceSelect } from '../components/device-select.ts';
 import { createSegmentedControl, type SegmentedControl } from '../components/segmented-control.ts';
+import { paintOcChip } from '../components/paint-oc-chip.ts';
 import { renderScreenPostprocessCard } from '../components/sharpening.ts';
 import { activeDeviceLabel } from '../pure/device.ts';
 import { graphicsUnavailable, graphicsUnavailableBanner } from './graphics-unavailable.ts';
@@ -537,19 +538,7 @@ function refreshChip(key: string) {
     graphicsState?.values[key as keyof GraphicsState['values']],
     isGraphicsControlSupported(graphicsState, key),
   );
-  chip.hidden = state !== 'applied';
-  if (state === 'applied') {
-    chip.textContent = 'Applied';
-    chip.className = 'chip oc-chip-status chip-ok';
-  } else {
-    // M9 review finding 3: leaving 'applied' must reset the className -
-    // the hidden ('none') + button ('dirty') states never carry a stale
-    // chip-ok (green) class.
-    chip.textContent = '';
-    chip.className = 'chip oc-chip-status';
-  }
-  const btn = chipApplyNodes.get(key);
-  if (btn) btn.hidden = state !== 'dirty';
+  paintOcChip(chip, chipApplyNodes.get(key) ?? null, state);
 }
 
 /** The merged Endurance card owns two driver controls but presents one
@@ -578,10 +567,7 @@ function refreshEnduranceChip(): void {
     : 'none';
   const dirty = toggleState === 'dirty' || presetState === 'dirty';
   const appliedState = !dirty && (toggleState === 'applied' || presetState === 'applied');
-  chip.hidden = !appliedState;
-  chip.textContent = appliedState ? 'Applied' : '';
-  chip.className = appliedState ? 'chip oc-chip-status chip-ok' : 'chip oc-chip-status';
-  btn.hidden = !dirty;
+  paintOcChip(chip, btn, dirty ? 'dirty' : appliedState ? 'applied' : 'none');
 }
 
 /** Display-view chip state uses the driver value and its capability gate;
@@ -607,22 +593,14 @@ function refreshDisplayChip(key: string) {
   const managedUnsentDefault = DISPLAY_COLOR_KEYS.includes(key)
     && display?.[key as DisplayColorKey]?.source === 'igcl-managed-color'
     && display[key as DisplayColorKey]?.lastSent !== true;
-  chip.hidden = state !== 'applied' || managedUnsentDefault;
-  if (state === 'applied') {
-    chip.textContent = DISPLAY_COLOR_KEYS.includes(key)
-      && display?.[key as DisplayColorKey]?.source === 'igcl-managed-color' ? 'Last sent' : 'Applied';
-    chip.className = 'chip oc-chip-status chip-ok';
-  } else {
-    chip.textContent = '';
-    chip.className = 'chip oc-chip-status';
-  }
-  const btn = chipApplyNodes.get(key);
-  if (btn) {
-    btn.hidden = state !== 'dirty';
-    if (DISPLAY_COLOR_KEYS.includes(key) && !btn.hidden) {
-      btn.textContent = managedUnsentDefault ? 'Apply Arc Power settings' : 'Apply';
-    }
-  }
+  paintOcChip(chip, chipApplyNodes.get(key) ?? null, state ?? 'none', {
+    hideChip: managedUnsentDefault,
+    appliedLabel: DISPLAY_COLOR_KEYS.includes(key)
+      && display?.[key as DisplayColorKey]?.source === 'igcl-managed-color' ? 'Last sent' : 'Applied',
+    ...(DISPLAY_COLOR_KEYS.includes(key)
+      ? { applyLabel: managedUnsentDefault ? 'Apply Arc Power settings' : 'Apply' }
+      : {}),
+  });
   updateDisplayFloating();
 }
 
