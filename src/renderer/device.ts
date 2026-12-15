@@ -26,6 +26,7 @@ import type { Capabilities, DeviceState, DeviceInfo, TelemetrySample, VendorDevi
 import type { ArcPowerApi } from './arcpower.d.ts';
 import type { Store } from './router.ts';
 import { deviceHardwareKey } from './pure/device.ts';
+import { errorText } from './pure/error-text.ts';
 
 export interface DeviceSwitchDeps {
   api: Pick<ArcPowerApi, 'telemetryStop' | 'telemetryStart' | 'getCapabilities' | 'getCurrentSettings' | 'deviceSet'> & Partial<Pick<ArcPowerApi, 'vendorInfo'>>;
@@ -38,9 +39,6 @@ export interface DeviceSwitchDeps {
   warn: (title: string, message: string) => void;
   /** Queue the latest request when a cross-window request races a switch. */
   queueWhileInFlight?: boolean;
-}
-function errText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }
 type TelemetryApi = Pick<ArcPowerApi, 'telemetryStop' | 'telemetryStart'>;
 type TelemetryStopOptions = { expectReplacement?: boolean };
@@ -56,7 +54,7 @@ export async function stopTelemetry(
   try {
     await api.telemetryStop(deviceId, options);
   } catch (err) {
-    warn('Telemetry', `Stopping telemetry on device ${deviceId} failed: ${errText(err)}`);
+    warn('Telemetry', `Stopping telemetry on device ${deviceId} failed: ${errorText(err)}`);
   }
 }
 
@@ -70,7 +68,7 @@ export async function startTelemetry(
     await api.telemetryStart(deviceId, options);
     return true;
   } catch (err) {
-    warn('Telemetry', `Starting telemetry on device ${deviceId ?? 'none'} failed: ${errText(err)}`);
+    warn('Telemetry', `Starting telemetry on device ${deviceId ?? 'none'} failed: ${errorText(err)}`);
     return false;
   }
 }
@@ -97,7 +95,7 @@ export async function readDeviceState(
     ]);
     return { ok: true, caps, state };
   } catch (err) {
-    return { ok: false, error: errText(err) };
+    return { ok: false, error: errorText(err) };
   }
 }
 
@@ -167,7 +165,7 @@ export async function bootFocusedDevice(deps: FocusedBootDeps): Promise<FocusedB
       if (initialSample) deps.acceptSample(initialSample);
     } catch { /* the live push remains the normal path */ }
   } catch (err) {
-    telemetryError = errText(err);
+    telemetryError = errorText(err);
     deps.onTelemetryError(telemetryError);
   }
 
@@ -258,7 +256,7 @@ export function createDeviceSwitcher(deps: DeviceSwitchDeps): (id: number) => Pr
       try {
         await deps.api.deviceSet({ deviceId: id, deviceKey: selected.deviceKey });
       } catch (err) {
-        deps.warn('GPU selection', `The selection could not be saved - the switch stays for this session (${errText(err)})`);
+        deps.warn('GPU selection', `The selection could not be saved - the switch stays for this session (${errorText(err)})`);
       }
       deps.onSwitched(id);
     } finally {

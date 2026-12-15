@@ -18,7 +18,7 @@ import { gpuApplyTargetOptions, type ExpectedGpuApplyTarget } from '../pure/gpu-
 import {
   AUTO_OC_CADENCE_MS, AUTO_OC_FINAL_VALIDATION_SEC,
   autoOcPreflight, autoOcStageRange, autoOcStageSupported, autoOcStageUnits,
-  buildAutoOcStagedPlan, coreRunStart, preferSettledSoak, normalizeWheaRecords,
+  buildAutoOcStagedPlan, coreRunStart, formatStageValue, preferSettledSoak, normalizeWheaRecords,
   type AutoOcFacts, type AutoOcRefusal, type AutoOcSoakStatus, type AutoOcStageName,
   type AutoOcStagePlan, type AutoOcStagedPlan, type AutoOcUnitConversion,
 } from '../pure/auto-oc.ts';
@@ -139,13 +139,6 @@ export function createAutoOcOpenButton(ctx: PageContext): HTMLElement {
       : gate.reason;
   }).catch(() => { button.hidden = true; });
   return el('div', { class: 'auto-oc-entry' }, [note, button]);
-}
-
-function formatStep(stage: AutoOcStageName, value: number): string {
-  if (stage === 'pl') return value + ' W';
-  if (stage === 'voltage') return (value > 0 ? '+' : '') + value.toFixed(3) + ' V';
-  if (stage === 'vram') return value + ' MHz';
-  return (value > 0 ? '+' : '') + value + ' MHz';
 }
 
 function formatStageLimit(stage: AutoOcStageName, value: number): string {
@@ -767,7 +760,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
         const control = response?.result?.perControl?.[key];
         if (response?.result?.ok !== true || control?.ok !== true || control?.readBackEqual !== true) {
           throw new Error('The driver did not verify ' + STAGE_LABEL[stage].toLowerCase() + ' '
-            + formatStep(stage, value) + ': ' + JSON.stringify(control ?? response?.result ?? response));
+            + formatStageValue(stage, value) + ': ' + JSON.stringify(control ?? response?.result ?? response));
         }
       },
       startSoak: async (seconds: number, options?: { probeInterval?: number; validation?: boolean }) => {
@@ -2387,12 +2380,12 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     const temp = coreVramTempCell(step.tempC, step.vramTempC);
     const stage = step.tableLabel ?? (STAGE_LABEL[step.stage] + (step.finalValidation ? ' · final' : ''));
     const failure = step.state === 'failed' || step.state === 'unverified'
-      ? formatRowFailure(step.tableLabel ?? (stage + ' ' + formatStep(step.stage, step.value)),
+      ? formatRowFailure(step.tableLabel ?? (stage + ' ' + formatStageValue(step.stage, step.value)),
         step.state, step.causes ?? [], step.detail ?? '') : null;
     return tableRow({
       state: step.state,
       stage,
-      value: formatStep(step.stage, step.value),
+      value: formatStageValue(step.stage, step.value),
       result: failure?.text ?? (STATE_TEXT[step.state] ?? step.state) + observation + load,
       temp, pass: mark.state, glyph: mark.glyph,
       detail: failure?.detail ?? (step.detail || mark.title), passLabel: mark.title,

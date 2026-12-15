@@ -2,7 +2,7 @@ import { el, clear, resetScrollPositions } from '../dom.ts';
 import type { Page, PageContext } from '../router.ts';
 import { api } from '../ipc.ts';
 import { intelDriverKind, type IntelDriverKind, type IntelDriverRelease } from '../pure/intel-driver-updates.ts';
-import { decodeDriverVersion } from '../pure/driver.ts';
+import { decodeDriverVersion, formatDriverSize } from '../pure/driver.ts';
 import {
   catalogRollbackTarget, parseDriverTransitions, rollbackErrorCopy, rollbackTargetFor, shouldOfferRollback,
   type DriverVersionTransition,
@@ -23,7 +23,7 @@ const libraryApi = api as typeof api & DriverLibraryApi;
 
 function sizeLabel(bytes: number | null | undefined): string {
   if (!Number.isFinite(bytes) || !bytes || bytes <= 0) return 'Size unavailable';
-  return bytes >= 1024 ** 3 ? `${(bytes / (1024 ** 3)).toFixed(2)} GB` : `${(bytes / (1024 ** 2)).toFixed(0)} MB`;
+  return formatDriverSize(bytes);
 }
 
 function releaseDate(value: string | null): string {

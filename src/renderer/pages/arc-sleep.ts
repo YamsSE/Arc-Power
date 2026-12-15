@@ -3,6 +3,7 @@ import { api } from '../ipc.ts';
 import type { Page } from '../router.ts';
 import type { ArcSleepSettings, ArcSleepSnapshot } from '../types.ts';
 import { clampFrameLimitValue, frameLimitRange } from '../pure/graphics.ts';
+import { pageVisitIsAlive } from '../pure/page-visit.ts';
 
 const defaults: ArcSleepSettings = { idleEnabled: false, idleAfterSeconds: 300, idleFps: 30, adaptiveEnabled: false, adaptiveMinFps: 60, adaptiveMaxFps: 144, adaptiveTargetLoadPct: 85 };
 // Serialize saves across visits. A visit may stop waiting, but never cancels an accepted save.
@@ -26,7 +27,7 @@ export const arcSleepPage: Page = {
   render(container, ctx): void {
     clear(container);
     const visit = ++generation;
-    const alive = (): boolean => visit === generation && container.isConnected;
+    const alive = (): boolean => pageVisitIsAlive(visit, generation, container.isConnected);
     let settings = { ...defaults };
     let revision = 0;
     let snapshotRevision = 0;

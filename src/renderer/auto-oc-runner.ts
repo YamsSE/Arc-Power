@@ -14,7 +14,7 @@
 import {
   AUTO_OC_FINAL_VALIDATION_SEC, AUTO_OC_FINAL_VALIDATION_STEP_DOWNS, AUTO_OC_PL_VOLT_SOAK_SEC, AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC,
   AUTO_OC_VRAM_SETTLE_SEC, AUTO_OC_VRAM_SOAK_SEC,
-  autoOcStressEvidence, classifyAutoOcSoak, isAutoOcAbortOutcome, isAutoOcSlowWindowOutcome, wheaCoverageWarning, normalizeWheaRecords,
+  autoOcStressEvidence, classifyAutoOcSoak, formatStageValue, isAutoOcAbortOutcome, isAutoOcSlowWindowOutcome, wheaCoverageWarning, normalizeWheaRecords,
   isAutoOcSoftStepOutcome, isAutoOcRecoverableTdrOutcome,
   AUTO_OC_TDR_RECOVERY_LAST_VERIFIED_DETAIL, AUTO_OC_TDR_RECOVERY_PRESWEEP_DETAIL, AUTO_OC_TDR_BASELINE_UNSTABLE_DETAIL,
   renderFaultEvidence, vramSessionSeconds, vramValidationAttempts, vramValidationSessionSeconds,
@@ -2938,13 +2938,6 @@ function stageLabel(stage: AutoOcStageName): string {
   if (stage === 'voltage') return 'voltage offset';
   if (stage === 'vram') return 'VRAM clock';
   return 'core offset';
-}
-
-function formatStageValue(stage: AutoOcStageName, value: number): string {
-  if (stage === 'pl') return value + ' W';
-  if (stage === 'voltage') return (value > 0 ? '+' : '') + value.toFixed(3) + ' V';
-  if (stage === 'vram') return value + ' MHz';
-  return (value > 0 ? '+' : '') + value + ' MHz';
 }
 
 function heldSuffix(status: AutoOcStatus): string {

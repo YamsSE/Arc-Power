@@ -4374,24 +4374,17 @@ input[type="number"] {
 .arc-sleep-base-cap { grid-column: 1 / -1; }
 .arc-sleep-panel-heading { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
 .arc-sleep-panel-heading .card-note { margin: 6px 0 0; }
-.arc-sleep-toggle { appearance: none; flex: 0 0 42px; width: 42px; height: 24px; margin: 0; border-radius: 20px; border: 1px solid rgba(255,255,255,.22); background: #303744; position: relative; cursor: pointer; }
-.arc-sleep-toggle::before { content: ''; position: absolute; left: 3px; top: 3px; width: 16px; height: 16px; border-radius: 50%; background: #b7c3d5; transition: transform .15s; }
-.arc-sleep-toggle:checked { background: #286fd0; border-color: #66aaff; }
-.arc-sleep-toggle:checked::before { transform: translateX(18px); background: white; }
-.arc-sleep-toggle:focus-visible, .arc-sleep-number:focus-visible { outline: 2px solid #8bc2ff; outline-offset: 3px; }
+.arc-sleep-toggle, .arc-sleep-base-toggle { appearance: none; flex: 0 0 42px; width: 42px; height: 24px; margin: 0; border-radius: 20px; border: 1px solid rgba(255,255,255,.22); background: #303744; position: relative; cursor: pointer; }
+.arc-sleep-toggle::before, .arc-sleep-base-toggle::before { content: ''; position: absolute; left: 3px; top: 3px; width: 16px; height: 16px; border-radius: 50%; background: #b7c3d5; transition: transform .15s; }
+.arc-sleep-toggle:checked, .arc-sleep-base-toggle:checked { background: #286fd0; border-color: #66aaff; }
+.arc-sleep-toggle:checked::before, .arc-sleep-base-toggle:checked::before { transform: translateX(18px); background: white; }
+.arc-sleep-toggle:focus-visible, .arc-sleep-number:focus-visible, .arc-sleep-base-toggle:focus-visible { outline: 2px solid #8bc2ff; outline-offset: 3px; }
 /* A2/A-D1: a disabled switch is NOT a hardware probe in flight - it is a
    control that cannot answer yet. `default`, not `not-allowed` (the value is
    temporarily unknown, the action is not forbidden); the dimming stays. The
    honest busy cursor belongs to .is-loading only (A-D2). */
-.arc-sleep-toggle:disabled { opacity: .45; cursor: default; }
-.arc-sleep-toggle.is-loading { cursor: progress; }
-.arc-sleep-base-toggle { appearance: none; flex: 0 0 42px; width: 42px; height: 24px; margin: 0; border-radius: 20px; border: 1px solid rgba(255,255,255,.22); background: #303744; position: relative; cursor: pointer; }
-.arc-sleep-base-toggle::before { content: ''; position: absolute; left: 3px; top: 3px; width: 16px; height: 16px; border-radius: 50%; background: #b7c3d5; transition: transform .15s; }
-.arc-sleep-base-toggle:checked { background: #286fd0; border-color: #66aaff; }
-.arc-sleep-base-toggle:checked::before { transform: translateX(18px); background: white; }
-.arc-sleep-base-toggle:focus-visible { outline: 2px solid #8bc2ff; outline-offset: 3px; }
-.arc-sleep-base-toggle:disabled { opacity: .45; cursor: default; }
-.arc-sleep-base-toggle.is-loading { cursor: progress; }
+.arc-sleep-toggle:disabled, .arc-sleep-base-toggle:disabled { opacity: .45; cursor: default; }
+.arc-sleep-toggle.is-loading, .arc-sleep-base-toggle.is-loading { cursor: progress; }
 .arc-sleep-cap-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; }
 .arc-sleep-cap-title { min-width: 0; }
 .arc-sleep-cap-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }

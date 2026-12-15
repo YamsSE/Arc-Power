@@ -67,6 +67,7 @@ import {
 import { overlayCapabilityReason } from '../pure/overlay-capability-notes.ts';
 import type { OverlayCapability } from '../pure/overlay-capabilities.ts';
 import { arcpowerLayout } from '../pure/overlay-sizing.ts';
+import { errorText } from '../pure/error-text.ts';
 import {
   arcpowerPanelModel,
   arcpowerPanelSectionVisible,
@@ -193,10 +194,6 @@ const SAMPLE_TELEMETRY: OverlayEditorTelemetry = {
   cpuName: 'Intel Core i5',
   ramTotalBytes: 32e9,
 };
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function cloneRows(rows: readonly OverlayRow[]): OverlayRow[] {
   return rows.map((row) => ({
@@ -340,7 +337,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       syncVisualSelection();
       paintVisuals();
       updatePreview();
-      toast('error', 'Overlay appearance could not be changed', message(error));
+      toast('error', 'Overlay appearance could not be changed', errorText(error));
     }
   }
 
@@ -370,7 +367,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       visuals = { ...visuals, monitoredDeviceKeys: previous };
       paintVisuals();
       updatePreview();
-      toast('error', 'Overlay GPU monitoring could not be changed', message(error));
+      toast('error', 'Overlay GPU monitoring could not be changed', errorText(error));
     }
   }
 
@@ -483,7 +480,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       if (typeof api.overlayLayoutsList !== 'function') throw new Error('Overlay layouts are unavailable in this build.');
       doc = await api.overlayLayoutsList();
     } catch (error) {
-      loadError = message(error);
+      loadError = errorText(error);
     } finally {
       // Every async shell path clears the in-flight flag before repainting.
       busy = false;
@@ -520,7 +517,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       toast('success', 'Overlay layout saved', 'The layout is active for the HUD.');
       host.onApplied();
     } catch (error) {
-      saveError = message(error);
+      saveError = errorText(error);
       toast('error', 'Overlay layout could not be saved', saveError);
     } finally {
       // Clear the in-flight flag BEFORE repainting. paintShell()/paintList()
@@ -558,7 +555,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       toast('success', 'Overlay layout applied', 'The HUD re-renders with the selected sections.');
       host.onApplied();
     } catch (error) {
-      toast('error', 'Overlay layout could not be applied', message(error));
+      toast('error', 'Overlay layout could not be applied', errorText(error));
     } finally {
       busy = false;
       paintList();
@@ -583,7 +580,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       toast('success', 'Overlay layout deleted', 'The remaining layouts are unchanged.');
       host.onApplied();
     } catch (error) {
-      toast('error', 'Overlay layout could not be deleted', message(error));
+      toast('error', 'Overlay layout could not be deleted', errorText(error));
     } finally {
       busy = false;
       paintShell();
@@ -608,7 +605,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
         paintVisuals();
         updatePreview();
       }
-      toast('error', 'Overlay provider could not be changed', message(error));
+      toast('error', 'Overlay provider could not be changed', errorText(error));
     }
   }
 

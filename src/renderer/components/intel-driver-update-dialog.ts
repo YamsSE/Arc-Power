@@ -1,6 +1,7 @@
 import { el } from '../dom.ts';
 import type { IntelDriverKind, IntelDriverRelease } from '../pure/intel-driver-updates.ts';
 import { api } from '../ipc.ts';
+import { formatDriverSize } from '../pure/driver.ts';
 import { renderIntelDriverChangelog } from './intel-driver-changelog.ts';
 
 const ROOT_ID = 'modal-root';
@@ -228,6 +229,3 @@ export function showIntelDriverUpdateDialog(
   cancel.focus();
 }
 
-function formatDriverSize(bytes: number): string {
-  return bytes >= 1024 ** 3 ? `${(bytes / (1024 ** 3)).toFixed(2)} GB` : `${(bytes / (1024 ** 2)).toFixed(0)} MB`;
-}

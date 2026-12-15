@@ -540,6 +540,16 @@ export function autoOcStageUnits(
   return { toDisplay: (raw) => display.toDisplay(raw), toRaw: (value) => display.fromDisplay(value) };
 }
 
+/** One stage value in display units: W for power limit, signed V (3dp) for
+ *  voltage, MHz (signed for core) otherwise. Shared by the runner's status
+ *  copy and the modal's step rows - one formatting, no drift. */
+export function formatStageValue(stage: AutoOcStageName, value: number): string {
+  if (stage === 'pl') return value + ' W';
+  if (stage === 'voltage') return (value > 0 ? '+' : '') + value.toFixed(3) + ' V';
+  if (stage === 'vram') return value + ' MHz';
+  return (value > 0 ? '+' : '') + value + ' MHz';
+}
+
 /** The capability range in display units (null when absent/invalid). */
 export function autoOcStageRange(
   stage: AutoOcStageName,
