@@ -2281,9 +2281,7 @@ input[type="number"] {
 }
 .tuning-control-surface .oc-card:hover,
 .tuning-control-surface .oc-card:focus-within { border-color: color-mix(in srgb, var(--accent) 52%, var(--border)); background: color-mix(in srgb, var(--accent-soft) 62%, var(--bg-inset)); }
-.tuning-control-surface .oc-card::after { display: none; }
 .tuning-control-surface .oc-card-head { align-items: center; margin-bottom: 8px; }
-.tuning-control-surface .oc-card .card-title { font-size: 15px; }
 .tuning-control-surface .oc-slider-row { gap: 14px; }
 .oc-mode-row .oc-mode-col-mode .oc-mode-btn:not(.active):hover,
 .tuning-control-surface .oc-mode-btn:not(.active):hover { color: var(--text); background: var(--bg-inset); }
@@ -4673,22 +4671,16 @@ input[type="number"] {
 .tuning-page-hero + .arc-page-toolbar .oc-mode-toggle { border-radius: 4px; padding: 2px; }
 .tuning-page-hero + .arc-page-toolbar .oc-mode-btn { border-radius: 3px; }
 .tuning-control-surface { padding: 15px 18px 12px; border-color: var(--border); border-radius: 6px; background: var(--bg-elev); }
-.tuning-control-heading { padding: 2px 0 10px; border-bottom-color: var(--border); }
 .tuning-control-heading .arc-section-kicker, .tuning-control-context { display: none; }
-.tuning-control-heading .card-title { margin: 0; font-size: 16px; letter-spacing: 0; }
-.tuning-control-surface .oc-stack { gap: 0; padding-top: 4px; }
 .tuning-control-surface .oc-card { padding: 14px 2px; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: transparent; box-shadow: none; transition: none; }
-.tuning-control-surface .oc-card:hover, .tuning-control-surface .oc-card:focus-within { border-color: var(--border); background: transparent; }
 .tuning-control-surface .oc-card-head { align-items: center; margin-bottom: 4px; }
 .tuning-control-surface .oc-card .card-title { font-size: 15px; }
 .tuning-control-surface .oc-card-head-meta { gap: 12px; }
-.tuning-control-surface .oc-driver { color: var(--text-muted); font-size: 12px; }
 .tuning-control-surface .oc-slider-row { gap: 14px; min-height: 34px; }
 .tuning-control-surface .oc-value-input { border-radius: 4px; }
 .tuning-control-surface .oc-meta { margin-top: 4px; color: var(--text-dim); }
 .tuning-control-surface .oc-card-actions { margin-top: 6px; padding-top: 0; border-top: 0; }
 .tuning-control-surface .oc-card .chip { border-radius: 4px; }
-.tuning-control-surface .oc-mode-toggle, .tuning-control-surface .oc-mode-btn { border-radius: 4px; }
 .tuning-control-surface .oc-mode-btn.active { background: var(--accent); }
 
 @media (max-width: 1050px) {
@@ -4866,127 +4858,19 @@ input[type="number"] {
 .dashboard-supporting-grid .dashboard-vram-value { gap: 6px; }
 .dashboard-supporting-grid .rebar-pill.rebar-pill-compact { min-height: 18px; padding: 2px 6px; font-size: 10px; }
 
-/* Tuning rows follow the sketch's four aligned fields: control/driver,
-   slider, editable value, and range/status. */
+/* Tuning cascade (collapsed): the four-column toolbar/card passes
+   repeated these rules verbatim; only the last identical copy per
+   selector/media is kept. Differing layouts remain in place below
+   (block rows, segmented toolbar, range caption positions, radius). */
 .tuning-page-hero {
   min-height: 64px;
   padding: 12px 16px;
   border-radius: 5px;
   background: var(--bg-elev);
 }
-.tuning-page-hero .page-title { margin: 0 0 2px; font-size: 21px; }
 .tuning-page-hero .page-subtitle { margin: 0; font-size: 12px; }
-.tuning-page-hero .arc-page-hero-side { flex-basis: 220px; }
-.tuning-page-hero + .arc-page-toolbar {
-  width: 100%;
-  padding: 0 2px 8px;
-  border: 0;
-  border-bottom: 1px solid var(--border);
-  border-radius: 0;
-  background: transparent;
-}
-.tuning-page-hero + .arc-page-toolbar .oc-mode-row {
-  width: 100%;
-  align-items: center;
-  gap: 14px;
-  margin: 0;
-}
-.tuning-page-hero + .arc-page-toolbar .oc-mode-col { gap: 0; }
-.tuning-page-hero + .arc-page-toolbar .oc-mode-label { display: none; }
-.tuning-page-hero + .arc-page-toolbar .oc-mode-toggle {
-  gap: 12px;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-}
-.tuning-page-hero + .arc-page-toolbar .oc-mode-btn {
-  min-height: 32px;
-  padding: 0 2px;
-  border: 0;
-  border-bottom: 2px solid transparent;
-  border-radius: 0;
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 12px;
-}
-.tuning-page-hero + .arc-page-toolbar .oc-mode-btn.active {
-  border-bottom-color: var(--accent);
-  background: transparent;
-  color: var(--text);
-}
-.tuning-page-hero + .arc-page-toolbar .profile-save-col { margin-left: auto; }
-.tuning-page-hero + .arc-page-toolbar .profile-save-col .profile-tag-row { align-items: center; }
-.tuning-control-surface {
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-}
-.tuning-control-heading { padding: 2px 0 8px; border-bottom-color: var(--border); }
-.tuning-control-heading .card-title { margin: 0; font-size: 15px; font-weight: 600; }
-.tuning-control-description { margin: 3px 0 0; color: var(--text-muted); font-size: 11px; }
-.tuning-control-surface .oc-stack { gap: 0; padding-top: 0; }
-.tuning-control-surface .oc-card {
-  position: relative;
-  display: grid;
-  grid-template-columns: minmax(150px, 23%) minmax(120px, 1fr) 104px minmax(95px, 125px);
-  grid-template-rows: 22px 22px auto;
-  align-items: center;
-  gap: 0 16px;
-  min-height: 57px;
-  padding: 7px 0;
-  border: 0;
-  border-bottom: 1px solid var(--border);
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-  transition: background-color .12s ease;
-}
-.tuning-control-surface .oc-card:hover,
-.tuning-control-surface .oc-card:focus-within { border-color: var(--border); background: color-mix(in srgb, var(--accent) 3%, transparent); }
-.tuning-control-surface .oc-card::after { display: none; }
-.tuning-control-surface .oc-card .card-title {
-  grid-column: 1;
-  grid-row: 1;
-  margin: 0;
-  color: var(--text);
-  font-size: 13px;
-  font-weight: 600;
-}
-.tuning-control-surface .oc-driver {
-  grid-column: 1;
-  grid-row: 2;
-  overflow: hidden;
-  color: var(--text-muted);
-  font-size: 11px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.tuning-control-surface .tuning-diff { grid-column: 4; grid-row: 1; justify-self: end; font-size: 10px; }
-.tuning-control-surface .oc-slider {
-  grid-column: 2;
-  grid-row: 1 / span 2;
-  min-width: 0;
-  height: 26px;
-}
-.tuning-control-surface .oc-value-field {
-  grid-column: 3;
-  grid-row: 1 / span 2;
-  width: 100%;
-  justify-content: flex-end;
-  gap: 4px;
-}
-.tuning-control-surface .oc-value-input { width: 76px; min-height: 28px; padding: 3px 5px; border-radius: 3px; font-size: 12px; }
-.tuning-control-surface .oc-value-unit { min-width: 18px; font-size: 11px; }
 .tuning-control-surface .oc-range { grid-column: 4; grid-row: 2; justify-self: end; color: var(--text-muted); font-size: 10px; white-space: nowrap; }
 .tuning-control-surface .oc-meta > :not(.oc-range) { grid-column: 1 / -1; }
-.tuning-control-surface .oc-freq-mode-row,
-.tuning-control-surface .vf-curve-editor,
-.tuning-control-surface .gpu-lock-editor { grid-column: 1 / -1; }
-.tuning-control-surface .oc-freq-mode-row { margin: 4px 0; }
-.tuning-control-surface .gpu-lock-editor { margin-top: 4px; }
 .tuning-control-surface .oc-card-actions {
   position: absolute;
   top: 24px;
@@ -5001,7 +4885,6 @@ input[type="number"] {
 }
 .tuning-control-surface .oc-card:hover .oc-card-actions,
 .tuning-control-surface .oc-card:focus-within .oc-card-actions { opacity: 1; pointer-events: auto; }
-.tuning-control-surface .oc-card-actions .btn { min-height: 22px; padding: 2px 6px; border-radius: 3px; font-size: 10px; }
 .tuning-control-surface .tuning-general-actions {
   min-height: 40px;
   margin-top: 0;
@@ -5009,9 +4892,6 @@ input[type="number"] {
   border-top: 0;
   border-bottom: 1px solid var(--border);
 }
-.tuning-control-surface .tuning-general-actions .btn { border-radius: 3px; }
-.tuning-control-surface .oc-mode-toggle,
-.tuning-control-surface .oc-mode-btn { border-radius: 3px; }
 
 @media (max-width: 1000px) {
   .dashboard-supporting-grid { column-gap: 18px; }
@@ -5155,54 +5035,24 @@ input[type="number"] {
 .dashboard-supporting-grid .kv[data-label="Installed Driver Version"] .intel-driver-version-value { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .dashboard-supporting-grid .kv[data-label="Installed Driver Version"] .intel-driver-update-notice { flex-wrap: wrap; }
 
-/* Tuning: preserve the established toolbar and four-column slider rows.
-   Only the range/step readout moves below the row so it cannot collide with
-   the hover Apply/Reset actions. */
 .tuning-page-hero { min-height: 64px; padding: 12px 16px; border-color: var(--border); border-radius: 5px; background: var(--bg-elev); }
 .tuning-page-hero .page-title { margin: 0 0 2px; font-size: 21px; line-height: 1.3; }
 .tuning-page-hero .page-subtitle { margin: 0; font-size: 12px; line-height: 1.4; }
 .tuning-page-hero .arc-page-hero-side { flex-basis: 220px; }
-.tuning-page-hero + .arc-page-toolbar { width: 100%; padding: 0 2px 8px; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: transparent; }
-.tuning-page-hero + .arc-page-toolbar .oc-mode-row { width: 100%; align-items: center; gap: 14px; margin: 0; }
-.tuning-page-hero + .arc-page-toolbar .oc-mode-col { gap: 0; }
-.tuning-page-hero + .arc-page-toolbar .oc-mode-label { display: none; }
-.tuning-page-hero + .arc-page-toolbar .oc-mode-toggle { gap: 12px; padding: 0; border: 0; border-radius: 0; background: transparent; }
-.tuning-page-hero + .arc-page-toolbar .oc-mode-btn { min-height: 32px; padding: 0 2px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; color: var(--text-muted); font-size: 12px; }
-.tuning-page-hero + .arc-page-toolbar .oc-mode-btn.active { border-bottom-color: var(--accent); background: transparent; color: var(--text); }
-.tuning-page-hero + .arc-page-toolbar .profile-save-col { margin-left: auto; }
 .tuning-page-hero + .arc-page-toolbar .profile-save-col .profile-tag-row { align-items: center; }
-.tuning-control-surface { padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
 .tuning-control-heading { padding: 2px 0 8px; border-bottom-color: var(--border); }
 .tuning-control-heading .card-title { margin: 0; font-size: 15px; font-weight: 600; }
 .tuning-control-description { margin: 3px 0 0; color: var(--text-muted); font-size: 11px; }
-.tuning-control-surface .oc-stack { gap: 0; padding-top: 0; }
 .tuning-control-surface .oc-card { position: relative; display: grid; grid-template-columns: minmax(150px, 23%) minmax(120px, 1fr) 104px minmax(95px, 125px); grid-template-rows: 22px 22px auto; align-items: center; gap: 0 16px; min-height: 57px; padding: 7px 0; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: transparent; box-shadow: none; transition: background-color .12s ease; }
-.tuning-control-surface .oc-card:hover,
-.tuning-control-surface .oc-card:focus-within { border-color: var(--border); background: color-mix(in srgb, var(--accent) 3%, transparent); }
-.tuning-control-surface .oc-card::after { display: none; }
-.tuning-control-surface .oc-card .card-title { grid-column: 1; grid-row: 1; margin: 0; color: var(--text); font-size: 13px; font-weight: 600; }
-.tuning-control-surface .oc-driver { grid-column: 1; grid-row: 2; overflow: hidden; color: var(--text-muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
-.tuning-control-surface .tuning-diff { grid-column: 4; grid-row: 1; justify-self: end; font-size: 10px; }
-.tuning-control-surface .oc-slider { grid-column: 2; grid-row: 1 / span 2; min-width: 0; height: 26px; }
-.tuning-control-surface .oc-value-field { grid-column: 3; grid-row: 1 / span 2; width: 100%; justify-content: flex-end; gap: 4px; }
-.tuning-control-surface .oc-value-input { width: 76px; min-height: 28px; padding: 3px 5px; border-radius: 3px; font-size: 12px; }
-.tuning-control-surface .oc-value-unit { min-width: 18px; font-size: 11px; }
 .tuning-control-surface .oc-range { grid-column: 1 / -1; grid-row: auto; justify-self: start; align-self: start; color: var(--text-muted); font: 11px/1.45 var(--mono); white-space: normal; }
 .tuning-control-surface .oc-meta > :not(.oc-range) { grid-column: 1 / -1; }
-.tuning-control-surface .oc-freq-mode-row,
-.tuning-control-surface .vf-curve-editor,
-.tuning-control-surface .gpu-lock-editor { grid-column: 1 / -1; }
 .tuning-control-surface .oc-freq-mode-row { margin: 4px 0; }
 .tuning-control-surface .gpu-lock-editor { margin-top: 4px; }
-.tuning-control-surface .oc-card-actions { top: 24px; right: 0; z-index: 1; margin: 0; padding: 0; border: 0; }
-.tuning-control-surface .oc-card-actions .btn { min-height: 22px; padding: 2px 6px; border-radius: 3px; font-size: 10px; }
-.tuning-control-surface .tuning-general-actions { min-height: 34px; margin-top: 0; padding: 8px 0 2px; border-top: 0; border-bottom: 1px solid var(--border); }
 .tuning-control-surface .tuning-general-actions .btn { border-radius: 3px; }
 .tuning-control-surface .oc-mode-toggle,
 .tuning-control-surface .oc-mode-btn { border-radius: 3px; }
 .tuning-control-surface .vf-curve-editor { margin-top: 4px; padding: 8px 10px 10px; }
 .tuning-control-surface .vf-curve-stage { height: clamp(190px, 28vh, 310px); }
-.tuning-control-surface .vf-curve-actions { flex-wrap: wrap; }
 .tuning-control-surface .oc-card:has(.oc-freq-mode-row) .oc-range { grid-row: auto; }
 .tuning-control-surface .oc-card:has(.vf-curve-editor:not([hidden])) .vf-curve-editor { grid-row: auto; }
 /* Fan Curve now uses a settings rail beside its graph, with the sleep
@@ -5337,9 +5187,6 @@ input[type="number"] {
   .recording-tabs button { flex: 1 1 0; padding-inline: 6px; }
 }
 
-/* Follow-up correction: restore Tuning's established toolbar and control
-   rows. The range/step caption stays in the normal information row below
-   the slider, clear of the Apply/Reset actions. */
 .tuning-page-hero {
   min-height: 92px;
   height: auto;
@@ -5355,13 +5202,10 @@ input[type="number"] {
 .tuning-page-hero .page-subtitle { max-width: 720px; margin: 0; font-size: 13px; line-height: 1.45; color: var(--text-muted); }
 .tuning-page-hero .arc-page-hero-side { flex-basis: 250px; }
 .tuning-page-hero + .arc-page-toolbar { width: 100%; padding: 0 2px 8px; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: transparent; }
-.tuning-page-hero + .arc-page-toolbar .oc-mode-row { width: 100%; align-items: center; gap: 14px; margin: 0; }
 .tuning-page-hero + .arc-page-toolbar .oc-mode-col { gap: 0; }
-.tuning-page-hero + .arc-page-toolbar .oc-mode-label { display: none; }
 .tuning-page-hero + .arc-page-toolbar .oc-mode-toggle { gap: 12px; padding: 0; border: 0; border-radius: 0; background: transparent; }
 .tuning-page-hero + .arc-page-toolbar .oc-mode-btn { min-height: 32px; padding: 0 2px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; color: var(--text-muted); font-size: 12px; }
 .tuning-page-hero + .arc-page-toolbar .oc-mode-btn.active { border-bottom-color: var(--accent); background: transparent; color: var(--text); }
-.tuning-page-hero + .arc-page-toolbar .profile-save-col { margin-left: auto; }
 .tuning-control-surface { padding: 15px 18px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-elev); }
 .tuning-control-heading { padding: 2px 0 10px; border-bottom-color: var(--border); }
 .tuning-control-heading .card-title { margin: 0; font-size: 16px; letter-spacing: 0; }
@@ -5379,7 +5223,6 @@ input[type="number"] {
 }
 .tuning-control-surface .oc-card:hover,
 .tuning-control-surface .oc-card:focus-within { border-color: var(--border); background: transparent; }
-.tuning-control-surface .oc-card::after { display: none; }
 .tuning-control-surface .oc-card-head,
 .tuning-control-surface .oc-card-head-meta,
 .tuning-control-surface .oc-slider-row,
@@ -5402,11 +5245,8 @@ input[type="number"] {
 .tuning-control-surface .oc-card-actions { position: static; display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 6px; padding: 0; border: 0; opacity: 1; pointer-events: auto; }
 .tuning-control-surface .oc-card-actions .btn { min-height: 26px; padding: 4px 9px; border-radius: 4px; font-size: 11px; }
 .tuning-control-surface .tuning-general-actions { min-height: 34px; margin-top: 0; padding: 8px 0 2px; border-top: 0; border-bottom: 1px solid var(--border); }
-.tuning-control-surface .oc-mode-toggle,
-.tuning-control-surface .oc-mode-btn { border-radius: 4px; }
 .tuning-control-surface .oc-mode-btn.active { background: var(--accent); color: var(--on-accent); }
 .tuning-control-surface .vf-curve-editor { padding: 8px 10px 10px; }
-.tuning-control-surface .vf-curve-actions { flex-wrap: wrap; }
 
 /* Arc Sleep: remove the nested card look and let the controls sit on a calm,
    open surface with simple separators. */
@@ -5592,8 +5432,6 @@ input[type="number"] {
 .profile-view-toggle { margin-left: auto; }
 .recording-tabs-toolbar { padding-bottom: 8px; }
 
-/* Tuning: retain the compact four-column control bar. Supporting range and
-   stepping text gets a dedicated line beneath each slider, away from actions. */
 /* 14px vertical padding matches Dashboard/Graphics so the shared GPU focus
    control lands on the same baseline in all three headers. */
 .tuning-page-hero { min-height: 64px; padding: 14px 16px; }
@@ -5627,11 +5465,8 @@ input[type="number"] {
 .tuning-control-surface .oc-card::after { display: none; }
 .tuning-control-surface .oc-card .card-title { grid-column: 1; grid-row: 1; margin: 0; color: var(--text); font-size: 13px; font-weight: 600; }
 .tuning-control-surface .oc-driver { grid-column: 1; grid-row: 2; overflow: hidden; color: var(--text-muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
-.tuning-control-surface .tuning-diff { grid-column: 4; grid-row: 1; justify-self: end; font-size: 10px; }
 .tuning-control-surface .oc-slider { grid-column: 2; grid-row: 1 / span 2; min-width: 0; height: 26px; }
-.tuning-control-surface .oc-value-field { grid-column: 3; grid-row: 1 / span 2; width: 100%; justify-content: flex-end; gap: 4px; }
 .tuning-control-surface .oc-value-input { width: 76px; min-height: 28px; padding: 3px 5px; border-radius: 3px; font-size: 12px; }
-.tuning-control-surface .oc-value-unit { min-width: 18px; font-size: 11px; }
 .tuning-control-surface .oc-range { grid-column: 1 / -1; grid-row: 3; justify-self: start; align-self: start; color: var(--text-muted); font: 11px/1.45 var(--mono); white-space: normal; }
 .tuning-control-surface .oc-meta > :not(.oc-range) { grid-column: 1 / -1; }
 .tuning-control-surface .oc-freq-mode-row,
