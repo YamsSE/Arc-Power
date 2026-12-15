@@ -646,19 +646,19 @@ export interface AutoOcRefusal { code: string; message: string }
 
 /** Mirrors the native preflight; returns the first refusal or null. */
 export function autoOcPreflight(facts: AutoOcFacts): AutoOcRefusal | null {
-  if (!facts.battlemage) return { code: 'not-b-series', message: 'Auto Tuning is available on Intel Arc B-series graphics only.' };
+  if (!facts.battlemage) return { code: 'not-b-series', message: 'Auto Tuning needs an Intel Arc B-series GPU.' };
   if (facts.autoTuningModel === null) {
-    return { code: 'unsupported-model', message: 'Auto Tuning is available on Intel Arc B570 and B580 graphics only.' };
+    return { code: 'unsupported-model', message: 'Auto Tuning needs an Intel Arc B570 or B580.' };
   }
-  if (facts.integrated || facts.mobile) return { code: 'integrated-mobile', message: 'Auto Tuning does not run on integrated, mobile or hybrid graphics.' };
+  if (facts.integrated || facts.mobile) return { code: 'integrated-mobile', message: 'Not available on integrated, mobile or hybrid graphics.' };
   if (!facts.offsetSupported || !facts.offsetRange || !Number.isFinite(facts.offsetRange.max) || facts.offsetRange.max <= 0) {
-    return { code: 'no-frequency-offset', message: 'This GPU does not expose a writable frequency offset.' };
+    return { code: 'no-frequency-offset', message: 'This GPU has no writable frequency offset.' };
   }
-  if (facts.liveOffsetMhz !== 0) return { code: 'not-stock', message: 'Reset the GPU to stock (0 MHz) before running Auto-OC.' };
-  if (facts.fanControl && facts.fanMode !== 'auto') return { code: 'fan-not-auto', message: 'Set the fan to Auto before running Auto-OC.' };
-  if (facts.activeProfile) return { code: 'manual-profile-active', message: 'Deactivate the saved profile on this GPU before running Auto-OC.' };
-  if (facts.arcSleepActive) return { code: 'arc-sleep-active', message: 'Stop Arc Sleep before running Auto-OC.' };
-  if (facts.stabilityRunning) return { code: 'stability-active', message: 'Wait for the active Stability Lab run to finish.' };
+  if (facts.liveOffsetMhz !== 0) return { code: 'not-stock', message: 'Reset the GPU to stock (0 MHz) first.' };
+  if (facts.fanControl && facts.fanMode !== 'auto') return { code: 'fan-not-auto', message: 'Set the fan to Auto first.' };
+  if (facts.activeProfile) return { code: 'manual-profile-active', message: "Deactivate this GPU's saved profile first." };
+  if (facts.arcSleepActive) return { code: 'arc-sleep-active', message: 'Stop Arc Sleep first.' };
+  if (facts.stabilityRunning) return { code: 'stability-active', message: 'Wait for the Stability Lab run to finish.' };
   return null;
 }
 
@@ -734,11 +734,11 @@ export function isAutoOcAbortOutcome(outcome: AutoOcSoakOutcome | string): boole
  * stock/pre-sweep settings themselves are not stable on this GPU).
  */
 export const AUTO_OC_TDR_RECOVERY_LAST_VERIFIED_DETAIL =
-  'TDR/device-removed occurred; recovered by restoring the last verified settings and retesting them.';
+  'TDR occurred; restored last verified settings and retested.';
 export const AUTO_OC_TDR_RECOVERY_PRESWEEP_DETAIL =
-  'TDR/device-removed occurred; recovered by restoring the pre-sweep settings and retesting them.';
+  'TDR occurred; restored pre-sweep settings and retested.';
 export const AUTO_OC_TDR_BASELINE_UNSTABLE_DETAIL =
-  'TDR/device-removed occurred on the baseline pre-sweep settings; the stock/pre-sweep settings are not stable on this GPU, so the sweep is aborting.';
+  'TDR on baseline settings — stock is not stable; sweep aborted.';
 
 export interface AutoOcTdrEvidenceInput {
   outcome?: string | null;
@@ -980,9 +980,9 @@ export function wheaCoverageWarning(whea: AutoOcSoakStatus['whea'], warning?: Au
   const stage = warning?.stage ?? whea?.stage ?? (whea?.checked === true && whea.available === true ? 'ok' : 'unchecked');
   const reason = warning?.reasonCode ?? whea?.reasonCode;
   const messages: Record<string, string> = {
-    'display-baseline': 'the display-driver event baseline could not be read',
+    'display-baseline': 'display-driver baseline unreadable',
     'whea-query': 'the Event Log query failed',
-    'display-fault': 'display-driver fault events could not be read',
+    'display-fault': 'display-driver fault events unreadable',
     identity: 'the GPU identity was unavailable for attribution',
     process: 'the Event Log query process failed',
     parse: 'the Event Log query returned malformed output',
@@ -991,7 +991,7 @@ export function wheaCoverageWarning(whea: AutoOcSoakStatus['whea'], warning?: Au
     ok: 'hardware-error monitoring was interrupted',
   };
   const reasons: Record<string, string> = {
-    'channel-unreadable': 'the System event log could not be read',
+    'channel-unreadable': 'System event log unreadable',
     'provider-missing': 'this image has no WHEA provider',
     'access-denied': 'access to the System event log was denied',
     'identity-unavailable': 'the GPU identity was unavailable for attribution',
@@ -999,8 +999,7 @@ export function wheaCoverageWarning(whea: AutoOcSoakStatus['whea'], warning?: Au
     'unsupported-host': 'this host does not support WHEA monitoring',
   };
   const message = (reason && reasons[reason]) || messages[stage] || 'hardware-error monitoring was unavailable';
-  return 'WHEA / hardware-error log not readable (' + stage + '): ' + message
-    + '; corrected-error detection was unavailable.';
+  return 'WHEA log not readable (' + stage + '): ' + message + '.';
 }
 
 export interface AutoOcSoakStatus {
@@ -1242,8 +1241,7 @@ export function classifyAutoOcSoak(
     return {
       outcome: 'driver-fault',
       detail: renderFault
-        ? 'WebView2 ' + renderFault.kind + ' was reported during the stress test (driver-fault);'
-          + ' the workload counters alone cannot clear it.'
+        ? 'WebView2 ' + renderFault.kind + ' during stress test; counters cannot clear it.'
         : driverFaults > 0
           ? driverFaults + ' Display driver fault(s) during the stress test.'
           : 'A Display driver fault occurred during the stress test.',
@@ -1291,8 +1289,7 @@ export function classifyAutoOcSoak(
   if (isAutoOcSlowWindowAbortReason(reason)) {
     return {
       outcome: 'workload-hung',
-      detail: 'The stress workload stopped retiring work in this window ('
-        + reason + '), so the step is inconclusive; the sweep steps back and continues.',
+      detail: 'Workload stopped retiring work (' + reason + '); step inconclusive.',
     };
   }
   if (reason === 'workload-error') {

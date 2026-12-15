@@ -24,7 +24,9 @@ import {
   type AutoOcStagePlan, type AutoOcStagedPlan, type AutoOcUnitConversion,
 } from '../pure/auto-oc.ts';
 import { autoOcPassMark } from '../pure/auto-oc-pass.ts';
-import { formatRowFailure } from '../pure/window-verdict.ts';
+import { isVfCleanupLatched, recordVfCleanupFromEnvelope, type VfDiagnostic } from '../pure/vf-apply-outcome.ts';
+import { sweepJournalInterruptedNotice } from '../pure/auto-oc-interrupted.ts';
+import { formatAutoTuningSummary, formatRowFailure } from '../pure/window-verdict.ts';
 import { toWindowStatus } from '../pure/window-status.ts';
 import { coreVramTempCell } from '../pure/temp-display.ts';
 import {
@@ -84,6 +86,53 @@ const STATE_TEXT: Record<string, string> = {
   passed: 'Passed', applied: 'Applied', held: 'Held', failed: 'Failed', skipped: 'Skipped',
 };
 
+/** One short sentence for every blocked-until-verified surface (CD2). */
+const BLOCKED_UNTIL_VERIFIED =
+  'Blocked until the interrupted restore is verified. Use Reset, then reopen.';
+
+let fullDetailSeq = 0;
+
+/**
+ * An error whose visible first line is the short summary and whose full
+ * driver payload rides after it as diagnostic detail. Existing plumbing
+ * (failure detail, restoreError, activationMessage, fatal) carries the
+ * whole message into Details/toast diagnostics, while every render-side
+ * summary shows only the first line — the payload is preserved, never
+ * displayed as the summary.
+ */
+function driverFailureError(summary: string, payload: unknown): Error {
+  let diagnostic = '';
+  try { diagnostic = JSON.stringify(payload) ?? ''; } catch { diagnostic = ''; }
+  return new Error(diagnostic ? summary + '\n' + diagnostic : summary);
+}
+
+/**
+ * A modal paragraph showing only the short summary (120-char cap, or the
+ * caller's fixed visible sentence). When the full text differs, it stays
+ * one keyboard activation away in a native Details disclosure referenced
+ * by `aria-describedby` — never hover-only, never clipped away (CD3).
+ */
+function summarizedParagraph(
+  full: string,
+  attrs: { class?: string; role?: string; visible?: string } = {},
+): HTMLElement {
+  const visible = attrs.visible ?? formatAutoTuningSummary(full);
+  if (visible === full) {
+    return el('p', { class: attrs.class, role: attrs.role, text: visible });
+  }
+  const detailId = 'auto-oc-full-detail-' + (++fullDetailSeq);
+  return el('div', { class: 'auto-oc-summary' }, [
+    el('p', {
+      class: attrs.class, role: attrs.role, text: visible,
+      title: full, 'aria-describedby': detailId,
+    }),
+    el('details', { class: 'auto-oc-full-detail' }, [
+      el('summary', { class: 'auto-oc-full-detail-summary', text: 'Details' }),
+      el('p', { class: 'auto-oc-full-detail-text', id: detailId, text: full }),
+    ]),
+  ]);
+}
+
 interface VfModalFacts {
   range: VfCurveRange | null;
   stock: VfCurvePoint[] | null;
@@ -97,6 +146,7 @@ interface VfModalFacts {
   fanAuto: boolean;
   elevated: boolean;
   gateEnabled: boolean;
+  cleanupPending: boolean;
 }
 /** Id of the unsupported-model note in the Tuning Controls header. The
  *  heading toggle references it via aria-describedby (sibling pattern: the
@@ -137,7 +187,7 @@ export function createAutoOcOpenButton(ctx: PageContext): HTMLElement {
     button.hidden = !autoOcEntryVisible(gate);
     button.title = gate.enabled
       ? 'Open Auto Tuning'
-      : gate.reason;
+      : formatAutoTuningSummary(gate.reason);
   }).catch(() => { button.hidden = true; });
   return el('div', { class: 'auto-oc-entry' }, [note, button]);
 }
@@ -156,7 +206,29 @@ let activeWriteInFlight: (() => boolean) | null = null;
 let writeInFlight: (() => boolean) | null = null;
 
 /** Open the Auto Tuning modal; an existing instance is removed first. */
-export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null): void {
+/** What the host tells a rebuilt renderer about the Auto Tuning run its
+ *  process death interrupted. 'failed' means the pre-sweep restore could
+ *  NOT be verified: the modal opens stopped, shows a persistent alert and
+ *  blocks every start until a verified reset/recovery clears the journal.
+ *  'restored' means the settings are back; the modal still opens stopped
+ *  on the interrupted tab, never mid-run. */
+export interface AutoOcInterruptedNotice {
+  runId: string;
+  mode: 'core' | 'vf';
+  outcome: 'restored' | 'failed';
+  error?: string;
+}
+
+export interface AutoOcModalOptions {
+  initialMode?: 'core' | 'vf';
+  interrupted?: AutoOcInterruptedNotice;
+}
+
+export function showAutoOcModal(
+  ctx: PageContext,
+  trigger?: HTMLElement | null,
+  options?: AutoOcModalOptions,
+): void {
   // A write owns its modal: replacing it mid-apply would orphan a recovery
   // whose reply still lands on the old instance.
   if (activeWriteInFlight?.() === true) return;
@@ -202,10 +274,21 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
   let status: AutoOcStatus | null = null;
   let lastProfile: AutoOcProfile | null = null;
   let lastMessage = '';
-  let scanMode: 'core' | 'vf' = 'core';
+  let scanMode: 'core' | 'vf' = options?.initialMode ?? 'core';
   // Optional VRAM stage, ON by default for every run this modal opens.
-  // Per-open state only: never persisted, so reopening always starts checked.
+  // Per-open state only: never persisted, so reopening always starts
+  // checked; the explicit choice is shared by both tabs and survives
+  // redraws/refreshes while the modal stays open.
   let includeVram = true;
+  // The interrupted-run notice from a renderer rebuild (see
+  // AutoOcInterruptedNotice). Cleared by refresh() once no journal remains
+  // pending, i.e. a verified reset/recovery has happened.
+  let interrupted: AutoOcInterruptedNotice | null = options?.interrupted ?? null;
+  /** True while a failed restore is unverified: starts are blocked and the
+   *  preflight must not claim Ready. */
+  function interruptedBlocked(): boolean {
+    return interrupted?.outcome === 'failed';
+  }
   let undervoltStatus: VfUndervoltStatus | null = null;
   let undervoltRun = false;
   let undervoltCancelled = false;
@@ -378,24 +461,32 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       fanAuto: !facts.fanControl || facts.fanMode === 'auto',
       elevated: gate?.elevated === true,
       gateEnabled: gate?.enabled === true,
+      cleanupPending: isVfCleanupLatched(
+        expectedTarget?.deviceKey
+        ?? (deviceKey.length > 0 ? deviceKey : null)
+        ?? caps?.deviceKey
+        ?? device?.deviceKey
+        ?? null,
+      ),
     };
   }
 
   function vfRefusalMessage(vf: VfModalFacts): AutoOcRefusal | null {
     if (!facts) return { code: 'no-gpu', message: 'No GPU is selected.' };
-    if (!facts.battlemage) return { code: 'not-b-series', message: 'VF Auto Tuning is available on Intel Arc B-series graphics only.' };
+    if (!facts.battlemage) return { code: 'not-b-series', message: 'VF Auto Tuning needs an Intel Arc B-series GPU.' };
     if (facts.autoTuningModel === null) return { code: 'unsupported-model', message: AUTO_TUNING_UNSUPPORTED_NOTE };
-    if (facts.integrated || facts.mobile) return { code: 'integrated-mobile', message: 'VF Auto Tuning does not run on integrated, mobile or hybrid graphics.' };
-    if (!vf.vfSupported) return { code: 'no-vf-curve', message: 'This GPU does not expose a writable VF curve.' };
+    if (facts.integrated || facts.mobile) return { code: 'integrated-mobile', message: 'Not for integrated, mobile or hybrid graphics.' };
+    if (!vf.vfSupported) return { code: 'no-vf-curve', message: 'This GPU has no writable VF curve.' };
     if (!vf.rangeOk) return { code: 'no-vf-range', message: 'The VF curve range is unavailable.' };
-    if (!vf.stockOk) return { code: 'invalid-stock', message: 'The driver STOCK VF curve is not a valid native table.' };
-    if (!vf.liveOk) return { code: 'invalid-live', message: 'The live VF curve is not a valid native table.' };
-    if (!vf.referenceOk) return { code: 'reference-mismatch', message: 'The live VF curve does not match the STOCK reference. Refresh the curve first.' };
-    if (!vf.coreZero) return { code: 'core-offsets', message: 'Reset both core offsets to zero before the VF scan.' };
+    if (vf.cleanupPending) return { code: 'vf-cleanup-pending', message: 'VF cleanup latch — Blocked: recover verified stock first' };
+    if (!vf.stockOk) return { code: 'invalid-stock', message: 'Driver STOCK VF curve is not a valid table.' };
+    if (!vf.liveOk) return { code: 'invalid-live', message: 'Live VF curve is not a valid table.' };
+    if (!vf.referenceOk) return { code: 'reference-mismatch', message: 'Live VF curve differs from STOCK. Refresh it first.' };
+    if (!vf.coreZero) return { code: 'core-offsets', message: 'Reset both core offsets to zero first.' };
     if (!vf.fanAuto && !preview) return { code: 'fan-not-auto', message: 'Set the fan to Auto before the VF scan.' };
-    if (facts.activeProfile) return { code: 'manual-profile-active', message: 'Deactivate the saved profile on this GPU before the VF scan.' };
+    if (facts.activeProfile) return { code: 'manual-profile-active', message: "Deactivate this GPU's saved profile first." };
     if (facts.arcSleepActive) return { code: 'arc-sleep-active', message: 'Stop Arc Sleep before the VF scan.' };
-    if (facts.stabilityRunning) return { code: 'stability-active', message: 'Wait for the active Stability Lab run to finish.' };
+    if (facts.stabilityRunning) return { code: 'stability-active', message: 'Wait for the Stability Lab run to finish.' };
     if (!preview) {
       if (!vf.elevated) return { code: 'not-elevated', message: 'VF Auto Tuning needs an elevated Arc Power host.' };
       if (!vf.gateEnabled) return { code: 'gate', message: gate?.reason ?? 'Auto Tuning is not enabled for this host.' };
@@ -413,6 +504,13 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
    * page only RENDERS is not an admission test.
    */
   function undervoltAdmission(): { ok: boolean; reason: string | null; target: ExpectedGpuApplyTarget | null } {
+    if (interruptedBlocked()) {
+      return {
+        ok: false,
+        reason: BLOCKED_UNTIL_VERIFIED,
+        target: expectedTarget,
+      };
+    }
     const vf = vfFactsNow();
     const vfBlock = vf ? vfRefusalMessage(vf) : { code: 'no-gpu', message: 'No GPU is selected.' };
     const blocked = refusal ?? vfBlock;
@@ -464,6 +562,28 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       ]);
       gate = gateResult;
       preview = health?.backend === 'mock' || gateResult.preview === true;
+      // A retained sweep journal keeps every start blocked across
+      // close/reopen — manual header opens included — on either tab. The
+      // modal's OWN active run is excluded (its journal is expected), and
+      // a manual lease never blocks (see sweepJournalInterruptedNotice).
+      // The block clears only when no journal remains pending (a verified
+      // reset/recovery cleared it); an unreadable read keeps prior state.
+      if (!running && !undervoltRun) {
+        const pendingJournal = await api.autoOcJournalGet()
+          .then((journal) => journal)
+          .catch(() => undefined);
+        if (pendingJournal !== undefined) {
+          const notice = sweepJournalInterruptedNotice(pendingJournal);
+          if (notice && interrupted?.runId !== notice.runId) {
+            interrupted = notice;
+          } else if (notice && interrupted?.outcome === 'restored') {
+            interrupted = notice;
+          }
+          if (!notice && pendingJournal === null && interrupted?.outcome === 'failed') {
+            interrupted = null;
+          }
+        }
+      }
       // Per-key map first, then the legacy scalar only when the row belongs to
       // this GPU - never show another adapter's profile as active here.
       activeProfileId = resolveActiveProfile(profiles.settings, profiles.profiles, deviceKey || null)?.id ?? null;
@@ -503,7 +623,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
         voltageSupported: autoOcStageSupported(caps, 'voltage'),
       };
       refusal = !expectedTarget && !preview
-        ? { code: 'identity', message: 'This GPU could not be identified unambiguously for a native apply.' }
+        ? { code: 'identity', message: 'GPU could not be identified for a native write.' }
         : autoOcPreflight(facts);
       startTelemetry();
       // The core sweep shares the driver tuning surface with the VF curve: a
@@ -562,8 +682,8 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       const response = await applyPatch(plan.write);
       const control = response?.result?.perControl?.vfCurve;
       if (response?.result?.ok !== true || control?.ok !== true) {
-        throw new Error('The driver did not accept the pre-run VF curve: '
-          + JSON.stringify(control ?? response?.result ?? response));
+        throw driverFailureError('The driver did not accept the pre-run VF curve.',
+          control ?? response?.result ?? response);
       }
       const after = await api.getCurrentSettings(device.id).catch(() => null);
       if (!vfRestoreMatches(after?.vfCurve ?? null, captured)) {
@@ -724,8 +844,8 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => reject(new Error(
-        'The GPU write did not answer within ' + GPU_WRITE_DEADLINE_MS / 1000
-        + ' s; the driver may be wedged. Restoring the pre-sweep settings.')), GPU_WRITE_DEADLINE_MS);
+        'GPU write unanswered in ' + GPU_WRITE_DEADLINE_MS / 1000
+        + ' s; driver may be wedged. Restoring settings.')), GPU_WRITE_DEADLINE_MS);
     });
     try {
       return await Promise.race([applyPatch(patch), deadline]);
@@ -749,8 +869,8 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
         const response = await applyWithDeadline({ [key]: raw } as Settings);
         const control = response?.result?.perControl?.[key];
         if (response?.result?.ok !== true || control?.ok !== true || control?.readBackEqual !== true) {
-          throw new Error('The driver did not verify ' + STAGE_LABEL[stage].toLowerCase() + ' '
-            + formatStageValue(stage, value) + ': ' + JSON.stringify(control ?? response?.result ?? response));
+          throw driverFailureError('The driver did not verify ' + STAGE_LABEL[stage].toLowerCase() + ' '
+            + formatStageValue(stage, value) + '.', control ?? response?.result ?? response);
         }
       },
       startSoak: async (seconds: number, options?: { probeInterval?: number; validation?: boolean; loadProfile?: StabilityLoadProfile }) => {
@@ -963,7 +1083,11 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     return old?.id ?? fallback;
   }
 
-  function vfApplyResponse(response: ApplyResponse): VfApplyResponse {
+  function vfApplyResponse(response: ApplyResponse): VfApplyResponse & {
+    vfDiagnostic?: VfDiagnostic | null;
+    cleanupPending?: boolean | null;
+    deviceKey?: string | null;
+  } {
     const per = response?.result?.perControl?.vfCurve;
     return {
       ok: response?.result?.ok === true && per?.ok === true,
@@ -977,6 +1101,9 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       maxFrequencyDeltaMhz: Number.isFinite(per?.maxFrequencyDeltaMhz) ? Number(per?.maxFrequencyDeltaMhz) : null,
       driverAdjusted: per?.driverAdjusted === true,
       message: typeof per?.message === 'string' && per.message.length > 0 ? per.message : null,
+      vfDiagnostic: per?.vfDiagnostic ?? null,
+      cleanupPending: typeof per?.cleanupPending === 'boolean' ? per.cleanupPending : null,
+      deviceKey: per?.deviceKey ?? null,
     };
   }
 
@@ -1097,10 +1224,9 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     // gate; a revert only adds its bare status line, so an `unknown` verdict
     // never renders a restart claim.
     for (const line of tdrGatePanelLines(tdrState)) {
-      panel.append(el('p', {
+      panel.append(summarizedParagraph(line.text, {
         class: line.kind === 'headline' ? 'auto-oc-refusal' : 'auto-oc-modal-note',
         role: line.status ? 'status' : undefined,
-        text: line.text,
       }));
     }
     // One line naming the ABORT POLICY, not the gate verdict: a failed
@@ -1110,11 +1236,11 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       class: 'auto-oc-modal-note auto-oc-tdr-abort-policy',
       dataset: { tdrAbortPolicy: 'true' },
       text: scanMode === 'vf'
-        ? 'A failed validation restores the pre-sweep stock curve; if that restore cannot be verified the run ends failed.'
-        : 'A failed validation restores the pre-sweep settings; if that restore cannot be verified the run ends failed.',
+        ? 'A failed validation restores the stock curve — or ends failed if unverified.'
+        : 'A failed validation restores pre-sweep settings — or ends failed if unverified.',
     }));
     if (tdrState.error) {
-      panel.append(el('p', { class: 'auto-oc-refusal', role: 'status', text: tdrState.error }));
+      panel.append(summarizedParagraph(tdrState.error, { class: 'auto-oc-refusal', role: 'status' }));
     }
     body.append(panel);
     const revertInFlight = tdrState.revertInFlight === tdrState.attempt;
@@ -1181,6 +1307,12 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     // One operation at a time, and never while the preflight is still loading.
     if (running || recoveryBusy || !plan || !facts || !device || tdrGateBusy
       || loading || operation !== null) return;
+    if (interruptedBlocked()) {
+      lastMessage = BLOCKED_UNTIL_VERIFIED;
+      toast('error', 'Auto Tuning blocked', lastMessage);
+      paint();
+      return;
+    }
     if (!autoOcLiveRunAllowed({
       preview, refusal, gateEnabled: gate?.enabled === true, hasTarget: expectedTarget !== null,
     })) return;
@@ -1199,7 +1331,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       preview, refusal, gateEnabled: gate?.enabled === true, hasTarget: expectedTarget !== null,
     })) {
       lastMessage = refusal?.message
-        ?? 'The GPU or its preflight changed while the TDR policy was being confirmed.';
+        ?? 'GPU changed during TDR confirmation.';
       paint();
       releaseOperation(runToken);
       return;
@@ -1317,6 +1449,11 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       });
       status = final;
       lastMessage = final.message + tdrOverrideSuffix();
+      // The modal-visible message stays short; the toast keeps the full
+      // restore/activation detail for Copy-diagnostics (CD2/CD6).
+      const terminalToast = final.message
+        + (final.restoreError ? ' (' + final.restoreError + ')' : '')
+        + (final.activationMessage ? ' (' + final.activationMessage + ')' : '');
       if (preview) toast('info', 'Preview finished', 'No GPU writes were made.');
       else if (final.applied) {
         toast('success', 'Auto Tuning applied', 'Verified settings active; profile saved.');
@@ -1338,10 +1475,10 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       }
       // The restore verdict wins over the phase: a completed sweep whose
       // restore could not be verified must never claim "restored".
-      else if (!final.restored) toast('error', 'Auto Tuning restore failed', final.message);
+      else if (!final.restored) toast('error', 'Auto Tuning restore failed', terminalToast);
       else if (final.phase === 'completed') toast('info', 'Auto Tuning complete', 'No tuned settings were kept; the pre-sweep settings were restored.');
       else if (final.phase === 'cancelled') toast('info', 'Auto Tuning cancelled', 'The pre-sweep settings were restored.');
-      else toast('error', 'Auto Tuning stopped', final.message);
+      else toast('error', 'Auto Tuning stopped', terminalToast);
     } catch (caught) {
       lastMessage = caught instanceof Error ? caught.message : String(caught);
       toast('error', 'Auto Tuning could not run', lastMessage);
@@ -1359,9 +1496,12 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
   function vramControl(): HTMLElement {
     const input = el('input', {
       type: 'checkbox',
-      class: 'auto-oc-vram-option-input',
+      // Themed square checkbox (shared settings base + small-square variant):
+      // dark unchecked surface, cyan checked surface with a dark tick.
+      class: 'settings-checkbox overlay-stat-checkbox auto-oc-vram-option-input',
       checked: includeVram,
-      disabled: running || undervoltRun,
+      disabled: running || undervoltRun || recoveryBusy || operation !== null
+        || !autoOcStageSupported(caps, 'vram'),
       'aria-label': 'Include VRAM overclock',
       onChange: (event: Event) => {
         includeVram = (event.target as HTMLInputElement).checked;
@@ -1469,12 +1609,34 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
   }
 
   function paintUndervolt(): void {
-    body.append(vramControl());
     const view = ensureProgressView('undervolt');
     body.append(el('div', { class: 'auto-oc-modal-section auto-oc-progress-section' }, [view.root]));
     syncUndervoltProgress();
     body.append(el('p', { class: 'auto-oc-modal-note', text: 'Power limit: stock (not raised in Undervolt).' }));
-    if (undervoltStatus?.wheaWarningText) body.append(el('p', { class: 'auto-oc-refusal', role: 'status', text: undervoltStatus.wheaWarningText }));
+    if (undervoltStatus?.wheaWarningText) body.append(summarizedParagraph(undervoltStatus.wheaWarningText, { class: 'auto-oc-refusal', role: 'status' }));
+    if (undervoltStatus?.cleanupPending && undervoltStatus?.fatal) {
+      const cleanupBody = undervoltStatus.vfDiagnostic?.setterCount === 0
+        ? 'No custom curve was written. Recover stock, then retry.'
+        : 'Custom curve not applied as requested — see diagnostics for write counts. Recover stock, then retry.';
+      const copyBtn = el('button', {
+        type: 'button', class: 'btn btn-ghost btn-sm', text: 'Copy diagnostics',
+        onClick: () => {
+          void (async () => {
+            try {
+              await api.clipboardCopyText('Undervolt stopped — cleanup pending\n'
+                + (undervoltStatus?.fatal ?? '') + '\n'
+                + JSON.stringify(undervoltStatus?.vfDiagnostic ?? null));
+              copyBtn.textContent = 'Copied';
+              copyBtn.disabled = true;
+            } catch { /* clipboard unavailable in this host */ }
+          })();
+        },
+      });
+      body.append(el('div', { class: 'auto-oc-cleanup-alert', role: 'alert' }, [
+        el('p', { class: 'auto-oc-refusal', text: 'Undervolt stopped — cleanup pending. ' + cleanupBody }),
+        copyBtn,
+      ]));
+    }
 
     const { table, tbody } = buildStepTable('auto-oc-table auto-oc-uv-table');
     const results = undervoltStatus?.rows ?? uvPlanRows().map((row) => ({
@@ -1524,7 +1686,20 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       ]));
     }
     if (undervoltStatus?.fatal) {
-      body.append(el('p', { class: 'auto-oc-refusal', role: 'status', text: 'Aborted: ' + undervoltStatus.fatal }));
+      if (undervoltStatus.cleanupPending) {
+        const failedIndex = undervoltStatus.rows.findIndex((row) => row.state === 'failed');
+        const failedRow = failedIndex >= 0 ? undervoltStatus.rows[failedIndex] : null;
+        const totalSteps = undervoltStatus.rows.length;
+        const restoreLine = undervoltStatus.fatal.includes('Stock restore not verified.')
+          ? '\nStock restore not verified.' : '';
+        const abortText = failedRow
+          ? 'Aborted at step ' + (failedIndex + 1) + '/' + totalSteps + ' (' + failedRow.label
+            + '): VF cleanup pending — verified stock recovery required.' + restoreLine
+          : 'Aborted: ' + undervoltStatus.fatal;
+        body.append(summarizedParagraph(abortText, { class: 'auto-oc-refusal', role: 'status' }));
+      } else {
+        body.append(summarizedParagraph('Aborted: ' + undervoltStatus.fatal, { class: 'auto-oc-refusal', role: 'status' }));
+      }
     }
 
     actions.append(el('button', {
@@ -1549,6 +1724,9 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
         dataset: { admitted: admission.ok ? 'true' : 'false' },
         onClick: () => void runUndervolt(),
       }));
+      if (!admission.ok && vfFactsNow()?.cleanupPending) {
+        actions.append(el('span', { class: 'auto-oc-modal-note', role: 'status', text: 'Unavailable until VF cleanup is recovered' }));
+      }
       actions.append(closeButtonRow());
     }
     focusFirst();
@@ -1617,7 +1795,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     const rechecked = undervoltAdmission();
     if (!rechecked.ok || !sameApplyTarget(rechecked.target, admittedTarget)) {
       lastMessage = rechecked.reason
-        ?? 'The GPU changed while the TDR policy was being confirmed; nothing was written.';
+        ?? 'GPU changed during TDR confirmation; nothing written.';
       toast('error', 'VF Auto Tuning blocked', lastMessage);
       paint();
       releaseOperation(uvToken);
@@ -1735,6 +1913,16 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
           vfCurve: curve, vfCurveBaseline: previous, vfCurveSearchAdmission: true,
         });
         const applied = vfApplyResponse(response);
+        // Record into the ONE shared per-device latch store (the runner
+        // records again from the same envelope; the store keeps the first
+        // failure, so the double record is idempotent).
+        recordVfCleanupFromEnvelope({
+          ok: applied.ok === true,
+          errorCode: applied.code ?? undefined,
+          vfDiagnostic: applied.vfDiagnostic ?? null,
+          deviceKey: applied.deviceKey ?? (deviceKey.length > 0 ? deviceKey : null),
+          cleanupPending: applied.cleanupPending ?? undefined,
+        }, applied.deviceKey ?? (deviceKey.length > 0 ? deviceKey : null));
         // Carry the native verdict through: the runner must be able to tell a
         // legal downward/normalized re-solve from an upward refusal and a
         // silent no-op ("ignored edit") from a genuine error.
@@ -1749,6 +1937,9 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
           maxFrequencyDeltaMhz: applied.maxFrequencyDeltaMhz ?? null,
           driverAdjusted: applied.driverAdjusted === true,
           silentNoop: applied.silentNoop === true,
+          vfDiagnostic: applied.vfDiagnostic ?? null,
+          cleanupPending: applied.cleanupPending ?? null,
+          deviceKey: applied.deviceKey ?? (deviceKey.length > 0 ? deviceKey : null),
         };
       },
       readCurve: async () => {
@@ -1786,6 +1977,21 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
         // runner must report (and keep the journal for), not a quiet success.
         const response = await applyPatch(vfRestoreResetSettings(stock));
         const control = response?.result?.perControl?.vfCurve;
+        recordVfCleanupFromEnvelope({
+          ok: control?.ok === true,
+          errorCode: control?.errorCode ?? undefined,
+          vfDiagnostic: control?.vfDiagnostic ?? null,
+          deviceKey: control?.deviceKey ?? (deviceKey.length > 0 ? deviceKey : null),
+          cleanupPending: control?.cleanupPending ?? undefined,
+        }, control?.deviceKey ?? (deviceKey.length > 0 ? deviceKey : null));
+        // An explicit cleanupPending:true is NEVER an accepted restore,
+        // even when ok:true (native second verification can fail with the
+        // latch retained). Rejecting here keeps the runner unverified and
+        // the journal intact instead of clearing on a matching read-back.
+        if (control?.cleanupPending === true) {
+          throw new Error('the driver did not accept the STOCK VF reset: VF cleanup pending — verified stock recovery required'
+            + (control.message ? ': ' + control.message : '.'));
+        }
         if (response?.result?.ok !== true || control?.ok !== true) {
           throw new Error('the driver did not accept the STOCK VF reset'
             + (control?.message ? ': ' + control.message : '.'));
@@ -1849,7 +2055,12 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       });
       undervoltStatus = final;
       lastMessage = (final.claim || final.message) + tdrOverrideSuffix();
-      if (final.fatal) toast('error', 'VF Undervolt aborted', final.fatal);
+      // Cleanup-pending stops render an INLINE alert inside the modal
+      // (paintUndervolt) — a toast here would cover the modal footer
+      // actions and the abort message. Other fatals keep the toast.
+      if (final.fatal && final.cleanupPending) {
+        // Inline only — deliberately no toast (and never the success branch).
+      } else if (final.fatal) toast('error', 'VF Undervolt aborted', final.fatal);
       else if (final.phase === 'cancelled') toast('info', 'VF Undervolt cancelled', 'The pre-sweep tuple was restored.');
       else toast('success', 'VF Undervolt complete', final.claim);
     } catch (caught) {
@@ -1884,7 +2095,16 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       { label: 'Elevated host', ok: vf.elevated, optional: preview },
       { label: 'Live gate', ok: vf.gateEnabled, optional: preview },
     ];
-    body.append(preflightSection(checks, vfRefusal, 'VF preflight checks', 'Not needed for preview'));
+    if (interruptedBlocked()) checks.push({ label: 'Pre-sweep restore verified', ok: false });
+    if (vf.cleanupPending) checks.push({ label: 'VF cleanup latch — Blocked: recover verified stock first', ok: false });
+    const blockingCount = checks.filter((check) => !check.ok && !check.optional).length;
+    body.append(preflightSection(checks, vfRefusal, 'VF preflight checks', 'Not needed for preview', vf.cleanupPending
+      ? 'Preflight blocked — ' + blockingCount + ' check' + (blockingCount === 1 ? '' : 's') + ' needs attention'
+      : undefined));
+    if (vf.cleanupPending) {
+      body.append(el('p', { class: 'auto-oc-modal-note', role: 'status', text: 'Open Tuning → VF curve → “Stage stock recovery”, apply stock, then return.' }));
+    }
+    body.append(vramControl());
     const recovery = recoverySection('vf');
     if (recovery) body.append(recovery);
     paintUndervolt();
@@ -1896,6 +2116,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     refusal: AutoOcRefusal | null,
     ariaLabel = 'Preflight checks',
     optionalTitle = 'Optional stage not exposed - skipped',
+    blockingSummary?: string,
   ): HTMLElement {
     const blocking = checks.filter((check) => !check.ok && !check.optional);
     const optional = checks.filter((check) => !check.ok && check.optional);
@@ -1903,7 +2124,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     const named = blocking.slice(0, 3).map((check) => check.label).join(', ')
       + (blocking.length > 3 ? ' +' + (blocking.length - 3) + ' more' : '');
     const summary = blocking.length > 0
-      ? 'Preflight ⚠ ' + blocking.length + ' blocking check' + (blocking.length === 1 ? '' : 's') + ' · ' + named
+      ? (blockingSummary ?? 'Preflight ⚠ ' + blocking.length + ' blocking check' + (blocking.length === 1 ? '' : 's') + ' · ' + named)
       : optional.length > 0
         ? 'Preflight ✓ ' + passed + ' of ' + checks.length + ' · ' + optional.length + ' optional skipped'
         : 'Preflight ✓ All checks passed';
@@ -1943,7 +2164,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     // The refusal sentence is shown only when the summary cannot name the
     // reason (identity/gate refusals are not checklist rows).
     if (blocking.length === 0 && refusal) {
-      section.append(el('p', { class: 'auto-oc-refusal', role: 'status', text: refusal.message }));
+      section.append(summarizedParagraph(refusal.message, { class: 'auto-oc-refusal', role: 'status' }));
     }
     return section;
   }
@@ -2188,6 +2409,46 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     }
   }
 
+  /** The persistent notice for a run a renderer rebuild interrupted. A
+   *  failed restore is an assertive alert naming the host error and the
+   *  Reset recovery below; a verified restore is a quiet stopped status.
+   *  Either way the modal opens STOPPED - nothing here starts a runner. */
+  function interruptedAlertSection(): HTMLElement | null {
+    if (!interrupted) return null;
+    const modeLabel = interrupted.mode === 'vf' ? 'Undervolt' : 'Overclock';
+    if (interrupted.outcome === 'restored') {
+      return el('div', {
+        class: 'auto-oc-interrupted-alert',
+        dataset: { outcome: 'restored' },
+        role: 'status',
+      }, [
+        el('p', { text: 'Auto Tuning stopped — settings restored. No run in progress.' }),
+      ]);
+    }
+    const detail = 'The interrupted ' + modeLabel + ' run (' + interrupted.runId + ')'
+      + ' could not be verified as restored'
+      + (interrupted.error ? ': ' + interrupted.error : '.')
+      + ' Auto Tuning is blocked until the reset is verified.'
+      + ' Use Reset below (or the Tuning-page reset), then reopen Auto Tuning.';
+    return el('div', {
+      class: 'auto-oc-interrupted-alert',
+      dataset: { outcome: 'failed' },
+      role: 'alert',
+    }, [
+      el('p', { class: 'auto-oc-interrupted-alert-title', text: 'Settings were not restored' }),
+      summarizedParagraph(detail, {
+        visible: 'Interrupted run was not verified as restored. Reset, then reopen Auto Tuning.',
+      }),
+      el('button', {
+        type: 'button',
+        class: 'btn btn-ghost btn-sm auto-oc-interrupted-reset',
+        text: 'Reset to driver defaults',
+        disabled: running || undervoltRun || recoveryBusy || loading || preview,
+        onClick: () => void runRecovery('reset'),
+      }),
+    ]);
+  }
+
   function paint(): void {
     // The badge names the FEATURE, never the mode: both tabs are Auto Tuning.
     // The mode stays in `data-mode` for styling and stays named by the mode
@@ -2216,7 +2477,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     }
     if (error) {
       body.append(
-        el('p', { class: 'text-error', text: error }),
+        summarizedParagraph(error, { class: 'text-error', visible: 'Could not read Auto Tuning preflight.' }),
         el('button', { type: 'button', class: 'btn btn-ghost btn-sm', text: 'Retry', onClick: () => void refresh() }),
       );
       actions.append(closeButtonRow());
@@ -2239,7 +2500,8 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     }
 
     body.append(modeControl());
-    body.append(vramControl());
+    const interruptedAlert = interruptedAlertSection();
+    if (interruptedAlert) body.append(interruptedAlert);
     if (tdrGateNote) body.append(el('p', { class: 'auto-oc-modal-note', text: tdrGateNote }));
     if (scanMode === 'vf') {
       paintVf();
@@ -2261,8 +2523,10 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       { label: 'Arc Sleep idle', ok: !facts.arcSleepActive },
       { label: 'Stability Lab idle', ok: !facts.stabilityRunning },
     ];
+    if (interruptedBlocked()) checks.push({ label: 'Pre-sweep restore verified', ok: false });
     body.append(preflightSection(checks, refusal));
-    if (!preview && gate) body.append(el('p', { class: 'auto-oc-gate', text: gate.reason }));
+    body.append(vramControl());
+    if (!preview && gate) body.append(summarizedParagraph(gate.reason, { class: 'auto-oc-gate' }));
     const recovery = recoverySection('core');
     if (recovery) body.append(recovery);
 
@@ -2272,7 +2536,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
     body.append(el('div', { class: 'auto-oc-modal-section auto-oc-progress-section' }, [progress.root]));
     renderStepRows(status?.steps ?? []);
     syncProgress(status, { suppressTransitions: true });
-    if (status?.wheaWarningText) body.append(el('p', { class: 'auto-oc-refusal', role: 'status', text: status.wheaWarningText }));
+    if (status?.wheaWarningText) body.append(summarizedParagraph(status.wheaWarningText, { class: 'auto-oc-refusal', role: 'status' }));
 
     // 4. Result: one exact Tuning Finished line + one ceiling line.
     if (status?.applied) {
@@ -2309,14 +2573,16 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       // and still offer a run.
       const enabled = autoOcLiveRunAllowed({
         preview, refusal, gateEnabled: gate?.enabled === true, hasTarget: expectedTarget !== null,
-      });
+      }) && !interruptedBlocked();
       actions.append(el('button', {
         type: 'button',
         class: 'btn btn-primary btn-sm auto-oc-run',
         text: preview ? 'Run preview' : 'Auto Tuning',
-        title: preview
-          ? 'Simulate the staged sweep with no GPU writes'
-          : 'Apply and stress-test each Auto Tuning step on this GPU',
+        title: interruptedBlocked()
+          ? BLOCKED_UNTIL_VERIFIED
+          : preview
+            ? 'Simulate the staged sweep with no GPU writes'
+            : 'Apply and stress-test each Auto Tuning step on this GPU',
         disabled: !enabled,
         onClick: () => void run(),
       }));

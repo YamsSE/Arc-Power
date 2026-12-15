@@ -30,6 +30,7 @@ import {
 import { tuningFinishedUndervolt } from './pure/auto-tuning-copy.ts';
 import type { AutoOcBaseline } from './auto-oc-runner.ts';
 import { buildWindowInput, classifyWindow, type WindowCause, type WindowInputContext, type RowCause } from './pure/window-verdict.ts';
+import { recordVfCleanupFromEnvelope, type VfDiagnostic } from './pure/vf-apply-outcome.ts';
 
 export interface VfUndervoltWindow {
   loadProfile?: string | null;
@@ -131,6 +132,12 @@ export interface VfUndervoltApplyResult {
   driverAdjusted?: boolean | null;
   /** The driver reported success but the LIVE curve did not change. */
   silentNoop?: boolean | null;
+  /** The native VF diagnostic for this write (carried through verbatim). */
+  vfDiagnostic?: VfDiagnostic | null;
+  /** Authoritative post-op native cleanup-latch state for this device. */
+  cleanupPending?: boolean | null;
+  /** The physical device this envelope belongs to (the latch-store key). */
+  deviceKey?: string | null;
 }
 
 /** One applied curve plus the native verdict that came with it. */
@@ -249,6 +256,12 @@ export interface VfUndervoltStatus {
   activationMessage: string | null;
   journalCleared: boolean;
   restored: boolean;
+  /** True when the run stopped on the VF cleanup latch (never a driver refusal). */
+  cleanupPending?: boolean;
+  /** The first cleanup-pending diagnostic, when the run stopped on the latch. */
+  vfDiagnostic?: VfDiagnostic | null;
+  /** Planned row count (baseline + candidates + VRAM + validation) for step copy. */
+  totalSteps?: number;
   fatal: string | null;
   claim: string;
   message: string;
@@ -262,10 +275,10 @@ export interface VfUndervoltOptions {
   abortTemperatureC?: number;
 }
 
-const SYS_LANE_ADVISORY = 'Device-health lane unavailable (advisory); observed WHEA/TDR/artifact faults still gate this window.';
-const TDR_RECOVERY_COPY_LAST_STABLE = 'TDR/device-removed occurred; recovered by restoring the last stable curve and retesting it.';
-const TDR_RECOVERY_COPY_STOCK = 'TDR/device-removed occurred; recovered by restoring the stock curve and retesting it.';
-const BASELINE_TDR_FATAL = 'a TDR/device-removed event occurred (tdr). Stock settings are not stable on this GPU, so Auto Tuning cannot continue.';
+const SYS_LANE_ADVISORY = 'Device-health lane unavailable (advisory).';
+const TDR_RECOVERY_COPY_LAST_STABLE = 'TDR occurred; restored last stable curve and retested.';
+const TDR_RECOVERY_COPY_STOCK = 'TDR occurred; restored stock curve and retested.';
+const BASELINE_TDR_FATAL = 'TDR on stock settings — stock is not stable; aborting.';
 
 function mean(values: number[]): number | null {
   const finite = values.filter((value) => Number.isFinite(value));
@@ -541,17 +554,17 @@ export async function runVfUndervolt(
     const causes: RowCause[] = [];
     if (!windowTerminalGate.ok && windowTerminalGate.blocking) { blocking.push(windowTerminalGate.blocking); causes.push({ kind: 'other', text: 'host validation not finished' }); }
     if (input.samples > 0 && input.checks <= 0) {
-      blocking.push('Coverage: unverified (the probe recorded no artifact check).');
+      blocking.push('Coverage unverified: no artifact check.');
       causes.push({ kind: 'other', text: 'no artifact check' });
     }
     if (!input.stress.measured || input.stress.bytesPerSec === null) {
       causes.push({ kind: 'unmeasured-throughput' });
-      blocking.push('Load: unverified (unmeasured-throughput; the window has no measured workload throughput, so the GPU load is unproven).');
+      blocking.push('Load unverified: no measured throughput.');
     } else if (input.stress.collapsed) {
       const floor = Math.round(AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC * (lastWindow?.loadProfile === 'curve-sweep' ? CURVE_SWEEP_STRESS_FRACTION : 1) / 1e9);
       causes.push({ kind: 'load-collapse', text: (input.stress.bytesPerSec / 1e9).toFixed(1) + ' GB/s below ' + floor + ' GB/s floor' });
-      blocking.push('Load: unverified (' + input.stress.summary + ') — under the '
-        + Math.round(AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC * (lastWindow?.loadProfile === 'curve-sweep' ? CURVE_SWEEP_STRESS_FRACTION : 1) / 1e9) + ' GB/s unique floor.');
+      blocking.push('Load unverified: ' + input.stress.summary + ' — under the '
+        + Math.round(AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC * (lastWindow?.loadProfile === 'curve-sweep' ? CURVE_SWEEP_STRESS_FRACTION : 1) / 1e9) + ' GB/s floor.');
     }
     if (input.requestedRungMhz !== undefined) {
       const reach = vfUndervoltReachTargetMhz(input.requestedRungMhz, baselinePeakMhz);
@@ -840,7 +853,7 @@ export async function runVfUndervolt(
       + ' / cycle ' + (nativeCoverage?.cycleMs ?? '?') + ' ms / intensity ' + (nativeCoverage?.intensity ?? '?'));
     currentEvidence = { sweep: notes.join('; '), reach: '' };
     windowTerminalGate = { ok: !terminalMissing, blocking: terminalMissing
-      ? 'Validation is unverified: the host validation had not finished with a passing verdict.' : null };
+      ? 'Validation unverified: host validation not finished.' : null };
     // Keep sample proof window-local, but bracket hardware counters from before the write.
     const shared = classifyWindow(buildVfWindowInput(faultBoundary, lastWindow, {
       tempC: maxGateTemp, temperatureLimitC: abortC,
@@ -934,6 +947,33 @@ export async function runVfUndervolt(
     // refusal: the driver kept the LIVE curve, so the requested draft is kept
     // and the caller reports "no change / ignored edit" instead of aborting.
     const ignored = result.code === 'driver-noop' || result.silentNoop === true;
+    // VF cleanup latch (spec R5): a cleanup-pending envelope is a native
+    // PROTECTION stop, never a fresh driver refusal of this candidate.
+    // Record it in the shared per-device store first (first failure kept),
+    // then abort with truthful copy. The generic refusal below is reserved
+    // for genuine native errors / upward refusals.
+    const vfDiagnostic = result.vfDiagnostic ?? null;
+    const resultDeviceKey = result.deviceKey ?? capture?.deviceKey ?? null;
+    recordVfCleanupFromEnvelope({
+      ok: result.ok,
+      errorCode: result.code ?? undefined,
+      vfDiagnostic,
+      deviceKey: resultDeviceKey,
+      cleanupPending: result.cleanupPending ?? undefined,
+    }, resultDeviceKey);
+    const cleanupPending = result.cleanupPending === true
+      || vfDiagnostic?.code === 'VF_CLEANUP_PENDING'
+      || result.code === 'cleanup-pending';
+    if (cleanupPending) {
+      status.cleanupPending = true;
+      status.vfDiagnostic = vfDiagnostic;
+      const setterNote = vfDiagnostic !== null && vfDiagnostic.setterCount > 0
+        ? ' Custom curve not applied as requested — see diagnostics for write counts.'
+        : '';
+      abort('Stopped — cleanup pending. ' + label + ' was not applied; this was not a driver refusal.'
+        + ' VF cleanup pending — verified stock recovery required.' + setterNote);
+      return null;
+    }
     if (!result.ok && !ignored) {
       // A genuine native error - including the upward > 50 MHz refusal - fails
       // the apply. This is the ONLY refusal class the runner owns.
@@ -991,6 +1031,7 @@ export async function runVfUndervolt(
     const vramSteps = vramExcluded || vramPlan.skipReason !== null ? [] : vramPlan.steps;
     const plan = buildVfUndervoltPlan(VF_UNDERVOLT_MAX_CANDIDATES, vramSteps);
     status.rows = makeRows(plan);
+    status.totalSteps = status.rows.length;
     const sessionSeconds = vfUndervoltSessionSeconds(VF_UNDERVOLT_MAX_CANDIDATES, vramSteps.length);
     // One probe per submission, the cadence the Auto-OC VRAM stage asks for:
     // the 60 s combined validation must carry checks, and the native readback
@@ -2288,11 +2329,28 @@ export async function runVfUndervolt(
           try { await api.clearJournal(); status.journalCleared = true; } catch { status.journalCleared = false; }
         }
         try { await api.restoreMode(); } catch { /* best effort */ }
+        // A cleanup-pending first failure is NEVER masked by (or allowed to
+        // mask) the restore verdict: an unverified restore is appended on
+        // its own line to both the fatal text and the failed row detail.
+        const appendRestoreNotVerified = (): void => {
+          if (!status.cleanupPending || !status.fatal || status.fatal.includes('Stock restore not verified.')) return;
+          const original = status.fatal;
+          status.fatal = original + '\nStock restore not verified.';
+          for (const row of status.rows) {
+            if (row.detail === original) row.detail += '\nStock restore not verified.';
+          }
+        };
         if (!curveOk) {
-          status.fatal = status.fatal ?? restoreError
-            ?? 'the VF curve did not read back as the captured stock curve.';
+          if (status.cleanupPending && status.fatal) appendRestoreNotVerified();
+          else {
+            status.fatal = status.fatal ?? restoreError
+              ?? 'the VF curve did not read back as the captured stock curve.';
+          }
         }
-        if (!status.restored) status.fatal = status.fatal ?? 'the pre-sweep tuple could not be verified as restored.';
+        if (!status.restored) {
+          if (status.cleanupPending && status.fatal) appendRestoreNotVerified();
+          else status.fatal = status.fatal ?? 'the pre-sweep tuple could not be verified as restored.';
+        }
       }
     }
     if (!applied) {

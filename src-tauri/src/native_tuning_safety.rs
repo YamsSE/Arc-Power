@@ -39,6 +39,7 @@ use arc_power_tauri::backend::{
         self, prove_stock, restore_lkg, restore_stock, RecoveryEvidence, RecoveryHardware,
         RecoveryTarget, StockVerdict,
     },
+    vf_curve::VfCurvePoint,
 };
 use serde_json::{json, Value};
 use std::{
@@ -372,6 +373,54 @@ impl NativeRecovery {
     /// crash during the sweep still restores stock. A different device, a
     /// pending sweep or a tuple-bearing manual lease is left to the store's
     /// existing loud refusal.
+/// B1 provenance plan (pure): a sweep record carrying a VF restore
+/// target, bound to (device, run, start), with the target curve taken
+/// from the NATIVE device read -- never from the renderer record. The
+/// record's own restoreCurve is only a presence signal, not evidence.
+fn sweep_provenance_plan(record: &Value, evidence_state: &Value) -> Option<(String, String, String, Vec<VfCurvePoint>, Option<Vec<VfCurvePoint>>)> {
+    let device_key = record.get("deviceKey")?.as_str()?.to_owned();
+    let run_id = record.get("runId")?.as_str()?.to_owned();
+    let started_at = record.get("startedAt")?.as_str()?.to_owned();
+    if device_key.is_empty() || run_id.is_empty() || started_at.is_empty() {
+        return None;
+    }
+    // B1.3: obligations are native-read only. The baseline is the LIVE
+    // curve at admission; STOCK is the driver default table. Neither
+    // comes from the renderer record (schema-v1 carries no target at
+    // all; schema-v2 records STOCK while finally restoring baseline).
+    let baseline: Vec<VfCurvePoint> = serde_json::from_value(evidence_state.get("vfCurve")?.clone()).ok()?;
+    if baseline.len() < 2 { return None; }
+    let stock: Option<Vec<VfCurvePoint>> = evidence_state.get("vfCurveDefault")
+        .and_then(|value| serde_json::from_value::<Vec<VfCurvePoint>>(value.clone()).ok())
+        .filter(|curve| curve.len() >= 2);
+    Some((device_key, run_id, started_at, baseline, stock))
+}
+
+/// Explicit admission orchestration (B1.1a/b): the store transaction
+/// owns classify-write-begin under one lock; native evidence is
+/// gathered outside it and completion revalidates journal identity.
+fn admit_sweep_record(
+    store: &AutoOcJournalStore, record: &Value,
+    evidence: impl FnOnce(&str) -> Option<(Vec<VfCurvePoint>, Option<Vec<VfCurvePoint>>)>,
+) -> Result<Value, String> {
+    store.admit_sweep_record(record, evidence)
+}
+
+/// Post-resolution capture (B1.2): the lease-resolution path calls this
+/// after its Ok, reading the verified post-resolution device state and
+/// completing (or failing) capture under store revalidation.
+fn capture_initial_after_resolution(broker: &Arc<Broker>, store: &AutoOcJournalStore, record: &Value) {
+    let (Some(device_key), Some(run_id), Some(started_at)) = (
+        record.get("deviceKey").and_then(Value::as_str),
+        record.get("runId").and_then(Value::as_str),
+        record.get("startedAt").and_then(Value::as_str)) else { return; };
+    let evidence = RecoveryTarget::resolve(device_key).ok()
+        .and_then(|target| BrokerHardware::new(broker).evidence(&target).ok())
+        .and_then(|evidence| Self::sweep_provenance_plan(record, &evidence.state))
+        .map(|(_, _, _, baseline, stock)| (baseline, stock));
+    let _ = store.complete_restore_capture(device_key, run_id, started_at, evidence);
+}
+
     pub fn write_sweep_journal(&self, record: &Value) -> Result<Value, String> {
         let broker = self.live()?;
         let store = broker.native_store.auto_oc_journal();
@@ -391,7 +440,19 @@ impl NativeRecovery {
                 _ => false,
             }
         };
-        if !needs_resolution { return store.write(record); }
+        if !needs_resolution {
+            // B1.1a/b: explicit initial-vs-update admission. Capture runs
+            // only on initial admission, after the journal write succeeds
+            // and before returning (the caller cannot mutate until then).
+            let evidence_record = record.clone();
+            let evidence_broker = broker.clone();
+            return Self::admit_sweep_record(store, record, move |device_key: &str| {
+                let target = RecoveryTarget::resolve(device_key).ok()?;
+                let evidence = BrokerHardware::new(&evidence_broker).evidence(&target).ok()?;
+                Self::sweep_provenance_plan(&evidence_record, &evidence.state)
+                    .map(|(_, _, _, baseline, stock)| (baseline, stock))
+            });
+        }
         // One admission covers the stock restore; a start or another recovery
         // is refused instead of racing it.
         let _session = self.admit(RecoveryOwner::InteractiveReset)?;
@@ -400,12 +461,12 @@ impl NativeRecovery {
         let (sender, receiver) = mpsc::channel();
         let task_broker = broker.clone();
         let run_id = format!("sweep-resolve-{}-{}", crate::wall_clock_ms(), std::process::id());
-        let record = record.clone();
+        let thread_record = record.clone();
         let spawned = std::thread::Builder::new().name("arc-sweep-lease-resolve".into())
             .spawn(move || {
                 let store = task_broker.native_store.auto_oc_journal();
                 let result = arc_power_tauri::backend::auto_oc_journal::write_sweep_journal(
-                    store, &BrokerHardware::new(&task_broker), &record, &run_id);
+                    store, &BrokerHardware::new(&task_broker), &thread_record, &run_id);
                 drop(fence);
                 let _ = sender.send(result);
             });
@@ -413,7 +474,14 @@ impl NativeRecovery {
             return Err("the sweep lease resolution thread could not start".into());
         }
         match receiver.recv_timeout(revert_deadline()) {
-            Ok(result) => result,
+            Ok(result) => {
+                // B1.2: capture AFTER lease resolution rewrote the target
+                // to verified stock and before returning to the caller
+                // (still before any sweep mutation), so the baseline
+                // obligation is the post-resolution device state.
+                if result.is_ok() { Self::capture_initial_after_resolution(&broker, store, record); }
+                result
+            },
             Err(_) => Err(format!(
                 "the stale manual lease could not be resolved within {} s; the sweep was not started",
                 REVERT_DEADLINE_MS / 1000)),
@@ -869,6 +937,18 @@ impl<'a> BrokerHardware<'a> {
     }
 }
 
+/// True when an identity-bound state read already carries the recorded
+/// temperature limit. The read is the trustworthy proof for skipping the
+/// leased write on an already-default (or already-restored) card.
+fn temperature_readback_matches(state: &Value, settings: &Value) -> bool {
+    let want = settings.get("tempLimitC").and_then(Value::as_f64).filter(|value| value.is_finite());
+    let got = state.get("tempLimitC").and_then(Value::as_f64).filter(|value| value.is_finite());
+    match (want, got) {
+        (Some(want), Some(got)) => (want - got).abs() <= 0.01,
+        _ => false,
+    }
+}
+
 impl RecoveryHardware for BrokerHardware<'_> {
     fn inventory(&self) -> Result<Vec<Value>, String> {
         // Read-only enumeration: it names adapters, never writes one, so it is
@@ -919,6 +999,43 @@ impl RecoveryHardware for BrokerHardware<'_> {
         }
     }
 
+    fn patch_temperature(&self, t: &RecoveryTarget, settings: &Value) -> Result<Value, String> {
+        let broker = self.host()?;
+        let object = settings.as_object()
+            .ok_or("recovery: the temperature restore settings must be an object")?;
+        if object.len() != 1 || !object.contains_key("tempLimitC") {
+            return Err("recovery: the leased temperature restore accepts exactly one tempLimitC setting".to_owned());
+        }
+        if !object["tempLimitC"].as_f64().is_some_and(|value| value.is_finite()) {
+            return Err("recovery: the leased temperature restore needs one finite tempLimitC value".to_owned());
+        }
+        // Already at the recorded value: the identity-bound read is the
+        // trustworthy proof, and skipping the lease write keeps a retry
+        // after a partial restore from churning the setter.
+        let live = self.read_state(t)?;
+        if temperature_readback_matches(&live, settings) {
+            return Ok(live);
+        }
+        if !arc_power_tauri::backend::arc_sleep_system::host_elevated() {
+            return Err("recovery: the leased temperature restore needs an elevated Arc Power host".to_owned());
+        }
+        // The real leased lane: the broker lease begin supplies the fresh
+        // snapshot/refusal cache and holds the apply FIFO while the native
+        // body runs with the target's canonical identity proof.
+        let args = arc_power_tauri::backend::wire::encode_json(&json!([
+            t.ordinal(), settings, {"expectedTarget": t.expected_target()},
+        ]))?;
+        let request = services::NativeTemperatureApplyRequest {
+            device_id: t.ordinal(),
+            device_key: t.device_key().to_owned(),
+            physical_target: t.expected_target()["physicalTarget"].clone(),
+            settings: settings.clone(),
+        };
+        let encoded = crate::execute_native_temperature_apply(broker, "main", &args, request)?;
+        let reply = arc_power_tauri::backend::wire::decode(&encoded)?.into_json()?;
+        Ok(reply.get("state").cloned().unwrap_or(reply))
+    }
+
     fn wait_idle(&self, deadline: Duration) -> bool { crate::native_apply_wait_idle(deadline) }
 
     fn write_in_flight(&self) -> bool { write_in_flight() }
@@ -946,6 +1063,228 @@ mod tests {
         assert!(note.contains("vfCurve differs"), "{note}");
         assert!(note.contains("not at stock"), "{note}");
     }
+    #[test]
+    fn sweep_provenance_plan_takes_the_target_from_the_native_read_not_the_forged_record() {
+        // B1.3: obligations come only from the native evidence read:
+        // baseline = LIVE vfCurve, stock = vfCurveDefault. A forged
+        // record target never enters the plan, and a schema-v1 record
+        // (no renderer target at all) still plans both obligations.
+        let evidence_state = json!({
+            "vfCurve": [{"voltageV": 0.8, "freqMhz": 2000}, {"voltageV": 1.0, "freqMhz": 2500}],
+            "vfCurveDefault": [{"voltageV": 0.8, "freqMhz": 1900}, {"voltageV": 1.0, "freqMhz": 2400}],
+        });
+        let forged_record = json!({
+            "deviceKey": "gpu-a", "runId": "run-1", "startedAt": "t0",
+            "vf": {"restoreCurve": [{"voltageV": 0.8, "freqMhz": 2100}, {"voltageV": 1.0, "freqMhz": 2500}]},
+        });
+        let plan = NativeRecovery::sweep_provenance_plan(&forged_record, &evidence_state)
+            .expect("native evidence curves become the provenance obligations");
+        assert_eq!(plan.0, "gpu-a");
+        assert_eq!(plan.1, "run-1");
+        assert_eq!(plan.2, "t0");
+        assert_eq!(plan.3[0].freq_mhz, 2000.0, "baseline obligation is the evidence LIVE curve, never the forged record target");
+        assert_eq!(plan.4.as_ref().unwrap()[0].freq_mhz, 1900.0, "stock obligation is the evidence STOCK curve");
+        // Schema-v1 shaped record (no vf block, no stockVfCurve): the
+        // plan still binds both native obligations from evidence alone.
+        let v1_record = json!({"deviceKey": "gpu-a", "runId": "run-1", "startedAt": "t0", "schemaVersion": 1});
+        let v1_plan = NativeRecovery::sweep_provenance_plan(&v1_record, &evidence_state)
+            .expect("v1 records plan from native evidence without any renderer target");
+        assert_eq!(v1_plan.3, plan.3);
+        assert_eq!(v1_plan.4, plan.4);
+        // No native evidence curve -> no plan (fail closed downstream).
+        assert!(NativeRecovery::sweep_provenance_plan(&forged_record, &json!({})).is_none());
+        assert!(NativeRecovery::sweep_provenance_plan(&forged_record, &json!({"vfCurve": []})).is_none());
+        // Missing stock evidence is not fatal: baseline alone still plans.
+        let live_only = json!({"vfCurve": [{"voltageV": 0.8, "freqMhz": 2000}, {"voltageV": 1.0, "freqMhz": 2500}]});
+        let live_plan = NativeRecovery::sweep_provenance_plan(&v1_record, &live_only).unwrap();
+        assert!(live_plan.4.is_none());
+        // Missing binding fields -> no plan.
+        let unbound = json!({"runId": "run-1", "vf": {"restoreCurve": []}});
+        assert!(NativeRecovery::sweep_provenance_plan(&unbound, &evidence_state).is_none());
+    }
+
+    fn temp_journal_store() -> (std::path::PathBuf, AutoOcJournalStore) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!("arc-s4-admit-{}-{}", std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir(&root).unwrap();
+        let store = AutoOcJournalStore::new(root.clone()).unwrap();
+        (root, store)
+    }
+
+    fn v1_record(run_id: &str, started_at: &str, phase: &str) -> Value {
+        json!({"schemaVersion": 1, "runId": run_id, "deviceKey": "gpu-a", "phase": phase,
+            "attempt": 1, "targetMhz": 0, "lastVerifiedMhz": 0,
+            "stockPowerLimit": null, "stockTempLimit": null, "stockFanMode": null,
+            "startedAt": started_at, "updatedAt": started_at})
+    }
+
+    fn admit_evidence_curves() -> (Vec<VfCurvePoint>, Option<Vec<VfCurvePoint>>) {
+        (vec![VfCurvePoint { voltage_v: 0.8, freq_mhz: 2000.0 }, VfCurvePoint { voltage_v: 1.0, freq_mhz: 2500.0 }],
+         Some(vec![VfCurvePoint { voltage_v: 0.8, freq_mhz: 1900.0 }, VfCurvePoint { voltage_v: 1.0, freq_mhz: 2400.0 }]))
+    }
+
+    #[test]
+    fn failed_initial_capture_never_recaptures_after_mutation_update_or_restart() {
+        // B1.1a: initial evidence failure bars recapture for this identity while retained;
+        // this run -- a later update (after candidate mutation) must not
+        // recapture the mutated curve as the baseline, even post-restart.
+        use std::cell::Cell;
+        let (root, store) = temp_journal_store();
+        let calls = Cell::new(0);
+        let admitted = NativeRecovery::admit_sweep_record(&store, &v1_record("run-1", "t0", "applying"),
+            |_device: &str| { calls.set(calls.get() + 1); None }).unwrap();
+        assert_eq!(calls.get(), 1, "initial admission attempts capture exactly once");
+        let failed = store.restore_provenance("gpu-a", "run-1", "t0").unwrap();
+        assert!(failed.capture_failed && !failed.retired && failed.baseline_target_curve.is_empty());
+        let _ = admitted;
+        // Candidate mutation + subsequent update: evidence closure would
+        // now return the mutated curve -- it must never be consulted.
+        let mutated = (vec![VfCurvePoint { voltage_v: 0.8, freq_mhz: 2100.0 }, VfCurvePoint { voltage_v: 1.0, freq_mhz: 2600.0 }], None);
+        NativeRecovery::admit_sweep_record(&store, &v1_record("run-1", "t0", "soaking"),
+            |_device: &str| { calls.set(calls.get() + 1); Some(mutated.clone()) }).unwrap();
+        assert_eq!(calls.get(), 1, "updates never recapture");
+        assert!(store.restore_provenance("gpu-a", "run-1", "t0").unwrap().capture_failed);
+        drop(store);
+        let reopened = AutoOcJournalStore::new(root.clone()).unwrap();
+        assert!(reopened.restore_provenance("gpu-a", "run-1", "t0").unwrap().capture_failed,
+            "capture failure is durable across restart");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn admission_rejects_identity_change_and_pending_replacement() {
+        // B1.1b: a pending run's identity is immutable -- changed
+        // startedAt and replacement by another run are both refused.
+        let (root, store) = temp_journal_store();
+        let (baseline, stock) = admit_evidence_curves();
+        NativeRecovery::admit_sweep_record(&store, &v1_record("run-1", "t0", "applying"),
+            |_d: &str| Some((baseline.clone(), stock.clone()))).unwrap();
+        assert!(NativeRecovery::admit_sweep_record(&store, &v1_record("run-1", "t-forged", "applying"),
+            |_d: &str| Some((baseline.clone(), stock.clone()))).is_err(),
+            "changed startedAt on a pending run is rejected");
+        assert_eq!(store.read().unwrap().unwrap().started_at, "t0", "journal unchanged by rejected rebind");
+        assert!(NativeRecovery::admit_sweep_record(&store, &v1_record("run-2", "t0", "applying"),
+            |_d: &str| Some((baseline.clone(), stock.clone()))).is_err(),
+            "pending-run replacement is rejected");
+        assert_eq!(store.read().unwrap().unwrap().run_id, "run-1");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retired_identity_never_regains_authority_a_b_a() {
+        // B1.1b/c: A completes (tombstone), B is admitted, then A replay
+        // is refused admission and A keeps no authority; B stays active.
+        let (root, store) = temp_journal_store();
+        let (baseline, stock) = admit_evidence_curves();
+        NativeRecovery::admit_sweep_record(&store, &v1_record("run-a", "t0", "applying"),
+            |_d: &str| Some((baseline.clone(), stock.clone()))).unwrap();
+        let journal_a = store.read().unwrap().unwrap();
+        store.clear_if_matches(&journal_a).unwrap();
+        assert!(store.restore_provenance("gpu-a", "run-a", "t0").unwrap().retired);
+        NativeRecovery::admit_sweep_record(&store, &v1_record("run-b", "t0", "applying"),
+            |_d: &str| Some((baseline.clone(), stock.clone()))).unwrap();
+        assert!(!store.restore_provenance("gpu-a", "run-b", "t0").unwrap().retired, "genuine new admission is active");
+        assert!(NativeRecovery::admit_sweep_record(&store, &v1_record("run-a", "t0", "applying"),
+            |_d: &str| Some((baseline.clone(), stock.clone()))).is_err(),
+            "A->B->A: replayed retired identity is refused admission");
+        assert!(store.restore_provenance("gpu-a", "run-a", "t0").unwrap().retired);
+        assert!(!store.restore_provenance("gpu-a", "run-b", "t0").unwrap().retired, "B authority untouched by A replay");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_initial_admissions_have_exactly_one_winner() {
+        // B1.1b race: two synchronized initial admissions through the
+        // production admit path. The winner holds its evidence phase
+        // open while the loser is submitted: the loser is rejected as
+        // pending replacement and never replaces journal or authority.
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+        let (root, store) = temp_journal_store();
+        let store = Arc::new(store);
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let winner_store = store.clone();
+        let winner_record = v1_record("run-a", "t0", "applying");
+        let winner = std::thread::spawn(move || {
+            NativeRecovery::admit_sweep_record(&winner_store, &winner_record, move |_d: &str| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(15));
+                Some(admit_evidence_curves())
+            })
+        });
+        entered_rx.recv_timeout(Duration::from_secs(15)).expect("winner reached evidence phase");
+        let loser = NativeRecovery::admit_sweep_record(&store, &v1_record("run-b", "t0", "applying"),
+            |_d: &str| Some(admit_evidence_curves()));
+        assert!(loser.is_err(), "concurrent pending replacement rejected: {loser:?}");
+        release_tx.send(()).unwrap();
+        let winner_result = winner.join().unwrap();
+        assert!(winner_result.is_ok(), "{winner_result:?}");
+        let journal = store.read().unwrap().unwrap();
+        assert_eq!(journal.run_id, "run-a", "winner journal survives");
+        let provenance = store.restore_provenance("gpu-a", "run-a", "t0").unwrap();
+        assert!(!provenance.retired && !provenance.capture_failed && !provenance.baseline_target_curve.is_empty());
+        assert!(store.restore_provenance("gpu-a", "run-b", "t0").is_none(), "loser holds no authority");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retired_identity_rejected_while_retained_then_fresh_capture_after_eviction() {
+        // Human contract (32-run cap retained): retired IDs are rejected
+        // while their tombstone is retained; after eviction by 33 newer
+        // admissions the identity may return ONLY via fresh native
+        // capture -- the new baseline differs from the retired one.
+        let (root, store) = temp_journal_store();
+        let curve_with_freq = |freq: f64| (vec![
+            VfCurvePoint { voltage_v: 0.8, freq_mhz: freq },
+            VfCurvePoint { voltage_v: 1.0, freq_mhz: 2500.0 },
+        ], None);
+        let admit_and_clear = |run: &str, freq: f64| {
+            NativeRecovery::admit_sweep_record(&store, &v1_record(run, "t0", "applying"),
+                |_d: &str| Some(curve_with_freq(freq))).unwrap();
+            let journal = store.read().unwrap().unwrap();
+            store.clear_if_matches(&journal).unwrap();
+        };
+        admit_and_clear("run-a", 2000.0);
+        admit_and_clear("run-b", 2000.0);
+        for i in 3..=32 { admit_and_clear(&format!("run-{i}"), 2000.0); }
+        // 32 records retained (run-a .. run-32): A tombstone still present.
+        assert!(store.restore_provenance("gpu-a", "run-a", "t0").is_some_and(|p| p.retired));
+        assert!(NativeRecovery::admit_sweep_record(&store, &v1_record("run-a", "t0", "applying"),
+            |_d: &str| Some(curve_with_freq(2100.0))).is_err(),
+            "retired identity rejected while retained (bounded contract)");
+        // One newer cleared run evicts A's tombstone (33rd record).
+        admit_and_clear("run-33", 2000.0);
+        assert!(store.restore_provenance("gpu-a", "run-a", "t0").is_none(), "A tombstone evicted at the cap");
+        // Fresh admission with NEW evidence: authority is the new capture,
+        // never the retired record (baseline freq differs: 2100 not 2000).
+        NativeRecovery::admit_sweep_record(&store, &v1_record("run-a", "t0", "applying"),
+            |_d: &str| Some(curve_with_freq(2100.0))).unwrap();
+        let fresh = store.restore_provenance("gpu-a", "run-a", "t0").unwrap();
+        assert!(!fresh.retired && !fresh.capture_failed);
+        assert_eq!(fresh.baseline_target_curve[0].freq_mhz, 2100.0, "post-eviction authority is the fresh native capture, not reused tombstone data");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn temperature_readback_matches_only_a_finite_recorded_value() {
+        let settings = json!({"tempLimitC": 90.0});
+        assert!(temperature_readback_matches(&json!({"tempLimitC": 90.0}), &settings));
+        assert!(temperature_readback_matches(&json!({"tempLimitC": 90.005}), &settings), "rounding tolerance");
+        assert!(!temperature_readback_matches(&json!({"tempLimitC": 70.0}), &settings));
+        assert!(!temperature_readback_matches(&json!({}), &settings), "missing is not matched");
+        assert!(!temperature_readback_matches(&json!({"tempLimitC": null}), &settings));
+        assert!(!temperature_readback_matches(&json!({"tempLimitC": 90.0}), &json!({"tempLimitC": "hot"})),
+            "a non-numeric recorded value never matches");
+    }
+
     #[test]
     fn a_mock_host_is_refused_before_any_broker_access() {
         assert_eq!(refuse_mock(true).unwrap_err(), "mock host");

@@ -4,6 +4,7 @@
 // layer is the enforcement point, not these types.
 
 import type { Theme } from './pure/theme.ts';
+import type { VfDiagnostic } from './pure/vf-apply-outcome.ts';
 
 export type OcErrorCode =
   | 'waiver-not-set'
@@ -47,6 +48,20 @@ export interface Settings {
    *  runtime control routing. */
   vfCurveProfileStock?: boolean;
   vfCurveBaseline?: Array<{ voltageV: number; freqMhz: number }>;
+  /** Session-only manual opt-in: true only on a direct manual VF apply
+   *  (never persisted, never on profiles/search/Auto Tuning/reset).
+   *  Absent means the bounded default acceptance. */
+  vfCurveAdaptiveNormalization?: boolean;
+  /** Session-only manual opt-in (MD2): true only on a direct manual VF
+   *  apply (never persisted, never on profiles/search/Auto Tuning/reset/
+   *  restore). Absent means the bounded default acceptance. */
+  vfCurveStrictNormalization?: boolean;
+  /** Validated baseline-restore marker (UD1): true only on the exact
+   *  restore write shape ({vfCurve} plus optional vfCurveBaseline, no
+   *  scalars/mode/profile/reset flags) produced by vfCurveRestoreWrite()
+   *  or the host journal leg. A manual or profile payload can never
+   *  carry it; validators fail closed outside that exact shape. */
+  vfCurveRestoreWrite?: boolean;
   /** Direct-apply only: the SEARCH admission (accept a shape-valid upward
    *  re-solve within the adoption allowance). Never valid on a saved profile. */
   vfCurveSearchAdmission?: boolean;
@@ -244,6 +259,15 @@ export interface PerControlResult {
   /** The IGS-compatible preferred scaler was verified even though the
    *  current native desktop timing keeps Identity active. */
   igsPreferredSelectionApplied?: boolean;
+  /** VF only: the physical device this VF envelope belongs to (the shared
+   *  per-device cleanup-latch key). Additive-optional; absent on older hosts. */
+  deviceKey?: string | null;
+  /** VF only: authoritative POST-OP native cleanup-latch state. True means
+   *  custom VF writes stay blocked until a verified stock recovery; the
+   *  renderer never clears its latch on an absent field. */
+  cleanupPending?: boolean;
+  /** VF only: the native first-class VF diagnostic for this write. */
+  vfDiagnostic?: VfDiagnostic | null;
   /** M10b: the honest display-flash note the scaling apply carries. */
   warning?: string;
   /** Backend-only companion write; keep it out of the user-facing toast. */

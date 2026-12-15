@@ -119,6 +119,118 @@ fn registry_catalog_with_tdr_policy(mut catalog: Value, tdr_policy: Value) -> Va
     catalog
 }
 
+/// Session-only manual adaptive VF normalization gate for the native
+/// apply options: direct (non-profile) applies only, explicit Bool(true)
+/// settings only, and never together with search admission. The VF core
+/// re-checks the same conditions, so a profile or autotune/search apply
+/// can never inherit it by bleed.
+fn vf_manual_adaptive_normalization(settings: &Value, profile_apply: bool, search_admission: bool) -> bool {
+    !profile_apply
+        && !search_admission
+        && settings.get("vfCurveAdaptiveNormalization") == Some(&Value::Bool(true))
+        && settings.get("vfCurveAutoTuned") != Some(&Value::Bool(true))
+        && settings.get("vfCurveResetToDefault") != Some(&Value::Bool(true))
+        && settings.get("vfCurveStrictNormalization") != Some(&Value::Bool(true))
+        && settings.get("vfCurveRestoreWrite") != Some(&Value::Bool(true))
+}
+
+/// Session-only manual strict VF normalization gate (MD2): direct
+/// (non-profile) applies only, explicit Bool(true) settings only, and
+/// never together with search admission, a reset, or a restore marker —
+/// strict is an editor-session opt-in, never the default. The VF core
+/// re-checks the same conditions.
+fn vf_manual_strict_normalization(settings: &Value, profile_apply: bool, search_admission: bool) -> bool {
+    !profile_apply
+        && !search_admission
+        && settings.get("vfCurveStrictNormalization") == Some(&Value::Bool(true))
+        && settings.get("vfCurveAutoTuned") != Some(&Value::Bool(true))
+        && settings.get("vfCurveResetToDefault") != Some(&Value::Bool(true))
+        && settings.get("vfCurveRestoreWrite") != Some(&Value::Bool(true))
+}
+
+/// Restore-leg classification (UD1): the stock-reset leg
+/// (vfCurveResetToDefault), an explicit vfCurveRestoreWrite baseline
+/// restore, or the journal-restore curve leg (which sends the same
+/// marker). Profile applies — including a saved profile's stock marker,
+/// which resolves to a reset-shaped settings map — and search/autotuned
+/// applies can never classify as restore here; the VF core re-checks the
+/// marker (or its already-validated reset intent) before admitting it.
+/// B1 journal authorization for the marker restore leg: the journal
+/// document alone is NOT authority (it is renderer-writable). Authority
+/// is the native-captured provenance record: captured from a device
+/// read at the first sweep-journal write, bound to this device, this
+/// run and its start time, first-capture-wins within bounded retention
+/// (32 records; after eviction only a fresh native capture re-authorizes).
+/// The pending journal must
+/// belong to this device, its recorded target must still shape-match
+/// the provenance capture, and the requested curve must shape-match
+/// it too. Any missing/mismatched link fails closed.
+fn vf_restore_journal_authorized(
+    settings: &Value,
+    journal: Option<&crate::backend::auto_oc::Journal>,
+    provenance: Option<&crate::backend::auto_oc_journal::RestoreProvenance>,
+    device_key: &str,
+) -> bool {
+    let (Some(journal), Some(provenance)) = (journal, provenance) else { return false; };
+    if journal.device_key != device_key || !super::auto_oc::journal_pending(journal) {
+        return false;
+    }
+    if provenance.retired || provenance.capture_failed || provenance.device_key != device_key
+        || provenance.run_id != journal.run_id || provenance.started_at != journal.started_at {
+        return false;
+    }
+    // Two independent native obligations (B1.3): the original LIVE
+    // baseline and STOCK, both captured from the device at admission.
+    // A journal-recorded target (schema v2 / manual lease), when
+    // present, must match one of them; the requested curve must match
+    // one of them. Schema-v1 journals carry no target and authorize
+    // on the baseline obligation alone.
+    let matches_obligation = |curve: &[crate::backend::vf_curve::VfCurvePoint]| {
+        super::auto_oc::vf_restore_curve_matches(&provenance.baseline_target_curve, curve)
+            || provenance.stock_target_curve.as_deref().is_some_and(|stock| {
+                super::auto_oc::vf_restore_curve_matches(stock, curve)
+            })
+    };
+    if let Some(journal_target) = journal.vf.as_ref().map(|vf| &vf.restore_curve)
+        .or(journal.stock_vf_curve.as_ref()) {
+        if !matches_obligation(journal_target) { return false; }
+    }
+    let Some(requested_value) = settings.get("vfCurve") else { return false; };
+    let Ok(requested) = serde_json::from_value::<Vec<crate::backend::vf_curve::VfCurvePoint>>(
+        requested_value.clone()) else { return false; };
+    matches_obligation(&requested)
+}
+
+fn vf_restore_normalization(
+    settings: &Value,
+    profile_apply: bool,
+    search_admission: bool,
+    journal: Option<&crate::backend::auto_oc::Journal>,
+    provenance: Option<&crate::backend::auto_oc_journal::RestoreProvenance>,
+    device_key: &str,
+) -> bool {
+    if profile_apply || search_admission
+        || settings.get("vfCurveAutoTuned") == Some(&Value::Bool(true)) {
+        return false;
+    }
+    // Stock-reset leg: the VF core replaces any caller-supplied target
+    // with a freshly read driver STOCK curve before writing, so an
+    // arbitrary reset target can never reach the setter -- the target
+    // is native-read and device-bound by construction.
+    if settings.get("vfCurveResetToDefault") == Some(&Value::Bool(true)) { return true; }
+    if settings.get("vfCurveRestoreWrite") != Some(&Value::Bool(true)) { return false; }
+    // Marker leg (B1): exact validated restore shape AND native journal
+    // authorization bound to this device and the captured target. The
+    // direct boolean/shape alone never suffices; the VF core re-checks
+    // the shape, and journal verification stays exact downstream.
+    let Some(map) = settings.as_object() else { return false; };
+    map.contains_key("vfCurve")
+        && map.keys().all(|key| matches!(
+            key.as_str(),
+            "vfCurve" | "vfCurveBaseline" | "vfCurveRestoreWrite"))
+        && vf_restore_journal_authorized(settings, journal, provenance, device_key)
+}
+
 pub fn invoke<'a>(channel: &str, args: &Value, context: ServiceContext<'a>) -> Option<Result<Value, String>> {
     let mut attempted_temperature = None;
     invoke_inner(channel, args, context, None, &mut attempted_temperature)
@@ -1432,10 +1544,33 @@ fn invoke_inner<'a>(
                 merge_per_control(&mut applied, &fan);
             }
             if has_vf {
+                let search_admission = settings.get("vfCurveSearchAdmission") == Some(&Value::Bool(true))
+                    || settings.get("vfCurveAutoTuned") == Some(&Value::Bool(true));
+                // B1: the marker leg is authorized only by the native
+                // journal for THIS device (read fail-closed: no journal
+                // or a read error means unauthorized).
+                let restore_journal = if settings.get("vfCurveRestoreWrite") == Some(&Value::Bool(true)) {
+                    context.store.auto_oc_journal().read().ok().flatten()
+                } else { None };
+                let restore_provenance = restore_journal.as_ref().and_then(|journal| {
+                    context.store.auto_oc_journal().restore_provenance(
+                        &expected_identity.device_key, &journal.run_id, &journal.started_at)
+                });
                 let options = super::vf_apply::VfVerifyOptions {
                     driver_authoritative: super::vf_apply::is_battlemage(&caps),
-                    search_admission: settings.get("vfCurveSearchAdmission") == Some(&Value::Bool(true))
-                        || settings.get("vfCurveAutoTuned") == Some(&Value::Bool(true)),
+                    search_admission,
+                    manual_adaptive_normalization: vf_manual_adaptive_normalization(
+                        &settings, profile_apply, search_admission,
+                    ),
+                    manual_strict_normalization: vf_manual_strict_normalization(
+                        &settings, profile_apply, search_admission,
+                    ),
+                    restore_normalization: vf_restore_normalization(
+                        &settings, profile_apply, search_admission,
+                        restore_journal.as_ref(),
+                        restore_provenance.as_ref(),
+                        &expected_identity.device_key,
+                    ),
                     ..Default::default()
                 };
                 let backend_unavailable = || json!({"ok": false, "perControl": {"vfCurve": {
@@ -1473,6 +1608,20 @@ fn invoke_inner<'a>(
                         "readBackEqual": false, "silentNoop": false,
                         "readBackCurve": vf["perControl"]["vfCurve"]["readBackCurve"],
                     }}});
+                }
+                // Authoritative per-device latch state on the existing
+                // vfCurve envelope. vf_apply stamps its own key first;
+                // fill only what a replacement/unavailable envelope lacks,
+                // and never touch the retained diagnostic.
+                if let Some(entry) = vf["perControl"]["vfCurve"].as_object_mut() {
+                    entry
+                        .entry("deviceKey")
+                        .or_insert_with(|| json!(expected_identity.device_key));
+                    entry.entry("cleanupPending").or_insert_with(|| {
+                        json!(super::vf_apply::cleanup_latched_for_device(
+                            &expected_identity.device_key,
+                        ))
+                    });
                 }
                 merge_per_control(&mut applied, &vf);
             }
@@ -4189,6 +4338,7 @@ fn native_apply_payload_of_shape(args: &Value, shape: NativeApplyShape) -> Resul
         && (!entries.iter().any(|(key, _)| key == "vfCurve")
             || entries.iter().any(|(key, _)| ![
                 "vfCurve", "vfCurveBaseline", "vfCurveResetToDefault", "vfCurveSearchAdmission",
+                "vfCurveAdaptiveNormalization", "vfCurveStrictNormalization", "vfCurveRestoreWrite",
             ].contains(&key.as_str()))) {
         return Ok(None);
     }
@@ -4211,6 +4361,18 @@ fn native_apply_payload_of_shape(args: &Value, shape: NativeApplyShape) -> Resul
     // An empty profile payload has no proven Electron counterpart here;
     // delegate it rather than guess its envelope.
     if matches!(shape, NativeApplyShape::Profile) && entries.is_empty() { return Ok(None); }
+    // S4 restore context (checked before the consuming loop): a Direct
+    // payload carrying vfCurveRestoreWrite is well-formed only in the
+    // exact validated restore shape. Anything else delegates and fails
+    // closed in the Electron sanitizer.
+    if shape == NativeApplyShape::Direct
+        && entries.iter().any(|(entry_key, _)| entry_key == "vfCurveRestoreWrite")
+        && (!entries.iter().any(|(entry_key, _)| entry_key == "vfCurve")
+            || entries.iter().any(|(entry_key, _)| !matches!(
+                entry_key.as_str(),
+                "vfCurve" | "vfCurveBaseline" | "vfCurveRestoreWrite"))) {
+        return Ok(None);
+    }
     for (key, value) in entries {
         let Ok(value) = value.into_json() else { return Ok(None); };
         if key == "vfCurve" && shape == NativeApplyShape::Profile {
@@ -4229,6 +4391,27 @@ fn native_apply_payload_of_shape(args: &Value, shape: NativeApplyShape) -> Resul
             if value != Value::Bool(true) { return Ok(None); }
         } else if key == "vfCurveSearchAdmission" && shape == NativeApplyShape::Direct {
             // Tuner admission: never accepted on a saved profile as a loose flag.
+            if value != Value::Bool(true) { return Ok(None); }
+        } else if key == "vfCurveAdaptiveNormalization" && shape == NativeApplyShape::Direct {
+            // Manual session-only opt-in. Any value passes through; the VF
+            // core treats only Bool(true) as adaptive and everything else
+            // (absent/false/non-boolean) as the bounded default. Profile
+            // shapes fall through to the delegate branch below, so a saved
+            // profile can never enable it.
+        } else if key == "vfCurveStrictNormalization" && shape == NativeApplyShape::Direct {
+            // Manual session-only strict opt-in (MD2), mirroring the
+            // adaptive key: any value passes through and the VF core
+            // treats only Bool(true) as strict. Profile shapes delegate,
+            // so a saved profile can never enable it.
+        } else if key == "vfCurveRestoreWrite" && shape == NativeApplyShape::Direct {
+            // Restore-leg marker (UD1/S4): only Bool(true) in the exact
+            // validated restore shape is well-formed -- keys limited to
+            // vfCurve/vfCurveBaseline/vfCurveRestoreWrite with a curve.
+            // Anything else (manual batch, mode flags, scalars) keeps
+            // its broker route and fails closed in the Electron
+            // sanitizer instead of reaching the restore verdict.
+            // Profile shapes fall through to the delegate branch below,
+            // so a saved profile payload can never carry it natively.
             if value != Value::Bool(true) { return Ok(None); }
         } else if key == "vfCurveAutoTuned" && shape == NativeApplyShape::Profile {
             // Marks a saved curve produced by Auto Tuning so apply/activation
@@ -4295,8 +4478,12 @@ fn native_direct_apply_decline_reason(args: &Value) -> Option<&'static str> {
     if settings.contains_key("tempLimitC") && settings.len() > 1 {
         return Some("Apply the temperature limit separately from other tuning controls; no settings were written.");
     }
+    let vf_metadata_len = settings.len()
+        - usize::from(settings.contains_key("vfCurveAdaptiveNormalization"))
+        - usize::from(settings.contains_key("vfCurveStrictNormalization"))
+        - usize::from(settings.contains_key("vfCurveRestoreWrite"));
     if (settings.contains_key("vfCurveBaseline") || settings.contains_key("vfCurveResetToDefault"))
-        && settings.len() > 2 {
+        && vf_metadata_len > 2 {
         return Some("Apply the VF curve separately from other tuning controls; no settings were written.");
     }
     None
@@ -4324,7 +4511,7 @@ fn resolve_profile_vf_settings(
         return Err(profile_vf_failure(settings, "readback-unverified", "The driver STOCK VF curve could not be read. No profile settings were written.", Value::Null));
     };
     let stock = state.get("vfCurveDefault").and_then(Value::as_array)
-        .and_then(|points| serde_json::from_value::<Vec<super::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
+        .and_then(|points| serde_json::from_value::<Vec<crate::backend::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
     if !super::vf_curve::is_valid_native_vf_curve(stock.as_deref(), &range) {
         return Err(profile_vf_failure(settings, "readback-unverified", "The driver STOCK VF curve could not be read and verified. No profile settings were written.", state));
     }
@@ -4343,12 +4530,12 @@ fn resolve_profile_vf_settings(
             "Baseline-referenced VF profiles are not supported by the native apply path. No settings were written.", state));
     }
     let requested = map.get("vfCurve").and_then(Value::as_array)
-        .and_then(|points| serde_json::from_value::<Vec<super::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
+        .and_then(|points| serde_json::from_value::<Vec<crate::backend::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
     if !super::vf_curve::is_valid_native_vf_curve(requested.as_deref(), &range) {
         return Err(profile_vf_failure(settings, "out-of-range", "The saved VF curve is invalid for this GPU. No profile settings were written.", state));
     }
     let reference = map.get("vfCurveStockReference").and_then(Value::as_array)
-        .and_then(|points| serde_json::from_value::<Vec<super::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
+        .and_then(|points| serde_json::from_value::<Vec<crate::backend::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
     if map.contains_key("vfCurveStockReference") {
         if !super::vf_curve::is_valid_native_vf_curve(reference.as_deref(), &range)
             || !super::vf_curve::matches_vf_profile_reference(reference.as_deref(), stock.as_deref()) {
@@ -4420,7 +4607,7 @@ fn profile_vf_failure(settings: &Value, code: &str, message: &str, state: Value)
 
 fn stock_vf_readback_matches(settings: &Value, result: &Value) -> bool {
     let points = |value: Option<&Value>| value.and_then(Value::as_array)
-        .and_then(|points| serde_json::from_value::<Vec<super::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
+        .and_then(|points| serde_json::from_value::<Vec<crate::backend::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
     let requested = points(settings.get("vfCurve"));
     let read_back = points(result.get("perControl").and_then(|controls| controls.get("vfCurve"))
         .and_then(|control| control.get("readBackCurve")));
@@ -7074,6 +7261,328 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         assert!(native_apply_payload(&bad_baseline).unwrap().is_none());
     }
 
+    #[test]
+    fn manual_adaptive_normalization_is_direct_only_and_explicit() {
+        let expected = apply_target("pci:0x00008086:0x0000e20b@3:0.0", 3);
+        let curve = json!([{"voltageV":0.8,"freqMhz":2000},{"voltageV":1.0,"freqMhz":2500}]);
+        let direct = |settings: Value| {
+            encode_json(&json!([0, settings, {"expectedTarget": expected.clone()}])).unwrap()
+        };
+        // Explicit true on a direct manual apply parses natively.
+        let adaptive = direct(json!({"vfCurve": curve, "vfCurveAdaptiveNormalization": true}));
+        assert!(native_apply_payload(&adaptive).unwrap().is_some());
+        assert_eq!(native_direct_apply_decline_reason(&adaptive), None);
+        // With a baseline the flag is VF metadata, not a mixed-control apply.
+        let based = direct(json!({
+            "vfCurve": curve, "vfCurveBaseline": curve, "vfCurveAdaptiveNormalization": true,
+        }));
+        assert!(native_apply_payload(&based).unwrap().is_some());
+        assert_eq!(native_direct_apply_decline_reason(&based), None);
+        let mixed = direct(json!({
+            "vfCurve": curve, "vfCurveBaseline": curve,
+            "vfCurveAdaptiveNormalization": true, "powerLimitW": 150,
+        }));
+        assert!(native_direct_apply_decline_reason(&mixed).unwrap().contains("VF curve separately"));
+        // Invalid values still parse on the direct shape; vf_apply treats
+        // anything but Bool(true) as strict, never as adaptive.
+        let invalid = direct(json!({"vfCurve": curve, "vfCurveAdaptiveNormalization": "true"}));
+        assert!(native_apply_payload(&invalid).unwrap().is_some());
+
+        // The same key on a saved profile never reaches the native profile
+        // path (no profile bleed): it stays broker-owned.
+        let profile = encode_json(&json!([0,
+            {"vfCurve": curve, "vfCurveAdaptiveNormalization": true},
+            {"profileApply": true, "expectedTarget": expected}])).unwrap();
+        assert!(native_profile_apply_candidate(&profile).unwrap().is_none());
+
+        // The options gate itself: direct + explicit true + not search.
+        let settings = json!({"vfCurveAdaptiveNormalization": true});
+        assert!(vf_manual_adaptive_normalization(&settings, false, false));
+        assert!(!vf_manual_adaptive_normalization(&settings, true, false), "profile bleed");
+        assert!(!vf_manual_adaptive_normalization(&settings, false, true), "search bleed");
+        assert!(!vf_manual_adaptive_normalization(&json!({}), false, false), "absent is strict");
+        assert!(!vf_manual_adaptive_normalization(
+            &json!({"vfCurveAdaptiveNormalization": 1}), false, false), "invalid is strict");
+    }
+
+    #[test]
+    fn manual_strict_and_restore_markers_are_direct_only_and_explicit() {
+        let expected = apply_target("pci:0x00008086:0x0000e20b@3:0.0", 3);
+        let curve = json!([{"voltageV":0.8,"freqMhz":2000},{"voltageV":1.0,"freqMhz":2500}]);
+        let direct = |settings: Value| {
+            encode_json(&json!([0, settings, {"expectedTarget": expected.clone()}])).unwrap()
+        };
+        let profile = |settings: Value| {
+            encode_json(&json!([0, settings,
+                {"profileApply": true, "expectedTarget": expected.clone()}])).unwrap()
+        };
+
+        // Strict marker: parses direct, delegates on a saved profile, and
+        // as VF metadata it does not turn a baseline apply mixed.
+        let strict = direct(json!({"vfCurve": curve, "vfCurveStrictNormalization": true}));
+        assert!(native_apply_payload(&strict).unwrap().is_some());
+        assert_eq!(native_direct_apply_decline_reason(&strict), None);
+        let strict_based = direct(json!({
+            "vfCurve": curve, "vfCurveBaseline": curve, "vfCurveStrictNormalization": true,
+        }));
+        assert!(native_apply_payload(&strict_based).unwrap().is_some());
+        assert_eq!(native_direct_apply_decline_reason(&strict_based), None);
+        let strict_profile = profile(json!({"vfCurve": curve, "vfCurveStrictNormalization": true}));
+        assert!(native_profile_apply_candidate(&strict_profile).unwrap().is_none(),
+            "a saved profile can never enable strict");
+
+        // Restore marker: Bool(true) parses direct (alone or with a
+        // baseline, still isolated VF metadata); any other value and any
+        // profile shape delegate instead of being guessed.
+        let restore = direct(json!({"vfCurve": curve, "vfCurveRestoreWrite": true}));
+        assert!(native_apply_payload(&restore).unwrap().is_some());
+        assert_eq!(native_direct_apply_decline_reason(&restore), None);
+        let restore_based = direct(json!({
+            "vfCurve": curve, "vfCurveBaseline": curve, "vfCurveRestoreWrite": true,
+        }));
+        assert!(native_apply_payload(&restore_based).unwrap().is_some());
+        assert_eq!(native_direct_apply_decline_reason(&restore_based), None);
+        let restore_mixed = direct(json!({
+            "vfCurve": curve, "vfCurveBaseline": curve,
+            "vfCurveRestoreWrite": true, "powerLimitW": 150,
+        }));
+        assert!(native_direct_apply_decline_reason(&restore_mixed).unwrap().contains("VF curve separately"));
+        assert!(native_apply_payload(&restore_mixed).unwrap().is_none(),
+            "S4: a manual batch shape carrying restore delegates fail-closed, never native restore");
+        let restore_invalid = direct(json!({"vfCurve": curve, "vfCurveRestoreWrite": 1}));
+        assert!(native_apply_payload(&restore_invalid).unwrap().is_none());
+        let restore_profile = profile(json!({"vfCurve": curve, "vfCurveRestoreWrite": true}));
+        assert!(native_profile_apply_candidate(&restore_profile).unwrap().is_none(),
+            "a saved profile can never classify as restore");
+
+        // Classification gates themselves.
+        let strict_settings = json!({"vfCurveStrictNormalization": true});
+        assert!(vf_manual_strict_normalization(&strict_settings, false, false));
+        assert!(!vf_manual_strict_normalization(&strict_settings, true, false), "profile bleed");
+        assert!(!vf_manual_strict_normalization(&strict_settings, false, true), "search bleed");
+        assert!(!vf_manual_strict_normalization(&json!({}), false, false), "absent is bounded");
+        assert!(!vf_manual_strict_normalization(
+            &json!({"vfCurveStrictNormalization": 1}), false, false), "invalid is bounded");
+        assert!(!vf_manual_strict_normalization(
+            &json!({"vfCurveStrictNormalization": true, "vfCurveRestoreWrite": true}),
+            false, false), "restore wins over strict");
+        assert!(!vf_manual_adaptive_normalization(
+            &json!({"vfCurveAdaptiveNormalization": true, "vfCurveStrictNormalization": true}),
+            false, false), "strict strips adaptive");
+
+        // B1: restore authority is the native journal, never the direct
+        // marker/shape. Without journal authorization every marker
+        // shape fails closed; only a pending journal for THIS device
+        // whose captured target matches the requested curve authorizes.
+        let journal_curve = vec![
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 0.8, freq_mhz: 2000.0 },
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 1.0, freq_mhz: 2500.0 },
+        ];
+        let make_journal = |device_key: &str, phase: &str| crate::backend::auto_oc::Journal {
+            schema_version: 2, run_id: "run-1".into(), device_key: device_key.into(),
+            phase: phase.into(), attempt: 1, target_mhz: 0, last_verified_mhz: 0,
+            stock_power_limit: None, stock_temp_limit: None, stock_fan_mode: None,
+            started_at: "2026-12-14T00:00:00Z".into(), updated_at: "2026-12-14T00:00:00Z".into(),
+            stage: Some("manual".into()), target: None, stock_volt_offset_raw: None,
+            stock_freq_offset_mhz: None, stock_vram_freq_offset: None, vf: None,
+            stock_vf_curve: Some(journal_curve.clone()),
+            tdr_policy_override: false, tdr_policy: None,
+        };
+        let authorized = make_journal("gpu-a", "soaking");
+        let no_journal: Option<&crate::backend::auto_oc::Journal> = None;
+        let restore_settings = json!({"vfCurveRestoreWrite": true});
+        assert!(!vf_restore_normalization(&restore_settings, false, false, no_journal, None, "gpu-a"),
+            "B1: the marker boolean alone is never proof");
+        let restore_exact = json!({"vfCurve": curve, "vfCurveRestoreWrite": true});
+        let restore_based_settings = json!({"vfCurve": curve, "vfCurveBaseline": curve, "vfCurveRestoreWrite": true});
+        assert!(!vf_restore_normalization(&restore_exact, false, false, no_journal, None, "gpu-a"),
+            "B1: syntactically valid direct restore without journal authorization fails closed");
+        assert!(!vf_restore_normalization(&restore_based_settings, false, false, no_journal, None, "gpu-a"),
+            "B1: baseline shape alone is not authorization");
+        // B1 provenance: a renderer-writable journal alone never
+        // authorizes. The native-captured provenance record (device
+        // read at first journal write, first-capture-wins) must exist
+        // and match BOTH the journal target and the requested curve.
+        let stock_curve_points = vec![
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 0.8, freq_mhz: 1900.0 },
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 1.0, freq_mhz: 2400.0 },
+        ];
+        let provenance = crate::backend::auto_oc_journal::RestoreProvenance {
+            device_key: "gpu-a".into(), run_id: "run-1".into(), started_at: "2026-12-14T00:00:00Z".into(),
+            baseline_target_curve: journal_curve.clone(),
+            stock_target_curve: Some(stock_curve_points.clone()),
+            retired: false, capture_failed: false,
+        };
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&authorized), None, "gpu-a"),
+            "B1: pending matching journal WITHOUT native provenance fails closed (renderer-writable path)");
+        assert!(vf_restore_normalization(&restore_exact, false, false, Some(&authorized), Some(&provenance), "gpu-a"),
+            "journal curve-leg shape with matching pending journal + provenance");
+        assert!(vf_restore_normalization(&restore_based_settings, false, false, Some(&authorized), Some(&provenance), "gpu-a"),
+            "validated baseline restore shape with matching pending journal + provenance");
+        let mutated_journal = make_journal("gpu-a", "soaking");
+        let mut mutated_journal = mutated_journal;
+        mutated_journal.stock_vf_curve = Some(vec![
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 0.8, freq_mhz: 2100.0 },
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 1.0, freq_mhz: 2500.0 },
+        ]);
+        let forged_request = json!({"vfCurve": [{"voltageV":0.8,"freqMhz":2100},{"voltageV":1.0,"freqMhz":2500}], "vfCurveRestoreWrite": true});
+        assert!(!vf_restore_normalization(&forged_request, false, false, Some(&mutated_journal), Some(&provenance), "gpu-a"),
+            "B1: a journal rewritten after capture cannot confer authority on a forged target");
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&mutated_journal), Some(&provenance), "gpu-a"),
+            "B1: journal target mutated away from provenance fails closed");
+        // B1.3: schema-v1 journal (no stockVfCurve target at all) still
+        // authorizes against the native baseline obligation alone.
+        let mut v1_journal = authorized.clone();
+        v1_journal.stock_vf_curve = None;
+        assert!(vf_restore_normalization(&restore_exact, false, false, Some(&v1_journal), Some(&provenance), "gpu-a"),
+            "B1.3: schema-v1 journal + native baseline obligation authorizes");
+        // B1.3: schema-v2 journal records STOCK as its restore curve while
+        // the modal finally restores the distinct captured baseline.
+        // Both obligations are native; either requested target authorizes
+        // as long as the journal target matches its own obligation.
+        let mut v2_journal = authorized.clone();
+        v2_journal.stock_vf_curve = None;
+        v2_journal.vf = Some(crate::backend::auto_oc::VfJournal {
+            point_index: 1, point_voltage_v: 1.0, target_freq_mhz: 2400.0,
+            voltage_trial_mv: -10, step: 1,
+            stock_curve: stock_curve_points.clone(),
+            restore_curve: stock_curve_points.clone(),
+            verified_curve: stock_curve_points.clone(),
+        });
+        assert!(vf_restore_normalization(&restore_exact, false, false, Some(&v2_journal), Some(&provenance), "gpu-a"),
+            "B1.3: v2 journal (stock target) + baseline request authorize independently");
+        let stock_request = json!({"vfCurve": [{"voltageV":0.8,"freqMhz":1900},{"voltageV":1.0,"freqMhz":2400}], "vfCurveRestoreWrite": true});
+        assert!(vf_restore_normalization(&stock_request, false, false, Some(&v2_journal), Some(&provenance), "gpu-a"),
+            "B1.3: v2 journal + stock-obligation request authorizes");
+        let mut v2_forged = v2_journal.clone();
+        v2_forged.vf.as_mut().unwrap().restore_curve = vec![
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 0.8, freq_mhz: 2100.0 },
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 1.0, freq_mhz: 2500.0 },
+        ];
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&v2_forged), Some(&provenance), "gpu-a"),
+            "B1.3: a journal target matching NEITHER obligation fails closed");
+        let retired_provenance = crate::backend::auto_oc_journal::RestoreProvenance {
+            retired: true, ..provenance.clone()
+        };
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&authorized), Some(&retired_provenance), "gpu-a"),
+            "B1.1: retired provenance (completed run) never authorizes a replay");
+        let wrong_device_provenance = crate::backend::auto_oc_journal::RestoreProvenance {
+            device_key: "gpu-b".into(), ..provenance.clone()
+        };
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&authorized), Some(&wrong_device_provenance), "gpu-a"),
+            "B1: provenance for another device never authorizes");
+        let wrong_device = make_journal("gpu-b", "soaking");
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&wrong_device), Some(&provenance), "gpu-a"),
+            "B1: a journal for another device never authorizes");
+        let completed = make_journal("gpu-a", "completed");
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&completed), Some(&provenance), "gpu-a"),
+            "B1: a completed journal is not a live restore authority");
+        let mismatched = json!({"vfCurve": [{"voltageV":0.8,"freqMhz":2100},{"voltageV":1.0,"freqMhz":2500}], "vfCurveRestoreWrite": true});
+        assert!(!vf_restore_normalization(&mismatched, false, false, Some(&authorized), Some(&provenance), "gpu-a"),
+            "B1: a target mismatching the journal capture fails closed");
+        assert!(!vf_restore_normalization(&restore_exact, true, false, Some(&authorized), Some(&provenance), "gpu-a"), "profile bleed");
+        assert!(!vf_restore_normalization(&restore_exact, false, true, Some(&authorized), Some(&provenance), "gpu-a"), "search bleed");
+        assert!(!vf_restore_normalization(&json!({}), false, false, Some(&authorized), Some(&provenance), "gpu-a"), "absent is not restore");
+        assert!(!vf_restore_normalization(
+            &json!({"vfCurve": curve, "vfCurveRestoreWrite": true, "vfCurveAutoTuned": true}),
+            false, false, Some(&authorized), Some(&provenance), "gpu-a"), "autotuned bleed");
+        assert!(!vf_restore_normalization(
+            &json!({"vfCurve": curve, "vfCurveBaseline": curve, "vfCurveRestoreWrite": true, "powerLimitW": 150}),
+            false, false, Some(&authorized), Some(&provenance), "gpu-a"), "B1: a manual batch shape carrying the marker fails closed even with a journal");
+        assert!(!vf_restore_normalization(
+            &json!({"vfCurve": curve, "vfCurveRestoreWrite": true, "vfCurveStrictNormalization": true}),
+            false, false, Some(&authorized), Some(&provenance), "gpu-a"), "B1: a crafted dual-marker payload fails closed, never restore");
+        assert!(vf_restore_normalization(
+            &json!({"vfCurveResetToDefault": true}), false, false, no_journal, None, "gpu-a"),
+            "the stock-reset leg classifies restore (core binds the target to a fresh STOCK read)");
+        assert!(!vf_restore_normalization(
+            &json!({"vfCurveResetToDefault": true}), true, false, Some(&authorized), Some(&provenance), "gpu-a"),
+            "a resolved saved-profile stock reset is a profile apply, never restore");
+        assert!(!vf_manual_adaptive_normalization(
+            &json!({"vfCurveAdaptiveNormalization": true, "vfCurveRestoreWrite": true}),
+            false, false), "restore strips adaptive");
+    }
+
+    #[test]
+    fn restore_admission_sequence_blocks_forgery_replay_and_survives_restart() {
+        // B1.1-B1.3 admission sequence against a real durable store:
+        // malformed rejection leaves no authority; genuine admission
+        // (journal write, then native capture) authorizes the baseline;
+        // a forged journal rewrite cannot confer authority; authority
+        // survives restart; completion tombstones it so replay fails.
+        let (root, store) = fixture();
+        let journal_store = store.auto_oc_journal();
+        let pt = |voltage_v: f64, freq_mhz: f64| crate::backend::vf_curve::VfCurvePoint { voltage_v, freq_mhz };
+        let baseline = vec![pt(0.8, 2000.0), pt(1.0, 2500.0)];
+        let stock = vec![pt(0.8, 1900.0), pt(1.0, 2400.0)];
+        let v1 = json!({"schemaVersion": 1, "runId": "run-9", "deviceKey": "gpu-a",
+            "phase": "soaking", "attempt": 1, "targetMhz": 0, "lastVerifiedMhz": 0,
+            "stockPowerLimit": null, "stockTempLimit": null, "stockFanMode": null,
+            "startedAt": "t0", "updatedAt": "t0"});
+        assert!(journal_store.write(&json!({"runId": "run-9"})).is_err(), "malformed record rejected");
+        assert!(journal_store.restore_provenance("gpu-a", "run-9", "t0").is_none(),
+            "rejected admission leaves no authority");
+        journal_store.write(&v1).unwrap();
+        journal_store.capture_restore_provenance("gpu-a", "run-9", "t0", &baseline, Some(&stock)).unwrap();
+        let journal = journal_store.read().unwrap().unwrap();
+        let provenance = journal_store.restore_provenance("gpu-a", "run-9", "t0");
+        let baseline_req = json!({"vfCurve": [{"voltageV": 0.8, "freqMhz": 2000}, {"voltageV": 1.0, "freqMhz": 2500}], "vfCurveRestoreWrite": true});
+        assert!(vf_restore_normalization(&baseline_req, false, false, Some(&journal), provenance.as_ref(), "gpu-a"),
+            "genuine admission authorizes the captured baseline (schema v1, no journal target)");
+        let mut forged = v1.clone();
+        forged["startedAt"] = json!("t-forged");
+        forged["updatedAt"] = json!("t-forged");
+        journal_store.write(&forged).unwrap();
+        let journal2 = journal_store.read().unwrap().unwrap();
+        let prov2 = journal_store.restore_provenance("gpu-a", "run-9", "t0");
+        let forged_req = json!({"vfCurve": [{"voltageV": 0.8, "freqMhz": 2100}, {"voltageV": 1.0, "freqMhz": 2500}], "vfCurveRestoreWrite": true});
+        assert!(!vf_restore_normalization(&forged_req, false, false, Some(&journal2), prov2.as_ref(), "gpu-a"),
+            "forged journal update (rebound start) cannot confer authority");
+        assert!(!vf_restore_normalization(&baseline_req, false, false, Some(&journal2), prov2.as_ref(), "gpu-a"),
+            "journal target mutated away from both obligations fails closed");
+        drop(store);
+        let reopened = crate::backend::auto_oc_journal::AutoOcJournalStore::new(root.clone()).unwrap();
+        assert!(reopened.restore_provenance("gpu-a", "run-9", "t0").is_some_and(|p| !p.retired),
+            "provenance survives restart");
+        reopened.write(&v1).unwrap();
+        let journal4 = reopened.read().unwrap().unwrap();
+        let prov4 = reopened.restore_provenance("gpu-a", "run-9", "t0");
+        assert!(vf_restore_normalization(&baseline_req, false, false, Some(&journal4), prov4.as_ref(), "gpu-a"),
+            "restarted genuine admission still authorizes");
+        reopened.clear_if_matches(&journal4).unwrap();
+        assert!(reopened.restore_provenance("gpu-a", "run-9", "t0").is_some_and(|p| p.retired),
+            "completion tombstones the provenance");
+        reopened.write(&v1).unwrap();
+        let journal5 = reopened.read().unwrap().unwrap();
+        let recaptured = reopened.capture_restore_provenance("gpu-a", "run-9", "t0", &baseline, Some(&stock)).unwrap();
+        assert!(recaptured.retired, "replayed retired ids cannot recapture authority");
+        assert!(!vf_restore_normalization(&baseline_req, false, false, Some(&journal5), Some(&recaptured), "gpu-a"),
+            "replayed retired run never re-authorizes");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mixed_adaptive_search_flags_parse_direct_and_autotuned_direct_delegates() {
+        let expected = apply_target("pci:0x00008086:0x0000e20b@3:0.0", 3);
+        let curve = json!([{"voltageV":0.8,"freqMhz":2000},{"voltageV":1.0,"freqMhz":2500}]);
+        let direct = |settings: Value| {
+            encode_json(&json!([0, settings, {"expectedTarget": expected.clone()}])).unwrap()
+        };
+        // Mixed adaptive+search on a direct payload parses natively; the
+        // handler strips adaptive in the search context (search wins).
+        let mixed = direct(json!({
+            "vfCurve": curve, "vfCurveBaseline": curve,
+            "vfCurveSearchAdmission": true, "vfCurveAdaptiveNormalization": true,
+        }));
+        assert!(native_apply_payload(&mixed).unwrap().is_some());
+        // vfCurveAutoTuned is not a Direct key: it delegate-fails-closed
+        // rather than reaching the native writer with ambiguous flags.
+        let autotuned_direct = direct(json!({
+            "vfCurve": curve, "vfCurveAdaptiveNormalization": true, "vfCurveAutoTuned": true,
+        }));
+        assert!(native_apply_payload(&autotuned_direct).unwrap().is_none());
+    }
     #[test]
     fn profile_candidate_parses_native_vf_profiles_and_delegates_unsupported_metadata() {
         let expected = apply_target("pci:0x00008086:0x0000e20b@3:0.0", 3);

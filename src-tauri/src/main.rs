@@ -5385,6 +5385,12 @@ async fn renderer_ready(window: tauri::WebviewWindow, state: tauri::State<'_, Ar
         if roles::role(&target) == Some("recording-toast") {
             flush_pending_recording_toast(&app);
         }
+        if role == Some("main") {
+            // The rebuilt renderer is listening now (renderer_ready runs after
+            // its subscriptions register): hand off any pending restart
+            // notice instead of relying on the delayed backstop alone.
+            flush_pending_restart_notice(&app, &target);
+        }
         if roles::role(&target) == Some("overlay") {
             publish_native_overlay_settings(&app, &broker, &target);
         }
@@ -5910,7 +5916,22 @@ impl arc_power_tauri::backend::auto_oc_journal::JournalRecoveryIo for NativeJour
             return Ok(());
         }
         let settings = arc_power_tauri::backend::auto_oc_journal::journal_restore_settings(journal);
-        self.hardware().patch_reset(&target, &settings).map(|_| ())
+        // The temperature limit is isolated first (the apply channel declines
+        // a mixed temp patch before any write), then the remaining recorded
+        // settings as one patch. Each patch is verified against its own
+        // apply's read-back here; the recovery driver re-reads the live tuple
+        // after this returns and only then clears the journal, so a partial
+        // failure keeps the journal for an idempotent retry.
+        arc_power_tauri::backend::auto_oc_journal::apply_journal_restore(&settings, &|patch| {
+            self.hardware().patch_reset(&target, patch)
+        }, &|patch| {
+            // The temperature leg never rides the direct patch lane: it is
+            // declined there for every shape. patch_temperature runs the
+            // real broker-leased temperature apply under this target's
+            // canonical identity (and skips the write when an identity-
+            // bound read already proves the recorded value).
+            self.hardware().patch_temperature(&target, patch)
+        })
     }
 
     fn clear(&self, journal: &arc_power_tauri::backend::auto_oc::Journal) -> Result<(), String> {
@@ -6288,19 +6309,57 @@ fn emit_restart_notice(app: &tauri::AppHandle, target: &str, note: Value) {
     ));
 }
 
+/// The pending restart notice, held until the rebuilt renderer signals it
+/// is listening via renderer_ready. The delayed emit remains as a backstop
+/// for a renderer that never signals; taking the pending value is what makes
+/// the send exactly-once across both paths (the recording-toast pattern).
+#[cfg(windows)]
+static PENDING_RESTART_NOTICE: Mutex<Option<(String, Value)>> = Mutex::new(None);
+
+#[cfg(windows)]
+fn stash_pending_restart_notice(target: &str, note: &Value) {
+    if let Ok(mut pending) = PENDING_RESTART_NOTICE.lock() {
+        *pending = Some((target.to_owned(), note.clone()));
+    }
+}
+
+#[cfg(windows)]
+fn take_pending_restart_notice(target: &str) -> Option<Value> {
+    let mut pending = PENDING_RESTART_NOTICE.lock().ok()?;
+    let (pending_target, note) = pending.as_ref()?;
+    if pending_target == target {
+        pending.take().map(|(_, note)| note)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn flush_pending_restart_notice(app: &tauri::AppHandle, target: &str) -> bool {
+    match take_pending_restart_notice(target) {
+        Some(note) => {
+            emit_restart_notice(app, target, note);
+            true
+        }
+        None => false,
+    }
+}
+
 #[cfg(windows)]
 fn deliver_restart_notice(app: &tauri::AppHandle, target: &str, note: Value, reloaded: bool) {
+    stash_pending_restart_notice(target, &note);
     match restart_notice_delivery(reloaded) {
-        RestartNoticeDelivery::Immediate => emit_restart_notice(app, target, note),
+        RestartNoticeDelivery::Immediate => { flush_pending_restart_notice(app, target); }
         RestartNoticeDelivery::AfterReload => {
             let app = app.clone();
             let target = target.to_owned();
             std::thread::spawn(move || {
-                // One delayed delivery: the rebuilt renderer registers its
-                // listeners while loading, and an immediate send would race
-                // that registration. There is no second delivery.
+                // Backstop only: renderer_ready normally flushes the pending
+                // notice the moment the rebuilt renderer is listening. This
+                // delayed flush covers a renderer that never signals, and
+                // taking the pending value makes a second send impossible.
                 std::thread::sleep(Duration::from_millis(1200));
-                emit_restart_notice(&app, &target, note);
+                flush_pending_restart_notice(&app, &target);
             });
         }
     }
@@ -6348,6 +6407,21 @@ fn restore_after_webview_process_failure(
     // exactly the situation this path exists for. A refused admission means a
     // run or another recovery owns the GPU; the view still reloads and the
     // journal is kept for the next boot.
+    // Snapshot the interrupted run BEFORE reconciliation may clear its
+    // journal: the rebuilt renderer needs the run identity and tab even
+    // when the restore below succeeds and removes the record.
+    let interrupted = {
+        use arc_power_tauri::backend::auto_oc_journal::{
+            inspect_pending, interrupted_run, PendingJournal,
+        };
+        match inspect_pending(&broker.native_store.auto_oc_journal()) {
+            PendingJournal::Exact(journal)
+                if arc_power_tauri::backend::auto_oc::journal_pending(&journal) => {
+                    interrupted_run(&journal)
+                }
+            _ => None,
+        }
+    };
     let session = admit_recovery(broker,
         arc_power_tauri::backend::stability_runtime::RecoveryOwner::WebViewFaultRecovery).ok();
     let authority = journal_authority(&session);
@@ -6361,6 +6435,12 @@ fn restore_after_webview_process_failure(
         "kind": kind,
         "process": process,
         "recovery": recovery,
+        "interruptedRun": interrupted.as_ref().map(|run| json!({
+            "runId": run.run_id,
+            "deviceKey": run.device_key,
+            "mode": run.mode,
+            "stage": run.stage,
+        })),
     });
     // Reload rather than destroy: the window, its bounds and role survive.
     // Whether the notice is delayed or immediate, it is sent exactly once.

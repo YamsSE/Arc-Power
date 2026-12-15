@@ -34,6 +34,7 @@ export function renderVfCurvePlot(
   viewport: VfCurveViewport,
   bounds: VfCurveRange,
   source: VfCurvePlotSource = 'live',
+  requested?: VfCurvePoint[] | null,
 ): void {
   svg.replaceChildren();
   svg.setAttribute('viewBox', '0 0 100 100');
@@ -63,4 +64,15 @@ export function renderVfCurvePlot(
       ? ' vf-curve-line-unverified'
       : '';
   svg.append(svgEl('polyline', { points: polyline, class: `vf-curve-line${lineSourceClass}` }));
+  // Retained requested curve: dashed overlay, read-only. Plotting never
+  // mutates the submitted/native arrays.
+  if (requested && requested.length) {
+    const requestedPolyline = requested
+      .map((point) => {
+        const position = vfCurvePointPosition(point, viewport, bounds);
+        return `${position.xPct},${position.yPct}`;
+      })
+      .join(' ');
+    svg.append(svgEl('polyline', { points: requestedPolyline, class: 'vf-curve-line vf-curve-line-requested' }));
+  }
 }

@@ -28,6 +28,23 @@ pub struct VfVerifyOptions {
     /// MHz) and record the upward deltas. Every other caller keeps the strict
     /// no-upward policy.
     pub search_admission: bool,
+    /// Explicit manual (direct, non-profile, non-search) adaptive
+    /// normalization admission. Services sets this only for a direct apply
+    /// whose settings carry vfCurveAdaptiveNormalization === true; the VF
+    /// core re-checks the settings value, so an absent/invalid flag, a
+    /// reset, an autotuned marker, or a search admission never qualify.
+    pub manual_adaptive_normalization: bool,
+    /// Explicit manual strict (exact-only) normalization opt-in. Services
+    /// sets this only for a direct apply whose settings carry
+    /// vfCurveStrictNormalization === true; the core re-checks it. Absent
+    /// means the bounded default (MD1), never strict.
+    pub manual_strict_normalization: bool,
+    /// Restore-leg admission (UD1): services sets this only for the
+    /// stock-reset leg, a vfCurveRestoreWrite baseline restore, or the
+    /// journal-restore curve leg; the core re-checks the settings marker
+    /// (or the reset intent it already validated), so a profile, search,
+    /// or autotuned apply can never inherit it.
+    pub restore_normalization: bool,
 }
 impl Default for VfVerifyOptions {
     fn default() -> Self {
@@ -37,12 +54,141 @@ impl Default for VfVerifyOptions {
             poll_ms: 100,
             driver_authoritative: false,
             search_admission: false,
+            manual_adaptive_normalization: false,
+            manual_strict_normalization: false,
+            restore_normalization: false,
         }
     }
 }
 
 /// The search adoption allowance: per-point and top, in MHz.
 pub const VF_SEARCH_ADOPTION_MHZ: i64 = 50;
+
+/// Manual adaptive normalization is session-only and direct-only: the
+/// caller option and the explicit settings boolean must both be true, and
+/// reset, search-admission, autotuned, strict-opt-in, and restore applies
+/// never qualify. Every other combination (absent key, false, non-boolean,
+/// profile-routed settings without the option) stays off adaptive; the
+/// default is the bounded verdict (MD1), not strict.
+pub(crate) fn manual_adaptive_enabled(
+    settings: &Value,
+    options: &VfVerifyOptions,
+    reset: bool,
+) -> bool {
+    options.manual_adaptive_normalization
+        && !options.search_admission
+        && !reset
+        && settings.get("vfCurveAdaptiveNormalization") == Some(&Value::Bool(true))
+        && settings.get("vfCurveAutoTuned") != Some(&Value::Bool(true))
+        && settings.get("vfCurveSearchAdmission") != Some(&Value::Bool(true))
+        && settings.get("vfCurveStrictNormalization") != Some(&Value::Bool(true))
+        && settings.get("vfCurveRestoreWrite") != Some(&Value::Bool(true))
+}
+
+/// Manual strict normalization is an explicit editor-session opt-in only:
+/// the caller option and vfCurveStrictNormalization === true must both
+/// hold, and reset, search-admission, autotuned, and restore applies never
+/// qualify. Restore wins over strict when both markers are present.
+pub(crate) fn manual_strict_enabled(
+    settings: &Value,
+    options: &VfVerifyOptions,
+    reset: bool,
+) -> bool {
+    options.manual_strict_normalization
+        && !options.search_admission
+        && !reset
+        && settings.get("vfCurveStrictNormalization") == Some(&Value::Bool(true))
+        && settings.get("vfCurveAutoTuned") != Some(&Value::Bool(true))
+        && settings.get("vfCurveSearchAdmission") != Some(&Value::Bool(true))
+        && settings.get("vfCurveRestoreWrite") != Some(&Value::Bool(true))
+}
+
+/// Restore admission (UD1/B1): the caller option plus a restore-classified
+/// settings shape — the reset intent this core already validated as
+/// Bool(true) (its target is replaced below by a freshly read STOCK
+/// curve, never the caller's), or the explicit vfCurveRestoreWrite
+/// marker. The option itself is set by services ONLY when native journal
+/// authorization bound to this device and the captured target passes
+/// (or the stock-reset leg above); the marker/shape alone never
+/// suffices. Search-admission and autotuned applies never qualify, so
+/// no search shortcut can turn a restore into an adoption.
+pub(crate) fn restore_enabled(
+    settings: &Value,
+    options: &VfVerifyOptions,
+    reset: bool,
+) -> bool {
+    if !options.restore_normalization || options.search_admission { return false; }
+    if settings.get("vfCurveAutoTuned") == Some(&Value::Bool(true))
+        || settings.get("vfCurveSearchAdmission") == Some(&Value::Bool(true)) {
+        return false;
+    }
+    if reset { return true; }
+    if settings.get("vfCurveRestoreWrite") != Some(&Value::Bool(true)) { return false; }
+    // S4 context proof: the marker boolean alone is NOT trusted. Only
+    // the exact validated restore shape qualifies -- a vfCurve write,
+    // optionally with its vfCurveBaseline reference, and no other keys
+    // (no scalars, mode flags, reset/profile/search metadata). A
+    // manual or profile payload carrying the marker outside that shape
+    // fails closed to the bounded/strict verdicts instead of taking
+    // the bracket-relaxed restore verdict.
+    let Some(map) = settings.as_object() else { return false; };
+    map.contains_key("vfCurve")
+        && map.keys().all(|key| matches!(
+            key.as_str(),
+            "vfCurve" | "vfCurveBaseline" | "vfCurveRestoreWrite"))
+}
+
+/// The STOCK-normalized verdict mode for one apply. Restore outranks the
+/// manual opt-ins (a crafted payload carrying both markers still gets the
+/// restore verdict, and services strips the manual options for restore
+/// legs), strict outranks adaptive (fail-closed), and absent markers are
+/// the bounded default.
+pub(crate) fn resolve_envelope_mode(
+    settings: &Value,
+    options: &VfVerifyOptions,
+    reset: bool,
+) -> EnvelopeMode {
+    if restore_enabled(settings, options, reset) {
+        EnvelopeMode::Restore
+    } else if manual_strict_enabled(settings, options, reset) {
+        EnvelopeMode::Strict
+    } else if manual_adaptive_enabled(settings, options, reset) {
+        EnvelopeMode::Adaptive
+    } else {
+        EnvelopeMode::Bounded
+    }
+}
+
+/// Which normalized-read-back verdict an apply is judged under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnvelopeMode {
+    /// HEAD 802ce75 default, restored by MD1: accept a shape-verified
+    /// read-back within |deltaF| <= 10 MHz / |deltaV| <= 1 mV at every
+    /// point (neighbor spill flagged), with upward-vs-STOCK points exact
+    /// and stock-equal upward frequency refused; ignored edits, direction
+    /// reversals, and plateau clamps still refuse.
+    Bounded,
+    /// Explicit editor opt-in only: every normalized point exact.
+    Strict,
+    /// Explicit editor opt-in only: edited points may sit 0..10 MHz below
+    /// the requested normalized frequency; untouched points stay exact.
+    Adaptive,
+    /// Restore legs only (UD1): bounded acceptance plus exact-to-target
+    /// read-backs accepted regardless of STOCK-bracket coherence. The
+    /// renderer/driver final restoration checks still gate success.
+    Restore,
+}
+
+impl EnvelopeMode {
+    fn proof_segment(self) -> &'static str {
+        match self {
+            EnvelopeMode::Bounded => "bounded",
+            EnvelopeMode::Strict => "strict",
+            EnvelopeMode::Adaptive => "adaptive",
+            EnvelopeMode::Restore => "restore",
+        }
+    }
+}
 
 fn shape_key(points: &[VfCurvePoint]) -> Vec<(i64, i64)> {
     let base = points.first().map(|point| point.voltage_v).unwrap_or(0.0);
@@ -75,6 +221,13 @@ fn uniform_voltage_shift_mv(left: &[VfCurvePoint], right: &[VfCurvePoint]) -> Op
 struct SessionProof {
     effective: String,
     source: String,
+    /// Mode the proof was accepted under; a proof never replays cross-mode.
+    mode: EnvelopeMode,
+    /// Pre-LIVE normalized (freq MHz, voltage mV) deltas vs the STOCK at
+    /// acceptance, so replay re-derives edited vs untouched points on the
+    /// original basis instead of mistaking the resolved LIVE for the edit.
+    pre_norm: Vec<(i64, i64)>,
+    stock_after_shift_mv: i64,
 }
 
 fn session_proofs() -> &'static Mutex<HashMap<String, SessionProof>> {
@@ -158,8 +311,8 @@ fn proven_for(
     )
 }
 
-fn proof_key(device_key: &str, scalar_key: &str, request_key: &str) -> String {
-    format!("{device_key}|{scalar_key}|{request_key}")
+fn proof_key(device_key: &str, scalar_key: &str, request_key: &str, mode: EnvelopeMode) -> String {
+    format!("{device_key}|{scalar_key}|{}|{request_key}", mode.proof_segment())
 }
 
 fn invalidate_proofs_for_device(device_key: &str) {
@@ -176,6 +329,9 @@ fn record_proof_acceptance(
     prepared: &[VfCurvePoint],
     stock: &[VfCurvePoint],
     effective: &[VfCurvePoint],
+    pre_live: &[VfCurvePoint],
+    stock_after_shift_mv: i64,
+    mode: EnvelopeMode,
     reset: bool,
 ) {
     if device_key.is_empty() {
@@ -185,13 +341,30 @@ fn record_proof_acceptance(
         invalidate_proofs_for_device(device_key);
         return;
     }
+    // Restore accepts are never recorded: replay is skipped for restore
+    // applies (UD3), so a restore proof could only ever be replayed by a
+    // manual apply — exactly the cross-mode leak the mode segments forbid.
+    if mode == EnvelopeMode::Restore {
+        return;
+    }
     if let Some(proven) = proven_for(prepared, stock, effective) {
-        let key = proof_key(device_key, scalar_key, &proven.request);
+        if pre_live.len() != stock.len() {
+            return;
+        }
+        let pre_norm = pre_live
+            .iter()
+            .zip(stock)
+            .map(|(point, base)| (mh_i64(point) - mh_i64(base), mv_i64(point) - mv_i64(base)))
+            .collect();
+        let key = proof_key(device_key, scalar_key, &proven.request, mode);
         lock(session_proofs()).insert(
             key,
             SessionProof {
                 effective: proven.live,
                 source: proven.source,
+                mode,
+                pre_norm,
+                stock_after_shift_mv,
             },
         );
     }
@@ -235,15 +408,35 @@ fn clear_cleanup_latch_and_proofs(device_key: &str) {
     invalidate_proofs_for_device(device_key);
 }
 
-fn voltage_translation_mv(from: &[VfCurvePoint], to: &[VfCurvePoint]) -> Option<i64> {
-    if from.len() != to.len() {
-        return None;
+/// Normalized curve equality, judged like recovery's vf_matches: identical
+/// frequency at every point, one common voltage-origin shift within the
+/// existing profile-reference origin tolerance, and every point's residual
+/// from that shift within 1 mV. The driver legitimately re-solves a restored
+/// curve onto a shifted voltage origin; that is the same curve, not a
+/// mismatch.
+fn normalized_points_match(expected: &[VfCurvePoint], actual: &[VfCurvePoint]) -> bool {
+    if expected.is_empty() || expected.len() != actual.len() {
+        return false;
     }
-    let delta = mv_i64(to.first()?).checked_sub(mv_i64(from.first()?))?;
-    from.iter()
-        .zip(to)
-        .all(|(a, b)| mv_i64(a).checked_add(delta) == Some(mv_i64(b)))
-        .then_some(delta)
+    let shift = mv_i64(&actual[0]) - mv_i64(&expected[0]);
+    let origin_tolerance_mv = (VF_PROFILE_REFERENCE_ORIGIN_TOLERANCE_V * 1000.0).round() as i64;
+    shift.abs() <= origin_tolerance_mv
+        && expected.iter().zip(actual).all(|(want, got)| {
+            want.freq_mhz == got.freq_mhz && ((mv_i64(got) - mv_i64(want)) - shift).abs() <= 1
+        })
+}
+
+/// The same normalized judgement for native (mV, MHz) curve pairs.
+fn normalized_native_match(expected: &[(u32, u32)], actual: &[(u32, u32)]) -> bool {
+    if expected.is_empty() || expected.len() != actual.len() {
+        return false;
+    }
+    let shift = i64::from(actual[0].0) - i64::from(expected[0].0);
+    let origin_tolerance_mv = (VF_PROFILE_REFERENCE_ORIGIN_TOLERANCE_V * 1000.0).round() as i64;
+    shift.abs() <= origin_tolerance_mv
+        && expected.iter().zip(actual).all(|(want, got)| {
+            want.1 == got.1 && ((i64::from(got.0) - i64::from(want.0)) - shift).abs() <= 1
+        })
 }
 
 fn verify_stock_recovery(backend: &mut dyn VfBackend, range: &VfCurveRange) -> bool {
@@ -268,13 +461,8 @@ fn verify_stock_recovery(backend: &mut dyn VfBackend, range: &VfCurveRange) -> b
         let live_points = canonical(&live);
         if !is_valid_native_vf_curve(Some(&before), range)
             || !is_valid_native_vf_curve(Some(&after), range)
-            || uniform_translation_mv(&before, &after).is_none()
-            || live_points.len() != before.len()
-            || !live_points
-                .iter()
-                .zip(&before)
-                .all(|(a, b)| a.freq_mhz == b.freq_mhz)
-            || voltage_translation_mv(&before, &live_points).is_none()
+            || !normalized_points_match(&before, &after)
+            || !normalized_points_match(&before, &live_points)
         {
             return false;
         }
@@ -355,6 +543,19 @@ fn uniform_translation_mv(from: &[VfCurvePoint], to: &[VfCurvePoint]) -> Option<
         .then_some(delta)
 }
 
+fn stock_bracket_coherent(
+    stock_at_apply: &[VfCurvePoint],
+    stock_before: &[VfCurvePoint],
+    stock_after: &[VfCurvePoint],
+    range: &VfCurveRange,
+) -> bool {
+    is_valid_native_vf_curve(Some(stock_before), range)
+        && is_valid_native_vf_curve(Some(stock_after), range)
+        && uniform_translation_mv(stock_before, stock_after).is_some()
+        && uniform_translation_mv(stock_at_apply, stock_before).is_some()
+        && uniform_translation_mv(stock_at_apply, stock_after).is_some()
+}
+
 fn mv_i64(point: &VfCurvePoint) -> i64 {
     (point.voltage_v * 1000.0).round() as i64
 }
@@ -371,7 +572,46 @@ fn envelope_verdict(
     stock_after: &[VfCurvePoint],
     range: &VfCurveRange,
 ) -> EnvelopeOutcome {
+    // Legacy wrapper: bounded mode (the MD1 default), with STOCK as the
+    // pre-LIVE reference (edited = differs from STOCK). The apply path
+    // calls envelope_verdict_mode with the real pre-LIVE curve and mode.
+    envelope_verdict_mode(
+        prepared, stock_at_apply, stock_at_apply, effective, stock_before, stock_after, range,
+        EnvelopeMode::Bounded,
+    )
+}
+
+/// Battlemage verdict on STOCK-normalized coordinates, by mode.
+///
+/// Bounded (default, MD1): every point within |deltaF| <= 10 MHz /
+/// |deltaV| <= 1 mV accepts (neighbor spill flagged), except a point
+/// requested above STOCK must be exact and a stock-equal point may not
+/// read back above requested. Strict (explicit opt-in): every point
+/// exact. Adaptive (explicit opt-in): an edited point's effective
+/// normalized frequency may sit in [requested-10, requested] MHz for
+/// either edit direction (+50 -> +40 and -50 -> -60 accept; +50 -> +60
+/// and -50 -> -40 refuse), untouched points (prepared == pre-LIVE) stay
+/// exact, and voltage keeps its safeguard: |delta| <= 1 mV generally and
+/// exact for an upward-voltage point. Restore (UD1): bounded rules, plus
+/// an absolute-exact read-back accepted through an incoherent STOCK
+/// bracket. Every mode refuses a plateau-clamped edit, an ignored edit
+/// (edited point back at pre-LIVE), a direction reversal vs pre-LIVE, and
+/// — except that restore-exact case — an incoherent STOCK bracket.
+/// Search applies never reach this verdict.
+#[allow(clippy::too_many_arguments)]
+fn envelope_verdict_mode(
+    prepared: &[VfCurvePoint],
+    stock_at_apply: &[VfCurvePoint],
+    pre_live: &[VfCurvePoint],
+    effective: &[VfCurvePoint],
+    stock_before: &[VfCurvePoint],
+    stock_after: &[VfCurvePoint],
+    range: &VfCurveRange,
+    mode: EnvelopeMode,
+) -> EnvelopeOutcome {
+    let adaptive = mode == EnvelopeMode::Adaptive;
     if stock_at_apply.len() != prepared.len()
+        || pre_live.len() != prepared.len()
         || effective.len() != prepared.len()
         || stock_before.len() != prepared.len()
         || stock_after.len() != prepared.len()
@@ -384,16 +624,21 @@ fn envelope_verdict(
             verify_reason: "length mismatch".to_string(),
         };
     }
-    let bracket_ok = is_valid_native_vf_curve(Some(stock_before), range)
-        && is_valid_native_vf_curve(Some(stock_after), range)
-        && uniform_translation_mv(stock_before, stock_after).is_some();
-    let mut points = Vec::with_capacity(prepared.len());
-    for index in 0..prepared.len() {
+    let bracket_ok = stock_bracket_coherent(stock_at_apply, stock_before, stock_after, range);
+    let len = prepared.len();
+    let mut pre_norm_f = Vec::with_capacity(len);
+    let mut pre_norm_v = Vec::with_capacity(len);
+    let mut points = Vec::with_capacity(len);
+    for index in 0..len {
         let req_f = mh_i64(&prepared[index]) - mh_i64(&stock_at_apply[index]);
         let req_v = mv_i64(&prepared[index]) - mv_i64(&stock_at_apply[index]);
+        let pre_f = mh_i64(&pre_live[index]) - mh_i64(&stock_at_apply[index]);
+        let pre_v = mv_i64(&pre_live[index]) - mv_i64(&stock_at_apply[index]);
         let eff_f = mh_i64(&effective[index]) - mh_i64(&stock_after[index]);
         let eff_v = mv_i64(&effective[index]) - mv_i64(&stock_after[index]);
-        let upward = req_f > 0 || req_v > 0;
+        pre_norm_f.push(pre_f);
+        pre_norm_v.push(pre_v);
+        let edited = req_f != pre_f || req_v != pre_v;
         points.push(VfDiagnosticPoint {
             idx: index,
             req_norm_f_mhz: req_f,
@@ -402,10 +647,30 @@ fn envelope_verdict(
             eff_norm_v_mv: eff_v,
             delta_f_mhz: eff_f - req_f,
             delta_v_mv: eff_v - req_v,
-            tolerance_f_mhz: if upward { 0 } else { 10 },
-            tolerance_v_mv: if upward { 0 } else { 1 },
+            tolerance_f_mhz: match mode {
+                EnvelopeMode::Bounded | EnvelopeMode::Restore => 10,
+                EnvelopeMode::Adaptive if edited => 10,
+                _ => 0,
+            },
+            tolerance_v_mv: match mode {
+                EnvelopeMode::Bounded | EnvelopeMode::Restore => 1,
+                EnvelopeMode::Adaptive if edited => 1,
+                _ => 0,
+            },
         });
     }
+    let edits: Vec<(i64, i64, i64, i64)> = points
+        .iter()
+        .enumerate()
+        .map(|(index, point)| {
+            (
+                point.req_norm_f_mhz - pre_norm_f[index],
+                point.req_norm_v_mv - pre_norm_v[index],
+                point.eff_norm_f_mhz - pre_norm_f[index],
+                point.eff_norm_v_mv - pre_norm_v[index],
+            )
+        })
+        .collect();
     let reject = |code: &'static str, reason: String| EnvelopeOutcome {
         code,
         accept: false,
@@ -413,6 +678,28 @@ fn envelope_verdict(
         points: points.clone(),
         verify_reason: reason,
     };
+    // Restore-only relaxation (UD1/MD3, B2): an absolute-exact-to-target
+    // read-back is its own evidence. Its verdict is independent of every
+    // STOCK-derived normalized residual (bracket, plateau, upward,
+    // ignored-edit, reversal): with an incoherent STOCK bracket those
+    // normalized values are noise, while the absolute target/read-back
+    // equality (already shape/length-validated above, and admitted only
+    // under journal/stock authorization at the services gate) is exact.
+    // Every other mode — and every non-exact restore read-back — still
+    // runs the full normalized checks below.
+    let absolute_exact_early = prepared
+        .iter()
+        .zip(effective)
+        .all(|(a, b)| mv_i64(a) == mv_i64(b) && mh_i64(a) == mh_i64(b));
+    if mode == EnvelopeMode::Restore && absolute_exact_early {
+        return EnvelopeOutcome {
+            code: "VF_ACCEPTED_EXACT",
+            accept: true,
+            flags: Vec::new(),
+            points,
+            verify_reason: "restore absolute-exact".to_string(),
+        };
+    }
     if !bracket_ok {
         return reject(
             "VF_RESIDUAL_EXCEEDS_TOLERANCE",
@@ -421,7 +708,7 @@ fn envelope_verdict(
     }
     let common_req_v = points.get(1).map(|p| p.req_norm_v_mv).unwrap_or(0);
     for point in &points {
-        if matches!(point.idx, 0 | 8 | 9)
+        if (point.idx == 0 || point.idx + 2 >= len)
             && (point.req_norm_f_mhz != 0 || point.req_norm_v_mv != common_req_v)
             && point.eff_norm_f_mhz == 0
             && point.eff_norm_v_mv == 0
@@ -441,29 +728,110 @@ fn envelope_verdict(
             "normalized residual exceeds tolerance".to_string(),
         );
     }
-    if points.iter().any(|p| {
-        (p.req_norm_f_mhz > 0 || p.req_norm_v_mv > 0) && (p.delta_f_mhz != 0 || p.delta_v_mv != 0)
-    }) {
+    if !adaptive
+        && points.iter().any(|p| {
+            (p.req_norm_f_mhz > 0 || p.req_norm_v_mv > 0) && (p.delta_f_mhz != 0 || p.delta_v_mv != 0)
+        })
+    {
         return reject(
             "VF_REFUSED_UPWARD",
             "upward point normalized residual".to_string(),
         );
     }
-    if points
-        .iter()
-        .any(|p| p.req_norm_f_mhz == 0 && p.req_norm_v_mv == 0 && p.delta_f_mhz > 0)
+    if !adaptive
+        && points
+            .iter()
+            .any(|p| p.req_norm_f_mhz == 0 && p.req_norm_v_mv == 0 && p.delta_f_mhz > 0)
     {
         return reject(
             "VF_REFUSED_UPWARD",
             "unedited point frequency above requested".to_string(),
         );
     }
-    let mut flags = Vec::new();
-    for point in &points {
-        if point.req_norm_f_mhz == 0
-            && point.req_norm_v_mv == 0
-            && (point.delta_f_mhz != 0 || point.delta_v_mv != 0)
+    if edits.iter().any(|edit| {
+        (edit.0 != 0 || edit.1 != 0) && edit.2 == 0 && edit.3 == 0
+    }) {
+        return reject(
+            "VF_IGNORED_EDIT",
+            "edited point returned at pre-LIVE value".to_string(),
+        );
+    }
+    if edits.iter().any(|edit| {
+        (edit.0 > 0 && edit.2 < 0)
+            || (edit.0 < 0 && edit.2 > 0)
+            || (edit.1 > 0 && edit.3 < 0)
+            || (edit.1 < 0 && edit.3 > 0)
+    }) {
+        return reject(
+            "VF_RESIDUAL_EXCEEDS_TOLERANCE",
+            "direction reversal vs pre-LIVE edit".to_string(),
+        );
+    }
+    if mode == EnvelopeMode::Strict {
+        if points
+            .iter()
+            .any(|p| p.delta_f_mhz != 0 || p.delta_v_mv != 0)
         {
+            return reject(
+                "VF_RESIDUAL_EXCEEDS_TOLERANCE",
+                "strict normalized residual".to_string(),
+            );
+        }
+    } else if adaptive {
+        for (point, edit) in points.iter().zip(&edits) {
+            let (edit_f, edit_v) = (edit.0, edit.1);
+            let untouched = edit_f == 0 && edit_v == 0;
+            if untouched {
+                if point.delta_f_mhz != 0 || point.delta_v_mv != 0 {
+                    return reject(
+                        if point.delta_f_mhz > 0 {
+                            "VF_REFUSED_UPWARD"
+                        } else {
+                            "VF_RESIDUAL_EXCEEDS_TOLERANCE"
+                        },
+                        format!("untouched idx={} not exact", point.idx),
+                    );
+                }
+                continue;
+            }
+            if edit_f == 0 {
+                if point.delta_f_mhz != 0 {
+                    return reject(
+                        if point.delta_f_mhz > 0 {
+                            "VF_REFUSED_UPWARD"
+                        } else {
+                            "VF_RESIDUAL_EXCEEDS_TOLERANCE"
+                        },
+                        format!("voltage-only idx={} frequency not exact", point.idx),
+                    );
+                }
+            } else if !(-10..=0).contains(&point.delta_f_mhz) {
+                return reject(
+                    if point.delta_f_mhz > 0 {
+                        "VF_REFUSED_UPWARD"
+                    } else {
+                        "VF_RESIDUAL_EXCEEDS_TOLERANCE"
+                    },
+                    format!("edited idx={} frequency outside [requested-10, requested]", point.idx),
+                );
+            }
+            if point.delta_v_mv.abs() > 1 {
+                return reject(
+                    "VF_RESIDUAL_EXCEEDS_TOLERANCE",
+                    format!("edited idx={} voltage residual exceeds 1 mV", point.idx),
+                );
+            }
+            if edit_v > 0 && point.delta_v_mv != 0 {
+                return reject(
+                    "VF_REFUSED_UPWARD",
+                    format!("upward-voltage idx={} not exact", point.idx),
+                );
+            }
+        }
+    }
+    let mut flags = Vec::new();
+    for (point, edit) in points.iter().zip(&edits) {
+        if edit.0 == 0 && edit.1 == 0 && (point.delta_f_mhz != 0 || point.delta_v_mv != 0) {
             flags.push(format!(
                 "VF_NEIGHBOR_SPILL idx={} deltaF={} deltaV={}",
                 point.idx, point.delta_f_mhz, point.delta_v_mv
@@ -813,6 +1181,28 @@ fn fail(error_code: &str, message: impl Into<String>) -> Value {
     }}})
 }
 
+/// Stamp the authoritative per-device latch state onto an existing
+/// perControl.vfCurve envelope. Additive only: the original diagnostic,
+/// rollback record and curves are never touched.
+fn stamp_vf_envelope(result: &mut Value, device_key: &str) {
+    let Some(entry) = result
+        .get_mut("perControl")
+        .and_then(|per_control| per_control.get_mut("vfCurve"))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    entry.insert("deviceKey".to_string(), json!(device_key));
+    // Never downgrade an explicitly pending envelope (an unverified
+    // rollback on a keyless fixture still reports cleanup-pending).
+    let pending = entry
+        .get("cleanupPending")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || cleanup_latched(device_key);
+    entry.insert("cleanupPending".to_string(), json!(pending));
+}
+
 fn scalar_controls_ok(result: &Value) -> bool {
     ["gpuFreqOffsetMhz", "gpuVoltOffsetV"].iter().all(|key| {
         result["perControl"][key]["ok"] == json!(true)
@@ -827,7 +1217,7 @@ fn scalar_controls_ok(result: &Value) -> bool {
 /// verifying each read-back. Every failure path attempts to put the original
 /// curve/offsets back and returns an error envelope, so the profile is never
 /// committed from a partial bracket.
-pub fn apply_vf_curve_with_offsets(
+fn apply_vf_curve_with_offsets_inner(
     settings: &Value,
     caps: &Value,
     backend: &mut dyn VfBackend,
@@ -902,6 +1292,20 @@ pub fn apply_vf_curve_with_offsets(
     }})
 }
 
+pub fn apply_vf_curve_with_offsets(
+    settings: &Value,
+    caps: &Value,
+    backend: &mut dyn VfBackend,
+    apply_offsets: &mut dyn FnMut(f64, f64) -> Value,
+    options: &VfVerifyOptions,
+) -> Value {
+    let device_key = device_key_for(caps);
+    let mut result =
+        apply_vf_curve_with_offsets_inner(settings, caps, backend, apply_offsets, options);
+    stamp_vf_envelope(&mut result, &device_key);
+    result
+}
+
 /// Battlemage-class adapter detection for driver-normalized VF acceptance.
 pub fn is_battlemage(caps: &Value) -> bool {
     // D-PTL: Panther Lake PCI identity wins over the name tokens below.
@@ -964,44 +1368,53 @@ impl VfCapture<'_> {
         {
             return None;
         }
-        let shift = i64::from(fresh[0].0) - i64::from(self.stock[0].0);
+        // The fresh STOCK grid must be the captured grid in normalized
+        // shape: exact frequencies and at most a uniform origin shift
+        // (plus 1 mV of read-back noise) away. A moved grid outside that
+        // tolerance cannot be rebased safely, so no target is offered.
+        if !normalized_points_match(&canonical(self.stock), &canonical(fresh)) {
+            return None;
+        }
         let mut target = Vec::with_capacity(fresh.len());
-        for ((&(v, f), &(old_v, old_f)), &(live_v, live_f)) in
+        for ((&(v, _f), &(old_v, _old_f)), &(live_v, live_f)) in
             fresh.iter().zip(self.stock).zip(self.live)
         {
-            // Equal signed deltas at every index also prove identical spacing.
-            if f != old_f || i64::from(v) - i64::from(old_v) != shift {
-                return None;
-            }
             target.push((restore_mv(v, live_v, old_v)?, live_f));
         }
         prepare_vf_curve_for_driver(&canonical(&target), self.range)?;
         Some(target)
     }
 
-    fn fresh_target(&self, backend: &mut dyn VfBackend) -> Option<(NativeCurve, bool)> {
+    fn fresh_target(&self, backend: &mut dyn VfBackend) -> Option<NativeCurve> {
         if backend.read_offsets().ok()? != self.offsets {
             return None;
         }
         let stock = backend.read_stock().ok()?;
         let target = self.target(&stock)?;
-        if backend.read_offsets().ok()? != self.offsets || backend.read_stock().ok()? != stock {
+        if backend.read_offsets().ok()? != self.offsets {
             return None;
         }
-        Some((target, stock == self.stock))
+        // The bracket STOCK re-read is judged in normalized shape, not by
+        // equality: a re-solved origin between the two reads is not a move.
+        let stock_recheck = backend.read_stock().ok()?;
+        if !normalized_native_match(&stock, &stock_recheck) {
+            return None;
+        }
+        Some(target)
     }
 
     fn verify(
         &self,
         backend: &mut dyn VfBackend,
         options: &VfVerifyOptions,
-        unchanged: bool,
         residual: &mut Option<NativeCurve>,
     ) -> bool {
         let offsets = backend.read_offsets();
         let stock = backend.read_stock();
-        // Unlike admission, a rollback quorum must agree in absolute coordinates.
-        // Keep the last observed LIVE even if another getter invalidates the proof.
+        // A rollback quorum must agree in normalized shape: exact
+        // frequencies, one common origin within tolerance, residual
+        // within 1 mV. Keep the last observed LIVE even if another
+        // getter invalidates the proof.
         let quorum = options.quorum.clamp(1, options.max_attempts.max(1)).max(2);
         for index in 0..quorum {
             if index != 0 && options.poll_ms != 0 {
@@ -1012,7 +1425,7 @@ impl VfCapture<'_> {
             };
             let unstable = residual
                 .as_ref()
-                .is_some_and(|previous| previous != &points);
+                .is_some_and(|previous| !normalized_native_match(previous, &points));
             *residual = Some(points);
             if unstable {
                 return false;
@@ -1021,8 +1434,12 @@ impl VfCapture<'_> {
         let (Ok(stock), Some(points)) = (stock, residual.as_ref()) else {
             return false;
         };
+        let stock_stable = backend
+            .read_stock()
+            .map(|recheck| normalized_native_match(&stock, &recheck))
+            .unwrap_or(false);
         if offsets != Ok(self.offsets)
-            || backend.read_stock().as_ref() != Ok(&stock)
+            || !stock_stable
             || backend.read_offsets() != Ok(self.offsets)
             || !is_valid_native_vf_curve(Some(&canonical(points)), self.range)
         {
@@ -1031,21 +1448,7 @@ impl VfCapture<'_> {
         let Some(expected) = self.target(&stock) else {
             return false;
         };
-        if points == &expected {
-            return true;
-        }
-        // The legacy 1 mV allowance applies only if neither grid moved.
-        if !unchanged || stock != self.stock || points.len() != expected.len() {
-            return false;
-        }
-        let delta = i64::from(points[0].0) - i64::from(expected[0].0);
-        delta.abs() == 1
-            && points
-                .iter()
-                .zip(expected)
-                .all(|(&(v, f), (want_v, want_f))| {
-                    f == want_f && i64::from(v) - i64::from(want_v) == delta
-                })
+        normalized_native_match(&expected, points)
     }
 }
 
@@ -1062,10 +1465,10 @@ fn restore_previous_curve(
     invalidate_proofs_for_device(device_key);
     let mut residual = None;
     let mut set_result = None;
-    let restored = if let Some((target, unchanged)) = capture.fresh_target(backend) {
+    let restored = if let Some(target) = capture.fresh_target(backend) {
         let status = backend.write_curve(&target);
         set_result = Some(status);
-        capture.verify(backend, options, unchanged, &mut residual) && status == 0
+        capture.verify(backend, options, &mut residual) && status == 0
     } else {
         false
     };
@@ -1087,6 +1490,8 @@ fn restore_previous_curve(
     let mut entry = json!({
         "ok": false,
         "errorCode": if restored { cause_code } else { "cleanup-pending" },
+        "deviceKey": device_key,
+        "cleanupPending": cleanup_latched(device_key),
         "readBackEqual": false,
         "silentNoop": false,
         "restored": restored,
@@ -1119,8 +1524,20 @@ fn restore_previous_curve(
     json!({"ok": false, "perControl": {"vfCurve": entry}})
 }
 
-/// Apply one custom VF curve. Returns `{ok, perControl:{vfCurve:...}}`.
 pub fn apply_vf_curve(
+    settings: &Value,
+    caps: &Value,
+    backend: &mut dyn VfBackend,
+    options: &VfVerifyOptions,
+) -> Value {
+    let device_key = device_key_for(caps);
+    let mut result = apply_vf_curve_inner(settings, caps, backend, options);
+    stamp_vf_envelope(&mut result, &device_key);
+    result
+}
+
+/// Apply one custom VF curve. Returns `{ok, perControl:{vfCurve:...}}`.
+fn apply_vf_curve_inner(
     settings: &Value,
     caps: &Value,
     backend: &mut dyn VfBackend,
@@ -1270,6 +1687,7 @@ pub fn apply_vf_curve(
             uniform_voltage_shift_mv(&curve, &reference).is_some_and(|shift| shift != 0);
         prepared = rebased;
     }
+    let mode = resolve_envelope_mode(settings, options, reset);
     // Offsets and STOCK bracket two exact LIVE reads on this bound adapter.
     if backend.read_live().as_ref() != Ok(&live)
         || backend.read_stock().as_ref() != Ok(&stock)
@@ -1321,46 +1739,71 @@ pub fn apply_vf_curve(
         }}});
     }
 
-    if !reset {
+    // UD3: replay is skipped for search-admission and restore applies.
+    // A search apply must never re-derive (or delete) a manual proof, and a
+    // restore always takes a fresh setter write + verify, never a shortcut.
+    if !reset && mode != EnvelopeMode::Restore && !options.search_admission {
         if let Some(proven) = proven_for(&prepared, &stock_canonical, &live_canonical) {
-            let key = proof_key(&device_key, &scalar_key, &proven.request);
+            let key = proof_key(&device_key, &scalar_key, &proven.request, mode);
             let stored = lock(session_proofs()).get(&key).cloned();
             if let Some(stored) = stored {
-                if stored.effective == proven.live {
-                    let replay_outcome = envelope_verdict(
+                if stored.effective == proven.live && stored.mode == mode {
+                    // Re-derive the verdict on the original acceptance basis:
+                    // edited vs the pre-LIVE at acceptance, through the
+                    // current coherent STOCK bracket. A proof that no
+                    // longer passes this mode's verdict never replays.
+                    let pre_live_synth: Vec<VfCurvePoint> = stored
+                        .pre_norm
+                        .iter()
+                        .zip(&stock_canonical)
+                        .map(|(&(pre_f, pre_v), stock)| VfCurvePoint {
+                            voltage_v: stock.voltage_v + pre_v as f64 / 1000.0,
+                            freq_mhz: stock.freq_mhz + pre_f as f64,
+                        })
+                        .collect();
+                    let stock_after_synth: Vec<VfCurvePoint> = stock_canonical
+                        .iter()
+                        .map(|stock| VfCurvePoint {
+                            voltage_v: stock.voltage_v + stored.stock_after_shift_mv as f64 / 1000.0,
+                            freq_mhz: stock.freq_mhz,
+                        })
+                        .collect();
+                    let replay_outcome = envelope_verdict_mode(
                         &prepared,
                         &stock_canonical,
+                        &pre_live_synth,
                         &live_canonical,
-                        &stock_canonical,
-                        &stock_canonical,
+                        &stock_after_synth,
+                        &stock_after_synth,
                         &range,
+                        mode,
                     );
-                    let exact_norm = proven.live == proven.request;
-                    let mut diagnostic = VfDiagnostic::new(if exact_norm {
-                        "VF_ACCEPTED_EXACT"
-                    } else {
-                        "VF_ACCEPTED_NORMALIZED"
-                    });
-                    diagnostic.set_points(replay_outcome.points);
-                    diagnostic.proof_source = "session_replay".to_string();
-                    diagnostic.set_verify_reason("session replay");
-                    let freq_deltas: Vec<i64> = live_canonical
-                        .iter()
-                        .zip(&prepared)
-                        .map(|(a, b)| mh_i64(a) - mh_i64(b))
-                        .collect();
-                    let max_abs = freq_deltas.iter().map(|d| d.abs()).max().unwrap_or(0);
-                    return json!({"ok": true, "perControl": {"vfCurve": {
-                        "ok": true, "readBackEqual": false,
-                        "normalized": !exact_norm,
-                        "driverAdjusted": false, "silentNoop": false,
-                        "activationVerdict": if exact_norm { VF_VERDICT_EXACT } else { VF_VERDICT_SMALL },
-                        "frequencyDeltas": freq_deltas,
-                        "maxFrequencyDeltaMhz": max_abs,
-                        "originDriftMv": 0,
-                        "readBackCurve": curve_json(&live_canonical),
-                        "vfDiagnostic": diagnostic,
-                    }}});
+                    if replay_outcome.accept {
+                        let mut diagnostic = VfDiagnostic::new(replay_outcome.code);
+                        diagnostic.set_points(replay_outcome.points);
+                        for flag in replay_outcome.flags {
+                            diagnostic.push_flag(flag);
+                        }
+                        diagnostic.proof_source = "session_replay".to_string();
+                        diagnostic.set_verify_reason("session replay");
+                        let freq_deltas: Vec<i64> = live_canonical
+                            .iter()
+                            .zip(&prepared)
+                            .map(|(a, b)| mh_i64(a) - mh_i64(b))
+                            .collect();
+                        let max_abs = freq_deltas.iter().map(|d| d.abs()).max().unwrap_or(0);
+                        return json!({"ok": true, "perControl": {"vfCurve": {
+                            "ok": true, "readBackEqual": false,
+                            "normalized": proven.live != proven.request,
+                            "driverAdjusted": false, "silentNoop": false,
+                            "activationVerdict": if replay_outcome.code == "VF_ACCEPTED_EXACT" { VF_VERDICT_EXACT } else { VF_VERDICT_SMALL },
+                            "frequencyDeltas": freq_deltas,
+                            "maxFrequencyDeltaMhz": max_abs,
+                            "originDriftMv": 0,
+                            "readBackCurve": curve_json(&live_canonical),
+                            "vfDiagnostic": diagnostic,
+                        }}});
+                    }
                 }
                 lock(session_proofs()).remove(&key);
             }
@@ -1479,20 +1922,59 @@ pub fn apply_vf_curve(
             "readBackCurve": curve_json(&after),
         });
         if envelope_bracket {
-            let outcome = envelope_verdict(
+            let outcome = envelope_verdict_mode(
                 &prepared,
                 &stock_canonical,
+                &live_canonical,
                 &after,
                 &stock_before_verify,
                 &stock_after_verify,
                 &range,
+                mode,
             );
             let mut diagnostic = VfDiagnostic::new(outcome.code);
-            diagnostic.set_points(outcome.points);
-            for flag in outcome.flags {
-                diagnostic.push_flag(flag);
+            diagnostic.set_points(outcome.points.clone());
+            for flag in &outcome.flags {
+                diagnostic.push_flag(flag.clone());
             }
             diagnostic.setter_count = 1;
+            let bracket_coherent = stock_bracket_coherent(
+                &stock_canonical, &stock_before_verify, &stock_after_verify, &range,
+            );
+            if !bracket_coherent && mode != EnvelopeMode::Restore {
+                // An absolute-exact read-back through an incoherent STOCK
+                // bracket is never accepted by relabeling it exact: roll
+                // back like any other rejected write. (With a coherent
+                // bracket, absolute exactness already proves every
+                // normalized frequency and relative voltage.) Restore
+                // legs (UD1) are the one exception: exact-to-target is
+                // the evidence, and the final restoration check gates.
+                let cause_code = match outcome.code {
+                    "VF_REFUSED_UPWARD" => "readback-upward",
+                    "VF_PLATEAU_CLAMPED" | "VF_IGNORED_EDIT" => "driver-invalid-readback",
+                    _ => "readback-unstable",
+                };
+                let mut result = restore_previous_curve(
+                    backend, &capture, &device_key, Some(&after), options, cause_code,
+                    "the exact read-back did not pass the STOCK-bracket verdict; the profile was not activated.".to_owned(),
+                );
+                let entry_ref = &mut result["perControl"]["vfCurve"];
+                let rollback_attempted =
+                    entry_ref["rollback"]["attempted"].as_bool().unwrap_or(false);
+                let rollback_reason = entry_ref["rollback"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                diagnostic.rollback = VfRollbackDiagnostic {
+                    attempted: rollback_attempted,
+                    setter_count: 1 + usize::from(rollback_attempted),
+                    reason: rollback_reason.clone(),
+                };
+                diagnostic.set_rollback_reason(&rollback_reason);
+                diagnostic.set_verify_reason(&outcome.verify_reason.clone());
+                entry_ref["vfDiagnostic"] = json!(diagnostic);
+                return result;
+            }
             diagnostic.code = "VF_ACCEPTED_EXACT".to_string();
             record_proof_acceptance(
                 &device_key,
@@ -1500,6 +1982,16 @@ pub fn apply_vf_curve(
                 &prepared,
                 &stock_canonical,
                 &after,
+                &live_canonical,
+                stock_after_verify
+                    .first()
+                    .map(|p| mv_i64(p))
+                    .unwrap_or(0)
+                    - stock_canonical
+                        .first()
+                        .map(|p| mv_i64(p))
+                        .unwrap_or(0),
+                mode,
                 reset,
             );
             if latched_reset_pending_clear && verify_stock_recovery(backend, &range) {
@@ -1522,13 +2014,15 @@ pub fn apply_vf_curve(
             }
         }
         let envelope_outcome = if !options.search_admission {
-            Some(envelope_verdict(
+            Some(envelope_verdict_mode(
                 &prepared,
                 &stock_canonical,
+                &live_canonical,
                 &after,
                 &stock_before_verify,
                 &stock_after_verify,
                 &range,
+                mode,
             ))
         } else {
             None
@@ -1537,7 +2031,7 @@ pub fn apply_vf_curve(
             && !voltage_only_change
             && envelope_outcome
                 .as_ref()
-                .map(|outcome| outcome.code != "VF_PLATEAU_CLAMPED")
+                .map(|outcome| !matches!(outcome.code, "VF_PLATEAU_CLAMPED" | "VF_IGNORED_EDIT"))
                 .unwrap_or(true)
         {
             return json!({"ok": false, "perControl": {"vfCurve": {
@@ -1642,6 +2136,16 @@ pub fn apply_vf_curve(
                 &prepared,
                 &stock_canonical,
                 &after,
+                &live_canonical,
+                stock_after_verify
+                    .first()
+                    .map(|p| mv_i64(p))
+                    .unwrap_or(0)
+                    - stock_canonical
+                        .first()
+                        .map(|p| mv_i64(p))
+                        .unwrap_or(0),
+                mode,
                 reset,
             );
             if latched_reset_pending_clear && verify_stock_recovery(backend, &range) {
@@ -1657,7 +2161,7 @@ pub fn apply_vf_curve(
         }
         let cause_code = match outcome.code {
             "VF_REFUSED_UPWARD" => "readback-upward",
-            "VF_PLATEAU_CLAMPED" => "driver-invalid-readback",
+            "VF_PLATEAU_CLAMPED" | "VF_IGNORED_EDIT" => "driver-invalid-readback",
             _ => "readback-unstable",
         };
         let cause = match outcome.code {
@@ -1666,6 +2170,9 @@ pub fn apply_vf_curve(
             }
             "VF_PLATEAU_CLAMPED" => {
                 "The driver clamped a plateau edit to STOCK; the profile was not activated.".to_owned()
+            }
+            "VF_IGNORED_EDIT" => {
+                "The driver returned an edited point at its previous LIVE value; the profile was not activated.".to_owned()
             }
             _ => "The driver normalized beyond tolerance; the profile was not activated.".to_owned(),
         };
@@ -1779,7 +2286,49 @@ mod tests {
             poll_ms: 0,
             driver_authoritative: authoritative,
             search_admission: false,
+            manual_adaptive_normalization: false,
+            manual_strict_normalization: false,
+            restore_normalization: false,
         }
+    }
+
+    fn adaptive_opts() -> VfVerifyOptions {
+        VfVerifyOptions {
+            manual_adaptive_normalization: true,
+            ..opts(true)
+        }
+    }
+
+    fn adaptive_curve10(mods: &[(usize, i64, i64)]) -> Value {
+        let mut settings = curve10(748, mods);
+        settings["vfCurveAdaptiveNormalization"] = json!(true);
+        settings
+    }
+
+    fn strict_opts() -> VfVerifyOptions {
+        VfVerifyOptions {
+            manual_strict_normalization: true,
+            ..opts(true)
+        }
+    }
+
+    fn strict_curve10(mods: &[(usize, i64, i64)]) -> Value {
+        let mut settings = curve10(748, mods);
+        settings["vfCurveStrictNormalization"] = json!(true);
+        settings
+    }
+
+    fn restore_opts() -> VfVerifyOptions {
+        VfVerifyOptions {
+            restore_normalization: true,
+            ..opts(true)
+        }
+    }
+
+    fn restore_curve10(mods: &[(usize, i64, i64)]) -> Value {
+        let mut settings = curve10(748, mods);
+        settings["vfCurveRestoreWrite"] = json!(true);
+        settings
     }
 
     fn search_opts() -> VfVerifyOptions {
@@ -1789,6 +2338,9 @@ mod tests {
             poll_ms: 0,
             driver_authoritative: true,
             search_admission: true,
+            manual_adaptive_normalization: false,
+            manual_strict_normalization: false,
+            restore_normalization: false,
         }
     }
 
@@ -2091,6 +2643,105 @@ mod tests {
             .is_some_and(|message| message.contains("adoption allowance")));
     }
 
+    #[test]
+    fn search_admission_accepts_120mhz_downward_resolve_and_top_boundaries() {
+        let prior = vec![(800, 1990), (1000, 2490), (1200, 2990)];
+        // A legitimate whole-table re-solve: one point resolves -120 MHz
+        // below the request while the top stays within the allowance.
+        // Manual adaptive limits (delta in [-10, 0]) must never gate Auto.
+        let mut backend = Mock {
+            live: prior.clone(),
+            after: Some(vec![(800, 1990), (1000, 2380), (1200, 2980)]),
+            ..Mock::default()
+        };
+        let result = apply_vf_curve(&json!({"vfCurve": points()}), &caps(), &mut backend, &search_opts());
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["perControl"]["vfCurve"]["searchAdmission"], json!(true));
+        assert_eq!(result["perControl"]["vfCurve"]["topDeltaMhz"], json!(-20));
+        assert_eq!(result["perControl"]["vfCurve"]["activationVerdict"], json!(VF_VERDICT_SMALL));
+        assert_eq!(result["perControl"]["vfCurve"]["largeDeviations"], json!([{"index": 1, "deltaMhz": -120}]));
+
+        // A +10 MHz neighbor resolve with an exact top is within allowance.
+        let mut backend = Mock {
+            live: prior.clone(),
+            after: Some(vec![(800, 2010), (1000, 2500), (1200, 3000)]),
+            ..Mock::default()
+        };
+        let result = apply_vf_curve(&json!({"vfCurve": points()}), &caps(), &mut backend, &search_opts());
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["perControl"]["vfCurve"]["topDeltaMhz"], json!(0));
+
+        // The +50 MHz top allowance is inclusive.
+        let mut backend = Mock {
+            live: prior.clone(),
+            after: Some(vec![(800, 2050), (1000, 2550), (1200, 3050)]),
+            ..Mock::default()
+        };
+        let result = apply_vf_curve(&json!({"vfCurve": points()}), &caps(), &mut backend, &search_opts());
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["perControl"]["vfCurve"]["topDeltaMhz"], json!(50));
+        assert_eq!(result["perControl"]["vfCurve"]["activationVerdict"], json!("adopted-upward"));
+    }
+
+    #[test]
+    fn search_admission_refuses_top_plus51() {
+        let prior = vec![(800, 1990), (1000, 2490), (1200, 2990)];
+        let mut backend = Mock {
+            live: prior.clone(),
+            after: Some(vec![(800, 2051), (1000, 2551), (1200, 3051)]),
+            restore_after: Some(prior),
+            ..Mock::default()
+        };
+        let result = apply_vf_curve(&json!({"vfCurve": points()}), &caps(), &mut backend, &search_opts());
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["perControl"]["vfCurve"]["errorCode"], json!("readback-upward"));
+        assert_eq!(result["perControl"]["vfCurve"]["topDeltaMhz"], json!(51));
+        assert_eq!(result["perControl"]["vfCurve"]["rollback"]["ok"], true);
+    }
+
+    #[test]
+    fn mixed_adaptive_and_search_flags_strip_adaptive_in_auto_context() {
+        let mixed = json!({
+            "vfCurve": points(),
+            "vfCurveAdaptiveNormalization": true,
+            "vfCurveSearchAdmission": true,
+        });
+        let mut options = search_opts();
+        options.manual_adaptive_normalization = true;
+        assert!(!manual_adaptive_enabled(&mixed, &options, false), "manual adaptive must strip in an explicit Auto/search context");
+        let prior = vec![(800, 1990), (1000, 2490), (1200, 2990)];
+        let mut backend = Mock {
+            live: prior.clone(),
+            after: Some(vec![(800, 1990), (1000, 2380), (1200, 2980)]),
+            ..Mock::default()
+        };
+        let result = apply_vf_curve(&mixed, &caps(), &mut backend, &options);
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["perControl"]["vfCurve"]["searchAdmission"], json!(true), "Auto admission, not manual adaptive, decided");
+    }
+
+    #[test]
+    fn auto_search_acceptance_creates_no_manual_proof() {
+        let _serial = lock_stores();
+        clear_cleanup_latch_and_proofs("test-auto-no-proof");
+        let caps = caps_with_device_key("test-auto-no-proof");
+        let prior = vec![(800, 1990), (1000, 2490), (1200, 2990)];
+        let mut backend = Mock {
+            live: prior.clone(),
+            after: Some(vec![(800, 1990), (1000, 2470), (1200, 2980)]),
+            ..Mock::default()
+        };
+        let settings = json!({"vfCurve": points()});
+        let searched = apply_vf_curve(&settings, &caps, &mut backend, &search_opts());
+        assert_eq!(searched["ok"], true, "{searched}");
+        assert_eq!(backend.writes.len(), 1);
+        // A manual strict apply of the same request must NOT replay any
+        // Auto acceptance: it writes again and is rejected as a no-op
+        // against the already-resolved LIVE curve, never proof-accepted.
+        let manual = apply_vf_curve(&settings, &caps, &mut backend, &opts(true));
+        assert!(backend.writes.len() > 1, "manual apply must call the setter, not replay Auto: {manual}");
+        assert_ne!(manual["perControl"]["vfCurve"]["vfDiagnostic"]["proofSource"], json!("session_replay"));
+    }
     fn activation_profile(auto: bool) -> Value {
         json!({
             "name": if auto { "Auto OC VFCurve" } else { "Manual profile" },
@@ -2551,7 +3202,7 @@ mod tests {
     }
 
     #[test]
-    fn a_small_normalization_is_committable() {
+    fn a_small_normalization_with_an_ignored_point_is_refused() {
         let mut backend = Mock {
             live: vec![(800, 1990), (1000, 2490), (1200, 2990)],
             after: Some(vec![(800, 1990), (1000, 2500), (1200, 3000)]),
@@ -2563,15 +3214,8 @@ mod tests {
             &mut backend,
             &opts(true),
         );
-        assert_eq!(result["ok"], true);
-        assert_eq!(
-            result["perControl"]["vfCurve"]["activationVerdict"],
-            "normalized-small"
-        );
-        assert_eq!(
-            result["perControl"]["vfCurve"]["maxFrequencyDeltaMhz"],
-            json!(10)
-        );
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(backend.writes.len(), 2);
     }
 
     #[test]
@@ -2896,6 +3540,13 @@ mod tests {
                 assert_eq!(e["residualCurve"], e["rejectedCurve"]);
             }
         }
+
+        fn restored(&mut self) {
+            let e = self.reject();
+            assert_eq!(e["restored"], true, "{e}");
+            assert_eq!(e["cleanupPending"], false, "{e}");
+            assert_ne!(e["errorCode"], "cleanup-pending", "{e}");
+        }
     }
 
     impl VfBackend for Script {
@@ -2992,7 +3643,15 @@ mod tests {
                 }
                 let mut s = Script::new(670, 807, 807);
                 s.fault = Some((phase, kind, if phase == 1 && kind == 0 { 4 } else { 2 }));
-                s.pending(phase == 2);
+                // A 1 mV single-read fault (stock or live) is normalized
+                // noise within tolerance; an offsets fault still refuses
+                // the bracket outright.
+                if kind == 2 {
+                    s.pending(phase == 2);
+                } else {
+                    s.restored();
+                    assert_eq!(s.writes.len(), 2);
+                }
             }
             for change in 0..5 {
                 let mut s = Script::new(670, 807, 807);
@@ -3006,13 +3665,20 @@ mod tests {
                     3 => grid.clear(),
                     _ => grid[0].0 = 0,
                 }
-                s.pending(phase == 2);
+                // A 1 mV STOCK-grid bend is within normalized tolerance;
+                // frequency, count and validity breaks still refuse.
+                if change == 1 {
+                    s.restored();
+                    assert_eq!(s.writes.len(), 2);
+                } else {
+                    s.pending(phase == 2);
+                }
             }
         }
     }
 
     #[test]
-    fn rollback_requires_exact_relative_restore_or_ordinary_one_mv() {
+    fn rollback_verifies_normalized_restore_shape_origin_and_setter_status() {
         for change in 0..8 {
             let mut s = Script::new(670, 807, 807);
             match change {
@@ -3027,19 +3693,37 @@ mod tests {
                 6 => s.live[2][1].0 = 0,
                 _ => s.restore_status = 99,
             }
-            s.pending(true);
+            match change {
+                // Origin-shifted (+/-137 mV, +1 mV) and single-point 1 mV
+                // residual restores verify in normalized shape.
+                0 | 1 | 3 => {
+                    s.restored();
+                    assert_eq!(s.writes.len(), 2);
+                }
+                _ => s.pending(true),
+            }
         }
         let mut s = Script::new(670, 670, 670);
         s.live[2] = b580(671, true);
         assert_eq!(s.reject()["restored"], true);
         let mut moved = Script::new(670, 807, 670);
         moved.live[2] = b580(671, true);
-        moved.pending(true);
+        moved.restored();
+        assert_eq!(moved.writes.len(), 2);
         for v in [672, 807] {
             let mut s = Script::new(670, 670, 670);
             s.live[2] = b580(v, true);
-            s.pending(true);
+            s.restored();
+            assert_eq!(s.writes.len(), 2);
         }
+        // Genuine bounds stay latched: an origin shift beyond tolerance
+        // and a shape residual beyond 1 mV are not normalized noise.
+        let mut s = Script::new(670, 670, 670);
+        s.live[2] = b580(821, true);
+        s.pending(true);
+        let mut s = Script::new(670, 670, 670);
+        s.live[2][1].0 += 2;
+        s.pending(true);
         let mut s = Script::new(670, 670, 670);
         s.restore_status = 88;
         let e = s.reject();
@@ -3508,25 +4192,12 @@ mod tests {
     }
 
     #[test]
-    fn envelope_spill_and_small_residuals_accept() {
-        let mut backend = envelope_backend(modified10(748, &[(4, 0, -10), (5, 0, -90)]));
-        let result = apply_vf_curve(
-            &curve10(748, &[(5, 0, -100)]),
-            &caps(),
-            &mut backend,
-            &opts(true),
-        );
-        assert_eq!(result["ok"], true, "{result}");
-        let flags = result["perControl"]["vfCurve"]["vfDiagnostic"]["flags"]
-            .as_array()
-            .unwrap();
-        assert!(
-            flags
-                .iter()
-                .any(|f| f.as_str().unwrap().contains("VF_NEIGHBOR_SPILL")),
-            "{flags:?}"
-        );
-
+    fn envelope_bounded_default_accepts_spill_and_small_residuals() {
+        // Bounded default (MD1, restoring HEAD 802ce75 semantics): a 10 MHz
+        // downward residual on the edited point and a 10 MHz neighbor spill
+        // are accepted with one write; the spill is flagged. Ignored edits,
+        // upward residuals, plateaus, and reversals still refuse (covered by
+        // the tests below). Explicit strict opt-in rejects both (MD2).
         let mut backend = envelope_backend(modified10(748, &[(2, 0, -70)]));
         let result = apply_vf_curve(
             &curve10(748, &[(2, 0, -80)]),
@@ -3535,7 +4206,41 @@ mod tests {
             &opts(true),
         );
         assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(
+            result["perControl"]["vfCurve"]["vfDiagnostic"]["code"],
+            "VF_ACCEPTED_NORMALIZED",
+            "{result}"
+        );
         assert_eq!(backend.writes.len(), 1);
+
+        let mut backend = envelope_backend(modified10(748, &[(4, 0, -10), (5, 0, -100)]));
+        let result = apply_vf_curve(
+            &curve10(748, &[(5, 0, -100)]),
+            &caps(),
+            &mut backend,
+            &opts(true),
+        );
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(backend.writes.len(), 1);
+        let flags = result["perControl"]["vfCurve"]["vfDiagnostic"]["flags"]
+            .as_array()
+            .expect("spill flags");
+        assert!(
+            flags.iter().any(|flag| flag.as_str().is_some_and(|f| f.starts_with("VF_NEIGHBOR_SPILL idx=4"))),
+            "spill must be flagged: {flags:?}"
+        );
+
+        // Adaptive keeps untouched points exact too, so the spill above
+        // rejects even when the edited point itself is exact.
+        let mut backend = envelope_backend(modified10(748, &[(4, 0, -10), (5, 0, -100)]));
+        let result = apply_vf_curve(
+            &adaptive_curve10(&[(5, 0, -100)]),
+            &caps(),
+            &mut backend,
+            &adaptive_opts(),
+        );
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(backend.writes.len(), 2);
     }
 
     #[test]
@@ -3640,7 +4345,7 @@ mod tests {
     }
 
     #[test]
-    fn envelope_upward_points_require_exact() {
+    fn envelope_upward_points_require_exact_in_strict() {
         let mut backend = envelope_backend(modified10(748, &[(5, 0, 50)]));
         let result = apply_vf_curve(
             &curve10(748, &[(5, 0, 50)]),
@@ -3651,31 +4356,555 @@ mod tests {
         assert_eq!(result["ok"], true, "{result}");
         assert_eq!(backend.writes.len(), 1);
 
+        for effective in [40_i64, 60] {
+            let mut backend = envelope_backend(modified10(748, &[(5, 0, effective)]));
+            let result = apply_vf_curve(
+                &curve10(748, &[(5, 0, 50)]),
+                &caps(),
+                &mut backend,
+                &opts(true),
+            );
+            assert_eq!(result["ok"], false, "{result}");
+            assert_eq!(
+                result["perControl"]["vfCurve"]["vfDiagnostic"]["code"], "VF_REFUSED_UPWARD",
+                "{result}"
+            );
+            assert_eq!(backend.writes.len(), 2);
+        }
+    }
+
+    #[test]
+    fn envelope_adaptive_allows_only_ff_zero_downward_normalization() {
+        // Requested-10..requested on the normalized frequency, for both an
+        // overclock (+50 -> +40) and an underclock (-50 -> -60).
+        for (requested, effective) in [(50_i64, 40_i64), (50, 50), (-50, -60), (-50, -50)] {
+            let mut backend = envelope_backend(modified10(748, &[(5, 0, effective)]));
+            let result = apply_vf_curve(
+                &adaptive_curve10(&[(5, 0, requested)]),
+                &caps(),
+                &mut backend,
+                &adaptive_opts(),
+            );
+            assert_eq!(result["ok"], true, "{result}");
+            assert_eq!(backend.writes.len(), 1);
+        }
+        // +50 -> +60 and -50 -> -40 are above the requested normalized
+        // frequency (delta +10) and must refuse in adaptive too.
+        for (requested, effective) in [(50_i64, 60_i64), (-50, -40)] {
+            let mut backend = envelope_backend(modified10(748, &[(5, 0, effective)]));
+            let result = apply_vf_curve(
+                &adaptive_curve10(&[(5, 0, requested)]),
+                &caps(),
+                &mut backend,
+                &adaptive_opts(),
+            );
+            assert_eq!(result["ok"], false, "{result}");
+            assert_eq!(
+                result["perControl"]["vfCurve"]["vfDiagnostic"]["code"], "VF_REFUSED_UPWARD",
+                "{result}"
+            );
+            assert_eq!(backend.writes.len(), 2);
+        }
+        // The options bit alone is not enough: without the explicit
+        // settings boolean the manual path stays strict.
         let mut backend = envelope_backend(modified10(748, &[(5, 0, 40)]));
         let result = apply_vf_curve(
             &curve10(748, &[(5, 0, 50)]),
             &caps(),
             &mut backend,
-            &opts(true),
+            &adaptive_opts(),
         );
+        assert_eq!(result["ok"], false, "{result}");
+        // An invalid (non-boolean) settings value is strict as well.
+        let mut invalid = adaptive_curve10(&[(5, 0, 50)]);
+        invalid["vfCurveAdaptiveNormalization"] = json!("true");
+        let mut backend = envelope_backend(modified10(748, &[(5, 0, 40)]));
+        let result = apply_vf_curve(&invalid, &caps(), &mut backend, &adaptive_opts());
+        assert_eq!(result["ok"], false, "{result}");
+    }
+
+    #[test]
+    fn envelope_adaptive_refuses_reversal_ignored_and_voltage_safeguards() {
+        // Direction reversal: +5 requested, -5 effective (delta -10 is in
+        // range, but the effective edit reversed sign vs the pre-LIVE edit).
+        let mut backend = envelope_backend(modified10(748, &[(5, 0, -5)]));
+        let result = apply_vf_curve(
+            &adaptive_curve10(&[(5, 0, 5)]),
+            &caps(),
+            &mut backend,
+            &adaptive_opts(),
+        );
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(backend.writes.len(), 2);
+
+        // Ignored edit: requested +50 at idx5, driver returns the pre-LIVE
+        // (stock) point unchanged. The silent-noop shape check rejects it
+        // before any acceptance; it must never be accepted.
+        let mut backend = envelope_backend(stock10(748));
+        let result = apply_vf_curve(
+            &adaptive_curve10(&[(5, 0, 50)]),
+            &caps(),
+            &mut backend,
+            &adaptive_opts(),
+        );
+        assert_eq!(result["ok"], false, "{result}");
+
+        // Voltage safeguard: residual beyond 1 mV on an edited point.
+        let mut backend = envelope_backend(modified10(748, &[(5, 2, -100)]));
+        let result = apply_vf_curve(
+            &adaptive_curve10(&[(5, 0, -100)]),
+            &caps(),
+            &mut backend,
+            &adaptive_opts(),
+        );
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(backend.writes.len(), 2);
+
+        // Upward-voltage edit must be exact: +10 mV requested, +9 mV actual.
+        let mut backend = envelope_backend(modified10(748, &[(5, 9, 0)]));
+        let result = apply_vf_curve(
+            &adaptive_curve10(&[(5, 10, 0)]),
+            &caps(),
+            &mut backend,
+            &adaptive_opts(),
+        );
+        assert_eq!(result["ok"], false, "{result}");
         assert_eq!(
             result["perControl"]["vfCurve"]["vfDiagnostic"]["code"], "VF_REFUSED_UPWARD",
             "{result}"
         );
         assert_eq!(backend.writes.len(), 2);
 
-        let mut backend = envelope_backend(modified10(748, &[(5, 0, 60)]));
+        // A 1 mV downward voltage residual on a frequency-edited point is
+        // within the kept safeguard.
+        let mut backend = envelope_backend(modified10(748, &[(5, -1, -100)]));
         let result = apply_vf_curve(
-            &curve10(748, &[(5, 0, 50)]),
+            &adaptive_curve10(&[(5, 0, -100)]),
+            &caps(),
+            &mut backend,
+            &adaptive_opts(),
+        );
+        assert_eq!(result["ok"], true, "{result}");
+    }
+
+    #[test]
+    fn manual_adaptive_mode_isolation() {
+        let adaptive = json!({"vfCurve": [], "vfCurveAdaptiveNormalization": true});
+        let mut options = adaptive_opts();
+        assert!(manual_adaptive_enabled(&adaptive, &options, false));
+        assert!(!manual_adaptive_enabled(&adaptive, &options, true), "reset stays strict");
+        options.search_admission = true;
+        assert!(!manual_adaptive_enabled(&adaptive, &options, false), "search stays isolated");
+        let autotuned = json!({"vfCurve": [], "vfCurveAdaptiveNormalization": true, "vfCurveAutoTuned": true});
+        assert!(!manual_adaptive_enabled(&autotuned, &adaptive_opts(), false), "autotune stays isolated");
+        let invalid = json!({"vfCurve": [], "vfCurveAdaptiveNormalization": 1});
+        assert!(!manual_adaptive_enabled(&invalid, &adaptive_opts(), false), "invalid stays strict");
+    }
+
+    #[test]
+    fn envelope_strict_opt_in_rejects_residual_and_spill() {
+        // Explicit strict (MD2): the same fixtures the bounded default
+        // accepts reject under the strict opt-in, with rollback.
+        let mut backend = envelope_backend(modified10(748, &[(2, 0, -70)]));
+        let result = apply_vf_curve(
+            &strict_curve10(&[(2, 0, -80)]),
+            &caps(),
+            &mut backend,
+            &strict_opts(),
+        );
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(backend.writes.len(), 2);
+
+        let mut backend = envelope_backend(modified10(748, &[(4, 0, -10), (5, 0, -100)]));
+        let result = apply_vf_curve(
+            &strict_curve10(&[(5, 0, -100)]),
+            &caps(),
+            &mut backend,
+            &strict_opts(),
+        );
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(backend.writes.len(), 2);
+
+        // Exact under explicit strict still accepts with one write.
+        let mut backend = envelope_backend(modified10(748, &[(5, 0, -100)]));
+        let result = apply_vf_curve(
+            &strict_curve10(&[(5, 0, -100)]),
+            &caps(),
+            &mut backend,
+            &strict_opts(),
+        );
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(backend.writes.len(), 1);
+
+        // The marker without the caller option, and the option without the
+        // marker, both stay bounded: explicit intent needs both halves.
+        let mut backend = envelope_backend(modified10(748, &[(2, 0, -70)]));
+        let result = apply_vf_curve(
+            &strict_curve10(&[(2, 0, -80)]),
             &caps(),
             &mut backend,
             &opts(true),
         );
+        assert_eq!(result["ok"], true, "{result}");
+
+        let mut backend = envelope_backend(modified10(748, &[(2, 0, -70)]));
+        let result = apply_vf_curve(
+            &curve10(748, &[(2, 0, -80)]),
+            &caps(),
+            &mut backend,
+            &strict_opts(),
+        );
+        assert_eq!(result["ok"], true, "{result}");
+    }
+
+    #[test]
+    fn manual_strict_and_restore_classification() {
+        let strict = json!({"vfCurve": [], "vfCurveStrictNormalization": true});
+        assert!(manual_strict_enabled(&strict, &strict_opts(), false));
+        assert!(!manual_strict_enabled(&strict, &strict_opts(), true), "reset is restore-classified, never strict");
+        let mut search = strict_opts();
+        search.search_admission = true;
+        assert!(!manual_strict_enabled(&strict, &search, false), "search stays isolated");
+        let autotuned = json!({"vfCurve": [], "vfCurveStrictNormalization": true, "vfCurveAutoTuned": true});
+        assert!(!manual_strict_enabled(&autotuned, &strict_opts(), false), "autotune stays isolated");
+        let invalid = json!({"vfCurve": [], "vfCurveStrictNormalization": 1});
+        assert!(!manual_strict_enabled(&invalid, &strict_opts(), false), "invalid is bounded");
+
+        // Restore classification: marker or validated reset intent, with the
+        // restore option; search/autotuned never qualify.
+        let restore = json!({"vfCurve": [], "vfCurveRestoreWrite": true});
+        assert!(restore_enabled(&restore, &restore_opts(), false));
+        assert!(!restore_enabled(&restore, &opts(true), false), "marker alone is not enough");
+        assert!(!restore_enabled(&json!({"vfCurve": []}), &restore_opts(), false), "option alone is not enough");
+        let reset_settings = json!({"vfCurve": [], "vfCurveResetToDefault": true});
+        assert!(restore_enabled(&reset_settings, &restore_opts(), true), "reset leg classifies restore");
+        let restore_search = json!({"vfCurve": [], "vfCurveRestoreWrite": true, "vfCurveSearchAdmission": true});
+        assert!(!restore_enabled(&restore_search, &restore_opts(), false), "search wins over restore");
+        assert!(!restore_enabled(&json!({"vfCurve": [], "vfCurveBaseline": [], "vfCurveRestoreWrite": true, "powerLimitW": 150}), &restore_opts(), false), "S4: manual batch shape carrying the marker fails closed");
+        assert!(!restore_enabled(&json!({"vfCurveRestoreWrite": true}), &restore_opts(), false), "S4: marker without a curve is not restore context");
+
+        // Resolution priority: a QUALIFYING restore > strict > adaptive >
+        // bounded. A crafted payload carrying every marker at once is
+        // outside the exact restore shape, so S4 fails it closed to
+        // bounded instead of letting the restore marker win.
+        let all = json!({
+            "vfCurve": [], "vfCurveRestoreWrite": true,
+            "vfCurveStrictNormalization": true, "vfCurveAdaptiveNormalization": true,
+        });
+        let mut all_opts = restore_opts();
+        all_opts.manual_strict_normalization = true;
+        all_opts.manual_adaptive_normalization = true;
+        assert_eq!(resolve_envelope_mode(&all, &all_opts, false), EnvelopeMode::Bounded,
+            "S4: dual-marker crafted payload fails closed, never restore");
+        assert!(!restore_enabled(&all, &restore_opts(), false));
+        let strict_adaptive = json!({
+            "vfCurve": [], "vfCurveStrictNormalization": true, "vfCurveAdaptiveNormalization": true,
+        });
+        assert_eq!(resolve_envelope_mode(&strict_adaptive, &all_opts, false), EnvelopeMode::Strict);
+        assert!(!manual_adaptive_enabled(&strict_adaptive, &all_opts, false), "strict strips adaptive");
+        assert_eq!(resolve_envelope_mode(&json!({"vfCurve": []}), &opts(true), false), EnvelopeMode::Bounded);
+    }
+
+    #[test]
+    fn restore_absolute_exact_verdict_independent_of_incoherent_stock() {
+        // B2 (verdict level): an absolute-exact restore read-back accepts
+        // independently of STOCK-derived normalized residuals, for STOCK
+        // perturbations beyond the 10 MHz tolerance in both directions.
+        // The same fixture under Bounded still refuses, and a NON-exact
+        // restore read-back under the incoherent bracket still refuses.
+        let range: VfCurveRange = serde_json::from_value(
+            serde_json::from_str::<Value>(RANGE).unwrap()).unwrap();
+        let to_points = |tuples: &[(u32, u32)]| tuples.iter().map(|(mv, mhz)| VfCurvePoint {
+            voltage_v: *mv as f64 / 1000.0, freq_mhz: *mhz as f64,
+        }).collect::<Vec<_>>();
+        let stock = to_points(&stock10(748));
+        let target = to_points(&modified10(748, &[(5, 0, -100)]));
+        for delta in [20_i64, -20, 35, -50] {
+            let mut stock_after = stock.clone();
+            stock_after[5].freq_mhz += delta as f64;
+            let outcome = envelope_verdict_mode(
+                &target, &stock, &stock, &target, &stock, &stock_after, &range,
+                EnvelopeMode::Restore,
+            );
+            assert!(outcome.accept, "delta={delta} code={} reason={}", outcome.code, outcome.verify_reason);
+            assert_eq!(outcome.code, "VF_ACCEPTED_EXACT", "delta={delta}");
+            let bounded = envelope_verdict_mode(
+                &target, &stock, &stock, &target, &stock, &stock_after, &range,
+                EnvelopeMode::Bounded,
+            );
+            assert!(!bounded.accept, "delta={delta}: manual/bounded keeps the bracket gate");
+        }
+        // Non-exact restore under the same incoherent bracket: the
+        // normalized residual check still refuses (safeguards intact).
+        let mut stock_after = stock.clone();
+        stock_after[5].freq_mhz += 20.0;
+        let effective = to_points(&modified10(748, &[(5, 0, -80)]));
+        let outcome = envelope_verdict_mode(
+            &target, &stock, &stock, &effective, &stock, &stock_after, &range,
+            EnvelopeMode::Restore,
+        );
+        assert!(!outcome.accept, "non-exact restore must still refuse: {} {}", outcome.code, outcome.verify_reason);
+    }
+
+    #[test]
+    fn restore_accepts_residual_spill_and_exact_through_incoherent_bracket() {
+        // UD1: restore legs accept the bounded tolerance fixtures.
+        let mut backend = envelope_backend(modified10(748, &[(2, 0, -70)]));
+        let result = apply_vf_curve(
+            &restore_curve10(&[(2, 0, -80)]),
+            &caps(),
+            &mut backend,
+            &restore_opts(),
+        );
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(backend.writes.len(), 1);
+
+        let mut backend = envelope_backend(modified10(748, &[(4, 0, -10), (5, 0, -100)]));
+        let result = apply_vf_curve(
+            &restore_curve10(&[(5, 0, -100)]),
+            &caps(),
+            &mut backend,
+            &restore_opts(),
+        );
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(backend.writes.len(), 1);
+
+        // Exact-to-target through an incoherent STOCK bracket: accepted for
+        // restore (UD1), refused for bounded (MD3, covered by
+        // exact_absolute_readback_still_requires_a_coherent_stock_bracket).
+        // B2: the exception must hold for STOCK perturbations well beyond
+        // the 10 MHz normalized tolerance, in both directions -- the
+        // normalized residual is STOCK-relative noise once the read-back
+        // is absolute-exact to the validated target.
+        for delta in [20_i64, -20, 35, -50] {
+            let requested = modified10(748, &[(5, 0, -100)]);
+            let mut backend = envelope_backend(requested);
+            let mut incoherent = stock10(748);
+            incoherent[5].1 = (incoherent[5].1 as i64 + delta) as u32;
+            backend.stock_queue = vec![stock10(748), stock10(748), stock10(748), incoherent];
+            let result = apply_vf_curve(
+                &restore_curve10(&[(5, 0, -100)]),
+                &caps(),
+                &mut backend,
+                &restore_opts(),
+            );
+            assert_eq!(result["ok"], true, "delta={delta} {result}");
+            assert_eq!(backend.writes.len(), 1, "delta={delta}");
+        }
+        let mut incoherent = stock10(748);
+        incoherent[5].1 += 20;
+
+        // The marker without the restore option stays bounded: the same
+        // fixture refuses.
+        let requested = modified10(748, &[(5, 0, -100)]);
+        let mut backend = envelope_backend(requested);
+        backend.stock_queue = vec![stock10(748), stock10(748), stock10(748), incoherent];
+        let result = apply_vf_curve(
+            &restore_curve10(&[(5, 0, -100)]),
+            &caps(),
+            &mut backend,
+            &opts(true),
+        );
+        assert_eq!(result["ok"], false, "{result}");
+    }
+
+    #[test]
+    fn restore_still_refuses_upward_and_ignored_edits() {
+        // Upward-vs-stock point not exact: refused in restore too.
+        let mut backend = envelope_backend(modified10(748, &[(5, 0, 40)]));
+        let result = apply_vf_curve(
+            &restore_curve10(&[(5, 0, 50)]),
+            &caps(),
+            &mut backend,
+            &restore_opts(),
+        );
+        assert_eq!(result["ok"], false, "{result}");
         assert_eq!(
             result["perControl"]["vfCurve"]["vfDiagnostic"]["code"], "VF_REFUSED_UPWARD",
             "{result}"
         );
         assert_eq!(backend.writes.len(), 2);
+
+        // Ignored edit: idx5 (requested -5) returns at the pre-LIVE (stock)
+        // value while idx4 moved, so the shape check passes and the
+        // ignored-edit verdict is what refuses.
+        let mut backend = envelope_backend(modified10(748, &[(4, 0, -10)]));
+        let result = apply_vf_curve(
+            &restore_curve10(&[(5, 0, -5)]),
+            &caps(),
+            &mut backend,
+            &restore_opts(),
+        );
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(
+            result["perControl"]["vfCurve"]["vfDiagnostic"]["code"], "VF_IGNORED_EDIT",
+            "{result}"
+        );
+        assert_eq!(backend.writes.len(), 2);
+
+        // Plateau clamp still refuses in restore mode.
+        let mut backend = envelope_backend(stock10(748));
+        let result = apply_vf_curve(
+            &restore_curve10(&[(8, 0, -50), (9, 0, -50)]),
+            &caps(),
+            &mut backend,
+            &restore_opts(),
+        );
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(
+            result["perControl"]["vfCurve"]["vfDiagnostic"]["code"], "VF_PLATEAU_CLAMPED",
+            "{result}"
+        );
+
+        // Direction reversal vs the pre-LIVE edit still refuses.
+        let mut backend = envelope_backend(modified10(748, &[(5, 0, -5)]));
+        let result = apply_vf_curve(
+            &restore_curve10(&[(5, 0, 5)]),
+            &caps(),
+            &mut backend,
+            &restore_opts(),
+        );
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(backend.writes.len(), 2);
+    }
+
+    #[test]
+    fn restore_reset_leg_accepts_exact_stock_through_incoherent_bracket() {
+        // The stock-reset leg (vfCurveResetToDefault) classified restore by
+        // services reaches the core with the restore option; the exact
+        // STOCK read-back accepts through an incoherent bracket.
+        // B2: absolute-exact STOCK restoration accepts through STOCK
+        // perturbations beyond tolerance, in both directions.
+        for (delta, key) in [(20_i64, "test-restore-reset-leg"), (-25, "test-restore-reset-leg-neg")] {
+            let mut backend = envelope_backend(stock10(748));
+            backend.live = modified10(748, &[(5, 0, -100)]);
+            backend.restore_after = Some(stock10(748));
+            let mut incoherent = stock10(748);
+            incoherent[5].1 = (incoherent[5].1 as i64 + delta) as u32;
+            backend.stock_queue = vec![stock10(748), stock10(748), stock10(748), incoherent];
+            let mut reset_settings = curve10(748, &[]);
+            reset_settings["vfCurveResetToDefault"] = json!(true);
+            let result = apply_vf_curve(
+                &reset_settings,
+                &caps_with_device_key(key),
+                &mut backend,
+                &restore_opts(),
+            );
+            assert_eq!(result["ok"], true, "delta={delta} {result}");
+            assert_eq!(backend.writes.len(), 1, "delta={delta}");
+        }
+
+        // B1: an arbitrary reset target in the settings payload never
+        // reaches the setter -- the core replaces it with a freshly read
+        // driver STOCK curve before writing (device-bound target).
+        {
+            let mut backend = envelope_backend(stock10(748));
+            backend.live = modified10(748, &[(5, 0, -100)]);
+            backend.restore_after = Some(stock10(748));
+            let mut arbitrary = curve10(748, &[(5, 0, -100), (2, 0, -50)]);
+            arbitrary["vfCurveResetToDefault"] = json!(true);
+            let result = apply_vf_curve(
+                &arbitrary,
+                &caps_with_device_key("test-restore-reset-arbitrary-target"),
+                &mut backend,
+                &restore_opts(),
+            );
+            assert_eq!(result["ok"], true, "{result}");
+            assert_eq!(backend.writes.len(), 1, "{result}");
+            assert_eq!(backend.writes[0], stock10(748),
+                "the written curve must be the fresh STOCK read, never the arbitrary settings target");
+        }
+
+        // Without the restore classification the same reset fixture rolls
+        // back under the bounded bracket gate.
+        let mut backend = envelope_backend(stock10(748));
+        backend.live = modified10(748, &[(5, 0, -100)]);
+        backend.restore_after = Some(stock10(748));
+        let mut incoherent = stock10(748);
+        incoherent[5].1 += 20;
+        backend.stock_queue = vec![stock10(748), stock10(748), stock10(748), incoherent];
+        let mut reset_settings = curve10(748, &[]);
+        reset_settings["vfCurveResetToDefault"] = json!(true);
+        let result = apply_vf_curve(
+            &reset_settings,
+            &caps_with_device_key("test-restore-reset-leg-2"),
+            &mut backend,
+            &opts(true),
+        );
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(backend.writes.len(), 2);
+    }
+
+    #[test]
+    fn search_apply_skips_replay_and_preserves_proofs() {
+        let _serial = lock_stores();
+        clear_cleanup_latch_and_proofs("test-search-replay-isolation");
+        let caps = caps_with_device_key("test-search-replay-isolation");
+        let settings = curve10(748, &[(5, 0, -100)]);
+        let mut backend = proven_backend();
+        let first = apply_vf_curve(&settings, &caps, &mut backend, &opts(true));
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(backend.writes.len(), 1);
+        let proven_effective = backend.after.clone().expect("proven effective");
+
+        // Search apply of the same request: replay is skipped (UD3), so the
+        // setter runs and the search verdict judges the read-back.
+        // Capture still reads the proven effective curve (after); the
+        // post-write reads (second write onwards) see the resolved curve.
+        let resolved = modified10(885, &[(5, 0, -90)]);
+        backend.restore_after = Some(resolved);
+        let searched = apply_vf_curve(&settings, &caps, &mut backend, &search_opts());
+        assert_eq!(searched["ok"], true, "{searched}");
+        assert_eq!(backend.writes.len(), 2, "search must not take the replay shortcut: {searched}");
+        assert_ne!(
+            searched["perControl"]["vfCurve"]["vfDiagnostic"]["proofSource"],
+            json!("session_replay")
+        );
+
+        // The bounded proof survives the search apply untouched.
+        backend.after = Some(proven_effective.clone());
+        backend.restore_after = Some(proven_effective);
+        backend.stock_queue = vec![stock10(748), stock10(748), stock10(748), stock10(885)];
+        let replayed = apply_vf_curve(&settings, &caps, &mut backend, &opts(true));
+        assert_eq!(replayed["ok"], true, "{replayed}");
+        assert_eq!(
+            replayed["perControl"]["vfCurve"]["vfDiagnostic"]["proofSource"],
+            "session_replay",
+            "search apply must never delete the bounded proof: {replayed}"
+        );
+        assert_eq!(backend.writes.len(), 2, "replay must not re-write");
+    }
+
+    #[test]
+    fn restore_apply_skips_replay_and_fresh_writes() {
+        let _serial = lock_stores();
+        clear_cleanup_latch_and_proofs("test-restore-replay-skip");
+        let caps = caps_with_device_key("test-restore-replay-skip");
+        let settings = curve10(748, &[(5, 0, -100)]);
+        let mut backend = proven_backend();
+        let first = apply_vf_curve(&settings, &caps, &mut backend, &opts(true));
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(backend.writes.len(), 1);
+
+        // Restore apply of the same request: no replay shortcut (UD3), a
+        // fresh setter write whose read-back the restore verdict judges.
+        // Capture still reads the proven effective curve (after); the
+        // post-write reads (second write onwards) see the resolved curve.
+        let resolved = modified10(885, &[(5, 0, -90)]);
+        backend.restore_after = Some(resolved);
+        backend.stock_queue = vec![stock10(748), stock10(748), stock10(748), stock10(885)];
+        let restored = apply_vf_curve(
+            &restore_curve10(&[(5, 0, -100)]),
+            &caps,
+            &mut backend,
+            &restore_opts(),
+        );
+        assert_eq!(restored["ok"], true, "{restored}");
+        assert_eq!(backend.writes.len(), 2, "restore must fresh-write, never replay: {restored}");
+        assert_ne!(
+            restored["perControl"]["vfCurve"]["vfDiagnostic"]["proofSource"],
+            json!("session_replay")
+        );
     }
 
     static STORE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -3807,6 +5036,62 @@ mod tests {
             device["perControl"]["vfCurve"]["vfDiagnostic"]["proofSource"],
             "session_replay"
         );
+    }
+
+    #[test]
+    fn adaptive_session_replay_accepts_same_mode_and_refuses_wrong_mode() {
+        let _serial = lock_stores();
+        clear_cleanup_latch_and_proofs("test-adaptive-replay");
+        let caps = caps_with_device_key("test-adaptive-replay");
+        let settings = adaptive_curve10(&[(5, 0, -100)]);
+        let mut backend = envelope_backend(modified10(748, &[(5, 0, -110)]));
+        let first = apply_vf_curve(&settings, &caps, &mut backend, &adaptive_opts());
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(backend.writes.len(), 1);
+
+        let second = apply_vf_curve(&settings, &caps, &mut backend, &adaptive_opts());
+        assert_eq!(second["ok"], true, "{second}");
+        assert_eq!(
+            second["perControl"]["vfCurve"]["vfDiagnostic"]["proofSource"],
+            "session_replay"
+        );
+        assert_eq!(backend.writes.len(), 1, "same-mode replay must not re-write");
+
+        // Wrong mode: a bounded apply of the same request must not replay
+        // the adaptive proof. It fresh-writes; the read-back is the
+        // already-resolved -110 curve it captured as pre-LIVE, so the
+        // edit is ignored relative to that live curve and refused —
+        // nothing is falsely accepted through the wrong mode.
+        let bounded_settings = curve10(748, &[(5, 0, -100)]);
+        backend.restore_after = Some(modified10(748, &[(5, 0, -110)]));
+        let wrong = apply_vf_curve(&bounded_settings, &caps, &mut backend, &opts(true));
+        assert_eq!(wrong["ok"], false, "{wrong}");
+        assert_eq!(
+            wrong["perControl"]["vfCurve"]["vfDiagnostic"]["code"], "VF_IGNORED_EDIT",
+            "{wrong}"
+        );
+        assert!(backend.writes.len() > 1, "{wrong}");
+        assert_ne!(
+            wrong["perControl"]["vfCurve"]["vfDiagnostic"]["proofSource"],
+            "session_replay"
+        );
+    }
+
+    #[test]
+    fn exact_absolute_readback_still_requires_a_coherent_stock_bracket() {
+        let requested = modified10(748, &[(5, 0, -100)]);
+        let mut backend = envelope_backend(requested);
+        let mut incoherent = stock10(748);
+        incoherent[5].1 += 10;
+        backend.stock_queue = vec![stock10(748), stock10(748), stock10(748), incoherent];
+        let result = apply_vf_curve(
+            &curve10(748, &[(5, 0, -100)]),
+            &caps(),
+            &mut backend,
+            &opts(true),
+        );
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(backend.writes.len(), 2, "rejected exact write must roll back");
     }
 
     #[test]
@@ -3990,6 +5275,9 @@ mod tests {
         );
         assert_eq!(result["ok"], false, "{result}");
         assert!(cleanup_latched(key), "verify failure must retain the latch");
+        let entry = &result["perControl"]["vfCurve"];
+        assert_eq!(entry["cleanupPending"], true, "{result}");
+        assert_eq!(entry["deviceKey"], json!(key), "{result}");
         let writes = backend.writes.len();
         let blocked = apply_vf_curve(
             &curve10(748, &[(5, 0, -100)]),
@@ -4002,5 +5290,135 @@ mod tests {
             "VF_CLEANUP_PENDING"
         );
         assert_eq!(backend.writes.len(), writes);
+    }
+
+    #[test]
+    fn exact_incoherent_bracket_rollback_origin_shifted_verifies_without_latch() {
+        let _serial = lock_stores();
+        let key = "test-ac1-exact-origin-shift";
+        clear_cleanup_latch_and_proofs(key);
+        let requested = modified10(748, &[(5, 0, -100)]);
+        let mut backend = envelope_backend(requested);
+        let mut incoherent = stock10(748);
+        incoherent[5].1 += 10;
+        backend.stock_queue = vec![stock10(748), stock10(748), stock10(748), incoherent];
+        let mut shifted = stock10(748);
+        for point in &mut shifted {
+            point.0 += 137;
+        }
+        backend.restore_after = Some(shifted);
+        let result = apply_vf_curve(
+            &curve10(748, &[(5, 0, -100)]),
+            &caps_with_device_key(key),
+            &mut backend,
+            &opts(true),
+        );
+        let entry = &result["perControl"]["vfCurve"];
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(entry["errorCode"], "readback-unstable", "{result}");
+        assert_eq!(entry["restored"], true, "{result}");
+        assert_eq!(entry["cleanupPending"], false, "{result}");
+        assert_eq!(entry["deviceKey"], json!(key), "{result}");
+        assert_eq!(entry["vfDiagnostic"]["code"], "VF_RESIDUAL_EXCEEDS_TOLERANCE", "{result}");
+        assert_eq!(entry["vfDiagnostic"]["setterCount"], 1, "{result}");
+        assert_eq!(entry["vfDiagnostic"]["rollback"]["attempted"], true, "{result}");
+        assert_eq!(entry["vfDiagnostic"]["rollback"]["setterCount"], 2, "{result}");
+        assert_eq!(backend.writes.len(), 2, "{result}");
+        assert!(!cleanup_latched(key), "normalized rollback must not latch: {result}");
+    }
+
+    #[test]
+    fn ignored_edit_rollback_normalized_shape_verifies_without_latch() {
+        let _serial = lock_stores();
+        let key = "test-ac2-ignored-edit";
+        clear_cleanup_latch_and_proofs(key);
+        let pre_live = modified10(748, &[(5, 0, -110)]);
+        let mut backend = envelope_backend(pre_live.clone());
+        backend.live = pre_live.clone();
+        let mut shifted = pre_live;
+        for point in &mut shifted {
+            point.0 += 50;
+        }
+        backend.restore_after = Some(shifted);
+        let result = apply_vf_curve(
+            &curve10(748, &[(5, 0, -100)]),
+            &caps_with_device_key(key),
+            &mut backend,
+            &opts(true),
+        );
+        let entry = &result["perControl"]["vfCurve"];
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(entry["errorCode"], "driver-invalid-readback", "{result}");
+        assert_eq!(entry["vfDiagnostic"]["code"], "VF_IGNORED_EDIT", "{result}");
+        assert_eq!(entry["restored"], true, "{result}");
+        assert_eq!(entry["cleanupPending"], false, "{result}");
+        assert_eq!(entry["deviceKey"], json!(key), "{result}");
+        assert_eq!(backend.writes.len(), 2, "{result}");
+        assert!(!cleanup_latched(key), "normalized rollback must not latch: {result}");
+    }
+
+    #[test]
+    fn verify_stock_recovery_tolerates_origin_shift_and_one_mv_residual_only() {
+        let range: VfCurveRange =
+            serde_json::from_value(caps()["vfCurveRange"].clone()).unwrap();
+        for live in [
+            modified10(885, &[(5, 1, 0)]),
+            modified10(749, &[(5, 1, 0)]),
+            modified10(898, &[]),
+        ] {
+            let mut backend = envelope_backend(live.clone());
+            backend.live = live;
+            assert!(
+                verify_stock_recovery(&mut backend, &range),
+                "uniform origin shift within tolerance with at most 1 mV residual must prove stock"
+            );
+        }
+        for live in [
+            modified10(899, &[]),
+            modified10(885, &[(5, 2, 0)]),
+            modified10(885, &[(5, 0, 10)]),
+        ] {
+            let mut backend = envelope_backend(live.clone());
+            backend.live = live;
+            assert!(
+                !verify_stock_recovery(&mut backend, &range),
+                "shift beyond tolerance, shape residual beyond 1 mV, or a frequency mismatch must not prove stock"
+            );
+        }
+    }
+
+    #[test]
+    fn latched_reset_origin_shifted_stock_clears_and_stamps_envelope() {
+        let _serial = lock_stores();
+        let key = "test-ac3-latched-reset-origin";
+        clear_cleanup_latch_and_proofs(key);
+        set_cleanup_latch(key);
+        let mut backend = envelope_backend(modified10(885, &[]));
+        backend.live = modified10(748, &[(5, 0, -100)]);
+        backend.stock_queue = vec![
+            stock10(748),
+            stock10(748),
+            stock10(885),
+            stock10(885),
+            stock10(885),
+            stock10(885),
+        ];
+        let mut reset_settings = curve10(748, &[]);
+        reset_settings["vfCurveResetToDefault"] = json!(true);
+        let result = apply_vf_curve(
+            &reset_settings,
+            &caps_with_device_key(key),
+            &mut backend,
+            &opts(true),
+        );
+        let entry = &result["perControl"]["vfCurve"];
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(entry["deviceKey"], json!(key), "{result}");
+        assert_eq!(entry["cleanupPending"], false, "{result}");
+        assert_eq!(backend.writes.len(), 1, "{result}");
+        assert!(
+            !cleanup_latched(key),
+            "verified origin-shifted stock recovery must clear the latch: {result}"
+        );
     }
 }

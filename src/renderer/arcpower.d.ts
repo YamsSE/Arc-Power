@@ -88,11 +88,22 @@ export interface DeviceSelectionPayload {
 
 /** M3-C-E: keyed capability/state refresh after an OC-mode write. A null
  * pair is an explicit invalidation when the mode changed but readback failed. */
+/** One Auto Tuning run a WebView2 process death interrupted, snapshotted by
+ *  the host BEFORE reconciliation may clear its journal. mode is the modal
+ *  tab the sweep was running on: 'core' (Overclock) or 'vf' (Undervolt). */
+export interface InterruptedRunPayload {
+  runId: string;
+  deviceKey: string;
+  mode: 'core' | 'vf';
+  stage?: string | null;
+}
+
 export interface RenderProcessRestartedPayload {
   reason?: string;
   kind?: string | null;
   process?: string | null;
   recovery?: string | null;
+  interruptedRun?: InterruptedRunPayload | null;
 }
 
 export interface RenderProcessFailedPayload {

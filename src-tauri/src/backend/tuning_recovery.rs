@@ -869,6 +869,14 @@ pub trait RecoveryHardware: Send + Sync {
     fn driver_reset(&self, t: &RecoveryTarget) -> Result<DriverReset, String>;
     /// The per-control default patch for drivers without a whole-device reset.
     fn patch_reset(&self, t: &RecoveryTarget, settings: &Value) -> Result<Value, String>;
+    /// The leased temperature lane: the ONLY lane that may write a
+    /// temperature limit. The direct apply channel behind patch_reset
+    /// declines every temperature-bearing payload, so a restore that must
+    /// land a recorded tempLimitC routes it here instead. The default
+    /// fails closed; hosts with the real lane override it.
+    fn patch_temperature(&self, _t: &RecoveryTarget, _settings: &Value) -> Result<Value, String> {
+        Err("recovery: this host has no leased temperature restore lane".to_owned())
+    }
     /// Wait for the adapter to settle, bounded by `deadline`.
     fn wait_idle(&self, deadline: std::time::Duration) -> bool;
     /// True while another apply still owns a write.
@@ -896,6 +904,19 @@ fn unprovable_restore(reason: &str) -> String {
     format!("recovery: stock cannot be proven: {reason}")
 }
 
+/// A second consecutive Stock prove from a fresh identity-bound read.
+/// The caller clears the VF cleanup latch only when this returns Stock;
+/// a single prove (including prove_stock) never clears it.
+fn confirmation_stock_prove(
+    hw: &dyn RecoveryHardware,
+    t: &RecoveryTarget,
+    witness: &RecoveryWitness,
+) -> Result<StockVerdict, String> {
+    revalidate_with(hw, t)?;
+    let state = hw.read_state(t)?;
+    Ok(witness.prove(&state, t.device_key()))
+}
+
 /// Drive the target back to stock and prove it from the read-back.
 ///
 /// Order is fixed: evidence, prove, and only when the state is not stock
@@ -908,7 +929,21 @@ pub fn restore_stock(
 ) -> Result<StockVerdict, String> {
     let RecoveryEvidence { witness, state } = hw.evidence(t)?;
     match witness.prove(&state, t.device_key()) {
-        StockVerdict::Stock => return Ok(StockVerdict::Stock),
+        StockVerdict::Stock => {
+            // Already at stock counts toward recovery only with a second
+            // consecutive prove; the latch clears on that confirmation, in
+            // this arm as in every other.
+            return match confirmation_stock_prove(hw, t, &witness)? {
+                StockVerdict::Stock => {
+                    super::vf_apply::clear_cleanup_latch_for_device(t.device_key());
+                    Ok(StockVerdict::Stock)
+                }
+                StockVerdict::Unprovable(reason) => Err(unprovable_restore(&reason)),
+                StockVerdict::NotStock(reason) => Err(format!(
+                    "recovery: {reason}; the confirmation read did not prove stock"
+                )),
+            };
+        }
         StockVerdict::Unprovable(reason) => return Err(unprovable_restore(&reason)),
         StockVerdict::NotStock(_) => {}
     }
@@ -929,9 +964,7 @@ pub fn restore_stock(
                         // Confirmation capture: a second consecutive verified
                         // read-back before the VF cleanup latch may clear.
                         // A single prove_stock read never clears it.
-                        revalidate_with(hw, t)?;
-                        let confirm_state = hw.read_state(t)?;
-                        match witness.prove(&confirm_state, t.device_key()) {
+                        match confirmation_stock_prove(hw, t, &witness)? {
                             StockVerdict::Stock => {
                                 super::vf_apply::clear_cleanup_latch_for_device(t.device_key());
                                 return Ok(StockVerdict::Stock);
@@ -957,7 +990,21 @@ pub fn restore_stock(
             let settings = reset_settings_from_witness(&witness, &state);
             let state = hw.patch_reset(t, &settings)?;
             match witness.prove(&state, t.device_key()) {
-                StockVerdict::Stock => Ok(StockVerdict::Stock),
+                StockVerdict::Stock => {
+                    // The patch write and its first read-back are not enough
+                    // to clear the latch: a fresh confirmation prove must
+                    // also prove stock, exactly as in the other arms.
+                    match confirmation_stock_prove(hw, t, &witness)? {
+                        StockVerdict::Stock => {
+                            super::vf_apply::clear_cleanup_latch_for_device(t.device_key());
+                            Ok(StockVerdict::Stock)
+                        }
+                        StockVerdict::Unprovable(reason) => Err(unprovable_restore(&reason)),
+                        StockVerdict::NotStock(reason) => {
+                            Err(format!("recovery: {reason}; the GPU may be partly reset"))
+                        }
+                    }
+                }
                 StockVerdict::Unprovable(reason) => Err(unprovable_restore(&reason)),
                 StockVerdict::NotStock(reason) => {
                     Err(format!("recovery: {reason}; the GPU may be partly reset"))
@@ -1429,6 +1476,7 @@ mod tests {
         reset_state: Value,
         reset: DriverReset,
         swap_after_evidence: Option<Vec<Value>>,
+        read_states: Mutex<Vec<Value>>,
     }
 
     impl FakeHardware {
@@ -1448,6 +1496,7 @@ mod tests {
                 reset_state: stock,
                 reset: DriverReset::Reset,
                 swap_after_evidence: None,
+                read_states: Mutex::new(Vec::new()),
             }
         }
 
@@ -1488,7 +1537,12 @@ mod tests {
 
         fn read_state(&self, t: &RecoveryTarget) -> Result<Value, String> {
             self.record("read_state", t);
-            Ok(self.reset_state.clone())
+            let mut queued = self.read_states.lock().expect("fake read states");
+            if queued.is_empty() {
+                Ok(self.reset_state.clone())
+            } else {
+                Ok(queued.remove(0))
+            }
         }
 
         fn driver_reset(&self, t: &RecoveryTarget) -> Result<DriverReset, String> {
@@ -1767,5 +1821,111 @@ mod tests {
         let state = map_state(&snapshot, &row);
         let patch = reset_settings_from_witness(&witness, &state);
         assert_eq!(patch["vfCurveResetToDefault"], json!(true));
+    }
+
+    #[test]
+    fn restore_stock_already_stock_clears_latch_only_after_confirmation_prove() {
+        let row = recovery_row(1, 7, LUID_A);
+        let alias = row["deviceKey"].as_str().unwrap().to_string();
+        let target = RecoveryTarget::resolve_in(&[row.clone()], &alias).unwrap();
+        let key = target.device_key().to_string();
+        crate::backend::vf_apply::set_cleanup_latch_for_device(&key);
+        let mut hardware = FakeHardware::new(&row);
+        hardware.evidence.state = hardware.reset_state.clone();
+        assert_eq!(
+            restore_stock(&hardware, &target).unwrap(),
+            StockVerdict::Stock
+        );
+        assert_eq!(hardware.writes(), 0, "an already-stock target must not write");
+        assert!(
+            !crate::backend::vf_apply::cleanup_latched_for_device(&key),
+            "the confirmation prove must clear the latch"
+        );
+    }
+
+    #[test]
+    fn restore_stock_already_stock_confirmation_failure_keeps_latch() {
+        let row = recovery_row(1, 8, LUID_A);
+        let alias = row["deviceKey"].as_str().unwrap().to_string();
+        let target = RecoveryTarget::resolve_in(&[row.clone()], &alias).unwrap();
+        let key = target.device_key().to_string();
+        crate::backend::vf_apply::set_cleanup_latch_for_device(&key);
+        let mut hardware = FakeHardware::new(&row);
+        let raised = hardware.evidence.state.clone();
+        hardware.evidence.state = hardware.reset_state.clone();
+        hardware
+            .read_states
+            .lock()
+            .expect("fake read states")
+            .push(raised);
+        assert!(
+            restore_stock(&hardware, &target).is_err(),
+            "a confirmation read that is not stock must fail the restore"
+        );
+        assert_eq!(hardware.writes(), 0);
+        assert!(
+            crate::backend::vf_apply::cleanup_latched_for_device(&key),
+            "one prove alone must never clear the latch"
+        );
+        crate::backend::vf_apply::clear_cleanup_latch_for_device(&key);
+    }
+
+    #[test]
+    fn restore_stock_patch_fallback_clears_latch_after_confirmation_prove() {
+        let row = recovery_row(1, 9, LUID_A);
+        let alias = row["deviceKey"].as_str().unwrap().to_string();
+        let target = RecoveryTarget::resolve_in(&[row.clone()], &alias).unwrap();
+        let key = target.device_key().to_string();
+        crate::backend::vf_apply::set_cleanup_latch_for_device(&key);
+        let mut hardware = FakeHardware::new(&row);
+        hardware.reset = DriverReset::Unavailable;
+        assert_eq!(
+            restore_stock(&hardware, &target).unwrap(),
+            StockVerdict::Stock
+        );
+        assert_eq!(hardware.writes(), 1, "the fallback writes once");
+        assert!(
+            !crate::backend::vf_apply::cleanup_latched_for_device(&key),
+            "the patch arm must clear only after the confirmation prove"
+        );
+    }
+
+    #[test]
+    fn restore_stock_patch_confirmation_failure_keeps_latch() {
+        let row = recovery_row(1, 10, LUID_A);
+        let alias = row["deviceKey"].as_str().unwrap().to_string();
+        let target = RecoveryTarget::resolve_in(&[row.clone()], &alias).unwrap();
+        let key = target.device_key().to_string();
+        crate::backend::vf_apply::set_cleanup_latch_for_device(&key);
+        let mut hardware = FakeHardware::new(&row);
+        hardware.reset = DriverReset::Unavailable;
+        let raised = hardware.evidence.state.clone();
+        hardware
+            .read_states
+            .lock()
+            .expect("fake read states")
+            .push(raised);
+        assert!(
+            restore_stock(&hardware, &target).is_err(),
+            "a patch confirmation read that is not stock must fail the restore"
+        );
+        assert!(
+            crate::backend::vf_apply::cleanup_latched_for_device(&key),
+            "a patch write alone must never clear the latch"
+        );
+        crate::backend::vf_apply::clear_cleanup_latch_for_device(&key);
+    }
+
+    #[test]
+    fn recovery_target_device_key_matches_caps_device_key_form() {
+        let row = recovery_row(1, 3, LUID_A);
+        let target = RecoveryTarget::resolve_in(&[row.clone()], KEY_A).unwrap();
+        let caps_key = super::super::gpu_devices::device_key(&row);
+        assert_eq!(target.device_key(), caps_key.as_str());
+        assert_eq!(
+            target.device_key(),
+            row["deviceKey"].as_str().unwrap(),
+            "the latch key, the caps deviceKey and the recovery key must be one form"
+        );
     }
 }

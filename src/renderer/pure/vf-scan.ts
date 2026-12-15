@@ -186,9 +186,14 @@ export function vfCurveRestoreWrite(
   const voltage = Number(live.gpuVoltOffsetV ?? 0);
   if (Number.isFinite(frequency) && Math.abs(frequency) > 1e-9) clearOffsets.gpuFreqOffsetMhz = 0;
   if (Number.isFinite(voltage) && Math.abs(voltage) > 1e-9) clearOffsets.gpuVoltOffsetV = 0;
+  // UD1 validated restore path: this plan is the ONLY renderer emitter
+  // of vfCurveRestoreWrite. The marker rides the exact restore shape
+  // (curve, plus the current-LIVE baseline reference when one was read);
+  // every validator downstream re-checks that shape and fails closed on
+  // any manual/profile-shaped payload carrying it.
   const write: Settings = liveCurve
-    ? { vfCurve: target, vfCurveBaseline: liveCurve }
-    : { vfCurve: target };
+    ? { vfCurve: target, vfCurveBaseline: liveCurve, vfCurveRestoreWrite: true }
+    : { vfCurve: target, vfCurveRestoreWrite: true };
   return { satisfied: false, clearOffsets, write };
 }
 
@@ -212,12 +217,9 @@ export function coreOffsetCurveRefusal(
 ): CoreOffsetCurveRefusal | null {
   if (!Array.isArray(stock) || stock.length < 2 || !Array.isArray(live) || live.length < 2) return null;
   if (vfRestoreMatches(live, stock)) return null;
-  const stockTop = Math.max(...stock.map((point) => Number(point.freqMhz)));
-  const liveTop = Math.max(...live.map((point) => Number(point.freqMhz)));
   return {
     code: 'vf-curve-custom',
-    message: 'Core Offset needs the stock VF curve — the current curve is custom (top '
-      + liveTop + ' MHz vs stock ' + stockTop + ' MHz). Reset the VF curve to stock first.',
+    message: 'Custom VF curve blocks Core Offset. Reset the curve to stock first.',
   };
 }
 

@@ -317,6 +317,8 @@ export function validateSettingsPayload(value: unknown): value is Settings {
       if (!isPointArray(v, ['voltageV', 'freqMhz'])) return false;
     } else if (key === 'vfCurveResetToDefault') {
       if (v !== true) return false;
+    } else if (key === 'vfCurveAdaptiveNormalization' || key === 'vfCurveStrictNormalization' || key === 'vfCurveRestoreWrite') {
+      if (v !== true) return false;
     } else if (key === 'vfCurveProfileStock') {
       if (v !== true) return false;
     } else if (key === 'fanCurve') {
@@ -326,6 +328,23 @@ export function validateSettingsPayload(value: unknown): value is Settings {
     }
   }
   if ('vfCurveResetToDefault' in value && !('vfCurve' in value)) return false;
+  if ('vfCurveAdaptiveNormalization' in value && !('vfCurve' in value)) return false;
+  if ('vfCurveAdaptiveNormalization' in value && 'vfCurveResetToDefault' in value) return false;
+  if ('vfCurveStrictNormalization' in value && !('vfCurve' in value)) return false;
+  if ('vfCurveStrictNormalization' in value && 'vfCurveResetToDefault' in value) return false;
+  if ('vfCurveStrictNormalization' in value && 'vfCurveAdaptiveNormalization' in value) return false;
+  if ('vfCurveStrictNormalization' in value && 'vfCurveProfileStock' in value) return false;
+  // Restore context (UD1): the marker is trusted only in the exact
+  // validated restore shape -- a bare VF-curve write, optionally carrying
+  // the vfCurveBaseline reference the restore was planned against. Any
+  // scalar, mode flag, reset/profile intent, or stock reference beside
+  // it is a manual/profile-shaped payload and fails closed here, so a
+  // manual apply can never use restore to bypass bracket safety.
+  if ('vfCurveRestoreWrite' in value) {
+    if (!('vfCurve' in value)) return false;
+    const allowed = new Set(['vfCurve', 'vfCurveBaseline', 'vfCurveRestoreWrite']);
+    if (!Object.keys(value).every((key) => allowed.has(key))) return false;
+  }
   if ('vfCurveProfileStock' in value
     && ('vfCurve' in value || 'vfCurveBaseline' in value || 'vfCurveStockReference' in value || 'vfCurveResetToDefault' in value)) return false;
   const payload = value as Record<string, unknown>;

@@ -3122,8 +3122,7 @@ export async function runAutoOc(
       status.applied = false;
       if (success) {
         status.phase = 'failed';
-        status.message = 'The Auto Tuning profile was not activated; the pre-sweep settings were restored.'
-          + (status.activationMessage ? ' (' + status.activationMessage + ')' : '');
+        status.message = 'The Auto Tuning profile was not activated; the pre-sweep settings were restored.';
         finalized = true;
       }
     }
@@ -3141,8 +3140,7 @@ export async function runAutoOc(
           : (aborted || endedEarly || fatalError || finalValidationFailed) ? 'failed' : 'completed';
       const restoreText = status.restored
         ? 'the pre-sweep settings were restored.'
-        : 'the pre-sweep settings could NOT be verified as restored'
-          + (status.restoreError ? ' (' + status.restoreError + ')' : '') + '.';
+        : 'the pre-sweep settings could NOT be verified as restored.';
       const terminalMessage = status.keptMessage ?? (cancelledByUser
         ? 'Cancelled; ' + restoreText
         : aborted
