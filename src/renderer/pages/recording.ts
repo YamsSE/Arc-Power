@@ -10,7 +10,7 @@ import { showRecordingShareDialog, type RecordingShareDialogHandle } from '../co
 import { showRecordingHotkeyDialog } from '../components/recording-hotkey-dialog.ts';
 import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
 import { collapsibleSectionBody, collapsibleSectionToggleButton, setCollapsibleSectionCollapsed } from '../components/collapsible-section.ts';
-import { parseRecordingEncoderSelection, recordingBitrateRange, recordingEncoderCodecIsAv1, recordingEncoderIdIsGlobal, recordingEncoderNameForId, recordingEncoderSelectionLabel, recordingGlobalEncoderOptions, recordingGpuEncoderOptions, recordingGpuEncoderRows, recordingMessage, recordingPhysicalSelectionForId } from '../pure/recording.ts';
+import { RECORDING_FPS_MAX, RECORDING_FPS_MIN, RECORDING_FPS_PRESETS, RECORDING_RESOLUTION_OPTIONS, clampRecordingFps, cloneRecordingSettings, mergeRecordingSettings, parseRecordingEncoderSelection, recordingBitrateRange, recordingCaptureTargetControlKey, recordingCaptureTargetFromKey, recordingCaptureTargetOptionGroups, recordingEncoderCodecIsAv1, recordingEncoderSelectOptions, recordingGpuEncoderRows, recordingMessage, recordingPhysicalSelectionForId, recordingResolutionLabel, recordingSelectedEncoderLabel } from '../pure/recording.ts';
 import { clampRecordingEditorRange, normalizeRecordingEditorClipName, recordingEditorResumePosition, recordingEditorSelectionFromRatios, recordingEditorSeekTargetMs, recordingEditorTimelineMsFromRatio } from '../pure/recording-editor.ts';
 import { readRecordingSectionCollapsed, writeRecordingSectionCollapsed, type RecordingSectionId } from '../pure/recording-sections.ts';
 
@@ -19,20 +19,8 @@ const TABS: Array<[RecordingTab, string, string]> = [
   ['clips', 'Instant Replay', 'Keep a rolling buffer and save the last moments.'],
   ['audio', 'Audio', 'Configure microphone and sound capture.'],
 ];
-const RESOLUTIONS: Array<[RecordingResolution, string]> = [
-  ['default', 'Auto (source)'],
-  ['480p', '480p'],
-  ['720p', '720p'],
-  ['900p', '900p'],
-  ['1080p', '1080p'],
-  ['1440p', '1440p'],
-  ['4k', '4K'],
-];
 const DEFAULT_REPLAY_LENGTH_SEC = 30;
 const CAPTURE_ENGINE_IDLE_MESSAGE = 'Capture engine idle until recording is requested';
-const RECORDING_FPS_PRESETS = new Set([30, 60, 120]);
-const RECORDING_FPS_MIN = 1;
-const RECORDING_FPS_MAX = 360;
 const PLAYBACK_SPEED_PRESETS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2];
 const PLAYBACK_SPEED_MIN = 0.1;
 const PLAYBACK_SPEED_MAX = 4;
@@ -253,37 +241,6 @@ function fieldGroup(label: string, control: HTMLElement, note?: string): HTMLEle
   ]);
 }
 
-function cloneRecordingSettings(value: RecordingSettings): RecordingSettings {
-  return {
-    ...value,
-    audio: {
-      ...value.audio,
-      microphone: { ...value.audio.microphone },
-      system: { ...value.audio.system },
-      customProcesses: [...value.audio.customProcesses],
-    },
-    hotkeys: { ...value.hotkeys },
-    captureTarget: { ...value.captureTarget },
-  };
-}
-
-function mergeRecordingSettings(base: RecordingSettings, patch: RecordingSettingsPatch): RecordingSettings {
-  const audioPatch = patch.audio;
-  return {
-    ...base,
-    ...patch,
-    audio: {
-      ...base.audio,
-      ...(audioPatch ?? {}),
-      microphone: { ...base.audio.microphone, ...(audioPatch?.microphone ?? {}) },
-      system: { ...base.audio.system, ...(audioPatch?.system ?? {}) },
-      customProcesses: audioPatch?.customProcesses ? [...audioPatch.customProcesses] : [...base.audio.customProcesses],
-    },
-    hotkeys: { ...base.hotkeys, ...(patch.hotkeys ?? {}) },
-    captureTarget: { ...base.captureTarget, ...(patch.captureTarget ?? {}) },
-  } as RecordingSettings;
-}
-
 function settingsForRender(): RecordingSettings | null {
   return draftSettings ?? settings;
 }
@@ -308,15 +265,11 @@ function compactPath(value: string): string {
 }
 
 function selectedEncoderLabel(id: string): string {
-  const effectiveId = recordingPhysicalSelectionForId(id, recordingDevices, status.encoders) ?? id;
-  if (effectiveId === 'automatic') return 'Automatic';
-  const selectionLabel = recordingEncoderSelectionLabel(effectiveId, recordingDevices, status.encoders);
-  if (selectionLabel) return selectionLabel;
-  return recordingEncoderNameForId(effectiveId, status.encoders) ?? 'Automatic';
+  return recordingSelectedEncoderLabel(id, recordingDevices, status.encoders);
 }
 
 function captureProfileLabel(value: RecordingSettings): string {
-  const resolution = RESOLUTIONS.find(([id]) => id === value.resolution)?.[1] ?? value.resolution;
+  const resolution = recordingResolutionLabel(value.resolution);
   const rateControl = value.rateControl ?? 'CBR';
   const profile = rateControl === 'VBR'
     ? `VBR · ${Math.round(value.bitrateKbps).toLocaleString()} avg / ${Math.round(value.maxBitrateKbps).toLocaleString()} max Kbps`
@@ -439,23 +392,7 @@ function migrateLegacyEncoderSelection(): void {
 }
 
 function encoderOptions(selectedId: string): Array<[string, string]> {
-  const options: Array<[string, string]> = [['automatic', 'Automatic']];
-  const concrete = recordingGpuEncoderOptions(recordingDevices, status.encoders);
-  const effectiveSelectedId = recordingPhysicalSelectionForId(selectedId, recordingDevices, status.encoders) ?? selectedId;
-  const addOption = (option: [string, string]): void => {
-    if (!options.some(([id]) => id === option[0])) options.push(option);
-  };
-  concrete.forEach(addOption);
-  if (!concrete.length) {
-    for (const option of recordingGlobalEncoderOptions(status.encoders)) {
-      addOption(option);
-    }
-  }
-  if (effectiveSelectedId && !options.some(([id]) => id === effectiveSelectedId) && !recordingEncoderIdIsGlobal(effectiveSelectedId)) {
-    const label = selectedEncoderLabel(effectiveSelectedId);
-    if (label !== 'Automatic') addOption([effectiveSelectedId, label]);
-  }
-  return options;
+  return recordingEncoderSelectOptions(selectedId, recordingDevices, status.encoders);
 }
 
 function renderGpuEncoderInventory(): HTMLElement {
@@ -668,33 +605,6 @@ async function onRecordingToastsToggle(checked: boolean): Promise<void> {
   render();
 }
 
-function captureTargetKey(target: RecordingCaptureTarget): string {
-  return target.type === 'window' ? `window:${target.windowHandle}` : `display:${target.displayId}`;
-}
-
-function captureTargetFromKey(key: string): RecordingCaptureTarget | null {
-  if (key.startsWith('window:')) {
-    const windowHandle = Number(key.slice('window:'.length));
-    const window = recordingTargets.windows.find((item) => item.handle === windowHandle);
-    if (!windowHandle || !window) return null;
-    return {
-      type: 'window',
-      displayId: 'primary',
-      windowHandle,
-      processName: window.processName,
-      executablePath: window.executablePath ?? '',
-      windowTitle: window.title,
-      windowClass: window.windowClass ?? '',
-    };
-  }
-  if (key.startsWith('display:')) {
-    const displayId = key.slice('display:'.length);
-    if (!displayId) return null;
-    return { type: 'display', displayId, windowHandle: 0, processName: '', executablePath: '', windowTitle: '', windowClass: '' };
-  }
-  return null;
-}
-
 function captureAspectLabel(width: number, height: number): string {
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return '';
   const ratio = width / height;
@@ -712,49 +622,6 @@ function selectedCaptureSource(target: RecordingCaptureTarget): { width: number;
     ? (recordingTargets.displays.find((item) => item.primary) ?? recordingTargets.displays[0])
     : recordingTargets.displays.find((item) => item.id === target.displayId);
   return display ? { width: display.width, height: display.height, label: display.label } : null;
-}
-
-function captureTargetOptionGroups(selected: RecordingCaptureTarget): Array<SelectOptionGroup<string>> {
-  const displays: Array<[string, string]> = recordingTargets.displays
-    .slice()
-    .sort((a, b) => Number(b.primary) - Number(a.primary) || a.label.localeCompare(b.label))
-    .map((display) => [
-      `display:${display.id}`,
-      `${display.primary ? 'Primary display' : display.label}${display.hdr ? ' · HDR' : ''}`,
-    ]);
-  if (!displays.length) displays.push(['display:primary', 'Primary display']);
-
-  const programs: Array<[string, string]> = recordingTargets.windows
-    .slice()
-    .sort((a, b) => a.title.localeCompare(b.title) || a.processName.localeCompare(b.processName))
-    .map((window) => [
-      `window:${window.handle}`,
-      `${window.title || 'Untitled window'} · ${window.processName || 'Window'}`,
-    ]);
-
-  const selectedKey = captureTargetKey(selected);
-  const selectedGroup = selected.type === 'window' ? programs : displays;
-  const selectedDisplayIsAvailable = selected.type === 'display'
-    && (selected.displayId === 'primary'
-      ? recordingTargets.displays.length > 0
-      : recordingTargets.displays.some((display) => display.id === selected.displayId));
-  const selectedIsAvailable = selected.type === 'window'
-    ? selectedGroup.some(([key]) => key === selectedKey)
-    : selectedDisplayIsAvailable;
-  if (!selectedIsAvailable) {
-    selectedGroup.push([selectedKey, selected.type === 'window'
-      ? `${selected.windowTitle || 'Selected window'} (saved)`
-      : `${selected.displayId} (saved)`]);
-  }
-  const groups: Array<SelectOptionGroup<string>> = [['Displays', displays]];
-  if (programs.length) groups.push(['Programs', programs]);
-  return groups;
-}
-
-function captureTargetControlKey(target: RecordingCaptureTarget): string {
-  if (target.type !== 'display' || target.displayId !== 'primary') return captureTargetKey(target);
-  const primary = recordingTargets.displays.find((display) => display.primary) ?? recordingTargets.displays[0];
-  return primary ? `display:${primary.id}` : 'display:primary';
 }
 
 async function refreshRecordingCaptureTargets(force = false): Promise<void> {
@@ -775,10 +642,15 @@ async function refreshRecordingCaptureTargets(force = false): Promise<void> {
 function renderCaptureTargetSettings(): HTMLElement {
   const working = settingsForRender();
   const target = working?.captureTarget ?? { type: 'display' as const, displayId: 'primary', windowHandle: 0, processName: '', executablePath: '', windowTitle: '', windowClass: '' };
-  const targetSelect = groupedSelect(captureTargetControlKey(target), captureTargetOptionGroups(target), 'Capture target', (value) => {
-    const next = captureTargetFromKey(value);
-    if (next) stagePatch({ captureTarget: next });
-  });
+  const targetSelect = groupedSelect(
+    recordingCaptureTargetControlKey(target, recordingTargets),
+    recordingCaptureTargetOptionGroups(target, recordingTargets),
+    'Capture target',
+    (value) => {
+      const next = recordingCaptureTargetFromKey(value, recordingTargets);
+      if (next) stagePatch({ captureTarget: next });
+    },
+  );
   const colorMode = select(working?.captureColorMode ?? 'auto', [['auto', 'Auto'], ['sdr', 'SDR'], ['hdr', 'HDR']], 'Capture color mode', (value) => stagePatch({ captureColorMode: value }));
   const source = selectedCaptureSource(target);
   const sourceNote = source
@@ -813,7 +685,7 @@ function renderCaptureCursorSetting(): HTMLElement {
 function renderQualitySettings(): HTMLElement {
   const working = settingsForRender();
   const currentFps = Number.isFinite(Number(working?.fps)) ? Math.round(Number(working?.fps)) : 60;
-  const fpsIsPreset = !fpsCustomEditing && RECORDING_FPS_PRESETS.has(currentFps);
+  const fpsIsPreset = !fpsCustomEditing && RECORDING_FPS_PRESETS.includes(currentFps);
   const fpsSelect = select(fpsIsPreset ? String(currentFps) : 'custom', [
     ['30', '30 FPS'],
     ['60', '60 FPS'],
@@ -841,13 +713,13 @@ function renderQualitySettings(): HTMLElement {
   customFps.addEventListener('change', () => {
     const value = Number(customFps.value);
     if (!Number.isFinite(value)) return;
-    const next = Math.min(RECORDING_FPS_MAX, Math.max(RECORDING_FPS_MIN, Math.round(value)));
+    const next = clampRecordingFps(value);
     customFps.value = String(next);
     stagePatch({ fps: next }, false);
   });
   const fps = el('div', { class: 'recording-fps-control' }, [fpsSelect, customFps]);
   const selectedResolution = working?.resolution ?? '1080p';
-  const selectedResolutionLabel = RESOLUTIONS.find(([id]) => id === selectedResolution)?.[1] ?? selectedResolution;
+  const selectedResolutionLabel = recordingResolutionLabel(selectedResolution);
   const bitrateRange = recordingBitrateRange(selectedResolution);
   const rateControl = working?.rateControl ?? 'CBR';
   const bitrate = el('input', {
@@ -903,7 +775,7 @@ function renderQualitySettings(): HTMLElement {
     rateQuality.value = String(value);
     stagePatch({ rateControlQuality: value }, false);
   });
-  const resolution = select(selectedResolution, RESOLUTIONS, 'Resolution', (value) => stagePatch({ resolution: value }));
+  const resolution = select(selectedResolution, RECORDING_RESOLUTION_OPTIONS, 'Resolution', (value) => stagePatch({ resolution: value }));
   let qualityCollapsed = readRecordingSectionCollapsed('quality');
   const qualityBody = recordingCollapseBody('quality', qualityCollapsed, [
     el('div', { class: 'recording-settings-grid' }, [

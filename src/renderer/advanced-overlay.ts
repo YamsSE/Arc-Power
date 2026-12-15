@@ -43,7 +43,7 @@ import { buildDropdown, closeDropdownMenus, type DropdownElement } from './compo
 import { ensureWaiver } from './components/waiver-dialog.ts';
 import { Store } from './router.ts';
 import type { PageContext } from './router.ts';
-import type { Capabilities, DeviceInfo, DeviceState, GraphicsSettings, GraphicsState, OcMode, RecordingCaptureTarget, RecordingCaptureTargets, RecordingEngineState, RecordingResolution, RecordingSettings, RecordingSettingsPatch, StreamScene, StreamStatus, TelemetrySample, VoltageOffsetRead } from './types.ts';
+import type { Capabilities, DeviceInfo, DeviceState, GraphicsSettings, GraphicsState, OcMode, RecordingCaptureTarget, RecordingCaptureTargets, RecordingEngineState, RecordingSettings, RecordingSettingsPatch, StreamScene, StreamStatus, TelemetrySample, VoltageOffsetRead } from './types.ts';
 import {
   snapToRange,
   normalizedPosition,
@@ -94,7 +94,7 @@ import {
 import { isValidTheme } from './pure/theme.ts';
 import { formatGpuMemoryGb, gpuMemoryLabel } from './pure/gpu-memory.ts';
 import { normalizeOverlayStats } from './pure/overlay.ts';
-import { recordingBitrateRange, recordingEncoderIdIsGlobal, recordingEncoderNameForId, recordingEncoderSelectionLabel, recordingGlobalEncoderOptions, recordingGpuEncoderOptions, recordingPhysicalSelectionForId } from './pure/recording.ts';
+import { RECORDING_RESOLUTION_OPTIONS, clampRecordingFps, cloneRecordingSettings, mergeRecordingSettings, recordingBitrateRange, recordingCaptureTargetControlKey, recordingCaptureTargetFromKey, recordingCaptureTargetOptionGroups, recordingEncoderSelectOptions, recordingFpsOptions, recordingPhysicalSelectionForId } from './pure/recording.ts';
 import { isAlchemistGpuName } from './pure/hardware-icons.ts';
 import { showAdvancedModeConfirm } from './components/confirm-dialog.ts';
 
@@ -185,28 +185,14 @@ function recordingQuickActionAvailable(): boolean {
     || (recordingQuickStatus.probeComplete !== true && recordingQuickStatus.error === CAPTURE_ENGINE_IDLE_MESSAGE);
 }
 
-function cloneRecordingQuickSettings(value: RecordingSettings): RecordingSettings {
-  return {
-    ...value,
-    audio: {
-      ...value.audio,
-      microphone: { ...value.audio.microphone },
-      system: { ...value.audio.system },
-      customProcesses: [...value.audio.customProcesses],
-    },
-    hotkeys: { ...value.hotkeys },
-    captureTarget: { ...value.captureTarget },
-  };
-}
-
 function syncRecordingSettings(next: RecordingSettings): void {
   recordingQuickSettingsRevision += 1;
   // Keep the normalized push as the clean base even when Recording is not the
   // visible tab. This prevents the one-time quick-settings load from bringing
   // back values that were changed in the main Recording page meanwhile.
-  recordingQuickSettings = cloneRecordingQuickSettings(next);
+  recordingQuickSettings = cloneRecordingSettings(next);
   if (!recordingQuickDirty && !recordingQuickApplying) {
-    recordingQuickDraft = cloneRecordingQuickSettings(next);
+    recordingQuickDraft = cloneRecordingSettings(next);
   }
   migrateLegacyRecordingQuickEncoderSelection();
   if (activeTab === 'recording') renderRecording();
@@ -214,22 +200,7 @@ function syncRecordingSettings(next: RecordingSettings): void {
 
 function recordingQuickPatch(patch: RecordingSettingsPatch): void {
   if (!recordingQuickDraft) return;
-  const audioPatch = patch.audio;
-  recordingQuickDraft = {
-    ...recordingQuickDraft,
-    ...patch,
-    audio: {
-      ...recordingQuickDraft.audio,
-      ...(audioPatch ?? {}),
-      microphone: { ...recordingQuickDraft.audio.microphone, ...(audioPatch?.microphone ?? {}) },
-      system: { ...recordingQuickDraft.audio.system, ...(audioPatch?.system ?? {}) },
-      customProcesses: audioPatch?.customProcesses
-        ? [...audioPatch.customProcesses]
-        : [...recordingQuickDraft.audio.customProcesses],
-    },
-    hotkeys: { ...recordingQuickDraft.hotkeys, ...(patch.hotkeys ?? {}) },
-    captureTarget: { ...recordingQuickDraft.captureTarget, ...(patch.captureTarget ?? {}) },
-  } as RecordingSettings;
+  recordingQuickDraft = mergeRecordingSettings(recordingQuickDraft, patch);
   recordingQuickDirty = JSON.stringify(recordingQuickDraft) !== JSON.stringify(recordingQuickSettings);
 }
 
@@ -1302,17 +1273,6 @@ function renderFan(): void {
 // recorder process, file path, or hotkey is managed by this renderer.
 // ---------------------------------------------------------------------------
 
-const RECORDING_QUICK_RESOLUTIONS: Array<[RecordingResolution, string]> = [
-  ['default', 'Auto (source)'],
-  ['480p', '480p'],
-  ['720p', '720p'],
-  ['900p', '900p'],
-  ['1080p', '1080p'],
-  ['1440p', '1440p'],
-  ['4k', '4K'],
-];
-const RECORDING_QUICK_FPS = [30, 60, 120];
-
 function closeOpenAdvancedMenu(restoreFocus = false): void {
   closeDropdownMenus(restoreFocus);
 }
@@ -1329,6 +1289,23 @@ function recordingQuickButton(text: string, onClick: () => void, className = 'bt
 
 function recordingQuickSelect<T extends string>(value: T, options: Array<[T, string]>, onChange: (value: T) => void, ariaLabel: string): DropdownElement {
   return buildDropdown(value, options.map(([optionValue, label]) => ({ value: optionValue, label })), {
+    className: 'adv-recording-select',
+    ariaLabel,
+    onChange: (next) => onChange(next as T),
+  });
+}
+
+function recordingQuickGroupedSelect<T extends string>(
+  value: T,
+  groups: Array<[string, Array<[T, string]>]>,
+  onChange: (value: T) => void,
+  ariaLabel: string,
+): DropdownElement {
+  return buildDropdown(value, groups.flatMap(([group, options]) => options.map(([id, label]) => ({
+    value: id,
+    label,
+    group,
+  }))), {
     className: 'adv-recording-select',
     ariaLabel,
     onChange: (next) => onChange(next as T),
@@ -1383,79 +1360,6 @@ function recordingQuickStatusState(): string {
   return 'Recording runtime unavailable';
 }
 
-function recordingQuickTargetKey(target: RecordingCaptureTarget): string {
-  return target.type === 'window' ? `window:${target.windowHandle}` : `display:${target.displayId}`;
-}
-
-function recordingQuickTargetOptions(selected: RecordingCaptureTarget): Array<[string, string]> {
-  const displays: Array<[string, string]> = recordingQuickTargets.displays
-    .slice()
-    .sort((a, b) => Number(b.primary) - Number(a.primary) || a.label.localeCompare(b.label))
-    .map((display) => [
-      `display:${display.id}`,
-      `${display.primary ? 'Primary display' : display.label}${display.hdr ? ' · HDR' : ''}`,
-    ]);
-  if (!displays.length) displays.push(['display:primary', 'Primary display']);
-  const windows: Array<[string, string]> = recordingQuickTargets.windows
-    .slice()
-    .sort((a, b) => a.title.localeCompare(b.title) || a.processName.localeCompare(b.processName))
-    .map((window) => [`window:${window.handle}`, `${window.title || 'Untitled window'} · ${window.processName || 'Window'}`]);
-  const selectedKey = recordingQuickTargetKey(selected);
-  const selectedOptions = selected.type === 'window' ? windows : displays;
-  if (!selectedOptions.some(([key]) => key === selectedKey)) {
-    selectedOptions.push([selectedKey, selected.type === 'window'
-      ? `${selected.windowTitle || 'Selected window'} (saved)`
-      : `${selected.displayId} (saved)`]);
-  }
-  const groups: Array<[string, Array<[string, string]>]> = [['Displays', displays]];
-  if (windows.length) groups.push(['Programs', windows]);
-  // A grouped <select> is assembled by the caller; the string prefix keeps
-  // the compact helper typed while preserving the main page's target labels.
-  return groups.flatMap(([group, options]) => options.map(([id, label]) => [`${group}:${id}`, label] as [string, string]));
-}
-
-function recordingQuickTargetValue(target: RecordingCaptureTarget): string {
-  return `${target.type === 'window' ? 'Programs' : 'Displays'}:${recordingQuickTargetKey(target)}`;
-}
-
-function recordingQuickTargetFromValue(value: string): RecordingCaptureTarget | null {
-  const raw = value.replace(/^(Displays|Programs):/, '');
-  if (raw.startsWith('display:')) {
-    const displayId = raw.slice('display:'.length);
-    return displayId ? { type: 'display', displayId, windowHandle: 0, processName: '', windowTitle: '' } : null;
-  }
-  if (raw.startsWith('window:')) {
-    const windowHandle = Number(raw.slice('window:'.length));
-    const target = recordingQuickTargets.windows.find((item) => item.handle === windowHandle);
-    return windowHandle && target
-      ? { type: 'window', displayId: 'primary', windowHandle, processName: target.processName, windowTitle: target.title }
-      : null;
-  }
-  return null;
-}
-
-function recordingQuickEncoderOptions(selected: string): Array<[string, string]> {
-  const options: Array<[string, string]> = [['automatic', 'Automatic']];
-  const devices = store.get().devices;
-  const concrete = recordingGpuEncoderOptions(devices, recordingQuickStatus.encoders);
-  const effectiveSelected = recordingPhysicalSelectionForId(selected, devices, recordingQuickStatus.encoders) ?? selected;
-  const addOption = (option: [string, string]): void => {
-    if (!options.some(([id]) => id === option[0])) options.push(option);
-  };
-  concrete.forEach(addOption);
-  if (!concrete.length) {
-    for (const option of recordingGlobalEncoderOptions(recordingQuickStatus.encoders)) {
-      addOption(option);
-    }
-  }
-  if (effectiveSelected && !options.some(([id]) => id === effectiveSelected) && !recordingEncoderIdIsGlobal(effectiveSelected)) {
-    const label = recordingEncoderSelectionLabel(effectiveSelected, devices, recordingQuickStatus.encoders)
-      ?? recordingEncoderNameForId(effectiveSelected, recordingQuickStatus.encoders);
-    if (label) addOption([effectiveSelected, label]);
-  }
-  return options;
-}
-
 function migrateLegacyRecordingQuickEncoderSelection(): void {
   if (activeTab !== 'recording' || !recordingQuickSettings || recordingQuickDirty || recordingQuickApplying) return;
   const currentId = recordingQuickSettings.encoderId;
@@ -1466,20 +1370,20 @@ function migrateLegacyRecordingQuickEncoderSelection(): void {
   const migrationRevision = ++recordingQuickSettingsRevision;
   recordingQuickEncoderMigrationId = normalized;
   recordingQuickSettings = { ...recordingQuickSettings, encoderId: normalized };
-  recordingQuickDraft = cloneRecordingQuickSettings(recordingQuickSettings);
+  recordingQuickDraft = cloneRecordingSettings(recordingQuickSettings);
   recordingQuickDirty = false;
   renderRecording();
   void api.recordingSettingsSave({ encoderId: normalized }).then((result) => {
     if (migrationRevision === recordingQuickSettingsRevision
       && !recordingQuickDirty && !recordingQuickApplying && recordingQuickSettings?.encoderId === normalized) {
       recordingQuickSettings = result.settings;
-      recordingQuickDraft = cloneRecordingQuickSettings(result.settings);
+      recordingQuickDraft = cloneRecordingSettings(result.settings);
     }
   }).catch((err) => {
     if (migrationRevision === recordingQuickSettingsRevision
       && !recordingQuickDirty && !recordingQuickApplying && recordingQuickSettings?.encoderId === normalized) {
       recordingQuickSettings = { ...recordingQuickSettings, encoderId: originalId };
-      recordingQuickDraft = cloneRecordingQuickSettings(recordingQuickSettings);
+      recordingQuickDraft = cloneRecordingSettings(recordingQuickSettings);
     }
     toast('error', 'Recording settings', `The dedicated encoder selection could not be saved: ${err instanceof Error ? err.message : String(err)}`);
   }).finally(() => {
@@ -1515,7 +1419,7 @@ async function loadRecordingQuick(): Promise<void> {
     if (!recordingQuickSettings) {
       recordingQuickSettingsRevision += 1;
       recordingQuickSettings = loadedSettings;
-      recordingQuickDraft = cloneRecordingQuickSettings(loadedSettings);
+      recordingQuickDraft = cloneRecordingSettings(loadedSettings);
     }
     if (recordingQuickStateRevision === loadStateRevision) {
       recordingQuickStatus = normalizeRecordingQuickStatus(loadedStatus);
@@ -1569,7 +1473,7 @@ async function applyRecordingQuickSettings(): Promise<void> {
     patch.encoderId = recordingPhysicalSelectionForId(patch.encoderId ?? 'automatic', store.get().devices, recordingQuickStatus.encoders) ?? patch.encoderId;
     const result = await api.recordingSettingsSave(patch);
     recordingQuickSettings = result.settings;
-    recordingQuickDraft = cloneRecordingQuickSettings(result.settings);
+    recordingQuickDraft = cloneRecordingSettings(result.settings);
     recordingQuickStatus = { ...recordingQuickStatus, hotkeys: result.hotkeys };
     recordingQuickDirty = false;
     toast('success', 'Recording settings', 'Your recording profile was applied.');
@@ -1668,19 +1572,17 @@ function renderRecordingQuickSettings(): HTMLElement {
   const working = recordingQuickDraft ?? recordingQuickSettings;
   if (!working) return el('p', { class: 'adv-recording-loading', text: recordingQuickError ?? 'Loading recording settings…' });
   const bitrateRange = recordingBitrateRange(working.resolution);
-  const fpsOptions: Array<[string, string]> = RECORDING_QUICK_FPS.map((fps) => [String(fps), `${fps} FPS`]);
-  if (!RECORDING_QUICK_FPS.includes(working.fps)) fpsOptions.push([String(working.fps), `${working.fps} FPS (custom)`]);
-  const fps = recordingQuickSelect(String(working.fps), fpsOptions, (value) => {
-    recordingQuickPatch({ fps: Math.min(360, Math.max(1, Math.round(Number(value)))) });
+  const fps = recordingQuickSelect(String(working.fps), recordingFpsOptions(working.fps), (value) => {
+    recordingQuickPatch({ fps: clampRecordingFps(Number(value)) });
     renderRecording();
   }, 'Frame rate');
-  const resolution = recordingQuickSelect(working.resolution, RECORDING_QUICK_RESOLUTIONS, (value) => {
+  const resolution = recordingQuickSelect(working.resolution, RECORDING_RESOLUTION_OPTIONS, (value) => {
     recordingQuickPatch({ resolution: value });
     renderRecording();
   }, 'Resolution');
   const selectedEncoder = recordingPhysicalSelectionForId(working.encoderId, store.get().devices, recordingQuickStatus.encoders)
     ?? working.encoderId;
-  const encoder = recordingQuickSelect(selectedEncoder, recordingQuickEncoderOptions(selectedEncoder), (value) => {
+  const encoder = recordingQuickSelect(selectedEncoder, recordingEncoderSelectOptions(selectedEncoder, store.get().devices, recordingQuickStatus.encoders), (value) => {
     recordingQuickPatch({ encoderId: value });
     renderRecording();
   }, 'Encoder');
@@ -1716,14 +1618,16 @@ function renderRecordingQuickSettings(): HTMLElement {
       }
     },
   });
-  const targetOptions = recordingQuickTargetOptions(working.captureTarget);
-  const target = recordingQuickSelect(recordingQuickTargetValue(working.captureTarget), targetOptions, (value) => {
-    const next = recordingQuickTargetFromValue(value);
-    if (next) {
-      recordingQuickPatch({ captureTarget: next });
-      renderRecording();
-    }
-  }, 'Target');
+  const target = recordingQuickGroupedSelect(
+    recordingCaptureTargetControlKey(working.captureTarget, recordingQuickTargets),
+    recordingCaptureTargetOptionGroups(working.captureTarget, recordingQuickTargets),
+    (value) => {
+      const next = recordingCaptureTargetFromKey(value, recordingQuickTargets);
+      if (next) {
+        recordingQuickPatch({ captureTarget: next });
+        renderRecording();
+      }
+    }, 'Target');
   const color = recordingQuickSelect(working.captureColorMode, [['auto', 'Auto'], ['sdr', 'SDR'], ['hdr', 'HDR']], (value) => {
     recordingQuickPatch({ captureColorMode: value });
     renderRecording();

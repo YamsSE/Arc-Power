@@ -1,7 +1,7 @@
 // User-facing recording messages stay independent of the bundled runtime's
 // internal product name.
 
-import type { DeviceInfo, RecordingEncoderState } from '../types.ts';
+import type { DeviceInfo, RecordingCaptureTarget, RecordingCaptureTargets, RecordingEncoderState, RecordingResolution, RecordingSettings, RecordingSettingsPatch } from '../types.ts';
 
 export const RECORDING_BITRATE_RANGES = {
   default: { min: 4000, max: 8000, step: 100, default: 8000, label: '4,000–8,000 Kbps' },
@@ -558,4 +558,193 @@ export function recordingMessage(error: unknown): string {
     return `Recording failed (engine error ${code})`;
   }
   return cleaned;
+}
+
+// ---------------------------------------------------------------------------
+// Shared Recording page / advanced-overlay quick-settings helpers.
+// Both surfaces render the same settings through different presentations
+// (CSS classes and grouped-vs-flat dropdowns), so settings cloning, option
+// construction, and preset lists live here once. Where the surfaces had
+// drifted, the Recording page is canonical: capture-target groups keep the
+// primary-display resolution and saved-target fallback, and converting a
+// selected key back into a target keeps executablePath/windowClass.
+// ---------------------------------------------------------------------------
+
+export function cloneRecordingSettings(value: RecordingSettings): RecordingSettings {
+  return {
+    ...value,
+    audio: {
+      ...value.audio,
+      microphone: { ...value.audio.microphone },
+      system: { ...value.audio.system },
+      customProcesses: [...value.audio.customProcesses],
+    },
+    hotkeys: { ...value.hotkeys },
+    captureTarget: { ...value.captureTarget },
+  };
+}
+
+export function mergeRecordingSettings(base: RecordingSettings, patch: RecordingSettingsPatch): RecordingSettings {
+  const audioPatch = patch.audio;
+  return {
+    ...base,
+    ...patch,
+    audio: {
+      ...base.audio,
+      ...(audioPatch ?? {}),
+      microphone: { ...base.audio.microphone, ...(audioPatch?.microphone ?? {}) },
+      system: { ...base.audio.system, ...(audioPatch?.system ?? {}) },
+      customProcesses: audioPatch?.customProcesses ? [...audioPatch.customProcesses] : [...base.audio.customProcesses],
+    },
+    hotkeys: { ...base.hotkeys, ...(patch.hotkeys ?? {}) },
+    captureTarget: { ...base.captureTarget, ...(patch.captureTarget ?? {}) },
+  } as RecordingSettings;
+}
+
+export const RECORDING_RESOLUTION_OPTIONS: Array<[RecordingResolution, string]> = [
+  ['default', 'Auto (source)'],
+  ['480p', '480p'],
+  ['720p', '720p'],
+  ['900p', '900p'],
+  ['1080p', '1080p'],
+  ['1440p', '1440p'],
+  ['4k', '4K'],
+];
+
+export function recordingResolutionLabel(resolution: string): string {
+  return RECORDING_RESOLUTION_OPTIONS.find(([id]) => id === resolution)?.[1] ?? resolution;
+}
+
+export const RECORDING_FPS_PRESETS: readonly number[] = [30, 60, 120];
+export const RECORDING_FPS_MIN = 1;
+export const RECORDING_FPS_MAX = 360;
+
+export function clampRecordingFps(value: number): number {
+  return Math.min(RECORDING_FPS_MAX, Math.max(RECORDING_FPS_MIN, Math.round(value)));
+}
+
+/** Preset frame-rate options, keeping a non-preset current value selectable. */
+export function recordingFpsOptions(currentFps: number): Array<[string, string]> {
+  const options: Array<[string, string]> = RECORDING_FPS_PRESETS.map((fps) => [String(fps), `${fps} FPS`]);
+  if (!RECORDING_FPS_PRESETS.includes(currentFps)) options.push([String(currentFps), `${currentFps} FPS (custom)`]);
+  return options;
+}
+
+export function recordingSelectedEncoderLabel(
+  id: string,
+  devices: RecordingGpuLike[] = [],
+  encoders: RecordingEncoderLike[] = [],
+): string {
+  const effectiveId = recordingPhysicalSelectionForId(id, devices, encoders) ?? id;
+  if (effectiveId === 'automatic') return 'Automatic';
+  const selectionLabel = recordingEncoderSelectionLabel(effectiveId, devices, encoders);
+  if (selectionLabel) return selectionLabel;
+  return recordingEncoderNameForId(effectiveId, encoders) ?? 'Automatic';
+}
+
+/** Encoder select options: Automatic, physical GPU choices when known,
+ *  otherwise the global QSV fallbacks, plus the saved choice when detached. */
+export function recordingEncoderSelectOptions(
+  selectedId: string,
+  devices: RecordingGpuLike[] = [],
+  encoders: RecordingEncoderLike[] = [],
+): Array<[string, string]> {
+  const options: Array<[string, string]> = [['automatic', 'Automatic']];
+  const concrete = recordingGpuEncoderOptions(devices, encoders);
+  const effectiveSelectedId = recordingPhysicalSelectionForId(selectedId, devices, encoders) ?? selectedId;
+  const addOption = (option: [string, string]): void => {
+    if (!options.some(([id]) => id === option[0])) options.push(option);
+  };
+  concrete.forEach(addOption);
+  if (!concrete.length) {
+    for (const option of recordingGlobalEncoderOptions(encoders)) {
+      addOption(option);
+    }
+  }
+  if (effectiveSelectedId && !options.some(([id]) => id === effectiveSelectedId) && !recordingEncoderIdIsGlobal(effectiveSelectedId)) {
+    const label = recordingSelectedEncoderLabel(effectiveSelectedId, devices, encoders);
+    if (label !== 'Automatic') addOption([effectiveSelectedId, label]);
+  }
+  return options;
+}
+
+export function recordingCaptureTargetKey(target: RecordingCaptureTarget): string {
+  return target.type === 'window' ? `window:${target.windowHandle}` : `display:${target.displayId}`;
+}
+
+export function recordingCaptureTargetFromKey(
+  key: string,
+  targets: RecordingCaptureTargets,
+): RecordingCaptureTarget | null {
+  if (key.startsWith('window:')) {
+    const windowHandle = Number(key.slice('window:'.length));
+    const window = targets.windows.find((item) => item.handle === windowHandle);
+    if (!windowHandle || !window) return null;
+    return {
+      type: 'window',
+      displayId: 'primary',
+      windowHandle,
+      processName: window.processName,
+      executablePath: window.executablePath ?? '',
+      windowTitle: window.title,
+      windowClass: window.windowClass ?? '',
+    };
+  }
+  if (key.startsWith('display:')) {
+    const displayId = key.slice('display:'.length);
+    if (!displayId) return null;
+    return { type: 'display', displayId, windowHandle: 0, processName: '', executablePath: '', windowTitle: '', windowClass: '' };
+  }
+  return null;
+}
+
+export type RecordingCaptureTargetOptionGroup = [string, Array<[string, string]>];
+
+export function recordingCaptureTargetOptionGroups(
+  selected: RecordingCaptureTarget,
+  targets: RecordingCaptureTargets,
+): Array<RecordingCaptureTargetOptionGroup> {
+  const displays: Array<[string, string]> = targets.displays
+    .slice()
+    .sort((a, b) => Number(b.primary) - Number(a.primary) || a.label.localeCompare(b.label))
+    .map((display) => [
+      `display:${display.id}`,
+      `${display.primary ? 'Primary display' : display.label}${display.hdr ? ' · HDR' : ''}`,
+    ]);
+  if (!displays.length) displays.push(['display:primary', 'Primary display']);
+
+  const programs: Array<[string, string]> = targets.windows
+    .slice()
+    .sort((a, b) => a.title.localeCompare(b.title) || a.processName.localeCompare(b.processName))
+    .map((window) => [
+      `window:${window.handle}`,
+      `${window.title || 'Untitled window'} · ${window.processName || 'Window'}`,
+    ]);
+
+  const selectedKey = recordingCaptureTargetKey(selected);
+  const selectedGroup = selected.type === 'window' ? programs : displays;
+  const selectedDisplayIsAvailable = selected.type === 'display'
+    && (selected.displayId === 'primary'
+      ? targets.displays.length > 0
+      : targets.displays.some((display) => display.id === selected.displayId));
+  const selectedIsAvailable = selected.type === 'window'
+    ? selectedGroup.some(([key]) => key === selectedKey)
+    : selectedDisplayIsAvailable;
+  if (!selectedIsAvailable) {
+    selectedGroup.push([selectedKey, selected.type === 'window'
+      ? `${selected.windowTitle || 'Selected window'} (saved)`
+      : `${selected.displayId} (saved)`]);
+  }
+  const groups: Array<RecordingCaptureTargetOptionGroup> = [['Displays', displays]];
+  if (programs.length) groups.push(['Programs', programs]);
+  return groups;
+}
+
+export function recordingCaptureTargetControlKey(
+  target: RecordingCaptureTarget,
+  targets: RecordingCaptureTargets,
+): string {
+  if (target.type !== 'display' || target.displayId !== 'primary') return recordingCaptureTargetKey(target);
+  const primary = targets.displays.find((display) => display.primary) ?? targets.displays[0];
+  return primary ? `display:${primary.id}` : 'display:primary';
 }
