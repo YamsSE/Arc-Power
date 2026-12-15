@@ -35,6 +35,7 @@ import { deviceHardwareKey, stripVramSuffix } from '../pure/device.ts';
 import { dashboardGpuOrder, gpuSectionLabel } from '../pure/dashboard.ts';
 import { clearOverlayHeroStatus, renderOverlaySettings } from './overlay-settings.ts';
 import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
+import { createSegmentedControl, type SegmentedControl } from '../components/segmented-control.ts';
 import {
   upsertSeriesPoint,
   trimSeriesWindow,
@@ -612,23 +613,27 @@ export const monitoringPage: Page = {
     if (consumeOverlayViewRequest()) monView = 'overlay';
 
     clear(container);
+    let monViewControl: SegmentedControl<'monitoring' | 'overlay'> | null = null;
+    const monViewControlLocal = createSegmentedControl<'monitoring' | 'overlay'>({
+      value: monView,
+      ariaLabel: 'Monitoring view',
+      rootClass: 'oc-mode-toggle mon-view-toggle',
+      buttonClass: 'oc-mode-btn mon-view-btn',
+      datasetName: 'view',
+      noLabelSpan: true,
+      noButtonAriaLabel: true,
+      noButtonTitle: true,
+      options: [
+        { value: 'monitoring', label: 'Monitoring' },
+        { value: 'overlay', label: 'Overlay' },
+      ],
+      onChange: (view) => setMonView(view),
+    });
+    monViewControl = monViewControlLocal;
     const viewToggle = el('div', { class: 'mon-view-toggle-row' }, [
       el('div', { class: 'oc-mode-col' }, [
         el('span', { class: 'oc-mode-label', text: 'VIEW' }),
-        el('div', { class: 'oc-mode-toggle mon-view-toggle', role: 'group', 'aria-label': 'Monitoring view' }, [
-        el('button', {
-          class: `oc-mode-btn mon-view-btn${monView === 'monitoring' ? ' active' : ''}`,
-          dataset: { view: 'monitoring' },
-          text: 'Monitoring',
-          onClick: () => setMonView('monitoring'),
-        }),
-        el('button', {
-          class: `oc-mode-btn mon-view-btn${monView === 'overlay' ? ' active' : ''}`,
-          dataset: { view: 'overlay' },
-          text: 'Overlay',
-          onClick: () => setMonView('overlay'),
-        }),
-        ]),
+        monViewControlLocal.element,
       ]),
     ]);
     const pageKicker = el('span', { class: 'arc-section-kicker', text: monView === 'overlay' ? 'OVERLAY CONTROLS' : 'SYSTEM MONITORING' });
@@ -691,9 +696,7 @@ export const monitoringPage: Page = {
       pageSubtitle.textContent = monitoringSubtitleText;
       pageSubtitle.title = monitoringSubtitleText;
       renderMonView();
-      viewToggle.querySelectorAll<HTMLButtonElement>('.mon-view-btn').forEach((b) => {
-        b.classList.toggle('active', b.dataset.view === monView);
-      });
+      monViewControl?.setValue(monView);
     };
     renderMonView();
 

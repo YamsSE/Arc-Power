@@ -72,6 +72,7 @@ import {
 import { chipState } from './pure/chip.ts';
 import { gpuApplyTargetOptions } from './pure/gpu-apply-target.ts';
 import { renderFanEditor, updateFanReadout } from './pages/fan-editor.ts';
+import { createSegmentedControl, type SegmentedControl } from './components/segmented-control.ts';
 import {
   CARD_TITLES,
   DROPDOWN_LABELS,
@@ -670,6 +671,7 @@ function invalidateAdvancedOverlayVoltageRefresh(): void {
 // module scope so switching to another tab and back cannot start a second
 // write against the same physical GPU.
 let ocModeChangeBusy = false;
+let latestAdvOcModeControl: SegmentedControl<OcMode> | null = null;
 
 async function renderTuning(): Promise<void> {
   invalidateAdvancedOverlayVoltageRefresh();
@@ -752,21 +754,15 @@ async function renderTuning(): Promise<void> {
   // the capability ranges, so the fresh caps/state pair is loaded before the
   // panel rebuilds its sliders.
   const showOcModeToggle = isAlchemistGpuName(caps.deviceName, caps);
-  let modeButtons: HTMLButtonElement[] = [];
   const syncModeButtons = (): void => {
     const mode = store.get().ocMode;
     // A mode transaction can finish after renderTab() replaced the original
-    // button nodes. Prefer the currently mounted controls so cancellation,
-    // stale-device returns, and readback failures never leave a rebuilt row
-    // disabled forever.
-    const mountedButtons = Array.from(contentEl.querySelectorAll<HTMLButtonElement>('.adv-oc-mode-btn'));
-    const buttons = mountedButtons.length > 0 ? mountedButtons : modeButtons;
-    for (const button of buttons) {
-      const selected = button.dataset.ocMode === mode;
-      button.classList.toggle('active', selected);
-      button.disabled = ocModeChangeBusy;
-      button.setAttribute('aria-pressed', String(selected));
-    }
+    // controls. Sync the LATEST mounted render's control (module-level
+    // latestAdvOcModeControl, whichever render created it last) so
+    // cancellation, stale-device returns, and readback failures never leave
+    // a rebuilt row disabled forever - or stuck on the clicked mode.
+    latestAdvOcModeControl?.setValue(mode);
+    latestAdvOcModeControl?.setDisabled(ocModeChangeBusy);
   };
   const setMode = async (mode: OcMode): Promise<void> => {
     const live = store.get();
@@ -854,21 +850,25 @@ async function renderTuning(): Promise<void> {
       syncModeButtons();
     }
   };
-  const modeRow = showOcModeToggle ? el('div', { class: 'adv-oc-mode-row' }, [
+  const ocModeControl = showOcModeToggle ? createSegmentedControl<OcMode>({
+    value: store.get().ocMode,
+    ariaLabel: 'OC mode',
+    rootClass: 'adv-oc-mode-toggle',
+    buttonClass: 'adv-oc-mode-btn',
+    datasetName: 'ocMode',
+    noLabelSpan: true,
+    noButtonAriaLabel: true,
+    noButtonTitle: true,
+    options: [
+      { value: 'stock', label: 'Stock' },
+      { value: 'advanced', label: 'Advanced' },
+    ],
+    onChange: (mode) => { void setMode(mode); },
+  }) : null;
+  if (ocModeControl) latestAdvOcModeControl = ocModeControl;
+  const modeRow = ocModeControl ? el('div', { class: 'adv-oc-mode-row' }, [
     el('span', { class: 'adv-oc-mode-label', text: 'OC mode' }),
-    el('div', { class: 'adv-oc-mode-toggle', role: 'group', 'aria-label': 'OC mode' }, [
-      ...(['stock', 'advanced'] as OcMode[]).map((mode) => {
-        const button = el('button', {
-          class: 'adv-oc-mode-btn',
-          dataset: { ocMode: mode },
-          text: mode === 'stock' ? 'Stock' : 'Advanced',
-          type: 'button',
-          onClick: () => { void setMode(mode); },
-        }) as HTMLButtonElement;
-        modeButtons.push(button);
-        return button;
-      }),
-    ]),
+    ocModeControl.element,
   ]) : null;
   syncModeButtons();
 

@@ -76,6 +76,7 @@ import { discardVfCurveDraft, observeVfCurveSnapshot, verifiedVfCurveApplySnapsh
 import { vfCurveVoltageViewport } from '../pure/vf-curve-viewport.ts';
 import { renderVfCurvePlot } from '../components/vf-curve-view.ts';
 import { createScalarSliderRangeInput } from '../components/scalar-slider.ts';
+import { createSegmentedControl, type SegmentedControl } from '../components/segmented-control.ts';
 import type { VfCurvePoint } from '../pure/vf-curve.ts';
 import {
   VF_EDITOR_MAX_POINTS,
@@ -1693,6 +1694,13 @@ export const tuningPage: Page = {
     // in the main card stack (CONTROL_ORDER) on Battlemage devices.
     vfCurveSupported = tuningVfCurveSupported(caps);
     vfCurveMode = false;
+    // Segmented-control handles for this render (lock / VF-curve / OC mode):
+    // buildCard assigns the lock + VF controls, the mode row assigns the OC
+    // control; the presentation/apply paths below sync them via setValue /
+    // setDisabled instead of querySelectorAll toggles.
+    let lockModeControl: SegmentedControl<'offset' | 'lock'> | null = null;
+    let vfModeControl: SegmentedControl<'offset' | 'curve'> | null = null;
+    let ocModeControl: SegmentedControl<OcMode> | null = null;
     const curveBounds = caps.vfCurveRange ?? {
       voltageMinV: 0.4, voltageMaxV: 1.5, freqMinMhz: 400, freqMaxMhz: 4300, maxPoints: 32,
     };
@@ -1852,9 +1860,7 @@ export const tuningPage: Page = {
       // authority (applying only mirrors it, and an owner keeps the page busy
       // across a re-render).
       applying = busy || writeOwner !== null;
-      cards.get('gpuFreqOffsetMhz')?.querySelectorAll<HTMLButtonElement>('.oc-vf-mode-btn').forEach((button) => {
-        button.disabled = busy;
-      });
+      vfModeControl?.setDisabled(busy);
       // M9: the per-card Apply buttons share the busy state (disabled while
       // any apply is in flight - the same reentry guard as the floating one).
       for (const b of chipApplyNodes.values()) b.disabled = busy;
@@ -2377,7 +2383,7 @@ export const tuningPage: Page = {
       const editor = card?.querySelector<HTMLElement>('.vf-curve-editor');
       if (editor) editor.hidden = !vfCurveMode;
       card?.querySelector<HTMLElement>('.card-title')?.replaceChildren(document.createTextNode(vfCurveMode ? 'Voltage-Frequency Curve' : (CONTROL_LABELS.gpuFreqOffsetMhz ?? 'Core clock')));
-      card?.querySelectorAll<HTMLButtonElement>('.oc-vf-mode-btn').forEach((button) => button.classList.toggle('active', button.dataset.vfMode === mode));
+      vfModeControl?.setValue(mode);
       refreshChip('gpuFreqOffsetMhz');
       
     };
@@ -2761,6 +2767,61 @@ export const tuningPage: Page = {
       // Keep the legacy text readout in the DOM for existing UI verification
       // and accessibility probes; the editable field is the visible control.
       const valueText = el('span', { class: 'oc-value', text: formatControlValue(values[key], key, sliderRange, caps.deviceName), 'aria-hidden': 'true' });
+      // R11: the freq card's Offset|Lock and Offset|VF-Curve segmented
+      // toggles via the shared helper (bespoke root/button classes, dataset
+      // keys and lock titles preserved; no label span - the hand-rolled
+      // buttons carried bare text).
+      const lockControlForCard = key === 'gpuFreqOffsetMhz' && lockSupported
+        ? createSegmentedControl<'offset' | 'lock'>({
+            value: lockMode ? 'lock' : 'offset',
+            ariaLabel: 'Core clock mode',
+            rootClass: 'oc-mode-toggle oc-lock-mode-toggle',
+            buttonClass: 'oc-mode-btn oc-lock-mode-btn',
+            datasetName: 'lockMode',
+            noLabelSpan: true,
+            noButtonAriaLabel: true,
+            options: [
+              {
+                value: 'offset',
+                label: 'Offset',
+                // M22: "the offset apply unlocks" is DEAD - an offset
+                // apply while a REAL lock is held REFUSES (the driver's
+                // IN_VOLTAGE_LOCKED_MODE; the lock stays until reboot).
+                title: 'Set the frequency as an offset (the lock apply zeroes the offsets; applying offsets while a lock is held is refused)',
+              },
+              {
+                value: 'lock',
+                label: 'Lock',
+                title: 'Lock the GPU to an absolute voltage/frequency pair (switching resets the offsets to 0)',
+              },
+            ],
+            onChange: (mode) => setLockMode(mode),
+          })
+        : null;
+      if (lockControlForCard) lockModeControl = lockControlForCard;
+      const vfControlForCard = key === 'gpuFreqOffsetMhz' && vfCurveSupported
+        ? createSegmentedControl<'offset' | 'curve'>({
+            value: vfCurveMode ? 'curve' : 'offset',
+            ariaLabel: 'Core clock mode',
+            rootClass: 'oc-mode-toggle oc-vf-mode-toggle',
+            buttonClass: 'oc-mode-btn oc-vf-mode-btn',
+            datasetName: 'vfMode',
+            noLabelSpan: true,
+            noButtonAriaLabel: true,
+            noButtonTitle: true,
+            options: [
+              { value: 'offset', label: 'Offset' },
+              { value: 'curve', label: 'VF-Curve' },
+            ],
+            // setVfCurveMode refuses while an apply is running; revert the
+            // helper's flipped active state to the module mode on refusal.
+            onChange: (mode) => {
+              setVfCurveMode(mode);
+              if ((mode === 'curve') !== vfCurveMode) vfModeControl?.setValue(vfCurveMode ? 'curve' : 'offset');
+            },
+          })
+        : null;
+      if (vfControlForCard) vfModeControl = vfControlForCard;
       const card = el('section', { class: 'card oc-card', dataset: { control: key } }, [
         el('div', { class: 'oc-card-head' }, [
           el('h2', { class: 'card-title', text: CONTROL_LABELS[key] ?? key }),
@@ -2794,42 +2855,11 @@ export const tuningPage: Page = {
         // cards (a card WITHOUT lock support - b580 - shows the offset card
         // with NO toggle). Lock mode renders the gpuLock editor INSIDE the
         // card; switching modes resets the other side in the DRAFT.
-        ...(key === 'gpuFreqOffsetMhz' && lockSupported
-          ? [el('div', { class: 'oc-freq-mode-row' }, [
-              el('div', { class: 'oc-mode-toggle oc-lock-mode-toggle', role: 'group', 'aria-label': 'Core clock mode' }, [
-                el('button', {
-                  class: `oc-mode-btn oc-lock-mode-btn${lockMode ? '' : ' active'}`,
-                  dataset: { lockMode: 'offset' },
-                  text: 'Offset',
-                  // M22: "the offset apply unlocks" is DEAD - an offset
-                  // apply while a REAL lock is held REFUSES (the driver's
-                  // IN_VOLTAGE_LOCKED_MODE; the lock stays until reboot).
-                  title: 'Set the frequency as an offset (the lock apply zeroes the offsets; applying offsets while a lock is held is refused)',
-                  onClick: () => setLockMode('offset'),
-                }),
-                el('button', {
-                  class: `oc-mode-btn oc-lock-mode-btn${lockMode ? ' active' : ''}`,
-                  dataset: { lockMode: 'lock' },
-                  text: 'Lock',
-                  title: 'Lock the GPU to an absolute voltage/frequency pair (switching resets the offsets to 0)',
-                  onClick: () => setLockMode('lock'),
-                }),
-              ]),
-            ])]
+        ...(lockControlForCard
+          ? [el('div', { class: 'oc-freq-mode-row' }, [lockControlForCard.element])]
           : []),
-        ...(key === 'gpuFreqOffsetMhz' && vfCurveSupported
-          ? [el('div', { class: 'oc-freq-mode-row' }, [
-              el('div', { class: 'oc-mode-toggle oc-vf-mode-toggle', role: 'group', 'aria-label': 'Core clock mode' }, [
-                el('button', {
-                  class: 'oc-mode-btn oc-vf-mode-btn active', dataset: { vfMode: 'offset' }, text: 'Offset',
-                  onClick: () => setVfCurveMode('offset'),
-                }),
-                el('button', {
-                  class: 'oc-mode-btn oc-vf-mode-btn', dataset: { vfMode: 'curve' }, text: 'VF-Curve',
-                  onClick: () => setVfCurveMode('curve'),
-                }),
-              ]),
-            ])]
+        ...(vfControlForCard
+          ? [el('div', { class: 'oc-freq-mode-row' }, [vfControlForCard.element])]
           : []),
         // M3-C-G: the preset chips are gone - the meta row is the range line
         // only (single line; the freed space makes the tab more compact).
@@ -2950,6 +2980,10 @@ export const tuningPage: Page = {
     // leave the mixed editor+slider surface with the reverted title.
     const applyLockPresentation = (): void => {
       const card = cards.get('gpuFreqOffsetMhz');
+      // External sync: keep the segmented control's active/aria-pressed with
+      // the module lockMode (covers the re-render re-apply in
+      // renderTuningSurface as well as the runtime setLockMode toggle).
+      lockModeControl?.setValue(lockMode ? 'lock' : 'offset');
       const editor = card?.querySelector<HTMLElement>('.gpu-lock-editor');
       if (editor) editor.hidden = !lockMode;
       // M17f: the CARD-REPLACEMENT toggle - the offset slider row + the
@@ -3008,10 +3042,6 @@ export const tuningPage: Page = {
     const setLockMode = (mode: 'offset' | 'lock') => {
       if (lockMode === (mode === 'lock')) return;
       lockMode = mode === 'lock';
-      const card = cards.get('gpuFreqOffsetMhz');
-      card?.querySelectorAll<HTMLButtonElement>('.oc-lock-mode-btn').forEach((b) => {
-        b.classList.toggle('active', b.dataset.lockMode === mode);
-      });
       applyLockPresentation();
       refreshLockEditor();
       refreshLockReadout();
@@ -3201,25 +3231,41 @@ export const tuningPage: Page = {
     // Keep the OC mode choice for devices that support it and keep the
     // profile action in the page toolbar. Fan editing now lives directly
     // inside the Tuning surface, so there is no secondary view switch.
+    const ocModeToggle = !isBattlemageGpuName(caps.deviceName)
+      ? createSegmentedControl<OcMode>({
+          value: s.ocMode,
+          ariaLabel: 'OC mode',
+          rootClass: 'oc-mode-toggle',
+          buttonClass: 'oc-mode-btn',
+          datasetName: 'ocMode',
+          noLabelSpan: true,
+          noButtonAriaLabel: true,
+          noButtonTitle: true,
+          options: [
+            { value: 'stock', label: 'Stock' },
+            { value: 'advanced', label: 'Advanced' },
+          ],
+          // setMode can refuse (device gone, Battlemage guard, Advanced
+          // confirm cancelled, backend failure): the helper flips active
+          // optimistically, so revert to the store's authoritative mode
+          // whenever the store did not land on the clicked value. On
+          // success the store set re-renders this page with a fresh control.
+          onChange: async (mode) => {
+            await setMode(mode);
+            const liveMode = ctx.store.get().ocMode;
+            if (liveMode !== mode) ocModeControl?.setValue(liveMode);
+          },
+        })
+      : null;
+    if (ocModeToggle) ocModeControl = ocModeToggle;
     const modeRow = el('div', { class: 'oc-mode-row' }, [
       // Battlemage has one native tuning surface, so the legacy global
       // Stock/Advanced control is hidden there. Alchemist-only and mixed
       // configurations keep the control when the focused adapter is A-series.
-      ...(!isBattlemageGpuName(caps.deviceName)
+      ...(ocModeToggle
         ? [el('div', { class: 'oc-mode-col oc-mode-col-mode' }, [
             el('span', { class: 'oc-mode-label', text: 'OC mode' }),
-            el('div', { class: 'oc-mode-toggle', role: 'group', 'aria-label': 'OC mode' }, [
-              el('button', {
-                class: `oc-mode-btn${s.ocMode === 'stock' ? ' active' : ''}`,
-                text: 'Stock',
-                onClick: () => void setMode('stock'),
-              }),
-              el('button', {
-                class: `oc-mode-btn${s.ocMode === 'advanced' ? ' active' : ''}`,
-                text: 'Advanced',
-                onClick: () => void setMode('advanced'),
-              }),
-            ]),
+            ocModeToggle.element,
           ])]
         : []),
       el('div', { class: 'profile-save-col' }, [profileTagRow]),

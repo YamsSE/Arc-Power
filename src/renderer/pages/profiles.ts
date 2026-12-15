@@ -29,6 +29,7 @@ import { ensureWaiver } from '../components/waiver-dialog.ts';
 import { applyFailureText, CONTROL_LABELS, shouldRetryWaiverApply } from '../pure/errors.ts';
 import { isNoopApply, validateSettingsPayload, profileApplyOutcome, tuningStateIsStock, vfDivergenceMessage } from '../pure/settings.ts';
 import { showAutoOcModal } from '../components/auto-oc-modal.ts';
+import { createSegmentedControl } from '../components/segmented-control.ts';
 import { autoTuningModelOf } from '../pure/auto-oc-gate.ts';
 import { hasScalarCoreOffsets, isExactStockVfCurve, repairLegacyScalarProfile } from '../pure/profile-core-surface.ts';
 import { chipLabelGpu } from '../pure/chip-label.ts';
@@ -929,10 +930,35 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     input.click();
   };
 
-  const modeToggle = (): HTMLElement => el('div', { class: 'profiles-mode-toggle', role: 'group', 'aria-label': 'Profiles view' }, [
-    el('button', { class: `profile-mode-btn${viewMode === 'oc' ? ' active' : ''}`, 'aria-pressed': String(viewMode === 'oc'), text: 'Tuning Profile', onclick: () => { viewMode = 'oc'; selectedGameExePath = null; updateProfileCopy(); renderList(); } }),
-    el('button', { class: `profile-mode-btn${viewMode === 'game' ? ' active' : ''}`, 'aria-pressed': String(viewMode === 'game'), text: 'Game Profile', onclick: () => void openGameView() }),
-  ]);
+  // R11: shared segmented helper, bespoke classes preserved. Same-value
+  // clicks keep firing (fireOnSameValue) because both hand-rolled handlers
+  // re-rendered on an already-active click (Tuning Profile clears the game
+  // selection + re-lists; Game Profile re-opens the catalog/detail).
+  const modeToggle = (): HTMLElement => createSegmentedControl<'oc' | 'game'>({
+    value: viewMode,
+    ariaLabel: 'Profiles view',
+    rootClass: 'profiles-mode-toggle',
+    buttonClass: 'profile-mode-btn',
+    datasetName: 'viewMode',
+    noLabelSpan: true,
+    noButtonAriaLabel: true,
+    noButtonTitle: true,
+    fireOnSameValue: true,
+    options: [
+      { value: 'oc', label: 'Tuning Profile' },
+      { value: 'game', label: 'Game Profile' },
+    ],
+    onChange: (mode) => {
+      if (mode === 'oc') {
+        viewMode = 'oc';
+        selectedGameExePath = null;
+        updateProfileCopy();
+        renderList();
+      } else {
+        openGameView();
+      }
+    },
+  }).element;
 
   const syncGameCatalogSession = (): void => {
     gameCatalog = gameCatalogSession.catalog;

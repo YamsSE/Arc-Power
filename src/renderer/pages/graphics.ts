@@ -46,6 +46,7 @@ import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
 import { applyFailureText, CONTROL_LABELS, errorMessage } from '../pure/errors.ts';
 import { buildDeviceSelect } from '../components/device-select.ts';
+import { createSegmentedControl, type SegmentedControl } from '../components/segmented-control.ts';
 import { renderScreenPostprocessCard } from '../components/sharpening.ts';
 import { activeDeviceLabel } from '../pure/device.ts';
 import { graphicsUnavailable, graphicsUnavailableBanner } from './graphics-unavailable.ts';
@@ -306,7 +307,7 @@ let viewContainer: HTMLElement | null = null;
 let displayPickerHost: HTMLElement | null = null;
 let currentCtx: PageContext | null = null;
 let renderGeneration = 0;
-let graphicsViewButtons: HTMLButtonElement[] = [];
+let graphicsViewControl: SegmentedControl<'settings' | 'display'> | null = null;
 
 // M24 (Part B): subscribe ONCE to the graphics-state push (the ADVANCED
 // overlay panel's graphics apply + any future external graphics write). On a
@@ -382,7 +383,7 @@ function resetPageState() {
   viewContainer = null;
   displayPickerHost = null;
   currentCtx = null;
-  graphicsViewButtons = [];
+  graphicsViewControl = null;
 }
 
 function releaseGlobalSharpeningCard(card: HTMLElement): void {
@@ -636,7 +637,7 @@ function updateFloating() {
     screenSharpeningDirty, screenSharpeningCanApply,
     hasApplyButton: applyBtn !== null,
   });
-  for (const button of graphicsViewButtons) button.disabled = gate.viewTogglesDisabled;
+  graphicsViewControl?.setDisabled(gate.viewTogglesDisabled);
   if (!applyBtn || !gate.apply) return;
   applyBtn.disabled = gate.apply.disabled;
   applyBtn.textContent = busy ? APPLY_BTN_BUSY_TEXT : APPLY_BTN_TEXT;
@@ -755,26 +756,34 @@ export const graphicsPage: Page = {
         ...(deviceSelect ? [deviceSelect] : [el('span', { class: 'arc-hero-value', text: activeDeviceLabel(s.devices) })]),
       ]),
     ]);
+    const viewControl = createSegmentedControl<'settings' | 'display'>({
+      value: graphicsView,
+      ariaLabel: 'Graphics view',
+      rootClass: 'oc-mode-toggle graphics-view-toggle',
+      buttonClass: 'oc-mode-btn graphics-view-btn',
+      datasetName: 'view',
+      noLabelSpan: true,
+      noButtonAriaLabel: true,
+      noButtonTitle: true,
+      options: [
+        { value: 'settings', label: 'Graphics' },
+        { value: 'display', label: 'Display' },
+      ],
+      // setGraphicsView refuses while an apply is busy (the same guard the
+      // hand-rolled buttons carried); the helper has already flipped its
+      // active state, so revert it to the module view on refusal.
+      onChange: (view) => {
+        setGraphicsView(view);
+        if (graphicsView !== view) graphicsViewControl?.setValue(graphicsView);
+      },
+    });
+    graphicsViewControl = viewControl;
     const viewToggle = el('div', { class: 'graphics-view-toggle-row' }, [
       el('div', { class: 'oc-mode-col' }, [
         el('span', { class: 'oc-mode-label', text: 'VIEW' }),
-        el('div', { class: 'oc-mode-toggle graphics-view-toggle', role: 'group', 'aria-label': 'Graphics view' }, [
-        el('button', {
-          class: `oc-mode-btn graphics-view-btn${graphicsView === 'settings' ? ' active' : ''}`,
-          dataset: { view: 'settings' },
-          text: 'Graphics',
-          onClick: () => setGraphicsView('settings'),
-        }),
-        el('button', {
-          class: `oc-mode-btn graphics-view-btn${graphicsView === 'display' ? ' active' : ''}`,
-          dataset: { view: 'display' },
-          text: 'Display',
-          onClick: () => setGraphicsView('display'),
-        }),
-        ]),
+        viewControl.element,
       ]),
     ]);
-    graphicsViewButtons = [...viewToggle.querySelectorAll<HTMLButtonElement>('.graphics-view-btn')];
     container.append(
       title,
       el('div', { class: 'graphics-view-toolbar arc-page-toolbar' }, [viewToggle, displayPickerHost]),
@@ -819,9 +828,7 @@ export const graphicsPage: Page = {
         subtitle.textContent = subtitleText;
         subtitle.title = subtitleText;
       }
-      viewToggle.querySelectorAll<HTMLButtonElement>('.graphics-view-btn').forEach((b) => {
-        b.classList.toggle('active', b.dataset.view === graphicsView);
-      });
+      graphicsViewControl?.setValue(graphicsView);
     };
     renderGraphicsView();
   },
@@ -2669,8 +2676,8 @@ async function applyDisplay(ctx: PageContext, only: string) {
   for (const b of chipApplyNodes.values()) b.disabled = true;
   const displayPicker = displayPickerHost?.querySelector<HTMLElement>('[data-display-picker]') as DropdownElement | null;
   if (displayPicker) displayPicker.disabled = true;
-  const displayViewButtons = [...(displayPickerHost?.parentElement?.querySelectorAll<HTMLButtonElement>('.graphics-view-btn') ?? [])];
-  for (const button of displayViewButtons) button.disabled = true;
+  const displayViewControl = graphicsViewControl;
+  displayViewControl?.setDisabled(true);
   if (only === 'scalingMode' || only === 'displayScalingMethod' || only === 'all') {
     selectNodes.get('scalingMode')?.setAttribute('disabled', 'true');
     selectNodes.get('displayScalingMethod')?.setAttribute('disabled', 'true');
@@ -2811,7 +2818,7 @@ async function applyDisplay(ctx: PageContext, only: string) {
       for (const b of chipApplyNodes.values()) b.disabled = false;
       const picker = displayPickerHost?.querySelector<HTMLElement>('[data-display-picker]') as DropdownElement | null;
       if (picker) picker.disabled = false;
-      for (const button of displayViewButtons) button.disabled = false;
+      displayViewControl?.setDisabled(false);
       selectNodes.get('scalingMode')?.removeAttribute('disabled');
       selectNodes.get('displayScalingMethod')?.removeAttribute('disabled');
       updateDisplayFloating();
