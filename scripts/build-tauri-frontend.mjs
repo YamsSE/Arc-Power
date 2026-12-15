@@ -25,11 +25,16 @@ await fs.rm(path.join(output, 'renderer/out/tauri-aux.js'), { force: true });
 const preload = await fs.readFile(path.join(root, 'src/preload.cjs'), 'utf8');
 const invokeChannels = [...new Set([...preload.matchAll(/ipcRenderer\.invoke\('([^']+)'/g)].map((match) => match[1]))].sort();
 const eventChannels = [...new Set([...preload.matchAll(/ipcRenderer\.on\('([^']+)'/g)].map((match) => match[1]))].sort();
-// 169 invokes / 23 events: the custom tray menu adds one private command
+// 181 invokes / 23 events: the custom tray menu adds one private command
 // channel and one host push (role-authorized only for tray-menu);
 // changelog:latest adds the first-launch changelog channel;
-// monitor-log-choose-folder adds the Monitoring log folder picker.
-if (invokeChannels.length !== 169 || eventChannels.length !== 23) throw new Error(`Preload contract changed: ${invokeChannels.length} invokes, ${eventChannels.length} events; review migration coverage`);
+// monitor-log-choose-folder adds the Monitoring log folder picker;
+// rgb-vendor-status + rgb-vendor-open add the RGB MVP vendor launch
+// (native-only in the Rust seam, dispatched before the broker);
+// intel-rgb-status + intel-rgb-set add Intel LE native RGB the same way;
+// intel-rgb-effect-play/stop/status add the streamed effects;
+// rgb-profile-list/save/rename/delete/set-startup add LE profiles.
+if (invokeChannels.length !== 181 || eventChannels.length !== 23) throw new Error(`Preload contract changed: ${invokeChannels.length} invokes, ${eventChannels.length} events; review migration coverage`);
 await fs.mkdir(path.join(root, 'src-tauri/generated'), { recursive: true });
 await fs.writeFile(path.join(root, 'src-tauri/generated/bridge-contract.json'), JSON.stringify({
   invokeChannels, eventChannels: [...new Set([...eventChannels, ...Object.values(TAURI_ROLE_EVENTS).flat()])].sort(),
