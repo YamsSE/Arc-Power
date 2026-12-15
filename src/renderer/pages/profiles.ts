@@ -25,6 +25,7 @@ import { currentPage } from '../router.ts';
 import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
 import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
+import { pageHero } from '../components/page-hero.ts';
 import { ensureWaiver } from '../components/waiver-dialog.ts';
 import { modalRootEl, showConfirmModal, trapTabKey } from '../components/modal-dialog.ts';
 import { applyFailureText, CONTROL_LABELS, shouldRetryWaiverApply } from '../pure/errors.ts';
@@ -671,17 +672,18 @@ export const profilesPage: Page = {
     clear(container);
     const visit = ++profilesVisit;
     container.append(
-      el('header', { class: 'arc-page-hero profiles-page-hero' }, [
-        el('div', { class: 'arc-page-hero-copy' }, [
-          el('span', { class: 'arc-section-kicker', text: 'PROFILE CONTROL' }),
-          el('h1', { class: 'page-title', text: 'Profiles' }),
-          el('p', { id: 'profiles-subtitle', class: 'page-subtitle', title: 'Save and load named tuning presets. Loading applies the profile immediately; the active profile can start at boot.', text: 'Save and load named tuning presets. Loading applies the profile immediately; the active profile can start at boot.' }),
-        ]),
-        el('div', { class: 'arc-page-hero-side' }, [
+      pageHero({
+        kicker: 'PROFILE CONTROL',
+        title: 'Profiles',
+        subtitle: 'Save and load named tuning presets. Loading applies the profile immediately; the active profile can start at boot.',
+        subtitleId: 'profiles-subtitle',
+        heroClass: 'arc-page-hero profiles-page-hero',
+        sideClass: 'arc-page-hero-side',
+        side: [
           el('span', { class: 'arc-hero-label', text: 'PROFILE LIBRARY' }),
           el('span', { class: 'arc-hero-value', text: 'Tuning and game presets' }),
-        ]),
-      ]),
+        ],
+      }),
       el('div', { id: 'profiles-root', class: 'profiles-root' }, [el('p', { class: 'page-subtitle', text: 'Loading profiles…' })]),
     );
     void mount(ctx, container, visit);

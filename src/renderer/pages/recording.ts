@@ -12,6 +12,7 @@ import { showRecordingHotkeyDialog } from '../components/recording-hotkey-dialog
 import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
 import { collapsibleSectionBody, collapsibleSectionToggleButton, setCollapsibleSectionCollapsed } from '../components/collapsible-section.ts';
 import { RECORDING_FPS_MAX, RECORDING_FPS_MIN, RECORDING_FPS_PRESETS, RECORDING_RESOLUTION_OPTIONS, clampRecordingFps, cloneRecordingSettings, mergeRecordingSettings, parseRecordingEncoderSelection, recordingBitrateRange, recordingCaptureTargetControlKey, recordingCaptureTargetFromKey, recordingCaptureTargetOptionGroups, recordingEncoderCodecIsAv1, recordingEncoderSelectOptions, recordingGpuEncoderRows, recordingMessage, recordingPhysicalSelectionForId, recordingResolutionLabel, recordingSelectedEncoderLabel } from '../pure/recording.ts';
+import { pageHero } from '../components/page-hero.ts';
 import { clampRecordingEditorRange, normalizeRecordingEditorClipName, recordingEditorResumePosition, recordingEditorSelectionFromRatios, recordingEditorSeekTargetMs, recordingEditorTimelineMsFromRatio } from '../pure/recording-editor.ts';
 import { readRecordingSectionCollapsed, writeRecordingSectionCollapsed, type RecordingSectionId } from '../pure/recording-sections.ts';
 
@@ -2148,11 +2149,19 @@ function renderPlayerView(): HTMLElement {
     })).catch((err) => toast('error', 'Clip actions', messageOf(err)));
   }, 'btn btn-primary') : null;
   return el('section', { class: 'arc-page-shell recording-page-shell recording-player-view' }, [
-    el('header', { class: 'arc-page-hero recording-player-view-heading' }, [
-      back,
-      el('div', { class: 'arc-page-hero-copy recording-player-heading-copy' }, [el('span', { class: 'arc-section-kicker', text: 'CLIP PLAYER' }), el('h1', { class: 'page-title recording-panel-title', text: playerClip?.fileName ?? 'Clip' }), el('p', { class: 'page-subtitle recording-player-meta', text: playerClip ? `Saved ${new Date(playerClip.createdAt).toLocaleString()}` : '' })]),
-      el('div', { class: 'arc-page-hero-side recording-player-heading-actions' }, [shareClip, button('Open Folder', () => void api.recordingOpenFolder().catch((err) => toast('error', 'Clip folder', messageOf(err))), 'btn btn-secondary recording-player-folder')]),
-    ]),
+    pageHero({
+      leading: back,
+      kicker: 'CLIP PLAYER',
+      title: playerClip?.fileName ?? 'Clip',
+      subtitle: playerClip ? `Saved ${new Date(playerClip.createdAt).toLocaleString()}` : '',
+      subtitleTitle: null,
+      heroClass: 'arc-page-hero recording-player-view-heading',
+      copyClass: 'arc-page-hero-copy recording-player-heading-copy',
+      titleClass: 'page-title recording-panel-title',
+      subtitleClass: 'page-subtitle recording-player-meta',
+      sideClass: 'arc-page-hero-side recording-player-heading-actions',
+      side: [shareClip, button('Open Folder', () => void api.recordingOpenFolder().catch((err) => toast('error', 'Clip folder', messageOf(err))), 'btn btn-secondary recording-player-folder')],
+    }),
     player,
     timelineSurface,
   ]);
@@ -2169,13 +2178,12 @@ function render(): void {
     return;
   }
   renderContainer.append(el('section', { class: 'arc-page-shell recording-page-shell' }, [
-    el('header', { class: 'arc-page-hero recording-heading' }, [
-      el('div', { class: 'arc-page-hero-copy' }, [
-        el('span', { class: 'arc-section-kicker', text: 'ARC CAPTURE' }),
-        el('h1', { class: 'page-title', text: 'Recording' }),
-        el('p', { class: 'page-subtitle', title: 'Capture gameplay, manage saved clips, and configure audio.', text: 'Capture gameplay, manage saved clips, and configure audio.' }),
-      ]),
-    ]),
+    pageHero({
+      kicker: 'ARC CAPTURE',
+      title: 'Recording',
+      subtitle: 'Capture gameplay, manage saved clips, and configure audio.',
+      heroClass: 'arc-page-hero recording-heading',
+    }),
     el('div', { class: 'arc-page-toolbar recording-tabs-toolbar' }, [
       renderTabs(),
       activeTab === 'manual' || activeTab === 'audio'

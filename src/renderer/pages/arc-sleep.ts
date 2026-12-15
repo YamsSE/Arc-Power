@@ -4,6 +4,7 @@ import type { Page } from '../router.ts';
 import type { ArcSleepSettings, ArcSleepSnapshot } from '../types.ts';
 import { clampFrameLimitValue, frameLimitRange } from '../pure/graphics.ts';
 import { pageVisitIsAlive } from '../pure/page-visit.ts';
+import { pageHero } from '../components/page-hero.ts';
 
 const defaults: ArcSleepSettings = { idleEnabled: false, idleAfterSeconds: 300, idleFps: 30, adaptiveEnabled: false, adaptiveMinFps: 60, adaptiveMaxFps: 144, adaptiveTargetLoadPct: 85 };
 // Serialize saves across visits. A visit may stop waiting, but never cancels an accepted save.
@@ -82,10 +83,16 @@ export const arcSleepPage: Page = {
     ]);
     updateFooter(selectedState);
     container.append(el('div', { class: 'arc-sleep-page', dataset: { control: 'arcSleep' } }, [
-      el('section', { class: 'arc-sleep-hero' }, [
-        el('div', { class: 'arc-page-hero-copy' }, [el('span', { class: 'arc-sleep-eyebrow', text: 'SMART FRAME CONTROL' }), el('h1', { class: 'page-title', text: 'Arc Sleep' }), el('p', { class: 'page-subtitle', title: 'Ease the frame cap when you step away. Balance GPU load while you play.', text: 'Ease the frame cap when you step away. Balance GPU load while you play.' })]),
-        el('div', { class: 'arc-page-hero-side' }, [saveState]),
-      ]),
+      pageHero({
+        heroTag: 'section',
+        heroClass: 'arc-sleep-hero',
+        kickerClass: 'arc-sleep-eyebrow',
+        kicker: 'SMART FRAME CONTROL',
+        title: 'Arc Sleep',
+        subtitle: 'Ease the frame cap when you step away. Balance GPU load while you play.',
+        sideClass: 'arc-page-hero-side',
+        side: saveState,
+      }),
       el('section', { class: 'card arc-sleep-runtime' }, [el('div', { class: 'arc-sleep-summary', dataset: { arcSleepCaps: '' } }, [el('div', {}, [el('span', { text: 'FPS limiter' }), rtss]), el('div', {}, [el('span', { text: 'Base cap' }), base]), el('div', {}, [el('span', { text: 'Effective cap' }), effective])]), status, diagnostics]),
       panels,
       footer,

@@ -11,6 +11,7 @@ import { showIntelDriverUpdateDialog } from '../components/intel-driver-update-d
 import { showIntelDriverDownloadDeleteConfirm } from '../components/intel-driver-download-delete-dialog.ts';
 import { renderIntelDriverChangelog } from '../components/intel-driver-changelog.ts';
 import { buildDropdown } from '../components/dropdown.ts';
+import { pageHero } from '../components/page-hero.ts';
 
 type DriverLibraryApi = {
   intelDriverLibrary(kind: IntelDriverKind): Promise<{ versions: string[]; partial: boolean }>;
@@ -333,20 +334,21 @@ export const driverLibraryPage: Page = {
       const device = selectedDevice();
       const installedVersion = selectedInstalledVersion();
       root.append(el('div', { class: 'driver-library-hero-block' }, [
-        el('header', { class: 'arc-page-hero driver-library-hero' }, [
-          el('div', { class: 'arc-page-hero-copy' }, [
-            el('span', { class: 'arc-section-kicker', text: 'INTEL DRIVER CATALOG' }),
-            el('h1', { class: 'page-title', text: 'Driver Library' }),
-            el('p', { class: 'page-subtitle', title: 'Browse Intel releases for this GPU, review release details, and download an installer.', text: 'Browse Intel releases for this GPU, review release details, and download an installer.' }),
-          ]),
-          el('div', { class: 'arc-page-hero-status', role: 'status' }, [
+        pageHero({
+          kicker: 'INTEL DRIVER CATALOG',
+          title: 'Driver Library',
+          subtitle: 'Browse Intel releases for this GPU, review release details, and download an installer.',
+          heroClass: 'arc-page-hero driver-library-hero',
+          sideClass: 'arc-page-hero-status',
+          sideAttrs: { role: 'status' },
+          side: [
             el('span', { class: 'arc-status-dot', 'aria-hidden': 'true' }),
             el('span', { class: 'arc-status-copy' }, [
               el('strong', { text: kind ? device?.name ?? 'Selected Intel GPU' : 'No supported Intel GPU selected' }),
               el('small', { text: kind ? `Installed driver ${installedVersion}` : 'Select an Intel Arc or Arc Pro GPU' }),
             ]),
-          ]),
-        ]),
+          ],
+        }),
         el('div', { class: 'driver-library-hero-notes' }, [
           el('p', { class: 'driver-library-catalog-note', text: 'The catalog includes versions Intel currently exposes on its current and historical driver pages.' }),
           el('p', { class: 'driver-library-catalog-note driver-rollback-guidance', text: 'Rollback guidance: when Arc Power detected the previous driver version on this GPU, it can download and launch that older official Intel installer from its catalog. That is a normal installer downgrade, not a Windows Device Manager rollback. Compatibility is not guaranteed and availability depends on Intel still listing the version. Arc Power does not automatically roll back drivers.' }),

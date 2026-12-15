@@ -18,6 +18,7 @@ import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
 import { showConfirmModal } from '../components/modal-dialog.ts';
 import { showRecordingHotkeyDialog } from '../components/recording-hotkey-dialog.ts';
+import { pageHero } from '../components/page-hero.ts';
 import { openChangelogDialog, isChangelogDialogOpen } from '../components/changelog-dialog.ts';
 import { PREVIEW_CHANGELOG, normalizeCurrentVersion, resolveManualChangelog } from '../pure/changelog.ts';
 // M5 (N3): displayVersion is imported ALIASED - the settings page used to
@@ -512,17 +513,17 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       { node: hotkeysGroup, cards: [hotkeysCard] },
       { node: navigationGroup, cards: [navigationCard] },
     ];
-    const settingsHero = el('header', { class: 'arc-page-hero settings-page-hero' }, [
-      el('div', { class: 'arc-page-hero-copy' }, [
-        el('span', { class: 'arc-section-kicker', text: 'SYSTEM CONTROL' }),
-        el('h1', { class: 'page-title', text: 'Settings' }),
-        el('p', { class: 'page-subtitle', title: 'Configure startup behavior, appearance, and local Arc Power maintenance.', text: 'Configure startup behavior, appearance, and local Arc Power maintenance.' }),
-      ]),
-      el('div', { class: 'arc-page-hero-side' }, [
+    const settingsHero = pageHero({
+      kicker: 'SYSTEM CONTROL',
+      title: 'Settings',
+      subtitle: 'Configure startup behavior, appearance, and local Arc Power maintenance.',
+      heroClass: 'arc-page-hero settings-page-hero',
+      sideClass: 'arc-page-hero-side',
+      side: [
         el('span', { class: 'arc-hero-label', text: 'APP PREFERENCES' }),
         el('span', { class: 'arc-hero-value', text: 'Arc Power' }),
-      ]),
-    ]);
+      ],
+    });
     const search = el('input', {
       class: 'settings-search',
       type: 'search',

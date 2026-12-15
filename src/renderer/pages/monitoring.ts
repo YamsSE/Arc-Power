@@ -36,6 +36,7 @@ import { dashboardGpuOrder, gpuSectionLabel } from '../pure/dashboard.ts';
 import { clearOverlayHeroStatus, renderOverlaySettings } from './overlay-settings.ts';
 import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
 import { createSegmentedControl, type SegmentedControl } from '../components/segmented-control.ts';
+import { pageHero } from '../components/page-hero.ts';
 import {
   upsertSeriesPoint,
   trimSeriesWindow,
@@ -636,34 +637,29 @@ export const monitoringPage: Page = {
         monViewControlLocal.element,
       ]),
     ]);
-    const pageKicker = el('span', { class: 'arc-section-kicker', text: monView === 'overlay' ? 'OVERLAY CONTROLS' : 'SYSTEM MONITORING' });
-    const pageTitle = el('h1', { class: 'page-title', text: monView === 'overlay' ? 'Overlay' : 'Monitoring' });
     const heroLabel = el('span', { class: 'arc-hero-label', text: monView === 'overlay' ? 'IN-GAME HUD' : 'LIVE TELEMETRY' });
     const heroValue = el('span', { class: 'arc-hero-value', text: monView === 'overlay' ? 'Display and appearance' : 'System and GPU metrics' });
     const monitoringSubtitle = monView === 'overlay'
       ? 'The in-game HUD - enable it, pick the stats, colors, size, position and hotkey.'
       : `Live values and ${TELEMETRY_HISTORY_WINDOW_LABEL} rolling graphs from the GPU.`;
-    const pageSubtitle = el('p', {
-      class: 'page-subtitle',
-      title: monitoringSubtitle,
-      text: monitoringSubtitle,
-    });
     // UI package 2: the Overlay sub-view no longer renders a second hero;
     // its live HUD status pill mounts into this hero-side slot instead.
     const overlayStatusHost = el('div', { class: 'overlay-status-host' });
+    const monitoringHero = pageHero({
+      kicker: monView === 'overlay' ? 'OVERLAY CONTROLS' : 'SYSTEM MONITORING',
+      title: monView === 'overlay' ? 'Overlay' : 'Monitoring',
+      subtitle: monitoringSubtitle,
+      heroClass: 'arc-page-hero monitoring-page-hero',
+      sideClass: 'arc-page-hero-side',
+      side: [heroLabel, heroValue, overlayStatusHost],
+    });
+    // The view switch mutates the hero copy in place (see setMonView
+    // below), so re-acquire the nodes pageHero built for the copy column.
+    const pageKicker = monitoringHero.querySelector<HTMLElement>('.arc-section-kicker')!;
+    const pageTitle = monitoringHero.querySelector<HTMLElement>('.page-title')!;
+    const pageSubtitle = monitoringHero.querySelector<HTMLParagraphElement>('.page-subtitle')!;
     const pageShell = el('div', { class: 'arc-page-shell monitoring-page-shell' }, [
-      el('header', { class: 'arc-page-hero monitoring-page-hero' }, [
-        el('div', { class: 'arc-page-hero-copy' }, [
-          pageKicker,
-          pageTitle,
-          pageSubtitle,
-        ]),
-        el('div', { class: 'arc-page-hero-side' }, [
-          heroLabel,
-          heroValue,
-          overlayStatusHost,
-        ]),
-      ]),
+      monitoringHero,
       el('div', { class: 'arc-page-toolbar' }, [viewToggle]),
     ]);
     viewContainer = el('div', { class: 'mon-view' });

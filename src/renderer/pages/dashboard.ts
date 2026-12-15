@@ -12,6 +12,7 @@ import type { AppState, Page, PageContext } from '../router.ts';
 import { dashboardNeedsFullRender } from '../pure/status.ts';
 import type { DashboardSig } from '../pure/status.ts';
 import { buildDeviceSelect } from '../components/device-select.ts';
+import { pageHero, gpuFocusSide } from '../components/page-hero.ts';
 import { decodeDriverVersion, shaderUnits } from '../pure/driver.ts';
 import { cpuCardRows, cpuClockDisplay, isRealGpuController, rebarState, vramRowValue } from '../pure/sysinfo.ts';
 import { formatGpuMemoryGb } from '../pure/gpu-memory.ts';
@@ -886,26 +887,22 @@ export const dashboardPage: Page = {
       // UI package 2: Dashboard uses the same hero grammar as the other
       // pages. The existing dashboard-hud-* hooks stay as additive classes
       // so current selectors and ui-verify pins keep working.
-      el('header', { class: 'arc-page-hero dashboard-hud-header' }, [
-        el('div', { class: 'arc-page-hero-copy dashboard-hud-header-copy' }, [
-          el('span', { class: 'arc-section-kicker', text: 'SYSTEM OVERVIEW' }),
-          el('h1', { class: 'page-title dashboard-hud-title', text: 'Dashboard' }),
-          el('p', {
-            class: 'page-subtitle',
-            title: 'Hardware inventory and live telemetry for every installed graphics adapter.',
-            text: 'Hardware inventory and live telemetry for every installed graphics adapter.',
-          }),
-        ]),
-        el('div', { class: 'arc-page-hero-side dashboard-hud-header-controls arc-gpu-focus' }, [
-          // Same two children as Graphics/Tuning: the shared GPU focus label
-          // followed by the shared selector. No wrapper - the side is already
-          // the layout column.
-          ...(deviceSelect ? [
-            el('span', { class: 'arc-gpu-focus-label', text: 'ACTIVE GPU' }),
-            deviceSelect,
-          ] : []),
-        ]),
-      ]),
+      // Dashboard keeps its differences from Graphics/Tuning explicit in
+      // gpuFocusSide: bare arc-gpu-focus-label and no fallback value when
+      // there is no selector (the empty side column hides itself).
+      pageHero({
+        kicker: 'SYSTEM OVERVIEW',
+        title: 'Dashboard',
+        subtitle: 'Hardware inventory and live telemetry for every installed graphics adapter.',
+        heroClass: 'arc-page-hero dashboard-hud-header',
+        copyClass: 'arc-page-hero-copy dashboard-hud-header-copy',
+        titleClass: 'page-title dashboard-hud-title',
+        side: gpuFocusSide({
+          sideClass: 'arc-page-hero-side dashboard-hud-header-controls arc-gpu-focus',
+          deviceSelect,
+          labelClass: 'arc-gpu-focus-label',
+        }),
+      }),
 
       // Reserved page-level toolbar slot (same grammar as the other pages).
       // It stays empty and collapses until Dashboard gains a page control.

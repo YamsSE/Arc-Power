@@ -66,6 +66,7 @@ import { showAdvancedModeConfirm } from '../components/confirm-dialog.ts';
 import { toast } from '../components/toast.ts';
 import { buildDeviceSelect } from '../components/device-select.ts';
 import { paintOcChip } from '../components/paint-oc-chip.ts';
+import { pageHero, gpuFocusSide } from '../components/page-hero.ts';
 import { AUTO_OC_ENTRY_NOTE_ID, createAutoOcOpenButton } from '../components/auto-oc-modal.ts';
 import { collapsibleSectionBody, collapsibleSectionToggleButton, paintCollapsibleSectionToggle, setCollapsibleSectionCollapsed } from '../components/collapsible-section.ts';
 import { selectDevice } from '../app.ts';
@@ -3898,17 +3899,17 @@ export const tuningPage: Page = {
     // adapter context. The shared selector still owns stable physical-GPU
     // routing and intentionally disappears for a single-device session.
     const deviceSelect = buildDeviceSelect(ctx.store, (id) => void selectDevice(id));
-    const tuningHero = el('header', { class: 'arc-page-hero tuning-page-hero' }, [
-      el('div', { class: 'arc-page-hero-copy' }, [
-        el('span', { class: 'arc-section-kicker', text: 'GPU CONTROL' }),
-        el('h1', { class: 'page-title', text: 'Tuning' }),
-        el('p', { class: 'page-subtitle', title: tuningSubtitle, text: tuningSubtitle }),
-      ]),
-      el('div', { class: 'arc-page-hero-side tuning-gpu-selector arc-gpu-focus' }, [
-        el('span', { class: 'arc-hero-label arc-gpu-focus-label', text: 'ACTIVE GPU' }),
-        ...(deviceSelect ? [deviceSelect] : [el('span', { class: 'arc-hero-value', text: activeDeviceLabel(ctx.store.get().devices) })]),
-      ]),
-    ]);
+    const tuningHero = pageHero({
+      kicker: 'GPU CONTROL',
+      title: 'Tuning',
+      subtitle: tuningSubtitle,
+      heroClass: 'arc-page-hero tuning-page-hero',
+      side: gpuFocusSide({
+        sideClass: 'arc-page-hero-side tuning-gpu-selector arc-gpu-focus',
+        deviceSelect,
+        fallbackLabel: activeDeviceLabel(ctx.store.get().devices),
+      }),
+    });
 
     // The tuning controls and the fan editor are two sibling sections in
     // one page stack (see renderTuningSurface), each independently

@@ -43,6 +43,7 @@ import { buildDropdown, closeDropdownMenus, type DropdownElement } from './compo
 import { ensureWaiver } from './components/waiver-dialog.ts';
 import { buildDeviceSelect } from './components/device-select.ts';
 import { paintOcChip } from './components/paint-oc-chip.ts';
+import { pageHero } from './components/page-hero.ts';
 import { Store } from './router.ts';
 import type { PageContext } from './router.ts';
 import type { Capabilities, DeviceInfo, DeviceState, GraphicsSettings, GraphicsState, OcMode, RecordingCaptureTarget, RecordingCaptureTargets, RecordingEngineState, RecordingSettings, RecordingSettingsPatch, StreamScene, StreamStatus, TelemetrySample, VoltageOffsetRead } from './types.ts';
@@ -690,14 +691,15 @@ async function renderTuning(): Promise<void> {
       toast('warn', 'GPU selection unavailable', 'This GPU has no stable identity and cannot be selected safely.');
     }
   });
-  const tuningHeading = el('div', { class: 'adv-view-heading arc-page-hero' }, [
-    el('div', { class: 'arc-page-hero-copy' }, [
-      el('span', { class: 'arc-section-kicker', text: 'SYSTEM CONTROL' }),
-      el('h1', { class: 'page-title', text: 'Tuning Controls' }),
-      el('p', { class: 'page-subtitle', text: 'Only controls and ranges supported by this GPU are shown.' }),
-    ]),
-    ...(deviceSelect ? [deviceSelect] : []),
-  ]);
+  const tuningHeading = pageHero({
+    heroTag: 'div',
+    heroClass: 'adv-view-heading arc-page-hero',
+    kicker: 'SYSTEM CONTROL',
+    title: 'Tuning Controls',
+    subtitle: 'Only controls and ranges supported by this GPU are shown.',
+    subtitleTitle: null,
+    trailing: deviceSelect,
+  });
 
   if (s.deviceId === null) {
     view.append(tuningHeading, el('p', { class: 'page-subtitle', text: 'No GPU available.' }));

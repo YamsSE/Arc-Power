@@ -48,6 +48,7 @@ import { applyFailureText, CONTROL_LABELS, errorMessage } from '../pure/errors.t
 import { buildDeviceSelect } from '../components/device-select.ts';
 import { createSegmentedControl, type SegmentedControl } from '../components/segmented-control.ts';
 import { paintOcChip } from '../components/paint-oc-chip.ts';
+import { pageHero, gpuFocusSide } from '../components/page-hero.ts';
 import { renderScreenPostprocessCard } from '../components/sharpening.ts';
 import { activeDeviceLabel } from '../pure/device.ts';
 import { graphicsUnavailable, graphicsUnavailableBanner } from './graphics-unavailable.ts';
@@ -796,17 +797,17 @@ export const graphicsPage: Page = {
     const graphicsSubtitle = graphicsView === 'display'
       ? 'Display settings and capabilities reported by the graphics driver.'
       : 'Driver-level graphics settings (the same state the Intel Graphics Software app manages). Changes apply on demand - nothing is applied until you press Apply.';
-    const title = el('header', { class: 'page-title-row arc-page-hero graphics-page-hero' }, [
-      el('div', { class: 'arc-page-hero-copy' }, [
-        el('span', { class: 'arc-section-kicker', text: graphicsView === 'display' ? 'DISPLAY CONTROL' : 'GRAPHICS CONTROL' }),
-        el('h1', { class: 'page-title', text: graphicsView === 'display' ? 'Display' : 'Graphics' }),
-        el('p', { class: 'page-subtitle', title: graphicsSubtitle, text: graphicsSubtitle }),
-      ]),
-      el('div', { class: 'arc-page-hero-side arc-gpu-focus' }, [
-        el('span', { class: 'arc-hero-label arc-gpu-focus-label', text: 'ACTIVE GPU' }),
-        ...(deviceSelect ? [deviceSelect] : [el('span', { class: 'arc-hero-value', text: activeDeviceLabel(s.devices) })]),
-      ]),
-    ]);
+    const title = pageHero({
+      kicker: graphicsView === 'display' ? 'DISPLAY CONTROL' : 'GRAPHICS CONTROL',
+      title: graphicsView === 'display' ? 'Display' : 'Graphics',
+      subtitle: graphicsSubtitle,
+      heroClass: 'page-title-row arc-page-hero graphics-page-hero',
+      side: gpuFocusSide({
+        sideClass: 'arc-page-hero-side arc-gpu-focus',
+        deviceSelect,
+        fallbackLabel: activeDeviceLabel(s.devices),
+      }),
+    });
     const viewControl = createSegmentedControl<'settings' | 'display'>({
       value: graphicsView,
       ariaLabel: 'Graphics view',
