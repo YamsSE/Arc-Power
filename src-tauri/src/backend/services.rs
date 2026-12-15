@@ -5306,7 +5306,7 @@ pub fn changelog_payload_from_release(release: &Value) -> Option<Value> {
 /// runtime app version when it parses strictly, else the packaged fallback.
 pub fn mock_changelog_fixture() -> Value {
     let version = changelog_version(env!("CARGO_PKG_VERSION"))
-        .unwrap_or_else(|| "1.4.1".to_owned());
+        .unwrap_or_else(|| "1.4.2".to_owned());
     json!({
         "version": version,
         "name": format!("Arc Power {version}"),

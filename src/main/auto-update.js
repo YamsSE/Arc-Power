@@ -98,7 +98,7 @@ export async function checkForUpdates({ buildKind = 'portable', selectReleaseNat
 }
 
 const MAX_CHANGELOG_BODY_BYTES = 256 * 1024;
-const CHANGELOG_MOCK_FALLBACK_VERSION = '1.4.1';
+const CHANGELOG_MOCK_FALLBACK_VERSION = '1.4.2';
 
 /**
  * Build the first-launch changelog payload from a GitHub latest-release
