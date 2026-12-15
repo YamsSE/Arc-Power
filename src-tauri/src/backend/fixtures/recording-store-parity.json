@@ -4357,6 +4357,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -4416,6 +4419,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -4468,6 +4474,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -4524,6 +4533,9 @@
             "bitrateKbps": 8000,
             "maxBitrateKbps": 8000,
             "rateControlQuality": 23,
+            "keyframeIntervalSec": null,
+            "targetUsage": null,
+            "bFrames": null,
             "captureTarget": {
               "type": "display",
               "displayId": "primary",
@@ -4573,6 +4585,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -4647,6 +4662,9 @@
             "bitrateKbps": 12345,
             "maxBitrateKbps": 12345,
             "rateControlQuality": 23,
+            "keyframeIntervalSec": null,
+            "targetUsage": null,
+            "bFrames": null,
             "captureTarget": {
               "type": "window",
               "displayId": "primary",
@@ -4696,6 +4714,9 @@
               "bitrateKbps": 12345,
               "maxBitrateKbps": 12345,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "window",
                 "displayId": "primary",
@@ -4766,6 +4787,9 @@
             "bitrateKbps": 12345,
             "maxBitrateKbps": 12345,
             "rateControlQuality": 23,
+            "keyframeIntervalSec": null,
+            "targetUsage": null,
+            "bFrames": null,
             "captureTarget": {
               "type": "window",
               "displayId": "primary",
@@ -4815,6 +4839,9 @@
               "bitrateKbps": 12345,
               "maxBitrateKbps": 12345,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "window",
                 "displayId": "primary",
@@ -4874,6 +4901,9 @@
               "bitrateKbps": 12345,
               "maxBitrateKbps": 12345,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "window",
                 "displayId": "primary",
@@ -4945,6 +4975,9 @@
               "bitrateKbps": 12345,
               "maxBitrateKbps": 12345,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "window",
                 "displayId": "primary",
@@ -5024,6 +5057,9 @@
               "bitrateKbps": 12345,
               "maxBitrateKbps": 12345,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "window",
                 "displayId": "primary",
@@ -5110,6 +5146,9 @@
               "bitrateKbps": 12345,
               "maxBitrateKbps": 12345,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "window",
                 "displayId": "primary",
@@ -5210,6 +5249,9 @@
               "bitrateKbps": 12345,
               "maxBitrateKbps": 12345,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "window",
                 "displayId": "primary",
@@ -5320,6 +5362,9 @@
               "bitrateKbps": 12345,
               "maxBitrateKbps": 12345,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "window",
                 "displayId": "primary",
@@ -5431,6 +5476,9 @@
               "bitrateKbps": 12345,
               "maxBitrateKbps": 12345,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "window",
                 "displayId": "primary",
@@ -5564,6 +5612,9 @@
               "bitrateKbps": 12345,
               "maxBitrateKbps": 12345,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "window",
                 "displayId": "primary",
@@ -5735,6 +5786,9 @@
               "bitrateKbps": 12345,
               "maxBitrateKbps": 12345,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "window",
                 "displayId": "primary",
@@ -5904,6 +5958,9 @@
               "bitrateKbps": 12345,
               "maxBitrateKbps": 12345,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "window",
                 "displayId": "primary",
@@ -6012,6 +6069,9 @@
               "bitrateKbps": 12345,
               "maxBitrateKbps": 12345,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "window",
                 "displayId": "primary",
@@ -6137,6 +6197,9 @@
               "bitrateKbps": 12345,
               "maxBitrateKbps": 12345,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "window",
                 "displayId": "primary",
@@ -6262,6 +6325,9 @@
               "bitrateKbps": 12345,
               "maxBitrateKbps": 12345,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "window",
                 "displayId": "primary",
@@ -6340,6 +6406,9 @@
               "bitrateKbps": 12345,
               "maxBitrateKbps": 12345,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "window",
                 "displayId": "primary",
@@ -6418,6 +6487,9 @@
               "bitrateKbps": 12345,
               "maxBitrateKbps": 12345,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "window",
                 "displayId": "primary",
@@ -6503,6 +6575,9 @@
               "bitrateKbps": 12345,
               "maxBitrateKbps": 12345,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "window",
                 "displayId": "primary",
@@ -6591,6 +6666,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -6657,6 +6735,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -6709,6 +6790,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -6765,6 +6849,9 @@
             "bitrateKbps": 8000,
             "maxBitrateKbps": 8000,
             "rateControlQuality": 23,
+            "keyframeIntervalSec": null,
+            "targetUsage": null,
+            "bFrames": null,
             "captureTarget": {
               "type": "display",
               "displayId": "primary",
@@ -6814,6 +6901,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -6874,6 +6964,9 @@
             "bitrateKbps": 8000,
             "maxBitrateKbps": 8000,
             "rateControlQuality": 23,
+            "keyframeIntervalSec": null,
+            "targetUsage": null,
+            "bFrames": null,
             "captureTarget": {
               "type": "display",
               "displayId": "primary",
@@ -6923,6 +7016,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -6979,6 +7075,9 @@
             "bitrateKbps": 8000,
             "maxBitrateKbps": 8000,
             "rateControlQuality": 23,
+            "keyframeIntervalSec": null,
+            "targetUsage": null,
+            "bFrames": null,
             "captureTarget": {
               "type": "display",
               "displayId": "primary",
@@ -7028,6 +7127,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -7116,6 +7218,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -7179,6 +7284,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -7292,6 +7400,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -7383,6 +7494,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -7457,6 +7571,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -7516,6 +7633,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -7596,6 +7716,9 @@
             "bitrateKbps": 8000,
             "maxBitrateKbps": 8000,
             "rateControlQuality": 23,
+            "keyframeIntervalSec": null,
+            "targetUsage": null,
+            "bFrames": null,
             "captureTarget": {
               "type": "display",
               "displayId": "primary",
@@ -7667,6 +7790,9 @@
             "bitrateKbps": 8000,
             "maxBitrateKbps": 8000,
             "rateControlQuality": 23,
+            "keyframeIntervalSec": null,
+            "targetUsage": null,
+            "bFrames": null,
             "captureTarget": {
               "type": "display",
               "displayId": "primary",
@@ -7716,6 +7842,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -7776,6 +7905,9 @@
             "bitrateKbps": 8000,
             "maxBitrateKbps": 8000,
             "rateControlQuality": 23,
+            "keyframeIntervalSec": null,
+            "targetUsage": null,
+            "bFrames": null,
             "captureTarget": {
               "type": "display",
               "displayId": "primary",
@@ -7825,6 +7957,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -7883,6 +8018,9 @@
             "bitrateKbps": 8000,
             "maxBitrateKbps": 8000,
             "rateControlQuality": 23,
+            "keyframeIntervalSec": null,
+            "targetUsage": null,
+            "bFrames": null,
             "captureTarget": {
               "type": "display",
               "displayId": "primary",
@@ -7932,6 +8070,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -7992,6 +8133,9 @@
             "bitrateKbps": 8000,
             "maxBitrateKbps": 8000,
             "rateControlQuality": 23,
+            "keyframeIntervalSec": null,
+            "targetUsage": null,
+            "bFrames": null,
             "captureTarget": {
               "type": "display",
               "displayId": "primary",
@@ -8041,6 +8185,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -8099,6 +8246,9 @@
             "bitrateKbps": 8000,
             "maxBitrateKbps": 8000,
             "rateControlQuality": 23,
+            "keyframeIntervalSec": null,
+            "targetUsage": null,
+            "bFrames": null,
             "captureTarget": {
               "type": "display",
               "displayId": "primary",
@@ -8148,6 +8298,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -8206,6 +8359,9 @@
             "bitrateKbps": 8000,
             "maxBitrateKbps": 8000,
             "rateControlQuality": 23,
+            "keyframeIntervalSec": null,
+            "targetUsage": null,
+            "bFrames": null,
             "captureTarget": {
               "type": "display",
               "displayId": "primary",
@@ -8255,6 +8411,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -8313,6 +8472,9 @@
             "bitrateKbps": 8000,
             "maxBitrateKbps": 8000,
             "rateControlQuality": 23,
+            "keyframeIntervalSec": null,
+            "targetUsage": null,
+            "bFrames": null,
             "captureTarget": {
               "type": "display",
               "displayId": "primary",
@@ -8362,6 +8524,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -8420,6 +8585,9 @@
             "bitrateKbps": 8000,
             "maxBitrateKbps": 8000,
             "rateControlQuality": 23,
+            "keyframeIntervalSec": null,
+            "targetUsage": null,
+            "bFrames": null,
             "captureTarget": {
               "type": "display",
               "displayId": "primary",
@@ -8469,6 +8637,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -8852,6 +9023,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -8934,6 +9108,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -9035,6 +9212,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",
@@ -9117,6 +9297,9 @@
               "bitrateKbps": 8000,
               "maxBitrateKbps": 8000,
               "rateControlQuality": 23,
+              "keyframeIntervalSec": null,
+              "targetUsage": null,
+              "bFrames": null,
               "captureTarget": {
                 "type": "display",
                 "displayId": "primary",

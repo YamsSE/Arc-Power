@@ -584,7 +584,7 @@ impl RecordingHub {
 
 fn validate_patch(patch: &mut Value) -> Result<(), String> {
     const KEYS: &[&str] = &["location","runtimePath","mode","fps","resolution","encoderId","rateControl","bitrateKbps",
-        "maxBitrateKbps","rateControlQuality","captureTarget","captureColorMode","showCursor",
+        "maxBitrateKbps","rateControlQuality","keyframeIntervalSec","targetUsage","bFrames","captureTarget","captureColorMode","showCursor",
         "replayLengthSec","instantReplayAutoStart","replayMarkersEnabled","hotkeys","audio"];
     let object = patch.as_object().cloned().ok_or("recording-settings-save: patch must be an object")?;
     for key in object.keys() {
@@ -636,6 +636,21 @@ fn validate_patch(patch: &mut Value) -> Result<(), String> {
     if object.get("rateControl").and_then(Value::as_str) == Some("ICQ")
         && object.get("rateControlQuality").and_then(Value::as_f64).is_some_and(|value| value > 51.0) {
         return Err("recording-settings-save: ICQ quality must be an integer from 1 to 51".into());
+    }
+    if let Some(value) = object.get("keyframeIntervalSec") {
+        if !value.is_null() && !value.as_f64().is_some_and(|value| value.fract() == 0.0 && matches!(value, 1.0 | 2.0 | 4.0 | 6.0)) {
+            return Err("recording-settings-save: invalid keyframe interval".into());
+        }
+    }
+    if let Some(value) = object.get("targetUsage") {
+        if !value.is_null() && !matches!(value.as_str(), Some("quality" | "balanced" | "speed")) {
+            return Err("recording-settings-save: invalid target usage".into());
+        }
+    }
+    if let Some(value) = object.get("bFrames") {
+        if !value.is_null() && !value.as_f64().is_some_and(|value| value.fract() == 0.0 && matches!(value, 0.0 | 1.0 | 2.0 | 3.0)) {
+            return Err("recording-settings-save: invalid B-frames value".into());
+        }
     }
     if let Some(value) = object.get("captureColorMode") {
         if !matches!(value.as_str(), Some("auto" | "sdr" | "hdr")) { return Err("recording-settings-save: invalid capture color mode".into()); }

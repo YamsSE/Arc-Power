@@ -6511,11 +6511,21 @@ input[type="number"] {
   grid-template-columns: repeat(3, minmax(0, 232px));
   justify-content: start;
 }
+/* Intel QSV fields extend the compact cluster to four columns:
+   Frame rate | Encoder | Bitrate-or-Quality | Target usage, then
+   Resolution | Rate control | Keyframes | B-Frames. */
+.recording-quality-panel .recording-settings-grid--intel-qsv {
+  grid-template-columns: repeat(4, minmax(0, 232px));
+}
+@media (max-width: 1050px) {
+  .recording-quality-panel .recording-settings-grid--intel-qsv { grid-template-columns: repeat(2, minmax(0, 232px)); }
+}
 .recording-quality-panel .recording-fps-control:has(> .recording-fps-custom[hidden]) {
   grid-template-columns: minmax(0, 1fr);
 }
 @media (max-width: 700px) {
   .recording-quality-panel .recording-settings-grid { grid-template-columns: 1fr; }
+  .recording-quality-panel .recording-settings-grid--intel-qsv { grid-template-columns: 1fr; }
 }
 .recording-quality-panel .recording-encoder-row {
   align-items: flex-start;

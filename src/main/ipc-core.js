@@ -75,7 +75,7 @@ const require = createRequire(import.meta.url);
 // when no electron app exists (tests).
 const PKG_VERSION = require('../../package.json').version ?? '0.0.0';
 
-const RECORDING_PATCH_KEYS = new Set(['location', 'runtimePath', 'mode', 'fps', 'resolution', 'encoderId', 'rateControl', 'bitrateKbps', 'maxBitrateKbps', 'rateControlQuality', 'captureTarget', 'captureColorMode', 'showCursor', 'replayLengthSec', 'instantReplayAutoStart', 'replayMarkersEnabled', 'hotkeys', 'audio']);
+const RECORDING_PATCH_KEYS = new Set(['location', 'runtimePath', 'mode', 'fps', 'resolution', 'encoderId', 'rateControl', 'bitrateKbps', 'maxBitrateKbps', 'rateControlQuality', 'keyframeIntervalSec', 'targetUsage', 'bFrames', 'captureTarget', 'captureColorMode', 'showCursor', 'replayLengthSec', 'instantReplayAutoStart', 'replayMarkersEnabled', 'hotkeys', 'audio']);
 export { recordingAbsolutePath };
 
 const execFileAsync = promisify(execFile);
@@ -238,6 +238,9 @@ function recordingPatch(patch) {
   if (patch.rateControl !== undefined && !['CBR', 'VBR', 'CQP', 'ICQ'].includes(patch.rateControl)) throw new Error('recording-settings-save: invalid rate control');
   if (patch.rateControlQuality !== undefined && (!Number.isSafeInteger(patch.rateControlQuality) || patch.rateControlQuality < 1 || patch.rateControlQuality > 63)) throw new Error('recording-settings-save: quality must be an integer from 1 to 63');
   if (patch.rateControl === 'ICQ' && patch.rateControlQuality !== undefined && patch.rateControlQuality > 51) throw new Error('recording-settings-save: ICQ quality must be an integer from 1 to 51');
+  if (patch.keyframeIntervalSec !== undefined && patch.keyframeIntervalSec !== null && ![1, 2, 4, 6].includes(patch.keyframeIntervalSec)) throw new Error('recording-settings-save: invalid keyframe interval');
+  if (patch.targetUsage !== undefined && patch.targetUsage !== null && !['quality', 'balanced', 'speed'].includes(patch.targetUsage)) throw new Error('recording-settings-save: invalid target usage');
+  if (patch.bFrames !== undefined && patch.bFrames !== null && ![0, 1, 2, 3].includes(patch.bFrames)) throw new Error('recording-settings-save: invalid B-frames value');
   if (patch.captureColorMode !== undefined && !RECORDING_CAPTURE_COLOR_MODES.includes(patch.captureColorMode)) throw new Error('recording-settings-save: invalid capture color mode');
   if (patch.showCursor !== undefined && typeof patch.showCursor !== 'boolean') throw new Error('recording-settings-save: show cursor must be a boolean');
   if (patch.instantReplayAutoStart !== undefined && typeof patch.instantReplayAutoStart !== 'boolean') throw new Error('recording-settings-save: auto-start must be a boolean');

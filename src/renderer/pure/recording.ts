@@ -1,7 +1,7 @@
 // User-facing recording messages stay independent of the bundled runtime's
 // internal product name.
 
-import type { DeviceInfo, RecordingCaptureTarget, RecordingCaptureTargets, RecordingEncoderState, RecordingResolution, RecordingSettings, RecordingSettingsPatch } from '../types.ts';
+import type { DeviceInfo, RecordingCaptureTarget, RecordingCaptureTargets, RecordingEncoderState, RecordingResolution, RecordingSettings, RecordingSettingsPatch, RecordingTargetUsage } from '../types.ts';
 
 export const RECORDING_BITRATE_RANGES = {
   default: { min: 4000, max: 8000, step: 100, default: 8000, label: '4,000–8,000 Kbps' },
@@ -573,6 +573,9 @@ export function recordingMessage(error: unknown): string {
 export function cloneRecordingSettings(value: RecordingSettings): RecordingSettings {
   return {
     ...value,
+    keyframeIntervalSec: normalizeKeyframeIntervalSec(value.keyframeIntervalSec),
+    targetUsage: normalizeTargetUsage(value.targetUsage),
+    bFrames: normalizeBFrames(value.bFrames),
     audio: {
       ...value.audio,
       microphone: { ...value.audio.microphone },
@@ -598,6 +601,16 @@ export function mergeRecordingSettings(base: RecordingSettings, patch: Recording
     },
     hotkeys: { ...base.hotkeys, ...(patch.hotkeys ?? {}) },
     captureTarget: { ...base.captureTarget, ...(patch.captureTarget ?? {}) },
+    // Explicit null (Auto) in the patch wins over base; an absent/undefined
+    // patch field keeps base. Either way the result is validated, so a
+    // missing or out-of-range value on both sides normalizes to Auto (null).
+    keyframeIntervalSec: normalizeKeyframeIntervalSec(
+      patch.keyframeIntervalSec !== undefined ? patch.keyframeIntervalSec : base.keyframeIntervalSec,
+    ),
+    targetUsage: normalizeTargetUsage(
+      patch.targetUsage !== undefined ? patch.targetUsage : base.targetUsage,
+    ),
+    bFrames: normalizeBFrames(patch.bFrames !== undefined ? patch.bFrames : base.bFrames),
   } as RecordingSettings;
 }
 
@@ -621,6 +634,67 @@ export const RECORDING_FPS_MAX = 360;
 
 export function clampRecordingFps(value: number): number {
   return Math.min(RECORDING_FPS_MAX, Math.max(RECORDING_FPS_MIN, Math.round(value)));
+}
+
+/** Intel QSV keyframe intervals offered in the Quality panel. 1s/2s keep
+ *  the established per-codec defaults selectable explicitly; 4s/6s trade
+ *  seeking granularity for compression on local recordings. */
+export const RECORDING_KEYFRAME_INTERVAL_SEC_VALUES = [1, 2, 4, 6] as const;
+export const RECORDING_BFRAMES_VALUES = [0, 1, 2, 3] as const;
+export const RECORDING_TARGET_USAGE_VALUES: readonly RecordingTargetUsage[] = ['quality', 'balanced', 'speed'];
+
+/** Auto (null) for any missing/invalid keyframe interval; only 1, 2, 4, 6 pass. */
+export function normalizeKeyframeIntervalSec(value: unknown): number | null {
+  return typeof value === 'number' && (RECORDING_KEYFRAME_INTERVAL_SEC_VALUES as readonly number[]).includes(value)
+    ? value
+    : null;
+}
+
+/** Auto (null) for any missing/invalid target usage; only 'quality', 'balanced', 'speed' pass. */
+export function normalizeTargetUsage(value: unknown): RecordingTargetUsage | null {
+  return (RECORDING_TARGET_USAGE_VALUES as readonly unknown[]).includes(value)
+    ? value as RecordingTargetUsage
+    : null;
+}
+
+/** Auto (null) for any missing/invalid B-frame count; only integers 0-3 pass. */
+export function normalizeBFrames(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && (RECORDING_BFRAMES_VALUES as readonly number[]).includes(value)
+    ? value
+    : null;
+}
+
+/** Keyframe options for the shared dropdown; 'auto' maps to null (Auto). */
+export function recordingKeyframeIntervalSecOptions(): Array<[string, string]> {
+  return [['auto', 'Auto'], ...RECORDING_KEYFRAME_INTERVAL_SEC_VALUES.map((value) => [String(value), `${value}s`] as [string, string])];
+}
+
+/** B-frame options for the shared dropdown; 'auto' maps to null (Auto). */
+export function recordingBFramesOptions(): Array<[string, string]> {
+  return [['auto', 'Auto'], ...RECORDING_BFRAMES_VALUES.map((value) => [String(value), String(value)] as [string, string])];
+}
+
+/** Target-usage options for the shared dropdown; 'auto' maps to null (Auto). */
+export function recordingTargetUsageOptions(): Array<[string, string]> {
+  return [['auto', 'Auto'], ['quality', 'Quality'], ['balanced', 'Balanced'], ['speed', 'Speed']];
+}
+
+/**
+ * True when the selected encoder is an Intel QSV encoder: an explicit
+ * obs_qsv / obs_qsv11 id (including a physical arc-gpu-encoder selection
+ * whose codec is one), or Automatic while the runtime inventory reports a
+ * usable QSV encoder. Software/unknown encoders return false.
+ */
+export function recordingEncoderIsIntelQsv(
+  selectedId: string,
+  encoders: readonly RecordingEncoderLike[] = [],
+): boolean {
+  const codec = parseRecordingEncoderSelection(selectedId)?.codec ?? String(selectedId ?? '').trim();
+  if (codec.startsWith('obs_qsv')) return true;
+  if (codec !== 'automatic') return false;
+  return (Array.isArray(encoders) ? encoders : []).some(
+    (encoder) => encoderIsUsable(encoder) && String(encoder?.type ?? '').startsWith('obs_qsv'),
+  );
 }
 
 /** Preset frame-rate options, keeping a non-preset current value selectable. */

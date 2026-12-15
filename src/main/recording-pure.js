@@ -8,6 +8,9 @@ export const RECORDING_AUDIO_SOURCE_MODES = Object.freeze(['system', 'custom']);
 export const RECORDING_CAPTURE_TARGET_TYPES = Object.freeze(['display', 'window']);
 export const RECORDING_CAPTURE_COLOR_MODES = Object.freeze(['auto', 'sdr', 'hdr']);
 export const RECORDING_RATE_CONTROLS = Object.freeze(['CBR', 'VBR', 'CQP', 'ICQ']);
+export const RECORDING_KEYFRAME_INTERVAL_SEC_VALUES = Object.freeze([1, 2, 4, 6]);
+export const RECORDING_TARGET_USAGES = Object.freeze(['quality', 'balanced', 'speed']);
+export const RECORDING_BFRAMES_VALUES = Object.freeze([0, 1, 2, 3]);
 export const RECORDING_RATE_CONTROL_QUALITY_MIN = 1;
 export const RECORDING_RATE_CONTROL_QUALITY_MAX = 63;
 // The texture-sharing QSV encoders can only consume frames created on the
@@ -95,6 +98,12 @@ export const DEFAULT_RECORDING_SETTINGS = Object.freeze({
   bitrateKbps: 8000,
   maxBitrateKbps: 8000,
   rateControlQuality: 23,
+  // Intel QSV-only encoder tuning. Null means Auto: the payload builders
+  // keep the established per-codec defaults (keyint 1s H.264 / 2s else,
+  // B-frames 0 / 3, plugin TU4 vs built-in quality) byte-identically.
+  keyframeIntervalSec: null,
+  targetUsage: null,
+  bFrames: null,
   captureTarget: {
     type: 'display',
     displayId: 'primary',
@@ -454,6 +463,10 @@ export function normalizeRecordingSettings(raw = {}) {
     ? Math.min(qualityMax, Math.max(RECORDING_RATE_CONTROL_QUALITY_MIN, source.rateControlQuality))
     : DEFAULT_RECORDING_SETTINGS.rateControlQuality;
   const replayLength = Number.isFinite(source.replayLengthSec) ? Math.round(source.replayLengthSec) : DEFAULT_RECORDING_SETTINGS.replayLengthSec;
+  const keyframeIntervalSec = RECORDING_KEYFRAME_INTERVAL_SEC_VALUES.includes(source.keyframeIntervalSec)
+    ? source.keyframeIntervalSec : null;
+  const targetUsage = RECORDING_TARGET_USAGES.includes(source.targetUsage) ? source.targetUsage : null;
+  const bFrames = RECORDING_BFRAMES_VALUES.includes(source.bFrames) ? source.bFrames : null;
   const hotkeys = source.hotkeys && typeof source.hotkeys === 'object' ? source.hotkeys : {};
   // Prefer an explicitly saved toggle, including an empty value. For older
   // settings, retain a customized Start key; if Start is still the historic
@@ -478,6 +491,9 @@ export function normalizeRecordingSettings(raw = {}) {
     bitrateKbps: bitrate,
     maxBitrateKbps: maxBitrate,
     rateControlQuality: quality,
+    keyframeIntervalSec,
+    targetUsage,
+    bFrames,
     captureTarget: normalizeRecordingCaptureTarget(source.captureTarget),
     captureColorMode: RECORDING_CAPTURE_COLOR_MODES.includes(source.captureColorMode)
       ? source.captureColorMode

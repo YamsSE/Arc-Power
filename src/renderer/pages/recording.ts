@@ -11,7 +11,7 @@ import { buildRecordingPlayerTransport, formatTime } from '../components/recordi
 import { showRecordingHotkeyDialog } from '../components/recording-hotkey-dialog.ts';
 import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
 import { collapsibleSectionBody, collapsibleSectionToggleButton, setCollapsibleSectionCollapsed } from '../components/collapsible-section.ts';
-import { RECORDING_FPS_MAX, RECORDING_FPS_MIN, RECORDING_FPS_PRESETS, RECORDING_RESOLUTION_OPTIONS, clampRecordingFps, cloneRecordingSettings, mergeRecordingSettings, parseRecordingEncoderSelection, recordingBitrateRange, recordingCaptureTargetControlKey, recordingCaptureTargetFromKey, recordingCaptureTargetOptionGroups, recordingEncoderCodecIsAv1, recordingEncoderSelectOptions, recordingGpuEncoderRows, recordingMessage, recordingPhysicalSelectionForId, recordingResolutionLabel, recordingSelectedEncoderLabel } from '../pure/recording.ts';
+import { RECORDING_FPS_MAX, RECORDING_FPS_MIN, RECORDING_FPS_PRESETS, RECORDING_RESOLUTION_OPTIONS, clampRecordingFps, cloneRecordingSettings, mergeRecordingSettings, parseRecordingEncoderSelection, recordingBFramesOptions, recordingBitrateRange, recordingCaptureTargetControlKey, recordingCaptureTargetFromKey, recordingCaptureTargetOptionGroups, recordingEncoderCodecIsAv1, recordingEncoderIsIntelQsv, recordingEncoderSelectOptions, recordingGpuEncoderRows, recordingKeyframeIntervalSecOptions, recordingMessage, recordingPhysicalSelectionForId, recordingResolutionLabel, recordingSelectedEncoderLabel, recordingTargetUsageOptions } from '../pure/recording.ts';
 import { pageHero } from '../components/page-hero.ts';
 import { clampRecordingEditorRange, normalizeRecordingEditorClipName, recordingEditorResumePosition, recordingEditorSelectionFromRatios, recordingEditorSeekTargetMs, recordingEditorTimelineMsFromRatio } from '../pure/recording-editor.ts';
 import { readRecordingSectionCollapsed, writeRecordingSectionCollapsed, type RecordingSectionId } from '../pure/recording-sections.ts';
@@ -320,6 +320,9 @@ function recordingSettingsPatchFrom(value: RecordingSettings): RecordingSettings
     bitrateKbps: value.bitrateKbps,
     maxBitrateKbps: value.maxBitrateKbps,
     rateControlQuality: value.rateControlQuality,
+    keyframeIntervalSec: value.keyframeIntervalSec ?? null,
+    targetUsage: value.targetUsage ?? null,
+    bFrames: value.bFrames ?? null,
     captureTarget: { ...value.captureTarget },
     captureColorMode: value.captureColorMode,
     showCursor: value.showCursor,
@@ -775,15 +778,21 @@ function renderQualitySettings(): HTMLElement {
     stagePatch({ rateControlQuality: value }, false);
   });
   const resolution = select(selectedResolution, RECORDING_RESOLUTION_OPTIONS, 'Resolution', (value) => stagePatch({ resolution: value }));
+  const intelQsv = recordingEncoderIsIntelQsv(selectedEncoder, status.encoders);
+  const targetUsageSelect = select(working?.targetUsage ?? 'auto', recordingTargetUsageOptions(), 'Target usage', (value) => stagePatch({ targetUsage: value === 'auto' ? null : value as 'quality' | 'balanced' | 'speed' }));
+  const keyframesSelect = select(working?.keyframeIntervalSec == null ? 'auto' : String(working.keyframeIntervalSec), recordingKeyframeIntervalSecOptions(), 'Keyframes', (value) => stagePatch({ keyframeIntervalSec: value === 'auto' ? null : Number(value) }));
+  const bFramesSelect = select(working?.bFrames == null ? 'auto' : String(working.bFrames), recordingBFramesOptions(), 'B-Frames', (value) => stagePatch({ bFrames: value === 'auto' ? null : Number(value) }));
   let qualityCollapsed = readRecordingSectionCollapsed('quality');
   const qualityBody = recordingCollapseBody('quality', qualityCollapsed, [
-    el('div', { class: 'recording-settings-grid' }, [
+    el('div', { class: `recording-settings-grid${intelQsv ? ' recording-settings-grid--intel-qsv' : ''}` }, [
     fieldGroup('Frame rate', fps),
       field('Encoder', encoder),
       ...(rateControl === 'CBR' || rateControl === 'VBR' ? [field('Bitrate (Kbps)', bitrate)] : []),
       ...(rateControl === 'CQP' || rateControl === 'ICQ' ? [field(rateControl === 'CQP' ? 'Quantizer' : 'Quality', rateQuality)] : []),
+      ...(intelQsv ? [field('Target usage', targetUsageSelect)] : []),
       field('Resolution', resolution),
       field('Rate control', rateControlSelect),
+      ...(intelQsv ? [field('Keyframes', keyframesSelect), field('B-Frames', bFramesSelect)] : []),
       ...(rateControl === 'VBR' ? [field('Maximum bitrate (Kbps)', maxBitrate)] : []),
     ]),
     renderGpuEncoderInventory(),

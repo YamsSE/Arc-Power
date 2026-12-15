@@ -1659,30 +1659,51 @@ pub fn build_start_payload(settings: &Value, output_path: &str, recorder_type: u
     let h264 = encoder.contains("qsv11_v2") || encoder.contains("qsv11_soft_v2") || encoder.contains("qsv_vpl_h264") || encoder.contains("qsv11_vpl_h264");
     let quality = settings.get("rateControlQuality").and_then(Value::as_f64).unwrap_or(23.0);
     let plugin_encoder = encoder.starts_with("obs_qsv_vpl_") || encoder.starts_with("obs_qsv11_vpl_");
+    // Intel QSV encoder tuning (null = Auto). Untouched settings keep the
+    // established per-codec defaults byte-identically. Plugin TU labels are
+    // the bundled obs-qsvonevpl.dll vocabulary (TU1 (Veryslow) .. TU7
+    // (Veryfast); same strings in its en-US.ini locale). The built-in QSV
+    // path uses the obs-qsv11 preset words quality/balanced/speed (all three
+    // present in obs-qsv11.dll beside target_usage), where "quality" is TU1.
+    let keyframe_interval_sec = settings.get("keyframeIntervalSec").and_then(Value::as_f64)
+        .filter(|value| value.fract() == 0.0 && matches!(*value, 1.0 | 2.0 | 4.0 | 6.0));
+    let explicit_bframes = settings.get("bFrames").and_then(Value::as_f64)
+        .filter(|value| value.fract() == 0.0 && matches!(*value, 0.0 | 1.0 | 2.0 | 3.0));
+    let target_usage_setting = settings.get("targetUsage").and_then(Value::as_str)
+        .filter(|value| matches!(*value, "quality" | "balanced" | "speed"));
+    let keyint_sec = keyframe_interval_sec.map(|value| value as i64).unwrap_or(if h264 { 1 } else { 2 });
     let mut video_encoder = if plugin_encoder {
         // obs-qsvonevpl uses its own target-usage vocabulary and oneVPL option
         // names; the OBS-style preset/latency keys are ignored by that plugin.
+        // Its B-frames equivalent is gop_ref_dist = bframes + 1 (0->1, 3->4).
+        let plugin_target_usage = match target_usage_setting {
+            Some("quality") => "TU1 (Veryslow)",
+            Some("speed") => "TU7 (Veryfast)",
+            _ => "TU4 (Balanced)",
+        };
+        let gop_ref_dist = explicit_bframes.map(|value| value as i64 + 1).unwrap_or(if h264 { 1 } else { 4 });
         json!({
             "id": encoder,
-            "target_usage": "TU4 (Balanced)",
+            "target_usage": plugin_target_usage,
             "rate_control": rate,
             "profile": encoder_profile(encoder),
-            "keyint_sec": if h264 { 1 } else { 2 },
-            "gop_ref_dist": if h264 { 1 } else { 4 },
+            "keyint_sec": keyint_sec,
+            "gop_ref_dist": gop_ref_dist,
             "async_depth": 4,
             "low_power": "ON",
         })
     } else {
+        let preset = target_usage_setting.unwrap_or("quality");
         json!({
             "id": encoder,
-            "preset": "quality",
-            "target_usage": "quality",
+            "preset": preset,
+            "target_usage": preset,
             "rate_control": rate,
             "cbr": rate == "CBR",
             "profile": encoder_profile(encoder),
-            "keyint_sec": if h264 { 1 } else { 2 },
+            "keyint_sec": keyint_sec,
             "latency": "normal",
-            "bframes": if h264 { 0 } else { 3 },
+            "bframes": explicit_bframes.map(|value| value as i64).unwrap_or(if h264 { 0 } else { 3 }),
             "enhancements": true,
         })
     };
@@ -2366,6 +2387,95 @@ mod tests {
         assert_eq!(payload["file_output"]["filename"], "C:\\clips\\out.mp4");
         assert!(payload.get("replay").is_none());
         assert_eq!(payload["sources"]["monitor"]["monitor_handle"], 42);
+    }
+
+    #[test]
+    fn start_payload_intel_tuning_defaults_and_explicit_overrides() {
+        let base = |encoder: &str| json!({
+            "resolution":"1080p","fps":60,"encoderId":encoder,"runtimeEncoderId":encoder,
+            "rateControl":"CBR","bitrateKbps":6000,"audio":{},
+        });
+        let encoder_of = |settings: &Value| build_start_payload(settings, "C:\\clips\\out.mp4", RECORDER_VIDEO)["video_settings"]["video_encoder"].clone();
+        // Untouched (null/Auto) settings keep the established defaults.
+        let plugin_av1 = encoder_of(&base("obs_qsv11_vpl_av1"));
+        assert_eq!(plugin_av1["target_usage"], "TU4 (Balanced)");
+        assert_eq!(plugin_av1["keyint_sec"], 2);
+        assert_eq!(plugin_av1["gop_ref_dist"], 4);
+        let plugin_h264 = encoder_of(&base("obs_qsv11_vpl_h264"));
+        assert_eq!(plugin_h264["keyint_sec"], 1);
+        assert_eq!(plugin_h264["gop_ref_dist"], 1);
+        let builtin_av1 = encoder_of(&base("obs_qsv11_av1"));
+        assert_eq!(builtin_av1["preset"], "quality");
+        assert_eq!(builtin_av1["target_usage"], "quality");
+        assert_eq!(builtin_av1["keyint_sec"], 2);
+        assert_eq!(builtin_av1["bframes"], 3);
+        let builtin_h264 = encoder_of(&base("obs_qsv11_v2"));
+        assert_eq!(builtin_h264["keyint_sec"], 1);
+        assert_eq!(builtin_h264["bframes"], 0);
+        // Explicit values override per family.
+        let mut explicit = base("obs_qsv11_vpl_av1");
+        explicit["keyframeIntervalSec"] = json!(4);
+        explicit["targetUsage"] = json!("quality");
+        explicit["bFrames"] = json!(0);
+        let plugin_explicit = encoder_of(&explicit);
+        assert_eq!(plugin_explicit["target_usage"], "TU1 (Veryslow)");
+        assert_eq!(plugin_explicit["keyint_sec"], 4);
+        assert_eq!(plugin_explicit["gop_ref_dist"], 1);
+        assert!(plugin_explicit.get("bframes").is_none());
+        let mut explicit = base("obs_qsv11_av1");
+        explicit["keyframeIntervalSec"] = json!(6);
+        explicit["targetUsage"] = json!("speed");
+        explicit["bFrames"] = json!(2);
+        let builtin_explicit = encoder_of(&explicit);
+        assert_eq!(builtin_explicit["preset"], "speed");
+        assert_eq!(builtin_explicit["target_usage"], "speed");
+        assert_eq!(builtin_explicit["keyint_sec"], 6);
+        assert_eq!(builtin_explicit["bframes"], 2);
+        // Explicit nulls are Auto, exactly like absent keys.
+        let mut nulls = base("obs_qsv11_av1");
+        nulls["keyframeIntervalSec"] = Value::Null;
+        nulls["targetUsage"] = Value::Null;
+        nulls["bFrames"] = Value::Null;
+        let builtin_nulls = encoder_of(&nulls);
+        assert_eq!(builtin_nulls["target_usage"], "quality");
+        assert_eq!(builtin_nulls["keyint_sec"], 2);
+        assert_eq!(builtin_nulls["bframes"], 3);
+        // Plugin explicit speed/balanced on H.264 and AV1: TU7/TU4, and
+        // gop_ref_dist is always bFrames + 1 with no bframes key emitted.
+        let mut explicit = base("obs_qsv11_vpl_h264");
+        explicit["keyframeIntervalSec"] = json!(2);
+        explicit["targetUsage"] = json!("speed");
+        explicit["bFrames"] = json!(3);
+        let plugin_h264_explicit = encoder_of(&explicit);
+        assert_eq!(plugin_h264_explicit["target_usage"], "TU7 (Veryfast)");
+        assert_eq!(plugin_h264_explicit["keyint_sec"], 2);
+        assert_eq!(plugin_h264_explicit["gop_ref_dist"], 4);
+        assert!(plugin_h264_explicit.get("bframes").is_none());
+        let mut explicit = base("obs_qsv11_vpl_av1");
+        explicit["targetUsage"] = json!("balanced");
+        explicit["bFrames"] = json!(1);
+        let plugin_balanced = encoder_of(&explicit);
+        assert_eq!(plugin_balanced["target_usage"], "TU4 (Balanced)");
+        assert_eq!(plugin_balanced["gop_ref_dist"], 2);
+        // Built-in explicit balanced on H.264 keeps the semantic word.
+        let mut explicit = base("obs_qsv11_v2");
+        explicit["keyframeIntervalSec"] = json!(6);
+        explicit["targetUsage"] = json!("balanced");
+        explicit["bFrames"] = json!(1);
+        let builtin_h264_explicit = encoder_of(&explicit);
+        assert_eq!(builtin_h264_explicit["preset"], "balanced");
+        assert_eq!(builtin_h264_explicit["target_usage"], "balanced");
+        assert_eq!(builtin_h264_explicit["keyint_sec"], 6);
+        assert_eq!(builtin_h264_explicit["bframes"], 1);
+        // Invalid explicit values fall back to the Auto defaults.
+        let mut invalid = base("obs_qsv11_vpl_h264");
+        invalid["keyframeIntervalSec"] = json!(3);
+        invalid["targetUsage"] = json!("turbo");
+        invalid["bFrames"] = json!(9);
+        let fallback = encoder_of(&invalid);
+        assert_eq!(fallback["target_usage"], "TU4 (Balanced)");
+        assert_eq!(fallback["keyint_sec"], 1);
+        assert_eq!(fallback["gop_ref_dist"], 1);
     }
 
     #[test]

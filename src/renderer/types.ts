@@ -1671,6 +1671,7 @@ export type RecordingSettingsPatch = Partial<Omit<RecordingSettings, 'hotkeys' |
     system?: Partial<RecordingSystemAudioSettings>;
   };
 };
+export type RecordingTargetUsage = 'quality' | 'balanced' | 'speed';
 export interface RecordingSettings {
   location: string;
   runtimePath: string;
@@ -1682,6 +1683,12 @@ export interface RecordingSettings {
   bitrateKbps: number;
   maxBitrateKbps: number;
   rateControlQuality: number;
+  /** Intel QSV only. Seconds between keyframes (1, 2, 4 or 6), or null for the per-codec Auto default (H.264: 1s, otherwise 2s). */
+  keyframeIntervalSec: number | null;
+  /** Intel QSV only. Target usage preset, or null for Auto (plugin: TU4 Balanced; built-in QSV: quality/TU1). */
+  targetUsage: RecordingTargetUsage | null;
+  /** Intel QSV only. B-frames (0-3), or null for Auto (H.264: 0, otherwise 3). */
+  bFrames: number | null;
   captureTarget: RecordingCaptureTarget;
   captureColorMode: RecordingCaptureColorMode;
   showCursor: boolean;
