@@ -40,6 +40,7 @@ import { gpuApplyTargetOptions } from '../pure/gpu-apply-target.ts';
 import { formatSessionSummary, latestSessionForPath, sessionCatalogLine } from '../pure/game-session.ts';
 import { pageVisitIsAlive } from '../pure/page-visit.ts';
 import { bootApplyState, startupBlocked } from '../pure/startup-preferences.ts';
+import { activeProfileMap, canonicalProfileById, deletedProfileWasActive as wasDeletedProfileActive, profileMatchesGpu, resolveActiveProfile, validActiveProfiles as resolveValidActiveProfiles } from '../pure/active-profile.ts';
 import { loadProfilesDeviceState, profilesDeviceStateAvailable } from '../pure/profiles-device-state.ts';
 import { artworkInitials, artworkTone, fallbackArtworkKey, GAME_ARTWORK_FALLBACK_SRC, gameArtworkModel, isDataImage, isSafeArtworkKey, MAX_GAME_ARTWORK_DATA_LENGTH } from '../pure/game-artwork.ts';
 import { profileDraftFanMode, profileEditControlSupported, profileEditFanModeOptions, profileEditGpuLockVisible, profileEditUnavailableReason, profileEditVisibleScalarKeys, profileEditorShouldCloseOnEscape, profileEditorTabbables, profileEditorTabWrapTargetIndex, profileFanSettingsFromDraft, PROFILE_EDIT_SETTING_KEYS, validateProfileEditSettings } from '../pure/profile-editor.ts';
@@ -222,18 +223,11 @@ export function profileOwnerLabel(profile: Pick<Profile, 'deviceKey' | 'deviceNa
   return profile.deviceKey ? 'GPU: Unknown' : 'GPU: Legacy';
 }
 
-/** A profile without a key is a legacy profile; keyed profiles are usable
- * only on that adapter. */
-export function profileMatchesGpu(profile: Profile, deviceKey: string | null): boolean {
-  const profileKey = profile.deviceKey ?? null;
-  return profileKey === null ? deviceKey === null || deviceKey.length > 0 : profileKey === deviceKey;
-}
-
-export function activeProfileIds(settings: ProfilesEnvelope['settings']): Record<string, string> {
-  const value = settings.activeProfileIds;
-  if (!value || typeof value !== 'object') return {};
-  return Object.fromEntries(Object.entries(value).filter(([key, id]) => Boolean(key) && typeof id === 'string' && id.length > 0));
-}
+/** Active-profile resolution lives in pure/active-profile.ts (the sole
+ * implementation, including profileMatchesGpu and the validated per-device
+ * map); the exports below are thin wrappers for existing importers.
+ * Page-specific row identity (canonicalRowMatchesProfile) and the stale-load
+ * check (profileLoadIsCurrent) stay local to this page. */
 
 /** Refuse stale or ambiguous rows before applying data associated with an ID. */
 export function profileLoadIsCurrent(profile: Profile, profiles: Profile[]): boolean {
@@ -316,17 +310,7 @@ export async function activateLoadedProfile(
 }
 
 export function deletedProfileWasActive(id: string, settings: ProfilesEnvelope['settings']): boolean {
-  return settings.activeProfileId === id || Object.values(activeProfileIds(settings)).includes(id);
-}
-
-/** Duplicate legacy IDs resolve to the last-saved row, matching the native
- * canonicalProfileById policy used by apply, tray and boot. */
-function canonicalProfileById(profiles: Profile[], id: string | null | undefined): Profile | null {
-  if (typeof id !== 'string' || id.length === 0 || id.length > 256 || /\s/u.test(id)) return null;
-  for (let index = profiles.length - 1; index >= 0; index -= 1) {
-    if (profiles[index]?.id === id) return profiles[index];
-  }
-  return null;
+  return wasDeletedProfileActive(id, settings);
 }
 
 /** Whether a canonical row is the caller's profile. A unique ID keeps the
@@ -340,45 +324,18 @@ function canonicalRowMatchesProfile(profile: Profile, canonical: Profile | null,
 }
 
 /** Resolve the canonical active row for the focused GPU, retaining scalar
- * legacy compatibility without showing GPU A's profile as active on GPU B. */
+ * legacy compatibility without showing GPU A's profile as active on GPU B.
+ * Delegates to pure/active-profile.ts (resolveActiveProfile). */
 export function activeProfileForGpu(settings: ProfilesEnvelope['settings'], profiles: Profile[], deviceKey: string | null): Profile | null {
-  const mapped = deviceKey ? activeProfileIds(settings)[deviceKey] : undefined;
-  if (mapped) {
-    const profile = canonicalProfileById(profiles, mapped);
-    if (profile && profileMatchesGpu(profile, deviceKey)) return profile;
-  }
-  const legacy = canonicalProfileById(profiles, settings.activeProfileId);
-  return legacy && profileMatchesGpu(legacy, deviceKey) ? legacy : null;
-}
-
-export function activeProfileIdForGpu(settings: ProfilesEnvelope['settings'], profiles: Profile[], deviceKey: string | null): string | null {
-  return activeProfileForGpu(settings, profiles, deviceKey)?.id ?? null;
+  return resolveActiveProfile(settings, profiles, deviceKey);
 }
 
 /** Canonical active rows, deduplicated per profile ID and physical target like
  * the native active-profile entries. Stale or cross-GPU IDs are ignored, and
- * a duplicate ID never marks more than one row active. */
+ * a duplicate ID never marks more than one row active. Delegates to
+ * pure/active-profile.ts. */
 export function validActiveProfiles(settings: ProfilesEnvelope['settings'], profiles: Profile[]): Profile[] {
-  const active: Profile[] = [];
-  const seenIds = new Set<string>();
-  const seenKeys = new Set<string>();
-  for (const [deviceKey, profileId] of Object.entries(activeProfileIds(settings))) {
-    const profile = canonicalProfileById(profiles, profileId);
-    if (!profile || seenIds.has(profile.id)) continue;
-    const profileKey = profile.deviceKey ?? null;
-    if (profileKey !== null && profileKey !== deviceKey) continue;
-    const effectiveKey = profileKey ?? deviceKey;
-    if (seenKeys.has(effectiveKey)) continue;
-    seenIds.add(profile.id);
-    seenKeys.add(effectiveKey);
-    active.push(profile);
-  }
-  const legacy = canonicalProfileById(profiles, settings.activeProfileId);
-  if (legacy && !seenIds.has(legacy.id)) {
-    const legacyKey = legacy.deviceKey ?? null;
-    if (legacyKey === null || !seenKeys.has(legacyKey)) active.push(legacy);
-  }
-  return active;
+  return resolveValidActiveProfiles(settings, profiles);
 }
 
 export function profileIsActiveForGpu(profile: Profile, settings: ProfilesEnvelope['settings'], profiles: Profile[], deviceKey: string | null): boolean {
@@ -386,7 +343,7 @@ export function profileIsActiveForGpu(profile: Profile, settings: ProfilesEnvelo
 }
 
 export function profileIsActiveOnOtherGpu(profile: Profile, settings: ProfilesEnvelope['settings'], profiles: Profile[], deviceKey: string | null): boolean {
-  const mappedElsewhere = Object.entries(activeProfileIds(settings)).some(([mappedKey, profileId]) => {
+  const mappedElsewhere = Object.entries(activeProfileMap(settings)).some(([mappedKey, profileId]) => {
     if (mappedKey === deviceKey) return false;
     const mapped = canonicalProfileById(profiles, profileId);
     return canonicalRowMatchesProfile(profile, mapped, profiles)
@@ -2030,7 +1987,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     if (box) box.disabled = true;
     try {
       if (checked) {
-        const activeMap = Object.fromEntries(Object.entries(activeProfileIds(envelope.settings)).filter(([deviceKey, profileId]) => {
+        const activeMap = Object.fromEntries(Object.entries(activeProfileMap(envelope.settings)).filter(([deviceKey, profileId]) => {
           const profile = canonicalProfileById(envelope.profiles, profileId);
           return profile ? profileMatchesGpu(profile, deviceKey) : false;
         }));

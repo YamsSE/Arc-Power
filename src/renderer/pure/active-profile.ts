@@ -5,8 +5,9 @@
 // prefer the map, fall back to the scalar only when the row belongs to this
 // GPU, and never present another adapter's profile as active here.
 //
-// This mirrors pages/profiles.ts (activeProfileForGpu / activeProfileIdForGpu)
-// so the same rules can be reused by other surfaces.
+// This module is the sole implementation: pages/profiles.ts delegates here
+// (its activeProfileForGpu / validActiveProfiles / deletedProfileWasActive
+// exports are thin wrappers kept for existing importers).
 
 import type { Profile, ProfilesEnvelope } from '../types.ts';
 
@@ -29,7 +30,7 @@ export function activeProfileMap(settings: ActiveProfileSettings | null | undefi
 }
 
 /** Duplicate legacy IDs resolve to the last-saved row (native canonical policy). */
-function canonicalProfileById(profiles: Profile[], id: string | null | undefined): Profile | null {
+export function canonicalProfileById(profiles: Profile[], id: string | null | undefined): Profile | null {
   if (!isValidProfileId(id)) return null;
   for (let index = profiles.length - 1; index >= 0; index -= 1) {
     if (profiles[index]?.id === id) return profiles[index];
@@ -144,4 +145,13 @@ export function deactivationPatch(
     if (!boundElsewhere && owned) patch.activeProfileId = null;
   }
   return patch;
+}
+
+/** True when the given profile id is the active scalar or any per-key
+ *  active profile (the Profiles page deletion and boot checks). */
+export function deletedProfileWasActive(
+  id: string,
+  settings: ActiveProfileSettings | null | undefined,
+): boolean {
+  return settings?.activeProfileId === id || Object.values(activeProfileMap(settings)).includes(id);
 }
