@@ -186,9 +186,14 @@ export function vfCurveRestoreWrite(
   const voltage = Number(live.gpuVoltOffsetV ?? 0);
   if (Number.isFinite(frequency) && Math.abs(frequency) > 1e-9) clearOffsets.gpuFreqOffsetMhz = 0;
   if (Number.isFinite(voltage) && Math.abs(voltage) > 1e-9) clearOffsets.gpuVoltOffsetV = 0;
+  // UD1 validated restore path: this plan is the ONLY renderer emitter
+  // of vfCurveRestoreWrite. The marker rides the exact restore shape
+  // (curve, plus the current-LIVE baseline reference when one was read);
+  // every validator downstream re-checks that shape and fails closed on
+  // any manual/profile-shaped payload carrying it.
   const write: Settings = liveCurve
-    ? { vfCurve: target, vfCurveBaseline: liveCurve }
-    : { vfCurve: target };
+    ? { vfCurve: target, vfCurveBaseline: liveCurve, vfCurveRestoreWrite: true }
+    : { vfCurve: target, vfCurveRestoreWrite: true };
   return { satisfied: false, clearOffsets, write };
 }
 
@@ -212,19 +217,77 @@ export function coreOffsetCurveRefusal(
 ): CoreOffsetCurveRefusal | null {
   if (!Array.isArray(stock) || stock.length < 2 || !Array.isArray(live) || live.length < 2) return null;
   if (vfRestoreMatches(live, stock)) return null;
-  const stockTop = Math.max(...stock.map((point) => Number(point.freqMhz)));
-  const liveTop = Math.max(...live.map((point) => Number(point.freqMhz)));
   return {
     code: 'vf-curve-custom',
-    message: 'Core Offset needs the stock VF curve — the current curve is custom (top '
-      + liveTop + ' MHz vs stock ' + stockTop + ' MHz). Reset the VF curve to stock first.',
+    message: 'Custom VF curve blocks Core Offset. Reset the curve to stock first.',
   };
 }
 
 /**
- * True when the live curve is the restore target up to the documented
- * 150 mV COMMON voltage origin shift; frequencies must match exactly.
+ * True when two curves have the same SHAPE: identical frequencies and
+ * identical relative voltage spacing, regardless of the common voltage
+ * origin. This mirrors the native silent-no-op shape test (shape_key in
+ * vf_apply.rs): when the driver returns driver-noop it is saying the LIVE
+ * shape already equals the requested shape, so a shape-equal read-back is
+ * the already-live curve - accepted as applied - while any other
+ * read-back is a genuinely divergent curve that must not be credited.
  */
+export function vfCurveShapeMatches(
+  live: VfCurvePoint[] | null | undefined,
+  requested: VfCurvePoint[] | null | undefined,
+): boolean {
+  if (!Array.isArray(live) || !Array.isArray(requested) || live.length < 2 || live.length !== requested.length) return false;
+  const milli = (value: number): number => Math.round(value * 1000);
+  const liveBase = Number(live[0]?.voltageV);
+  const requestedBase = Number(requested[0]?.voltageV);
+  if (!Number.isFinite(liveBase) || !Number.isFinite(requestedBase)) return false;
+  return requested.every((point, index) => {
+    const other = live[index];
+    return Number.isFinite(point?.voltageV) && Number.isFinite(point?.freqMhz)
+      && Number.isFinite(other?.voltageV) && Number.isFinite(other?.freqMhz)
+      && milli(other.freqMhz) === milli(point.freqMhz)
+      && milli(other.voltageV - liveBase) === milli(point.voltageV - requestedBase);
+  });
+}
+/** The Auto Tuning search adoption allowance (MHz), mirroring
+ * VF_SEARCH_ADOPTION_MHZ in the native apply: a driver re-solve whose
+ * per-point frequencies stay within this of the request is the driver's
+ * own solution for that request, not a divergent curve. */
+export const VF_SEARCH_ADOPTION_MHZ = 50;
+
+/**
+ * True when readBack is within the search adoption allowance of the
+ * requested curve (per-point frequency deltas and top delta). This is the
+ * acceptance the native silent-no-op path skips: the driver kept its own
+ * re-solved LIVE shape, which is an adopted solution of the request -
+ * already live - and must never be reported as an ignored edit. A stock
+ * (or otherwise divergent) read-back is far outside the allowance.
+ *
+ * Deliberately STRICTER than native search admission, which judges the
+ * resolved top only and accepts downward re-solves (e.g. top -120 MHz)
+ * for candidate writes: those writes are judged by the clock-hold test,
+ * but an already-live no-op accepted here becomes the saved curve, so a
+ * per-point bound is required to tell an adopted re-solve from a stock
+ * or otherwise divergent curve whose top merely sits below the request.
+ * This never loosens beyond native: every accepted curve is also within
+ * the native top allowance.
+ */
+export function vfCurveWithinAdoption(
+  requested: VfCurvePoint[] | null | undefined,
+  readBack: VfCurvePoint[] | null | undefined,
+): boolean {
+  if (!Array.isArray(requested) || !Array.isArray(readBack) || requested.length < 2 || readBack.length !== requested.length) return false;
+  const topOf = (curve: VfCurvePoint[]): number => Math.max(...curve.map((point) => Number(point.freqMhz)));
+  const topDelta = topOf(readBack) - topOf(requested);
+  if (!Number.isFinite(topDelta) || topDelta > VF_SEARCH_ADOPTION_MHZ) return false;
+  return requested.every((point, index) => {
+    const other = readBack[index];
+    return Number.isFinite(point?.freqMhz) && Number.isFinite(other?.freqMhz)
+      && Math.abs(other.freqMhz - point.freqMhz) <= VF_SEARCH_ADOPTION_MHZ + 1e-9;
+  });
+}
+/** True when the live curve is the restore target up to the documented
+ * 150 mV COMMON voltage origin shift; frequencies must match exactly. */
 export function vfRestoreMatches(
   live: VfCurvePoint[] | null | undefined,
   restore: VfCurvePoint[] | null | undefined,

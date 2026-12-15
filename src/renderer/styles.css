@@ -962,6 +962,7 @@ html { font-size: 14px; }
 .dashboard-pulse-unit { color: var(--text-dim); font-size: 11px; font-family: var(--mono); }
 .dashboard-pulse-inline-value { display: inline-flex; align-items: baseline; gap: 4px; flex: 0 0 auto; }
 .dashboard-pulse-value { color: var(--text); font-family: var(--font-display); font-size: 14px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.1; }
+.dashboard-pulse-value.text-unknown { color: var(--text-dim); }
 .dashboard-sparkline-surface { position: relative; width: 100%; height: 56px; min-width: 0; overflow: hidden; border: 1px solid color-mix(in srgb, var(--pulse-metric-color, #35c8f4) 20%, #203b54); border-radius: 3px; background: linear-gradient(180deg, color-mix(in srgb, var(--pulse-metric-color, #35c8f4) 5%, #0b1b2d), #091827); cursor: crosshair; }
 .dashboard-sparkline { position: absolute; inset: 0; z-index: 1; display: block; width: 100%; height: 100%; overflow: visible; opacity: .95; }
 .dashboard-sparkline-baseline { stroke: #3a5870; opacity: .95; }
@@ -979,6 +980,16 @@ html { font-size: 14px; }
 .dashboard-sparkline-crosshair { position: absolute; top: 4px; bottom: 4px; z-index: 2; width: 1px; transform: translateX(-.5px); border-left: 1px dashed rgba(56, 197, 255, .72); pointer-events: none; }
 .dashboard-sparkline-tooltip { position: absolute; top: 3px; z-index: 3; max-width: calc(100% - 4px); overflow: hidden; color: #8eeaff; font: 550 10px var(--mono); line-height: 1; text-overflow: ellipsis; text-shadow: 0 1px 2px rgba(4, 7, 14, .9); white-space: nowrap; pointer-events: none; }
 .dashboard-sparkline-crosshair[hidden], .dashboard-sparkline-tooltip[hidden] { display: none; }
+.dashboard-sparkline-gap { position: absolute; top: 0; bottom: 0; z-index: 1; pointer-events: none; background: repeating-linear-gradient(45deg, color-mix(in srgb, var(--pulse-metric-color, #35c8f4) 14%, transparent) 0 4px, transparent 4px 8px); }
+.dashboard-sparkline-gap[hidden] { display: none; }
+.dashboard-sparkline-trailing-delimiter { position: absolute; top: 4px; bottom: 4px; z-index: 2; width: 0; border-left: 1px dashed color-mix(in srgb, var(--pulse-metric-color, #35c8f4) 45%, transparent); pointer-events: none; }
+.dashboard-sparkline-trailing-delimiter[hidden] { display: none; }
+.dashboard-sparkline-dot { position: absolute; z-index: 2; width: 7px; height: 7px; border-radius: 50%; background: var(--pulse-metric-color, #35c8f4); pointer-events: none; }
+.dashboard-sparkline-dot[hidden] { display: none; }
+.dashboard-sparkline-empty { position: absolute; inset: 0; z-index: 2; display: flex; align-items: center; justify-content: center; pointer-events: none; color: var(--text-dim); font-size: 11px; }
+.dashboard-sparkline-empty[hidden] { display: none; }
+.dashboard-sparkline-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; pointer-events: none; }
+.dashboard-sparkline-surface[data-sparkline-state="no-data"] .dashboard-sparkline-baseline { display: none; }
 .dashboard-sparkline-range, .telemetry-graph-range { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--text-dim); font: 500 10px var(--mono); line-height: 1.15; font-variant-numeric: tabular-nums; }
 .dashboard-sparkline-range { margin-top: 2px; }
 .dashboard-sparkline-range > span, .telemetry-graph-range > span { min-width: 0; display: inline-flex; align-items: baseline; gap: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1744,6 +1755,7 @@ input[type="number"] {
 .vf-curve-grid-edge { stroke: color-mix(in srgb, var(--accent) 42%, var(--border-strong)); stroke-width: 1; }
 .vf-curve-line { fill: none; stroke: var(--accent); stroke-width: 0.9; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
 .vf-curve-line-reference { stroke-dasharray: 2.5 1.5; opacity: .78; }
+.vf-curve-line-requested { stroke-dasharray: 4 3; opacity: .85; }
 .vf-curve-dots { position: absolute; inset: 0; }
 .vf-curve-dot {
   position: absolute;
@@ -1815,6 +1827,17 @@ input[type="number"] {
   padding: 5px 2px 0;
 }
 .vf-curve-actions { display: flex; gap: 8px; margin-top: 8px; }
+.vf-latch-banner { display: flex; gap: 8px; align-items: center; padding: 8px 10px; margin-top: 8px; border: 1px solid var(--warn); border-radius: 6px; color: var(--text); background: color-mix(in srgb, var(--warn) 12%, transparent); }
+.vf-latch-banner[hidden] { display: none; }
+.vf-latch-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.vf-latch-title { font-weight: 600; overflow-wrap: anywhere; }
+.vf-latch-body { overflow-wrap: anywhere; }
+.vf-latch-banner .btn { flex: 0 0 auto; white-space: normal; }
+.vf-latch-mode-note { margin: 0; line-height: 1.45; }
+.vf-lock-hint { color: var(--warn); font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 720px) {
+  .vf-latch-banner { flex-wrap: wrap; }
+}
 
 .oc-meta {
   display: flex;
@@ -6186,6 +6209,13 @@ input[type="number"] {
 .tuning-control-surface .vf-curve-readout-input { border-radius: 4px; }
 .tuning-control-surface .vf-curve-axis { padding-top: 6px; font-size: 11px; }
 .tuning-control-surface .vf-curve-help { margin: 0 0 7px; line-height: 1.45; }
+.tuning-control-surface .vf-normalization-group { border: 0; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 5px; }
+.tuning-control-surface .vf-normalization-group legend { padding: 0; font-weight: 600; }
+.tuning-control-surface .vf-normalization-option { display: flex; align-items: baseline; gap: 8px; cursor: pointer; }
+.tuning-control-surface .vf-normalization-option:has(input:disabled) { cursor: default; opacity: .55; }
+.tuning-control-surface .vf-normalization-option input:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.tuning-control-surface .vf-normalization-subtitle { opacity: .75; }
+.tuning-control-surface .vf-normalization-status { margin: 0; line-height: 1.45; }
 .tuning-control-surface .vf-curve-point-count { margin: 0 0 5px; }
 .tuning-control-surface .vf-curve-actions { margin-top: 7px; }
 .tuning-control-surface .vf-curve-status { margin: 7px 0 0; }
@@ -7398,6 +7428,14 @@ input[type="number"] {
 }
 .auto-oc-mode-button[aria-pressed="true"] { background: var(--accent); color: #0b0e14; }
 .auto-oc-mode-button:disabled { opacity: 0.55; cursor: default; }
+/* The single VRAM opt-in: left-aligned below the preflight disclosure. The
+   input itself reuses .settings-checkbox + .overlay-stat-checkbox (small
+   square, themed checked/unchecked/disabled states); only the focus ring and
+   the disabled-label cursor are modal-local. */
+.auto-oc-vram-option { display: inline-flex; align-items: center; gap: 0.45rem; font-size: 0.8rem; color: var(--text); cursor: pointer; width: max-content; justify-self: start; }
+.auto-oc-vram-option-input { margin: 0; }
+.auto-oc-vram-option-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.auto-oc-vram-option:has(.auto-oc-vram-option-input:disabled) { cursor: default; }
 .auto-oc-vf-deltas { display: grid; gap: 0.15rem; font-size: 0.76rem; }
 .auto-oc-vf-delta { font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace; }
 .auto-oc-vf-disabled { color: var(--warn); font-size: 0.78rem; margin: 0; }
@@ -7428,12 +7466,14 @@ input[type="number"] {
 }
 .auto-oc-modal-title { margin: 0; font-size: 17px; letter-spacing: -0.01em; }
 .auto-oc-modal-header-actions { display: flex; align-items: center; gap: 0.5rem; }
-.auto-oc-modal-body { display: grid; gap: 0.9rem; padding: 14px 18px; overflow: auto; }
-.auto-oc-modal-section { display: grid; gap: 0.45rem; }
+.auto-oc-modal-body { display: grid; gap: 0.9rem; padding: 14px 18px; overflow-x: hidden; overflow-y: auto; }
+.auto-oc-modal-body > * { min-width: 0; }
+.auto-oc-modal-body .text-error { overflow-wrap: anywhere; min-width: 0; }
+.auto-oc-modal-section { display: grid; gap: 0.45rem; min-width: 0; }
 .auto-oc-modal-subtitle {
   margin: 0; font-size: 0.72rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-dim);
 }
-.auto-oc-modal-note { margin: 0; font-size: 0.78rem; color: var(--text-muted); }
+.auto-oc-modal-note { margin: 0; font-size: 0.78rem; color: var(--text-muted); overflow-wrap: anywhere; min-width: 0; }
 .auto-oc-modal-actions {
   display: flex; justify-content: flex-end; gap: 0.5rem; flex-wrap: wrap;
   padding: 12px 18px 16px; border-top: 1px solid var(--border);
@@ -7494,6 +7534,33 @@ input[type="number"] {
   gap: 0.2rem 0.7rem; list-style: none; margin: 0; padding: 0;
 }
 /* Recovery card: one recessed surface for the single state-changing action. */
+/* Interrupted-run notice after a renderer rebuild: persistent until the
+   modal closes, assertive only for the unverified-restore (failed) case. */
+.auto-oc-interrupted-alert {
+  display: grid; gap: 0.4rem; justify-items: start;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--success);
+  border-radius: 10px;
+  background: var(--bg-inset);
+  font-size: 0.8rem; color: var(--text);
+}
+.auto-oc-interrupted-alert[data-outcome="failed"] { border-left-color: var(--warn); }
+.auto-oc-interrupted-alert p { margin: 0; overflow-wrap: anywhere; min-width: 0; }
+.auto-oc-interrupted-alert-title { font-weight: 600; }
+/* Cleanup-pending stop: inline alert inside the modal scroll region, so
+   it never covers the fixed footer actions or the abort message. */
+.auto-oc-cleanup-alert {
+  display: grid; gap: 0.4rem; justify-items: start;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--warn);
+  border-radius: 10px;
+  background: var(--bg-inset);
+  font-size: 0.8rem; color: var(--text);
+}
+.auto-oc-cleanup-alert p { margin: 0; overflow-wrap: anywhere; min-width: 0; }
+
 .auto-oc-recovery {
   display: grid;
   gap: 0.4rem;
@@ -7504,20 +7571,20 @@ input[type="number"] {
   box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35);
 }
 .auto-oc-recovery[aria-busy="true"] { opacity: 0.72; }
-.auto-oc-recovery-help { margin: 0; font-size: 0.76rem; color: var(--text-muted); }
+.auto-oc-recovery-help { margin: 0; font-size: 0.76rem; color: var(--text-muted); overflow-wrap: anywhere; min-width: 0; }
 .auto-oc-recovery-actions {
   display: flex; align-items: center; justify-content: flex-end;
   gap: 0.5rem; flex-wrap: wrap;
 }
-.auto-oc-recovery-confirm { margin: 0 auto 0 0; font-size: 0.76rem; color: var(--warn); }
+.auto-oc-recovery-confirm { margin: 0 auto 0 0; font-size: 0.76rem; color: var(--warn); overflow-wrap: anywhere; min-width: 0; }
 .auto-oc-check { display: flex; gap: 0.35rem; font-size: 0.8rem; color: var(--text-muted); }
 .auto-oc-check[data-ok="true"] { color: var(--text); }
 .auto-oc-check[data-ok="optional"] { color: var(--text-dim); }
 .auto-oc-check-mark { color: var(--error); font-weight: 700; }
 .auto-oc-check[data-ok="true"] .auto-oc-check-mark { color: var(--success); }
 .auto-oc-check[data-ok="optional"] .auto-oc-check-mark { color: var(--text-dim); }
-.auto-oc-refusal { color: var(--warn); font-size: 0.8rem; margin: 0; }
-.auto-oc-gate { color: var(--text-dim); font-size: 0.75rem; margin: 0; }
+.auto-oc-refusal { color: var(--warn); font-size: 0.8rem; margin: 0; overflow-wrap: anywhere; min-width: 0; }
+.auto-oc-gate { color: var(--text-dim); font-size: 0.75rem; margin: 0; overflow-wrap: anywhere; min-width: 0; }
 .auto-oc-stage-plan { display: grid; gap: 0.3rem; }
 .auto-oc-stage-row {
   display: grid; grid-template-columns: minmax(7.5rem, auto) 1fr; gap: 0.6rem;
@@ -7528,9 +7595,12 @@ input[type="number"] {
 .auto-oc-stage-note { font-size: 0.76rem; color: var(--text-dim); }
 .auto-oc-phase { margin: 0; font-size: 0.8rem; color: var(--text); }
 .auto-oc-table { width: 100%; border-collapse: collapse; font-size: 0.76rem; }
-.auto-oc-table th,
-.auto-oc-table td {
+.auto-oc-table th {
   padding: 0.28rem 0.4rem; text-align: left; white-space: nowrap;
+  border-bottom: 1px solid var(--border);
+}
+.auto-oc-table td {
+  padding: 0.28rem 0.4rem; text-align: left; white-space: normal; overflow-wrap: anywhere; min-width: 0;
   border-bottom: 1px solid var(--border);
 }
 .auto-oc-table th {
@@ -7601,9 +7671,14 @@ input[type="number"] {
   color: var(--warn);
   border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
 }
-.auto-oc-caption { display: grid; gap: 0.1rem; }
+.auto-oc-caption { display: grid; gap: 0.1rem; min-width: 0; }
 .auto-oc-caption-head { margin: 0; font-size: 0.98rem; font-weight: 600; color: var(--text); }
-.auto-oc-caption-sub { margin: 0; font-size: 0.8rem; color: var(--text-muted); }
+.auto-oc-caption-sub { margin: 0; font-size: 0.8rem; color: var(--text-muted); overflow-wrap: anywhere; min-width: 0; }
+.auto-oc-summary { display: grid; gap: 0.3rem; min-width: 0; }
+.auto-oc-full-detail { min-width: 0; }
+.auto-oc-full-detail-summary { cursor: pointer; font-size: 0.76rem; color: var(--text-muted); width: fit-content; }
+.auto-oc-full-detail-summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.auto-oc-full-detail-text { margin: 0.3rem 0 0; overflow-wrap: anywhere; min-width: 0; overflow: auto; max-height: min(30vh, 240px); }
 .auto-oc-caption-countdown { font-variant-numeric: tabular-nums; color: var(--text-muted); }
 .auto-oc-step {
   margin: 0;
@@ -7726,15 +7801,49 @@ input[type="number"] {
   width: fit-content;
 }
 .auto-oc-details-summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.auto-oc-details-body { margin-top: 0.45rem; }
+/* One scroll region only (spec R6): the modal body scrolls; the expanded
+   Details content flows inside it and never creates a nested scrollbar. */
+.auto-oc-details-body { margin-top: 0.45rem; min-width: 0; }
+
+@media (max-height: 760px) {
+  .auto-oc-modal-body { gap: 0.55rem; padding: 10px 14px; }
+  .auto-oc-modal { max-height: min(94vh, 900px); }
+  .auto-oc-full-detail-text { max-height: min(15vh, 120px); }
+  /* Short-window compaction (B3): shrink the decorative dial and chrome
+     paddings so alert + preflight + progress fit without body scrolling.
+     Essential text/actions are never clipped -- only spacing and the
+     dial graphic contract. */
+  .auto-oc-dial,
+  .auto-oc-dial-svg { width: 120px; height: 120px; }
+  .auto-oc-dial-percent { font-size: 1.5rem; }
+  .auto-oc-progress { padding: 0.45rem 0.6rem 0.4rem; gap: 0.4rem; }
+  .auto-oc-band { gap: 0.7rem; }
+  .auto-oc-interrupted-alert { padding: 0.4rem 0.55rem; gap: 0.25rem; }
+  .auto-oc-modal-header { padding: 10px 14px 8px; }
+  .auto-oc-modal-actions { padding: 8px 14px 10px; }
+}
 
 @media (max-width: 720px) {
-  .auto-oc-band { flex-direction: column; align-items: flex-start; gap: 0.7rem; }
+  /* Keep the dial beside its caption at narrow widths: stacking them
+     made the interrupted/refusal body taller than the modal at 640px. */
+  .auto-oc-band { flex-direction: row; align-items: center; gap: 0.7rem; }
   .auto-oc-dial,
-  .auto-oc-dial-svg { width: 148px; height: 148px; }
-  .auto-oc-dial-percent { font-size: 1.7rem; }
+  .auto-oc-dial-svg { width: 120px; height: 120px; }
+  .auto-oc-dial-percent { font-size: 1.5rem; }
   .auto-oc-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .auto-oc-tray { flex-wrap: wrap; gap: 0.25rem; }
+  .auto-oc-progress { padding: 0.45rem 0.6rem 0.4rem; gap: 0.4rem; }
+  .auto-oc-interrupted-alert { padding: 0.4rem 0.55rem; gap: 0.25rem; }
+  .auto-oc-modal-body { gap: 0.45rem; padding: 10px 14px; }
+  /* Narrow widths keep the single modal-body scroll region (actions stay
+     in the fixed footer row regardless); Details flows inside it. */
+  .auto-oc-full-detail-text { max-height: min(15vh, 120px); margin-top: 0.15rem; }
+  .auto-oc-progress { gap: 0.3rem; }
+  .auto-oc-dial,
+  .auto-oc-dial-svg { width: 96px; height: 96px; }
+  .auto-oc-modal-header { padding: 10px 14px 8px; }
+  .auto-oc-modal-actions { padding: 8px 14px 10px; }
+  .auto-oc-tile { padding: 0.35rem 0.5rem; }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -766,6 +766,9 @@ export function sanitizeSettings(payload) {
     } else if (key === 'vfCurveProfileStock') {
       if (value !== true) throw new Error('vfCurveProfileStock must be true');
       out[key] = true;
+    } else if (key === 'vfCurveAdaptiveNormalization' || key === 'vfCurveStrictNormalization' || key === 'vfCurveRestoreWrite') {
+      if (value !== true) throw new Error(`${key} must be true`);
+      out[key] = true;
     } else if (key === 'vfCurve' || key === 'vfCurveBaseline' || key === 'vfCurveStockReference' || key === 'fanCurve') {
       if (!Array.isArray(value) || value.length < 1 || value.length > MAX_CURVE_POINTS) {
         throw new Error(`${key} must be a non-empty array of at most ${MAX_CURVE_POINTS} points`);
@@ -791,6 +794,32 @@ export function sanitizeSettings(payload) {
   }
   if (out.vfCurveResetToDefault === true && !Array.isArray(out.vfCurve)) {
     throw new Error('vfCurveResetToDefault requires vfCurve');
+  }
+  if (out.vfCurveAdaptiveNormalization === true && !Array.isArray(out.vfCurve)) {
+    throw new Error('vfCurveAdaptiveNormalization requires vfCurve');
+  }
+  if (out.vfCurveAdaptiveNormalization === true && out.vfCurveResetToDefault === true) {
+    throw new Error('vfCurveAdaptiveNormalization cannot be combined with reset intent');
+  }
+  if (out.vfCurveStrictNormalization === true && !Array.isArray(out.vfCurve)) {
+    throw new Error('vfCurveStrictNormalization requires vfCurve');
+  }
+  if (out.vfCurveStrictNormalization === true && out.vfCurveResetToDefault === true) {
+    throw new Error('vfCurveStrictNormalization cannot be combined with reset intent');
+  }
+  if (out.vfCurveStrictNormalization === true && out.vfCurveAdaptiveNormalization === true) {
+    throw new Error('vfCurveStrictNormalization cannot be combined with vfCurveAdaptiveNormalization');
+  }
+  // Restore context (UD1): trusted only in the exact validated restore
+  // shape -- vfCurve plus optional vfCurveBaseline and the marker,
+  // nothing else. A manual batch, profile, reset, or mode-flag payload
+  // carrying the marker fails closed here so it can never bypass the
+  // manual bracket-safety verdict through the restore verdict.
+  if (out.vfCurveRestoreWrite === true) {
+    const allowed = new Set(['vfCurve', 'vfCurveBaseline', 'vfCurveRestoreWrite']);
+    if (!Array.isArray(out.vfCurve) || !Object.keys(out).every((key) => allowed.has(key))) {
+      throw new Error('vfCurveRestoreWrite requires the exact validated restore shape');
+    }
   }
   if (out.vfCurveProfileStock === true
     && (Array.isArray(out.vfCurve) || refs.length > 0 || out.vfCurveResetToDefault === true)) {
@@ -6042,7 +6071,17 @@ export function createIpcHandlers({
         if (typeof profile.ocOnBoot !== 'boolean') {
           throw new Error('profiles-save: ocOnBoot must be a boolean');
         }
-        const settings = sanitizeSettings(profile.settings ?? {});
+        // Session/restore metadata is never persisted: a saved profile
+        // can never carry a manual mode flag or the restore marker into
+        // a later profile apply (which would bypass bracket safety).
+        let profileSettings = profile.settings ?? {};
+        if (typeof profileSettings === 'object' && profileSettings !== null && !Array.isArray(profileSettings)) {
+          profileSettings = { ...profileSettings };
+          for (const key of ['vfCurveAdaptiveNormalization', 'vfCurveStrictNormalization', 'vfCurveRestoreWrite', 'vfCurveSearchAdmission', 'vfCurveAutoTuned']) {
+            delete profileSettings[key];
+          }
+        }
+        const settings = sanitizeSettings(profileSettings);
         const existing = (await store.loadProfiles()).find((p) => p.id === profile.id);
         await store.saveProfile({
           id: profile.id,
@@ -6079,7 +6118,7 @@ export function createIpcHandlers({
         }
         // VF data is hidden in this editor. Never accept it from the client:
         // the store retains the current row's exact values after its stale check.
-        const vfKeys = ['vfCurve', 'vfCurveResetToDefault', 'vfCurveProfileStock', 'vfCurveBaseline', 'vfCurveStockReference'];
+        const vfKeys = ['vfCurve', 'vfCurveResetToDefault', 'vfCurveProfileStock', 'vfCurveBaseline', 'vfCurveStockReference', 'vfCurveAdaptiveNormalization', 'vfCurveStrictNormalization', 'vfCurveRestoreWrite', 'vfCurveSearchAdmission', 'vfCurveAutoTuned'];
         const rawSettings = request.settings;
         if (!rawSettings || typeof rawSettings !== 'object' || Array.isArray(rawSettings)) {
           throw new Error('apply-settings payload must be a plain object');

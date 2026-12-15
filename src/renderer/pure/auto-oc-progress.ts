@@ -12,6 +12,7 @@ import {
   type AutoOcStageName,
   type AutoOcStagedPlan,
 } from './auto-oc.ts';
+import { formatAutoTuningSummary } from './window-verdict.ts';
 
 /** Structural view of one `AutoOcRunStep` (the runner type is not imported). */
 export interface AutoOcProgressRow {
@@ -315,13 +316,23 @@ export interface AutoOcDialState {
   tone: AutoOcProgressTone;
   head: string;
   sub: string;
+  /** Full uncapped caption text when `sub` was shortened (CD2/CD3). */
+  subDetail?: string;
 }
 
 /**
  * The caption/state matrix. State is always named in the head text, so the
- * tone colour is never the only signal.
+ * tone colour is never the only signal. The visible caption is capped at
+ * the shared 120-char summary budget; the full text rides along as
+ * `subDetail` so the render layer can offer it one keyboard activation away.
  */
 export function autoOcDialState(input: AutoOcDialInput): AutoOcDialState {
+  const state = autoOcDialStateRaw(input);
+  const sub = formatAutoTuningSummary(state.sub);
+  return sub === state.sub ? state : { ...state, sub, subDetail: state.sub };
+}
+
+function autoOcDialStateRaw(input: AutoOcDialInput): AutoOcDialState {
   const status = input.status;
   // A preflight refusal only owns the caption BEFORE a run. Once a sweep is in
   // flight or finished, the dial reports the run (the refusal still shows in

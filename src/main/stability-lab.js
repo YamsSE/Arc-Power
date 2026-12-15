@@ -234,6 +234,9 @@ export function createStabilityLabService({
         workloadActive: false, workloadStatus: workloadController ? 'starting' : 'monitor-only', workloadReason: null, timer: null, finished: false, outcome: null, reason: null, report: null,
       };
       active = run;
+      // The mock/Electron broker cannot run the segmented autonomous profile:
+      // refuse it unavailable instead of silently downgrading it to a soak.
+      if (payload?.loadProfile === 'autonomous') return finish(run, 'unavailable', 'autonomous load profile is unavailable in mock mode');
       if (!target || (resolvedKey && resolvedKey !== request.deviceKey)) return finish(run, 'unavailable', 'selected device is unavailable or changed');
       try { run.settingsSnapshot = { ...(await settingsSnapshot(target) ?? {}) }; } catch { run.settingsSnapshot = {}; }
       run.limits = stressLimitsOf(run);

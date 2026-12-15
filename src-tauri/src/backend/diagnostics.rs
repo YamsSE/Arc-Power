@@ -2,6 +2,7 @@
 //! includes profile contents or credentials: version, platform, GPU rows,
 //! startup registration state and the tails of the operational logs.
 
+use serde::Serialize;
 use serde_json::Value;
 use std::fmt::Write as _;
 use std::io::{Read, Seek, SeekFrom};
@@ -10,6 +11,83 @@ use std::path::Path;
 const LOG_FILES: &[&str] = &["webview.log", "dialog.log", "recording.log", "rebar-diagnostic.log", "graphics-diagnostic.log"];
 const TAIL_LINES: usize = 40;
 const TAIL_BYTES: u64 = 8192;
+
+fn bounded_text(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VfDiagnosticPoint {
+    pub idx: usize,
+    pub req_norm_f_mhz: i64,
+    pub req_norm_v_mv: i64,
+    pub eff_norm_f_mhz: i64,
+    pub eff_norm_v_mv: i64,
+    pub delta_f_mhz: i64,
+    pub delta_v_mv: i64,
+    pub tolerance_f_mhz: i64,
+    pub tolerance_v_mv: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VfRollbackDiagnostic {
+    pub attempted: bool,
+    pub setter_count: usize,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VfDiagnostic {
+    pub code: String,
+    pub phase: String,
+    pub points: Vec<VfDiagnosticPoint>,
+    pub flags: Vec<String>,
+    pub setter_count: usize,
+    pub rollback: VfRollbackDiagnostic,
+    pub verify_reason: String,
+    pub proof_source: String,
+}
+
+impl VfDiagnostic {
+    pub fn new(code: &str) -> Self {
+        Self {
+            code: bounded_text(code, 64),
+            phase: bounded_text("verify", 64),
+            points: Vec::new(),
+            flags: Vec::new(),
+            setter_count: 0,
+            rollback: VfRollbackDiagnostic {
+                attempted: false,
+                setter_count: 0,
+                reason: String::new(),
+            },
+            verify_reason: String::new(),
+            proof_source: "setter".to_string(),
+        }
+    }
+
+    pub fn push_flag(&mut self, flag: String) {
+        let flag = bounded_text(&flag, 64);
+        if !flag.is_empty() && !self.flags.contains(&flag) && self.flags.len() < 64 {
+            self.flags.push(flag);
+        }
+    }
+
+    pub fn set_points(&mut self, points: Vec<VfDiagnosticPoint>) {
+        self.points = points.into_iter().take(10).collect();
+    }
+
+    pub fn set_verify_reason(&mut self, reason: impl AsRef<str>) {
+        self.verify_reason = bounded_text(reason.as_ref(), 256);
+    }
+
+    pub fn set_rollback_reason(&mut self, reason: impl AsRef<str>) {
+        self.rollback.reason = bounded_text(reason.as_ref(), 256);
+    }
+}
 
 pub fn text(kind: super::native_system::BuildKind, root: &Path, elevated: bool) -> String {
     let startup = match super::startup::registration_present(kind) {

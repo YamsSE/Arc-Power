@@ -66,6 +66,7 @@ import type {
   SysInfo,
   TelemetrySample,
   StabilityReport,
+  StabilityRunRequest,
   StabilityRunStatus,
   OverlayLayout,
   OverlayLayoutsEnvelope,
@@ -87,11 +88,22 @@ export interface DeviceSelectionPayload {
 
 /** M3-C-E: keyed capability/state refresh after an OC-mode write. A null
  * pair is an explicit invalidation when the mode changed but readback failed. */
+/** One Auto Tuning run a WebView2 process death interrupted, snapshotted by
+ *  the host BEFORE reconciliation may clear its journal. mode is the modal
+ *  tab the sweep was running on: 'core' (Overclock) or 'vf' (Undervolt). */
+export interface InterruptedRunPayload {
+  runId: string;
+  deviceKey: string;
+  mode: 'core' | 'vf';
+  stage?: string | null;
+}
+
 export interface RenderProcessRestartedPayload {
   reason?: string;
   kind?: string | null;
   process?: string | null;
   recovery?: string | null;
+  interruptedRun?: InterruptedRunPayload | null;
 }
 
 export interface RenderProcessFailedPayload {
@@ -113,6 +125,34 @@ interface OcModeUpdatedPayload {
 
 /** DriverMonitor persistence reply: the latest observation per durable
  *  device key plus the recorded version transitions. */
+export interface VfDiagnosticPoint {
+  idx: number;
+  reqNormFMhz: number;
+  reqNormVMv: number;
+  effNormFMhz: number;
+  effNormVMv: number;
+  deltaFMhz: number;
+  deltaVMv: number;
+  toleranceFMhz: number;
+  toleranceVMv: number;
+}
+
+export interface VfRollbackDiagnostic {
+  attempted: boolean;
+  setterCount: number;
+  reason: string;
+}
+
+export interface VfDiagnostic {
+  code: string;
+  phase: string;
+  points: VfDiagnosticPoint[];
+  flags: string[];
+  setterCount: number;
+  rollback: VfRollbackDiagnostic;
+  verifyReason: string;
+  proofSource: string;
+}
 /** The schema-v2 VF block of a durable live-sweep record. */
 export interface AutoOcJournalVf {
   pointIndex: number;
@@ -329,16 +369,7 @@ export interface ArcPowerApi {
   /** 1.0.1 no-Intel round: telemetryStop(null) is the symmetric stop for
    *  the no-device mode. */
   telemetryStop(deviceId: number | null, options?: { expectReplacement?: boolean }): Promise<void>;
-  stabilityRunStart(payload: {
-    deviceKey: string;
-    cadenceMs?: number;
-    durationSec?: number;
-    probeInterval?: number;
-    /** Contract B1: what the host does when the run aborts. Omitted = 'none'. */
-    onAbort?: 'none' | 'restore-lkg' | 'reset-default';
-    /** True only when this run is a genuine post-change validation soak. */
-    validation?: boolean;
-  }): Promise<StabilityRunStatus>;
+  stabilityRunStart(payload: StabilityRunRequest): Promise<StabilityRunStatus>;
   stabilityRunStatus(runId?: string): Promise<StabilityRunStatus | null>;
   stabilityRunCancel(runId?: string): Promise<StabilityReport | StabilityRunStatus | null>;
   stabilityReportsList(): Promise<StabilityReport[]>;

@@ -398,6 +398,13 @@ export function vfVoltageMv(voltageV: number): number {
   return Math.round(voltageV * 1000);
 }
 
-export function vfCurvePointLabel(point: VfCurvePoint, index: number): string {
-  return `${vfVoltageMv(point.voltageV)} mV @ ${Math.round(point.freqMhz)} MHz · #${index + 1}`;
+export function vfCurvePointLabel(point: VfCurvePoint, index: number, referenceVoltageV?: number): string {
+  const abs = `${vfVoltageMv(point.voltageV)} mV`;
+  const relDeltaMv = referenceVoltageV !== undefined && Number.isFinite(referenceVoltageV)
+    ? Math.round((point.voltageV - referenceVoltageV) * 1000)
+    : null;
+  const rel = relDeltaMv !== null
+    ? ` (Δ${relDeltaMv > 0 ? '+' : ''}${relDeltaMv} mV from Pt1)`
+    : '';
+  return `${abs}${rel} @ ${Math.round(point.freqMhz)} MHz · #${index + 1}`;
 }

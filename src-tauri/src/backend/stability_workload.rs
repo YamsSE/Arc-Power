@@ -205,6 +205,29 @@ const SHADER_ITERATIONS: usize = 8;
 /// Four independent `float3` chains, one multiply-add each per iteration:
 /// 4 x 3 x 2 FLOP.
 const SHADER_FLOPS_PER_ITERATION: u64 = 24;
+/// Autonomous ALU-compute pass: same pass count as the blend phase, but a
+/// bounded heavy iteration count in a dedicated full-screen shader. The
+/// iteration count is a compile-time sizing constant (generated into the
+/// HLSL), never a runtime input, so a segment cannot request unbounded work.
+pub const ALU_PASSES_PER_TICK: usize = BLEND_PASSES_PER_TICK;
+pub const ALU_SHADER_ITERATIONS: usize = 32;
+/// Four independent float3 chains, one multiply-add each per iteration.
+pub const ALU_FLOPS_PER_ITERATION: u64 = 24;
+/// One sampled source read plus one destination write per ALU pass.
+pub const ALU_DRAM_MULTIPLIER: u64 = 2;
+/// Planning ALU rate for the ALU segment's submission period: the measured
+/// practical floor of the blend shader chain (see the test brackets below).
+pub const ALU_PLAN_FLOPS_PER_SEC: f64 = 8.7e12;
+/// Shortest segment an autonomous schedule will plan. A window too short to
+/// give every kept segment this dwell drops trailing segments instead of
+/// planning a segment too brief to measure.
+pub const MIN_SEGMENT_DWELL_MS: u64 = 2000;
+/// Deterministic schedule seed when the target does not supply one.
+pub const AUTONOMOUS_DEFAULT_SEED: u64 = 1;
+/// Burst-gaming idle gaps: seeded, at least 50 ms (quantized up to a 16 ms
+/// grid), and far below PROBE_MAX_GAP_MS so a gap never looks like a probe.
+pub const BURST_MIN_GAP_MS: u64 = 50;
+pub const BURST_MAX_GAP_MS: u64 = 250;
 /// DRAM a single blend pass touches, in whole render targets: the sampled
 /// source, the blend destination read, and the write.
 const PASS_DRAM_MULTIPLIER: u64 = 3;
@@ -569,6 +592,9 @@ pub struct TickWork {
     pub copies: usize,
     pub blend_draws: usize,
     pub sweep_draws: usize,
+    /// Full-screen ALU-compute passes (autonomous alu-compute only; zero for
+    /// every pre-autonomous profile, so their accounting is unchanged).
+    pub alu_draws: usize,
     pub clears: usize,
     /// Band-height pass that writes the lagged probe band onto the rotating
     /// verification target. The only work that touches the verification set.
@@ -577,7 +603,7 @@ pub struct TickWork {
 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WorkloadProfile { Soak, CurveSweep }
+pub enum WorkloadProfile { Soak, CurveSweep, Autonomous }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SweepLevel { H, M, L }
@@ -688,6 +714,427 @@ impl CurveCoverage {
     }
 }
 
+/// One primitive mode of the native autonomous workload. The string form is
+/// the frozen status vocabulary; the weight is its share of a full schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AutonomousMode {
+    RampSteps,
+    DramSweep,
+    AluCompute,
+    BurstGaming,
+    CopyEngine,
+    ThermalSoak,
+}
+
+impl AutonomousMode {
+    pub const ALL: [Self; 6] = [Self::RampSteps, Self::DramSweep, Self::AluCompute,
+        Self::BurstGaming, Self::CopyEngine, Self::ThermalSoak];
+    /// Auto Tuning subset: ramp-steps -> alu-compute -> dram-sweep, prorated
+    /// by their full weights (15/20/20) normalized over the subset.
+    pub const AUTO_TUNING_SUBSET: [Self; 3] = [Self::RampSteps, Self::AluCompute, Self::DramSweep];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RampSteps => "ramp-steps",
+            Self::DramSweep => "dram-sweep",
+            Self::AluCompute => "alu-compute",
+            Self::BurstGaming => "burst-gaming",
+            Self::CopyEngine => "copy-engine",
+            Self::ThermalSoak => "thermal-soak",
+        }
+    }
+
+    /// Share of a full autonomous schedule, in percent.
+    pub fn weight_pct(self) -> u32 {
+        match self {
+            Self::RampSteps => 15,
+            Self::DramSweep => 20,
+            Self::AluCompute => 20,
+            Self::BurstGaming => 20,
+            Self::CopyEngine => 10,
+            Self::ThermalSoak => 15,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|mode| mode.as_str() == name)
+    }
+}
+
+/// Ramp-steps intensity staircase in permille, symmetric up then down. The
+/// divisors it generalizes are the curve-sweep 1/2/8 levels (100/50/12.5%),
+/// plus the intermediate 25% at divisor 4.
+pub const RAMP_STEPS_PERMILLE: [u32; 6] = [125, 250, 500, 1000, 500, 250];
+
+/// The ramp step covering elapsed_ms inside a dwell_ms segment: six equal
+/// sub-steps. Returns (step index, intensity permille, TickWork divisor).
+/// An elapsed past the segment end clamps to the last step.
+pub fn ramp_step_for_elapsed(elapsed_ms: u64, dwell_ms: u64) -> (usize, u32, u32) {
+    if dwell_ms == 0 { return (0, RAMP_STEPS_PERMILLE[0], 8); }
+    let step = if elapsed_ms >= dwell_ms { 5 } else { (elapsed_ms * 6 / dwell_ms) as usize };
+    let permille = RAMP_STEPS_PERMILLE[step];
+    (step, permille, (1000 / permille).max(1))
+}
+
+fn autonomous_mix(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x ^= x >> 33;
+    x
+}
+
+/// Xorshift64* seeded RNG for schedule/burst decisions. Pure and
+/// deterministic: no clock, no thread-local state, no external crate.
+#[derive(Clone, Copy, Debug)]
+struct SeededRng(u64);
+
+impl SeededRng {
+    fn new(seed: u64) -> Self { Self(autonomous_mix(seed ^ 0x9e37_79b9_7f4a_7c15) | 1) }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    fn below(&mut self, bound: u64) -> u64 {
+        if bound == 0 { 0 } else { self.next_u64() % bound }
+    }
+}
+
+/// Per-segment parameters derived deterministically from the schedule seed
+/// and the segment index: ramp staircase, ALU iteration bound, and the
+/// burst submit/gap cadence. Pure data; the device paths only read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentParams {
+    pub ramp_steps_permille: [u32; 6],
+    pub divisor: u32,
+    pub alu_iterations: usize,
+    pub burst_ticks: u32,
+    pub burst_gap_min_ms: u64,
+    pub burst_gap_max_ms: u64,
+    pub seed: u64,
+}
+
+impl SegmentParams {
+    fn for_mode(mode: AutonomousMode, seed: u64, index: usize) -> Self {
+        let segment_seed = autonomous_mix(
+            seed.wrapping_add((index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                ^ mode.weight_pct() as u64);
+        let mut rng = SeededRng::new(segment_seed);
+        Self {
+            ramp_steps_permille: RAMP_STEPS_PERMILLE,
+            divisor: if mode == AutonomousMode::RampSteps { 8 } else { 1 },
+            alu_iterations: ALU_SHADER_ITERATIONS,
+            burst_ticks: 8 + rng.below(17) as u32,
+            burst_gap_min_ms: BURST_MIN_GAP_MS,
+            burst_gap_max_ms: BURST_MAX_GAP_MS,
+            seed: segment_seed,
+        }
+    }
+}
+
+/// One planned autonomous segment: a mode, its prorated dwell, and the
+/// parameters the submit path reads for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentPlan {
+    pub mode: AutonomousMode,
+    pub dwell_ms: u64,
+    pub params: SegmentParams,
+}
+
+/// The plan-relative evidence one segment is expected to produce at the
+/// planned submission period. This is the pure helper the runtime load gate
+/// generalizes from: expected unique bytes and checks per segment, with
+/// probes_measured=false where a segment's checks must not be read as
+/// measured (copy-engine: its evidence is the runtime copy-engine util).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentExpectation {
+    pub mode: AutonomousMode,
+    pub dwell_ms: u64,
+    pub expected_ticks: u64,
+    pub expected_unique_bytes: u64,
+    pub expected_issued_bytes: u64,
+    pub expected_checks: u64,
+    pub probes_measured: bool,
+}
+
+/// Schedule-wide sums of SegmentExpectation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AutonomousExpectationTotals {
+    pub expected_ticks: u64,
+    pub expected_unique_bytes: u64,
+    pub expected_issued_bytes: u64,
+    pub expected_checks: u64,
+}
+
+/// Expected evidence for one segment at texture_count, from the same
+/// TickWork plan the device path issues. Ramp integrates its six sub-steps;
+/// burst adds the mean seeded gap over its burst cadence to the period.
+pub fn autonomous_segment_expectation(
+    mode: AutonomousMode, dwell_ms: u64, texture_count: usize,
+) -> SegmentExpectation {
+    let probes_measured = mode != AutonomousMode::CopyEngine;
+    let zero = SegmentExpectation { mode, dwell_ms, expected_ticks: 0,
+        expected_unique_bytes: 0, expected_issued_bytes: 0,
+        expected_checks: 0, probes_measured };
+    if dwell_ms == 0 || texture_count == 0 { return zero; }
+    let (ticks, unique, issued) = match mode {
+        AutonomousMode::RampSteps => {
+            let mut ticks = 0.0f64;
+            let mut unique = 0.0f64;
+            let mut issued = 0.0f64;
+            for step in 0..6u64 {
+                let start = dwell_ms * step / 6;
+                let sub_dwell = dwell_ms * (step + 1) / 6 - start;
+                let work = TickWork::for_mode_at(mode, texture_count, start, dwell_ms);
+                let period_ms = work.planned_submission_period().as_secs_f64() * 1000.0;
+                if period_ms > 0.0 {
+                    let step_ticks = sub_dwell as f64 / period_ms;
+                    ticks += step_ticks;
+                    unique += step_ticks * work.unique_dram_bytes(texture_count, 0) as f64;
+                    issued += step_ticks * work.total_issued_bytes() as f64;
+                }
+            }
+            (ticks, unique, issued)
+        }
+        AutonomousMode::BurstGaming => {
+            let work = TickWork::for_mode(mode, texture_count);
+            let period_ms = work.planned_submission_period().as_secs_f64() * 1000.0;
+            let mean_gap_ms = (BURST_MIN_GAP_MS + BURST_MAX_GAP_MS) as f64 / 2.0;
+            let effective_ms = period_ms + mean_gap_ms / 16.0;
+            if effective_ms > 0.0 {
+                let ticks = dwell_ms as f64 / effective_ms;
+                (ticks, ticks * work.unique_dram_bytes(texture_count, 0) as f64,
+                    ticks * work.total_issued_bytes() as f64)
+            } else { (0.0, 0.0, 0.0) }
+        }
+        _ => {
+            let work = TickWork::for_mode(mode, texture_count);
+            let period_ms = work.planned_submission_period().as_secs_f64() * 1000.0;
+            if period_ms > 0.0 {
+                let ticks = dwell_ms as f64 / period_ms;
+                (ticks, ticks * work.unique_dram_bytes(texture_count, 0) as f64,
+                    ticks * work.total_issued_bytes() as f64)
+            } else { (0.0, 0.0, 0.0) }
+        }
+    };
+    let expected_ticks = ticks.floor() as u64;
+    SegmentExpectation {
+        mode,
+        dwell_ms,
+        expected_ticks,
+        expected_unique_bytes: unique.floor() as u64,
+        expected_issued_bytes: issued.floor() as u64,
+        expected_checks: if probes_measured {
+            (dwell_ms / PROBE_MAX_GAP_MS).min(expected_ticks)
+        } else { 0 },
+        probes_measured,
+    }
+}
+
+/// Burst submit gating: submit burst_ticks ticks, then idle one seeded gap.
+/// Pure, so the cadence and its bounds are provable without a GPU. Gaps are
+/// quantized up to a 16 ms grid (the Windows timer tick is 15.625 ms) so the
+/// slept gap is at least BURST_MIN_GAP_MS on that grid.
+#[derive(Debug, Clone)]
+pub struct BurstGate {
+    rng: SeededRng,
+    ticks_left: u32,
+    ticks_per_burst: u32,
+    min_gap_ms: u64,
+    max_gap_ms: u64,
+}
+
+impl BurstGate {
+    pub fn new(seed: u64, ticks_per_burst: u32, min_gap_ms: u64, max_gap_ms: u64) -> Self {
+        // Quantize the bounds themselves to the 16 ms grid (up for the
+        // floor, down for the cap) so a drawn gap can never exceed the cap.
+        let min_gap_ms = ((min_gap_ms.max(BURST_MIN_GAP_MS) + 15) / 16 * 16).max(64);
+        let max_gap_ms = (max_gap_ms / 16 * 16).max(min_gap_ms);
+        let ticks_per_burst = ticks_per_burst.max(1);
+        Self { rng: SeededRng::new(seed), ticks_left: ticks_per_burst,
+            ticks_per_burst, min_gap_ms, max_gap_ms }
+    }
+
+    pub fn ticks_left(&self) -> u32 { self.ticks_left }
+    pub fn should_gap(&self) -> bool { self.ticks_left == 0 }
+    pub fn record_submitted(&mut self) { self.ticks_left = self.ticks_left.saturating_sub(1); }
+
+    /// The next idle gap in ms; also rearms the burst counter. Callers sleep
+    /// for this long and issue nothing, so no probe check is fabricated.
+    pub fn next_gap_ms(&mut self) -> u64 {
+        let units = (self.max_gap_ms - self.min_gap_ms) / 16 + 1;
+        let gap = self.min_gap_ms + self.rng.below(units) * 16;
+        self.ticks_left = self.ticks_per_burst;
+        gap
+    }
+}
+
+/// Deterministic prorating of total_ms across modes by weight: floor each
+/// share, then hand the leftover milliseconds to the largest fractional
+/// remainders (ties by segment order). The result always sums to total_ms.
+fn prorated_dwells(total_ms: u64, modes: &[AutonomousMode]) -> Vec<u64> {
+    if modes.is_empty() { return Vec::new(); }
+    let total_weight: u64 = modes.iter().map(|m| m.weight_pct() as u64).sum();
+    let mut dwells: Vec<u64> = Vec::with_capacity(modes.len());
+    let mut remainders: Vec<u64> = Vec::with_capacity(modes.len());
+    for mode in modes {
+        let numerator = total_ms as u128 * mode.weight_pct() as u128;
+        dwells.push((numerator / total_weight as u128) as u64);
+        remainders.push((numerator % total_weight as u128) as u64);
+    }
+    let leftover = (total_ms - dwells.iter().sum::<u64>()) as usize;
+    let mut order: Vec<usize> = (0..modes.len()).collect();
+    order.sort_by(|&a, &b| remainders[b].cmp(&remainders[a]).then(a.cmp(&b)));
+    for &index in order.iter().take(leftover.min(order.len())) { dwells[index] += 1; }
+    dwells
+}
+
+/// The native autonomous schedule: modes prorated over the window by weight,
+/// with trailing segments dropped deterministically when the minimum dwell
+/// cannot fit. Mirrors CurveSweepSchedule: pure plan, no GPU.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutonomousSchedule {
+    seed: u64,
+    duration_sec: u64,
+    texture_count: usize,
+    segments: Vec<SegmentPlan>,
+}
+
+impl AutonomousSchedule {
+    /// Full six-mode schedule. Seed 0 selects AUTONOMOUS_DEFAULT_SEED.
+    pub fn build(duration_sec: u64, seed: u64, texture_count: usize) -> Self {
+        Self::build_with_modes(duration_sec, seed, texture_count, &AutonomousMode::ALL)
+    }
+
+    /// Auto Tuning subset (ramp-steps -> alu-compute -> dram-sweep).
+    pub fn build_subset(duration_sec: u64, seed: u64, texture_count: usize) -> Self {
+        Self::build_with_modes(duration_sec, seed, texture_count, &AutonomousMode::AUTO_TUNING_SUBSET)
+    }
+
+    /// Schedule over an explicit mode list (order preserved). Trailing-drop
+    /// rule: while any kept segment would dwell less than
+    /// MIN_SEGMENT_DWELL_MS, the last segment is dropped and the remainder
+    /// re-prorated; a window shorter than one minimum dwell plans nothing.
+    pub fn build_with_modes(
+        duration_sec: u64, seed: u64, texture_count: usize, modes: &[AutonomousMode],
+    ) -> Self {
+        let seed = if seed == 0 { AUTONOMOUS_DEFAULT_SEED } else { seed };
+        let total_ms = duration_sec.saturating_mul(1000);
+        let mut kept: Vec<AutonomousMode> = modes.to_vec();
+        let mut segments: Vec<SegmentPlan> = Vec::new();
+        if total_ms >= MIN_SEGMENT_DWELL_MS && !kept.is_empty() {
+            loop {
+                let dwells = prorated_dwells(total_ms, &kept);
+                if kept.len() <= 1 || dwells.iter().all(|d| *d >= MIN_SEGMENT_DWELL_MS) { break; }
+                kept.pop();
+            }
+            let dwells = prorated_dwells(total_ms, &kept);
+            if dwells.iter().all(|d| *d >= MIN_SEGMENT_DWELL_MS) {
+                segments = kept.iter().zip(&dwells).enumerate()
+                    .map(|(index, (mode, dwell_ms))| SegmentPlan {
+                        mode: *mode,
+                        dwell_ms: *dwell_ms,
+                        params: SegmentParams::for_mode(*mode, seed, index),
+                    })
+                    .collect();
+            }
+        }
+        Self { seed, duration_sec, texture_count, segments }
+    }
+
+    pub fn segments(&self) -> &[SegmentPlan] { &self.segments }
+    pub fn seed(&self) -> u64 { self.seed }
+    pub fn duration_sec(&self) -> u64 { self.duration_sec }
+    pub fn texture_count(&self) -> usize { self.texture_count }
+    /// Sum of kept dwells: the full window, or less only when the plan is
+    /// empty (a window shorter than one minimum dwell).
+    pub fn total_planned_ms(&self) -> u64 { self.segments.iter().map(|s| s.dwell_ms).sum() }
+
+    /// The segment covering elapsed_ms, with the elapsed time inside it.
+    pub fn segment_at(&self, elapsed_ms: u64) -> Option<(usize, &SegmentPlan, u64)> {
+        let mut start = 0u64;
+        for (index, segment) in self.segments.iter().enumerate() {
+            if elapsed_ms < start + segment.dwell_ms {
+                return Some((index, segment, elapsed_ms - start));
+            }
+            start += segment.dwell_ms;
+        }
+        None
+    }
+
+    pub fn mode_at(&self, elapsed_ms: u64) -> Option<AutonomousMode> {
+        self.segment_at(elapsed_ms).map(|(_, segment, _)| segment.mode)
+    }
+
+    /// Plan-relative expectation for one planned mode (zero when absent).
+    pub fn expectation_for(&self, mode: AutonomousMode) -> SegmentExpectation {
+        match self.segments.iter().find(|s| s.mode == mode) {
+            Some(segment) => autonomous_segment_expectation(mode, segment.dwell_ms, self.texture_count),
+            None => SegmentExpectation { mode, dwell_ms: 0, expected_ticks: 0,
+                expected_unique_bytes: 0, expected_issued_bytes: 0,
+                expected_checks: 0, probes_measured: mode != AutonomousMode::CopyEngine },
+        }
+    }
+
+    pub fn expected_totals(&self) -> AutonomousExpectationTotals {
+        let mut totals = AutonomousExpectationTotals::default();
+        for segment in &self.segments {
+            let expectation = self.expectation_for(segment.mode);
+            totals.expected_ticks += expectation.expected_ticks;
+            totals.expected_unique_bytes += expectation.expected_unique_bytes;
+            totals.expected_issued_bytes += expectation.expected_issued_bytes;
+            totals.expected_checks += expectation.expected_checks;
+        }
+        totals
+    }
+
+    /// The unique-bytes rate this schedule sizes for, for the runtime gate.
+    pub fn plan_unique_bytes_per_sec(&self) -> f64 {
+        let seconds = self.total_planned_ms() as f64 / 1000.0;
+        if !(seconds.is_finite() && seconds > 0.0) { return 0.0; }
+        self.expected_totals().expected_unique_bytes as f64 / seconds
+    }
+
+    /// The actual plan as published in workload status, cheapest segments
+    /// (trailing drops already applied) first-class: mode, dwell, params and
+    /// the per-segment expectation the gate generalizes from.
+    pub fn to_json(&self) -> Value {
+        let segments: Vec<Value> = self.segments.iter().map(|segment| {
+            let expectation = autonomous_segment_expectation(
+                segment.mode, segment.dwell_ms, self.texture_count);
+            json!({
+                "mode": segment.mode.as_str(),
+                "dwellMs": segment.dwell_ms,
+                "params": {
+                    "rampStepsPermille": segment.params.ramp_steps_permille,
+                    "divisor": segment.params.divisor,
+                    "aluIterations": segment.params.alu_iterations,
+                    "burstTicks": segment.params.burst_ticks,
+                    "burstGapMinMs": segment.params.burst_gap_min_ms,
+                    "burstGapMaxMs": segment.params.burst_gap_max_ms,
+                    "seed": segment.params.seed,
+                },
+                "expectedTicks": expectation.expected_ticks,
+                "expectedUniqueBytes": expectation.expected_unique_bytes,
+                "expectedIssuedBytes": expectation.expected_issued_bytes,
+                "expectedChecks": expectation.expected_checks,
+                "probesMeasured": expectation.probes_measured,
+            })
+        }).collect();
+        json!({
+            "scheduleSeed": self.seed,
+            "durationSec": self.duration_sec,
+            "textureCount": self.texture_count,
+            "segments": segments,
+        })
+    }
+}
+
 impl TickWork {
     pub fn for_level(level: SweepLevel, texture_count: usize) -> Self {
         let mut work = Self::plan(texture_count);
@@ -695,7 +1142,65 @@ impl TickWork {
         work.copies /= divisor;
         work.blend_draws /= divisor;
         work.sweep_draws /= divisor;
+        work.alu_draws /= divisor;
         work
+    }
+
+    /// Base work for an autonomous mode. Ramp-steps starts at its first
+    /// (12.5%) step; use for_mode_at for the staircase position.
+    pub fn for_mode(mode: AutonomousMode, texture_count: usize) -> Self {
+        Self::for_mode_at(mode, texture_count, 0, MIN_SEGMENT_DWELL_MS)
+    }
+
+    /// Work for a mode at a position inside its segment. dram-sweep,
+    /// thermal-soak and burst-gaming issue today's soak plan (thermal abort
+    /// stays with the runtime temperature path, not the segment); copy-engine
+    /// issues copies and clears only; alu-compute swaps the blend/sweep draws
+    /// for full-screen ALU passes; ramp-steps divides the soak plan by the
+    /// staircase divisor for its current step.
+    pub fn for_mode_at(
+        mode: AutonomousMode, texture_count: usize,
+        segment_elapsed_ms: u64, segment_dwell_ms: u64,
+    ) -> Self {
+        match mode {
+            AutonomousMode::RampSteps => {
+                let (_, _, divisor) = ramp_step_for_elapsed(segment_elapsed_ms, segment_dwell_ms);
+                let divisor = divisor as usize;
+                let mut work = Self::plan(texture_count);
+                work.copies /= divisor;
+                work.blend_draws /= divisor;
+                work.sweep_draws /= divisor;
+                work.alu_draws /= divisor;
+                work
+            }
+            AutonomousMode::DramSweep | AutonomousMode::ThermalSoak | AutonomousMode::BurstGaming => {
+                Self::plan(texture_count)
+            }
+            AutonomousMode::CopyEngine => Self {
+                copies: if traffic_target_count(texture_count) > 1 { COPIES_PER_TICK } else { 0 },
+                blend_draws: 0,
+                sweep_draws: 0,
+                alu_draws: 0,
+                clears: CLEARS_PER_TICK,
+                verify_draws: 0,
+            },
+            AutonomousMode::AluCompute => {
+                let base = Self::plan(texture_count);
+                Self {
+                    copies: 0,
+                    blend_draws: 0,
+                    sweep_draws: 0,
+                    alu_draws: if traffic_target_count(texture_count) > 1 { ALU_PASSES_PER_TICK } else { 0 },
+                    clears: base.clears,
+                    verify_draws: base.verify_draws,
+                }
+            }
+        }
+    }
+
+    /// Work for a planned segment at a position inside it.
+    pub fn for_segment(segment: &SegmentPlan, texture_count: usize, segment_elapsed_ms: u64) -> Self {
+        Self::for_mode_at(segment.mode, texture_count, segment_elapsed_ms, segment.dwell_ms)
     }
 
     pub fn plan(texture_count: usize) -> Self {
@@ -708,6 +1213,7 @@ impl TickWork {
             copies: if traffic > 1 { COPIES_PER_TICK } else { 0 },
             blend_draws: if traffic > 1 { BLEND_PASSES_PER_TICK } else { 0 },
             sweep_draws: if sweepable { SWEEP_PASSES_PER_TICK } else { 0 },
+            alu_draws: 0,
             clears: CLEARS_PER_TICK,
             verify_draws: usize::from(verification_target_count(texture_count) > 0),
         }
@@ -715,7 +1221,7 @@ impl TickWork {
 
     /// Draw calls the submission issues. The submit thread's CPU cost tracks
     /// this, not the byte count: the sweep moves 9 targets per call.
-    pub fn draw_calls(&self) -> usize { self.blend_draws + self.sweep_draws + self.verify_draws }
+    pub fn draw_calls(&self) -> usize { self.blend_draws + self.sweep_draws + self.alu_draws + self.verify_draws }
 
     /// True for a degenerate allocation that has nothing to submit.
     pub fn is_empty(&self) -> bool { self.draw_calls() == 0 && self.copies == 0 }
@@ -750,7 +1256,21 @@ impl TickWork {
     /// The copies are left out because this driver fast-paths them: counting
     /// their nominal 36 MiB per copy would invent bandwidth the memory
     /// controller never saw.
-    pub fn dram_bytes(&self) -> u64 { self.blend_dram_bytes() + self.sweep_dram_bytes() }
+    pub fn dram_bytes(&self) -> u64 { self.blend_dram_bytes() + self.sweep_dram_bytes() + self.alu_dram_bytes() }
+
+    /// Traffic one ALU-compute pass issues: one sampled source read and one
+    /// destination write (no blend read-back, the pass is not ROP-bound).
+    pub fn alu_dram_bytes(&self) -> u64 {
+        self.alu_draws as u64 * TEXTURE_BYTES * ALU_DRAM_MULTIPLIER
+    }
+
+    /// Issued-plan traffic including the copy-engine segment, whose copies
+    /// ARE its work. For every draw-bearing profile this is exactly
+    /// dram_bytes(), because token copies stay excluded there (the driver
+    /// fast-paths them and counting them would invent bandwidth).
+    pub fn total_issued_bytes(&self) -> u64 {
+        if self.draw_calls() == 0 { self.dram_bytes() + self.copy_dram_bytes() } else { self.dram_bytes() }
+    }
 
     /// Distinct bytes this submission reads from and writes to, deduplicated by
     /// construction: each resident target read at least once counts one 36 MiB
@@ -784,6 +1304,25 @@ impl TickWork {
                 reads[sweep_source_index(target, read, texture_count)] = true;
             }
         }
+        for pass in 0..self.alu_draws {
+            let index = blend_target_index(pass, tick, texture_count);
+            // ALU passes sample a neighbour and write their own destination
+            // outright (no blend, so no destination read): one distinct read
+            // and one distinct write per pass at most, like the sweep.
+            if traffic > 1 { reads[(index + 1) % traffic] = true; }
+            writes[index] = true;
+        }
+        if self.draw_calls() == 0 && self.copies > 0 {
+            // Copy-engine only: its copies are the segment's whole traffic,
+            // counted distinct-per-target like every other phase. Draw-
+            // bearing profiles never reach this, so their unique figure (and
+            // the copy exclusion documented on dram_bytes) is unchanged.
+            for pass in 0..self.copies {
+                let source = copy_source_index(pass, tick, texture_count);
+                reads[source] = true;
+                writes[copy_dest_index(source, texture_count)] = true;
+            }
+        }
         let distinct_reads = reads.iter().filter(|read| **read).count();
         let distinct_writes = writes.iter().filter(|write| **write).count();
         (distinct_reads + distinct_writes) as u64 * TEXTURE_BYTES
@@ -795,12 +1334,26 @@ impl TickWork {
         self.blend_draws as u64 * PIXELS_PER_PASS * SHADER_ITERATIONS as u64 * SHADER_FLOPS_PER_ITERATION
     }
 
+    /// FLOPs the ALU-compute passes issue at the bounded generated-HLSL
+    /// iteration count. Zero outside the alu-compute segment.
+    pub fn alu_shader_flops(&self) -> u64 {
+        self.alu_draws as u64 * PIXELS_PER_PASS * ALU_SHADER_ITERATIONS as u64 * ALU_FLOPS_PER_ITERATION
+    }
+
     /// The submission period the plan sizes for: the blend and sweep memory
     /// time at the per-phase planning rates. The phases run in sequence inside
     /// one submission, so the period is their sum.
     pub fn planned_submission_period(&self) -> Duration {
-        let seconds = self.blend_dram_bytes() as f64 / BLEND_PLAN_BYTES_PER_SEC
-            + self.sweep_dram_bytes() as f64 / SWEEP_PLAN_BYTES_PER_SEC;
+        let mut seconds = self.blend_dram_bytes() as f64 / BLEND_PLAN_BYTES_PER_SEC
+            + self.sweep_dram_bytes() as f64 / SWEEP_PLAN_BYTES_PER_SEC
+            + self.alu_dram_bytes() as f64 / SWEEP_PLAN_BYTES_PER_SEC
+            + self.alu_shader_flops() as f64 / ALU_PLAN_FLOPS_PER_SEC;
+        if self.draw_calls() == 0 && self.copies > 0 {
+            // Copy-engine has no draws to size a period from; its copies are
+            // planned at the streaming rate. Draw-bearing profiles unchanged.
+            seconds += self.copy_dram_bytes() as f64 / SWEEP_PLAN_BYTES_PER_SEC;
+        }
+        let seconds = seconds;
         if seconds.is_finite() && seconds > 0.0 {
             Duration::from_secs_f64(seconds)
         } else {
@@ -1123,6 +1676,25 @@ pub struct WorkloadHealth {
     /// When the last readback completed. `None` means no check has landed yet,
     /// which makes the next submission probe immediately.
     last_check: Mutex<Option<Instant>>,
+    autonomous: Mutex<Option<AutonomousLive>>,
+}
+
+/// Live autonomous segment state shared between the submit thread (which
+/// observes issued counters) and status(). Baselines are the cumulative
+/// issued counters at the segment boundary, so segment counters are deltas.
+#[derive(Debug)]
+struct AutonomousLive {
+    schedule: AutonomousSchedule,
+    started: Instant,
+    segment_index: usize,
+    baseline_draws: u64,
+    baseline_copies: u64,
+    baseline_unique: u64,
+    baseline_checks: u64,
+    baseline_errors: u64,
+    segment_draws: u64,
+    segment_copies: u64,
+    segment_unique: u64,
 }
 
 impl WorkloadHealth {
@@ -1207,6 +1779,115 @@ impl WorkloadHealth {
     pub fn tdr_count(&self) -> u64 { self.tdr_count.load(Ordering::SeqCst) }
     pub fn artifact_error_count(&self) -> u64 { self.artifact_error_count.load(Ordering::SeqCst) }
     pub fn artifact_checks(&self) -> u64 { self.artifact_checks.load(Ordering::SeqCst) }
+
+    /// Installs the autonomous schedule a run will follow. Called before the
+    /// submit thread starts, so the first segment's baselines are the zero
+    /// counters of a fresh health record.
+    pub fn install_autonomous(&self, schedule: AutonomousSchedule, started: Instant) {
+        if let Ok(mut slot) = self.autonomous.lock() {
+            *slot = Some(AutonomousLive {
+                schedule,
+                started,
+                segment_index: 0,
+                baseline_draws: 0,
+                baseline_copies: 0,
+                baseline_unique: 0,
+                baseline_checks: self.artifact_checks.load(Ordering::SeqCst),
+                baseline_errors: self.artifact_error_count.load(Ordering::SeqCst),
+                segment_draws: 0,
+                segment_copies: 0,
+                segment_unique: 0,
+            });
+        }
+    }
+
+    /// Records the submit thread's cumulative issued counters against the
+    /// segment covering now. A segment change re-baselines to the counters
+    /// as they stand, so the new segment counts only its own work. Called on
+    /// entry to and exit from each submission; a boundary crossed between
+    /// submissions is picked up at the next one, and status clamps a stale
+    /// segment's counters to zero rather than reporting the previous segment.
+    pub fn observe_autonomous_segment(
+        &self, segment_index: usize, issued_draws: u64, issued_copies: u64, issued_unique: u64,
+    ) {
+        let checks = self.artifact_checks.load(Ordering::SeqCst);
+        let errors = self.artifact_error_count.load(Ordering::SeqCst);
+        if let Ok(mut slot) = self.autonomous.lock() {
+            if let Some(live) = slot.as_mut() {
+                if live.segment_index != segment_index {
+                    live.segment_index = segment_index;
+                    live.baseline_draws = issued_draws;
+                    live.baseline_copies = issued_copies;
+                    live.baseline_unique = issued_unique;
+                    live.baseline_checks = checks;
+                    live.baseline_errors = errors;
+                    live.segment_draws = 0;
+                    live.segment_copies = 0;
+                    live.segment_unique = 0;
+                } else {
+                    live.segment_draws = issued_draws.saturating_sub(live.baseline_draws);
+                    live.segment_copies = issued_copies.saturating_sub(live.baseline_copies);
+                    live.segment_unique = issued_unique.saturating_sub(live.baseline_unique);
+                }
+            }
+        }
+    }
+
+    /// The additive autonomous status fields: mode, segmentIndex,
+    /// segmentElapsedMs, scheduleSeed and the per-segment counters (named
+    /// after the existing workloadDraws/workloadCopies/workloadUniqueBytes/
+    /// artifactChecks counters they delta). Idle defaults are published even
+    /// with no schedule so a reader never has to guess at an absent key.
+    pub fn autonomous_status_fields(&self) -> Value {
+        let mut fields = json!({
+            "mode": Value::Null,
+            "segmentIndex": 0,
+            "segmentElapsedMs": 0,
+            "segmentDwellMs": 0,
+            "scheduleSeed": AUTONOMOUS_DEFAULT_SEED,
+            "segmentDraws": 0,
+            "segmentCopies": 0,
+            "segmentUniqueBytes": 0,
+            "segmentChecks": 0,
+            "segmentErrors": 0,
+            "autonomousSchedule": [],
+        });
+        let live = self.autonomous.lock().ok().and_then(|slot| slot.as_ref().map(|live| {
+            (live.schedule.clone(), live.started, live.segment_index,
+                live.segment_draws, live.segment_copies, live.segment_unique,
+                live.baseline_checks, live.baseline_errors)
+        }));
+        if let Some((schedule, started, observed_index, draws, copies, unique, base_checks, base_errors)) = live {
+            fields["scheduleSeed"] = json!(schedule.seed());
+            fields["autonomousSchedule"] = schedule.to_json()["segments"].clone();
+            if schedule.segments().first().is_some() {
+                fields["workloadProfile"] = json!("autonomous");
+                let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let (index, plan, in_segment) = match schedule.segment_at(elapsed_ms) {
+                    Some(found) => found,
+                    // Past the planned end (the runtime is stopping the run):
+                    // stay on the last segment with its full dwell elapsed.
+                    None => (schedule.segments().len() - 1,
+                        schedule.segments().last().unwrap(),
+                        schedule.segments().last().unwrap().dwell_ms),
+                };
+                fields["mode"] = json!(plan.mode.as_str());
+                fields["segmentIndex"] = json!(index);
+                fields["segmentElapsedMs"] = json!(in_segment);
+                fields["segmentDwellMs"] = json!(plan.dwell_ms);
+                if index == observed_index {
+                    fields["segmentDraws"] = json!(draws);
+                    fields["segmentCopies"] = json!(copies);
+                    fields["segmentUniqueBytes"] = json!(unique);
+                    fields["segmentChecks"] = json!(self.artifact_checks()
+                        .saturating_sub(base_checks));
+                    fields["segmentErrors"] = json!(self.artifact_error_count()
+                        .saturating_sub(base_errors));
+                }
+            }
+        }
+        fields
+    }
 }
 
 /// The expected RGBA8 bytes of the render-integrity probe. The HLSL writes the
@@ -1687,6 +2368,11 @@ fn empty_workload_status() -> Value {
     // An idle workload has measured no ALU, so it says so ("not-measured")
     // instead of defaulting to the strongest mode.
     ProbePlan::of(0, COMPUTE_ORACLE_NOT_MEASURED).to_status(&mut status);
+    // Autonomous defaults are published even when idle (mode null, seed 1):
+    // an absent key must never read as a segment that never existed.
+    if let Some(fields) = WorkloadHealth::new().autonomous_status_fields().as_object() {
+        for (key, value) in fields { status[key.clone()] = value.clone(); }
+    }
     emit_bandwidth_basis(&mut status, 0, 0);
     status
 }
@@ -1782,6 +2468,12 @@ fn active_workload_status(active: &ActiveWorkload) -> Value {
     // plan instead of an absolute number another allocation could also pass.
     status["workloadPlanUniqueBytesPerSec"] = json!(
         (active.plan_unique_bytes_per_sec * 1000.0).round() / 1000.0);
+    // Autonomous segment fields (frozen names: mode, segmentIndex,
+    // segmentElapsedMs, scheduleSeed, plus per-segment counters). For
+    // soak/curve-sweep these carry the idle defaults (mode null).
+    if let Some(fields) = active.health.autonomous_status_fields().as_object() {
+        for (key, value) in fields { status[key.clone()] = value.clone(); }
+    }
     status["workloadLevel"] = json!("h");
     if let Ok(guard) = active.health.curve_schedule.lock() {
         if let Some((schedule, duration)) = guard.as_ref() {
@@ -1941,6 +2633,12 @@ fn native_start(workload: &D3d11Workload, target: &Value) -> Value {
                                 thread_unique_bandwidth.store(
                                     achieved_bandwidth_bytes_per_sec(unique_bytes, started.elapsed()),
                                     Ordering::SeqCst);
+                            }
+                            d3d::Submit::IdleGap(gap) => {
+                                // Burst-gaming idle: sleep the seeded gap issuing
+                                // nothing. The ring drains into the gap and the
+                                // next burst refills it; no probe is issued.
+                                thread::sleep(gap);
                             }
                             // The ring is full: every query slot is occupied, so
                             // this is delivery backpressure, not pacing. The
@@ -2243,8 +2941,37 @@ float4 main(VSOut input) : SV_Target {{
         source
     }
 
+    /// The autonomous ALU-compute pass shader: one minimal Load of a source
+    /// target, then a bounded heavy float3 ALU loop, full-screen. Generated
+    /// from ALU_SHADER_ITERATIONS so the plan and the HLSL cannot drift, and
+    /// kept to the same features the blend shader already uses (no new
+    /// crates, no new D3D11 surfaces).
+    pub(super) fn alu_fullscreen_shader_source() -> String {
+        format!(r#"
+Texture2D<float4> g_input : register(t0);
+struct VSOut {{ float4 position : SV_Position; float2 uv : TEXCOORD0; }};
+float4 main(VSOut input) : SV_Target {{
+  float4 tex = g_input.Load(int3(int2(input.uv * float2({width}.0, {height}.0)), 0));
+  float3 seed = tex.rgb * 0.37 + float3(input.uv, 0.37);
+  float3 a = seed;
+  float3 b = frac(seed * 1.6180339 + 0.113);
+  float3 c = frac(b * 1.7320508 + 0.271);
+  float3 d = frac(c * 2.2360679 + 0.419);
+  [loop] for (uint i = 0; i < {iterations}; ++i) {{
+    a = frac(a * 1.6180339 + 0.6180339);
+    b = frac(b * 1.7320508 + 0.7320508);
+    c = frac(c * 2.6457513 + 0.6457513);
+    d = frac(d * 2.2360679 + 0.6457513);
+  }}
+  return float4(frac((a + b + c + d) * 0.25 + tex.rgb * 0.01), 1.0);
+}}"#, width = TEXTURE_WIDTH, height = TEXTURE_HEIGHT, iterations = ALU_SHADER_ITERATIONS)
+    }
+
     pub enum Submit {
         Submitted,
+        /// Burst-gaming idle gap elapsed its burst: the submit thread sleeps
+        /// for this long issuing nothing (no check is fabricated while idle).
+        IdleGap(Duration),
         Busy,
         Failed(String),
         /// The device returned a device-loss HRESULT; the health counter has
@@ -2333,6 +3060,8 @@ float4 main(VSOut input) : SV_Target {{
         vertex: ID3D11VertexShader,
         pixel: ID3D11PixelShader,
         sweep_pixel: ID3D11PixelShader,
+        /// Autonomous ALU-compute shader; built only for an autonomous run.
+        alu_pixel: Option<ID3D11PixelShader>,
         blend: ID3D11BlendState,
         /// One STAGING texture per readback slot, holding
         /// `PROBE_BANDS_PER_CHECK` stacked 3072 x 64 bands from the verification
@@ -2376,6 +3105,10 @@ float4 main(VSOut input) : SV_Target {{
         tick: usize,
         work: TickWork,
         schedule: Option<CurveSweepSchedule>,
+        autonomous: Option<AutonomousSchedule>,
+        autonomous_started: Instant,
+        autonomous_segment: Option<usize>,
+        burst_gate: BurstGate,
         duration_sec: u64,
         /// Issued-plan traffic of each in-flight submission, indexed like
         /// `queries`, so a retire can move exactly that submission's traffic to
@@ -2426,8 +3159,18 @@ float4 main(VSOut input) : SV_Target {{
         /// The submit thread does not widen or narrow the plan, so this is the
         /// reference the host load gate measures the window against.
         pub(super) fn plan_unique_bytes_per_sec(&self) -> f64 {
+            if let Some(autonomous) = &self.autonomous {
+                return autonomous.plan_unique_bytes_per_sec();
+            }
             self.schedule.as_ref().map_or_else(|| self.work.plan_unique_bytes_per_sec(self.textures.len()),
                 |schedule| schedule.plan_unique_bytes_per_sec(self.duration_sec, self.textures.len()))
+        }
+
+        /// The autonomous segment covering the run's elapsed time, if any.
+        fn autonomous_segment_at_now(&self) -> Option<(usize, SegmentPlan, u64)> {
+            let schedule = self.autonomous.as_ref()?;
+            let elapsed_ms = self.autonomous_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            schedule.segment_at(elapsed_ms).map(|(index, plan, in_segment)| (index, *plan, in_segment))
         }
 
         /// A degenerate (sub-two-target) allocation issues no work at all.
@@ -2834,6 +3577,29 @@ float4 main(VSOut input) : SV_Target {{
                 self.retired_unique_bytes = self.retired_unique_bytes
                     .saturating_add(self.frame_unique_bytes[oldest]);
             }
+            // Autonomous segment selection (elapsed run time, no new IPC).
+            // Placed after poll_readbacks and the ring retire above, so a
+            // burst idle gap still lets retired work and pending readbacks
+            // land, but before any probe is issued: while the gate idles the
+            // thread issues nothing and fabricates no check, and the probe
+            // countdown is untouched. Burst gaps are bounded far below
+            // PROBE_MAX_GAP_MS, so the wall-clock probe bound still holds.
+            let autonomous_segment = self.autonomous_segment_at_now();
+            if let Some((index, plan, _)) = autonomous_segment {
+                if self.autonomous_segment != Some(index) {
+                    self.autonomous_segment = Some(index);
+                    if plan.mode == AutonomousMode::BurstGaming {
+                        self.burst_gate = BurstGate::new(plan.params.seed, plan.params.burst_ticks,
+                            plan.params.burst_gap_min_ms, plan.params.burst_gap_max_ms);
+                    }
+                }
+                self.health.observe_autonomous_segment(index, self.issued_draws,
+                    self.issued_copies, self.issued_unique_bytes);
+                if plan.mode == AutonomousMode::BurstGaming && self.burst_gate.should_gap() {
+                    let gap = self.burst_gate.next_gap_ms();
+                    return Submit::IdleGap(Duration::from_millis(gap));
+                }
+            }
             // The submission countdown keeps the historical cadence; the
             // wall-clock bound is an additional trigger so a slow submission
             // rate cannot leave a short window with zero checks. A due probe
@@ -2868,7 +3634,9 @@ float4 main(VSOut input) : SV_Target {{
             if count == 0 { return Submit::Failed("D3D11 workload has no render targets".into()); }
             let tick = self.tick as u64;
             let level = self.schedule.as_ref().map_or(SweepLevel::H, |schedule| schedule.level_for(tick));
-            let work = TickWork::for_level(level, count);
+            let work = autonomous_segment.map_or_else(
+                || TickWork::for_level(level, count),
+                |(_, plan, in_segment)| TickWork::for_segment(&plan, count, in_segment));
 
             // 1. Token copies, strided across the allocation. Issued first so
             // their full-surface writes can never overwrite the probed band.
@@ -2929,6 +3697,31 @@ float4 main(VSOut input) : SV_Target {{
                 let released: [Option<ID3D11ShaderResourceView>; SWEEP_READS_PER_PIXEL] =
                     Default::default();
                 unsafe { self.context.PSSetShaderResources(0, Some(&released)); }
+            }
+            // 3b. Autonomous ALU-compute: full-screen passes on the bounded
+            // generated shader, one sampled neighbour per pass and no blend,
+            // so the destination is written outright. Only runs when the
+            // segment's plan carries ALU passes; every other profile skips it.
+            if work.alu_draws > 0 {
+                if let Some(shader) = &self.alu_pixel {
+                    unsafe {
+                        self.context.PSSetShader(shader, None);
+                        self.context.OMSetBlendState(None, None, u32::MAX);
+                    }
+                    let alu_traffic = traffic_target_count(count);
+                    for pass in 0..work.alu_draws {
+                        let index = blend_target_index(pass, tick, count);
+                        let source = self.srvs[(index + 1) % alu_traffic].clone();
+                        let view = self.views[index].clone();
+                        unsafe {
+                            self.context.OMSetRenderTargets(Some(&[Some(view)]), None::<&ID3D11DepthStencilView>);
+                            self.context.PSSetShaderResources(0, Some(&[Some(source)]));
+                            self.context.Draw(3, 0);
+                        }
+                    }
+                    let released: [Option<ID3D11ShaderResourceView>; 1] = Default::default();
+                    unsafe { self.context.PSSetShaderResources(0, Some(&released)); }
+                }
             }
             // 4. Blended, sampled passes: the ROP load. They run on the traffic
             // set only, so the band a verification target is holding is never
@@ -3011,7 +3804,7 @@ float4 main(VSOut input) : SV_Target {{
             // is what keeps the engine occupied.
             let slot = self.ring.claim();
             let unique_bytes = work.unique_dram_bytes(count, tick);
-            self.frame_bytes[slot] = work.dram_bytes();
+            self.frame_bytes[slot] = work.total_issued_bytes();
             self.frame_unique_bytes[slot] = unique_bytes;
             unsafe {
                 self.context.End(&self.queries[slot]);
@@ -3025,8 +3818,13 @@ float4 main(VSOut input) : SV_Target {{
             self.issued_draws += work.draw_calls() as u64;
             self.issued_copies += work.copies as u64;
             self.issued_sweep_draws += work.sweep_draws as u64;
-            self.issued_dram_bytes = self.issued_dram_bytes.saturating_add(work.dram_bytes());
+            self.issued_dram_bytes = self.issued_dram_bytes.saturating_add(work.total_issued_bytes());
             self.issued_unique_bytes = self.issued_unique_bytes.saturating_add(unique_bytes);
+            if let Some((index, plan, _)) = autonomous_segment {
+                self.health.observe_autonomous_segment(index, self.issued_draws,
+                    self.issued_copies, self.issued_unique_bytes);
+                if plan.mode == AutonomousMode::BurstGaming { self.burst_gate.record_submitted(); }
+            }
             // A TDR can also complete during this batch: the next submit would
             // catch it, but reporting it now shortens the run's exposure by one
             // period and keeps the health counter close to the event.
@@ -3242,6 +4040,16 @@ float4 main(VSOut input) : SV_Target {{
         let vertex = vertex.ok_or("D3D11 vertex shader creation returned no shader")?;
         let pixel = pixel.ok_or("D3D11 pixel shader creation returned no shader")?;
         let sweep_pixel = sweep_pixel.ok_or("D3D11 sweep shader creation returned no shader")?;
+        let alu_is_autonomous = ["workloadProfile", "loadProfile"].iter()
+            .any(|key| target.get(*key).and_then(Value::as_str) == Some("autonomous"));
+        let alu_pixel = if alu_is_autonomous {
+            let alu_source = alu_fullscreen_shader_source();
+            let alu_code = compile(&alu_source, "main", windows::core::s!("main"), windows::core::s!("ps_5_0"))?;
+            let mut shader = None;
+            unsafe { device.CreatePixelShader(&alu_code, None::<&ID3D11ClassLinkage>, Some(&mut shader)) }
+                .map_err(|error| format!("D3D11 autonomous ALU shader creation failed (0x{:08x})", error.code().0 as u32))?;
+            Some(shader.ok_or("D3D11 autonomous ALU shader creation returned no shader")?)
+        } else { None };
 
         // Alpha blend, not a plain overwrite: the destination read is what makes
         // the pass cost DRAM instead of being a compressible write-only fill.
@@ -3379,6 +4187,38 @@ float4 main(VSOut input) : SV_Target {{
         let duration_sec = target.get("durationSec").and_then(Value::as_u64).unwrap_or(60).clamp(1, 900);
         let schedule = (target.get("workloadProfile").and_then(Value::as_str) == Some("curve-sweep"))
             .then(|| CurveSweepSchedule::for_window(duration_sec, textures.len()));
+        // Autonomous start seam: the runtime threads workloadProfile (copied
+        // from loadProfile) plus an optional scheduleSeed (or seed) and an
+        // optional autonomousSubset/autonomousModes selection through the
+        // same target Value the curve-sweep profile reads. Absent seed is
+        // AUTONOMOUS_DEFAULT_SEED; absent selection is the full schedule.
+        let autonomous_started = Instant::now();
+        let autonomous = if alu_is_autonomous {
+            let seed = target.get("scheduleSeed").and_then(Value::as_u64)
+                .or_else(|| target.get("seed").and_then(Value::as_u64))
+                .or_else(|| target.get("workloadSeed").and_then(Value::as_u64))
+                .unwrap_or(AUTONOMOUS_DEFAULT_SEED);
+            let explicit_modes: Vec<AutonomousMode> = target.get("autonomousModes")
+                .and_then(Value::as_array)
+                .map(|items| items.iter()
+                    .filter_map(|item| item.as_str())
+                    .filter_map(AutonomousMode::from_name)
+                    .collect())
+                .unwrap_or_default();
+            let subset = target.get("autonomousSubset").and_then(Value::as_bool).unwrap_or(false)
+                || target.get("autonomousSubset").and_then(Value::as_str)
+                    .is_some_and(|value| value == "auto-tuning" || value == "subset");
+            Some(if !explicit_modes.is_empty() {
+                AutonomousSchedule::build_with_modes(duration_sec, seed, textures.len(), &explicit_modes)
+            } else if subset {
+                AutonomousSchedule::build_subset(duration_sec, seed, textures.len())
+            } else {
+                AutonomousSchedule::build(duration_sec, seed, textures.len())
+            })
+        } else { None };
+        if let Some(schedule) = &autonomous {
+            health.install_autonomous(schedule.clone(), autonomous_started);
+        }
         if let Ok(mut slot) = health.curve_schedule.lock() { *slot = schedule.clone().map(|s| (s, duration_sec)); }
 
         let resources = Resources {
@@ -3389,6 +4229,7 @@ float4 main(VSOut input) : SV_Target {{
             vertex,
             pixel,
             sweep_pixel,
+            alu_pixel,
             blend,
             band_staging,
             readback_queries,
@@ -3422,6 +4263,10 @@ float4 main(VSOut input) : SV_Target {{
             tick: 0,
             work,
             schedule,
+            autonomous,
+            autonomous_started,
+            autonomous_segment: None,
+            burst_gate: BurstGate::new(AUTONOMOUS_DEFAULT_SEED, 16, BURST_MIN_GAP_MS, BURST_MAX_GAP_MS),
             duration_sec,
             frame_bytes: [0; FRAMES_IN_FLIGHT],
             frame_unique_bytes: [0; FRAMES_IN_FLIGHT],
@@ -3610,6 +4455,17 @@ mod tests {
         // a zero wait: an absent key must never read as "no probes".
         expected["workloadProbeInterval"] = json!(ARTIFACT_CHECK_INTERVAL);
         expected["workloadProbeWaitMsMax"] = json!(0);
+        expected["mode"] = Value::Null;
+        expected["segmentIndex"] = json!(0);
+        expected["segmentElapsedMs"] = json!(0);
+        expected["segmentDwellMs"] = json!(0);
+        expected["scheduleSeed"] = json!(AUTONOMOUS_DEFAULT_SEED);
+        expected["segmentDraws"] = json!(0);
+        expected["segmentCopies"] = json!(0);
+        expected["segmentUniqueBytes"] = json!(0);
+        expected["segmentChecks"] = json!(0);
+        expected["segmentErrors"] = json!(0);
+        expected["autonomousSchedule"] = json!([]);
         assert_eq!(workload.status(), expected);
         assert!(workload.stop().is_ok());
     }
@@ -4959,4 +5815,190 @@ mod curve_sweep_contract_tests {
         assert_eq!(validation_load_gate(&ValidationLoad { artifact_checks: 150, checks_per_sec: f64::NAN, ..window }), None);
     }
 
+}
+
+#[cfg(test)]
+mod autonomous_contract_tests {
+    use super::*;
+
+    #[test]
+    fn autonomous_schedule_is_deterministic_and_prorated() {
+        let a = AutonomousSchedule::build(60, 1, 283);
+        let b = AutonomousSchedule::build(60, 1, 283);
+        assert_eq!(a, b, "same seed must reproduce the same plan");
+        let modes: Vec<AutonomousMode> = a.segments().iter().map(|s| s.mode).collect();
+        assert_eq!(modes, vec![AutonomousMode::RampSteps, AutonomousMode::DramSweep,
+            AutonomousMode::AluCompute, AutonomousMode::BurstGaming,
+            AutonomousMode::CopyEngine, AutonomousMode::ThermalSoak]);
+        assert_eq!(a.segments().iter().map(|s| s.dwell_ms).sum::<u64>(), 60_000);
+        assert_eq!(a.segments().iter().map(|s| s.dwell_ms).collect::<Vec<_>>(),
+            vec![9_000, 12_000, 12_000, 12_000, 6_000, 9_000]);
+        assert!(a.segments().iter().all(|s| s.dwell_ms >= MIN_SEGMENT_DWELL_MS));
+        assert_eq!(a.segment_at(0).map(|(i, p, _)| (i, p.mode)), Some((0, AutonomousMode::RampSteps)));
+        assert_eq!(a.segment_at(9_000).map(|(i, p, e)| (i, p.mode, e)), Some((1, AutonomousMode::DramSweep, 0)));
+        assert!(a.segment_at(60_000).is_none());
+        let other = AutonomousSchedule::build(60, 2, 283);
+        assert_eq!(other.segments().iter().map(|s| s.dwell_ms).collect::<Vec<_>>(),
+            a.segments().iter().map(|s| s.dwell_ms).collect::<Vec<_>>(),
+            "the seed changes burst params, not the prorating");
+    }
+
+    #[test]
+    fn autonomous_trailing_drop_and_min_dwell() {
+        let ten = AutonomousSchedule::build(10, 1, 283);
+        assert_eq!(ten.segments().iter().map(|s| s.dwell_ms).sum::<u64>(), 10_000);
+        assert!(ten.segments().iter().all(|s| s.dwell_ms >= MIN_SEGMENT_DWELL_MS));
+        assert_eq!(ten.segments().iter().map(|s| s.mode).collect::<Vec<_>>(),
+            vec![AutonomousMode::RampSteps, AutonomousMode::DramSweep,
+                AutonomousMode::AluCompute, AutonomousMode::BurstGaming],
+            "thermal-soak then copy-engine are the trailing drops at 10 s");
+        assert!(AutonomousSchedule::build(1, 1, 283).segments().is_empty(),
+            "a window shorter than one minimum dwell fits no segment");
+        let subset6 = AutonomousSchedule::build_subset(6, 1, 283);
+        assert_eq!(subset6.segments().iter().map(|s| s.mode).collect::<Vec<_>>(),
+            vec![AutonomousMode::RampSteps, AutonomousMode::AluCompute]);
+        assert_eq!(subset6.segments().iter().map(|s| s.dwell_ms).sum::<u64>(), 6_000);
+    }
+
+    #[test]
+    fn autonomous_subset_order_and_prorating() {
+        let subset = AutonomousSchedule::build_subset(55, 7, 283);
+        assert_eq!(subset.segments().iter().map(|s| s.mode).collect::<Vec<_>>(),
+            vec![AutonomousMode::RampSteps, AutonomousMode::AluCompute, AutonomousMode::DramSweep]);
+        assert_eq!(subset.segments().iter().map(|s| s.dwell_ms).collect::<Vec<_>>(),
+            vec![15_000, 20_000, 20_000], "15/20/20 weights prorated over 55 s");
+        assert_eq!(subset.seed(), 7);
+    }
+
+    #[test]
+    fn ramp_staircase_is_monotonic_up_then_down_and_symmetric() {
+        let expected = [(125u32, 8u32), (250, 4), (500, 2), (1000, 1), (500, 2), (250, 4)];
+        for (step, &(permille, divisor)) in expected.iter().enumerate() {
+            let (index, got_permille, got_divisor) = ramp_step_for_elapsed(step as u64 * 1000, 6000);
+            assert_eq!((index, got_permille, got_divisor), (step, permille, divisor));
+        }
+        assert_eq!(ramp_step_for_elapsed(6000, 6000), (5, 250, 4), "past the end clamps to the last step");
+        let full = TickWork::plan(283);
+        let draws: Vec<usize> = (0..6).map(|step| {
+            TickWork::for_mode_at(AutonomousMode::RampSteps, 283, step * 1000, 6000).sweep_draws
+        }).collect();
+        assert_eq!(draws[3], full.sweep_draws);
+        assert!(draws[0] < draws[1] && draws[1] < draws[2] && draws[2] < draws[3]
+            && draws[3] > draws[4] && draws[4] == draws[2] && draws[5] == draws[1],
+            "symmetric up then down: {draws:?}");
+        assert_eq!(TickWork::for_mode(AutonomousMode::RampSteps, 283).sweep_draws, 128 / 8);
+    }
+
+    #[test]
+    fn autonomous_per_mode_tickwork_and_byte_accounting() {
+        let soak = TickWork::plan(283);
+        assert_eq!(TickWork::for_mode(AutonomousMode::DramSweep, 283), soak, "dram-sweep is today's soak plan");
+        assert_eq!(TickWork::for_mode(AutonomousMode::ThermalSoak, 283), soak, "thermal-soak is the soak plan");
+        assert_eq!(TickWork::for_mode(AutonomousMode::BurstGaming, 283), soak, "burst base work is the full plan");
+        assert_eq!(soak.dram_bytes(), soak.blend_dram_bytes() + soak.sweep_dram_bytes());
+        assert_eq!(soak.total_issued_bytes(), soak.dram_bytes(), "soak issued accounting is unchanged");
+
+        let copy = TickWork::for_mode(AutonomousMode::CopyEngine, 283);
+        assert_eq!(copy.draw_calls(), 0, "copy-engine issues no draws");
+        assert!(copy.copies > 0 && copy.clears > 0);
+        assert_eq!(copy.dram_bytes(), 0);
+        assert_eq!(copy.total_issued_bytes(), copy.copy_dram_bytes());
+        assert!(copy.unique_dram_bytes(283, 0) > 0, "distinct copy targets count once each");
+        assert!(copy.unique_dram_bytes(283, 0) <= copy.copy_dram_bytes());
+        assert!(copy.planned_submission_period() > Duration::ZERO);
+
+        let alu = TickWork::for_mode(AutonomousMode::AluCompute, 283);
+        assert_eq!((alu.blend_draws, alu.sweep_draws, alu.copies), (0, 0, 0));
+        assert!(alu.alu_draws > 0);
+        assert_eq!(alu.alu_dram_bytes(), alu.alu_draws as u64 * TEXTURE_BYTES * ALU_DRAM_MULTIPLIER);
+        assert!(alu.alu_shader_flops() > 0);
+        assert!(alu.unique_dram_bytes(283, 0) > 0);
+        assert!(alu.unique_dram_bytes(283, 0) <= alu.alu_dram_bytes());
+        let period = alu.planned_submission_period();
+        assert!(period > Duration::ZERO && period < Duration::from_secs(1), "bounded ALU period: {period:?}");
+        assert!(alu.plan_unique_bytes_per_sec(283) > 0.0);
+    }
+
+    #[test]
+    fn burst_gaps_are_seeded_bounded_and_at_least_50ms() {
+        let schedule = AutonomousSchedule::build(60, 7, 283);
+        let burst = schedule.segments().iter().find(|s| s.mode == AutonomousMode::BurstGaming).unwrap();
+        let mut gate = BurstGate::new(burst.params.seed, burst.params.burst_ticks,
+            burst.params.burst_gap_min_ms, burst.params.burst_gap_max_ms);
+        let gaps: Vec<u64> = (0..20).map(|_| gate.next_gap_ms()).collect();
+        assert!(gaps.iter().all(|g| *g >= BURST_MIN_GAP_MS && *g <= burst.params.burst_gap_max_ms));
+        assert!(gaps.iter().all(|g| *g < PROBE_MAX_GAP_MS), "a burst gap never fabricates a probe gap");
+        let mut replay = BurstGate::new(burst.params.seed, burst.params.burst_ticks,
+            burst.params.burst_gap_min_ms, burst.params.burst_gap_max_ms);
+        assert_eq!((0..20).map(|_| replay.next_gap_ms()).collect::<Vec<_>>(), gaps);
+        let other = AutonomousSchedule::build(60, 8, 283);
+        let other_burst = other.segments().iter().find(|s| s.mode == AutonomousMode::BurstGaming).unwrap();
+        let mut other_gate = BurstGate::new(other_burst.params.seed, other_burst.params.burst_ticks,
+            other_burst.params.burst_gap_min_ms, other_burst.params.burst_gap_max_ms);
+        let other_gaps: Vec<u64> = (0..20).map(|_| other_gate.next_gap_ms()).collect();
+        assert_ne!(other_gaps, gaps, "a different seed draws a different gap sequence");
+    }
+
+    #[test]
+    fn autonomous_gate_expectations_are_plan_relative() {
+        let schedule = AutonomousSchedule::build(60, 1, 283);
+        for segment in schedule.segments() {
+            let expectation = schedule.expectation_for(segment.mode);
+            assert_eq!(expectation.dwell_ms, segment.dwell_ms);
+            assert!(expectation.expected_ticks > 0, "{:?} issues ticks", segment.mode);
+            assert!(expectation.expected_unique_bytes > 0, "{:?} moves unique bytes", segment.mode);
+            assert!(expectation.expected_issued_bytes >= expectation.expected_unique_bytes);
+            if segment.mode == AutonomousMode::CopyEngine {
+                assert!(!expectation.probes_measured);
+                assert_eq!(expectation.expected_checks, 0);
+            } else {
+                assert!(expectation.probes_measured);
+                assert!(expectation.expected_checks > 0, "{:?} probes are measured", segment.mode);
+            }
+        }
+        let totals = schedule.expected_totals();
+        let summed_ticks: u64 = schedule.segments().iter().map(|s| schedule.expectation_for(s.mode).expected_ticks).sum();
+        assert_eq!(totals.expected_ticks, summed_ticks);
+        assert!(totals.expected_unique_bytes > 0 && totals.expected_checks > 0);
+        assert!(schedule.plan_unique_bytes_per_sec() > 0.0);
+        let copy = autonomous_segment_expectation(AutonomousMode::CopyEngine, 6000, 283);
+        assert_eq!(copy.expected_checks, 0);
+    }
+
+    #[test]
+    fn autonomous_status_publishes_mode_segment_and_seed() {
+        let health = Arc::new(WorkloadHealth::new());
+        let schedule = AutonomousSchedule::build(60, 42, 283);
+        health.install_autonomous(schedule.clone(), Instant::now());
+        health.observe_autonomous_segment(0, 100, 7, 1_000_000);
+        health.record_artifact_check();
+        health.record_artifact_check();
+        let fields = health.autonomous_status_fields();
+        assert_eq!(fields["mode"], json!("ramp-steps"));
+        assert_eq!(fields["segmentIndex"], json!(0));
+        assert!(fields["segmentElapsedMs"].as_u64().is_some());
+        assert_eq!(fields["scheduleSeed"], json!(42));
+        assert_eq!(fields["segmentDraws"], json!(100));
+        assert_eq!(fields["segmentCopies"], json!(7));
+        assert_eq!(fields["segmentUniqueBytes"], json!(1_000_000));
+        assert_eq!(fields["segmentChecks"], json!(2));
+        assert_eq!(fields["segmentErrors"], json!(0));
+        assert_eq!(fields["workloadProfile"], json!("autonomous"));
+        assert_eq!(fields["autonomousSchedule"].as_array().unwrap().len(), schedule.segments().len());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn autonomous_alu_shader_is_generated_bounded_and_compiles_offline() {
+        assert!(ALU_SHADER_ITERATIONS > 0 && ALU_SHADER_ITERATIONS <= 64, "bounded iteration count");
+        let source = d3d::alu_fullscreen_shader_source();
+        assert!(!source.trim().is_empty());
+        assert!(source.contains(&format!("i < {ALU_SHADER_ITERATIONS};")),
+            "the loop count must come from ALU_SHADER_ITERATIONS");
+        assert!(source.contains("g_input.Load"), "the ALU pass samples its source");
+        assert!(!source.contains(".Sample("), "minimal sampling is a plain Load");
+        let code = d3d::compile(&source, "main", windows::core::s!("main"), windows::core::s!("ps_5_0"))
+            .expect("the autonomous ALU shader must compile");
+        assert!(!code.is_empty());
+    }
 }

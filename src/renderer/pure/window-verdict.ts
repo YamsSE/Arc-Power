@@ -56,6 +56,26 @@ export function formatRowFailure(
   return { text: prefix + visible + suffix + '.', detail: descriptions.join(' · ') + (rawDetail ? '\n' + rawDetail : '') };
 }
 
+/** Hard cap for any Auto Tuning text shown in the modal body (CD2). */
+export const AUTO_TUNING_SUMMARY_MAX = 120;
+
+/**
+ * Visible summary for dynamic/host/driver text in the Auto Tuning modal:
+ * at most AUTO_TUNING_SUMMARY_MAX chars, marked with an ellipsis when cut.
+ * The full verbatim text stays available through the caller's Details
+ * disclosure (or the toast Copy-diagnostics path); never truncated at the
+ * source, only at render. When the text carries diagnostic detail on
+ * following lines (e.g. a driver payload after the short first line), the
+ * summary is that first line alone — payload lines never leak into the
+ * visible summary, and callers keep the full text as their detail.
+ */
+export function formatAutoTuningSummary(text: unknown, max: number = AUTO_TUNING_SUMMARY_MAX): string {
+  const value = typeof text === 'string' ? text : text == null ? '' : String(text);
+  const firstLine = value.split(/\r?\n/, 1)[0];
+  if (firstLine.length <= max) return firstLine;
+  return firstLine.slice(0, Math.max(0, max - 1)).trimEnd() + '…';
+}
+
 export interface WindowInput {
   before: WindowCounters;
   after: WindowCounters;

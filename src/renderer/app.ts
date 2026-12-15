@@ -9,6 +9,7 @@ import { Store, currentPage, NAV_LABELS, PAGE_IDS } from './router.ts';
 import type { Page, PageId } from './router.ts';
 import { displayVersion, GpuHeader } from './components/header.ts';
 import { setErrorDiagnosticsHandler, toast } from './components/toast.ts';
+import { lastVfDiagnostic } from './pure/vf-apply-outcome.ts';
 import { headerNeedsRender } from './pure/header-slots.ts';
 import { initTitlebar, initUpdaterControl, startupUpdateCheck } from './components/titlebar.ts';
 import { promptWaiverAtBoot } from './components/waiver-dialog.ts';
@@ -33,6 +34,7 @@ import { primaryVideoController } from './pure/sysinfo.ts';
 import { normalizeBuildCommit } from './pure/build-commit.ts';
 import type { RecordingEngineState, TelemetrySample } from './types.ts';
 import { closeDropdownMenus } from './components/dropdown.ts';
+import { showAutoOcModal } from './components/auto-oc-modal.ts';
 
 const PAGES: Record<PageId, Page> = {
   dashboard: dashboardPage,
@@ -50,6 +52,74 @@ const PAGES: Record<PageId, Page> = {
 };
 
 const store = new Store();
+
+// Registered at module level, synchronously during evaluation: the host
+// holds its restart notice pending until renderer_ready, and renderer_ready
+// only fires after this module (and therefore this listener) has evaluated.
+// Registering inside boot() would race that flush against boot's awaits.
+// One interrupted Auto Tuning run gets one return trip: a duplicate notice
+// for the same run id never reopens (or replaces) the modal twice.
+let lastInterruptedRunId: string | null = null;
+const waitForSelectedDevice = (): Promise<boolean> => new Promise((resolve) => {
+  const ready = () => {
+    const live = store.get();
+    return Array.isArray(live.devices) && live.devices.length > 0 && live.deviceId !== null && live.deviceId !== undefined;
+  };
+  if (ready()) { resolve(true); return; }
+  const timer = setTimeout(() => { unsubscribe(); resolve(ready()); }, 15000);
+  const unsubscribe = store.subscribe(() => {
+    if (ready()) { clearTimeout(timer); unsubscribe(); resolve(true); }
+  });
+});
+api.onRenderProcessRestarted?.((payload) => {
+  const process = payload?.process && payload.process !== 'unknown' ? payload.process : payload?.kind ?? 'WebView2 process';
+  const run = payload?.interruptedRun;
+  if (!run?.runId || (run.mode !== 'core' && run.mode !== 'vf')) {
+    const recovery = payload?.recovery === 'restored' || payload?.recovery === 'already-stock'
+      ? ' The pre-sweep GPU settings were restored.'
+      : payload?.recovery && payload.recovery.startsWith('failed:')
+        ? ' The pre-sweep restore could not be verified; it will be retried.'
+        : '';
+    toast('warn', 'Renderer restarted', process + ' stopped responding and the window was rebuilt.' + recovery);
+    return;
+  }
+  if (run.runId === lastInterruptedRunId) return;
+  lastInterruptedRunId = run.runId;
+  const recoveryCode = payload?.recovery ?? '';
+  const restored = recoveryCode === 'restored' || recoveryCode === 'already-stock';
+  const error = recoveryCode.startsWith('failed:')
+    ? recoveryCode.slice('failed:'.length).trim() || undefined
+    : restored ? undefined : recoveryCode || undefined;
+  window.location.hash = '#/tuning';
+  void (async () => {
+    const deviceReady = await waitForSelectedDevice();
+    const live = store.get();
+    const selected = deviceReady
+      ? live.devices?.find((device) => device.id === live.deviceId) ?? null
+      : null;
+    const selectedKeys = selected
+      ? [selected.deviceKey, ...(selected.deviceKeys ?? []), deviceHardwareKey(selected)]
+      : [];
+    if (!selected || !selectedKeys.includes(run.deviceKey)) {
+      toast('error', 'Auto Tuning interrupted', restored
+        ? 'Interrupted run restored. Open Auto Tuning on the Tuning page to review.'
+        : 'Restore not verified. Open Auto Tuning, then Reset before starting again.');
+      return;
+    }
+    // Reopen STOPPED on the interrupted tab. No runner starts here: a
+    // failed restore opens blocked (alert + gated starts in the modal),
+    // a verified restore opens with the stopped/restored status.
+    showAutoOcModal({ store }, null, {
+      initialMode: run.mode,
+      interrupted: {
+        runId: run.runId,
+        mode: run.mode,
+        outcome: restored ? 'restored' : 'failed',
+        error,
+      },
+    });
+  })();
+});
 let sidebarUpdateButton: HTMLButtonElement | null = null;
 
 const CAPTURE_ENGINE_IDLE_MESSAGE = 'Capture engine idle until recording is requested';
@@ -928,7 +998,11 @@ async function boot() {
   setErrorDiagnosticsHandler(async ({ kind, title, message }) => {
     const snapshot = await api.diagnosticsText();
     const header = `[${kind}] ${title}${message ? `: ${message}` : ''}`;
-    await api.clipboardCopyText(`${header}\n\n${snapshot}`);
+    const vfDiagnostic = lastVfDiagnostic();
+    const vfText = vfDiagnostic
+      ? `\n\nLast VF diagnostic:\n${JSON.stringify(vfDiagnostic).slice(0, 2048)}`
+      : '';
+    await api.clipboardCopyText(`${header}\n\n${snapshot}${vfText}`);
   });
 
   // App version in the sidebar footer. Failure degrades to the 0.0.0
@@ -1213,15 +1287,8 @@ async function boot() {
   // A rebuilt view after a WebView2 process death must explain itself: the
   // tuning panel closed because the GPU/renderer process restarted, and the
   // journal recovery says whether the pre-sweep settings came back.
-  api.onRenderProcessRestarted?.((payload) => {
-    const process = payload?.process && payload.process !== 'unknown' ? payload.process : payload?.kind ?? 'WebView2 process';
-    const recovery = payload?.recovery === 'restored'
-      ? ' The pre-sweep GPU settings were restored.'
-      : payload?.recovery && payload.recovery.startsWith('failed:')
-        ? ' The pre-sweep restore could not be verified; it will be retried.'
-        : '';
-    toast('warn', 'Renderer restarted', process + ' stopped responding and the window was rebuilt.' + recovery);
-  });
+  // (The render-process-restarted handler is registered at module level below
+  // the imports so it is listening before renderer_ready can flush.)
 
   // A GPU-process exit / unresponsive renderer can leave the window up while
   // the active Stability window is failed as `driver-fault`. The host has

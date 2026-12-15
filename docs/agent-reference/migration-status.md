@@ -469,7 +469,15 @@
   plan, journal validation, state machine), plus a durable
   `auto-oc-journal.json` whose pending record the native boot recovery restores
   through the identity-bound `BrokerHardware` before the profile apply; it
-  blocks that apply only while the record stays unverified. The
+  blocks that apply only while the record stays unverified. The restore
+  sequences its legs through the channels that accept them — the recorded
+  temperature limit first through the broker-leased temperature lane (the
+  direct apply channel declines every temperature payload), then, when a
+  VF curve is recorded, verified zero core offsets, the curve alone, and
+  the recorded scalars/fan — each leg read back before the journal clears,
+  so a partial failure keeps the journal for an idempotent retry. A
+  retained sweep journal also keeps the modal's starts blocked on either
+  tab across close/reopen until that verified recovery clears it. The
   first live pass on a B580 (2026-11-30, driver 32.0.101.9175) verified
   +25..+150 MHz in 25 MHz steps with a 75 s Stability stress test each, zero threshold
   breaches/WHEA, and a verified restore to 0 MHz; the verified 150 MHz profile

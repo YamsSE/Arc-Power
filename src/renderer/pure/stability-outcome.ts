@@ -1,3 +1,5 @@
+import type { SegmentEvidence, StabilityLoadProfile } from '../types.ts';
+
 export const STABILITY_CADENCE_DEFAULT_MS = 600;
 
 export type StabilityDialogOutcome =
@@ -247,5 +249,141 @@ export function stabilityLabStatusView(
     text: stabilityOutcomeLabel(outcome, sampleCount, thresholdBreaches),
     tone: outcome ? stabilityDialogOutcome(outcome, sampleCount, thresholdBreaches) : 'ready',
     note: null,
+  };
+}
+
+/** The honest scope sentence for an autonomous run: it exercised clock-range
+ *  coverage under varied load - never claim every P-State was tested. */
+export const STABILITY_AUTONOMOUS_COVERAGE_COPY =
+  'clock-range coverage under varied load';
+
+export type StabilitySegmentDisplayVerdict =
+  | StabilityDialogOutcome
+  | 'inconclusive'
+  | 'not-measured';
+
+export interface StabilitySegmentOutcomeInput {
+  loadProfile?: StabilityLoadProfile | string | null;
+  /** The live segment mode (SegmentEvidence.mode vocabulary); its presence
+   *  marks a segmented run even when no profile was echoed back. */
+  mode?: string | null;
+  sampleCount?: number;
+  thresholdBreaches?: number;
+}
+
+export interface StabilitySegmentOutcomeView {
+  verdict: StabilitySegmentDisplayVerdict;
+  label: string;
+  copy: string;
+  /** True when this run is segmented (autonomous): evidence decides. */
+  segmented: boolean;
+  passCount: number;
+  failCount: number;
+  inconclusiveCount: number;
+}
+
+/**
+ * The display verdict for a segmented (autonomous) run, fail-closed:
+ *
+ * - ANY 'fail' segment => 'failed'; ANY 'inconclusive' segment (including a
+ *   verdict this build does not know) => never 'passed'.
+ * - A terminal run outcome (aborted/failed/cancelled/unavailable/
+ *   no-workload) outranks all-pass evidence: evidence collected before an
+ *   abort is not a pass. A missing run outcome is inconclusive, not passed.
+ * - Missing/empty evidence on a segmented run => 'not-measured', never a pass.
+ * - A non-segmented run (soak/curve-sweep, no evidence, no mode) keeps the
+ *   exact legacy mapping above - segmented=false, copy empty.
+ */
+export function stabilitySegmentOutcome(
+  evidence: readonly SegmentEvidence[] | null | undefined,
+  runOutcome: string | null | undefined,
+  input?: StabilitySegmentOutcomeInput,
+): StabilitySegmentOutcomeView {
+  const list = evidence ?? [];
+  let passCount = 0;
+  let failCount = 0;
+  let inconclusiveCount = 0;
+  for (const segment of list) {
+    if (segment?.verdict === 'pass') passCount += 1;
+    else if (segment?.verdict === 'fail') failCount += 1;
+    else inconclusiveCount += 1;
+  }
+  const sampleCount = input?.sampleCount ?? 0;
+  const thresholdBreaches = input?.thresholdBreaches ?? 0;
+  const segmented =
+    input?.loadProfile === 'autonomous'
+    || (typeof input?.mode === 'string' && input.mode.length > 0)
+    || list.length > 0;
+  const counts = { passCount, failCount, inconclusiveCount };
+  if (!segmented) {
+    return {
+      verdict: stabilityDialogOutcome(runOutcome, sampleCount, thresholdBreaches),
+      label: stabilityOutcomeLabel(runOutcome, sampleCount, thresholdBreaches),
+      copy: '',
+      segmented: false,
+      ...counts,
+    };
+  }
+  if (list.length === 0) {
+    return {
+      verdict: 'not-measured',
+      label: 'Not measured',
+      copy: 'No segment evidence was recorded for this autonomous run \u2014 the result was not measured, not passed.',
+      segmented: true,
+      ...counts,
+    };
+  }
+  if (failCount > 0) {
+    return {
+      verdict: 'failed',
+      label: 'Failed',
+      copy: 'Failed \u2014 ' + failCount + ' of ' + list.length + ' segments did not pass (' + STABILITY_AUTONOMOUS_COVERAGE_COPY + ').',
+      segmented: true,
+      ...counts,
+    };
+  }
+  if (runOutcome == null || runOutcome === '') {
+    return {
+      verdict: 'inconclusive',
+      label: 'Inconclusive',
+      copy: 'Inconclusive \u2014 the run reported no outcome, so all-pass segments cannot be called a pass.',
+      segmented: true,
+      ...counts,
+    };
+  }
+  const dialog = stabilityDialogOutcome(runOutcome, sampleCount, thresholdBreaches);
+  if (dialog !== 'passed' && dialog !== 'warning') {
+    return {
+      verdict: dialog,
+      label: stabilityOutcomeLabel(runOutcome, sampleCount, thresholdBreaches),
+      copy: 'The run ended as ' + dialog + ' \u2014 segment evidence collected before it ended is not a pass.',
+      segmented: true,
+      ...counts,
+    };
+  }
+  if (inconclusiveCount > 0) {
+    return {
+      verdict: 'inconclusive',
+      label: 'Inconclusive',
+      copy: 'Inconclusive \u2014 ' + inconclusiveCount + ' of ' + list.length + ' segments produced no trustworthy verdict, so the run cannot be called passed.',
+      segmented: true,
+      ...counts,
+    };
+  }
+  if (dialog === 'warning') {
+    return {
+      verdict: 'warning',
+      label: 'Warning',
+      copy: 'Warning \u2014 every segment passed, but the run reported threshold breaches.',
+      segmented: true,
+      ...counts,
+    };
+  }
+  return {
+    verdict: 'passed',
+    label: 'Passed',
+    copy: 'Passed \u2014 ' + STABILITY_AUTONOMOUS_COVERAGE_COPY + ' across ' + passCount + ' segments.',
+    segmented: true,
+    ...counts,
   };
 }

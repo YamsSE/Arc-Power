@@ -4,6 +4,7 @@
 // layer is the enforcement point, not these types.
 
 import type { Theme } from './pure/theme.ts';
+import type { VfDiagnostic } from './pure/vf-apply-outcome.ts';
 
 export type OcErrorCode =
   | 'waiver-not-set'
@@ -47,6 +48,20 @@ export interface Settings {
    *  runtime control routing. */
   vfCurveProfileStock?: boolean;
   vfCurveBaseline?: Array<{ voltageV: number; freqMhz: number }>;
+  /** Session-only manual opt-in: true only on a direct manual VF apply
+   *  (never persisted, never on profiles/search/Auto Tuning/reset).
+   *  Absent means the bounded default acceptance. */
+  vfCurveAdaptiveNormalization?: boolean;
+  /** Session-only manual opt-in (MD2): true only on a direct manual VF
+   *  apply (never persisted, never on profiles/search/Auto Tuning/reset/
+   *  restore). Absent means the bounded default acceptance. */
+  vfCurveStrictNormalization?: boolean;
+  /** Validated baseline-restore marker (UD1): true only on the exact
+   *  restore write shape ({vfCurve} plus optional vfCurveBaseline, no
+   *  scalars/mode/profile/reset flags) produced by vfCurveRestoreWrite()
+   *  or the host journal leg. A manual or profile payload can never
+   *  carry it; validators fail closed outside that exact shape. */
+  vfCurveRestoreWrite?: boolean;
   /** Direct-apply only: the SEARCH admission (accept a shape-valid upward
    *  re-solve within the adoption allowance). Never valid on a saved profile. */
   vfCurveSearchAdmission?: boolean;
@@ -244,6 +259,15 @@ export interface PerControlResult {
   /** The IGS-compatible preferred scaler was verified even though the
    *  current native desktop timing keeps Identity active. */
   igsPreferredSelectionApplied?: boolean;
+  /** VF only: the physical device this VF envelope belongs to (the shared
+   *  per-device cleanup-latch key). Additive-optional; absent on older hosts. */
+  deviceKey?: string | null;
+  /** VF only: authoritative POST-OP native cleanup-latch state. True means
+   *  custom VF writes stay blocked until a verified stock recovery; the
+   *  renderer never clears its latch on an absent field. */
+  cleanupPending?: boolean;
+  /** VF only: the native first-class VF diagnostic for this write. */
+  vfDiagnostic?: VfDiagnostic | null;
   /** M10b: the honest display-flash note the scaling apply carries. */
   warning?: string;
   /** Backend-only companion write; keep it out of the user-facing toast. */
@@ -705,9 +729,69 @@ export interface TelemetrySample {
    *  injected detector answers (null -> the honest '-' - never a fake
    *  0). The M12 memoryUtilPct percent field is REPLACED by this. */
   memoryUsedBytes?: number | null;
+  /** Autonomous stability profile: the segment mode this sample fell in
+   *  (additive; absent outside an autonomous run). */
+  currentMode?: string;
+  /** Autonomous stability profile: ms elapsed within the current segment. */
+  segmentElapsedMs?: number;
 }
 
 export type StabilityOutcome = 'completed' | 'passed' | 'warning' | 'no-workload' | 'unavailable' | 'cancelled' | 'aborted' | 'failed';
+
+/** The workload shape a stability run was ASKED to execute. 'soak' is the
+ *  legacy fixed load, 'curve-sweep' the VF-curve sweep load, and 'autonomous'
+ *  the segmented profile whose per-segment evidence rides the report. */
+export type StabilityLoadProfile = 'soak' | 'curve-sweep' | 'autonomous';
+
+/** One autonomous segment's own verdict. 'inconclusive' is fail-closed: a
+ *  segment that produced no trustworthy verdict can never read as a pass. */
+export type StabilitySegmentVerdict = 'pass' | 'fail' | 'inconclusive';
+
+/**
+ * The evidence one autonomous segment recorded (report additive). 'mode' is
+ * the segment's load mode and names the same vocabulary as the live status
+ * 'mode' field. Absent measurements are null, never a fabricated zero.
+ */
+export interface SegmentEvidence {
+  mode: string;
+  segmentIndex: number;
+  dwellMs: number;
+  meanPowerW?: number | null;
+  maxPowerW?: number | null;
+  meanUtilPct?: number | null;
+  maxUtilPct?: number | null;
+  freqMinMhz?: number | null;
+  freqMaxMhz?: number | null;
+  voltageMinV?: number | null;
+  voltageMaxV?: number | null;
+  throttleReasonsRaw?: number | null;
+  throttleSeen?: boolean;
+  artifactChecks?: number;
+  uniqueBytesPerSec?: number;
+  verdict: StabilitySegmentVerdict;
+  failingGate?: string | null;
+  freqFellDuringIdle?: boolean;
+}
+
+/**
+ * The run-start request (types.ts mirror of the preload payload). Every
+ * field the host may omit stays optional; 'loadProfile' and 'scheduleSeed'
+ * (the autonomous schedule seed) are additive - an older host that ignores
+ * them simply runs the legacy soak.
+ */
+export interface StabilityRunRequest {
+  deviceKey: string;
+  cadenceMs?: number;
+  durationSec?: number;
+  probeInterval?: number;
+  /** Contract B1: what the host does when the run aborts. Omitted = 'none'. */
+  onAbort?: 'none' | 'restore-lkg' | 'reset-default';
+  /** True only when this run is a genuine post-change validation soak. */
+  validation?: boolean;
+  loadProfile?: StabilityLoadProfile;
+  /** Autonomous profile only: seeds the segment schedule so a run is reproducible. */
+  scheduleSeed?: number;
+}
 /** `unknown` is the host's explicit answer for a run id it does not track:
  *  a stale id, never "no data" (which is the null reply without an id). */
 export type StabilityRunState = 'running' | 'completed' | 'aborted' | 'unknown';
@@ -868,6 +952,14 @@ export interface StabilityRunStatus {
   /** The TDR policy in force when this run started. Absent on hosts that do
    *  not publish a verdict (Electron/mock dev broker). */
   tdrPolicy?: StabilityTdrPolicy | null;
+  /** Autonomous profile progress (additive; absent on soak/curve-sweep and
+   *  older hosts). 'mode' names the current segment's load mode - the same
+   *  vocabulary as SegmentEvidence.mode. */
+  loadProfile?: StabilityLoadProfile;
+  mode?: string;
+  segmentIndex?: number;
+  segmentElapsedMs?: number;
+  scheduleSeed?: number;
   /* Revert-on-abort state (contract B1). Optional: a host that ignores the
    * additive request fields simply omits them, and the renderer then claims
    * nothing. `revertTarget` names what a real revert restored; `revertError`
@@ -920,6 +1012,10 @@ export interface StabilityReport {
   workloadThreadFinished?: boolean;
   /** The TDR policy the run started under, persisted with the report. */
   tdrPolicy?: StabilityTdrPolicy | null;
+  /** Autonomous profile only: per-segment evidence (additive; absent on
+   *  soak/curve-sweep reports and older hosts - absence means legacy
+   *  behavior, never a pass). */
+  segmentEvidence?: SegmentEvidence[];
   /* Contract B1 revert fields; optional for older hosts (see the status). */
   revertState?: 'none' | 'pending' | 'reverted' | 'failed' | 'unavailable' | null;
   reverted?: boolean | null;

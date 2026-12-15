@@ -159,6 +159,11 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
   const subText = el('span', { class: 'auto-oc-caption-text' });
   const countdown = el('span', { class: 'auto-oc-caption-countdown' });
   const sub = el('p', { class: 'auto-oc-caption-sub', 'aria-hidden': 'true' }, [subText, countdown]);
+  const subDetailBody = el('p', { class: 'auto-oc-full-detail-text', text: '' });
+  const subDetail = el('details', { class: 'auto-oc-full-detail auto-oc-caption-detail', hidden: true }, [
+    el('summary', { class: 'auto-oc-full-detail-summary', text: 'Details' }),
+    subDetailBody,
+  ]);
   const step = el('p', { class: 'auto-oc-step', 'aria-hidden': 'true', text: '—' });
 
   const band = el('div', { class: 'auto-oc-band' }, [
@@ -166,6 +171,7 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
     el('div', { class: 'auto-oc-band-text' }, [
       chip,
       el('div', { class: 'auto-oc-caption' }, [head, sub]),
+      subDetail,
       step,
     ]),
   ]);
@@ -521,6 +527,15 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
     });
     if (head.textContent !== state.head) head.textContent = state.head;
     if (subText.textContent !== state.sub) subText.textContent = state.sub;
+    if (state.subDetail) {
+      subDetail.hidden = false;
+      if (subDetailBody.textContent !== state.subDetail) subDetailBody.textContent = state.subDetail;
+      subText.title = state.subDetail;
+    } else {
+      subDetail.hidden = true;
+      subDetailBody.textContent = '';
+      subText.title = '';
+    }
     setTone(state.tone);
   };
 

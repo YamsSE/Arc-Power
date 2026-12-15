@@ -98,6 +98,7 @@ export type AutoOcSkipReason =
   | 'no-negative-range'
   | 'at-ceiling'
   | 'unknown-current'
+  | 'excluded'
   | 'degenerate';
 
 export interface AutoOcPlan {
@@ -176,6 +177,8 @@ export interface AutoOcPlanOptions {
   stepMhz?: number;
   vramTargetMhz?: number;
   vramStepMhz?: number;
+  /** False excludes the VRAM stage by user choice: no steps, no writes. */
+  includeVram?: boolean;
 }
 
 function round(value: number, decimals: number): number {
@@ -213,6 +216,7 @@ export function autoOcSkipDetail(
   reason: AutoOcSkipReason,
   details: { targetMv?: number; capMhz?: number; vramTargetMhz?: number } = {},
 ): string {
+  if (reason === 'excluded') return 'VRAM overclock excluded - the current VRAM clock is kept unchanged.';
   if (reason === 'unsupported' || reason === 'no-range') return 'Not exposed by this GPU - the current value is kept.';
   if (reason === 'degenerate') return 'The device range is degenerate - the current value is kept.';
   if (reason === 'no-negative-range') return 'No negative voltage range - the current value is kept.';
@@ -246,7 +250,7 @@ function skipped(
 ): AutoOcStagePlan {
   return {
     stage, label, units, control,
-    supported: reason !== 'unsupported' && reason !== 'no-range',
+    supported: reason !== 'unsupported' && reason !== 'no-range' && reason !== 'excluded',
     skipReason: reason,
     current,
     steps: [],
@@ -410,6 +414,7 @@ export function planVramStage(input: AutoOcStageInput, options: AutoOcPlanOption
   const targetCap = Math.max(0, Number(options.vramTargetMhz ?? AUTO_OC_VRAM_TARGET_MHZ));
   const requestedStep = Math.max(1, Math.abs(Number(options.vramStepMhz ?? AUTO_OC_VRAM_STEP_MHZ)));
   const current = Number.isFinite(input.current) ? Number(input.current) : null;
+  if (options.includeVram === false) return skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'excluded', current, requestedStep);
   if (!input.supported || !input.range) return skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'unsupported', current, requestedStep);
   const min = Number(input.range.min);
   const max = Number(input.range.max);
@@ -641,19 +646,19 @@ export interface AutoOcRefusal { code: string; message: string }
 
 /** Mirrors the native preflight; returns the first refusal or null. */
 export function autoOcPreflight(facts: AutoOcFacts): AutoOcRefusal | null {
-  if (!facts.battlemage) return { code: 'not-b-series', message: 'Auto Tuning is available on Intel Arc B-series graphics only.' };
+  if (!facts.battlemage) return { code: 'not-b-series', message: 'Auto Tuning needs an Intel Arc B-series GPU.' };
   if (facts.autoTuningModel === null) {
-    return { code: 'unsupported-model', message: 'Auto Tuning is available on Intel Arc B570 and B580 graphics only.' };
+    return { code: 'unsupported-model', message: 'Auto Tuning needs an Intel Arc B570 or B580.' };
   }
-  if (facts.integrated || facts.mobile) return { code: 'integrated-mobile', message: 'Auto Tuning does not run on integrated, mobile or hybrid graphics.' };
+  if (facts.integrated || facts.mobile) return { code: 'integrated-mobile', message: 'Not available on integrated, mobile or hybrid graphics.' };
   if (!facts.offsetSupported || !facts.offsetRange || !Number.isFinite(facts.offsetRange.max) || facts.offsetRange.max <= 0) {
-    return { code: 'no-frequency-offset', message: 'This GPU does not expose a writable frequency offset.' };
+    return { code: 'no-frequency-offset', message: 'This GPU has no writable frequency offset.' };
   }
-  if (facts.liveOffsetMhz !== 0) return { code: 'not-stock', message: 'Reset the GPU to stock (0 MHz) before running Auto-OC.' };
-  if (facts.fanControl && facts.fanMode !== 'auto') return { code: 'fan-not-auto', message: 'Set the fan to Auto before running Auto-OC.' };
-  if (facts.activeProfile) return { code: 'manual-profile-active', message: 'Deactivate the saved profile on this GPU before running Auto-OC.' };
-  if (facts.arcSleepActive) return { code: 'arc-sleep-active', message: 'Stop Arc Sleep before running Auto-OC.' };
-  if (facts.stabilityRunning) return { code: 'stability-active', message: 'Wait for the active Stability Lab run to finish.' };
+  if (facts.liveOffsetMhz !== 0) return { code: 'not-stock', message: 'Reset the GPU to stock (0 MHz) first.' };
+  if (facts.fanControl && facts.fanMode !== 'auto') return { code: 'fan-not-auto', message: 'Set the fan to Auto first.' };
+  if (facts.activeProfile) return { code: 'manual-profile-active', message: "Deactivate this GPU's saved profile first." };
+  if (facts.arcSleepActive) return { code: 'arc-sleep-active', message: 'Stop Arc Sleep first.' };
+  if (facts.stabilityRunning) return { code: 'stability-active', message: 'Wait for the Stability Lab run to finish.' };
   return null;
 }
 
@@ -729,11 +734,11 @@ export function isAutoOcAbortOutcome(outcome: AutoOcSoakOutcome | string): boole
  * stock/pre-sweep settings themselves are not stable on this GPU).
  */
 export const AUTO_OC_TDR_RECOVERY_LAST_VERIFIED_DETAIL =
-  'TDR/device-removed occurred; recovered by restoring the last verified settings and retesting them.';
+  'TDR occurred; restored last verified settings and retested.';
 export const AUTO_OC_TDR_RECOVERY_PRESWEEP_DETAIL =
-  'TDR/device-removed occurred; recovered by restoring the pre-sweep settings and retesting them.';
+  'TDR occurred; restored pre-sweep settings and retested.';
 export const AUTO_OC_TDR_BASELINE_UNSTABLE_DETAIL =
-  'TDR/device-removed occurred on the baseline pre-sweep settings; the stock/pre-sweep settings are not stable on this GPU, so the sweep is aborting.';
+  'TDR on baseline settings — stock is not stable; sweep aborted.';
 
 export interface AutoOcTdrEvidenceInput {
   outcome?: string | null;
@@ -803,6 +808,125 @@ export function isAutoOcSlowWindowAbortReason(reason: string | null | undefined)
   return reason === 'workload-hung' || reason === 'workload-stalled';
 }
 
+/** What a VRAM window's failure means for the sweep. Shared by every runner
+ *  so the same VRAM evidence is handled identically in Core, VF and Undervolt. */
+export type VramFailureAction = 'pass' | 'step-back' | 'tdr-recovery' | 'fatal' | 'cancelled';
+
+export interface VramFailureEvidence {
+  outcome?: string | null;
+  abortReason?: string | null;
+  /** Window-local deltas (never lifetime totals). */
+  artifactDelta?: number | null;
+  wheaDelta?: number | null;
+  tdrDelta?: number | null;
+  thresholdDelta?: number | null;
+  driverFaultDelta?: number | null;
+  samples?: number | null;
+  checks?: number | null;
+  allocationComplete?: boolean | null;
+  /** The host ended the session during this window. */
+  sessionEnded?: boolean | null;
+  /** False when no session ever started running (start refused / never ran). */
+  sessionStarted?: boolean | null;
+  tempC?: number | null;
+  abortTemperatureC?: number | null;
+  causes?: ReadonlyArray<{ kind: string }> | null;
+}
+
+/** Native abort reasons that are evidence about the value under test (or an
+ *  inconclusive window): the step fails, the sweep steps back one VRAM step
+ *  and validates the kept tuple for 60 s. Never a blanket fatal. */
+export const VRAM_STEP_BACK_ABORT_REASONS: readonly string[] = [
+  'artifact-error', 'artifact-progress', 'whea', 'gpu-temperature', 'not-stressing',
+  'workload-hung', 'workload-stalled', 'workload-error', 'driver-fault',
+  'sysman-reset-required', 'sysman-memory-degraded',
+];
+
+/** One rung of the bounded failure-escalation ladder for a tuple
+ * (primary tuning axis, VRAM). Rung 0 is the tuple under test; each
+ * following rung reduces exactly one axis by one step. */
+export interface EscalationRung {
+  primary: number;
+  vram: number | null;
+  rung: 'top' | 'vram-1' | 'vram-2' | 'primary-1' | 'primary-2';
+}
+
+/**
+ * The bounded escalation ladder for consecutive failures (TDR or soft
+ * artifact/health) in one recovery chain:
+ *   1st failure -> VRAM one step back (last verified value), 60 s retest;
+ *   2nd consecutive -> VRAM one additional step back (or stock floor);
+ *   3rd consecutive -> primary axis one step back, VRAM kept reduced.
+ * A caller walks the rungs in order, one 60 s window per distinct tuple;
+ * a passing 60 s window resets the caller's consecutive-failure count,
+ * and exhausting the ladder falls back to the existing restore path.
+ * When VRAM is excluded, unavailable, or already at its floor, the
+ * ladder steps the primary axis instead (two bounded primary rungs).
+ * Floors are never crossed and consecutive duplicates are removed.
+ */
+export function planEscalationLadder(input: {
+  primary: number; primaryFloor: number; primaryStep: number;
+  vram: number | null; vramFloor: number | null; vramStep: number;
+  vramAvailable: boolean;
+}): EscalationRung[] {
+  const out: EscalationRung[] = [];
+  const push = (primary: number, vram: number | null, rung: EscalationRung['rung']): void => {
+    const last = out[out.length - 1];
+    if (last && last.primary === primary && last.vram === vram) return;
+    out.push({ primary, vram, rung });
+  };
+  let primary = input.primary;
+  let vram = input.vram;
+  push(primary, vram, 'top');
+  const vramUsable = input.vramAvailable && vram !== null && input.vramFloor !== null && vram > input.vramFloor + 1e-9;
+  const stepPrimary = (): boolean => {
+    if (!(primary > input.primaryFloor + 1e-9)) return false;
+    primary = Math.max(input.primaryFloor, primary - Math.max(1, input.primaryStep));
+    return true;
+  };
+  if (vramUsable) {
+    const floor = input.vramFloor as number;
+    vram = Math.max(floor, (vram as number) - Math.max(1, input.vramStep));
+    push(primary, vram, 'vram-1');
+    if (vram > floor + 1e-9) {
+      vram = Math.max(floor, vram - Math.max(1, input.vramStep));
+      push(primary, vram, 'vram-2');
+    }
+    if (stepPrimary()) push(primary, vram, 'primary-1');
+  } else {
+    if (stepPrimary()) push(primary, vram, 'primary-1');
+    if (stepPrimary()) push(primary, vram, 'primary-2');
+  }
+  return out;
+}
+
+export function classifyVramFailure(evidence: VramFailureEvidence): VramFailureAction {
+  const outcome = String(evidence.outcome ?? '');
+  if (outcome === 'cancelled') return 'cancelled';
+  if (evidence.sessionStarted === false) return 'fatal';
+  const reason = evidence.abortReason ?? null;
+  const causes = evidence.causes ?? [];
+  const tdr = outcome === 'tdr' || reason === 'tdr' || reason === 'device-removed'
+    || (typeof evidence.tdrDelta === 'number' && evidence.tdrDelta > 0)
+    || causes.some((cause) => cause.kind === 'tdr');
+  if (tdr) return 'tdr-recovery';
+  if (outcome === 'passed') return 'pass';
+  if (reason !== null && VRAM_STEP_BACK_ABORT_REASONS.includes(reason)) return 'step-back';
+  const positive = (value: number | null | undefined): boolean => typeof value === 'number' && value > 0;
+  if (positive(evidence.artifactDelta) || positive(evidence.wheaDelta)
+    || positive(evidence.thresholdDelta) || positive(evidence.driverFaultDelta)) return 'step-back';
+  const softCauses = new Set(['artifact', 'whea', 'threshold', 'driver-fault', 'allocation-incomplete', 'load-collapse', 'unmeasured-throughput', 'clock-loss', 'early-session-end', 'reach-shortfall']);
+  if (outcome !== 'passed' && causes.some((cause) => softCauses.has(cause.kind))) return 'step-back';
+  if (typeof evidence.tempC === 'number' && typeof evidence.abortTemperatureC === 'number'
+    && evidence.tempC > evidence.abortTemperatureC) return 'step-back';
+  if (evidence.allocationComplete === false) return 'step-back';
+  if (['failed', 'warning', 'health', 'thermal', 'thermal-abort', 'hung', 'workload-hung', 'driver-fault', 'artifact', 'whea'].includes(outcome)) return 'step-back';
+  // A bare generic abort with no attributable evidence (and no soft delta or
+  // cause) is an honest infrastructure stop, named by its detail; it is never
+  // silently relabelled as VRAM instability.
+  return 'fatal';
+}
+
 /**
  * The abort reasons ONE window may be retried on: the slow-window class plus
  * `workload-error`, a workload that failed before it could stress the GPU.
@@ -856,9 +980,9 @@ export function wheaCoverageWarning(whea: AutoOcSoakStatus['whea'], warning?: Au
   const stage = warning?.stage ?? whea?.stage ?? (whea?.checked === true && whea.available === true ? 'ok' : 'unchecked');
   const reason = warning?.reasonCode ?? whea?.reasonCode;
   const messages: Record<string, string> = {
-    'display-baseline': 'the display-driver event baseline could not be read',
+    'display-baseline': 'display-driver baseline unreadable',
     'whea-query': 'the Event Log query failed',
-    'display-fault': 'display-driver fault events could not be read',
+    'display-fault': 'display-driver fault events unreadable',
     identity: 'the GPU identity was unavailable for attribution',
     process: 'the Event Log query process failed',
     parse: 'the Event Log query returned malformed output',
@@ -867,7 +991,7 @@ export function wheaCoverageWarning(whea: AutoOcSoakStatus['whea'], warning?: Au
     ok: 'hardware-error monitoring was interrupted',
   };
   const reasons: Record<string, string> = {
-    'channel-unreadable': 'the System event log could not be read',
+    'channel-unreadable': 'System event log unreadable',
     'provider-missing': 'this image has no WHEA provider',
     'access-denied': 'access to the System event log was denied',
     'identity-unavailable': 'the GPU identity was unavailable for attribution',
@@ -875,8 +999,7 @@ export function wheaCoverageWarning(whea: AutoOcSoakStatus['whea'], warning?: Au
     'unsupported-host': 'this host does not support WHEA monitoring',
   };
   const message = (reason && reasons[reason]) || messages[stage] || 'hardware-error monitoring was unavailable';
-  return 'WHEA / hardware-error log not readable (' + stage + '): ' + message
-    + '; corrected-error detection was unavailable.';
+  return 'WHEA log not readable (' + stage + '): ' + message + '.';
 }
 
 export interface AutoOcSoakStatus {
@@ -1118,8 +1241,7 @@ export function classifyAutoOcSoak(
     return {
       outcome: 'driver-fault',
       detail: renderFault
-        ? 'WebView2 ' + renderFault.kind + ' was reported during the stress test (driver-fault);'
-          + ' the workload counters alone cannot clear it.'
+        ? 'WebView2 ' + renderFault.kind + ' during stress test; counters cannot clear it.'
         : driverFaults > 0
           ? driverFaults + ' Display driver fault(s) during the stress test.'
           : 'A Display driver fault occurred during the stress test.',
@@ -1167,8 +1289,7 @@ export function classifyAutoOcSoak(
   if (isAutoOcSlowWindowAbortReason(reason)) {
     return {
       outcome: 'workload-hung',
-      detail: 'The stress workload stopped retiring work in this window ('
-        + reason + '), so the step is inconclusive; the sweep steps back and continues.',
+      detail: 'Workload stopped retiring work (' + reason + '); step inconclusive.',
     };
   }
   if (reason === 'workload-error') {
