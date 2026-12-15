@@ -1,7 +1,6 @@
 import { el, clear } from '../dom.ts';
 import { toast } from './toast.ts';
-
-const ROOT_ID = 'modal-root';
+import { modalRootEl } from './modal-dialog.ts';
 
 type RecordingShareDialogOptions = {
   fileName: string;
@@ -145,18 +144,10 @@ function renderClipPreview(previewUrl: string | null | undefined): HTMLElement {
   return stage;
 }
 
-function modalRoot(): HTMLElement {
-  const existing = document.getElementById(ROOT_ID);
-  if (existing) return existing;
-  const root = el('div', { id: ROOT_ID });
-  document.body.append(root);
-  return root;
-}
-
 /** Local clip actions styled like the capture workflow: preview, name, then
  * copy the finished file or reveal its containing folder. No upload occurs. */
 export function showRecordingShareDialog(options: RecordingShareDialogOptions): RecordingShareDialogHandle {
-  const root = modalRoot();
+  const root = modalRootEl();
   clear(root);
   let actionBusy = false;
   let isLoading = options.loading === true;

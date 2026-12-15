@@ -7,6 +7,7 @@
 import { el, clear } from '../dom.ts';
 import { api } from '../ipc.ts';
 import { toast } from './toast.ts';
+import { trapTabKey } from './modal-dialog.ts';
 import type { PageContext } from '../router.ts';
 import type {
   ApplyResponse, AutoOcGate, Capabilities, DeviceInfo, DeviceState, Settings, StabilityRunStatus,
@@ -338,21 +339,7 @@ export function showAutoOcModal(ctx: PageContext, trigger?: HTMLElement | null):
       requestClose();
       return;
     }
-    if (event.key !== 'Tab') return;
-    const focusable = Array.from(panel.querySelectorAll<HTMLElement>(
-      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-    )).filter((node) => node.offsetParent !== null || node === document.activeElement);
-    if (focusable.length === 0) { event.preventDefault(); panel.focus(); return; }
-    const first = focusable[0];
-    const last = focusable[focusable.length - 1];
-    const current = document.activeElement;
-    if (event.shiftKey && (current === first || !panel.contains(current))) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && (current === last || !panel.contains(current))) {
-      event.preventDefault();
-      first.focus();
-    }
+    trapTabKey(panel, event, { visibleOnly: true });
   }
 
   activeTeardown = close;

@@ -1,10 +1,10 @@
 import { el } from '../dom.ts';
+import { modalRootEl, showConfirmModal } from './modal-dialog.ts';
 import type { IntelDriverKind, IntelDriverRelease } from '../pure/intel-driver-updates.ts';
 import { api } from '../ipc.ts';
 import { formatDriverSize } from '../pure/driver.ts';
 import { renderIntelDriverChangelog } from './intel-driver-changelog.ts';
 
-const ROOT_ID = 'modal-root';
 type DriverDownloadProgress = { kind: IntelDriverKind; version: string; bytesDownloaded: number; totalBytes: number; percent: number };
 type DriverDownloadApi = {
   intelDriverDownloadStart(kind: IntelDriverKind, version: string, acceptedIntelLicense: boolean): Promise<{ downloaded: true; sizeBytes: number }>;
@@ -16,40 +16,23 @@ type DriverDownloadApi = {
 const driverApi = api as typeof api & DriverDownloadApi;
 
 export function confirmIntelDriverInstall(): Promise<boolean> {
-  const root = document.getElementById(ROOT_ID) ?? (() => {
-    const created = el('div', { id: ROOT_ID });
-    document.body.append(created);
-    return created;
-  })();
-  root.replaceChildren();
-  return new Promise((resolve) => {
-    let settled = false;
-    let overlay: HTMLElement | null = null;
-    let observer: MutationObserver | null = null;
-    const finish = (confirmed: boolean) => {
-      if (settled) return;
-      settled = true;
-      observer?.disconnect();
-      observer = null;
-      if (overlay && root.contains(overlay)) root.replaceChildren();
-      resolve(confirmed);
-    };
-    const cancel = el('button', { class: 'btn', type: 'button', text: 'Cancel', onClick: () => finish(false) });
-    const install = el('button', { class: 'btn btn-primary', type: 'button', text: 'Install Driver', onClick: () => finish(true) });
-    const confirmationOverlay = el('div', { class: 'modal-overlay' }, [
-      el('div', { class: 'modal intel-driver-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'intel-driver-install-confirm-title', 'aria-describedby': 'intel-driver-install-confirm-description' }, [
-        el('h2', { class: 'modal-title', id: 'intel-driver-install-confirm-title', text: 'Install Intel Driver?' }),
-        el('p', { class: 'modal-text', id: 'intel-driver-install-confirm-description', text: 'The Intel interactive installer will open. Arc Power will close after it launches.' }),
-        el('div', { class: 'modal-actions intel-driver-dialog-actions' }, [cancel, install]),
-      ]),
-    ]);
-    overlay = confirmationOverlay;
-    root.append(confirmationOverlay);
-    observer = new MutationObserver((records) => {
-      if (records.some((record) => Array.from(record.removedNodes).includes(confirmationOverlay))) finish(false);
-    });
-    observer.observe(root, { childList: true });
-    cancel.focus();
+  // Shell extracted to showConfirmModal; the MutationObserver settle is
+  // preserved via settleOnRemoval (observer on root childList watching
+  // removal of THIS overlay node, settling false) - replacing root
+  // children (e.g. opening the update dialog) resolves false promptly.
+  // The dashboard transition state machine above this shell is unchanged.
+  return showConfirmModal({
+    title: 'Install Intel Driver?',
+    titleId: 'intel-driver-install-confirm-title',
+    body: 'The Intel interactive installer will open. Arc Power will close after it launches.',
+    bodyId: 'intel-driver-install-confirm-description',
+    describedById: 'intel-driver-install-confirm-description',
+    confirmLabel: 'Install Driver',
+    confirmClass: 'btn btn-primary',
+    cancelClass: 'btn',
+    modalClass: 'intel-driver-dialog',
+    actionsClass: 'intel-driver-dialog-actions',
+    settleOnRemoval: true,
   });
 }
 
@@ -60,11 +43,7 @@ export function showIntelDriverUpdateDialog(
   initiallyDownloaded = false,
   onDownloaded: () => void = () => undefined,
 ): void {
-  const root = document.getElementById(ROOT_ID) ?? (() => {
-    const created = el('div', { id: ROOT_ID });
-    document.body.append(created);
-    return created;
-  })();
+  const root = modalRootEl();
   root.replaceChildren();
   let closed = false;
   let downloading = false;

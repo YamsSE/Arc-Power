@@ -26,6 +26,7 @@ import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
 import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
 import { ensureWaiver } from '../components/waiver-dialog.ts';
+import { modalRootEl, showConfirmModal, trapTabKey } from '../components/modal-dialog.ts';
 import { applyFailureText, CONTROL_LABELS, shouldRetryWaiverApply } from '../pure/errors.ts';
 import { isNoopApply, validateSettingsPayload, profileApplyOutcome, tuningStateIsStock, vfDivergenceMessage } from '../pure/settings.ts';
 import { showAutoOcModal } from '../components/auto-oc-modal.ts';
@@ -44,7 +45,7 @@ import { bootApplyState, startupBlocked } from '../pure/startup-preferences.ts';
 import { activeProfileMap, canonicalProfileById, deletedProfileWasActive as wasDeletedProfileActive, profileMatchesGpu, resolveActiveProfile, validActiveProfiles as resolveValidActiveProfiles } from '../pure/active-profile.ts';
 import { loadProfilesDeviceState, profilesDeviceStateAvailable } from '../pure/profiles-device-state.ts';
 import { artworkInitials, artworkTone, fallbackArtworkKey, GAME_ARTWORK_FALLBACK_SRC, gameArtworkModel, isDataImage, isSafeArtworkKey, MAX_GAME_ARTWORK_DATA_LENGTH } from '../pure/game-artwork.ts';
-import { profileDraftFanMode, profileEditControlSupported, profileEditFanModeOptions, profileEditGpuLockVisible, profileEditUnavailableReason, profileEditVisibleScalarKeys, profileEditorShouldCloseOnEscape, profileEditorTabbables, profileEditorTabWrapTargetIndex, profileFanSettingsFromDraft, PROFILE_EDIT_SETTING_KEYS, validateProfileEditSettings } from '../pure/profile-editor.ts';
+import { profileDraftFanMode, profileEditControlSupported, profileEditFanModeOptions, profileEditGpuLockVisible, profileEditUnavailableReason, profileEditVisibleScalarKeys, profileEditorShouldCloseOnEscape, profileEditorTabbables, profileFanSettingsFromDraft, PROFILE_EDIT_SETTING_KEYS, validateProfileEditSettings } from '../pure/profile-editor.ts';
 import { effectiveFanModes } from '../pure/fan-modes.ts';
 import { addPointAtMidGap, curveDomain, fanCurvePresets, MIN_CURVE_POINTS, movePoint, removePoint } from '../pure/curve.ts';
 import { fanAxis, fanCurvePlot } from '../components/fan-curve-view.ts';
@@ -600,20 +601,10 @@ function gameBannerTile(banner: string | undefined, artwork: string | undefined,
 // Minimal prompt/confirm modals (same modal-root as the waiver dialog)
 // ---------------------------------------------------------------------------
 
-const ROOT_ID = 'modal-root';
-
-function modalRoot(): HTMLElement {
-  let root = document.getElementById(ROOT_ID);
-  if (!root) {
-    root = el('div', { id: ROOT_ID });
-    document.body.append(root);
-  }
-  return root;
-}
 
 function promptModal(title: string, initial: string): Promise<string | null> {
   return new Promise((resolve) => {
-    const root = modalRoot();
+    const root = modalRootEl();
     clear(root);
     const close = (value: string | null) => {
       clear(root);
@@ -649,23 +640,11 @@ function promptModal(title: string, initial: string): Promise<string | null> {
 export { promptModal };
 
 function confirmModal(title: string, text: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const root = modalRoot();
-    clear(root);
-    const close = (yes: boolean) => {
-      clear(root);
-      resolve(yes);
-    };
-    root.append(el('div', { class: 'modal-overlay' }, [
-      el('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true' }, [
-        el('h2', { class: 'modal-title', text: title }),
-        el('p', { class: 'modal-text', text }),
-        el('div', { class: 'modal-actions' }, [
-          el('button', { class: 'btn btn-ghost', text: 'Cancel', onClick: () => close(false) }),
-          el('button', { class: 'btn btn-danger', text: 'Delete', onClick: () => close(true) }),
-        ]),
-      ]),
-    ]));
+  return showConfirmModal({
+    title,
+    body: text,
+    confirmLabel: 'Delete',
+    confirmClass: 'btn btn-danger',
   });
 }
 
@@ -1381,7 +1360,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     const originalKnown = Object.fromEntries(PROFILE_EDIT_SETTING_KEYS
       .filter((key) => Object.hasOwn(originalSettings, key))
       .map((key) => [key, (originalSettings as Record<string, unknown>)[key]])) as Settings;
-    const root = modalRoot();
+    const root = modalRootEl();
     clear(root);
     const titleId = 'profile-editor-title-' + profile.id.replace(/[^a-zA-Z0-9_-]/g, '-');
     let cleanupEditorUi: (() => void) | null = null;
@@ -1822,15 +1801,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         if (profileEditorShouldCloseOnEscape(saving)) close();
         return;
       }
-      if (event.key !== 'Tab') return;
-      const focusable = profileEditorTabbables(dialog);
-      if (focusable.length === 0) { event.preventDefault(); dialog.focus(); return; }
-      const index = focusable.indexOf(document.activeElement as HTMLElement);
-      const activeIndex = index < 0 ? null : index;
-      const wrapTarget = profileEditorTabWrapTargetIndex(focusable.length, activeIndex, event.shiftKey);
-      if (wrapTarget === null) return;
-      event.preventDefault();
-      focusable[wrapTarget].focus();
+      trapTabKey(dialog, event, { focusables: profileEditorTabbables(dialog) });
     });
 
     form.addEventListener('submit', (event: Event) => {

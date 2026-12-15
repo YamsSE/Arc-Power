@@ -16,6 +16,7 @@ import { el, clear } from '../dom.ts';
 import type { Page, PageContext } from '../router.ts';
 import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
+import { showConfirmModal } from '../components/modal-dialog.ts';
 import { showRecordingHotkeyDialog } from '../components/recording-hotkey-dialog.ts';
 import { openChangelogDialog, isChangelogDialogOpen } from '../components/changelog-dialog.ts';
 import { PREVIEW_CHANGELOG, normalizeCurrentVersion, resolveManualChangelog } from '../pure/changelog.ts';
@@ -32,27 +33,11 @@ import { launchPreferenceCheckbox, launchPreferenceState, saveLaunchPreference, 
 import { pageVisitIsAlive } from '../pure/page-visit.ts';
 
 function showMaintenanceConfirm(title: string, message: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const root = document.getElementById('modal-root') ?? (() => {
-      const node = el('div', { id: 'modal-root' });
-      document.body.append(node);
-      return node;
-    })();
-    clear(root);
-    const close = (confirmed: boolean): void => {
-      clear(root);
-      resolve(confirmed);
-    };
-    root.append(el('div', { class: 'modal-overlay' }, [
-      el('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true' }, [
-        el('h2', { class: 'modal-title', text: title }),
-        el('p', { class: 'modal-text', text: message }),
-        el('div', { class: 'modal-actions' }, [
-          el('button', { class: 'btn btn-ghost', text: 'Cancel', onClick: () => close(false) }),
-          el('button', { class: 'btn btn-danger', text: title, onClick: () => close(true) }),
-        ]),
-      ]),
-    ]));
+  return showConfirmModal({
+    title,
+    body: message,
+    confirmLabel: title,
+    confirmClass: 'btn btn-danger',
   });
 }
 
