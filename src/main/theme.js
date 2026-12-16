@@ -4,6 +4,7 @@
 
 export const THEME_BACKGROUNDS = Object.freeze({
   dark: '#0f1116',
+  classic: '#070a1c',
   midnight: '#0b1020',
   light: '#f2f4f8',
   red: '#1a0d10',

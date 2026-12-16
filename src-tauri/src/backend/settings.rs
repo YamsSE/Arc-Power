@@ -11,7 +11,7 @@ pub const TELEMETRY_POLL_MS_DEFAULT: u64 = 600;
 
 /// The persisted UI themes. The settings patch validator reuses this list so a
 /// garbage `theme` patch keeps the current value instead of resetting it.
-pub(crate) const THEMES: &[&str] = &["dark", "midnight", "light", "red", "yellow"];
+pub(crate) const THEMES: &[&str] = &["dark", "classic", "midnight", "light", "red", "yellow"];
 const POSITIONS: &[&str] = &["top-left", "top-right", "bottom-left", "bottom-right"];
 const STATS: &[&str] = &["fps", "fps-avg", "fps-01pct-low", "fps-1pct-low", "fps-99pct", "api", "cpu-util", "cpu-clock", "cpu-temp", "cpu-power", "memory-util", "gpu-util", "gpu-clock", "gpu-voltage", "gpu-temp", "gpu-power", "gpu-fan", "gpu-mem-clock", "gpu-vram", "gpu-vram-temp", "frametime"];
 const DEFAULT_STATS: &[&str] = &["cpu-util", "cpu-temp", "cpu-power", "memory-util", "gpu-util", "gpu-temp", "gpu-power", "gpu-vram", "fps", "api", "frametime"];

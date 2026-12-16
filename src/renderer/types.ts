@@ -1253,7 +1253,7 @@ export interface ProfileSettingsState {
   /** Persisted GPU selection; numeric ids without deviceKey are unverified. */
   deviceId: number | null;
   deviceKey: string | null;
-  /** 1.0.1: the persisted UI theme ('dark'|'midnight'|'light'; absent on
+  /** 1.0.1: the persisted UI theme ('dark'|'classic'|'midnight'|'light'|…; absent on
    *  old files -> 'dark' - the absent-field default, no schema bump). */
   theme: Theme;
   /** M5: software overlay settings. */

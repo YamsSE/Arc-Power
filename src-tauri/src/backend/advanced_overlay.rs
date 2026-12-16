@@ -22,7 +22,7 @@ pub const PANEL_WIDTH: f64 = 360.0;
 pub const PANEL_HEIGHT: f64 = 616.0;
 pub const PANEL_MARGIN: f64 = 8.0;
 
-const THEMES: &[&str] = &["dark", "midnight", "light", "red", "yellow"];
+const THEMES: &[&str] = &["dark", "classic", "midnight", "light", "red", "yellow"];
 const STATS: &[&str] = &[
     "fps", "fps-avg", "fps-01pct-low", "fps-1pct-low", "fps-99pct", "api",
     "cpu-util", "cpu-clock", "cpu-temp", "cpu-power", "memory-util", "gpu-util",

@@ -45,6 +45,7 @@ function showMaintenanceConfirm(title: string, message: string): Promise<boolean
 /** 1.0.4 Themes: the display label per theme id (the swatch buttons). */
 const THEME_LABELS: Record<Theme, string> = {
   dark: 'Dark Steel',
+  classic: 'Arc Classic',
   midnight: 'Midnight',
   light: 'Arctic Light',
   red: 'Red',

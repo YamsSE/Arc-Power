@@ -1012,8 +1012,8 @@ export async function runUiVerify(win, backend, store, getTrayRebuilds = () => 0
   if (win.isDestroyed()) fail('M52: ui-verify window exited after the maintenance action');
   step('m52-maintenance', 'M52: Settings maintenance card rendered, click dispatched one app:clear-cache-restart call, verifier remained alive');
   // Flip to light: the theme chip applies + persists immediately.
-  if (!(await js(`document.querySelectorAll('button.theme-option').length === 5`))) {
-    fail('M51: Settings must expose exactly five software theme swatches');
+  if (!(await js(`document.querySelectorAll('button.theme-option').length === 6`))) {
+    fail('M51: Settings must expose exactly six software theme swatches');
   }
   if (!(await js(`!!document.querySelector('button.theme-option[data-theme-option="light"]')`))) {
     fail('M17c: the Settings page theme chips are missing');
@@ -5448,7 +5448,7 @@ step('m4d-settings-roundtrips', `Settings: Close to tray / Start minimized round
   // fresh reload below re-boots WITHOUT the waiver prompt (M4-D permanent
   // acceptance) and the persisted theme must survive a REAL renderer reload
   // (M3 - the boot sequence re-applies it from the envelope). The pins:
-  //   1. the card renders 5 swatches (button[data-theme-option=...]) with
+  //   1. the card renders 6 swatches (button[data-theme-option=...]) with
   //      class-driven color chips (CSP-safe) and the current theme marked
   //      .active;
   //   2. selecting Midnight flips the <html> attribute AND the COMPUTED
@@ -5462,10 +5462,10 @@ step('m4d-settings-roundtrips', `Settings: Close to tray / Start minimized round
   await js(`location.hash = '#/settings'`);
   await sleep(250);
   const themeOption = (t) => `document.querySelector('.theme-option[data-theme-option="${t}"]')`;
-  if (!(await waitFor(win, `document.querySelectorAll('.theme-option').length === 5`, 5000))) {
-    fail(`M51: the Theme card renders ${await js(`document.querySelectorAll('.theme-option').length`)} swatches (expected 5)`);
+  if (!(await waitFor(win, `document.querySelectorAll('.theme-option').length === 6`, 5000))) {
+    fail(`M51: the Theme card renders ${await js(`document.querySelectorAll('.theme-option').length`)} swatches (expected 6)`);
   }
-  for (const t of ['dark', 'midnight', 'light', 'red', 'yellow']) {
+  for (const t of ['dark', 'classic', 'midnight', 'light', 'red', 'yellow']) {
     if (!(await js(`!!${themeOption(t)}`))) fail(`M51: the Theme card has no ${t} swatch`);
     if (!(await js(`!!document.querySelector('.swatch-chip.swatch-${t}')`))) fail(`M51: the ${t} swatch has no class-driven color chip`);
   }
@@ -5475,7 +5475,7 @@ step('m4d-settings-roundtrips', `Settings: Close to tray / Start minimized round
   if (!(await js(`${themeOption('dark')}.classList.contains('active')`))) {
     fail(`M51: the current persisted swatch is not Dark Steel (theme='${await js(`document.documentElement.dataset.theme ?? ''`)}')`);
   }
-  step('themes-card', 'M51: Theme card renders the 5 swatches (dark/midnight/light/red/yellow, class-driven chips) with Dark Steel active after the default restore');
+  step('themes-card', 'M51: Theme card renders the 6 swatches (dark/classic/midnight/light/red/yellow, class-driven chips) with Dark Steel active after the default restore');
 
   // Midnight: attribute + computed --bg + persisted + active swatch.
   await js(`${themeOption('midnight')}.click()`);
@@ -5506,7 +5506,7 @@ step('m4d-settings-roundtrips', `Settings: Close to tray / Start minimized round
   // Light: attribute + computed --bg (the Arctic palette) + persisted.
   await js(`location.hash = '#/settings'`);
   await sleep(250);
-  if (!(await waitFor(win, `document.querySelectorAll('.theme-option').length === 5`, 5000))) fail('M51: the Theme card did not re-render all five swatches after the reload');
+  if (!(await waitFor(win, `document.querySelectorAll('.theme-option').length === 6`, 5000))) fail('M51: the Theme card did not re-render all six swatches after the reload');
   await js(`${themeOption('light')}.click()`);
   if (!(await waitFor(win, `document.documentElement.dataset.theme === 'light'`, 5000))) fail('1.0.1: selecting Light did not set the attribute');
   if (!(await waitFor(win, `getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() === '#f2f4f8'`, 5000))) {

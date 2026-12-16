@@ -77,6 +77,37 @@
   --chrome-titlebar-bg: #0D1430;
 }
 
+/* Arc Classic: colour-identical to the default dark palette above
+   (token-for-token, incl. chrome tokens); only the nav chrome differs
+   (pre-dock sidebar, restored at the end of the promoted block).
+   Radius/font tokens are global (:root) in every theme, as elsewhere. */
+[data-theme="classic"] {
+  --bg: #070A1C;
+  --bg-elev: #0E1430;
+  --bg-inset: #151C40;
+  --border: #273362;
+  --border-strong: #3A4B8A;
+  --text: #EFF1FF;
+  --text-muted: #ADB7DF;
+  --text-dim: #7F8CBA;
+  --text-secondary: var(--text-muted);
+  --accent: #8EA2FF;
+  --accent-strong: #6478FF;
+  --accent-rgb: 142, 162, 255;
+  --accent-soft: rgba(var(--accent-rgb), 0.13);
+  --brand-highlight: #B9C4FF;
+  --on-accent: #0B102A;
+  --success: #34d399;
+  --warn: #fbbf24;
+  --error: #f87171;
+  --danger: #ef4444;
+  --shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
+  --bg-panel: #0A0F28;
+  --control-bg: #121A3A;
+  --chrome-bg: #0B1128;
+  --chrome-titlebar-bg: #0D1430;
+}
+
 /* ------------------------------------------------------------------ themes
    1.0.1 - three UI themes (Settings > Theme). Dark Steel stays on :root
    ( black/gray default - unchanged); the [data-theme] blocks
@@ -9209,7 +9240,8 @@ input[type="number"] {
    conflicts with any dock/dashboard selector here.
    ------------------------------------------------------------------ */
 
-html[data-theme="dark"] body:has(#app-body) {
+html[data-theme="dark"] body:has(#app-body),
+html[data-theme="classic"] body:has(#app-body) {
   background:
     radial-gradient(1150px 640px at 80% -12%, rgba(100, 120, 255, .16), transparent 62%),
     radial-gradient(900px 640px at 8% 112%, rgba(56, 197, 255, .10), transparent 60%),
@@ -9226,7 +9258,8 @@ html[data-theme="dark"] body:has(#app-body) {
   background: linear-gradient(90deg, transparent, var(--accent-strong) 30%, var(--accent) 72%, transparent);
   pointer-events: none;
 }
-html[data-theme="dark"] .titlebar::after {
+html[data-theme="dark"] .titlebar::after,
+html[data-theme="classic"] .titlebar::after {
   background: linear-gradient(90deg, transparent, #6478FF 30%, #38C5FF 72%, transparent);
 }
 #gpu-header { background: transparent; }
@@ -9300,13 +9333,17 @@ html[data-theme="dark"] #sidebar::before {
 .sidebar-nav .sidebar-link.active .sidebar-icon,
 .sidebar-footer-settings.active .sidebar-icon { color: var(--on-accent); }
 html[data-theme="dark"] .sidebar-nav .sidebar-link.active,
-html[data-theme="dark"] .sidebar-footer-settings.active {
+html[data-theme="dark"] .sidebar-footer-settings.active,
+html[data-theme="classic"] .sidebar-nav .sidebar-link.active,
+html[data-theme="classic"] .sidebar-footer-settings.active {
   background: linear-gradient(180deg, #6478FF, #38C5FF);
   color: #050A1F;
   box-shadow: 0 6px 18px rgba(100, 120, 255, .34);
 }
 html[data-theme="dark"] .sidebar-nav .sidebar-link.active .sidebar-icon,
-html[data-theme="dark"] .sidebar-footer-settings.active .sidebar-icon { color: #050A1F; }
+html[data-theme="dark"] .sidebar-footer-settings.active .sidebar-icon,
+html[data-theme="classic"] .sidebar-nav .sidebar-link.active .sidebar-icon,
+html[data-theme="classic"] .sidebar-footer-settings.active .sidebar-icon { color: #050A1F; }
 html[data-theme="light"] .sidebar-nav .sidebar-link.active,
 html[data-theme="light"] .sidebar-footer-settings.active {
   background: linear-gradient(180deg, var(--accent-strong), var(--brand-highlight));
@@ -9372,7 +9409,8 @@ html[data-theme="light"] .sidebar-footer-settings.active {
   background: linear-gradient(180deg, var(--accent-strong), var(--accent));
   color: var(--on-accent);
 }
-html[data-theme="dark"] #app .oc-mode-btn.active {
+html[data-theme="dark"] #app .oc-mode-btn.active,
+html[data-theme="classic"] #app .oc-mode-btn.active {
   background: linear-gradient(180deg, #6478FF, #38C5FF);
   color: #050A1F;
 }
@@ -9438,39 +9476,158 @@ html[data-theme="dark"] #sidebar.dock-indicator-ready .sidebar-link.active.dock-
   #sidebar .sidebar-link,
   #sidebar .sidebar-footer-settings { transition: none; }
 }
-html[data-theme="dark"] .card { border-radius: var(--radius-card); }
+html[data-theme="dark"] .card,
+html[data-theme="classic"] .card { border-radius: var(--radius-card); }
 
 /* Dashboard (dark only): pulse gradient card, support-card surfaces
    and per-metric colours/sparklines, mirroring the round-3 DASH set. */
-html[data-theme="dark"] #app .dashboard-pulse-card {
+html[data-theme="dark"] #app .dashboard-pulse-card,
+html[data-theme="classic"] #app .dashboard-pulse-card {
   background: linear-gradient(145deg, #141C42 0%, #0A0F28 72%);
   border-color: color-mix(in srgb, #8EA2FF 34%, var(--border));
   border-radius: 12px;
   box-shadow: 0 14px 34px rgba(0, 0, 0, .36);
 }
-html[data-theme="dark"] #app .dashboard-supporting-grid > .card {
+html[data-theme="dark"] #app .dashboard-supporting-grid > .card,
+html[data-theme="classic"] #app .dashboard-supporting-grid > .card {
   background: #0E1533;
   border: 1px solid color-mix(in srgb, #8EA2FF 20%, var(--border));
   border-radius: 9px;
 }
-html[data-theme="dark"] .dashboard-pulse-metric {
+html[data-theme="dark"] .dashboard-pulse-metric,
+html[data-theme="classic"] .dashboard-pulse-metric {
   --pulse-metric-color: #38C5FF;
   background: rgba(21, 28, 64, .66);
   border: 1px solid color-mix(in srgb, var(--pulse-metric-color) 24%, var(--border));
   border-radius: 8px;
   padding: 10px;
 }
-html[data-theme="dark"] .dashboard-pulse-metric[data-pulse-metric="temperature"] { --pulse-metric-color: #FFB86B; }
-html[data-theme="dark"] .dashboard-pulse-metric[data-pulse-metric="power"] { --pulse-metric-color: #A78BFA; }
-html[data-theme="dark"] .dashboard-pulse-metric[data-pulse-metric="vram"] { --pulse-metric-color: #67E8F9; }
-html[data-theme="dark"] .dashboard-pulse-metric[data-pulse-metric] .dashboard-sparkline path:not(.dashboard-sparkline-baseline):not(.dashboard-sparkline-area) {
+html[data-theme="dark"] .dashboard-pulse-metric[data-pulse-metric="temperature"],
+html[data-theme="classic"] .dashboard-pulse-metric[data-pulse-metric="temperature"] { --pulse-metric-color: #FFB86B; }
+html[data-theme="dark"] .dashboard-pulse-metric[data-pulse-metric="power"],
+html[data-theme="classic"] .dashboard-pulse-metric[data-pulse-metric="power"] { --pulse-metric-color: #A78BFA; }
+html[data-theme="dark"] .dashboard-pulse-metric[data-pulse-metric="vram"],
+html[data-theme="classic"] .dashboard-pulse-metric[data-pulse-metric="vram"] { --pulse-metric-color: #67E8F9; }
+html[data-theme="dark"] .dashboard-pulse-metric[data-pulse-metric] .dashboard-sparkline path:not(.dashboard-sparkline-baseline):not(.dashboard-sparkline-area),
+html[data-theme="classic"] .dashboard-pulse-metric[data-pulse-metric] .dashboard-sparkline path:not(.dashboard-sparkline-baseline):not(.dashboard-sparkline-area) {
   stroke: var(--pulse-metric-color);
 }
-html[data-theme="dark"] .dashboard-pulse-metric[data-pulse-metric] .dashboard-sparkline-area {
+html[data-theme="dark"] .dashboard-pulse-metric[data-pulse-metric] .dashboard-sparkline-area,
+html[data-theme="classic"] .dashboard-pulse-metric[data-pulse-metric] .dashboard-sparkline-area {
   fill: var(--pulse-metric-color);
 }
-html[data-theme="dark"] .dashboard-supporting-grid > .sysinfo-card { --dashboard-card-accent: #38C5FF; }
-html[data-theme="dark"] .dashboard-supporting-grid > .device-card { --dashboard-card-accent: #A78BFA; }
+html[data-theme="dark"] .dashboard-supporting-grid > .sysinfo-card,
+html[data-theme="classic"] .dashboard-supporting-grid > .sysinfo-card { --dashboard-card-accent: #38C5FF; }
+html[data-theme="dark"] .dashboard-supporting-grid > .device-card,
+html[data-theme="classic"] .dashboard-supporting-grid > .device-card { --dashboard-card-accent: #A78BFA; }
+
+/* Arc Classic nav restore: the pre-dock sidebar layout, classic only.
+   Placed after every dock rule above (incl. compact neutralizer, media
+   fit, and the sliding indicator) so classic-scoped selectors win on
+   specificity/order; all other themes are untouched (attribute-gated).
+   Colour rules above are shared with dark via the extended selectors;
+   only this structural layout is classic-exclusive. */
+html[data-theme="classic"] #app-body {
+  display: grid;
+  grid-template-columns: var(--sidebar-width, 184px) 8px minmax(0, 1fr);
+}
+html[data-theme="classic"] #shell {
+  margin-bottom: 0;
+  height: auto;
+}
+html[data-theme="classic"] #sidebar {
+  position: static;
+  left: auto;
+  bottom: auto;
+  transform: none;
+  width: auto;
+  max-width: none;
+  height: auto;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 14px;
+  padding: 13px 10px 11px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border: none;
+  border-right: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--chrome-bg, var(--bg-elev));
+  backdrop-filter: none;
+  box-shadow: none;
+}
+html[data-theme="classic"] #sidebar::before { display: none; }
+html[data-theme="classic"] .sidebar-brand { display: flex; }
+html[data-theme="classic"] .sidebar-app-version { display: block; }
+html[data-theme="classic"] .sidebar-resize-handle { display: block; }
+html[data-theme="classic"] .sidebar-nav {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  overflow: visible;
+  scrollbar-width: auto;
+}
+html[data-theme="classic"] .sidebar-nav::-webkit-scrollbar { display: block; }
+html[data-theme="classic"] #app .sidebar-nav .sidebar-link {
+  border-radius: var(--radius-sm);
+  padding: 6px 9px;
+  white-space: normal;
+}
+html[data-theme="classic"] #app .sidebar-footer-settings {
+  border-radius: var(--radius-sm);
+  padding: 6px 9px;
+  white-space: normal;
+}
+html[data-theme="classic"] .sidebar-footer {
+  margin-top: auto;
+  padding-top: 9px;
+  border-top: 1px solid var(--border);
+  flex-direction: column;
+  align-items: stretch;
+}
+html[data-theme="classic"] #sidebar .sidebar-link,
+html[data-theme="classic"] #sidebar .sidebar-footer-settings,
+html[data-theme="classic"] #sidebar .sidebar-update-btn {
+  position: static;
+  z-index: auto;
+  transition: background-color .12s, color .12s;
+}
+html[data-theme="classic"] #sidebar .sidebar-link:focus-visible,
+html[data-theme="classic"] #sidebar .sidebar-footer-settings:focus-visible {
+  outline: revert;
+}
+html[data-theme="classic"] #sidebar .dock-active-indicator { display: none; }
+/* Compact (stored narrow width) behaves exactly as it did pre-dock. */
+html[data-theme="classic"] #app-body[data-sidebar-compact="true"] #sidebar {
+  padding-inline: 8px;
+  gap: 14px;
+}
+html[data-theme="classic"] #app-body[data-sidebar-compact="true"] .sidebar-brand {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  min-height: 34px;
+}
+html[data-theme="classic"] #app-body[data-sidebar-compact="true"] .sidebar-link-label {
+  display: none !important;
+}
+html[data-theme="classic"] #app-body[data-sidebar-compact="true"] .sidebar-nav {
+  align-items: center;
+}
+html[data-theme="classic"] #app-body[data-sidebar-compact="true"] .sidebar-link,
+html[data-theme="classic"] #app-body[data-sidebar-compact="true"] .sidebar-footer-settings {
+  width: 42px;
+  min-height: 42px;
+  justify-content: center;
+  padding: 0;
+}
+html[data-theme="classic"] #app-body[data-sidebar-compact="true"] .sidebar-footer-links {
+  flex-direction: column;
+  gap: 4px;
+}
+html[data-theme="classic"] #app-body[data-sidebar-compact="true"] #sidebar .sidebar-link:focus-visible::after {
+  display: block;
+}
 
 /* Changelog dialog (first-launch What's new). Appended Slice 2 rules only;
    every colour/radius/type value comes from the theme tokens above so every

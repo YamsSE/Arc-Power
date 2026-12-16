@@ -7,7 +7,7 @@
 // owner) and src/main/ipc-core.js (the envelope validation); keep the three
 // lists in lockstep.
 
-export const THEMES = ['dark', 'midnight', 'light', 'red', 'yellow'] as const;
+export const THEMES = ['dark', 'classic', 'midnight', 'light', 'red', 'yellow'] as const;
 
 export type Theme = (typeof THEMES)[number];
 

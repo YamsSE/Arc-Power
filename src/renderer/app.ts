@@ -706,6 +706,13 @@ function syncDockIndicator(animate: boolean): void {
   const indicator = dock?.querySelector<HTMLElement>('.dock-active-indicator');
   const active = dock?.querySelector<HTMLElement>('.sidebar-link.active');
   if (!dock || !indicator || !active) return;
+  if (document.documentElement.dataset.theme === 'classic') {
+    // Arc Classic uses the pre-dock sidebar: no sliding pill, static
+    // active treatment only. The ResizeObserver/font syncs land here too.
+    dock.classList.remove('dock-indicator-ready');
+    indicator.style.display = 'none';
+    return;
+  }
   const dockRect = dock.getBoundingClientRect();
   const activeRect = active.getBoundingClientRect();
   if (!activeRect.width || !activeRect.height) {
