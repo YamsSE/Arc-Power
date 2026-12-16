@@ -28,9 +28,14 @@ namespace ArcPower.LhmBridge
                     IsCpuEnabled = true,
                     IsGpuEnabled = true,
                     IsMemoryEnabled = true,
-                    IsMotherboardEnabled = true,
-                    IsControllerEnabled = true,
-                    IsPowerMonitorEnabled = true,
+                    // Only CPU/GPU/Memory rows are consumed by either mapper
+                    // (Electron lhm-provider.js, Rust lhm_bridge.rs); the
+                    // Motherboard (SuperIO), Controller and PowerMonitor
+                    // groups are enumerated by nobody, so do not pay for
+                    // their Update()/serialization on every sample.
+                    IsMotherboardEnabled = false,
+                    IsControllerEnabled = false,
+                    IsPowerMonitorEnabled = false,
                     IsStorageEnabled = false,
                     IsNetworkEnabled = false,
                     IsBatteryEnabled = false,
