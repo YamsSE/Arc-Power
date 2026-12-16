@@ -302,6 +302,20 @@ export class GameProfileStore {
     this._mutation = Promise.resolve();
     this._tmpCounter = 0;
     this._catalogPathCache = null;
+    // Slice A fingerprint cache for loadCatalog: the game-tuning poll
+    // (400 ms) otherwise re-reads, re-parses and re-normalizes the whole
+    // game-profiles.json (artwork data URLs included) every tick. Keyed by
+    // stat fingerprint, dropped before every write through this store.
+    this._catalogCache = null;
+  }
+
+  _fileFingerprint(filePath) {
+    try {
+      const s = fs.statSync(filePath);
+      return `${s.ino}:${s.mtimeMs}:${s.size}:${s.ctimeMs}`;
+    } catch {
+      return null;
+    }
   }
 
   _ensureDir() {
@@ -324,6 +338,7 @@ export class GameProfileStore {
   }
 
   _writeAtomic(data) {
+    this._catalogCache = null;
     this._ensureDir();
     const tmp = `${this.filePath}.${process.pid}.${++this._tmpCounter}.tmp`;
     const fd = fs.openSync(tmp, 'w');
@@ -509,6 +524,10 @@ export class GameProfileStore {
 
   async loadCatalog() {
     return this._mutate(() => {
+      const fingerprint = this._fileFingerprint(this.filePath);
+      if (fingerprint !== null && this._catalogCache?.fingerprint === fingerprint) {
+        return this._catalogCache.result;
+      }
       const data = this._loadDataUnlocked();
       this._catalogPathCache = new Set(data.catalog.map((item) => item.exePath));
       // Installer/updater paths are pruned from the catalog projection, but
@@ -522,7 +541,15 @@ export class GameProfileStore {
           profileId: item.profileId,
           reason: 'installer-executable',
         }));
-      return { catalog: data.catalog, settings: data.settings, attention };
+      const result = { catalog: data.catalog, settings: data.settings, attention };
+      // Fingerprint AFTER the load: _loadDataUnlocked may persist a
+      // migration rewrite, and the cache must key on that final content.
+      // The projection is returned by reference on hits; mutating methods
+      // never consume loadCatalog's result as their write base (they
+      // re-load inside the same _mutate queue), and _writeAtomic drops
+      // this cache before any write lands.
+      this._catalogCache = { fingerprint: this._fileFingerprint(this.filePath), result };
+      return result;
     });
   }
 

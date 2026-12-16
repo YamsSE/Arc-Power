@@ -259,43 +259,59 @@ export function createGameTuningController(deps) {
       }
       pendingRestore = null;
     }
+    // Foreground-first (Slice A): detectProcess reads only Win32 window/
+    // process probes (foreground-api.js) and never touches the snapshot
+    // stores, so it runs before loadSnapshot. The death-restore and
+    // no-foreground paths below need no snapshot at all - skipping the
+    // load there is behavior-identical (the old order loaded a snapshot
+    // and then derived empty targets / restored without reading it).
     let processInfo = null;
-    let snapshot;
     try {
-      snapshot = await loadSnapshot();
       processInfo = await deps.foregroundApi.detectProcess();
     } catch {
       return;
     }
 
-    if (active) {
-      if (!isProcessAlive(active.pid)) {
-        const record = active;
-        active = null;
-        const remaining = await restore(record);
-        if (remaining.length > 0) {
-          pendingRestore = { ...record, targets: remaining };
-          return;
-        }
-      } else {
-        const nextTargets = await gameTargetsFor(processInfo, snapshot);
-        const foregroundExePath = canonicalExePath(processInfo?.exePath);
-        const sameProcess = foregroundExePath === active.exePath && processInfo?.pid === active.pid;
-        const nextSignature = sameProcess && nextTargets.length > 0 ? signatureOf(processInfo, nextTargets) : null;
-        if (sameProcess && nextSignature === active.signature) return;
-        // An unrelated foreground app does not end a live game session. A
-        // configured game handoff, or a changed/disabled assignment for the
-        // same process, must restore before the next apply.
-        if (!sameProcess && nextTargets.length === 0) return;
-        const record = active;
-        active = null;
-        const remaining = await restore(record);
-        if (remaining.length > 0) {
-          pendingRestore = { ...record, targets: remaining };
-          return;
-        }
-        failedAttempt = null;
+    if (active && !isProcessAlive(active.pid)) {
+      const record = active;
+      active = null;
+      const remaining = await restore(record);
+      if (remaining.length > 0) {
+        pendingRestore = { ...record, targets: remaining };
+        return;
       }
+      if (!processInfo) return;
+    } else if (!processInfo) {
+      // No readable foreground window: a live tracked session stays
+      // untouched, and with no session there is nothing to match.
+      return;
+    }
+
+    let snapshot;
+    try {
+      snapshot = await loadSnapshot();
+    } catch {
+      return;
+    }
+
+    if (active) {
+      const nextTargets = await gameTargetsFor(processInfo, snapshot);
+      const foregroundExePath = canonicalExePath(processInfo?.exePath);
+      const sameProcess = foregroundExePath === active.exePath && processInfo?.pid === active.pid;
+      const nextSignature = sameProcess && nextTargets.length > 0 ? signatureOf(processInfo, nextTargets) : null;
+      if (sameProcess && nextSignature === active.signature) return;
+      // An unrelated foreground app does not end a live game session. A
+      // configured game handoff, or a changed/disabled assignment for the
+      // same process, must restore before the next apply.
+      if (!sameProcess && nextTargets.length === 0) return;
+      const record = active;
+      active = null;
+      const remaining = await restore(record);
+      if (remaining.length > 0) {
+        pendingRestore = { ...record, targets: remaining };
+        return;
+      }
+      failedAttempt = null;
     }
 
     const targets = await gameTargetsFor(processInfo, snapshot);
