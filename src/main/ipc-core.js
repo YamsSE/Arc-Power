@@ -1839,6 +1839,10 @@ export function createIpcHandlers({
       },
       startSlowLane: (...args) => holder.current?.startSlowLane?.(...args),
       stopSlowLane: (...args) => holder.current?.stopSlowLane?.(...args),
+      // Slice B (F2): effective-cadence seam for the dedicated GPU-util
+      // lane (forwarded like the slow-lane lifecycle pair above).
+      setGpuUtilLaneCadenceMs: (...args) => holder.current?.setGpuUtilLaneCadenceMs?.(...args),
+      getGpuUtilLaneCadenceMs: (...args) => holder.current?.getGpuUtilLaneCadenceMs?.(...args),
     };
   }
   // M3-A/M3-B mock defaults: the read + apply mock adapters share ONE mock
@@ -2133,6 +2137,10 @@ export function createIpcHandlers({
       // a store read failure keeps the default cadence
     }
     if (generation !== telemetryGeneration) return;
+    // Slice B (F2): the dedicated GPU-util lane follows the same effective
+    // cadence as this push (stored in sys-stats; applied at timer
+    // creation/recreation - a running timer is re-created cleanly there).
+    try { sysStats.setGpuUtilLaneCadenceMs?.(pollMs); } catch { /* best effort */ }
     if (lhmTelemetry) {
       const sampleNow = async () => {
         const hybrid = await composeHybridTelemetry(null);
@@ -2226,6 +2234,9 @@ export function createIpcHandlers({
       // a store read failure keeps the default cadence
     }
     if (generation !== telemetryGeneration) return;
+    // Slice B (F2): the dedicated GPU-util lane follows this lane's
+    // effective cadence (see startNullTelemetry).
+    try { sysStats.setGpuUtilLaneCadenceMs?.(pollMs); } catch { /* best effort */ }
     // M30: an OS-only inventory row keeps the same selected-device telemetry
     // contract, but its measurements come from the matching vendor adapter
     // (or the selected OS stats only).  It must never enter the IGCL service
@@ -2512,6 +2523,9 @@ export function createIpcHandlers({
       pollMs = clampOverlayPollMs(s.overlayPollMs);
     } catch { /* retain the default cadence */ }
     if (generation !== overlayTelemetryGeneration) return;
+    // Slice B (F2): secondary overlay lanes share the one sys-stats GPU
+    // lane, so they apply the same effective cadence (idempotent there).
+    try { sysStats.setGpuUtilLaneCadenceMs?.(pollMs); } catch { /* best effort */ }
     const devices = await backend.listDevices();
     if (generation !== overlayTelemetryGeneration) return;
     const wantedRequests = Array.isArray(requests) ? requests : [];
@@ -2787,6 +2801,13 @@ export function createIpcHandlers({
   reconcileSysStatsReady = async () => {
     if (telemetry.size === 0 && overlayTelemetry.size === 0 && telemetryStarting.size === 0) return;
     try { await sysStats.startSlowLane?.(undefined, telemetryGeneration); } catch { /* best effort */ }
+    // Slice B (F2): a lane that started before the sys-stats holder landed
+    // applied its cadence to a no-op seam - re-apply the stored cadence now
+    // that the real adapter owns the GPU timer.
+    try {
+      const s = await store.loadSettings();
+      sysStats.setGpuUtilLaneCadenceMs?.(clampOverlayPollMs(s.overlayPollMs));
+    } catch { /* best effort */ }
     await Promise.all([...telemetry.values()].map(async (service) => {
       try { await service.sampleNow?.(); } catch { /* retain the live lane */ }
     }));
@@ -6665,6 +6686,11 @@ export function createIpcHandlers({
         // did; the null lane never read the value before - the slider was
         // dead on the GTX 980 box).
         if (overlayChanged.overlayPollMs !== undefined) {
+          // Slice B (F2): the dedicated GPU-util lane follows the new
+          // effective cadence too - re-created cleanly inside sys-stats
+          // (one timer), even when no push lane is currently running to
+          // restart below (the lane-start wiring re-applies it then).
+          try { sysStats.setGpuUtilLaneCadenceMs?.(overlayChanged.overlayPollMs); } catch { /* best effort */ }
           const ids = [...telemetry.entries()]
             .filter(([, svc]) => typeof svc.stop === 'function')
             .map(([id]) => id);

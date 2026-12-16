@@ -129,6 +129,17 @@ export const GPU_ENGINE_SAMPLE_INTERVAL_SEC = 1;
 // determines the effective refresh and the in-flight guard prevents overlap.
 export const GPU_UTIL_LANE_CADENCE_MS = TELEMETRY_POLL_MS_DEFAULT;
 
+// Slice B (F2): the GPU-util lane follows the EFFECTIVE overlayPollMs
+// (ipc-core clamps it to 100..2000, default 600, and passes the clamped
+// value here). These bounds mirror that clamp defensively for direct
+// deps/callers; a non-finite value degrades to the shared 600 ms default.
+export const GPU_UTIL_LANE_CADENCE_MIN_MS = 100;
+export const GPU_UTIL_LANE_CADENCE_MAX_MS = 2000;
+export function clampGpuUtilLaneCadenceMs(v) {
+  const n = typeof v === 'number' && Number.isFinite(v) ? v : GPU_UTIL_LANE_CADENCE_MS;
+  return Math.min(GPU_UTIL_LANE_CADENCE_MAX_MS, Math.max(GPU_UTIL_LANE_CADENCE_MIN_MS, Math.round(n)));
+}
+
 /**
  * The per-tick CIM query: the _Total processor FORMATTED counters (the OS's
  * own 0..100 "% Processor Time" and the "% Processor Performance" frequency
@@ -680,6 +691,9 @@ export function createCpuUtilReader(deps = {}) {
  *   enableDedicatedGpuSampler?: boolean, // M4-I: production-only GPU
  *                                  // Engine lane; test seams keep it off
  *                                  // unless explicitly enabled
+ *   gpuUtilLaneCadenceMs?: number, // Slice B (F2): initial GPU-util lane
+ *                                  // cadence (clamped 100..2000, default
+ *                                  // 600); setGpuUtilLaneCadenceMs changes it live
  *   load?: (name: string) => object,  // M17g: the injectable koffi load
  *                                  // (the cpu-util reader's test-harness seam)
  *   setInterval?: typeof setInterval,   // M17g: the slow-lane timer seam
@@ -772,6 +786,10 @@ export function createSysStats(deps = {}) {
   // query can take several seconds; sharing its in-flight guard would keep
   // the visible GPU percentage stale while Task Manager is already current.
   let gpuHandle = null;
+  // Slice B (F2): the live GPU-lane cadence. Starts at the shared default
+  // (or an injected deps.gpuUtilLaneCadenceMs) and follows the effective
+  // overlayPollMs via setGpuUtilLaneCadenceMs below.
+  let gpuUtilLaneCadenceMs = clampGpuUtilLaneCadenceMs(deps.gpuUtilLaneCadenceMs);
   const gpuLaneLeases = new Set();
   let telemetryGpuLease = null;
   let gpuInflight = false;
@@ -1732,6 +1750,35 @@ export function createSysStats(deps = {}) {
       slowOwner = undefined;
     },
 
+    /**
+     * Slice B (F2): follow the effective overlayPollMs on the dedicated
+     * GPU-util lane. ipc-core passes its already-clamped pollMs (lane
+     * start + the overlayPollMs settings-save restart). When the lane is
+     * running the single timer is re-created cleanly (old handle cleared
+     * first, then exactly one new timer); an identical cadence is a no-op
+     * so repeated lane starts never churn timers. When the lane is stopped
+     * only the stored cadence changes and the next acquireGpuLane uses it.
+     * The in-flight guards (nativeGpuInflight / gpuInflight in
+     * sampleDedicatedGpuUtil) are untouched: a tick already running when
+     * the timer is recreated finishes under its own guard, and the new
+     * timer's first tick cannot overlap it.
+     * @returns {number} the effective (clamped) cadence now stored
+     */
+    setGpuUtilLaneCadenceMs(cadenceMs) {
+      const next = clampGpuUtilLaneCadenceMs(cadenceMs);
+      if (next === gpuUtilLaneCadenceMs) return gpuUtilLaneCadenceMs;
+      gpuUtilLaneCadenceMs = next;
+      if (gpuHandle === null) return gpuUtilLaneCadenceMs;
+      clearIntervalFn(gpuHandle);
+      gpuHandle = setIntervalFn(() => { void gpuTick(); }, gpuUtilLaneCadenceMs);
+      return gpuUtilLaneCadenceMs;
+    },
+
+    /** Slice B (F2): the effective GPU-util lane cadence now stored. */
+    getGpuUtilLaneCadenceMs() {
+      return gpuUtilLaneCadenceMs;
+    },
+
     /** Arc Sleep owns an independent lease on the shared selected-GPU lane. */
     acquireArcSleepGpuSampler() {
       const lease = {};
@@ -1768,7 +1815,7 @@ export function createSysStats(deps = {}) {
     if (!enableDedicatedGpuSampler || gpuLaneLeases.has(lease)) return;
     gpuLaneLeases.add(lease);
     if (gpuHandle !== null) return;
-    gpuHandle = setIntervalFn(() => { void gpuTick(); }, GPU_UTIL_LANE_CADENCE_MS);
+    gpuHandle = setIntervalFn(() => { void gpuTick(); }, gpuUtilLaneCadenceMs);
     startGpuEngineWorker();
     void gpuTick();
   }
@@ -1879,5 +1926,9 @@ export function createMockSysStats(overrides = {}) {
     // adapter; the pins never depend on a timer).
     startSlowLane() {},
     stopSlowLane() {},
+    // Slice B (F2): the mock lane has no timer to recreate - the cadence
+    // seam only needs to exist (and clamp) for caller parity.
+    setGpuUtilLaneCadenceMs(ms) { return clampGpuUtilLaneCadenceMs(ms); },
+    getGpuUtilLaneCadenceMs() { return GPU_UTIL_LANE_CADENCE_MS; },
   };
 }
