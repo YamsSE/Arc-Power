@@ -374,11 +374,26 @@ export class ProfileStore {
     // (and refreshed by every subsequent one); saveSettings updates it in
     // the same write, so the sync view never lags the persisted truth.
     this._settingsCache = null;
+    // Slice A fingerprint caches: the game-tuning poll (400 ms) re-reads
+    // profiles/settings/catalog every tick. Keyed by stat fingerprint
+    // (ino/mtimeMs/size/ctimeMs), dropped before every write through this
+    // store, so an unchanged file costs one stat instead of read+parse.
+    this._profilesCache = null;
+    this._settingsFingerprint = null;
     this._settingsWriteQueue = Promise.resolve();
   }
 
   _ensureDir() {
     fs.mkdirSync(this.dir, { recursive: true });
+  }
+
+  _fileFingerprint(filePath) {
+    try {
+      const s = fs.statSync(filePath);
+      return `${s.ino}:${s.mtimeMs}:${s.size}:${s.ctimeMs}`;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -391,6 +406,12 @@ export class ProfileStore {
    * @param {object} data
    */
   _writeAtomic(filePath, data) {
+    // Drop fingerprint caches BEFORE the write: a failed write must never
+    // leave mutated-but-unpersisted data servable from cache. The settings
+    // fingerprint is re-stamped by _saveSettingsNow after a landed write;
+    // the value cache (_settingsCache) itself is refreshed there too.
+    if (filePath === this.profilesPath) this._profilesCache = null;
+    if (filePath === this.settingsPath) this._settingsFingerprint = null;
     this._ensureDir();
     const tmp = `${filePath}.tmp`;
     const fd = fs.openSync(tmp, 'w');
@@ -437,11 +458,22 @@ export class ProfileStore {
    * @returns {Promise<Profile[]>}
    */
   async loadProfiles() {
+    const fingerprint = this._fileFingerprint(this.profilesPath);
+    if (fingerprint !== null && this._profilesCache?.fingerprint === fingerprint) {
+      return this._profilesCache.profiles;
+    }
     const data = this._readMigrated(this.profilesPath, 'profiles');
     if (data === null) return [];
     if (!Array.isArray(data.profiles)) {
       throw new Error('profiles.json is missing the "profiles" array');
     }
+    // Fingerprint AFTER the read: a schema migration inside _readMigrated
+    // persists a rewritten file, and the cache must key on that content.
+    // Callers receive the cached array by reference (the same sharing
+    // loadSettings already had with _settingsCache): the store's own
+    // mutate-then-save paths write synchronously, and _writeAtomic drops
+    // the cache before writing, so a failed save cannot serve stale data.
+    this._profilesCache = { fingerprint: this._fileFingerprint(this.profilesPath), profiles: data.profiles };
     return data.profiles;
   }
 
@@ -558,9 +590,14 @@ export class ProfileStore {
    * @returns {Promise<{ waiverAccepted: boolean, ocOnBoot: boolean, activeProfileId: string|null, activeProfileIds?: Record<string,string>, ocMode: 'stock'|'advanced', ocModes?: Record<string,'stock'|'advanced'>, advancedModeAccepted: boolean, startWithWindows: boolean, rtssOnBoot?: boolean, lastSeenChangelogVersion?: string, startMinimized: boolean, closeToTray: boolean, monitorLogToFile: boolean, monitorLogMetrics?: string[], monitorLogDir?: string, deviceId: number|null, theme: 'dark'|'midnight'|'light', overlayEnabled: boolean, overlayRenderer?: 'rtss'|'arcpower', overlayHotkeyLetter: string, overlayPosition: string, overlayScale: number, overlayColor: string, overlayLabelColor: string, overlayValueColor: string, overlayTemperatureUnit: 'C'|'F', overlayStats: string[], overlayBgEnabled: boolean, overlayBgColor: string, overlayBgOpacity: number, overlayChipNames: boolean, overlayPollMs: number, overlayTheme: 'classic'|'arc', overlayRecordingPill: boolean, recordingToastsEnabled: boolean, advancedOverlayEnabled: boolean, advancedOverlayHotkeyLetter: string, advancedOverlayPosition: 'left'|'right' }>}
    */
   async loadSettings() {
+    if (this._settingsCache && this._settingsFingerprint !== null
+      && this._settingsFingerprint === this._fileFingerprint(this.settingsPath)) {
+      return this._settingsCache;
+    }
     const data = this._readMigrated(this.settingsPath, 'settings');
     const settings = this._settingsFromData(data);
     this._settingsCache = settings;
+    this._settingsFingerprint = this._fileFingerprint(this.settingsPath);
     return settings;
   }
 
@@ -951,6 +988,7 @@ export class ProfileStore {
     this._writeAtomic(this.settingsPath, persisted);
     // M4-D2: keep the sync cache in lockstep with the persisted write - the
     // close handler must see the very toggle it just persisted.
+    this._settingsFingerprint = this._fileFingerprint(this.settingsPath);
     this._settingsCache = this._settingsFromData({
       ...settings,
       ...(activeProfileMap !== undefined ? { activeProfileIds: activeProfileMap } : {}),
