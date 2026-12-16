@@ -2,24 +2,24 @@
    Tokens as CSS custom properties; no framework. */
 
 :root {
-  --bg: #0f1116;
-  --bg-elev: #151923;
-  --bg-inset: #1b2130;
-  --border: #252c3d;
-  --border-strong: #33405c;
-  --text: #e8ebf2;
-  --text-muted: #8b93a8;
-  --text-dim: #5c6478;
+  --bg: #070A1C;
+  --bg-elev: #0E1430;
+  --bg-inset: #151C40;
+  --border: #273362;
+  --border-strong: #3A4B8A;
+  --text: #EFF1FF;
+  --text-muted: #ADB7DF;
+  --text-dim: #7F8CBA;
   /* Secondary/meta text: maps to the muted tone. Referenced by the Arc Sleep
      diagnostics labels; it was never defined, so var() fell back to inherit
      and those labels rendered at full --text brightness. */
   --text-secondary: var(--text-muted);
-  --accent: #4cc2ff;
-  --accent-strong: #1f9ce8;
-  --accent-rgb: 76, 194, 255;
-  --accent-soft: rgba(var(--accent-rgb), 0.12);
-  --brand-highlight: #7ee0ff;
-  --on-accent: #07111c;
+  --accent: #8EA2FF;
+  --accent-strong: #6478FF;
+  --accent-rgb: 142, 162, 255;
+  --accent-soft: rgba(var(--accent-rgb), 0.13);
+  --brand-highlight: #B9C4FF;
+  --on-accent: #0B102A;
   --success: #34d399;
   --warn: #fbbf24;
   --error: #f87171;
@@ -49,7 +49,7 @@
      canonical scale instead of a hand-picked number. */
   --radius: var(--radius-card);
   --radius-sm: var(--radius-control);
-  --shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+  --shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
   /* Windows-first UI typography: Segoe UI Variable has cleaner large
      counters and smoother weight interpolation than the generic system-ui
      fallback, especially in bold headings and live metric values. The
@@ -62,13 +62,19 @@
      .featureset-select/.device-select options but never DEFINED before -
      the fan editor input fell back to the default white background (a live
      bug). Defined per theme; Dark Steel keeps a slightly darker inset. */
-  --bg-panel: #0d1017;
+  --bg-panel: #0A0F28;
   /* M17c (user request): the shared CONTROL surface token - DARKER than
      --bg-inset so dropdowns/checkboxes/buttons read as interactive
      controls, not information text. Applied to the selects, the checkboxes
      (appearance:none + the accent checkmark) and the non-primary .btn;
      hover states preserved (border-color accent). */
-  --control-bg: #0a0d13;
+  --control-bg: #121A3A;
+  /* Round-3 variant 16 chrome tokens (solid fallbacks; the dark dock rule
+     at the end of this file paints #sidebar with the translucent fill).
+     Named themes pin both tokens to their own --bg-elev below so their
+     chrome is unchanged. */
+  --chrome-bg: #0B1128;
+  --chrome-titlebar-bg: #0D1430;
 }
 
 /* ------------------------------------------------------------------ themes
@@ -104,6 +110,8 @@
   --shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
   --bg-panel: #070b16;
   --control-bg: #131a28;
+  --chrome-bg: #111a33;
+  --chrome-titlebar-bg: #111a33;
 }
 
 [data-theme="light"] {
@@ -133,6 +141,8 @@
   --shadow: 0 4px 16px rgba(15, 23, 42, 0.12);
   --bg-panel: #ffffff;
   --control-bg: #dce2ea;
+  --chrome-bg: #ffffff;
+  --chrome-titlebar-bg: #ffffff;
 }
 
 /* M51: Red and Yellow are dark ember/solar software themes. Every surface,
@@ -161,6 +171,8 @@
   --shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
   --bg-panel: #200e14;
   --control-bg: #14090d;
+  --chrome-bg: #241217;
+  --chrome-titlebar-bg: #241217;
 }
 
 [data-theme="yellow"] {
@@ -186,6 +198,8 @@
   --shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
   --bg-panel: #211b08;
   --control-bg: #141107;
+  --chrome-bg: #26200c;
+  --chrome-titlebar-bg: #26200c;
 }
 
 /* The brand gradient on light: the ice end stop (#7ee0ff) disappears on
@@ -270,7 +284,7 @@ html { font-size: 14px; }
   align-items: stretch;
   flex-shrink: 0;
   height: 52px;
-  background: var(--bg-elev);
+  background: var(--chrome-titlebar-bg, var(--bg-elev));
   border-bottom: 1px solid var(--border);
   user-select: none;
 }
@@ -429,7 +443,7 @@ html { font-size: 14px; }
 /* Sidebar metrics source of truth — 2026-12-10; compact and state overrides follow. */
 
 #sidebar {
-  background: var(--bg-elev);
+  background: var(--chrome-bg, var(--bg-elev));
   border-right: 1px solid var(--border);
   padding: 13px 10px 11px;
   display: flex;
@@ -458,7 +472,7 @@ html { font-size: 14px; }
   z-index: 2;
   width: 8px;
   min-height: 0;
-  background: var(--bg-elev);
+  background: var(--chrome-bg, var(--bg-elev));
   cursor: col-resize;
   touch-action: none;
   outline: none;
@@ -4899,7 +4913,7 @@ input[type="number"] {
    product name; the sidebar owns the single app mark, version, and updater. */
 .titlebar {
   height: 44px;
-  background: var(--bg-elev);
+  background: var(--chrome-titlebar-bg, var(--bg-elev));
   border-bottom-color: var(--border);
 }
 .titlebar-left { padding-left: 10px; }
@@ -9169,6 +9183,294 @@ input[type="number"] {
   .fan-editor-inner { grid-template-columns: 1fr; }
   .fan-editor-inner .fan-actions, .fan-editor-inner .fan-presets { grid-column: 1; }
 }
+
+/* ------------------------------------------------------------------
+   Round-3 variant 16 (Indigo Dock) — promoted default dark.
+   The :root palette above is now the fixed round-3/09 Indigo Surge
+   palette; this block relocates the sidebar to the bottom floating
+   dock from variant 16 (12-style geometry, PLAIN pills — not the 18
+   capsule) and applies the 16 dashboard treatment. Per user decision the
+   dock is now GLOBAL chrome in every theme (dark/midnight/light/red/
+   yellow): geometry/structure below is theme-agnostic, colours follow
+   each theme's tokens, and dark keeps its exact proven stops via
+   html[data-theme="dark"] overrides. Dashboard treatments stay
+   dark-scoped only. Light's active gradient runs --accent-strong ->
+   --brand-highlight because white on --accent alone is 4.49:1 (AA fail)
+   vs 5.64:1 worst-stop on the adjusted pair.
+   Source: docs/design/warded-restyle/round3/README.md (§16 +
+   Developer handoff) and the mock variant-16 CSS in
+   round3/tools/capture-variants-round3.mjs; anchor shot
+   round3/shots/16-indigo-dock.png. Active pill = vertical
+   #6478FF -> #38C5FF gradient with dark #050A1F text (5.30:1 at the
+   worst stop, per the round-3 contrast table). Placed last so it
+   wins over the late flat dashboard/titlebar overrides above. The block
+   sits immediately before the changelog section (its source-pin test
+   slices from the changelog marker to EOF) and no .changelog-* selector
+   conflicts with any dock/dashboard selector here.
+   ------------------------------------------------------------------ */
+
+html[data-theme="dark"] body:has(#app-body) {
+  background:
+    radial-gradient(1150px 640px at 80% -12%, rgba(100, 120, 255, .16), transparent 62%),
+    radial-gradient(900px 640px at 8% 112%, rgba(56, 197, 255, .10), transparent 60%),
+    #070A1C;
+}
+.titlebar { position: relative; }
+.titlebar::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--accent-strong) 30%, var(--accent) 72%, transparent);
+  pointer-events: none;
+}
+html[data-theme="dark"] .titlebar::after {
+  background: linear-gradient(90deg, transparent, #6478FF 30%, #38C5FF 72%, transparent);
+}
+#gpu-header { background: transparent; }
+#app-body { display: block; }
+.sidebar-resize-handle { display: none; }
+#shell {
+  margin-bottom: 94px;
+  height: calc(100vh - 44px - 94px);
+}
+#sidebar {
+  position: fixed;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 40;
+  width: max-content;
+  max-width: calc(100vw - 32px);
+  height: 66px;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--chrome-bg, var(--bg-elev));
+  backdrop-filter: blur(16px) saturate(1.25);
+  box-shadow: var(--shadow);
+}
+html[data-theme="dark"] #sidebar {
+  border: 1px solid color-mix(in srgb, #8EA2FF 30%, var(--border));
+  background: rgba(11, 17, 40, .88);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, .48);
+}
+#sidebar::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 28px;
+  right: 28px;
+  height: 2px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent-strong), var(--accent));
+  pointer-events: none;
+}
+html[data-theme="dark"] #sidebar::before {
+  background: linear-gradient(90deg, #6478FF, #38C5FF);
+}
+.sidebar-brand { display: none; }
+.sidebar-app-version { display: none; }
+.sidebar-nav {
+  flex-direction: row;
+  align-items: center;
+  gap: 3px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.sidebar-nav::-webkit-scrollbar { display: none; }
+#app .sidebar-nav .sidebar-link {
+  border-radius: 999px;
+  padding: 9px 12px;
+  white-space: nowrap;
+}
+.sidebar-nav .sidebar-link.active,
+.sidebar-footer-settings.active {
+  background: linear-gradient(180deg, var(--accent-strong), var(--accent));
+  color: var(--on-accent);
+  border-left: 0;
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.sidebar-nav .sidebar-link.active .sidebar-icon,
+.sidebar-footer-settings.active .sidebar-icon { color: var(--on-accent); }
+html[data-theme="dark"] .sidebar-nav .sidebar-link.active,
+html[data-theme="dark"] .sidebar-footer-settings.active {
+  background: linear-gradient(180deg, #6478FF, #38C5FF);
+  color: #050A1F;
+  box-shadow: 0 6px 18px rgba(100, 120, 255, .34);
+}
+html[data-theme="dark"] .sidebar-nav .sidebar-link.active .sidebar-icon,
+html[data-theme="dark"] .sidebar-footer-settings.active .sidebar-icon { color: #050A1F; }
+html[data-theme="light"] .sidebar-nav .sidebar-link.active,
+html[data-theme="light"] .sidebar-footer-settings.active {
+  background: linear-gradient(180deg, var(--accent-strong), var(--brand-highlight));
+}
+.sidebar-footer {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+  flex-direction: row;
+  align-items: center;
+}
+#app .sidebar-footer-settings {
+  border-radius: 999px;
+  padding: 9px 12px;
+  white-space: nowrap;
+}
+/* Narrow windows (enforced minimum 980px): tighten pill padding and
+   gaps so every dock label fits at rest with no clipping (saves ~67px).
+   Desktop widths above 1100px are unaffected. */
+@media (max-width: 1100px) {
+  #sidebar { gap: 6px; padding-inline: 10px; }
+  .sidebar-nav { gap: 2px; }
+  #app .sidebar-nav .sidebar-link { padding-inline: 9px; }
+  #app .sidebar-footer-settings { padding-inline: 9px; }
+}
+/* Nav focus stays visible in the dock (the pre-dock compact tooltip
+   rules below only covered compact mode). */
+.sidebar-nav .sidebar-link:focus-visible,
+.sidebar-footer-settings:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* A stored narrow sidebar width sets data-sidebar-compact; the dock
+   replaces that layout, so its icon-only sizing/label-hiding must not
+   leak into the dock (the mock harness deleted the attribute; the
+   promoted build neutralizes it here instead). */
+#app-body[data-sidebar-compact="true"] #sidebar {
+  padding-inline: 12px;
+  gap: 8px;
+}
+#app-body[data-sidebar-compact="true"] .sidebar-brand { display: none; }
+#app-body[data-sidebar-compact="true"] .sidebar-link-label { display: inline !important; }
+#app-body[data-sidebar-compact="true"] .sidebar-link,
+#app-body[data-sidebar-compact="true"] .sidebar-footer-settings {
+  width: auto;
+  height: auto;
+  min-height: 0;
+  justify-content: flex-start;
+  padding: 9px 12px;
+}
+#app-body[data-sidebar-compact="true"] .sidebar-footer-links { flex-direction: row; }
+#app-body[data-sidebar-compact="true"] #sidebar .sidebar-link:focus-visible::after { display: none; }
+/* Compact + narrow: the neutralizer above restores desktop pill padding
+   (12px), whose ID+attr specificity beats the generic B3 media rules, so
+   the ≤1100px fit is repeated in compact context after it. */
+@media (max-width: 1100px) {
+  #app-body[data-sidebar-compact="true"] #sidebar { gap: 6px; padding-inline: 10px; }
+  #app-body[data-sidebar-compact="true"] .sidebar-nav { gap: 2px; }
+  #app-body[data-sidebar-compact="true"] .sidebar-link { padding-inline: 9px; }
+  #app-body[data-sidebar-compact="true"] .sidebar-footer-settings { padding-inline: 9px; }
+}
+#app .oc-mode-btn.active {
+  background: linear-gradient(180deg, var(--accent-strong), var(--accent));
+  color: var(--on-accent);
+}
+html[data-theme="dark"] #app .oc-mode-btn.active {
+  background: linear-gradient(180deg, #6478FF, #38C5FF);
+  color: #050A1F;
+}
+html[data-theme="light"] #app .oc-mode-btn.active {
+  background: linear-gradient(180deg, var(--accent-strong), var(--brand-highlight));
+}
+/* Sliding active pill: the indicator carries the active gradient and
+   slides between dock items on navigation (220ms); links sit above it
+   transparent once JS has measured (.dock-indicator-ready). Without
+   that class (no JS / measure failure) the static active gradients
+   above render exactly as before. */
+.dock-active-indicator {
+  display: none;
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  z-index: 0;
+  border-radius: 999px;
+  pointer-events: none;
+  background: linear-gradient(180deg, var(--accent-strong), var(--accent));
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--accent) 35%, transparent);
+  transition: left 220ms cubic-bezier(.22, 1, .36, 1), width 220ms cubic-bezier(.22, 1, .36, 1);
+}
+.dock-active-indicator.dock-pill-instant { transition: none; }
+html[data-theme="dark"] #sidebar .dock-active-indicator {
+  background: linear-gradient(180deg, #6478FF, #38C5FF);
+  box-shadow: 0 6px 18px rgba(100, 120, 255, .34);
+}
+html[data-theme="light"] #sidebar .dock-active-indicator {
+  background: linear-gradient(180deg, var(--accent-strong), var(--brand-highlight));
+}
+#sidebar.dock-indicator-ready .dock-active-indicator { display: block; }
+#sidebar .sidebar-link,
+#sidebar .sidebar-footer-settings,
+#sidebar .sidebar-update-btn {
+  position: relative;
+  z-index: 1;
+}
+#sidebar .sidebar-link,
+#sidebar .sidebar-footer-settings {
+  transition: color 220ms cubic-bezier(.22, 1, .36, 1), background-color 120ms ease;
+}
+#sidebar.dock-indicator-ready .sidebar-nav .sidebar-link.active,
+#sidebar.dock-indicator-ready .sidebar-footer-settings.active {
+  background: transparent;
+  color: var(--on-accent);
+  box-shadow: none;
+}
+#sidebar.dock-indicator-ready .sidebar-link.active.dock-label-pending {
+  color: var(--text-muted);
+}
+html[data-theme="dark"] #sidebar.dock-indicator-ready .sidebar-nav .sidebar-link.active,
+html[data-theme="dark"] #sidebar.dock-indicator-ready .sidebar-footer-settings.active {
+  color: #050A1F;
+}
+html[data-theme="dark"] #sidebar.dock-indicator-ready .sidebar-link.active.dock-label-pending {
+  color: var(--text-muted);
+}
+@media (prefers-reduced-motion: reduce) {
+  .dock-active-indicator { transition: none; }
+  #sidebar .sidebar-link,
+  #sidebar .sidebar-footer-settings { transition: none; }
+}
+html[data-theme="dark"] .card { border-radius: var(--radius-card); }
+
+/* Dashboard (dark only): pulse gradient card, support-card surfaces
+   and per-metric colours/sparklines, mirroring the round-3 DASH set. */
+html[data-theme="dark"] #app .dashboard-pulse-card {
+  background: linear-gradient(145deg, #141C42 0%, #0A0F28 72%);
+  border-color: color-mix(in srgb, #8EA2FF 34%, var(--border));
+  border-radius: 12px;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, .36);
+}
+html[data-theme="dark"] #app .dashboard-supporting-grid > .card {
+  background: #0E1533;
+  border: 1px solid color-mix(in srgb, #8EA2FF 20%, var(--border));
+  border-radius: 9px;
+}
+html[data-theme="dark"] .dashboard-pulse-metric {
+  --pulse-metric-color: #38C5FF;
+  background: rgba(21, 28, 64, .66);
+  border: 1px solid color-mix(in srgb, var(--pulse-metric-color) 24%, var(--border));
+  border-radius: 8px;
+  padding: 10px;
+}
+html[data-theme="dark"] .dashboard-pulse-metric[data-pulse-metric="temperature"] { --pulse-metric-color: #FFB86B; }
+html[data-theme="dark"] .dashboard-pulse-metric[data-pulse-metric="power"] { --pulse-metric-color: #A78BFA; }
+html[data-theme="dark"] .dashboard-pulse-metric[data-pulse-metric="vram"] { --pulse-metric-color: #67E8F9; }
+html[data-theme="dark"] .dashboard-pulse-metric[data-pulse-metric] .dashboard-sparkline path:not(.dashboard-sparkline-baseline):not(.dashboard-sparkline-area) {
+  stroke: var(--pulse-metric-color);
+}
+html[data-theme="dark"] .dashboard-pulse-metric[data-pulse-metric] .dashboard-sparkline-area {
+  fill: var(--pulse-metric-color);
+}
+html[data-theme="dark"] .dashboard-supporting-grid > .sysinfo-card { --dashboard-card-accent: #38C5FF; }
+html[data-theme="dark"] .dashboard-supporting-grid > .device-card { --dashboard-card-accent: #A78BFA; }
 
 /* Changelog dialog (first-launch What's new). Appended Slice 2 rules only;
    every colour/radius/type value comes from the theme tokens above so every

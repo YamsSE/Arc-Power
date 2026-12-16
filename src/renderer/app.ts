@@ -475,6 +475,7 @@ window.addEventListener(HIDDEN_TABS_EVENT, () => {
   }
   renderSidebar();
   renderPage(page);
+  syncDockIndicator(false);
 });
 
 // Minimized or occluded windows keep only the shell. The active page stops
@@ -636,6 +637,9 @@ function renderSidebar() {
   const active = currentPage();
   const parent = DERIVED_NAV_PARENT[active] ?? null;
   sidebarUpdateButton ??= createUpdaterControl();
+  // The sliding dock pill survives sidebar rebuilds so its inline
+  // position persists across navigations (see syncDockIndicator).
+  const existingIndicator = nav.querySelector<HTMLElement>('.dock-active-indicator');
   clear(nav);
   // Settings stays at the foot of the navigation. Tweaks and the Driver
   // Library remain discoverable from the main menu as well as their existing
@@ -680,9 +684,60 @@ function renderSidebar() {
       ]),
     ]),
   );
+  nav.prepend(existingIndicator ?? el('span', { class: 'dock-active-indicator', 'aria-hidden': 'true' }));
   initUpdaterControl(sidebarUpdateButton);
   installSidebarResize();
   updateSidebarVersion();
+}
+
+/**
+ * Sliding dock pill: positions the shared gradient indicator over the
+ * active dock item. The indicator element is preserved across
+ * renderSidebar() rebuilds, so its inline left/width carry the previous
+ * pill position and the CSS transition slides it to the new item on
+ * navigation. Programmatic repositions (first placement, resize,
+ * hidden-tab changes, font load) run under .dock-pill-instant so they
+ * never animate. If the active item cannot be measured, the ready
+ * class is dropped and the dock falls back to the static active-pill
+ * gradients in styles.css.
+ */
+function syncDockIndicator(animate: boolean): void {
+  const dock = document.getElementById('sidebar');
+  const indicator = dock?.querySelector<HTMLElement>('.dock-active-indicator');
+  const active = dock?.querySelector<HTMLElement>('.sidebar-link.active');
+  if (!dock || !indicator || !active) return;
+  const dockRect = dock.getBoundingClientRect();
+  const activeRect = active.getBoundingClientRect();
+  if (!activeRect.width || !activeRect.height) {
+    dock.classList.remove('dock-indicator-ready');
+    indicator.style.display = 'none';
+    return;
+  }
+  const firstPlace = !dock.classList.contains('dock-indicator-ready');
+  const instant = !animate || firstPlace;
+  if (instant) indicator.classList.add('dock-pill-instant');
+  indicator.style.display = '';
+  // Absolute positioning is relative to the dock padding box, so the
+  // border widths come off the rect diff for an exact fit.
+  const dockStyle = getComputedStyle(dock);
+  const borderLeft = Number.parseFloat(dockStyle.borderLeftWidth) || 0;
+  const borderTop = Number.parseFloat(dockStyle.borderTopWidth) || 0;
+  indicator.style.left = `${activeRect.left - dockRect.left - borderLeft}px`;
+  indicator.style.top = `${activeRect.top - dockRect.top - borderTop}px`;
+  indicator.style.width = `${activeRect.width}px`;
+  indicator.style.height = `${activeRect.height}px`;
+  if (instant) {
+    void indicator.offsetWidth;
+    indicator.classList.remove('dock-pill-instant');
+  } else {
+    // The rebuilt active label starts at its new colour in the same
+    // frame; hold it at the inactive colour for one frame so the CSS
+    // colour transition carries it to --on-accent with the slide.
+    active.classList.add('dock-label-pending');
+    void active.offsetWidth;
+    requestAnimationFrame(() => active.classList.remove('dock-label-pending'));
+  }
+  dock.classList.add('dock-indicator-ready');
 }
 
 // --- First-launch changelog wiring (Slice 3) ---------------------------------
@@ -922,10 +977,17 @@ async function boot() {
   window.addEventListener('hashchange', () => {
     renderSidebar();
     renderPage(currentPage());
+    syncDockIndicator(true);
   });
 
   renderSidebar();
   renderPage(currentPage());
+  syncDockIndicator(false);
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => syncDockIndicator(false)).observe(document.getElementById('sidebar') as HTMLElement);
+  }
+  window.addEventListener('resize', () => syncDockIndicator(false));
+  void document.fonts?.ready.then(() => syncDockIndicator(false));
 
   // --- boot sequence -------------------------------------------------------
   let health;
