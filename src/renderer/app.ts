@@ -5,7 +5,7 @@
 import { api } from './ipc.ts';
 import { bootFocusedDevice, createDeviceSwitcher, stopTelemetry, startTelemetry } from './device.ts';
 import { el, svgEl, clear, preserveScrollPositions, resetScrollPositions } from './dom.ts';
-import { Store, currentPage, NAV_LABELS, PAGE_IDS } from './router.ts';
+import { Store, currentPage, isTelemetryOnlyUpdate, NAV_LABELS, PAGE_IDS } from './router.ts';
 import type { Page, PageId } from './router.ts';
 import { displayVersion, GpuHeader } from './components/header.ts';
 import { setErrorDiagnosticsHandler, toast } from './components/toast.ts';
@@ -779,7 +779,14 @@ async function boot() {
     if (current?.onUpdate) {
       const container = document.getElementById('page') as HTMLElement;
       const page = current;
-      try { preserveScrollPositions(container, () => page.onUpdate?.(container, { store })); } catch { /* keep UI alive */ }
+      try {
+        // Telemetry-only ticks refresh bindings/canvas in place - no
+        // structural replacement happens, so capturing scroll positions
+        // (ancestor walks + forced-layout scroll reads) is pure waste.
+        // Structural or mixed updates keep the preservation wrapper.
+        if (isTelemetryOnlyUpdate(changed)) page.onUpdate?.(container, { store });
+        else preserveScrollPositions(container, () => page.onUpdate?.(container, { store }));
+      } catch { /* keep UI alive */ }
     }
   });
 
