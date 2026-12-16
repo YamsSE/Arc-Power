@@ -234,6 +234,26 @@ const INITIAL: AppState = {
   stabilityReports: [],
 };
 
+/** Slots written by the high-frequency telemetry pushes. A store update
+ *  touching ONLY these slots is applied in place by page onUpdate handlers
+ *  (text/canvas bindings), never by structural DOM replacement, so the
+ *  shell can skip scroll capture/restore for it. Fail closed: any other
+ *  slot in the changed set makes the update structural. */
+export const TELEMETRY_STATE_SLOTS = [
+  'latestSample',
+  'latestSamples',
+] as const satisfies readonly (keyof AppState)[];
+
+const TELEMETRY_SLOT_SET = new Set<keyof AppState>(TELEMETRY_STATE_SLOTS);
+
+export function isTelemetryOnlyUpdate(changed: ReadonlySet<keyof AppState>): boolean {
+  if (changed.size === 0) return false;
+  for (const key of changed) {
+    if (!TELEMETRY_SLOT_SET.has(key)) return false;
+  }
+  return true;
+}
+
 export class Store {
   private data: AppState = { ...INITIAL };
   private cbs = new Set<(changed: ReadonlySet<keyof AppState>) => void>();
@@ -249,6 +269,12 @@ export class Store {
     for (const key of Object.keys(patch) as (keyof AppState)[]) {
       if (!Object.is(this.data[key], patch[key])) changed.add(key);
     }
+    // A patch whose slots are all identical changes nothing: skip the
+    // new-state churn and the notification entirely. Subscribers key off
+    // the changed slots (header, profiles guard) or re-read state that an
+    // empty change cannot have altered - none depend on an empty notify
+    // as a heartbeat.
+    if (changed.size === 0) return;
     this.data = { ...this.data, ...patch };
     for (const cb of this.cbs) {
       try { cb(changed); } catch { /* subscriber errors must not break the loop */ }
