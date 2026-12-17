@@ -3,9 +3,15 @@
 </p>
 
 <p align="center">
-  <a href="https://discord.gg/nXAjasHy6e"><img src="https://api.iconify.design/simple-icons/discord.svg?color=%235865F2" alt="Join the Arc Power Discord" title="Join the Arc Power Discord" width="56" height="56" style="vertical-align: middle; margin-right: 20px;">
-  </a><a href="https://ko-fi.com/arcpower"><img src="docs/branding/support-us-ko-fi.png" alt="Support Us on Ko-fi" title="Support Us on Ko-fi" width="260" style="vertical-align: middle;"></a>
+  <a href="https://discord.gg/nXAjasHy6e">
+    <img src="https://api.iconify.design/simple-icons/discord.svg?color=%235865F2" alt="Join the Arc Power Discord" title="Join the Arc Power Discord" width="56" height="56" style="vertical-align: middle;">
+  </a>
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://ko-fi.com/arcpower">
+    <img src="docs/branding/support-us-ko-fi.png" alt="Support Us on Ko-fi" title="Support Us on Ko-fi" width="260" style="vertical-align: middle;">
+  </a>
 </p>
+
 
 # Arc Power Ver. 1.4.2
 
