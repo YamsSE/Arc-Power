@@ -22,18 +22,16 @@ import type { ExpectedGpuApplyTarget } from '../pure/gpu-apply-target.ts';
 export const VOLTAGE_FLOOR_V = -0.8;
 
 export const FLYIN_TITLE = 'Auto Tune Result';
-export const FLYIN_NOTE = 'Tested settings. Apply them, apply one step safer, or dismiss to restore your previous settings.';
+export const FLYIN_NOTE = 'Review your result.';
 export const FLYIN_PREVIEW_NOTE = 'Preview only - no GPU writes';
 export const FLYIN_SAFE_HEADER = 'Not re-tested';
-export const FLYIN_SAFE_FOOTNOTE = 'Safe steps clocks and Undervolt back one step. Power limit and voltage stay as tested.';
+export const FLYIN_SAFE_FOOTNOTE = 'Safer step not re-tested';
 export const FLYIN_MODE_LABEL: Record<'core' | 'vf', string> = { core: 'Overclock', vf: 'Undervolt' };
-export const FLYIN_DISMISS_LABEL = 'Dismiss';
-export const FLYIN_SAFE_LABEL = 'Apply Safe Auto Tune';
-export const FLYIN_APPLY_LABEL = 'Apply Auto Tune';
-export const FLYIN_RETRY_RESTORE_LABEL = 'Retry Restore';
-export const FLYIN_RESET_LABEL = 'Reset to Defaults';
+export const FLYIN_DISMISS_LABEL = 'Close preview';
+export const FLYIN_SAFE_LABEL = 'Apply safer step';
+export const FLYIN_APPLY_LABEL = 'Apply tested';
 export const FLYIN_RETRY_APPLY_LABEL = 'Retry Apply';
-export const DEVICE_CHANGED_MESSAGE = 'The selected GPU changed. Dismiss to restore the original GPU.';
+export const DEVICE_CHANGED_MESSAGE = 'The GPU identity changed or is unavailable. Recovery is unverified; leave for recovery and seek support.';
 export const APPLY_FAILED_RESTORED_MESSAGE = 'Could not apply; the settings from before the test were restored.';
 
 /**
@@ -176,15 +174,30 @@ export interface ApplyFlyinUpdate {
   preview: boolean;
   /** The saved profile is still the active mapping: Dismiss stays disabled. */
   profileActive: boolean;
+  leaveConfirmation: boolean;
   errorKind: ApplyFlyinErrorKind;
+}
+
+/** Two explicit actions are required to leave an unresolved result. */
+export function createRecoveryExit(onLeave: () => void, onChange: () => void) {
+  let confirmation = false;
+  return {
+    get confirmation() { return confirmation; },
+    request() {
+      if (!confirmation) { confirmation = true; onChange(); return; }
+      confirmation = false;
+      onLeave();
+    },
+    cancel() { confirmation = false; onChange(); },
+  };
 }
 
 export interface ApplyFlyinHandlers {
   dismiss(): void;
   apply(kind: 'exact' | 'safe'): void;
-  retryRestore(): void;
-  resetDefaults(): void;
   retryApply(): void;
+  leaveRecovery(): void;
+  cancelLeave(): void;
 }
 
 export interface ApplyFlyinView {
@@ -197,137 +210,111 @@ export interface ApplyFlyinView {
 
 const TITLE_ID = 'auto-oc-flyin-title';
 const NOTE_ID = 'auto-oc-flyin-note';
+const SAFE_WARNING_ID = 'auto-oc-flyin-safe-warning';
+const SAFE_REASON_ID = 'auto-oc-flyin-safe-reason';
 
-/**
- * Build the fly-in ONCE. The modal appends the layer as a sibling of its panel
- * (inside the overlay, so the fixed overlay is the positioned containing
- * block) and only ever calls update()/show()/hide() afterwards.
- */
+/** Build once; the owner retains the write and focus guards. */
 export function createApplyFlyin(handlers: ApplyFlyinHandlers): ApplyFlyinView {
   const layer = el('div', { class: 'auto-oc-flyin-layer', hidden: true });
   const panel = el('div', {
-    class: 'auto-oc-flyin',
-    role: 'dialog',
-    'aria-modal': 'true',
-    'aria-labelledby': TITLE_ID,
-    'aria-describedby': NOTE_ID,
-    tabindex: '-1',
+    class: 'auto-oc-flyin', role: 'dialog', 'aria-modal': 'true',
+    'aria-labelledby': TITLE_ID, 'aria-describedby': NOTE_ID, 'aria-busy': 'false', tabindex: '-1',
   });
   const modeBadge = el('span', { class: 'auto-oc-flyin-badge' });
   const header = el('div', { class: 'auto-oc-flyin-header' }, [
-    el('h2', { class: 'auto-oc-flyin-title', id: TITLE_ID, text: FLYIN_TITLE }),
-    modeBadge,
+    el('h2', { class: 'auto-oc-flyin-title', id: TITLE_ID, text: FLYIN_TITLE }), modeBadge,
   ]);
   const note = el('p', { class: 'auto-oc-flyin-note', id: NOTE_ID, text: FLYIN_NOTE });
-  const table = el('div', { class: 'auto-oc-flyin-table' });
-  const headerRow = el('div', { class: 'auto-oc-flyin-row auto-oc-flyin-row-head' }, [
-    el('div', { class: 'auto-oc-flyin-cell', text: 'Setting' }),
-    el('div', { class: 'auto-oc-flyin-cell', text: 'Stock' }),
-    el('div', { class: 'auto-oc-flyin-cell', text: 'Apply' }),
-    el('div', { class: 'auto-oc-flyin-cell' }, [
-      el('span', { text: 'Safe ' }),
-      el('span', { class: 'auto-oc-flyin-safe-badge', text: FLYIN_SAFE_HEADER }),
-    ]),
-  ]);
-  table.append(headerRow);
-  const footnote = el('p', { class: 'auto-oc-flyin-footnote', text: FLYIN_SAFE_FOOTNOTE, hidden: true });
-  const statusLine = el('p', { class: 'auto-oc-flyin-status', role: 'status', 'aria-live': 'polite' });
   const errorLine = el('p', { class: 'auto-oc-flyin-error', role: 'alert', hidden: true });
-
-  const dismiss = el('button', {
-    type: 'button', class: 'btn btn-ghost auto-oc-flyin-dismiss', text: FLYIN_DISMISS_LABEL,
-    onClick: () => handlers.dismiss(),
-  }) as HTMLButtonElement;
-  const applySafe = el('button', {
-    type: 'button', class: 'btn btn-primary auto-oc-flyin-apply-safe', text: FLYIN_SAFE_LABEL,
-    onClick: () => handlers.apply('safe'),
-  }) as HTMLButtonElement;
-  const applyExact = el('button', {
-    type: 'button', class: 'btn auto-oc-flyin-apply-exact', text: FLYIN_APPLY_LABEL,
-    onClick: () => handlers.apply('exact'),
-  }) as HTMLButtonElement;
-  const retryRestore = el('button', {
-    type: 'button', class: 'btn btn-primary auto-oc-flyin-retry-restore', text: FLYIN_RETRY_RESTORE_LABEL,
-    onClick: () => handlers.retryRestore(),
-  }) as HTMLButtonElement;
-  const reset = el('button', {
-    type: 'button', class: 'btn btn-danger auto-oc-flyin-reset', text: FLYIN_RESET_LABEL,
-    onClick: () => handlers.resetDefaults(),
-  }) as HTMLButtonElement;
-  const retryApply = el('button', {
-    type: 'button', class: 'btn btn-primary auto-oc-flyin-retry-apply', text: FLYIN_RETRY_APPLY_LABEL,
-    onClick: () => handlers.retryApply(),
-  }) as HTMLButtonElement;
-  const actions = el('div', { class: 'auto-oc-flyin-actions' }, [
-    dismiss, applySafe, applyExact, retryRestore, reset, retryApply,
+  const statusLine = el('p', { class: 'auto-oc-flyin-status', role: 'status', 'aria-live': 'polite', hidden: true });
+  const table = el('table', { class: 'auto-oc-flyin-table' });
+  const safeHeader = el('th', { scope: 'col', text: 'Safer step' });
+  const headerRow = el('tr', { class: 'auto-oc-flyin-row-head' }, [
+    el('th', { scope: 'col', text: 'Setting' }),
+    el('th', { scope: 'col', text: 'Before test' }),
+    el('th', { scope: 'col', text: 'Tested', class: 'auto-oc-flyin-tested' }),
+    safeHeader,
   ]);
-
-  panel.append(header, note, table, footnote, statusLine, errorLine, actions);
+  const tbody = el('tbody');
+  table.append(el('thead', {}, [headerRow]), tbody);
+  const tableScroll = el('div', { class: 'auto-oc-flyin-table-scroll' }, [table]);
+  const warning = el('p', { class: 'auto-oc-flyin-footnote', id: SAFE_WARNING_ID, text: FLYIN_SAFE_FOOTNOTE });
+  const reason = el('p', { class: 'auto-oc-flyin-reason', id: SAFE_REASON_ID, hidden: true });
+  const dismiss = el('button', { type: 'button', class: 'btn btn-ghost auto-oc-flyin-dismiss',
+    text: FLYIN_DISMISS_LABEL, onClick: () => handlers.dismiss() }) as HTMLButtonElement;
+  const applySafe = el('button', { type: 'button', class: 'btn auto-oc-flyin-apply-safe',
+    text: FLYIN_SAFE_LABEL, onClick: () => handlers.apply('safe') }) as HTMLButtonElement;
+  const applyExact = el('button', { type: 'button', class: 'btn btn-primary auto-oc-flyin-apply-exact',
+    text: FLYIN_APPLY_LABEL, onClick: () => handlers.apply('exact') }) as HTMLButtonElement;
+  const retryApply = el('button', { type: 'button', class: 'btn btn-primary auto-oc-flyin-retry-apply',
+    text: FLYIN_RETRY_APPLY_LABEL, onClick: () => handlers.retryApply() }) as HTMLButtonElement;
+  const leave = el('button', { type: 'button', class: 'btn btn-ghost auto-oc-flyin-leave-recovery',
+    text: 'Leave for recovery', onClick: () => handlers.leaveRecovery() }) as HTMLButtonElement;
+  const cancelLeave = el('button', { type: 'button', class: 'btn btn-ghost auto-oc-flyin-cancel-leave',
+    text: 'Cancel', onClick: () => handlers.cancelLeave() }) as HTMLButtonElement;
+  const leaveWarning = el('p', { class: 'auto-oc-flyin-leave-warning', role: 'status', hidden: true,
+    text: 'Leave without restoring? The journal stays set. The next boot may attempt recovery, whose safety is unverified. Seek support before further tuning.' });
+  const actions = el('div', { class: 'auto-oc-flyin-actions' }, [
+    applyExact, applySafe, dismiss, retryApply, leave, cancelLeave,
+  ]);
+  panel.append(header, note, errorLine, statusLine, tableScroll, warning, reason, leaveWarning, actions);
   layer.append(panel);
 
-  function dataRow(row: TuningComparison['rows'][number]): HTMLElement {
-    const cell = (label: string, text: string): HTMLElement =>
-      el('div', { class: 'auto-oc-flyin-cell', dataset: { label }, text });
-    const safeCell = cell('Safe', row.safe);
-    // No "changed" state class exists: mark a re-tested value with the one
-    // accent badge, and leave an unchanged ("Same") cell bare.
-    if (!row.safeUnchanged) safeCell.append(' ', el('span', { class: 'auto-oc-flyin-safe-badge', text: FLYIN_SAFE_HEADER }));
-    return el('div', { class: 'auto-oc-flyin-row' }, [
-      cell('Setting', row.label),
-      cell('Stock', row.stock),
-      cell('Apply', row.exact),
-      safeCell,
+  function dataRow(row: TuningComparison['rows'][number]): HTMLTableRowElement {
+    return el('tr', { class: 'auto-oc-flyin-row' }, [
+      el('th', { scope: 'row', text: row.label }),
+      el('td', { text: row.stock }),
+      el('td', { text: row.exact, class: 'auto-oc-flyin-tested' }),
+      el('td', { text: row.safe }),
     ]);
   }
 
   function update(state: ApplyFlyinUpdate): void {
-    modeBadge.textContent = FLYIN_MODE_LABEL[state.mode];
-    note.textContent = state.preview ? FLYIN_PREVIEW_NOTE : FLYIN_NOTE;
-    table.replaceChildren(headerRow, ...state.comparison.rows.map(dataRow));
-    // The safe notes and the refusal reason must be VISIBLE: they explain
-    // the Safe column and why it cannot be applied.
-    const safeNotes = [...state.comparison.safeNotes];
-    if (!state.comparison.safeAvailable && state.comparison.safeDisabledReason) {
-      safeNotes.push(state.comparison.safeDisabledReason);
-    }
-    footnote.textContent = safeNotes.length > 0 ? safeNotes.join(' ') : FLYIN_SAFE_FOOTNOTE;
-    footnote.hidden = false;
-
-    statusLine.textContent = state.status;
-    statusLine.title = state.status;
-    errorLine.hidden = !state.error;
-    errorLine.textContent = state.error ?? '';
-    errorLine.title = state.error ?? '';
-
+    const active = document.activeElement;
     const busy = state.outcome === 'applying' || state.outcome === 'restoring';
     const result = state.errorKind === 'none';
+    panel.setAttribute('aria-busy', busy ? 'true' : 'false');
+    modeBadge.textContent = FLYIN_MODE_LABEL[state.mode];
+    note.textContent = state.preview ? FLYIN_PREVIEW_NOTE : FLYIN_NOTE;
+    tbody.replaceChildren(...state.comparison.rows.map(dataRow));
 
-    dismiss.hidden = state.errorKind === 'restore-failed';
+    errorLine.hidden = !state.error;
+    errorLine.textContent = state.error ?? '';
+    statusLine.hidden = !state.status || !!state.error;
+    statusLine.textContent = state.status;
+    const details = state.comparison.safeNotes.filter((item) => !/^not re-tested\.?$/i.test(item.trim()));
+    warning.hidden = !state.comparison.safeAvailable && details.length === 0;
+    warning.textContent = [state.comparison.safeAvailable ? FLYIN_SAFE_FOOTNOTE : '', ...details].filter(Boolean).join(' · ');
+    safeHeader.setAttribute('aria-describedby', state.comparison.safeAvailable ? SAFE_WARNING_ID : '');
+    const disabledReason = result && state.preview ? FLYIN_PREVIEW_NOTE
+      : result && !state.comparison.safeAvailable ? (state.comparison.safeDisabledReason ?? 'No safer step is available.') : '';
+    reason.hidden = !disabledReason;
+    reason.textContent = disabledReason;
+    applySafe.setAttribute('aria-describedby', [!warning.hidden ? SAFE_WARNING_ID : '', !reason.hidden ? SAFE_REASON_ID : ''].filter(Boolean).join(' '));
+
+    dismiss.hidden = !state.preview || !result;
     applySafe.hidden = !result;
     applyExact.hidden = !result;
-    retryRestore.hidden = state.errorKind !== 'restore-failed';
-    reset.hidden = state.errorKind !== 'restore-failed';
-    retryApply.hidden = state.errorKind !== 'apply-failed' && state.errorKind !== 'save-failed';
+    retryApply.hidden = (state.errorKind !== 'apply-failed' && state.errorKind !== 'save-failed') || state.profileActive;
+    leave.hidden = state.preview && result;
+    cancelLeave.hidden = !state.leaveConfirmation;
+    leaveWarning.hidden = !state.leaveConfirmation;
+    leave.textContent = state.leaveConfirmation ? 'Leave without restoring' : 'Leave for recovery';
 
-    const dismissBlocked = busy || (state.errorKind === 'save-failed' && state.profileActive);
-    dismiss.disabled = dismissBlocked;
-    dismiss.title = dismissBlocked && state.profileActive ? 'The profile is still active on this GPU.' : '';
-    applySafe.disabled = busy || state.preview || !state.comparison.safeAvailable;
-    applyExact.disabled = busy || state.preview;
-    applySafe.title = state.preview
-      ? FLYIN_PREVIEW_NOTE
-      : !state.comparison.safeAvailable ? (state.comparison.safeDisabledReason ?? '') : '';
-    applyExact.title = state.preview ? FLYIN_PREVIEW_NOTE : '';
-    retryRestore.disabled = busy;
-    reset.disabled = busy;
-    retryApply.disabled = busy;
+    dismiss.disabled = busy || state.leaveConfirmation;
+    applySafe.disabled = busy || state.preview || !state.comparison.safeAvailable || state.leaveConfirmation;
+    applyExact.disabled = busy || state.preview || state.leaveConfirmation;
+    retryApply.disabled = busy || state.profileActive || state.leaveConfirmation;
+    leave.disabled = busy;
+    cancelLeave.disabled = busy;
+
+    // Do not strand focus on a button that became hidden or disabled.
+    if ((active === panel && state.outcome === 'error')
+      || (active && panel.contains(active) && active instanceof HTMLButtonElement && (active.hidden || active.disabled))) {
+      const next = [cancelLeave, leave, applyExact, applySafe, dismiss, retryApply].find((button) => !button.hidden && !button.disabled);
+      (next ?? panel).focus();
+    }
   }
 
-  return {
-    layer,
-    panel,
-    update,
-    show: () => { layer.hidden = false; },
-    hide: () => { layer.hidden = true; layer.remove(); },
-  };
+  return { layer, panel, update, show: () => { layer.hidden = false; }, hide: () => { layer.hidden = true; layer.remove(); } };
 }

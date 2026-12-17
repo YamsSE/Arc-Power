@@ -46,7 +46,7 @@ export interface AutoOcPlannedRows {
   validationRows: number;
   /** Always zero now that VRAM has one combined validation, not confirmations. */
   confirmRows: number;
-  /** Reserved reverted-tuple retests: worst case one per axis (3 x 60 s). */
+  /** Reserved reverted-tuple retests, including the VRAM escalation ladder. */
   retestRows: number;
   /** Reserved zero-check retests: one per PL/voltage stage that can run. */
   windowRetryRows: number;
@@ -71,7 +71,7 @@ export function autoOcPlannedRows(plan: AutoOcStagedPlan | null | undefined): Au
   // confirmations; the no-VRAM core path still reserves its real step-downs.
   const validationRows = coreCanRun ? (vramCanRun ? 1 : 1 + AUTO_OC_FINAL_VALIDATION_STEP_DOWNS) : 0;
   const confirmRows = 0;
-  const retestRows = coreCanRun ? 3 : 0;
+  const retestRows = coreCanRun ? 3 + (vramCanRun ? 2 : 0) : 0;
   // A PL or voltage window that measures no artifact check is retested once;
   // the dial reserves that extra window up front so a retest cannot push a run
   // past 100 %.
@@ -227,7 +227,7 @@ export function autoOcPlannedSeconds(plan: AutoOcStagedPlan | null | undefined):
   const core = plan.stages.find((stage) => stage.stage === 'core');
   if (core && core.skipReason === null && core.steps.length > 0) {
     seconds += AUTO_OC_FINAL_VALIDATION_SEC;
-    seconds += 3 * AUTO_OC_FINAL_VALIDATION_SEC; // worst-case one retest per axis
+    seconds += autoOcPlannedRows(plan).retestRows * AUTO_OC_FINAL_VALIDATION_SEC;
   }
   return Math.round(seconds);
 }

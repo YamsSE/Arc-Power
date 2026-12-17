@@ -630,6 +630,7 @@ export async function runAutoOc(
     validation = false,
     /** Explicit profile override; absent = autonomous (central seam default). */
     loadProfile?: StabilityLoadProfile,
+    recoveryEvidence = false,
   ): Promise<SoakWindowResult> => {
     lastTerminalRevert = null;
     const soakSeconds = Number.isFinite(stageSoakSeconds) && stageSoakSeconds > 0
@@ -673,6 +674,28 @@ export async function runAutoOc(
     };
     let lastFreshAt = api.now();
     let lastFreshCount = num(base.sampleCount);
+    let recoveryTdrDelta = 0;
+    let recoveryTdrReason: string | null = null;
+    const stalled = async (now: number): Promise<SoakWindowResult> => {
+      const observed = counts();
+      const observedReason = latest?.abortReason ?? null;
+      try { await api.cancelSoak(runId); } catch { /* already final */ }
+      const settled = await settleRecovery(runId, null);
+      if (recoveryEvidence && settled) latest = settled;
+      const current = counts();
+      if (recoveryEvidence) current.tdr = Math.max(current.tdr, observed.tdr, recoveryTdrDelta);
+      const reason = recoveryEvidence
+        ? (recoveryTdrReason ?? (observedReason === 'tdr' || observedReason === 'device-removed' ? observedReason : latest?.abortReason ?? observedReason))
+        : null;
+      const tdr = recoveryEvidence && (current.tdr > 0 || reason === 'tdr' || reason === 'device-removed');
+      return {
+        outcome: 'workload-hung',
+        detail: 'No fresh sample for ' + Math.max(0, now - lastFreshAt) + ' ms; the device stopped reporting.',
+        tempC: latest?.metrics?.currentTempC ?? null, vramTempC: latest?.metrics?.vramTempC ?? null,
+        ...(recoveryEvidence ? { abortReason: reason, causes: tdr ? [{ kind: 'tdr' as const }] : undefined } : {}),
+        ...current,
+      };
+    };
     while (api.now() < deadline) {
       await options.sleep(pollMs);
       if (cancelled()) {
@@ -689,33 +712,21 @@ export async function runAutoOc(
       // the last known status - the pushed terminal event is the only proof.
       const polled = await pollTracked(runId);
       if (polled) latest = polled;
+      if (recoveryEvidence && polled) {
+        recoveryTdrDelta = Math.max(recoveryTdrDelta, deltas().tdr);
+        if (polled.abortReason === 'tdr' || polled.abortReason === 'device-removed') recoveryTdrReason = polled.abortReason;
+      }
       if (latest && latest.state === 'running') {
         const now = api.now();
         const count = num(latest.sampleCount);
         if (count > lastFreshCount) {
           if (lastFreshCount > 0 && now - lastFreshAt > 5000) {
-            try { await api.cancelSoak(runId); } catch { /* already final */ }
-            await settleRecovery(runId, null);
-            return {
-              outcome: 'workload-hung',
-              detail: 'No fresh sample for ' + Math.max(0, now - lastFreshAt) + ' ms; the device stopped reporting.',
-              tempC: latest?.metrics?.currentTempC ?? null,
-              vramTempC: latest?.metrics?.vramTempC ?? null,
-              ...counts(),
-            };
+            return stalled(now);
           }
           lastFreshAt = now;
           lastFreshCount = count;
         } else if (lastFreshCount > 0 && now - lastFreshAt > 5000) {
-          try { await api.cancelSoak(runId); } catch { /* already final */ }
-          await settleRecovery(runId, null);
-          return {
-            outcome: 'workload-hung',
-            detail: 'No fresh sample for ' + Math.max(0, now - lastFreshAt) + ' ms; the device stopped reporting.',
-            tempC: latest?.metrics?.currentTempC ?? null,
-            vramTempC: latest?.metrics?.vramTempC ?? null,
-            ...counts(),
-          };
+          return stalled(now);
         }
       }
       const temperature = typeof latest?.metrics?.currentTempC === 'number'
@@ -1726,11 +1737,14 @@ export async function runAutoOc(
         : null;
 
     /** Put the chosen VRAM value back; the final validation runs on it. */
-    const applyVramValue = async (value: number): Promise<boolean> => {
+    const applyVramValue = async (value: number, requireReadback = false): Promise<boolean> => {
       try {
         await api.journal({ phase: 'step-back', stage: 'vram', target: value, lastVerifiedMhz: status.lastVerifiedMhz });
         await api.applyControl('vram', value);
         const live = api.readVram ? await api.readVram().catch(() => null) : null;
+        if (requireReadback && (typeof live !== 'number' || !Number.isFinite(live))) {
+          throw new Error('the VRAM read-back is unavailable');
+        }
         if (typeof live === 'number' && Number.isFinite(live) && Math.abs(live - value) > 0.5) {
           throw new Error('the VRAM read-back was ' + live + ' MHz, not ' + value + ' MHz');
         }
@@ -1906,14 +1920,14 @@ export async function runAutoOc(
         consecutiveFailures += 1;
         const stockKnown = typeof stock === 'number' && Number.isFinite(stock) ? stock : null;
         if (stockKnown === null) {
-          const detail = AUTO_OC_TDR_BASELINE_UNSTABLE_DETAIL;
+          const detail = 'TDR occurred at VRAM ' + value + ' MHz; the recovery floor is unavailable, so the tuple cannot be verified.';
           status.abortReason = 'tdr: ' + detail;
           status.failure = { stage: 'vram', at: value, outcome: 'tdr', detail };
           setStep(index, { outcome: 'tdr', detail, causes: [{ kind: 'tdr' }] });
           fatalError = true;
           return false;
         }
-        const copy = tdrRecoveryDetail(anyPassed ? 'winner' : 'presweep');
+        const copy = 'TDR occurred at VRAM ' + value + ' MHz; recovery retests are pending.';
         setStep(index, { outcome: 'tdr', detail: copy, causes: [{ kind: 'tdr' }] });
         status.failure = { stage: 'vram', at: value, outcome: 'tdr', detail: copy };
         status.message = copy;
@@ -1931,27 +1945,52 @@ export async function runAutoOc(
         let passedRung = false;
         let lastDetail = copy;
         let lastWasTdr = true;
-        for (const rung of rungs) {
+        for (const [rungIndex, rung] of rungs.entries()) {
+          const tuple = 'core ' + formatStageValue('core', rung.primary) + ', VRAM ' + (rung.vram ?? stockKnown) + ' MHz';
+          const row = status.steps.length;
+          status.steps.push({ stage: 'vram', value: rung.vram ?? stockKnown, state: 'pending', finalValidation: true,
+            label: 'Recovery ' + (rungIndex + 1) + '/' + rungs.length + ' — ' + tuple,
+            tableLabel: 'Recovery retest ' + (rungIndex + 1) + '/' + rungs.length + ' — ' + tuple,
+            chip: 'retest', chipValue: tuple });
+          status.activeIndex = row;
+          status.activeStage = 'vram';
+          status.message = 'Applying recovery tuple ' + tuple + '.';
+          setStep(row, { state: 'applying' });
+          if (cancelled()) { cancelledByUser = true; setStep(row, { state: 'skipped', detail: 'Cancelled before the recovery retest.' }); return false; }
           if (rung.vram !== null) {
-            if (!await applyVramValue(rung.vram)) return false;
+            if (!await applyVramValue(rung.vram, true)) { setStep(row, { state: 'failed', detail: status.failure?.detail }); return false; }
             winner = rung.vram;
           }
-          if (rung.primary !== coreNow) {
-            if (!await applyCoreValue(rung.primary)) return false;
-            winners.core = rung.primary;
-            coreNow = rung.primary;
-          }
-          let retest: SoakWindowResult;
-          try {
-            retest = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The VRAM TDR recovery retest', true);
-          } catch (error) {
-            const detail = error instanceof Error ? error.message : String(error);
-            status.abortReason = 'tdr: ' + detail;
-            status.failure = { stage: 'vram', at: value, outcome: 'tdr', detail };
+          // A TDR can reset core even when this rung asks for the previous
+          // value. applyControl's contract requires a verified read-back.
+          if (!await applyCoreValue(rung.primary)) { setStep(row, { state: 'failed', detail: status.failure?.detail }); return false; }
+          winners.core = rung.primary;
+          coreNow = rung.primary;
+          const liveVram = api.readVram ? await api.readVram().catch(() => null) : null;
+          if (typeof liveVram !== 'number' || !Number.isFinite(liveVram) || Math.abs(liveVram - (rung.vram ?? stockKnown)) > 0.5) {
+            const detail = 'The combined recovery tuple could not be verified after the core write.';
+            status.failure = { stage: 'vram', at: rung.vram ?? stockKnown, outcome: 'unverified', detail };
+            setStep(row, { state: 'unverified', detail });
             fatalError = true;
             return false;
           }
-          if (retest.outcome === 'cancelled') { cancelledByUser = true; return false; }
+          let retest: SoakWindowResult;
+          try {
+            status.message = 'Testing recovery tuple ' + tuple + ' for 60 s.';
+            setStep(row, { state: 'soaking' });
+            retest = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The VRAM TDR recovery retest', true, undefined, true);
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            status.abortReason = detail;
+            status.failure = { stage: 'vram', at: rung.vram ?? stockKnown, outcome: 'error', detail };
+            setStep(row, { state: 'failed', outcome: 'aborted', detail });
+            fatalError = true;
+            return false;
+          }
+          if (retest.outcome === 'cancelled') { cancelledByUser = true; setStep(row, { state: 'skipped', detail: retest.detail }); return false; }
+          setStep(row, { state: retest.outcome === 'passed' ? 'passed' : 'failed', outcome: retest.outcome,
+            detail: retest.detail, causes: retest.causes, evidence: retest.evidence, tempC: retest.tempC,
+            vramTempC: retest.vramTempC, wheaCount: retest.whea, tdrCount: retest.tdr, artifactCount: retest.artifact });
           if (retest.outcome === 'passed') {
             consecutiveFailures = 0;
             vramRecoveryPassed = true;
@@ -1977,19 +2016,18 @@ export async function runAutoOc(
           consecutiveFailures += 1;
           lastWasTdr = isTdrEvidence({ outcome: retest.outcome, abortReason: retest.abortReason, tdrDelta: retest.tdr, causes: retest.causes });
           lastDetail = retest.detail;
-          status.failure = { stage: 'vram', at: value, outcome: lastWasTdr ? 'tdr' : retest.outcome, detail: retest.detail };
+          status.failure = { stage: 'vram', at: rung.vram ?? stockKnown, outcome: lastWasTdr ? 'tdr' : retest.outcome, detail: tuple + ': ' + retest.detail };
         }
         if (!passedRung) {
           const detail = lastWasTdr
             ? 'TDR/device-removed occurred repeatedly and the recovery ladder is exhausted at the floor tuple; restoring the pre-sweep settings.'
             : lastDetail;
           status.abortReason = (lastWasTdr ? 'tdr: ' : '') + detail;
-          status.failure = { stage: 'vram', at: value, outcome: lastWasTdr ? 'tdr' : 'failed', detail };
-          setStep(index, { outcome: lastWasTdr ? 'tdr' : 'failed', detail, causes: lastWasTdr ? [{ kind: 'tdr' }] : undefined });
+          status.failure = { stage: 'vram', at: status.steps[status.activeIndex]?.value ?? value, outcome: lastWasTdr ? 'tdr' : status.failure?.outcome ?? 'failed', detail: (status.steps[status.activeIndex]?.chipValue ?? '') + ': ' + detail };
           fatalError = true;
           return false;
         }
-        vramStopped = copy;
+        vramStopped = 'TDR occurred at VRAM ' + value + ' MHz; a reduced combined tuple passed its recovery retest.';
         break;
       }
       if (window.outcome === 'aborted') {

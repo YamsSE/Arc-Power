@@ -393,13 +393,16 @@ when the sensor exists, otherwise the derived effect is labelled.
   differs from stock: **Deactivate Profile** when a profile is active and
   tuning is stock (no confirm), **Reset to default Settings** when tuning is
   non-stock with nothing active (inline confirm), or the merged **Deactivate
-  Profile & Revert Settings** when both. The merged action deactivates first,
-  then runs the reset. The saved profile is kept and `ocOnBoot` turns off only
-  when no adapter still has an active profile. Reset works even while
-  preflight is failing: it zeroes the core offsets, writes the driver STOCK
-  curve, restores default PL/VRAM, sets stock OC mode, verifies each read-back,
-  clears the journal, and refreshes preflight. The card is disabled during a
-  run and in preview (no GPU writes).
+  Profile & Revert Settings** when both. Only Deactivate runs here: the reset
+  and merged actions are shown disabled because renderer-side profile reads
+  do not provide atomic host-side admission and drain. No recovery writes are
+  attempted and no reset verdict is claimed. The saved profile is kept and
+  `ocOnBoot` turns off only when no adapter still has an active profile. The
+  card is disabled during a run and in preview (no GPU writes). The separate
+  supervised reset on the Tuning page is the surface that performs the
+  verified stock reset (zero offsets, driver STOCK curve, default PL/VRAM and
+  stock OC mode, each read back); it is outside this modal and does not clear
+  the Auto Tuning journal.
 - **Curve adoption:** every curve write produced by Auto Tuning uses a ±50 MHz
   top allowance for the driver's own re-solve. Count/order/range must stay
   valid; requested → effective deltas are recorded. Auto Tuning profiles carry
@@ -410,6 +413,43 @@ when the sensor exists, otherwise the derived effect is labelled.
   offsets are applied by bracketing: zero offsets → write curve → re-apply the
   stored offsets, with both read-backs verified. A failed step refuses the
   profile and leaves the journal/boot gate in place.
+
+Deferred apply's production transaction lives in `src/renderer/auto-oc-result-operations.ts`.
+The modal supplies bridge, selection and cleanup-latch boundaries; the same
+transaction plans and verifies result writes, saves and verifies activation,
+and fails closed rather than attempting an unguarded deferred restore. Fake-backed tests exercise this seam without contacting a GPU;
+they do not constitute live hardware or UI verification.
+
+An unresolved deferred result offers a two-step **Leave for recovery** action:
+cancelling keeps the result open; confirming exits without restoring or clearing
+the journal. Deferred failure restore, retry/dismiss restore, and Auto Tuning's
+stock reset are unavailable because renderer-side profile reads do not provide
+atomic host-side admission and drain. No recovery writes are attempted and no
+restored verdict is claimed. The journal is retained exactly; the next boot
+may attempt recovery, whose safety has not been established. Seek support before
+further tuning. Core deferred activation also retains the journal whenever the captured
+VF curve has at least two points, without checking whether restoration is needed. Normal sweep cancellation and finalization
+remain separate paths; this restriction does not establish their concurrency
+safety.
+
+Deferred result application uses a narrower rule than candidate search: a
+successful driver read-back must be a valid native table of the requested count
+and within the existing per-point 50 MHz adoption bound. A refusal, no-op,
+missing read-back, or cleanup latch never proves an apply. The verified table,
+not the requested draft, is saved and reported; a safer or driver-adjusted
+table is not described as independently re-tested. An exact live match needs
+no curve write. A failed deferred apply is never reported as restored without
+a host-coordinated recovery.
+The voltage relationship uses the stricter native normalized-curve shape
+proof: a common origin shift no greater than 150 mV and at most 1 mV
+relative-shape residual at every point, including frequency re-solves. This
+result-adoption rule is deliberately stricter than native LKG restore proof.
+
+VRAM TDR recovery exposes each combined core/VRAM retest as its own 60-second
+row. The initial TDR row is retained; a later stale-feed failure is classified
+from that retest's evidence, not from the earlier TDR. These are fixture-backed
+behavioral contracts, not evidence that any particular live GPU experienced a
+specific failure.
 
 ## VRAM stage (Phase C)
 
