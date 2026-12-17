@@ -30,6 +30,7 @@ import {
 import { tuningFinishedUndervolt } from './pure/auto-tuning-copy.ts';
 import type { AutoOcBaseline } from './auto-oc-runner.ts';
 import { buildWindowInput, classifyWindow, type WindowCause, type WindowInputContext, type RowCause } from './pure/window-verdict.ts';
+import type { HostTerminalEvidence } from './pure/validation-terminal.ts';
 import { recordVfCleanupFromEnvelope, type VfDiagnostic } from './pure/vf-apply-outcome.ts';
 
 export interface VfUndervoltWindow {
@@ -224,6 +225,10 @@ export interface VfUndervoltRowResult {
   clockLevels?: number | null;
   clockRangeMhz?: number | null;
   loadProfile?: string | null;
+  /** Additive, presentation-only: exact host terminal state/outcome observed
+   *  for a validation row's window. Never read by any decision, gate,
+   *  comparison, restore, or journal logic. */
+  hostTerminal?: HostTerminalEvidence | null;
   windowEvidence?: { sweep: string; reach: string };
   curve: VfCurvePoint[] | null;
 }
@@ -242,6 +247,27 @@ export interface VfUndervoltStatus {
   anchorIndex: number | null;
   winner: VfCurvePoint[] | null;
   winnerMeanMhz: number | null;
+  /** A DEFERRED run validated a tuned tuple that is live but not saved: the
+   *  result panel may apply or discard it. Always false on the immediate
+   *  path, and false on every failure/cancellation. */
+  resultReady: boolean;
+  /** The VRAM clock the result describes (null when VRAM was excluded or
+   *  untracked and unknown). */
+  winnerVramMhz: number | null;
+  /** The result includes the VRAM stage (the user did not exclude it). */
+  vramIncluded: boolean;
+  /** This host can write AND read back the VRAM clock, so the result's VRAM
+   *  value is a verified tuple member. */
+  vramTracked: boolean;
+  /** VRAM step size in display MHz (null before the stage is planned). */
+  vramStepMhz: number | null;
+  /** The pre-run VRAM floor (stock) in display MHz. */
+  vramFloorMhz: number | null;
+  /** The last accepted rung BELOW the winner's curve (the stock curve when the
+   *  winner was the first rung). Never derived arithmetically from the winner. */
+  stepBackCurve: VfCurvePoint[] | null;
+  /** The mV target the winning walk rung aimed for (0 for stock). */
+  winnerTargetMv: number | null;
   voltageDeltaMv: number | null;
   voltageMeasured: boolean;
   /** True when the walk was stopped by the Auto Tuning voltage target or the hard cap. */
@@ -256,7 +282,10 @@ export interface VfUndervoltStatus {
   activationMessage: string | null;
   journalCleared: boolean;
   restored: boolean;
-  /** True when the run stopped on the VF cleanup latch (never a driver refusal). */
+  /** True when the run stopped on the VF cleanup latch (never a driver
+   *  refusal), or when the recovery journal could not be cleared after a
+   *  successful apply: the next boot may read it as an interrupted run and
+   *  restore the pre-sweep tuple. */
   cleanupPending?: boolean;
   /** The first cleanup-pending diagnostic, when the run stopped on the latch. */
   vfDiagnostic?: VfDiagnostic | null;
@@ -273,6 +302,10 @@ export interface VfUndervoltOptions {
   sleep(ms: number): Promise<void>;
   pollMs?: number;
   abortTemperatureC?: number;
+  /** End the run with the validated tuple LIVE but not saved or activated,
+   *  and expose it through a `resultReady` status for the result panel.
+   *  Default false keeps the immediate save/activate behaviour unchanged. */
+  deferApply?: boolean;
 }
 
 const SYS_LANE_ADVISORY = 'Device-health lane unavailable (advisory).';
@@ -347,11 +380,17 @@ export async function runVfUndervolt(
 ): Promise<VfUndervoltStatus> {
   const pollMs = options.pollMs ?? 1000;
   const abortC = options.abortTemperatureC ?? 85;
+  // Opt-in DEFERRED apply: the validated tuple stays live and unsaved, and the
+  // result is exposed for the fly-in. Absent/false keeps today's behaviour.
+  const deferred = options.deferApply === true;
   const rows: VfUndervoltRowResult[] = [];
   const noWheaRows = new Set<string>();
   const status: VfUndervoltStatus = {
     phase: 'running', rows, activeIndex: -1, baselineMeanMhz: null, noiseMhz: null, meanNoiseMhz: null, clockRangeMhz: null, anchorIndex: null,
-    winner: null, winnerMeanMhz: null, voltageDeltaMv: null, voltageMeasured: false,
+    winner: null, winnerMeanMhz: null, resultReady: false, winnerVramMhz: null,
+    vramIncluded: false, vramTracked: false, vramStepMhz: null, vramFloorMhz: null,
+    stepBackCurve: null, winnerTargetMv: null,
+    voltageDeltaMv: null, voltageMeasured: false,
     boundReached: false, limitFound: false, winnerNote: null,
     profileSaved: false, profileActivated: false, activationStatus: null, activationMessage: null,
     journalCleared: false, restored: false, fatal: null, claim: '', message: 'Starting the VF Undervolt…',
@@ -401,6 +440,10 @@ export async function runVfUndervolt(
   let fatal: string | null = null;
   let cancelled = false;
   let applied = false;
+  // The validated tuple stays LIVE at the end of the run: the immediate
+  // path's saved/activated profile, or a deferred validated result. The
+  // finally restore runs only when nothing was kept. Never exposed.
+  let keptLive = false;
   let lastWindow: VfUndervoltWindow | null = null;
   let currentEvidence = { sweep: '', reach: '' };
   let windowTerminalGate: { ok: boolean; blocking: string | null } = { ok: true, blocking: null };
@@ -456,6 +499,9 @@ export async function runVfUndervolt(
   /** The last polled window, read through a closure so flow narrowing in the
    *  main try block never sees the initial null. */
   const lastWindowSample = (): VfUndervoltWindow | null => lastWindow;
+  /** Additive, presentation-only: copy the host's exact terminal fields. */
+  const hostTerminalOf = (sample: VfUndervoltWindow | null | undefined): HostTerminalEvidence | null =>
+    sample ? { state: sample.state ?? null, outcome: sample.outcome ?? null } : null;
 
   /**
    * The native stop, with the workload's own accounting interpolated:
@@ -1232,6 +1278,22 @@ export async function runVfUndervolt(
     };
     const passing: Best[] = [];
     let best: Best | null = null;
+    /**
+     * The curve to step back to from the winner: the last ACCEPTED rung BELOW
+     * it in the passing list (object identity, else curve match), or the stock
+     * curve when the winner was the first rung / stock / unmatched. Never an
+     * arithmetic edit of the winner curve.
+     */
+    const stepBackCurveFor = (winner: Best): VfCurvePoint[] => {
+      const sameCurve = (a: VfCurvePoint[], b: VfCurvePoint[]): boolean =>
+        a.length === b.length && a.every((point, index) =>
+          Number(point.voltageV) === Number(b[index]?.voltageV)
+          && Number(point.freqMhz) === Number(b[index]?.freqMhz));
+      let index = passing.indexOf(winner);
+      if (index < 0) index = passing.findIndex((entry) => sameCurve(entry.curve, winner.curve));
+      if (index <= 0) return cloneCurve(stock);
+      return cloneCurve(passing[index - 1].curve);
+    };
     /**
      * The curve the run CONTINUES with after a soft candidate failure: the
      * last PASSING candidate, or the captured stock curve when none passed.
@@ -2095,12 +2157,13 @@ export async function runVfUndervolt(
         throw new Error(error instanceof Error ? error.message : 'the validation VRAM write failed.');
       }
       let window = await runWindow(VF_UNDERVOLT_VALIDATION_SEC, 'validation', true, true);
+      let windowTerminal = hostTerminalOf(lastWindow);
       if (window.tdr && !window.otherHard) {
         // Ladder: a TDR fails this tuple and advances to the next rung
         // (VRAM-1, VRAM-2, then shallower curve) - no same-tuple retest.
         consecutiveFailures += 1;
         const copy = tuple.best.deltaMv !== 0 ? TDR_RECOVERY_COPY_LAST_STABLE : TDR_RECOVERY_COPY_STOCK;
-        rowState(validationIndex, { ...window, state: 'failed', causes: [{ kind: 'tdr' }], detail: copy, vramMhz: tuple.vram, curve: tuple.curve });
+        rowState(validationIndex, { ...window, state: 'failed', causes: [{ kind: 'tdr' }], detail: copy, vramMhz: tuple.vram, curve: tuple.curve, hostTerminal: windowTerminal });
         lastFailure = copy;
         continue;
       }
@@ -2110,7 +2173,7 @@ export async function runVfUndervolt(
         rowState(validationIndex, { ...window, state: 'failed', causes: window.causes,
           detail: 'Validation 60 s on ' + tuple.vram + ' MHz VRAM failed: '
             + clause(window.fatal ?? 'a hard hardware event ended the validation.')
-            + ' Stepping down to the next tuple.' });
+            + ' Stepping down to the next tuple.', hostTerminal: windowTerminal });
         lastFailure = window.fatal ?? 'a hard hardware event ended the validation.';
         if (sessionEnded || lastWindowSample()?.state === 'aborted') await restartSession();
         continue;
@@ -2123,7 +2186,7 @@ export async function runVfUndervolt(
         rowState(validationIndex, { ...window, state: 'failed',
           detail: 'Validation 60 s on ' + tuple.vram + ' MHz VRAM failed: '
             + clause(sessionEndDetail ?? window.fatal ?? 'the Stability session ended.')
-            + ' Stepping down to the next tuple.' });
+            + ' Stepping down to the next tuple.', hostTerminal: windowTerminal });
         lastFailure = sessionEndDetail ?? window.fatal ?? 'the Stability session ended during validation';
         await restartSession();
         continue;
@@ -2147,23 +2210,24 @@ export async function runVfUndervolt(
           detail: 'Validation 60 s: coverage retest on the same tuple…',
         });
         const retest = await runWindow(VF_UNDERVOLT_VALIDATION_SEC, 'validation coverage retest', true, true);
+        const retestTerminal = hostTerminalOf(lastWindow);
         if (retest.tdr && !retest.otherHard) {
           consecutiveFailures += 1;
           const copy = tuple.best.deltaMv !== 0 ? TDR_RECOVERY_COPY_LAST_STABLE : TDR_RECOVERY_COPY_STOCK;
-          rowState(validationIndex, { ...retest, state: 'failed', causes: [{ kind: 'tdr' }], detail: copy, vramMhz: tuple.vram, curve: tuple.curve });
+          rowState(validationIndex, { ...retest, state: 'failed', causes: [{ kind: 'tdr' }], detail: copy, vramMhz: tuple.vram, curve: tuple.curve, hostTerminal: retestTerminal });
           lastFailure = copy;
           continue;
         }
         if (retest.hard) {
           consecutiveFailures += 1;
           if (validationFailureAction(retest) !== 'step-back') {
-            rowState(validationIndex, { ...retest, state: 'failed', detail: retest.fatal ?? 'a hard hardware event ended the validation retest.' });
+            rowState(validationIndex, { ...retest, state: 'failed', detail: retest.fatal ?? 'a hard hardware event ended the validation retest.', hostTerminal: retestTerminal });
             throw new Error(retest.fatal ?? 'a hard hardware event ended the validation retest.');
           }
           rowState(validationIndex, { ...retest, state: 'failed', causes: retest.causes,
             detail: 'Validation 60 s on ' + tuple.vram + ' MHz VRAM failed: '
               + clause(retest.fatal ?? 'a hard hardware event ended the validation retest.')
-              + ' Stepping down to the next tuple.' });
+              + ' Stepping down to the next tuple.', hostTerminal: retestTerminal });
           lastFailure = retest.fatal ?? 'a hard hardware event ended the validation retest.';
           if (sessionEnded || lastWindowSample()?.state === 'aborted') await restartSession();
           continue;
@@ -2173,7 +2237,7 @@ export async function runVfUndervolt(
           rowState(validationIndex, { ...retest, state: 'failed',
             detail: 'Validation 60 s on ' + tuple.vram + ' MHz VRAM failed: '
               + clause(sessionEndDetail ?? retest.fatal ?? 'the Stability session ended.')
-              + ' Stepping down to the next tuple.' });
+              + ' Stepping down to the next tuple.', hostTerminal: retestTerminal });
           lastFailure = sessionEndDetail ?? retest.fatal ?? 'the Stability session ended during the validation retest';
           await restartSession();
           continue;
@@ -2186,6 +2250,7 @@ export async function runVfUndervolt(
         });
         if (!retest.cancelled && (retest.fatal || (retestHolds && retestCoverage.ok))) {
           window = retest;
+          windowTerminal = retestTerminal;
           holds = retestHolds;
           coverage = retestCoverage;
         } else if (!retest.cancelled && !retest.fatal) {
@@ -2204,6 +2269,7 @@ export async function runVfUndervolt(
       const ok = !window.fatal && !window.cancelled && holds && coverage.ok;
       rowState(validationIndex, {
         ...window, causes: window.fatal ? window.causes : [...(!holds ? [{ kind: 'clock-loss' as const }] : []), ...coverage.causes, ...(retestReport?.causes.filter((cause) => !coverage.causes.some((initial) => initial.kind === cause.kind && initial.text === cause.text)) ?? [])], state: ok ? 'passed' : window.fatal || !holds ? 'failed' : 'unverified',
+        hostTerminal: windowTerminal,
         unverified: !ok && !window.fatal && holds,
         curve: effective, vramMhz: tuple.vram,
         voltageDeltaMv: tuple.best.deltaMv,
@@ -2244,48 +2310,95 @@ export async function runVfUndervolt(
           + (liveVram === null ? 'nothing' : liveVram + ' MHz') + ').');
       }
     }
-    const save = await api.saveProfile({
-      curve: validated.curve,
-      powerLimitW: capture.powerLimitW,
-      // Excluded VRAM omits the value entirely (mirrors Core): the profile
-      // schema field is optional, so activation never re-applies the same
-      // VRAM clock as if it had been tuned. Other untracked surfaces save
-      // the untouched current value only.
-      vramMhz: vramExcluded ? null : vramTracked ? validated.vram : capture.vramMhz ?? null,
-    });
-    status.profileSaved = save.saved;
-    status.profileActivated = save.activated;
-    status.activationStatus = save.status;
-    status.activationMessage = save.message ?? null;
-    if (!save.saved || !save.activated) throw new Error(save.message ?? 'the Undervolt profile was not activated.');
-    try { await api.clearJournal(); status.journalCleared = true; } catch { status.journalCleared = false; }
-    applied = true;
-    status.winner = validated.curve;
-    status.winnerMeanMhz = validated.best.mean;
-    // The voltage claim derives from the curve that actually ran and was
-    // saved: an adopted re-solve may carry different voltages than the
-    // candidate that won the walk, and its delta must not be borrowed.
+    // Result-describing fields derive from the VALIDATED tuple, never from a
+    // save: a deferred run records them (with resultReady) instead of saving.
+    // The voltage claim derives from the curve that actually ran: an adopted
+    // re-solve may carry different voltages than the candidate that won the
+    // walk, and its delta must not be borrowed.
     const savedDerivedDeltaMv = vfDerivedVoltageDeltaMv(stock, validated.curve, validated.best.mean);
     const claimDeltaMv = savedDerivedDeltaMv ?? validated.best.deltaMv;
-    status.voltageDeltaMv = claimDeltaMv;
-    status.voltageMeasured = savedDerivedDeltaMv !== null && savedDerivedDeltaMv === validated.best.deltaMv
-      ? validated.best.measured : false;
-    // A stock fallback has no voltage reduction to claim: name the stock
-    // clock and the VRAM calibrated with it, never "@ +0 mV".
-    // A non-positive saved delta is no reduction at all (the saved curve
-    // sits at/above stock at the mean clock): make no voltage claim, while
-    // status.voltageDeltaMv above stays faithful to the saved curve.
-    status.claim = tuningFinishedUndervolt(
-      vramExcluded ? null : validated.vram, claimDeltaMv <= 0 ? null : claimDeltaMv,
-    );
-    if (vramExcluded) {
-      status.winnerNote = [status.winnerNote, 'VRAM overclock excluded; VRAM left unchanged.']
-        .filter((note): note is string => !!note).join(' ');
+    const recordResult = (): void => {
+      status.winner = validated.curve;
+      status.winnerMeanMhz = validated.best.mean;
+      status.voltageDeltaMv = claimDeltaMv;
+      status.voltageMeasured = savedDerivedDeltaMv !== null && savedDerivedDeltaMv === validated.best.deltaMv
+        ? validated.best.measured : false;
+      // A stock fallback has no voltage reduction to claim: name the stock
+      // clock and the VRAM calibrated with it, never "@ +0 mV".
+      // A non-positive saved delta is no reduction at all (the saved curve
+      // sits at/above stock at the mean clock): make no voltage claim, while
+      // status.voltageDeltaMv above stays faithful to the saved curve.
+      status.claim = tuningFinishedUndervolt(
+        vramExcluded ? null : validated.vram, claimDeltaMv <= 0 ? null : claimDeltaMv,
+      );
+      if (vramExcluded) {
+        status.winnerNote = [status.winnerNote, 'VRAM overclock excluded; VRAM left unchanged.']
+          .filter((note): note is string => !!note).join(' ');
+      }
+    };
+    if (deferred) {
+      // No save and no journal clear: the fly-in owns the commit, and the
+      // journal stays on disk until it commits or a verified restore runs.
+      recordResult();
+      status.winnerVramMhz = vramExcluded ? null : vramTracked ? validated.vram : capture.vramMhz ?? null;
+      status.vramIncluded = !vramExcluded;
+      status.vramTracked = vramTracked;
+      status.vramStepMhz = vramStep;
+      status.vramFloorMhz = vramStock;
+      status.stepBackCurve = stepBackCurveFor(validated.best);
+      status.winnerTargetMv = validated.best.targetMv;
+      status.resultReady = true;
+      status.profileSaved = false;
+      status.profileActivated = false;
+      status.activationStatus = null;
+      status.activationMessage = null;
+      status.message = 'Tuning validated: the tuned curve is live but not saved. '
+        + 'Review the result to apply or discard it.';
+      status.phase = 'completed';
+      status.rows = status.rows.filter((row) => row.state !== 'pending');
+      keptLive = true;
+      emit();
+    } else {
+      const save = await api.saveProfile({
+        curve: validated.curve,
+        powerLimitW: capture.powerLimitW,
+        // Excluded VRAM omits the value entirely (mirrors Core): the profile
+        // schema field is optional, so activation never re-applies the same
+        // VRAM clock as if it had been tuned. Other untracked surfaces save
+        // the untouched current value only.
+        vramMhz: vramExcluded ? null : vramTracked ? validated.vram : capture.vramMhz ?? null,
+      });
+      status.profileSaved = save.saved;
+      status.profileActivated = save.activated;
+      status.activationStatus = save.status;
+      status.activationMessage = save.message ?? null;
+      if (!save.saved || !save.activated) throw new Error(save.message ?? 'the Undervolt profile was not activated.');
+      // The journal gates boot recovery: a pending entry is read as an
+      // interrupted run (the pre-sweep tuple is restored and the boot profile
+      // apply is skipped). Retry the clear once, then never report a clean
+      // success: the tuple stays applied, but cleanup pending is surfaced.
+      try {
+        await api.clearJournal();
+        status.journalCleared = true;
+      } catch {
+        try {
+          await api.clearJournal();
+          status.journalCleared = true;
+        } catch {
+          status.journalCleared = false;
+          status.cleanupPending = true;
+        }
+      }
+      applied = true;
+      recordResult();
+      status.message = status.cleanupPending
+        ? status.claim + ' Cleanup pending: the recovery journal is still set, so the next boot may restore the pre-sweep settings.'
+        : status.claim;
+      status.phase = 'completed';
+      status.rows = status.rows.filter((row) => row.state !== 'pending');
+      keptLive = applied;
+      emit();
     }
-    status.message = status.claim;
-    status.phase = 'completed';
-    status.rows = status.rows.filter((row) => row.state !== 'pending');
-    emit();
   } catch (error) {
     if (!fatal) fatal = error instanceof Error ? error.message : String(error);
     if (status.activeIndex >= 0 && status.rows[status.activeIndex]?.state === 'running') {
@@ -2297,7 +2410,7 @@ export async function runVfUndervolt(
     status.message = cancelled ? 'Cancelled; restoring the pre-sweep settings…' : fatal;
   } finally {
     if (sessionId) { try { await api.cancelSession(sessionId); } catch { /* already final */ } }
-    if (!applied) {
+    if (!keptLive) {
       status.phase = 'restoring';
       status.message = 'Restoring the pre-sweep settings…';
       emit();
@@ -2353,11 +2466,15 @@ export async function runVfUndervolt(
         }
       }
     }
-    if (!applied) {
+    if (!keptLive) {
       status.phase = status.restored
         ? (cancelled ? 'cancelled' : 'failed')
         : 'failed';
-      if (cancelled) status.message = 'Cancelled; the pre-sweep settings were restored.';
+      if (cancelled) {
+        status.message = status.restored
+          ? 'Cancelled; the pre-sweep settings were restored.'
+          : 'Cancelled; the pre-sweep settings could not be verified as restored - reset from the recovery card.';
+      }
       else if (!status.message || status.message === 'Restoring the pre-sweep settings…') {
         status.message = status.fatal ?? 'Undervolt stopped; the pre-sweep settings were restored.';
       }

@@ -27,7 +27,7 @@ reported honestly - including when it fails.
 | --- | --- | --- |
 | `onAbort` | `"none"`, `"restore-lkg"`, `"reset-default"` | `"none"` |
 | `validation` | boolean | `false` |
-| `loadProfile` | `"soak"`, `"curve-sweep"` | `"soak"` |
+| `loadProfile` | `"soak"`, `"curve-sweep"`, `"autonomous"` | `"soak"` |
 
 `normalize_stability_request` echoes `onAbort` and `validation` on every normalized request.
 Only an **omitted** `onAbort` defaults to `"none"`; an explicit null or any
@@ -55,6 +55,9 @@ periods are 1000/500/225/500 ms (about 2.1 s per cycle); H is the soak plan,
 M is 50 % and L is 12.5 %, never zero, retaining at least two frames in flight.
 The light phase is intended to move DVFS through the mid-curve; actual response
 still needs the live stock validation noted in the migration ledger.
+
+`autonomous` is the segmented profile whose per-segment evidence rides the
+report; Auto Tuning starts every window with it (`auto-oc-runner.ts`).
 
 The host publishes `curveCoverage: {profile, applicable, covered, reason,
 clockLevels, clockSpreadMhz, samples:{h,m,l}, cycleMs, intensity}`.

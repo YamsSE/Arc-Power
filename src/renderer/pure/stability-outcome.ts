@@ -203,7 +203,7 @@ export interface StabilityLabStatusView {
 }
 
 /**
- * The Stability Lab badge for the run the store holds.
+ * The stability test badge for the run the store holds.
  *
  * The host answers a run id it no longer knows with `state: 'unknown'` (never
  * null) and keeps a finished run answerable by its id. Both must be told apart

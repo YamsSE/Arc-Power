@@ -32,7 +32,7 @@ import { getLatestFpsSample, getMonitorLogToFile, filterMonitorLogSample, setMon
 import { deviceHardwareKey, resolveBootDevice, resolveFeaturesetSwapSelection } from './pure/device.ts';
 import { mergeRebarByStableIdentity } from './pure/rebar-refresh.ts';
 import { HIDDEN_TABS_EVENT, isTabHidden, readHiddenTabs } from './pure/hidden-tabs.ts';
-import { isValidTheme } from './pure/theme.ts';
+import { DEFAULT_THEME, isValidTheme } from './pure/theme.ts';
 import { primaryVideoController } from './pure/sysinfo.ts';
 import { normalizeBuildCommit } from './pure/build-commit.ts';
 import type { RecordingEngineState, TelemetrySample } from './types.ts';
@@ -155,11 +155,11 @@ function setGlobalRecordingStatus(next: RecordingEngineState): void {
 // canvases NOW (N9 - drawMiniSeries reads the CSS vars at draw time; a theme
 // switch must not wait for the next telemetry tick). The dataset write
 // lives HERE (and in settings.ts), never in pure/theme.ts (N8 - that module
-// stays DOM-free). An invalid id degrades to 'dark' (the same fallback the
-// store applies). The query is kept in sync without a reload so a later
+// stays DOM-free). An invalid id degrades to 'classic' (the same fallback
+// the store applies). The query is kept in sync without a reload so a later
 // navigation/reload bootstraps the current persisted theme.
 export function applyTheme(theme: string): void {
-  const normalized = isValidTheme(theme) ? theme : 'dark';
+  const normalized = isValidTheme(theme) ? theme : DEFAULT_THEME;
   document.documentElement.dataset.theme = normalized;
   try {
     const url = new URL(window.location.href);
@@ -1044,16 +1044,16 @@ async function boot() {
   // toggle ride the SAME profiles envelope read, hoisted right after health
   // so the theme applies EARLY (the first paint is already on the persisted
   // theme - no visible flash) and the boot-level telemetry subscription
-  // below sees the log toggle in time. A read failure degrades to the dark
-  // default + logging off (never blocks boot).
-  let persistedTheme = 'dark';
+  // below sees the log toggle in time. A read failure degrades to the
+  // classic default + logging off (never blocks boot).
+  let persistedTheme = DEFAULT_THEME;
   let changelogLastSeen: unknown;
   let changelogEnvelopeLoaded = false;
   try {
     const env = await api.profilesList();
     changelogLastSeen = env.settings.lastSeenChangelogVersion;
     changelogEnvelopeLoaded = true;
-    persistedTheme = isValidTheme(env.settings.theme) ? env.settings.theme : 'dark';
+    persistedTheme = isValidTheme(env.settings.theme) ? env.settings.theme : DEFAULT_THEME;
     setMonitorLogToFile(env.settings.monitorLogToFile === true);
     setMonitorLogMetrics(env.settings.monitorLogMetrics);
     setMonitorLogDir(env.settings.monitorLogDir);

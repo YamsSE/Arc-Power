@@ -11,7 +11,7 @@ import { buildRecordingPlayerTransport, formatTime } from '../components/recordi
 import { showRecordingHotkeyDialog } from '../components/recording-hotkey-dialog.ts';
 import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
 import { collapsibleSectionBody, collapsibleSectionToggleButton, setCollapsibleSectionCollapsed } from '../components/collapsible-section.ts';
-import { RECORDING_FPS_MAX, RECORDING_FPS_MIN, RECORDING_FPS_PRESETS, RECORDING_RESOLUTION_OPTIONS, clampRecordingFps, cloneRecordingSettings, mergeRecordingSettings, parseRecordingEncoderSelection, recordingBFramesOptions, recordingBitrateRange, recordingCaptureTargetControlKey, recordingCaptureTargetFromKey, recordingCaptureTargetOptionGroups, recordingEncoderCodecIsAv1, recordingEncoderIsIntelQsv, recordingEncoderSelectOptions, recordingGpuEncoderRows, recordingKeyframeIntervalSecOptions, recordingMessage, recordingPhysicalSelectionForId, recordingResolutionLabel, recordingSelectedEncoderLabel, recordingTargetUsageOptions } from '../pure/recording.ts';
+import { RECORDING_FPS_MAX, RECORDING_FPS_MIN, RECORDING_FPS_PRESETS, RECORDING_MOCK_MEDIA_MESSAGE, RECORDING_MOCK_UNAVAILABLE_DETAIL, RECORDING_MOCK_UNAVAILABLE_TITLE, RECORDING_RESOLUTION_OPTIONS, clampRecordingFps, cloneRecordingSettings, isMockHost, mergeRecordingSettings, parseRecordingEncoderSelection, recordingBFramesOptions, recordingBitrateRange, recordingCaptureTargetControlKey, recordingCaptureTargetFromKey, recordingCaptureTargetOptionGroups, recordingEncoderCodecIsAv1, recordingEncoderIsIntelQsv, recordingEncoderSelectOptions, recordingGpuEncoderRows, recordingKeyframeIntervalSecOptions, recordingMessage, recordingPhysicalSelectionForId, recordingResolutionLabel, recordingSelectedEncoderLabel, recordingTargetUsageOptions } from '../pure/recording.ts';
 import { pageHero } from '../components/page-hero.ts';
 import { clampRecordingEditorRange, normalizeRecordingEditorClipName, recordingEditorResumePosition, recordingEditorSelectionFromRatios, recordingEditorSeekTargetMs, recordingEditorTimelineMsFromRatio } from '../pure/recording-editor.ts';
 import { readRecordingSectionCollapsed, writeRecordingSectionCollapsed, type RecordingSectionId } from '../pure/recording-sections.ts';
@@ -51,6 +51,15 @@ function releaseClipPreviews(): void {
 }
 
 let activeTab: RecordingTab = 'manual';
+// Mock host: no capture runtime, recording hub actions or media playback.
+// The page keeps its store-backed settings display and renders an explicit
+// unavailable state instead of probing or starting anything.
+let mockHost = false;
+// Health is fetched after the first page paint, so a direct boot into
+// #recording can mount before the host kind is known. In that window start
+// nothing host-facing; the onUpdate health transition below does it.
+let mockHostPending = false;
+let hostRuntimeStarted = false;
 let renderContainer: HTMLElement | null = null;
 let loading = false;
 let actionBusy = false;
@@ -85,6 +94,18 @@ let recordingRuntimeLeaseState: 'none' | 'acquiring' | 'held' = 'none';
 let recordingRuntimeLeaseWanted = false;
 let recordingRuntimeLeasePromise: Promise<void> | null = null;
 let recordingRuntimeProbePromise: Promise<void> | null = null;
+// Live hosts from the last full render. Push-driven updates touch only these
+// subtrees; everything else (inputs, focus, scroll, clip previews) survives.
+let liveCaptureActions: HTMLElement | null = null;
+let liveHeadingActions: HTMLElement | null = null;
+let liveEncoderInventory: HTMLElement | null = null;
+// Structural inputs the rendered surface was built from: a push that changes
+// one of these falls back to a full render instead of an in-place refresh.
+let renderedEncoderKey = '';
+let renderedAudioDeviceKey = '';
+let renderedHotkeyConflictKey = '';
+let pushFrame: number | null = null;
+let pendingPushRefresh: 'status' | 'settings' | 'pill' | null = null;
 
 function recordingClipKind(clip: RecordingClip): 'recording' | 'clip' {
   return /^Arc Recording \d+\.mp4$/i.test(clip.fileName) ? 'recording' : 'clip';
@@ -116,6 +137,18 @@ async function releaseRecordingRuntimeLease(): Promise<void> {
   } catch {
     // Navigation must never be blocked by an idle-runtime cleanup failure.
   }
+}
+
+/** Start the capture runtime + capture-target reads once, and only on a
+ *  known non-mock host. A mock host never starts the runtime or probes. */
+function startHostRuntime(): void {
+  if (hostRuntimeStarted || mockHost || mockHostPending) return;
+  hostRuntimeStarted = true;
+  void ensureRecordingRuntime().catch((err) => {
+    status = { ...status, error: messageOf(err) };
+    if (renderContainer) render();
+  });
+  void refreshRecordingCaptureTargets();
 }
 
 async function ensureRecordingRuntime(): Promise<void> {
@@ -364,7 +397,9 @@ async function applyRecordingSettings(): Promise<void> {
 }
 
 function migrateLegacyEncoderSelection(): void {
-  if (!renderContainer || !settings || settingsDirty || applyingSettings) return;
+  // The clip player does not read the encoder selection; never re-render its
+  // tab out from under an open player for a migration.
+  if (!renderContainer || playerClip || !settings || settingsDirty || applyingSettings) return;
   const currentId = settings.encoderId;
   const normalized = recordingPhysicalSelectionForId(currentId, recordingDevices, status.encoders);
   if (!normalized || normalized === currentId || recordingEncoderMigrationId === normalized) return;
@@ -453,9 +488,9 @@ function renderCaptureActions(): HTMLElement {
   const instantReplaySaveError = status.instantReplaySave?.status === 'error';
   const captureNeedsApply = settingsDirty || applyingSettings;
   return el('div', { class: 'recording-capture-actions' }, [
-    button(recordingRunning ? 'Stop Recording' : 'Start Recording', () => void (recordingRunning ? stopCapture('video') : startRecording()), `btn ${recordingRunning ? 'btn-recording-stop' : 'btn-primary'}`, !status.available || actionBusy || (!recordingRunning && captureNeedsApply)),
-    button(replayRunning ? 'Stop Instant Replay' : 'Start Instant Replay', () => void (replayRunning ? stopCapture('replay') : startReplay()), `btn ${replayRunning ? 'btn-recording-stop' : 'btn-secondary'}`, !status.available || actionBusy || (!replayRunning && captureNeedsApply)),
-    button(instantReplaySaveLabel, () => void saveClip(), 'btn btn-secondary', !status.available || !replayRunning || actionBusy || instantReplaySaving),
+    button(recordingRunning ? 'Stop Recording' : 'Start Recording', () => void (recordingRunning ? stopCapture('video') : startRecording()), `btn ${recordingRunning ? 'btn-recording-stop' : 'btn-primary'}`, mockHost || !status.available || actionBusy || (!recordingRunning && captureNeedsApply)),
+    button(replayRunning ? 'Stop Instant Replay' : 'Start Instant Replay', () => void (replayRunning ? stopCapture('replay') : startReplay()), `btn ${replayRunning ? 'btn-recording-stop' : 'btn-secondary'}`, mockHost || !status.available || actionBusy || (!replayRunning && captureNeedsApply)),
+    button(instantReplaySaveLabel, () => void saveClip(), 'btn btn-secondary', mockHost || !status.available || !replayRunning || actionBusy || instantReplaySaving),
     settingsDirty ? el('span', { class: 'recording-inline-note recording-unsaved-note', text: 'Apply changes before capture.' }) : null,
     instantReplaySaving ? el('span', { class: 'recording-inline-note recording-live-note', text: 'Instant Replay is being saved…' }) : null,
     instantReplaySaveError ? el('span', { class: 'recording-inline-error', text: status.instantReplaySave?.error ?? 'Instant Replay could not be saved. Try again.' }) : null,
@@ -491,7 +526,7 @@ function renderRecordingPillSetting(): HTMLElement {
       'overlayRecordingPill',
       recordingPillEnabled,
       (event) => void onRecordingPillToggle((event.target as HTMLInputElement).checked),
-      recordingPillSaving,
+      mockHost || recordingPillSaving,
     ),
     settingRow(
       'Desktop notifications',
@@ -500,7 +535,9 @@ function renderRecordingPillSetting(): HTMLElement {
       'recordingToastsEnabled',
       recordingToastsEnabled,
       (event) => void onRecordingToastsToggle((event.target as HTMLInputElement).checked),
+      mockHost,
     ),
+    mockHost ? el('span', { class: 'recording-field-note', text: 'The Recording Pill and toasts are unavailable in mock mode.' }) : null,
   ]);
 }
 
@@ -537,6 +574,8 @@ function renderCapturePanel(): HTMLElement {
   const working = settingsForRender();
   const replayLength = working?.replayLengthSec ?? DEFAULT_REPLAY_LENGTH_SEC;
   let collapsed = readRecordingSectionCollapsed('capture');
+  const captureActions = renderCaptureActions();
+  liveCaptureActions = captureActions;
   const body = recordingCollapseBody('capture', collapsed, [
     working ? el('div', { class: 'recording-profile-strip' }, [
       el('div', { class: 'recording-profile-copy' }, [
@@ -545,11 +584,11 @@ function renderCapturePanel(): HTMLElement {
       ]),
       el('span', { class: `recording-settings-state${settingsDirty ? ' is-unsaved' : ''}`, text: settingsDirty ? 'Unsaved' : 'Applied' }),
     ]) : null,
-    renderCaptureActions(),
+    captureActions,
     renderCaptureTargetSettings(),
     renderCaptureCursorSetting(),
-    status.error && status.available ? el('p', { class: 'recording-inline-error', text: messageOf(status.error) }) : null,
-    status.hotkeys.error ? el('p', { class: 'recording-inline-error', text: `Shortcut registration issue: ${messageOf(status.hotkeys.error)}` }) : null,
+    status.error && status.available ? el('p', { class: 'recording-inline-error', dataset: { liveError: 'capture' }, text: messageOf(status.error) }) : null,
+    status.hotkeys.error ? el('p', { class: 'recording-inline-error', dataset: { liveError: 'hotkeys' }, text: `Shortcut registration issue: ${messageOf(status.hotkeys.error)}` }) : null,
   ]);
   const toggle = collapsibleSectionToggleButton({
     name: 'Capture Controls',
@@ -573,7 +612,7 @@ function renderCapturePanel(): HTMLElement {
 }
 
 async function onRecordingPillToggle(checked: boolean): Promise<void> {
-  if (recordingPillSaving) return;
+  if (mockHost || recordingPillSaving) return;
   const previous = recordingPillEnabled;
   recordingPillSaving = true;
   const revision = ++recordingPillRevision;
@@ -592,6 +631,7 @@ async function onRecordingPillToggle(checked: boolean): Promise<void> {
 }
 
 async function onRecordingToastsToggle(checked: boolean): Promise<void> {
+  if (mockHost) return;
   const previous = recordingToastsEnabled;
   const revision = ++recordingToastsRevision;
   recordingToastsEnabled = checked;
@@ -627,7 +667,7 @@ function selectedCaptureSource(target: RecordingCaptureTarget): { width: number;
 }
 
 async function refreshRecordingCaptureTargets(force = false): Promise<void> {
-  if (recordingTargetsBusy) return;
+  if (mockHost || recordingTargetsBusy) return;
   recordingTargetsBusy = true;
   render();
   try {
@@ -661,7 +701,7 @@ function renderCaptureTargetSettings(): HTMLElement {
   return el('div', { class: 'recording-capture-target-row' }, [
     field('Capture target', targetSelect, sourceNote),
     field('Color handling', colorMode, 'Auto follows the selected source.'),
-    button(recordingTargetsBusy ? 'Refreshing…' : 'Refresh targets', () => void refreshRecordingCaptureTargets(true), 'btn btn-secondary recording-target-refresh', recordingTargetsBusy),
+    button(recordingTargetsBusy ? 'Refreshing…' : 'Refresh targets', () => void refreshRecordingCaptureTargets(true), 'btn btn-secondary recording-target-refresh', mockHost || recordingTargetsBusy),
   ]);
 }
 
@@ -783,6 +823,8 @@ function renderQualitySettings(): HTMLElement {
   const keyframesSelect = select(working?.keyframeIntervalSec == null ? 'auto' : String(working.keyframeIntervalSec), recordingKeyframeIntervalSecOptions(), 'Keyframes', (value) => stagePatch({ keyframeIntervalSec: value === 'auto' ? null : Number(value) }));
   const bFramesSelect = select(working?.bFrames == null ? 'auto' : String(working.bFrames), recordingBFramesOptions(), 'B-Frames', (value) => stagePatch({ bFrames: value === 'auto' ? null : Number(value) }));
   let qualityCollapsed = readRecordingSectionCollapsed('quality');
+  const encoderInventory = renderGpuEncoderInventory();
+  liveEncoderInventory = encoderInventory;
   const qualityBody = recordingCollapseBody('quality', qualityCollapsed, [
     el('div', { class: `recording-settings-grid${intelQsv ? ' recording-settings-grid--intel-qsv' : ''}` }, [
     fieldGroup('Frame rate', fps),
@@ -795,7 +837,7 @@ function renderQualitySettings(): HTMLElement {
       ...(intelQsv ? [field('Keyframes', keyframesSelect), field('B-Frames', bFramesSelect)] : []),
       ...(rateControl === 'VBR' ? [field('Maximum bitrate (Kbps)', maxBitrate)] : []),
     ]),
-    renderGpuEncoderInventory(),
+    encoderInventory,
     el('div', { class: 'recording-quality-meta' }, [
       ...(rateControl === 'CBR' || rateControl === 'VBR' ? [
         el('span', { class: 'recording-quality-meta-item' }, [el('span', { text: 'Bitrate Recommendation' }), el('strong', { text: bitrateRange.label })]),
@@ -808,11 +850,15 @@ function renderQualitySettings(): HTMLElement {
         ]),
       ] : []),
     ]),
-    el('p', { class: 'recording-panel-note recording-quality-note', text: rateControl === 'CQP' || rateControl === 'ICQ'
-      ? `For ${selectedResolutionLabel}, start around 16–23; lower values produce higher quality and larger files. This quality-based range stays the same across resolutions and may need personal tuning. The maximum shown is specific to the selected encoder (${selectedEncoderLabel(selectedEncoder)}).`
-      : `Bitrate guidance varies by resolution (${bitrateRange.label}); use it as a starting point for ${rateControl}. ${status.running
-      ? 'Active capture uses the applied profile.'
-      : 'Apply changes before capture.'}` }),
+    el('p', { class: 'recording-panel-note recording-quality-note' }, rateControl === 'CQP' || rateControl === 'ICQ'
+      ? [`For ${selectedResolutionLabel}, start around 16–23; lower values produce higher quality and larger files. This quality-based range stays the same across resolutions and may need personal tuning. The maximum shown is specific to the selected encoder (${selectedEncoderLabel(selectedEncoder)}).`]
+      : [
+        `Bitrate guidance varies by resolution (${bitrateRange.label}); use it as a starting point for ${rateControl}. `,
+        el('span', {
+          dataset: { liveNote: 'quality-tail' },
+          text: status.running ? 'Active capture uses the applied profile.' : 'Apply changes before capture.',
+        }),
+      ]),
   ]);
   const qualityToggle = collapsibleSectionToggleButton({
     name: 'Video Profile',
@@ -1303,7 +1349,9 @@ function renderClipList(): HTMLElement {
       });
     count.textContent = `${visible.length} ${visible.length === 1 ? 'capture' : 'captures'}`;
     if (visible.length === 0) {
-      list.append(el('p', { class: 'recording-empty', text: clips.length ? 'No captures match this view.' : 'No captures found yet.' }));
+      list.append(el('p', { class: 'recording-empty', text: mockHost
+        ? 'Saved clips are unavailable in mock mode.'
+        : clips.length ? 'No captures match this view.' : 'No captures found yet.' }));
       return;
     }
     for (const clip of visible) {
@@ -1366,7 +1414,7 @@ function renderClipList(): HTMLElement {
         query,
         filter,
         sort,
-        button('Refresh', () => void loadClips(), 'btn btn-secondary'),
+        button('Refresh', () => void loadClips(), 'btn btn-secondary', mockHost),
         button('Open Folder', () => void api.recordingOpenFolder().catch((err) => toast('error', 'Clip folder', messageOf(err))), 'btn btn-secondary'),
       ]),
     ]),
@@ -2129,11 +2177,18 @@ function renderPlayerView(): HTMLElement {
         else transport.video.pause();
       });
       playerVideo = transport.video;
+      // Mock media answers 404 with a plain body; surface that message in
+      // place of a player that can never play, never a broken <video>.
+      transport.video.addEventListener('error', () => {
+        if (!mockHost) return;
+        clear(player);
+        player.append(el('p', { class: 'text-error', text: RECORDING_MOCK_MEDIA_MESSAGE }));
+      });
       if (creationMode) setCreationMode(true);
     }).catch((err) => {
       if (!player.isConnected || playerClip?.id !== requestedId) return;
       clear(player);
-      player.append(el('p', { class: 'text-error', text: messageOf(err) }));
+      player.append(el('p', { class: 'text-error', text: mockHost ? RECORDING_MOCK_MEDIA_MESSAGE : messageOf(err) }));
     });
   }
   trackerPanel = renderPlayerTracker(playerClip ?? { id: '', fileName: '', relativePath: '', createdAt: '' }, [clipButton]);
@@ -2176,14 +2231,26 @@ function renderPlayerView(): HTMLElement {
   ]);
 }
 
+/** The explicit mock-host state: one short title + one line, no spinner. */
+function renderMockState(): HTMLElement {
+  return el('div', { class: 'recording-mock-state', role: 'status' }, [
+    el('strong', { text: RECORDING_MOCK_UNAVAILABLE_TITLE }),
+    el('span', { text: RECORDING_MOCK_UNAVAILABLE_DETAIL }),
+  ]);
+}
+
 function render(): void {
   if (!renderContainer) return;
   releaseClipPreviews();
   disposePlayerVideo();
   applySettingsButton = null;
+  liveCaptureActions = null;
+  liveHeadingActions = null;
+  liveEncoderInventory = null;
   clear(renderContainer);
   if (playerClip) {
     renderContainer.append(renderPlayerView());
+    rememberRenderedSurface();
     return;
   }
   renderContainer.append(el('section', { class: 'arc-page-shell recording-page-shell' }, [
@@ -2193,14 +2260,137 @@ function render(): void {
       subtitle: 'Capture gameplay, manage saved clips, and configure audio.',
       heroClass: 'arc-page-hero recording-heading',
     }),
+    mockHost ? renderMockState() : null,
     el('div', { class: 'arc-page-toolbar recording-tabs-toolbar' }, [
       renderTabs(),
       activeTab === 'manual' || activeTab === 'audio'
-        ? el('div', { class: 'recording-heading-actions' }, [renderRecordingHeadingActions()])
+        ? (liveHeadingActions = el('div', { class: 'recording-heading-actions' }, [renderRecordingHeadingActions()]))
         : null,
     ]),
     activeTab === 'manual' ? renderManualView() : activeTab === 'clips' ? renderClipsView() : renderAudioView(),
   ]));
+  rememberRenderedSurface();
+}
+
+function encoderSurfaceKey(next: RecordingEngineState): string {
+  return JSON.stringify(next.encoders ?? []);
+}
+
+function audioSurfaceKey(next: RecordingEngineState): string {
+  return JSON.stringify([
+    (next.audioInputs ?? []).map((device) => [device.id, device.name]),
+    (next.audioOutputs ?? []).map((device) => [device.id, device.name]),
+  ]);
+}
+
+function hotkeyConflictKey(next: RecordingEngineState): string {
+  return JSON.stringify(next.hotkeys?.conflicts ?? {});
+}
+
+/** Remember the structural inputs the just-rendered surface was built from. */
+function rememberRenderedSurface(): void {
+  renderedEncoderKey = encoderSurfaceKey(status);
+  renderedAudioDeviceKey = audioSurfaceKey(status);
+  renderedHotkeyConflictKey = hotkeyConflictKey(status);
+}
+
+/**
+ * Push-driven refresh. Recording state and pill pushes arrive while the user
+ * is reading (or typing in) the page; a full render tore down the clip player
+ * and rebuilt every control for each one. Only the status-dependent widgets
+ * are replaced here, and a push that changed a structural input (encoder or
+ * audio inventory, hotkey conflicts) falls back to the full render.
+ */
+function refreshFromPush(): void {
+  if (!renderContainer) return;
+  // The player and the clip library read neither status nor settings pushes.
+  if (playerClip || activeTab === 'clips') return;
+  // The open controls were built from these inventories; dropdown options
+  // cannot be patched in place, so a change re-renders the tab.
+  if (encoderSurfaceKey(status) !== renderedEncoderKey
+    || audioSurfaceKey(status) !== renderedAudioDeviceKey
+    || hotkeyConflictKey(status) !== renderedHotkeyConflictKey) {
+    render();
+    return;
+  }
+  refreshStatusWidgets();
+}
+
+/** Update the status-dependent widgets of the current render in place. */
+function refreshStatusWidgets(): void {
+  if (!renderContainer) return;
+  if (liveCaptureActions?.isConnected) {
+    const next = renderCaptureActions();
+    liveCaptureActions.replaceWith(next);
+    liveCaptureActions = next;
+  }
+  if (liveHeadingActions?.isConnected) {
+    // Update the existing nodes: replacing the toolbar would drop focus from
+    // the Apply button while it is being clicked.
+    const stateLabel = liveHeadingActions.querySelector<HTMLElement>('.recording-settings-state');
+    if (stateLabel) {
+      stateLabel.textContent = !settings ? 'Loading…' : settingsDirty ? 'Unsaved' : 'Applied';
+      stateLabel.classList.toggle('is-unsaved', settingsDirty);
+    }
+    const dirtyLabel = liveHeadingActions.querySelector<HTMLElement>('.recording-settings-dirty');
+    if (dirtyLabel) dirtyLabel.hidden = !settingsDirty;
+    updateRecordingApplyButton();
+  }
+  if (liveEncoderInventory?.isConnected) {
+    const next = renderGpuEncoderInventory();
+    liveEncoderInventory.replaceWith(next);
+    liveEncoderInventory = next;
+  }
+  const pill = renderContainer.querySelector<HTMLInputElement>('input[data-setting="overlayRecordingPill"]');
+  if (pill) {
+    pill.checked = recordingPillEnabled;
+    pill.disabled = recordingPillSaving;
+  }
+  const toasts = renderContainer.querySelector<HTMLInputElement>('input[data-setting="recordingToastsEnabled"]');
+  if (toasts) toasts.checked = recordingToastsEnabled;
+  const syncLiveError = (kind: 'capture' | 'hotkeys', text: string | null): void => {
+    const existing = renderContainer?.querySelector<HTMLElement>(`[data-live-error="${kind}"]`) ?? null;
+    if (!text) {
+      existing?.remove();
+      return;
+    }
+    if (existing) {
+      if (existing.textContent !== text) existing.textContent = text;
+      return;
+    }
+    renderContainer?.querySelector<HTMLElement>('.recording-capture-panel .recording-collapse-body')
+      ?.append(el('p', { class: 'recording-inline-error', dataset: { liveError: kind }, text }));
+  };
+  syncLiveError('capture', status.error && status.available ? messageOf(status.error) : null);
+  syncLiveError('hotkeys', status.hotkeys.error ? `Shortcut registration issue: ${messageOf(status.hotkeys.error)}` : null);
+  const qualityTail = renderContainer.querySelector<HTMLElement>('[data-live-note="quality-tail"]');
+  if (qualityTail) {
+    qualityTail.textContent = status.running
+      ? 'Active capture uses the applied profile.'
+      : 'Apply changes before capture.';
+  }
+}
+
+/** Coalesce push-driven renders into one frame. A settings push is a full
+ *  render (it rewrites the controls); a status/pill push only refreshes. */
+function schedulePushRefresh(kind: 'status' | 'settings' | 'pill'): void {
+  pendingPushRefresh = pendingPushRefresh === 'settings' || kind === 'settings' ? 'settings' : kind;
+  if (pushFrame !== null) return;
+  pushFrame = window.requestAnimationFrame(() => {
+    pushFrame = null;
+    const refresh = pendingPushRefresh;
+    pendingPushRefresh = null;
+    if (!renderContainer) return;
+    // The open clip player reads neither settings nor status, and a dirty form
+    // owns the user's in-progress edits: a push must not dispose the video or
+    // rebuild the controls in those cases (the full render owns that teardown).
+    if (refresh === 'settings') {
+      if (playerClip || settingsDirty) refreshStatusWidgets();
+      else render();
+    } else {
+      refreshFromPush();
+    }
+  });
 }
 
 function selectTab(tab: RecordingTab): void {
@@ -2217,6 +2407,9 @@ function selectTab(tab: RecordingTab): void {
 }
 
 async function loadClips(): Promise<void> {
+  // The clip library channel is not available in mock mode; the library
+  // renders its explicit note instead of a toast per refresh.
+  if (mockHost) { render(); return; }
   try {
     clips = await api.recordingClipsList();
     if (playerClip && !clips.some((clip) => clip.id === playerClip?.id)) closePlayer();
@@ -2246,7 +2439,7 @@ async function load(): Promise<void> {
     const [loadedSettings, loadedStatus, loadedClips, loadedStorage, profileEnvelope] = await Promise.all([
       api.recordingSettingsGet(),
       api.recordingStatus(),
-      api.recordingClipsList(),
+      mockHost || mockHostPending ? Promise.resolve<RecordingClip[]>([]) : api.recordingClipsList(),
       api.recordingStorageInfo().catch(() => null),
       api.profilesList().catch(() => null),
     ]);
@@ -2293,6 +2486,7 @@ async function load(): Promise<void> {
 }
 
 async function startRecording(): Promise<void> {
+  if (mockHost) return;
   if (actionBusy || settingsDirty || applyingSettings) {
     if (settingsDirty) toast('info', 'Apply settings first', 'Apply your recording changes before starting a capture.');
     return;
@@ -2311,6 +2505,7 @@ async function startRecording(): Promise<void> {
 }
 
 async function startReplay(): Promise<void> {
+  if (mockHost) return;
   if (actionBusy || settingsDirty || applyingSettings) {
     if (settingsDirty) toast('info', 'Apply settings first', 'Apply your recording changes before starting Instant Replay.');
     return;
@@ -2329,7 +2524,7 @@ async function startReplay(): Promise<void> {
 }
 
 async function stopCapture(mode: 'video' | 'replay' | null = null): Promise<void> {
-  if (actionBusy) return;
+  if (mockHost || actionBusy) return;
   actionBusy = true;
   render();
   try {
@@ -2344,6 +2539,7 @@ async function stopCapture(mode: 'video' | 'replay' | null = null): Promise<void
 }
 
 async function saveClip(): Promise<void> {
+  if (mockHost) return;
   const replayRunning = status.activeModes?.replay === true || (!status.activeModes && status.running && status.mode === 'replay');
   if (actionBusy || !replayRunning || status.instantReplaySave?.status === 'saving') return;
   actionBusy = true;
@@ -2411,10 +2607,15 @@ export const recordingPage: Page = {
   render(container: HTMLElement, context: PageContext): void {
     renderContainer = container;
     recordingDevices = context.store.get().devices;
+    mockHost = isMockHost(context.store.get().health);
+    mockHostPending = context.store.get().health === null;
+    if (mockHost) {
+      console.log('[recording] unavailable in mock mode - capture runtime, recording hub actions and media playback are disabled; settings stay editable.');
+    }
     if (!unsubscribeRecordingState) {
       unsubscribeRecordingState = api.onRecordingStateUpdated((next) => {
         setStatus(next);
-        if (renderContainer === container) render();
+        if (renderContainer === container) schedulePushRefresh('status');
       });
     }
     if (!unsubscribeRecordingSettings) {
@@ -2426,7 +2627,7 @@ export const recordingPage: Page = {
         // the clean base so the page and the Advanced Overlay stay aligned.
         if (!settingsDirty && !applyingSettings) draftSettings = cloneRecordingSettings(next);
         migrateLegacyEncoderSelection();
-        if (renderContainer === container) render();
+        if (renderContainer === container) schedulePushRefresh('settings');
       });
     }
     if (!unsubscribeRecordingPillSettings) {
@@ -2434,7 +2635,7 @@ export const recordingPage: Page = {
         if (!next || (typeof next.enabled !== 'boolean' && typeof next.toastsEnabled !== 'boolean')) return;
         if (typeof next.enabled === 'boolean') { recordingPillRevision += 1; recordingPillEnabled = next.enabled; }
         if (typeof next.toastsEnabled === 'boolean') { recordingToastsRevision += 1; recordingToastsEnabled = next.toastsEnabled; }
-        if (renderContainer === container) render();
+        if (renderContainer === container) schedulePushRefresh('pill');
       });
     }
     // Do not make first paint wait for settings, clip scanning, or the
@@ -2442,14 +2643,22 @@ export const recordingPage: Page = {
     // bundled Ascent process is started only after the first controls are
     // visible and released again when the page is left.
     render();
-    void ensureRecordingRuntime().catch((err) => {
-      status = { ...status, error: messageOf(err) };
-      if (renderContainer === container) render();
-    });
+    startHostRuntime();
     void load();
-    void refreshRecordingCaptureTargets();
   },
   onUpdate(container: HTMLElement, context: PageContext): void {
+    const health = context.store.get().health;
+    const nextMockHost = isMockHost(health);
+    const hostBecameKnown = mockHostPending && health !== null;
+    mockHostPending = health === null;
+    if (nextMockHost !== mockHost || hostBecameKnown) {
+      mockHost = nextMockHost;
+      if (renderContainer === container) render();
+      startHostRuntime();
+      // The first load ran before health resolved and skipped the clip
+      // library; read it now that the host is known to be real.
+      if (hostBecameKnown && !mockHost) void loadClips();
+    }
     const devices = context.store.get().devices;
     if (devices !== recordingDevices) {
       recordingDevices = devices;
@@ -2458,6 +2667,11 @@ export const recordingPage: Page = {
     }
   },
   leave(): void {
+    if (pushFrame !== null) { window.cancelAnimationFrame(pushFrame); pushFrame = null; }
+    pendingPushRefresh = null;
+    liveCaptureActions = null;
+    liveHeadingActions = null;
+    liveEncoderInventory = null;
     releaseClipPreviews();
     void releaseRecordingRuntimeLease();
     unsubscribeRecordingState?.();
@@ -2479,6 +2693,9 @@ export const recordingPage: Page = {
     recordingEncoderMigrationId = null;
     recordingTargets = { displays: [], windows: [] };
     recordingTargetsBusy = false;
+    mockHost = false;
+    mockHostPending = false;
+    hostRuntimeStarted = false;
     renderContainer = null;
     playerClip = null;
   },

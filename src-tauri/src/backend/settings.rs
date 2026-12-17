@@ -9,9 +9,13 @@ use std::collections::BTreeSet;
 /// cadence, so the Rust and renderer defaults cannot drift apart.
 pub const TELEMETRY_POLL_MS_DEFAULT: u64 = 600;
 
+/// The stock UI theme. It must stay `THEMES[0]`; every host mirror is pinned to
+/// it by test/theme-mirror.test.js.
+pub const DEFAULT_THEME: &str = "classic";
+
 /// The persisted UI themes. The settings patch validator reuses this list so a
 /// garbage `theme` patch keeps the current value instead of resetting it.
-pub(crate) const THEMES: &[&str] = &["dark", "classic", "midnight", "light", "red", "yellow"];
+pub(crate) const THEMES: &[&str] = &["classic", "dark", "midnight", "light", "red", "yellow"];
 const POSITIONS: &[&str] = &["top-left", "top-right", "bottom-left", "bottom-right"];
 const STATS: &[&str] = &["fps", "fps-avg", "fps-01pct-low", "fps-1pct-low", "fps-99pct", "api", "cpu-util", "cpu-clock", "cpu-temp", "cpu-power", "memory-util", "gpu-util", "gpu-clock", "gpu-voltage", "gpu-temp", "gpu-power", "gpu-fan", "gpu-mem-clock", "gpu-vram", "gpu-vram-temp", "frametime"];
 const DEFAULT_STATS: &[&str] = &["cpu-util", "cpu-temp", "cpu-power", "memory-util", "gpu-util", "gpu-temp", "gpu-power", "gpu-vram", "fps", "api", "frametime"];
@@ -169,7 +173,7 @@ pub fn normalize_settings(data: Option<&Value>, oc_mode_default: &str) -> Value 
     out.insert("ocMode".into(), enum_value(get("ocMode"), &["advanced", "stock"], if oc_mode_default == "advanced" {"advanced"} else {"stock"}));
     out.insert("deviceId".into(), get("deviceId").filter(|_| integer(get("deviceId"), f64::MAX)).cloned().unwrap_or(Value::Null));
     out.insert("deviceKey".into(), get("deviceKey").filter(|v| v.as_str().is_some_and(|s| !s.is_empty())).cloned().unwrap_or(Value::Null));
-    out.insert("theme".into(), enum_value(get("theme"), THEMES, "dark"));
+    out.insert("theme".into(), enum_value(get("theme"), THEMES, DEFAULT_THEME));
     out.insert("overlayHotkeyLetter".into(), hotkey(get("overlayHotkeyLetter"), "Alt+F8", true, false));
     out.insert("postprocessScaleHotkey".into(), hotkey(get("postprocessScaleHotkey"), "Alt+F10", false, false));
     out.insert("advancedOverlayHotkeyLetter".into(), hotkey(get("advancedOverlayHotkeyLetter"), "Alt+F9", true, true));

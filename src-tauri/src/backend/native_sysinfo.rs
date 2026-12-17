@@ -597,10 +597,9 @@ fn d3d12_helper_path() -> Option<PathBuf> {
     for root in roots {
         candidates.push(root.join("resources").join(D3D12_HELPER_NAME));
         candidates.push(root.join("resources/app.asar.unpacked/src/main/native").join(D3D12_HELPER_NAME));
-        candidates.push(root.join("compatibility-backend/resources/app.asar.unpacked/src/main/native").join(D3D12_HELPER_NAME));
     }
     if let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
-        candidates.push(root.join("src/main/native").join(D3D12_HELPER_NAME));
+        candidates.push(root.join("src-tauri/resources/native").join(D3D12_HELPER_NAME));
     }
     candidates.into_iter().find(|path| path.is_file())
 }

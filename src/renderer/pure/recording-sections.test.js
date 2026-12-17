@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { RECORDING_SECTION_IDS, readRecordingSectionCollapsed, writeRecordingSectionCollapsed } from './recording-sections.ts';
+import { collapsibleSectionBody, collapsibleSectionToggleButton } from '../components/collapsible-section.ts';
 
 function fakeStorage(initial = {}) {
   const map = new Map(Object.entries(initial));
@@ -50,12 +51,63 @@ test('unavailable storage falls back to expanded and swallows writes', () => {
   assert.doesNotThrow(() => writeRecordingSectionCollapsed('audio', true, broken));
 });
 
+// Minimal DOM for components/collapsible-section.ts: dom.ts el() only needs
+// createElement plus attribute, text, child and listener plumbing.
+class FakeElement {
+  constructor(tagName) {
+    this.tagName = tagName.toUpperCase();
+    this.attributes = {};
+    this.children = [];
+    this.listeners = new Map();
+    this.className = '';
+    this.dataset = {};
+    this._textContent = '';
+  }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  getAttribute(name) { return Object.hasOwn(this.attributes, name) ? this.attributes[name] : null; }
+  addEventListener(name, listener) { this.listeners.set(name, listener); }
+  append(...children) { this.children.push(...children); }
+  set textContent(value) { this._textContent = String(value); }
+  get textContent() { return this._textContent; }
+}
+
+test('collapsible section toggle aria-controls names its collapse body', () => {
+  const hadDocument = 'document' in globalThis;
+  const previousDocument = globalThis.document;
+  globalThis.document = { createElement: (tagName) => new FakeElement(tagName) };
+  try {
+    const body = collapsibleSectionBody({
+      id: 'recording-capture-collapse-body',
+      className: 'recording-collapse-body recording-panel',
+      hidden: true,
+      children: [],
+    });
+    const toggle = collapsibleSectionToggleButton({
+      name: 'Capture Controls',
+      controlsId: body.getAttribute('id'),
+      collapsed: true,
+      toggleClass: 'recording-section-toggle',
+      headingCopyClass: 'recording-section-heading-copy',
+      chevronClass: 'recording-section-chevron',
+      title: { text: 'Record or save a moment', className: 'recording-panel-title' },
+      onToggle: () => {},
+    });
+    assert.equal(body.getAttribute('id'), 'recording-capture-collapse-body');
+    assert.equal(body.getAttribute('hidden'), '');
+    assert.equal(toggle.getAttribute('aria-controls'), body.getAttribute('id'));
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(toggle.getAttribute('aria-label'), 'Expand Capture Controls');
+  } finally {
+    if (hadDocument) globalThis.document = previousDocument;
+    else delete globalThis.document;
+  }
+});
+
 test('every recording panel pairs its toggle aria-controls with its collapse body id in recording.ts', () => {
   const source = readFileSync(new URL('../pages/recording.ts', import.meta.url), 'utf8');
-  const toggleIds = [...source.matchAll(/\n    id: '(\w+)',/g)].map((m) => m[1]);
+  const toggleIds = [...source.matchAll(/controlsId: 'recording-(\w+)-collapse-body'/g)].map((m) => m[1]);
   const bodyIds = [...source.matchAll(/recordingCollapseBody\('(\w+)'/g)].map((m) => m[1]);
   assert.deepEqual([...toggleIds].sort(), [...RECORDING_SECTION_IDS].sort());
   assert.deepEqual([...bodyIds].sort(), [...RECORDING_SECTION_IDS].sort());
-  assert.ok(source.includes("'recording-' + options.id + '-collapse-body'"), 'toggle builder derives aria-controls from the shared id template');
-  assert.ok(source.includes("'recording-' + id + '-collapse-body'"), 'body helper derives its id from the shared id template');
+  assert.ok(source.includes("id: 'recording-' + id + '-collapse-body'"), 'body helper derives its id from the shared id template');
 });

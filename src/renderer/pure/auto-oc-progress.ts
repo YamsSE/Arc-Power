@@ -6,6 +6,7 @@
 // of the active row, not a planned percentage.
 
 import {
+  AUTO_OC_CADENCE_MS,
   AUTO_OC_FINAL_VALIDATION_SEC,
   AUTO_OC_FINAL_VALIDATION_STEP_DOWNS,
   AUTO_OC_VRAM_SETTLE_SEC,
@@ -13,6 +14,16 @@ import {
   type AutoOcStagedPlan,
 } from './auto-oc.ts';
 import { formatAutoTuningSummary } from './window-verdict.ts';
+import { stabilityTestSummary } from './stability-copy.ts';
+
+/** The final stability test's REAL request values: the shared summary line. */
+const FINAL_VALIDATION_PARAMS = {
+  durationSec: AUTO_OC_FINAL_VALIDATION_SEC,
+  loadProfile: 'autonomous' as const,
+  cadenceMs: AUTO_OC_CADENCE_MS,
+};
+/** The final stability test row's user-facing name (one workload, one name). */
+const FINAL_VALIDATION_LABEL = 'final stability test';
 
 /** Structural view of one `AutoOcRunStep` (the runner type is not imported). */
 export interface AutoOcProgressRow {
@@ -250,7 +261,7 @@ export function autoOcRowLabelParts(
   if (!row) return null;
   if (row.chip) return { chip: row.chip, value: row.chipValue ?? row.label ?? rowValue(row) };
   if (row.label) return { chip: 'VF step', value: row.label };
-  if (row.finalValidation) return { chip: 'final validation', value: rowValue({ ...row, finalValidation: false }) };
+  if (row.finalValidation) return { chip: FINAL_VALIDATION_LABEL, value: rowValue({ ...row, finalValidation: false }) };
   if (row.stage === 'pl') return { chip: 'power limit', value: rowValue(row) };
   if (row.stage === 'voltage') return { chip: 'voltage', value: rowValue(row) };
   if (row.stage === 'vram') return { chip: 'VRAM', value: rowValue(row) };
@@ -272,7 +283,7 @@ export function autoOcProgressAriaText(
   return resolved + ' of ' + total + ' steps, ' + percent + ' percent';
 }
 
-/** A short label for the caption ("core +75 MHz", "final validation +150 MHz"). */
+/** A short label for the caption ("core +75 MHz", "final stability test +150 MHz"). */
 export function autoOcProgressRowLabel(row: AutoOcProgressRow | null | undefined): string {
   if (!row) return '';
   if (row.label) return row.label;
@@ -283,7 +294,7 @@ export function autoOcProgressRowLabel(row: AutoOcProgressRow | null | undefined
       : row.stage === 'vram'
         ? row.value + ' MHz'
         : (row.value > 0 ? '+' : '') + row.value + ' MHz';
-  if (row.finalValidation) return 'final validation ' + value;
+  if (row.finalValidation) return FINAL_VALIDATION_LABEL + ' ' + value;
   if (row.stage === 'vram') return 'VRAM ' + value;
   if (row.stage === 'pl') return 'power limit ' + value;
   if (row.stage === 'voltage') return 'voltage ' + value;
@@ -360,7 +371,11 @@ function autoOcDialStateRaw(input: AutoOcDialInput): AutoOcDialState {
     if (row) {
       const label = autoOcProgressRowLabel(row);
       if (row.finalValidation) {
-        return { tone: 'running', head: 'Validating ' + label.replace('final validation ', ''), sub: 'Final 60 s hold' };
+        return {
+          tone: 'running',
+          head: 'Validating ' + label.replace(FINAL_VALIDATION_LABEL + ' ', ''),
+          sub: 'Final hold · ' + stabilityTestSummary(FINAL_VALIDATION_PARAMS),
+        };
       }
       if (row.state === 'applying') {
         return { tone: 'running', head: 'Applying ' + label, sub: 'Verifying the driver read-back' };

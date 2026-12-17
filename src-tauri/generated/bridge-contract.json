@@ -410,6 +410,7 @@
       "device-selection-request",
       "get-capabilities",
       "get-current-settings",
+      "health",
       "telemetry-latest",
       "advanced-mode-accepted-get",
       "advanced-mode-accepted-set",

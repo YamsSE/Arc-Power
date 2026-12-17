@@ -56,6 +56,7 @@ import { readTuningSectionCollapsed, writeTuningSectionCollapsed } from '../pure
 import { api } from '../ipc.ts';
 import { snapToRange, normalizedPosition, formatControlValue, formatControlDriverValue, controlDisplay, controlDisplayRange, controlValueFromDisplay, controlValueToDisplay, isOffGrid } from '../pure/slider.ts';
 import { chipState } from '../pure/chip.ts';
+import { STABILITY_TEST_NAME } from '../pure/stability-copy.ts';
 import { FLOATING_APPLY_TEXT, FLOATING_APPLY_BUSY_TEXT, buildFloatingApplySettings, floatingApplyKeys, floatingApplyOutcome, floatingApplySummary } from '../pure/floating-apply.ts';
 import { applyFailureText, CONTROL_LABELS, shouldRetryWaiverApply, offsetResetFailureText, unverifiedApplyText, voltageNotRestoredText } from '../pure/errors.ts';
 import { buildScalarSettings, validateSettingsPayload, isNoopApply, isControlDirtyVsApplied, isScalarDirtyVsApplied, driverSyncState, ocStateChanged, ocCapsChanged, cardSliderRange, parseGpuLockInput, formatLockPair, gpuLockToastPair, clampGpuLock, formatLockRange, fanStateSignature, tuningStateIsStock, GPU_LOCK_VOLT_MAX_V, GPU_LOCK_FREQ_MAX_MHZ } from '../pure/settings.ts';
@@ -727,7 +728,7 @@ function buildStressTestOptInToggle(): HTMLElement {
   input.disabled = applying || tuningSuperviseBlocksWrites(supervise);
   return el('label', {
     class: 'tuning-stress-toggle',
-    title: `After this apply, run the ${TUNING_SOAK_DURATION_SEC} s supervised stress test - the same window Auto Tuning's final validation runs. It reverts to your last verified tuning on any failure. Leave it off to apply only: no stress test run, no countdown window, no validation claim.`,
+    title: `After this apply, run the ${TUNING_SOAK_DURATION_SEC} s ${STABILITY_TEST_NAME} - the same window Auto Tuning's final stability test runs. It reverts to your last verified tuning on any failure. Leave it off to apply only: no stability test run, no countdown window, no validation claim.`,
   }, [
     input,
     el('span', { class: 'tuning-stress-toggle-label', text: TUNING_STRESS_TEST_OPT_IN_LABEL }),
@@ -758,9 +759,12 @@ function setCardResult(key: string, ok: boolean, text: string, warning: boolean 
   let focused = false;
   let focusFrame: number | null = null;
   let observer: MutationObserver | null = null;
+  let observerFrame: number | null = null;
   const dismiss = () => {
     if (focusFrame !== null) window.cancelAnimationFrame(focusFrame);
     focusFrame = null;
+    if (observerFrame !== null) window.cancelAnimationFrame(observerFrame);
+    observerFrame = null;
     if (tooltip.matches(':popover-open')) tooltip.hidePopover();
     observer?.disconnect();
     observer = null;
@@ -787,8 +791,17 @@ function setCardResult(key: string, ok: boolean, text: string, warning: boolean 
     window.addEventListener('scroll', dismiss, true);
     window.addEventListener('resize', dismiss);
     window.addEventListener('hashchange', dismiss);
-    observer = new MutationObserver(() => { if (!info.isConnected || !info.getClientRects().length) dismiss(); });
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] });
+    // Observe only the node that owns the icon: a document-wide observer fired
+    // on every HUD mutation and forced getClientRects() each time. The rAF
+    // debounce collapses a batch of row rebuilds into one check.
+    observer = new MutationObserver(() => {
+      if (observerFrame !== null) return;
+      observerFrame = window.requestAnimationFrame(() => {
+        observerFrame = null;
+        if (!info.isConnected || !info.getClientRects().length) dismiss();
+      });
+    });
+    observer.observe(node, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] });
   };
   const maybeDismiss = () => {
     // Allow the pointer to cross the small gap into the explanation itself.
@@ -1455,7 +1468,7 @@ async function startSupervisedSoak(deviceId: number, deviceKey: string): Promise
   paintSupervise();
   updateFloating();
   if (deviceKey.trim().length === 0) {
-    settleSupervise(refuseTuningSupervise(supervise, 'this GPU could not be identified for a native stress test'));
+    settleSupervise(refuseTuningSupervise(supervise, `this GPU could not be identified for a native ${STABILITY_TEST_NAME}`));
     return;
   }
   const owns = (): boolean => token === supervisePollToken && supervise.generation === generation;
@@ -1493,7 +1506,7 @@ async function startSupervisedSoak(deviceId: number, deviceKey: string): Promise
   if (!owns() || supervise.phase !== 'soaking') return;
   const runId = typeof started?.runId === 'string' && started.runId.length > 0 ? started.runId : null;
   if (runId === null) {
-    settleSupervise(loseTuningSupervise(supervise, 'the host did not return a stress test run id'));
+    settleSupervise(loseTuningSupervise(supervise, `the host did not return a ${STABILITY_TEST_NAME} run id`));
     return;
   }
   // The START reply must name THIS GPU BEFORE its run id is adopted: a reply
@@ -1502,7 +1515,7 @@ async function startSupervisedSoak(deviceId: number, deviceKey: string): Promise
   const startedKey = typeof started?.target?.deviceKey === 'string' ? started.target.deviceKey : null;
   if (startedKey !== null && startedKey.length > 0 && startedKey !== deviceKey) {
     settleSupervise(loseTuningSupervise(supervise,
-      'the host started this stress test on a different GPU'));
+      `the host started this ${STABILITY_TEST_NAME} on a different GPU`));
     return;
   }
   // The start reply is also a status: it names the window the host is really
@@ -1568,7 +1581,7 @@ async function pollSupervisedSoak(
     paintSupervise();
   }
   if (!owns()) return;
-  settleSupervise(loseTuningSupervise(supervise, 'the host stopped answering this stress test run'));
+  settleSupervise(loseTuningSupervise(supervise, `the host stopped answering this ${STABILITY_TEST_NAME} run`));
 }
 
 /** "Revert now": ask the host to end the stress test; its abort policy restores. */
@@ -1700,13 +1713,13 @@ function runSuperviseAction(id: TuningSuperviseActionId): void {
     // guarding it, so Apply stays refused until the window settles.
     supervise = dismissTuningSupervise(supervise);
     paintSupervise();
-    toast('info', 'Supervised Stress Test continues',
-      'The stress test still guards this tuning; Apply stays disabled until it settles.');
+    toast('info', STABILITY_TEST_NAME + ' continues',
+      'The stability test still guards this tuning; Apply stays disabled until it settles.');
     return;
   }
   const runId = supervise.runId;
   if (runId === null) {
-    toast('info', 'Supervised Stress Test starting', 'Wait for the stress test to start before reverting.');
+    toast('info', STABILITY_TEST_NAME + ' starting', 'Wait for the stability test to start before reverting.');
     return;
   }
   void requestSuperviseRevert(runId);
@@ -2315,9 +2328,17 @@ export const tuningPage: Page = {
         : '';
       // Keep the instructions and everything above the chart independent of
       // draft/read-back status so editing cannot move the plotting surface.
-      const curveHelpNode = el('p', { class: 'card-note vf-curve-help', text: `Hover a point for values; click to edit voltage or frequency. The driver-defined point count stays fixed. Voltage ${vfVoltageMv(curveBounds.voltageMinV)}–${vfVoltageMv(curveBounds.voltageMaxV)} mV · frequency ${Math.round(curveBounds.freqMinMhz)}–${Math.round(curveBounds.freqMaxMhz)} MHz. Set both core offsets to zero before applying. Core offsets cannot be combined with a custom curve.` });
+      const curveHelpLead = el('p', { class: 'vf-curve-help-lead', text: `Hover a point for values; click to edit voltage or frequency. Voltage ${vfVoltageMv(curveBounds.voltageMinV)}–${vfVoltageMv(curveBounds.voltageMaxV)} mV · frequency ${Math.round(curveBounds.freqMinMhz)}–${Math.round(curveBounds.freqMaxMhz)} MHz.` });
+      const curveHelpNode = el('div', { class: 'card-note vf-curve-help' }, [
+        curveHelpLead,
+        el('ul', { class: 'vf-curve-help-constraints', 'aria-label': 'Curve apply constraints' }, [
+          el('li', { text: 'point count fixed' }),
+          el('li', { text: 'zero offsets required' }),
+          el('li', { text: 'no curve + offsets together' }),
+        ]),
+      ]);
       if (hasLinkedVfTerminalPlateau(vfCurveDefault, curveBounds, isBattlemageGpuName(caps.deviceName))) {
-        curveHelpNode.textContent += ' The final two points share a linked frequency plateau: editing either frequency moves both points.';
+        curveHelpLead.textContent += ' The final two points share a linked frequency plateau: editing either frequency moves both points.';
       }
       const curveNoteNode = el('p', { class: 'card-note vf-curve-status', role: 'status' });
       const vfNormalizationStatusId = 'vf-normalization-status';
@@ -2703,8 +2724,8 @@ export const tuningPage: Page = {
         };
         const applyLock = async (): Promise<void> => {
           if (tuningSuperviseBlocksWrites(supervise)) {
-            toast('info', 'Supervised Stress Test in progress',
-              'Wait for the validation stress test to settle before writing the GPU lock.');
+            toast('info', STABILITY_TEST_NAME + ' in progress',
+              'Wait for the stability test to settle before writing the GPU lock.');
             return;
           }
           const live = ctx.store.get();
@@ -3648,7 +3669,7 @@ export const tuningPage: Page = {
       superviseHost = el('section', {
         class: 'card tuning-supervise',
         hidden: true,
-        'aria-label': 'Supervised tuning stress test',
+        'aria-label': STABILITY_TEST_NAME + ' (supervised tuning)',
       });
       controlSurface.prepend(superviseHost);
       paintSupervise();
@@ -3688,8 +3709,8 @@ export const tuningPage: Page = {
       // B4b: the open window owns the tuning surface until it settles, so a
       // second apply can never race the host's validation/revert decision.
       if (tuningSuperviseBlocksWrites(supervise)) {
-        toast('info', 'Supervised Stress Test in progress',
-          'Wait for the validation stress test to settle before applying again.');
+        toast('info', STABILITY_TEST_NAME + ' in progress',
+          'Wait for the stability test to settle before applying again.');
         return;
       }
       // Keyboard activation can reach Apply without a native input blur.
@@ -4257,6 +4278,18 @@ export const tuningPage: Page = {
     if (retrySupervisedRead && supervisedRevertReadFailed !== null) {
       void reReadTuningAfterSupervisedRevert(supervisedRevertReadFailed);
     }
+  },
+
+  // The router calls this on navigation and the app calls it when the window
+  // is hidden/minimized. Stop the countdown repaint, invalidate every in-flight
+  // supervised poll, release the VF editor's window listeners and close the
+  // open explanation tooltip - a detached page must not keep painting.
+  leave() {
+    stopSuperviseTick();
+    supervisePollToken += 1;
+    activeVfEditingCleanup?.();
+    activeVfEditingCleanup = null;
+    dismissResultExplanation?.();
   },
 
   onUpdate(container: HTMLElement, ctx: PageContext) {

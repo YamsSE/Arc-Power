@@ -13,6 +13,14 @@ pub const STD_TL_MAX_C: f64 = 90.0;
 pub const EXTENDED_PL_MAX_W: f64 = 315.0;
 pub const EXTENDED_TL_MAX_C: f64 = 115.0;
 
+/// The Alchemist (DG2/A-series) negative voltage floor: -200 mV in BOTH the
+/// stock and the advanced shape. A-series cards are unstable beyond it, so
+/// the offered range must never go lower. This mirrors the renderer
+/// authority (src/renderer/pure/device-limits.ts ALCHEMIST_VOLT_FLOOR_V) and
+/// the independent write-path clamps (apply_gates, sysman_voltage); the
+/// Battlemage -0.500/-0.800 floors belong to non-DG2 rows only.
+pub const ALCHEMIST_VOLT_FLOOR_V: f64 = -0.200;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ControlLimit {
     pub min: Option<f64>,
@@ -76,6 +84,15 @@ pub fn is_panther_lake_pci(pci_vendor_id: Option<&str>, pci_device_id: Option<&s
     vendor.is_empty() || vendor == "8086"
 }
 
+/// True for a DG2/Alchemist adapter (the A-series): PCI device id 0x56xx.
+/// Mirrors isAlchemistDeviceId in src/renderer/pure/device-limits.ts so an
+/// UNLISTED DG2/mobile/Pro row still keeps the -200 mV Alchemist floor while
+/// the Battlemage default row stays -0.500/-0.800.
+fn is_alchemist_device_id(pci_device_id: Option<&str>) -> bool {
+    let pci = normalize_pci_id(pci_device_id);
+    pci.starts_with("56")
+}
+
 /// The device-row/caps form of is_panther_lake_pci: reads pciDeviceId
 /// (or deviceId) and pciVendorId from a device or caps JSON object.
 pub fn is_panther_lake_device(device: &Value) -> bool {
@@ -96,63 +113,63 @@ const A770_STOCK: DeviceLimits = DeviceLimits {
     listed: true,
     power_limit_w: None,
     temp_limit_c: Some(ControlLimit { min: None, max: Some(90.0), step: None, unclamp: false }),
-    gpu_volt_offset_v: Some(ControlLimit { min: Some(-0.500), max: Some(0.234), step: Some(0.001), unclamp: false }),
+    gpu_volt_offset_v: Some(ControlLimit { min: Some(ALCHEMIST_VOLT_FLOOR_V), max: Some(0.234), step: Some(0.001), unclamp: false }),
 };
 
 const A770_ADVANCED: DeviceLimits = DeviceLimits {
     listed: true,
     power_limit_w: Some(ControlLimit { min: None, max: Some(375.0), step: None, unclamp: false }),
     temp_limit_c: Some(ControlLimit { min: None, max: Some(115.0), step: None, unclamp: false }),
-    gpu_volt_offset_v: Some(ControlLimit { min: Some(-0.800), max: Some(0.234), step: Some(0.001), unclamp: false }),
+    gpu_volt_offset_v: Some(ControlLimit { min: Some(ALCHEMIST_VOLT_FLOOR_V), max: Some(0.234), step: Some(0.001), unclamp: false }),
 };
 
 const A750_STOCK: DeviceLimits = DeviceLimits {
     listed: true,
     power_limit_w: None,
     temp_limit_c: Some(ControlLimit { min: None, max: Some(90.0), step: None, unclamp: false }),
-    gpu_volt_offset_v: Some(ControlLimit { min: Some(-0.500), max: None, step: Some(0.001), unclamp: true }),
+    gpu_volt_offset_v: Some(ControlLimit { min: Some(ALCHEMIST_VOLT_FLOOR_V), max: None, step: Some(0.001), unclamp: true }),
 };
 
 const A750_ADVANCED: DeviceLimits = DeviceLimits {
     listed: true,
     power_limit_w: Some(ControlLimit { min: None, max: Some(270.0), step: None, unclamp: false }),
     temp_limit_c: Some(ControlLimit { min: None, max: Some(115.0), step: None, unclamp: false }),
-    gpu_volt_offset_v: Some(ControlLimit { min: Some(-0.800), max: None, step: Some(0.001), unclamp: true }),
+    gpu_volt_offset_v: Some(ControlLimit { min: Some(ALCHEMIST_VOLT_FLOOR_V), max: None, step: Some(0.001), unclamp: true }),
 };
 
 const A380_STOCK: DeviceLimits = DeviceLimits {
     listed: true,
     power_limit_w: Some(ControlLimit { min: None, max: Some(66.0), step: None, unclamp: false }),
     temp_limit_c: Some(ControlLimit { min: None, max: Some(90.0), step: None, unclamp: false }),
-    gpu_volt_offset_v: Some(ControlLimit { min: Some(-0.500), max: None, step: Some(0.001), unclamp: false }),
+    gpu_volt_offset_v: Some(ControlLimit { min: Some(ALCHEMIST_VOLT_FLOOR_V), max: None, step: Some(0.001), unclamp: false }),
 };
 
 const A380_ADVANCED: DeviceLimits = DeviceLimits {
     listed: true,
     power_limit_w: Some(ControlLimit { min: None, max: Some(225.0), step: None, unclamp: false }),
     temp_limit_c: Some(ControlLimit { min: None, max: Some(90.0), step: None, unclamp: false }),
-    gpu_volt_offset_v: Some(ControlLimit { min: Some(-0.800), max: None, step: Some(0.001), unclamp: false }),
+    gpu_volt_offset_v: Some(ControlLimit { min: Some(ALCHEMIST_VOLT_FLOOR_V), max: None, step: Some(0.001), unclamp: false }),
 };
 
 const A310_ROW: DeviceLimits = DeviceLimits {
     listed: true,
     power_limit_w: Some(ControlLimit { min: None, max: Some(75.0), step: None, unclamp: false }),
     temp_limit_c: Some(ControlLimit { min: None, max: Some(90.0), step: None, unclamp: false }),
-    gpu_volt_offset_v: Some(ControlLimit { min: Some(-0.500), max: None, step: Some(0.001), unclamp: false }),
+    gpu_volt_offset_v: Some(ControlLimit { min: Some(ALCHEMIST_VOLT_FLOOR_V), max: None, step: Some(0.001), unclamp: false }),
 };
 
 const A580_STOCK: DeviceLimits = DeviceLimits {
     listed: true,
     power_limit_w: Some(ControlLimit { min: None, max: Some(180.0), step: None, unclamp: false }),
     temp_limit_c: Some(ControlLimit { min: None, max: Some(90.0), step: None, unclamp: false }),
-    gpu_volt_offset_v: Some(ControlLimit { min: Some(-0.500), max: None, step: Some(0.001), unclamp: false }),
+    gpu_volt_offset_v: Some(ControlLimit { min: Some(ALCHEMIST_VOLT_FLOOR_V), max: None, step: Some(0.001), unclamp: false }),
 };
 
 const A580_ADVANCED: DeviceLimits = DeviceLimits {
     listed: true,
     power_limit_w: Some(ControlLimit { min: None, max: Some(300.0), step: None, unclamp: false }),
     temp_limit_c: Some(ControlLimit { min: None, max: Some(90.0), step: None, unclamp: false }),
-    gpu_volt_offset_v: Some(ControlLimit { min: Some(-0.500), max: None, step: Some(0.001), unclamp: false }),
+    gpu_volt_offset_v: Some(ControlLimit { min: Some(ALCHEMIST_VOLT_FLOOR_V), max: None, step: Some(0.001), unclamp: false }),
 };
 
 fn a770_pl_max(vendor: Option<&str>) -> Option<f64> {
@@ -198,6 +215,17 @@ pub fn device_limits_of(pci_device_id: Option<&str>, aib_vendor: Option<&str>, a
             temp_limit_c: None,
             gpu_volt_offset_v: Some(ControlLimit { min: Some(0.0), max: None, step: Some(0.001), unclamp: false }),
         },
+        // Any DG2/A-series card, including an unlisted mobile/Pro row, keeps
+        // the Alchemist -200 mV floor in BOTH shapes (the renderer authority
+        // applies the same fallback). Only non-DG2 cards get the Battlemage
+        // default row.
+        _ if is_alchemist_device_id(pci_device_id) => {
+            let mut limits = default_limits_of(advanced);
+            if let Some(volt) = limits.gpu_volt_offset_v.as_mut() {
+                volt.min = Some(ALCHEMIST_VOLT_FLOOR_V);
+            }
+            limits
+        }
         _ => default_limits_of(advanced),
     }
 }
@@ -233,42 +261,80 @@ mod tests {
     fn a770_rows_match_electron() {
         let stock = device_limits_of(Some(A770_PCI_DEVICE_ID), None, false);
         assert!(stock.listed); assert_eq!(pl(&stock), None); assert_eq!(tl(&stock), Some(90.0));
-        assert_eq!(stock.gpu_volt_offset_v, Some(volt(-0.5, Some(0.234), 0.001, false)));
+        assert_eq!(stock.gpu_volt_offset_v, Some(volt(ALCHEMIST_VOLT_FLOOR_V, Some(0.234), 0.001, false)));
         assert_eq!(pl(&device_limits_of(Some(A770_PCI_DEVICE_ID), Some("Intel (Limited Edition)"), false)), Some(228.0));
         assert_eq!(pl(&device_limits_of(Some(A770_PCI_DEVICE_ID), Some("ASRock"), false)), None);
         let advanced = device_limits_of(Some(A770_PCI_DEVICE_ID), None, true);
         assert_eq!((pl(&advanced), tl(&advanced)), (Some(375.0), Some(115.0)));
-        assert_eq!(advanced.gpu_volt_offset_v, Some(volt(-0.8, Some(0.234), 0.001, false)));
+        assert_eq!(advanced.gpu_volt_offset_v, Some(volt(ALCHEMIST_VOLT_FLOOR_V, Some(0.234), 0.001, false)));
     }
 
     #[test]
     fn a750_rows_are_per_aib_and_keep_the_volt_unclamp() {
         let stock = device_limits_of(Some(A750_PCI_DEVICE_ID), Some("ASRock"), false);
         assert_eq!(pl(&stock), Some(216.0)); assert_eq!(tl(&stock), Some(90.0));
-        assert_eq!(stock.gpu_volt_offset_v, Some(volt(-0.5, None, 0.001, true)));
+        assert_eq!(stock.gpu_volt_offset_v, Some(volt(ALCHEMIST_VOLT_FLOOR_V, None, 0.001, true)));
         assert_eq!(pl(&device_limits_of(Some(A750_PCI_DEVICE_ID), Some("Acer"), false)), Some(216.0));
         assert_eq!(pl(&device_limits_of(Some(A750_PCI_DEVICE_ID), Some("Intel (Limited Edition)"), false)), Some(228.0));
         assert_eq!(pl(&device_limits_of(Some(A750_PCI_DEVICE_ID), Some("Unknown"), false)), None);
         let advanced = device_limits_of(Some(A750_PCI_DEVICE_ID), Some("ASRock"), true);
         assert_eq!((pl(&advanced), tl(&advanced)), (Some(270.0), Some(115.0)));
-        assert_eq!(advanced.gpu_volt_offset_v, Some(volt(-0.8, None, 0.001, true)));
+        assert_eq!(advanced.gpu_volt_offset_v, Some(volt(ALCHEMIST_VOLT_FLOOR_V, None, 0.001, true)));
     }
 
     #[test]
     fn a380_a310_and_a580_rows_match_electron() {
         let a380 = device_limits_of(Some(A380_PCI_DEVICE_ID), None, false);
         assert_eq!((pl(&a380), tl(&a380)), (Some(66.0), Some(90.0)));
-        assert_eq!(a380.gpu_volt_offset_v, Some(volt(-0.5, None, 0.001, false)));
+        assert_eq!(a380.gpu_volt_offset_v, Some(volt(ALCHEMIST_VOLT_FLOOR_V, None, 0.001, false)));
         let a380a = device_limits_of(Some(A380_PCI_DEVICE_ID), None, true);
         assert_eq!((pl(&a380a), tl(&a380a)), (Some(225.0), Some(90.0)));
-        assert_eq!(a380a.gpu_volt_offset_v, Some(volt(-0.8, None, 0.001, false)));
+        assert_eq!(a380a.gpu_volt_offset_v, Some(volt(ALCHEMIST_VOLT_FLOOR_V, None, 0.001, false)));
         for advanced in [false, true] {
             let a310 = device_limits_of(Some(A310_PCI_DEVICE_ID), None, advanced);
             assert_eq!((pl(&a310), tl(&a310)), (Some(75.0), Some(90.0)));
-            assert_eq!(a310.gpu_volt_offset_v, Some(volt(-0.5, None, 0.001, false)));
+            assert_eq!(a310.gpu_volt_offset_v, Some(volt(ALCHEMIST_VOLT_FLOOR_V, None, 0.001, false)));
         }
         assert_eq!(pl(&device_limits_of(Some(A580_PCI_DEVICE_ID), None, false)), Some(180.0));
         assert_eq!(pl(&device_limits_of(Some(A580_PCI_DEVICE_ID), None, true)), Some(300.0));
+    }
+
+    #[test]
+    fn every_alchemist_row_reports_the_200_mv_floor_in_both_shapes() {
+        for pci in [
+            A770_PCI_DEVICE_ID,
+            A750_PCI_DEVICE_ID,
+            A380_PCI_DEVICE_ID,
+            A310_PCI_DEVICE_ID,
+            A580_PCI_DEVICE_ID,
+        ] {
+            for advanced in [false, true] {
+                let limits = device_limits_of(Some(pci), Some("ASRock"), advanced);
+                assert_eq!(
+                    limits.gpu_volt_offset_v.and_then(|volt| volt.min),
+                    Some(ALCHEMIST_VOLT_FLOOR_V),
+                    "{pci} advanced={advanced}: A-series floor is -200 mV",
+                );
+            }
+        }
+        // An unlisted DG2 row keeps the same floor; a Battlemage id keeps the
+        // documented -0.500/-0.800 default.
+        assert_eq!(
+            device_limits_of(Some("0x000056b0"), None, false).gpu_volt_offset_v.and_then(|volt| volt.min),
+            Some(ALCHEMIST_VOLT_FLOOR_V),
+        );
+        assert_eq!(
+            device_limits_of(Some("0x000056b0"), None, true).gpu_volt_offset_v.and_then(|volt| volt.min),
+            Some(ALCHEMIST_VOLT_FLOOR_V),
+        );
+        assert_eq!(
+            device_limits_of(Some("0x0000e20b"), None, false).gpu_volt_offset_v.and_then(|volt| volt.min),
+            Some(-0.5),
+        );
+        assert_eq!(
+            device_limits_of(Some("0x0000e20b"), None, true).gpu_volt_offset_v.and_then(|volt| volt.min),
+            Some(-0.8),
+        );
     }
 
     #[test]

@@ -22,6 +22,7 @@ import {
   type AutoOcStagedPlan, type AutoOcStressEvidence,
 } from './pure/auto-oc.ts';
 import { revertSuffix, stabilityRevertFields, type StabilityRevert } from './pure/stability-outcome.ts';
+import { STABILITY_TEST_NAME } from './pure/stability-copy.ts';
 import type { StabilityLoadProfile, StabilityTdrPolicy } from './types.ts';
 import { buildWindowInput, classifyWindow, type WindowInputContext, type RowCause } from './pure/window-verdict.ts';
 import { tuningFinishedCore } from './pure/auto-tuning-copy.ts';
@@ -247,6 +248,16 @@ export interface AutoOcStatus {
   vramExcluded?: boolean;
   /** The tuned settings were kept applied and the profile activated. */
   applied: boolean;
+  /** A DEFERRED run validated a tuned tuple that is live but not saved: the
+   *  result panel may apply or discard it. Always false on the immediate
+   *  path, and false on every failure/cancellation. */
+  resultReady: boolean;
+  /** Core stage step size in display MHz (null when no core stage planned). */
+  coreStepMhz: number | null;
+  /** VRAM stage step size in display MHz (null when no VRAM stage planned). */
+  vramStepMhz: number | null;
+  /** The result includes a VRAM stage that actually ran. */
+  vramIncluded: boolean;
   /** The exact kept-tuple message from the validation isolation search. */
   keptMessage?: string | null;
   /** The final OC mode. */
@@ -259,6 +270,9 @@ export interface AutoOcStatus {
   restoreError: string | null;
   /** The journal file was removed after a verified restore. */
   journalCleared: boolean;
+  /** A post-run cleanup step is still pending (the sweep journal could not be
+   *  removed after a retry): a boot recovery may run on the next start. */
+  cleanupPending?: boolean;
   /** The original OC mode was re-applied (true when there was nothing to do). */
   modeRestored: boolean;
   /** The host's revert fields from the terminal soak status (contract B1).
@@ -343,6 +357,11 @@ export interface AutoOcRunOptions {
    *  'none' because the runner owns recovery; the terminal copy then never
    *  appends a host-revert sentence. */
   onAbort?: 'none' | 'restore-lkg' | 'reset-default';
+  /** End the run with the validated tuple LIVE but not saved or activated,
+   *  and expose it through a `resultReady` status for the result panel. The
+   *  mode is promoted at run start. Default false keeps the immediate
+   *  save/activate behaviour unchanged. */
+  deferApply?: boolean;
 }
 
 function snapshot(status: AutoOcStatus): AutoOcStatus {
@@ -413,6 +432,10 @@ export async function runAutoOc(
     vramValidated: false,
     vramExcluded: false,
     applied: false,
+    resultReady: false,
+    coreStepMhz: null,
+    vramStepMhz: null,
+    vramIncluded: false,
     keptMessage: null,
     ocMode: null,
     profileSaved: false,
@@ -421,6 +444,7 @@ export async function runAutoOc(
     activationMessage: null,
     restoreError: null,
     journalCleared: false,
+    cleanupPending: false,
     modeRestored: false,
     profile: null,
     message: 'Checking the sweep plan…',
@@ -428,6 +452,20 @@ export async function runAutoOc(
     endedAt: null,
   };
   const emit = (): void => options.onStatus(snapshot(status));
+  /** Clear the sweep journal, retrying once. A persistent failure is REPORTED
+   *  (journalCleared:false + cleanupPending), never folded into a clean finish:
+   *  the tuple stays applied and a boot recovery may still run. */
+  const clearJournalWithRetry = async (): Promise<boolean> => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await api.clearJournal();
+        return true;
+      } catch {
+        // Retry once; the second failure is surfaced by the caller.
+      }
+    }
+    return false;
+  };
   const noWheaRows = new Set<number>();
   const pollTracked = async (id: string) => {
     const raw = await api.pollSoak(id);
@@ -446,6 +484,9 @@ export async function runAutoOc(
     return sample;
   };
   const pollMs = options.pollMs ?? 2000;
+  // Opt-in DEFERRED apply: the validated tuple stays live and unsaved, and the
+  // result is exposed for the fly-in. Absent/false keeps today's behaviour.
+  const deferred = options.deferApply === true;
   const cancelled = (): boolean => options.isCancelled();
   let cancelledByUser = false;
   let aborted = false;
@@ -523,9 +564,9 @@ export async function runAutoOc(
     status.phase = 'failed';
     status.failure = {
       stage: 'pl', at: 0, outcome: 'stability-active',
-      detail: 'A Stability Lab run is already active. Stop it before running Auto Tuning.',
+      detail: 'A ' + STABILITY_TEST_NAME + ' run is already active. Stop it before running Auto Tuning.',
     };
-    status.message = 'A Stability Lab run is already active. Stop it before running Auto Tuning.';
+    status.message = 'A ' + STABILITY_TEST_NAME + ' run is already active. Stop it before running Auto Tuning.';
     status.endedAt = api.now();
     emit();
     return snapshot(status);
@@ -565,7 +606,7 @@ export async function runAutoOc(
         await options.sleep(pollMs);
       }
     }
-    throw new Error(label + ' could not start: the previous Stability Lab session is still active ('
+    throw new Error(label + ' could not start: the previous ' + STABILITY_TEST_NAME + ' session is still active ('
       + lastDetail + ').');
   };
 
@@ -584,7 +625,7 @@ export async function runAutoOc(
 
   const soak = async (
     stageSoakSeconds: number,
-    label = 'The Stability stress test',
+    label = 'The ' + STABILITY_TEST_NAME,
     /** ONLY a fixed-tuple validation start marks the run as validation. */
     validation = false,
     /** Explicit profile override; absent = autonomous (central seam default). */
@@ -701,7 +742,7 @@ export async function runAutoOc(
       await settleRecovery(runId, null);
       return {
         outcome: 'timeout',
-        detail: 'The Stability run did not report a terminal state within the stress test window.',
+        detail: 'The Stability run did not report a terminal state within the stability test window.',
         tempC: latest?.metrics?.currentTempC ?? null,
         vramTempC: latest?.metrics?.vramTempC ?? null,
         ...counts(),
@@ -1367,7 +1408,7 @@ export async function runAutoOc(
       });
       status.activeIndex = row;
       setStep(row, { state: 'applying' });
-      status.message = 'Applying core offset ' + formatStageValue('core', value) + ' for final validation…';
+      status.message = 'Applying core offset ' + formatStageValue('core', value) + ' for the final stability test…';
       emit();
       const journalError = await writeJournal({
         phase: 'applying', stage: 'core', target: value, lastVerifiedMhz: status.lastVerifiedMhz,
@@ -1389,7 +1430,7 @@ export async function runAutoOc(
         return { verdict: 'aborted', runId: null };
       }
       setStep(row, { state: 'soaking' });
-      status.message = 'Testing final validation ' + formatStageValue('core', value)
+      status.message = 'Testing the final stability test at ' + formatStageValue('core', value)
         + ' for ' + AUTO_OC_FINAL_VALIDATION_SEC + ' s…';
       emit();
       await api.journal({ phase: 'soaking', stage: 'core', target: value, lastVerifiedMhz: status.lastVerifiedMhz });
@@ -1402,7 +1443,7 @@ export async function runAutoOc(
         try {
           sessionId = await startSession(
             Math.min(900, AUTO_OC_FINAL_VALIDATION_SEC + vramSessionSeconds(vramSteps.length)),
-            'The final validation',
+            'The final stability test',
             // A tight probe cadence: this one session also hosts the VRAM steps.
             AUTO_OC_VRAM_PROBE_INTERVAL,
             // Not a fixed-tuple validation start (validation stays unset), but
@@ -1419,7 +1460,7 @@ export async function runAutoOc(
           // stopped sweep with the start detail, never as a passed/held result.
           return { verdict: 'failed', runId: null };
         }
-        const result = await runWindow(sessionId, AUTO_OC_FINAL_VALIDATION_SEC, 'final validation');
+        const result = await runWindow(sessionId, AUTO_OC_FINAL_VALIDATION_SEC, 'final stability test');
         setStep(row, {
           tempC: result.tempC, vramTempC: result.vramTempC,
           outcome: result.outcome === 'passed' ? 'passed'
@@ -1471,7 +1512,7 @@ export async function runAutoOc(
             status.failure = { stage: 'core', at: value, outcome: 'tdr', detail };
             return { verdict: 'aborted', runId: null };
           }
-          const retest = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The final validation TDR recovery retest', true);
+          const retest = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The final stability test TDR recovery retest', true);
           if (isTdrEvidence({ outcome: retest.outcome, abortReason: retest.abortReason, tdrDelta: retest.tdr, causes: retest.causes })) {
             status.abortReason = 'tdr: ' + retest.detail;
             status.failure = { stage: 'core', at: value, outcome: 'tdr', detail: retest.detail };
@@ -1514,7 +1555,7 @@ export async function runAutoOc(
       try {
         // The ONE fixed-tuple validation start: one applied core value, one
         // purpose, nothing else hosted in the run.
-        result = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The final validation', true);
+        result = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The final stability test', true);
       } catch (error) {
         // A busy/refused session start is not a failed step: it is an absent
         // validation, and the sweep must restore rather than claim a result.
@@ -1576,7 +1617,7 @@ export async function runAutoOc(
           status.failure = { stage: 'core', at: value, outcome: 'tdr', detail };
           return { verdict: 'aborted', runId: null };
         }
-        const retest = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The final validation TDR recovery retest', true);
+        const retest = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The final stability test TDR recovery retest', true);
         if (isTdrEvidence({ outcome: retest.outcome, abortReason: retest.abortReason, tdrDelta: retest.tdr, causes: retest.causes })) {
           status.abortReason = 'tdr: ' + retest.detail;
           status.failure = { stage: 'core', at: value, outcome: 'tdr', detail: retest.detail };
@@ -1615,11 +1656,14 @@ export async function runAutoOc(
     return { verdict: 'failed', runId: null };
   };
 
-  const applyVram = async (value: number): Promise<number> => {
+  const applyVram = async (value: number): Promise<number | null> => {
     await api.journal({ phase: 'applying', stage: 'vram', target: value, lastVerifiedMhz: status.lastVerifiedMhz });
     await api.applyControl('vram', value);
+    // No read-back is UNVERIFIED, never "the requested value": echoing the
+    // request would satisfy the caller's "did it move" guard and let an
+    // unverified clock be reported as applied.
     const live = await api.readVram?.().catch(() => null) ?? null;
-    return typeof live === 'number' && Number.isFinite(live) ? live : value;
+    return typeof live === 'number' && Number.isFinite(live) ? live : null;
   };
 
   /** Start the VRAM + combined-validation session from the planned windows. */
@@ -1758,7 +1802,7 @@ export async function runAutoOc(
       setStep(index, { state: 'applying' });
       status.message = 'Applying VRAM ' + value + ' MHz…';
       emit();
-      let effective = value;
+      let effective: number | null = value;
       try {
         effective = await applyVram(value);
       } catch (error) {
@@ -1769,6 +1813,16 @@ export async function runAutoOc(
         const detail = error instanceof Error ? error.message : String(error);
         status.failure = { stage: 'vram', at: value, outcome: 'apply', detail };
         setStep(index, { state: 'failed', detail });
+        vramStopped = detail;
+        emit();
+        break;
+      }
+      if (effective === null) {
+        // The write was accepted but the clock cannot be read back: the row is
+        // unverified, not applied, and the stage holds at the last good value.
+        const detail = 'The VRAM read-back is unavailable, so VRAM ' + value + ' MHz is not verified.';
+        status.failure = { stage: 'vram', at: value, outcome: 'unverified', detail };
+        setStep(index, { state: 'unverified', detail });
         vramStopped = detail;
         emit();
         break;
@@ -2174,7 +2228,7 @@ export async function runAutoOc(
         : 'Retesting ' + candidateVram + ' MHz with the full tuning for 60 s.';
       emit();
       await api.journal({ phase: 'soaking', stage: 'core', target: candidateCore, lastVerifiedMhz: status.lastVerifiedMhz });
-      const result = await runWindow(session, AUTO_OC_FINAL_VALIDATION_SEC, 'final validation');
+      const result = await runWindow(session, AUTO_OC_FINAL_VALIDATION_SEC, 'final stability test');
       setStep(row, {
         tempC: result.tempC, vramTempC: result.vramTempC,
         outcome: result.outcome === 'passed' ? 'passed'
@@ -2563,6 +2617,10 @@ export async function runAutoOc(
   };
 
   try {
+    // A deferred result must stay LIVE after the run, so its mode is promoted
+    // up front: the finalization then never touches the mode again. A failure
+    // still restores the pre-sweep mode with the rest of the tuple.
+    if (deferred) await api.setMode('advanced');
     const plVoltBlocked = !(await runPlVoltageBlock());
     if (!plVoltBlocked) for (const stagePlan of plan.stages) {
       const stage = stagePlan.stage;
@@ -2866,7 +2924,7 @@ export async function runAutoOc(
       if (stage === 'core') {
         if (corePassing.length === 0) {
           setStage(stage, { state: 'failed', winner });
-          status.message = 'No core step passed; no final validation is possible.';
+          status.message = 'No core step passed; no final stability test is possible.';
           endedEarly = true;
           break;
         }
@@ -3022,8 +3080,32 @@ export async function runAutoOc(
       && tuned && (!coreHasSteps || status.validated);
     let finalized = false;
     let applied = false;
+    // The tuned tuple stays LIVE at the end of the run: the immediate path's
+    // applied profile, or a deferred validated result. The restore below runs
+    // only when nothing was kept. Never exposed on the status.
+    let keptLive = false;
 
-    if (success) {
+    if (success && deferred) {
+      // Deferred: the tuple is validated and live, but deliberately NOT
+      // saved or activated. The mode was promoted at run start, so it is
+      // never touched here; the journal stays on disk for the fly-in.
+      status.phase = 'completed';
+      status.profile = buildAutoOcProfile(plan, winners);
+      status.resultReady = true;
+      status.ocMode = 'advanced';
+      const stepOf = (stageName: AutoOcStageName): number | null => {
+        const step = Number(plan.stages.find((entry) => entry.stage === stageName)?.stepSize);
+        return Number.isFinite(step) && step > 0 ? step : null;
+      };
+      status.coreStepMhz = stepOf('core');
+      status.vramStepMhz = stepOf('vram');
+      status.vramIncluded = hasVramStage;
+      status.message = 'Tuning validated: the tuned settings are live but not saved. '
+        + 'Review the result to apply or discard them.';
+      finalized = true;
+      keptLive = true;
+      emit();
+    } else if (success) {
       status.phase = 'completed';
       status.message = 'Verifying the applied profile…';
       emit();
@@ -3046,51 +3128,108 @@ export async function runAutoOc(
       status.profileActivated = save.activated;
       status.activationStatus = save.status;
       status.activationMessage = save.message ?? null;
+      // `activated` means the host already committed the active-profile
+      // mapping for this tuple. From here on a blind baseline restore would
+      // leave the store claiming the profile is active while the GPU holds the
+      // pre-sweep tuple, so a committed activation is never restored over.
+      const activated = save.saved && save.activated;
       // Best effort: the sweep never wrote a curve, so it must not send the
       // reset-to-default. Activation re-writes the scalar controls, so the
       // captured curve is re-applied last; the driver may still re-solve it
       // for the applied core offset (one shared tuning surface).
       let curveKept = true;
-      if (save.saved && save.activated && api.preserveCurve) {
+      const keepCurve = async (): Promise<boolean> => {
+        if (!api.preserveCurve) return true;
         try {
           await api.preserveCurve();
+          return true;
         } catch (error) {
-          curveKept = false;
           const detail = error instanceof Error ? error.message : String(error);
           status.activationMessage = (status.activationMessage ? status.activationMessage + ' ' : '')
             + 'The pre-run VF curve was not restored: ' + detail;
+          return false;
         }
-      }
-      if (mode === 'advanced' && save.saved && save.activated && curveKept) {
+      };
+      if (activated) curveKept = await keepCurve();
+      // One retry before deciding: a transient curve write must not turn a
+      // fully applied profile into a failure report.
+      if (activated && !curveKept) curveKept = await keepCurve();
+      if (mode === 'advanced' && activated && curveKept) {
         status.applied = true;
         status.ocMode = 'advanced';
         status.validated = true;
         status.finalValidatedMhz = typeof winners.core === 'number' ? winners.core : null;
-        try {
-          await api.clearJournal();
-          status.journalCleared = true;
-        } catch {
-          status.journalCleared = false;
-        }
+        status.journalCleared = await clearJournalWithRetry();
+        status.cleanupPending = !status.journalCleared;
         status.phase = 'completed';
         status.message = tuningFinishedCore(
           status.profile?.gpuFreqOffsetMhz ?? 0,
           status.profile?.vramFreqOffsetGts ?? null,
           status.profile?.gpuVoltOffsetV !== undefined
             ? Math.round(status.profile.gpuVoltOffsetV * 1000)
-            : 30,
-        );
+            : null,
+        ) + (status.journalCleared
+          ? ''
+          : ' The sweep journal could not be cleared; recovery may run on the next start.');
         finalized = true;
         applied = true;
+        keptLive = true;
+      } else if (activated) {
+        // Deactivate-then-restore is the preferred shape, but the runner's API
+        // has no deactivation (that lives in the modal's recovery card), so the
+        // other consistent state is chosen: the committed profile stays active
+        // and its tuple is re-applied and read-back verified. Restoring here
+        // would be the divergence this branch exists to prevent.
+        let reapplied = true;
+        let reapplyDetail: string | null = null;
+        const reapplyOrder: AutoOcStageName[] = ['pl', 'voltage', 'core', 'vram'];
+        for (const stageName of reapplyOrder) {
+          // An excluded/skipped stage was never written by the sweep: its
+          // seeded "winner" is the current value, and re-writing it would
+          // break the exclusion promise.
+          if (plan.stages.find((entry) => entry.stage === stageName)?.skipReason !== null) continue;
+          const control = winners[stageName];
+          if (typeof control !== 'number' || !Number.isFinite(control)) continue;
+          try {
+            await api.applyControl(stageName, control);
+          } catch (error) {
+            reapplied = false;
+            reapplyDetail = error instanceof Error ? error.message : String(error);
+            break;
+          }
+        }
+        // A core re-apply may re-solve the shared curve surface: refresh the
+        // captured curve LAST when it was kept before, as the activation path
+        // does. A curve that already failed twice is not retried a third time.
+        if (reapplied && curveKept) curveKept = await keepCurve();
+        // Only a verified kept tuple justifies dropping the recovery record.
+        status.journalCleared = reapplied ? await clearJournalWithRetry() : false;
+        status.cleanupPending = !status.journalCleared;
+        status.ocMode = mode === 'advanced' ? 'advanced' : 'stock';
+        status.modeRestored = mode === 'advanced';
+        status.phase = 'failed';
+        status.restored = false;
+        const reasons: string[] = [];
+        if (mode !== 'advanced') reasons.push('the OC mode could not be set to Advanced');
+        if (!curveKept) reasons.push('the pre-run VF curve was not restored');
+        status.message = (reapplied
+          ? 'The Auto Tuning profile stays active with the tuned settings'
+          : 'The Auto Tuning profile stays active, but the tuned settings could not all be re-applied'
+            + (reapplyDetail ? ' (' + reapplyDetail + ')' : ''))
+          + '; ' + reasons.join(' and ') + '. Deactivate the profile to return to the pre-sweep settings.'
+          + (status.journalCleared
+            ? ''
+            : ' The sweep journal was kept; recovery may run on the next start.');
+        finalized = true;
+        keptLive = true;
+        emit();
       } else {
-        status.message = curveKept
-          ? 'The Auto Tuning profile could not be activated; restoring the pre-sweep settings…'
-          : 'The pre-run VF curve could not be kept; restoring the pre-sweep settings…';
+        status.message = 'The Auto Tuning profile could not be activated; restoring the pre-sweep settings…';
         emit();
       }
     }
 
-    if (!applied) {
+    if (!keptLive) {
       status.phase = 'restoring';
       if (!finalized) status.message = 'Restoring the pre-sweep settings…';
       emit();
@@ -3105,12 +3244,8 @@ export async function runAutoOc(
         status.restoreError = error instanceof Error ? error.message : String(error);
       }
       if (status.restored) {
-        try {
-          await api.clearJournal();
-          status.journalCleared = true;
-        } catch {
-          status.journalCleared = false;
-        }
+        status.journalCleared = await clearJournalWithRetry();
+        status.cleanupPending = !status.journalCleared;
       }
       try {
         status.ocMode = await api.restoreMode();

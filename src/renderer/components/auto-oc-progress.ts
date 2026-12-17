@@ -259,6 +259,9 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
       }
       showMissing(metric.id);
     }
+    // A trailing paint can land after the expiry tick stopped itself; fresh
+    // values need it back so they still go stale on time.
+    if (anyFreshStats(now)) ensureStatsTimer();
   };
   const scheduleStatsPaint = (now: number): void => {
     const since = now - lastStatsPaint;
@@ -272,14 +275,30 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
       paintStats(Date.now());
     }, Math.max(0, STATS_MIN_INTERVAL_MS - since));
   };
-  statsTimer = window.setInterval(() => {
-    if (pendingTimer !== null) return;
-    const now = Date.now();
-    for (const metric of METRICS) {
-      const last = lastGood.get(metric.id);
-      if (last && now - last.at > STALE_AFTER_MS) showMissing(metric.id);
-    }
-  }, 1000);
+  // The 1 Hz expiry tick is only useful while a tile still shows a kept
+  // value. It used to run for the whole modal lifetime; now it starts with
+  // live telemetry and stops itself (or on hide) once nothing can go stale.
+  const anyFreshStats = (now: number): boolean => {
+    for (const last of lastGood.values()) if (now - last.at <= STALE_AFTER_MS) return true;
+    return false;
+  };
+  const stopStatsTimer = (): void => {
+    if (statsTimer === null) return;
+    window.clearInterval(statsTimer);
+    statsTimer = null;
+  };
+  const ensureStatsTimer = (): void => {
+    if (statsTimer !== null || document.visibilityState !== 'visible') return;
+    statsTimer = window.setInterval(() => {
+      if (pendingTimer !== null) return;
+      const now = Date.now();
+      for (const metric of METRICS) {
+        const last = lastGood.get(metric.id);
+        if (last && now - last.at > STALE_AFTER_MS) showMissing(metric.id);
+      }
+      if (!anyFreshStats(now)) stopStatsTimer();
+    }, 1000);
+  };
 
   // ---- run state + spring ----------------------------------------------
   let input: AutoOcProgressInput | null = null;
@@ -307,7 +326,23 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
   let frame: number | null = null;
   let snapped = false;
 
-  const prefersReduced = (): boolean => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  // Per-set resolved values: the step list is filtered once per status emit,
+  // never once per animation frame.
+  let cachedResolved = 0;
+  let cachedTotal = 0;
+  let cachedPlannedSeconds: number | null = null;
+  let cachedWindowSeconds = 0;
+  // Last values written to the DOM, so a settled frame stops re-writing the
+  // same style/attribute and invalidating style for nothing.
+  let renderedP = Number.NaN;
+  let renderedW = '';
+  let renderedWindowVisibility = '';
+
+  // One MediaQueryList for the component's life: matchMedia was allocated on
+  // every frame before, and the change listener below already owns updates.
+  const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const prefersReduced = (): boolean => motionQuery.matches;
+  const isRunning = (): boolean => input?.running === true || input?.status?.phase === 'running';
 
   const setTone = (tone: AutoOcProgressTone): void => {
     root.dataset.tone = tone;
@@ -335,25 +370,34 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
     return autoOcWindowSeconds(row, input?.plan ?? null);
   };
 
-  const creditNow = (): { fraction: number; percent: number; resolved: number; total: number; applied: boolean } => {
+  /** Re-derive the values that only change when the run status changes. */
+  const refreshRunCaches = (): void => {
     const status = input?.status ?? null;
-    const total = input?.totalRows ?? autoOcPlannedRows(input?.plan ?? null).total;
-    const resolved = status?.steps ? status.steps.filter((row) => row.state === 'passed' || row.state === 'failed').length : 0;
-    const applied = status?.applied === true;
-    const running = input?.running === true || status?.phase === 'running';
+    cachedResolved = status?.steps
+      ? status.steps.filter((row) => row.state === 'passed' || row.state === 'failed').length
+      : 0;
+    cachedTotal = input?.totalRows ?? autoOcPlannedRows(input?.plan ?? null).total;
+    cachedPlannedSeconds = autoOcPlannedSeconds(input?.plan ?? null);
+    const row = isRunning() && !input?.cancelled ? activeRow() : null;
+    cachedWindowSeconds = row && (row.state === 'soaking' || row.state === 'applying')
+      ? windowExpected(row)
+      : 0;
+  };
+
+  const creditNow = (): { fraction: number; percent: number; resolved: number; total: number; applied: boolean } => {
+    const applied = input?.status?.applied === true;
+    const running = isRunning();
     let activeFraction = 0;
-    const row = running && !input?.cancelled ? activeRow() : null;
-    if (row && (row.state === 'soaking' || row.state === 'applying')) {
-      const expected = windowExpected(row);
-      activeFraction = expected > 0 ? Math.min(1, Math.max(0, (Date.now() - windowStart) / (expected * 1000))) : 0;
+    if (running && !input?.cancelled && cachedWindowSeconds > 0) {
+      activeFraction = Math.min(1, Math.max(0, (Date.now() - windowStart) / (cachedWindowSeconds * 1000)));
     }
-    const credit = autoOcCredit({ resolved, total, activeFraction, applied });
-    return { fraction: credit.fraction, percent: credit.percent, resolved, total, applied };
+    const credit = autoOcCredit({ resolved: cachedResolved, total: cachedTotal, activeFraction, applied });
+    return { fraction: credit.fraction, percent: credit.percent, resolved: cachedResolved, total: cachedTotal, applied };
   };
 
   const paintFrame = (now: number): void => {
     const state = input;
-    const running = state?.running === true || state?.status?.phase === 'running';
+    const running = isRunning();
     const reduced = prefersReduced();
     const credit = creditNow();
     const nextTarget = credit.fraction * 100;
@@ -381,8 +425,10 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
     }
     lastFrame = now;
 
-    // Ring / bar-free centre stack.
-    if (Math.abs(x - Number(root.style.getPropertyValue('--p') || 0)) >= 0.05 || !snapped) {
+    // Ring / bar-free centre stack. A numeric shadow replaces the per-frame
+    // style READ; the 0.05 threshold keeps the old write cadence.
+    if (!Number.isFinite(renderedP) || Math.abs(x - renderedP) >= 0.05) {
+      renderedP = x;
       root.style.setProperty('--p', x.toFixed(2));
     }
     const shownPercent = credit.applied ? 100 : Math.min(99, Math.floor(x + 1e-9));
@@ -428,14 +474,24 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
     }
 
     // Window ring + countdown (per frame; quantized under reduced motion).
-    const row = state?.running && !state.cancelled ? activeRow() : null;
+    // The running condition is the same one creditNow uses - the ring must not
+    // disagree with the percent when the phase (not the flag) says running.
+    const row = running && !state?.cancelled ? activeRow() : null;
     if (row && (row.state === 'soaking' || row.state === 'applying')) {
-      const expected = windowExpected(row);
+      const expected = cachedWindowSeconds;
       const elapsedMs = Date.now() - windowStart;
       let ratio = autoOcWindowRatio(elapsedMs, expected);
       if (reduced && expected > 0) ratio = Math.floor(ratio * expected) / expected;
-      root.style.setProperty('--w', (ratio * 100).toFixed(1));
-      windowRing.setAttribute('visibility', ratio > 0 ? 'visible' : 'hidden');
+      const widthText = (ratio * 100).toFixed(1);
+      if (widthText !== renderedW) {
+        renderedW = widthText;
+        root.style.setProperty('--w', widthText);
+      }
+      const visibility = ratio > 0 ? 'visible' : 'hidden';
+      if (visibility !== renderedWindowVisibility) {
+        renderedWindowVisibility = visibility;
+        windowRing.setAttribute('visibility', visibility);
+      }
       if (row.state === 'soaking' && expected > 0) {
         const left = Math.max(0, Math.ceil(expected - elapsedMs / 1000));
         const text = ' · ' + left + ' s left';
@@ -444,8 +500,14 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
         countdown.textContent = '';
       }
     } else {
-      root.style.setProperty('--w', '0');
-      windowRing.setAttribute('visibility', 'hidden');
+      if (renderedW !== '0') {
+        renderedW = '0';
+        root.style.setProperty('--w', '0');
+      }
+      if (renderedWindowVisibility !== 'hidden') {
+        renderedWindowVisibility = 'hidden';
+        windowRing.setAttribute('visibility', 'hidden');
+      }
       if (countdown.textContent !== '') countdown.textContent = '';
     }
 
@@ -462,7 +524,7 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
         renderedElapsed = elapsedStr;
         elapsedText.textContent = elapsedStr;
       }
-      const planned = autoOcPlannedSeconds(state?.plan ?? null);
+      const planned = cachedPlannedSeconds;
       const estStr = planned === null
         ? 'est. —'
         : 'est. ' + autoOcClockText(Math.max(0, planned - elapsed));
@@ -551,10 +613,7 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
       chip.textContent = '';
       delete chip.dataset.tone;
     }
-    step.textContent = autoOcStepText(
-      status ? status.steps.filter((entry) => entry.state === 'passed' || entry.state === 'failed').length : 0,
-      input?.totalRows ?? autoOcPlannedRows(input?.plan ?? null).total,
-    );
+    step.textContent = autoOcStepText(cachedResolved, cachedTotal);
     tally.textContent = autoOcTallyText(autoOcPassTally(status?.steps ?? null));
     if (!status) {
       tally.textContent = '—';
@@ -565,8 +624,11 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
   const set = (next: AutoOcProgressInput, options: { suppressTransitions?: boolean } = {}): void => {
     void options;
     input = next;
+    // One pass over the step list per status emit; the per-frame path reads
+    // these cached numbers.
+    refreshRunCaches();
     const status = next.status;
-    const running = next.running || status?.phase === 'running';
+    const running = isRunning();
     const was = wasRunning;
     wasRunning = running;
     if (running && !was) {
@@ -582,6 +644,7 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
       renderedTip = Number.NEGATIVE_INFINITY;
       renderedElapsed = '';
       renderedEst = '';
+      renderedP = Number.NaN;
     }
     const credit = creditNow();
     if (running && credit.resolved < latch) {
@@ -613,18 +676,21 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
   const setTelemetry = (sample: TelemetrySample | null): void => {
     pendingSample = sample;
     scheduleStatsPaint(Date.now());
+    // Live values need the 1 Hz expiry tick; no telemetry means nothing to expire.
+    if (sample) ensureStatsTimer();
   };
 
   const onVisibility = (): void => {
     if (document.visibilityState !== 'visible') {
       if (frame !== null) { window.cancelAnimationFrame(frame); frame = null; }
+      stopStatsTimer();
       return;
     }
     lastFrame = 0;
     startLoop();
+    if (anyFreshStats(Date.now())) ensureStatsTimer();
   };
   document.addEventListener('visibilitychange', onVisibility);
-  const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
   const onMotion = (): void => { lastFrame = 0; startLoop(); };
   motionQuery.addEventListener('change', onMotion);
 

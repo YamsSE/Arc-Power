@@ -833,6 +833,32 @@ export function sanitizeSettings(payload) {
   return out;
 }
 
+// Session/restore markers a persisted profile must never carry: a manual
+// mode flag or the restore marker re-entering a later profile apply would
+// bypass bracket safety. Shared by profiles-save, profiles-update-settings
+// and profiles-import so every persistence path enforces the same shape.
+const PROFILE_SESSION_MARKER_KEYS = [
+  'vfCurveAdaptiveNormalization', 'vfCurveStrictNormalization', 'vfCurveRestoreWrite',
+  'vfCurveSearchAdmission', 'vfCurveAutoTuned',
+];
+
+/**
+ * Sanitize profile tuning settings for persistence: strip the session
+ * markers, then run the full apply-settings validator (unknown or malformed
+ * controls throw). Import callers catch the throw per profile and report it
+ * instead of persisting a partially understood settings object.
+ * @param {unknown} settings
+ * @returns {import('./backend/backend.interface.js').Settings}
+ */
+export function sanitizeProfileSettingsForPersist(settings) {
+  if (typeof settings !== 'object' || settings === null || Array.isArray(settings)) {
+    throw new Error('apply-settings payload must be a plain object');
+  }
+  const stripped = { ...settings };
+  for (const key of PROFILE_SESSION_MARKER_KEYS) delete stripped[key];
+  return sanitizeSettings(stripped);
+}
+
 function validateProfileUpdateFanTuple(settings, previous) {
   // An editor may preserve an incompatible legacy group, but may not create
   // or alter one. The store still compares the complete snapshot atomically.
@@ -4689,7 +4715,7 @@ export function createIpcHandlers({
       // device key is the only target authority; numeric ids stay internal
       // to the current telemetry session.
       'stability-run-start': async (payload) => {
-        if (!stabilityService?.start) throw new Error('Stability Lab is unavailable');
+        if (!stabilityService?.start) throw new Error('Stability test is unavailable');
         return stabilityService.start(payload);
       },
       'stability-run-status': async (runId) => {
@@ -5127,6 +5153,14 @@ export function createIpcHandlers({
       },
 
       // M25: download an update asset and return only its opaque main-process receipt.
+      // The https check here is SHAPE-ONLY: the authoritative asset-identity
+      // check (the URL must be the asset selected by the latest main-process
+      // release check) lives in downloadUpdate in auto-update.js, which
+      // compares the URL against the checked-assets map that checkForUpdates
+      // populates. That map is module-private to auto-update.js, so this
+      // handler cannot repeat the comparison without widening the updater's
+      // public surface; every accepted call still goes through downloadUpdate
+      // below, so an arbitrary https URL is rejected before any network I/O.
       'update:download': async (assetUrl) => {
         if (typeof assetUrl !== 'string' || !assetUrl.startsWith('https://')) {
           throw new Error('invalid asset URL');
@@ -5521,7 +5555,13 @@ export function createIpcHandlers({
         const existing = await store.loadProfiles();
         const currentSettings = await store.loadSettings();
         const devices = await backend.listDevices();
-        const plan = planProfileTransferImport({ incoming: payload, existing, devices, currentSettings });
+        const plan = planProfileTransferImport({
+          incoming: payload, existing, devices, currentSettings,
+          // Persist-only settings: the same marker strip + full validator as
+          // profiles-save. A profile whose settings fail is rejected and
+          // reported by the planner, never written.
+          sanitizeProfileSettings: sanitizeProfileSettingsForPersist,
+        });
         const recordingSettings = recordingStore?.settings ? await recordingStore.settings() : null;
         try {
           await store.saveProfiles(plan.profiles);
@@ -6095,14 +6135,7 @@ export function createIpcHandlers({
         // Session/restore metadata is never persisted: a saved profile
         // can never carry a manual mode flag or the restore marker into
         // a later profile apply (which would bypass bracket safety).
-        let profileSettings = profile.settings ?? {};
-        if (typeof profileSettings === 'object' && profileSettings !== null && !Array.isArray(profileSettings)) {
-          profileSettings = { ...profileSettings };
-          for (const key of ['vfCurveAdaptiveNormalization', 'vfCurveStrictNormalization', 'vfCurveRestoreWrite', 'vfCurveSearchAdmission', 'vfCurveAutoTuned']) {
-            delete profileSettings[key];
-          }
-        }
-        const settings = sanitizeSettings(profileSettings);
+        const settings = sanitizeProfileSettingsForPersist(profile.settings ?? {});
         const existing = (await store.loadProfiles()).find((p) => p.id === profile.id);
         await store.saveProfile({
           id: profile.id,
@@ -6144,7 +6177,7 @@ export function createIpcHandlers({
         if (!rawSettings || typeof rawSettings !== 'object' || Array.isArray(rawSettings)) {
           throw new Error('apply-settings payload must be a plain object');
         }
-        const settings = sanitizeSettings(Object.fromEntries(Object.entries(rawSettings).filter(([key]) => !vfKeys.includes(key))));
+        const settings = sanitizeProfileSettingsForPersist(Object.fromEntries(Object.entries(rawSettings).filter(([key]) => !vfKeys.includes(key))));
         const previous = request.expectedProfile.settings ?? {};
         const stockKeys = ['gpuVoltOffsetV', 'gpuFreqOffsetMhz'];
         const offsetsUnchanged = stockKeys.every((key) => Object.hasOwn(settings, key) === Object.hasOwn(previous, key)
@@ -6449,9 +6482,9 @@ export function createIpcHandlers({
           deviceKey: typeof cur.deviceKey === 'string' && cur.deviceKey.length > 0 ? cur.deviceKey : null,
           // 1.0.1 Themes (M4): the persisted UI theme rides the envelope
           // read-modify-write like the rest. An INVALID patch.theme keeps
-          // the CURRENT theme - never a silent reset to 'dark' (the store
-          // fallback stays 'dark' for absent fields on old files, but a
-          // garbage patch must not blow away the user's choice).
+          // the CURRENT theme - never a silent reset to 'classic' (the
+          // store fallback is 'classic' for absent fields on old files, but
+          // a garbage patch must not blow away the user's choice).
           theme: patch.theme === undefined
             ? cur.theme
             : (THEMES.includes(patch.theme) ? patch.theme : cur.theme),

@@ -25,6 +25,7 @@ import { currentPage } from '../router.ts';
 import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
 import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
+import { collapsibleSectionBody, collapsibleSectionToggleButton, setCollapsibleSectionCollapsed } from '../components/collapsible-section.ts';
 import { pageHero } from '../components/page-hero.ts';
 import { ensureWaiver } from '../components/waiver-dialog.ts';
 import { modalRootEl, showConfirmModal, trapTabKey } from '../components/modal-dialog.ts';
@@ -43,6 +44,7 @@ import { gpuApplyTargetOptions } from '../pure/gpu-apply-target.ts';
 import { formatSessionSummary, latestSessionForPath, sessionCatalogLine } from '../pure/game-session.ts';
 import { pageVisitIsAlive } from '../pure/page-visit.ts';
 import { bootApplyState, startupBlocked } from '../pure/startup-preferences.ts';
+import { readCardCollapsed, writeCardCollapsed } from '../pure/card-collapse.ts';
 import { activeProfileMap, canonicalProfileById, deletedProfileWasActive as wasDeletedProfileActive, profileMatchesGpu, resolveActiveProfile, validActiveProfiles as resolveValidActiveProfiles } from '../pure/active-profile.ts';
 import { loadProfilesDeviceState, profilesDeviceStateAvailable } from '../pure/profiles-device-state.ts';
 import { artworkInitials, artworkTone, fallbackArtworkKey, GAME_ARTWORK_FALLBACK_SRC, gameArtworkModel, isDataImage, isSafeArtworkKey, MAX_GAME_ARTWORK_DATA_LENGTH } from '../pure/game-artwork.ts';
@@ -1030,24 +1032,54 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         el('span', { class: 'game-catalog-copy' }, [el('strong', { text: game.displayName }), el('small', { text: sessionLine ? `${status} · ${sessionLine}` : status })]),
       ]);
     });
-    clear(root);
-    root.append(modeToggle());
-    const attentionNotice = gameAttentionNotice();
-    if (attentionNotice) root.append(attentionNotice);
-    root.append(el('section', { class: 'profile-browser game-catalog-browser' }, [
-      el('div', { class: 'profile-browser-head' }, [
-        el('div', { class: 'profile-browser-title' }, [el('h2', { class: 'card-title', text: 'Installed Games' }), el('p', { class: 'card-note', text: 'Installed games remain here even when they are not running.' })]),
+    let gamesCollapsed = readCardCollapsed('profilesInstalledGames');
+    const gamesBody = collapsibleSectionBody({
+      id: 'profiles-games-collapse-body',
+      className: `profile-browser-body collapsible-card-body${gamesCollapsed ? ' is-hidden' : ''}`,
+      hidden: gamesCollapsed,
+      children: [
         el('div', { class: 'profile-browser-actions' }, [
           el('button', { class: 'btn btn-primary btn-sm game-catalog-add', text: 'Manually Add Game', onclick: () => void addGameManually() }),
           el('button', { class: 'btn btn-ghost btn-sm game-catalog-scan', text: 'Scan for Games', onclick: () => void scanGameCatalog() }),
           el('button', { class: 'btn btn-ghost btn-sm game-catalog-refresh', text: 'Refresh', onclick: () => void scanGameCatalog() }),
         ]),
+        gameCatalogError && !gameCatalog.length
+          ? el('p', { class: 'text-error game-catalog-empty', text: gameCatalogError })
+          : gameCatalog.length
+            ? el('div', { class: 'game-catalog-grid' }, cards)
+            : el('p', { class: 'card-note game-catalog-empty', text: gameCatalogLoading || gameCatalogSession.loading || gameCatalogSession.scanLoading ? 'Loading installed games…' : 'No installed games were found.' }),
+      ],
+    });
+    const gamesToggle = collapsibleSectionToggleButton({
+      name: 'Installed Games',
+      controlsId: 'profiles-games-collapse-body',
+      collapsed: gamesCollapsed,
+      toggleClass: 'profile-browser-toggle',
+      headingCopyClass: 'profile-browser-title',
+      chevronClass: 'profile-browser-chevron',
+      title: { text: 'Installed Games', className: 'card-title' },
+      trailing: { text: 'Installed games remain here even when they are not running.', className: 'card-note' },
+      onToggle: () => {
+        gamesCollapsed = !gamesCollapsed;
+        setCollapsibleSectionCollapsed(gamesBody, gamesToggle, 'Installed Games', gamesCollapsed, {
+          mode: 'instant',
+          persist: () => writeCardCollapsed('profilesInstalledGames', gamesCollapsed),
+        });
+      },
+    });
+    const gamesCountLoaded = gameCatalogLoaded && !gameCatalogLoading && !gameCatalogSession.loading && !gameCatalogSession.scanLoading;
+    clear(root);
+    root.append(modeToggle());
+    const attentionNotice = gameAttentionNotice();
+    if (attentionNotice) root.append(attentionNotice);
+    root.append(el('section', { class: 'card profile-browser game-catalog-browser collapsible-card' }, [
+      el('div', { class: 'profile-browser-head collapsible-section-heading collapsible-card-heading' }, [
+        gamesToggle,
+        gamesCountLoaded
+          ? el('span', { class: 'arc-card-status profile-browser-count', text: `${gameCatalog.length} game${gameCatalog.length === 1 ? '' : 's'}` })
+          : null,
       ]),
-      gameCatalogError && !gameCatalog.length
-        ? el('p', { class: 'text-error game-catalog-empty', text: gameCatalogError })
-        : gameCatalog.length
-          ? el('div', { class: 'game-catalog-grid' }, cards)
-          : el('p', { class: 'card-note game-catalog-empty', text: gameCatalogLoading || gameCatalogSession.loading || gameCatalogSession.scanLoading ? 'Loading installed games…' : 'No installed games were found.' }),
+      gamesBody,
     ]));
   };
 
@@ -1261,34 +1293,57 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     const packagedStartup = ctx.store.get().buildKind === 'installed' || ctx.store.get().buildKind === 'portable';
     const startupTaskMissing = packagedStartup && bootState?.registration !== 'task';
 
-    const bootCard = el('section', { class: 'card boot-card arc-surface-card' }, [
-      el('div', { class: 'arc-card-heading arc-boot-heading' }, [
-        el('div', { class: 'arc-card-copy' }, [
-          el('span', { class: 'arc-section-kicker', text: 'PROFILE AUTOMATION' }),
-          el('h2', { class: 'card-title', text: 'Start at boot' }),
-          el('p', { class: 'arc-card-subtitle', text: 'Apply the active profile automatically when Arc Power starts. This is independent of Start with Windows, which only launches Arc Power.' }),
+    let bootCollapsed = readCardCollapsed('profilesStartAtBoot');
+    const bootBody = collapsibleSectionBody({
+      id: 'profiles-boot-collapse-body',
+      className: `boot-card-body collapsible-card-body${bootCollapsed ? ' is-hidden' : ''}`,
+      hidden: bootCollapsed,
+      children: [
+        el('div', { class: 'boot-row arc-setting-row' }, [
+          el('label', { class: 'boot-toggle' }, [
+            el('input', {
+              type: 'checkbox',
+              class: 'boot-checkbox',
+              checked: applyOnBoot,
+              disabled: !waiverAccepted || bootToggleInFlight,
+              onchange: (ev: Event) => void onBootToggle((ev.target as HTMLInputElement).checked),
+            }),
+            el('span', { text: 'Apply the active profile when Arc Power starts' }),
+          ]),
         ]),
+        el('p', { class: `card-note boot-reason is-${bootCopy.reason}`, role: 'status', text: bootCopy.note }),
+        startupTaskMissing && !startupBlocked(bootState)
+          ? el('p', { class: 'card-note boot-hint', text: 'Packaged startup needs one-time administrator approval to launch Arc Power reliably at logon.' })
+          : null,
+        bootMismatch
+          ? el('p', { class: 'card-note boot-hint', text: 'The startup registration and the saved settings disagree - the toggle reflects the registration.' })
+          : null,
+      ],
+    });
+    const bootToggle = collapsibleSectionToggleButton({
+      name: 'Start at boot',
+      controlsId: 'profiles-boot-collapse-body',
+      collapsed: bootCollapsed,
+      toggleClass: 'arc-boot-toggle',
+      headingCopyClass: 'arc-card-copy',
+      chevronClass: 'arc-boot-chevron',
+      eyebrow: { text: 'PROFILE AUTOMATION', className: 'arc-section-kicker' },
+      title: { text: 'Start at boot', className: 'card-title' },
+      trailing: { text: 'Apply the active profile automatically when Arc Power starts. This is independent of Start with Windows, which only launches Arc Power.', className: 'arc-card-subtitle' },
+      onToggle: () => {
+        bootCollapsed = !bootCollapsed;
+        setCollapsibleSectionCollapsed(bootBody, bootToggle, 'Start at boot', bootCollapsed, {
+          mode: 'instant',
+          persist: () => writeCardCollapsed('profilesStartAtBoot', bootCollapsed),
+        });
+      },
+    });
+    const bootCard = el('section', { class: 'card boot-card arc-surface-card collapsible-card' }, [
+      el('div', { class: 'arc-card-heading arc-boot-heading collapsible-section-heading collapsible-card-heading' }, [
+        bootToggle,
         el('span', { class: `arc-card-status${applyOnBoot ? ' is-active' : ''}`, text: applyOnBoot ? 'ENABLED' : 'DISABLED' }),
       ]),
-      el('div', { class: 'boot-row arc-setting-row' }, [
-        el('label', { class: 'boot-toggle' }, [
-          el('input', {
-            type: 'checkbox',
-            class: 'boot-checkbox',
-            checked: applyOnBoot,
-            disabled: !waiverAccepted || bootToggleInFlight,
-            onchange: (ev: Event) => void onBootToggle((ev.target as HTMLInputElement).checked),
-          }),
-          el('span', { text: 'Apply the active profile when Arc Power starts' }),
-        ]),
-      ]),
-      el('p', { class: `card-note boot-reason is-${bootCopy.reason}`, role: 'status', text: bootCopy.note }),
-      startupTaskMissing && !startupBlocked(bootState)
-        ? el('p', { class: 'card-note boot-hint', text: 'Packaged startup needs one-time administrator approval to launch Arc Power reliably at logon.' })
-        : null,
-      bootMismatch
-        ? el('p', { class: 'card-note boot-hint', text: 'The startup registration and the saved settings disagree - the toggle reflects the registration.' })
-        : null,
+      bootBody,
     ]);
 
     // Active state is per physical GPU, not per focused GPU. The focused GPU
@@ -1297,39 +1352,62 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     const filtered = envelope.profiles
       .filter((p) => showFilter === 'all' || activeRows.has(p));
     filtered.sort((a, b) => sortMode === 'recent' ? b.createdAt.localeCompare(a.createdAt) : a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
-    const listCard = el('section', { class: 'card profile-browser profile-list-card arc-surface-card' }, [
-      el('div', { class: 'profile-browser-head' }, [
-        el('div', { class: 'profile-browser-title' }, [
-          el('h2', { class: 'card-title', text: 'Profiles' }),
-          el('p', { class: 'card-note', text: 'Each profile shows the physical GPU it belongs to.' }),
+    let listCollapsed = readCardCollapsed('profilesList');
+    const listBody = collapsibleSectionBody({
+      id: 'profiles-list-collapse-body',
+      className: `profile-list-body collapsible-card-body${listCollapsed ? ' is-hidden' : ''}`,
+      hidden: listCollapsed,
+      children: [
+        el('div', { class: 'profile-browser-toolbar' }, [
+          el('button', { class: 'btn btn-primary btn-sm profile-create', text: 'Add Profile +', onClick: () => void onCreate() }),
+          el('button', { class: 'btn btn-ghost btn-sm', text: 'Export', onClick: () => void exportProfiles() }),
+          el('button', { class: 'btn btn-ghost btn-sm', text: 'Import', onClick: importProfiles }),
+          el('label', { class: 'profile-filter-label', text: 'Show' }),
+          buildDropdown(showFilter, [
+            { value: 'all', label: 'All Profiles' },
+            { value: 'active', label: 'Active' },
+          ], { className: 'profile-filter', ariaLabel: 'Show profiles', onChange: (value) => { showFilter = value as typeof showFilter; renderList(); } }),
+          el('label', { class: 'profile-filter-label', text: 'Sort' }),
+          buildDropdown(sortMode, [
+            { value: 'alphabetical', label: 'Alphabetically' },
+            { value: 'recent', label: 'Recently created' },
+          ], { className: 'profile-filter', ariaLabel: 'Sort profiles', onChange: (value) => { sortMode = value as typeof sortMode; renderList(); } }),
+          el('div', { class: 'profile-view-toggle' }, [
+            el('button', { class: `btn btn-ghost btn-sm${cardMode === 'grid' ? ' active' : ''}`, text: 'Grid', onclick: () => { cardMode = 'grid'; renderList(); } }),
+            el('button', { class: `btn btn-ghost btn-sm${cardMode === 'list' ? ' active' : ''}`, text: 'List', onclick: () => { cardMode = 'list'; renderList(); } }),
+          ]),
         ]),
+        filtered.length === 0
+          ? el('p', { class: 'card-note profile-empty', text: envelope.profiles.length === 0 ? 'No profiles yet - add one to get started.' : 'No profiles match the current filter.' })
+          : el('div', { class: `profile-list profile-cards ${cardMode === 'grid' ? 'profile-grid' : 'profile-list-mode'}` }, filtered.map((p) => profileRow(
+            p,
+            activeRows.has(p),
+            gpuIdentity.key,
+          ))),
+      ],
+    });
+    const listToggle = collapsibleSectionToggleButton({
+      name: 'Profiles',
+      controlsId: 'profiles-list-collapse-body',
+      collapsed: listCollapsed,
+      toggleClass: 'profile-browser-toggle',
+      headingCopyClass: 'profile-browser-title',
+      chevronClass: 'profile-browser-chevron',
+      title: { text: 'Profiles', className: 'card-title' },
+      trailing: { text: 'Each profile shows the physical GPU it belongs to.', className: 'card-note' },
+      onToggle: () => {
+        listCollapsed = !listCollapsed;
+        setCollapsibleSectionCollapsed(listBody, listToggle, 'Profiles', listCollapsed, {
+          mode: 'instant',
+          persist: () => writeCardCollapsed('profilesList', listCollapsed),
+        });
+      },
+    });
+    const listCard = el('section', { class: 'card profile-browser profile-list-card arc-surface-card collapsible-card' }, [
+      el('div', { class: 'profile-browser-head collapsible-section-heading collapsible-card-heading' }, [
+        listToggle,
       ]),
-      el('div', { class: 'profile-browser-toolbar' }, [
-        el('button', { class: 'btn btn-primary btn-sm profile-create', text: 'Add Profile +', onClick: () => void onCreate() }),
-        el('button', { class: 'btn btn-ghost btn-sm', text: 'Export', onClick: () => void exportProfiles() }),
-        el('button', { class: 'btn btn-ghost btn-sm', text: 'Import', onClick: importProfiles }),
-        el('label', { class: 'profile-filter-label', text: 'Show' }),
-        buildDropdown(showFilter, [
-          { value: 'all', label: 'All Profiles' },
-          { value: 'active', label: 'Active' },
-        ], { className: 'profile-filter', ariaLabel: 'Show profiles', onChange: (value) => { showFilter = value as typeof showFilter; renderList(); } }),
-        el('label', { class: 'profile-filter-label', text: 'Sort' }),
-        buildDropdown(sortMode, [
-          { value: 'alphabetical', label: 'Alphabetically' },
-          { value: 'recent', label: 'Recently created' },
-        ], { className: 'profile-filter', ariaLabel: 'Sort profiles', onChange: (value) => { sortMode = value as typeof sortMode; renderList(); } }),
-        el('div', { class: 'profile-view-toggle' }, [
-          el('button', { class: `btn btn-ghost btn-sm${cardMode === 'grid' ? ' active' : ''}`, text: 'Grid', onclick: () => { cardMode = 'grid'; renderList(); } }),
-          el('button', { class: `btn btn-ghost btn-sm${cardMode === 'list' ? ' active' : ''}`, text: 'List', onclick: () => { cardMode = 'list'; renderList(); } }),
-        ]),
-      ]),
-      filtered.length === 0
-        ? el('p', { class: 'card-note profile-empty', text: envelope.profiles.length === 0 ? 'No profiles yet - add one to get started.' : 'No profiles match the current filter.' })
-        : el('div', { class: `profile-list profile-cards ${cardMode === 'grid' ? 'profile-grid' : 'profile-list-mode'}` }, filtered.map((p) => profileRow(
-          p,
-          activeRows.has(p),
-          gpuIdentity.key,
-        ))),
+      listBody,
     ]);
 
     clear(root);

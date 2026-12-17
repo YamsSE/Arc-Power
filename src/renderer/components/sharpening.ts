@@ -4,6 +4,8 @@ import { toast } from './toast.ts';
 import { showRecordingHotkeyDialog } from './recording-hotkey-dialog.ts';
 import { postprocessAsrAvailability, postprocessSelectionAvailabilityUntilKnown, postprocessScaleNoteVisible, type PostprocessScaleAvailability } from './sharpening-status.ts';
 import { buildDropdown, type DropdownElement } from './dropdown.ts';
+import { collapsibleSectionBody, collapsibleSectionToggleButton, setCollapsibleSectionCollapsed } from './collapsible-section.ts';
+import { readCardCollapsed, writeCardCollapsed } from '../pure/card-collapse.ts';
 import type { ArcSuperResolutionState, ArcSuperResolutionValue, PostprocessScaleHotkeyState, PostprocessSharpeningGlobal, PostprocessSharpeningValue, PostprocessWindowSelection } from '../types.ts';
 
 const safePercentage = (value: number): number => Math.max(0, Math.min(100, Math.round(Number(value) || 0)));
@@ -489,17 +491,44 @@ export function renderScreenPostprocessCard(
   onStateChange?: (state: GlobalSharpeningApplyState) => void,
   onUnmount?: () => void,
 ): HTMLElement {
-  const root = el('section', { class: 'card graphics-card postprocess-suite-card' }, [
-    el('header', { class: 'postprocess-suite-header' }, [
-      el('span', { class: 'postprocess-suite-eyebrow', text: 'DISPLAY EFFECTS' }),
-      el('h2', { class: 'card-title', text: 'Arc Image Scaling & Sharpening' }),
-      el('p', { class: 'card-note', text: 'Choose your effects, then press Scale to apply them to a game.' }),
-    ]),
-    el('div', { class: 'postprocess-feature-grid' }, [
-      renderGlobalSharpening(onStateChange),
-      renderArcSuperResolution(),
-    ]),
-    renderPostprocessWindowSelector(),
+  const name = 'Arc Image Scaling & Sharpening';
+  const bodyId = 'graphics-display-effects-collapse-body';
+  // Read the persisted local UI preference on every outer build/re-render;
+  // constructing/rendering the card never writes storage.
+  let collapsed = readCardCollapsed('graphicsDisplayEffects');
+  const body = collapsibleSectionBody({
+    id: bodyId,
+    className: `postprocess-suite-body collapsible-card-body${collapsed ? ' is-hidden' : ''}`,
+    hidden: collapsed,
+    children: [
+      el('div', { class: 'postprocess-feature-grid' }, [
+        renderGlobalSharpening(onStateChange),
+        renderArcSuperResolution(),
+      ]),
+      renderPostprocessWindowSelector(),
+    ],
+  });
+  const toggle = collapsibleSectionToggleButton({
+    name,
+    controlsId: bodyId,
+    collapsed,
+    toggleClass: 'postprocess-suite-toggle',
+    headingCopyClass: 'postprocess-suite-heading-copy',
+    chevronClass: 'postprocess-suite-chevron',
+    eyebrow: { text: 'DISPLAY EFFECTS', className: 'postprocess-suite-eyebrow' },
+    title: { text: name, className: 'card-title' },
+    trailing: { text: 'Choose your effects, then press Scale to apply them to a game.', className: 'card-note' },
+    onToggle: () => {
+      collapsed = !collapsed;
+      setCollapsibleSectionCollapsed(body, toggle, name, collapsed, {
+        mode: 'instant',
+        persist: () => writeCardCollapsed('graphicsDisplayEffects', collapsed),
+      });
+    },
+  });
+  const root = el('section', { class: 'card graphics-card postprocess-suite-card collapsible-card' }, [
+    el('header', { class: 'postprocess-suite-header collapsible-section-heading collapsible-card-heading' }, [toggle]),
+    body,
   ]);
   const detachObserver = new MutationObserver(() => {
     if (root.isConnected) return;

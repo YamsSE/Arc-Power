@@ -27,25 +27,37 @@ import { PREVIEW_CHANGELOG, normalizeCurrentVersion, resolveManualChangelog } fr
 import { displayVersion as displayVersionLine } from '../components/header.ts';
 import { displayBuildCommit } from '../pure/build-commit.ts';
 import { applyTheme, markChangelogVersionSeen } from '../app.ts';
-import { isValidTheme, reconcileThemeSave, THEMES, type Theme } from '../pure/theme.ts';
+import { DEFAULT_THEME, isValidTheme, reconcileThemeSave, THEMES, type Theme } from '../pure/theme.ts';
 import { HIDEABLE_TABS, HIDDEN_TABS_EVENT, readHiddenTabs, writeHiddenTabs } from '../pure/hidden-tabs.ts';
 import type { StartupGetState } from '../types.ts';
 import { launchPreferenceCheckbox, launchPreferenceState, saveLaunchPreference, startupBlocked, startupRemovalPatch, startupRemovalVisible, startupWarningText } from '../pure/startup-preferences.ts';
 import { pageVisitIsAlive } from '../pure/page-visit.ts';
+import { MAINTENANCE_CONSEQUENCES, maintenanceConsequence, maintenanceConsequenceSummary, type MaintenanceAction } from '../pure/maintenance-consequence.ts';
 
-function showMaintenanceConfirm(title: string, message: string): Promise<boolean> {
+// The confirm reuses the action's own one-line consequence (see
+// pure/maintenance-consequence.ts) instead of repeating the title; Escape
+// cancels through the shared modal.
+function showMaintenanceConfirm(action: MaintenanceAction): Promise<boolean> {
   return showConfirmModal({
-    title,
-    body: message,
-    confirmLabel: title,
+    title: maintenanceConsequence(action).label,
+    body: maintenanceConsequenceSummary(action),
+    confirmLabel: 'Reset and restart',
     confirmClass: 'btn btn-danger',
   });
 }
 
+// Row hierarchy reuses the existing tokens: neutral cache clear, warn Stock
+// Reset, danger Full Reset (the .btn-danger AA fix - no new colors).
+function maintenanceActionClass(action: MaintenanceAction): string {
+  if (action === 'reset-with-drivers') return 'maintenance-action btn-danger';
+  if (action === 'reset') return 'maintenance-action maintenance-action-warn';
+  return 'maintenance-action';
+}
+
 /** 1.0.4 Themes: the display label per theme id (the swatch buttons). */
 const THEME_LABELS: Record<Theme, string> = {
-  dark: 'Dark Steel',
   classic: 'Arc Classic',
+  dark: 'Dark Steel',
   midnight: 'Midnight',
   light: 'Arctic Light',
   red: 'Red',
@@ -119,8 +131,8 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       ocOnBoot: envelope.settings.ocOnBoot === true,
       activeProfileId: envelope.settings.activeProfileId,
       // 1.0.1: the persisted theme (the store normalizes - an unexpected
-      // value degrades to the dark default defensively).
-      theme: isValidTheme(envelope.settings.theme) ? envelope.settings.theme : 'dark',
+      // value degrades to the classic default defensively).
+      theme: isValidTheme(envelope.settings.theme) ? envelope.settings.theme : DEFAULT_THEME,
     };
     committedTheme = persisted.theme;
     hotkeys.overlay = envelope.settings.overlayHotkeyLetter ?? 'None';
@@ -279,30 +291,41 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       }),
     ]);
 
+    // Maintenance: one consequence table shared with the confirm dialog
+    // (pure/maintenance-consequence.ts). Each action button keeps its
+    // data-action name (clear-cache-restart for the cache clear) so the
+    // ui-verify pin and the pending-disable query keep working.
     const maintenanceCard = el('section', { class: 'card settings-card maintenance-card arc-surface-card' }, [
       el('h2', { class: 'card-title', text: 'Maintenance' }),
-      el('div', { class: 'card-note maintenance-descriptions' }, [
-        el('p', { text: 'Clear Cache: Removes Cache and Restarts Arc Power.' }),
-        el('p', { text: 'Stock Reset: Clears Cache and Deletes Settings and Presets.' }),
-        el('p', { text: 'Full Reset: Clears Cache, Deletes Settings, Presets and Downloaded Drivers.' }),
-      ]),
-      el('div', { class: 'settings-row maintenance-row' }, [
-        ...([
-          { action: 'clear-cache' as const, label: 'Clear Cache' },
-          { action: 'reset' as const, label: 'Stock Reset' },
-          { action: 'reset-with-drivers' as const, label: 'Full Reset' },
-        ].map(({ action, label }) => el('button', {
-          type: 'button',
-          class: 'maintenance-action',
-          dataset: { action: action === 'clear-cache' ? 'clear-cache-restart' : action },
-          disabled: maintenancePending,
-          onclick: () => void onMaintenanceAction(action),
-        }, [el('span', { text: label })]))),
+      el('div', { class: 'maintenance-table-wrap' }, [
+        el('p', { class: 'card-note maintenance-intro', text: 'Restarts Arc Power after any action.' }),
+        el('table', { class: 'maintenance-table' }, [
+          el('thead', {}, [
+            el('tr', {}, [
+              el('th', { scope: 'col', text: 'Action' }),
+              el('th', { scope: 'col', text: 'Deletes' }),
+              el('th', { scope: 'col', text: 'Keeps' }),
+              el('th', { scope: 'col', text: 'Restarts' }),
+            ]),
+          ]),
+          el('tbody', {}, MAINTENANCE_CONSEQUENCES.map((consequence) => el('tr', {}, [
+            el('td', {}, [el('button', {
+              type: 'button',
+              class: maintenanceActionClass(consequence.action),
+              dataset: { action: consequence.action === 'clear-cache' ? 'clear-cache-restart' : consequence.action },
+              disabled: maintenancePending,
+              onclick: () => void onMaintenanceAction(consequence.action),
+            }, [el('span', { text: consequence.label })])]),
+            el('td', { text: consequence.deletes }),
+            el('td', { text: consequence.keeps }),
+            el('td', { text: consequence.restarts ? 'Yes' : 'No' }),
+          ]))),
+        ]),
       ]),
     ]);
 
     // 1.0.1 Themes: the Theme card - one swatch per theme
-    // (button[data-theme-option="dark|midnight|light"]). The color chips
+    // (button[data-theme-option="classic|dark|midnight|light"]). The color chips
     // are CSS-class driven (.swatch-*) - CSP style-src 'self' blocks inline
     // style attributes (plan-review N10). The current theme's swatch is
     // marked .active.
@@ -314,6 +337,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
           type: 'button',
           class: `theme-option${persisted.theme === t ? ' active' : ''}`,
           dataset: { themeOption: t },
+          'aria-pressed': persisted.theme === t ? 'true' : 'false',
           onclick: () => void onThemeSelect(t),
         }, [
           el('span', { class: `swatch-chip swatch-${t}` }),
@@ -631,13 +655,10 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     await refresh();
   };
 
-  const onMaintenanceAction = async (action: 'clear-cache' | 'reset' | 'reset-with-drivers'): Promise<void> => {
+  const onMaintenanceAction = async (action: MaintenanceAction): Promise<void> => {
     if (!alive() || maintenancePending) return;
     if (action !== 'clear-cache') {
-      const message = action === 'reset'
-        ? 'Stock Reset clears the cache and deletes settings and presets. Downloaded drivers and your clip library, recording folder, and recorded files will be kept. Continue?'
-        : 'Full Reset clears the cache and deletes settings, presets, and downloaded drivers. Your clip library, recording folder, and recorded files will be kept. Continue?';
-      if (!await showMaintenanceConfirm(action === 'reset' ? 'Stock Reset' : 'Full Reset', message)) return;
+      if (!await showMaintenanceConfirm(action)) return;
       if (!alive()) return;
     }
     maintenancePending = true;
@@ -745,6 +766,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     const syncSwatches = (active: Theme): void => {
       root.querySelectorAll<HTMLElement>('.theme-option').forEach((b) => {
         b.classList.toggle('active', b.dataset.themeOption === active);
+        b.setAttribute('aria-pressed', String(b.dataset.themeOption === active));
       });
     };
     // The live selection may advance while this request waits in the queue.

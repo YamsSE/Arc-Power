@@ -3,6 +3,21 @@
 
 import type { DeviceInfo, RecordingCaptureTarget, RecordingCaptureTargets, RecordingEncoderState, RecordingResolution, RecordingSettings, RecordingSettingsPatch, RecordingTargetUsage } from '../types.ts';
 
+/** True only when the host reports the mock backend (health.backend === 'mock').
+ *  A mock run has no capture runtime, recording hub actions, pill, toasts or
+ *  media playback, so recording surfaces render an explicit unavailable state
+ *  instead of starting work that can only fail. */
+export function isMockHost(health: { backend?: string } | null | undefined): boolean {
+  return health?.backend === 'mock';
+}
+
+// The one copy both recording surfaces (the page and the Advanced Overlay)
+// show on a mock host. The media line matches the host's mock media 404 body
+// exactly, so the UI never invents a different message for the same failure.
+export const RECORDING_MOCK_UNAVAILABLE_TITLE = 'Recording is unavailable in mock mode';
+export const RECORDING_MOCK_UNAVAILABLE_DETAIL = 'Recordings need the native recording runtime on a real host.';
+export const RECORDING_MOCK_MEDIA_MESSAGE = 'Media playback is unavailable in mock mode';
+
 export const RECORDING_BITRATE_RANGES = {
   default: { min: 4000, max: 8000, step: 100, default: 8000, label: '4,000–8,000 Kbps' },
   '480p': { min: 1500, max: 2500, step: 100, default: 2000, label: '1,500–2,500 Kbps' },

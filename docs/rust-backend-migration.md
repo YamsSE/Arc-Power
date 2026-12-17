@@ -1,5 +1,7 @@
 # Rust backend migration inventory
 
+> Historical: describes the Electron-compatibility era; current state is tracked in docs/electron-removal-plan.md
+
 Status: migration in progress. The current Tauri application remains Electron-backed. No full native backend parity or RAM reduction is claimed. Inventory baseline: 2026-11-07; native storage integration and B580 read-only probe verified 2026-11-08. This is a historical scope inventory, not a current channel-ownership map: implementation has advanced since the baseline. Use `docs/tauri-migration.md` and the current source for present ownership and acceptance gates.
 
 At the inventory baseline, the Tauri application used Rust for profile/settings persistence, migrations, all 45 settings read fields, settings write/cache normalization and Arc Sleep-owned storage state. Its compatibility handlers retained input validation and product reactions, and delegated storage through eight fixed private methods. Paths were selected by the native host, not request payloads. Standalone legacy Electron and boot-worker modes still used their existing store. `app-version` also dispatched directly to Rust. At that baseline, native VF logic, window placement, memory counters and the Arc Sleep policy were implemented but not yet substituted into their production control paths; subsequent migration work supersedes that status.

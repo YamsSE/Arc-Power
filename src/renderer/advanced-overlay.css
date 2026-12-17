@@ -47,17 +47,47 @@
   --bg-panel: #0d1017;
   --control-bg: #0a0d13;
 }
-/* Keep all five software themes in lockstep with styles.css so the panel
-   never falls back to Dark Steel when the main window is Midnight or Arctic
-   Light. */
+/* The panel is its own auxiliary window and owns this neutral dark surface:
+   the :root palette above is its identity, Dark Steel intentionally inherits
+   it, and Arc Classic repeats it in an explicit block so the intent is
+   visible instead of implicit. The named software themes mirror styles.css
+   token-for-token (hue identity, surfaces, borders, text, accents, semantics,
+   --bg-panel and --control-bg) so the panel never falls back to Dark Steel
+   when the main window is Midnight, Arctic Light, Red or Yellow. --shadow
+   stays panel-local: styles.css is deliberately flat while the panel's
+   popovers still elevate. Keep all six software themes in lockstep. */
+[data-theme="classic"] {
+  --bg: #0f1116;
+  --bg-elev: #151923;
+  --bg-inset: #1b2130;
+  --border: #252c3d;
+  --border-strong: #33405c;
+  --text: #e8ebf2;
+  --text-muted: #8b93a8;
+  --text-dim: #5c6478;
+  --accent: #4cc2ff;
+  --accent-strong: #1f9ce8;
+  --accent-rgb: 76, 194, 255;
+  --accent-soft: rgba(var(--accent-rgb), 0.12);
+  --brand-highlight: #7ee0ff;
+  --on-accent: #07111c;
+  --success: #34d399;
+  --warn: #fbbf24;
+  --error: #f87171;
+  --danger: #ef4444;
+  --shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+  --bg-panel: #0d1017;
+  --control-bg: #0a0d13;
+}
+
 [data-theme="midnight"] {
   --bg: #0b1020;
   --bg-elev: #111a33;
   --bg-inset: #16203f;
-  --border: #29365c;
-  --border-strong: #3d5284;
-  --text: #e9f0ff;
-  --text-muted: #9aa9c7;
+  --border: #24305a;
+  --border-strong: #33427a;
+  --text: #e6ebf7;
+  --text-muted: #93a1c4;
   --text-dim: #63718f;
   --accent: #6fd2ff;
   --accent-strong: #2ea8e8;
@@ -70,31 +100,31 @@
   --error: #f87171;
   --danger: #ef4444;
   --shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
-  --bg-panel: #0e1630;
-  --control-bg: #101a34;
+  --bg-panel: #070b16;
+  --control-bg: #131a28;
 }
 
 [data-theme="light"] {
   --bg: #f2f4f8;
   --bg-elev: #ffffff;
-  --bg-inset: #e4e8ef;
-  --border: #c7cfdb;
-  --border-strong: #aeb9c8;
+  --bg-inset: #e7ebf2;
+  --border: #d4dae4;
+  --border-strong: #b6bfce;
   --text: #232a36;
-  --text-muted: #536071;
-  --text-dim: #6a7484;
+  --text-muted: #5b6575;
+  --text-dim: #586476;
   --accent: #0a7cc2;
   --accent-strong: #0869b8;
   --accent-rgb: 10, 124, 194;
   --accent-soft: rgba(var(--accent-rgb), 0.1);
   --brand-highlight: #054a85;
   --on-accent: #ffffff;
-  --success: #0d9488;
+  --success: #0f766e;
   --warn: #b45309;
   --error: #dc2626;
   --danger: #b91c1c;
   --shadow: 0 4px 16px rgba(26, 36, 50, 0.16);
-  --bg-panel: #f7f9fc;
+  --bg-panel: #ffffff;
   --control-bg: #dce2ea;
 }
 
@@ -263,6 +293,10 @@ html, body {
   background: var(--bg-inset);
   border: 1px solid var(--border);
 }
+/* The explicit display:flex above beats the UA [hidden] rule, so the
+   unmonitored-stat toggle (cell.hidden in advanced-overlay.ts) needs its
+   own companion - the same pattern styles.css uses for .oc-meta/.chip. */
+.adv-readout-cell[hidden] { display: none; }
 
 .adv-readout-label {
   width: 100%;

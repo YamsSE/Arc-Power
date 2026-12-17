@@ -628,12 +628,10 @@ fn driver_store_dll_in(root: &Path, active_version: Option<&str>) -> Option<Path
 fn bundled_dll_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(root) = std::env::current_exe().ok().and_then(|path| path.parent().map(Path::to_path_buf)) {
-        candidates.push(root.join("compatibility-backend/resources/app.asar.unpacked/src/main/backend/igcl2023/IntelControlLib.dll"));
         candidates.push(root.join("resources/app.asar.unpacked/src/main/backend/igcl2023/IntelControlLib.dll"));
-        candidates.push(root.join("compatibility-backend/src/main/backend/igcl2023/IntelControlLib.dll"));
     }
     candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
-        .join("src/main/backend/igcl2023/IntelControlLib.dll"));
+        .join("src-tauri/resources/igcl2023/IntelControlLib.dll"));
     candidates
 }
 

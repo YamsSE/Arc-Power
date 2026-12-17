@@ -59,13 +59,13 @@ fn exit_reason() -> Value {
         .unwrap_or(Value::Null)
 }
 
-const ALREADY_ACTIVE: &str = "A Stability Lab run is already active";
+const ALREADY_ACTIVE: &str = "A Stability test run is already active";
 /// The refusal for a run revert that owns the gate, or for a native reset that
 /// outlived its guard (the surviving write fence). Kept verbatim: the UI and
 /// the B1 tests document this wording.
 const REVERT_REFUSAL: &str = "a tuning revert is still completing";
 const RECOVERY_RUN_ACTIVE: &str =
-    "a Stability Lab run is active; wait for it to finish before recovery";
+    "a Stability test run is active; wait for it to finish before recovery";
 const DEVICE_CHANGED: &str = "selected device changed or is no longer available";
 const IMMEDIATE_UNAVAILABLE: &str = "selected device is unavailable or changed";
 const WHEA_UNAVAILABLE: &str = "WHEA check unavailable";
@@ -626,6 +626,7 @@ struct SegmentAgg {
     /// and the workload's latest per-segment copy count. `None` means the
     /// lane never published the reading — absent, not zero.
     copy_engine_peak: Option<f64>,
+    copy_engine_samples: u64,
     segment_copies: Option<u64>,
 }
 
@@ -635,7 +636,8 @@ impl SegmentAgg {
             power: MetricAggregate::default(), util: MetricAggregate::default(),
             freq: MetricAggregate::default(), voltage: MetricAggregate::default(),
             throttle_raw: None, throttle_seen: false, artifact_checks: 0, checks_baseline,
-            unique_bytes_per_sec: None, copy_engine_peak: None, segment_copies: None }
+            unique_bytes_per_sec: None, copy_engine_peak: None, copy_engine_samples: 0,
+            segment_copies: None }
     }
     #[allow(clippy::too_many_arguments)]
     fn observe(&mut self, power: Option<f64>, util: Option<f64>, freq: Option<f64>, voltage: Option<f64>,
@@ -679,6 +681,9 @@ impl SegmentAgg {
             "throttleSeen": self.throttle_seen,
             "artifactChecks": self.artifact_checks,
             "uniqueBytesPerSec": self.unique_bytes_per_sec,
+            "copyEnginePeakUtilPct": self.copy_engine_peak,
+            "copyEngineSamples": self.copy_engine_samples,
+            "segmentCopies": self.segment_copies,
             "verdict": verdict,
             "failingGate": failing_gate,
         })
@@ -736,7 +741,7 @@ fn copy_engine_util(detail: &Value) -> Option<f64> {
     detail.get("engines").and_then(Value::as_array).and_then(|rows| rows.iter()
         .find(|row| row.get("name").and_then(Value::as_str).is_some_and(|name| name.eq_ignore_ascii_case("copy")))
         .and_then(|row| row.get("utilPct").and_then(Value::as_f64))
-        .filter(|value| value.is_finite()))
+        .filter(|value| value.is_finite() && *value >= 0.0 && *value <= 100.0))
 }
 
 fn record_autonomous_segment(state: &mut RunState, health: &Value, metrics: &Value,
@@ -776,10 +781,11 @@ fn record_autonomous_segment(state: &mut RunState, health: &Value, metrics: &Val
         metrics.get("gpuVoltageV").and_then(Value::as_f64), throttle_raw, throttle_seen,
         cumulative_checks, elapsed_field, segment_checks);
     if let Some(peak) = copy_engine_util(engine_detail) {
+        seg.copy_engine_samples += 1;
         seg.copy_engine_peak = Some(seg.copy_engine_peak.map_or(peak, |current| current.max(peak)));
     }
     if let Some(copies) = health.get("segmentCopies").and_then(Value::as_u64) {
-        seg.segment_copies = Some(copies);
+        seg.segment_copies = Some(seg.segment_copies.map_or(copies, |current| current.max(copies)));
     }
     if let Some(unique) = health.get("segmentUniqueBytes").and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0) {
         let elapsed_s = seg.segment_elapsed_ms.unwrap_or_else(|| (now_ms - seg.started_ms).max(0.0)) / 1000.0;
@@ -1185,7 +1191,7 @@ impl StabilityRuntime {
             "stability-run-start" => self.start(&start_payload(channel, args)?),
             "stability-run-status" => Ok(self.status(run_id_arg(channel, args)?.as_deref()).unwrap_or(Value::Null)),
             "stability-run-cancel" => Ok(self.cancel(run_id_arg(channel, args)?.as_deref())),
-            _ => Err("Unknown Stability Lab channel".into()),
+            _ => Err("Unknown Stability test channel".into()),
         }
     }
 
@@ -1248,7 +1254,7 @@ impl StabilityRuntime {
         } else { None };
 
         let (run, immediate_unavailable) = {
-            let mut slot = self.inner.active.lock().map_err(|_| "Stability Lab lock failed")?;
+            let mut slot = self.inner.active.lock().map_err(|_| "Stability test lock failed")?;
             if slot.is_some() { return Err(ALREADY_ACTIVE.into()); }
             // The early checks can race a validation assessment. Re-check BOTH
             // gates under the active lock: finish and begin_external_recovery
@@ -1401,7 +1407,7 @@ impl StabilityRuntime {
         // Setup shares the tick gate with cancellation so a run cancelled
         // while the adapter/settings/WHEA/workload are opening cannot leak a
         // workload or a WHEA poll thread that finish already looked past.
-        let setup = run.tick.lock().map_err(|_| "Stability Lab lock failed")?;
+        let setup = run.tick.lock().map_err(|_| "Stability test lock failed")?;
         if run.state.lock().map(|state| state.finished).unwrap_or(true) {
             return Ok(self.inner.status_of(&run));
         }
@@ -1683,7 +1689,7 @@ fn record_threshold(state: &mut RunState, metric: &str, value: f64, limit: f64, 
 /// are one atomic step and never two observations. A free function so the
 /// runtime and the fixture both drive the production path.
 fn begin_recovery(inner: &Arc<RuntimeInner>, owner: RecoveryOwner) -> Result<RecoveryFlight, String> {
-    let slot = inner.active.lock().map_err(|_| "Stability Lab lock failed")?;
+    let slot = inner.active.lock().map_err(|_| "Stability test lock failed")?;
     if slot.is_some() { return Err(RECOVERY_RUN_ACTIVE.into()); }
     // Still inside the `active` critical section.
     RecoveryFlight::acquire(inner.clone(), owner)
@@ -6867,6 +6873,9 @@ mod tests {
         let report = h.runtime.inner.finish(&run, "completed", None);
         let segment = &report["segmentEvidence"][0];
         assert_eq!(segment["mode"], "copy-engine");
+        assert_eq!(segment["copyEnginePeakUtilPct"], json!(80.0));
+        assert_eq!(segment["copyEngineSamples"], json!(2), "one sampler reading folded per tick");
+        assert_eq!(segment["segmentCopies"], json!(42));
         assert_eq!(segment["verdict"], "pass", "copy is judged by copy-engine util + copies, not artifact checks: {segment}");
         assert_eq!(segment["failingGate"], Value::Null);
         assert_eq!(report["outcome"], "passed");
@@ -6903,6 +6912,120 @@ mod tests {
             assert_eq!(segment["failingGate"], "copy-evidence", "{label}");
             assert_eq!(report["outcome"], "warning", "{label}: an inconclusive copy segment can never pass");
         }
+    }
+
+    #[test]
+    fn copy_engine_segment_diagnostics_distinguish_not_observed_from_zero() {
+        for (label, engine_detail, copies, expected_peak, expected_samples, expected_copies) in [
+            ("absent copy family",
+                json!({"engines":[{"name":"3d","utilPct":80}],"nodes":[]}),
+                42u64, None::<f64>, 0u64, 42u64),
+            ("observed zero",
+                json!({"engines":[{"name":"copy","utilPct":0}],"nodes":[]}),
+                42, Some(0.0), 1, 42),
+            ("out of range high",
+                json!({"engines":[{"name":"copy","utilPct":101}],"nodes":[]}),
+                42, None, 0, 42),
+            ("out of range negative",
+                json!({"engines":[{"name":"copy","utilPct":-1}],"nodes":[]}),
+                42, None, 0, 42),
+        ] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let workload = FakeWorkload::new(log.clone(), stressing_workload_result());
+            let h = harness_build(static_resolver(Some(target("gpu-a"))), |_| good_sample(),
+                json!({}), Some(workload.clone()), log,
+                json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+                None, engine_detail, None, None, None);
+            let mut payload = start_payload(500, 30);
+            payload["loadProfile"] = json!("autonomous");
+            h.runtime.start(&payload).unwrap();
+            {
+                let mut status = workload.status.lock().unwrap();
+                status["currentMode"] = json!("copy-engine");
+                status["segmentIndex"] = json!(0);
+                status["artifactChecks"] = json!(5);
+                status["segmentCopies"] = json!(copies);
+            }
+            let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+            assert!(matches!(h.runtime.inner.tick_body(&run), TickOutcome::Continue), "{label}");
+            let report = h.runtime.inner.finish(&run, "completed", None);
+            let segment = &report["segmentEvidence"][0];
+            assert_eq!(segment["copyEnginePeakUtilPct"],
+                expected_peak.map_or(Value::Null, |value| json!(value)), "{label}");
+            assert_eq!(segment["copyEngineSamples"], json!(expected_samples), "{label}");
+            assert_eq!(segment["segmentCopies"], json!(expected_copies), "{label}");
+            assert_eq!(segment["verdict"], "inconclusive", "{label}: {segment}");
+            assert_eq!(segment["failingGate"], "copy-evidence", "{label}");
+            assert_eq!(report["outcome"], "warning", "{label}");
+        }
+    }
+
+    #[test]
+    fn copy_engine_segment_folds_segment_copies_as_within_segment_maximum() {
+        for (label, second_copies, expected_copies) in [
+            ("a transient zero never overwrites observed copies", 0u64, 42u64),
+            ("a larger later count is kept", 64u64, 64u64),
+        ] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let workload = FakeWorkload::new(log.clone(), stressing_workload_result());
+            let engine_detail = json!({"engines":[{"name":"copy","utilPct":80}],"nodes":[]});
+            let h = harness_build(static_resolver(Some(target("gpu-a"))), |_| good_sample(),
+                json!({}), Some(workload.clone()), log,
+                json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+                None, engine_detail, None, None, None);
+            let mut payload = start_payload(500, 30);
+            payload["loadProfile"] = json!("autonomous");
+            h.runtime.start(&payload).unwrap();
+            {
+                let mut status = workload.status.lock().unwrap();
+                status["currentMode"] = json!("copy-engine");
+                status["segmentIndex"] = json!(0);
+                status["artifactChecks"] = json!(5);
+                status["segmentCopies"] = json!(42);
+            }
+            let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+            assert!(matches!(h.runtime.inner.tick_body(&run), TickOutcome::Continue), "{label}");
+            workload.status.lock().unwrap()["segmentCopies"] = json!(second_copies);
+            assert!(matches!(h.runtime.inner.tick_body(&run), TickOutcome::Continue), "{label}");
+            let report = h.runtime.inner.finish(&run, "completed", None);
+            let segment = &report["segmentEvidence"][0];
+            assert_eq!(segment["segmentCopies"], json!(expected_copies), "{label}");
+            assert_eq!(segment["copyEnginePeakUtilPct"], json!(80.0), "{label}");
+            assert_eq!(segment["copyEngineSamples"], json!(2), "{label}");
+            assert_eq!(segment["verdict"], "pass", "{label}: {segment}");
+            assert_eq!(report["outcome"], "passed", "{label}");
+        }
+    }
+
+    #[test]
+    fn copy_engine_segment_explicit_null_copies_stays_null_and_never_passes() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), stressing_workload_result());
+        let engine_detail = json!({"engines":[{"name":"copy","utilPct":80}],"nodes":[]});
+        let h = harness_build(static_resolver(Some(target("gpu-a"))), |_| good_sample(),
+            json!({}), Some(workload.clone()), log,
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, engine_detail, None, None, None);
+        let mut payload = start_payload(500, 30);
+        payload["loadProfile"] = json!("autonomous");
+        h.runtime.start(&payload).unwrap();
+        {
+            let mut status = workload.status.lock().unwrap();
+            status["currentMode"] = json!("copy-engine");
+            status["segmentIndex"] = json!(0);
+            status["artifactChecks"] = json!(5);
+            status["segmentCopies"] = Value::Null;
+        }
+        let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+        assert!(matches!(h.runtime.inner.tick_body(&run), TickOutcome::Continue));
+        let report = h.runtime.inner.finish(&run, "completed", None);
+        let segment = &report["segmentEvidence"][0];
+        assert_eq!(segment["segmentCopies"], Value::Null, "explicit null must not become 0");
+        assert_eq!(segment["copyEnginePeakUtilPct"], json!(80.0));
+        assert_eq!(segment["copyEngineSamples"], json!(1));
+        assert_eq!(segment["verdict"], "inconclusive");
+        assert_eq!(segment["failingGate"], "copy-evidence");
+        assert_eq!(report["outcome"], "warning");
     }
 
     #[test]
@@ -8060,7 +8183,7 @@ mod tests {
         // The active slot is taken FIRST, so the recovery never claims a gate a
         // live run is sampling behind.
         assert_eq!(refused(h.runtime.begin_external_recovery(RecoveryOwner::BootRecovery)),
-            "a Stability Lab run is active; wait for it to finish before recovery");
+            "a Stability test run is active; wait for it to finish before recovery");
         assert!(h.runtime.inner.revert_in_flight.lock().unwrap().is_none(),
             "a refused recovery leaves the gate free");
         // A start still sees the ordinary already-active refusal, not a recovery.

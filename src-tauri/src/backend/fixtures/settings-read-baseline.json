@@ -10,7 +10,7 @@
   "monitorLogToFile": false,
   "deviceId": null,
   "deviceKey": null,
-  "theme": "dark",
+  "theme": "classic",
   "overlayEnabled": false,
   "overlayHotkeyLetter": "Alt+F8",
   "postprocessScaleHotkey": "Alt+F10",

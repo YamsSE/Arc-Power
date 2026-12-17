@@ -262,9 +262,12 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
   let cancelButton: HTMLButtonElement | null = null;
   let resetButton: HTMLButtonElement | null = null;
 
+  // Coalesce store/telemetry pushes into one preview paint per frame.
+  let previewFrame: number | null = null;
+  let lastPreviewSignature = '';
   const unsubscribe = host.subscribe(() => {
     telemetry = host.telemetry();
-    if (editing) updatePreview();
+    if (editing) schedulePreview();
   });
 
   function currentTelemetry(): OverlayEditorTelemetry {
@@ -1505,6 +1508,15 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
     return panel;
   }
 
+  /** One preview paint per animation frame, however many pushes land. */
+  function schedulePreview(): void {
+    if (previewFrame !== null) return;
+    previewFrame = requestAnimationFrame(() => {
+      previewFrame = null;
+      updatePreview();
+    });
+  }
+
   function updatePreview(): void {
     if (!previewStage || !previewBadge) return;
     const surface = overlayPreviewSurface(renderer);
@@ -1519,6 +1531,11 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
         ? 'RTSS · flat fixed-order lines from the publisher'
         : 'Arc Power Overlay · panel with your section plan';
     }
+    // The host subscription drops the changed-slot set, so a value signature
+    // is what distinguishes a real preview change from unrelated store churn.
+    const signature = JSON.stringify([surface, draftRows, visuals, data]);
+    if (signature === lastPreviewSignature) return;
+    lastPreviewSignature = signature;
     clear(previewStage);
     previewStage.className = `overlay-preview-stage preview-position-${visuals.position}`;
     previewStage.style.setProperty('--overlay-preview-scale', String(visuals.scale));
@@ -1565,6 +1582,8 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
     previewStage = null;
     previewBadge = null;
     previewCaption = null;
+    // A new stage element means the cached signature no longer describes it.
+    lastPreviewSignature = '';
     dirtyBadge = null;
     dirtyStatus = null;
     errorEl = null;
@@ -1718,5 +1737,12 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
   paintShell();
   void load();
 
-  return { element: root, destroy: unsubscribe };
+  return {
+    element: root,
+    destroy: () => {
+      unsubscribe();
+      if (previewFrame !== null) cancelAnimationFrame(previewFrame);
+      previewFrame = null;
+    },
+  };
 }

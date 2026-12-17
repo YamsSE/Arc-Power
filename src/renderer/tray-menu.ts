@@ -20,7 +20,7 @@ import {
   type TrayMenuProfile,
 } from './pure/tray-menu-layout.ts';
 
-const SUPPORTED_THEMES = new Set(['dark', 'classic', 'midnight', 'light', 'red', 'yellow']);
+const SUPPORTED_THEMES = new Set(['classic', 'dark', 'midnight', 'light', 'red', 'yellow']);
 const MAX_PANEL_HEIGHT = 360;
 const DEFAULT_WORK_AREA: TrayMenuRect = { x: 0, y: 0, width: 1920, height: 1080 };
 

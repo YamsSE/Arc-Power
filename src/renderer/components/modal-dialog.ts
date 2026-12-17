@@ -6,12 +6,13 @@
 // confirm, profiles and settings.
 //
 // Explicit per-dialog divergences (deliberately NOT normalised here):
-//   - Escape: showConfirmModal installs NO Escape handling. Dialogs keep
-//     their own: changelog tears down, auto-oc routes Escape through its
-//     guarded requestClose, the profile editor checks
+//   - Escape: showConfirmModal handles Escape itself as Cancel (the safe
+//     direction for every confirm) and calls preventDefault() - it consumes
+//     the browser default, it does NOT stop propagation. Other dialogs
+//     keep their own handling: changelog tears down, auto-oc routes
+//     Escape through its guarded requestClose, the profile editor checks
 //     profileEditorShouldCloseOnEscape, the hotkey dialog treats Escape
-//     as cancel. The confirms migrated here never had an Escape path
-//     and still do not.
+//     as cancel.
 //   - Confirm styling: confirmClass is per-dialog (btn-danger for the
 //     destructive/waiver confirms, btn-primary for the intel install);
 //     cancelClass/cancelLabel likewise (intel install cancel is a plain
@@ -34,6 +35,12 @@
 //     same settlement to external replacement of the root children by
 //     any other dialog (e.g. the intel update dialog) - settling false
 //     and removing the keydown listener, so the stale trap never lives on.
+//   - Escape cancels a confirm (preventDefault, single settlement) and
+//     focus returns to the element that opened it - or to document.body
+//     when that element is gone or unfocusable. Backdrop clicks stay
+//     inert: ShowConfirmModalOptions carries no destructive flag, so a
+//     backdrop cancel could not be limited to the non-destructive
+//     confirms.
 
 import { el } from '../dom.ts';
 
@@ -85,6 +92,29 @@ export interface ShowConfirmModalOptions {
 
 let activeConfirm: { settleFalse: () => void } | null = null;
 
+/** True when the node can still take focus: attached, not disabled. */
+function isRestorable(node: HTMLElement): boolean {
+  if (typeof node.focus !== 'function') return false;
+  if ((node as { disabled?: boolean }).disabled === true) return false;
+  const connected = (node as { isConnected?: boolean }).isConnected;
+  if (typeof connected === 'boolean') return connected;
+  // Minimal fake-DOM hosts have no isConnected; fall back to a tree walk.
+  return typeof document.body?.contains === 'function' ? document.body.contains(node) : true;
+}
+
+/**
+ * Put focus back on the element that opened the confirm. Falls back to
+ * document.body when the opener was removed or can no longer take focus,
+ * so focus never stays on a detached control.
+ */
+function restoreOpenerFocus(opener: HTMLElement | null): void {
+  if (opener && isRestorable(opener)) {
+    opener.focus();
+    return;
+  }
+  document.body?.focus?.();
+}
+
 /**
  * Show a Cancel/Confirm modal in the shared root; resolves true only from
  * an explicit Confirm click, false from Cancel, replacement, or external
@@ -92,6 +122,9 @@ let activeConfirm: { settleFalse: () => void } | null = null;
  * Single settlement: later clicks/removals are no-ops.
  */
 export function showConfirmModal(options: ShowConfirmModalOptions): Promise<boolean> {
+  // Captured before replacement settles the previous confirm, so it is the
+  // element the user was on when this confirm opened.
+  const previouslyFocused = document.activeElement as HTMLElement | null;
   // Replacement: a still-open confirm settles as cancelled, never hangs.
   activeConfirm?.settleFalse();
   const root = modalRootEl();
@@ -112,6 +145,8 @@ export function showConfirmModal(options: ShowConfirmModalOptions): Promise<bool
       // positions to preserve, and this keeps minimal fake-DOM hosts
       // (no querySelectorAll) working.
       if (overlay && root.contains(overlay)) root.replaceChildren();
+      // After the overlay is gone, so focus never lands on a removed node.
+      restoreOpenerFocus(previouslyFocused);
       resolve(confirmed);
     };
     entry = { settleFalse: () => finish(false) };
@@ -165,6 +200,15 @@ export function showConfirmModal(options: ShowConfirmModalOptions): Promise<bool
     }, panelChildren);
     overlay = el('div', { class: 'modal-overlay' }, [panel]);
     function onKeyDown(event: KeyboardEvent): void {
+      // Escape is Cancel, matching the Cancel button, for every confirm.
+      // finish() is single-shot and this listener is removed on settlement,
+      // so one keypress resolves once and Enter (handled natively by the
+      // focused button) is never also treated as Escape.
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        finish(false);
+        return;
+      }
       if (panel) trapTabKey(panel, event);
     }
     root.replaceChildren();

@@ -284,7 +284,7 @@ export function mapLibreHardwareMonitorSnapshot(payload, target = null) {
 
 function defaultRuntimeDirectory() {
   const packaged = process.resourcesPath && path.join(process.resourcesPath, 'lhm');
-  const development = path.join(moduleDir, 'lhm-runtime');
+  const development = path.join(moduleDir, '..', '..', '..', 'src-tauri', 'resources', 'lhm-runtime');
   if (packaged && existsSync(path.join(packaged, 'ArcPower.LhmBridge.exe'))) return packaged;
   if (existsSync(path.join(development, 'ArcPower.LhmBridge.exe'))) return development;
   return packaged ?? development;

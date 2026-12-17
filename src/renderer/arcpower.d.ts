@@ -334,7 +334,7 @@ export interface ArcPowerApi {
    *  only requests to the compatibility broker. */
   applySettings(deviceId: number, settings: Settings, opts?: {
     profileApply?: boolean;
-    /** The Tuning Apply row's opt-in stress test. `true` asks the native
+    /** The Tuning Apply row's opt-in Stability test. `true` asks the native
      *  owner to write the durable manual-apply lease for this write; `false`
      *  (or absent) is apply-only - no lease, no boot restore, no Auto Tuning
      *  block. Every other apply caller omits it, so their payload is
@@ -556,7 +556,7 @@ export interface ArcPowerApi {
   arcSleepStateGet(): Promise<ArcSleepSnapshot | null>;
   profilesExport(): Promise<Record<string, unknown>>;
   profilesImport(payload: Record<string, unknown>): Promise<ProfilesEnvelope & { imported: number }>;
-  /** Native Auto-OC gate (live sweep is debug-build + env + elevation only). */
+  /** Native Auto-OC gate (live sweep needs elevation on a real host; no build-kind or env switch). */
   autoOcGate(): Promise<AutoOcGate>;
   /** Durable Auto-OC sweep journal (developer live test; null when absent). */
   autoOcJournalGet(): Promise<AutoOcJournal | null>;

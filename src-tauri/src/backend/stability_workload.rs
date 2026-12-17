@@ -1155,8 +1155,9 @@ impl TickWork {
     /// Work for a mode at a position inside its segment. dram-sweep,
     /// thermal-soak and burst-gaming issue today's soak plan (thermal abort
     /// stays with the runtime temperature path, not the segment); copy-engine
-    /// issues copies and clears only; alu-compute swaps the blend/sweep draws
-    /// for full-screen ALU passes; ramp-steps divides the soak plan by the
+    /// issues only its copy batch (the D3D12 copy queue runs it; the D3D11
+    /// clears are gone); alu-compute swaps the blend/sweep draws for
+    /// full-screen ALU passes; ramp-steps divides the soak plan by the
     /// staircase divisor for its current step.
     pub fn for_mode_at(
         mode: AutonomousMode, texture_count: usize,
@@ -1181,7 +1182,7 @@ impl TickWork {
                 blend_draws: 0,
                 sweep_draws: 0,
                 alu_draws: 0,
-                clears: CLEARS_PER_TICK,
+                clears: 0,
                 verify_draws: 0,
             },
             AutonomousMode::AluCompute => {
@@ -1313,15 +1314,13 @@ impl TickWork {
             writes[index] = true;
         }
         if self.draw_calls() == 0 && self.copies > 0 {
-            // Copy-engine only: its copies are the segment's whole traffic,
-            // counted distinct-per-target like every other phase. Draw-
-            // bearing profiles never reach this, so their unique figure (and
-            // the copy exclusion documented on dram_bytes) is unchanged.
-            for pass in 0..self.copies {
-                let source = copy_source_index(pass, tick, texture_count);
-                reads[source] = true;
-                writes[copy_dest_index(source, texture_count)] = true;
-            }
+            // Copy-engine only: the batch always copies the fixed four-buffer
+            // pool (two sources, two destinations) on the D3D12 copy queue, so
+            // its distinct bytes are the whole pool regardless of texture
+            // count or tick. Draw-bearing profiles never reach this, so their
+            // unique figure (and the copy exclusion documented on dram_bytes)
+            // is unchanged.
+            return 4 * TEXTURE_BYTES;
         }
         let distinct_reads = reads.iter().filter(|read| **read).count();
         let distinct_writes = writes.iter().filter(|write| **write).count();
@@ -1846,7 +1845,7 @@ impl WorkloadHealth {
             "segmentDwellMs": 0,
             "scheduleSeed": AUTONOMOUS_DEFAULT_SEED,
             "segmentDraws": 0,
-            "segmentCopies": 0,
+            "segmentCopies": Value::Null,
             "segmentUniqueBytes": 0,
             "segmentChecks": 0,
             "segmentErrors": 0,
@@ -2784,12 +2783,985 @@ mod d3d {
         D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
         D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
     };
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_FLAGS,
+        D3D12_COMMAND_QUEUE_FLAG_NONE, D3D12_RESOURCE_DIMENSION,
+        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    };
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN,
+        DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ERROR_NOT_FOUND,
     };
+
+    // --- Pure D3D12 copy-engine model (no COM objects; testable with fakes) ---
+
+    /// Committed 36 MiB copy buffers: two fixed sources and two fixed
+    /// destinations. Separate from the D3D11 textures so the COPY queue owns
+    /// its own buffers; the pool is 144 MiB total.
+    pub(super) const COPY_POOL_BUFFERS: usize = 4;
+    pub(super) const COPY_SOURCE_BUFFERS: [usize; 2] = [0, 1];
+    pub(super) const COPY_DEST_BUFFERS: [usize; 2] = [2, 3];
+    pub(super) const COPY_RING_DEPTH: usize = 4;
+    pub(super) const COPY_POOL_BYTES: u64 = COPY_POOL_BUFFERS as u64 * TEXTURE_BYTES;
+    pub(super) const COPY_UNIQUE_BYTES: u64 = 4 * TEXTURE_BYTES;
+
+    /// Plain `D3D12_RESOURCE_DESC` buffer fields in struct order plus the
+    /// initial state: (Dimension, Alignment, Width, Height, DepthOrArraySize,
+    /// MipLevels, Format, SampleCount, SampleQuality, Layout, Flags,
+    /// InitialState).
+    pub(super) fn copy_buffer_desc_fields() -> (
+        D3D12_RESOURCE_DIMENSION, u64, u64, u32, u16, u16, DXGI_FORMAT, u32, u32,
+        D3D12_TEXTURE_LAYOUT, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES,
+    ) {
+        (
+            D3D12_RESOURCE_DIMENSION_BUFFER,
+            0,
+            TEXTURE_BYTES,
+            1,
+            1,
+            1,
+            DXGI_FORMAT_UNKNOWN,
+            1,
+            0,
+            D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COMMON,
+        )
+    }
+
+    /// Plain `D3D12_COMMAND_QUEUE_DESC` fields: (Type, Priority, Flags,
+    /// NodeMask). The copy engine creates one COPY queue and no other type.
+    pub(super) fn copy_queue_desc_fields() -> (
+        D3D12_COMMAND_LIST_TYPE, i32, D3D12_COMMAND_QUEUE_FLAGS, u32,
+    ) {
+        (D3D12_COMMAND_LIST_TYPE_COPY, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0)
+    }
+
+    /// True only when the autonomous schedule has a copy-engine segment.
+    /// A subset, empty schedule, custom mode list or absent schedule never
+    /// creates D3D12 objects.
+    pub(super) fn copy_engine_required(autonomous: &Option<AutonomousSchedule>) -> bool {
+        autonomous.as_ref().is_some_and(|schedule| schedule.segments().iter()
+            .any(|segment| segment.mode == AutonomousMode::CopyEngine))
+    }
+
+    /// Whether the 144 MiB copy pool fits beside the soak allocation and stays
+    /// within one sixteenth of the effective reported VRAM. An unknown total
+    /// uses the same conservative 4 GiB assumption as the soak planner.
+    pub(super) fn copy_pool_fits(total_bytes: u64) -> bool {
+        let effective_total = if total_bytes == 0 { SOAK_VRAM_UNKNOWN_TOTAL_BYTES } else { total_bytes };
+        let remaining = effective_total.saturating_sub(soak_vram_target_bytes(effective_total));
+        COPY_POOL_BYTES <= remaining && COPY_POOL_BYTES <= effective_total / 16
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct CopyPair {
+        pub source: usize,
+        pub destination: usize,
+    }
+
+    /// Rotates the 64 full-buffer copies of one batch across the two fixed
+    /// sources and two fixed destinations: every destination receives 32
+    /// copies (16 from each source), sources and destinations are disjoint,
+    /// and no copy ever has source == destination.
+    pub(super) fn copy_pair_for(index: usize) -> CopyPair {
+        let pairs = COPY_SOURCE_BUFFERS.len() * COPY_DEST_BUFFERS.len();
+        let pair = index % pairs;
+        CopyPair {
+            source: COPY_SOURCE_BUFFERS[pair % COPY_SOURCE_BUFFERS.len()],
+            destination: COPY_DEST_BUFFERS[pair / COPY_SOURCE_BUFFERS.len()],
+        }
+    }
+
+    /// The copy-engine submission batch derived from the same TickWork the
+    /// plan uses: copies, issued traffic (copy_dram_bytes) and the fixed
+    /// four-buffer pool unique bytes.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct CopyBatch {
+        pub copies: u64,
+        pub issued_bytes: u64,
+        pub unique_bytes: u64,
+    }
+
+    impl CopyBatch {
+        pub(super) fn for_work(work: &TickWork, texture_count: usize, tick: u64) -> Self {
+            Self {
+                copies: work.copies as u64,
+                issued_bytes: work.copy_dram_bytes(),
+                unique_bytes: work.unique_dram_bytes(texture_count, tick),
+            }
+        }
+    }
+
+    /// Per-slot ledger of the D3D12 copy ring: the fence value that completes
+    /// the batch and the bytes/copies it carries.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct CopySlotRecord {
+        pub fence_value: u64,
+        pub issued_bytes: u64,
+        pub unique_bytes: u64,
+        pub copies: u64,
+    }
+
+    /// Pure four-deep copy ring. Fence values strictly increase; a completed
+    /// fence retires only the oldest contiguous slots and moves their ledger
+    /// into the retired totals; the ring never blocks.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct CopyRing {
+        slots: [Option<CopySlotRecord>; COPY_RING_DEPTH],
+        head: usize,
+        len: usize,
+        next_fence_value: u64,
+        retired_issued_bytes: u64,
+        retired_unique_bytes: u64,
+        retired_copies: u64,
+    }
+
+    impl CopyRing {
+        pub(super) fn new() -> Self {
+            Self {
+                slots: [None; COPY_RING_DEPTH],
+                head: 0,
+                len: 0,
+                next_fence_value: 1,
+                retired_issued_bytes: 0,
+                retired_unique_bytes: 0,
+                retired_copies: 0,
+            }
+        }
+
+        pub(super) fn depth(&self) -> usize { self.len }
+        pub(super) fn is_full(&self) -> bool { self.len >= COPY_RING_DEPTH }
+        pub(super) fn next_fence_value(&self) -> u64 { self.next_fence_value }
+
+        pub(super) fn next_slot(&self) -> Option<usize> {
+            (!self.is_full()).then(|| (self.head + self.len) % COPY_RING_DEPTH)
+        }
+
+        pub(super) fn oldest(&self) -> Option<CopySlotRecord> {
+            (self.len > 0).then(|| self.slots[self.head]).flatten()
+        }
+
+        /// Adds a slot with the ring's next fence value. Refuses a full ring
+        /// or a value that would not strictly increase the fence sequence.
+        pub(super) fn push(&mut self, slot: usize, fence_value: u64,
+            issued_bytes: u64, unique_bytes: u64, copies: u64,
+        ) -> bool {
+            if self.is_full() || slot >= COPY_RING_DEPTH || fence_value != self.next_fence_value {
+                return false;
+            }
+            let index = (self.head + self.len) % COPY_RING_DEPTH;
+            if index != slot { return false; }
+            self.slots[index] = Some(CopySlotRecord {
+                fence_value, issued_bytes, unique_bytes, copies,
+            });
+            self.next_fence_value = self.next_fence_value.saturating_add(1);
+            self.len += 1;
+            true
+        }
+
+        /// Retires every oldest slot whose fence has completed. Returns the
+        /// number retired; bytes move to the retired counters only here.
+        /// `u64::MAX` is D3D12's device-loss sentinel from `GetCompletedValue`,
+        /// never a completion, so it retires nothing.
+        pub(super) fn retire_through(&mut self, completed_fence_value: u64) -> usize {
+            if completed_fence_value == u64::MAX { return 0; }
+            let mut retired = 0;
+            while self.len > 0 {
+                let Some(slot) = self.slots[self.head] else { break; };
+                if slot.fence_value > completed_fence_value { break; }
+                self.slots[self.head] = None;
+                self.retired_issued_bytes = self.retired_issued_bytes.saturating_add(slot.issued_bytes);
+                self.retired_unique_bytes = self.retired_unique_bytes.saturating_add(slot.unique_bytes);
+                self.retired_copies = self.retired_copies.saturating_add(slot.copies);
+                self.head = (self.head + 1) % COPY_RING_DEPTH;
+                self.len -= 1;
+                retired += 1;
+            }
+            retired
+        }
+
+        pub(super) fn retired_issued_bytes(&self) -> u64 { self.retired_issued_bytes }
+        pub(super) fn retired_unique_bytes(&self) -> u64 { self.retired_unique_bytes }
+        pub(super) fn retired_copies(&self) -> u64 { self.retired_copies }
+    }
+
+    /// D3D12 copy engine for the autonomous copy-engine segment. One COPY
+    /// command queue on the same selected adapter, four committed DEFAULT
+    /// buffers (two fixed sources, two fixed destinations), four allocators
+    /// and closed command lists, one fence. RAII drains a signaled fence for
+    /// at most `COPY_ENGINE_TEARDOWN_WAIT_MS` and releases dependents before
+    /// the device; it never waits unbounded.
+    pub(super) mod d3d12_copy {
+        use super::{
+            copy_buffer_desc_fields, copy_pair_for, copy_queue_desc_fields, CopyBatch, CopyRing,
+            COPY_POOL_BUFFERS, COPY_RING_DEPTH,
+        };
+        use super::Submit;
+        use super::super::{is_device_removed_code, DXGI_ERROR_DEVICE_REMOVED_CODE, TEXTURE_BYTES};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12CreateDevice, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_DESC,
+            D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
+            D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_UNKNOWN,
+            D3D12_RESOURCE_DESC, ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue,
+            ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12PipelineState,
+            ID3D12Resource,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::Win32::Graphics::Dxgi::IDXGIAdapter1;
+
+        const E_INVALIDARG_CODE: u32 = 0x8007_0057;
+        /// Fixed upper bound on the copy-engine teardown fence wait. It must
+        /// stay well inside `WORKLOAD_STOP_DEADLINE` so releasing the engine
+        /// cannot hold the submit thread past the stop join deadline.
+        pub(super) const COPY_ENGINE_TEARDOWN_WAIT_MS: u32 = 500;
+
+        /// Highest fence value successfully signaled. `u64::MAX` is the
+        /// D3D12 device-loss sentinel and is never a drain target.
+        fn note_signaled_fence(current: Option<u64>, fence_value: u64) -> Option<u64> {
+            if fence_value == u64::MAX { return current; }
+            Some(current.map_or(fence_value, |value| value.max(fence_value)))
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum TeardownWait {
+            Skip,
+            Wait { fence_value: u64, timeout_ms: u32 },
+        }
+
+        /// Chooses whether teardown may wait on the copy fence: only when a
+        /// fence value was successfully signaled and the device is still alive.
+        fn teardown_wait_plan(device_removed: bool, last_signaled_fence: Option<u64>) -> TeardownWait {
+            if device_removed { return TeardownWait::Skip; }
+            match last_signaled_fence {
+                Some(fence_value) if fence_value != u64::MAX => TeardownWait::Wait {
+                    fence_value,
+                    timeout_ms: COPY_ENGINE_TEARDOWN_WAIT_MS,
+                },
+                _ => TeardownWait::Skip,
+            }
+        }
+
+        /// Ordered-release seam for the copy-engine COM objects. The real
+        /// implementation releases the D3D12 interfaces in dependency order;
+        /// tests use a fake and never create a device.
+        trait CopyTeardownOps {
+            fn device_removed(&mut self) -> bool;
+            fn wait_for_fence(&mut self, fence_value: u64, timeout_ms: u32) -> bool;
+            fn release_lists(&mut self);
+            fn release_allocators(&mut self);
+            fn release_buffers(&mut self);
+            fn release_fence(&mut self);
+            fn release_queue(&mut self);
+            fn release_device(&mut self);
+        }
+
+        /// Bounded drain then dependency-ordered release. The wait is skipped
+        /// with no signaled fence or after device removal; dependents (lists,
+        /// allocators, buffers, fence, queue) are always released before the
+        /// device because D3D12 does not keep queued resources alive.
+        fn teardown_copy_engine<O: CopyTeardownOps>(
+            ops: &mut O,
+            last_signaled_fence: Option<u64>,
+        ) {
+            if let TeardownWait::Wait { fence_value, timeout_ms } =
+                teardown_wait_plan(ops.device_removed(), last_signaled_fence)
+            {
+                let _ = ops.wait_for_fence(fence_value, timeout_ms);
+            }
+            ops.release_lists();
+            ops.release_allocators();
+            ops.release_buffers();
+            ops.release_fence();
+            ops.release_queue();
+            ops.release_device();
+        }
+
+        /// Cumulative issued accounting of the copy engine. The ring owns the
+        /// per-slot ledger; the retirable totals live in the ring too.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub(super) struct CopySubmitState {
+            pub ring: CopyRing,
+            pub issued_copies: u64,
+            pub issued_bytes: u64,
+            pub issued_unique_bytes: u64,
+            /// Highest fence value the queue successfully signaled. Retained
+            /// across the post-signal health check and ring push so teardown
+            /// drains a signaled-but-failed submission too.
+            pub last_signaled_fence: Option<u64>,
+        }
+
+        impl CopySubmitState {
+            pub(super) fn new() -> Self {
+                Self {
+                    ring: CopyRing::new(),
+                    issued_copies: 0,
+                    issued_bytes: 0,
+                    issued_unique_bytes: 0,
+                    last_signaled_fence: None,
+                }
+            }
+
+            fn note_signaled_fence(&mut self, fence_value: u64) {
+                self.last_signaled_fence =
+                    note_signaled_fence(self.last_signaled_fence, fence_value);
+            }
+
+            pub(super) fn retired_totals(&self) -> (u64, u64) {
+                (self.ring.retired_issued_bytes(), self.ring.retired_unique_bytes())
+            }
+        }
+
+        /// The submit handshake seam. The real implementation forwards to the
+        /// D3D12 COM objects; tests use a fake and never create a device.
+        pub(super) trait CopySubmitOps {
+            fn completed_fence_value(&mut self) -> u64;
+            fn reset_allocator(&mut self, slot: usize) -> Result<(), u32>;
+            fn reset_command_list(&mut self, slot: usize) -> Result<(), u32>;
+            fn record_copies(&mut self, slot: usize, copies: usize);
+            fn close_command_list(&mut self, slot: usize) -> Result<(), u32>;
+            fn execute_command_list(&mut self, slot: usize);
+            fn signal_fence(&mut self, slot: usize, fence_value: u64) -> Result<(), u32>;
+            fn device_removed_reason(&mut self) -> Result<(), u32>;
+        }
+
+        fn copy_engine_failure(action: &str, code: u32) -> Submit {
+            if is_device_removed_code(code) {
+                Submit::DeviceRemoved(code)
+            } else {
+                Submit::Failed(format!("D3D12 copy engine {action} failed (0x{code:08x})"))
+            }
+        }
+
+        /// A `GetCompletedValue()` of `u64::MAX` means the D3D12 device is
+        /// removed, not that every slot completed: treat it as device loss and
+        /// leave the ring and counters untouched.
+        fn fence_sentinel_device_removed<O: CopySubmitOps>(ops: &mut O) -> Submit {
+            let code = match ops.device_removed_reason() {
+                Err(code) if is_device_removed_code(code) => code,
+                _ => DXGI_ERROR_DEVICE_REMOVED_CODE,
+            };
+            Submit::DeviceRemoved(code)
+        }
+
+        /// One copy batch handshake. Retires completed ring slots, refuses
+        /// Busy when the ring is full with an incomplete oldest slot (never
+        /// blocks), then resets the slot's allocator/list, records the copies,
+        /// closes, executes, signals the fence and checks the device. A fence
+        /// sentinel from a removed device is device loss before any retire.
+        /// Issued counters and the ring advance only after the whole handshake
+        /// succeeds with a healthy device.
+        pub(super) fn submit_copy_batch<O: CopySubmitOps>(
+            state: &mut CopySubmitState,
+            ops: &mut O,
+            batch: CopyBatch,
+        ) -> Submit {
+            let completed = ops.completed_fence_value();
+            if completed == u64::MAX {
+                return fence_sentinel_device_removed(ops);
+            }
+            state.ring.retire_through(completed);
+            if state.ring.is_full() {
+                return Submit::Busy;
+            }
+            let Some(slot) = state.ring.next_slot() else { return Submit::Busy; };
+            let fence_value = state.ring.next_fence_value();
+            if let Err(code) = ops.reset_allocator(slot) {
+                return copy_engine_failure("command allocator reset", code);
+            }
+            if let Err(code) = ops.reset_command_list(slot) {
+                return copy_engine_failure("command list reset", code);
+            }
+            ops.record_copies(slot, batch.copies as usize);
+            if let Err(code) = ops.close_command_list(slot) {
+                return copy_engine_failure("command list close", code);
+            }
+            ops.execute_command_list(slot);
+            if let Err(code) = ops.signal_fence(slot, fence_value) {
+                return copy_engine_failure("fence signal", code);
+            }
+            state.note_signaled_fence(fence_value);
+            if let Err(code) = ops.device_removed_reason() {
+                return copy_engine_failure("device health check", code);
+            }
+            if !state.ring.push(slot, fence_value, batch.issued_bytes, batch.unique_bytes, batch.copies) {
+                return Submit::Failed("D3D12 copy engine ring rejected a non-monotonic slot".into());
+            }
+            state.issued_copies = state.issued_copies.saturating_add(batch.copies);
+            state.issued_bytes = state.issued_bytes.saturating_add(batch.issued_bytes);
+            state.issued_unique_bytes = state.issued_unique_bytes.saturating_add(batch.unique_bytes);
+            Submit::Submitted
+        }
+
+        struct CopyEngineCom {
+            device: Option<ID3D12Device>,
+            queue: Option<ID3D12CommandQueue>,
+            buffers: Vec<ID3D12Resource>,
+            allocators: Vec<ID3D12CommandAllocator>,
+            lists: Vec<ID3D12GraphicsCommandList>,
+            fence: Option<ID3D12Fence>,
+        }
+
+        /// Waits for `fence_value` with a private event, bounded by
+        /// `timeout_ms`. Used only by teardown; a failure or timeout just lets
+        /// the dependency-ordered release proceed.
+        fn wait_for_fence_bounded(fence: &ID3D12Fence, fence_value: u64, timeout_ms: u32) -> bool {
+            use windows::Win32::Foundation::HANDLE;
+            use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+            use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+            if fence_value == u64::MAX { return false; }
+            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if event.is_null() { return false; }
+            let set = unsafe { fence.SetEventOnCompletion(fence_value, HANDLE(event)) }.is_ok();
+            let completed = set
+                && unsafe { WaitForSingleObject(event, timeout_ms) } == WAIT_OBJECT_0;
+            unsafe { let _ = CloseHandle(event); }
+            completed
+        }
+
+        impl CopySubmitOps for CopyEngineCom {
+            fn completed_fence_value(&mut self) -> u64 {
+                match self.fence.as_ref() {
+                    Some(fence) => unsafe { fence.GetCompletedValue() },
+                    None => u64::MAX,
+                }
+            }
+
+            fn reset_allocator(&mut self, slot: usize) -> Result<(), u32> {
+                let Some(allocator) = self.allocators.get(slot) else { return Err(E_INVALIDARG_CODE); };
+                unsafe { allocator.Reset() }.map_err(|error| error.code().0 as u32)
+            }
+
+            fn reset_command_list(&mut self, slot: usize) -> Result<(), u32> {
+                let Some(list) = self.lists.get(slot) else { return Err(E_INVALIDARG_CODE); };
+                let Some(allocator) = self.allocators.get(slot) else { return Err(E_INVALIDARG_CODE); };
+                unsafe { list.Reset(allocator, None::<&ID3D12PipelineState>) }
+                    .map_err(|error| error.code().0 as u32)
+            }
+
+            fn record_copies(&mut self, slot: usize, copies: usize) {
+                let Some(list) = self.lists.get(slot) else { return; };
+                for index in 0..copies {
+                    let pair = copy_pair_for(index);
+                    let (Some(source), Some(destination)) =
+                        (self.buffers.get(pair.source), self.buffers.get(pair.destination)) else {
+                        continue;
+                    };
+                    unsafe { list.CopyBufferRegion(destination, 0, source, 0, TEXTURE_BYTES); }
+                }
+            }
+
+            fn close_command_list(&mut self, slot: usize) -> Result<(), u32> {
+                let Some(list) = self.lists.get(slot) else { return Err(E_INVALIDARG_CODE); };
+                unsafe { list.Close() }.map_err(|error| error.code().0 as u32)
+            }
+
+            fn execute_command_list(&mut self, slot: usize) {
+                let Some(queue) = self.queue.as_ref() else { return; };
+                let Some(list) = self.lists.get(slot).cloned() else { return; };
+                let list: ID3D12CommandList = list.into();
+                let lists = [Some(list)];
+                unsafe { queue.ExecuteCommandLists(&lists); }
+            }
+
+            fn signal_fence(&mut self, _slot: usize, fence_value: u64) -> Result<(), u32> {
+                let Some(queue) = self.queue.as_ref() else { return Err(E_INVALIDARG_CODE); };
+                let Some(fence) = self.fence.as_ref() else { return Err(E_INVALIDARG_CODE); };
+                unsafe { queue.Signal(fence, fence_value) }
+                    .map_err(|error| error.code().0 as u32)
+            }
+
+            fn device_removed_reason(&mut self) -> Result<(), u32> {
+                let Some(device) = self.device.as_ref() else {
+                    return Err(DXGI_ERROR_DEVICE_REMOVED_CODE);
+                };
+                unsafe { device.GetDeviceRemovedReason() }
+                    .map_err(|error| error.code().0 as u32)
+            }
+        }
+
+        impl CopyTeardownOps for CopyEngineCom {
+            fn device_removed(&mut self) -> bool {
+                match self.device.as_ref() {
+                    Some(device) => unsafe { device.GetDeviceRemovedReason() }.is_err(),
+                    None => true,
+                }
+            }
+
+            fn wait_for_fence(&mut self, fence_value: u64, timeout_ms: u32) -> bool {
+                let Some(fence) = self.fence.as_ref() else { return false; };
+                wait_for_fence_bounded(fence, fence_value, timeout_ms)
+            }
+
+            fn release_lists(&mut self) { self.lists.clear(); }
+            fn release_allocators(&mut self) { self.allocators.clear(); }
+            fn release_buffers(&mut self) { self.buffers.clear(); }
+            fn release_fence(&mut self) { self.fence = None; }
+            fn release_queue(&mut self) { self.queue = None; }
+            fn release_device(&mut self) { self.device = None; }
+        }
+
+        pub(super) struct CopyEngine {
+            com: CopyEngineCom,
+            state: CopySubmitState,
+        }
+
+        impl Drop for CopyEngine {
+            fn drop(&mut self) {
+                teardown_copy_engine(&mut self.com, self.state.last_signaled_fence);
+            }
+        }
+
+        impl CopyEngine {
+            /// Builds the D3D12 copy engine on the same selected adapter as
+            /// the D3D11 workload. Every error fails the workload start with
+            /// a clear D3D12 copy-engine reason; there is no fallback.
+            pub(super) fn new(adapter: &IDXGIAdapter1) -> Result<Self, String> {
+                let mut device: Option<ID3D12Device> = None;
+                unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, &mut device) }
+                    .map_err(|error| format!(
+                        "D3D12 copy-engine device creation failed (0x{:08x})",
+                        error.code().0 as u32))?;
+                let device = device.ok_or("D3D12 copy-engine device creation returned no device")?;
+
+                let (queue_type, priority, flags, node_mask) = copy_queue_desc_fields();
+                let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+                    Type: queue_type,
+                    Priority: priority,
+                    Flags: flags,
+                    NodeMask: node_mask,
+                };
+                let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&queue_desc) }
+                    .map_err(|error| format!(
+                        "D3D12 copy-engine command queue creation failed (0x{:08x})",
+                        error.code().0 as u32))?;
+
+                let (dimension, alignment, width, height, depth_array, mip_levels,
+                    format, sample_count, sample_quality, layout, resource_flags,
+                    initial_state) = copy_buffer_desc_fields();
+                let resource_desc = D3D12_RESOURCE_DESC {
+                    Dimension: dimension,
+                    Alignment: alignment,
+                    Width: width,
+                    Height: height,
+                    DepthOrArraySize: depth_array,
+                    MipLevels: mip_levels,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: sample_count, Quality: sample_quality },
+                    Layout: layout,
+                    Flags: resource_flags,
+                };
+                let heap = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                    MemoryPoolPreference: D3D12_MEMORY_POOL_UNKNOWN,
+                    CreationNodeMask: 0,
+                    VisibleNodeMask: 0,
+                };
+                let mut buffers = Vec::with_capacity(COPY_POOL_BUFFERS);
+                for _ in 0..COPY_POOL_BUFFERS {
+                    let mut resource: Option<ID3D12Resource> = None;
+                    unsafe {
+                        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+                            &resource_desc, initial_state, None, &mut resource)
+                    }.map_err(|error| format!(
+                        "D3D12 copy-engine buffer creation failed (0x{:08x})",
+                        error.code().0 as u32))?;
+                    buffers.push(resource.ok_or(
+                        "D3D12 copy-engine buffer creation returned no buffer")?);
+                }
+
+                let mut allocators = Vec::with_capacity(COPY_RING_DEPTH);
+                for _ in 0..COPY_RING_DEPTH {
+                    let allocator: ID3D12CommandAllocator =
+                        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY) }
+                        .map_err(|error| format!(
+                            "D3D12 copy-engine command allocator creation failed (0x{:08x})",
+                            error.code().0 as u32))?;
+                    allocators.push(allocator);
+                }
+                let mut lists = Vec::with_capacity(COPY_RING_DEPTH);
+                for allocator in &allocators {
+                    let list: ID3D12GraphicsCommandList = unsafe {
+                        device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, allocator,
+                            None::<&ID3D12PipelineState>)
+                    }.map_err(|error| format!(
+                        "D3D12 copy-engine command list creation failed (0x{:08x})",
+                        error.code().0 as u32))?;
+                    unsafe { list.Close() }.map_err(|error| format!(
+                        "D3D12 copy-engine command list close failed (0x{:08x})",
+                        error.code().0 as u32))?;
+                    lists.push(list);
+                }
+
+                let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+                    .map_err(|error| format!(
+                        "D3D12 copy-engine fence creation failed (0x{:08x})",
+                        error.code().0 as u32))?;
+                unsafe { device.GetDeviceRemovedReason() }.map_err(|error| format!(
+                    "D3D12 copy-engine device health check failed (0x{:08x})",
+                    error.code().0 as u32))?;
+
+                Ok(Self {
+                    com: CopyEngineCom {
+                        device: Some(device),
+                        queue: Some(queue),
+                        buffers,
+                        allocators,
+                        lists,
+                        fence: Some(fence),
+                    },
+                    state: CopySubmitState::new(),
+                })
+            }
+
+            pub(super) fn submit(&mut self, batch: CopyBatch) -> Submit {
+                submit_copy_batch(&mut self.state, &mut self.com, batch)
+            }
+
+            pub(super) fn device_health(&self) -> Result<(), u32> {
+                match self.com.device.as_ref() {
+                    Some(device) => unsafe { device.GetDeviceRemovedReason() }
+                        .map_err(|error| error.code().0 as u32),
+                    None => Err(DXGI_ERROR_DEVICE_REMOVED_CODE),
+                }
+            }
+
+            pub(super) fn retired_totals(&self) -> (u64, u64) {
+                self.state.retired_totals()
+            }
+        }
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+            use super::super::super::{
+                DXGI_ERROR_DEVICE_REMOVED_CODE, DXGI_ERROR_DRIVER_INTERNAL_ERROR_CODE,
+                WORKLOAD_STOP_DEADLINE,
+            };
+            use std::time::Duration;
+
+            #[derive(Default)]
+            struct FakeOps {
+                completed: u64,
+                reset_allocator_calls: usize,
+                reset_allocator_err: Option<u32>,
+                reset_list_calls: usize,
+                reset_list_err: Option<u32>,
+                recorded_calls: usize,
+                recorded_copies: usize,
+                close_calls: usize,
+                close_err: Option<u32>,
+                execute_calls: usize,
+                last_executed_slot: Option<usize>,
+                signal_calls: usize,
+                signal_err: Option<u32>,
+                last_signal: Option<(usize, u64)>,
+                device_check_calls: usize,
+                device_removed_err: Option<u32>,
+            }
+
+            impl CopySubmitOps for FakeOps {
+                fn completed_fence_value(&mut self) -> u64 { self.completed }
+                fn reset_allocator(&mut self, _slot: usize) -> Result<(), u32> {
+                    self.reset_allocator_calls += 1;
+                    match self.reset_allocator_err { Some(code) => Err(code), None => Ok(()) }
+                }
+                fn reset_command_list(&mut self, _slot: usize) -> Result<(), u32> {
+                    self.reset_list_calls += 1;
+                    match self.reset_list_err { Some(code) => Err(code), None => Ok(()) }
+                }
+                fn record_copies(&mut self, _slot: usize, copies: usize) {
+                    self.recorded_calls += 1;
+                    self.recorded_copies += copies;
+                }
+                fn close_command_list(&mut self, _slot: usize) -> Result<(), u32> {
+                    self.close_calls += 1;
+                    match self.close_err { Some(code) => Err(code), None => Ok(()) }
+                }
+                fn execute_command_list(&mut self, slot: usize) {
+                    self.execute_calls += 1;
+                    self.last_executed_slot = Some(slot);
+                }
+                fn signal_fence(&mut self, slot: usize, fence_value: u64) -> Result<(), u32> {
+                    self.signal_calls += 1;
+                    self.last_signal = Some((slot, fence_value));
+                    match self.signal_err { Some(code) => Err(code), None => Ok(()) }
+                }
+                fn device_removed_reason(&mut self) -> Result<(), u32> {
+                    self.device_check_calls += 1;
+                    match self.device_removed_err { Some(code) => Err(code), None => Ok(()) }
+                }
+            }
+
+            fn batch(copies: u64) -> CopyBatch {
+                CopyBatch {
+                    copies,
+                    issued_bytes: copies * TEXTURE_BYTES * 2,
+                    unique_bytes: 4 * TEXTURE_BYTES,
+                }
+            }
+
+            #[test]
+            fn copy_handshake_success_advances_counters_and_busy_full_never_blocks() {
+                let b = batch(64);
+                let mut state = CopySubmitState::new();
+                let mut ops = FakeOps::default();
+                assert!(matches!(submit_copy_batch(&mut state, &mut ops, b), Submit::Submitted));
+                assert_eq!(state.issued_copies, 64);
+                assert_eq!(state.issued_bytes, 64 * TEXTURE_BYTES * 2);
+                assert_eq!(state.issued_unique_bytes, 4 * TEXTURE_BYTES);
+                assert_eq!(state.ring.depth(), 1);
+                assert_eq!(state.ring.next_fence_value(), 2);
+                assert_eq!((ops.reset_allocator_calls, ops.reset_list_calls, ops.close_calls,
+                    ops.execute_calls, ops.signal_calls, ops.device_check_calls), (1, 1, 1, 1, 1, 1));
+                assert_eq!(ops.recorded_copies, 64);
+                assert_eq!(ops.last_executed_slot, Some(0));
+                assert_eq!(ops.last_signal, Some((0, 1)));
+
+                for _ in 1..COPY_RING_DEPTH {
+                    assert!(matches!(submit_copy_batch(&mut state, &mut ops, b), Submit::Submitted));
+                }
+                assert_eq!(state.ring.depth(), COPY_RING_DEPTH);
+                assert_eq!(state.ring.next_fence_value(), 5);
+                assert_eq!(state.issued_copies, 4 * 64);
+
+                let calls_before = (ops.reset_allocator_calls, ops.recorded_calls,
+                    ops.execute_calls, ops.signal_calls);
+                let issued_before = (state.issued_copies, state.issued_bytes, state.issued_unique_bytes);
+                let busy = submit_copy_batch(&mut state, &mut ops, b);
+                assert!(matches!(busy, Submit::Busy), "full ring with incomplete oldest is Busy");
+                assert_eq!(state.ring.depth(), COPY_RING_DEPTH);
+                assert_eq!((state.issued_copies, state.issued_bytes, state.issued_unique_bytes), issued_before);
+                assert_eq!((ops.reset_allocator_calls, ops.recorded_calls,
+                    ops.execute_calls, ops.signal_calls), calls_before,
+                    "Busy must not touch any command object");
+            }
+
+            #[test]
+            fn copy_handshake_retirement_moves_bytes_to_retired_before_reusing_the_slot() {
+                let b = batch(64);
+                let mut state = CopySubmitState::new();
+                let mut ops = FakeOps::default();
+                for _ in 0..COPY_RING_DEPTH {
+                    assert!(matches!(submit_copy_batch(&mut state, &mut ops, b), Submit::Submitted));
+                }
+                assert_eq!(state.ring.retired_issued_bytes(), 0);
+                assert_eq!(state.ring.retired_unique_bytes(), 0);
+                ops.completed = 1;
+                assert!(matches!(submit_copy_batch(&mut state, &mut ops, b), Submit::Submitted));
+                assert_eq!(state.ring.depth(), COPY_RING_DEPTH, "one retired then reused");
+                assert_eq!(state.ring.retired_issued_bytes(), b.issued_bytes);
+                assert_eq!(state.ring.retired_unique_bytes(), b.unique_bytes);
+                assert_eq!(state.ring.retired_copies(), b.copies);
+                assert_eq!(state.ring.next_fence_value(), 6);
+                assert_eq!(ops.last_signal, Some((0, 5)), "slot 0 reused with the next fence");
+                ops.completed = 2;
+                assert!(matches!(submit_copy_batch(&mut state, &mut ops, b), Submit::Submitted));
+                assert_eq!(state.ring.retired_issued_bytes(), 2 * b.issued_bytes);
+                assert_eq!(state.ring.retired_unique_bytes(), 2 * b.unique_bytes);
+                assert_eq!(state.ring.retired_copies(), 2 * b.copies);
+                assert_eq!(ops.last_signal, Some((1, 6)));
+            }
+
+            #[test]
+            fn copy_handshake_failures_and_device_loss_advance_nothing() {
+                let b = batch(64);
+                for device_removed in [false, true] {
+                    for (stage, code) in [
+                        ("allocator reset", if device_removed { 0x887a_0005u32 } else { 0x8000_4005u32 }),
+                        ("command list reset", if device_removed { 0x887a_0006 } else { 0x8000_4005 }),
+                        ("command list close", if device_removed { 0x887a_0007 } else { 0x8000_4005 }),
+                        ("fence signal", if device_removed { 0x887a_0005 } else { 0x8000_4005 }),
+                        ("device health check", if device_removed { 0x887a_0020 } else { 0x8000_4005 }),
+                    ] {
+                        let mut state = CopySubmitState::new();
+                        let mut ops = FakeOps::default();
+                        match stage {
+                            "allocator reset" => ops.reset_allocator_err = Some(code),
+                            "command list reset" => ops.reset_list_err = Some(code),
+                            "command list close" => ops.close_err = Some(code),
+                            "fence signal" => ops.signal_err = Some(code),
+                            _ => ops.device_removed_err = Some(code),
+                        }
+                        let outcome = submit_copy_batch(&mut state, &mut ops, b);
+                        if device_removed {
+                            assert!(matches!(outcome, Submit::DeviceRemoved(reported) if reported == code),
+                                "{stage} device-loss code must map to DeviceRemoved");
+                        } else {
+                            match outcome {
+                                Submit::Failed(detail) => assert!(
+                                    detail.starts_with("D3D12 copy engine") && detail.contains(stage),
+                                    "{stage}: {detail}"),
+                                _ => panic!("{stage} must fail, not complete"),
+                            }
+                        }
+                        assert_eq!((state.issued_copies, state.issued_bytes, state.issued_unique_bytes),
+                            (0, 0, 0), "{stage}");
+                        assert_eq!(state.ring.depth(), 0, "{stage}");
+                        assert_eq!(state.ring.retired_issued_bytes(), 0, "{stage}");
+                        assert_eq!(state.ring.retired_unique_bytes(), 0, "{stage}");
+                        assert_eq!(ops.device_check_calls,
+                            usize::from(stage == "device health check"), "{stage}");
+                    }
+                }
+            }
+
+            #[test]
+            fn last_signaled_fence_keeps_the_highest_signaled_value_and_ignores_sentinel() {
+                assert_eq!(note_signaled_fence(None, 1), Some(1));
+                assert_eq!(note_signaled_fence(Some(4), 3), Some(4), "never regress");
+                assert_eq!(note_signaled_fence(Some(4), 5), Some(5), "later higher wins");
+                assert_eq!(note_signaled_fence(Some(5), u64::MAX), Some(5),
+                    "the device-loss sentinel is not a signal");
+                assert_eq!(note_signaled_fence(None, u64::MAX), None);
+            }
+
+            #[test]
+            fn signaled_fence_is_tracked_before_health_check_but_failed_signal_is_not() {
+                let b = batch(64);
+                let mut state = CopySubmitState::new();
+                let mut ops = FakeOps::default();
+                ops.signal_err = Some(0x8000_4005);
+                assert!(matches!(submit_copy_batch(&mut state, &mut ops, b), Submit::Failed(_)));
+                assert_eq!(state.last_signaled_fence, None,
+                    "a failed fence signal is not something teardown can wait for");
+
+                let mut state = CopySubmitState::new();
+                let mut ops = FakeOps::default();
+                ops.device_removed_err = Some(DXGI_ERROR_DRIVER_INTERNAL_ERROR_CODE);
+                let outcome = submit_copy_batch(&mut state, &mut ops, b);
+                assert!(matches!(outcome, Submit::DeviceRemoved(code)
+                    if code == DXGI_ERROR_DRIVER_INTERNAL_ERROR_CODE));
+                assert_eq!(state.last_signaled_fence, Some(1),
+                    "signal-before-health-failure still needs teardown drain");
+                assert_eq!(state.ring.depth(), 0);
+                assert_eq!((state.issued_copies, state.issued_bytes, state.issued_unique_bytes),
+                    (0, 0, 0));
+                assert_eq!(state.ring.retired_issued_bytes(), 0);
+                assert_eq!(state.ring.retired_unique_bytes(), 0);
+            }
+
+            #[test]
+            fn completed_fence_sentinel_is_device_loss_and_retires_nothing() {
+                let b = batch(64);
+                for (reason, expected_code) in [
+                    (None, DXGI_ERROR_DEVICE_REMOVED_CODE),
+                    (Some(DXGI_ERROR_DRIVER_INTERNAL_ERROR_CODE),
+                        DXGI_ERROR_DRIVER_INTERNAL_ERROR_CODE),
+                ] {
+                    let mut state = CopySubmitState::new();
+                    let mut ops = FakeOps::default();
+                    for _ in 0..2 {
+                        assert!(matches!(submit_copy_batch(&mut state, &mut ops, b), Submit::Submitted));
+                    }
+                    let depth_before = state.ring.depth();
+                    let next_before = state.ring.next_fence_value();
+                    let issued_before = (state.issued_copies, state.issued_bytes,
+                        state.issued_unique_bytes);
+                    let retired_before = (state.ring.retired_issued_bytes(),
+                        state.ring.retired_unique_bytes(), state.ring.retired_copies());
+                    let signaled_before = state.last_signaled_fence;
+                    let calls_before = (ops.reset_allocator_calls, ops.recorded_calls,
+                        ops.execute_calls, ops.signal_calls);
+                    let checks_before = ops.device_check_calls;
+
+                    ops.completed = u64::MAX;
+                    ops.device_removed_err = reason;
+                    let outcome = submit_copy_batch(&mut state, &mut ops, b);
+                    assert!(matches!(outcome, Submit::DeviceRemoved(code) if code == expected_code),
+                        "sentinel must fail closed as DeviceRemoved");
+
+                    assert_eq!(state.ring.depth(), depth_before, "no slot retired or pushed");
+                    assert_eq!(state.ring.next_fence_value(), next_before);
+                    assert_eq!((state.issued_copies, state.issued_bytes, state.issued_unique_bytes),
+                        issued_before);
+                    assert_eq!((state.ring.retired_issued_bytes(), state.ring.retired_unique_bytes(),
+                        state.ring.retired_copies()), retired_before);
+                    assert_eq!(state.last_signaled_fence, signaled_before);
+                    assert_eq!((ops.reset_allocator_calls, ops.recorded_calls,
+                        ops.execute_calls, ops.signal_calls), calls_before,
+                        "sentinel device loss must not touch any command object");
+                    assert_eq!(ops.device_check_calls, checks_before + 1,
+                        "sentinel asks the device for its removal reason once");
+
+                    assert_eq!(state.ring.retire_through(u64::MAX), 0,
+                        "the retire path also refuses the sentinel");
+                    assert_eq!(state.ring.depth(), depth_before);
+                }
+            }
+
+            #[derive(Default)]
+            struct FakeTeardownOps {
+                device_removed: bool,
+                wait_calls: Vec<(u64, u32)>,
+                release_calls: Vec<&'static str>,
+            }
+
+            impl CopyTeardownOps for FakeTeardownOps {
+                fn device_removed(&mut self) -> bool { self.device_removed }
+                fn wait_for_fence(&mut self, fence_value: u64, timeout_ms: u32) -> bool {
+                    self.wait_calls.push((fence_value, timeout_ms));
+                    true
+                }
+                fn release_lists(&mut self) { self.release_calls.push("lists"); }
+                fn release_allocators(&mut self) { self.release_calls.push("allocators"); }
+                fn release_buffers(&mut self) { self.release_calls.push("buffers"); }
+                fn release_fence(&mut self) { self.release_calls.push("fence"); }
+                fn release_queue(&mut self) { self.release_calls.push("queue"); }
+                fn release_device(&mut self) { self.release_calls.push("device"); }
+            }
+
+            const RELEASE_ORDER: &[&str] =
+                &["lists", "allocators", "buffers", "fence", "queue", "device"];
+
+            #[test]
+            fn teardown_wait_plan_skips_when_removed_or_no_signaled_fence() {
+                assert_eq!(teardown_wait_plan(true, Some(7)), TeardownWait::Skip);
+                assert_eq!(teardown_wait_plan(false, None), TeardownWait::Skip);
+                assert_eq!(teardown_wait_plan(false, Some(u64::MAX)), TeardownWait::Skip);
+                assert_eq!(teardown_wait_plan(false, Some(7)), TeardownWait::Wait {
+                    fence_value: 7,
+                    timeout_ms: COPY_ENGINE_TEARDOWN_WAIT_MS,
+                });
+                assert!(COPY_ENGINE_TEARDOWN_WAIT_MS > 0);
+                assert!(
+                    Duration::from_millis(COPY_ENGINE_TEARDOWN_WAIT_MS as u64) * 2
+                        < WORKLOAD_STOP_DEADLINE,
+                    "teardown wait must stay well inside the stop deadline");
+            }
+
+            #[test]
+            fn teardown_skips_wait_when_device_removed_but_still_releases_in_order() {
+                let mut ops = FakeTeardownOps { device_removed: true, ..Default::default() };
+                teardown_copy_engine(&mut ops, Some(12));
+                assert!(ops.wait_calls.is_empty(),
+                    "device removal must never attempt a fence wait");
+                assert_eq!(ops.release_calls.as_slice(), RELEASE_ORDER,
+                    "dependents must be released before the device");
+            }
+
+            #[test]
+            fn teardown_waits_bounded_for_last_signaled_fence_then_releases_in_order() {
+                let mut ops = FakeTeardownOps::default();
+                teardown_copy_engine(&mut ops, Some(12));
+                assert_eq!(ops.wait_calls, vec![(12, COPY_ENGINE_TEARDOWN_WAIT_MS)]);
+                assert_eq!(ops.release_calls.as_slice(), RELEASE_ORDER,
+                    "dependents must be released before the device");
+
+                let mut none = FakeTeardownOps::default();
+                teardown_copy_engine(&mut none, None);
+                assert!(none.wait_calls.is_empty(),
+                    "no signaled fence means nothing to drain");
+                assert_eq!(none.release_calls.as_slice(), RELEASE_ORDER);
+            }
+        }
+    }
 
     const VERTEX_SHADER: &str = r#"
 struct VSOut { float4 position : SV_Position; float2 uv : TEXCOORD0; };
@@ -3108,6 +4080,9 @@ float4 main(VSOut input) : SV_Target {{
         autonomous: Option<AutonomousSchedule>,
         autonomous_started: Instant,
         autonomous_segment: Option<usize>,
+        /// D3D12 copy engine for schedules containing a copy-engine segment;
+        /// `None` for every other schedule (no D3D12 objects are created).
+        copy_engine: Option<d3d12_copy::CopyEngine>,
         burst_gate: BurstGate,
         duration_sec: u64,
         /// Issued-plan traffic of each in-flight submission, indexed like
@@ -3501,6 +4476,91 @@ float4 main(VSOut input) : SV_Target {{
             }
         }
 
+        /// Polls the oldest D3D11 ring slot without blocking. Returns `true`
+        /// when its query completed and the slot retired (moving its bytes to
+        /// the retired totals), `false` while it is still in flight.
+        fn poll_oldest_d3d11_ring(&mut self) -> Result<bool, Submit> {
+            if self.ring.depth() == 0 { return Ok(false); }
+            let oldest = self.ring.oldest();
+            let mut complete = 0u32;
+            let result = unsafe {
+                self.context.GetData(&self.queries[oldest],
+                    Some(&mut complete as *mut u32 as *mut c_void), 4,
+                    D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32)
+            };
+            if let Err(error) = result {
+                let code = error.code().0 as u32;
+                if is_device_removed_code(code) {
+                    self.health.record_tdr();
+                    return Err(Submit::DeviceRemoved(code));
+                }
+                return Err(Submit::Failed(format!(
+                    "D3D11 event query GetData failed (0x{code:08x})")));
+            }
+            if complete == 0 { return Ok(false); }
+            self.ring.retire();
+            self.retired_dram_bytes = self.retired_dram_bytes
+                .saturating_add(self.frame_bytes[oldest]);
+            self.retired_unique_bytes = self.retired_unique_bytes
+                .saturating_add(self.frame_unique_bytes[oldest]);
+            Ok(true)
+        }
+
+        /// Submits one autonomous copy-engine batch on the same selected
+        /// adapter's D3D12 COPY queue. Never falls back to D3D11 work or
+        /// probes; a missing engine is a workload failure, not a silent pass.
+        fn submit_copy_segment(
+            &mut self, autonomous_segment: Option<(usize, SegmentPlan, u64)>,
+        ) -> Submit {
+            let Some((index, plan, in_segment)) = autonomous_segment else {
+                return Submit::Failed("the autonomous copy-engine segment is missing".into());
+            };
+            let Some(engine) = self.copy_engine.as_mut() else {
+                return Submit::Failed(
+                    "the D3D12 copy engine is not available for the copy-engine segment".into());
+            };
+            let count = self.textures.len();
+            let tick = self.tick as u64;
+            let work = TickWork::for_segment(&plan, count, in_segment);
+            if work.copies == 0 {
+                return Submit::Busy;
+            }
+            if let Err(code) = engine.device_health() {
+                if is_device_removed_code(code) {
+                    self.health.record_tdr();
+                    return Submit::DeviceRemoved(code);
+                }
+                return Submit::Failed(format!(
+                    "D3D12 copy engine device health check failed (0x{code:08x})"));
+            }
+            let batch = CopyBatch::for_work(&work, count, tick);
+            let before = engine.retired_totals();
+            let outcome = engine.submit(batch);
+            let after = engine.retired_totals();
+            self.retired_dram_bytes = self.retired_dram_bytes
+                .saturating_add(after.0.saturating_sub(before.0));
+            self.retired_unique_bytes = self.retired_unique_bytes
+                .saturating_add(after.1.saturating_sub(before.1));
+            match outcome {
+                Submit::Submitted => {
+                    self.tick += 1;
+                    self.issued_copies = self.issued_copies.saturating_add(batch.copies);
+                    self.issued_dram_bytes = self.issued_dram_bytes.saturating_add(batch.issued_bytes);
+                    self.issued_unique_bytes = self.issued_unique_bytes.saturating_add(batch.unique_bytes);
+                    self.health.observe_autonomous_segment(index, self.issued_draws,
+                        self.issued_copies, self.issued_unique_bytes);
+                    Submit::Submitted
+                }
+                Submit::Busy => Submit::Busy,
+                Submit::DeviceRemoved(code) => {
+                    self.health.record_tdr();
+                    Submit::DeviceRemoved(code)
+                }
+                Submit::Failed(detail) => Submit::Failed(detail),
+                other => other,
+            }
+        }
+
         pub fn submit(&mut self) -> Submit {
             // Before the ring gate: a hung device may never signal a query, so a
             // `Busy` return here could otherwise spin forever without ever
@@ -3548,42 +4608,11 @@ float4 main(VSOut input) : SV_Target {{
                     return Submit::Busy;
                 }
             }
-            // Backpressure only when the ring is full, i.e. the queue is
-            // actually occupied. Polling a fence before a submission is what
-            // drained the engine between batches; below the ring depth the
-            // other submissions are still queued, so issuing now keeps the GPU
-            // loaded.
-            if self.ring.is_full() {
-                let oldest = self.ring.oldest();
-                let mut complete = 0u32;
-                let result = unsafe {
-                    self.context.GetData(&self.queries[oldest], Some(&mut complete as *mut u32 as *mut c_void),
-                        4, D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32)
-                };
-                if let Err(error) = result {
-                    let code = error.code().0 as u32;
-                    // A removed device commonly surfaces here first; count it as
-                    // a TDR rather than a generic workload error.
-                    if is_device_removed_code(code) {
-                        self.health.record_tdr();
-                        return Submit::DeviceRemoved(code);
-                    }
-                    return Submit::Failed(format!("D3D11 event query GetData failed (0x{code:08x})"));
-                }
-                if complete == 0 { return Submit::Busy; }
-                self.ring.retire();
-                self.retired_dram_bytes = self.retired_dram_bytes
-                    .saturating_add(self.frame_bytes[oldest]);
-                self.retired_unique_bytes = self.retired_unique_bytes
-                    .saturating_add(self.frame_unique_bytes[oldest]);
-            }
             // Autonomous segment selection (elapsed run time, no new IPC).
-            // Placed after poll_readbacks and the ring retire above, so a
-            // burst idle gap still lets retired work and pending readbacks
-            // land, but before any probe is issued: while the gate idles the
-            // thread issues nothing and fabricates no check, and the probe
-            // countdown is untouched. Burst gaps are bounded far below
-            // PROBE_MAX_GAP_MS, so the wall-clock probe bound still holds.
+            // Resolved BEFORE the D3D11 ring gate so a copy-engine segment
+            // never gates on the D3D11 ring. Burst idle still lets completed
+            // work and pending readbacks land, and no probe is issued while
+            // the gate idles.
             let autonomous_segment = self.autonomous_segment_at_now();
             if let Some((index, plan, _)) = autonomous_segment {
                 if self.autonomous_segment != Some(index) {
@@ -3598,6 +4627,33 @@ float4 main(VSOut input) : SV_Target {{
                 if plan.mode == AutonomousMode::BurstGaming && self.burst_gate.should_gap() {
                     let gap = self.burst_gate.next_gap_ms();
                     return Submit::IdleGap(Duration::from_millis(gap));
+                }
+            }
+            // The copy-engine segment runs ONLY on the D3D12 COPY queue. It
+            // skips the D3D11 ring gate, D3D11 probe issue and every D3D11
+            // draw/copy/clear; D3D11 readbacks already polled above still
+            // land, and completed D3D11 ring slots retire opportunistically
+            // without ever returning Busy for them.
+            if autonomous_segment.is_some_and(|(_, plan, _)| plan.mode == AutonomousMode::CopyEngine) {
+                loop {
+                    match self.poll_oldest_d3d11_ring() {
+                        Ok(true) => continue,
+                        Ok(false) => break,
+                        Err(outcome) => return outcome,
+                    }
+                }
+                return self.submit_copy_segment(autonomous_segment);
+            }
+            // Backpressure only when the ring is full, i.e. the queue is
+            // actually occupied. Polling a fence before a submission is what
+            // drained the engine between batches; below the ring depth the
+            // other submissions are still queued, so issuing now keeps the GPU
+            // loaded.
+            if self.ring.is_full() {
+                match self.poll_oldest_d3d11_ring() {
+                    Ok(true) => {}
+                    Ok(false) => return Submit::Busy,
+                    Err(outcome) => return outcome,
                 }
             }
             // The submission countdown keeps the historical cadence; the
@@ -4216,6 +5272,27 @@ float4 main(VSOut input) : SV_Target {{
                 AutonomousSchedule::build(duration_sec, seed, textures.len())
             })
         } else { None };
+        // The D3D12 copy engine is built only for a schedule that contains a
+        // copy-engine segment, after the D3D11 textures exist, on the same
+        // selected adapter. Setup or pool-fit failure fails the start; there
+        // is no silent fallback to D3D11 work or an inconclusive start.
+        let copy_engine = if copy_engine_required(&autonomous) {
+            let reported_total = adapter_description.DedicatedVideoMemory as u64;
+            if !copy_pool_fits(reported_total) {
+                return Err(BuildError {
+                    reason: format!(
+                        "the selected adapter cannot fit the D3D12 copy-engine pool: {} MiB of copy buffers must stay free beside the D3D11 workload and within one sixteenth of the {} MiB reported VRAM",
+                        COPY_POOL_BYTES / (1024 * 1024), reported_total / (1024 * 1024)),
+                    allocation: Some(allocation_summary(&plan, textures.len())),
+                });
+            }
+            Some(d3d12_copy::CopyEngine::new(adapter).map_err(|reason| BuildError {
+                reason,
+                allocation: Some(allocation_summary(&plan, textures.len())),
+            })?)
+        } else {
+            None
+        };
         if let Some(schedule) = &autonomous {
             health.install_autonomous(schedule.clone(), autonomous_started);
         }
@@ -4266,6 +5343,7 @@ float4 main(VSOut input) : SV_Target {{
             autonomous,
             autonomous_started,
             autonomous_segment: None,
+            copy_engine,
             burst_gate: BurstGate::new(AUTONOMOUS_DEFAULT_SEED, 16, BURST_MIN_GAP_MS, BURST_MAX_GAP_MS),
             duration_sec,
             frame_bytes: [0; FRAMES_IN_FLIGHT],
@@ -4461,7 +5539,7 @@ mod tests {
         expected["segmentDwellMs"] = json!(0);
         expected["scheduleSeed"] = json!(AUTONOMOUS_DEFAULT_SEED);
         expected["segmentDraws"] = json!(0);
-        expected["segmentCopies"] = json!(0);
+        expected["segmentCopies"] = Value::Null;
         expected["segmentUniqueBytes"] = json!(0);
         expected["segmentChecks"] = json!(0);
         expected["segmentErrors"] = json!(0);
@@ -5900,10 +6978,12 @@ mod autonomous_contract_tests {
 
         let copy = TickWork::for_mode(AutonomousMode::CopyEngine, 283);
         assert_eq!(copy.draw_calls(), 0, "copy-engine issues no draws");
-        assert!(copy.copies > 0 && copy.clears > 0);
+        assert!(copy.copies > 0);
+        assert_eq!(copy.clears, 0, "copy-engine issues no D3D11 clears");
         assert_eq!(copy.dram_bytes(), 0);
         assert_eq!(copy.total_issued_bytes(), copy.copy_dram_bytes());
-        assert!(copy.unique_dram_bytes(283, 0) > 0, "distinct copy targets count once each");
+        assert_eq!(copy.unique_dram_bytes(283, 0), 4 * TEXTURE_BYTES,
+            "the fixed four-buffer copy pool counts once per submission");
         assert!(copy.unique_dram_bytes(283, 0) <= copy.copy_dram_bytes());
         assert!(copy.planned_submission_period() > Duration::ZERO);
 
@@ -5985,6 +7065,171 @@ mod autonomous_contract_tests {
         assert_eq!(fields["segmentErrors"], json!(0));
         assert_eq!(fields["workloadProfile"], json!("autonomous"));
         assert_eq!(fields["autonomousSchedule"].as_array().unwrap().len(), schedule.segments().len());
+    }
+
+    #[test]
+    fn autonomous_segment_copies_is_null_while_the_current_segment_is_unobserved() {
+        let health = Arc::new(WorkloadHealth::new());
+        let schedule = AutonomousSchedule::build(60, 7, 283);
+        health.install_autonomous(schedule.clone(), Instant::now() - Duration::from_millis(9_500));
+        health.observe_autonomous_segment(0, 100, 7, 1_000_000);
+        let fields = health.autonomous_status_fields();
+        assert_eq!(fields["segmentIndex"], json!(1),
+            "elapsed run time is in the second segment (first dwell 9000 ms)");
+        assert_eq!(fields["mode"], json!("dram-sweep"));
+        assert_eq!(fields["segmentCopies"], Value::Null,
+            "only segment 0 was observed; copies must not leak across the boundary");
+    }
+
+    #[test]
+    fn copy_engine_model_descriptors_rotation_pool_fit_and_schedule_gating_are_pure() {
+        let (dimension, alignment, width, height, depth, mips, format, samples, quality,
+            layout, flags, state) = d3d::copy_buffer_desc_fields();
+        assert_eq!(dimension, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_BUFFER);
+        assert_eq!(alignment, 0);
+        assert_eq!(width, TEXTURE_BYTES);
+        assert_eq!(height, 1);
+        assert_eq!(depth, 1);
+        assert_eq!(mips, 1);
+        assert_eq!(format, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN);
+        assert_eq!((samples, quality), (1, 0));
+        assert_eq!(layout, windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_LAYOUT_ROW_MAJOR);
+        assert_eq!(flags, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE);
+        assert_eq!(state, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON);
+        let (queue_type, priority, queue_flags, node_mask) = d3d::copy_queue_desc_fields();
+        assert_eq!(queue_type, windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COPY);
+        assert_eq!(priority, 0);
+        assert_eq!(queue_flags, windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_QUEUE_FLAG_NONE);
+        assert_eq!(node_mask, 0);
+
+        assert_eq!(d3d::COPY_POOL_BUFFERS, 4);
+        assert_eq!(d3d::COPY_POOL_BYTES, 4 * TEXTURE_BYTES);
+        assert_eq!(d3d::COPY_POOL_BYTES, 144 * 1024 * 1024);
+        assert_eq!(d3d::COPY_SOURCE_BUFFERS.len(), 2);
+        assert_eq!(d3d::COPY_DEST_BUFFERS.len(), 2);
+        assert!(d3d::COPY_SOURCE_BUFFERS.iter().all(|source| !d3d::COPY_DEST_BUFFERS.contains(source)));
+
+        let mut per_destination = std::collections::HashMap::new();
+        let mut per_destination_source = std::collections::HashMap::new();
+        let mut previous = d3d::copy_pair_for(0);
+        for index in 0..COPIES_PER_TICK {
+            let pair = d3d::copy_pair_for(index);
+            assert!(d3d::COPY_SOURCE_BUFFERS.contains(&pair.source));
+            assert!(d3d::COPY_DEST_BUFFERS.contains(&pair.destination));
+            assert_ne!(pair.source, pair.destination, "no self-copy");
+            assert!(!d3d::COPY_DEST_BUFFERS.contains(&pair.source), "destination is never a source");
+            assert!(!d3d::COPY_SOURCE_BUFFERS.contains(&pair.destination), "source is never a destination");
+            if index > 0 {
+                assert_ne!(pair, previous, "pairs rotate every copy");
+            }
+            previous = pair;
+            *per_destination.entry(pair.destination).or_insert(0usize) += 1;
+            *per_destination_source.entry((pair.destination, pair.source)).or_insert(0usize) += 1;
+        }
+        assert_eq!(COPIES_PER_TICK, 64);
+        for destination in d3d::COPY_DEST_BUFFERS {
+            assert_eq!(per_destination.get(&destination), Some(&32));
+            for source in d3d::COPY_SOURCE_BUFFERS {
+                assert_eq!(per_destination_source.get(&(destination, source)), Some(&16));
+            }
+        }
+
+        assert!(d3d::copy_pool_fits(0), "unknown 4 GiB effective total fits the 144 MiB pool");
+        assert!(d3d::copy_pool_fits(4 * GIB));
+        assert!(d3d::copy_pool_fits(12 * GIB));
+        assert!(!d3d::copy_pool_fits(2 * GIB), "one sixteenth of 2 GiB cannot fit 144 MiB");
+        assert!(!d3d::copy_pool_fits(1 * GIB));
+
+        let full = AutonomousSchedule::build(60, 1, 283);
+        assert!(d3d::copy_engine_required(&Some(full)));
+        let subset = AutonomousSchedule::build_with_modes(20, 1, 283, &AutonomousMode::AUTO_TUNING_SUBSET);
+        assert!(!d3d::copy_engine_required(&Some(subset)), "20 s auto-tuning subset has no copy-engine");
+        let custom = AutonomousSchedule::build_with_modes(60, 1, 283,
+            &[AutonomousMode::RampSteps, AutonomousMode::DramSweep]);
+        assert!(!d3d::copy_engine_required(&Some(custom)), "custom modes without copy-engine do not require it");
+        let empty = AutonomousSchedule::build(1, 1, 283);
+        assert!(empty.segments().is_empty());
+        assert!(!d3d::copy_engine_required(&Some(empty)));
+        assert!(!d3d::copy_engine_required(&None));
+    }
+
+    #[test]
+    fn copy_engine_unique_bytes_is_fixed_pool_for_every_count_and_tick() {
+        for count in [2usize, 12, 283, 512] {
+            let work = TickWork::for_mode(AutonomousMode::CopyEngine, count);
+            assert_eq!(work.copies, COPIES_PER_TICK);
+            assert_eq!(work.clears, 0);
+            assert_eq!(work.draw_calls(), 0);
+            assert_eq!(work.copy_dram_bytes(), COPIES_PER_TICK as u64 * TEXTURE_BYTES * 2);
+            assert_eq!(work.total_issued_bytes(), work.copy_dram_bytes());
+            for tick in [0u64, 1, 7, 999] {
+                assert_eq!(work.unique_dram_bytes(count, tick), 4 * TEXTURE_BYTES,
+                    "count={count} tick={tick}");
+                assert_eq!(work.unique_dram_bytes(count, tick), d3d::COPY_UNIQUE_BYTES);
+            }
+        }
+        let zero = TickWork::for_mode(AutonomousMode::CopyEngine, 0);
+        assert_eq!(zero.copies, 0);
+        assert_eq!(zero.unique_dram_bytes(0, 0), 0);
+    }
+
+    #[test]
+    fn copy_engine_segment_plan_uses_the_d3d12_batch_fields() {
+        let schedule = AutonomousSchedule::build(60, 1, 283);
+        let (_, plan, _) = schedule.segments().iter().enumerate()
+            .find(|(_, segment)| segment.mode == AutonomousMode::CopyEngine)
+            .map(|(index, segment)| (index, *segment, 0u64))
+            .expect("full schedule contains copy-engine");
+        let work = TickWork::for_segment(&plan, 283, 0);
+        assert_eq!(work.copies, COPIES_PER_TICK);
+        assert_eq!(work.clears, 0);
+        assert_eq!(work.draw_calls(), 0);
+        let batch = d3d::CopyBatch::for_work(&work, 283, 123);
+        assert_eq!(batch.copies, COPIES_PER_TICK as u64);
+        assert_eq!(batch.issued_bytes, work.copy_dram_bytes());
+        assert_eq!(batch.issued_bytes, COPIES_PER_TICK as u64 * TEXTURE_BYTES * 2);
+        assert_eq!(batch.unique_bytes, 4 * TEXTURE_BYTES);
+        let expectation = autonomous_segment_expectation(AutonomousMode::CopyEngine, plan.dwell_ms, 283);
+        assert!(!expectation.probes_measured);
+        assert_eq!(expectation.expected_checks, 0);
+        assert!(expectation.expected_unique_bytes > 0);
+        assert!(expectation.expected_unique_bytes < expectation.expected_issued_bytes);
+    }
+
+    #[test]
+    fn copy_ring_is_bounded_monotonic_and_retires_only_completed() {
+        let mut ring = d3d::CopyRing::new();
+        assert_eq!(ring.depth(), 0);
+        assert_eq!(ring.next_fence_value(), 1);
+        let mut fences = Vec::new();
+        for index in 0..d3d::COPY_RING_DEPTH {
+            let slot = ring.next_slot().expect("ring has a free slot");
+            let fence = ring.next_fence_value();
+            assert!(ring.push(slot, fence, 100 + index as u64, 10 + index as u64, 1));
+            fences.push(fence);
+        }
+        assert_eq!(fences, vec![1, 2, 3, 4], "fence values strictly increase");
+        assert!(ring.is_full());
+        assert_eq!(ring.next_slot(), None);
+        assert!(!ring.push(0, 5, 1, 1, 1), "a full ring refuses a push");
+        assert!(!ring.push(0, 4, 1, 1, 1), "a non-increasing fence is refused");
+        assert_eq!(ring.retired_issued_bytes(), 0, "nothing retires before its fence");
+        assert_eq!(ring.retire_through(2), 2);
+        assert_eq!(ring.depth(), 2);
+        assert_eq!(ring.oldest().map(|slot| slot.fence_value), Some(3));
+        assert_eq!(ring.retired_issued_bytes(), 100 + 101);
+        assert_eq!(ring.retired_unique_bytes(), 10 + 11);
+        assert_eq!(ring.retired_copies(), 2);
+        assert_eq!(ring.retire_through(2), 0, "an incomplete oldest slot does not retire");
+        assert_eq!(ring.retire_through(4), 2);
+        assert_eq!(ring.depth(), 0);
+        assert_eq!(ring.retired_issued_bytes(), 100 + 101 + 102 + 103);
+        assert_eq!(ring.retired_unique_bytes(), 10 + 11 + 12 + 13);
+        assert_eq!(ring.retired_copies(), 4);
+        let slot = ring.next_slot().expect("retired slot is reusable");
+        let fence = ring.next_fence_value();
+        assert_eq!(fence, 5);
+        assert!(ring.push(slot, fence, 200, 20, 1));
     }
 
     #[cfg(windows)]

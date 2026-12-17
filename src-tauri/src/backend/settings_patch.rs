@@ -1319,10 +1319,16 @@ mod tests {
                         // value, so the registration provably runs first.
                         assert_eq!(before["ocOnBoot"], json!(settings["ocOnBoot"] == json!(true)),
                             "the registration runs before the settings write: {label}");
-                        assert_eq!(before["theme"], json!(match settings["theme"].as_str() {
-                            Some(theme) if THEMES.contains(&theme) => theme,
-                            _ => "dark",
-                        }), "the registration runs before the settings write: {label}");
+                        // Derive the fallback from the normalizer (the store
+                        // runs in advanced mode here) so a future default flip
+                        // cannot break this assertion.
+                        let expected_theme = settings["theme"].as_str()
+                            .filter(|theme| THEMES.contains(theme))
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| crate::backend::settings::normalize_settings(None, "advanced")["theme"]
+                                .as_str().unwrap().to_owned());
+                        assert_eq!(before["theme"], json!(expected_theme),
+                            "the registration runs before the settings write: {label}");
                         let expected_error = !register_ok && kind != BuildKind::Dev && explicit_intent;
                         match result {
                             Ok(next) => {

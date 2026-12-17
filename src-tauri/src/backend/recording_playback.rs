@@ -240,7 +240,6 @@ fn ffmpeg_path(store: &NativeStore) -> Option<PathBuf> {
     }
     if let Some(root) = std::env::current_exe().ok().and_then(|path| path.parent().map(Path::to_path_buf)) {
         roots.push(root.join("resources/recording-runtime"));
-        roots.push(root.join("compatibility-backend/resources/recording-runtime"));
     }
     roots.push(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("recording-runtime"));
     roots.into_iter().map(|root| root.join("bin/64bit/ffmpeg.exe")).find(|path| path.is_file())

@@ -429,31 +429,20 @@ fn helper_integrity(path: &Path) -> bool {
 }
 
 fn helper_candidates() -> Vec<PathBuf> {
+    // Packaged tail: installed layouts keep this destination inside app.asar.unpacked.
     const TAIL: &str = "src/main/sharpening-runtime/ArcPower.ScreenSharpen.exe";
+    // Source checkout location of the helper and its FSR assets.
+    const SOURCE_CHECKOUT: &str = "src-tauri/resources/sharpening-runtime/ArcPower.ScreenSharpen.exe";
     let mut candidates = Vec::new();
     if cfg!(debug_assertions) {
         if let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
-            candidates.push(root.join(TAIL));
+            candidates.push(root.join(SOURCE_CHECKOUT));
         }
     }
     if let Ok(host) = std::env::current_exe() {
         for ancestor in host.ancestors().skip(1).take(5) {
-            candidates.push(ancestor.join("compatibility-backend/resources/app.asar.unpacked").join(TAIL));
             candidates.push(ancestor.join("resources/app.asar.unpacked").join(TAIL));
             candidates.push(ancestor.join("app.asar.unpacked").join(TAIL));
-        }
-    }
-    if let Some(app) = std::env::var_os("ARC_POWER_BROKER_APP_PATH") {
-        let app = PathBuf::from(app);
-        if app.is_dir() {
-            candidates.push(app.join(TAIL));
-        }
-        if let Some(sibling) = app.file_name().and_then(|name| name.to_str()).map(|name| name == "app.asar") {
-            if sibling {
-                if let Some(directory) = app.parent() {
-                    candidates.push(directory.join("app.asar.unpacked").join(TAIL));
-                }
-            }
         }
     }
     candidates
@@ -2976,7 +2965,7 @@ mod tests {
     fn bundled_helper_resolves_from_the_source_checkout_and_matches_the_pin() {
         let path = resolve_helper_path().expect("the source checkout helper path");
         assert!(path.is_file(), "{}", path.display());
-        assert!(path.ends_with("src\\main\\sharpening-runtime\\ArcPower.ScreenSharpen.exe"), "{}", path.display());
+        assert!(path.ends_with("src-tauri\\resources\\sharpening-runtime\\ArcPower.ScreenSharpen.exe"), "{}", path.display());
         assert!(helper_integrity(&path), "the bundled helper and FSR assets must match the production pin");
     }
 

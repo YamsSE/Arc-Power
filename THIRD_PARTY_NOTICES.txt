@@ -10,15 +10,16 @@ below.
   support files.
 - Payload version: `1.0.2` (from `recording-runtime/version.txt`).
 - Upstream source: https://github.com/judehek/ascent-obs
-- The runtime is shipped beside the Electron application rather than inside
-  `app.asar` so its native executable and plugins can be started directly.
+- The runtime is shipped beside the application executable rather than
+  embedded in the application bundle so its native executable and plugins can
+  be started directly.
   The upstream source and component notices remain the authoritative license
   records for this payload; no separate redistribution license is inferred by
   this notice.
 
 ## Intel Graphics Control Library (IGCL) - IntelControlLib.dll v1.0.100
 
-- Component: `src/main/backend/igcl2023/IntelControlLib.dll`
+- Component: `src-tauri/resources/igcl2023/IntelControlLib.dll`
   ("Intel Graphics Control Lib Runtime", v1.0.100, built 2022-09-29,
   Copyright (C) 2022-23 Intel Corporation).
 - License: BSD 3-Clause (reproduced below).
@@ -147,7 +148,7 @@ https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt]
 
 ## PawnIO Setup (the official signed installer)
 
-- Component: `src/main/backend/PawnIO_setup.exe` (version 2.2.0, the
+- Component: `src-tauri/resources/PawnIO_setup.exe` (version 2.2.0, the
   OFFICIAL signed edition - Authenticode: CN=namazso.eu, O=namazso,
   issued by GLOBALTRUST 2015 CODESIGNING 1, valid to 2027-08-05). The app
   runs it silently once (-install -silent) when the PawnIO device is
@@ -176,12 +177,12 @@ back to the built-in DXGI sampler.
 
 ## LibreHardwareMonitor - hardware telemetry bridge
 
-- Component: `src/main/telemetry/lhm-runtime/`, including the read-only
+- Component: `src-tauri/resources/lhm-runtime/`, including the read-only
   `ArcPower.LhmBridge.exe` bridge and the managed
   `LibreHardwareMonitorLib.dll` payload.
 - Version: LibreHardwareMonitor 0.9.6, net472 release payload, pinned to
   upstream revision `3d331e3370efb858411f19511373eff65a218701`. The bridge
-  source is `src/main/telemetry/lhm-bridge/ArcPower.LhmBridge.cs`; it is an
+  source is `src-tauri/source/lhm-bridge/ArcPower.LhmBridge.cs`; it is an
   Arc Power integration file and is separate from the upstream library.
 - License: Mozilla Public License 2.0 (MPL-2.0). The license text is
   reproduced in `LICENSES/MPL-2.0.txt`.
@@ -204,11 +205,11 @@ back to the built-in DXGI sampler.
 
 ## AMD FidelityFX Super Resolution 1 (EASU and RCAS)
 
-- Component: `src/main/sharpening-runtime/fsr1/` (EASU/RCAS HLSL and shader
+- Component: `src-tauri/resources/sharpening-runtime/fsr1/` (EASU/RCAS HLSL and shader
   support headers), used by Arc Power's selected-window scaling path.
 - Copyright: Copyright (c) 2021 Advanced Micro Devices, Inc.
 - License: MIT. The complete license text is included as
-  `src/main/sharpening-runtime/fsr1/LICENSE.txt` and is shipped with the
+  `src-tauri/resources/sharpening-runtime/fsr1/LICENSE.txt` and is shipped with the
   source assets.
 - Upstream source: https://github.com/GPUOpen-Effects/FidelityFX-FSR
 - Arc Power compiles the included shader source at runtime; no LSFG or

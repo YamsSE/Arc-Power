@@ -226,6 +226,17 @@ fn profile_name(value:Option<&Value>)->&'static str {
         _=>"soak",
     }
 }
+/// Largest integer a JS number represents exactly; copy-evidence counters
+/// above it cannot round-trip, so the sanitizer nulls them.
+const STABILITY_MAX_SAFE_INTEGER:u64=9_007_199_254_740_991;
+fn safe_non_negative_integer(value:&Value)->Option<u64> {
+    if let Some(integer)=value.as_u64() {
+        return (integer<=STABILITY_MAX_SAFE_INTEGER).then_some(integer);
+    }
+    let number=value.as_f64()?;
+    (number.is_finite()&&number>=0.0&&number.fract()==0.0&&number<9_007_199_254_740_992.0)
+        .then_some(number as u64)
+}
 /// Whitelist one persisted segment-evidence row. Unknown verdicts become
 /// `inconclusive` (never a pass) and unknown fields are dropped; a missing
 /// numeric reading stays null instead of being zero-filled, so an idle or
@@ -264,6 +275,21 @@ fn clean_segment_evidence(value:&Value)->Result<Option<Value>,String> {
             "verdict":verdict,
             "failingGate":failing,
         });
+        // Copy-engine diagnostics are opt-in per key: a legacy row without
+        // them stays byte-identical, and explicit null stays null, never 0.
+        if row.get("copyEnginePeakUtilPct").is_some() {
+            let peak=finite(row.get("copyEnginePeakUtilPct"))
+                .filter(|value|*value>=0.0&&*value<=100.0);
+            entry["copyEnginePeakUtilPct"]=peak.map_or(Value::Null,|value|json!(value));
+        }
+        if row.get("copyEngineSamples").is_some() {
+            entry["copyEngineSamples"]=safe_non_negative_integer(&row["copyEngineSamples"])
+                .map_or(Value::Null,|value|json!(value));
+        }
+        if row.get("segmentCopies").is_some() {
+            entry["segmentCopies"]=safe_non_negative_integer(&row["segmentCopies"])
+                .map_or(Value::Null,|value|json!(value));
+        }
         if let Some(fell)=row.get("freqFellDuringIdle").and_then(Value::as_bool) {
             entry["freqFellDuringIdle"]=json!(fell);
         }
@@ -1070,6 +1096,83 @@ mod tests {
         assert_eq!(report["outcome"],"aborted", "a failed segment can never be a pass");
         let legacy=normalize_stability_report(&json!({"deviceKey":"gpu-a","outcome":"passed"}),&clock).unwrap().unwrap();
         assert!(legacy.get("segmentEvidence").is_none() && legacy.get("scheduleSeed").is_none() && legacy.get("loadProfile").is_none());
+    }
+
+    #[test]
+    fn segment_copy_engine_diagnostics_round_trip_and_legacy_rows_stay_identical() {
+        let clock=Clock{ms:1000.0,iso:"fixed".into()};
+        let legacy=json!({
+            "deviceKey":"gpu-a","loadProfile":"autonomous","outcome":"passed",
+            "segmentEvidence":[{"mode":"load","segmentIndex":2,"dwellMs":30000,
+                "meanPowerW":150.0,"artifactChecks":12,"verdict":"pass","failingGate":null}]
+        });
+        let legacy_report=normalize_stability_report(&legacy,&clock).unwrap().unwrap();
+        let clean=&legacy_report["segmentEvidence"][0];
+        assert!(clean.get("copyEnginePeakUtilPct").is_none(),"legacy row must not gain copy fields");
+        assert!(clean.get("copyEngineSamples").is_none());
+        assert!(clean.get("segmentCopies").is_none());
+        let element=json!({"mode":"copy-engine","segmentIndex":4,"dwellMs":6000,
+            "copyEnginePeakUtilPct":80.0,"copyEngineSamples":12,"segmentCopies":42,
+            "verdict":"pass","failingGate":null,"extra":"dropped"});
+        let input=json!({"deviceKey":"gpu-a","loadProfile":"autonomous","outcome":"passed",
+            "segmentEvidence":[element]});
+        let report=normalize_stability_report(&input,&clock).unwrap().unwrap();
+        let clean=&report["segmentEvidence"][0];
+        assert_eq!(clean["copyEnginePeakUtilPct"],json!(80.0));
+        assert_eq!(clean["copyEngineSamples"],json!(12));
+        assert_eq!(clean["segmentCopies"],json!(42));
+        assert!(clean.get("extra").is_none());
+        assert_eq!(normalize_stability_report(&report,&clock).unwrap().unwrap(),report,
+            "re-normalization is idempotent");
+    }
+
+    #[test]
+    fn segment_copy_engine_diagnostics_sanitize_invalid_values_to_null() {
+        let clock=Clock{ms:1000.0,iso:"fixed".into()};
+        for peak in [json!(100.1),json!(-0.1),json!("80"),json!("NaN"),json!(f64::NAN),
+            json!({}),Value::Null] {
+            let input=json!({"deviceKey":"gpu-a","outcome":"passed",
+                "segmentEvidence":[{"mode":"copy-engine","verdict":"pass",
+                    "copyEnginePeakUtilPct":peak}]});
+            let report=normalize_stability_report(&input,&clock).unwrap().unwrap();
+            assert_eq!(report["segmentEvidence"][0]["copyEnginePeakUtilPct"],Value::Null,
+                "peak {peak}");
+        }
+        for value in [json!(-1),json!(1.5),json!("42"),json!(9_007_199_254_740_992u64),
+            json!(u64::MAX),json!(f64::NAN),json!({}),Value::Null] {
+            for key in ["copyEngineSamples","segmentCopies"] {
+                let mut row=json!({"mode":"copy-engine","verdict":"pass"});
+                row[key]=value.clone();
+                let input=json!({"deviceKey":"gpu-a","outcome":"passed","segmentEvidence":[row]});
+                let report=normalize_stability_report(&input,&clock).unwrap().unwrap();
+                let clean=&report["segmentEvidence"][0];
+                assert!(clean.get(key).is_some(),"{key} present in input stays present");
+                assert_eq!(clean[key],Value::Null,"{key} {value}");
+            }
+        }
+        let boundary=json!({"deviceKey":"gpu-a","outcome":"warning","segmentEvidence":[
+            {"mode":"copy-engine","verdict":"inconclusive","failingGate":"copy-evidence",
+                "copyEnginePeakUtilPct":0.0,"copyEngineSamples":0,"segmentCopies":0},
+            {"mode":"copy-engine","verdict":"inconclusive","failingGate":"copy-evidence",
+                "copyEnginePeakUtilPct":100.0,"copyEngineSamples":9_007_199_254_740_991u64,
+                "segmentCopies":9_007_199_254_740_991u64},
+            {"mode":"copy-engine","verdict":"inconclusive","failingGate":"copy-evidence",
+                "copyEnginePeakUtilPct":Value::Null,"copyEngineSamples":Value::Null,
+                "segmentCopies":Value::Null}
+        ]});
+        let report=normalize_stability_report(&boundary,&clock).unwrap().unwrap();
+        let rows=report["segmentEvidence"].as_array().unwrap();
+        assert_eq!(rows[0]["copyEnginePeakUtilPct"],json!(0.0));
+        assert_eq!(rows[0]["copyEngineSamples"],json!(0));
+        assert_eq!(rows[0]["segmentCopies"],json!(0));
+        assert_eq!(rows[1]["copyEnginePeakUtilPct"],json!(100.0));
+        assert_eq!(rows[1]["copyEngineSamples"],json!(9_007_199_254_740_991u64));
+        assert_eq!(rows[1]["segmentCopies"],json!(9_007_199_254_740_991u64));
+        assert_eq!(rows[2]["copyEnginePeakUtilPct"],Value::Null);
+        assert_eq!(rows[2]["copyEngineSamples"],Value::Null);
+        assert_eq!(rows[2]["segmentCopies"],Value::Null);
+        assert_eq!(normalize_stability_report(&report,&clock).unwrap().unwrap(),report,
+            "re-normalization is idempotent");
     }
 
     #[test]

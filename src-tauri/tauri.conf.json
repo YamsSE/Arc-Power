@@ -5,7 +5,7 @@
   "identifier": "com.yams.arcpower",
   "build": { "frontendDist": "../tauri-dist/frontend" },
   "app": {
-    "withGlobalTauri": true,
+    "withGlobalTauri": false,
     "windows": [],
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: http://arc-power-media.localhost; media-src 'self' http://arc-power-media.localhost; connect-src ipc: http://ipc.localhost; object-src 'none'; frame-src 'none'; base-uri 'self'; form-action 'none'",

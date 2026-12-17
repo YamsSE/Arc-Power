@@ -20,7 +20,7 @@ import type { VfCurvePoint } from './vf-curve.ts';
 //
 // Test durations are per stage: the power-limit and voltage steps settle
 // quickly (5 s each, two separate windows), while core runs a 20 s window per
-// step followed by a 60 s final validation at the last passing step.
+// step followed by a 60 s final stability test at the last passing step.
 
 export const AUTO_OC_CAP_MHZ = 175;
 export const AUTO_OC_STEP_MHZ = 25;
@@ -36,10 +36,10 @@ export const AUTO_OC_FINAL_VALIDATION_SEC = 60;
 /**
  * The Stability workload cadence every Auto Tuning window asks for (the shared
  * stability default). One constant so the opt-in supervised test on the Tuning
- * page cannot drift from the final validation's own cadence.
+ * page cannot drift from the final stability test's own cadence.
  */
 export const AUTO_OC_CADENCE_MS = 600;
-/** Bounded step-down retests after a failed final validation. */
+/** Bounded step-down retests after a failed final stability test. */
 export const AUTO_OC_FINAL_VALIDATION_STEP_DOWNS = 2;
 /** Default/global window kept for plan-level compatibility. */
 export const AUTO_OC_SOAK_SEC = AUTO_OC_CORE_SOAK_SEC;
@@ -51,6 +51,16 @@ export const AUTO_OC_VOLT_FLOOR_V = -0.2;
 /** VRAM target/step in display MHz. The device range/units are read at runtime. */
 export const AUTO_OC_VRAM_TARGET_MHZ = 2500;
 export const AUTO_OC_VRAM_STEP_MHZ = 25;
+/**
+ * The mock preview clock advance per now() call.
+ *
+ * The runner's stale-feed watchdog allows a running window 5 s of clock with
+ * no new sample, and it reads now() twice per poll iteration. A 5 s step
+ * therefore read as a 10 s gap and killed the first continuous core window as
+ * workload-hung (no result, no fly-in). 1 s keeps every iteration well under
+ * the watchdog while the whole preview still finishes in seconds.
+ */
+export const AUTO_OC_PREVIEW_CLOCK_STEP_MS = 1000;
 export const AUTO_OC_VRAM_SOAK_SEC = 8;
 export const AUTO_OC_VRAM_SETTLE_SEC = 3;
 /** Measured per-step overhead allowance: apply, read-back, settle and window. */
@@ -431,7 +441,7 @@ export function planVramStage(input: AutoOcStageInput, options: AutoOcPlanOption
   const step = Math.max(requestedStep, deviceStep);
   const steps: number[] = [];
   for (let candidate = current + step; candidate <= target + 1e-9; candidate += step) {
-    const snapped = round(snapToDeviceGrid(candidate, min, step), 3);
+    const snapped = round(snapToDeviceGrid(candidate, min, deviceStep), 3);
     if (snapped <= current + 1e-9) continue;
     if (snapped > target + 1e-9) break;
     steps.push(snapped);
@@ -658,7 +668,7 @@ export function autoOcPreflight(facts: AutoOcFacts): AutoOcRefusal | null {
   if (facts.fanControl && facts.fanMode !== 'auto') return { code: 'fan-not-auto', message: 'Set the fan to Auto first.' };
   if (facts.activeProfile) return { code: 'manual-profile-active', message: "Deactivate this GPU's saved profile first." };
   if (facts.arcSleepActive) return { code: 'arc-sleep-active', message: 'Stop Arc Sleep first.' };
-  if (facts.stabilityRunning) return { code: 'stability-active', message: 'Wait for the Stability Lab run to finish.' };
+  if (facts.stabilityRunning) return { code: 'stability-active', message: 'Wait for the stability test run to finish.' };
   return null;
 }
 
@@ -1204,7 +1214,7 @@ export function autoOcStressEvidence(
   };
 }
 
-/** Classify one completed (or aborted) soak using the Stability Lab data. */
+/** Classify one completed (or aborted) soak using the stability test data. */
 export function classifyAutoOcSoak(
   status: AutoOcSoakStatus | null | undefined,
   abortTemperatureC = AUTO_OC_ABORT_TEMP_C,
@@ -1241,10 +1251,10 @@ export function classifyAutoOcSoak(
     return {
       outcome: 'driver-fault',
       detail: renderFault
-        ? 'WebView2 ' + renderFault.kind + ' during stress test; counters cannot clear it.'
+        ? 'WebView2 ' + renderFault.kind + ' during stability test; counters cannot clear it.'
         : driverFaults > 0
-          ? driverFaults + ' Display driver fault(s) during the stress test.'
-          : 'A Display driver fault occurred during the stress test.',
+          ? driverFaults + ' Display driver fault(s) during the stability test.'
+          : 'A Display driver fault occurred during the stability test.',
     };
   }
   const reason = status.abortReason ?? null;
@@ -1253,7 +1263,7 @@ export function classifyAutoOcSoak(
     return {
       outcome: 'tdr',
       detail: tdr > 0
-        ? tdr + ' TDR / device-removed event(s) during the stress test.'
+        ? tdr + ' TDR / device-removed event(s) during the stability test.'
         : 'The run aborted on a GPU hang / TDR.',
     };
   }
@@ -1263,11 +1273,11 @@ export function classifyAutoOcSoak(
     return {
       outcome: 'artifact',
       detail: (artifacts > 0 ? artifacts + ' artifact/readback mismatch(es)' : 'An artifact readback mismatch')
-        + (checks > 0 ? ' of ' + checks + ' check(s)' : '') + ' during the stress test.',
+        + (checks > 0 ? ' of ' + checks + ' check(s)' : '') + ' during the stability test.',
     };
   }
   // The status carries the monitor's LIFETIME total; only the delta since the
-  // run started is evidence for this stress test (pre-existing records are common).
+  // run started is evidence for this stability test (pre-existing records are common).
   const wheaTotal = Number(status.whea?.errorCount ?? 0);
   const wheaBaseline = Number(status.whea?.baselineErrorCount ?? 0);
   const wheaDelta = Number.isFinite(wheaTotal) && Number.isFinite(wheaBaseline)
@@ -1277,7 +1287,7 @@ export function classifyAutoOcSoak(
     return {
       outcome: 'whea',
       detail: wheaDelta > 0
-        ? wheaDelta + ' new WHEA record(s) during the stress test (monitor total ' + wheaTotal + ').'
+        ? wheaDelta + ' new WHEA record(s) during the stability test (monitor total ' + wheaTotal + ').'
         : 'The run aborted on a WHEA error.',
     };
   }
@@ -1293,11 +1303,11 @@ export function classifyAutoOcSoak(
     };
   }
   if (reason === 'workload-error') {
-    return { outcome: 'aborted', detail: 'The stress workload failed (workload-error), so the stress test proved nothing.' };
+    return { outcome: 'aborted', detail: 'The stress workload failed (workload-error), so the stability test proved nothing.' };
   }
   if (reason) return { outcome: 'aborted', detail: String(reason) };
   if (status.state === 'aborted') {
-    return { outcome: 'aborted', detail: 'The stability run aborted before the stress test completed.' };
+    return { outcome: 'aborted', detail: 'The stability run aborted before the stability test completed.' };
   }
   const breaches = Number(status.thresholdBreaches ?? 0);
   const samples = Number(status.sampleCount ?? 0);
@@ -1310,7 +1320,7 @@ export function classifyAutoOcSoak(
   // A native warning is a stage-local result (step back and continue), not a
   // dead-run outcome.
   if (outcome === 'warning') {
-    return { outcome: 'warning', detail: 'The Stability Lab reported a warning for this window.' };
+    return { outcome: 'warning', detail: 'The stability test reported a warning for this window.' };
   }
   const completed = outcome === 'passed' || outcome === 'completed' || outcome === null;
   if (completed && samples > 0 && checks > 0) {

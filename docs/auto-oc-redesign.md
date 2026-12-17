@@ -26,7 +26,13 @@ Implemented now (renderer):
   abort.
 - `auto-oc-runner.ts` runs the stages, journals before every apply, verifies
   every read-back, steps back per stage (PL/voltage continue, core ends the
-  sweep) and restores the captured pre-sweep tuple before clearing the journal.
+  sweep) and, on an unsuccessful run, restores the captured pre-sweep tuple
+  before clearing the journal. A successful run defers the apply
+  (`deferApply`): the tuned tuple stays live, the journal is retained and the
+  **Auto Tune Result** fly-in decides - **Apply Auto Tune** / **Apply Safe Auto
+  Tune** commit the tested (or one-step-safer) tuple, **Dismiss** restores the
+  captured pre-sweep tuple. The comparison rows and the safe target come from
+  the pure `pure/auto-tuning-apply.ts`.
   Any soak `state !== 'running'` is terminal; `thermal-abort`, `tdr`,
   `aborted`, `timeout`, `unavailable` and `no-workload` abort the whole
   sweep (`failed`/`warning` remain stage-local). A **slow window** -

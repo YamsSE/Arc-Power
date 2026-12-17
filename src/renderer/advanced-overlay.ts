@@ -93,10 +93,10 @@ import {
   buildGraphicsSettings,
   isGraphicsControlDirtyVsApplied,
 } from './pure/graphics.ts';
-import { isValidTheme } from './pure/theme.ts';
+import { DEFAULT_THEME, isValidTheme } from './pure/theme.ts';
 import { formatGpuMemoryGb, gpuMemoryLabel } from './pure/gpu-memory.ts';
 import { normalizeOverlayStats } from './pure/overlay.ts';
-import { RECORDING_RESOLUTION_OPTIONS, clampRecordingFps, cloneRecordingSettings, mergeRecordingSettings, recordingBitrateRange, recordingCaptureTargetControlKey, recordingCaptureTargetFromKey, recordingCaptureTargetOptionGroups, recordingEncoderSelectOptions, recordingFpsOptions, recordingPhysicalSelectionForId } from './pure/recording.ts';
+import { RECORDING_MOCK_UNAVAILABLE_DETAIL, RECORDING_MOCK_UNAVAILABLE_TITLE, RECORDING_RESOLUTION_OPTIONS, clampRecordingFps, cloneRecordingSettings, isMockHost, mergeRecordingSettings, recordingBitrateRange, recordingCaptureTargetControlKey, recordingCaptureTargetFromKey, recordingCaptureTargetOptionGroups, recordingEncoderSelectOptions, recordingFpsOptions, recordingPhysicalSelectionForId } from './pure/recording.ts';
 import { isAlchemistGpuName } from './pure/hardware-icons.ts';
 import { showAdvancedModeConfirm } from './components/confirm-dialog.ts';
 
@@ -176,6 +176,7 @@ let recordingQuickActionBusy = false;
 let recordingQuickApplying = false;
 let recordingQuickDirty = false;
 let recordingQuickError: string | null = null;
+let mockRecordingNoticeLogged = false;
 let streamQuickStatus: StreamStatus = { state: 'disconnected', connected: false };
 let streamQuickScenes: StreamScene[] = [];
 let streamQuickSceneId: string | null = null;
@@ -225,7 +226,7 @@ function stopTelemetryRetry(): void {
 }
 
 function applyAdvancedTheme(theme: string): void {
-  const normalized = isValidTheme(theme) ? theme : 'dark';
+  const normalized = isValidTheme(theme) ? theme : DEFAULT_THEME;
   document.documentElement.dataset.theme = normalized;
   try {
     const url = new URL(window.location.href);
@@ -550,6 +551,10 @@ async function resolveAdvancedOverlaySelection(): Promise<{ devices: DeviceInfo[
 
 async function boot(): Promise<void> {
   const bootGeneration = panelGeneration;
+  // This panel has no health push; read the existing health channel once so
+  // the recording tab can tell a mock host (no capture runtime) from a real
+  // one. No new IPC surface is added.
+  store.set({ health: await api.health().catch(() => null) });
   const selection = await resolveAdvancedOverlaySelection();
   const pushed = pendingSelection;
   pendingSelection = null;
@@ -1703,6 +1708,26 @@ function renderRecording(): void {
   clear(contentEl);
   const view = el('div', { class: 'adv-view recording-view' });
   view.append(el('div', { class: 'adv-view-heading' }, [el('p', { class: 'adv-view-title', text: 'Recording' })]));
+  if (isMockHost(store.get().health)) {
+    // Explicit mock state: no spinner and no capture settings load, because
+    // the runtime, hub actions and media playback cannot exist on this host.
+    if (!mockRecordingNoticeLogged) {
+      mockRecordingNoticeLogged = true;
+      console.log('[advanced-overlay] unavailable in mock mode - recording capture controls and media playback are disabled');
+    }
+    view.append(el('section', { class: 'adv-recording-panel', role: 'status' }, [
+      el('div', { class: 'adv-recording-panel-heading' }, [
+        el('div', {}, [
+          el('span', { class: 'adv-recording-eyebrow', text: 'Capture controls' }),
+          el('h2', { class: 'adv-recording-panel-title', text: RECORDING_MOCK_UNAVAILABLE_TITLE }),
+        ]),
+        el('span', { class: 'adv-recording-status-dot', 'aria-hidden': 'true' }),
+      ]),
+      el('p', { class: 'adv-recording-panel-note', text: RECORDING_MOCK_UNAVAILABLE_DETAIL }),
+    ]));
+    contentEl.append(view);
+    return;
+  }
   if (recordingQuickLoading || !recordingQuickInitialized) {
     view.append(el('p', { class: 'page-subtitle', text: recordingQuickError ?? 'Loading recording settings…' }));
     contentEl.append(view);

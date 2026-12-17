@@ -1,5 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// The broker wire codec is still exercised by its own tests and by the
+// retained fail-closed compatibility surface; native-only runs never open a
+// broker pipe.
+#[allow(dead_code)]
 mod protocol;
 mod transport;
 mod lifecycle;
@@ -17,14 +21,13 @@ mod tray_menu;
 mod recording_status_pill;
 mod update_hub;
 mod startup_update;
-use base64::Engine;
 use rand::RngCore;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    io::{BufReader, Write},
+    io::Write,
     path::PathBuf,
-    process::{Child, Stdio},
+    process::Child,
     sync::{mpsc, Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -37,6 +40,7 @@ static BOOT_APPLY_REPORT: OnceLock<
     arc_power_tauri::backend::host_apply::BootApplyReportStore,
 > = OnceLock::new();
 use arc_power_tauri::backend::boot_diagnostics::WorkerEvent as BootDiagnosticEvent;
+use arc_power_tauri::backend::settings::DEFAULT_THEME;
 static BOOT_DIAGNOSTIC: Mutex<Option<mpsc::SyncSender<BootDiagnosticEvent>>> = Mutex::new(None);
 
 fn start_boot_diagnostic(
@@ -110,19 +114,20 @@ fn boot_apply_report_store(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BootApplyOutcomeRoute {
     NativeReport,
-    Compatibility,
     NoReport,
 }
 
 fn boot_apply_outcome_route(
     native_boot_apply_owner: bool,
     mock_mode: bool,
-    compatibility_writer_present: bool,
 ) -> BootApplyOutcomeRoute {
-    if native_boot_apply_owner && !mock_mode {
+    if mock_mode {
+        // Mock has no native boot apply and no compatibility service, so the
+        // renderer gets an explicit "no outcome" (null), never a broker round
+        // trip.
+        BootApplyOutcomeRoute::NoReport
+    } else if native_boot_apply_owner {
         BootApplyOutcomeRoute::NativeReport
-    } else if compatibility_writer_present {
-        BootApplyOutcomeRoute::Compatibility
     } else {
         BootApplyOutcomeRoute::NoReport
     }
@@ -269,12 +274,16 @@ fn install_panic_hook() {
         previous(info);
     }));
 }
+/// The optional compatibility-service pipe writer. Native-only builds never
+/// construct one, but every consumer fails closed on its absence instead of
+/// unwrapping.
+#[allow(dead_code)]
 struct Writer { stdin: transport::PipeStream, next_id: u64 }
 
 /// Every broker IPC lock is recovered, never unwrapped, matching the crate-wide
 /// `PoisonError::into_inner` convention. A panic while a broker lock is held
 /// would otherwise poison it for the life of the process, and `fail()` runs on
-/// the pipe-reader thread: a panic there kills the reader and takes response
+/// the worker threads that deliver responses: a panic there takes response
 /// delivery for every in-flight request with it. Each of these locks only
 /// guards a flag (`writer`), an owned pipe handle (`child`) or one entry at a
 /// time in a request map (`pending`), so using the poisoned value is safe:
@@ -333,7 +342,6 @@ struct Broker {
     startup_splash_lifecycle: std::sync::atomic::AtomicU8,
     startup_splash_timeout_elapsed: std::sync::atomic::AtomicBool,
     startup_main_ready: std::sync::atomic::AtomicBool,
-    last_store_request: std::sync::atomic::AtomicU64,
     build_kind: arc_power_tauri::backend::native_system::BuildKind,
     mock_mode: bool,
     /// True when this elevated, non-mock Tauri host owns startup profile apply.
@@ -714,17 +722,17 @@ fn native_fps_poll_owned(role: &str, channel: &str, mock_mode: bool) -> bool {
     channel == "fps-poll" && !mock_mode && matches!(role, "main" | "overlay")
 }
 
-/// Run the native main-window close bridge action. Mock runs and other window
-/// roles keep the compatibility service's existing close handling.
+/// Run the native main-window close bridge action for the main role. Mock
+/// runs are native too: with no tray the product close policy exits the
+/// process. Other window roles keep the compatibility service's close handling.
 fn native_window_close_request(
     channel: &str,
     role: &str,
-    mock_mode: bool,
     args: &Value,
     handle_close: impl FnOnce() -> bool,
     on_failure: impl FnOnce(),
 ) -> Result<Option<Value>, String> {
-    if mock_mode || role != "main" || channel != "window-close" { return Ok(None); }
+    if role != "main" || channel != "window-close" { return Ok(None); }
     let arc_power_tauri::backend::wire::WireValue::Array(payloads) =
         arc_power_tauri::backend::wire::decode(args)? else {
             return Err("Expected argument array".into());
@@ -919,11 +927,11 @@ fn startup_main_should_be_visible(settings: Result<Value, String>) -> bool {
     !settings.ok().and_then(|value| value.get("startMinimized").and_then(Value::as_bool)).unwrap_or(false)
 }
 
-fn native_startup_reveal_expected(
-    mock_mode: bool,
-    build_kind: arc_power_tauri::backend::native_system::BuildKind,
-) -> bool {
-    !mock_mode && !matches!(build_kind, arc_power_tauri::backend::native_system::BuildKind::Dev)
+/// The native host reveals its own main window after startup in every
+/// non-mock build, including Dev: the compatibility service used to perform
+/// that window operation and no longer runs.
+fn native_startup_reveal_expected(mock_mode: bool) -> bool {
+    !mock_mode
 }
 
 fn native_startup_handoff_ready(
@@ -1055,12 +1063,9 @@ mod startup_reveal_tests {
     }
 
     #[test]
-    fn native_reveal_is_enabled_only_for_non_mock_packaged_hosts() {
-        use arc_power_tauri::backend::native_system::BuildKind;
-        assert!(native_startup_reveal_expected(false, BuildKind::Installed));
-        assert!(native_startup_reveal_expected(false, BuildKind::Portable));
-        assert!(!native_startup_reveal_expected(false, BuildKind::Dev));
-        assert!(!native_startup_reveal_expected(true, BuildKind::Installed));
+    fn native_reveal_is_enabled_for_every_non_mock_host_including_dev() {
+        assert!(native_startup_reveal_expected(false));
+        assert!(!native_startup_reveal_expected(true));
     }
 
     #[test]
@@ -1502,8 +1507,7 @@ impl arc_power_tauri::backend::game_session_hub::SessionEnvironment for NativeSe
 }
 
 impl Broker {
-    fn start(app: tauri::AppHandle) -> Result<Arc<Self>, String> {        // Development-only compatibility runtime is supplied by the launcher,
-        // never by renderer parameters. Distribution packaging remains gated.
+    fn start(app: tauri::AppHandle) -> Result<Arc<Self>, String> {
         let data_root = PathBuf::from(std::env::var_os("APPDATA").ok_or("APPDATA is unavailable for native storage")?).join("ArcPower");
         let mock_mode = lifecycle::mock_selected(&std::env::args().skip(1).collect::<Vec<_>>(), std::env::var("RID_BACKEND").as_deref().ok());
         let mode = if mock_mode && std::env::var("RID_MOCK_STOCK_MODE").as_deref() != Ok("1") { "advanced" } else { "stock" };
@@ -1552,63 +1556,13 @@ impl Broker {
         let contract: Value = serde_json::from_str(CONTRACT).map_err(|e| e.to_string())?;
         let ready = readiness::Readiness::new();
         let (host_events, event_receiver) = mpsc::sync_channel(256);
-        // Packaged, elevated runs need no compatibility service: every renderer
-        // and private channel is native. Dev/mock runs still use the broker so
-        // the differential fixtures keep exercising the shared contracts.
-        let headless = !mock_mode && !matches!(build_kind, arc_power_tauri::backend::native_system::BuildKind::Dev);
-        if headless {
-            let mut channels = contract_set(&contract, "invokeChannels");
-            channels.extend(contract_set(&contract, "eventChannels"));
-            ready.publish(readiness::Phase::Services, channels);
-        }
-        let service = if headless {
-            None
-        } else {
-        let runtime = runtime::discover()?;
-        let server = transport::PipeServer::create()?;
-        let mut command = runtime::command(&runtime);
-        command.arg("--tauri-broker")
-            .env("ARC_POWER_TAURI_SESSION", &session)
-            .env("ARC_POWER_TAURI_PIPE", server.path())
-            .env("ARC_POWER_TAURI_HOST_PID", std::process::id().to_string())
-            .env("ARC_POWER_TAURI_HOST_EXECUTABLE", std::env::current_exe().map_err(|e| e.to_string())?)
-            // The native host owns ocOnBoot applies; tell the compatibility
-            // service to skip its window-path boot apply so nothing runs twice.
-            .env("ARC_POWER_NATIVE_BOOT_APPLY",
-                if !mock_mode && arc_power_tauri::backend::arc_sleep_system::host_elevated() { "1" } else { "0" })
-            // The native host owns recording toast notifications in the same
-            // elevated non-mock runs; Electron must not create a second one.
-            .env("ARC_POWER_NATIVE_RECORDING_TOAST",
-                if !mock_mode && arc_power_tauri::backend::arc_sleep_system::host_elevated() { "1" } else { "0" })
-            .env_remove("ELECTRON_RUN_AS_NODE")
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-        let launch_args: Vec<String> = std::env::args().skip(1).collect();
-        lifecycle::validate_launch_args(&launch_args)?;
-        command.args(launch_args);
-        #[cfg(windows)] {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
-        let mut child = command.spawn().map_err(|e| format!("Cannot start compatibility broker: {e}"))?;
-        let stdout = child.stdout.take().ok_or("Broker stdout unavailable")?;
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            while let Ok(Some(line)) = protocol::read_bounded_line(&mut reader) {
-                eprint!("{}", String::from_utf8_lossy(&line[..line.len().min(16384)]));
-            }
-        });
-        let pipe = match server.accept(child.id(), Duration::from_secs(120)) {
-            Ok(pipe) => pipe,
-            Err(error) => { let _ = child.kill(); let _ = child.wait(); return Err(error); }
-        };
-        let stdin = pipe.try_clone().map_err(|e| e.to_string())?;
-        let pid = child.id();
-        Some((child, stdin, pipe, pid))
-        };
-        let (child, stdin, pipe, broker_pid) = match service {
-            Some((child, stdin, pipe, pid)) => (Some(child), Some(stdin), Some(pipe), Some(pid)),
-            None => (None, None, None, None),
-        };
+        // Brokerless in every build: packaged runs were already native-only,
+        // and Dev/mock no longer spawn the compatibility service either. A
+        // channel with no native arm fails closed in `Broker::request`
+        // instead of waiting on a broker that never starts.
+        let mut channels = contract_set(&contract, "invokeChannels");
+        channels.extend(contract_set(&contract, "eventChannels"));
+        ready.publish(readiness::Phase::Services, channels);
         let mut session_identity: Option<arc_power_tauri::backend::postprocess_sharpening::IdentityGuard> = None;
         if !mock_mode {
             let emit_app = app.clone();
@@ -1619,11 +1573,13 @@ impl Broker {
             });
             let reload: arc_power_tauri::backend::postprocess_sharpening::ReloadHook =
                 Arc::new(host_shell::request_reload);
+            // Native-only: the host is the only process, so there is no
+            // compatibility broker to exclude from the foreground identity.
             let identity = arc_power_tauri::backend::postprocess_sharpening::IdentityGuard {
                 host_pid: std::process::id(),
-                broker_pid: broker_pid.map(|pid| pid as u32),
+                broker_pid: None,
                 host_exe: std::env::current_exe().ok().map(|path| path.to_string_lossy().into_owned()),
-                broker_exe: runtime::discover().ok().map(|runtime| runtime.executable.to_string_lossy().into_owned()),
+                broker_exe: None,
             };
             session_identity = Some(identity.clone());
             arc_power_tauri::backend::postprocess_sharpening::set_runtime_hooks(emit, identity, reload)
@@ -1691,7 +1647,7 @@ impl Broker {
             use arc_power_tauri::backend::stability_whea::{PowerShellWheaReader, WheaMonitor};
             use arc_power_tauri::backend::stability_workload::D3d11Workload;
             let reports = NativeReportSink::new(native_store.root().to_path_buf())
-                .map_err(|error| format!("Native Stability Lab storage unavailable: {error}"))?;
+                .map_err(|error| format!("Native Stability test storage unavailable: {error}"))?;
             let emit_app = app.clone();
             let sample_telemetry = telemetry.clone();
             let sample_rtss = rtss_osd.clone();
@@ -1782,8 +1738,8 @@ impl Broker {
                 loader, hotkey, display, Box::new(NativeAdvancedOverlayWindows { app: panel_app }))))
         };
         let broker = Arc::new(Self {
-            session, writer: Mutex::new(stdin.map(|stdin| Writer { stdin, next_id: 1 })),
-            child: Mutex::new(child),
+            session, writer: Mutex::new(None),
+            child: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             ready,
             permitted: contract_set(&contract, "invokeChannels"), events: contract_set(&contract, "eventChannels"),
@@ -1798,7 +1754,7 @@ impl Broker {
             failed: std::sync::atomic::AtomicBool::new(false),
             failure_close_requested: std::sync::atomic::AtomicBool::new(false),
             maintenance_pending: std::sync::atomic::AtomicBool::new(false),
-            maintenance_boot_ready: std::sync::atomic::AtomicBool::new(headless),
+            maintenance_boot_ready: std::sync::atomic::AtomicBool::new(true),
             maintenance_native_boot_ready: std::sync::atomic::AtomicBool::new(false),
             startup_reconcile_ready: std::sync::atomic::AtomicBool::new(mock_mode),
             weak_self: std::sync::OnceLock::new(),
@@ -1828,7 +1784,6 @@ impl Broker {
             startup_splash_lifecycle: std::sync::atomic::AtomicU8::new(SPLASH_PENDING),
             startup_splash_timeout_elapsed: std::sync::atomic::AtomicBool::new(false),
             startup_main_ready: std::sync::atomic::AtomicBool::new(false),
-            last_store_request: std::sync::atomic::AtomicU64::new(0),
             build_kind, mock_mode, native_boot_apply_owner, unclean_previous_session,
         });
         let _ = broker.weak_self.set(Arc::downgrade(&broker));
@@ -2173,45 +2128,6 @@ impl Broker {
                 if let Some(service) = broker.advanced_overlay.as_ref() { service.poll(); }
             });
         }
-        if let Some(pipe) = pipe {
-        let reading = broker.clone();
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(pipe);
-            let failure = loop {
-                match protocol::read_bounded_line(&mut reader) {
-                    Ok(Some(line)) => match protocol::parse_frame(&line, &reading.session) {
-                        Ok(Some(frame)) => if let Err(error) = reading.receive(&app, frame) { break error; },
-                        Ok(None) => { eprint!("{}", String::from_utf8_lossy(&line[..line.len().min(16384)])); },
-                        Err(error) => break error,
-                    },
-                    Ok(None) => break "Compatibility broker exited".into(),
-                    Err(error) => break format!("Compatibility broker transport failed: {error}"),
-                }
-            };
-            reading.fail(&failure);
-            if !reading.closing.load(std::sync::atomic::Ordering::SeqCst) {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                let status = loop {
-                    let status = recovered_lock(&reading.child).as_mut()
-                        .and_then(|child| child.try_wait().ok().flatten());
-                    if status.is_some() || Instant::now() >= deadline { break status; }
-                    std::thread::sleep(Duration::from_millis(25));
-                };
-                if status.is_some_and(|status| status.success()) {
-                    reading.allow_exit.store(true, std::sync::atomic::Ordering::SeqCst);
-                    exit_log_write("broker-exited-clean", 0);
-                    app.exit(0);
-                } else if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = app.emit_to("main", "arc-power:broker-failed", &failure);
-                } else {
-                    reading.allow_exit.store(true, std::sync::atomic::Ordering::SeqCst);
-                    exit_log_write("broker-failed", 1);
-                    app.exit(1);
-                }
-            }
-        });
-        }
         Ok(broker)
     }
 
@@ -2314,224 +2230,6 @@ impl Broker {
             broker.allow_exit.store(true, std::sync::atomic::Ordering::SeqCst);
             app.exit(0);
         });
-    }
-
-    fn receive(self: &Arc<Self>, app: &tauri::AppHandle, frame: Value) -> Result<(), String> {
-        match frame["kind"].as_str() {
-            Some("native-store-request") => {
-                if frame.as_object().is_none_or(|object| object.keys().any(|key| !["v","session","kind","id","method","args"].contains(&key.as_str()))) {
-                    return Err("Invalid native storage frame".into());
-                }
-                let id = frame["id"].as_u64().filter(|id| *id > 0 && *id <= 9_007_199_254_740_991).ok_or("Invalid native storage request ID")?;
-                let previous = self.last_store_request.load(std::sync::atomic::Ordering::SeqCst);
-                if id <= previous { return Err("Replayed native storage request".into()); }
-                self.last_store_request.store(id, std::sync::atomic::Ordering::SeqCst);
-                let method = frame["method"].as_str().ok_or("Invalid native storage method")?;
-                if matches!(method, "apply-transaction-begin" | "apply-transaction-activate"
-                    | "apply-transaction-finish" | "apply-transaction-cancel") {
-                    if self.mock_mode {
-                        self.send(json!({"kind":"native-store-response","id":id,"ok":false,
-                            "error":{"message":"Native apply transactions are unavailable in mock mode"}}))?;
-                        return Ok(());
-                    }
-                    let transactions = self.apply_transactions.clone();
-                    let args = frame["args"].clone();
-                    if method == "apply-transaction-begin" {
-                        // Insert the ticket while still on the ordered pipe
-                        // reader. Only the wait moves to a worker, preserving
-                        // frame order without blocking later cancel/activate.
-                        let prepared = match transactions.prepare_native_store_begin(&args) {
-                            Ok(prepared) => prepared,
-                            Err(message) => {
-                                self.send(json!({"kind":"native-store-response","id":id,"ok":false,
-                                    "error":{"message":message}}))?;
-                                return Ok(());
-                            }
-                        };
-                        let request_id = prepared.request_id().to_owned();
-                        let worker_transactions = transactions.clone();
-                        let worker_broker = Arc::clone(self);
-                        let worker = std::thread::Builder::new()
-                            .name("arc-native-apply-transaction".into())
-                            .spawn(move || {
-                                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    worker_transactions.wait_prepared_begin(prepared).and_then(|reservation| {
-                                        arc_power_tauri::backend::wire::encode_json(&json!({
-                                            "token": reservation.token,
-                                            "sequence": reservation.sequence,
-                                        }))
-                                    })
-                                })).unwrap_or_else(|_| Err("Native apply transaction failed before completion".into()));
-                                let response = match outcome {
-                                    Ok(value) => json!({"kind":"native-store-response","id":id,"ok":true,"value":value}),
-                                    Err(message) => json!({"kind":"native-store-response","id":id,"ok":false,"error":{"message":message}}),
-                                };
-                                if let Err(error) = worker_broker.send(response) { worker_broker.fail(&error); }
-                            });
-                        if let Err(error) = worker {
-                            // spawn() drops its closure on failure; release the
-                            // synchronously inserted ticket and tombstone its
-                            // request ID before acknowledging the failure.
-                            let _ = transactions.cancel(&request_id);
-                            self.send(json!({"kind":"native-store-response","id":id,"ok":false,
-                                "error":{"message":format!("Could not start native apply transaction worker: {error}")}}))?;
-                        }
-                        return Ok(());
-                    }
-
-                    // These operations take only the coordinator mutex briefly.
-                    // In particular, cancel is handled synchronously so it can
-                    // remove a prepared ticket before its wait worker runs.
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        transactions.handle_native_store_request(method, &args)
-                    })).unwrap_or_else(|_| Err("Native apply transaction failed before completion".into()));
-                    let response = match outcome {
-                        Ok(value) => json!({"kind":"native-store-response","id":id,"ok":true,"value":value}),
-                        Err(message) => json!({"kind":"native-store-response","id":id,"ok":false,"error":{"message":message}}),
-                    };
-                    self.send(response)?;
-                    return Ok(());
-                }
-                if matches!(method, "temperature-refusal-cache-read"
-                    | "temperature-refusal-cache-record" | "temperature-refusal-cache-poison") {
-                    let outcome = if self.mock_mode {
-                        Err("Native temperature refusal cache is unavailable in mock mode".to_owned())
-                    } else {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            arc_power_tauri::backend::services::handle_temperature_refusal_cache_request(
-                                method, &frame["args"],
-                            )
-                        })).unwrap_or_else(|_| Err("Native temperature refusal cache failed before completion".into()))
-                    };
-                    let response = match outcome {
-                        Ok(value) => json!({"kind":"native-store-response","id":id,"ok":true,"value":value}),
-                        Err(message) => json!({"kind":"native-store-response","id":id,"ok":false,"error":{"message":message}}),
-                    };
-                    self.send(response)?;
-                    return Ok(());
-                }
-                if !self.mock_mode {
-                    let channel = match method {
-                        "update-check" => Some("update:check"),
-                        "update-download" => Some("update:download"),
-                        "update-install" => Some("update:install"),
-                        _ => None,
-                    };
-                    if let Some(channel) = channel {
-                        if channel == "update:check"
-                            && update_hub::check_intent(&frame["args"]).ok() == Some("startup")
-                        {
-                            if let Some(outcome) = self.startup_update.cached_startup_result() {
-                                let outcome = outcome.and_then(|value| arc_power_tauri::backend::wire::encode_json(&value));
-                                let response = match outcome {
-                                    Ok(value) => json!({"kind":"native-store-response","id":id,"ok":true,"value":value}),
-                                    Err(message) => json!({"kind":"native-store-response","id":id,"ok":false,"error":{"message":message}}),
-                                };
-                                self.send(response)?;
-                                return Ok(());
-                            }
-                        }
-                        let worker_broker = Arc::clone(self);
-                        let worker_app = app.clone();
-                        let worker_args = frame["args"].clone();
-                        let build_kind = self.build_kind;
-                        let worker = std::thread::Builder::new()
-                            .name("arc-native-updater".into())
-                            .spawn(move || {
-                                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    update_hub::handle(&worker_app, "main", channel, &worker_args, build_kind)
-                                })).unwrap_or_else(|_| Err("Native update operation failed before completion".into()));
-                                let response = match outcome {
-                                    Ok(value) => json!({"kind":"native-store-response","id":id,"ok":true,"value":value}),
-                                    Err(message) => json!({"kind":"native-store-response","id":id,"ok":false,"error":{"message":message}}),
-                                };
-                                if let Err(error) = worker_broker.send(response) { worker_broker.fail(&error); }
-                            });
-                        if let Err(error) = worker {
-                            self.send(json!({"kind":"native-store-response","id":id,"ok":false,
-                                "error":{"message":format!("Could not start native update worker: {error}")}}))?;
-                        }
-                        return Ok(());
-                    }
-                }
-                // An unavailable platform dependency must fail this request;
-                // it must not terminate the private reader or invent a result.
-                let store = Arc::clone(&self.native_store);
-                let args = frame["args"].clone();
-                if method == "patch-settings" {
-                    // Compatibility boot reconciliation/reset writes are
-                    // atomic field patches, but still join the settings save
-                    // queue. Run off the pipe reader so a patch queued behind
-                    // a delegated broker save cannot block that save's own
-                    // native-store callbacks.
-                    let worker_broker = Arc::clone(self);
-                    let worker = std::thread::Builder::new()
-                        .name("arc-settings-patch".into())
-                        .spawn(move || {
-                            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                arc_power_tauri::backend::settings_patch::with_save_queue(|| {
-                                    store.invoke("patch-settings", &args)
-                                })
-                            })).unwrap_or_else(|_| Err("Native settings patch failed before completion".into()));
-                            let response = match outcome {
-                                Ok(value) => json!({"kind":"native-store-response","id":id,"ok":true,"value":value}),
-                                Err(message) => json!({"kind":"native-store-response","id":id,"ok":false,"error":{"message":message}}),
-                            };
-                            if let Err(error) = worker_broker.send(response) { worker_broker.fail(&error); }
-                        });
-                    if let Err(error) = worker {
-                        self.send(json!({"kind":"native-store-response","id":id,"ok":false,
-                            "error":{"message":format!("Could not start settings patch worker: {error}")}}))?;
-                    }
-                    return Ok(());
-                }
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.invoke(method, &args)))
-                    .unwrap_or_else(|_| Err("Native storage operation failed before completion; reload its state before retrying".into()));
-                let response = match outcome {
-                    Ok(value) => json!({"kind":"native-store-response","id":id,"ok":true,"value":value}),
-                    Err(message) => json!({"kind":"native-store-response","id":id,"ok":false,"error":{"message":message}}),
-                };
-                self.send(response)?;
-            }
-            Some("ready") => {
-                let channels = frame["channels"].as_array().ok_or("Missing broker channel manifest")?.iter()
-                    .map(|value| value.as_str().map(str::to_owned).ok_or("Invalid broker channel"))
-                    .collect::<Result<HashSet<_>, _>>()?;
-                let phase_name = match frame.get("phase") { Some(value) => Some(value.as_str().ok_or("Invalid broker readiness phase")?), None => None };
-                let phase = readiness::Phase::parse(phase_name)?;
-                self.ready.publish(phase, channels);
-            }
-            Some("response") => {
-                let id = frame["id"].as_u64().ok_or("Invalid broker response id")?;
-                if let Some(sender) = recovered_lock(&self.pending).remove(&id) {
-                    let result = if frame["ok"] == true { Ok(frame["value"].clone()) }
-                        else { Err(frame["error"]["message"].as_str().or_else(|| frame["error"].as_str()).map(str::to_owned).unwrap_or_else(|| frame["error"].to_string())) };
-                    let _ = sender.send(result);
-                }
-            }
-            Some("event") => {
-                let channel = frame["channel"].as_str().ok_or("Invalid broker event")?;
-                let target = frame["target"].as_str().ok_or("Missing broker event target")?;
-                let payload = json!({"channel":channel,"args":frame["args"]});
-                let allowed = roles::role(target).is_some_and(|role| if role == "main" { self.events.contains(channel) }
-                    else { self.role_events.get(role).is_some_and(|events| events.contains(channel)) });
-                if allowed && app.get_webview_window(target).is_some() {
-                    app.emit_to(target, "arc-power:broker-event", payload.clone()).map_err(|e| e.to_string())?;
-                }
-                if target == "main" {
-                    let labels: Vec<String> = app.webview_windows().into_keys().collect();
-                    for label in advanced_overlay_event_targets(channel, self.mock_mode, &self.role_events, labels.iter()) {
-                        // One failed panel must not terminate the broker reader;
-                        // the main delivery above keeps its existing contract.
-                        let _ = app.emit_to(label.as_str(), "arc-power:broker-event", payload.clone());
-                    }
-                }
-            }
-            Some("host-op") => { apply_host_operation(app, &frame)?; }
-            Some("fatal") => return Err(frame["error"].as_str().unwrap_or("Broker fatal error").into()),
-            _ => return Err("Unknown broker frame kind".into()),
-        }
-        Ok(())
     }
 
     fn shutdown(&self) {
@@ -4774,12 +4472,18 @@ fn host_boot_apply(broker: &Arc<Broker>, app: &tauri::AppHandle) -> bool {
     result
 }
 
-fn handle_native_tray_rebuild<T>(
+fn handle_native_tray_rebuild(
     channel: &str,
-    _mock_mode: bool,
-    rebuild: impl FnOnce() -> Result<T, String>,
-) -> Option<Result<T, String>> {
-    (channel == "tray-rebuild").then(rebuild)
+    mock_mode: bool,
+    rebuild: impl FnOnce() -> Result<Value, String>,
+) -> Option<Result<Value, String>> {
+    if channel != "tray-rebuild" { return None; }
+    if mock_mode {
+        // No tray is created in mock runs, so a rebuild is an explicit no-op
+        // success instead of touching tray state that does not exist.
+        return Some(Ok(json!({"ok":true})));
+    }
+    Some(rebuild())
 }
 
 #[tauri::command]
@@ -4848,12 +4552,7 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         }).await.map_err(|error| error.to_string())?;
     }
     if role == "main" && channel == "boot-apply-outcome" {
-        let compatibility_writer_present = recovered_lock(&broker.writer).is_some();
-        match boot_apply_outcome_route(
-            broker.native_boot_apply_owner,
-            broker.mock_mode,
-            compatibility_writer_present,
-        ) {
+        match boot_apply_outcome_route(broker.native_boot_apply_owner, broker.mock_mode) {
             BootApplyOutcomeRoute::NativeReport => {
                 // The report store is put into `starting` before the detached
                 // boot worker is launched. Wait off the async runtime thread so
@@ -4869,7 +4568,6 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
                 .map_err(|error| error.to_string())?;
                 return arc_power_tauri::backend::wire::encode_json(&report);
             }
-            BootApplyOutcomeRoute::Compatibility => {}
             BootApplyOutcomeRoute::NoReport => {
                 return arc_power_tauri::backend::wire::encode_json(&Value::Null);
             }
@@ -4994,12 +4692,12 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
             update_hub::handle(&app, &target, &channel, &args, build_kind)
         }).await.map_err(|error| error.to_string())?;
     }
-    if let Some(reply) = native_window_close_request(&channel, role, broker.mock_mode, &args,
+    if let Some(reply) = native_window_close_request(&channel, role, &args,
         || { handle_native_main_close(&window.app_handle(), &window, &broker); true },
         || broker.close_failed(window.app_handle().clone()))? {
         return Ok(reply);
     }
-    if !broker.mock_mode && channel == "window-minimize" {
+    if channel == "window-minimize" {
         let arc_power_tauri::backend::wire::WireValue::Array(payloads) =
             arc_power_tauri::backend::wire::decode(&args)? else {
                 return Err("Expected argument array".into());
@@ -5009,7 +4707,7 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         broker.host_event_to(&target, "minimize", json!({}));
         return Ok(json!({"t":"undefined"}));
     }
-    if !broker.mock_mode && channel == "window-maximize-toggle" {
+    if channel == "window-maximize-toggle" {
         let arc_power_tauri::backend::wire::WireValue::Array(payloads) =
             arc_power_tauri::backend::wire::decode(&args)? else {
                 return Err("Expected argument array".into());
@@ -5044,7 +4742,7 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         }
     }
     if arc_power_tauri::backend::stability_runtime::StabilityRuntime::should_handle(&channel, broker.mock_mode) {
-        let Some(service) = broker.stability.clone() else { return Err("Stability Lab is unavailable".into()); };
+        let Some(service) = broker.stability.clone() else { return Err("Stability test is unavailable".into()); };
         let channel = channel.clone();
         let args = args.clone();
         let active_invocation = active_invocation.clone();
@@ -5087,7 +4785,7 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
                 .unwrap_or_else(|| Err("Device selection service is unavailable".into()))
         }).await.map_err(|error| error.to_string())?;
     }
-    if !broker.mock_mode && matches!(channel.as_str(), "overlay:get-state" | "overlay:toggle" | "overlay-resize") {
+    if matches!(channel.as_str(), "overlay:get-state" | "overlay:toggle" | "overlay-resize") {
         let result = if arc_power_tauri::backend::rtss_osd::RtssOsdHub::handles_overlay(&broker.native_store) {
             match channel.as_str() {
             "overlay:get-state" => broker.rtss_osd.state(),
@@ -5326,6 +5024,12 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         }
         return result;
     }
+    if broker.mock_mode {
+        // Wave 2 (TD1): the native mock is the only backend a mock run may
+        // use. A channel it does not serve fails closed here instead of
+        // waiting on a compatibility broker that mock no longer spawns.
+        return Err(format!("{channel} is not available in mock mode"));
+    }
     let active_invocation = active_invocation.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _active_invocation = active_invocation;
@@ -5375,8 +5079,9 @@ async fn renderer_ready(window: tauri::WebviewWindow, state: tauri::State<'_, Ar
         }
         let native_recording_pill = role == Some("recording-status-pill")
             && broker.recording_status_pill.is_some();
-        if role == Some("splash") && broker.mock_mode { broker.wait_channel_ready("splash:update-choice")?; }
-        else if wait_for_device_manifest_before_renderer_ready(role, native_recording_pill) {
+        // Mock runs have no startup splash and no update prompt (TD6), so a
+        // splash role never waits on `splash:update-choice` here.
+        if wait_for_device_manifest_before_renderer_ready(role, native_recording_pill) {
             broker.wait_channel_ready("list-devices")?;
         }
         if native_recording_pill {
@@ -5495,7 +5200,7 @@ pub(crate) fn create_auxiliary_window(app: &tauri::AppHandle, target: &str, role
     if role == "main" || roles::role(target) != Some(role) { return Err("Invalid auxiliary role label".into()); }
     if app.get_webview_window(target).is_some() { return Err("Auxiliary target already exists".into()); }
     let document = roles::document(role).ok_or("Unknown auxiliary role")?;
-    let (red, green, blue) = roles::theme_background(theme.unwrap_or("dark")).ok_or("Invalid auxiliary theme")?;
+    let (red, green, blue) = roles::theme_background(theme.unwrap_or(DEFAULT_THEME)).ok_or("Invalid auxiliary theme")?;
     let mut url = url::Url::parse(&format!("tauri://localhost/{document}")).map_err(|e| e.to_string())?;
     if let Some(theme) = theme {
         url.query_pairs_mut().append_pair("theme", theme);
@@ -6577,6 +6282,18 @@ fn acquire_single_instance() -> Option<windows_sys::Win32::Foundation::HANDLE> {
 #[cfg(not(windows))]
 fn acquire_single_instance() -> Option<()> { None }
 
+/// Wave 2 (TD7/R5): mock runs have no recording engine and no fixture media.
+/// Every media request gets this deterministic, bounded 404 instead of a wait
+/// on a broker channel a brokerless mock can never publish.
+fn mock_media_unavailable_response() -> Result<tauri::http::Response<Vec<u8>>, String> {
+    tauri::http::Response::builder()
+        .status(404)
+        .header("content-type", "text/plain; charset=utf-8")
+        .header("cache-control", "no-store")
+        .body(b"Media playback is unavailable in mock mode".to_vec())
+        .map_err(|error| error.to_string())
+}
+
 fn main() {
     // The standard setup's uninstaller asks this binary for the profile-cleanup
     // decision. Answer argv after the panic hook (so a failure in this mode still
@@ -6641,12 +6358,6 @@ fn main() {
         Err(error) => { eprintln!("{error}"); std::process::exit(1); },
         _ => {}
     }
-    if lifecycle::is_boot_apply(&launch_args) {
-        match runtime::run_boot_apply() {
-            Ok(code) => std::process::exit(code),
-            Err(error) => { eprintln!("{error}"); std::process::exit(1); }
-        }
-    }
     // Only one Arc Power instance may own the tray, overlays, hotkeys and
     // recording engine. Mock runs (smoke/UI tests) are exempt so parallel
     // harnesses still work; a second real launch exits quietly.
@@ -6654,7 +6365,7 @@ fn main() {
     // newer registered Arc Power before it can claim the single-instance
     // mutex below or start the broker/backend. The internal worker modes
     // above (portable update, registry helper, installer handoff, relaunch
-    // waiter, boot-apply) dispatch and exit before this point, and the
+    // waiter) dispatch and exit before this point, and the
     // guard itself skips portable, mock, and already-redirected launches.
     // A spawn failure fails closed: starting the stale UI would silently
     // hide the newer registered build.
@@ -6691,34 +6402,16 @@ fn main() {
             let mock = broker.mock_mode;
             std::thread::spawn(move || {
                 let response = (|| -> Result<tauri::http::Response<Vec<u8>>, String> {
+                    if mock { return mock_media_unavailable_response(); }
                     let url = protocol::media_source_url(&request.uri().to_string())?;
                     let method = request.method().as_str();
                     if !matches!(method, "GET" | "HEAD") { return Err("Unsupported media method".into()); }
                     let range = request.headers().get("range").and_then(|value| value.to_str().ok());
-                    if mock {
-                        let mut headers = json!({});
-                        if let Some(range) = range { headers["range"] = json!(range); }
-                        broker.wait_channel_ready("recording-clip-url")?;
-                        let value = broker.request(json!({"kind":"media","target":"main","request":{"url":url,"method":method,"headers":headers}}))?;
-                        let status = value["status"].as_u64().filter(|status| matches!(status, 200 | 206 | 404 | 405 | 413 | 416 | 500)).ok_or("Invalid media status")? as u16;
-                        let bytes = base64::engine::general_purpose::STANDARD.decode(value["bodyBase64"].as_str().unwrap_or("")).map_err(|error| error.to_string())?;
-                        if bytes.len() > protocol::MAX_MEDIA_BODY { return Err("Media response exceeds bounded range limit".into()); }
-                        let mut response = tauri::http::Response::builder().status(status);
-                        if let Some(headers) = value["headers"].as_object() {
-                            for name in ["content-type", "content-length", "content-range", "accept-ranges", "cache-control"] {
-                                if let Some(value) = headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).and_then(|(_, value)| value.as_str()) {
-                                    response = response.header(name, value);
-                                }
-                            }
-                        }
-                        response.body(bytes).map_err(|error| error.to_string())
-                    } else {
-                        let media = arc_power_tauri::backend::recording_playback::serve(
-                            &broker.native_store, &url, method, range, protocol::MAX_MEDIA_BODY)?;
-                        let mut response = tauri::http::Response::builder().status(media.status);
-                        for (name, value) in media.headers { response = response.header(name, value); }
-                        response.body(media.body).map_err(|error| error.to_string())
-                    }
+                    let media = arc_power_tauri::backend::recording_playback::serve(
+                        &broker.native_store, &url, method, range, protocol::MAX_MEDIA_BODY)?;
+                    let mut response = tauri::http::Response::builder().status(media.status);
+                    for (name, value) in media.headers { response = response.header(name, value); }
+                    response.body(media.body).map_err(|error| error.to_string())
                 })().unwrap_or_else(|error| tauri::http::Response::builder().status(404).body(error.into_bytes()).unwrap());
                 responder.respond(response);
             });
@@ -6731,7 +6424,7 @@ fn main() {
             let navigation_app = app.handle().clone();
             let mut builder = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("renderer/index.html".into()))
                 .title("Arc Power").inner_size(1280.0, 820.0).min_inner_size(980.0, 640.0)
-                .decorations(false).visible(false).background_color(tauri::webview::Color(13, 17, 23, 255))
+                .decorations(false).visible(false).background_color(tauri::webview::Color(7, 10, 28, 255))
                 .on_navigation(move |url| {
                     let allowed = protocol::trusted_main_url(url);
                     if allowed {
@@ -6762,7 +6455,7 @@ fn main() {
             }
             let broker = Broker::start(app.handle().clone()).map_err(std::io::Error::other)?;
             let startup_splash_expected = should_start_native_startup_update(&broker, &setup_launch_args);
-            let startup_main_reveal_expected = native_startup_reveal_expected(broker.mock_mode, broker.build_kind);
+            let startup_main_reveal_expected = native_startup_reveal_expected(broker.mock_mode);
             broker.startup_main_reveal_expected.store(startup_main_reveal_expected, std::sync::atomic::Ordering::SeqCst);
             broker.startup_splash_expected.store(startup_splash_expected, std::sync::atomic::Ordering::SeqCst);
             if startup_splash_expected {
@@ -6789,6 +6482,10 @@ fn main() {
             // readiness events that arrived during setup.
             broker.startup_configuration_ready.store(true, std::sync::atomic::Ordering::SeqCst);
             reconcile_failed_main_startup(app.handle(), &broker);
+            // Mock never reaches the renderer-ready handoff, so reveal its main
+            // window here: the compatibility service used to issue that window
+            // operation and no longer runs.
+            if broker.mock_mode { reveal_native_main_after_startup(app.handle(), &broker); }
             dismiss_startup_splash_when_renderers_ready(app.handle(), &broker);
             #[cfg(windows)]
             install_process_failure_handler(&window)?;
@@ -6808,7 +6505,13 @@ fn main() {
                         }
                     } else {
                         api.prevent_close();
-                        if target == "main" && state.failed.load(std::sync::atomic::Ordering::SeqCst) {
+                        if target == "main" && state.mock_mode {
+                            // Mock runs have no tray, so the product close policy
+                            // is a plain exit - never a hide or a broker "close".
+                            if let Some(main_window) = window.app_handle().get_webview_window("main") {
+                                handle_native_main_close(window.app_handle(), &main_window, state.inner());
+                            }
+                        } else if target == "main" && state.failed.load(std::sync::atomic::Ordering::SeqCst) {
                             state.inner().close_failed(window.app_handle().clone());
                         } else if roles::role(target) == Some("tray-menu") {
                             // The menu is a reusable hidden surface, never a
@@ -7085,28 +6788,22 @@ mod tests {
         assert!(phases.is_empty(), "the tray path records no boot phases: {phases:?}");
     }
     #[test]
-    fn boot_report_route_uses_native_owner_even_when_compatibility_writer_exists() {
-        // Elevated non-mock dev can have both an Electron writer and a native
-        // boot worker. Writer presence must not select the legacy query path.
+    fn boot_report_route_prefers_the_native_owner_and_never_queries_a_broker() {
+        // Elevated non-mock runs with a native boot worker read the native
+        // report store.
         assert_eq!(
-            boot_apply_outcome_route(true, false, true),
+            boot_apply_outcome_route(true, false),
             BootApplyOutcomeRoute::NativeReport
         );
-        // A writer-present host without native boot ownership must preserve
-        // Electron's legacy response.
         assert_eq!(
-            boot_apply_outcome_route(false, false, true),
-            BootApplyOutcomeRoute::Compatibility
-        );
-        assert_eq!(
-            boot_apply_outcome_route(true, true, true),
-            BootApplyOutcomeRoute::Compatibility,
-            "mock runs keep the Electron compatibility result"
-        );
-        assert_eq!(
-            boot_apply_outcome_route(false, false, false),
+            boot_apply_outcome_route(true, true),
             BootApplyOutcomeRoute::NoReport,
-            "without a native owner or compatibility writer there is no outcome source"
+            "mock runs never query a compatibility broker"
+        );
+        assert_eq!(
+            boot_apply_outcome_route(false, false),
+            BootApplyOutcomeRoute::NoReport,
+            "without a native owner there is no outcome source"
         );
     }
 
@@ -7440,14 +7137,24 @@ mod tests {
     }
 
     #[test]
-    fn mock_tray_rebuild_requests_route_to_the_native_tray() {
+    fn mock_tray_rebuild_is_a_no_op_success_and_real_runs_rebuild() {
         let mut rebuilt = false;
         let result = handle_native_tray_rebuild("tray-rebuild", true, || {
             rebuilt = true;
             Ok(json!({"ok":true}))
         });
         assert_eq!(result, Some(Ok(json!({"ok":true}))));
-        assert!(rebuilt);
+        assert!(!rebuilt, "mock runs have no tray to rebuild");
+
+        let mut real_rebuild = false;
+        assert_eq!(
+            handle_native_tray_rebuild("tray-rebuild", false, || {
+                real_rebuild = true;
+                Ok(json!({"ok":true}))
+            }),
+            Some(Ok(json!({"ok":true})))
+        );
+        assert!(real_rebuild);
 
         let mut unrelated_rebuild = false;
         assert_eq!(
@@ -7511,24 +7218,33 @@ mod tests {
     }
 
     #[test]
-    fn native_window_close_preserves_broker_policy_and_mock_routing() {
+    fn mock_media_requests_get_a_bounded_explicit_404() {
+        let response = mock_media_unavailable_response().unwrap();
+        assert_eq!(response.status(), 404);
+        assert!(response.body().len() <= protocol::MAX_MEDIA_BODY,
+            "the mock 404 body must stay inside the bounded media limit");
+        assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.body(), b"Media playback is unavailable in mock mode");
+    }
+
+    #[test]
+    fn native_window_close_is_main_owned_and_non_main_roles_stay_delegated() {
         use arc_power_tauri::backend::wire;
         use std::cell::Cell;
         let no_args = wire::encode_json(&json!([])).unwrap();
         let extra_arg = wire::encode_json(&json!([true])).unwrap();
         let closes = Cell::new(0);
         let failures = Cell::new(0);
-        let reply = native_window_close_request("window-close", "main", false, &no_args,
+        let reply = native_window_close_request("window-close", "main", &no_args,
             || { closes.set(closes.get() + 1); true }, || failures.set(failures.get() + 1)).unwrap();
         assert_eq!(reply, Some(json!({"t":"undefined"})));
         assert_eq!(closes.get(), 1);
 
-        assert_eq!(native_window_close_request("window-close", "main", true, &no_args,
+        assert_eq!(native_window_close_request("window-close", "overlay", &no_args,
             || { closes.set(closes.get() + 1); true }, || failures.set(failures.get() + 1)).unwrap(), None);
-        assert_eq!(native_window_close_request("window-close", "overlay", false, &no_args,
-            || { closes.set(closes.get() + 1); true }, || failures.set(failures.get() + 1)).unwrap(), None);
-        assert_eq!(closes.get(), 1, "mock and non-main requests must stay brokered");
-        assert!(native_window_close_request("window-close", "main", false, &extra_arg,
+        assert_eq!(closes.get(), 1, "non-main requests must stay delegated");
+        assert!(native_window_close_request("window-close", "main", &extra_arg,
             || { closes.set(closes.get() + 1); true }, || failures.set(failures.get() + 1)).is_err());
         assert_eq!(closes.get(), 1, "invalid payload must not emit a close event");
         assert_eq!(failures.get(), 0, "invalid args and delegated requests must not request shutdown");
@@ -7540,7 +7256,7 @@ mod tests {
         use std::cell::Cell;
         let no_args = wire::encode_json(&json!([])).unwrap();
         let shutdowns = Cell::new(0);
-        let error = native_window_close_request("window-close", "main", false, &no_args,
+        let error = native_window_close_request("window-close", "main", &no_args,
             || false, || shutdowns.set(shutdowns.get() + 1)).unwrap_err();
         assert!(error.contains("close event could not be queued"));
         assert_eq!(shutdowns.get(), 1, "a dropped close event must enter the close-failed cleanup path");

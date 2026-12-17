@@ -752,7 +752,7 @@ mod tests {
         apply_device_limits(&mut ranges, &device_limits_of(Some("0x000056a1"), Some("ASRock"), false), false);
         assert_eq!(ranges["powerLimitW"]["max"], 216.0);
         assert_eq!(ranges["tempLimitC"]["max"], 90.0);
-        assert_eq!(ranges["gpuVoltOffsetV"]["min"], -0.5);
+        assert_eq!(ranges["gpuVoltOffsetV"]["min"], -0.2);
         assert_eq!(ranges["gpuVoltOffsetV"]["step"], 0.001);
         // The advanced shape is finalized from the RAW driver ranges, exactly
         // like production (finalize_ranges_with_witness clones the witness);
@@ -765,7 +765,7 @@ mod tests {
         apply_device_limits(&mut advanced, &device_limits_of(Some("0x000056a1"), Some("ASRock"), true), true);
         assert_eq!(advanced["powerLimitW"]["max"], 270.0);
         assert_eq!(advanced["tempLimitC"]["max"], 115.0);
-        assert_eq!(advanced["gpuVoltOffsetV"]["min"], -0.8);
+        assert_eq!(advanced["gpuVoltOffsetV"]["min"], -0.2);
     }
 
     #[test]

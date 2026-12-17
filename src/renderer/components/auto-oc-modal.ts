@@ -17,7 +17,7 @@ import type { AutoOcJournal, AutoOcJournalVf } from '../arcpower.d.ts';
 import { isBattlemageGpuName } from '../pure/hardware-icons.ts';
 import { gpuApplyTargetOptions, type ExpectedGpuApplyTarget } from '../pure/gpu-apply-target.ts';
 import {
-  AUTO_OC_CADENCE_MS, AUTO_OC_FINAL_VALIDATION_SEC,
+  AUTO_OC_CADENCE_MS, AUTO_OC_FINAL_VALIDATION_SEC, AUTO_OC_PREVIEW_CLOCK_STEP_MS,
   autoOcPreflight, autoOcStageRange, autoOcStageSupported, autoOcStageUnits,
   buildAutoOcStagedPlan, coreRunStart, formatStageValue, preferSettledSoak, normalizeWheaRecords,
   type AutoOcFacts, type AutoOcRefusal, type AutoOcSoakStatus, type AutoOcStageName,
@@ -27,6 +27,7 @@ import { autoOcPassMark } from '../pure/auto-oc-pass.ts';
 import { isVfCleanupLatched, recordVfCleanupFromEnvelope, type VfDiagnostic } from '../pure/vf-apply-outcome.ts';
 import { sweepJournalInterruptedNotice } from '../pure/auto-oc-interrupted.ts';
 import { formatAutoTuningSummary, formatRowFailure } from '../pure/window-verdict.ts';
+import { formatValidationRowFailure } from '../pure/validation-terminal.ts';
 import { toWindowStatus } from '../pure/window-status.ts';
 import { coreVramTempCell } from '../pure/temp-display.ts';
 import {
@@ -47,9 +48,10 @@ import {
   type VfApplyResponse,
 } from '../pure/vf-scan.ts';
 import { planVramStage } from '../pure/auto-oc.ts';
-import { AUTO_UV_TARGETS_MV, VF_UNDERVOLT_TARGET_MV, buildVfUndervoltPlan, VF_UNDERVOLT_WINDOW_SEC, type VfCurveCoverage, type VfCurveSample } from '../pure/vf-undervolt.ts';
+import { AUTO_UV_TARGETS_MV, VF_UNDERVOLT_TARGET_MV, buildVfUndervoltPlan, VF_UNDERVOLT_WINDOW_SEC, vfUndervoltCandidatesFor, type VfCurveCoverage, type VfCurveSample } from '../pure/vf-undervolt.ts';
+import { vfDerivedVoltageDeltaMv, vfUndervoltAnchor } from '../pure/vf-voltage.ts';
 import { runVfUndervolt, type VfUndervoltApi, type VfUndervoltCapture, type VfUndervoltStatus } from '../vf-undervolt-runner.ts';
-import { tuningFinishedCore, TUNING_FINISHED_CAVEAT } from '../pure/auto-tuning-copy.ts';
+import { tuningFinishedCore, tuningFinishedUndervolt, TUNING_FINISHED_CAVEAT, UNDERVOLT_FINISHED_CAVEAT } from '../pure/auto-tuning-copy.ts';
 import {
   autoTuningRecoveryAction, resetStockIsProven, tuningIsStock,
   RECOVERY_BUSY_LABEL, RECOVERY_CONFIRM_LABEL,
@@ -59,6 +61,13 @@ import { deviceHardwareKey } from '../pure/device.ts';
 import {
   createAutoOcProgressView, type AutoOcProgressView,
 } from './auto-oc-progress.ts';
+import {
+  APPLY_FAILED_RESTORED_MESSAGE, DEVICE_CHANGED_MESSAGE,
+  buildComparison, cloneSnapshotValue, createApplyFlyin,
+  type ApplyFlyinErrorKind, type ApplyFlyinView,
+  type PendingResult, type RunSnapshot,
+} from './auto-oc-apply-flyin.ts';
+import { appliedTuningProfile, clearJournalWithRetry, targetWritePlan, withinControlStep, type TuningComparison, type TuningTarget } from '../pure/auto-tuning-apply.ts';
 import { autoOcPlannedRows } from '../pure/auto-oc-progress.ts';
 import {
   TDR_DEV_UNKNOWN_NOTE, TDR_REVERT_ENTRY_ID,
@@ -89,6 +98,21 @@ const STATE_TEXT: Record<string, string> = {
 /** One short sentence for every blocked-until-verified surface (CD2). */
 const BLOCKED_UNTIL_VERIFIED =
   'Blocked until the interrupted restore is verified. Use Reset, then reopen.';
+
+/**
+ * The cleanup-pending warning, never duplicated: the runner's own sentence
+ * wins when it already put one into the status message; otherwise the fixed
+ * copy. A run that kept its tuple applied but could not clear the recovery
+ * journal may be rolled back on the next boot, so it is never a silent
+ * success.
+ */
+const CLEANUP_PENDING_NOTE =
+  'Cleanup pending: the recovery journal is still set - the next boot may restore the pre-sweep settings.';
+function cleanupPendingLine(message: string | null | undefined): string {
+  const text = (message ?? '').trim();
+  const at = text.search(/cleanup pending/i);
+  return at >= 0 ? text.slice(at) : CLEANUP_PENDING_NOTE;
+}
 
 let fullDetailSeq = 0;
 
@@ -303,7 +327,7 @@ export function showAutoOcModal(
    * refresh, so a second CTA (or a dismissal) can never race them. It is
    * released only by the operation that took it.
    */
-  type ModalOperation = 'run' | 'undervolt' | 'recovery';
+  type ModalOperation = 'run' | 'undervolt' | 'recovery' | 'result';
   let operation: { kind: ModalOperation; token: number } | null = null;
   let operationSeq = 0;
   function claimOperation(kind: ModalOperation): number | null {
@@ -325,6 +349,20 @@ export function showAutoOcModal(
     expectedTarget: ExpectedGpuApplyTarget | null;
   }
   let currentState: DeviceState | null = null;
+  /**
+   * The ONE deferred result awaiting a decision. Set exactly once per
+   * successful run, after the runner's final status is assigned, and cleared
+   * only by a verified restore, a verified apply or a proven reset. While it
+   * exists the fly-in is the modal's only interactive surface.
+   */
+  let pendingResult: PendingResult | null = null;
+  /** Built once per modal instance; never rebuilt by paint(). */
+  let flyin: ApplyFlyinView | null = null;
+  let focusBeforeFlyin: HTMLElement | null = null;
+  let pendingApplyChoice: 'exact' | 'safe' = 'exact';
+  let pendingErrorKind: ApplyFlyinErrorKind = 'none';
+  let pendingProfileActive = false;
+  let pendingStatusLine = '';
   let vfRefusal: AutoOcRefusal | null = null;
   // The dial is created ONCE and updated in place; paint() only re-appends it.
   let progressView: AutoOcProgressView | null = null;
@@ -376,6 +414,9 @@ export function showAutoOcModal(
   document.body.append(overlay);
 
   function close(): void {
+    // A pending result owns the overlay: Close dismisses the fly-in (which
+    // restores the pre-run tuple) instead of tearing the modal down.
+    if (pendingResult !== null) { void dismissPendingResult(); return; }
     // A write or a sweep is bound to this instance: never tear it down
     // mid-air (Escape only ASKS a sweep to stop, see requestClose).
     if (operation !== null || recoveryBusy || running || undervoltRun) return;
@@ -399,6 +440,8 @@ export function showAutoOcModal(
   }
 
   function requestClose(): void {
+    // Escape on the fly-in is a dismissal request, never an Auto Tuning close.
+    if (pendingResult !== null) { void dismissPendingResult(); return; }
     // An open operation keeps its guard: Escape only ASKS a sweep to stop and
     // never releases the guard while the Undervolt sweep is unwinding (it
     // still has to restore the pre-sweep tuple and start its final refresh).
@@ -419,6 +462,20 @@ export function showAutoOcModal(
   }
 
   function onKeyDown(event: KeyboardEvent): void {
+    // ONE capture-phase owner: while the fly-in is open it delegates every
+    // key and the modal's own Escape/Tab branch never also runs.
+    if (pendingResult !== null) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        void dismissPendingResult();
+        return;
+      }
+      if (event.key === 'Tab' && flyin) {
+        trapTabKey(flyin.panel, event, { visibleOnly: true });
+      }
+      return;
+    }
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -430,6 +487,505 @@ export function showAutoOcModal(
 
   activeTeardown = close;
   document.addEventListener('keydown', onKeyDown, true);
+
+  // ---- Deferred result fly-in -------------------------------------------
+  //
+  // A successful deferred run leaves the tested tuple LIVE and UNSAVED. The
+  // fly-in offers three decisions (dismiss/restore, apply exact, apply one
+  // safer step); every GPU write stays in this modal and is bound to the
+  // immutable RunSnapshot, never to a later device selection.
+
+  /** A write target captured from the snapshot (or the live selection). */
+  interface WriteBinding {
+    deviceId: number;
+    expectedTarget: ExpectedGpuApplyTarget | null;
+    caps: Capabilities | null;
+  }
+
+  function currentBinding(): WriteBinding | null {
+    return device ? { deviceId: device.id, expectedTarget, caps } : null;
+  }
+
+  function bindingForSnapshot(snapshot: RunSnapshot): WriteBinding {
+    return { deviceId: snapshot.deviceId, expectedTarget: snapshot.expectedTarget, caps: snapshot.caps };
+  }
+
+  function isFocusableNode(node: HTMLElement | null): node is HTMLElement {
+    if (!node || !node.isConnected) return false;
+    if ((node as HTMLButtonElement).disabled === true) return false;
+    return node.matches('button, [href], input, select, textarea, [tabindex]');
+  }
+
+  function ensureFlyin(): ApplyFlyinView {
+    if (flyin) return flyin;
+    flyin = createApplyFlyin({
+      dismiss: () => { void dismissPendingResult(); },
+      apply: (kind) => { void applyPendingResult(kind); },
+      retryRestore: () => { void dismissPendingResult(); },
+      resetDefaults: () => { void resetPendingResult(); },
+      retryApply: () => { void applyPendingResult(pendingApplyChoice); },
+    });
+    return flyin;
+  }
+
+  function updatePendingFlyin(): void {
+    if (!pendingResult || !flyin) return;
+    flyin.update({
+      mode: pendingResult.snapshot.mode,
+      comparison: pendingResult.comparison,
+      outcome: pendingResult.outcome,
+      status: pendingStatusLine,
+      error: pendingResult.error,
+      preview,
+      profileActive: pendingProfileActive,
+      errorKind: pendingErrorKind,
+    });
+  }
+
+  function focusPendingFlyin(): void {
+    if (!flyin) return;
+    const safe = flyin.panel.querySelector<HTMLElement>('.auto-oc-flyin-apply-safe:not([disabled])');
+    const exact = flyin.panel.querySelector<HTMLElement>('.auto-oc-flyin-apply-exact:not([disabled])');
+    (safe ?? exact ?? flyin.panel).focus();
+  }
+
+  function openPendingFlyin(): void {
+    if (!pendingResult) return;
+    const view = ensureFlyin();
+    if (view.layer.parentElement !== overlay) overlay.append(view.layer);
+    view.show();
+    if (!pendingResult.flyinShown) {
+      pendingResult.flyinShown = true;
+      focusBeforeFlyin = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      // The Auto Tuning panel is inert background while the result is open.
+      panel.inert = true;
+      panel.setAttribute('aria-hidden', 'true');
+    }
+    updatePendingFlyin();
+    focusPendingFlyin();
+  }
+
+  function teardownPendingFlyin(preferPanel = false): void {
+    flyin?.hide();
+    panel.inert = false;
+    panel.removeAttribute('aria-hidden');
+    const previous = focusBeforeFlyin;
+    focusBeforeFlyin = null;
+    // After a dismissal the panel wins: the run button may be disabled, so
+    // focus must land somewhere that can actually take it.
+    if (!preferPanel && isFocusableNode(previous)) previous.focus();
+    else panel.focus();
+  }
+
+  function pendingBusy(): boolean {
+    return pendingResult?.outcome === 'applying' || pendingResult?.outcome === 'restoring';
+  }
+
+  /** Set exactly once, at the completion point AFTER the final status. */
+  function offerPendingResult(snapshot: RunSnapshot, result: AutoOcStatus | VfUndervoltStatus): void {
+    if (pendingResult !== null) return;
+    pendingResult = {
+      snapshot,
+      comparison: buildComparison(snapshot, result),
+      outcome: 'pending',
+      error: null,
+      flyinShown: false,
+    };
+    pendingApplyChoice = 'exact';
+    pendingErrorKind = 'none';
+    pendingProfileActive = false;
+    pendingStatusLine = '';
+    openPendingFlyin();
+  }
+
+  /** Dismiss: close a preview, otherwise restore the snapshot tuple first. */
+  async function dismissPendingResult(): Promise<void> {
+    const pending = pendingResult;
+    if (!pending || pendingBusy() || operation !== null) return;
+    // A saved-but-unactivated profile stays active: Dismiss is blocked.
+    if (pendingProfileActive) return;
+    if (preview) {
+      pendingResult = null;
+      pendingErrorKind = 'none';
+      pendingStatusLine = '';
+      teardownPendingFlyin();
+      return;
+    }
+    const token = claimOperation('result');
+    if (token === null) return;
+    pending.outcome = 'restoring';
+    pending.error = null;
+    pendingErrorKind = 'none';
+    pendingStatusLine = 'Restoring your previous settings…';
+    updatePendingFlyin();
+    try {
+      const binding = bindingForSnapshot(pending.snapshot);
+      // Same semantics as the runners: curve first, then the scalars.
+      await applyBaselineRestore(pending.snapshot.baseline, binding);
+      const verified = await verifyBaselineMatches(pending.snapshot.baseline, binding);
+      if (!verified) throw new Error('The previous settings could not be verified as restored.');
+      let modeWarning = '';
+      try {
+        const mode = pending.snapshot.startMode ?? 'stock';
+        const restored = await api.ocModeSet(mode, pending.snapshot.deviceId, pending.snapshot.deviceKey);
+        if (restored?.ocMode !== mode) modeWarning = ' The OC mode could not be restored.';
+      } catch {
+        modeWarning = ' The OC mode could not be restored.';
+      }
+      if (!(await clearJournalWithRetry(() => api.autoOcJournalClear()))) {
+        // Restored but not clean: a retained journal can restore again at boot.
+        pending.outcome = 'error';
+        pending.error = 'Your previous settings were restored, but the recovery journal could not be cleared. The next boot may restore them again. Retry Restore.';
+        pendingErrorKind = 'restore-failed';
+        pendingStatusLine = 'Cleanup pending.';
+        updatePendingFlyin();
+        return;
+      }
+      pendingResult = null;
+      pendingErrorKind = 'none';
+      pendingStatusLine = '';
+      teardownPendingFlyin(true);
+      await refresh();
+      toast('info', 'Auto Tune dismissed', 'Your previous settings were restored.' + modeWarning);
+    } catch (caught) {
+      pending.outcome = 'error';
+      pending.error = caught instanceof Error ? caught.message : String(caught);
+      pendingErrorKind = 'restore-failed';
+      pendingStatusLine = 'Restore not verified.';
+      updatePendingFlyin();
+    } finally {
+      releaseOperation(token);
+    }
+  }
+
+  /** Apply the exact or the one-step-safer target from the frozen comparison. */
+  async function applyPendingResult(kind: 'exact' | 'safe'): Promise<void> {
+    const pending = pendingResult;
+    if (!pending || pendingBusy() || operation !== null || preview) return;
+    const target = kind === 'safe' ? pending.comparison.safeTarget : pending.comparison.exactTarget;
+    if (!target) return;
+    const snapshot = pending.snapshot;
+    if (!device || device.id !== snapshot.deviceId || !sameApplyTarget(expectedTarget, snapshot.expectedTarget)) {
+      pending.error = DEVICE_CHANGED_MESSAGE;
+      pendingErrorKind = 'none';
+      pendingStatusLine = '';
+      updatePendingFlyin();
+      return;
+    }
+    pendingApplyChoice = kind;
+    const token = claimOperation('result');
+    if (token === null) return;
+    pending.outcome = 'applying';
+    pending.error = null;
+    pendingErrorKind = 'none';
+    pendingStatusLine = 'Applying…';
+    updatePendingFlyin();
+    let phase: 'write' | 'save' = 'write';
+    try {
+      await ensureTargetLive(snapshot, pending.comparison.mode, target);
+      phase = 'save';
+      await saveTargetProfile(snapshot, pending.comparison.mode, target);
+      // Save + activation are verified. Bookkeeping is the immediate path's:
+      // the modal's status now reports the applied profile.
+      if (pending.comparison.mode === 'core') {
+        if (status) {
+          status.applied = true;
+          // The summary must describe what was APPLIED: after a safe apply the
+          // deferred exact profile would still claim the tested tuple.
+          // AutoOcProfile (display units) - the paint path renders it directly.
+          status.profile = appliedTuningProfile(target);
+        }
+        let curveWarning: string | null = null;
+        if (snapshot.baseline.vfCurve && snapshot.baseline.vfCurve.length >= 2) {
+          try {
+            // Best effort, exactly like the immediate runner: activation
+            // re-writes the scalars, so the captured curve goes last.
+            await restoreCapturedCurve(snapshot.baseline.vfCurve, bindingForSnapshot(snapshot));
+          } catch (caught) {
+            curveWarning = caught instanceof Error ? caught.message : String(caught);
+          }
+        }
+        if (!(await clearJournalWithRetry(() => api.autoOcJournalClear()))) {
+          // The tuple is committed; only the journal cleanup failed. Keeping
+          // the result (and saying so) is the only honest option - a retained
+          // journal rolls the GPU back at the next boot.
+          pending.outcome = 'error';
+          pending.error = 'The settings are applied, but the recovery journal could not be cleared. The next boot may restore the pre-test settings. Retry Apply to clear it.';
+          pendingErrorKind = 'save-failed';
+          pendingProfileActive = true;
+          pendingStatusLine = 'Cleanup pending.';
+          updatePendingFlyin();
+          return;
+        }
+        pendingResult = null;
+        teardownPendingFlyin();
+        void refresh();
+        const title = kind === 'safe' ? 'Safe Auto Tune applied' : 'Auto Tuning applied';
+        if (curveWarning) toast('warn', title, 'The pre-run VF curve was not restored: ' + curveWarning);
+        else toast('success', title, 'Verified settings active; profile saved.');
+      } else {
+        if (undervoltStatus) {
+          undervoltStatus.profileSaved = true;
+          undervoltStatus.profileActivated = true;
+          // Same rule as core: the result block describes the APPLIED tuple.
+          if (target.vfCurve) undervoltStatus.winner = target.vfCurve.map((point) => ({ ...point }));
+          undervoltStatus.voltageDeltaMv = target.voltOffsetMv;
+          undervoltStatus.winnerVramMhz = target.vramMhz;
+          undervoltStatus.winnerTargetMv = target.voltOffsetMv === null ? null : Math.abs(target.voltOffsetMv);
+          // The walk's "Deepest tested..." note describes the exact result, not
+          // the safer tuple just applied: replace it on a safe apply.
+          if (kind === 'safe') {
+            undervoltStatus.winnerNote = 'Applied one step safer than the tested rung; the safer tuple was not re-tested.';
+          }
+          undervoltStatus.claim = tuningFinishedUndervolt(target.vramMhz, target.voltOffsetMv);
+        }
+        if (!(await clearJournalWithRetry(() => api.autoOcJournalClear()))) {
+          pending.outcome = 'error';
+          pending.error = 'The settings are applied, but the recovery journal could not be cleared. The next boot may restore the pre-test settings. Retry Apply to clear it.';
+          pendingErrorKind = 'save-failed';
+          pendingProfileActive = true;
+          pendingStatusLine = 'Cleanup pending.';
+          updatePendingFlyin();
+          return;
+        }
+        pendingResult = null;
+        teardownPendingFlyin();
+        void refresh();
+        toast('success', kind === 'safe' ? 'Safe Auto Tune applied' : 'Auto Tuning applied',
+          'Verified curve active; profile saved.');
+      }
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : String(caught);
+      pending.outcome = 'error';
+      if (phase === 'write') {
+        // The tuple is unknown: try to put the snapshot back and PROVE it.
+        pendingStatusLine = 'Restoring the pre-test settings…';
+        updatePendingFlyin();
+        let verified = false;
+        try {
+          const binding = bindingForSnapshot(snapshot);
+          await applyBaselineRestore(snapshot.baseline, binding);
+          verified = await verifyBaselineMatches(snapshot.baseline, binding);
+        } catch { verified = false; }
+        if (verified) {
+          pending.error = APPLY_FAILED_RESTORED_MESSAGE;
+          pendingErrorKind = 'apply-failed';
+          pendingStatusLine = 'Not applied.';
+        } else {
+          pending.error = message + ' The pre-test settings could not be verified as restored.';
+          pendingErrorKind = 'restore-failed';
+          pendingStatusLine = 'Restore not verified.';
+        }
+      } else {
+        // The write was good; never auto-restore a saved profile.
+        const active = await activeProfileIdFor(snapshot.deviceKey).catch(() => undefined);
+        // An unreadable list is UNKNOWN, never "nothing active": fail closed.
+        pendingProfileActive = active === undefined ? true : active !== null;
+        pending.error = message + (pendingProfileActive ? ' The profile is active on this GPU.' : '');
+        pendingErrorKind = 'save-failed';
+        pendingStatusLine = 'Profile not activated.';
+      }
+      updatePendingFlyin();
+    } finally {
+      releaseOperation(token);
+    }
+  }
+
+  /** Make the target tuple live, writing only the controls that differ. */
+  async function ensureTargetLive(
+    snapshot: RunSnapshot,
+    mode: 'core' | 'vf',
+    target: TuningTarget,
+  ): Promise<void> {
+    const binding = bindingForSnapshot(snapshot);
+    const modeResult = await api.ocModeSet('advanced', binding.deviceId, snapshot.deviceKey);
+    if (modeResult?.ocMode !== 'advanced') throw new Error('The GPU could not be switched to Advanced OC mode.');
+    const live = await api.getCurrentSettings(binding.deviceId);
+    if (!live) throw new Error('The live settings could not be read before the apply.');
+    if (mode === 'core') {
+      // One decision for exact and safe: core/VRAM are the stepped controls,
+      // while PL/voltage are the tested values and are written whenever the
+      // live row differs (a safe retry after a baseline restore must land the
+      // same tuple the saved profile claims).
+      const { patch } = targetWritePlan({
+        live: live as unknown as Record<string, unknown>,
+        target,
+        units: snapshot.units,
+        capabilities: snapshot.caps,
+      });
+      if (Object.keys(patch).length === 0) return;
+      const response = await applyWithDeadline(patch as Settings, binding);
+      for (const key of Object.keys(patch)) {
+        const control = response?.result?.perControl?.[key];
+        if (response?.result?.ok !== true || control?.ok !== true || control?.readBackEqual !== true) {
+          throw driverFailureError('The driver did not verify the tuned ' + key + '.', control ?? response?.result ?? response);
+        }
+      }
+      return;
+    }
+    const curve = target.vfCurve;
+    if (!curve) throw new Error('The tuned VF curve is unavailable.');
+    const liveCurve = Array.isArray(live.vfCurve)
+      ? live.vfCurve.map((point) => ({ voltageV: point.voltageV, freqMhz: point.freqMhz }))
+      : null;
+    if (liveCurve === null || !vfRestoreMatches(liveCurve, curve)) {
+      await applyCurveExact(snapshot, curve, liveCurve);
+    }
+    if (target.vramMhz !== null) {
+      const wanted = snapshot.units.vram.toRaw(target.vramMhz);
+      const currentVram = typeof live.vramFreqOffsetGts === 'number' ? live.vramFreqOffsetGts : null;
+      if (currentVram === null || !withinControlStep(currentVram, wanted, 'vramFreqOffsetGts', snapshot.caps)) {
+        const response = await applyWithDeadline({ vramFreqOffsetGts: wanted }, binding);
+        const control = response?.result?.perControl?.vramFreqOffsetGts;
+        if (response?.result?.ok !== true || control?.ok !== true || control?.readBackEqual !== true) {
+          throw driverFailureError('The driver did not verify the tuned VRAM clock.', control ?? response?.result ?? response);
+        }
+      }
+    }
+  }
+
+  /** A curve write that must land EXACTLY: a normalized/adopted curve fails. */
+  async function applyCurveExact(
+    snapshot: RunSnapshot,
+    curve: VfCurvePoint[],
+    previous: VfCurvePoint[] | null,
+  ): Promise<void> {
+    const binding = bindingForSnapshot(snapshot);
+    const write: Settings = { vfCurve: curve, vfCurveSearchAdmission: true };
+    if (previous) write.vfCurveBaseline = previous;
+    const response = await applyWithDeadline(write, binding);
+    const applied = vfApplyResponse(response);
+    if (applied.ok !== true) {
+      throw driverFailureError('The driver did not accept the tuned VF curve.', applied);
+    }
+    if (applied.normalized === true || applied.driverAdjusted === true) {
+      throw new Error('The driver adjusted the tuned VF curve instead of applying it exactly.');
+    }
+    const readBack = applied.readBackCurve ?? await readLiveCurve(binding);
+    if (!vfRestoreMatches(readBack, curve)) {
+      throw new Error('The tuned VF curve did not read back.');
+    }
+  }
+
+  async function readLiveCurve(binding: WriteBinding): Promise<VfCurvePoint[] | null> {
+    const live = await api.getCurrentSettings(binding.deviceId).catch(() => null);
+    return Array.isArray(live?.vfCurve)
+      ? live.vfCurve.map((point) => ({ voltageV: point.voltageV, freqMhz: point.freqMhz }))
+      : null;
+  }
+
+  async function activeProfileIdFor(key: string): Promise<string | null> {
+    const envelope = await api.profilesList();
+    return resolveActiveProfile(envelope.settings, envelope.profiles, key || null)?.id ?? null;
+  }
+
+  /** Save the live target and prove its activation (one retry). */
+  async function saveTargetProfile(
+    snapshot: RunSnapshot,
+    mode: 'core' | 'vf',
+    target: TuningTarget,
+  ): Promise<string> {
+    const key = snapshot.deviceKey;
+    if (mode === 'core') {
+      const settings: Settings = { gpuFreqOffsetMhz: target.coreOffsetMhz ?? 0, fanMode: 'auto' };
+      if (target.powerLimitW !== null) settings.powerLimitW = snapshot.units.pl.toRaw(target.powerLimitW);
+      if (target.voltOffsetMv !== null) settings.gpuVoltOffsetV = snapshot.units.voltage.toRaw(target.voltOffsetMv / 1000);
+      if (target.vramMhz !== null) settings.vramFreqOffsetGts = snapshot.units.vram.toRaw(target.vramMhz);
+      const id = await profileIdFor(
+        'Auto OC',
+        'auto-oc-' + safeProfileKey(key),
+        (candidate) => candidate.name === 'Auto Tuning' && !candidate.id.endsWith('-vf'),
+        key,
+      );
+      const envelope = await api.profilesSave({
+        id, name: 'Auto OC', settings, ocOnBoot: false,
+        ...(key ? { deviceKey: key } : {}),
+      });
+      return activateSavedProfile(envelope, id, snapshot);
+    }
+    const plDisplay = typeof snapshot.baseline.powerLimitW === 'number' && Number.isFinite(snapshot.baseline.powerLimitW)
+      ? snapshot.units.pl.toDisplay(snapshot.baseline.powerLimitW)
+      : null;
+    const payload = vfProfileSaveSettings({
+      vfCurve: target.vfCurve ?? [],
+      vfCurveStockReference: snapshot.vfCurveDefault ?? undefined,
+      powerLimitW: plDisplay ?? undefined,
+      // Excluded VRAM is omitted entirely, never re-applied as if tuned.
+      vramFreqOffsetGts: target.vramMhz ?? undefined,
+    }, (watts) => snapshot.units.pl.toRaw(watts), (mhz) => snapshot.units.vram.toRaw(mhz));
+    const id = await profileIdFor(
+      'Auto UV',
+      'auto-uv-vfcurve-' + safeProfileKey(key),
+      (candidate) => candidate.name === 'Auto UV VFCurve'
+        || candidate.id.includes('-vf-') || candidate.name.startsWith('Auto Tuning (VF '),
+      key,
+    );
+    const envelope = await api.profilesSave({
+      id, name: 'Auto UV', settings: payload, ocOnBoot: false,
+      ...(key ? { deviceKey: key } : {}),
+    });
+    return activateSavedProfile(envelope, id, snapshot);
+  }
+
+  async function activateSavedProfile(
+    envelope: Awaited<ReturnType<typeof api.profilesList>>,
+    id: string,
+    snapshot: RunSnapshot,
+  ): Promise<string> {
+    const saved = (envelope.profiles ?? []).find((candidate) => candidate.id === id) ?? null;
+    if (!saved) throw new Error('The profile was saved but could not be re-read.');
+    let activation = await api.profilesActivateSnapshot(saved, snapshot.deviceId, snapshot.deviceKey);
+    let active = await activeProfileIdFor(snapshot.deviceKey).catch(() => null);
+    if (active !== id) {
+      activation = await api.profilesActivateSnapshot(saved, snapshot.deviceId, snapshot.deviceKey);
+      active = await activeProfileIdFor(snapshot.deviceKey).catch(() => null);
+    }
+    if (active !== id) {
+      throw new Error(activation?.message ?? 'The saved profile did not become active on this GPU.');
+    }
+    return id;
+  }
+
+  /** Recovery from a fly-in restore failure; claims 'recovery', never races. */
+  async function resetPendingResult(): Promise<void> {
+    const pending = pendingResult;
+    if (!pending || pendingBusy() || operation !== null || preview) return;
+    const token = claimOperation('recovery');
+    if (token === null) return;
+    pending.outcome = 'restoring';
+    pending.error = null;
+    pendingErrorKind = 'none';
+    pendingStatusLine = 'Resetting to driver defaults…';
+    updatePendingFlyin();
+    try {
+      const ok = await resetToDefaults({
+        deviceId: pending.snapshot.deviceId,
+        deviceKey: pending.snapshot.deviceKey,
+        expectedTarget: pending.snapshot.expectedTarget,
+      });
+      if (ok) {
+        pendingResult = null;
+        pendingErrorKind = 'none';
+        pendingStatusLine = '';
+        teardownPendingFlyin();
+      } else {
+        pending.outcome = 'error';
+        pending.error = 'The reset did not complete; the GPU may be partially reset. Retry Restore or reset again.';
+        pendingErrorKind = 'restore-failed';
+        pendingStatusLine = 'Reset not verified.';
+        updatePendingFlyin();
+      }
+    } catch (caught) {
+      pending.outcome = 'error';
+      pending.error = caught instanceof Error ? caught.message : String(caught);
+      pendingErrorKind = 'restore-failed';
+      pendingStatusLine = 'Reset not verified.';
+      updatePendingFlyin();
+    } finally {
+      releaseOperation(token);
+      await refresh();
+    }
+  }
 
   function vfRangeOk(range: VfCurveRange | null | undefined): range is VfCurveRange {
     return !!range
@@ -486,7 +1042,7 @@ export function showAutoOcModal(
     if (!vf.fanAuto && !preview) return { code: 'fan-not-auto', message: 'Set the fan to Auto before the VF scan.' };
     if (facts.activeProfile) return { code: 'manual-profile-active', message: "Deactivate this GPU's saved profile first." };
     if (facts.arcSleepActive) return { code: 'arc-sleep-active', message: 'Stop Arc Sleep before the VF scan.' };
-    if (facts.stabilityRunning) return { code: 'stability-active', message: 'Wait for the Stability Lab run to finish.' };
+    if (facts.stabilityRunning) return { code: 'stability-active', message: 'Wait for the stability test to finish.' };
     if (!preview) {
       if (!vf.elevated) return { code: 'not-elevated', message: 'VF Auto Tuning needs an elevated Arc Power host.' };
       if (!vf.gateEnabled) return { code: 'gate', message: gate?.reason ?? 'Auto Tuning is not enabled for this host.' };
@@ -568,7 +1124,9 @@ export function showAutoOcModal(
       // a manual lease never blocks (see sweepJournalInterruptedNotice).
       // The block clears only when no journal remains pending (a verified
       // reset/recovery cleared it); an unreadable read keeps prior state.
-      if (!running && !undervoltRun) {
+      // A pending result's journal is NOT an interrupted run: it is the
+      // deferred tuple awaiting the fly-in's decision.
+      if (!running && !undervoltRun && pendingResult === null) {
         const pendingJournal = await api.autoOcJournalGet()
           .then((journal) => journal)
           .catch(() => undefined);
@@ -641,9 +1199,10 @@ export function showAutoOcModal(
     paint();
   }
 
-  function applyPatch(patch: Settings): Promise<ApplyResponse> {
-    if (!device) throw new Error('No GPU is selected.');
-    return api.applySettings(device.id, patch, expectedTarget ? { expectedTarget } : undefined);
+  function applyPatch(patch: Settings, binding: WriteBinding | null = currentBinding()): Promise<ApplyResponse> {
+    if (!binding) throw new Error('No GPU is selected.');
+    return api.applySettings(binding.deviceId, patch,
+      binding.expectedTarget ? { expectedTarget: binding.expectedTarget } : undefined);
   }
 
   /**
@@ -656,9 +1215,12 @@ export function showAutoOcModal(
    * back afterwards (the offsets wrote fine on top of an applied curve during
    * the VF scan).
    */
-  async function restoreCapturedCurve(captured: VfCurvePoint[]): Promise<void> {
-    if (!device) throw new Error('No GPU is selected.');
-    const before = await api.getCurrentSettings(device.id).catch(() => null);
+  async function restoreCapturedCurve(
+    captured: VfCurvePoint[],
+    binding: WriteBinding | null = currentBinding(),
+  ): Promise<void> {
+    if (!binding) throw new Error('No GPU is selected.');
+    const before = await api.getCurrentSettings(binding.deviceId).catch(() => null);
     if (!before) throw new Error('The live settings could not be read, so the pre-run VF curve was not restored.');
     const first = vfCurveRestoreWrite(captured, before);
     if (first.satisfied) return;
@@ -669,8 +1231,8 @@ export function showAutoOcModal(
     if (first.clearOffsets.gpuFreqOffsetMhz !== undefined) clear.gpuFreqOffsetMhz = 0;
     if (first.clearOffsets.gpuVoltOffsetV !== undefined) clear.gpuVoltOffsetV = 0;
     if (Object.keys(clear).length > 0) {
-      await applyPatch(clear);
-      const cleared = await api.getCurrentSettings(device.id).catch(() => null);
+      await applyPatch(clear, binding);
+      const cleared = await api.getCurrentSettings(binding.deviceId).catch(() => null);
       if (!cleared) throw new Error('The core offsets could not be verified at zero before the VF curve restore.');
       live = cleared;
     }
@@ -679,13 +1241,13 @@ export function showAutoOcModal(
     const plan = vfCurveRestoreWrite(captured, live);
     if (!plan.satisfied) {
       if (!plan.write) throw new Error('The captured pre-run VF curve is not a valid restore target.');
-      const response = await applyPatch(plan.write);
+      const response = await applyPatch(plan.write, binding);
       const control = response?.result?.perControl?.vfCurve;
       if (response?.result?.ok !== true || control?.ok !== true) {
         throw driverFailureError('The driver did not accept the pre-run VF curve.',
           control ?? response?.result ?? response);
       }
-      const after = await api.getCurrentSettings(device.id).catch(() => null);
+      const after = await api.getCurrentSettings(binding.deviceId).catch(() => null);
       if (!vfRestoreMatches(after?.vfCurve ?? null, captured)) {
         throw new Error('The pre-run VF curve did not read back after the restore write.');
       }
@@ -694,14 +1256,17 @@ export function showAutoOcModal(
     const restore: Settings = {};
     if (clear.gpuFreqOffsetMhz !== undefined && frequency !== null) restore.gpuFreqOffsetMhz = frequency;
     if (clear.gpuVoltOffsetV !== undefined && voltage !== null) restore.gpuVoltOffsetV = voltage;
-    if (Object.keys(restore).length > 0) await applyPatch(restore);
+    if (Object.keys(restore).length > 0) await applyPatch(restore, binding);
   }
 
-  async function applyBaselineRestore(captured: AutoOcBaseline): Promise<void> {
+  async function applyBaselineRestore(
+    captured: AutoOcBaseline,
+    binding: WriteBinding | null = currentBinding(),
+  ): Promise<void> {
     // The curve goes first: a scalar offset write can re-solve the curve, and
     // a curve write requires the offsets at zero.
     if (captured.vfCurve && captured.vfCurve.length >= 2) {
-      await restoreCapturedCurve(captured.vfCurve);
+      await restoreCapturedCurve(captured.vfCurve, binding);
     }
     const patch: Settings = {};
     if (captured.gpuFreqOffsetMhz !== null) patch.gpuFreqOffsetMhz = captured.gpuFreqOffsetMhz;
@@ -711,7 +1276,7 @@ export function showAutoOcModal(
       patch.vramFreqOffsetGts = captured.vramFreqOffsetGts;
     }
     if (Object.keys(patch).length === 0) return;
-    const response = await applyPatch(patch);
+    const response = await applyPatch(patch, binding);
     for (const key of Object.keys(patch)) {
       const control = response?.result?.perControl?.[key];
       if (response?.result?.ok !== true || control?.ok !== true || control?.readBackEqual !== true) {
@@ -720,10 +1285,13 @@ export function showAutoOcModal(
     }
   }
 
-  async function verifyBaselineMatches(captured: AutoOcBaseline): Promise<boolean> {
-    if (!device) return false;
-    const live = await api.getCurrentSettings(device.id);
-    if (!baselineMatches(live, captured)) return false;
+  async function verifyBaselineMatches(
+    captured: AutoOcBaseline,
+    binding: WriteBinding | null = currentBinding(),
+  ): Promise<boolean> {
+    if (!binding) return false;
+    const live = await api.getCurrentSettings(binding.deviceId);
+    if (!baselineMatches(live, captured, binding.caps)) return false;
     if (captured.vfCurve && captured.vfCurve.length >= 2) {
       return vfRestoreMatches(live?.vfCurve ?? null, captured.vfCurve);
     }
@@ -773,7 +1341,7 @@ export function showAutoOcModal(
   function previewApi(): AutoOcRunApi {
     const polls = new Map<string, number>();
     let previewMs = Date.now();
-    const previewClock = (): number => { previewMs += 5000; return previewMs; };
+    const previewClock = (): number => { previewMs += AUTO_OC_PREVIEW_CLOCK_STEP_MS; return previewMs; };
     let soak = 0;
     let previewVram = currentState?.vramFreqOffsetGts ?? null;
     return {
@@ -792,22 +1360,33 @@ export function showAutoOcModal(
       pollSoak: async (runId): Promise<(AutoOcSoakStatus & { state?: 'running' | 'completed' | 'aborted' }) | null> => {
         const count = (polls.get(runId) ?? 0) + 1;
         polls.set(runId, count);
+        // Monotonic synthetic evidence. The window verdict derives its
+        // throughput from the CUMULATIVE unique-bytes delta and refuses a pass
+        // without one, and every counter delta must stay positive across
+        // windows of the same preview session. 2 TB per poll over the
+        // multi-second preview window is far above the 50 GB/s floor.
+        const evidence = {
+          sampleCount: count,
+          artifactChecks: count * 2,
+          workloadUniqueBytes: count * 2_000_000_000_000,
+          vramAllocationComplete: true,
+          thresholdBreaches: 0, tdrCount: 0, artifactErrorCount: 0,
+          whea: { errorCount: 0 },
+        };
         if (runId.startsWith('preview-long-')) {
           return {
-            state: 'running', sampleCount: count, artifactChecks: count * 2,
-            thresholdBreaches: 0, tdrCount: 0, artifactErrorCount: 0,
-            whea: { errorCount: 0 }, metrics: { currentTempC: 60, vramTempC: 72, vramClockMhz: previewVram },
+            state: 'running', ...evidence,
+            metrics: { currentTempC: 60, vramTempC: 72, vramClockMhz: previewVram },
           };
         }
         if (count < 2) {
-          return { state: 'running', sampleCount: count, artifactChecks: 0, metrics: { currentTempC: 58 + (count % 3), vramTempC: 72 } };
+          return { state: 'running', ...evidence, metrics: { currentTempC: 58 + (count % 3), vramTempC: 72 } };
         }
         // The simulated soak always performs artifact readback checks, so the
         // preview exercises the "no checks, no pass" gate with real proof.
         return {
-          state: 'completed', outcome: 'passed', sampleCount: 12,
-          thresholdBreaches: 0, tdrCount: 0, artifactErrorCount: 0, artifactChecks: 20,
-          whea: { errorCount: 0 }, metrics: { currentTempC: 62, vramTempC: 72, vramClockMhz: previewVram },
+          state: 'completed', outcome: 'passed', ...evidence,
+          metrics: { currentTempC: 62, vramTempC: 72, vramClockMhz: previewVram },
         };
       },
       cancelSoak: async () => {},
@@ -840,7 +1419,10 @@ export function showAutoOcModal(
   // `ARC_POWER_APPLY_DEADLINE_MS`, and it never abandons the write), so this
   // sits above it and only catches a wedged renderer/bridge transport.
   const GPU_WRITE_DEADLINE_MS = 15_000;
-  async function applyWithDeadline(patch: Settings) {
+  async function applyWithDeadline(
+    patch: Settings,
+    binding: WriteBinding | null = currentBinding(),
+  ) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => reject(new Error(
@@ -848,7 +1430,7 @@ export function showAutoOcModal(
         + ' s; driver may be wedged. Restoring settings.')), GPU_WRITE_DEADLINE_MS);
     });
     try {
-      return await Promise.race([applyPatch(patch), deadline]);
+      return await Promise.race([applyPatch(patch, binding), deadline]);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
@@ -933,6 +1515,15 @@ export function showAutoOcModal(
           revertError: latest.revertError ?? null,
         };
         lastSoak.set(runId, status);
+        // Once a terminal status is cached with its recovery settled, the raw
+        // pushed entries for this run are no longer needed: lastSoak is what
+        // preferSettledSoak keeps returning. Keep them while a revert is still
+        // pending so a later settled push can replace it.
+        if (status.state !== 'running' && status.revertState !== 'pending') {
+          for (let index = pushed.length - 1; index >= 0; index -= 1) {
+            if (pushed[index].runId === runId) pushed.splice(index, 1);
+          }
+        }
         return status;
       },
       cancelSoak: async (runId) => { await api.stabilityRunCancel(runId); },
@@ -1062,8 +1653,8 @@ export function showAutoOcModal(
     };
   }
 
-  function safeProfileKey(): string {
-    const raw = deviceKey.trim().length > 0 ? deviceKey.trim() : 'gpu';
+  function safeProfileKey(key: string = deviceKey): string {
+    const raw = key.trim().length > 0 ? key.trim() : 'gpu';
     return raw.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 96) || 'gpu';
   }
 
@@ -1073,10 +1664,11 @@ export function showAutoOcModal(
     name: string,
     fallback: string,
     legacy: (profile: { id: string; name: string; deviceKey?: string | null }) => boolean,
+    key: string = deviceKey,
   ): Promise<string> {
     const envelope = await api.profilesList().catch(() => null);
     const list = envelope?.profiles ?? [];
-    const owned = list.filter((profile) => !deviceKey || !profile.deviceKey || profile.deviceKey === deviceKey);
+    const owned = list.filter((profile) => !key || !profile.deviceKey || profile.deviceKey === key);
     const sameName = owned.find((profile) => profile.name === name);
     if (sameName) return sameName.id;
     const old = owned.find(legacy);
@@ -1107,10 +1699,14 @@ export function showAutoOcModal(
     };
   }
 
-  function baselineMatches(live: DeviceState | null, captured: AutoOcBaseline): boolean {
+  function baselineMatches(
+    live: DeviceState | null,
+    captured: AutoOcBaseline,
+    capabilities: Capabilities | null = caps,
+  ): boolean {
     if (!live) return false;
     const tolerance = (key: 'powerLimitW' | 'gpuVoltOffsetV' | 'gpuFreqOffsetMhz' | 'vramFreqOffsetGts'): number => {
-      const step = Number(caps?.ranges?.[key]?.step ?? 0);
+      const step = Number(capabilities?.ranges?.[key]?.step ?? 0);
       const fallback = key === 'gpuFreqOffsetMhz' || key === 'vramFreqOffsetGts' ? 0 : key === 'powerLimitW' ? 1 : 0.001;
       return Math.max(Math.abs(step > 0 && Number.isFinite(step) ? step : fallback) / 2, 1e-6);
     };
@@ -1306,7 +1902,7 @@ export function showAutoOcModal(
   async function run(): Promise<void> {
     // One operation at a time, and never while the preflight is still loading.
     if (running || recoveryBusy || !plan || !facts || !device || tdrGateBusy
-      || loading || operation !== null) return;
+      || loading || operation !== null || pendingResult !== null) return;
     if (interruptedBlocked()) {
       lastMessage = BLOCKED_UNTIL_VERIFIED;
       toast('error', 'Auto Tuning blocked', lastMessage);
@@ -1343,7 +1939,12 @@ export function showAutoOcModal(
     lastMessage = preview ? 'Preview: simulating the staged sweep (no GPU writes).' : 'Starting the staged sweep…';
     paint();
     let runPlan = plan;
+    // The fresh read the run's baseline comes from; the snapshot clones it.
+    let runFreshState: DeviceState | null = null;
     let unsubscribe: (() => void) | null = null;
+    // Terminal Stability pushes for pollSoak's terminal proof. The Details
+    // table is fed by the runner status (onStatus), never by this array, so
+    // entries are dropped once pollSoak has folded them into its run cache.
     const pushed: StabilityRunStatus[] = [];
     try {
       if (!preview) {
@@ -1383,6 +1984,7 @@ export function showAutoOcModal(
           if (start.promoteTo) await api.ocModeSet(start.promoteTo, device.id, deviceKey);
           const freshCaps = await api.getCapabilities(device.id);
           const freshState = await api.getCurrentSettings(device.id);
+          runFreshState = freshState;
           caps = freshCaps;
           units = {
             pl: autoOcStageUnits('pl', freshCaps, deviceName),
@@ -1407,7 +2009,11 @@ export function showAutoOcModal(
           stockPower = typeof freshState?.powerLimitW === 'number' ? freshState.powerLimitW : stockPower;
           stockTemp = typeof freshState?.tempLimitC === 'number' ? freshState.tempLimitC : stockTemp;
           stockFan = freshState?.fanMode ?? stockFan;
-          unsubscribe = api.onStabilityStatus((entry) => pushed.push(entry));
+          // Only terminal entries are ever read; a running entry would sit
+          // here for the rest of the run.
+          unsubscribe = api.onStabilityStatus((entry) => {
+            if (entry.state === 'completed' || entry.state === 'aborted') pushed.push(entry);
+          });
         } catch (caught) {
           unsubscribe?.();
           unsubscribe = null;
@@ -1419,6 +2025,27 @@ export function showAutoOcModal(
       }
       const runId = 'auto-oc-' + Date.now().toString(36);
       const startedAt = new Date().toISOString();
+      // ONE deep-cloned snapshot at run start. Every later result decision
+      // reads it instead of baseline/currentState (both are reassigned by
+      // refresh()).
+      const preRunState = runFreshState ?? currentState;
+      const runSnapshot: RunSnapshot = {
+        mode: 'core',
+        runId,
+        deviceId: device.id,
+        deviceKey,
+        expectedTarget: cloneSnapshotValue(expectedTarget),
+        units: cloneSnapshotValue(units),
+        caps: cloneSnapshotValue(caps),
+        plan: cloneSnapshotValue(runPlan),
+        includeVram,
+        baseline: cloneSnapshotValue(baseline),
+        startMode: runStartMode ?? previousMode,
+        vfCurveDefault: cloneSnapshotValue(preRunState?.vfCurveDefault ?? null),
+        preRunVramMhz: typeof preRunState?.vramFreqOffsetGts === 'number'
+          ? preRunState.vramFreqOffsetGts
+          : null,
+      };
       const runner = preview ? previewApi() : liveApi(runId, startedAt, pushed);
       progressPlan = runPlan;
       progressPhase = 'running';
@@ -1446,8 +2073,11 @@ export function showAutoOcModal(
         // The runner restores the pre-sweep tuple itself; the host staying out
         // of the revert keeps one owner for recovery.
         onAbort: 'none',
+        // The validated tuple stays live and unsaved for the result fly-in.
+        deferApply: true,
       });
       status = final;
+      if (final.resultReady && final.phase === 'completed') offerPendingResult(runSnapshot, final);
       lastMessage = final.message + tdrOverrideSuffix();
       // The modal-visible message stays short; the toast keeps the full
       // restore/activation detail for Copy-diagnostics (CD2/CD6).
@@ -1455,8 +2085,14 @@ export function showAutoOcModal(
         + (final.restoreError ? ' (' + final.restoreError + ')' : '')
         + (final.activationMessage ? ' (' + final.activationMessage + ')' : '');
       if (preview) toast('info', 'Preview finished', 'No GPU writes were made.');
+      else if (final.resultReady) toast('info', 'Auto Tuning complete', 'Tested settings are live; review the result to apply or dismiss.');
       else if (final.applied) {
-        toast('success', 'Auto Tuning applied', 'Verified settings active; profile saved.');
+        // A kept tuple whose journal could not be cleared is not a clean
+        // success: the next boot may restore the pre-sweep settings, and the
+        // inline alert carries the warning instead.
+        if (final.cleanupPending !== true) {
+          toast('success', 'Auto Tuning applied', 'Verified settings active; profile saved.');
+        }
         if (device) {
           try {
             const [freshState, freshCaps, modeResult] = await Promise.all([
@@ -1614,28 +2250,37 @@ export function showAutoOcModal(
     syncUndervoltProgress();
     body.append(el('p', { class: 'auto-oc-modal-note', text: 'Power limit: stock (not raised in Undervolt).' }));
     if (undervoltStatus?.wheaWarningText) body.append(summarizedParagraph(undervoltStatus.wheaWarningText, { class: 'auto-oc-refusal', role: 'status' }));
-    if (undervoltStatus?.cleanupPending && undervoltStatus?.fatal) {
-      const cleanupBody = undervoltStatus.vfDiagnostic?.setterCount === 0
-        ? 'No custom curve was written. Recover stock, then retry.'
-        : 'Custom curve not applied as requested — see diagnostics for write counts. Recover stock, then retry.';
-      const copyBtn = el('button', {
-        type: 'button', class: 'btn btn-ghost btn-sm', text: 'Copy diagnostics',
-        onClick: () => {
-          void (async () => {
-            try {
-              await api.clipboardCopyText('Undervolt stopped — cleanup pending\n'
-                + (undervoltStatus?.fatal ?? '') + '\n'
-                + JSON.stringify(undervoltStatus?.vfDiagnostic ?? null));
-              copyBtn.textContent = 'Copied';
-              copyBtn.disabled = true;
-            } catch { /* clipboard unavailable in this host */ }
-          })();
-        },
-      });
-      body.append(el('div', { class: 'auto-oc-cleanup-alert', role: 'alert' }, [
-        el('p', { class: 'auto-oc-refusal', text: 'Undervolt stopped — cleanup pending. ' + cleanupBody }),
-        copyBtn,
-      ]));
+    // The cleanup warning is inline whenever the journal stayed set, fatal or
+    // not: a completed run whose journal could not be cleared may still be
+    // rolled back on the next boot. Only the fatal copy is abort-specific.
+    if (undervoltStatus?.cleanupPending) {
+      if (undervoltStatus.fatal) {
+        const cleanupBody = undervoltStatus.vfDiagnostic?.setterCount === 0
+          ? 'No custom curve was written. Recover stock, then retry.'
+          : 'Custom curve not applied as requested — see diagnostics for write counts. Recover stock, then retry.';
+        const copyBtn = el('button', {
+          type: 'button', class: 'btn btn-ghost btn-sm', text: 'Copy diagnostics',
+          onClick: () => {
+            void (async () => {
+              try {
+                await api.clipboardCopyText('Undervolt stopped — cleanup pending\n'
+                  + (undervoltStatus?.fatal ?? '') + '\n'
+                  + JSON.stringify(undervoltStatus?.vfDiagnostic ?? null));
+                copyBtn.textContent = 'Copied';
+                copyBtn.disabled = true;
+              } catch { /* clipboard unavailable in this host */ }
+            })();
+          },
+        });
+        body.append(el('div', { class: 'auto-oc-cleanup-alert', role: 'alert' }, [
+          el('p', { class: 'auto-oc-refusal', text: 'Undervolt stopped — cleanup pending. ' + cleanupBody }),
+          copyBtn,
+        ]));
+      } else {
+        body.append(el('div', { class: 'auto-oc-cleanup-alert', role: 'alert' }, [
+          el('p', { class: 'auto-oc-refusal', text: cleanupPendingLine(undervoltStatus.message) }),
+        ]));
+      }
     }
 
     const { table, tbody } = buildStepTable('auto-oc-table auto-oc-uv-table');
@@ -1662,7 +2307,10 @@ export function showAutoOcModal(
         pending: 'Pending', running: 'Running', skipped: 'Skipped',
       };
       const failure = row.state === 'failed' || row.state === 'unverified'
-        ? formatRowFailure(row.label, row.state, row.causes ?? [], row.detail) : null;
+        ? row.kind === 'validation'
+          ? formatValidationRowFailure({ ...row, state: row.state === 'failed' ? 'failed' : 'unverified' })
+          : formatRowFailure(row.label, row.state, row.causes ?? [], row.detail)
+        : null;
       const result = failure?.text ?? (stateText[row.state] ?? row.state) + observation;
       const pass = row.state === 'passed' ? 'pass' : row.state === 'failed' ? 'fail' : 'neutral';
       tbody.append(tableRow({
@@ -1679,7 +2327,7 @@ export function showAutoOcModal(
     if (undervoltStatus?.claim) {
       body.append(el('div', { class: 'auto-oc-modal-section auto-oc-result' }, [
         el('p', { class: 'auto-oc-profile', text: undervoltStatus.claim }),
-        el('p', { class: 'auto-oc-modal-note', text: TUNING_FINISHED_CAVEAT }),
+        el('p', { class: 'auto-oc-modal-note', text: UNDERVOLT_FINISHED_CAVEAT }),
         ...(undervoltStatus.winnerNote
           ? [el('p', { class: 'auto-oc-modal-note', text: undervoltStatus.winnerNote })]
           : []),
@@ -1716,7 +2364,7 @@ export function showAutoOcModal(
       const admission = undervoltAdmission();
       actions.append(el('button', {
         type: 'button', class: 'btn btn-primary btn-sm auto-oc-run auto-oc-uv-run',
-        text: preview ? 'Auto Tuning preview' : 'Auto Tuning',
+        text: preview ? 'Run preview' : 'Run test',
         title: admission.ok
           ? 'Walk the VF rungs downward and validate the best voltage reduction'
           : (admission.reason ?? 'Auto Tuning is not admitted on this GPU.'),
@@ -1732,16 +2380,29 @@ export function showAutoOcModal(
     focusFirst();
   }
 
-  function previewUndervolt(): void {
+  /** Preview-only counter so each synthesized Undervolt run id is unique. */
+  let previewUvRun = 0;
+
+  /**
+   * Synthesize a completed Undervolt preview that mirrors the runner's
+   * deferred result fields, and return the immutable RunSnapshot it describes.
+   * Nothing is written: the fly-in's own preview lock keeps both apply
+   * buttons inert. Returns null when the mock has no valid VF capture (the
+   * modal then keeps its plain preview message).
+   */
+  function previewUndervolt(): RunSnapshot | null {
     const vram = typeof currentState?.vramFreqOffsetGts === 'number'
       ? units.vram.toDisplay(currentState.vramFreqOffsetGts) : 2475;
     const capture = buildUndervoltCapture();
     const vramPlan = planVramStage(capture?.vram ?? { supported: false, current: null, range: null });
     const vramSteps = vramPlan.skipReason === null ? vramPlan.steps : [];
-    const plan = buildVfUndervoltPlan(undefined, vramSteps);
-    const rows = plan.map((row) => ({
+    const uvPlan = buildVfUndervoltPlan(undefined, vramSteps);
+    // The VRAM clock the plan ends on: the Details validation row and the
+    // result summary name the same value the last planned step shows.
+    const tunedVram = vramSteps.length > 0 ? vramSteps[vramSteps.length - 1] : vram;
+    const rows = uvPlan.map((row) => ({
       id: row.id, kind: row.kind, offset: row.offset,
-      vramMhz: row.vramMhz ?? (row.kind === 'validation' ? Math.round(vram) : null), label: row.label,
+      vramMhz: row.vramMhz ?? (row.kind === 'validation' ? Math.round(includeVram ? tunedVram : vram) : null), label: row.label,
       state: 'passed' as const,
       detail: row.kind === 'baseline' ? 'Baseline window recorded.'
         : row.kind === 'candidate' ? 'Held the stock clock at ' + AUTO_UV_TARGETS_MV[-(row.offset ?? 0)] + ' mV less (derived).'
@@ -1754,23 +2415,64 @@ export function showAutoOcModal(
       tempC: 61, vramTempC: row.kind === 'vram' || row.kind === 'validation' ? 72 : null,
       samples: 12, artifactChecks: 20, unverified: false, curve: null,
     }));
+    // Mirror the runner's deferred-result fields from a synthesized winner:
+    // the first (shallowest) rung the walk would try, stepped back to stock.
+    const baselineMeanMhz = 1890;
+    const anchor = capture ? vfUndervoltAnchor(capture.stock, baselineMeanMhz) : null;
+    const candidates = capture && anchor !== null ? vfUndervoltCandidatesFor(capture.stock, anchor) : [];
+    const winner = candidates[0] ?? null;
+    const winnerCurve = winner ? winner.curve.map((point) => ({ ...point })) : null;
+    const stepBackCurve = capture ? capture.stock.map((point) => ({ ...point })) : null;
+    const derivedDeltaMv = capture && winnerCurve
+      ? vfDerivedVoltageDeltaMv(capture.stock, winnerCurve, baselineMeanMhz) : null;
+    const vramTracked = includeVram && (vramSteps.length > 0 || capture?.vram?.current !== null);
     undervoltStatus = {
-      phase: 'completed', rows, activeIndex: -1, baselineMeanMhz: 1890, noiseMhz: 50, meanNoiseMhz: 50, clockRangeMhz: 0, anchorIndex: 5,
-      winner: null, winnerMeanMhz: 1890, voltageDeltaMv: -VF_UNDERVOLT_TARGET_MV, voltageMeasured: false,
+      phase: 'completed', rows, activeIndex: -1, baselineMeanMhz, noiseMhz: 50, meanNoiseMhz: 50, clockRangeMhz: 0,
+      anchorIndex: anchor,
+      winner: winnerCurve, winnerMeanMhz: baselineMeanMhz, voltageDeltaMv: derivedDeltaMv, voltageMeasured: false,
       boundReached: true, limitFound: false,
       winnerNote: 'Deepest tested: ' + AUTO_UV_TARGETS_MV.length + ' candidates; the walk bound was reached.',
-      profileSaved: true, profileActivated: true, activationStatus: 'success', activationMessage: null,
-      journalCleared: true, restored: false, fatal: null,
-      claim: 'Tuning Finished: Following Settings found as Stable: stock clock, '
-        + (includeVram ? Math.round(vram) + ' MHz VRAM' : 'stock VRAM') + ' @ -' + VF_UNDERVOLT_TARGET_MV + ' mV',
+      profileSaved: false, profileActivated: false, activationStatus: null, activationMessage: null,
+      journalCleared: false, restored: false, fatal: null,
+      resultReady: winnerCurve !== null,
+      // The VRAM row the table shows is the last planned step, so the result
+      // summary names that same value instead of the pre-run clock.
+      winnerVramMhz: includeVram ? tunedVram : null,
+      vramIncluded: includeVram,
+      vramTracked,
+      vramStepMhz: vramSteps.length >= 2 ? Math.abs(vramSteps[1] - vramSteps[0]) : null,
+      vramFloorMhz: vram,
+      stepBackCurve,
+      winnerTargetMv: winner?.targetMv ?? null,
+      claim: tuningFinishedUndervolt(includeVram ? tunedVram : null, derivedDeltaMv),
       message: 'Preview only — simulated, no GPU writes.',
+    };
+    if (!capture || !winnerCurve || !device) return null;
+    previewUvRun += 1;
+    return {
+      mode: 'vf',
+      runId: 'preview-uv-' + previewUvRun,
+      deviceId: device.id,
+      deviceKey,
+      expectedTarget: cloneSnapshotValue(expectedTarget),
+      units: cloneSnapshotValue(units),
+      caps: cloneSnapshotValue(caps),
+      plan: cloneSnapshotValue(plan),
+      includeVram,
+      baseline: cloneSnapshotValue({ ...capture.baseline, vfCurve: capture.live }),
+      startMode: capture.mode === 'advanced' ? 'advanced' : 'stock',
+      vfCurveDefault: cloneSnapshotValue(currentState?.vfCurveDefault ?? null),
+      preRunVramMhz: typeof capture.baseline.vramFreqOffsetGts === 'number'
+        ? capture.baseline.vramFreqOffsetGts
+        : (typeof currentState?.vramFreqOffsetGts === 'number' ? currentState.vramFreqOffsetGts : null),
     };
   }
 
   async function runUndervolt(): Promise<void> {
     // One operation at a time, never while the preflight is still loading, and
     // never while another write or a TDR decision owns the modal.
-    if (undervoltRun || recoveryBusy || !device || tdrGateBusy || loading || operation !== null) return;
+    if (undervoltRun || recoveryBusy || !device || tdrGateBusy || loading || operation !== null
+      || pendingResult !== null) return;
     tdrOverride = null;
     // THE admission gate, before the capture, the plan, any candidate or any
     // apply - the same predicate the CTA is disabled by. Preview hosts hit the
@@ -1802,8 +2504,11 @@ export function showAutoOcModal(
       return;
     }
     if (preview) {
-      previewUndervolt();
+      // Paint first, then offer: paint() ends with focusFirst(), which would
+      // otherwise steal focus back from the fly-in the offer just focused.
+      const previewSnapshot = previewUndervolt();
       paint();
+      if (previewSnapshot && undervoltStatus) offerPendingResult(previewSnapshot, undervoltStatus);
       releaseOperation(uvToken);
       return;
     }
@@ -1821,6 +2526,27 @@ export function showAutoOcModal(
     paint();
     const runId = 'vf-undervolt-' + Date.now().toString(36);
     const startedAt = new Date().toISOString();
+    // ONE deep-cloned snapshot at run start: the fly-in never reads the
+    // mutable baseline/currentState after the run.
+    const runSnapshot: RunSnapshot = {
+      mode: 'vf',
+      runId,
+      deviceId: device.id,
+      deviceKey,
+      expectedTarget: cloneSnapshotValue(expectedTarget),
+      units: cloneSnapshotValue(units),
+      caps: cloneSnapshotValue(caps),
+      plan: cloneSnapshotValue(plan),
+      includeVram,
+      // The pre-run tuple INCLUDING the live curve: the Undervolt runner writes
+      // the curve, so dismissal must be able to put it back.
+      baseline: cloneSnapshotValue({ ...capture.baseline, vfCurve: capture.live }),
+      startMode: capture.mode === 'advanced' ? 'advanced' : 'stock',
+      vfCurveDefault: cloneSnapshotValue(currentState?.vfCurveDefault ?? null),
+      preRunVramMhz: typeof capture.baseline.vramFreqOffsetGts === 'number'
+        ? capture.baseline.vramFreqOffsetGts
+        : (typeof currentState?.vramFreqOffsetGts === 'number' ? currentState.vramFreqOffsetGts : null),
+    };
     const uvApi: VfUndervoltApi = {
       capture: async () => capture,
       journal: async (entry) => {
@@ -2052,8 +2778,11 @@ export function showAutoOcModal(
         },
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
         pollMs: 1000,
+        // The validated tuple stays live and unsaved for the result fly-in.
+        deferApply: true,
       });
       undervoltStatus = final;
+      if (final.resultReady && final.phase === 'completed') offerPendingResult(runSnapshot, final);
       lastMessage = (final.claim || final.message) + tdrOverrideSuffix();
       // Cleanup-pending stops render an INLINE alert inside the modal
       // (paintUndervolt) — a toast here would cover the modal footer
@@ -2062,7 +2791,10 @@ export function showAutoOcModal(
         // Inline only — deliberately no toast (and never the success branch).
       } else if (final.fatal) toast('error', 'VF Undervolt aborted', final.fatal);
       else if (final.phase === 'cancelled') toast('info', 'VF Undervolt cancelled', 'The pre-sweep tuple was restored.');
-      else toast('success', 'VF Undervolt complete', final.claim);
+      else if (final.resultReady) toast('info', 'VF Undervolt complete', 'Tested settings are live; review the result to apply or dismiss.');
+      // A kept tuple whose journal could not be cleared is not a clean
+      // success; the inline alert carries the warning instead.
+      else if (final.cleanupPending !== true) toast('success', 'VF Undervolt complete', final.claim);
     } catch (caught) {
       lastMessage = caught instanceof Error ? caught.message : String(caught);
       toast('error', 'VF Undervolt could not run', lastMessage);
@@ -2091,7 +2823,7 @@ export function showAutoOcModal(
       { label: 'Fan Auto', ok: vf.fanAuto, optional: preview },
       { label: 'No active profile', ok: !facts.activeProfile },
       { label: 'Arc Sleep idle', ok: !facts.arcSleepActive },
-      { label: 'Stability Lab idle', ok: !facts.stabilityRunning },
+      { label: 'Stability test idle', ok: !facts.stabilityRunning },
       { label: 'Elevated host', ok: vf.elevated, optional: preview },
       { label: 'Live gate', ok: vf.gateEnabled, optional: preview },
     ];
@@ -2151,12 +2883,17 @@ export function showAutoOcModal(
     const checklist = el('ul', { class: 'auto-oc-checks', id: listId, hidden: true, 'aria-label': ariaLabel });
     for (const check of checks) {
       const state = check.ok ? 'true' : check.optional ? 'optional' : 'false';
+      // The mark glyph is decorative; the row's state is carried as text so a
+      // screen reader hears "Ready/Not ready/Skipped" before the label, and
+      // the ambiguous dash becomes the word "Skipped".
+      const stateLabel = check.ok ? 'Ready' : check.optional ? 'Skipped' : 'Not ready';
       checklist.append(el('li', {
         class: 'auto-oc-check',
         dataset: { ok: state },
         title: check.ok ? 'Ready' : check.optional ? optionalTitle : 'Not ready',
       }, [
-        el('span', { class: 'auto-oc-check-mark', 'aria-hidden': 'true', text: check.ok ? '✓' : check.optional ? '–' : '✗' }),
+        el('span', { class: 'auto-oc-check-mark', 'aria-hidden': 'true', text: check.ok ? '✓' : check.optional ? 'Skipped' : '✗' }),
+        el('span', { class: 'sr-only', text: stateLabel + ': ' }),
         el('span', { text: check.label }),
       ]));
     }
@@ -2357,7 +3094,10 @@ export function showAutoOcModal(
     } else {
       row.append(el('button', {
         type: 'button',
-        class: 'btn btn-ghost btn-sm auto-oc-recovery-button',
+        // A reset/merged recovery writes GPU settings: danger, not ghost.
+        // Deactivate only restores the stock profile and stays a normal
+        // control; navigation and Cancel remain ghost.
+        class: `btn btn-sm auto-oc-recovery-button${kind === 'deactivate' ? '' : ' btn-danger'}`,
         text: busyLabel ?? action.label,
         title: preview ? previewTitle : action.help,
         disabled,
@@ -2441,7 +3181,7 @@ export function showAutoOcModal(
       }),
       el('button', {
         type: 'button',
-        class: 'btn btn-ghost btn-sm auto-oc-interrupted-reset',
+        class: 'btn btn-danger btn-sm auto-oc-interrupted-reset',
         text: 'Reset to driver defaults',
         disabled: running || undervoltRun || recoveryBusy || loading || preview,
         onClick: () => void runRecovery('reset'),
@@ -2450,16 +3190,17 @@ export function showAutoOcModal(
   }
 
   function paint(): void {
-    // The badge names the FEATURE, never the mode: both tabs are Auto Tuning.
-    // The mode stays in `data-mode` for styling and stays named by the mode
-    // control + the run button; gate/run state lives in the preflight, the
-    // gate reason, the disabled Run button and the progress chip.
-    const badgeMode = 'Auto Tuning';
+    // One title (Auto Tuning), one mode badge: the badge names what the run
+    // does (Overclock / Undervolt) and the run CTA says what it starts. The
+    // mode stays in `data-mode` for styling; gate/run state lives in the
+    // preflight, the gate reason, the disabled Run button and the progress chip.
+    const badgeMode = scanMode === 'core' ? 'Overclock' : 'Undervolt';
     const badgeData = scanMode === 'core' ? 'core' : 'vf-undervolt';
     clear(header);
     header.append(
       el('div', { class: 'auto-oc-modal-heading' }, [
         el('h2', { class: 'auto-oc-modal-title', id: titleId, text: 'Auto Tuning' }),
+        el('p', { class: 'auto-oc-modal-note', text: 'Leave this screen until done. Do not Tab-out.' }),
       ]),
       el('div', { class: 'auto-oc-modal-header-actions' }, [
         el('span', { class: 'auto-oc-badge', dataset: { mode: badgeData }, text: badgeMode }),
@@ -2521,7 +3262,7 @@ export function showAutoOcModal(
       { label: 'Fan Auto', ok: !facts.fanControl || facts.fanMode === 'auto' },
       { label: 'No active profile', ok: !facts.activeProfile },
       { label: 'Arc Sleep idle', ok: !facts.arcSleepActive },
-      { label: 'Stability Lab idle', ok: !facts.stabilityRunning },
+      { label: 'Stability test idle', ok: !facts.stabilityRunning },
     ];
     if (interruptedBlocked()) checks.push({ label: 'Pre-sweep restore verified', ok: false });
     body.append(preflightSection(checks, refusal));
@@ -2545,7 +3286,7 @@ export function showAutoOcModal(
         el('p', { class: 'auto-oc-profile', text: tuningFinishedCore(
           profile?.gpuFreqOffsetMhz ?? 0,
           profile?.vramFreqOffsetGts ?? null,
-          profile?.gpuVoltOffsetV !== undefined ? Math.round(profile.gpuVoltOffsetV * 1000) : 30,
+          profile?.gpuVoltOffsetV !== undefined ? Math.round(profile.gpuVoltOffsetV * 1000) : null,
         ) }),
         el('p', { class: 'auto-oc-modal-note', text: TUNING_FINISHED_CAVEAT }),
         ...(status.vramExcluded
@@ -2554,6 +3295,13 @@ export function showAutoOcModal(
       ]));
     } else if (status) {
       body.append(el('p', { class: 'auto-oc-modal-note', text: resultLine(status, preview) }));
+    }
+    // A pending journal cleanup is an ALERT in the modal, never only a
+    // progress sub-line: the kept tuple may not survive the next boot.
+    if (status?.cleanupPending === true) {
+      body.append(el('div', { class: 'auto-oc-cleanup-alert', role: 'alert' }, [
+        el('p', { class: 'auto-oc-refusal', text: cleanupPendingLine(status.message) }),
+      ]));
     }
 
     // 5. Actions.
@@ -2577,7 +3325,7 @@ export function showAutoOcModal(
       actions.append(el('button', {
         type: 'button',
         class: 'btn btn-primary btn-sm auto-oc-run',
-        text: preview ? 'Run preview' : 'Auto Tuning',
+        text: preview ? 'Run preview' : 'Run test',
         title: interruptedBlocked()
           ? BLOCKED_UNTIL_VERIFIED
           : preview
@@ -2595,6 +3343,9 @@ export function showAutoOcModal(
   function resultLine(run: AutoOcStatus | null, simulation: boolean): string {
     if (simulation) return 'Preview only — simulated, no GPU writes.';
     if (!run) return '';
+    // A deferred run kept the tuned tuple live on purpose: it never restored,
+    // so the "restore NOT verified" phrasing below would be a false alarm.
+    if (run.resultReady) return 'Tuned settings are live · profile not saved · review the result to apply or dismiss';
     if (run.applied) {
       return 'Profile saved · verified settings active · OC mode advanced'
         + (run.finalValidatedMhz !== null ? ' · core +' + run.finalValidatedMhz + ' MHz' : '')
@@ -2644,7 +3395,7 @@ export function showAutoOcModal(
       + ' · ' + stage.soakSeconds + ' s test';
   }
 
-  function stepRow(step: AutoOcRunStep): HTMLElement {
+  function stepRowView(step: AutoOcRunStep): TableRowView {
     const mark = autoOcPassMark(step.state, {
       wheaCount: step.wheaCount,
       tdrCount: step.tdrCount,
@@ -2666,18 +3417,18 @@ export function showAutoOcModal(
     // Every step row reports BOTH temperatures from its window; a row with no
     // VRAM reading falls back to core-only.
     const temp = coreVramTempCell(step.tempC, step.vramTempC);
-    const stage = step.tableLabel ?? (STAGE_LABEL[step.stage] + (step.finalValidation ? ' · final' : ''));
+    const stage = step.tableLabel ?? (STAGE_LABEL[step.stage] + (step.finalValidation ? ' · stability test' : ''));
     const failure = step.state === 'failed' || step.state === 'unverified'
       ? formatRowFailure(step.tableLabel ?? (stage + ' ' + formatStageValue(step.stage, step.value)),
         step.state, step.causes ?? [], step.detail ?? '') : null;
-    return tableRow({
+    return {
       state: step.state,
       stage,
       value: formatStageValue(step.stage, step.value),
       result: failure?.text ?? (STATE_TEXT[step.state] ?? step.state) + observation + load,
       temp, pass: mark.state, glyph: mark.glyph,
       detail: failure?.detail ?? (step.detail || mark.title), passLabel: mark.title,
-    });
+    };
   }
 
   type TableRowView = {
@@ -2699,6 +3450,41 @@ export function showAutoOcModal(
     ]);
   }
 
+  /**
+   * Patch one audit row to `row` in place. Every field is written to its
+   * target value (guarded by an equality check), so the row ends up exactly
+   * what tableRow would have built - same nodes, text, classes and
+   * attributes - without replacing it.
+   */
+  function patchTableRow(tr: HTMLElement, row: TableRowView): void {
+    const setText = (node: HTMLElement | undefined, text: string): void => {
+      if (node && node.textContent !== text) node.textContent = text;
+    };
+    const setTitle = (node: HTMLElement | undefined, title: string): void => {
+      if (node && node.title !== title) node.title = title;
+    };
+    if (tr.dataset.state !== row.state) tr.dataset.state = row.state;
+    setTitle(tr, row.detail);
+    const cells = Array.from(tr.children) as HTMLElement[];
+    setText(cells[0], row.stage);
+    setText(cells[1], row.value);
+    setText(cells[2], row.result);
+    setTitle(cells[2], row.detail);
+    setText(cells[3], row.temp.text);
+    setTitle(cells[3], row.temp.title);
+    const health = cells[4];
+    if (!health) return;
+    if (health.dataset.pass !== row.pass) health.dataset.pass = row.pass;
+    setTitle(health, row.detail);
+    const glyph = health.firstElementChild as HTMLElement | null;
+    if (!glyph) return;
+    const glyphClass = row.pass === 'fail' ? 'text-error' : '';
+    if (glyph.className !== glyphClass) glyph.className = glyphClass;
+    setText(glyph, row.glyph);
+    if (glyph.getAttribute('aria-label') !== row.passLabel) glyph.setAttribute('aria-label', row.passLabel);
+    if (glyph.getAttribute('role') !== 'img') glyph.setAttribute('role', 'img');
+  }
+
   /** The step table is built once; only its rows are replaced. */
   function buildStepTable(className = 'auto-oc-table'): { table: HTMLElement; tbody: HTMLElement } {
     const table = el('table', { class: className });
@@ -2714,8 +3500,28 @@ export function showAutoOcModal(
     if (stepTable && progressView && stepTable.parentElement !== progressView.detailsBody) {
       progressView.detailsBody.replaceChildren(stepTable);
     }
-    const rows = steps.map((step) => stepRow(step));
-    stepTbody.replaceChildren(...rows);
+    reconcileRows(stepTbody, steps.map((step) => stepRowView(step)), tableRow, patchTableRow);
+  }
+
+  /**
+   * Reconcile the audit rows in place by index: reuse the existing row node,
+   * let `patch` update only the fields that changed, append rows that did not
+   * exist yet, and drop the tail. The tbody's children are never replaced
+   * wholesale, so row identity (and any DOM state on it) survives a poll.
+   */
+  function reconcileRows(
+    tbody: HTMLElement,
+    views: readonly TableRowView[],
+    build: (row: TableRowView) => HTMLElement,
+    patch: (node: HTMLElement, row: TableRowView) => void,
+  ): void {
+    const children = tbody.children;
+    for (let index = 0; index < views.length; index += 1) {
+      const existing = children[index] as HTMLElement | undefined;
+      if (existing) patch(existing, views[index]);
+      else tbody.append(build(views[index]));
+    }
+    while (tbody.children.length > views.length) tbody.lastElementChild?.remove();
   }
 
   function ensureProgressView(mode = 'core'): AutoOcProgressView {
@@ -2803,6 +3609,8 @@ export function showAutoOcModal(
   }
 
   function focusFirst(): void {
+    // The fly-in owns focus while it is open.
+    if (pendingResult !== null) return;
     // Keep keyboard focus inside the dialog without stealing it on every
     // progress repaint. A disabled primary action cannot take focus, so fall
     // back to the dialog itself (tabindex="-1") instead of leaving focus
@@ -2849,7 +3657,7 @@ export function showAutoOcModal(
   }
 
   // The in-flight write guard this instance publishes to showAutoOcModal().
-  writeInFlight = () => recoveryBusy || running || undervoltRun || operation !== null;
+  writeInFlight = () => recoveryBusy || running || undervoltRun || operation !== null || pendingResult !== null;
   activeWriteInFlight = writeInFlight;
 
   paint();

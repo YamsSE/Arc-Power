@@ -261,11 +261,27 @@ fn invoke_inner<'a>(
     temperature_lease: Option<&WireValue>,
     attempted_temperature: &mut Option<f64>,
 ) -> Option<Result<Value, String>> {
-    if context.mock_mode && channel.starts_with("stream-") { return None; }
+    // Mock dispatch is FIRST (TD1): the native mock owns the channel before
+    // any real backend arm, and an unserved mock channel fails closed below
+    // instead of reaching the compatibility broker.
+    if context.mock_mode {
+        if let Some(reply) = super::mock::invoke(channel, args, context.store) {
+            return Some(match reply {
+                Ok(super::mock::MockReply::Json(value)) => encode_json(&value),
+                Ok(super::mock::MockReply::Undefined) => Ok(json!({"t":"undefined"})),
+                Err(error) => Err(error),
+            });
+        }
+    }
+    // Stream channels stay broker-owned in real runs; mock runs never reach
+    // the broker, so they are honestly unavailable here.
+    if context.mock_mode && channel.starts_with("stream-") {
+        return Some(Err(format!("{channel} is not available in mock mode")));
+    }
     if let Some(result) = native_system::invoke(channel, args, context.build_kind, context.mock_mode) {
         return Some(result);
     }
-    match channel {
+    let reply = match channel {
         "app-version" => Some((|| {
             no_payload(channel, args)?;
             encode_json(&json!({"version":env!("CARGO_PKG_VERSION"),"commit":option_env!("ARC_POWER_BUILD_COMMIT").unwrap_or("unknown")}))
@@ -630,7 +646,9 @@ fn invoke_inner<'a>(
                 encode_json(&super::profile_transfer::import_payload(context.store, &payload, &devices)?)
             })
         })()),
-        "profiles-save" if !context.mock_mode => Some((|| {
+        // Store-only: safe in mock mode too (the mock keeps the native store
+        // as the owner of the persisted profile rows).
+        "profiles-save" => Some((|| {
             super::settings_patch::with_save_queue(|| {
                 let WireValue::Array(items) = decode(args)? else { return Err("Expected argument array".into()); };
                 let payload = items.first().cloned().unwrap_or(WireValue::Undefined);
@@ -2140,7 +2158,11 @@ fn invoke_inner<'a>(
             Some(encode_json(&value))
         }
         _ => None,
+    };
+    if reply.is_none() && context.mock_mode {
+        return Some(Err(format!("{channel} is not available in mock mode")));
     }
+    reply
 }
 
 fn optional_object(args: &Value) -> Result<Option<Value>, String> {
@@ -6041,8 +6063,9 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         ];
         for channel in channels {
             assert!(invoke(channel, &encode_json(&json!([])).unwrap(),
-                ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store }).is_none(),
-                "{channel} must stay broker-owned in mock mode");
+                ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store })
+                .expect("mock mode claims the channel").is_err(),
+                "{channel} must fail closed in mock mode");
         }
         let get = invoke("postprocess-sharpening:get", &encode_json(&json!([])).unwrap(), context(&store))
             .unwrap().unwrap();
@@ -6124,7 +6147,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let build = invoke("app:build-info", &json!({"t":"array","v":[]}), context(&store)).unwrap().unwrap();
         assert_eq!(decode(&build).unwrap().into_json().unwrap(), json!({"kind":"dev"}));
         assert!(invoke("driver-info", &json!({"t":"array","v":[]}),
-            ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store }).is_none());
+            ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store })
+            .expect("mock mode claims the channel").is_err());
         assert!(invoke("open-external", &json!({"t":"array","v":[{"t":"string","v":"https://github.com.evil.example/YamsSE/Arc-Power"}]}), context(&store)).unwrap().is_err());
         assert!(invoke("open-external", &json!({"t":"array","v":[]}), context(&store)).unwrap().is_err());
         std::fs::remove_dir_all(root).unwrap();
@@ -6285,7 +6309,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         assert_eq!(latest["c:\\games\\game.exe"]["id"], "a");
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         for channel in ["game-session-list", "game-session-latest"] {
-            assert!(invoke(channel, &json!({"t":"array","v":[]}), mock).is_none(), "{channel} delegates in mock mode");
+            assert!(invoke(channel, &json!({"t":"array","v":[]}), mock).expect("mock mode claims the channel").is_err(),
+                "{channel} fails closed in mock mode");
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -6319,7 +6344,10 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         assert_eq!(store.settings_store().load_settings_sync().unwrap().unwrap()["overlayPosition"], "top-left");
 
         // Mock mode keeps the compatibility service for every channel.
-        for channel in CHANNELS { assert!(invoke(channel, &list_args, mock).is_none(), "{channel} delegates in mock mode"); }
+        for channel in CHANNELS {
+            assert!(invoke(channel, &list_args, mock).expect("mock mode claims the channel").is_err(),
+                "{channel} fails closed in mock mode");
+        }
 
         // Direct special-number and bigint values in fields with known JS
         // coercions are handled natively. A top-level null keeps its TypeError.
@@ -6389,7 +6417,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         for patch in [json!({"theme":"light"}), json!({"startWithWindows":true}), json!({"arcSleep":{"idleEnabled":true}})] {
             let args = encode_json(&json!([patch])).unwrap();
-            assert!(invoke("profiles-settings-save", &args, mock).is_none(), "mock mode delegates");
+            assert!(invoke("profiles-settings-save", &args, mock).expect("mock mode claims the channel").is_err(),
+                "mock mode fails closed");
         }
         // Every React-owned key, and every mixed patch, delegates the WHOLE
         // patch before the settings file is read or written.
@@ -6442,14 +6471,15 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
             "format": "arc-power-profile-transfer", "schemaVersion": 1, "profiles": [],
         }]))
         .unwrap();
+        // profiles-save is store-only and stays native in mock mode.
         for (channel, args) in [
             ("profiles-export", &export_args),
-            ("profiles-save", &save_args),
             ("profiles-update-settings", &update_mock_args),
             ("profiles-delete", &delete_args),
             ("profiles-import", &import_args),
         ] {
-            assert!(invoke(channel, args, mock).is_none(), "{channel}");
+            assert!(invoke(channel, args, mock).expect("mock mode claims the channel").is_err(),
+                "{channel} fails closed in mock mode");
         }
         let saved = invoke("profiles-save", &save_args, context(&store))
             .unwrap()
@@ -6808,14 +6838,17 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         let get = encode_json(&json!([null])).unwrap();
         let set = encode_json(&json!(["stock", null, null, "advanced"])).unwrap();
-        assert!(invoke("oc-mode-get", &get, mock).is_none());
-        assert!(invoke("oc-mode-set", &set, mock).is_none());
-        // Nothing native ran: the store still holds the fixture's mode.
-        let untouched = native_json(&store, "load-settings", json!([])).unwrap();
-        assert_eq!(untouched["ocMode"], "advanced");
-        // The real host still claims both channels and persists the write.
-        let read = invoke("oc-mode-get", &get, context(&store)).unwrap().unwrap();
+        let read = invoke("oc-mode-get", &get, mock).expect("mock owns the read").unwrap();
         assert_eq!(decode(&read).unwrap().into_json().unwrap()["ocMode"], "advanced");
+        let written = invoke("oc-mode-set", &set, mock).expect("mock owns the write").unwrap();
+        assert_eq!(decode(&written).unwrap().into_json().unwrap()["ocMode"], "stock");
+        // The no-id form owns the scalar fallback, exactly like the JS mock.
+        let saved = native_json(&store, "load-settings", json!([])).unwrap();
+        assert_eq!(saved["ocMode"], "stock");
+        // The real host still claims both channels and persists the write.
+        // The mock above already persisted the scalar, so the host reads stock.
+        let read = invoke("oc-mode-get", &get, context(&store)).unwrap().unwrap();
+        assert_eq!(decode(&read).unwrap().into_json().unwrap()["ocMode"], "stock");
         let written = invoke("oc-mode-set", &set, context(&store)).unwrap().unwrap();
         assert_eq!(decode(&written).unwrap().into_json().unwrap()["ocMode"], "stock");
         let saved = native_json(&store, "load-settings", json!([])).unwrap();
@@ -6823,24 +6856,31 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn list_devices_proxies_in_mock_mode() {
+    fn list_devices_is_mock_owned_in_mock_mode() {
         let (root, store) = fixture();
-        assert!(invoke("list-devices", &json!({"t":"array","v":[]}),
-            ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store }).is_none());
+        let reply = invoke("list-devices", &json!({"t":"array","v":[]}),
+            ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store })
+            .expect("mock owns list-devices").unwrap();
+        let devices = decode(&reply).unwrap().into_json().unwrap();
+        assert!(devices.as_array().is_some_and(|rows| !rows.is_empty()));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn device_selection_channels_proxy_in_mock_mode() {
         let (root, store) = fixture();
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
+        // device-set is mock-owned (it persists the selection); the other
+        // selection channels have no mock implementation and fail closed.
+        assert!(invoke("device-set", &encode_json(&json!([0])).unwrap(), mock)
+            .expect("mock owns device-set").is_ok());
         for (channel, payload) in [
             ("device-preferred-get", json!([])),
-            ("device-set", json!([0])),
             ("device-selection-generation-get", json!([])),
             ("device-selection-request", json!(["pci:gpu"])),
             ("device-selection-push", json!([{"deviceId": 0, "deviceKey": null, "caps": {}, "state": {}}])),
         ] {
-            assert!(invoke(channel, &encode_json(&payload).unwrap(), mock).is_none(), "{channel}");
+            assert!(invoke(channel, &encode_json(&payload).unwrap(), mock)
+                .expect("mock mode claims the channel").is_err(), "{channel}");
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -6849,8 +6889,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let (root, store) = fixture();
         let encoded = encode_json(&json!([0])).unwrap();
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
-        assert!(invoke("get-capabilities", &encoded, mock).is_none());
-        assert!(invoke("get-current-settings", &encoded, mock).is_none());
+        assert!(invoke("get-capabilities", &encoded, mock).expect("mock owns caps").is_ok());
+        assert!(invoke("get-current-settings", &encoded, mock).expect("mock owns state").is_ok());
         assert!(invoke("get-capabilities", &json!({"t":"array","v":[]}), context(&store)).unwrap().is_err());
         assert!(invoke("get-current-settings", &json!({"t":"array","v":[-1]}), context(&store)).unwrap().is_err());
         assert_eq!(device_id_arg("test", &encoded).unwrap(), 0);
@@ -6884,8 +6924,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let (root, store) = fixture();
         let args = encode_json(&json!([0])).unwrap();
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
-        assert!(invoke("waiver-get", &args, mock).is_none());
-        assert!(invoke("waiver-accept", &args, mock).is_none());
+        assert!(invoke("waiver-get", &args, mock).expect("mock owns the read").is_ok());
+        assert!(invoke("waiver-accept", &args, mock).expect("mock owns the write").is_ok());
         assert!(invoke("waiver-get", &json!({"t":"array","v":[]}), context(&store)).unwrap().is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -7795,8 +7835,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
                 "temperature cache synchronization and apply serialization remain broker-owned");
             assert!(invoke("apply-settings", &encoded, context(&store)).is_none(),
                 "normal Tauri routing keeps temperature writes in the broker");
-            assert!(invoke("apply-settings", &encoded, mock).is_none(),
-                "mock apply behavior remains broker-owned");
+            let mock_reply = invoke("apply-settings", &encoded, mock).expect("mock owns apply");
+            assert!(mock_reply.is_ok(), "{mock_reply:?}");
         }
         let broker_profile = encode_json(&json!([0, {"tempLimitC": 100}, {
             "profileApply": true, "expectedTarget": expected,
@@ -8002,7 +8042,7 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         let empty = json!({"t":"array","v":[]});
         for channel in ["stream-status", "stream-scenes", "stream-connect", "stream-disconnect", "stream-start", "stream-stop", "stream-duck", "stream-duck-restore"] {
-            assert!(invoke(channel, &empty, mock).is_none(), "{channel}");
+            assert!(invoke(channel, &empty, mock).expect("mock mode claims the channel").is_err(), "{channel}");
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -8010,11 +8050,10 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
     fn apply_settings_is_native_and_fails_closed_before_any_deferral() {
         let (root, store) = fixture();
         let empty = json!({"t":"array","v":[]});
-        // Mock sessions keep the compatibility broker route: that is the only
-        // ownership this channel still shares with an unported command.
+        // The native mock owns apply in mock mode; a payload without a device
+        // id is refused there exactly like the JS mock's assertValidDeviceId.
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
-        assert!(invoke("apply-settings", &empty, mock).is_none(),
-            "mock runs stay broker-owned");
+        assert!(invoke("apply-settings", &empty, mock).expect("mock owns apply").is_err());
         // In a real run an absent renderer target proof no longer fails
         // closed; it delegates to the broker, which performs its own target
         // handling. Only a *present but malformed* proof refuses.
@@ -8029,7 +8068,7 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let empty = json!({"t":"array","v":[]});
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         for channel in ["driver-monitor-status", "driver-monitor-check"] {
-            assert!(invoke(channel, &empty, mock).is_none(), "{channel}");
+            assert!(invoke(channel, &empty, mock).expect("mock mode claims the channel").is_err(), "{channel}");
         }
         assert!(!root.join("driver-observations.json").exists(), "mock mode must not write the sidecar");
         for channel in ["driver-monitor-status", "driver-monitor-check"] {
@@ -8070,7 +8109,7 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         for channel in ["intel-driver-update-check", "intel-driver-library", "intel-driver-release",
             "intel-driver-download-status", "intel-driver-download-page-open"] {
-            assert!(invoke(channel, &empty, mock).is_none(), "{channel}");
+            assert!(invoke(channel, &empty, mock).expect("mock mode claims the channel").is_err(), "{channel}");
         }
         let error = |channel: &str, payload: Value| {
             invoke(channel, &encode_json(&payload).unwrap(), context(&store)).unwrap().unwrap_err()
@@ -8105,7 +8144,7 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         for channel in ["intel-driver-download-start", "intel-driver-download-cancel",
             "intel-driver-download-delete", "intel-driver-install"] {
-            assert!(invoke(channel, &empty, mock).is_none(), "{channel}");
+            assert!(invoke(channel, &empty, mock).expect("mock mode claims the channel").is_err(), "{channel}");
         }
         let error = |channel: &str, payload: Value| {
             invoke(channel, &encode_json(&payload).unwrap(), context(&store)).unwrap().unwrap_err()
@@ -8129,9 +8168,9 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         // Mock runs remain Electron-owned. Supplying the new expected-key
         // argument must not enable native display reads in mock mode.
-        assert!(invoke("display:get", &encode_json(&json!([0])).unwrap(), mock).is_none());
-        assert!(invoke("display:get", &encode_json(&json!([0, "pci:gpu-a"])).unwrap(), mock).is_none());
-        assert!(invoke("display:apply", &encode_json(&json!([0, {}])).unwrap(), mock).is_none());
+        assert!(invoke("display:get", &encode_json(&json!([0])).unwrap(), mock).expect("mock owns display reads").is_ok());
+        assert!(invoke("display:get", &encode_json(&json!([0, "pci:gpu-a"])).unwrap(), mock).expect("mock owns display reads").is_ok());
+        assert!(invoke("display:apply", &encode_json(&json!([0, {}])).unwrap(), mock).expect("mock mode claims the channel").is_err());
         // The guard is irrelevant while the arm is absent, but it must not
         // admit an unelevated host either.
         assert!(!graphics_native_available(false, false));
@@ -11296,10 +11335,10 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         let get = encode_json(&json!([0])).unwrap();
         let apply = encode_json(&json!([0, {"flipMode": "vsync-on"}])).unwrap();
-        assert!(invoke("graphics:get", &get, mock).is_none());
-        assert!(invoke("graphics:apply", &apply, mock).is_none());
+        assert!(invoke("graphics:get", &get, mock).expect("mock owns graphics reads").is_ok());
+        assert!(invoke("graphics:apply", &apply, mock).expect("mock mode claims the channel").is_err());
         // The Arc Sleep Base FPS Cap read rides the same guard and gate.
-        assert!(invoke("arc-sleep-base-cap-get", &get, mock).is_none());
+        assert!(invoke("arc-sleep-base-cap-get", &get, mock).expect("mock mode claims the channel").is_err());
         // Delegation must not create or touch any durable state.
         assert!(!root.join("settings.json").exists());
         std::fs::remove_dir_all(root).unwrap();
@@ -11311,7 +11350,7 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let empty = encode_json(&json!([])).unwrap();
         // Mock runs keep Electron ownership.
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
-        assert!(invoke("arc-sleep-state-get", &empty, mock).is_none());
+        assert!(invoke("arc-sleep-state-get", &empty, mock).expect("mock mode claims the channel").is_err());
         // Lib tests never install the process-wide controller, so the native arm
         // must stay absent rather than answering a fabricated snapshot: Electron
         // starts its controller in exactly this situation (mock, unelevated, or a

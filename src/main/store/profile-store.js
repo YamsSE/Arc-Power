@@ -15,10 +15,11 @@ import { isValidProfileId } from './profile-identity.js';
 // 1.0.1 Themes: the canonical theme ids - the persisted-truth owner of the
 // list. The renderer mirror lives in src/renderer/pure/theme.ts and the
 // envelope-validation mirror in src/main/ipc-core.js (keep the three in
-// lockstep). Absent on old settings files -> 'dark'; a garbage value
-// degrades to 'dark' at the STORE (the channel keeps the current theme -
-// never a silent reset).
-const THEMES = ['dark', 'classic', 'midnight', 'light', 'red', 'yellow'];
+// lockstep). Arc Classic is the stock theme: absent on old settings files
+// -> 'classic'; a garbage value degrades to 'classic' at the STORE (the
+// channel keeps the current theme - never a silent reset).
+// keep in sync with DEFAULT_THEME (pure/theme.ts); enforced by test/theme-mirror.test.js
+const THEMES = ['classic', 'dark', 'midnight', 'light', 'red', 'yellow'];
 
 const ARC_SLEEP_DEFAULTS = Object.freeze({
   idleEnabled: false,
@@ -587,7 +588,7 @@ export class ProfileStore {
    * files -> the defaults (off / 'P' / 'right'; the M5 overlaySettings
    * pattern, NO schema bump - NO scale key, the panel is a fixed compact
    * size).
-   * @returns {Promise<{ waiverAccepted: boolean, ocOnBoot: boolean, activeProfileId: string|null, activeProfileIds?: Record<string,string>, ocMode: 'stock'|'advanced', ocModes?: Record<string,'stock'|'advanced'>, advancedModeAccepted: boolean, startWithWindows: boolean, rtssOnBoot?: boolean, lastSeenChangelogVersion?: string, startMinimized: boolean, closeToTray: boolean, monitorLogToFile: boolean, monitorLogMetrics?: string[], monitorLogDir?: string, deviceId: number|null, theme: 'dark'|'midnight'|'light', overlayEnabled: boolean, overlayRenderer?: 'rtss'|'arcpower', overlayHotkeyLetter: string, overlayPosition: string, overlayScale: number, overlayColor: string, overlayLabelColor: string, overlayValueColor: string, overlayTemperatureUnit: 'C'|'F', overlayStats: string[], overlayBgEnabled: boolean, overlayBgColor: string, overlayBgOpacity: number, overlayChipNames: boolean, overlayPollMs: number, overlayTheme: 'classic'|'arc', overlayRecordingPill: boolean, recordingToastsEnabled: boolean, advancedOverlayEnabled: boolean, advancedOverlayHotkeyLetter: string, advancedOverlayPosition: 'left'|'right' }>}
+   * @returns {Promise<{ waiverAccepted: boolean, ocOnBoot: boolean, activeProfileId: string|null, activeProfileIds?: Record<string,string>, ocMode: 'stock'|'advanced', ocModes?: Record<string,'stock'|'advanced'>, advancedModeAccepted: boolean, startWithWindows: boolean, rtssOnBoot?: boolean, lastSeenChangelogVersion?: string, startMinimized: boolean, closeToTray: boolean, monitorLogToFile: boolean, monitorLogMetrics?: string[], monitorLogDir?: string, deviceId: number|null, theme: 'classic'|'dark'|'midnight'|'light'|'red'|'yellow', overlayEnabled: boolean, overlayRenderer?: 'rtss'|'arcpower', overlayHotkeyLetter: string, overlayPosition: string, overlayScale: number, overlayColor: string, overlayLabelColor: string, overlayValueColor: string, overlayTemperatureUnit: 'C'|'F', overlayStats: string[], overlayBgEnabled: boolean, overlayBgColor: string, overlayBgOpacity: number, overlayChipNames: boolean, overlayPollMs: number, overlayTheme: 'classic'|'arc', overlayRecordingPill: boolean, recordingToastsEnabled: boolean, advancedOverlayEnabled: boolean, advancedOverlayHotkeyLetter: string, advancedOverlayPosition: 'left'|'right' }>}
    */
   async loadSettings() {
     if (this._settingsCache && this._settingsFingerprint !== null
@@ -628,7 +629,8 @@ export class ProfileStore {
         monitorLogToFile: false,
         deviceId: null,
         deviceKey: null,
-        theme: 'dark',
+        // keep in sync with DEFAULT_THEME (pure/theme.ts); enforced by test/theme-mirror.test.js
+        theme: 'classic',
         // M5: the software-overlay settings. Absent on old files -> the
         // defaults (enabled off, letter 'O', top-left, scale 1.0 - the same
         // absent-field mechanism, NO schema bump).
@@ -699,7 +701,7 @@ export class ProfileStore {
       // boot resolution writes the matching durable PCI/BDF key.
       deviceId: Number.isInteger(data.deviceId) && data.deviceId >= 0 ? data.deviceId : null,
       deviceKey: typeof data.deviceKey === 'string' && data.deviceKey.length > 0 ? data.deviceKey : null,
-      theme: THEMES.includes(data.theme) ? data.theme : 'dark',
+      theme: THEMES.includes(data.theme) ? data.theme : 'classic',
       overlayEnabled: data.overlayEnabled === true,
       overlayHotkeyLetter: data.overlayHotkeyLetter === 'None' ? 'None' : typeof data.overlayHotkeyLetter === 'string'
         && (/^[A-Za-z]$/.test(data.overlayHotkeyLetter) || /^(?:Control|Alt|Shift)(?:\+(?:Control|Alt|Shift)){0,2}\+(?:[A-Za-z0-9]|F(?:[1-9]|1[0-9]|2[0-4]))$/.test(data.overlayHotkeyLetter))
@@ -800,7 +802,7 @@ export class ProfileStore {
   }
 
   /**
-   * @param {{ waiverAccepted?: boolean, ocOnBoot?: boolean, activeProfileId?: string|null, activeProfileIds?: Record<string,string>, ocMode?: 'stock'|'advanced', ocModes?: Record<string,'stock'|'advanced'>, advancedModeAccepted?: boolean, startWithWindows?: boolean, rtssOnBoot?: boolean, lastSeenChangelogVersion?: string, startMinimized?: boolean, closeToTray?: boolean, monitorLogToFile?: boolean, monitorLogMetrics?: string[], monitorLogDir?: string, deviceId?: number|null, theme?: 'dark'|'midnight'|'light', overlayEnabled?: boolean, overlayRenderer?: 'rtss'|'arcpower', overlayHotkeyLetter?: string, overlayPosition?: string, overlayScale?: number, overlayColor?: string, overlayTemperatureUnit?: 'C'|'F', overlayStats?: string[], overlayDeviceKeys?: string[]|null, overlayBgEnabled?: boolean, overlayBgColor?: string, overlayBgOpacity?: number, overlayChipNames?: boolean, overlayPollMs?: number, overlayTheme?: 'classic'|'arc', overlayRecordingPill?: boolean, recordingToastsEnabled?: boolean, advancedOverlayEnabled?: boolean, advancedOverlayHotkeyLetter?: string, advancedOverlayPosition?: 'left'|'right' }} settings
+   * @param {{ waiverAccepted?: boolean, ocOnBoot?: boolean, activeProfileId?: string|null, activeProfileIds?: Record<string,string>, ocMode?: 'stock'|'advanced', ocModes?: Record<string,'stock'|'advanced'>, advancedModeAccepted?: boolean, startWithWindows?: boolean, rtssOnBoot?: boolean, lastSeenChangelogVersion?: string, startMinimized?: boolean, closeToTray?: boolean, monitorLogToFile?: boolean, monitorLogMetrics?: string[], monitorLogDir?: string, deviceId?: number|null, theme?: 'classic'|'dark'|'midnight'|'light'|'red'|'yellow', overlayEnabled?: boolean, overlayRenderer?: 'rtss'|'arcpower', overlayHotkeyLetter?: string, overlayPosition?: string, overlayScale?: number, overlayColor?: string, overlayTemperatureUnit?: 'C'|'F', overlayStats?: string[], overlayDeviceKeys?: string[]|null, overlayBgEnabled?: boolean, overlayBgColor?: string, overlayBgOpacity?: number, overlayChipNames?: boolean, overlayPollMs?: number, overlayTheme?: 'classic'|'arc', overlayRecordingPill?: boolean, recordingToastsEnabled?: boolean, advancedOverlayEnabled?: boolean, advancedOverlayHotkeyLetter?: string, advancedOverlayPosition?: 'left'|'right' }} settings
    */
   _enqueueSettingsWrite(write) {
     const result = this._settingsWriteQueue.then(write);
@@ -851,9 +853,9 @@ export class ProfileStore {
       // Durable PCI/BDF identity; absent/garbage remains unverified.
       deviceId: Number.isInteger(settings.deviceId) && settings.deviceId >= 0 ? settings.deviceId : null,
       deviceKey: typeof settings.deviceKey === 'string' && settings.deviceKey.length > 0 ? settings.deviceKey : null,
-      // as 'dark' (the channel already guards patch.theme, so the store
+      // as 'classic' (the channel already guards patch.theme, so the store
       // fallback only ever sees absent fields on direct callers).
-      theme: THEMES.includes(settings.theme) ? settings.theme : 'dark',
+      theme: THEMES.includes(settings.theme) ? settings.theme : 'classic',
       // M5: the software-overlay settings - validated on save like the
       // theme (the channel validates first; the store fallback covers
       // direct callers).

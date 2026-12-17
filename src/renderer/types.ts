@@ -768,6 +768,12 @@ export interface SegmentEvidence {
   throttleSeen?: boolean;
   artifactChecks?: number;
   uniqueBytesPerSec?: number;
+  /** Copy-engine peak utilization; null = not observed, 0 = observed zero. */
+  copyEnginePeakUtilPct?: number | null;
+  /** Copy-engine utilization samples observed; null = not observed, 0 = observed zero. */
+  copyEngineSamples?: number | null;
+  /** Workload-reported copies in the segment; null = not observed, 0 = observed zero. */
+  segmentCopies?: number | null;
   verdict: StabilitySegmentVerdict;
   failingGate?: string | null;
   freqFellDuringIdle?: boolean;
@@ -1253,8 +1259,8 @@ export interface ProfileSettingsState {
   /** Persisted GPU selection; numeric ids without deviceKey are unverified. */
   deviceId: number | null;
   deviceKey: string | null;
-  /** 1.0.1: the persisted UI theme ('dark'|'classic'|'midnight'|'light'|…; absent on
-   *  old files -> 'dark' - the absent-field default, no schema bump). */
+  /** 1.0.1: the persisted UI theme ('classic'|'dark'|'midnight'|'light'|…; absent
+   *  on old files -> 'classic' - the absent-field default, no schema bump). */
   theme: Theme;
   /** M5: software overlay settings. */
   overlayEnabled: boolean;

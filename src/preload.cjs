@@ -71,9 +71,13 @@ contextBridge.exposeInMainWorld('arcPower', {
   },
   resetToDefaults: (deviceId) => ipcRenderer.invoke('reset-to-defaults', deviceId),
   waiverGet: (deviceId) => ipcRenderer.invoke('waiver-get', deviceId),
-  waiverAccept: (deviceId, expectedTarget) => expectedTarget === undefined
+  // The native handler validates deviceId AND uses expectedTarget for its
+  // same-target proof in Installed/Portable builds (it refuses when identity
+  // is unavailable), so the preload must forward it. Callers that have no
+  // target yet keep the one-argument form.
+  waiverAccept: (deviceId, expectedTarget) => (expectedTarget === undefined
     ? ipcRenderer.invoke('waiver-accept', deviceId)
-    : ipcRenderer.invoke('waiver-accept', deviceId, expectedTarget),
+    : ipcRenderer.invoke('waiver-accept', deviceId, expectedTarget)),
   telemetryStart: (deviceId, options) => ipcRenderer.invoke('telemetry-start', deviceId, options),
   telemetryLatest: (deviceId) => ipcRenderer.invoke('telemetry-latest', deviceId),
   // Basic Overlay secondary adapters; the selected main-device lane remains

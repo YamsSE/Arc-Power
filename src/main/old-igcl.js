@@ -172,7 +172,7 @@ export function oldIgclDllPath() {
     const unpacked = path.join(process.resourcesPath, 'app.asar.unpacked', 'src', 'main', 'backend', 'igcl2023', OLD_IGCL_FILENAME);
     if (fs.existsSync(unpacked)) return unpacked;
   }
-  return fileURLToPath(new URL('./backend/igcl2023/IntelControlLib.dll', import.meta.url));
+  return fileURLToPath(new URL('../../src-tauri/resources/igcl2023/IntelControlLib.dll', import.meta.url));
 }
 
 /**

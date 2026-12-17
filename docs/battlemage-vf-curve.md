@@ -192,7 +192,7 @@ re-run because Windows canceled its UAC approval prompt; it remains unverified.
 
 The user's on-disk soak runs held `coreClockMhz` min/mean/max at
 2900/2900/2900 across 103 samples and 3166/3166/3166 across 100 samples over
-the 876 s window. The crashing Auto-UV curve lifted its mid-rungs hardest:
+the roughly 15-minute soak window. The crashing Auto-UV curve lifted its mid-rungs hardest:
 0.81 V 1730 → 2140 MHz (+410), 0.86 V 2090 → 2490 (+400), and 0.91 V
 2420 → 2800 (+380). The soak sat on the 1.01 V rung: 569 clean checks at
 one voltage did not exercise those points. Games vary load and traverse the

@@ -70,6 +70,7 @@ pub mod vf_curve;
 pub mod window_state;
 pub mod update_release;
 pub mod memory;
+pub mod mock;
 pub mod native_sysinfo;
 pub mod store_file;
 pub mod igcl_read_only;

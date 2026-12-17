@@ -18,7 +18,19 @@ await fs.mkdir(output, { recursive: true });
 // Staging is a mirror, not a merge: remove the previous renderer tree so a
 // file deleted from src can never survive in a packaged build.
 await fs.rm(path.join(output, 'renderer'), { recursive: true, force: true });
-await fs.cp(path.join(root, 'src/renderer'), path.join(output, 'renderer'), { recursive: true });
+const rendererOut = path.join(root, 'src/renderer/out');
+await fs.cp(path.join(root, 'src/renderer'), path.join(output, 'renderer'), {
+  recursive: true,
+  // Test files are not frontend payload: staging them ships test code inside
+  // the production frontend and makes a bare `node --test` discover a second
+  // copy from tauri-dist. `src/renderer/out` holds the retired Electron-target
+  // bundles; the native frontend is built into tauri-dist below. Everything
+  // else is mirrored unchanged.
+  filter: (source) =>
+    !/\.test\.(?:js|ts)$/.test(source) &&
+    source !== rendererOut &&
+    !source.startsWith(rendererOut + path.sep),
+});
 await fs.cp(path.join(root, 'src/assets'), path.join(output, 'assets'), { recursive: true });
 // Older builds used one shared auxiliary bundle. No page loads it now.
 await fs.rm(path.join(output, 'renderer/out/tauri-aux.js'), { force: true });

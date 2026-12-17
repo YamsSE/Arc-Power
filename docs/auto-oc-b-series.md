@@ -1,6 +1,7 @@
 # Auto Tuning for Battlemage / B-series
 
 > 2026-12-10: Corrected the staged constants to the shipped code (core 175 MHz, VRAM 25 MHz to 2500 MHz) and labelled the removed VF Overclock scan details as historical.
+> 2026-12-16: The native-orchestrator sections (75 s soak, 150 MHz cap, planned IPC channels) are historical. The live path is the renderer sweep; `src-tauri/src/backend/auto_oc.rs` is a dormant planning/parity layer.
 
 Status: the renderer-run staged sweep is the core live path; the pure VF
 planner and the continuous-session Undervolt runner are implemented, while the
@@ -12,7 +13,7 @@ tests; there is no native orchestrator, so the renderer-run
 sweep is the only live path. The renderer surface is the Tuning Controls
 header's Auto Tuning entry point, which opens the `auto-oc-modal.ts` dialog:
 preflight, the staged PL/voltage/core plan, per-step progress and the saved
-**Auto Tuning** profile. It renders in every build kind - release, debug and
+**Auto OC** profile. It renders in every build kind - release, debug and
 mock - and its live run is gated by the native
 `auto-oc-gate`, which needs only elevation on a real host. **Live tuning is
 therefore enabled in release builds out of the box.** Every non-build-kind
@@ -144,13 +145,18 @@ which is why PL/TL are never written.
    would present correlated evidence as independent evidence.
 7. **Thermal guard, profile.** 85 C aborts even when the run would continue (the runtime's
    own abort is 90 C, `stability_runtime.rs:1141`); the renderer's "hot" band starts at
-   83 C (`thermal.ts:16`). On success save the **Auto Tuning** profile with the verified offset
+   83 C (`thermal.ts:16`). On success save the **Auto OC** profile with the verified offset
    `{gpuFreqOffsetMhz: n, fanMode: 'auto'}` via `profiles-save` (`profile_write.rs:249`),
    then delete the journal.
 
 Cost: `ceil(cap/25) + 1` steps of one apply plus one 75 s soak; the default cap is 7 steps, about 10
-minutes. The sweep is **native, not renderer-driven**: a renderer loop cannot own a durable journal,
-survive a window close or WebView2 crash, or avoid racing the native boot apply.
+minutes. **Historical design:** the native-orchestrator sweep described in this section is superseded.
+The shipped sweep is renderer-run (`src/renderer/auto-oc-runner.ts`): the core ramp caps at 175 MHz
+(`pure/auto-oc.ts:25`), PL and voltage get 5 s windows and the core stage a 60 s final validation
+(`:28-35`), and VRAM walks to 2500 MHz in 25 MHz steps with an 8 s window and a 3 s settle
+(`:52-55`). `src-tauri/src/backend/auto_oc.rs` is a DORMANT planning/parity layer: its
+`OFFSET_CAP_MHZ` 150 and `SOAK_WINDOW_SEC` 75 are not the live plan, and only its journal/recovery
+helpers are used.
 
 ## 4. Durability journal and boot recovery
 
@@ -451,8 +457,7 @@ New work:
 | Orchestrator / boot / suspend | `Broker` field beside `stability` (`main.rs:210`) plus the recovery owner (`Broker::recovery`), dispatch beside `:4462`, pending-journal recovery before `host_boot_apply` (restore wired through `BrokerHardware`), cancel at `:1697-1712` |
 | Profile save / renderer | `profile_write.rs:249`; `src/renderer/pages/tuning.ts` beside the freq card (`:1661`, `:1760`); new `components/auto-oc-dialog.ts` |
 
-New IPC channels: `auto-oc-status`, `auto-oc-start`, `auto-oc-cancel`, and the main-window-only push
-`auto-oc:status`. Wiring checklist: (1) preload methods beside `preload.cjs:84-88` and the subscription
+**Historical:** the planned IPC channels below (`auto-oc-status`, `auto-oc-start`, `auto-oc-cancel`, and the main-window-only push `auto-oc:status`) were superseded - the shipped sweep runs in the renderer over the existing `auto-oc-gate` and `auto-oc-journal-*` channels, and none of the planned channels exist. Wiring checklist: (1) preload methods beside `preload.cjs:84-88` and the subscription
 beside `:261`; (2) regenerate `src-tauri/generated/bridge-contract.json` with
 `scripts/build-tauri-frontend.mjs` (it also checks invoke/subscription counts); (3) the contract feeds
 `contract_set` (`main.rs:588`) into `permitted` and `roleChannels` (`main.rs:1472`) - add `auto-oc:status` to

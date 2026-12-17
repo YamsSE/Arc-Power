@@ -1,0 +1,111 @@
+{
+  "_provenance": {
+    "captureScript": "src-tauri/tests/mock-golden/capture.mjs",
+    "nodeVersion": "v24.22.1",
+    "date": "2026-12-16",
+    "featureset": "b580",
+    "sourceHashes": {
+      "src/main/ipc-core.js": "sha256:3151254efb1cd1611a5faa4298cb4d1a2c8956fa91ede2a39791abcfe3bb18cb",
+      "src/main/backend/mock-backend.js": "sha256:1cd1c656d34d904ec5b18197a918641b0711084c888fb650fa2d21d7434598ec",
+      "src/main/backend/featuresets.js": "sha256:1aad06b1e8f62b6717ee0da9c87a38c917bd1b21d47d44da4c5f0f6a53fc0ef8",
+      "mock/featuresets/b580.json": "sha256:003d92f0ef7d55fdff908cb72b235a68e1b6617659b42fbaf683ce6380013286"
+    }
+  },
+  "channel": "list-devices",
+  "case": "list-devices",
+  "request": {
+    "args": []
+  },
+  "response": [
+    {
+      "id": 0,
+      "name": "Mock Arc B580 Graphics (fixture) 12GB GDDR6",
+      "type": "GRAPHICS",
+      "pciVendorId": "0x00008086",
+      "pciDeviceId": "0x0000e20b",
+      "revId": 8,
+      "bdf": {
+        "bus": 3,
+        "device": 0,
+        "function": 0
+      },
+      "driverVersion": "32.0.140.4109",
+      "graphicsClockMHz": 2850,
+      "numXeCores": 20,
+      "integrated": false,
+      "mobile": false,
+      "vramBytes": 12884901888,
+      "sharedMemoryBytes": null,
+      "sharedMemorySource": null,
+      "memType": "GDDR6",
+      "deviceKey": "pci:0x8086:0xe20b@0000:03:00.0",
+      "pciSubsysVendorId": 32902,
+      "pciSubsysId": null,
+      "sessionId": 0,
+      "backendId": 0,
+      "backendKind": "mock",
+      "synthetic": false,
+      "deviceKeys": [
+        "pci:0x00008086:0x0000e20b@3:0.0",
+        "pci:0x8086:0xe20b@0000:03:00.0",
+        "pci:0x8086:0xe20b@3:0.0"
+      ],
+      "pnpDeviceId": null,
+      "gpuVendor": "unknown",
+      "displayActive": null,
+      "physicalToken": null,
+      "osController": null,
+      "osLuid": null,
+      "vendorIndex": 0,
+      "vendorCount": 1
+    },
+    {
+      "id": 1,
+      "sessionId": 1,
+      "backendId": null,
+      "backendKind": "os",
+      "synthetic": true,
+      "deviceKey": "pnp:PCI\\VEN_8086&DEV_56A0&SUBSYS_00000000&REV_08",
+      "deviceKeys": [
+        "pnp:PCI\\VEN_8086&DEV_56A0&SUBSYS_00000000&REV_08"
+      ],
+      "pnpDeviceId": "PCI\\VEN_8086&DEV_56A0&SUBSYS_00000000&REV_08",
+      "gpuVendor": "intel",
+      "vendorIndex": 0,
+      "name": "Intel(R) Arc(TM) A770 Graphics",
+      "type": "GRAPHICS",
+      "pciVendorId": "0x8086",
+      "pciDeviceId": "0x56a0",
+      "revId": 0,
+      "bdf": null,
+      "driverVersion": "32.0.101.8861",
+      "graphicsClockMHz": 0,
+      "numXeCores": 0,
+      "vramBytes": 17179869184,
+      "sharedMemoryBytes": null,
+      "sharedMemorySource": null,
+      "integrated": false,
+      "mobile": false,
+      "displayActive": null,
+      "memType": null,
+      "osController": {
+        "name": "Intel(R) Arc(TM) A770 Graphics",
+        "vramBytes": 17179869184,
+        "sharedMemoryBytes": null,
+        "sharedMemorySource": null,
+        "pnpDeviceId": "PCI\\VEN_8086&DEV_56A0&SUBSYS_00000000&REV_08",
+        "pciVendorId": "0x8086",
+        "pciDeviceId": "0x56a0",
+        "bdf": null,
+        "driverVersion": "32.0.101.8861",
+        "displayActive": null,
+        "rebarActive": true,
+        "luid": null,
+        "physicalToken": null
+      },
+      "osLuid": null,
+      "physicalToken": null,
+      "vendorCount": 1
+    }
+  ]
+}

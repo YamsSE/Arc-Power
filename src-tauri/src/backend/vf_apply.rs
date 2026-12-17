@@ -12,6 +12,10 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
+/// Sub-grid read-back noise floor for the core offsets: the driver's voltage
+/// grid is 1 mV, so anything strictly below it is noise. A full 1 mV is a real
+/// offset and counts as active in the zero-offset bracket and the stock
+/// recovery proof (both use a strict comparison).
 const OFFSET_ACTIVE_EPSILON: f64 = 0.001;
 
 /// Post-write read policy. Electron uses 21 reads with a 15-read quorum and a
@@ -453,7 +457,7 @@ fn verify_stock_recovery(backend: &mut dyn VfBackend, range: &VfCurveRange) -> b
         let Ok((frequency, voltage)) = backend.read_offsets() else {
             return false;
         };
-        if frequency.abs() > OFFSET_ACTIVE_EPSILON || voltage.abs() > OFFSET_ACTIVE_EPSILON {
+        if frequency.abs() >= OFFSET_ACTIVE_EPSILON || voltage.abs() >= OFFSET_ACTIVE_EPSILON {
             return false;
         }
         let before = canonical(&stock_before);
@@ -1213,10 +1217,11 @@ fn scalar_controls_ok(result: &Value) -> bool {
 /// Apply a legacy profile that carries a custom curve AND nonzero scalar offsets.
 ///
 /// The driver only accepts a curve write with both core offsets at zero, so the
-/// proven order is: zero offsets -> write curve -> re-apply the stored offsets,
-/// verifying each read-back. Every failure path attempts to put the original
-/// curve/offsets back and returns an error envelope, so the profile is never
-/// committed from a partial bracket.
+/// proven order is: zero offsets -> write curve -> re-apply the requested
+/// offsets ONLY after the curve write is verified, checking each read-back.
+/// Every failure path restores the ORIGINAL offsets (never the requested ones)
+/// and returns an error envelope, so the profile is never committed from a
+/// partial bracket.
 fn apply_vf_curve_with_offsets_inner(
     settings: &Value,
     caps: &Value,
@@ -1246,11 +1251,14 @@ fn apply_vf_curve_with_offsets_inner(
     };
     let zero = apply_offsets(0.0, 0.0);
     if !scalar_controls_ok(&zero) {
+        // The zeroing step may have partially applied; put the ORIGINAL
+        // offsets back before reporting the refusal.
+        let restore = apply_offsets(original_frequency, original_voltage);
         return json!({"ok": false, "perControl": {
             "vfCurve": {"ok": false, "errorCode": "dependency-failed",
                 "message": "The core offsets could not be zeroed before the legacy VF curve. No profile settings were written."},
-            "gpuFreqOffsetMhz": zero["perControl"]["gpuFreqOffsetMhz"].clone(),
-            "gpuVoltOffsetV": zero["perControl"]["gpuVoltOffsetV"].clone(),
+            "gpuFreqOffsetMhz": restore["perControl"]["gpuFreqOffsetMhz"].clone(),
+            "gpuVoltOffsetV": restore["perControl"]["gpuVoltOffsetV"].clone(),
         }});
     }
     let mut curve_settings = settings.clone();
@@ -1259,21 +1267,25 @@ fn apply_vf_curve_with_offsets_inner(
         map.remove("gpuVoltOffsetV");
     }
     let curve = apply_vf_curve(&curve_settings, caps, backend, options);
-    let restore = apply_offsets(
-        requested_frequency.unwrap_or(original_frequency),
-        requested_voltage.unwrap_or(original_voltage),
-    );
     if curve.get("ok") != Some(&Value::Bool(true)) {
+        // The curve was not applied: restore the ORIGINAL offsets, never the
+        // requested ones, and never report the profile as committed.
+        let restore = apply_offsets(original_frequency, original_voltage);
         return json!({"ok": false, "perControl": {
             "vfCurve": curve["perControl"]["vfCurve"].clone(),
             "gpuFreqOffsetMhz": restore["perControl"]["gpuFreqOffsetMhz"].clone(),
             "gpuVoltOffsetV": restore["perControl"]["gpuVoltOffsetV"].clone(),
         }});
     }
-    if !scalar_controls_ok(&restore) {
-        // The curve write succeeded and was verified; only the offset restore
-        // is unproven. Name that residual state instead of a bare dependency
-        // error, and never report the profile as committed.
+    // The curve write is verified; only now write the requested offsets.
+    let applied = apply_offsets(
+        requested_frequency.unwrap_or(original_frequency),
+        requested_voltage.unwrap_or(original_voltage),
+    );
+    if !scalar_controls_ok(&applied) {
+        // The curve write succeeded and was verified; only the requested
+        // offsets are unproven. Name that residual state instead of a bare
+        // dependency error, and never report the profile as committed.
         return json!({"ok": false, "stateMayHaveChanged": true, "perControl": {
             "vfCurve": {
                 "ok": false, "errorCode": "cleanup-pending",
@@ -1281,14 +1293,14 @@ fn apply_vf_curve_with_offsets_inner(
                 "residualState": {"vfCurve": "applied", "coreOffsets": "unverified"},
                 "message": "The legacy VF curve was written and verified, but the stored core offsets did not read back. The curve stays applied and the core offsets are unverified; re-apply the offsets or reset the GPU before another write.",
             },
-            "gpuFreqOffsetMhz": restore["perControl"]["gpuFreqOffsetMhz"].clone(),
-            "gpuVoltOffsetV": restore["perControl"]["gpuVoltOffsetV"].clone(),
+            "gpuFreqOffsetMhz": applied["perControl"]["gpuFreqOffsetMhz"].clone(),
+            "gpuVoltOffsetV": applied["perControl"]["gpuVoltOffsetV"].clone(),
         }});
     }
     json!({"ok": true, "perControl": {
         "vfCurve": curve["perControl"]["vfCurve"].clone(),
-        "gpuFreqOffsetMhz": restore["perControl"]["gpuFreqOffsetMhz"].clone(),
-        "gpuVoltOffsetV": restore["perControl"]["gpuVoltOffsetV"].clone(),
+        "gpuFreqOffsetMhz": applied["perControl"]["gpuFreqOffsetMhz"].clone(),
+        "gpuVoltOffsetV": applied["perControl"]["gpuVoltOffsetV"].clone(),
     }})
 }
 
@@ -1599,7 +1611,7 @@ fn apply_vf_curve_inner(
     };
 
     let offsets = match backend.read_offsets() {
-        Ok((frequency, voltage)) if frequency.abs() <= OFFSET_ACTIVE_EPSILON && voltage.abs() <= OFFSET_ACTIVE_EPSILON => (frequency, voltage),
+        Ok((frequency, voltage)) if frequency.abs() < OFFSET_ACTIVE_EPSILON && voltage.abs() < OFFSET_ACTIVE_EPSILON => (frequency, voltage),
         Ok(_) => return fail("dependency-failed", "Reset the GPU core frequency and voltage offsets to zero before applying a custom VF curve. The driver uses both controls on the same tuning surface."),
         Err(_) => return fail("dependency-failed", "The active GPU core offsets could not be read, so the VF curve was not written. Verify both core offsets before applying a curve."),
     };
@@ -2970,6 +2982,76 @@ mod tests {
             backend.writes.is_empty(),
             "a failed bracket must not write the curve"
         );
+    }
+
+    #[test]
+    fn legacy_curve_failure_restores_the_original_offsets() {
+        let settings = json!({
+            "vfCurve": points(),
+            "gpuFreqOffsetMhz": 150.0,
+            "gpuVoltOffsetV": 0.030,
+        });
+        let mut backend = Mock {
+            live: vec![(750, 1900), (950, 2400), (1150, 2900)],
+            offsets: (120.0, 0.045),
+            set_result: 0x4400_0004,
+            ..Mock::default()
+        };
+        let mut calls = Vec::new();
+        let mut apply_offsets = |frequency: f64, voltage: f64| {
+            calls.push((frequency, voltage));
+            json!({"ok": true, "perControl": {
+                "gpuFreqOffsetMhz": {"ok": true, "readBackEqual": true},
+                "gpuVoltOffsetV": {"ok": true, "readBackEqual": true},
+            }})
+        };
+        let result = apply_vf_curve_with_offsets(
+            &settings,
+            &caps(),
+            &mut backend,
+            &mut apply_offsets,
+            &opts(false),
+        );
+        assert_eq!(result["ok"], false);
+        assert_eq!(
+            calls,
+            vec![(0.0, 0.0), (120.0, 0.045)],
+            "a failed curve restores the ORIGINAL offsets, never the requested ones"
+        );
+    }
+
+    #[test]
+    fn one_mv_core_offset_is_active_but_sub_mv_noise_is_not() {
+        for (offsets, accepted) in [
+            ((0.0, 0.0), true),
+            ((0.0, 0.0005), true),
+            ((0.0, 0.001), false),
+            ((1.0, 0.0), false),
+        ] {
+            let mut backend = Mock {
+                offsets,
+                ..Mock::default()
+            };
+            let result = apply_vf_curve(
+                &json!({"vfCurve": points()}),
+                &caps(),
+                &mut backend,
+                &opts(false),
+            );
+            assert_eq!(
+                result["ok"], accepted,
+                "offsets {offsets:?} must be {}: {result}",
+                if accepted { "sub-grid noise" } else { "active" }
+            );
+            if !accepted {
+                assert!(backend.writes.is_empty(), "{offsets:?}");
+                assert_eq!(
+                    result["perControl"]["vfCurve"]["errorCode"],
+                    "dependency-failed",
+                    "{offsets:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -5385,6 +5467,24 @@ mod tests {
                 "shift beyond tolerance, shape residual beyond 1 mV, or a frequency mismatch must not prove stock"
             );
         }
+    }
+
+    #[test]
+    fn stock_recovery_requires_sub_mv_core_offsets() {
+        let range: VfCurveRange =
+            serde_json::from_value(caps()["vfCurveRange"].clone()).unwrap();
+        let mut noisy = envelope_backend(stock10(748));
+        noisy.offsets = (0.0, 0.0005);
+        assert!(
+            verify_stock_recovery(&mut noisy, &range),
+            "sub-grid read noise must not block a stock proof"
+        );
+        let mut one_mv = envelope_backend(stock10(748));
+        one_mv.offsets = (0.0, 0.001);
+        assert!(
+            !verify_stock_recovery(&mut one_mv, &range),
+            "a full 1 mV offset is active, not noise"
+        );
     }
 
     #[test]
