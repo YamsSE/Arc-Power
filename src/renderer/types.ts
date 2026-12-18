@@ -1279,6 +1279,9 @@ export interface ProfileSettingsState {
   rtssOnBoot?: boolean;
   /** First-launch changelog version last shown to the user (absent on old files). */
   lastSeenChangelogVersion?: string;
+  /** App version whose startup navbar intro already played (absent on old files;
+   *  dedicated to the intro - never the changelog marker). */
+  navIntroSeenVersion?: string;
   startMinimized: boolean;
   /** M4-D: closing the window hides it to the tray instead of quitting. */
   closeToTray: boolean;

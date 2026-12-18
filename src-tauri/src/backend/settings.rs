@@ -205,6 +205,9 @@ pub fn normalize_settings(data: Option<&Value>, oc_mode_default: &str) -> Value 
     if let Some(dir) = valid_monitor_log_dir(get("monitorLogDir")) { out.insert("monitorLogDir".into(), json!(dir)); }
     if get("rtssOnBoot").is_some() { out.insert("rtssOnBoot".into(), json!(true_value(get("rtssOnBoot")))); }
     if let Some(version) = get("lastSeenChangelogVersion").and_then(Value::as_str) { out.insert("lastSeenChangelogVersion".into(), json!(version)); }
+    // Dedicated navbar-intro marker (never the changelog marker): strings are
+    // kept verbatim; absent/garbage stays absent for old files.
+    if let Some(version) = get("navIntroSeenVersion").and_then(Value::as_str) { out.insert("navIntroSeenVersion".into(), json!(version)); }
     if get("overlayRenderer").is_some() { out.insert("overlayRenderer".into(), overlay_renderer(get("overlayRenderer"))); }
     Value::Object(out)
 }
@@ -285,6 +288,22 @@ mod tests {
         let dropped = normalize_settings(Some(&json!({"lastSeenChangelogVersion": 42, "theme": "light"})), "stock");
         assert!(dropped.get("lastSeenChangelogVersion").is_none(), "non-strings drop without dropping siblings");
         assert_eq!(dropped["theme"], "light");
+    }
+
+    #[test]
+    fn nav_intro_seen_version_round_trips_verbatim_or_stays_absent() {
+        let old = normalize_settings(Some(&json!({"theme": "light"})), "stock");
+        assert!(old.get("navIntroSeenVersion").is_none(), "absent stays absent for old files");
+        let kept = normalize_settings(Some(&json!({"navIntroSeenVersion": "1.4.2", "theme": "light"})), "stock");
+        assert_eq!(kept["navIntroSeenVersion"], "1.4.2");
+        assert_eq!(kept["theme"], "light");
+        let dropped = normalize_settings(Some(&json!({"navIntroSeenVersion": 42, "theme": "light"})), "stock");
+        assert!(dropped.get("navIntroSeenVersion").is_none(), "non-strings drop without dropping siblings");
+        assert_eq!(dropped["theme"], "light");
+        // The intro marker is independent from the changelog marker.
+        let both = normalize_settings(Some(&json!({"lastSeenChangelogVersion": "1.4.1", "navIntroSeenVersion": "1.4.2"})), "stock");
+        assert_eq!(both["lastSeenChangelogVersion"], "1.4.1");
+        assert_eq!(both["navIntroSeenVersion"], "1.4.2");
     }
 
     #[test]

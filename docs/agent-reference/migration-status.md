@@ -30,7 +30,7 @@
   `profiles-save`, `profiles-delete`, `profiles-export` and `profiles-import`:
   15-control settings sanitizer, profile/id/name identity, createdAt
   preservation, transfer envelope/plan, and compensating three-sidecar import.
-  `profiles-settings-save` is native for Phase 2 (`settings_patch.rs`): all 35
+  `profiles-settings-save` is native for Phase 2 (`settings_patch.rs`): all 37
   keys are native; only unknown keys and values the tagged codec cannot reduce
   to plain JSON still delegate. Successful non-mock native saves push
   a whole `settings-cache` snapshot to the compatibility service, updating

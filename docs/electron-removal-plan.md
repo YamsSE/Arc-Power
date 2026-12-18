@@ -75,7 +75,7 @@ Blocked/partial/failed native boot applies surface a focused warning. This
 report is diagnostic only and does not change apply policy.
 
 ### Phase 2 — Delegated settings keys
-All 35 `profiles-settings-save` keys are native. The remaining 17 overlay keys
+All 37 `profiles-settings-save` keys are native. The remaining 17 overlay keys
 were ported with their Electron validators (position, renderer, hex colors,
 stats, device keys, hotkey letter, booleans, scale/opacity/poll clamps, theme,
 collision order).

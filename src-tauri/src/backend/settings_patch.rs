@@ -174,7 +174,7 @@ fn overlay_device_keys(value: &Value) -> Value {
 
 /// Settings-domain keys with no main-process reaction, so a native
 /// read-modify-write is observationally identical to the Electron handler.
-pub const PHASE1_KEYS: [&str; 36] = [
+pub const PHASE1_KEYS: [&str; 37] = [
     "startWithWindows",
     "ocOnBoot",
     "activeProfileId",
@@ -192,6 +192,7 @@ pub const PHASE1_KEYS: [&str; 36] = [
     // post-save reaction (Scale hotkey reload, Advanced Overlay poll).
     "rtssOnBoot",
     "lastSeenChangelogVersion",
+    "navIntroSeenVersion",
     "postprocessScaleHotkey",
     "advancedOverlayEnabled",
     "advancedOverlayHotkeyLetter",
@@ -1052,6 +1053,13 @@ fn next_envelope(cur: &Value, patch: &Map<String, Value>) -> Value {
                 .map(|version| json!(version))
                 .unwrap_or_else(|| current("lastSeenChangelogVersion")));
     }
+    if patch.get("navIntroSeenVersion").and_then(Value::as_str).is_some()
+        || cur.get("navIntroSeenVersion").and_then(Value::as_str).is_some() {
+        next.insert("navIntroSeenVersion".into(),
+            patch.get("navIntroSeenVersion").and_then(Value::as_str)
+                .map(|version| json!(version))
+                .unwrap_or_else(|| current("navIntroSeenVersion")));
+    }
     next.insert("startMinimized".into(), flag("startMinimized"));
     next.insert("closeToTray".into(), flag("closeToTray"));
     next.insert("arcSleep".into(), next_arc_sleep(cur, patch));
@@ -1517,6 +1525,27 @@ mod tests {
         assert_eq!(flags(&next), json!([false, true, false, false]));
         assert_eq!(flags(&store.settings_store().load_settings_sync().unwrap().unwrap()),
             json!([false, true, false, false]));
+    }
+
+    /// The navbar-intro marker is a native settings key: its save persists,
+    /// answers in the reply, and survives an unrelated later save via the cache.
+    #[test]
+    fn nav_intro_seen_version_is_a_native_save_and_survives_the_reply() {
+        let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"theme":"light","lastSeenChangelogVersion":"1.4.1"}"#),
+            "{\"schemaVersion\":3,\"profiles\":[]}");
+        let store = fixture.store("advanced");
+        let next = handle(&store, &encode_json(&json!([{"navIntroSeenVersion":"1.4.2"}])).unwrap(), BuildKind::Dev)
+            .expect("the marker is a native settings key").unwrap();
+        assert_eq!(next["navIntroSeenVersion"], "1.4.2");
+        assert_eq!(next["lastSeenChangelogVersion"], "1.4.1", "the changelog marker is independent");
+        let persisted: Value = serde_json::from_slice(&fixture.bytes("settings.json").unwrap()).unwrap();
+        assert_eq!(persisted["navIntroSeenVersion"], "1.4.2");
+        assert_eq!(persisted["lastSeenChangelogVersion"], "1.4.1");
+        // An unrelated save inherits the marker from the settings cache.
+        handle(&store, &encode_json(&json!([{"theme":"red"}])).unwrap(), BuildKind::Dev).unwrap().unwrap();
+        let persisted: Value = serde_json::from_slice(&fixture.bytes("settings.json").unwrap()).unwrap();
+        assert_eq!(persisted["navIntroSeenVersion"], "1.4.2");
+        assert_eq!(persisted["theme"], "red");
     }
 
     #[test]
@@ -2136,7 +2165,7 @@ mod tests {
     #[test]
     fn phase1_and_delegated_key_lists_cover_the_handler_patch_keys() {
         assert_eq!(PHASE1_KEYS.iter().filter(|key| DELEGATED_KEYS.contains(key)).count(), 0);
-        assert_eq!(PHASE1_KEYS.len() + DELEGATED_KEYS.len(), 36);
+        assert_eq!(PHASE1_KEYS.len() + DELEGATED_KEYS.len(), 37);
         for key in DELEGATED_KEYS { assert!(!PHASE1_KEYS.contains(&key)); }
     }
 

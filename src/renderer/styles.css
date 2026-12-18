@@ -10178,3 +10178,146 @@ html[data-theme="classic"] #sidebar .sidebar-footer-settings.active {
 @media (prefers-reduced-motion: reduce) {
   .changelog-close, .changelog-link { transition: none; }
 }
+/* --------------------------------------------------------------------------
+   Navbar motion, dock collapse and Christmas snow.
+   The startup intro is classic-navbar chrome only; the dock never animates.
+   Snow sits between the page (below) and all chrome (above): canvas 35,
+   titlebar/classic sidebar 36, dock 40, modals/toasts far higher.
+   -------------------------------------------------------------------------- */
+
+/* Snow layer: fixed, click-through, behind chrome. */
+.snow-canvas {
+  position: fixed;
+  inset: 0;
+  z-index: 35;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.titlebar { position: relative; z-index: 36; }
+html[data-theme="classic"] #sidebar { position: relative; z-index: 36; }
+
+/* Snow toggle: 24x24 ghost icon in the footer, both layouts. */
+.sidebar-snow-btn {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+.sidebar-snow-btn:hover { background: var(--accent-soft); color: var(--text); }
+.sidebar-snow-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.sidebar-snow-btn[aria-pressed="true"] { color: var(--accent); }
+.sidebar-snow-btn[hidden] { display: none; }
+.sidebar-snow-btn svg { width: 14px; height: 14px; }
+
+/* Dock collapse affordance. */
+.sidebar-dock-collapse {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+.sidebar-dock-collapse:hover { background: var(--accent-soft); color: var(--text); }
+.sidebar-dock-collapse:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.sidebar-dock-collapse svg { width: 14px; height: 14px; transition: transform .18s ease; }
+html[data-theme="classic"] .sidebar-dock-collapse { display: none; }
+html:not([data-theme="classic"]) #app-body.dock-collapsed .sidebar-dock-collapse svg { transform: rotate(180deg); }
+
+/* Footer controls never shrink; the nav stays the only min-width:0
+   scrollable child so nothing overlaps at the 980 px minimum window. */
+.sidebar-footer-links { flex: 0 0 auto; }
+.sidebar-version-group { flex: 0 0 auto; }
+html:not([data-theme="classic"]) #sidebar .sidebar-nav { flex: 1 1 auto; min-width: 0; }
+html:not([data-theme="classic"]) #sidebar .sidebar-footer { flex: 0 0 auto; }
+
+/* Collapsed mini dock: icon-only, 54 px tall. Labels stay in the DOM under
+   display:none so title/aria-label and aria-current are unchanged. */
+html:not([data-theme="classic"]) #app-body.dock-collapsed #sidebar {
+  height: 54px;
+  padding: 6px 8px;
+  gap: 4px;
+}
+html:not([data-theme="classic"]) #app-body.dock-collapsed #sidebar .sidebar-link,
+html:not([data-theme="classic"]) #app-body.dock-collapsed #sidebar .sidebar-footer-settings {
+  width: 34px;
+  min-width: 34px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0;
+  justify-content: center;
+  border-radius: var(--radius-pill);
+}
+html:not([data-theme="classic"]) #app-body.dock-collapsed #sidebar .sidebar-link-label { display: none !important; }
+html:not([data-theme="classic"]) #app-body.dock-collapsed #sidebar .sidebar-footer-links { gap: 4px; align-items: center; }
+html:not([data-theme="classic"]) #app-body.dock-collapsed #sidebar .sidebar-update-btn,
+html:not([data-theme="classic"]) #app-body.dock-collapsed #sidebar .sidebar-snow-btn,
+html:not([data-theme="classic"]) #app-body.dock-collapsed #sidebar .sidebar-dock-collapse {
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-dock-collapse svg { transition: none; }
+}
+
+/* Startup intro (classic navbar only). */
+html[data-theme="classic"] #sidebar.nav-intro-retracting {
+  transform: translateX(-110%);
+  transition: transform 320ms cubic-bezier(.4, 0, .2, 1);
+}
+html[data-theme="classic"] #sidebar.nav-intro-opening {
+  transform: translateX(0);
+  transition: transform 520ms cubic-bezier(.16, 1, .3, 1);
+}
+html[data-theme="classic"] #sidebar.nav-intro-opening .sidebar-nav .sidebar-link,
+html[data-theme="classic"] #sidebar.nav-intro-opening .sidebar-footer-links > * {
+  animation: nav-intro-item-in 260ms cubic-bezier(.22, 1, .36, 1) both;
+  animation-delay: calc(80ms + var(--nav-intro-i, 0) * 22ms);
+}
+@keyframes nav-intro-item-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.nav-intro-hint {
+  position: absolute;
+  right: 6px;
+  bottom: 78px;
+  z-index: 4;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-elev);
+  color: var(--text);
+  font-size: 10.5px;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+}
+html[data-theme="classic"] #sidebar.nav-intro-hint-visible .nav-intro-hint {
+  animation: nav-intro-hint 700ms both;
+}
+@keyframes nav-intro-hint {
+  0%, 100% { opacity: 0; transform: translateY(2px); }
+  20%, 70% { opacity: 1; transform: translateY(0); }
+}
+html[data-theme="classic"] #sidebar.nav-intro-hint-visible + .sidebar-resize-handle::after {
+  animation: nav-intro-handle-pulse 420ms both;
+}
+@keyframes nav-intro-handle-pulse {
+  0%, 100% { background: transparent; }
+  40%, 70% { background: color-mix(in srgb, var(--accent) 72%, transparent); }
+}
