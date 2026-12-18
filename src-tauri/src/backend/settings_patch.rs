@@ -805,17 +805,53 @@ pub fn with_save_queue<T>(operation: impl FnOnce() -> Result<T, String>) -> Resu
     operation()
 }
 
+/// A settings save failure. `committed` is the persisted document when the
+/// failure happened AFTER the settings write (a startup-registration failure),
+/// so the caller must still publish the committed state instead of reporting
+/// the change as unapplied.
+#[derive(Debug)]
+pub struct SettingsSaveError {
+    pub message: String,
+    pub committed: Option<Value>,
+}
+
+impl SettingsSaveError {
+    fn before_commit(message: impl Into<String>) -> Self {
+        Self { message: message.into(), committed: None }
+    }
+}
+
+/// Persist one settings patch when the caller already owns `SAVE_QUEUE`.
+///
+/// The recovery transaction enters the queue once and then saves under it, so
+/// this must not re-enter the non-reentrant mutex. Calling it without the queue
+/// is only safe when the caller provides equivalent serialization.
+pub fn save_under_save_queue(
+    store: &NativeStore,
+    patch: &Value,
+    kind: BuildKind,
+) -> Result<Value, SettingsSaveError> {
+    apply_detailed(store, patch, kind, |enabled| super::startup::set_registration(kind, enabled))
+}
+
 /// The handler body: derive `next`, write the startup registration, persist,
 /// then answer `next`. `register` is injected so the registration write is
 /// exercised without touching the real Run value or logon task.
 fn apply(store: &NativeStore, patch: &Value, kind: BuildKind,
-    mut register: impl FnMut(bool) -> Result<(), String>) -> Result<Value, String> {
-    let patch = patch.as_object().ok_or_else(|| PATCH_ERROR.to_owned())?;
+    register: impl FnMut(bool) -> Result<(), String>) -> Result<Value, String> {
+    apply_detailed(store, patch, kind, register).map_err(|error| error.message)
+}
+
+/// `apply`, keeping the post-commit distinction: a startup-registration
+/// failure is reported WITH the settings document that already persisted.
+fn apply_detailed(store: &NativeStore, patch: &Value, kind: BuildKind,
+    mut register: impl FnMut(bool) -> Result<(), String>) -> Result<Value, SettingsSaveError> {
+    let patch = patch.as_object().ok_or_else(|| SettingsSaveError::before_commit(PATCH_ERROR))?;
     // The read also publishes the store cache, exactly like the handler's
     // `store.loadSettings()`; the write below therefore sees the same cache.
-    let cur = store.settings_store().load_settings()?;
+    let cur = store.settings_store().load_settings().map_err(SettingsSaveError::before_commit)?;
     let mut next = next_envelope(&cur, patch);
-    apply_advanced_overlay_patch(&mut next, &cur, patch)?;
+    apply_advanced_overlay_patch(&mut next, &cur, patch).map_err(SettingsSaveError::before_commit)?;
 
     // The scalar fallback survives a missing profile on purpose: it is the
     // legacy compatibility slot. Only the multi-GPU map proves an active
@@ -839,16 +875,17 @@ fn apply(store: &NativeStore, patch: &Value, kind: BuildKind,
     let startup_error = register(wanted).err();
 
     let settings = store.settings_store();
-    if patch.contains_key("arcSleep") {
+    let saved = if patch.contains_key("arcSleep") {
         // Only this path refreshes the cached policy the Arc Sleep controller
         // adopts on its next cadence; the generic write cannot replace it.
-        settings.save_settings_with_arc_sleep(&next, &next["arcSleep"])?;
+        settings.save_settings_with_arc_sleep(&next, &next["arcSleep"])
     } else {
-        settings.save_settings(&next)?;
-    }
+        settings.save_settings(&next)
+    };
+    saved.map_err(SettingsSaveError::before_commit)?;
     if let Some(error) = startup_error {
         if kind != BuildKind::Dev && STARTUP_INTENT_KEYS.iter().any(|key| patch.contains_key(*key)) {
-            return Err(error);
+            return Err(SettingsSaveError { message: error, committed: Some(next) });
         }
     }
     Ok(next)

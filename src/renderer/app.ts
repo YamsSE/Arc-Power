@@ -107,7 +107,7 @@ api.onRenderProcessRestarted?.((payload) => {
     if (!selected || !selectedKeys.includes(run.deviceKey)) {
       toast('error', 'Auto Tuning interrupted', restored
         ? 'Interrupted run restored. Open Auto Tuning on the Tuning page to review.'
-        : 'Restore not verified. Open Auto Tuning, then Reset before starting again.');
+        : 'Restore not verified. Open Auto Tuning to re-check or reset this GPU.');
       return;
     }
     // Reopen STOPPED on the interrupted tab. No runner starts here: a
@@ -120,6 +120,9 @@ api.onRenderProcessRestarted?.((payload) => {
         mode: run.mode,
         outcome: restored ? 'restored' : 'failed',
         error,
+        // The host's verified summary rides along untrusted; the modal
+        // validates it (and an old host simply sends none).
+        verified: run.verified ?? null,
       },
     });
   })();

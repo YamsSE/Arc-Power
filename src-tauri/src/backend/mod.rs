@@ -114,6 +114,9 @@ pub mod tuning_recovery;
 // Session last-known-good store: the tuple a passing validation run proved, so
 // a later failed run reverts to it instead of throwing the tuning away.
 pub mod tuning_lkg;
+// Host-coordinated Auto Tuning recovery transaction: one admission, one lock
+// order, one stock proof, one exact journal record.
+pub mod recovery_transaction;
 pub mod recording_wire;
 pub mod recording_paths;
 pub mod recording_playback;

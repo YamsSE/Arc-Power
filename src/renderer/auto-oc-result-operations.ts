@@ -1,4 +1,4 @@
-import type { ArcPowerApi } from './arcpower.d.ts';
+import type { ArcPowerApi, AutoOcJournal } from './arcpower.d.ts';
 import type { ApplyResponse, Capabilities, DeviceState, Settings, VfCurveRange } from './types.ts';
 import type { ExpectedGpuApplyTarget } from './pure/gpu-apply-target.ts';
 import type { AutoOcBaseline } from './auto-oc-runner.ts';
@@ -12,9 +12,10 @@ import type { VfUndervoltStatus } from './vf-undervolt-runner.ts';
 import { tuningFinishedUndervolt } from './pure/auto-tuning-copy.ts';
 import { vfDerivedVoltageDeltaMv } from './pure/vf-voltage.ts';
 import { applyVerifiedVfResult, baselineCaptureComplete, baselineRequirements, runDeferredResult, vfResultResponse, activateResultProfile, vfResultProfileSettings, applyVfResultStatus } from './pure/auto-oc-result.ts';
+import { recoveryReplyOutcome, stockRecoveryRequest } from './pure/auto-oc-recovery-transaction.ts';
 
 export interface WriteBinding { deviceId: number; expectedTarget: ExpectedGpuApplyTarget | null; caps: Capabilities | null }
-type BoundaryApi = Pick<ArcPowerApi, 'getCurrentSettings' | 'getCapabilities' | 'ocModeSet' | 'profilesList' | 'profilesSave' | 'profilesActivateSnapshot' | 'autoOcJournalClear'>;
+type BoundaryApi = Pick<ArcPowerApi, 'getCurrentSettings' | 'getCapabilities' | 'ocModeSet' | 'profilesList' | 'profilesSave' | 'profilesActivateSnapshot' | 'autoOcJournalClear' | 'recoveryTransaction'>;
 export function createDeferredResultOperations(deps: {
   api: BoundaryApi;
   currentBinding: () => WriteBinding | null;
@@ -360,9 +361,38 @@ export function createDeferredResultOperations(deps: {
       && same(live.vramFreqOffsetGts, captured.vramFreqOffsetGts, 'vramFreqOffsetGts');
   }
 
-  /** No renderer-side profile check supplies atomic host exclusion. */
-  async function recoverStock(_target: { deviceId: number; deviceKey: string; expectedTarget: ExpectedGpuApplyTarget | null }): Promise<{ ok: boolean; message: string }> {
-    return { ok: false, message: 'Stock recovery is unavailable because exclusive access cannot be verified. No recovery writes were made; the journal remains set.' };
+  /**
+   * Stock recovery through the host transaction, ONLY for an exact pending
+   * journal record.
+   *
+   * The transaction restores the driver's stock defaults and clears the exact
+   * record it inspected; it does NOT restore the pre-sweep tuple, so the
+   * deferred result path (`recoverPendingResult`) stays blocked.
+   */
+  async function recoverStock(target: {
+    deviceId: number;
+    deviceKey: string;
+    expectedTarget: ExpectedGpuApplyTarget | null;
+    journal?: AutoOcJournal | null;
+  }): Promise<{ ok: boolean; message: string }> {
+    if (typeof api.recoveryTransaction !== 'function') {
+      return { ok: false, message: 'Stock recovery is unavailable because exclusive access cannot be verified. No recovery writes were made; the journal remains set.' };
+    }
+    const request = stockRecoveryRequest({
+      expectedTarget: target.expectedTarget,
+      journal: target.journal ?? null,
+    });
+    if (!request) {
+      return { ok: false, message: 'Stock recovery needs a verified GPU target and an exact pending journal record; no recovery write was made.' };
+    }
+    let reply;
+    try {
+      reply = await api.recoveryTransaction(target.deviceId, request);
+    } catch (caught) {
+      return { ok: false, message: caught instanceof Error ? caught.message : String(caught) };
+    }
+    const outcome = recoveryReplyOutcome(reply);
+    return { ok: outcome.success, message: outcome.message };
   }
 
   async function recoverPendingResult(_snapshot: RunSnapshot): Promise<{ kind: 'blocked'; message: string }> {

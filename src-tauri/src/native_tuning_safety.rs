@@ -27,6 +27,8 @@ use arc_power_tauri::backend::{
     apply_lock,
     auto_oc::{journal_pending, manual_zero_stock_lease, Journal},
     auto_oc_journal::{AutoOcJournalStore, ManualLeaseAdoption, RecoveryAuthority},
+    recovery_transaction::{GateFailure, RecoveryGates, RecoveryReply},
+    settings_patch,
     gpu_capabilities::{self, DriverReset},
     gpu_devices,
     platform_context,
@@ -36,8 +38,8 @@ use arc_power_tauri::backend::{
     },
     tuning_lkg::{self, LkgEntry, LkgTuple, TuningLkgStore},
     tuning_recovery::{
-        self, prove_stock, restore_lkg, restore_stock, RecoveryEvidence, RecoveryHardware,
-        RecoveryTarget, StockVerdict,
+        self, prove_stock, restore_lkg, restore_stock, HeldWriteGates, RecoveryEvidence,
+        RecoveryHardware, RecoveryTarget, StockVerdict,
     },
     vf_curve::VfCurvePoint,
 };
@@ -969,8 +971,6 @@ impl RecoveryHardware for BrokerHardware<'_> {
 
     fn driver_reset(&self, t: &RecoveryTarget) -> Result<DriverReset, String> {
         let broker = self.host()?;
-        let path = gpu_devices::locate_dll()
-            .ok_or_else(|| "reset-to-defaults: Intel graphics runtime was not found".to_owned())?;
         // The reset owns its own FIFO turn and the process-wide apply lock.
         let _fifo = broker.apply_transactions.acquire_internal("reset-to-defaults", None)?;
         let _lock = apply_lock::acquire()?;
@@ -978,6 +978,20 @@ impl RecoveryHardware for BrokerHardware<'_> {
         // only a hint, and the inventory may have reordered while the turn was
         // claimed.
         t.revalidate()?;
+        self.driver_reset_with_gates(t, HeldWriteGates::held_by_gate_owner())
+    }
+
+    fn driver_reset_with_gates(
+        &self,
+        t: &RecoveryTarget,
+        _held: HeldWriteGates,
+    ) -> Result<DriverReset, String> {
+        // The gate owner already holds the FIFO turn and the apply lock, and
+        // revalidated the target under them. Acquiring them again here would
+        // deadlock on the non-reentrant FIFO.
+        let _broker = self.host()?;
+        let path = gpu_devices::locate_dll()
+            .ok_or_else(|| "reset-to-defaults: Intel graphics runtime was not found".to_owned())?;
         gpu_capabilities::reset_to_default_for_identity(&path, &t.expected_target()["physicalTarget"])
     }
 
@@ -996,6 +1010,44 @@ impl RecoveryHardware for BrokerHardware<'_> {
             crate::NativeApplyRun::Declined =>
                 Err("recovery: the native apply declined the restore before any write".to_owned()),
             crate::NativeApplyRun::Failed(error) => Err(error),
+        }
+    }
+
+    fn patch_reset_with_gates(
+        &self,
+        t: &RecoveryTarget,
+        settings: &Value,
+        _held: HeldWriteGates,
+    ) -> Result<Value, String> {
+        let broker = self.host()?;
+        let args = arc_power_tauri::backend::wire::encode_json(&json!([
+            t.ordinal(), settings, {"expectedTarget": t.expected_target()},
+        ]))?;
+        // Never submit to the apply worker while this thread owns its FIFO
+        // turn: the worker would wait on the turn we hold. The setter runs
+        // inline under the gates the caller already owns.
+        let store = broker.native_store.clone();
+        let native = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            services::invoke("apply-settings", &args, services::ServiceContext {
+                build_kind: broker.build_kind,
+                mock_mode: broker.mock_mode,
+                store: &store,
+            })
+        }));
+        match native {
+            Ok(Some(Ok(encoded))) => {
+                let reply = arc_power_tauri::backend::wire::decode(&encoded)?.into_json()?;
+                Ok(reply.get("state").cloned().unwrap_or(reply))
+            }
+            Ok(Some(Err(error))) => {
+                if crate::is_device_lost_error(&error) {
+                    arc_power_tauri::backend::stability_runtime::note_device_lost_during_apply();
+                }
+                Err(error)
+            }
+            Ok(None) =>
+                Err("recovery: the native apply declined the restore before any write".to_owned()),
+            Err(_) => Err("recovery: the native apply panicked before completion".to_owned()),
         }
     }
 
@@ -1039,6 +1091,63 @@ impl RecoveryHardware for BrokerHardware<'_> {
     fn wait_idle(&self, deadline: Duration) -> bool { crate::native_apply_wait_idle(deadline) }
 
     fn write_in_flight(&self) -> bool { write_in_flight() }
+}
+
+/// The production write-gate owner for the Auto Tuning recovery transaction.
+///
+/// It takes the one documented lock order for the whole body: the Settings
+/// SAVE_QUEUE first, then one apply FIFO turn, the process apply lock and the
+/// reset write fence; the journal mutex is entered by the body through its
+/// store. The bounded apply-worker drain runs immediately before the FIFO turn
+/// - waiting while holding the turn would wait on jobs blocked by that turn.
+pub(crate) struct HostWriteGates<'a> {
+    pub(crate) broker: &'a Arc<Broker>,
+}
+
+impl RecoveryGates for HostWriteGates<'_> {
+    fn with_write_gates(
+        &self,
+        body: &mut dyn FnMut(HeldWriteGates) -> Result<RecoveryReply, RecoveryReply>,
+    ) -> Result<RecoveryReply, GateFailure> {
+        let mut outcome: Option<Result<RecoveryReply, GateFailure>> = None;
+        let entered = settings_patch::with_save_queue(|| {
+            if !crate::native_apply_wait_idle(Duration::from_secs(3)) {
+                outcome = Some(Err(GateFailure::Timeout(
+                    "a GPU write did not finish draining; the recovery did not start".into(),
+                )));
+                return Ok(());
+            }
+            let run = (|| -> Result<RecoveryReply, GateFailure> {
+                let fifo = self
+                    .broker
+                    .apply_transactions
+                    .acquire_internal("tuning-recovery-transaction", None)
+                    .map_err(GateFailure::Busy)?;
+                let lock = apply_lock::acquire().map_err(GateFailure::Busy)?;
+                if write_in_flight() {
+                    return Err(GateFailure::Busy(
+                        "a tuning revert write is already in flight".into(),
+                    ));
+                }
+                let fence = ResetWriteFence::acquire().map_err(GateFailure::Busy)?;
+                let result = body(HeldWriteGates::held_by_gate_owner());
+                drop(fence);
+                drop(lock);
+                drop(fifo);
+                result.map_err(GateFailure::Body)
+            })();
+            outcome = Some(run);
+            Ok(())
+        });
+        match entered {
+            Ok(()) => outcome.unwrap_or_else(|| {
+                Err(GateFailure::Unavailable(
+                    "the recovery gate closed without a decision".into(),
+                ))
+            }),
+            Err(error) => Err(GateFailure::Unavailable(error)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1283,6 +1392,27 @@ mod tests {
         assert!(!temperature_readback_matches(&json!({"tempLimitC": null}), &settings));
         assert!(!temperature_readback_matches(&json!({"tempLimitC": 90.0}), &json!({"tempLimitC": "hot"})),
             "a non-numeric recorded value never matches");
+    }
+
+    #[test]
+    fn the_recovery_gate_takes_the_documented_order() {
+        const SOURCE: &str = include_str!("native_tuning_safety.rs");
+        let start = SOURCE.find("impl RecoveryGates for HostWriteGates").expect("gate impl");
+        let end = SOURCE.find("#[cfg(test)]\nmod tests").expect("tests module");
+        let body = &SOURCE[start..end];
+        let position = |needle: &str| {
+            body.find(needle).unwrap_or_else(|| panic!("missing {needle}"))
+        };
+        let save = position("with_save_queue");
+        let drain = position("native_apply_wait_idle");
+        let fifo = position("acquire_internal");
+        let lock = position("apply_lock::acquire");
+        let fence = position("ResetWriteFence::acquire");
+        let run = position("body(HeldWriteGates::held_by_gate_owner())");
+        assert!(save < drain, "SAVE_QUEUE is outermost");
+        assert!(drain < fifo, "the drain waits before the FIFO turn is taken");
+        assert!(fifo < lock && lock < fence && fence < run,
+            "FIFO turn -> apply lock -> write fence -> transaction body");
     }
 
     #[test]

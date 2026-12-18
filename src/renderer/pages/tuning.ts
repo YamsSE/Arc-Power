@@ -218,6 +218,9 @@ const chipNodes = new Map<string, HTMLElement>();
 const diffNodes = new Map<string, HTMLElement>();
 const resultNodes = new Map<string, HTMLElement>();
 let dismissResultExplanation: (() => void) | null = null;
+// The Tuning header's Active-profile tag has no push channel: re-read it when
+// the page becomes visible again, and release the listener on leave.
+let profileTagVisibilityCleanup: (() => void) | null = null;
 let resultExplanationId = 0;
 // M9: the per-card Apply button (the chip state machine) - visible ONLY
 // while that card is dirty; clicking it applies THAT card only.
@@ -3452,6 +3455,12 @@ export const tuningPage: Page = {
           // degraded: keep the current label + tag (the click re-reads anyway)
         }
       };
+      profileTagVisibilityCleanup?.();
+      const onProfileTagVisibility = (): void => {
+        if (document.visibilityState === 'visible') void refreshLabel();
+      };
+      document.addEventListener('visibilitychange', onProfileTagVisibility);
+      profileTagVisibilityCleanup = () => document.removeEventListener('visibilitychange', onProfileTagVisibility);
       void refreshLabel();
       saveProfileBtn.addEventListener('click', () => {
         void (async () => {
@@ -4290,6 +4299,8 @@ export const tuningPage: Page = {
     activeVfEditingCleanup?.();
     activeVfEditingCleanup = null;
     dismissResultExplanation?.();
+    profileTagVisibilityCleanup?.();
+    profileTagVisibilityCleanup = null;
   },
 
   onUpdate(container: HTMLElement, ctx: PageContext) {

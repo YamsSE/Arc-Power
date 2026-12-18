@@ -4011,6 +4011,18 @@ input[type="number"] {
 
 .profile-actions { display: inline-flex; gap: 6px; }
 
+/* Active control: the Active/Inactive action is one of the row's compact
+   ghost buttons (same .btn/.btn-ghost/.btn-sm chrome), not a separate switch
+   widget. The text label and filled/hollow glyph carry the state, so ON/OFF
+   never depends on colour; the hint slot below explains disabled reasons. */
+.profile-active-control { display: inline-flex; flex-direction: column; gap: 2px; align-items: flex-start; }
+.profile-active-toggle { display: inline-flex; align-items: center; gap: 6px; }
+.profile-active-switch { display: inline-flex; align-items: center; gap: 6px; }
+.profile-active-glyph { font-size: 10px; line-height: 1; }
+.profile-active-copy { line-height: 1; }
+.profile-active-hint { max-width: 230px; color: var(--text-muted); font-size: 11px; line-height: 1.35; }
+.profile-active-reason { color: var(--text-dim); }
+
 /* OC profiles are global actions, not navigation tiles. Keep every summary
    and action inside the same card in both browser layouts. */
 .profile-row { cursor: default; }
@@ -8170,7 +8182,7 @@ input[type="number"] {
   font-weight: 600;
 }
 .auto-oc-flyin-note, .auto-oc-flyin-status, .auto-oc-flyin-error,
-.auto-oc-flyin-footnote, .auto-oc-flyin-reason, .auto-oc-flyin-leave-warning {
+.auto-oc-flyin-footnote, .auto-oc-flyin-reason {
   margin: 0;
   padding: 6px 18px;
   font-size: 13px;
@@ -8185,8 +8197,7 @@ input[type="number"] {
   max-height: 22vh;
   overflow: auto;
 }
-.auto-oc-flyin-footnote, .auto-oc-flyin-leave-warning { color: var(--warn); }
-.auto-oc-flyin-leave-warning { max-height: 18vh; overflow: auto; }
+.auto-oc-flyin-footnote { color: var(--warn); }
 .auto-oc-flyin-table-scroll {
   flex: 1 1 auto;
   min-height: 0;
@@ -8211,7 +8222,16 @@ input[type="number"] {
 .auto-oc-flyin-table thead th:first-child { width: 28%; text-align: left; }
 .auto-oc-flyin-table tbody th { color: var(--text); text-align: left; font-size: 13px; font-weight: 600; }
 .auto-oc-flyin-table td { text-align: right; font: 14px var(--mono); font-variant-numeric: tabular-nums; }
-.auto-oc-flyin-table .auto-oc-flyin-tested { color: var(--accent); background: var(--accent-soft); }
+/* Column links: an apply action fills only the result column it would use.
+   Nothing is tinted at rest, and every linked column shares one bright
+   accent-derived fill (never a per-column color), so the treatment reads the
+   same for Tested and Safer step. Text is raised to the primary token so the
+   fill never costs contrast. */
+.auto-oc-flyin-table [data-column] { transition: background-color 120ms ease, color 120ms ease; }
+.auto-oc-flyin-table [data-column].is-linked {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+  color: var(--text);
+}
 .auto-oc-flyin-actions {
   display: flex;
   align-items: center;
@@ -8232,7 +8252,7 @@ input[type="number"] {
   .auto-oc-flyin-layer { padding: 10px; }
   .auto-oc-flyin-header { padding: 12px 12px 8px; }
   .auto-oc-flyin-note, .auto-oc-flyin-status, .auto-oc-flyin-error,
-  .auto-oc-flyin-footnote, .auto-oc-flyin-reason, .auto-oc-flyin-leave-warning { padding-left: 12px; padding-right: 12px; }
+  .auto-oc-flyin-footnote, .auto-oc-flyin-reason { padding-left: 12px; padding-right: 12px; }
   .auto-oc-flyin-table-scroll { padding: 6px 10px; }
   .auto-oc-flyin-table th, .auto-oc-flyin-table td { padding: 8px 3px; }
   .auto-oc-flyin-table thead th { font-size: 11px; }
@@ -8244,6 +8264,7 @@ input[type="number"] {
 /* The fly-in keeps its motion rule beside its keyframes. */
 @media (prefers-reduced-motion: reduce) {
   .auto-oc-flyin { animation: none; }
+  .auto-oc-flyin-table [data-column] { transition: none; }
 }
 
 /* Global Apply: right-hand side, directly above the Arc Hibernation Fix
@@ -9222,7 +9243,7 @@ input[type="number"] {
 @media (prefers-reduced-motion: reduce) {
   .collapsible-section-heading, .collapsible-section-chevron { transition: none; }
 }
-/* Shared collapsible-card foundation (instant-mode reuse of
+/* Shared collapsible-card foundation (animated-mode reuse of
    components/collapsible-section.ts): page-agnostic card/heading/body
    layout for the 10 target cards. Additive only - the shared
    collapsible-section paint above is unchanged, card roots keep their
@@ -9290,11 +9311,17 @@ input[type="number"] {
 }
 /* Body frame inset; the 1px divider appears only while expanded
    (:not([hidden])). Hidden must beat page display rules such as
-   .telemetry-metrics { display:grid }. */
+   .telemetry-metrics { display:grid }. The height/opacity transition is
+   the shared animated mode, matching the Tuning body's 200ms
+   ease-in-out: .is-collapsed is the zero state during the transition and
+   at rest, while hidden + .is-hidden return only once it settles. */
 .collapsible-card-body {
   min-width: 0;
   padding: 14px var(--cc-pad-x) 16px;
+  overflow: hidden;
+  transition: height .2s ease-in-out, opacity .2s ease-in-out;
 }
+.collapsible-card-body.is-collapsed { height: 0; opacity: 0; }
 .collapsible-card-body:not([hidden]) {
   border-top: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
 }
@@ -9303,6 +9330,23 @@ input[type="number"] {
   z-index: 1;
 }
 .collapsible-card-body[hidden], .collapsible-card-body.is-hidden { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .collapsible-card-body { transition: none; }
+}
+/* Display Effects keeps its decorative header gradient, so the shared
+   hover/focus/active tint (a background-color, painted UNDER a
+   background-image) would be invisible there. Repaint the same tokens as
+   an extra layer ABOVE the gradient, matching .collapsible-section-heading's
+   states for every other card. Paint only - no size or layout change. */
+.postprocess-suite-header:has(.collapsible-section-toggle:hover) {
+  background-image: linear-gradient(color-mix(in srgb, var(--accent) 6%, transparent), color-mix(in srgb, var(--accent) 6%, transparent)), linear-gradient(112deg, rgba(41, 110, 220, .12), rgba(69, 157, 139, .035));
+}
+.postprocess-suite-header:has(.collapsible-section-toggle:focus-visible) {
+  background-image: linear-gradient(color-mix(in srgb, var(--accent) 9%, transparent), color-mix(in srgb, var(--accent) 9%, transparent)), linear-gradient(112deg, rgba(41, 110, 220, .12), rgba(69, 157, 139, .035));
+}
+.postprocess-suite-header:has(.collapsible-section-toggle:active) {
+  background-image: linear-gradient(color-mix(in srgb, var(--accent) 12%, transparent), color-mix(in srgb, var(--accent) 12%, transparent)), linear-gradient(112deg, rgba(41, 110, 220, .12), rgba(69, 157, 139, .035));
+}
 /* Narrow Monitoring column: the telemetry panels carry their own framed
    edges, so drop the expanded Metrics body's sideways inset to preserve
    inner panel width (System pill and sparkline range captions). The heading

@@ -22,8 +22,11 @@ Implemented now (renderer):
   classifier keeps the delta form `max(0, errorCount - baselineErrorCount)`
   for future producers; with today's producers that is simply the run count,
   and a count is only labelled "pre-existing" when a baseline > 0 is present.
-  A native `outcome: 'warning'` is **stage-local** (step back), not a sweep
-  abort.
+  A native `outcome: 'warning'` is classified by the host failure taxonomy
+  below: a `benign` warning is a pass with a host note, a `setting` warning
+  stays stage-local (step back), an `inconclusive` warning stops the ladder and
+  is reported **not verified**, and a `fatal` one aborts and restores. A legacy
+  host that publishes no class keeps the old stage-local behavior exactly.
 - `auto-oc-runner.ts` runs the stages, journals before every apply, verifies
   every read-back, steps back per stage (PL/voltage continue, core ends the
   sweep) and, on an unsuccessful run, restores the captured pre-sweep tuple
@@ -35,12 +38,16 @@ Implemented now (renderer):
   the pure `pure/auto-tuning-apply.ts`.
   Any soak `state !== 'running'` is terminal; `thermal-abort`, `tdr`,
   `aborted`, `timeout`, `unavailable` and `no-workload` abort the whole
-  sweep (`failed`/`warning` remain stage-local). A **slow window** -
+  sweep (`failed` and a `setting`-class `warning` remain stage-local; an
+  `inconclusive` window stops the ladder instead of stepping down, and a
+  `fatal` one aborts). A **slow window** -
   `workload-hung`/`workload-stalled`, or the renderer's own stale-feed
   watchdog - is **step-local on every path** (`isAutoOcSlowWindowOutcome`):
   it ends that step, the stage steps back and the sweep continues, instead of
-  one slow window aborting + restoring everything. `artifact`/`whea` stay
-  step-local on the continuous core ramp. A soak that never reports a terminal
+  one slow window aborting + restoring everything. `artifact` stays step-local
+  on the continuous core ramp; `whea` is FATAL in the host taxonomy, so a
+  WHEA-classified ramp window aborts and restores the sweep (the fatal check
+  runs before the soft-step branch). A soak that never reports a terminal
   state is cancelled and classified `timeout` rather than accepted.
 - Stage winners are display units (W, V, MHz) seeded from the stage's live
   value; the raw `{gpuFreqOffsetMhz, gpuVoltOffsetV, powerLimitW}` tuple is
@@ -230,15 +237,20 @@ live status and the persisted report, and a dead workload thread or grown
   or threshold breach as a failed step, and **requires `artifactChecks > 0`
   before passing a step**; a passed Stability report with zero checks is not
   proof of render integrity.
-- **WebView2 process faults are run evidence.** When the host reports
-  `gpu-process-exited` or `render-process-unresponsive` while a Stability run
-  is active, it records `renderFaults: [{ kind, at, runId }]` on that run and
-  finishes it as `driver-fault` - even when every workload counter is clean.
-  The runner fails the row active at that moment (a fault timestamp before the
-  window belongs to the previous row), then follows the normal rule: step the
-  axis back, retest 60 s, keep the validated tuple or restore. With no run
-  active the event is a host notice only. `renderFaults` is persisted in the
-  stability report; the row detail names the kind.
+- **WebView2 process faults are run evidence, and they are INCONCLUSIVE.**
+  When the host reports `gpu-process-exited` or `render-process-unresponsive`
+  while a Stability run is active, it records `renderFaults: [{ kind, at,
+  runId }]` on that run and finishes it as `render-fault` - even when every
+  workload counter is clean. `render-fault` is deliberately DISTINCT from
+  `driver-fault`: the UI process failed, so the host taxonomy files it as a
+  host measurement gap (`inconclusive`), while a REAL Display driver fault
+  from the WHEA display lane stays `driver-fault`/fatal. The runner marks the
+  row active at that moment `unverified` (a fault timestamp before the window
+  belongs to the previous row), stops the ladder there (no further
+  step-downs) and restores the pre-sweep tuple; the terminal copy says "not
+  verified". With no run active the event is a host notice only.
+  `renderFaults` is persisted in the stability report; the row detail names
+  the kind.
 - **Coverage is reported, not implied.** Each passed row states
   `N checks, X/s`; the persisted report carries `probeCoverage`
   (`checks`, `checksPerSec`, `windowSec`). The row also carries the window's
@@ -251,6 +263,44 @@ live status and the persisted report, and a dead workload thread or grown
   (~100 % 3d), the window is **inconclusive** - "the workload was not
   stressing the GPU" - and the step fails and steps back. A 50 W / 20 GB/s soak
   is never reported as a validated tuning.
+
+## Host failure taxonomy
+
+The Stability host publishes an **additive** failure taxonomy beside the
+legacy outcome; the full class table, condition table and persistence rules
+live in `docs/tuning-safety-model.md`. The Auto Tuning runner consumes it as
+follows.
+
+- **Classes and precedence:** `pass < benign < inconclusive < setting <
+  fatal`. The effective class is the maximum of the declared
+  `verdictClass` and every published `verdictReasons[].class`; the renderer
+  never downgrades host evidence.
+- **`benign` is a pass WITH a note.** The row stays `passed` and displays the
+  host note (also in its title), the candidate is kept, and no failure is
+  counted. A benign copy-engine gap is a **note, not a stability oracle**: it
+  says the host could not measure the copy engine, never that the setting was
+  proven stable.
+- **`setting` steps the axis back** (the legacy stage-local behavior).
+- **`inconclusive` stops the ladder.** The row is `unverified`, the run
+  reports **not verified**, and the pre-sweep tuple is restored. It is never
+  retried and never steps down.
+- **`fatal` aborts the sweep** and restores the whole tuple.
+- **A host that publishes no class (legacy)** keeps every old rule exactly.
+
+**Honest terminal states.** A run ends as **validated** (the tuple survived
+its 60 s validation; `validated: true` and `finalValidatedMhz` reported),
+**failed** (the setting/tuple failed and was stepped back or restored) or
+**not verified** (the taxonomy stopped on an inconclusive window: the phase is
+`failed` but the message says "Not verified", never "failed" as a verdict on
+the setting and never "validated"; `validated`/`finalValidatedMhz`/
+`keptMessage` are cleared).
+
+**Progress terminal count rule.** The dial's denominator is the planned upper
+bound while the run is in flight and the resolved row count once the phase is
+terminal (`completed`/`failed`/`cancelled`), so a finished run reads
+`n / n` (`autoOcDisplayTotal`). Only the count text changes: credit keeps
+using the planned total and its 99 % cap, so `n / n` never implies success -
+only an applied result reaches 100 %.
 
 ## Stages and defaults
 
@@ -274,9 +324,11 @@ live status and the persisted report, and a dead workload thread or grown
    with the previous run's terminal-but-still-active native slot. Each step
    windows **20 s**; an apply failure or a window without sample/artifact proof
    ends the ramp at the last passing step. A TDR/device-removed or thermal
-   event is fatal to the whole sweep. An artifact mismatch or WHEA that ends a
-   step window is a failed step: the ramp stops at the last passing value and
-   that tuple is validated, instead of killing the run.
+   event is fatal to the whole sweep. An artifact mismatch that ends a step
+   window is a failed step: the ramp stops at the last passing value and that
+   tuple is validated, instead of killing the run. A WHEA-classified window is
+   FATAL (the host taxonomy charges WHEA Fatal): the ramp aborts and the sweep
+   restores the pre-sweep tuple.
    The highest passing step is then re-validated for **60 s**. If it fails, the
    previous passing step is re-tested for its own 60 s (bounded to 2
    step-downs) and that value becomes the result.
@@ -393,16 +445,22 @@ when the sensor exists, otherwise the derived effect is labelled.
   differs from stock: **Deactivate Profile** when a profile is active and
   tuning is stock (no confirm), **Reset to default Settings** when tuning is
   non-stock with nothing active (inline confirm), or the merged **Deactivate
-  Profile & Revert Settings** when both. Only Deactivate runs here: the reset
-  and merged actions are shown disabled because renderer-side profile reads
-  do not provide atomic host-side admission and drain. No recovery writes are
-  attempted and no reset verdict is claimed. The saved profile is kept and
-  `ocOnBoot` turns off only when no adapter still has an active profile. The
-  card is disabled during a run and in preview (no GPU writes). The separate
-  supervised reset on the Tuning page is the surface that performs the
-  verified stock reset (zero offsets, driver STOCK curve, default PL/VRAM and
-  stock OC mode, each read back); it is outside this modal and does not clear
-  the Auto Tuning journal.
+  Profile & Revert Settings** when both. Deactivate keeps its profile-only
+  path. Reset and merged run the host-coordinated
+  `tuning-recovery-transaction`: one admitted worker proves the driver's stock
+  defaults by read-back, reconciles THIS GPU's active profile (removing only
+  its map entry and owned legacy scalar, turning `ocOnBoot` off only when no
+  adapter remains active), and clears the exact journal record it inspected
+  LAST. The renderer's device key and active-profile id are hints; the host
+  re-derives every decision and refuses a disagreement. The saved profile is
+  kept. The card is disabled during a run, in preview (no GPU writes) and
+  when the bridge method is absent or the host is mock. A success toast is
+  shown only for a proven status with `readBackProven` and a settled journal;
+  a timeout keeps the UI busy, never retries, and re-reads the journal with
+  bounded backoff. The separate supervised reset on the Tuning page remains
+  its own surface (zero offsets, driver STOCK curve, default PL/VRAM and stock
+  OC mode, each read back); it is outside this modal and does not clear the
+  Auto Tuning journal.
 - **Curve adoption:** every curve write produced by Auto Tuning uses a ±50 MHz
   top allowance for the driver's own re-solve. Count/order/range must stay
   valid; requested → effective deltas are recorded. Auto Tuning profiles carry
@@ -420,14 +478,20 @@ transaction plans and verifies result writes, saves and verifies activation,
 and fails closed rather than attempting an unguarded deferred restore. Fake-backed tests exercise this seam without contacting a GPU;
 they do not constitute live hardware or UI verification.
 
-An unresolved deferred result offers a two-step **Leave for recovery** action:
-cancelling keeps the result open; confirming exits without restoring or clearing
-the journal. Deferred failure restore, retry/dismiss restore, and Auto Tuning's
-stock reset are unavailable because renderer-side profile reads do not provide
-atomic host-side admission and drain. No recovery writes are attempted and no
-restored verdict is claimed. The journal is retained exactly; the next boot
-may attempt recovery, whose safety has not been established. Seek support before
-further tuning. Core deferred activation also retains the journal whenever the captured
+An unresolved deferred result's final action is **Reset to Defaults**: it runs
+the same host-coordinated recovery transaction as the recovery card (stock
+proof, profile reconciliation, exact journal clear) for the frozen run target,
+choosing the merged `deactivate-reset` when this GPU has an active profile
+mapping. The action is disabled with a visible reason when the bridge method is
+absent or the host is mock/preview. A proven success repaints the three value
+columns with the authoritative stock read and allows closing; a refusal,
+failure or timeout never claims stock, keeps the journal visible and never
+retries automatically. Deferred failure restore and retry/dismiss restore
+remain unavailable because they would replay the recorded pre-sweep tuple
+instead of a proven stock end state, so `recoverPendingResult` stays blocked.
+`recoverStock` uses the transaction only when the renderer holds an exact
+pending record. No restored verdict is claimed by the renderer. The journal is
+retained exactly until the host settles it; the next boot may attempt recovery. Core deferred activation also retains the journal whenever the captured
 VF curve has at least two points, without checking whether restoration is needed. Normal sweep cancellation and finalization
 remain separate paths; this restriction does not establish their concurrency
 safety.
@@ -620,6 +684,12 @@ by fake-workload tests.
   the last good value, no-step-pass keeping stock, effective value in the saved
   profile, retained core/VF results, one continuous session, and a fatal
   apply/read-back failure that restores.
+- Host failure taxonomy: fake-API runner cases for a benign noted pass, an
+  inconclusive stop (no step-down, pre-sweep restore, unverified row), a
+  setting step-down, a fatal abort and a legacy host without a class; pure
+  row/cause and progress tests; native contract/runtime fixtures for the
+  emitted class, reasons and segment summary. Fake/fixture only - no live GPU
+  proof.
 - UI: mock WebView2 probe opens the modal, runs the preview through the staged
   plan, and asserts the result table and no exceptions.
 

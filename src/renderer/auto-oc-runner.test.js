@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runAutoOc } from './auto-oc-runner.ts';
+import { autoOcRetestPlan, hostVerdictOf } from './pure/auto-oc.ts';
 import { autoOcPlannedRows, autoOcPlannedSeconds } from './pure/auto-oc-progress.ts';
+import { dedupeRowCauses, formatRowFailure, hostReasonCause, hostRowCauses } from './pure/window-verdict.ts';
 
 const plan = { soakSeconds: 20, abortTemperatureC: 85, stages: [
   { stage: 'core', label: 'Core', units: 'MHz', control: 'gpuFreqOffsetMhz', supported: true, skipReason: null, current: 0, steps: [25, 50], stepSize: 25, limit: 100, skipDetail: null, soakSeconds: 20 },
@@ -112,7 +114,278 @@ test('cancellation during the recovery soak does not claim a passing rung', asyn
   assert.equal(status.phase, 'cancelled');
 });
 
+// ---------------------------------------------------------------------------
+// Host failure taxonomy (verdictClass / verdictReasons) - fake API only.
+// ---------------------------------------------------------------------------
+
+const hostPlan = (steps = [25, 50]) => ({ soakSeconds: 20, abortTemperatureC: 85, stages: [
+  { stage: 'core', label: 'Core offset', units: 'MHz', control: 'gpuFreqOffsetMhz', supported: true, skipReason: null, current: 0, steps, stepSize: 25, limit: 100, skipDetail: null, soakSeconds: 20 },
+  { stage: 'vram', label: 'VRAM clock', units: 'MHz', control: 'vramFreqOffsetGts', supported: true, skipReason: 'excluded', current: 2400, steps: [], stepSize: 25, limit: 2500, skipDetail: 'VRAM overclock excluded - the current VRAM clock is kept unchanged.', soakSeconds: 8 },
+] });
+
+const hostRunning = (run) => ({
+  state: 'running',
+  sampleCount: run.polls, artifactChecks: run.polls * 2, artifactErrorCount: 0,
+  thresholdBreaches: 0, tdrCount: 0, driverFaultCount: 0, whea: { errorCount: 0 },
+  workloadUniqueBytes: run.polls * 2e12, workloadFramesInFlight: 3,
+  vramAllocationComplete: true,
+  metrics: { currentTempC: 60, vramTempC: 70, vramClockMhz: 2400 },
+});
+
+const hostTerminal = (patch = {}) => ({
+  state: 'completed', outcome: 'passed',
+  sampleCount: 5, artifactChecks: 10, artifactErrorCount: 0,
+  thresholdBreaches: 0, tdrCount: 0, driverFaultCount: 0,
+  whea: { errorCount: 0, baselineErrorCount: 0 },
+  workloadUniqueBytes: 5e12, workloadFramesInFlight: 3, vramAllocationComplete: true,
+  metrics: { currentTempC: 60, vramTempC: 70, vramClockMhz: 2400 },
+  ...patch,
+});
+
+function hostRig(terminalFor = () => null) {
+  let clock = 0;
+  let seq = 0;
+  let vram = 2400;
+  const runs = new Map();
+  const restores = [];
+  const verifies = [];
+  const saves = [];
+  const journals = [];
+  const api = {
+    journal: async (entry) => { journals.push(entry); },
+    clearJournal: async () => {},
+    applyControl: async (stage, value) => { if (stage === 'vram') vram = value; },
+    readVram: async () => vram,
+    startSoak: async (seconds, options) => {
+      const id = 'host-run-' + (++seq);
+      runs.set(id, { id, seconds, validation: options?.validation === true, polls: 0 });
+      return id;
+    },
+    pollSoak: async (id) => {
+      const run = runs.get(id);
+      if (!run) return null;
+      run.polls += 1;
+      return terminalFor(run) ?? hostRunning(run);
+    },
+    cancelSoak: async () => {},
+    restoreBaseline: async () => { restores.push(1); },
+    verifyBaseline: async () => { verifies.push(1); return true; },
+    preserveCurve: async () => {},
+    restoreMode: async () => 'stock',
+    setMode: async (mode) => mode,
+    saveProfile: async () => { saves.push(1); return { saved: true, activated: true, status: 'success' }; },
+    now: () => { clock += 1; return clock; },
+  };
+  const options = {
+    isCancelled: () => false,
+    onStatus: () => {},
+    sleep: async (ms) => { clock += Math.max(1, Number(ms) || 1); },
+    pollMs: 100,
+    deferApply: true,
+  };
+  return { api, options, restores, verifies, saves, journals, runs };
+}
+
+/** Terminal only after the baseline poll, so the window has real deltas. */
+const afterBaseline = (run, patch) => (run.validation && run.polls >= 3 ? hostTerminal(patch) : null);
+
+test('a copy-engine-only benign warning is a noted pass, not a failed candidate', async () => {
+  const rig = hostRig((run) => afterBaseline(run, {
+    outcome: 'warning',
+    verdictClass: 'benign',
+    verdictReasons: [{ code: 'segment-copy-evidence', class: 'benign' }],
+  }));
+  const status = await runAutoOc(hostPlan(), baseline, rig.api, rig.options);
+  assert.equal(status.validated, true);
+  assert.equal(status.phase, 'completed');
+  const rows = status.steps.filter((row) => row.finalValidation);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].state, 'passed');
+  assert.match(rows[0].detail, /copy engine not measured/);
+  assert.ok(rows[0].causes.some((cause) => cause.kind === 'host-measurement' && /copy engine/.test(cause.text)));
+  assert.doesNotMatch(rows[0].detail, /cause unavailable/i);
+  assert.equal(rig.saves.length, 0, 'deferred result keeps the tuple live');
+});
+
+test('an inconclusive window stops the ladder after the first candidate and restores', async () => {
+  const scenarios = [
+    ['no artifact checks', { artifactChecks: 0, verdictReasons: [{ code: 'artifact-checks-zero', class: 'inconclusive' }] }],
+    ['stale samples', { verdictReasons: [{ code: 'fresh-ratio-low', class: 'inconclusive' }] }],
+    ['missing telemetry', { metrics: {}, verdictReasons: [{ code: 'missing-metrics', class: 'inconclusive' }] }],
+    ['incomplete allocation', { vramAllocationComplete: false, verdictReasons: [{ code: 'allocation-incomplete', class: 'inconclusive' }] }],
+  ];
+  const details = new Set();
+  for (const [label, patch] of scenarios) {
+    const rig = hostRig((run) => afterBaseline(run, { outcome: 'warning', verdictClass: 'inconclusive', ...patch }));
+    const status = await runAutoOc(hostPlan(), baseline, rig.api, rig.options);
+    const rows = status.steps.filter((row) => row.finalValidation);
+    assert.equal(rows.length, 1, label + ': the ladder never steps down');
+    assert.equal(rows[0].state, 'unverified', label);
+    assert.equal(status.validated, false, label);
+    assert.equal(status.finalValidatedMhz, null, label);
+    assert.equal(status.keptMessage ?? null, null, label);
+    assert.equal(rig.restores.length, 1, label + ': the pre-sweep tuple is restored');
+    assert.equal(status.phase, 'failed', label);
+    assert.match(status.message, /not verified/i, label);
+    assert.doesNotMatch(status.message, /validated|failed/i, label);
+    assert.ok(rows[0].causes?.length, label + ': a named cause');
+    assert.notEqual(rows[0].causes[0].kind, 'other', label);
+    assert.doesNotMatch(rows[0].detail, /cause unavailable/i, label);
+    details.add(rows[0].detail);
+  }
+  assert.equal(details.size, scenarios.length, 'the no-VRAM rows never repeat one generic warning');
+});
+
+test('setting-class artifact/threshold still steps the validation ladder down', async () => {
+  const cases = [
+    ['artifact', hostTerminal({ outcome: 'artifact', artifactErrorCount: 1, verdictClass: 'setting', verdictReasons: [{ code: 'artifact', class: 'setting' }] })],
+    ['threshold', hostTerminal({ outcome: 'warning', thresholdBreaches: 1, verdictClass: 'setting', verdictReasons: [{ code: 'threshold', class: 'setting' }] })],
+  ];
+  for (const [label, first] of cases) {
+    const queue = [first, hostTerminal({})];
+    const rig = hostRig((run) => (run.validation && run.polls >= 3 ? queue.shift() ?? hostTerminal({}) : null));
+    const status = await runAutoOc(hostPlan(), baseline, rig.api, rig.options);
+    const rows = status.steps.filter((row) => row.finalValidation);
+    assert.equal(rows.length, 2, label);
+    assert.equal(rows[0].state, 'failed', label);
+    assert.equal(rows[1].state, 'passed', label);
+    assert.equal(status.validated, true, label);
+    assert.equal(status.finalValidatedMhz, 25, label);
+  }
+});
+
+test('an inconclusive VRAM step stops the ladder with an unverified row and restores', async () => {
+  // Two core steps keep the ramp session (120 s) distinct from the combined
+  // validation session (90 s), so the fake terminal targets only the VRAM step.
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425] };
+  const rig = hostRig((run) => run.seconds >= 400 && run.polls >= 10
+    ? hostTerminal({ outcome: 'warning', sampleCount: 100, artifactChecks: 200, verdictClass: 'inconclusive', verdictReasons: [{ code: 'fresh-ratio-low', class: 'inconclusive' }] })
+    : null);
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  const row = status.steps.find((step) => step.stage === 'vram');
+  assert.equal(row?.state, 'unverified');
+  assert.equal(status.validated, false);
+  assert.equal(status.keptMessage ?? null, null);
+  assert.equal(rig.restores.length, 1);
+  assert.equal(status.phase, 'failed');
+  assert.match(status.message, /not verified/i);
+  assert.doesNotMatch(status.message, /validated|failed/i);
+});
+
+test('a benign combined-validation warning is kept with a note', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425] };
+  const rig = hostRig((run) => run.seconds === 90 && run.polls >= 3
+    ? hostTerminal({ outcome: 'warning', verdictClass: 'benign', verdictReasons: [{ code: 'segment-copy-evidence', class: 'benign' }] })
+    : null);
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  const row = status.steps.find((step) => step.chip === 'validation');
+  assert.equal(row?.state, 'passed');
+  assert.match(row?.detail ?? '', /copy engine not measured/);
+  assert.match(status.keptMessage ?? '', /host note/);
+  assert.equal(status.validated, true);
+  assert.equal(status.phase, 'completed');
+});
+
+test('a legacy host without a class keeps the existing step-down behavior', async () => {
+  const queue = [
+    hostTerminal({ outcome: 'artifact', artifactErrorCount: 1 }),
+    hostTerminal({}),
+  ];
+  const rig = hostRig((run) => (run.validation && run.polls >= 3 ? queue.shift() ?? hostTerminal({}) : null));
+  const status = await runAutoOc(hostPlan(), baseline, rig.api, rig.options);
+  const rows = status.steps.filter((row) => row.finalValidation);
+  assert.equal(rows.length, 2);
+  assert.equal(status.validated, true);
+  assert.equal(status.finalValidatedMhz, 25);
+});
+
+test('fatal host evidence still aborts and restores', async () => {
+  const cases = [
+    ['TDR', () => hostTerminal({ state: 'aborted', outcome: 'tdr', abortReason: 'tdr', tdrCount: 1 })],
+    ['WHEA', () => hostTerminal({ state: 'aborted', outcome: 'whea', abortReason: 'whea', whea: { errorCount: 1, baselineErrorCount: 0 } })],
+    ['driver fault', () => hostTerminal({ state: 'aborted', outcome: 'driver-fault', abortReason: 'driver-fault', driverFaultCount: 1 })],
+    ['Sysman reset', () => hostTerminal({ state: 'aborted', outcome: 'failed', abortReason: 'sysman-reset-required' })],
+  ];
+  for (const [label, terminal] of cases) {
+    const rig = hostRig((run) => (run.validation && run.polls >= 3 ? terminal() : null));
+    const status = await runAutoOc(hostPlan([25]), baseline, rig.api, rig.options);
+    assert.ok(rig.restores.length >= 1, label + ': restore attempted');
+    assert.notEqual(status.phase, 'completed', label);
+    assert.equal(status.validated, false, label);
+  }
+});
+
+test('a WebView2 render fault is an inconclusive render-fault stop, not a driver abort', async () => {
+  const rig = hostRig((run) => afterBaseline(run, {
+    state: 'aborted', outcome: 'driver-fault', abortReason: 'driver-fault', driverFaultCount: 0,
+    renderFaults: [{ kind: 'gpu-process-exited', at: 10, runId: 'host-run-2' }],
+  }));
+  const status = await runAutoOc(hostPlan(), baseline, rig.api, rig.options);
+  const row = status.steps.find((step) => step.finalValidation);
+  assert.equal(row?.state, 'unverified');
+  assert.equal(status.validated, false);
+  assert.equal(status.keptMessage ?? null, null);
+  assert.equal(rig.restores.length, 1);
+  assert.match(status.message, /not verified/i);
+  assert.doesNotMatch(status.message, /validated|failed/i);
+  assert.ok(row?.causes?.some((cause) => /UI process fault/.test(cause.text ?? '')), 'the row names the render fault');
+  assert.equal(row?.causes?.some((cause) => cause.kind === 'other'), false);
+});
+
+test('a real Display driver fault stays fatal', async () => {
+  const rig = hostRig((run) => afterBaseline(run, {
+    state: 'aborted', outcome: 'driver-fault', abortReason: 'driver-fault', driverFaultCount: 1,
+    verdictClass: 'fatal', verdictReasons: [{ code: 'driver-fault', class: 'fatal' }],
+  }));
+  const status = await runAutoOc(hostPlan(), baseline, rig.api, rig.options);
+  const row = status.steps.find((step) => step.finalValidation);
+  assert.notEqual(row?.state, 'unverified');
+  assert.equal(status.validated, false);
+  assert.equal(rig.restores.length, 1);
+  assert.match(status.message, /Aborted/i);
+});
+
+test('host reasons become named row causes and only an unknown code is "other"', () => {
+  assert.deepEqual(hostReasonCause({ code: 'fresh-ratio-low' }), { kind: 'host-measurement', text: 'Unverified: stale samples' });
+  assert.deepEqual(hostReasonCause({ code: 'artifact' }), { kind: 'artifact', text: 'Failed: artifact mismatch' });
+  assert.deepEqual(hostReasonCause({ code: 'mystery-code' }), { kind: 'other', text: 'mystery-code' });
+  const causes = hostRowCauses([
+    { code: 'segment-copy-evidence', class: 'benign' },
+    { code: 'artifact', class: 'setting' },
+  ], 'setting');
+  assert.deepEqual(causes, [{ kind: 'artifact', text: 'Failed: artifact mismatch' }], 'only the highest-class reason on the row');
+  const deduped = dedupeRowCauses([{ kind: 'tdr' }, { kind: 'tdr' }, { kind: 'tdr', text: 'x' }]);
+  assert.equal(deduped.length, 2);
+  const formatted = formatRowFailure('Core offset', 'unverified', [
+    { kind: 'host-measurement', text: 'Unverified: stale samples' },
+    { kind: 'host-measurement', text: 'Unverified: stale samples' },
+  ], 'raw detail');
+  assert.match(formatted.text, /Unverified: stale samples/);
+  assert.doesNotMatch(formatted.text, /cause unavailable/);
+  assert.match(formatted.detail, /raw detail/);
+});
+
+test('hostVerdictOf takes the higher of the declared class and its reasons', () => {
+  assert.equal(hostVerdictOf(null), null);
+  assert.equal(hostVerdictOf({}), null);
+  assert.equal(hostVerdictOf({ verdictClass: 'benign' }), 'benign');
+  assert.equal(hostVerdictOf({ verdictClass: 'benign', verdictReasons: [{ code: 'x', class: 'fatal' }] }), 'fatal');
+  assert.equal(hostVerdictOf({ verdictReasons: [{ code: 'x', class: 'setting' }, { code: 'y', class: 'inconclusive' }] }), 'inconclusive');
+  assert.equal(hostVerdictOf({ verdictClass: 'weird', verdictReasons: [{ code: 'x', class: 'weird' }] }), null);
+});
+
 test('the progress budget reserves all three VRAM recovery rungs in addition to other axes', () => {
-  assert.equal(autoOcPlannedRows(plan).retestRows, 5);
-  assert.equal(autoOcPlannedSeconds(plan), 20 * 2 + 11 + 60 + 5 * 60);
+  // R10: a VRAM plan reserves its three escalation rungs; the no-VRAM plan
+  // reserves none of them, and an explicit crash-recovery retest reserves one.
+  assert.equal(autoOcPlannedRows(plan).retestRows, 3);
+  assert.equal(autoOcPlannedSeconds(plan), 20 * 2 + 11 + 60 + 3 * 60);
+  const noVram = { ...plan, stages: [plan.stages[0], { ...plan.stages[1], skipReason: 'excluded', steps: [] }] };
+  assert.equal(autoOcPlannedRows(noVram).retestRows, 0, 'no VRAM stage emits no recovery rungs');
+  assert.equal(autoOcPlannedSeconds(noVram), 20 * 2 + 60);
+  assert.equal(autoOcPlannedRows(plan, true).retestRows, 4, 'an explicit retest reserves its one row on top');
+  const retestPlan = autoOcRetestPlan(plan, 50);
+  assert.equal(autoOcPlannedRows(retestPlan).retestRows, 0, 'the retest plan carries no VRAM stage');
+  assert.equal(autoOcPlannedRows(retestPlan, true).retestRows, 1, 'the explicit crash-recovery retest reserves exactly one row');
 });

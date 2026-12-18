@@ -10,12 +10,17 @@
 // page-scoped rules.
 //
 // Two collapse MODES share this module:
-// - 'animated' (Tuning): symmetric 200ms height + opacity transition,
-//   display:none (is-hidden on the body, hiding its inner) only at rest,
-//   inert + aria-hidden while collapsed, focus rescued out of a
-//   collapsing body onto the toggle, prefers-reduced-motion settles now.
+// - 'animated' (Tuning and the 10 collapsible-card rollout cards):
+//   symmetric 200ms height + opacity transition, display:none
+//   (is-hidden on the body) only at rest, inert + aria-hidden while
+//   collapsed, focus rescued out of a collapsing body onto the toggle,
+//   prefers-reduced-motion settles now. `hiddenAtRest` extends the same
+//   contract to bodies that also carry the hidden attribute: hidden is
+//   set only at rest, never while the height transition runs.
 //   Persistence is the caller's job (the Tuning click handlers write the
-//   pure/tuning-sections.ts keys themselves, exactly as before).
+//   pure/tuning-sections.ts keys themselves; the rollout cards pass a
+//   `persist` callback, invoked first so persistence precedes every DOM
+//   change, exactly as in the instant mode).
 // - 'instant' (Recording): display:none via .is-hidden + the hidden
 //   attribute, no height animation. The caller passes a `persist`
 //   callback, invoked first (the pure/recording-sections.ts write), so
@@ -106,34 +111,43 @@ export interface SetCollapsibleSectionOptions {
   mode: CollapsibleSectionMode;
   /** Animated mode only: animate the height change (false settles now). */
   animate?: boolean;
-  /** Instant mode only: invoked before any DOM change (persistence). */
+  /** Invoked before any DOM change (persistence). */
   persist?: () => void;
+  /**
+   * Animated mode only: the body also carries the hidden attribute at
+   * rest (the collapsible-card rollout). Hidden is lifted for the height
+   * transition and restored when it settles.
+   */
+  hiddenAtRest?: boolean;
 }
 
 // Animated-mode settle/wiring (the former tuning.ts settleTuningCollapse /
-// wireTuningCollapse): at rest the body is inert + aria-hidden and its
-// inner is display:none via .is-hidden; during the 200ms height
-// transition those rest states lift.
-function settleAnimatedSection(body: HTMLElement, collapsed: boolean): void {
+// wireTuningCollapse): at rest the body is inert + aria-hidden and
+// display:none via .is-hidden; during the 200ms height transition those
+// rest states lift. Bodies built with hiddenAtRest also restore the
+// hidden attribute at rest, so a collapsed card keeps the same
+// hidden + .is-hidden contract as the instant mode.
+function settleAnimatedSection(body: HTMLElement, collapsed: boolean, hiddenAtRest: boolean): void {
   body.classList.toggle('is-hidden', collapsed);
   body.setAttribute('aria-hidden', String(collapsed));
   body.toggleAttribute('inert', collapsed);
+  if (hiddenAtRest) body.hidden = collapsed;
   body.style.height = '';
 }
 
-const animatedWiredBodies = new WeakSet<HTMLElement>();
+const animatedWiredBodies = new WeakMap<HTMLElement, boolean>();
 
-function wireAnimatedSection(body: HTMLElement): void {
+function wireAnimatedSection(body: HTMLElement, hiddenAtRest: boolean): void {
   if (animatedWiredBodies.has(body)) return;
-  animatedWiredBodies.add(body);
+  animatedWiredBodies.set(body, hiddenAtRest);
   body.addEventListener('transitionend', (event) => {
     if (event.target === body && event.propertyName === 'height') {
-      settleAnimatedSection(body, body.classList.contains('is-collapsed'));
+      settleAnimatedSection(body, body.classList.contains('is-collapsed'), animatedWiredBodies.get(body) === true);
     }
   });
   body.addEventListener('transitioncancel', (event) => {
     if (event.target === body && event.propertyName === 'height' && matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      settleAnimatedSection(body, body.classList.contains('is-collapsed'));
+      settleAnimatedSection(body, body.classList.contains('is-collapsed'), animatedWiredBodies.get(body) === true);
     }
   });
 }
@@ -144,11 +158,14 @@ function setAnimatedSectionCollapsed(
   name: string,
   collapsed: boolean,
   animate: boolean,
+  persist: (() => void) | undefined,
+  hiddenAtRest: boolean,
 ): void {
-  wireAnimatedSection(body);
+  wireAnimatedSection(body, hiddenAtRest);
+  persist?.();
   if (!animate) {
     body.classList.toggle('is-collapsed', collapsed);
-    settleAnimatedSection(body, collapsed);
+    settleAnimatedSection(body, collapsed, hiddenAtRest);
     paintCollapsibleSectionToggle(toggle, name, collapsed);
     return;
   }
@@ -157,6 +174,7 @@ function setAnimatedSectionCollapsed(
   body.style.height = `${height}px`;
   body.classList.remove('is-hidden');
   body.toggleAttribute('inert', false);
+  if (hiddenAtRest) body.hidden = false;
   void body.offsetHeight;
   body.classList.toggle('is-collapsed', collapsed);
   paintCollapsibleSectionToggle(toggle, name, collapsed);
@@ -164,7 +182,7 @@ function setAnimatedSectionCollapsed(
   const target = collapsed ? 0 : body.scrollHeight;
   body.style.height = `${target}px`;
   if (matchMedia('(prefers-reduced-motion: reduce)').matches || Math.abs(height - target) < 1) {
-    settleAnimatedSection(body, collapsed);
+    settleAnimatedSection(body, collapsed, hiddenAtRest);
   }
 }
 
@@ -194,7 +212,7 @@ export function setCollapsibleSectionCollapsed(
     return;
   }
   if (options.mode === 'animated') {
-    setAnimatedSectionCollapsed(body, toggle, name, collapsed, options.animate ?? false);
+    setAnimatedSectionCollapsed(body, toggle, name, collapsed, options.animate ?? false, options.persist, options.hiddenAtRest ?? false);
   } else {
     setInstantSectionCollapsed(body, toggle, name, collapsed, options.persist);
   }
@@ -203,7 +221,7 @@ export function setCollapsibleSectionCollapsed(
 export interface CollapsibleSectionBodyOptions {
   id: string;
   className: string;
-  /** Instant mode only: the hidden attribute for a collapsed body. */
+  /** The hidden attribute for a collapsed body (kept at rest by both modes). */
   hidden?: boolean;
   children: Array<HTMLElement | null>;
 }

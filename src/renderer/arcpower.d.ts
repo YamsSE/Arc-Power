@@ -58,6 +58,8 @@ import type {
   RecordingSettings,
   RecordingSettingsPatch,
   RecordingStorageInfo,
+  RecoveryTransactionReply,
+  RecoveryTransactionRequest,
   RecordingEditorJob,
   ResetResponse,
   Settings,
@@ -98,6 +100,14 @@ export interface InterruptedRunPayload {
   deviceKey: string;
   mode: 'core' | 'vf';
   stage?: string | null;
+  /** Verified summary snapshotted before recovery cleared the journal.
+   *  UNTRUSTED: the Auto Tuning modal validates every field before offering
+   *  a retest. Absent on an older host, which degrades to no retest. */
+  verified?: {
+    targetMhz?: number;
+    lastVerifiedMhz?: number;
+    verifiedCurve?: Array<{ voltageV: number; freqMhz: number }>;
+  } | null;
 }
 
 export interface RenderProcessRestartedPayload {
@@ -356,6 +366,10 @@ export interface ArcPowerApi {
   fanResumeSet(payload: { enabled: boolean; deviceId: number; deviceKey: string }): Promise<{ enabled: boolean; state: string; error: string | null }>;
   onFanResumeStatus(callback: () => void): () => void;
   resetToDefaults(deviceId: number): Promise<ResetResponse>;
+  /** Host-coordinated Auto Tuning recovery: one admitted transaction performs
+   *  the stock reset, this GPU's profile reconciliation and the exact journal
+   *  clear. Every renderer value is a hint the host re-derives. */
+  recoveryTransaction(deviceId: number, request: RecoveryTransactionRequest): Promise<RecoveryTransactionReply>;
   waiverGet(deviceId: number): Promise<{ accepted: boolean }>;
   waiverAccept(deviceId: number, expectedTarget?: import('./pure/gpu-apply-target.ts').ExpectedGpuApplyTarget): Promise<{ accepted: boolean }>;
   /** 1.0.1 no-Intel round: telemetryStart(null) starts the no-device mode

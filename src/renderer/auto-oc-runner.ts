@@ -16,15 +16,19 @@ import {
   AUTO_OC_VRAM_SETTLE_SEC, AUTO_OC_VRAM_SOAK_SEC,
   autoOcStressEvidence, classifyAutoOcSoak, formatStageValue, isAutoOcAbortOutcome, isAutoOcSlowWindowOutcome, wheaCoverageWarning, normalizeWheaRecords,
   isAutoOcSoftStepOutcome, isAutoOcRecoverableTdrOutcome, classifyVramFailure, planEscalationLadder,
+  hostVerdictOf, hostClassOf, hostVerdictNote, hostVerdictReasons, hostNoteBody,
   AUTO_OC_TDR_RECOVERY_LAST_VERIFIED_DETAIL, AUTO_OC_TDR_RECOVERY_PRESWEEP_DETAIL, AUTO_OC_TDR_BASELINE_UNSTABLE_DETAIL,
   renderFaultEvidence, vramSessionSeconds, vramValidationAttempts, vramValidationSessionSeconds,
   type AutoOcRenderFault, type AutoOcSoakOutcome, type AutoOcSoakStatus, type AutoOcStageName, type AutoOcStagePlan,
-  type AutoOcStagedPlan, type AutoOcStressEvidence,
+  type AutoOcStagedPlan, type AutoOcStressEvidence, type HostVerdictClass,
 } from './pure/auto-oc.ts';
 import { revertSuffix, stabilityRevertFields, type StabilityRevert } from './pure/stability-outcome.ts';
 import { STABILITY_TEST_NAME } from './pure/stability-copy.ts';
 import type { StabilityLoadProfile, StabilityTdrPolicy } from './types.ts';
-import { buildWindowInput, classifyWindow, type WindowInputContext, type RowCause } from './pure/window-verdict.ts';
+import {
+  buildWindowInput, classifyWindow, hostRowCauses, hostRowNote, dedupeRowCauses,
+  type WindowInputContext, type RowCause,
+} from './pure/window-verdict.ts';
 import { tuningFinishedCore } from './pure/auto-tuning-copy.ts';
 
 export function buildAutoOcWindowInput(before: AutoOcSoakStatus | null | undefined, after: AutoOcSoakStatus | null | undefined, context: WindowInputContext) {
@@ -187,6 +191,8 @@ export interface AutoOcRunStep {
   outcome?: AutoOcSoakOutcome;
   detail?: string;
   causes?: RowCause[];
+  /** The row is passed WITH a host note: its cause stays visible. */
+  hostNote?: boolean;
   /** One-line load evidence for the row: probe coverage, unique traffic and
    *  the workload's ring depth, as the window actually measured them. */
   evidence?: string;
@@ -345,7 +351,19 @@ export interface AutoOcRunApi {
   setMode(mode: 'stock' | 'advanced'): Promise<'stock' | 'advanced'>;
   /** Save the profile and activate its mapping; returns both outcomes. */
   saveProfile(profile: AutoOcProfile): Promise<{ saved: boolean; activated: boolean; status: string; message?: string }>;
+  /** Apply a previously verified VF curve (crash-recovery retest only) and
+   *  require the host's read-back verdict. The caller journals the restore
+   *  target before this write. Optional: an older host offers no VF retest. */
+  applyVerifiedCurve?(curve: Array<{ voltageV: number; freqMhz: number }>): Promise<void>;
   now(): number;
+}
+
+/** The one previously verified tuple an explicit retest re-applies. */
+export interface AutoOcRetestTuple {
+  /** The verified core offset (0 for a VF retest). */
+  coreMhz: number;
+  /** The verified VF curve to re-apply; null/absent on a core retest. */
+  vfCurve?: Array<{ voltageV: number; freqMhz: number }> | null;
 }
 
 export interface AutoOcRunOptions {
@@ -362,6 +380,11 @@ export interface AutoOcRunOptions {
    *  mode is promoted at run start. Default false keeps the immediate
    *  save/activate behaviour unchanged. */
   deferApply?: boolean;
+  /** Explicit crash-recovery retest: re-apply ONE previously verified tuple
+   *  and run the existing 60 s final validation instead of planning a sweep.
+   *  It never writes VRAM (the verified summary records no VRAM clock) and
+   *  never starts anything by itself - the caller starts the run. */
+  retest?: AutoOcRetestTuple | null;
 }
 
 function snapshot(status: AutoOcStatus): AutoOcStatus {
@@ -487,6 +510,7 @@ export async function runAutoOc(
   // Opt-in DEFERRED apply: the validated tuple stays live and unsaved, and the
   // result is exposed for the fly-in. Absent/false keeps today's behaviour.
   const deferred = options.deferApply === true;
+  const retest = options.retest ?? null;
   const cancelled = (): boolean => options.isCancelled();
   let cancelledByUser = false;
   let aborted = false;
@@ -497,6 +521,71 @@ export async function runAutoOc(
   // planEscalationLadder); a passing 60 s retest resets the count to zero
   // for the next stage. Exhausting the ladder restores honestly.
   let consecutiveFailures = 0;
+  // Host taxonomy: a benign window is a pass WITH a note, an inconclusive one
+  // stops the ladder (the phase fails and the pre-sweep tuple is restored),
+  // never a step-down. An absent class keeps every legacy rule exactly.
+  let hostUnverified = false;
+  interface HostCarrier {
+    hostClass?: HostVerdictClass | null;
+    hostReasons?: Array<{ code?: string | null; class?: string | null }> | null;
+    hostNote?: string | null;
+  }
+  const hostClassOfResult = (result: HostCarrier | null | undefined): HostVerdictClass | null => hostClassOf(result?.hostClass);
+  const hostBenign = (result: HostCarrier | null | undefined): boolean => hostClassOfResult(result) === 'benign';
+  const hostInconclusive = (result: HostCarrier | null | undefined): boolean => hostClassOfResult(result) === 'inconclusive';
+  const hostCauses = (result: HostCarrier | null | undefined): RowCause[] =>
+    hostRowCauses(result?.hostReasons, hostClassOfResult(result));
+  const hostNoteText = (result: HostCarrier | null | undefined): string =>
+    hostNoteBody(result?.hostNote ?? hostRowNote(result?.hostReasons, hostClassOfResult(result))) || 'host-reported condition';
+  /** Outcomes a benign host class may excuse: a hard fault never is. */
+  const hostSoftOutcome = (outcome: string | null | undefined): boolean =>
+    outcome === 'passed' || outcome === 'warning' || outcome === 'failed'
+    || outcome === 'unavailable' || outcome === 'workload-hung';
+  interface HostEvidenceCarrier extends HostCarrier {
+    outcome?: string | null;
+    whea?: number | null; tdr?: number | null; artifact?: number | null;
+    artifactErrors?: number | null; thresholds?: number | null; abortReason?: string | null;
+  }
+  /** Hard counter/outcome evidence always wins over a benign host class. */
+  const hostHardEvidence = (result: HostEvidenceCarrier | null | undefined): boolean =>
+    Number(result?.tdr ?? 0) > 0 || Number(result?.whea ?? 0) > 0
+    || Number(result?.artifact ?? 0) > 0 || Number(result?.artifactErrors ?? 0) > 0
+    || Number(result?.thresholds ?? 0) > 0
+    || ['tdr', 'device-removed', 'whea', 'artifact-error'].includes(String(result?.abortReason ?? ''))
+    || ['tdr', 'artifact', 'whea', 'thermal', 'thermal-abort', 'driver-fault', 'health'].includes(String(result?.outcome ?? ''));
+  /** A benign window the ladder may keep as a pass (never over hard evidence). */
+  const hostBenignPass = (result: HostEvidenceCarrier | null | undefined): boolean =>
+    hostBenign(result) && !hostHardEvidence(result) && hostSoftOutcome(result?.outcome);
+  /**
+   * The host taxonomy as the runner consumes it.
+   *
+   * A WebView2 process fault is a UI-process event, not a display-driver
+   * setting failure: the approved default classifies it INCONCLUSIVE with its
+   * own `render-fault` code. Some hosts still label that run `driver-fault`
+   * (fatal), so the renderer names the evidence it actually has - but only when
+   * no real driver/TDR/WHEA/Sysman fault counter is present, because those stay
+   * FATAL. This can only downgrade to "stop and restore", never upgrade a
+   * window to a pass.
+   */
+  const hostEvidence = (sample: AutoOcSoakStatus | null | undefined): HostCarrier => {
+    const renderFault = renderFaultEvidence(sample);
+    const hardEvidence = Number(sample?.driverFaultCount ?? 0) > 0
+      || Number(sample?.tdrCount ?? 0) > 0
+      || ['whea', 'tdr', 'device-removed', 'sysman-reset-required', 'sysman-memory-degraded']
+        .includes(String(sample?.abortReason ?? ''));
+    if (renderFault && !hardEvidence) {
+      return {
+        hostClass: 'inconclusive',
+        hostReasons: [{ code: 'render-fault', class: 'inconclusive' }],
+        hostNote: 'UI process fault (' + renderFault.kind + ')',
+      };
+    }
+    return {
+      hostClass: hostVerdictOf(sample),
+      hostReasons: hostVerdictReasons(sample).map((reason) => ({ code: reason?.code ?? null, class: reason?.class ?? null })),
+      hostNote: hostVerdictNote(sample),
+    };
+  };
   const isTdrEvidence = (input: {
     outcome?: string | null; abortReason?: string | null; tdrDelta?: number | null; causes?: RowCause[] | null;
   }): boolean => isAutoOcRecoverableTdrOutcome(input);
@@ -527,7 +616,7 @@ export async function runAutoOc(
     if (noWheaRows.has(index) && patch.detail && !patch.detail.includes('no WHEA coverage')) patch = { ...patch, detail: patch.detail + ' · no WHEA coverage' };
     status.steps[index] = { ...status.steps[index], ...patch,
       ...((patch.state === 'failed' || patch.state === 'unverified') && !patch.causes ? { causes: [{ kind: 'other' }] } : {}) };
-    if (patch.state === 'passed') status.steps[index].causes = [];
+    if (patch.state === 'passed' && !patch.hostNote) status.steps[index].causes = [];
     emit();
   };
   const setStage = (stage: AutoOcStageName, patch: Partial<AutoOcStageResult>): void => {
@@ -783,6 +872,9 @@ export async function runAutoOc(
       checks: delta.checks,
     });
     const classified = classifyAutoOcSoak(windowView, plan.abortTemperatureC, stageSoakSeconds);
+    const host = hostEvidence(latest);
+    const effectiveHostClass = host.hostClass;
+    const hostNote = classified.hostNote ?? host.hostNote;
     // The device-health lane is advisory here too: a clean window passes and
     // names the lane instead of failing on an unreadable monitor.
     const laneUnavailable = !!latest?.sysman
@@ -811,13 +903,23 @@ export async function runAutoOc(
       if (stress.collapsed && classified.outcome === 'passed') {
         causes.push({ kind: 'load-collapse', text: (Number(stress.bytesPerSec) / 1e9).toFixed(1) + ' GB/s below ' + (AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC / 1e9) + ' GB/s floor' });
       }
+      if (!causes.length) causes.push(...hostCauses(host));
       if (!causes.length) causes.push({ kind: 'other' });
+    } else if (effectiveHostClass === 'benign') {
+      causes.push(...hostCauses(host));
     }
     return {
       ...verdict, causes, abortReason: latest?.abortReason ?? null,
+      hostClass: effectiveHostClass,
+      hostReasons: host.hostReasons,
+      hostNote,
       detail: verdict.outcome === 'passed' && laneUnavailable
         ? verdict.detail + ' ' + SYS_LANE_ADVISORY
-        : verdict.detail,
+        : verdict.outcome === 'passed' && effectiveHostClass === 'benign' && hostNote && !verdict.detail.includes(hostNote)
+          ? verdict.detail + ' Host note: ' + hostNote + '.'
+          : verdict.outcome !== 'passed' && hostNote && !verdict.detail.includes(hostNote)
+            ? verdict.detail + ' Host: ' + hostNote + '.'
+            : verdict.detail,
       tempC: latest?.metrics?.currentTempC ?? null,
       vramTempC: latest?.metrics?.vramTempC ?? null,
       renderFault: renderFaultEvidence(latest),
@@ -827,7 +929,7 @@ export async function runAutoOc(
     };
   };
 
-  type CoreWindowOutcome = 'passed' | 'failed' | 'thermal' | 'health' | 'hung' | 'aborted' | 'cancelled' | 'driver-fault';
+  type CoreWindowOutcome = 'passed' | 'failed' | 'thermal' | 'health' | 'hung' | 'aborted' | 'cancelled' | 'driver-fault' | 'unverified';
 
   /** One terminal Stability window's verdict and in-window evidence deltas. */
   interface SoakWindowResult {
@@ -848,6 +950,10 @@ export async function runAutoOc(
     evidence?: string;
     /** Native abort reason of the terminal status (tdr evidence lane). */
     abortReason?: string | null;
+    /** Host taxonomy class (null/absent = legacy host). */
+    hostClass?: HostVerdictClass | null;
+    hostReasons?: Array<{ code?: string | null; class?: string | null }> | null;
+    hostNote?: string | null;
   }
 
   /**
@@ -1004,6 +1110,10 @@ export async function runAutoOc(
     faultBeforeWindow?: boolean;
     /** The session never reported a running state: nothing was tested. */
     sessionNeverStarted?: boolean;
+    /** Host taxonomy class (null/absent = legacy host). */
+    hostClass?: HostVerdictClass | null;
+    hostReasons?: Array<{ code?: string | null; class?: string | null }> | null;
+    hostNote?: string | null;
   }
 
   const waitForRunning = async (runId: string, timeoutMs: number, label: string): Promise<CoreWindowResult | null> => {
@@ -1055,12 +1165,18 @@ export async function runAutoOc(
               : 'A Display driver fault ended the ' + label + ' session before its window could start.',
             ...terminalCounters,
             renderFault, faultBeforeWindow: true,
+            hostClass: hostVerdictOf(sample),
+            hostReasons: hostVerdictReasons(sample).map((reason) => ({ code: reason?.code ?? null, class: reason?.class ?? null })),
+            hostNote: hostVerdictNote(sample),
           };
         }
         return {
           outcome: 'aborted', abortReason: sample.abortReason ?? null, sessionEnded: true, causes: terminalCauses,
           detail: label + ' session ended before the window could start.',
           ...terminalCounters,
+          hostClass: hostVerdictOf(sample),
+          hostReasons: hostVerdictReasons(sample).map((reason) => ({ code: reason?.code ?? null, class: reason?.class ?? null })),
+          hostNote: hostVerdictNote(sample),
         };
       }
       await options.sleep(pollMs);
@@ -1213,24 +1329,30 @@ export async function runAutoOc(
       elapsedMs,
       checks: artifacts,
     });
+    const host = hostEvidence(latest);
     const sharedVerdict = classifyWindow(buildAutoOcWindowInput(base, latest, {
       tempC: maxTemp, temperatureLimitC: plan.abortTemperatureC,
       baseBytes: base?.workloadUniqueBytes, latestBytes: latest?.workloadUniqueBytes,
       elapsedMs, publishedBytesPerSec: latest?.workloadUniqueBytesPerSec ?? null, allocationComplete,
       terminalAbortReason: terminalSample?.abortReason ?? null,
+      hostClass: host.hostClass,
     }));
     const result = (outcome: CoreWindowOutcome, detail: string, extra?: Partial<CoreWindowResult>): CoreWindowResult => ({
-      causes: outcome === 'passed' ? [] : (() => {
-        const causes: RowCause[] = [];
-        if (outcome === 'health' || outcome === 'driver-fault') {
-          if (artifactErrors > 0 || terminalSample?.abortReason === 'artifact-error') causes.push({ kind: 'artifact' });
-          if (tdr > 0 || terminalSample?.abortReason === 'tdr') causes.push({ kind: 'tdr' });
-          if (whea > 0 || terminalSample?.abortReason === 'whea') causes.push({ kind: 'whea' });
-          if (outcome === 'driver-fault') causes.push({ kind: 'driver-fault' });
-        }
-        if (!causes.length) causes.push({ kind: 'other' });
-        return causes;
-      })(),
+      causes: outcome === 'passed'
+        ? (host.hostClass === 'benign' ? hostCauses(host) : [])
+        : (() => {
+          const causes: RowCause[] = [];
+          if (outcome === 'health' || outcome === 'driver-fault') {
+            if (artifactErrors > 0 || terminalSample?.abortReason === 'artifact-error') causes.push({ kind: 'artifact' });
+            if (tdr > 0 || terminalSample?.abortReason === 'tdr') causes.push({ kind: 'tdr' });
+            if (whea > 0 || terminalSample?.abortReason === 'whea') causes.push({ kind: 'whea' });
+            if (outcome === 'driver-fault') causes.push({ kind: 'driver-fault' });
+          }
+          if (!causes.length) causes.push(...hostCauses(host));
+          if (!causes.length) causes.push({ kind: 'other' });
+          return causes;
+        })(),
+      hostClass: host.hostClass, hostReasons: host.hostReasons, hostNote: host.hostNote,
       outcome,
       abortReason: terminalSample?.abortReason ?? null,
       detail: sysmanUnavailable && outcome === 'passed'
@@ -1336,6 +1458,9 @@ export async function runAutoOc(
         }
       }
     }
+    if (sharedVerdict.verdict === 'unverified') {
+      return result('unverified', 'Unverified: ' + (host.hostNote ?? 'the host window was inconclusive') + '. The ladder stops.');
+    }
     if (sharedVerdict.cause === 'thermal-missing') {
       return result('failed', 'No temperature sample in the ' + label + ' window, so the thermal gate could not run.');
     }
@@ -1390,7 +1515,7 @@ export async function runAutoOc(
   const validationRowBudget = vramValidationAttempts(vramSteps.length);
 
   const runCoreFinalValidation = async (retest = false): Promise<{
-    verdict: 'passed' | 'failed' | 'aborted' | 'cancelled';
+    verdict: 'passed' | 'failed' | 'aborted' | 'cancelled' | 'unverified';
     runId: string | null;
   }> => {
     if (corePassing.length === 0) return { verdict: 'failed', runId: null };
@@ -1480,7 +1605,8 @@ export async function runAutoOc(
           wheaCount: result.whea, tdrCount: result.tdr,
           artifactCount: result.artifactErrors,
           renderFault: result.renderFault ?? undefined,
-          state: result.outcome === 'passed' ? 'passed' : 'failed',
+          state: result.outcome === 'passed' ? 'passed' : result.outcome === 'unverified' ? 'unverified' : 'failed',
+          hostNote: result.outcome === 'passed' && hostBenign(result),
         });
         if (result.outcome === 'passed') {
           consecutiveFailures = 0;
@@ -1530,6 +1656,17 @@ export async function runAutoOc(
             return { verdict: 'aborted', runId: null };
           }
           if (retest.outcome === 'cancelled') return { verdict: 'cancelled', runId: null };
+        if (hostInconclusive(retest)) {
+          hostUnverified = true;
+          return { verdict: 'unverified', runId: null };
+        }
+        if (hostBenignPass(retest)) {
+          winners.core = prior;
+          status.lastVerifiedMhz = prior;
+          status.validated = true;
+          status.finalValidatedMhz = prior;
+          return { verdict: 'passed', runId: null };
+        }
           if (retest.outcome === 'passed') {
             consecutiveFailures = 0;
             winners.core = prior;
@@ -1539,6 +1676,22 @@ export async function runAutoOc(
             return { verdict: 'passed', runId: null };
           }
           return { verdict: 'failed', runId: null };
+        }
+        if (hostInconclusive(result)) {
+          const note = hostNoteText(result);
+          setStep(row, { state: 'unverified', causes: hostCauses(result), detail: 'Unverified: ' + note + ' The ladder stops; the pre-sweep settings are restored.' });
+          status.failure = { stage: 'core', at: value, outcome: 'unverified', detail: 'Unverified: ' + note };
+          hostUnverified = true;
+          return { verdict: 'unverified', runId: null };
+        }
+        if (hostBenignPass(result)) {
+          const note = hostNoteText(result);
+          setStep(row, { state: 'passed', hostNote: true, causes: hostCauses(result), detail: (result.detail ? result.detail + ' ' : '') + 'Host note: ' + note });
+          winners.core = value;
+          status.lastVerifiedMhz = value;
+          status.validated = true;
+          status.finalValidatedMhz = value;
+          return { verdict: 'passed', runId: sessionId };
         }
         if (result.outcome === 'aborted') {
           status.failure = { stage: 'core', at: value, outcome: 'aborted', detail: result.detail };
@@ -1555,14 +1708,7 @@ export async function runAutoOc(
         continue;
       }
 
-      let result: {
-        outcome: AutoOcSoakOutcome; detail: string; causes?: RowCause[]; tempC: number | null; vramTempC: number | null;
-        whea: number; tdr: number; artifact: number; samples: number; checks: number;
-        abortReason?: string | null;
-        renderFault?: AutoOcRenderFault | null;
-        /** One-line load evidence when the window measured any. */
-        evidence?: string;
-      };
+      let result: SoakWindowResult;
       try {
         // The ONE fixed-tuple validation start: one applied core value, one
         // purpose, nothing else hosted in the run.
@@ -1583,6 +1729,7 @@ export async function runAutoOc(
         wheaCount: result.whea, tdrCount: result.tdr, artifactCount: result.artifact,
         renderFault: result.renderFault ?? undefined,
         state: result.outcome === 'passed' ? 'passed' : 'failed',
+        hostNote: result.outcome === 'passed' && hostBenign(result),
       });
       if (result.outcome === 'passed') {
         consecutiveFailures = 0;
@@ -1635,6 +1782,17 @@ export async function runAutoOc(
           return { verdict: 'aborted', runId: null };
         }
         if (retest.outcome === 'cancelled') return { verdict: 'cancelled', runId: null };
+        if (hostInconclusive(retest)) {
+          hostUnverified = true;
+          return { verdict: 'unverified', runId: null };
+        }
+        if (hostBenignPass(retest)) {
+          winners.core = prior;
+          status.lastVerifiedMhz = prior;
+          status.validated = true;
+          status.finalValidatedMhz = prior;
+          return { verdict: 'passed', runId: null };
+        }
         if (retest.outcome === 'passed') {
           consecutiveFailures = 0;
           winners.core = prior;
@@ -1645,6 +1803,25 @@ export async function runAutoOc(
         }
         return { verdict: 'failed', runId: null };
       }
+      // Host taxonomy: inconclusive STOPS the ladder (row unverified, no
+      // step-down, pre-sweep tuple restored); benign keeps the candidate with
+      // a note and never counts a failure.
+      if (hostInconclusive(result)) {
+        const note = hostNoteText(result);
+        setStep(row, { state: 'unverified', causes: hostCauses(result), detail: 'Unverified: ' + note + ' The ladder stops; the pre-sweep settings are restored.' });
+        status.failure = { stage: 'core', at: value, outcome: 'unverified', detail: 'Unverified: ' + note };
+        hostUnverified = true;
+        return { verdict: 'unverified', runId: null };
+      }
+      if (hostBenignPass(result)) {
+        const note = hostNoteText(result);
+        setStep(row, { state: 'passed', hostNote: true, causes: hostCauses(result), detail: (result.detail ? result.detail + ' ' : '') + 'Host note: ' + note });
+        winners.core = value;
+        status.lastVerifiedMhz = value;
+        status.validated = true;
+        status.finalValidatedMhz = value;
+        return { verdict: 'passed', runId: null };
+      }
       // Classify by evidence: a soft reason (artifact/WHEA/thermal/slow) on
       // this validation fails THIS candidate and steps down; only a fatal
       // classification (generic abort, timeout, unavailable) aborts the sweep.
@@ -1653,8 +1830,15 @@ export async function runAutoOc(
       const failedAction = classifyVramFailure({
         outcome: result.outcome, abortReason: result.abortReason,
         artifactDelta: result.artifact, wheaDelta: result.whea, tdrDelta: result.tdr,
-        samples: result.samples, checks: result.checks,
+        samples: result.samples, checks: result.checks, hostClass: result.hostClass,
       });
+      if (failedAction === 'unverified') {
+        const note = hostNoteText(result);
+        setStep(row, { state: 'unverified', causes: hostCauses(result), detail: 'Unverified: ' + note + ' The ladder stops; the pre-sweep settings are restored.' });
+        status.failure = { stage: 'core', at: value, outcome: 'unverified', detail: 'Unverified: ' + note };
+        hostUnverified = true;
+        return { verdict: 'unverified', runId: null };
+      }
       if (failedAction === 'fatal') {
         status.abortReason = result.outcome + ': ' + result.detail;
         status.failure = { stage: 'core', at: value, outcome: result.outcome, detail: result.detail };
@@ -1773,6 +1957,7 @@ export async function runAutoOc(
 
     setStage('vram', { state: 'running', winner: stock, detail: null });
     let vramStopped: string | null = null;
+    let vramBenignStop = false;
     let vramRecoveryPassed = false;
     let provenTuple: { core: number; vram: number } | null = null;
     const passing: number[] = [];
@@ -1878,7 +2063,8 @@ export async function runAutoOc(
         detail: window.detail, causes: window.causes, evidence: window.evidence,
         wheaCount: window.whea, tdrCount: window.tdr,
         artifactCount: window.artifactErrors,
-        state: window.outcome === 'passed' ? 'passed' : 'failed',
+        state: window.outcome === 'passed' ? 'passed' : window.outcome === 'unverified' ? 'unverified' : 'failed',
+        hostNote: window.outcome === 'passed' && hostBenign(window),
       });
       if (window.outcome === 'driver-fault') {
         const blame = window.faultBeforeWindow && previousRow >= 0 ? previousRow : index;
@@ -1988,10 +2174,22 @@ export async function runAutoOc(
             return false;
           }
           if (retest.outcome === 'cancelled') { cancelledByUser = true; setStep(row, { state: 'skipped', detail: retest.detail }); return false; }
-          setStep(row, { state: retest.outcome === 'passed' ? 'passed' : 'failed', outcome: retest.outcome,
+          const retestBenign = hostBenignPass(retest);
+          setStep(row, {
+            state: retest.outcome === 'passed' || retestBenign ? 'passed' : hostInconclusive(retest) ? 'unverified' : 'failed',
+            hostNote: retestBenign, outcome: retest.outcome,
             detail: retest.detail, causes: retest.causes, evidence: retest.evidence, tempC: retest.tempC,
-            vramTempC: retest.vramTempC, wheaCount: retest.whea, tdrCount: retest.tdr, artifactCount: retest.artifact });
-          if (retest.outcome === 'passed') {
+            vramTempC: retest.vramTempC, wheaCount: retest.whea, tdrCount: retest.tdr, artifactCount: retest.artifact,
+          });
+          if (hostInconclusive(retest)) {
+            const note = hostNoteText(retest);
+            setStep(row, { state: 'unverified', causes: hostCauses(retest), detail: 'Unverified: ' + note + ' The ladder stops; the pre-sweep settings are restored.' });
+            status.failure = { stage: 'vram', at: rung.vram ?? stockKnown, outcome: 'unverified', detail: 'Unverified: ' + note };
+            hostUnverified = true;
+            fatalError = true;
+            return false;
+          }
+          if (retest.outcome === 'passed' || retestBenign) {
             consecutiveFailures = 0;
             vramRecoveryPassed = true;
             provenTuple = { core: coreNow, vram: winner ?? stockKnown };
@@ -2030,6 +2228,38 @@ export async function runAutoOc(
         vramStopped = 'TDR occurred at VRAM ' + value + ' MHz; a reduced combined tuple passed its recovery retest.';
         break;
       }
+      if (hostInconclusive(window)) {
+        const note = hostNoteText(window);
+        setStep(index, { state: 'unverified', causes: hostCauses(window), detail: 'Unverified: ' + note + ' The ladder stops; the pre-sweep settings are restored.' });
+        status.failure = { stage: 'vram', at: value, outcome: 'unverified', detail: 'Unverified: ' + note };
+        status.message = 'Unverified: ' + note;
+        hostUnverified = true;
+        fatalError = true;
+        return false;
+      }
+      if (hostBenignPass(window) && window.outcome !== 'passed') {
+        const note = hostNoteText(window);
+        setStep(index, { state: 'passed', hostNote: true, causes: hostCauses(window), detail: 'Passed with a host note: ' + note });
+        status.message = 'VRAM ' + value + ' MHz passed with a host note.';
+        if (window.sessionEnded === true) { vramBenignStop = true; vramStopped = 'host note: ' + note; emit(); break; }
+        if (typeof effective === 'number') {
+          winner = effective;
+          anyPassed = true;
+          previousMem = effective;
+          passing.push(effective);
+        }
+        emit();
+        continue;
+      }
+      if (hostClassOfResult(window) === 'fatal' && window.outcome !== 'passed') {
+        const note = hostNoteText(window);
+        setStep(index, { causes: hostCauses(window), detail: 'Failed: ' + note });
+        status.failure = { stage: 'vram', at: value, outcome: 'fatal', detail: note };
+        status.abortReason = note;
+        status.message = note;
+        fatalError = true;
+        return false;
+      }
       if (window.outcome === 'aborted') {
         const detail = window.detail || 'The stability session could not start the VRAM window.';
         // Classify by the underlying reason/evidence, never by the session
@@ -2045,7 +2275,17 @@ export async function runAutoOc(
           allocationComplete: window.allocationComplete, sessionEnded: window.sessionEnded,
           sessionStarted: window.sessionNeverStarted === true ? false : undefined,
           tempC: window.tempC, abortTemperatureC: plan.abortTemperatureC, causes: window.causes,
+          hostClass: window.hostClass,
         });
+        if (action === 'unverified') {
+          const note = hostNoteText(window);
+          setStep(index, { state: 'unverified', causes: hostCauses(window), detail: 'Unverified: ' + note + ' The ladder stops; the pre-sweep settings are restored.' });
+          status.failure = { stage: 'vram', at: value, outcome: 'unverified', detail: 'Unverified: ' + note };
+          status.message = 'Unverified: ' + note;
+          hostUnverified = true;
+          fatalError = true;
+          return false;
+        }
         if (action === 'fatal') {
           status.abortReason = detail;
           status.failure = { stage: 'vram', at: value, outcome: window.outcome, detail };
@@ -2107,9 +2347,11 @@ export async function runAutoOc(
         };
         setStep(index, {
         state: 'passed',
+        hostNote: hostBenign(window),
         detail: 'VRAM ' + effective + ' MHz passed the 8 s window; no artifact was observed by the stress probe ('
           + windowCoverage(window.artifacts, window.elapsedMs) + '). Visually observed corruption is outside this probe\'s coverage.'
-          + (window.sysmanUnavailable ? ' ' + SYS_LANE_ADVISORY : ''),
+          + (window.sysmanUnavailable ? ' ' + SYS_LANE_ADVISORY : '')
+          + (hostBenign(window) ? ' Host note: ' + hostNoteText(window) + '.' : ''),
         evidence: window.evidence,
       });
         status.message = 'VRAM ' + effective + ' MHz passed.';
@@ -2143,7 +2385,7 @@ export async function runAutoOc(
     // O1 wiring: a VRAM-stage failure that stopped the stage (and was not
     // already counted by the TDR ladder loop) enters combined validation
     // as the first consecutive failure of the chain.
-    if (!vramRecoveryPassed && vramStopped !== null) consecutiveFailures += 1;
+    if (!vramRecoveryPassed && vramStopped !== null && !vramBenignStop) consecutiveFailures += 1;
     if (cancelledByUser) return false;
     const lastGood = typeof winner === 'number' && Number.isFinite(winner) ? winner : null;
     if (lastGood === null) {
@@ -2275,7 +2517,8 @@ export async function runAutoOc(
         wheaCount: result.whea, tdrCount: result.tdr,
         artifactCount: result.artifactErrors,
         renderFault: result.renderFault ?? undefined,
-        state: result.outcome === 'passed' ? 'passed' : 'failed',
+        state: result.outcome === 'passed' ? 'passed' : result.outcome === 'unverified' ? 'unverified' : 'failed',
+        hostNote: result.outcome === 'passed' && hostBenign(result),
       });
       return result;
     };
@@ -2333,6 +2576,31 @@ export async function runAutoOc(
           fatalError = true;
           return false;
         }
+        if (hostInconclusive(result)) {
+          const note = hostNoteText(result);
+          setStep(status.steps.length - 1, { state: 'unverified', causes: hostCauses(result), detail: 'Unverified: ' + note + ' The ladder stops; the pre-sweep settings are restored.' });
+          status.failure = { stage: 'core', at: candidate.c, outcome: 'unverified', detail: 'Unverified: ' + note };
+          hostUnverified = true;
+          fatalError = true;
+          return false;
+        }
+        if (hostBenignPass(result)) {
+          // A benign window is not a failure: keep this tuple with a visible
+          // note, and never count a consecutive failure for it.
+          const note = hostNoteText(result);
+          winners.core = candidate.c;
+          winners.vram = candidate.v;
+          status.vramEffectiveMhz = candidate.v;
+          status.validated = true;
+          status.finalValidatedMhz = candidate.c;
+          status.keptMessage = 'Kept: core ' + fmtCore(candidate.c) + ', VRAM ' + candidate.v
+            + ' MHz — validated 60 s (host note: ' + note + ').';
+          status.message = status.keptMessage;
+          setStep(status.steps.length - 1, { state: 'passed', hostNote: true, causes: hostCauses(result), detail: (result.detail ? result.detail + ' ' : '') + 'Host note: ' + note });
+          setStage('vram', { state: candidate.v > vramFloor ? 'passed' : 'held', winner: candidate.v, detail: status.message });
+          emit();
+          return true;
+        }
         if (result.outcome !== 'passed') {
           consecutiveFailures += 1;
           lastDetail = result.detail;
@@ -2348,7 +2616,16 @@ export async function runAutoOc(
             allocationComplete: result.allocationComplete, sessionEnded: result.sessionEnded,
             sessionStarted: result.sessionNeverStarted === true ? false : undefined,
             tempC: result.tempC, abortTemperatureC: plan.abortTemperatureC, causes: result.causes,
+            hostClass: result.hostClass,
           });
+          if (action === 'unverified') {
+            const note = hostNoteText(result);
+            setStep(status.steps.length - 1, { state: 'unverified', causes: hostCauses(result), detail: 'Unverified: ' + note + ' The ladder stops; the pre-sweep settings are restored.' });
+            status.failure = { stage: 'core', at: candidate.c, outcome: 'unverified', detail: 'Unverified: ' + note };
+            hostUnverified = true;
+            fatalError = true;
+            return false;
+          }
           if (action === 'fatal') {
             status.keptMessage = 'The 60 s validation could not run — ' + result.detail
               + ' Restoring the pre-sweep settings; no profile saved.';
@@ -2531,11 +2808,49 @@ export async function runAutoOc(
       // no-workload / cancelled are final and never retried. A driver-fault is
       // never retried either, but it stays step-local for the sweep: the stage
       // steps back and the sweep continues.
+      // Host taxonomy: an inconclusive window stops the ladder and restores;
+      // a benign one is a pass with a recorded note and no failure counted.
+      // TDR evidence keeps its own recovery policy.
+      const firstTdr = isTdrEvidence({ outcome: first.outcome, abortReason: first.abortReason, tdrDelta: first.tdr, causes: first.causes });
+      if (!firstTdr && hostInconclusive(first)) {
+        const note = hostNoteText(first);
+        setStep(index, { state: 'unverified', causes: hostCauses(first), detail: 'Unverified: ' + note + ' The ladder stops; the pre-sweep settings are restored.' });
+        status.failure = { stage, at: value, outcome: 'unverified', detail: 'Unverified: ' + note };
+        setStage(stage, { state: 'failed', winner: stagePlan.current ?? null, detail: 'Unverified: ' + note });
+        hostUnverified = true;
+        fatalError = true;
+        return false;
+      }
+      if (!firstTdr && hostBenignPass(first)) {
+        const note = hostNoteText(first);
+        setStep(index, { state: 'passed', hostNote: true, causes: hostCauses(first), detail: 'Passed with a host note: ' + note });
+        winners[stage] = value;
+        setStage(stage, { state: 'passed', winner: value, detail: 'Host note: ' + note });
+        status.message = stageLabel(stage) + ' ' + formatStageValue(stage, value) + ' passed with a host note.';
+        emit();
+        continue;
+      }
       let result = first;
       if (first.outcome === 'unavailable' && first.samples > 0 && first.checks <= 0
         && !retestedStages.has(stage)) {
         retestedStages.add(stage);
         result = await retestZeroCheckWindow(stage, value, soakSeconds);
+        if (hostInconclusive(result)) {
+          const note = hostNoteText(result);
+          setStep(status.steps.length - 1, { state: 'unverified', causes: hostCauses(result), detail: 'Unverified: ' + note + ' The ladder stops; the pre-sweep settings are restored.' });
+          status.failure = { stage, at: value, outcome: 'unverified', detail: 'Unverified: ' + note };
+          setStage(stage, { state: 'failed', winner: stagePlan.current ?? null, detail: 'Unverified: ' + note });
+          hostUnverified = true;
+          fatalError = true;
+          return false;
+        }
+        if (hostBenignPass(result)) {
+          const note = hostNoteText(result);
+          setStep(status.steps.length - 1, { state: 'passed', hostNote: true, causes: hostCauses(result), detail: 'Passed with a host note: ' + note });
+          winners[stage] = value;
+          setStage(stage, { state: 'passed', winner: value, detail: 'Host note: ' + note });
+          continue;
+        }
       }
       if (result.outcome === 'passed') {
         winners[stage] = value;
@@ -2593,12 +2908,34 @@ export async function runAutoOc(
           setStage(stage, { state: 'held', winner: prior });
           return false;
         }
+        if (hostInconclusive(retest)) {
+          const note = hostNoteText(retest);
+          setStep(index, { state: 'unverified', causes: hostCauses(retest), detail: 'Unverified: ' + note + ' The ladder stops; the pre-sweep settings are restored.' });
+          status.failure = { stage, at: value, outcome: 'unverified', detail: 'Unverified: ' + note };
+          setStage(stage, { state: 'failed', winner: prior, detail: 'Unverified: ' + note });
+          hostUnverified = true;
+          fatalError = true;
+          return false;
+        }
+        if (hostBenignPass(retest)) {
+          setStage(stage, { state: 'held', winner: prior, detail: 'Host note: ' + hostNoteText(retest) });
+          continue;
+        }
         // Passed or non-TDR failed: existing step-down already happened (the
         // stage sits at its pre-sweep value); the sweep continues. A passing
         // retest resets the consecutive-failure chain for the next stage.
         if (retest.outcome === 'passed') consecutiveFailures = 0; else consecutiveFailures += 1;
         setStage(stage, { state: 'held', winner: prior, detail: retest.outcome === 'passed' ? copy : retest.detail });
         continue;
+      }
+      if (hostClassOfResult(result) === 'fatal') {
+        const note = hostNoteText(result);
+        status.abortReason = 'fatal: ' + note;
+        status.failure = { stage, at: value, outcome: 'fatal', detail: note };
+        setStep(index, { causes: hostCauses(result), detail: 'Failed: ' + note });
+        aborted = true;
+        setStage(stage, { state: 'failed', winner: stagePlan.current ?? null });
+        return false;
       }
       // A slow window is step-local here too: it ends the PL/voltage step, the
       // stage steps back to its pre-sweep value, and the sweep continues.
@@ -2654,12 +2991,142 @@ export async function runAutoOc(
     endedEarly = true;
   };
 
+  /**
+   * The explicit crash-recovery retest: re-apply the ONE previously verified
+   * tuple and run the SAME 60 s final validation a sweep ends with. It reuses
+   * the journal-before-apply rule, the validation session and the row/state
+   * bookkeeping; it never plans a sweep and never writes VRAM (the verified
+   * summary records no VRAM clock). Always returns true so the stage loop is
+   * skipped for this run.
+   */
+  const runRetest = async (): Promise<boolean> => {
+    if (!retest) return false;
+    const value = retest.coreMhz;
+    const curve = retest.vfCurve && retest.vfCurve.length >= 2 ? retest.vfCurve : null;
+    /** Leave every non-retested stage terminal: the retest plan carries no
+     *  other stage, so the progress tray must never end with a pending one. */
+    const finishRetestStages = (): void => {
+      for (const stage of ['pl', 'voltage', 'vram'] as const) {
+        setStage(stage, { state: 'skipped', detail: 'Not part of the retest.' });
+      }
+    };
+    if (!curve) {
+      // Core retest: the existing final validation owns the apply, journal,
+      // 60 s window and the TDR step-down ladder.
+      corePassing.push(value);
+      const validation = await runCoreFinalValidation(true);
+      if (validation.verdict === 'passed') {
+        setStage('core', { state: 'passed', winner: status.finalValidatedMhz ?? value });
+      } else if (validation.verdict === 'cancelled') {
+        cancelledByUser = true;
+        setStage('core', { state: 'held', winner: value });
+      } else {
+        if (validation.verdict === 'aborted') aborted = true;
+        else finalValidationFailed = true;
+        setStage('core', { state: 'failed', winner: value });
+      }
+      finishRetestStages();
+      return true;
+    }
+    // VF retest: the verified curve is the tuple under test. The host hook
+    // journals its restore target before writing it; ONE 60 s validation
+    // window follows on the live tuple.
+    const row = status.steps.length;
+    status.steps.push({
+      stage: 'core', value, state: 'pending', finalValidation: true,
+      label: 'Retest 60 s · verified VF curve',
+      tableLabel: 'Retest 60 s · verified VF curve',
+      chip: 'retest', chipValue: 'VF curve',
+    });
+    status.activeIndex = row;
+    status.activeStage = 'core';
+    setStep(row, { state: 'applying' });
+    status.message = 'Re-applying the verified VF curve…';
+    emit();
+    try {
+      if (!api.applyVerifiedCurve) throw new Error('This host cannot re-apply a verified VF curve.');
+      await api.applyVerifiedCurve(curve);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      status.failure = { stage: 'core', at: value, outcome: 'apply', detail };
+      setStep(row, { state: 'failed', outcome: 'failed', detail });
+      fatalError = true;
+      return true;
+    }
+    setStep(row, { state: 'soaking' });
+    status.message = 'Testing the last verified settings for ' + AUTO_OC_FINAL_VALIDATION_SEC + ' s…';
+    emit();
+    let result: SoakWindowResult;
+    try {
+      result = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The final stability test', true);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      status.failure = { stage: 'core', at: value, outcome: 'session-start', detail };
+      setStep(row, { state: 'failed', outcome: 'failed', detail });
+      fatalError = true;
+      return true;
+    }
+    setStep(row, {
+      tempC: result.tempC, vramTempC: result.vramTempC,
+      outcome: result.outcome, detail: result.detail, causes: result.causes,
+      evidence: result.evidence,
+      wheaCount: result.whea, tdrCount: result.tdr, artifactCount: result.artifact,
+      renderFault: result.renderFault ?? undefined,
+      state: result.outcome === 'passed' ? 'passed' : hostInconclusive(result) ? 'unverified' : 'failed',
+    });
+    if (hostInconclusive(result)) {
+      const note = hostNoteText(result);
+      setStep(row, { state: 'unverified', causes: hostCauses(result), detail: 'Unverified: ' + note + ' The ladder stops; the pre-sweep settings are restored.' });
+      status.failure = { stage: 'core', at: value, outcome: 'unverified', detail: 'Unverified: ' + note };
+      hostUnverified = true;
+      finalValidationFailed = true;
+      setStage('core', { state: 'failed', winner: value });
+      finishRetestStages();
+      return true;
+    }
+    if (hostBenignPass(result)) {
+      const note = hostNoteText(result);
+      setStep(row, { state: 'passed', hostNote: true, causes: hostCauses(result), detail: (result.detail ? result.detail + ' ' : '') + 'Host note: ' + note });
+      winners.core = value;
+      status.lastVerifiedMhz = value;
+      status.validated = true;
+      status.finalValidatedMhz = value;
+      status.keptMessage = 'The verified VF curve remains live; the host reported a benign condition (' + note + '). No profile was saved.';
+      setStage('core', { state: 'passed', winner: value });
+      finishRetestStages();
+      return true;
+    }
+    if (result.outcome === 'passed') {
+      consecutiveFailures = 0;
+      winners.core = value;
+      status.lastVerifiedMhz = value;
+      status.validated = true;
+      status.finalValidatedMhz = value;
+      // The curve is the kept result; no core-offset profile is offered for it.
+      status.keptMessage = 'The verified VF curve held the 60 s validation and remains live. No profile was saved.';
+      setStage('core', { state: 'passed', winner: value });
+    } else if (result.outcome === 'cancelled') {
+      cancelledByUser = true;
+      setStage('core', { state: 'held', winner: value });
+    } else {
+      finalValidationFailed = true;
+      // Name the failure itself, never a bare 'failed' with no detail.
+      status.failure = { stage: 'core', at: value, outcome: result.outcome, detail: result.detail };
+      setStage('core', { state: 'failed', winner: value });
+    }
+    finishRetestStages();
+    return true;
+  };
+
   try {
     // A deferred result must stay LIVE after the run, so its mode is promoted
     // up front: the finalization then never touches the mode again. A failure
     // still restores the pre-sweep mode with the rest of the tuple.
     if (deferred) await api.setMode('advanced');
-    const plVoltBlocked = !(await runPlVoltageBlock());
+    // An explicit retest never enters the stage loop: it re-applies the one
+    // verified tuple and lets the existing final validation judge it.
+    const retestRan = await runRetest();
+    const plVoltBlocked = retestRan || !(await runPlVoltageBlock());
     if (!plVoltBlocked) for (const stagePlan of plan.stages) {
       const stage = stagePlan.stage;
       if (stagePlan.skipReason) { setStage(stage, { state: 'skipped', detail: stagePlan.skipDetail }); continue; }
@@ -2783,6 +3250,10 @@ export async function runAutoOc(
           outcome = Number(result.tdr ?? 0) > 0
               ? 'tdr'
               : Number(result.whea ?? 0) > 0 ? 'whea' : 'artifact';
+        } else if (raw === 'unverified') {
+          // A host-inconclusive window is never a pass and never a hardware
+          // failure: it stops the ladder through hostClass below.
+          outcome = 'unavailable';
         } else {
           outcome = raw as AutoOcSoakOutcome;
         }
@@ -2793,7 +3264,8 @@ export async function runAutoOc(
           wheaCount: result.whea,
           tdrCount: result.tdr,
           artifactCount: 'artifactErrors' in result ? result.artifactErrors : result.artifact,
-          state: outcome === 'passed' ? 'passed' : 'failed',
+          state: outcome === 'passed' ? 'passed' : hostInconclusive(result) ? 'unverified' : 'failed',
+          hostNote: outcome === 'passed' && hostBenign(result),
         });
         if (outcome === 'driver-fault' && windowResult) {
           // Step the axis back to the last verified value, then the normal
@@ -2824,6 +3296,31 @@ export async function runAutoOc(
           stageFailed = true;
           emit();
           break;
+        }
+        if (!isTdrEvidence({ outcome, abortReason: result.abortReason, tdrDelta: result.tdr, causes: result.causes }) && hostInconclusive(result)) {
+          const note = hostNoteText(result);
+          setStep(index, { state: 'unverified', causes: hostCauses(result), detail: 'Unverified: ' + note + ' The ladder stops; the pre-sweep settings are restored.' });
+          status.failure = { stage, at: value, outcome: 'unverified', detail: 'Unverified: ' + note };
+          setStage(stage, { state: 'failed', winner, detail: 'Unverified: ' + note });
+          hostUnverified = true;
+          fatalError = true;
+          stageFailed = true;
+          break;
+        }
+        if (hostBenignPass(result)) {
+          const note = hostNoteText(result);
+          setStep(index, { state: 'passed', hostNote: true, causes: hostCauses(result), detail: 'Passed with a host note: ' + note });
+          winner = value;
+          winners[stage] = value;
+          if (stage === 'core') {
+            status.lastVerifiedMhz = value;
+            if (!corePassing.includes(value)) corePassing.push(value);
+          }
+          previousRow = index;
+          setStage(stage, { winner: stage === 'core' ? value : winner });
+          status.message = stageLabel(stage) + ' ' + formatStageValue(stage, value) + ' passed with a host note.';
+          emit();
+          continue;
         }
         if (outcome === 'passed') {
           winner = value;
@@ -2905,6 +3402,8 @@ export async function runAutoOc(
               break;
             }
             if (retest.outcome === 'cancelled') { cancelledByUser = true; break; }
+            if (hostInconclusive(retest)) { lastRetest = retest; break; }
+            if (hostBenignPass(retest)) { recoveredTarget = target; rampProvenCore = target; break; }
             if (retest.outcome === 'passed') { recoveredTarget = target; rampProvenCore = target; consecutiveFailures = 0; break; }
             lastRetest = retest;
             consecutiveFailures += 1;
@@ -2912,6 +3411,14 @@ export async function runAutoOc(
             if (failedIndex >= 0) corePassing.splice(failedIndex, 1);
           }
           if (applyFailed || cancelledByUser) { stageFailed = true; break; }
+          if (hostInconclusive(lastRetest)) {
+            const note = hostNoteText(lastRetest);
+            status.failure = { stage, at: value, outcome: 'unverified', detail: 'Unverified: ' + note };
+            hostUnverified = true;
+            aborted = true;
+            stageFailed = true;
+            break;
+          }
           if (recoveredTarget === null) {
             const lastWasTdr = lastRetest !== null && isTdrEvidence({ outcome: lastRetest.outcome, abortReason: lastRetest.abortReason, tdrDelta: lastRetest.tdr, causes: lastRetest.causes });
             const detail = lastRetest ? lastRetest.detail : copy;
@@ -2927,6 +3434,14 @@ export async function runAutoOc(
             status.lastVerifiedMhz = recoveredTarget;
             if (!corePassing.includes(recoveredTarget)) corePassing.push(recoveredTarget);
           }
+          stageFailed = true;
+          break;
+        }
+        if (hostClassOfResult(result) === 'fatal') {
+          const note = hostNoteText(result);
+          status.abortReason = 'fatal: ' + note;
+          status.failure = { stage, at: value, outcome: 'fatal', detail: note };
+          aborted = true;
           stageFailed = true;
           break;
         }
@@ -2981,7 +3496,10 @@ export async function runAutoOc(
             setStage(stage, { state: 'failed', winner });
             break;
           }
-          if (retest.verdict === 'failed') {
+          if (retest.verdict === 'failed' || retest.verdict === 'unverified') {
+            // An inconclusive window is not a failure to step down from: the
+            // ladder already stopped inside the validation.
+            if (retest.runId) { try { await api.cancelSoak(retest.runId); } catch { /* already final */ } }
             finalValidationFailed = true;
             setStage(stage, { state: 'failed', winner });
             break;
@@ -3028,7 +3546,7 @@ export async function runAutoOc(
           setStage(stage, { state: 'failed', winner });
           break;
         }
-        if (validation.verdict === 'failed') {
+        if (validation.verdict === 'failed' || validation.verdict === 'unverified') {
           finalValidationFailed = true;
           setStage(stage, { state: 'failed', winner });
           break;
@@ -3096,6 +3614,13 @@ export async function runAutoOc(
     if (status.activeIndex >= 0) setStep(status.activeIndex, { state: 'failed', detail });
     if (status.phase === 'running') status.phase = 'failed';
   } finally {
+    // An inconclusive host window is never a validated tuning: drop any claim
+    // an earlier rung may have set before the ladder stopped.
+    if (hostUnverified) {
+      status.validated = false;
+      status.finalValidatedMhz = null;
+      status.keptMessage = null;
+    }
     const pendingVram = status.stages.find((stage) => stage.stage === 'vram' && stage.state === 'pending');
     if (pendingVram) {
       pendingVram.state = 'skipped';
@@ -3114,8 +3639,11 @@ export async function runAutoOc(
     const tuned = improved || vramChanged;
     const coreHasSteps = plan.stages.some((stagePlan) => stagePlan.stage === 'core'
       && stagePlan.skipReason === null && stagePlan.steps.length > 0);
+    // A retest is judged by its 60 s validation alone: it re-applies a known
+    // tuple, so "improved" cannot be the success rule (a 0 MHz verified tuple
+    // is legitimate) and the profile it offers is exactly the validated tuple.
     const success = !cancelledByUser && !aborted && !fatalError && !finalValidationFailed && !endedEarly
-      && tuned && (!coreHasSteps || status.validated);
+      && (retest ? status.validated : tuned && (!coreHasSteps || status.validated));
     let finalized = false;
     let applied = false;
     // The tuned tuple stays LIVE at the end of the run: the immediate path's
@@ -3123,7 +3651,24 @@ export async function runAutoOc(
     // only when nothing was kept. Never exposed on the status.
     let keptLive = false;
 
-    if (success && deferred) {
+    const retestVfLive = !!retest?.vfCurve && retest.vfCurve.length >= 2;
+    if (success && deferred && retestVfLive) {
+      // A VF retest has no core-offset profile to offer: the curve IS the
+      // result and it is already live. A curve-less profile fly-in would let
+      // the next boot undo the retest, so the journal is cleared here and the
+      // outcome is reported as validated-live instead.
+      status.phase = 'completed';
+      status.ocMode = 'advanced';
+      status.resultReady = false;
+      status.journalCleared = await clearJournalWithRetry();
+      status.cleanupPending = !status.journalCleared;
+      status.message = (status.keptMessage ?? 'The verified VF curve held the 60 s validation and remains live.')
+        + (status.journalCleared ? ''
+          : ' The recovery journal could not be cleared; the next boot may restore the pre-retest curve.');
+      finalized = true;
+      keptLive = true;
+      emit();
+    } else if (success && deferred) {
       // Deferred: the tuple is validated and live, but deliberately NOT
       // saved or activated. The mode was promoted at run start, so it is
       // never touched here; the journal stays on disk for the fly-in.
@@ -3316,9 +3861,16 @@ export async function runAutoOc(
         : 'the pre-sweep settings could NOT be verified as restored.';
       const terminalMessage = status.keptMessage ?? (cancelledByUser
         ? 'Cancelled; ' + restoreText
-        : aborted
-          ? 'Aborted (' + (status.abortReason ?? 'safety event') + '); ' + restoreText
-          : endedEarly && firstStepHangMhz !== null && status.validated
+        : hostUnverified
+          ? 'Not verified ('
+            + (status.failure
+              ? stageLabel(status.failure.stage) + ' ' + formatStageValue(status.failure.stage, status.failure.at)
+                + ': ' + (String(status.failure.detail ?? '').replace(/^Unverified:\s*/i, '') || 'the host window was inconclusive')
+              : 'the host window was inconclusive')
+            + '); ' + restoreText
+          : aborted
+            ? 'Aborted (' + (status.abortReason ?? 'safety event') + '); ' + restoreText
+            : endedEarly && firstStepHangMhz !== null && status.validated
             ? 'Stopped: the device stopped reporting at '
               + stageLabel('core') + ' ' + formatStageValue('core', firstStepHangMhz)
               + '. Stock core was validated for ' + AUTO_OC_FINAL_VALIDATION_SEC

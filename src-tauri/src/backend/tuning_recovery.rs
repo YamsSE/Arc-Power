@@ -851,6 +851,28 @@ fn canonical_row(row: &Value) -> Option<Value> {
         .map(|_| canonical)
 }
 
+/// Proof that the caller already holds the one documented write-gate order
+/// (apply FIFO turn, process apply lock and the reset write fence) on this
+/// thread.
+///
+/// The token grants no authority by itself: it only tells a
+/// [`RecoveryHardware`] implementation that re-acquiring those non-reentrant
+/// gates would deadlock. Only the owner of the gate order may mint it; a
+/// hardware implementation must never treat a token as a substitute for the
+/// real locks.
+#[derive(Clone, Copy, Debug)]
+pub struct HeldWriteGates {
+    _private: (),
+}
+
+impl HeldWriteGates {
+    /// Mint the token. The caller must already hold the gates; tests use it
+    /// to model a gate owner without touching the OS locks.
+    pub fn held_by_gate_owner() -> Self {
+        Self { _private: () }
+    }
+}
+
 /// The read/write seam for automatic recovery.
 ///
 /// Every method takes the already-resolved target: implementations must bind
@@ -867,8 +889,28 @@ pub trait RecoveryHardware: Send + Sync {
     fn read_state(&self, t: &RecoveryTarget) -> Result<Value, String>;
     /// The driver's whole-device OC reset.
     fn driver_reset(&self, t: &RecoveryTarget) -> Result<DriverReset, String>;
+    /// [`Self::driver_reset`] when the caller already holds the write gates.
+    /// The default refuses: a hardware that cannot separate acquisition from
+    /// the write must never be called under externally held gates.
+    fn driver_reset_with_gates(
+        &self,
+        _t: &RecoveryTarget,
+        _held: HeldWriteGates,
+    ) -> Result<DriverReset, String> {
+        Err("recovery: this hardware cannot write under externally held gates".to_owned())
+    }
     /// The per-control default patch for drivers without a whole-device reset.
     fn patch_reset(&self, t: &RecoveryTarget, settings: &Value) -> Result<Value, String>;
+    /// [`Self::patch_reset`] when the caller already holds the write gates.
+    /// The default refuses for the same reason as `driver_reset_with_gates`.
+    fn patch_reset_with_gates(
+        &self,
+        _t: &RecoveryTarget,
+        _settings: &Value,
+        _held: HeldWriteGates,
+    ) -> Result<Value, String> {
+        Err("recovery: this hardware cannot write under externally held gates".to_owned())
+    }
     /// The leased temperature lane: the ONLY lane that may write a
     /// temperature limit. The direct apply channel behind patch_reset
     /// declines every temperature-bearing payload, so a restore that must

@@ -9,7 +9,9 @@ import {
   AUTO_OC_CADENCE_MS,
   AUTO_OC_FINAL_VALIDATION_SEC,
   AUTO_OC_FINAL_VALIDATION_STEP_DOWNS,
+  AUTO_OC_FREQUENCY_UNAVAILABLE_MESSAGE,
   AUTO_OC_VRAM_SETTLE_SEC,
+  type AutoOcOffsetStatus,
   type AutoOcStageName,
   type AutoOcStagedPlan,
 } from './auto-oc.ts';
@@ -46,7 +48,9 @@ export interface AutoOcPlannedRows {
   validationRows: number;
   /** Always zero now that VRAM has one combined validation, not confirmations. */
   confirmRows: number;
-  /** Reserved reverted-tuple retests, including the VRAM escalation ladder. */
+  /** Reserved reverted-tuple retests the plan shape can emit: the VRAM
+   *  escalation ladder plus the core-failure retest, or the one explicit
+   *  crash-recovery retest row. */
   retestRows: number;
   /** Reserved zero-check retests: one per PL/voltage stage that can run. */
   windowRetryRows: number;
@@ -54,9 +58,12 @@ export interface AutoOcPlannedRows {
   total: number;
 }
 
-export function autoOcPlannedRows(plan: AutoOcStagedPlan | null | undefined): AutoOcPlannedRows {
+export function autoOcPlannedRows(
+  plan: AutoOcStagedPlan | null | undefined,
+  retest = false,
+): AutoOcPlannedRows {
   if (!plan) {
-    return { stageRows: 0, validationRows: 0, confirmRows: 0, retestRows: 0, windowRetryRows: 0, total: 1 };
+    return { stageRows: 0, validationRows: 0, confirmRows: 0, retestRows: retest ? 1 : 0, windowRetryRows: 0, total: 1 };
   }
   let stageRows = 0;
   for (const stage of plan.stages) {
@@ -71,7 +78,10 @@ export function autoOcPlannedRows(plan: AutoOcStagedPlan | null | undefined): Au
   // confirmations; the no-VRAM core path still reserves its real step-downs.
   const validationRows = coreCanRun ? (vramCanRun ? 1 : 1 + AUTO_OC_FINAL_VALIDATION_STEP_DOWNS) : 0;
   const confirmRows = 0;
-  const retestRows = coreCanRun ? 3 + (vramCanRun ? 2 : 0) : 0;
+  // Only rows the shape can emit: a VRAM plan reserves its escalation rungs
+  // plus the core-failure retest; a plan without VRAM emits none of them. An
+  // explicit crash-recovery retest reserves its one row.
+  const retestRows = (vramCanRun ? 3 : 0) + (retest ? 1 : 0);
   // A PL or voltage window that measures no artifact check is retested once;
   // the dial reserves that extra window up front so a retest cannot push a run
   // past 100 %.
@@ -169,6 +179,24 @@ export function autoOcStepText(resolved: number, total: number): string {
   if (denominator < 1) return '—';
   const numerator = Math.min(denominator, Math.max(0, Math.floor(finiteOrZero(resolved))));
   return numerator + ' / ' + denominator + ' steps';
+}
+
+/**
+ * The denominator to DISPLAY: the planned upper bound while a run is in
+ * flight, the resolved count once the phase is terminal, so a finished run
+ * reads n / n instead of n / planned. This only changes the count text: the
+ * credit and its 99 % cap keep using the planned total, so n / n never
+ * implies success.
+ */
+export function autoOcDisplayTotal(
+  resolved: number,
+  total: number,
+  phase: string | null | undefined,
+): number {
+  if (phase === 'completed' || phase === 'failed' || phase === 'cancelled') {
+    return Math.max(1, Math.floor(finiteOrZero(resolved)));
+  }
+  return Math.floor(finiteOrZero(total));
 }
 
 export interface AutoOcPassTally {
@@ -321,6 +349,9 @@ export interface AutoOcDialInput {
   refusal: string | null;
   message: string;
   status: AutoOcDialStatus | null;
+  /** Crash-recovery tri-state of the frequency-offset control. Absent keeps
+   *  the pre-recovery caption behaviour. */
+  offsetStatus?: AutoOcOffsetStatus;
 }
 
 export interface AutoOcDialState {
@@ -349,6 +380,12 @@ function autoOcDialStateRaw(input: AutoOcDialInput): AutoOcDialState {
   // flight or finished, the dial reports the run (the refusal still shows in
   // the preflight section).
   if (!status && !input.running) {
+    // A failed/contradicted capability read is NOT driver truth: say the
+    // control is unavailable instead of repeating "this GPU has no writable
+    // frequency offset", which only a proven unsupported read may claim.
+    if (input.offsetStatus === 'unavailable') {
+      return { tone: 'warn', head: 'Unavailable', sub: AUTO_OC_FREQUENCY_UNAVAILABLE_MESSAGE };
+    }
     if (input.refusal) return { tone: 'warn', head: 'Blocked', sub: input.refusal };
     if (!input.gateEnabled && !input.preview) {
       return { tone: 'warn', head: 'Locked', sub: input.gateReason || 'Auto Tuning is locked in this build.' };

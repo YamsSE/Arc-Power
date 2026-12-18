@@ -85,7 +85,9 @@ export const arcSleepPage: Page = {
           const next = !collapsed;
           collapsed = next;
           setCollapsibleSectionCollapsed(body, toggle, title, next, {
-            mode: 'instant',
+            mode: 'animated',
+            animate: true,
+            hiddenAtRest: true,
             persist: () => writeCardCollapsed(id, next),
           });
         },
@@ -142,7 +144,9 @@ export const arcSleepPage: Page = {
         const next = !runtimeCollapsed;
         runtimeCollapsed = next;
         setCollapsibleSectionCollapsed(runtimeBody, runtimeToggle, 'Runtime summary', next, {
-          mode: 'instant',
+          mode: 'animated',
+          animate: true,
+          hiddenAtRest: true,
           persist: () => writeCardCollapsed('arcSleepRuntime', next),
         });
       },
@@ -291,7 +295,9 @@ export const arcSleepPage: Page = {
           const next = !collapsed;
           collapsed = next;
           setCollapsibleSectionCollapsed(baseCapBody, collapseToggle, 'Base FPS Cap', next, {
-            mode: 'instant',
+            mode: 'animated',
+            animate: true,
+            hiddenAtRest: true,
             persist: () => writeCardCollapsed('arcSleepBaseCap', next),
           });
         },

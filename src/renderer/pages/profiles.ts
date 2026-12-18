@@ -46,6 +46,7 @@ import { pageVisitIsAlive } from '../pure/page-visit.ts';
 import { bootApplyState, startupBlocked } from '../pure/startup-preferences.ts';
 import { readCardCollapsed, writeCardCollapsed } from '../pure/card-collapse.ts';
 import { activeProfileMap, canonicalProfileById, deletedProfileWasActive as wasDeletedProfileActive, profileMatchesGpu, resolveActiveProfile, validActiveProfiles as resolveValidActiveProfiles } from '../pure/active-profile.ts';
+import { activeProfileSwitchState, deactivateProfileOnGpu, gameProfileUsesGpu, GPU_NOT_CONNECTED_MESSAGE, runActiveProfileToggle } from '../profile-deactivation.ts';
 import { loadProfilesDeviceState, profilesDeviceStateAvailable } from '../pure/profiles-device-state.ts';
 import { artworkInitials, artworkTone, fallbackArtworkKey, GAME_ARTWORK_FALLBACK_SRC, gameArtworkModel, isDataImage, isSafeArtworkKey, MAX_GAME_ARTWORK_DATA_LENGTH } from '../pure/game-artwork.ts';
 import { profileDraftFanMode, profileEditControlSupported, profileEditFanModeOptions, profileEditGpuLockVisible, profileEditUnavailableReason, profileEditVisibleScalarKeys, profileEditorShouldCloseOnEscape, profileEditorTabbables, profileFanSettingsFromDraft, PROFILE_EDIT_SETTING_KEYS, validateProfileEditSettings } from '../pure/profile-editor.ts';
@@ -66,6 +67,12 @@ const SCALAR_KEYS = ['powerLimitW', 'gpuVoltOffsetV', 'gpuFreqOffsetMhz', 'tempL
 // loss still gets its own retry. Module-level (per-page state, same pattern
 // as the OC page).
 let waiverRetryCount = 0;
+
+// Conservative pinned rule: the renderer has no proof that a game profile's
+// restore path re-resolves the active profile when the game exits, so the
+// Active switch refuses deactivation while a game profile owns the GPU. Flip
+// only with restore-time re-resolution evidence.
+const GAME_PROFILE_RESTORE_RESOLVABLE = false;
 
 type GameCatalogSessionCache = {
   catalog: GameCatalogEntry[];
@@ -850,6 +857,11 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
   let selectedGameDeviceKey: string | null = profileGpuIdentity(s).key;
   let startupWarning: string | null = null;
   let bootToggleInFlight = false;
+  // One profile write at a time across the whole page; each row also owns a
+  // local busy flag so a toggle can never run twice concurrently. The runner
+  // releases this guard before its final repaint (a held guard would render
+  // every switch disabled after the refresh).
+  const profileWriteGuard: { inFlight: boolean } = { inFlight: false };
   let driverWarning: string | null = null;
   let showFilter = 'all';
   let sortMode = 'alphabetical';
@@ -1062,7 +1074,9 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       onToggle: () => {
         gamesCollapsed = !gamesCollapsed;
         setCollapsibleSectionCollapsed(gamesBody, gamesToggle, 'Installed Games', gamesCollapsed, {
-          mode: 'instant',
+          mode: 'animated',
+          animate: true,
+          hiddenAtRest: true,
           persist: () => writeCardCollapsed('profilesInstalledGames', gamesCollapsed),
         });
       },
@@ -1333,7 +1347,9 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       onToggle: () => {
         bootCollapsed = !bootCollapsed;
         setCollapsibleSectionCollapsed(bootBody, bootToggle, 'Start at boot', bootCollapsed, {
-          mode: 'instant',
+          mode: 'animated',
+          animate: true,
+          hiddenAtRest: true,
           persist: () => writeCardCollapsed('profilesStartAtBoot', bootCollapsed),
         });
       },
@@ -1398,7 +1414,9 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       onToggle: () => {
         listCollapsed = !listCollapsed;
         setCollapsibleSectionCollapsed(listBody, listToggle, 'Profiles', listCollapsed, {
-          mode: 'instant',
+          mode: 'animated',
+          animate: true,
+          hiddenAtRest: true,
           persist: () => writeCardCollapsed('profilesList', listCollapsed),
         });
       },
@@ -1853,7 +1871,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
 
     const note = el('p', {
       class: 'card-note profile-editor-safety-note',
-      text: 'Save edits the stored profile only. Nothing is applied now; Load or the next enabled boot apply will use the edited values.',
+      text: 'Save edits the stored profile only. Nothing is applied now; the Active switch or the next enabled boot apply will use the edited values.',
     });
     const actions = el('div', { class: 'modal-actions profile-editor-actions' });
     const cancelButton = el('button', { class: 'btn btn-ghost', type: 'button', text: 'Cancel' }) as HTMLButtonElement;
@@ -1977,21 +1995,76 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     if (!editReason && live.caps?.deviceKey && live.caps.deviceKey !== p.deviceKey) {
       editReason = 'Loaded capabilities do not match this profile owner; refresh the selected GPU before editing.';
     }
-    // F3 instant apply (M2C-B): the Load button is a single trigger - one
-    // attempt, immediate result (no in-flight cancel surface anymore).
+    // The Load button is replaced by an Active switch scoped to the
+    // PROFILE's adapter: activation replaces that GPU's mapping, deactivation
+    // clears only it. Checked state always comes from the persisted envelope.
     const ambiguousId = envelope.profiles.filter((candidate) => candidate.id === p.id).length !== 1;
-    const loadBtn = el('button', {
-      class: 'btn btn-primary btn-sm',
-      text: 'Load',
-      disabled: ambiguousId,
-      title: ambiguousId ? 'Cannot load profiles with duplicate IDs; deleting one removes every profile with that ID.' : usableOnCurrentGpu ? 'Apply this profile to the current GPU' : `Apply this profile directly to ${gpuLabel}`,
+    const targetDevice = profileTargetDevice(live, p);
+    const targetGpuKey = targetDevice?.deviceKey ?? (p.deviceKey ?? null);
+    const targetGpuLabel = targetDevice?.name || p.deviceName || 'this GPU';
+    let rowBusy = false;
+    const switchState = activeProfileSwitchState({
+      settings: envelope.settings,
+      profiles: envelope.profiles,
+      profile: p,
+      targetDeviceKey: targetGpuKey,
+      targetGpuLabel,
+      targetAvailable: targetDevice !== null && Number.isInteger(targetDevice.id),
+      duplicateId: ambiguousId,
+      busy: rowBusy,
+      pageBusy: profileWriteGuard.inFlight,
+      gameProfileActive: gameProfileUsesGpu(gameCatalogSession.settings, targetGpuKey),
+      restoreResolvable: GAME_PROFILE_RESTORE_RESOLVABLE,
     });
-    let loadInFlight = false;
-    loadBtn.addEventListener('click', () => {
-      if (loadInFlight) return;
-      loadInFlight = true;
-      void onLoad(p, () => { loadInFlight = false; });
+    const switchId = 'profile-active-' + p.id.replace(/[^a-zA-Z0-9_-]/g, '-');
+    const switchCopy = el('span', {
+      class: 'profile-active-copy',
+      text: switchState.busy ? switchState.busyLabel : (switchState.checked ? 'Active' : 'Inactive'),
     });
+    // The row actions are compact ghost buttons; the Active control joins that
+    // family instead of rendering a separate switch widget. The state lives in
+    // the text and the filled/hollow glyph, never in colour alone.
+    const switchGlyph = el('span', {
+      class: 'profile-active-glyph',
+      'aria-hidden': 'true',
+      text: switchState.checked ? '●' : '○',
+    });
+    // A disabled switch's reason stays in the visible hint slot and is also
+    // the button's accessible description, so it is never title-only.
+    const switchReason = switchState.disabled && !switchState.busy && !profileWriteGuard.inFlight
+      ? switchState.title
+      : null;
+    const switchNoteText = [switchReason, switchState.hint].filter(Boolean).join(' ') || null;
+    const switchNoteId = switchId + '-note';
+    const switchNote = switchNoteText
+      ? el('small', {
+        class: switchReason ? 'profile-active-hint profile-active-reason' : 'profile-active-hint',
+        id: switchNoteId,
+        text: switchNoteText,
+      })
+      : null;
+    const switchButton = el('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-sm profile-active-switch',
+      id: switchId,
+      role: 'switch',
+      'aria-checked': switchState.checked ? 'true' : 'false',
+      'aria-label': switchState.ariaLabel,
+      'aria-busy': switchState.busy ? 'true' : undefined,
+      'aria-describedby': switchNote ? switchNoteId : undefined,
+      disabled: switchState.disabled,
+      title: switchState.title,
+      onclick: () => {
+        if (rowBusy) return;
+        rowBusy = true;
+        // No optimistic toggle: the button keeps the persisted aria-checked
+        // until the refresh after the operation repaints the row.
+        const wantActive = !switchState.checked;
+        void onToggleActive(p, wantActive, switchButton, switchCopy, targetDevice, switchState.globalLegacy)
+          .finally(() => { rowBusy = false; });
+      },
+    }, [switchGlyph, switchCopy]);
+    const activeToggle = el('div', { class: 'profile-active-toggle' }, [switchButton]);
     const row = el('div', {
       class: `profile-row${active ? ' profile-active' : ''}`,
       dataset: { id: p.id },
@@ -2004,7 +2077,10 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       ]),
       el('div', { class: 'chips profile-chips' }, settingsSummary(p.settings, caps, p.deviceName ?? caps?.deviceName ?? '').map((t) => el('span', { class: 'chip', text: t }))),
       el('div', { class: 'profile-actions' }, [
-        loadBtn,
+        el('div', { class: 'profile-active-control' }, [
+          activeToggle,
+          switchNote,
+        ]),
         el('button', { class: 'btn btn-ghost btn-sm', text: 'Save', disabled: !usableOnCurrentGpu, title: usableOnCurrentGpu ? 'Overwrite this profile with the current driver settings' : 'This profile belongs to another GPU', onClick: () => void onSave(p) }),
         el('button', {
           class: 'btn btn-ghost btn-sm profile-edit-button',
@@ -2398,6 +2474,69 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     } finally {
       done();
     }
+  };
+
+  /** The sidecar is optional: an unreadable game catalog never gates the
+   * legacy profile page, so it counts as "no game profile". */
+  const resolveGameProfileActiveForGpu = async (deviceKey: string | null): Promise<boolean> => {
+    try {
+      if (gameCatalogSession.loading) await gameCatalogSession.loading;
+      else if (!gameCatalogSession.loaded) await loadGameCatalogSession();
+    } catch { /* unreadable sidecar: do not block deactivation */ }
+    return gameProfileUsesGpu(gameCatalogSession.settings, deviceKey);
+  };
+
+  /**
+   * The Active switch's single write path.
+   *
+   * ON is exactly the existing load path (apply + activate), then a tray
+   * rebuild. OFF is deactivation only - it never applies or resets GPU
+   * settings - and its switch state comes solely from the re-read that
+   * follows the verified deactivation. The page-level guard and the row's
+   * own busy flag keep two toggles from overlapping.
+   */
+  const onToggleActive = async (
+    p: Profile,
+    wantActive: boolean,
+    control: HTMLButtonElement,
+    copy: HTMLElement,
+    targetDevice: DeviceInfo | null,
+    globalLegacy: boolean,
+  ): Promise<void> => {
+    if (!targetDevice || !Number.isInteger(targetDevice.id)) {
+      toast('warn', GPU_NOT_CONNECTED_MESSAGE, '');
+      return;
+    }
+    const targetGpuKey = targetDevice.deviceKey ?? null;
+    // Resolve the game-profile signal BEFORE touching the guard: it can await
+    // the catalog, and a losing attempt must never disable or clear a guard
+    // owned by another in-flight toggle.
+    const gameProfileActive = wantActive ? false : await resolveGameProfileActiveForGpu(targetGpuKey);
+    if (profileWriteGuard.inFlight) return;
+    control.disabled = true;
+    control.setAttribute('aria-busy', 'true');
+    copy.textContent = wantActive ? 'Applying…' : 'Deactivating…';
+    // The runner acquires the guard, releases it before its final repaint and
+    // repaints; the page never resets a guard it may not own.
+    await runActiveProfileToggle(wantActive, {
+      activate: () => onLoad(p, () => {}),
+      deactivate: () => deactivateProfileOnGpu({
+        profilesList: api.profilesList,
+        profilesSettingsSave: api.profilesSettingsSave,
+        trayRebuild: api.trayRebuild,
+      }, targetGpuKey),
+      refresh,
+      trayRebuild: () => api.trayRebuild(),
+      toast: (tone, title, message) => toast(tone, title, message),
+      gameProfileActive,
+      restoreResolvable: GAME_PROFILE_RESTORE_RESOLVABLE,
+      globalLegacy,
+      guard: profileWriteGuard,
+      // Every refresh() above re-rendered with the guard still held; this
+      // repaint runs after the runner releases it, so the switches are
+      // enabled again in the final DOM.
+      render: renderList,
+    });
   };
 
   renderList();

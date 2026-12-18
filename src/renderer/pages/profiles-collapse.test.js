@@ -82,18 +82,24 @@ class FakeElement {
     this.dataset = {};
     this.hidden = false;
     this._textContent = '';
+    this.style = {};
+    this.scrollHeight = 320;
+    this.offsetHeight = 10;
   }
   get classList() {
     const self = this;
     const tokens = () => self.className.split(/\s+/).filter(Boolean);
+    const write = (set) => { self.className = [...set].join(' '); };
     return {
       contains: (name) => tokens().includes(name),
+      add: (...names) => { const current = new Set(tokens()); for (const name of names) current.add(name); write(current); },
+      remove: (...names) => { const current = new Set(tokens()); for (const name of names) current.delete(name); write(current); },
       toggle: (name, force) => {
         const current = new Set(tokens());
         const shouldSet = force === undefined ? !current.has(name) : Boolean(force);
         if (shouldSet) current.add(name);
         else current.delete(name);
-        self.className = [...current].join(' ');
+        write(current);
         return shouldSet;
       },
     };
@@ -107,6 +113,19 @@ class FakeElement {
   }
   hasAttribute(name) {
     return Object.hasOwn(this.attributes, name);
+  }
+  removeAttribute(name) {
+    delete this.attributes[name];
+    if (name === 'hidden') this.hidden = false;
+  }
+  toggleAttribute(name, force) {
+    const next = force === undefined ? !this.hasAttribute(name) : Boolean(force);
+    if (next) this.setAttribute(name, '');
+    else this.removeAttribute(name);
+    return next;
+  }
+  getBoundingClientRect() {
+    return { left: 0, top: 0, right: 120, bottom: 40, width: 120, height: 40 };
   }
   set title(value) { this.attributes.title = String(value); }
   get title() { return this.attributes.title ?? ''; }
@@ -153,18 +172,30 @@ class FakeElement {
   }
 }
 
-function withFakeDocument(run) {
+function withFakeDocument(run, reducedMotion = true) {
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const previousMatchMedia = Object.getOwnPropertyDescriptor(globalThis, 'matchMedia');
   const fakeDocument = {
     activeElement: null,
     createElement: (tagName) => new FakeElement(tagName),
   };
   Object.defineProperty(globalThis, 'document', { configurable: true, value: fakeDocument });
+  Object.defineProperty(globalThis, 'matchMedia', {
+    configurable: true,
+    value: (query) => ({
+      matches: reducedMotion && String(query).includes('prefers-reduced-motion'),
+      media: String(query),
+      addEventListener() {},
+      removeEventListener() {},
+    }),
+  });
   try {
     return run(fakeDocument);
   } finally {
     if (previous) Object.defineProperty(globalThis, 'document', previous);
     else delete globalThis.document;
+    if (previousMatchMedia) Object.defineProperty(globalThis, 'matchMedia', previousMatchMedia);
+    else delete globalThis.matchMedia;
   }
 }
 
@@ -294,7 +325,7 @@ test('Start at boot card root, heading, toggle and body use the collapsible-card
   assert.match(bootToggleBlock, /eyebrow: \{ text: 'PROFILE AUTOMATION', className: 'arc-section-kicker' \}/);
   assert.match(bootToggleBlock, /title: \{ text: 'Start at boot', className: 'card-title' \}/);
   assert.match(bootToggleBlock, /trailing: \{ text: 'Apply the active profile automatically when Arc Power starts\. This is independent of Start with Windows, which only launches Arc Power\.', className: 'arc-card-subtitle' \}/);
-  assert.match(bootToggleBlock, /setCollapsibleSectionCollapsed\(bootBody, bootToggle, 'Start at boot', bootCollapsed,\s*\{\s*mode: 'instant',\s*persist: \(\) => writeCardCollapsed\('profilesStartAtBoot', bootCollapsed\),\s*\}\)/);
+  assert.match(bootToggleBlock, /setCollapsibleSectionCollapsed\(bootBody, bootToggle, 'Start at boot', bootCollapsed,\s*\{\s*mode: 'animated',\s*animate: true,\s*hiddenAtRest: true,\s*persist: \(\) => writeCardCollapsed\('profilesStartAtBoot', bootCollapsed\),\s*\}\)/);
   assert.doesNotMatch(bootToggleBlock, /renderList\s*\(/);
   assert.doesNotMatch(bootToggleBlock, /arc-card-status/);
 
@@ -342,7 +373,7 @@ test('Profiles list card wraps the toolbar and list in the collapse body with no
   assert.match(listToggleBlock, /collapsed: listCollapsed/);
   assert.match(listToggleBlock, /title: \{ text: 'Profiles', className: 'card-title' \}/);
   assert.match(listToggleBlock, /trailing: \{ text: 'Each profile shows the physical GPU it belongs to\.', className: 'card-note' \}/);
-  assert.match(listToggleBlock, /setCollapsibleSectionCollapsed\(listBody, listToggle, 'Profiles', listCollapsed,\s*\{\s*mode: 'instant',\s*persist: \(\) => writeCardCollapsed\('profilesList', listCollapsed\),\s*\}\)/);
+  assert.match(listToggleBlock, /setCollapsibleSectionCollapsed\(listBody, listToggle, 'Profiles', listCollapsed,\s*\{\s*mode: 'animated',\s*animate: true,\s*hiddenAtRest: true,\s*persist: \(\) => writeCardCollapsed\('profilesList', listCollapsed\),\s*\}\)/);
   assert.doesNotMatch(listToggleBlock, /renderList\s*\(/);
   assert.doesNotMatch(listToggleBlock, /arc-card-status|profile-browser-count/);
   assert.match(listHeadingBlock, /listToggle,/);
@@ -403,7 +434,7 @@ test('Installed Games card moves actions into the body, omits the count until lo
   assert.match(gamesToggleBlock, /collapsed: gamesCollapsed/);
   assert.match(gamesToggleBlock, /title: \{ text: 'Installed Games', className: 'card-title' \}/);
   assert.match(gamesToggleBlock, /trailing: \{ text: 'Installed games remain here even when they are not running\.', className: 'card-note' \}/);
-  assert.match(gamesToggleBlock, /setCollapsibleSectionCollapsed\(gamesBody, gamesToggle, 'Installed Games', gamesCollapsed,\s*\{\s*mode: 'instant',\s*persist: \(\) => writeCardCollapsed\('profilesInstalledGames', gamesCollapsed\),\s*\}\)/);
+  assert.match(gamesToggleBlock, /setCollapsibleSectionCollapsed\(gamesBody, gamesToggle, 'Installed Games', gamesCollapsed,\s*\{\s*mode: 'animated',\s*animate: true,\s*hiddenAtRest: true,\s*persist: \(\) => writeCardCollapsed\('profilesInstalledGames', gamesCollapsed\),\s*\}\)/);
   assert.doesNotMatch(gamesToggleBlock, /renderGameCatalog\s*\(/);
   assert.doesNotMatch(gamesToggleBlock, /arc-card-status|profile-browser-count/);
 
@@ -533,7 +564,9 @@ test('collapsed persisted state renders hidden body, is-hidden, aria-expanded=fa
           onToggle: () => {
             next = !next;
             setCollapsibleSectionCollapsed(body, toggle, card.name, next, {
-              mode: 'instant',
+              mode: 'animated',
+              animate: true,
+              hiddenAtRest: true,
               persist: () => writeCardCollapsed(id, next),
             });
           },
@@ -645,4 +678,66 @@ test('status and count badges stay siblings outside the toggle and visible while
       assert.equal(gamesBody.getAttribute('hidden'), '');
     });
   });
+});
+
+test('every slice card animates in the shared animated mode and restores hidden only at rest', () => {
+  withFakeDocument(() => {
+    withFakeStorage({}, (storage) => {
+      for (const [id, card] of Object.entries(SLICE_CARDS)) {
+        const body = collapsibleSectionBody({
+          id: card.bodyId,
+          className: card.pageBodyClass + ' collapsible-card-body',
+          hidden: false,
+          children: [],
+        });
+        let next = false;
+        const toggle = collapsibleSectionToggleButton({
+          name: card.name,
+          controlsId: card.bodyId,
+          collapsed: next,
+          toggleClass: card.toggleClass,
+          headingCopyClass: card.headingCopyClass,
+          chevronClass: card.chevronClass,
+          title: { text: card.name, className: 'card-title' },
+          onToggle: () => {
+            next = !next;
+            setCollapsibleSectionCollapsed(body, toggle, card.name, next, {
+              mode: 'animated',
+              animate: true,
+              hiddenAtRest: true,
+              persist: () => writeCardCollapsed(id, next),
+            });
+          },
+        });
+        const chevron = toggle.querySelector('.collapsible-section-chevron');
+        const settle = () => {
+          for (const listener of body.listeners.get('transitionend') ?? []) listener({ target: body, propertyName: 'height' });
+        };
+
+        toggle.click();
+        assert.equal(body.hidden, false, id + ': hidden lifts while the height transition runs');
+        assert.equal(body.classList.contains('is-hidden'), false, id);
+        assert.equal(body.classList.contains('is-collapsed'), true, id);
+        assert.equal(body.style.height, '0px', id);
+        assert.equal(toggle.getAttribute('aria-expanded'), 'false', id);
+        assert.equal(chevron.textContent, '▸', id);
+        assert.deepEqual(storage.writes.at(-1), [card.storageKey, 'true'], id);
+        settle();
+        assert.equal(body.hidden, true, id + ': transitionend settles hidden');
+        assert.equal(body.classList.contains('is-hidden'), true, id);
+        assert.equal(body.style.height, '', id);
+
+        toggle.click();
+        assert.equal(body.hidden, false, id);
+        assert.equal(body.classList.contains('is-collapsed'), false, id);
+        assert.equal(body.style.height, '320px', id);
+        assert.equal(toggle.getAttribute('aria-expanded'), 'true', id);
+        assert.equal(chevron.textContent, '▾', id);
+        assert.deepEqual(storage.writes.at(-1), [card.storageKey, 'false'], id);
+        settle();
+        assert.equal(body.classList.contains('is-hidden'), false, id);
+        assert.equal(body.style.height, '', id);
+      }
+    });
+  }, false);
 });

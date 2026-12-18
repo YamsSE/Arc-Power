@@ -1569,7 +1569,9 @@ function renderStabilityLabPanel(state: AppState, ctx: PageContext): HTMLElement
     onToggle: () => {
       collapsed = !collapsed;
       setCollapsibleSectionCollapsed(body, toggle, STABILITY_TEST_NAME, collapsed, {
-        mode: 'instant',
+        mode: 'animated',
+        animate: true,
+        hiddenAtRest: true,
         persist: () => writeCardCollapsed('monitoringStability', collapsed),
       });
     },
@@ -1738,7 +1740,9 @@ function renderMonitoringView(container: HTMLElement, ctx: PageContext): void {
     onToggle: () => {
       metricsCollapsed = !metricsCollapsed;
       setCollapsibleSectionCollapsed(panels, metricsToggle, 'Metrics', metricsCollapsed, {
-        mode: 'instant',
+        mode: 'animated',
+        animate: true,
+        hiddenAtRest: true,
         persist: () => writeCardCollapsed('monitoringMetrics', metricsCollapsed),
       });
       if (!metricsCollapsed) scheduleMetricsRedraw();
