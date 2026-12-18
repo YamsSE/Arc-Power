@@ -4014,12 +4014,13 @@ input[type="number"] {
 /* Active control: the Active/Inactive action is one of the row's compact
    ghost buttons (same .btn/.btn-ghost/.btn-sm chrome), not a separate switch
    widget. The text label and filled/hollow glyph carry the state, so ON/OFF
-   never depends on colour; the hint slot below explains disabled reasons. */
+   never depends on colour; the hint slot below explains disabled reasons.
+   The glyph stays inline (margin/alignment only): the shared button chrome
+   owns height, padding, font metrics, border and radius, so the switch's box
+   matches Save/Edit/Rename/Delete exactly. */
 .profile-active-control { display: inline-flex; flex-direction: column; gap: 2px; align-items: flex-start; }
-.profile-active-toggle { display: inline-flex; align-items: center; gap: 6px; }
-.profile-active-switch { display: inline-flex; align-items: center; gap: 6px; }
-.profile-active-glyph { font-size: 10px; line-height: 1; }
-.profile-active-copy { line-height: 1; }
+.profile-active-switch .profile-active-glyph { margin-inline-end: 6px; vertical-align: middle; }
+.profile-active-glyph { font-size: 10px; }
 .profile-active-hint { max-width: 230px; color: var(--text-muted); font-size: 11px; line-height: 1.35; }
 .profile-active-reason { color: var(--text-dim); }
 

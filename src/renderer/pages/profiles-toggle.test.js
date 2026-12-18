@@ -57,7 +57,7 @@ test('Load is replaced by an Active button wired to the persisted envelope', () 
   assert.match(rowRegion, /'aria-label': switchState\.ariaLabel/);
   assert.match(rowRegion, /'aria-busy': switchState\.busy \? 'true' : undefined/);
   assert.match(rowRegion, /title: switchState\.title/);
-  assert.match(rowRegion, /class: 'profile-active-toggle'/);
+  assert.match(rowRegion, /el\('div', \{ class: 'profile-active-control' \}, \[\s*switchButton,/);
   // The visible label carries the persisted state, so ON/OFF never relies
   // on colour alone (the glyph is a second non-colour cue).
   assert.match(rowRegion, /text: switchState\.busy \? switchState\.busyLabel : \(switchState\.checked \? 'Active' : 'Inactive'\)/);
@@ -93,12 +93,29 @@ test('the Active button keeps switch semantics, naming, and reason descriptions'
   assert.equal(game.title, GAME_PROFILE_DEACTIVATION_MESSAGE);
 });
 
-test('Active styling adds layout only on top of the shared button chrome', () => {
+test('the Active control reuses the row actions\' exact button size classes', () => {
+  const classesOf = (pattern) => {
+    const match = rowRegion.match(pattern);
+    assert.ok(match, 'missing button class pin: ' + pattern);
+    return match[1].split(/\s+/).filter(Boolean);
+  };
+  const switchClasses = classesOf(/class: '([^']*) profile-active-switch'/);
+  assert.deepEqual(switchClasses, ['btn', 'btn-ghost', 'btn-sm'], 'the switch adds only its glyph hook to the shared size classes');
+  assert.deepEqual(classesOf(/class: '([^']*)', text: 'Save'/), switchClasses);
+  assert.deepEqual(classesOf(/class: '([^']*) profile-edit-button'/), switchClasses);
+  assert.deepEqual(classesOf(/class: '([^']*)', text: 'Rename'/), switchClasses);
+  assert.deepEqual(classesOf(/class: '([^']*) btn-danger-text', text: 'Delete'/), switchClasses);
+});
+
+test('Active styling adds no sizing on top of the shared button chrome', () => {
   const styles = readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
-  const rules = [...styles.matchAll(/\.profile-active-switch\s*\{[^}]*\}/g)].map((match) => match[0]);
-  assert.equal(rules.length, 1, 'one layout rule, no bespoke widget chrome');
-  assert.match(rules[0], /display: inline-flex/);
-  assert.doesNotMatch(rules[0], /\b(?:padding|background|background-color|border|border-radius|font-size|height|color)\s*:/);
+  const rules = [...styles.matchAll(/\.profile-active-switch[^{]*\{[^}]*\}/g)].map((match) => match[0]);
+  assert.equal(rules.length, 1, 'one glyph-gap rule, no bespoke widget chrome');
+  assert.match(rules[0], /\.profile-active-switch \.profile-active-glyph/);
+  assert.match(rules[0], /margin-inline-end: 6px/);
+  // The shared .btn/.btn-ghost/.btn-sm chrome owns the button box: no
+  // bespoke height, padding, font metrics, border or radius may override it.
+  assert.doesNotMatch(rules[0], /\b(?:display|padding|min-height|height|font|font-size|font-weight|line-height|border|border-width|border-radius|box-sizing|background|color)\s*:/);
   assert.doesNotMatch(styles, /\.profile-active-switch:disabled/);
 });
 

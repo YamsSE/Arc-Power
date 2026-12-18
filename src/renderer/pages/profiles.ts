@@ -2064,7 +2064,6 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
           .finally(() => { rowBusy = false; });
       },
     }, [switchGlyph, switchCopy]);
-    const activeToggle = el('div', { class: 'profile-active-toggle' }, [switchButton]);
     const row = el('div', {
       class: `profile-row${active ? ' profile-active' : ''}`,
       dataset: { id: p.id },
@@ -2078,7 +2077,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       el('div', { class: 'chips profile-chips' }, settingsSummary(p.settings, caps, p.deviceName ?? caps?.deviceName ?? '').map((t) => el('span', { class: 'chip', text: t }))),
       el('div', { class: 'profile-actions' }, [
         el('div', { class: 'profile-active-control' }, [
-          activeToggle,
+          switchButton,
           switchNote,
         ]),
         el('button', { class: 'btn btn-ghost btn-sm', text: 'Save', disabled: !usableOnCurrentGpu, title: usableOnCurrentGpu ? 'Overwrite this profile with the current driver settings' : 'This profile belongs to another GPU', onClick: () => void onSave(p) }),
