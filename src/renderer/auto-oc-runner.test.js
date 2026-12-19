@@ -165,6 +165,28 @@ test('OC core TDR stops without testing another tuning candidate', async () => {
   assert.equal(rig.applies.length, appliesAtTdr, 'no tuning write follows the TDR: ' + JSON.stringify({ applies: rig.applies, failure: status.failure, steps: status.steps }));
 });
 
+test('OC core retest TDR after a first-step TDR is fatal', async () => {
+  let injected = false, appliesAtTdr = 0;
+  const corePlan = hostPlan([25]);
+  corePlan.stages[1] = { ...corePlan.stages[1], skipReason: null, steps: [2425] };
+  const rig = hostRig((run, state) => {
+    if (!run.validation && state.core === 25 && run.polls >= 10 && !injected) {
+      injected = true;
+      appliesAtTdr = rig.applies.length;
+      return hostTerminal({ state: 'aborted', outcome: 'tdr', abortReason: 'tdr', tdrCount: 1 });
+    }
+    if (injected && run.seconds === 60 && run.polls >= 3) {
+      return hostTerminal({ state: 'aborted', outcome: 'tdr', abortReason: 'tdr', tdrCount: 1 });
+    }
+    return null;
+  });
+  const status = await runAutoOc(corePlan, baseline, rig.api, rig.options);
+  assert.equal(injected, true);
+  assert.notEqual(status.phase, 'completed');
+  assert.equal(status.resultReady, false);
+  assert.equal(rig.applies.length, appliesAtTdr, 'no tuning write after the TDR: ' + JSON.stringify({ failure: status.failure, applies: rig.applies, steps: status.steps.map((row) => ({ state: row.state, chip: row.chip, outcome: row.outcome })) }));
+});
+
 test('OC final core validation TDR does not reapply a tuning rung', async () => {
   let eventWrites = null;
   const rig = hostRig((run) => {

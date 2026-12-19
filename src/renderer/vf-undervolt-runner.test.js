@@ -5,7 +5,7 @@ import { runVfUndervolt } from './vf-undervolt-runner.ts';
 const stock = Array.from({ length: 12 }, (_, i) => ({ voltageV: 0.7 + i * 0.02, freqMhz: 500 + i * 200 }));
 const copy = (curve) => curve.map((point) => ({ ...point }));
 
-function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, min = 2000, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false, cancelFails = false, hangFallback = null } = {}) {
+function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, min = 2000, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false, cancelFails = false, hangFallback = null, fatalBaseline = false, fatalValidationAt = null } = {}) {
   let time = 0, vram = start, live = copy(stock), next = 0, event = 0, eventAt = null, validations = 0, curveApplied = false, candidatePolls = 0, curveAtFailure = null, curveWritesAtFailure = null;
   const runs = new Map(), writes = [], saves = [], cancellations = [], cleared = [], curveWrites = [], restores = [];
   const api = {
@@ -22,6 +22,8 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
       const failed = failAt !== null && vram === failAt;
       if (failed) { event = 1; eventAt ??= time; curveAtFailure ??= copy(live); curveWritesAtFailure ??= curveWrites.length; }
       const fatalNow = (fatalValidation && run.validation && run.polls >= 3) || (lateFatal?.armed && vram === 2400)
+        || (fatalValidationAt !== null && run.validationIndex === fatalValidationAt && run.polls >= 3)
+        || (fatalBaseline && !run.validation && run.polls >= 3)
         || (fatalCandidate === true && curveApplied);
       const candidateThermal = fatalCandidate === 'thermal' && curveApplied;
       const candidateArtifact = fatalCandidate === 'artifact' && curveApplied && ++candidatePolls >= 3;
@@ -99,6 +101,23 @@ test('VF fatal TDR, thermal and WHEA win over VRAM fallback', async () => {
     assert.notEqual(result.phase, 'completed', fatal);
     assert.equal(result.resultReady, false, fatal);
   }
+});
+
+test('VF baseline TDR is fatal before any tuning candidate', async () => {
+  const { api, curveWrites, writes } = rig({ fatalBaseline: true });
+  const result = await runVfUndervolt(api, options);
+  assert.equal(result.phase, 'failed');
+  assert.match(result.fatal ?? '', /stock is not stable/i);
+  assert.deepEqual(curveWrites, []);
+  assert.deepEqual(writes, []);
+});
+
+test('VF validation retest TDR is fatal', async () => {
+  const { api, saves } = rig({ failFirstValidation: true, fatalValidationAt: 2 });
+  const result = await runVfUndervolt(api, { ...options, deferApply: false });
+  assert.notEqual(result.phase, 'completed');
+  assert.equal(result.resultReady, false);
+  assert.equal(saves.length, 0);
 });
 
 test('VF combined validation TDR never advances to another tuple', async () => {
