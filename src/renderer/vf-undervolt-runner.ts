@@ -2200,14 +2200,11 @@ export async function runVfUndervolt(
       }
       let window = await runWindow(VF_UNDERVOLT_VALIDATION_SEC, 'validation', true, true);
       let windowTerminal = hostTerminalOf(lastWindow);
-      if (window.tdr && !window.otherHard) {
-        // Ladder: a TDR fails this tuple and advances to the next rung
-        // (VRAM-1, VRAM-2, then shallower curve) - no same-tuple retest.
-        consecutiveFailures += 1;
-        const copy = tuple.best.deltaMv !== 0 ? TDR_RECOVERY_COPY_LAST_STABLE : TDR_RECOVERY_COPY_STOCK;
-        rowState(validationIndex, { ...window, state: 'failed', causes: [{ kind: 'tdr' }], detail: copy, vramMhz: tuple.vram, curve: tuple.curve, hostTerminal: windowTerminal });
-        lastFailure = copy;
-        continue;
+      if (window.tdr || window.sharedCause === 'thermal'
+        || [...window.causes, ...window.sharedCauses].some((cause) => cause.kind === 'whea')) {
+        const detail = window.fatal ?? 'A fatal hardware event ended combined validation.';
+        rowState(validationIndex, { ...window, state: 'failed', detail, hostTerminal: windowTerminal });
+        throw new Error(detail);
       }
       if (window.hard) {
         consecutiveFailures += 1;
@@ -2253,12 +2250,11 @@ export async function runVfUndervolt(
         });
         const retest = await runWindow(VF_UNDERVOLT_VALIDATION_SEC, 'validation coverage retest', true, true);
         const retestTerminal = hostTerminalOf(lastWindow);
-        if (retest.tdr && !retest.otherHard) {
-          consecutiveFailures += 1;
-          const copy = tuple.best.deltaMv !== 0 ? TDR_RECOVERY_COPY_LAST_STABLE : TDR_RECOVERY_COPY_STOCK;
-          rowState(validationIndex, { ...retest, state: 'failed', causes: [{ kind: 'tdr' }], detail: copy, vramMhz: tuple.vram, curve: tuple.curve, hostTerminal: retestTerminal });
-          lastFailure = copy;
-          continue;
+        if (retest.tdr || retest.sharedCause === 'thermal'
+          || [...retest.causes, ...retest.sharedCauses].some((cause) => cause.kind === 'whea')) {
+          const detail = retest.fatal ?? 'A fatal hardware event ended the validation retest.';
+          rowState(validationIndex, { ...retest, state: 'failed', detail, hostTerminal: retestTerminal });
+          throw new Error(detail);
         }
         if (retest.hard) {
           consecutiveFailures += 1;
