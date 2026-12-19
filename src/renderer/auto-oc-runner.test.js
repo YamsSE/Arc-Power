@@ -142,6 +142,17 @@ test('VRAM 2450 to 2460 is verified as a ten MHz rung, not a 25 MHz no-movement'
   assert.equal(row?.state, 'passed');
 });
 
+test('combined VRAM validation TDR stops instead of testing a lower tuple', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425, 2450] };
+  const rig = hostRig((run) => run.seconds === 90 && run.polls >= 3
+    ? hostTerminal({ state: 'aborted', outcome: 'tdr', abortReason: 'tdr', tdrCount: 1 }) : null);
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  assert.equal(status.validated, false);
+  assert.equal(status.resultReady, false);
+  assert.equal(status.steps.filter((row) => row.finalValidation).length, 1);
+});
+
 test('OC cancels within one second of a fresh VRAM artifact', async () => {
   const vramPlan = hostPlan([25, 50]);
   vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425] };

@@ -880,51 +880,20 @@ export interface EscalationRung {
   rung: 'top' | 'vram-1' | 'vram-2' | 'primary-1' | 'primary-2';
 }
 
-/**
- * The bounded escalation ladder for consecutive failures (TDR or soft
- * artifact/health) in one recovery chain:
- *   1st failure -> VRAM one step back (last verified value), 60 s retest;
- *   2nd consecutive -> VRAM one additional step back (or stock floor);
- *   3rd consecutive -> primary axis one step back, VRAM kept reduced.
- * A caller walks the rungs in order, one 60 s window per distinct tuple;
- * a passing 60 s window resets the caller's consecutive-failure count,
- * and exhausting the ladder falls back to the existing restore path.
- * When VRAM is excluded, unavailable, or already at its floor, the
- * ladder steps the primary axis instead (two bounded primary rungs).
- * Floors are never crossed and consecutive duplicates are removed.
- */
+/** Soft validation recovery may only revisit VRAM rungs proved during this run.
+ * Fatal events are never inputs to this ladder. The primary tuple stays fixed. */
 export function planEscalationLadder(input: {
-  primary: number; primaryFloor: number; primaryStep: number;
-  vram: number | null; vramFloor: number | null; vramStep: number;
-  vramAvailable: boolean;
+  primary: number; vram: number | null; verifiedVram: readonly number[];
 }): EscalationRung[] {
-  const out: EscalationRung[] = [];
-  const push = (primary: number, vram: number | null, rung: EscalationRung['rung']): void => {
-    const last = out[out.length - 1];
-    if (last && last.primary === primary && last.vram === vram) return;
-    out.push({ primary, vram, rung });
-  };
-  let primary = input.primary;
-  let vram = input.vram;
-  push(primary, vram, 'top');
-  const vramUsable = input.vramAvailable && vram !== null && input.vramFloor !== null && vram > input.vramFloor + 1e-9;
-  const stepPrimary = (): boolean => {
-    if (!(primary > input.primaryFloor + 1e-9)) return false;
-    primary = Math.max(input.primaryFloor, primary - Math.max(1, input.primaryStep));
-    return true;
-  };
-  if (vramUsable) {
-    const floor = input.vramFloor as number;
-    vram = Math.max(floor, (vram as number) - Math.max(1, input.vramStep));
-    push(primary, vram, 'vram-1');
-    if (vram > floor + 1e-9) {
-      vram = Math.max(floor, vram - Math.max(1, input.vramStep));
-      push(primary, vram, 'vram-2');
-    }
-    if (stepPrimary()) push(primary, vram, 'primary-1');
-  } else {
-    if (stepPrimary()) push(primary, vram, 'primary-1');
-    if (stepPrimary()) push(primary, vram, 'primary-2');
+  const out: EscalationRung[] = [{ primary: input.primary, vram: input.vram, rung: 'top' }];
+  if (input.vram === null || !Number.isFinite(input.vram)) return out;
+  const seen = new Set<number>([input.vram]);
+  for (let index = input.verifiedVram.length - 1; index >= 0 && out.length < 3; index -= 1) {
+    const candidate = input.verifiedVram[index];
+    const previous = out[out.length - 1].vram;
+    if (!Number.isFinite(candidate) || previous === null || candidate >= previous || seen.has(candidate)) continue;
+    seen.add(candidate);
+    out.push({ primary: input.primary, vram: candidate, rung: out.length === 1 ? 'vram-1' : 'vram-2' });
   }
   return out;
 }

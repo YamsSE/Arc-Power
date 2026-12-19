@@ -2304,19 +2304,10 @@ export async function runAutoOc(
     // both step-down, and the confirmation of whichever candidate passes.
     // Each candidate and the confirmation is a full 60 s window.
     const core = typeof winners.core === 'number' ? winners.core : 0;
-    const coreStagePlan = plan.stages.find((stage) => stage.stage === 'core') ?? null;
-    const coreStep = Math.max(1, Number(coreStagePlan?.stepSize ?? 25) || 25);
-    const coreFloor = typeof baseline.gpuFreqOffsetMhz === 'number' && Number.isFinite(baseline.gpuFreqOffsetMhz)
-      ? baseline.gpuFreqOffsetMhz : 0;
-    const vramStepSize = Math.max(1, Number(vramStagePlan?.stepSize ?? 25) || 25);
     const vramFloor = typeof stock === 'number' ? stock : 0;
-    // Escalation ladder: top -> VRAM-1 -> VRAM-2 -> primary-1 (floors
-    // respected by the planner). Any failure kind (soft or TDR) advances
-    // one rung; the chain counter carries a VRAM-stage failure into this
-    // loop and resets on a passing 60 s retest.
+    // Only earlier rungs proven in this run may be used for soft recovery.
     const ladder = planEscalationLadder({
-      primary: core, primaryFloor: coreFloor, primaryStep: coreStep,
-      vram: lastGood, vramFloor, vramStep: vramStepSize, vramAvailable: true,
+      primary: core, vram: lastGood, verifiedVram: passing,
     });
     const candidates: Array<{ c: number; v: number; cause: 'top' | 'vram' | 'core' | 'both' }> = ladder.map((rung) => ({
       c: rung.primary,
@@ -2432,28 +2423,21 @@ export async function runAutoOc(
               + (blamed?.label ?? 'the previous row') + '.',
           });
         }
-        // Escalation ladder: a TDR at any rung steps down to the next
-        // ladder tuple (VRAM, then VRAM again, then primary); exhausting
-        // the ladder at the floor tuple restores honestly.
-        if (isTdrEvidence({ outcome: result.outcome, abortReason: result.abortReason, tdrDelta: result.tdr, causes: result.causes })) {
-          consecutiveFailures += 1;
-          const failedRow = status.steps.length - 1;
-          if (index + 1 < list.length) {
-            const next = list[index + 1];
-            const copy = consecutiveFailures <= 1
-              ? tdrRecoveryDetail('winner')
-              : 'TDR/device-removed occurred again; escalating the recovery ladder to core ' + fmtCore(next.c) + ' / VRAM ' + next.v + ' MHz and retesting.';
-            setStep(failedRow, { outcome: 'tdr', detail: copy, causes: [{ kind: 'tdr' }] });
-            status.failure = { stage: 'core', at: candidate.c, outcome: 'tdr', detail: copy };
-            lastDetail = copy;
-            status.message = copy;
-            emit();
-            continue;
-          }
-          const detail = AUTO_OC_TDR_BASELINE_UNSTABLE_DETAIL;
-          status.abortReason = 'tdr: ' + detail;
-          status.failure = { stage: 'core', at: candidate.c, outcome: 'tdr', detail };
-          setStep(failedRow, { outcome: 'tdr', detail, causes: [{ kind: 'tdr' }] });
+        const validationFatal = classifyVramFailure({
+          outcome: result.outcome, abortReason: result.abortReason,
+          tdrDelta: result.tdr, wheaDelta: result.whea,
+          artifactDelta: result.artifactErrors, thresholdDelta: result.thresholds,
+          tempC: result.tempC, abortTemperatureC: plan.abortTemperatureC,
+          causes: result.causes, hostClass: result.hostClass,
+        });
+        if (validationFatal === 'fatal') {
+          const tdr = isTdrEvidence({ outcome: result.outcome, abortReason: result.abortReason, tdrDelta: result.tdr, causes: result.causes });
+          const detail = result.detail || 'A fatal hardware event ended combined validation.';
+          status.abortReason = detail;
+          status.failure = { stage: 'core', at: candidate.c, outcome: tdr ? 'tdr' : result.outcome, detail };
+          setStep(status.steps.length - 1, { state: 'failed', outcome: tdr ? 'tdr' : 'failed', detail, causes: result.causes });
+          status.validated = false;
+          status.finalValidatedMhz = null;
           status.keptMessage = detail;
           status.message = detail;
           fatalError = true;
