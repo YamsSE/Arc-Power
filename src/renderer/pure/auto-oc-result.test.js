@@ -199,7 +199,8 @@ async function resultRig() {
   const status = { winner: null, baselineMeanMhz: 1500, voltageMeasured: true, profileSaved: false, profileActivated: false };
   const state = { live: structuredClone(baseline), profiles: [], active: null, writes: [], journal: true,
     reject: false, unreadableProfiles: false, failSave: false, failActivation: false, failJournal: false,
-    corruptRestore: false, activationCalls: 0, journalCalls: 0, mode: 'stock', latched: false, selectedId: 1, flipAfterRead: false };
+    corruptRestore: false, activationCalls: 0, journalCalls: 0, mode: 'stock', latched: false, selectedId: 1, flipAfterRead: false,
+    refuseCaptureOnce: false, unstableAfterWrite: false };
   const envelope = () => ({ profiles: structuredClone(state.profiles), settings: { activeProfileId: null, activeProfileIds: state.active ? { gpu: state.active } : {} } });
   const api = {
     getCapabilities: async () => ({ ...caps, deviceKey: 'gpu', controls: { vfCurve: true } }),
@@ -215,6 +216,15 @@ async function resultRig() {
     if (state.activateOnWrite) { state.profiles = [{ id: 'existing', name: 'Existing', deviceKey: 'gpu' }]; state.active = 'existing'; }
     const key = Object.keys(patch).find(k => !['vfCurveBaseline', 'vfCurveSearchAdmission'].includes(k));
     if (state.responseCleanup && patch.vfCurveSearchAdmission) return { result: { ok: true, perControl: { vfCurve: { ok: true, cleanupPending: true, readBackCurve: adjusted } } } };
+    if (state.refuseCaptureOnce && patch.vfCurveSearchAdmission) {
+      // The host's pre-write capture bracket: no setter, no read-back curve.
+      state.refuseCaptureOnce = false;
+      return { result: { ok: false, perControl: { vfCurve: { ok: false, errorCode: 'readback-unstable', message: 'The VF capture or core offsets changed; no curve write was sent.' } } } };
+    }
+    if (state.unstableAfterWrite && patch.vfCurveSearchAdmission) {
+      state.unstableAfterWrite = false;
+      return { result: { ok: false, perControl: { vfCurve: { ok: false, errorCode: 'readback-unstable', readBackCurve: structuredClone(adjusted), message: 'unstable read-back' } } } };
+    }
     if (state.reject && patch.vfCurveSearchAdmission) { state.reject = false; return { result: { ok: true, perControl: { vfCurve: { ok: false, message: 'refused' } } } }; }
     if (state.rejectCore && patch.gpuFreqOffsetMhz === 100) return { result: { ok: true, perControl: { gpuFreqOffsetMhz: { ok: false } } } };
     if (state.rejectVram && patch.vramFreqOffsetGts === 10) return { result: { ok: true, perControl: { vramFreqOffsetGts: { ok: false } } } };
@@ -253,6 +263,24 @@ test('real deferred operations persist adopted readback and accurate status', as
   assert.match(r.status.winnerNote, /driver adjusted/);
   assert.equal(r.state.active, r.state.profiles[0].id);
   assert.deepEqual(r.state.writes[0].vfCurveBaseline, r.baselineCurve);
+});
+
+test('a pre-write capture refusal is re-captured and retried once', async () => {
+  const r = await resultRig(); r.state.refuseCaptureOnce = true;
+  const result = await r.run();
+  assert.equal(result.transaction.kind, 'success');
+  assert.equal(result.journalCleared, true);
+  assert.equal(r.state.profiles.length, 1);
+  assert.equal(r.state.writes.filter(p => p.vfCurveSearchAdmission).length, 2);
+});
+
+test('a post-write readback refusal is never silently re-written', async () => {
+  const r = await resultRig(); r.state.unstableAfterWrite = true;
+  const result = await r.run();
+  assert.equal(result.transaction.kind, 'write-error');
+  assert.equal(r.state.writes.filter(p => p.vfCurveSearchAdmission).length, 1);
+  assert.equal(r.state.profiles.length, 0);
+  assert.equal(r.state.journal, true);
 });
 
 test('real deferred control refusal retains the journal without automatic restore', async () => {

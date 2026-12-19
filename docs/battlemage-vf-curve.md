@@ -227,3 +227,14 @@ origin range) while requiring exact integer MHz and the same relative voltage
 shape. The native journal recovery uses the same tolerance. A first live B580
 run observed a 75 mV common shift; a second observed -7 mV after the
 reset-to-default restore.
+
+The same normalized judgement now guards the pre-write capture bracket in
+`apply_vf_curve`: STOCK and LIVE must each stay the same curve (exact MHz, one
+common origin shift within tolerance, 1 mV residual) and must move by the
+**same** origin shift, and the core offsets must stay within the active
+epsilon. A raw-equality bracket refused a legitimate Apply after a validated
+Undervolt run - the driver had re-solved the common origin between reads - and
+left the result dead-ended. A baseline or reset target is re-anchored to the
+fresh origin before the write, so the write lands at the validated position.
+A refusal that carries no read-back curve is re-captured once by the renderer
+before it is surfaced; a refusal with a read-back is never re-written.

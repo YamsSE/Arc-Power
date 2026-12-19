@@ -430,17 +430,31 @@ fn normalized_points_match(expected: &[VfCurvePoint], actual: &[VfCurvePoint]) -
         })
 }
 
-/// The same normalized judgement for native (mV, MHz) curve pairs.
-fn normalized_native_match(expected: &[(u32, u32)], actual: &[(u32, u32)]) -> bool {
+/// The same normalized judgement for native (mV, MHz) curve pairs,
+/// returning the common voltage-origin shift it accepted.
+fn normalized_native_shift_mv(expected: &[(u32, u32)], actual: &[(u32, u32)]) -> Option<i64> {
     if expected.is_empty() || expected.len() != actual.len() {
-        return false;
+        return None;
     }
     let shift = i64::from(actual[0].0) - i64::from(expected[0].0);
     let origin_tolerance_mv = (VF_PROFILE_REFERENCE_ORIGIN_TOLERANCE_V * 1000.0).round() as i64;
-    shift.abs() <= origin_tolerance_mv
+    (shift.abs() <= origin_tolerance_mv
         && expected.iter().zip(actual).all(|(want, got)| {
             want.1 == got.1 && ((i64::from(got.0) - i64::from(want.0)) - shift).abs() <= 1
-        })
+        }))
+    .then_some(shift)
+}
+
+fn normalized_native_match(expected: &[(u32, u32)], actual: &[(u32, u32)]) -> bool {
+    normalized_native_shift_mv(expected, actual).is_some()
+}
+
+/// The core offsets are one control state: a re-read that stays inside the
+/// active epsilon did not move them. Anything at or above it is a real change.
+fn offsets_unchanged(captured: (f64, f64), fresh: Result<(f64, f64), u32>) -> bool {
+    let Ok(fresh) = fresh else { return false; };
+    (captured.0 - fresh.0).abs() < OFFSET_ACTIVE_EPSILON
+        && (captured.1 - fresh.1).abs() < OFFSET_ACTIVE_EPSILON
 }
 
 fn verify_stock_recovery(backend: &mut dyn VfBackend, range: &VfCurveRange) -> bool {
@@ -1700,15 +1714,56 @@ fn apply_vf_curve_inner(
         prepared = rebased;
     }
     let mode = resolve_envelope_mode(settings, options, reset);
-    // Offsets and STOCK bracket two exact LIVE reads on this bound adapter.
-    if backend.read_live().as_ref() != Ok(&live)
-        || backend.read_stock().as_ref() != Ok(&stock)
-        || backend.read_offsets() != Ok(offsets)
-    {
+    // The driver re-solves the VF table's common voltage origin between reads
+    // (the documented B580 drift, up to 150 mV), so the pre-write bracket is
+    // judged in normalized shape exactly like the rollback quorum - never by
+    // raw equality. Frequencies and point count must still match exactly,
+    // STOCK and LIVE must move by the SAME origin shift (a relative change is
+    // a real change), and the offsets must stay put.
+    let recheck_live = backend.read_live();
+    let recheck_stock = backend.read_stock();
+    let recheck_offsets = backend.read_offsets();
+    let shifts = recheck_live
+        .as_ref()
+        .ok()
+        .and_then(|fresh| normalized_native_shift_mv(&live, fresh))
+        .zip(
+            recheck_stock
+                .as_ref()
+                .ok()
+                .and_then(|fresh| normalized_native_shift_mv(&stock, fresh)),
+        );
+    let Some((origin_shift, stock_shift)) = shifts else {
         return fail(
             "readback-unstable",
             "The VF capture or core offsets changed; no curve write was sent.",
         );
+    };
+    if (origin_shift - stock_shift).abs() > 1 || !offsets_unchanged(offsets, recheck_offsets) {
+        return fail(
+            "readback-unstable",
+            "The VF capture or core offsets changed; no curve write was sent.",
+        );
+    }
+    // A baseline or reset target is relative to the captured table: re-anchor
+    // it to the fresh origin so the write lands at the validated position.
+    if (reset || settings.get("vfCurveBaseline").is_some()) && origin_shift != 0 {
+        let shifted: Vec<VfCurvePoint> = prepared
+            .iter()
+            .map(|point| VfCurvePoint {
+                voltage_v: point.voltage_v + origin_shift as f64 / 1000.0,
+                freq_mhz: point.freq_mhz,
+            })
+            .collect();
+        match prepare_vf_curve_for_driver(&shifted, &range) {
+            Some(next) => prepared = next,
+            None => {
+                return fail(
+                    "out-of-range",
+                    "The driver moved the VF table origin and the requested curve is no longer on its voltage grid; no curve write was sent.",
+                )
+            }
+        }
     }
     let capture = VfCapture {
         stock: &stock,
@@ -3563,7 +3618,14 @@ mod tests {
     struct Script {
         stock: [Grid; 3],
         live: [Grid; 3],
-        fault: Option<(usize, usize, usize)>,
+        /// Injected read faults as (write phase, kind 0=stock 1=live 2=offsets, read number).
+        faults: Vec<(usize, usize, usize)>,
+        /// Voltage origin shift a faulted curve read reports, in mV.
+        voltage_drift: i64,
+        /// Frequency shift a faulted curve read reports, in MHz.
+        frequency_drift: i64,
+        /// Voltage a faulted offsets read reports.
+        offsets_drift: f64,
         reads: [[usize; 3]; 3],
         writes: Vec<Grid>,
         restore_status: u32,
@@ -3589,18 +3651,21 @@ mod tests {
             Self {
                 stock: [a, b, c].map(|v| b580(v, false)),
                 live: [b580(a, true), rejected, b580(c, true)],
-                fault: None,
+                faults: Vec::new(),
+                voltage_drift: 1,
+                frequency_drift: 0,
+                offsets_drift: 0.0005,
                 reads: [[0; 3]; 3],
                 writes: vec![],
                 restore_status: 0,
             }
         }
 
-        fn read(&mut self, kind: usize) -> bool {
+        fn faulted(&mut self, kind: usize) -> bool {
             let phase = self.writes.len();
             self.reads[phase][kind] += 1;
             assert!(self.reads[phase][kind] <= 6);
-            self.fault == Some((phase, kind, self.reads[phase][kind]))
+            self.faults.contains(&(phase, kind, self.reads[phase][kind]))
         }
 
         fn reject(&mut self) -> Value {
@@ -3634,8 +3699,11 @@ mod tests {
     impl VfBackend for Script {
         fn read_stock(&mut self) -> Result<Grid, u32> {
             let mut grid = self.stock[self.writes.len()].clone();
-            if self.read(0) {
-                grid[1].0 += 1;
+            if self.faulted(0) {
+                for point in &mut grid {
+                    point.0 = (i64::from(point.0) + self.voltage_drift) as u32;
+                    point.1 = (i64::from(point.1) + self.frequency_drift) as u32;
+                }
             }
             if grid.is_empty() {
                 Err(77)
@@ -3645,9 +3713,10 @@ mod tests {
         }
         fn read_live(&mut self) -> Result<Grid, u32> {
             let mut grid = self.live[self.writes.len()].clone();
-            if self.read(1) {
-                for p in &mut grid {
-                    p.0 += 1;
+            if self.faulted(1) {
+                for point in &mut grid {
+                    point.0 = (i64::from(point.0) + self.voltage_drift) as u32;
+                    point.1 = (i64::from(point.1) + self.frequency_drift) as u32;
                 }
             }
             if grid.is_empty() {
@@ -3657,7 +3726,7 @@ mod tests {
             }
         }
         fn read_offsets(&mut self) -> Result<(f64, f64), u32> {
-            Ok((0.0, if self.read(2) { 0.0005 } else { 0.0 }))
+            Ok((0.0, if self.faulted(2) { self.offsets_drift } else { 0.0 }))
         }
         fn write_curve(&mut self, points: &[(u32, u32)]) -> u32 {
             assert!(self.writes.len() < 2);
@@ -3711,20 +3780,71 @@ mod tests {
     }
 
     #[test]
-    fn rollback_refuses_incoherent_capture_and_brackets() {
-        for kind in 0..3 {
+    fn prewrite_bracket_tolerates_a_normalized_origin_resolve() {
+        // The driver re-solves the VF table's common voltage origin between
+        // reads (documented B580 drift up to 150 mV). The pre-write bracket
+        // must judge that like every other curve comparison in this module -
+        // normalized shape, exact MHz - instead of raw equality, which
+        // refused Apply after a validated UV run and dead-ended the result.
+        for (faults, drift) in [
+            (vec![(0, 0, 2)], 1),              // STOCK re-solved alone by 1 mV
+            (vec![(0, 1, 2)], 1),              // LIVE re-solved alone by 1 mV
+            (vec![(0, 0, 2), (0, 1, 2)], 82),  // both re-solved by the observed 82 mV
+        ] {
             let mut s = Script::new(670, 807, 807);
-            s.fault = Some((0, kind, 2));
-            s.reject();
-            assert!(s.writes.is_empty());
+            s.faults = faults;
+            s.voltage_drift = drift;
+            let entry = s.reject();
+            assert_ne!(
+                entry["message"],
+                json!("The VF capture or core offsets changed; no curve write was sent."),
+                "{entry}"
+            );
+            assert!(!s.writes.is_empty(), "a normalized re-solve must not refuse the write: {entry}");
         }
+        // An offsets re-read within the active epsilon is the same control state.
+        let mut s = Script::new(670, 807, 807);
+        s.faults = vec![(0, 2, 2)];
+        s.reject();
+        assert!(!s.writes.is_empty());
+    }
+
+    #[test]
+    fn prewrite_bracket_still_refuses_a_real_change() {
+        // Frequencies changed: a different curve, not a re-solved origin.
+        let mut s = Script::new(670, 807, 807);
+        s.faults = vec![(0, 1, 2)];
+        s.frequency_drift = 10;
+        let entry = s.reject();
+        assert_eq!(entry["message"], json!("The VF capture or core offsets changed; no curve write was sent."), "{entry}");
+        assert!(s.writes.is_empty());
+
+        // STOCK and LIVE moved by different origins: the relative tuning changed.
+        let mut s = Script::new(670, 807, 807);
+        s.faults = vec![(0, 1, 2)];
+        s.voltage_drift = 40;
+        let entry = s.reject();
+        assert_eq!(entry["message"], json!("The VF capture or core offsets changed; no curve write was sent."), "{entry}");
+        assert!(s.writes.is_empty());
+
+        // A real offsets move is a real capture change.
+        let mut s = Script::new(670, 807, 807);
+        s.faults = vec![(0, 2, 2)];
+        s.offsets_drift = 5.0;
+        let entry = s.reject();
+        assert_eq!(entry["message"], json!("The VF capture or core offsets changed; no curve write was sent."), "{entry}");
+        assert!(s.writes.is_empty());
+    }
+
+    #[test]
+    fn rollback_refuses_incoherent_capture_and_brackets() {
         for phase in 1..=2 {
             for kind in 0..3 {
                 if phase == 1 && kind == 1 {
                     continue;
                 }
                 let mut s = Script::new(670, 807, 807);
-                s.fault = Some((phase, kind, if phase == 1 && kind == 0 { 4 } else { 2 }));
+                s.faults = vec![(phase, kind, if phase == 1 && kind == 0 { 4 } else { 2 })];
                 // A 1 mV single-read fault (stock or live) is normalized
                 // noise within tolerance; an offsets fault still refuses
                 // the bracket outright.
