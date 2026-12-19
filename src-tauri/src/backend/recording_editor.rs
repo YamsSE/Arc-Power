@@ -25,6 +25,11 @@ const GIF_MAX_MS: i64 = 15_000;
 const GIF_MIN_FPS: u64 = 5;
 const GIF_MAX_FPS: u64 = 30;
 const GIF_MAX_WIDTH: u64 = 1_920;
+// FFmpeg's built-in GIF palette is fixed at 8x8x4 levels, which bands badly on
+// the dark UI. Generate an optimal 256-color palette from the clip and dither
+// with Sierra 2-4A instead. Keep this suffix identical to JS's
+// RECORDING_EDITOR_GIF_PALETTE_FILTER in src/main/recording-editor.js.
+const GIF_PALETTE_FILTER: &str = "split[s0][s1];[s0]palettegen=stats_mode=diff:max_colors=256[p];[s1][p]paletteuse=dither=sierra2_4a";
 const OUTPUT_NAME_MAX: usize = 96;
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_OPERATION_TIMEOUT_MS: u64 = 30 * 60 * 1_000;
@@ -568,7 +573,7 @@ fn gif_arguments(input: &Path, output: &Path, start_ms: i64, end_ms: i64, fps: u
     Some(vec!["-hide_banner".into(), "-loglevel".into(), "error".into(), "-nostdin".into(),
         "-progress".into(), "pipe:1".into(), "-nostats".into(),
         "-ss".into(), seconds(start_ms), "-i".into(), input.to_string_lossy().into_owned(),
-        "-t".into(), seconds(end_ms - start_ms), "-vf".into(), format!("fps={fps},scale={width}:-2:flags=lanczos"),
+        "-t".into(), seconds(end_ms - start_ms), "-vf".into(), format!("fps={fps},scale={width}:-2:flags=lanczos,{GIF_PALETTE_FILTER}"),
         "-loop".into(), "0".into(), "-f".into(), "gif".into(), "-y".into(), output.to_string_lossy().into_owned()])
 }
 
@@ -665,8 +670,30 @@ mod tests {
         assert!(trim.windows(2).any(|pair| pair == ["-t", "1.500"]));
         assert!(trim.windows(2).any(|pair| pair == ["-map", "0:2"]));
         let gif = gif_arguments(Path::new("in.mp4"), Path::new("out.gif"), 0, 2000, 15, 640).unwrap();
-        assert!(gif.windows(2).any(|pair| pair == ["-vf", "fps=15,scale=640:-2:flags=lanczos"]));
+        assert!(gif.windows(2).any(|pair| pair == ["-vf", "fps=15,scale=640:-2:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff:max_colors=256[p];[s1][p]paletteuse=dither=sierra2_4a"]));
         assert!(gif_arguments(Path::new("in.mp4"), Path::new("out.gif"), 0, 900, 15, 640).is_none());
+        assert!(gif_arguments(Path::new("in.mp4"), Path::new("out.gif"), 0, 16000, 15, 640).is_none());
+    }
+
+    #[test]
+    fn gif_arguments_generate_a_palette_and_dither() {
+        // Keep these literals identical to the JS table in
+        // test/recording-editor-progress.test.js.
+        const SUFFIX: &str = "split[s0][s1];[s0]palettegen=stats_mode=diff:max_colors=256[p];[s1][p]paletteuse=dither=sierra2_4a";
+        let cases = [
+            ("compact", 10u64, 480u64),
+            ("balanced", 15, 640),
+            ("smooth", 20, 960),
+            ("min bounds", 5, 2),
+            ("max bounds", 30, 1_920),
+        ];
+        for (label, fps, width) in cases {
+            let args = gif_arguments(Path::new("in.mp4"), Path::new("out.gif"), 0, 2_000, fps, width).unwrap();
+            let filter = args.windows(2).find(|pair| pair[0] == "-vf").map(|pair| pair[1].as_str());
+            let expected = format!("fps={fps},scale={width}:-2:flags=lanczos,{SUFFIX}");
+            assert_eq!(filter, Some(expected.as_str()), "{label}");
+            assert_eq!(args.last().map(String::as_str), Some("out.gif"), "{label}");
+        }
     }
 
     #[test]
