@@ -966,6 +966,11 @@ impl RecoveryHardware for GatedHardware<'_> {
     fn write_in_flight(&self) -> bool {
         self.hardware.write_in_flight()
     }
+    fn stock_proven(&self, t: &RecoveryTarget) {
+        // Forward, never shadow: the trait default is a no-op, so a wrapper
+        // that does not forward would silently skip the host's guard drop.
+        self.hardware.stock_proven(t)
+    }
 }
 
 /// A small per-transaction step log so a failed reply still says how far the
@@ -1144,6 +1149,9 @@ mod tests {
         held_patches: AtomicUsize,
         nested_patches: AtomicUsize,
         wait_idle_calls: AtomicUsize,
+        /// How often the host hook ran. It is reached only through the gated
+        /// wrapper, so a shadowing wrapper leaves this at zero.
+        stock_proven_calls: AtomicUsize,
         /// The same flag the gate sets while it owns the reset write fence:
         /// the hardware must not observe the gate owner's own fence as busy.
         write_fence: Arc<AtomicBool>,
@@ -1162,6 +1170,7 @@ mod tests {
                 held_patches: AtomicUsize::new(0),
                 nested_patches: AtomicUsize::new(0),
                 wait_idle_calls: AtomicUsize::new(0),
+                stock_proven_calls: AtomicUsize::new(0),
                 write_fence: Arc::new(AtomicBool::new(false)),
             }
         }
@@ -1237,6 +1246,9 @@ mod tests {
             true
         }
         fn write_in_flight(&self) -> bool { self.write_fence.load(Ordering::SeqCst) }
+        fn stock_proven(&self, _t: &RecoveryTarget) {
+            self.stock_proven_calls.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     #[derive(Clone)]
@@ -1434,6 +1446,24 @@ mod tests {
         assert_eq!(*log.lock().unwrap(),
             vec!["save-queue", "fifo-turn", "apply-lock", "write-fence", "journal-inspect"],
             "the documented lock order is the observed one");
+    }
+
+    #[test]
+    fn a_proven_restore_reaches_the_hosts_stock_proven_hook_through_the_gated_wrapper() {
+        // The live symptom of a shadowing wrapper: the reset succeeds and the
+        // reply says stock-proven, but the session frequency-offset guard is
+        // never dropped, so the Tuning page keeps showing the old offset.
+        // The hook is asserted on the hardware reached THROUGH GatedHardware,
+        // not on a bare fake.
+        let hardware = FakeHardware::new(tuned_state());
+        let (journal, log) = FakeJournal::new(PendingJournal::None);
+        let settings = empty_settings();
+        let gates = FakeGates::new(log);
+        let reply = run_with(&hardware, &journal, &settings, &gates,
+            &request(RecoveryKind::Reset, None));
+        assert_eq!(reply.status, RecoveryStatus::StockProven, "{reply:?}");
+        assert_eq!(hardware.stock_proven_calls.load(Ordering::SeqCst), 1,
+            "the gated wrapper must forward stock_proven to the host hardware");
     }
 
     #[test]

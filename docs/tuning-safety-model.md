@@ -599,6 +599,11 @@ left as-is.
   `run_native_apply_tracked`; a timed-out patch keeps its queue turn.
 - `wait_idle` / `write_in_flight` -> the existing apply-worker wait and the
   process-wide reset write fence.
+- `stock_proven` -> `services::forget_frequency_offset_guard(t.device_key())`:
+  the session frequency-offset display mask is dropped only after the read-back
+  proved stock. The S6 transaction drives a `GatedHardware` wrapper, which
+  forwards this hook to the host hardware - the trait default is a no-op, so a
+  wrapper that did not forward would silently keep the stale offset on screen.
 
 Every arm except the read-only inventory refuses a mock host with `"mock host"`
 before it touches the broker, so no test and no mock session reads or writes a
