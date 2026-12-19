@@ -910,10 +910,9 @@ export function showAutoOcModal(
         pending.outcome = 'error';
         if (transaction.kind === 'write-error') {
           pendingProfileActive = transaction.profileActive;
-          // A write error with no active profile is retryable: the retry
-          // re-plans from the live row, so a partial write is never assumed.
-          pendingRetryAvailable = !transaction.profileActive;
-          pending.error = transaction.message + (transaction.restored ? ' ' + APPLY_FAILED_RESTORED_MESSAGE : ' The pre-test settings could not be verified as restored.')
+          // A post-write mismatch may deterministically re-write the hardware.
+          pendingRetryAvailable = !transaction.profileActive && !transaction.postWriteMismatch;
+          pending.error = transaction.message + (transaction.restored ? ' ' + APPLY_FAILED_RESTORED_MESSAGE : ' The pre-test settings were not automatically restored.')
             + (isVfCleanupLatched(snapshot.deviceKey) ? ' VF cleanup is pending; no automatic recovery is available.' : '');
           if (transaction.profileActive) pending.error += transaction.profileUnknown
             ? ' Active profile state is unknown; automatic restore was not attempted.'

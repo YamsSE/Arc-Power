@@ -1,7 +1,7 @@
 import type { AutoOcBaseline } from '../auto-oc-runner.ts';
 import { isValidNativeVfCurve, type VfCurvePoint } from './vf-curve.ts';
 import type { ApplyResponse, VfCurveRange } from '../types.ts';
-import { vfCurveWithinAdoption, vfProfileSaveSettings, vfRestoreMatches, VF_SCAN_RESTORE_ORIGIN_TOLERANCE_V, type VfApplyResponse } from './vf-scan.ts';
+import { vfCurveWithinAdoption, vfProfileSaveSettings, vfRestoreMatches, VF_SEARCH_ADOPTION_MHZ, VF_SCAN_RESTORE_ORIGIN_TOLERANCE_V, type VfApplyResponse } from './vf-scan.ts';
 import { autoOcStageSupported, type AutoOcCapsLike } from './auto-oc.ts';
 import type { VfDiagnostic } from './vf-apply-outcome.ts';
 import type { VfUndervoltStatus } from '../vf-undervolt-runner.ts';
@@ -43,8 +43,10 @@ export async function verifyResultRestore(restore: () => Promise<void>, verify: 
   try { await restore(); return await verify() === true; } catch { return false; }
 }
 
-export type DeferredResult = { kind: 'success' } | { kind: 'write-error'; message: string; restored: boolean; profileActive: boolean; profileUnknown: boolean }
+export type DeferredResult = { kind: 'success' } | { kind: 'write-error'; message: string; restored: boolean; profileActive: boolean; profileUnknown: boolean; postWriteMismatch?: boolean }
   | { kind: 'save-error'; message: string; profileActive: boolean; profileUnknown: boolean };
+
+class VfPostWriteMismatch extends Error {}
 
 /** Deferred write failures never auto-restore without host-side exclusion. */
 export async function runDeferredResult(input: {
@@ -56,6 +58,7 @@ export async function runDeferredResult(input: {
     const profileActive = active === undefined || active !== null;
     return { kind: 'write-error', message: error instanceof Error ? error.message : String(error),
       restored: false,
+      ...(error instanceof VfPostWriteMismatch ? { postWriteMismatch: true } : {}),
       profileActive, profileUnknown: active === undefined };
   }
   try { await input.save(); await input.activate(); input.onSaved?.(); } catch (error) {
@@ -84,6 +87,7 @@ export function vfResultResponse(response: ApplyResponse): VfApplyResponse & {
     activationVerdict: per?.activationVerdict ?? null,
     topDeltaMhz: Number.isFinite(per?.topDeltaMhz) ? Number(per?.topDeltaMhz) : null,
     maxFrequencyDeltaMhz: Number.isFinite(per?.maxFrequencyDeltaMhz) ? Number(per?.maxFrequencyDeltaMhz) : null,
+    searchAdmission: per?.searchAdmission === true, originDriftMv: Number.isFinite(per?.originDriftMv) ? Number(per?.originDriftMv) : null,
     driverAdjusted: per?.driverAdjusted === true, message: typeof per?.message === 'string' && per.message.length > 0 ? per.message : null,
     vfDiagnostic: per?.vfDiagnostic ?? null, cleanupPending: typeof per?.cleanupPending === 'boolean' ? per.cleanupPending : null,
     deviceKey: per?.deviceKey ?? null };
@@ -159,13 +163,19 @@ export async function applyVerifiedVfResult(input: {
     result = await input.write(target, live);
   }
   const readBack = result.readBackCurve;
+  const searchAdopted = result.ok === true && result.driverAdjusted === true && result.searchAdmission === true;
+  const validReadBack = isValidNativeVfCurve(readBack, range) && readBack.length === target.length;
+  const topDelta = validReadBack ? Math.max(...readBack.map(p => p.freqMhz)) - Math.max(...target.map(p => p.freqMhz)) : Infinity;
   if (result.ok !== true || result.silentNoop === true || result.code === 'driver-noop'
     || result.cleanupPending === true || result.code === 'cleanup-pending'
     || result.vfDiagnostic?.code === 'VF_CLEANUP_PENDING' || input.cleanupPending()
     || result.activationVerdict === 'refused-upward' || result.code === 'readback-upward'
-    || !isValidNativeVfCurve(readBack, range) || !vfCurveWithinAdoption(target, readBack)
-    || !voltageWithinResultProof(target, readBack)) {
-    throw new Error('The driver did not verify the tuned VF curve' + (result.message ? ': ' + result.message : '.'));
+    || !validReadBack || topDelta > VF_SEARCH_ADOPTION_MHZ
+    || (searchAdopted ? !Number.isFinite(result.topDeltaMhz) || result.topDeltaMhz! > VF_SEARCH_ADOPTION_MHZ
+      : !vfCurveWithinAdoption(target, readBack) || !voltageWithinResultProof(target, readBack))) {
+    const message = 'The driver did not verify the tuned VF curve' + (result.message ? ': ' + result.message : '.');
+    if (!preWriteCaptureRefusal(result)) throw new VfPostWriteMismatch(message);
+    throw new Error(message);
   }
   return readBack.map((point) => ({ ...point }));
 }

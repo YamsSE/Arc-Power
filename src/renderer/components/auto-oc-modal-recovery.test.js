@@ -17,6 +17,13 @@ function section(text, start, end) {
 /** Strip the click handlers a render function legitimately installs. */
 const withoutClickHandlers = (body) => body.replace(/onClick: \(\) => void (run|runUndervolt)\(\)/g, '');
 
+test('deferred write failure copy is honest and post-write mismatch cannot retry', () => {
+  const body = section(modal, "if (transaction.kind === 'write-error') {", '} else {');
+  assert.match(body, /The pre-test settings were not automatically restored\./);
+  assert.match(body, /transaction\.restored \? ' ' \+ APPLY_FAILED_RESTORED_MESSAGE/);
+  assert.match(body, /!transaction\.postWriteMismatch/);
+});
+
 test('opening with an interrupted notice never starts a runner', () => {
   const refresh = section(modal, 'async function refresh(): Promise<void> {', 'function applyPatch(');
   const paint = section(modal, 'function paint(): void {', 'function resultLine(');

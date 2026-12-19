@@ -106,6 +106,10 @@ export function createDeferredResultOperations(deps: {
       write: async (requested, previous) => {
         const response = await applyWithDeadline({ vfCurve: requested, vfCurveBaseline: previous, vfCurveSearchAdmission: true }, binding);
         const result = vfResultResponse(response);
+        console.info('[Auto Tuning VF result] ' + JSON.stringify({ code: result.code ?? null,
+          searchAdmission: result.searchAdmission === true, topDeltaMhz: result.topDeltaMhz ?? null,
+          maxFrequencyDeltaMhz: result.maxFrequencyDeltaMhz ?? null, originDriftMv: result.originDriftMv ?? null,
+          readBackTopMhz: result.readBackCurve?.length ? Math.max(...result.readBackCurve.map(p => p.freqMhz)) : null }));
         deps.recordCleanup(result, snapshot.deviceKey);
         return result;
       },

@@ -2227,6 +2227,7 @@ fn apply_vf_curve_inner(
                 "frequencyDeltas": frequency.deltas,
                 "maxFrequencyDeltaMhz": frequency.max_abs_mhz,
                 "topDeltaMhz": top_delta,
+                "originDriftMv": origin_drift_mv,
                 "largeDeviations": large_deviations,
                 "message": if top_delta > 0 {
                     format!("Adopted the driver's re-solved curve (adopted-upward, top +{top_delta} MHz).")
@@ -2672,6 +2673,10 @@ mod tests {
             json!(true)
         );
         assert_eq!(result["perControl"]["vfCurve"]["topDeltaMhz"], json!(10));
+        assert_eq!(result["perControl"]["vfCurve"]["driverAdjusted"], json!(true));
+        assert_eq!(result["perControl"]["vfCurve"]["maxFrequencyDeltaMhz"], json!(60));
+        assert!(result["perControl"]["vfCurve"]["originDriftMv"].is_number());
+        assert_eq!(result["perControl"]["vfCurve"]["readBackCurve"], curve_json(&canonical(&[(810, 2010), (1050, 2560), (1210, 3010)])));
         assert_eq!(
             result["perControl"]["vfCurve"]["frequencyDeltas"],
             json!([10, 60, 10])
