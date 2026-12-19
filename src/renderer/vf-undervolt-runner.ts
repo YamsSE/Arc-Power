@@ -1386,7 +1386,7 @@ export async function runVfUndervolt(
         };
         emit();
         if (retest.cancelled) { cancelled = true; throw new Error('cancelled'); }
-        if (retest.tdr) throw new Error(retest.fatal ?? 'TDR ended the UV retest.');
+        if (retest.tdr || retest.sharedCause === 'thermal') throw new Error(retest.fatal ?? 'A fatal event ended the UV retest.');
         if (retest.hard) throw new Error(retest.fatal ?? 'a hard hardware event ended the UV retest.');
         if (ok) { consecutiveFailures = 0; return candidate; }
         consecutiveFailures += 1;
@@ -1429,9 +1429,9 @@ export async function runVfUndervolt(
       const effective = applied.curve;
       await options.sleep(VF_UNDERVOLT_SETTLE_SEC * 1000);
       const window = await runWindow(VF_UNDERVOLT_WINDOW_SEC, 'UV −' + candidate.targetMv + ' mV', true);
-      if (window.tdr) {
-        const detail = window.fatal ?? 'TDR ended the UV candidate.';
-        rowState(index, { ...window, state: 'failed', causes: [{ kind: 'tdr' }], detail });
+      if (window.tdr || window.sharedCause === 'thermal') {
+        const detail = window.fatal ?? 'A fatal event ended the UV candidate.';
+        rowState(index, { ...window, state: 'failed', causes: window.tdr ? [{ kind: 'tdr' }] : window.sharedCauses, detail });
         throw new Error(detail);
       }
       if (window.hard) {
@@ -1562,7 +1562,7 @@ export async function runVfUndervolt(
         };
         emit();
         if (retest.cancelled) { cancelled = true; throw new Error('cancelled'); }
-        if (retest.tdr) throw new Error(retest.fatal ?? 'TDR ended the UV coverage retest.');
+        if (retest.tdr || retest.sharedCause === 'thermal') throw new Error(retest.fatal ?? 'A fatal event ended the UV coverage retest.');
         if (retest.hard) throw new Error(retest.fatal ?? 'a hard hardware event ended the UV coverage retest.');
         if (!retestOk) {
           rowState(index, { state: 'unverified', unverified: true, causes: coverage.causes,

@@ -7,7 +7,7 @@ const copy = (curve) => curve.map((point) => ({ ...point }));
 
 function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false, cancelFails = false } = {}) {
   let time = 0, vram = start, live = copy(stock), next = 0, event = 0, eventAt = null, validations = 0, curveApplied = false;
-  const runs = new Map(), writes = [], saves = [], cancellations = [], cleared = [];
+  const runs = new Map(), writes = [], saves = [], cancellations = [], cleared = [], curveWrites = [];
   const api = {
     capture: async () => ({ stock: copy(stock), live: copy(live), range: { freqMinMhz: 500, freqMaxMhz: 3500 },
       baseline: { gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0, powerLimitW: 150, vramFreqOffsetGts: start },
@@ -22,7 +22,8 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
       const failed = failAt !== null && vram === failAt;
       if (failed) { event = 1; eventAt ??= time; }
       const fatalNow = (fatalValidation && run.validation && run.polls >= 3) || (lateFatal?.armed && vram === 2400)
-        || (fatalCandidate && curveApplied);
+        || (fatalCandidate === true && curveApplied);
+      const candidateThermal = fatalCandidate === 'thermal' && curveApplied;
       const softNow = failFirstValidation && run.validationIndex === 1 && run.polls >= 3;
       const terminal = run.validation && time - run.start >= run.seconds * 1000;
       return { state: fatalNow || softNow ? 'aborted' : terminal ? 'completed' : 'running', outcome: fatalNow ? 'tdr' : softNow ? 'artifact' : terminal ? 'passed' : null,
@@ -30,11 +31,11 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
         sampleCount: run.polls, artifactChecks: run.polls * 2, tdrCount: fatalNow || (failed && fatal === 'tdr') ? 1 : 0,
         artifactErrorCount: softNow || (failed && !fatal) ? 1 : 0, wheaErrorCount: failed && fatal === 'whea' ? 1 : 0,
         thresholdBreaches: 0, driverFaultCount: 0, gpuClockMhz: 1800, gpuVoltageV: null,
-        tempC: failed && fatal === 'thermal' ? 100 : 60, vramTempC: 70, vramClockMhz: vram,
+        tempC: candidateThermal || (failed && fatal === 'thermal') ? 100 : 60, vramTempC: 70, vramClockMhz: vram,
         workloadUniqueBytes: run.polls * 2e12, vramAllocationComplete: true, curveSamples: ring };
     },
     cancelSession: async () => { cancellations.push(time); if (cancelFails && event) throw new Error('cancel failed'); },
-    applyCurve: async (curve) => { curveApplied = true; live = copy(curve); return { ok: true, readBackCurve: copy(curve), driverAdjusted: false, silentNoop: false, cleanupPending: false, deviceKey: 'fake' }; },
+    applyCurve: async (curve) => { curveWrites.push(copy(curve)); curveApplied = true; live = copy(curve); return { ok: true, readBackCurve: copy(curve), driverAdjusted: false, silentNoop: false, cleanupPending: false, deviceKey: 'fake' }; },
     readCurve: async () => copy(live),
     applyVram: async (value) => { writes.push(value); if (value !== stuckAt) vram = value; return value; },
     readVram: async () => mismatchFallback && event && vram !== failAt ? vram + 3 : vram,
@@ -42,7 +43,7 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
     restoreMode: async () => {}, saveProfile: async (value) => { saves.push(value); return { saved: true, activated: true, status: 'success' }; },
     now: () => { time += 1000; return time; },
   };
-  return { api, writes, saves, cancellations, cleared, eventAt: () => eventAt };
+  return { api, writes, curveWrites, saves, cancellations, cleared, eventAt: () => eventAt };
 }
 const options = { isCancelled: () => false, onStatus: () => {}, sleep: async () => {}, pollMs: 100, deferApply: true };
 
@@ -92,6 +93,14 @@ test('VF candidate TDR stops before any VRAM writes or retest', async () => {
   assert.equal(result.resultReady, false);
   assert.deepEqual(writes, []);
   assert.equal(result.rows.some((row) => row.kind === 'validation' && row.state === 'passed'), false);
+});
+
+test('VF candidate thermal abort never retests a different curve', async () => {
+  const { api, curveWrites, writes } = rig({ fatalCandidate: 'thermal' });
+  const result = await runVfUndervolt(api, options);
+  assert.notEqual(result.phase, 'completed');
+  assert.equal(curveWrites.length, 1);
+  assert.deepEqual(writes, []);
 });
 
 test('VF late TDR after a passing VRAM rung stops without a fallback write', async () => {
