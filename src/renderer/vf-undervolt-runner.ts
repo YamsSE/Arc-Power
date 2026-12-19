@@ -2251,6 +2251,9 @@ export async function runVfUndervolt(
       if (vramStopReason) {
         status.winnerNote = [status.winnerNote, vramStopReason].filter((note): note is string => !!note).join(' ');
       }
+      if (vramPlan.note) {
+        status.winnerNote = [status.winnerNote, vramPlan.note].filter((note): note is string => !!note).join(' ');
+      }
       if (vramExcluded) {
         status.winnerNote = [status.winnerNote, 'VRAM overclock excluded; VRAM left unchanged.']
           .filter((note): note is string => !!note).join(' ');

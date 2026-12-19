@@ -1931,7 +1931,7 @@ export async function runAutoOc(
       }
     };
 
-    setStage('vram', { state: 'running', winner: stock, detail: null });
+    setStage('vram', { state: 'running', winner: stock, detail: vramStagePlan.note ?? null });
     let vramStopped: string | null = null;
     let vramBenignStop = false;
     const passing: number[] = [];
@@ -2267,10 +2267,12 @@ export async function runAutoOc(
     winners.vram = lastGood;
     status.vramValidated = typeof stock === 'number' && lastGood > stock + 1e-9;
     if (!anyPassed) status.message = vramNoStepHeadline(stock ?? 0);
+    const vramGridNote = vramStagePlan.note ?? null;
     setStage('vram', {
       state: lastGood !== null && stock !== null && lastGood > stock + 1e-9 ? 'passed' : 'held',
       winner: lastGood,
-      detail: vramStopped ?? (lastGood === stock ? 'Stock VRAM kept.' : 'VRAM ' + lastGood + ' MHz kept.'),
+      detail: [vramStopped ?? (lastGood === stock ? 'Stock VRAM kept.' : 'VRAM ' + lastGood + ' MHz kept.'), vramGridNote]
+        .filter((part): part is string => !!part).join(' '),
     });
 
     // Up to five 60 s validation rows: top, VRAM step-down, core step-down,

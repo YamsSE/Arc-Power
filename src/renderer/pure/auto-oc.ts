@@ -170,6 +170,8 @@ export interface AutoOcStagePlan {
   skipDetail: string | null;
   /** Requested VRAM rungs excluded because the native setter would move them. */
   unusableRungs?: { requested: number; mapped: number; native: number; reason: string }[];
+  /** Non-blocking explanation of excluded rungs; shown even when the stage runs. */
+  note?: string | null;
   /** Stability soak window for every step of THIS stage. */
   soakSeconds: number;
 }
@@ -459,18 +461,24 @@ export function planVramStage(input: AutoOcStageInput, options: AutoOcPlanOption
     steps.push(snapped);
   }
   const unique = dedupeSorted(steps);
+  const note = unusableRungs.length
+    ? unusableRungs.length + ' requested VRAM rung(s) skipped: native snap changes the device-grid target (e.g. requested '
+      + unusableRungs[0].requested + ' MHz maps to ' + unusableRungs[0].mapped + ' MHz, but the setter would emit '
+      + unusableRungs[0].native + ' MHz).'
+    : null;
   if (unique.length === 0) {
     const result = skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'at-ceiling', current, requestedStep,
       { vramTargetMhz: target });
-    if (unusableRungs.length) result.skipDetail = 'VRAM rungs unusable: native snap changes the device-grid target.';
+    if (note) result.skipDetail = note;
     result.unusableRungs = unusableRungs;
+    result.note = note;
     return result;
   }
   return {
     stage: 'vram', label: 'VRAM clock', units: 'MHz', control: 'vramFreqOffsetGts',
     supported: true, skipReason: null, current,
     steps: unique, stepSize: requestedStep, limit: target,
-    unusableRungs,
+    unusableRungs, note,
     skipDetail: null,
     soakSeconds: autoOcStageSoakSeconds('vram'),
   };

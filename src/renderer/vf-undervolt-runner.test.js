@@ -5,14 +5,14 @@ import { runVfUndervolt } from './vf-undervolt-runner.ts';
 const stock = Array.from({ length: 12 }, (_, i) => ({ voltageV: 0.7 + i * 0.02, freqMhz: 500 + i * 200 }));
 const copy = (curve) => curve.map((point) => ({ ...point }));
 
-function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false, cancelFails = false, hangFallback = null } = {}) {
+function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, min = 2000, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false, cancelFails = false, hangFallback = null } = {}) {
   let time = 0, vram = start, live = copy(stock), next = 0, event = 0, eventAt = null, validations = 0, curveApplied = false, candidatePolls = 0, curveAtFailure = null, curveWritesAtFailure = null;
   const runs = new Map(), writes = [], saves = [], cancellations = [], cleared = [], curveWrites = [], restores = [];
   const api = {
     capture: async () => ({ stock: copy(stock), live: copy(live), range: { freqMinMhz: 500, freqMaxMhz: 3500 },
       baseline: { gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0, powerLimitW: 150, vramFreqOffsetGts: start },
       deviceKey: 'fake', mode: 'advanced', powerLimitW: 150, vramMhz: start,
-      vram: { supported: true, current: start, range: { min: 2000, max, step } }, vramExcluded: false }),
+      vram: { supported: true, current: start, range: { min, max, step } }, vramExcluded: false }),
     journal: async () => {}, clearJournal: async () => { cleared.push(true); },
     startSession: async (seconds, options) => { const id = String(++next); const validation = !!options?.validation; runs.set(id, { seconds, validation, validationIndex: validation ? ++validations : 0, start: time, polls: 0, seq: 0 }); return id; },
     pollSession: async (id) => {
@@ -59,6 +59,13 @@ test('VF VRAM failure falls back to the last passing rung and freshly validates'
   assert.equal(result.phase, 'completed');
   assert.equal(result.winnerVramMhz, 2400);
   assert.ok(result.rows.some((row) => row.kind === 'validation' && row.state === 'passed'));
+});
+
+test('VF result names unusable VRAM rungs when the native grid would move them', async () => {
+  const { api } = rig({ min: 2301, max: 2601, step: 10 });
+  const result = await runVfUndervolt(api, options);
+  assert.equal(result.phase, 'completed', result.fatal ?? result.message);
+  assert.match(result.winnerNote ?? '', /native snap changes the device-grid target/i);
 });
 
 test('VF failed first VRAM rung retains the captured baseline and reports the reason', async () => {

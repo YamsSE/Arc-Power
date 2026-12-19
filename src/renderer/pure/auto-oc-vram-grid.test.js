@@ -12,6 +12,13 @@ test('VRAM ladder excludes a min-anchored rung that native snapping would move',
   assert.deepEqual(plan.steps, []);
   assert.match(plan.skipDetail ?? '', /2391.*2390|native.*snap/i);
   assert.deepEqual(plan.unusableRungs[0], { requested: 2400, mapped: 2391, native: 2390, reason: 'Native snap changes the device-grid target.' });
+  assert.match(plan.note ?? '', /requested 2400 MHz maps to 2391 MHz.*setter would emit 2390 MHz/);
+});
+
+test('VRAM note is absent when every rung is usable', () => {
+  const plan = planVramStage({ supported: true, current: 2375, range: { min: 2000, max: 2600, step: 5 } });
+  assert.equal(plan.note, null);
+  assert.deepEqual(plan.unusableRungs, []);
 });
 
 test('VRAM native GTS conversion deduplicates device-grid targets and respects cap', () => {
