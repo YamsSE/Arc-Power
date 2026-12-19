@@ -280,6 +280,17 @@ export interface ChangelogLatest {
   publishedAt: string | null;
 }
 
+export interface StabilityLivenessChallenge {
+  challengeId: string;
+  runId: string;
+  generation: number;
+  issuedAtMs: number;
+  deadlineMs: number;
+}
+
+export type StabilityLivenessAck = Pick<StabilityLivenessChallenge, 'challengeId' | 'runId' | 'generation'>;
+export interface StabilityLivenessAckResult { accepted: boolean; reason?: string }
+
 export interface ArcPowerApi {
   health(): Promise<HealthReport>;
   listDevices(): Promise<DeviceInfo[]>;
@@ -392,6 +403,7 @@ export interface ArcPowerApi {
   stabilityRunStart(payload: StabilityRunRequest): Promise<StabilityRunStatus>;
   stabilityRunStatus(runId?: string): Promise<StabilityRunStatus | null>;
   stabilityRunCancel(runId?: string): Promise<StabilityReport | StabilityRunStatus | null>;
+  stabilityRunLivenessAck(ack: StabilityLivenessAck): Promise<StabilityLivenessAckResult>;
   stabilityReportsList(): Promise<StabilityReport[]>;
   stabilityReportLatest(): Promise<StabilityReport | null>;
   overlayLayoutsList(): Promise<OverlayLayoutsEnvelope>;

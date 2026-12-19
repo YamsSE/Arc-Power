@@ -943,6 +943,15 @@ baseline-only until a later slice proves every mutation path participates.
 status document adds `runnerLease` and `livenessChallenge`. The private
 transport and role model are unchanged.
 
+The Auto Tuning core and VF runners subscribe while their run is active and
+answer a challenge immediately, only after the start response established the
+matching run and generation. A challenge arriving during start is held until
+that response; a reloaded renderer cannot adopt another run's lease. Duplicate
+and already-expired challenges are not answered again. A refusal or failed
+bridge call stops the renderer runner and warns that recovery may be in
+progress; it does not claim that recovery succeeded. An accepted answer does
+not remove render-fault evidence or establish stability.
+
 ### Verification limits
 
 Leases, challenge races, drain outcomes, takeover phases and the per-axis

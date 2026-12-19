@@ -37,6 +37,7 @@ import {
 import { formatAutoTuningSummary, formatRowFailure } from '../pure/window-verdict.ts';
 import { formatValidationRowFailure } from '../pure/validation-terminal.ts';
 import { toWindowStatus } from '../pure/window-status.ts';
+import { createRunnerLiveness } from '../pure/runner-liveness.ts';
 import { coreVramTempCell } from '../pure/temp-display.ts';
 import {
   AUTO_TUNING_UNSUPPORTED_NOTE, autoOcEntryVisible, autoOcLiveRunAllowed, autoTuningModelOf,
@@ -1727,7 +1728,7 @@ export function showAutoOcModal(
     }
   }
 
-  function liveApi(runId: string, startedAt: string, pushed: StabilityRunStatus[]): AutoOcRunApi {
+  function liveApi(runId: string, startedAt: string, pushed: StabilityRunStatus[], liveness: ReturnType<typeof createRunnerLiveness>): AutoOcRunApi {
     // The status channel returns null once a run is finalised, so the last
     // non-null status (usually the pushed terminal event) is the only proof.
     const lastSoak = new Map<string, AutoOcSoakStatus & { state: 'running' | 'completed' | 'aborted' }>();
@@ -1810,6 +1811,7 @@ export function showAutoOcModal(
         if (!outcome.ok) throw new Error(outcome.message);
       },
       startSoak: async (seconds: number, options?: { probeInterval?: number; validation?: boolean; loadProfile?: StabilityLoadProfile }) => {
+        liveness.beginStart();
         const run = await api.stabilityRunStart({
           deviceKey, cadenceMs: AUTO_OC_CADENCE_MS, durationSec: seconds,
           // The runner owns recovery, so the host never reverts this run.
@@ -1824,11 +1826,13 @@ export function showAutoOcModal(
           ...(options?.loadProfile === undefined ? {} : { loadProfile: options.loadProfile }),
         });
         noteRunnerLease(run);
+        liveness.adopt(run);
         return run.runId;
       },
       pollSoak: async (runId) => {
         const cached = lastSoak.get(runId) ?? null;
         const polled = await api.stabilityRunStatus(runId).catch(() => null);
+        if (polled) liveness.observe(polled);
         // An id the host no longer tracks answers `state: 'unknown'`, never
         // null. Treat it as "no data" (the cached/pushed proof still wins)
         // instead of mapping it to 'running' and stalling the step forever.
@@ -2245,6 +2249,13 @@ export function showAutoOcModal(
     // table is fed by the runner status (onStatus), never by this array, so
     // entries are dropped once pollSoak has folded them into its run cache.
     const pushed: StabilityRunStatus[] = [];
+    const liveness = createRunnerLiveness(
+      (ack) => api.stabilityRunLivenessAck(ack),
+      () => {
+        cancelled = true;
+        toast('warn', 'Auto Tuning recovery', 'The tuning run may be stale and recovery may be in progress. Wait for recovery to finish before tuning again.');
+      },
+    );
     try {
       if (!preview) {
         // Everything before the runner starts is a "pre-run" step: the journal
@@ -2316,6 +2327,7 @@ export function showAutoOcModal(
           // Only terminal entries are ever read; a running entry would sit
           // here for the rest of the run.
           unsubscribe = api.onStabilityStatus((entry) => {
+            liveness.observe(entry);
             if (entry.state === 'completed' || entry.state === 'aborted') pushed.push(entry);
           });
         } catch (caught) {
@@ -2350,7 +2362,7 @@ export function showAutoOcModal(
           ? preRunState.vramFreqOffsetGts
           : null,
       };
-      const runner = preview ? previewApi() : liveApi(runId, startedAt, pushed);
+      const runner = preview ? previewApi() : liveApi(runId, startedAt, pushed, liveness);
       progressPlan = runPlan;
       progressPhase = 'running';
       progressHadProfile = false;
@@ -2431,6 +2443,7 @@ export function showAutoOcModal(
       lastMessage = caught instanceof Error ? caught.message : String(caught);
       toast('error', 'Auto Tuning could not run', lastMessage);
     } finally {
+      liveness.close();
       unsubscribe?.();
       running = false;
       releaseOperation(runToken);
@@ -2894,6 +2907,14 @@ export function showAutoOcModal(
         ? capture.baseline.vramFreqOffsetGts
         : (typeof currentState?.vramFreqOffsetGts === 'number' ? currentState.vramFreqOffsetGts : null),
     };
+    const liveness = createRunnerLiveness(
+      (ack) => api.stabilityRunLivenessAck(ack),
+      () => {
+        undervoltCancelled = true;
+        toast('warn', 'Auto Tuning recovery', 'The tuning run may be stale and recovery may be in progress. Wait for recovery to finish before tuning again.');
+      },
+    );
+    const unsubscribeLiveness = api.onStabilityStatus((entry) => liveness.observe(entry));
     const uvApi: VfUndervoltApi = {
       capture: async () => capture,
       journal: async (entry) => {
@@ -2913,6 +2934,7 @@ export function showAutoOcModal(
       },
       clearJournal: async () => { await api.autoOcJournalClear(); },
       startSession: async (seconds, options) => {
+        liveness.beginStart();
         const run = await api.stabilityRunStart({
           deviceKey, cadenceMs: AUTO_OC_CADENCE_MS, durationSec: seconds,
           onAbort: 'none',
@@ -2920,6 +2942,7 @@ export function showAutoOcModal(
           ...(options?.loadProfile === undefined ? {} : { loadProfile: options.loadProfile }),
           ...(options?.probeInterval === undefined ? {} : { probeInterval: options.probeInterval }),
         });
+        liveness.adopt(run);
         return run.runId;
       },
       pollSession: async (id) => {
@@ -2927,6 +2950,7 @@ export function showAutoOcModal(
           api.stabilityRunStatus(id).catch(() => null),
           device ? api.telemetryLatest(device.id).catch(() => null) : Promise.resolve(null),
         ]);
+        if (latest) liveness.observe(latest);
         // `state: 'unknown'` is the host saying "no such run", not a live sample.
         if (!latest || latest.state === 'unknown') return null;
         const total = Number(latest.whea?.errorCount ?? 0);
@@ -3147,6 +3171,8 @@ export function showAutoOcModal(
       lastMessage = caught instanceof Error ? caught.message : String(caught);
       toast('error', 'VF Undervolt could not run', lastMessage);
     } finally {
+      liveness.close();
+      unsubscribeLiveness();
       undervoltRun = false;
       releaseOperation(uvToken);
       void refresh();
