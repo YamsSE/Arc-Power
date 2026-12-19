@@ -1386,25 +1386,7 @@ export async function runVfUndervolt(
         };
         emit();
         if (retest.cancelled) { cancelled = true; throw new Error('cancelled'); }
-        if (retest.tdr && !retest.otherHard) {
-          // Consecutive-failure ladder: a TDR at the retest steps the
-          // primary (curve) axis down one rung - shallower passing
-          // candidate, then stock - bounded by the attempt loop. The
-          // shared counter advances across soft/TDR failures in this chain
-          // and resets only on a passing 60 s retest (ok below).
-          consecutiveFailures += 1;
-          const copy = passing.length > 0 || candidate.deltaMv !== 0 ? TDR_RECOVERY_COPY_LAST_STABLE : TDR_RECOVERY_COPY_STOCK;
-          status.rows[row] = { ...status.rows[row], state: 'failed', causes: [{ kind: 'tdr' }], detail: copy };
-          emit();
-          if (consecutiveFailures >= 3) { passing.pop(); return null; }
-          await restartSession();
-          passing.pop();
-          candidate = passing.length > 0 ? passing[passing.length - 1]
-            : (candidate.deltaMv !== 0
-              ? { curve: stock, requested: stock, mean: obs0, deltaMv: 0, measured: false, targetMv: 0 }
-              : null);
-          continue;
-        }
+        if (retest.tdr) throw new Error(retest.fatal ?? 'TDR ended the UV retest.');
         if (retest.hard) throw new Error(retest.fatal ?? 'a hard hardware event ended the UV retest.');
         if (ok) { consecutiveFailures = 0; return candidate; }
         consecutiveFailures += 1;
@@ -1415,14 +1397,6 @@ export async function runVfUndervolt(
             : null);
       }
       return null;
-    };
-    const tdrRecoveryCopy = (): string => (passing.length > 0 || (best !== null && best.deltaMv !== 0) ? TDR_RECOVERY_COPY_LAST_STABLE : TDR_RECOVERY_COPY_STOCK);
-    const recoverFromTdr = async (liveCurve: VfCurvePoint[] | null): Promise<Best | null> => {
-      await restartSession();
-      const restored = await restoreAcceptedUv();
-      const retested = await retestCandidate(restored, liveCurve);
-      if (retested) best = retested;
-      return retested;
     };
     let candidateRow = baselineRows;
     let stoppedByLimit = false;
@@ -1455,15 +1429,10 @@ export async function runVfUndervolt(
       const effective = applied.curve;
       await options.sleep(VF_UNDERVOLT_SETTLE_SEC * 1000);
       const window = await runWindow(VF_UNDERVOLT_WINDOW_SEC, 'UV −' + candidate.targetMv + ' mV', true);
-      if (window.tdr && !window.otherHard) {
-        consecutiveFailures += 1;
-        rowState(index, { ...window, state: 'failed', causes: [{ kind: 'tdr' }], detail: tdrRecoveryCopy() });
-        if (consecutiveFailures > 3) throw new Error('TDR/device-removed occurred repeatedly and the recovery ladder is exhausted; restoring the pre-sweep settings.');
-        const retestedBest = await recoverFromTdr(effective);
-        if (retestedBest) best = retestedBest;
-        stoppedByLimit = true;
-        await ensureLiveSession();
-        break;
+      if (window.tdr) {
+        const detail = window.fatal ?? 'TDR ended the UV candidate.';
+        rowState(index, { ...window, state: 'failed', causes: [{ kind: 'tdr' }], detail });
+        throw new Error(detail);
       }
       if (window.hard) {
         // HARD (TDR/device-removed, driver-fault, WHEA, Sysman): abort/revert.
@@ -1593,17 +1562,7 @@ export async function runVfUndervolt(
         };
         emit();
         if (retest.cancelled) { cancelled = true; throw new Error('cancelled'); }
-        if (retest.tdr && !retest.otherHard) {
-          consecutiveFailures += 1;
-          const copy = tdrRecoveryCopy();
-          status.rows[retestRow] = { ...status.rows[retestRow], state: 'failed', causes: [{ kind: 'tdr' }], detail: copy };
-          emit();
-          rowState(index, { state: 'failed', causes: [{ kind: 'tdr' }], detail: copy });
-          const retestedBest = await recoverFromTdr(effective);
-          if (retestedBest) best = retestedBest;
-          stoppedByLimit = true;
-          break;
-        }
+        if (retest.tdr) throw new Error(retest.fatal ?? 'TDR ended the UV coverage retest.');
         if (retest.hard) throw new Error(retest.fatal ?? 'a hard hardware event ended the UV coverage retest.');
         if (!retestOk) {
           rowState(index, { state: 'unverified', unverified: true, causes: coverage.causes,
