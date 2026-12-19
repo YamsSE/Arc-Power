@@ -1842,6 +1842,7 @@ export async function runAutoOc(
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         status.failure = { stage: 'vram', at: value, outcome: 'step-back', detail };
+        status.cleanupPending = true;
         fatalError = true;
         return false;
       }
@@ -2187,7 +2188,13 @@ export async function runAutoOc(
       return false;
     }
     if (vramStopped !== null) {
-      try { await api.cancelSoak(runId); } catch { /* drain below */ }
+      try { await api.cancelSoak(runId); }
+      catch (error) {
+        status.cleanupPending = true;
+        status.failure = { stage: 'vram', at: lastGood, outcome: 'cancellation', detail: error instanceof Error ? error.message : String(error) };
+        fatalError = true;
+        return false;
+      }
       await settleRecovery(runId, null);
     }
     if (!await applyVramValue(lastGood, true)) return false;
@@ -3481,7 +3488,7 @@ export async function runAutoOc(
         status.restored = false;
         status.restoreError = error instanceof Error ? error.message : String(error);
       }
-      if (status.restored) {
+      if (status.restored && !status.cleanupPending) {
         status.journalCleared = await clearJournalWithRetry();
         status.cleanupPending = !status.journalCleared;
       }

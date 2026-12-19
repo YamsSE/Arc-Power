@@ -312,6 +312,26 @@ test('an inconclusive first VRAM step falls back to baseline and validates the r
   assert.ok(status.steps.some((step) => step.finalValidation && step.state === 'passed'));
 });
 
+test('OC failed VRAM cancellation blocks fallback and retains recovery evidence', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425] };
+  let eventWrites = null;
+  const rig = hostRig((run) => {
+    if (run.seconds >= 400 && run.polls >= 10) {
+      eventWrites ??= rig.applies.length;
+      return hostTerminal({ outcome: 'warning', sampleCount: 100, artifactChecks: 200, verdictClass: 'inconclusive', verdictReasons: [{ code: 'fresh-ratio-low', class: 'inconclusive' }] });
+    }
+    return null;
+  });
+  rig.api.cancelSoak = async () => { if (eventWrites !== null) throw new Error('cancel failed'); };
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  assert.notEqual(eventWrites, null);
+  assert.notEqual(status.phase, 'completed');
+  assert.equal(status.cleanupPending, true);
+  assert.equal(status.journalCleared, false);
+  assert.equal(rig.applies.length, eventWrites);
+});
+
 test('a benign combined-validation warning is kept with a note', async () => {
   const vramPlan = hostPlan([25, 50]);
   vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425] };
