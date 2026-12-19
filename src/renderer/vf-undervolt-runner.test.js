@@ -1,0 +1,62 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { runVfUndervolt } from './vf-undervolt-runner.ts';
+
+const stock = Array.from({ length: 12 }, (_, i) => ({ voltageV: 0.7 + i * 0.02, freqMhz: 500 + i * 200 }));
+const copy = (curve) => curve.map((point) => ({ ...point }));
+
+function rig({ failAt = null, fatal = null, mismatchFallback = false } = {}) {
+  let time = 0, vram = 2375, live = copy(stock), next = 0, event = 0;
+  const runs = new Map(), writes = [], saves = [], cancellations = [];
+  const api = {
+    capture: async () => ({ stock: copy(stock), live: copy(live), range: { freqMinMhz: 500, freqMaxMhz: 3500 },
+      baseline: { gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0, powerLimitW: 150, vramFreqOffsetGts: 2375 },
+      deviceKey: 'fake', mode: 'advanced', powerLimitW: 150, vramMhz: 2375,
+      vram: { supported: true, current: 2375, range: { min: 2000, max: 2450, step: 5 } }, vramExcluded: false }),
+    journal: async () => {}, clearJournal: async () => {},
+    startSession: async (seconds, options) => { const id = String(++next); runs.set(id, { seconds, validation: !!options?.validation, start: time, polls: 0, seq: 0 }); return id; },
+    pollSession: async (id) => {
+      const run = runs.get(id); if (!run) return null;
+      run.polls++;
+      const ring = Array.from({ length: 8 }, (_, i) => ({ s: ++run.seq, l: ['h', 'm', 'l'][i % 3], f: 1000 + i * 120 }));
+      const failed = failAt !== null && vram === failAt;
+      if (failed) event = 1;
+      const terminal = run.validation && time - run.start >= run.seconds * 1000;
+      return { state: terminal ? 'completed' : 'running', outcome: terminal ? 'passed' : null,
+        sampleCount: run.polls, artifactChecks: run.polls * 2, tdrCount: failed && fatal === 'tdr' ? 1 : 0,
+        artifactErrorCount: failed && !fatal ? 1 : 0, wheaErrorCount: failed && fatal === 'whea' ? 1 : 0,
+        thresholdBreaches: 0, driverFaultCount: 0, gpuClockMhz: 1800, gpuVoltageV: null,
+        tempC: failed && fatal === 'thermal' ? 100 : 60, vramTempC: 70, vramClockMhz: vram,
+        workloadUniqueBytes: run.polls * 2e12, vramAllocationComplete: true, curveSamples: ring };
+    },
+    cancelSession: async () => { cancellations.push(time); },
+    applyCurve: async (curve) => { live = copy(curve); return { ok: true, readBackCurve: copy(curve), driverAdjusted: false, silentNoop: false, cleanupPending: false, deviceKey: 'fake' }; },
+    readCurve: async () => copy(live),
+    applyVram: async (value) => { writes.push(value); vram = value; return value; },
+    readVram: async () => mismatchFallback && event && vram !== failAt ? vram + 3 : vram,
+    restoreCurve: async () => { live = copy(stock); }, restoreBaseline: async () => {}, verifyBaseline: async () => true,
+    restoreMode: async () => {}, saveProfile: async (value) => { saves.push(value); return { saved: true, activated: true, status: 'success' }; },
+    now: () => { time += 1000; return time; },
+  };
+  return { api, writes, saves, cancellations };
+}
+const options = { isCancelled: () => false, onStatus: () => {}, sleep: async () => {}, pollMs: 100, deferApply: true };
+
+test('VF VRAM failure falls back to the last passing rung and freshly validates', async () => {
+  const { api, writes } = rig({ failAt: 2425 });
+  const result = await runVfUndervolt(api, options);
+  assert.ok(writes.includes(2400), JSON.stringify({ phase: result.phase, fatal: result.fatal, message: result.message, rows: result.rows.map((r) => ({ state: r.state, detail: r.detail })) }));
+  assert.ok(writes.includes(2425));
+  assert.equal(writes.at(-1), 2400);
+  assert.equal(result.phase, 'completed');
+  assert.equal(result.winnerVramMhz, 2400);
+  assert.ok(result.rows.some((row) => row.kind === 'validation' && row.state === 'passed'));
+});
+
+test('VF fatal WHEA wins over VRAM fallback and never produces a result', async () => {
+  const { api, writes } = rig({ failAt: 2425, fatal: 'whea' });
+  const result = await runVfUndervolt(api, options);
+  assert.ok(writes.includes(2425), result.fatal ?? result.message);
+  assert.notEqual(result.phase, 'completed');
+  assert.equal(result.resultReady, false);
+});

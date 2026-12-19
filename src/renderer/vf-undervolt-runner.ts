@@ -1872,6 +1872,16 @@ export async function runVfUndervolt(
           await options.sleep(VF_UNDERVOLT_SETTLE_SEC * 1000);
           let window = await runWindow(VF_UNDERVOLT_WINDOW_SEC, 'VRAM ' + step, true, false, true, beforeWrite);
           if (window.cancelled) { cancelled = true; break; }
+          const faultSample = lastWindowSample();
+          const faultReason = String(faultSample?.abortReason ?? '');
+          if (window.tdr || Number(faultSample?.tdrCount ?? 0) > Number(beforeWrite.tdrCount ?? 0)
+            || Number(faultSample?.wheaErrorCount ?? 0) > Number(beforeWrite.wheaErrorCount ?? 0)
+            || ['tdr', 'device-removed', 'whea', 'gpu-temperature'].includes(faultReason)
+            || (window.tempC !== null && window.tempC > abortC)) {
+            const detail = 'Fatal hardware event during VRAM ' + step + ' MHz; no fallback validation is permitted.';
+            rowState(index, { ...window, state: 'failed', vramMhz: step, detail });
+            throw new Error(detail);
+          }
           if (window.tdr && !window.otherHard) {
             consecutiveFailures += 1;
             rowState(index, { state: 'failed', causes: [{ kind: 'tdr' }], vramMhz: step, detail: tdrRecoveryCopy() });
