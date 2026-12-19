@@ -17,6 +17,12 @@ function section(text, start, end) {
 /** Strip the click handlers a render function legitimately installs. */
 const withoutClickHandlers = (body) => body.replace(/onClick: \(\) => void (run|runUndervolt)\(\)/g, '');
 
+test('VF cancellation adapter propagates host cancellation errors', () => {
+  const adapter = section(modal, 'cancelSession: async (id)', 'applyCurve: async');
+  assert.match(adapter, /await api\.stabilityRunCancel\(id\)/);
+  assert.doesNotMatch(adapter, /\.catch\(/);
+});
+
 test('opening with an interrupted notice never starts a runner', () => {
   const refresh = section(modal, 'async function refresh(): Promise<void> {', 'function applyPatch(');
   const paint = section(modal, 'function paint(): void {', 'function resultLine(');

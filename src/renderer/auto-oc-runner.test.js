@@ -26,6 +26,7 @@ async function scenario(retests = ['passed'], options = {}) {
     },
     pollSoak: async (id) => {
       const run = runs.get(id); if (!run) return null;
+      if (run.cancelled) return { state: 'aborted', outcome: 'cancelled' };
       run.polls++;
       const initialTdr = vram === 2500 && !run.validation && run.polls >= 3 && !injected;
       if (initialTdr) injected = true;
@@ -38,7 +39,7 @@ async function scenario(retests = ['passed'], options = {}) {
         artifactErrorCount: 0, thresholdBreaches: 0, driverFaultCount: 0, whea: { errorCount: 0 }, workloadUniqueBytes: run.polls * 2e12,
         workloadFramesInFlight: 3, vramAllocationComplete: true, metrics: { currentTempC: 60, vramTempC: 70, vramClockMhz: vram } };
     },
-    cancelSoak: async (id) => { if (options.dropEvidenceOnCancel && runs.get(id)?.result === 'stale-tdr') runs.get(id).lostEvidence = true; }, restoreBaseline: async () => { restored = true; }, verifyBaseline: async () => options.verifiedRestore !== false,
+    cancelSoak: async (id) => { const run = runs.get(id); if (run) run.cancelled = true; if (options.dropEvidenceOnCancel && run?.result === 'stale-tdr') run.lostEvidence = true; }, restoreBaseline: async () => { restored = true; }, verifyBaseline: async () => options.verifiedRestore !== false,
     preserveCurve: async () => {}, restoreMode: async () => 'stock', setMode: async (mode) => mode,
     saveProfile: async () => { saved++; return { saved: true, activated: true, status: 'success' }; }, now: () => { time += 1000; return time; },
   };
@@ -47,71 +48,16 @@ async function scenario(retests = ['passed'], options = {}) {
   return { status, states, injected, retestCount, restored, recoveryCoreApplies, saved };
 }
 
-test('VRAM TDR recovery emits separate applying and soaking rows for its combined retest', async () => {
-  const { status, states, injected, recoveryCoreApplies } = await scenario();
+test('VRAM TDR is fatal and never starts a recovery retest or saves', async () => {
+  const { status, injected, retestCount, restored, recoveryCoreApplies, saved } = await scenario();
   assert.equal(injected, true);
-  assert.ok(recoveryCoreApplies > 0, 'core must be verified again after the TDR');
-  assert.equal(status.steps.find((row) => row.stage === 'vram' && row.value === 2500)?.outcome, 'tdr');
-  for (const state of states.filter((entry) => entry.steps.some((row) => row.chip === 'retest' && row.state === 'applying'))) {
-    assert.doesNotMatch(state.steps.find((row) => row.stage === 'vram' && row.value === 2500)?.detail ?? '', /restored|retested/i);
-  }
-  const observed = states.flatMap((state) => state.steps.filter((row) => row.chip === 'retest').map((row) => row.state));
-  assert.ok(observed.includes('applying'));
-  assert.ok(observed.includes('soaking'));
-  assert.ok(status.steps.some((row) => row.chip === 'retest' && row.state === 'passed'));
-});
-
-test('each recovery rung can pass without losing the original failed row', async () => {
-  for (let count = 1; count <= 3; count++) {
-    const { status } = await scenario([...Array(count - 1).fill('tdr'), 'passed']);
-    const rows = status.steps.filter((row) => row.chip === 'retest');
-    assert.equal(rows.length, count);
-    assert.equal(rows.at(-1).state, 'passed');
-    assert.equal(status.steps.find((row) => row.stage === 'vram' && row.value === 2500)?.outcome, 'tdr');
-  }
-});
-
-test('a passing recovery tuple retains deferred and immediate save semantics', async () => {
-  const deferred = await scenario();
-  const immediate = await scenario(['passed'], { immediate: true });
-  assert.equal(deferred.saved, 0);
-  assert.equal(deferred.status.resultReady, true);
-  assert.equal(immediate.saved, 1);
-  assert.equal(immediate.status.profileActivated, true);
-});
-
-test('a stale final rung is not attributed to the earlier TDR without current evidence', async () => {
-  for (const [result, expected] of [['stale', 'workload-hung'], ['stale-tdr', 'tdr']]) {
-    const { status, restored } = await scenario(['tdr', 'tdr', result]);
-    assert.equal(status.failure?.outcome, expected);
-    assert.equal(restored, true);
-    assert.equal(status.steps.find((row) => row.stage === 'vram' && row.value === 2500)?.outcome, 'tdr');
-  }
-});
-
-test('a later terminal poll cannot erase TDR evidence already seen in the stale window', async () => {
-  const { status } = await scenario(['tdr', 'tdr', 'stale-tdr'], { dropEvidenceOnCancel: true });
-  assert.equal(status.failure?.outcome, 'tdr');
-});
-
-test('a later running poll cannot erase TDR evidence seen earlier in this recovery window', async () => {
-  const { status } = await scenario(['tdr', 'tdr', 'stale-tdr-early']);
-  assert.equal(status.failure?.outcome, 'tdr');
-});
-
-test('start failures and missing readback are not reported as a verified recovery', async () => {
-  const failure = await scenario(['passed'], { startFailure: true, verifiedRestore: false });
-  assert.notEqual(failure.status.failure?.outcome, 'tdr');
-  assert.equal(failure.status.restored, false);
-  const missing = await scenario(['passed'], { missingReadback: true });
-  assert.notEqual(missing.status.steps.find((row) => row.chip === 'retest')?.state, 'passed');
-});
-
-test('cancellation during the recovery soak does not claim a passing rung', async () => {
-  const { status, restored } = await scenario(['passed'], { cancelRecovery: true });
+  assert.equal(status.validated, false);
+  assert.equal(status.resultReady, false);
+  assert.equal(retestCount, 0);
+  assert.equal(recoveryCoreApplies, 0);
+  assert.equal(saved, 0);
   assert.equal(restored, true);
-  assert.equal(status.steps.find((row) => row.chip === 'retest')?.state, 'skipped');
-  assert.equal(status.phase, 'cancelled');
+  assert.equal(status.steps.find((row) => row.stage === 'vram' && row.value === 2500)?.outcome, 'tdr');
 });
 
 // ---------------------------------------------------------------------------
@@ -146,15 +92,19 @@ function hostRig(terminalFor = () => null) {
   let clock = 0;
   let seq = 0;
   let vram = 2400;
+  let core = 0;
   const runs = new Map();
   const restores = [];
   const verifies = [];
   const saves = [];
   const journals = [];
+  const cancellations = [];
+  const cancelledRuns = new Set();
+  const applies = [];
   const api = {
     journal: async (entry) => { journals.push(entry); },
     clearJournal: async () => {},
-    applyControl: async (stage, value) => { if (stage === 'vram') vram = value; },
+    applyControl: async (stage, value) => { applies.push({ stage, value }); if (stage === 'vram') vram = value; if (stage === 'core') core = value; },
     readVram: async () => vram,
     startSoak: async (seconds, options) => {
       const id = 'host-run-' + (++seq);
@@ -164,16 +114,17 @@ function hostRig(terminalFor = () => null) {
     pollSoak: async (id) => {
       const run = runs.get(id);
       if (!run) return null;
+      if (cancelledRuns.has(id)) return hostTerminal({ state: 'aborted', outcome: 'cancelled' });
       run.polls += 1;
-      return terminalFor(run) ?? hostRunning(run);
+      return terminalFor(run, { vram, core, clock }) ?? hostRunning(run);
     },
-    cancelSoak: async () => {},
+    cancelSoak: async (id) => { cancellations.push(clock); cancelledRuns.add(id); },
     restoreBaseline: async () => { restores.push(1); },
     verifyBaseline: async () => { verifies.push(1); return true; },
     preserveCurve: async () => {},
     restoreMode: async () => 'stock',
     setMode: async (mode) => mode,
-    saveProfile: async () => { saves.push(1); return { saved: true, activated: true, status: 'success' }; },
+    saveProfile: async (profile) => { saves.push(profile); return { saved: true, activated: true, status: 'success' }; },
     now: () => { clock += 1; return clock; },
   };
   const options = {
@@ -183,8 +134,201 @@ function hostRig(terminalFor = () => null) {
     pollMs: 100,
     deferApply: true,
   };
-  return { api, options, restores, verifies, saves, journals, runs };
+  return { api, options, restores, verifies, saves, journals, runs, cancellations, applies };
 }
+
+test('VRAM 2450 to 2460 is verified as a ten MHz rung, not a 25 MHz no-movement', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2450, 2460] };
+  const rig = hostRig((run) => run.validation && run.polls >= 3 ? hostTerminal() : null);
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  const row = status.steps.find((step) => step.stage === 'vram' && step.value === 2460);
+  assert.notEqual(row?.outcome, 'no-move');
+  assert.equal(row?.state, 'passed');
+});
+
+test('OC core TDR stops without testing another tuning candidate', async () => {
+  let injected = false, appliesAtTdr = 0;
+  const rig = hostRig((run, state) => {
+    if (run.seconds === 120 && state.core >= 50 && run.polls >= 10 && !injected) {
+      injected = true;
+      appliesAtTdr = rig.applies.length;
+      return hostTerminal({ state: 'aborted', outcome: 'tdr', abortReason: 'tdr', tdrCount: 1 });
+    }
+    return null;
+  });
+  const status = await runAutoOc(hostPlan(), baseline, rig.api, rig.options);
+  assert.equal(injected, true);
+  assert.notEqual(status.phase, 'completed');
+  assert.equal(status.resultReady, false);
+  assert.equal(status.steps.some((row) => row.chip === 'retest'), false);
+  assert.equal(rig.applies.length, appliesAtTdr, 'no tuning write follows the TDR: ' + JSON.stringify({ applies: rig.applies, failure: status.failure, steps: status.steps }));
+});
+
+test('OC core retest TDR after a first-step TDR is fatal', async () => {
+  let injected = false, appliesAtTdr = 0;
+  const corePlan = hostPlan([25]);
+  corePlan.stages[1] = { ...corePlan.stages[1], skipReason: null, steps: [2425] };
+  const rig = hostRig((run, state) => {
+    if (!run.validation && state.core === 25 && run.polls >= 10 && !injected) {
+      injected = true;
+      appliesAtTdr = rig.applies.length;
+      return hostTerminal({ state: 'aborted', outcome: 'tdr', abortReason: 'tdr', tdrCount: 1 });
+    }
+    if (injected && run.seconds === 60 && run.polls >= 3) {
+      return hostTerminal({ state: 'aborted', outcome: 'tdr', abortReason: 'tdr', tdrCount: 1 });
+    }
+    return null;
+  });
+  const status = await runAutoOc(corePlan, baseline, rig.api, rig.options);
+  assert.equal(injected, true);
+  assert.notEqual(status.phase, 'completed');
+  assert.equal(status.resultReady, false);
+  assert.equal(rig.applies.length, appliesAtTdr, 'no tuning write after the TDR: ' + JSON.stringify({ failure: status.failure, applies: rig.applies, steps: status.steps.map((row) => ({ state: row.state, chip: row.chip, outcome: row.outcome })) }));
+});
+
+test('OC final core validation TDR does not reapply a tuning rung', async () => {
+  let eventWrites = null;
+  const rig = hostRig((run) => {
+    if (run.validation && run.polls >= 3) {
+      eventWrites ??= rig.applies.length;
+      return hostTerminal({ state: 'aborted', outcome: 'tdr', abortReason: 'tdr', tdrCount: 1 });
+    }
+    return null;
+  });
+  const status = await runAutoOc(hostPlan(), baseline, rig.api, rig.options);
+  assert.notEqual(eventWrites, null);
+  assert.notEqual(status.phase, 'completed');
+  assert.equal(rig.applies.length, eventWrites);
+});
+
+test('OC power-limit TDR never starts a recovery retest', async () => {
+  const plPlan = hostPlan();
+  plPlan.stages.unshift({ stage: 'pl', label: 'Power limit', units: 'W', control: 'powerLimitW', supported: true,
+    skipReason: null, current: 150, steps: [160], stepSize: 10, limit: 160, skipDetail: null, soakSeconds: 5 });
+  let eventWrites = null;
+  const rig = hostRig((run) => {
+    if (run.seconds === 5 && run.polls >= 3) {
+      eventWrites ??= rig.applies.length;
+      return hostTerminal({ state: 'aborted', outcome: 'tdr', abortReason: 'tdr', tdrCount: 1 });
+    }
+    return null;
+  });
+  const status = await runAutoOc(plPlan, baseline, rig.api, rig.options);
+  assert.notEqual(eventWrites, null);
+  assert.notEqual(status.phase, 'completed');
+  assert.equal(rig.applies.length, eventWrites);
+});
+
+test('OC power-limit artifact requests cancellation within one second', async () => {
+  const plPlan = hostPlan();
+  plPlan.stages.unshift({ stage: 'pl', label: 'Power limit', units: 'W', control: 'powerLimitW', supported: true,
+    skipReason: null, current: 150, steps: [160], stepSize: 10, limit: 160, skipDetail: null, soakSeconds: 5 });
+  let eventAt = null;
+  const rig = hostRig((run, state) => {
+    if (run.seconds === 5 && run.polls >= 3) {
+      eventAt ??= state.clock;
+      return { ...hostRunning(run), artifactErrorCount: 1 };
+    }
+    return null;
+  });
+  rig.options.pollMs = 1000;
+  await runAutoOc(plPlan, baseline, rig.api, rig.options);
+  assert.notEqual(eventAt, null);
+  const cancellation = rig.cancellations.find((time) => time >= eventAt);
+  assert.ok(cancellation !== undefined && cancellation - eventAt <= 1000, `event ${eventAt}, cancellations ${rig.cancellations}`);
+});
+
+test('OC core-window artifact requests cancellation within one second', async () => {
+  let eventAt = null;
+  const rig = hostRig((run, state) => {
+    if (run.seconds === 120 && state.core === 25 && run.polls >= 10) {
+      eventAt ??= state.clock;
+      return { ...hostRunning(run), artifactErrorCount: 1 };
+    }
+    return null;
+  });
+  rig.options.pollMs = 1000;
+  await runAutoOc(hostPlan(), baseline, rig.api, rig.options);
+  assert.notEqual(eventAt, null);
+  const cancellation = rig.cancellations.find((time) => time >= eventAt);
+  assert.ok(cancellation !== undefined && cancellation - eventAt <= 1000, `event ${eventAt}, cancellations ${rig.cancellations}`);
+});
+
+test('combined VRAM validation TDR stops instead of testing a lower tuple', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425, 2450] };
+  const rig = hostRig((run) => run.seconds === 90 && run.polls >= 3
+    ? hostTerminal({ state: 'aborted', outcome: 'tdr', abortReason: 'tdr', tdrCount: 1 }) : null);
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  assert.equal(status.validated, false);
+  assert.equal(status.resultReady, false);
+  assert.equal(status.steps.filter((row) => row.finalValidation).length, 1);
+});
+
+test('OC validation fallback requires independent VRAM readback', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425, 2450] };
+  let firstValidation = null, failed = false, fallbackWrite = false;
+  const rig = hostRig((run) => {
+    if (run.seconds === 90) {
+      firstValidation ??= run.id;
+      if (run.id === firstValidation && run.polls >= 3) {
+        failed = true;
+        return hostTerminal({ outcome: 'artifact', artifactErrorCount: 1, verdictClass: 'setting' });
+      }
+    }
+    return null;
+  });
+  const apply = rig.api.applyControl;
+  const read = rig.api.readVram;
+  rig.api.applyControl = async (stage, value) => { if (failed && stage === 'vram' && value === 2425) fallbackWrite = true; await apply(stage, value); };
+  rig.api.readVram = async () => fallbackWrite ? null : read();
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  assert.equal(fallbackWrite, true);
+  assert.notEqual(status.phase, 'completed');
+  assert.equal(status.resultReady, false);
+  assert.equal(status.cleanupPending, true);
+  assert.equal(status.steps.filter((row) => row.finalValidation).length, 1);
+});
+
+test('OC cancels within one second of a fresh VRAM artifact', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425] };
+  let eventAt = null, vramPolls = 0;
+  const rig = hostRig((run, state) => {
+    if (run.seconds >= 400 && state.vram === 2425 && ++vramPolls >= 3) {
+      eventAt ??= state.clock;
+      return { ...hostRunning(run), artifactErrorCount: 1 };
+    }
+    if (run.validation && run.polls >= 3) return hostTerminal();
+    return null;
+  });
+  rig.options.pollMs = 100;
+  await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  assert.notEqual(eventAt, null);
+  const cancelled = rig.cancellations.find((time) => time >= eventAt);
+  assert.ok(cancelled !== undefined && cancelled - eventAt <= 1000, `event ${eventAt}, cancellations ${rig.cancellations}`);
+});
+
+test('OC artifact cancellation error retains recovery evidence', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425] };
+  let event = false, vramPolls = 0;
+  const rig = hostRig((run, state) => {
+    if (run.seconds >= 400 && state.vram === 2425 && ++vramPolls >= 3) {
+      event = true;
+      return { ...hostRunning(run), artifactErrorCount: 1 };
+    }
+    return null;
+  });
+  rig.api.cancelSoak = async () => { if (event) throw new Error('cancel failed'); };
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  assert.equal(event, true);
+  assert.notEqual(status.phase, 'completed');
+  assert.equal(status.cleanupPending, true);
+  assert.equal(status.journalCleared, false);
+});
 
 /** Terminal only after the baseline poll, so the window has real deltas. */
 const afterBaseline = (run, patch) => (run.validation && run.polls >= 3 ? hostTerminal(patch) : null);
@@ -254,23 +398,128 @@ test('setting-class artifact/threshold still steps the validation ladder down', 
   }
 });
 
-test('an inconclusive VRAM step stops the ladder with an unverified row and restores', async () => {
+test('an inconclusive first VRAM step falls back to baseline and validates the retained tuple', async () => {
   // Two core steps keep the ramp session (120 s) distinct from the combined
   // validation session (90 s), so the fake terminal targets only the VRAM step.
   const vramPlan = hostPlan([25, 50]);
   vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425] };
   const rig = hostRig((run) => run.seconds >= 400 && run.polls >= 10
     ? hostTerminal({ outcome: 'warning', sampleCount: 100, artifactChecks: 200, verdictClass: 'inconclusive', verdictReasons: [{ code: 'fresh-ratio-low', class: 'inconclusive' }] })
-    : null);
+    : run.validation && run.polls >= 3 ? hostTerminal() : null);
   const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
   const row = status.steps.find((step) => step.stage === 'vram');
   assert.equal(row?.state, 'unverified');
+  assert.equal(status.validated, true);
+  assert.equal(status.vramEffectiveMhz, 2400);
+  assert.equal(rig.restores.length, 0);
+  assert.equal(status.phase, 'completed');
+  assert.match(status.stages.find((stage) => stage.stage === 'vram')?.detail ?? '', /unverified|inconclusive/i);
+  assert.ok(status.steps.some((step) => step.finalValidation && step.state === 'passed'));
+});
+
+test('OC fallback preserves tuned axes and saves the verified VRAM value', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages.unshift(
+    { stage: 'pl', label: 'Power limit', units: 'W', control: 'powerLimitW', supported: true, skipReason: null, current: 150, steps: [160], stepSize: 10, limit: 160, skipDetail: null, soakSeconds: 5 },
+    { stage: 'voltage', label: 'Voltage', units: 'V', control: 'gpuVoltOffsetV', supported: true, skipReason: null, current: 0, steps: [0.05], stepSize: 0.05, limit: 0.05, skipDetail: null, soakSeconds: 5 },
+  );
+  vramPlan.stages.find((stage) => stage.stage === 'vram').skipReason = null;
+  vramPlan.stages.find((stage) => stage.stage === 'vram').steps = [2425, 2450];
+  const rig = hostRig((run, state) => {
+    if (run.seconds === 5 && run.polls >= 3) return hostTerminal();
+    if (run.seconds >= 400 && state.vram === 2450) return hostTerminal({ outcome: 'warning', verdictClass: 'inconclusive', verdictReasons: [{ code: 'fresh-ratio-low', class: 'inconclusive' }] });
+    return null;
+  });
+  rig.options.deferApply = false;
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  assert.equal(status.phase, 'completed', status.message);
+  assert.equal(rig.saves.length, 1);
+  assert.deepEqual(rig.saves[0], { gpuFreqOffsetMhz: 50, fanMode: 'auto', powerLimitW: 160, gpuVoltOffsetV: 0.05, vramFreqOffsetGts: 2425 });
+  assert.match(status.stages.find((stage) => stage.stage === 'vram')?.detail ?? '', /unverified/i);
+});
+
+test('OC failed VRAM cancellation blocks fallback and retains recovery evidence', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425] };
+  let eventWrites = null;
+  const rig = hostRig((run) => {
+    if (run.seconds >= 400 && run.polls >= 10) {
+      eventWrites ??= rig.applies.length;
+      return hostTerminal({ outcome: 'warning', sampleCount: 100, artifactChecks: 200, verdictClass: 'inconclusive', verdictReasons: [{ code: 'fresh-ratio-low', class: 'inconclusive' }] });
+    }
+    return null;
+  });
+  rig.api.cancelSoak = async () => { if (eventWrites !== null) throw new Error('cancel failed'); };
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  assert.notEqual(eventWrites, null);
+  assert.notEqual(status.phase, 'completed');
+  assert.equal(status.cleanupPending, true);
+  assert.equal(status.journalCleared, false);
+  assert.equal(rig.applies.length, eventWrites);
+});
+
+test('OC fallback times out when a cancelled window never drains', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425] };
+  let eventWrites = null, cancelled = false;
+  const rig = hostRig((run) => {
+    if (run.seconds >= 400 && run.polls >= 10 && !cancelled) {
+      eventWrites ??= rig.applies.length;
+      return hostTerminal({ outcome: 'warning', sampleCount: 100, artifactChecks: 200, verdictClass: 'inconclusive', verdictReasons: [{ code: 'fresh-ratio-low', class: 'inconclusive' }] });
+    }
+    return null;
+  });
+  rig.api.cancelSoak = async () => { if (eventWrites !== null) cancelled = true; };
+  rig.options.drainTimeoutMs = 10;
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  assert.notEqual(eventWrites, null);
+  assert.equal(cancelled, true);
+  assert.notEqual(status.phase, 'completed');
+  assert.equal(status.cleanupPending, true);
+  assert.equal(status.journalCleared, false);
+  assert.equal(rig.applies.length, eventWrites);
+  assert.equal(rig.restores.length, 0, 'unconfirmed drain must not race a restore');
+});
+
+test('OC fallback cancellation timeout does not race a restore', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425] };
+  let eventWrites = null;
+  const rig = hostRig((run) => {
+    if (run.seconds >= 400 && run.polls >= 10) {
+      eventWrites ??= rig.applies.length;
+      return hostTerminal({ outcome: 'warning', sampleCount: 100, artifactChecks: 200, verdictClass: 'inconclusive', verdictReasons: [{ code: 'fresh-ratio-low', class: 'inconclusive' }] });
+    }
+    return null;
+  });
+  rig.api.cancelSoak = async () => { if (eventWrites !== null) await new Promise(() => {}); };
+  rig.options.drainTimeoutMs = 10;
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  assert.notEqual(eventWrites, null);
+  assert.notEqual(status.phase, 'completed');
+  assert.equal(status.cleanupPending, true);
+  assert.equal(rig.applies.length, eventWrites);
+  assert.equal(rig.restores.length, 0);
+});
+
+test('OC late TDR reported by drain prevents fallback and validation', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425] };
+  let eventWrites = null, draining = false;
+  const rig = hostRig((run) => {
+    if (run.seconds >= 400 && run.polls >= 10 && !draining) {
+      eventWrites ??= rig.applies.length;
+      return hostTerminal({ outcome: 'warning', sampleCount: 100, artifactChecks: 200, verdictClass: 'inconclusive', verdictReasons: [{ code: 'fresh-ratio-low', class: 'inconclusive' }] });
+    }
+    if (run.seconds >= 400 && draining) return hostTerminal({ state: 'aborted', outcome: 'tdr', abortReason: 'tdr', tdrCount: 1 });
+    return null;
+  });
+  rig.api.cancelSoak = async () => { if (eventWrites !== null) draining = true; };
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  assert.equal(draining, true);
+  assert.notEqual(status.phase, 'completed');
   assert.equal(status.validated, false);
-  assert.equal(status.keptMessage ?? null, null);
-  assert.equal(rig.restores.length, 1);
-  assert.equal(status.phase, 'failed');
-  assert.match(status.message, /not verified/i);
-  assert.doesNotMatch(status.message, /validated|failed/i);
+  assert.equal(rig.applies.length, eventWrites);
 });
 
 test('a benign combined-validation warning is kept with a note', async () => {

@@ -1,0 +1,239 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { runVfUndervolt } from './vf-undervolt-runner.ts';
+
+const stock = Array.from({ length: 12 }, (_, i) => ({ voltageV: 0.7 + i * 0.02, freqMhz: 500 + i * 200 }));
+const copy = (curve) => curve.map((point) => ({ ...point }));
+
+function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, min = 2000, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false, cancelFails = false, hangFallback = null, fatalBaseline = false, fatalValidationAt = null } = {}) {
+  let time = 0, vram = start, live = copy(stock), next = 0, event = 0, eventAt = null, validations = 0, curveApplied = false, candidatePolls = 0, curveAtFailure = null, curveWritesAtFailure = null;
+  const runs = new Map(), writes = [], saves = [], cancellations = [], cleared = [], curveWrites = [], restores = [];
+  const api = {
+    capture: async () => ({ stock: copy(stock), live: copy(live), range: { freqMinMhz: 500, freqMaxMhz: 3500 },
+      baseline: { gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0, powerLimitW: 150, vramFreqOffsetGts: start },
+      deviceKey: 'fake', mode: 'advanced', powerLimitW: 150, vramMhz: start,
+      vram: { supported: true, current: start, range: { min, max, step } }, vramExcluded: false }),
+    journal: async () => {}, clearJournal: async () => { cleared.push(true); },
+    startSession: async (seconds, options) => { const id = String(++next); const validation = !!options?.validation; runs.set(id, { seconds, validation, validationIndex: validation ? ++validations : 0, start: time, polls: 0, seq: 0 }); return id; },
+    pollSession: async (id) => {
+      const run = runs.get(id); if (!run) return null;
+      run.polls++;
+      const ring = Array.from({ length: 8 }, (_, i) => ({ s: ++run.seq, l: ['h', 'm', 'l'][i % 3], f: 1000 + i * 120 }));
+      const failed = failAt !== null && vram === failAt;
+      if (failed) { event = 1; eventAt ??= time; curveAtFailure ??= copy(live); curveWritesAtFailure ??= curveWrites.length; }
+      const fatalNow = (fatalValidation && run.validation && run.polls >= 3) || (lateFatal?.armed && vram === 2400)
+        || (fatalValidationAt !== null && run.validationIndex === fatalValidationAt && run.polls >= 3)
+        || (fatalBaseline && !run.validation && run.polls >= 3)
+        || (fatalCandidate === true && curveApplied);
+      const candidateThermal = fatalCandidate === 'thermal' && curveApplied;
+      const candidateArtifact = fatalCandidate === 'artifact' && curveApplied && ++candidatePolls >= 3;
+      if (candidateArtifact) eventAt ??= time;
+      const softNow = failFirstValidation && run.validationIndex === 1 && run.polls >= 3;
+      const terminal = run.validation && time - run.start >= run.seconds * 1000;
+      return { state: fatalNow || softNow ? 'aborted' : terminal ? 'completed' : 'running', outcome: fatalNow ? 'tdr' : softNow ? 'artifact' : terminal ? 'passed' : null,
+        abortReason: fatalNow ? 'tdr' : softNow ? 'artifact-error' : null,
+        sampleCount: run.polls, artifactChecks: run.polls * 2, tdrCount: fatalNow || (failed && fatal === 'tdr') ? 1 : 0,
+        artifactErrorCount: candidateArtifact || softNow || (failed && !fatal) ? 1 : 0, wheaErrorCount: failed && fatal === 'whea' ? 1 : 0,
+        thresholdBreaches: 0, driverFaultCount: 0, gpuClockMhz: 1800, gpuVoltageV: null,
+        tempC: candidateThermal || (failed && fatal === 'thermal') ? 100 : 60, vramTempC: 70, vramClockMhz: vram,
+        workloadUniqueBytes: run.polls * 2e12, vramAllocationComplete: true, curveSamples: ring };
+    },
+    cancelSession: async () => { cancellations.push(time); if (cancelFails && event) throw new Error('cancel failed'); },
+    applyCurve: async (curve) => { curveWrites.push(copy(curve)); curveApplied = true; live = copy(curve); return { ok: true, readBackCurve: copy(curve), driverAdjusted: false, silentNoop: false, cleanupPending: false, deviceKey: 'fake' }; },
+    readCurve: async () => copy(live),
+    applyVram: async (value) => { writes.push(value); if (event && hangFallback === 'apply' && value !== failAt) await new Promise(() => {}); if (value !== stuckAt) vram = value; return value; },
+    readVram: async () => { if (event && hangFallback === 'read') await new Promise(() => {}); return mismatchFallback && event && vram !== failAt ? vram + 3 : vram; },
+    restoreCurve: async () => { restores.push('curve'); live = copy(stock); }, restoreBaseline: async () => { restores.push('baseline'); }, verifyBaseline: async () => true,
+    restoreMode: async () => {}, saveProfile: async (value) => { saves.push(value); return { saved: true, activated: true, status: 'success' }; },
+    now: () => { time += 1000; return time; },
+  };
+  return { api, writes, curveWrites, saves, cancellations, cleared, restores, eventAt: () => eventAt,
+    curveAtFailure: () => curveAtFailure, curveWritesAtFailure: () => curveWritesAtFailure };
+}
+const options = { isCancelled: () => false, onStatus: () => {}, sleep: async () => {}, pollMs: 100, deferApply: true };
+
+test('VF VRAM failure falls back to the last passing rung and freshly validates', async () => {
+  const { api, writes } = rig({ failAt: 2425 });
+  const result = await runVfUndervolt(api, options);
+  assert.ok(writes.includes(2400), JSON.stringify({ phase: result.phase, fatal: result.fatal, message: result.message, rows: result.rows.map((r) => ({ state: r.state, detail: r.detail })) }));
+  assert.ok(writes.includes(2425));
+  assert.equal(writes.at(-1), 2400);
+  assert.equal(result.phase, 'completed');
+  assert.equal(result.winnerVramMhz, 2400);
+  assert.ok(result.rows.some((row) => row.kind === 'validation' && row.state === 'passed'));
+});
+
+test('VF result names unusable VRAM rungs when the native grid would move them', async () => {
+  const { api } = rig({ min: 2301, max: 2601, step: 10 });
+  const result = await runVfUndervolt(api, options);
+  assert.equal(result.phase, 'completed', result.fatal ?? result.message);
+  assert.match(result.winnerNote ?? '', /native snap changes the device-grid target/i);
+});
+
+test('VF failed first VRAM rung retains the captured baseline and reports the reason', async () => {
+  const { api, writes } = rig({ failAt: 2400 });
+  const result = await runVfUndervolt(api, options);
+  assert.equal(result.phase, 'completed', result.fatal ?? result.message);
+  assert.equal(result.winnerVramMhz, 2375);
+  assert.ok(writes.includes(2375));
+  assert.match(result.winnerNote ?? '', /vram.*(failed|artifact|baseline)/i);
+});
+
+test('VF profile saves the retained VRAM and curve for passing-rung and baseline fallback', async () => {
+  for (const [failAt, expected] of [[2425, 2400], [2400, 2375]]) {
+    const harness = rig({ failAt });
+    const result = await runVfUndervolt(harness.api, { ...options, deferApply: false });
+    assert.equal(result.phase, 'completed', result.fatal ?? result.message);
+    assert.equal(harness.saves.length, 1);
+    assert.equal(harness.saves[0].vramMhz, expected);
+    assert.equal(harness.saves[0].powerLimitW, 150);
+    assert.deepEqual(harness.saves[0].curve, harness.curveAtFailure());
+    assert.equal(harness.curveWrites.length, harness.curveWritesAtFailure());
+    assert.deepEqual(harness.restores, []);
+  }
+});
+
+test('VF fatal TDR, thermal and WHEA win over VRAM fallback', async () => {
+  for (const fatal of ['tdr', 'thermal', 'whea']) {
+    const { api, writes } = rig({ failAt: 2425, fatal });
+    const result = await runVfUndervolt(api, options);
+    assert.ok(writes.includes(2425), fatal + ': ' + (result.fatal ?? result.message));
+    assert.notEqual(result.phase, 'completed', fatal);
+    assert.equal(result.resultReady, false, fatal);
+  }
+});
+
+test('VF baseline TDR is fatal before any tuning candidate', async () => {
+  const { api, curveWrites, writes } = rig({ fatalBaseline: true });
+  const result = await runVfUndervolt(api, options);
+  assert.equal(result.phase, 'failed');
+  assert.match(result.fatal ?? '', /stock is not stable/i);
+  assert.deepEqual(curveWrites, []);
+  assert.deepEqual(writes, []);
+});
+
+test('VF validation retest TDR is fatal', async () => {
+  const { api, saves } = rig({ failFirstValidation: true, fatalValidationAt: 2 });
+  const result = await runVfUndervolt(api, { ...options, deferApply: false });
+  assert.notEqual(result.phase, 'completed');
+  assert.equal(result.resultReady, false);
+  assert.equal(saves.length, 0);
+});
+
+test('VF combined validation TDR never advances to another tuple', async () => {
+  const { api, writes } = rig({ max: 2460, fatalValidation: true });
+  const result = await runVfUndervolt(api, options);
+  assert.ok(writes.includes(2460));
+  assert.notEqual(result.phase, 'completed');
+  assert.equal(result.resultReady, false);
+  assert.equal(result.rows.filter((row) => row.kind === 'validation' && row.label === 'Validation 60 s').length, 1);
+});
+
+test('VF candidate TDR stops before any VRAM writes or retest', async () => {
+  const { api, writes } = rig({ fatalCandidate: true });
+  const result = await runVfUndervolt(api, options);
+  assert.notEqual(result.phase, 'completed');
+  assert.equal(result.resultReady, false);
+  assert.deepEqual(writes, []);
+  assert.equal(result.rows.some((row) => row.kind === 'validation' && row.state === 'passed'), false);
+});
+
+test('VF candidate thermal abort never retests a different curve', async () => {
+  const { api, curveWrites, writes } = rig({ fatalCandidate: 'thermal' });
+  const result = await runVfUndervolt(api, options);
+  assert.notEqual(result.phase, 'completed');
+  assert.equal(curveWrites.length, 1);
+  assert.deepEqual(writes, []);
+});
+
+test('VF curve-window artifact requests cancellation within one second', async () => {
+  const { api, cancellations, eventAt } = rig({ fatalCandidate: 'artifact' });
+  await runVfUndervolt(api, options);
+  assert.notEqual(eventAt(), null);
+  const cancellation = cancellations.find((at) => at >= eventAt());
+  assert.ok(cancellation !== undefined && cancellation - eventAt() <= 1000, `event ${eventAt()}, cancellations ${cancellations}`);
+});
+
+test('VF late TDR after a passing VRAM rung stops without a fallback write', async () => {
+  const lateFatal = { armed: false };
+  const { api, writes } = rig({ lateFatal });
+  const result = await runVfUndervolt(api, { ...options, onStatus: (status) => {
+    if (status.rows.some((row) => row.kind === 'vram' && row.vramMhz === 2400 && row.state === 'passed')) lateFatal.armed = true;
+  } });
+  assert.equal(lateFatal.armed, true);
+  assert.notEqual(result.phase, 'completed');
+  assert.deepEqual(writes, [2400]);
+});
+
+test('VF validation recovery uses the preceding proven 2450 rung after 2460', async () => {
+  const { api, writes } = rig({ max: 2460, failFirstValidation: true });
+  const result = await runVfUndervolt(api, options);
+  assert.equal(result.phase, 'completed', result.fatal ?? result.message);
+  assert.equal(result.winnerVramMhz, 2450);
+  assert.equal(writes.at(-1), 2450);
+  assert.ok(!writes.includes(2435));
+});
+
+test('VF full eight-rung ladder fits within host session limits', async () => {
+  const { api, writes } = rig({ max: 2500 });
+  const result = await runVfUndervolt(api, options);
+  assert.equal(result.phase, 'completed', result.fatal ?? result.message);
+  assert.ok(writes.includes(2500));
+  assert.ok(writes.includes(2460));
+  assert.equal(result.winnerVramMhz, 2500);
+});
+
+test('VF small adjacent rung cannot pass when readback did not move', async () => {
+  const { api, writes } = rig({ start: 2449.8, max: 2450, step: 0.2, stuckAt: 2450 });
+  const result = await runVfUndervolt(api, options);
+  assert.ok(writes.includes(2450), 'the target must not be mistaken for an already-held value');
+  assert.notEqual(result.rows.find((row) => row.kind === 'vram' && row.vramMhz === 2450)?.state, 'passed');
+});
+
+test('VF failed fallback readback retains recovery evidence and blocks result', async () => {
+  const { api, cleared } = rig({ failAt: 2425, mismatchFallback: true });
+  const result = await runVfUndervolt(api, options);
+  assert.notEqual(result.phase, 'completed');
+  assert.equal(result.resultReady, false);
+  assert.equal(result.cleanupPending, true);
+  assert.equal(cleared.length, 0);
+});
+
+test('VF failed artifact cancellation never writes a fallback and keeps recovery evidence', async () => {
+  const { api, writes, cleared } = rig({ failAt: 2425, cancelFails: true });
+  const result = await runVfUndervolt(api, options);
+  assert.notEqual(result.phase, 'completed');
+  assert.equal(result.cleanupPending, true);
+  assert.equal(result.resultReady, false);
+  assert.equal(writes.at(-1), 2425);
+  assert.equal(cleared.length, 0);
+});
+
+test('VF fallback readback timeout retains recovery evidence without racing restore', { timeout: 300 }, async () => {
+  const { api, cleared, restores } = rig({ failAt: 2425, hangFallback: 'read' });
+  const result = await runVfUndervolt(api, { ...options, vramTimeoutMs: 10 });
+  assert.notEqual(result.phase, 'completed');
+  assert.equal(result.cleanupPending, true);
+  assert.equal(result.resultReady, false);
+  assert.equal(cleared.length, 0);
+  assert.deepEqual(restores, []);
+});
+
+test('VF fallback write timeout retains recovery evidence without racing restore', { timeout: 300 }, async () => {
+  const { api, writes, cleared, restores } = rig({ failAt: 2425, hangFallback: 'apply' });
+  const result = await runVfUndervolt(api, { ...options, vramTimeoutMs: 10 });
+  assert.equal(writes.at(-1), 2400);
+  assert.notEqual(result.phase, 'completed');
+  assert.equal(result.cleanupPending, true);
+  assert.equal(result.resultReady, false);
+  assert.equal(cleared.length, 0);
+  assert.deepEqual(restores, []);
+});
+
+test('VF requests cancellation within one second of a fresh artifact', async () => {
+  const { api, cancellations, eventAt } = rig({ failAt: 2425 });
+  await runVfUndervolt(api, options);
+  assert.notEqual(eventAt(), null);
+  const afterEvent = cancellations.find((at) => at >= eventAt());
+  assert.ok(afterEvent !== undefined && afterEvent - eventAt() <= 1000, `event ${eventAt()}, cancellations ${cancellations}`);
+});
