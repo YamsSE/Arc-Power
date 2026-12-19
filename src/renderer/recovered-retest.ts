@@ -35,7 +35,8 @@ export function createRecoveredRetestNotice(
     const current = ++generation;
     try {
       const status = await read();
-      if (current === generation) render(recoveredRetestMessage(status));
+      const silentUnsupportedStartup = !payload && status.state === 'unavailable' && status.reason === 'not_supported';
+      if (current === generation && !silentUnsupportedStartup) render(recoveredRetestMessage(status));
     } catch {
       if (current === generation) render('Recovered settings status could not be read.');
     }

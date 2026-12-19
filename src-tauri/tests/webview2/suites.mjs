@@ -114,8 +114,17 @@ export const SUITES = {
           });
           await ctx.cdp.send('Page.reload');
           await loaded;
-          await ctx.cdp.waitFor(`Array.from(document.querySelectorAll('.toast')).some(t => (t.textContent ?? '').includes(${q(expected)}))`,
-            { timeoutMs: ctx.timeoutMs, description: `retest ${fixture} after reload` });
+          if (fixture === 'not_supported') {
+            await ctx.cdp.waitFor(`typeof window.arcPower?.recoveredRetestStatus === 'function' && !!document.querySelector('.card-grid .device-card')`,
+              { timeoutMs: ctx.timeoutMs, description: 'bridge and ordinary startup ready' });
+            const status = await ctx.cdp.evaluate('window.arcPower.recoveredRetestStatus()');
+            if (status.state !== 'unavailable' || status.reason !== 'not_supported') throw new Error('unsupported fixture status missing');
+            const displayed = await ctx.cdp.evaluate(`Array.from(document.querySelectorAll('.toast')).some(t => (t.textContent ?? '').includes(${q(expected)}))`);
+            if (displayed) throw new Error('unsupported status appeared on ordinary startup');
+          } else {
+            await ctx.cdp.waitFor(`Array.from(document.querySelectorAll('.toast')).some(t => (t.textContent ?? '').includes(${q(expected)}))`,
+              { timeoutMs: ctx.timeoutMs, description: `retest ${fixture} after reload` });
+          }
           const hasAction = await ctx.cdp.evaluate(`Array.from(document.querySelectorAll('button')).some(b => (b.textContent ?? '').includes('Retest recovered settings'))`);
           if (hasAction) throw new Error(`unexpected retest button for ${fixture}`);
         }
@@ -127,7 +136,7 @@ export const SUITES = {
         if (results.some(result => result.outcome !== 'rejected') || results[0].status.state !== 'stale') {
           throw new Error(`retest rejection mismatch: ${JSON.stringify(results)}`);
         }
-        return 'all nine statuses survive reload; no CTA; stale identity and repeated start reject';
+        return 'all nine statuses read on reload; ordinary unsupported startup stays quiet; no CTA; stale identity and repeated start reject';
       },
     }],
   },

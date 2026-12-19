@@ -45,7 +45,7 @@ non-zero.
 
 The opt-in `recovered-retest` suite writes only fixed fixture names in its
 isolated mock root. It reloads the WebView for all nine status/reason variants,
-checks the notice text and absence of a retest button, and calls the mock
+checks the notice text (ordinary unsupported startup is silent) and absence of a retest button, and calls the mock
 start channel with a stale revision and twice with the current fixture values;
 all must reject. This proves mock UI/bridge behavior, not hardware safety or
 future single-use admission. Production ignores the fixture file.

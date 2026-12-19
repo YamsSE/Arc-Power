@@ -260,8 +260,9 @@ never authorization credentials. Requests cannot supply the device or tuple.
 Phase 1 production always reports `unavailable/not_supported`; every start is
 rejected before any setter. Malformed identifiers and mock offers with a stale
 association return `stale`. The renderer reads status on reload and on both
-takeover and interrupted-run notices; a notice is only a refresh trigger. No
-recovered-retest button is rendered and the old notice-derived retest is
+takeover and interrupted-run notices; a notice is only a refresh trigger. The
+unsupported-status toast is suppressed on ordinary startup without a notice.
+No recovered-retest button is rendered and the old notice-derived retest is
 disabled. The isolated mock store's fixed `recovered-retest-fixture.txt`
 values exercise the union only; even its `available` status cannot start a
 run. A later phase must establish host-side candidate ownership, identity,

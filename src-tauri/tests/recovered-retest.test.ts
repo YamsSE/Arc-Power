@@ -19,6 +19,30 @@ test('takeover without interruptedRun and interrupted recovery each read fresh s
   assert.match(app, /onRenderProcessRestarted\?\.\(\(payload\) => \{\s*void refreshRecoveredRetest\(payload\)/);
 });
 
+test('ordinary startup reads but suppresses unsupported status; recovery notices display it', async () => {
+  let reads = 0;
+  const messages: string[] = [];
+  const notice = createRecoveredRetestNotice(async () => {
+    reads++;
+    return { state: 'unavailable', reason: 'not_supported' };
+  }, message => messages.push(message));
+  await notice();
+  assert.equal(reads, 1);
+  assert.deepEqual(messages, []);
+  await notice({ takeover: 'settled', settled: true });
+  await notice({ recovery: 'restored', interruptedRun: { runId: 'r', deviceKey: 'd', mode: 'core' } });
+  assert.equal(reads, 3);
+  assert.equal(messages.length, 2);
+  assert.ok(messages.every(message => message.includes('not supported yet')));
+});
+
+test('ordinary startup still shows other host statuses', async () => {
+  const messages: string[] = [];
+  const notice = createRecoveredRetestNotice(async () => ({ state: 'blocked', reason: 'recovery_pending' }), message => messages.push(message));
+  await notice();
+  assert.match(messages[0], /recovery is pending/);
+});
+
 test('all status variants render explanatory text without an action', () => {
   const statuses: RecoveredRetestStatus[] = [
     { state: 'available', offerId: 'offer', revision: 'rev' },
