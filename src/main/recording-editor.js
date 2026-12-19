@@ -13,10 +13,17 @@ export const RECORDING_EDITOR_GIF_MIN_FPS = 5;
 export const RECORDING_EDITOR_GIF_MAX_FPS = 30;
 export const RECORDING_EDITOR_GIF_MAX_WIDTH = 1_920;
 // FFmpeg's built-in GIF palette is fixed at 8x8x4 levels, which bands badly on
-// the dark UI. Generate an optimal 256-color palette from the clip and dither
-// with Sierra 2-4A instead. Keep this suffix identical to Rust's
-// GIF_PALETTE_FILTER in src-tauri/src/backend/recording_editor.rs.
-export const RECORDING_EDITOR_GIF_PALETTE_FILTER = 'split[s0][s1];[s0]palettegen=stats_mode=diff:max_colors=256[p];[s1][p]paletteuse=dither=sierra2_4a';
+// the dark UI. Generate an optimal 256-color palette from the whole clip and
+// dither with Sierra 2-4A instead. Recordings are opaque video, so all 256
+// entries stay available for visible colors, and `diff_mode=rectangle` keeps
+// unchanged pixels stable between frames. Keep this suffix identical to Rust's
+// GIF_PALETTE_FILTER in src-tauri/src/backend/recording_editor.rs; the shared
+// fixture src-tauri/src/backend/fixtures/recording-editor-gif-filters.json
+// pins both sides.
+export const RECORDING_EDITOR_GIF_PALETTE_FILTER = 'split[s0][s1];[s0]palettegen=stats_mode=full:max_colors=256:reserve_transparent=0[p];[s1][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle';
+// PQ (SMPTE 2084) and HLG recordings are refused for GIF until the export can
+// tone-map them; quantizing HDR into an 8-bit SDR palette silently washes out.
+export const RECORDING_EDITOR_HDR_GIF_MESSAGE = "HDR recordings can't be exported to GIF yet. Export an MP4 clip instead.";
 export const RECORDING_EDITOR_OUTPUT_NAME_MAX = 96;
 export const RECORDING_EDITOR_VERSION = 1;
 
@@ -143,6 +150,10 @@ export function recordingEditorCopyArguments(inputPath, outputPath, startMs, end
   ];
 }
 
+export function recordingEditorGifFilter(fps, width) {
+  return `fps=${fps},scale=${width}:-2:flags=lanczos,${RECORDING_EDITOR_GIF_PALETTE_FILTER}`;
+}
+
 export function recordingEditorGifArguments(inputPath, outputPath, startMs, endMs, fps = 15, width = 640) {
   const start = numberInRange(startMs, 0, RECORDING_EDITOR_TRIM_MAX_MS, true);
   const end = numberInRange(endMs, 1, RECORDING_EDITOR_TRIM_MAX_MS, true);
@@ -152,7 +163,7 @@ export function recordingEditorGifArguments(inputPath, outputPath, startMs, endM
   return [
     '-hide_banner', '-loglevel', 'error', '-nostdin', '-progress', 'pipe:1', '-nostats',
     '-ss', seconds(start), '-i', inputPath, '-t', seconds(end - start),
-    '-vf', `fps=${frameRate},scale=${maxWidth}:-2:flags=lanczos,${RECORDING_EDITOR_GIF_PALETTE_FILTER}`,
+    '-vf', recordingEditorGifFilter(frameRate, maxWidth),
     '-loop', '0', '-f', 'gif', '-y', outputPath,
   ];
 }
@@ -334,6 +345,11 @@ async function probeFile({ fsImpl, spawn, executable, filePath, expectedDuration
   } catch { return false; }
 }
 
+export function recordingEditorIsHdrTransfer(transfer) {
+  const value = typeof transfer === 'string' ? transfer.toLowerCase() : '';
+  return value === 'smpte2084' || value === 'arib-std-b67';
+}
+
 export function recordingAudioStreams(streams) {
   const audio = (Array.isArray(streams) ? streams : []).filter((stream) => stream.codec_type === 'audio' && Number.isInteger(stream.index));
   const named = (pattern) => {
@@ -363,6 +379,14 @@ export function createRecordingEditorService({
   const jobs = new Map();
   const queue = [];
   let running = 0;
+
+  async function colorTransferForPath(filePath) {
+    const executable = resolveFfprobePath();
+    if (!executable) return null;
+    const result = await spawnOnce(spawn, executable, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=color_transfer', '-of', 'json', '-i', filePath], PROBE_TIMEOUT_MS);
+    if (!result.ok) return null;
+    try { return JSON.parse(result.stdout)?.streams?.[0]?.color_transfer ?? null; } catch { return null; }
+  }
 
   async function audioStreamsForPath(filePath) {
     const executable = resolveFfprobePath();
@@ -412,6 +436,9 @@ export function createRecordingEditorService({
       if (!safeArtifactPath(root, path.relative(root, temp), fsImpl, { allowMissing: true, allowedExtensions: ['.tmp'] })) throw new Error('Temporary output path is unsafe');
       const executable = resolveFfmpegPath();
       if (!executable) throw new Error('Bundled FFmpeg is unavailable');
+      if (job.request.operation === 'gif' && recordingEditorIsHdrTransfer(await colorTransferForPath(sourcePath))) {
+        throw new Error(RECORDING_EDITOR_HDR_GIF_MESSAGE);
+      }
       let audioStreamIndex = null;
       let outputDurationVerified = false;
       if (job.request.audio === 'system' || job.request.audio === 'microphone') {
