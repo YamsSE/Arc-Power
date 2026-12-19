@@ -1769,29 +1769,20 @@ export async function runVfUndervolt(
       if (reason === 'whea' || Number(current.wheaErrorCount ?? 0) > Number(closed.snapshot.wheaErrorCount ?? 0)) causes.push({ kind: 'whea' });
       if (reason === 'driver-fault' || Number(current.driverFaultCount ?? 0) > Number(closed.snapshot.driverFaultCount ?? 0)) causes.push({ kind: 'driver-fault' });
       if (Number(current.thresholdBreaches ?? 0) > Number(closed.snapshot.thresholdBreaches ?? 0)) causes.push({ kind: 'threshold' });
-      const tdrOnlyClosed = hard && (reason === 'tdr' || Number(current.tdrCount ?? 0) > Number(closed.snapshot.tdrCount ?? 0))
-        && !(reason === 'driver-fault' || Number(current.driverFaultCount ?? 0) > Number(closed.snapshot.driverFaultCount ?? 0))
-        && !(reason === 'whea' || Number(current.wheaErrorCount ?? 0) > Number(closed.snapshot.wheaErrorCount ?? 0))
-        && !(reason != null && (reason.startsWith('sysman-') || reason === 'device-removed'));
-      if (tdrOnlyClosed && consecutiveFailures < 3) {
-        consecutiveFailures += 1;
-        rowState(closed.index, { state: 'failed', causes: [{ kind: 'tdr' }], vramMhz: closed.step, detail: tdrRecoveryCopy() });
-        closedVram = null;
-        await recoverVramLadder(closed.prior);
-        return true;
+      const fatalInGap = reason === 'tdr' || reason === 'device-removed' || reason === 'whea'
+        || reason === 'gpu-temperature' || Number(current.tdrCount ?? 0) > Number(closed.snapshot.tdrCount ?? 0)
+        || Number(current.wheaErrorCount ?? 0) > Number(closed.snapshot.wheaErrorCount ?? 0)
+        || (typeof current.tempC === 'number' && current.tempC > abortC);
+      if (fatalInGap) {
+        const detail = 'A fatal hardware event followed the VRAM window; no fallback is permitted.';
+        rowState(closed.index, { state: 'failed', vramMhz: closed.step, detail, causes });
+        throw new Error(detail);
       }
       const restored = await failVramStep(closed.index, closed.step, closed.prior,
         reason ?? 'a late hardware event or artifact mismatch', 'failed', causes);
       if (!restored) throw new Error('the VRAM step-back to ' + closed.prior + ' MHz did not read back.');
       lastGoodVram = closed.prior;
       closedVram = null;
-      // A soft late fault (artifact/WHEA/driver-fault/threshold) is the closed
-      // step failing: the step-back above is the recovery, then validation
-      // continues on a fresh session. Only TDR evidence in the gap (the
-      // single-recovery path above already handled a lone TDR) hard-aborts.
-      const tdrInGap = reason === 'tdr' || reason === 'device-removed'
-        || Number(current.tdrCount ?? 0) > Number(closed.snapshot.tdrCount ?? 0);
-      if (hard && tdrInGap) throw new Error(reason ?? 'a late hardware event ended the VRAM step.');
       if (current.state === 'aborted') await restartSession();
       return true;
     };

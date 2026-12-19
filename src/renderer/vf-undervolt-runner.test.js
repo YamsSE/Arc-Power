@@ -5,7 +5,7 @@ import { runVfUndervolt } from './vf-undervolt-runner.ts';
 const stock = Array.from({ length: 12 }, (_, i) => ({ voltageV: 0.7 + i * 0.02, freqMhz: 500 + i * 200 }));
 const copy = (curve) => curve.map((point) => ({ ...point }));
 
-function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, start = 2375, step = 5, stuckAt = null, fatalValidation = false } = {}) {
+function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null } = {}) {
   let time = 0, vram = start, live = copy(stock), next = 0, event = 0, eventAt = null;
   const runs = new Map(), writes = [], saves = [], cancellations = [], cleared = [];
   const api = {
@@ -21,7 +21,7 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
       const ring = Array.from({ length: 8 }, (_, i) => ({ s: ++run.seq, l: ['h', 'm', 'l'][i % 3], f: 1000 + i * 120 }));
       const failed = failAt !== null && vram === failAt;
       if (failed) { event = 1; eventAt ??= time; }
-      const fatalNow = fatalValidation && run.validation && run.polls >= 3;
+      const fatalNow = (fatalValidation && run.validation && run.polls >= 3) || (lateFatal?.armed && vram === 2400);
       const terminal = run.validation && time - run.start >= run.seconds * 1000;
       return { state: fatalNow ? 'aborted' : terminal ? 'completed' : 'running', outcome: fatalNow ? 'tdr' : terminal ? 'passed' : null,
         abortReason: fatalNow ? 'tdr' : null,
@@ -81,6 +81,17 @@ test('VF combined validation TDR never advances to another tuple', async () => {
   assert.notEqual(result.phase, 'completed');
   assert.equal(result.resultReady, false);
   assert.equal(result.rows.filter((row) => row.kind === 'validation' && row.label === 'Validation 60 s').length, 1);
+});
+
+test('VF late TDR after a passing VRAM rung stops without a fallback write', async () => {
+  const lateFatal = { armed: false };
+  const { api, writes } = rig({ lateFatal });
+  const result = await runVfUndervolt(api, { ...options, onStatus: (status) => {
+    if (status.rows.some((row) => row.kind === 'vram' && row.vramMhz === 2400 && row.state === 'passed')) lateFatal.armed = true;
+  } });
+  assert.equal(lateFatal.armed, true);
+  assert.notEqual(result.phase, 'completed');
+  assert.deepEqual(writes, [2400]);
 });
 
 test('VF full eight-rung ladder fits within host session limits', async () => {
