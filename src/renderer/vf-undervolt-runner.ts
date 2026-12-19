@@ -1678,6 +1678,7 @@ export async function runVfUndervolt(
       && typeof api.applyVram === 'function' && typeof api.readVram === 'function';
     /** The last value a 24 s window PROVED. Only a verified write moves it. */
     let lastGoodVram = vramStart;
+    const verifiedVram: number[] = [];
     let vramStopped = false;
     let vramStopReason: string | null = null;
     let closedVram: { index: number; step: number; prior: number; snapshot: VfUndervoltWindow } | null = null;
@@ -1782,6 +1783,8 @@ export async function runVfUndervolt(
         reason ?? 'a late hardware event or artifact mismatch', 'failed', causes);
       if (!restored) throw new Error('the VRAM step-back to ' + closed.prior + ' MHz did not read back.');
       lastGoodVram = closed.prior;
+      const failedRung = verifiedVram.lastIndexOf(closed.step);
+      if (failedRung >= 0) verifiedVram.splice(failedRung, 1);
       closedVram = null;
       if (current.state === 'aborted') await restartSession();
       return true;
@@ -2070,6 +2073,7 @@ export async function runVfUndervolt(
           }
           // Only a PROVEN step becomes the tuple's VRAM value.
           lastGoodVram = step;
+          verifiedVram.push(step);
           closedVram = lastWindow ? { index, step, prior: priorGood, snapshot: lastWindow } : null;
           rowState(index, { ...window, state: 'passed', vramMhz: step,
             detail: 'VRAM ' + step + ' MHz held the ' + VF_UNDERVOLT_WINDOW_SEC + ' s window ('
@@ -2097,26 +2101,12 @@ export async function runVfUndervolt(
       if (tuples.some((tuple) => tuple.vram === value && vfRestoreMatches(tuple.curve, curve))) return;
       tuples.push({ curve, vram: value, best: source });
     };
-    // Escalation ladder (one consecutive-failure counter across soft and
-    // TDR failures): top -> VRAM-1 -> VRAM-2 -> shallower/shallower-stock
-    // curve at the reduced VRAM. Excluded VRAM (or VRAM already at stock)
-    // skips the VRAM rungs and steps the curve only. Floors respected.
-    const stockBestTuple: Best = { curve: stock, requested: stock, mean: obs0, deltaMv: 0, measured: false, targetMv: 0 };
-    const prior = passing.length > 1 ? passing[passing.length - 2] : null;
+    // Only earlier VRAM rungs proven during this run are eligible for a
+    // soft validation retry; preserve the accepted curve and scalar axes.
     addTuple(best.curve, baseVram, best);
-    let reducedTupleVram = baseVram;
-    if (!vramExcluded && baseVram > vramStock + 0.5) {
-      reducedTupleVram = Math.max(vramStock, baseVram - vramStep);
-      addTuple(best.curve, reducedTupleVram, best);
-      if (reducedTupleVram > vramStock + 0.5) {
-        reducedTupleVram = Math.max(vramStock, reducedTupleVram - vramStep);
-        addTuple(best.curve, reducedTupleVram, best);
-      }
-      const shallower = prior ?? (best.deltaMv !== 0 ? stockBestTuple : null);
-      if (shallower) addTuple(shallower.curve, reducedTupleVram, shallower);
-    } else {
-      if (prior) addTuple(prior.curve, baseVram, prior);
-      if (best.deltaMv !== 0) addTuple(stockBestTuple.curve, baseVram, stockBestTuple);
+    for (let index = verifiedVram.length - 1; index >= 0; index -= 1) {
+      const previous = verifiedVram[index];
+      if (previous < baseVram) addTuple(best.curve, previous, best);
     }
     const tupleList = tuples.slice(0, 4);
     let validationIndex = vramRowStart + vramSteps.length;

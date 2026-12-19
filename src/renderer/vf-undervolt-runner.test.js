@@ -5,8 +5,8 @@ import { runVfUndervolt } from './vf-undervolt-runner.ts';
 const stock = Array.from({ length: 12 }, (_, i) => ({ voltageV: 0.7 + i * 0.02, freqMhz: 500 + i * 200 }));
 const copy = (curve) => curve.map((point) => ({ ...point }));
 
-function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null } = {}) {
-  let time = 0, vram = start, live = copy(stock), next = 0, event = 0, eventAt = null;
+function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false } = {}) {
+  let time = 0, vram = start, live = copy(stock), next = 0, event = 0, eventAt = null, validations = 0;
   const runs = new Map(), writes = [], saves = [], cancellations = [], cleared = [];
   const api = {
     capture: async () => ({ stock: copy(stock), live: copy(live), range: { freqMinMhz: 500, freqMaxMhz: 3500 },
@@ -14,7 +14,7 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
       deviceKey: 'fake', mode: 'advanced', powerLimitW: 150, vramMhz: start,
       vram: { supported: true, current: start, range: { min: 2000, max, step } }, vramExcluded: false }),
     journal: async () => {}, clearJournal: async () => { cleared.push(true); },
-    startSession: async (seconds, options) => { const id = String(++next); runs.set(id, { seconds, validation: !!options?.validation, start: time, polls: 0, seq: 0 }); return id; },
+    startSession: async (seconds, options) => { const id = String(++next); const validation = !!options?.validation; runs.set(id, { seconds, validation, validationIndex: validation ? ++validations : 0, start: time, polls: 0, seq: 0 }); return id; },
     pollSession: async (id) => {
       const run = runs.get(id); if (!run) return null;
       run.polls++;
@@ -22,11 +22,12 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
       const failed = failAt !== null && vram === failAt;
       if (failed) { event = 1; eventAt ??= time; }
       const fatalNow = (fatalValidation && run.validation && run.polls >= 3) || (lateFatal?.armed && vram === 2400);
+      const softNow = failFirstValidation && run.validationIndex === 1 && run.polls >= 3;
       const terminal = run.validation && time - run.start >= run.seconds * 1000;
-      return { state: fatalNow ? 'aborted' : terminal ? 'completed' : 'running', outcome: fatalNow ? 'tdr' : terminal ? 'passed' : null,
-        abortReason: fatalNow ? 'tdr' : null,
+      return { state: fatalNow || softNow ? 'aborted' : terminal ? 'completed' : 'running', outcome: fatalNow ? 'tdr' : softNow ? 'artifact' : terminal ? 'passed' : null,
+        abortReason: fatalNow ? 'tdr' : softNow ? 'artifact-error' : null,
         sampleCount: run.polls, artifactChecks: run.polls * 2, tdrCount: fatalNow || (failed && fatal === 'tdr') ? 1 : 0,
-        artifactErrorCount: failed && !fatal ? 1 : 0, wheaErrorCount: failed && fatal === 'whea' ? 1 : 0,
+        artifactErrorCount: softNow || (failed && !fatal) ? 1 : 0, wheaErrorCount: failed && fatal === 'whea' ? 1 : 0,
         thresholdBreaches: 0, driverFaultCount: 0, gpuClockMhz: 1800, gpuVoltageV: null,
         tempC: failed && fatal === 'thermal' ? 100 : 60, vramTempC: 70, vramClockMhz: vram,
         workloadUniqueBytes: run.polls * 2e12, vramAllocationComplete: true, curveSamples: ring };
@@ -92,6 +93,15 @@ test('VF late TDR after a passing VRAM rung stops without a fallback write', asy
   assert.equal(lateFatal.armed, true);
   assert.notEqual(result.phase, 'completed');
   assert.deepEqual(writes, [2400]);
+});
+
+test('VF validation recovery uses the preceding proven 2450 rung after 2460', async () => {
+  const { api, writes } = rig({ max: 2460, failFirstValidation: true });
+  const result = await runVfUndervolt(api, options);
+  assert.equal(result.phase, 'completed', result.fatal ?? result.message);
+  assert.equal(result.winnerVramMhz, 2450);
+  assert.equal(writes.at(-1), 2450);
+  assert.ok(!writes.includes(2435));
 });
 
 test('VF full eight-rung ladder fits within host session limits', async () => {
