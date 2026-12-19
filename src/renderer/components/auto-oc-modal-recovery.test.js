@@ -70,6 +70,18 @@ test('the fly-in final action runs the shared host transaction and never a rende
   assert.doesNotMatch(modal, /createRecoveryExit|leaveConfirmation|leaveRecovery|cancelLeave/);
 });
 
+test('a proven recovery reply clears the VF latch and a latched retry is not offered', () => {
+  const reset = section(modal, 'async function resetPendingResult(): Promise<void> {', 'function vfRangeOk(');
+  const success = section(reset, 'if (outcome.success) {', '} else if (ui.busy) {');
+  // Only the proven-success branch records the recovery; every refusal,
+  // timeout or unproven read keeps the latch.
+  assert.match(success, /recordVfRecoveryReply\(outcome, pending\.snapshot\.deviceKey\)/);
+  assert.match(success, /syncVfLatchActive\(pending\.snapshot\.deviceKey\)/);
+  assert.equal((reset.match(/recordVfRecoveryReply\(/g) ?? []).length, 1);
+  const update = section(modal, 'function updatePendingFlyin(): void {', 'function focusPendingFlyin(): void {');
+  assert.match(update, /isVfCleanupLatched\(pendingResult\.snapshot\.deviceKey\)/);
+});
+
 test('the modal re-reads caps through the bounded helper and the pure tri-state', () => {
   assert.match(modal, /await readAutoOcCapsWithRetry<Capabilities>\(/);
   assert.match(modal, /offsetStatus = autoOcOffsetStatus\(\{/);

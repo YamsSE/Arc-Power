@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { baselineCaptureComplete, applyVerifiedVfResult, verifyResultRestore, baselineRequirements, runDeferredResult, vfResultResponse, applyVfResultStatus, activateResultProfile, vfResultProfileSettings } from './auto-oc-result.ts';
+import { isVfCleanupLatched, recordVfCleanupFromEnvelope, recordVfRecoveryReply } from './vf-apply-outcome.ts';
 
 const requested = [{ voltageV: 0.8, freqMhz: 1000 }, { voltageV: 1, freqMhz: 2000 }];
 test('a missing applicable scalar or curve cannot prove a baseline restore', () => {
@@ -297,6 +298,46 @@ test('real exact-live target skips the VF write', async () => {
   assert.equal(result.transaction.kind, 'success');
   assert.equal(r.state.writes.length, 0);
   assert.deepEqual(r.state.profiles[0].settings.vfCurve, requested);
+});
+
+test('a winner already LIVE up to the documented origin drift skips the VF write and saves LIVE', async () => {
+  // The Auto Tuning winner is a driver read-back captured at the run's origin;
+  // LIVE has since re-solved the common voltage origin. Writing the stale
+  // absolute curve would displace it, so the normalized-equal target is
+  // already applied and the saved profile carries LIVE.
+  const r = await resultRig();
+  const driftedLive = requested.map((point) => ({ ...point, voltageV: point.voltageV + 0.08 }));
+  r.state.live.vfCurve = structuredClone(driftedLive);
+  const result = await r.run();
+  assert.equal(result.transaction.kind, 'success');
+  assert.equal(r.state.writes.filter((patch) => patch.vfCurveSearchAdmission).length, 0);
+  assert.deepEqual(r.state.profiles[0].settings.vfCurve, driftedLive);
+});
+
+test('a real voltage edit that no common origin explains is still written', async () => {
+  const range = { voltageMinV: 0.5, voltageMaxV: 1.5, freqMinMhz: 0, freqMaxMhz: 3000, maxPoints: 8 };
+  const live = [{ voltageV: 0.8, freqMhz: 1000 }, { voltageV: 1, freqMhz: 2000 }];
+  // One point moves 5 mV: not a common origin shift, so this is a real edit.
+  const target = [{ ...live[0] }, { ...live[1], voltageV: live[1].voltageV + 0.005 }];
+  const seen = [];
+  const applied = await applyVerifiedVfResult({ target, baseline: live, range,
+    readLive: async () => live, cleanupPending: () => false,
+    write: async (curve, previous) => { seen.push({ curve, previous }); return { ok: true, readBackCurve: curve }; } });
+  assert.deepEqual(seen, [{ curve: target, previous: live }]);
+  assert.deepEqual(applied, target);
+});
+
+test('a successful fly-in recovery reply clears the VF cleanup latch; failed or unproven replies keep it', () => {
+  const key = 'auto-oc-result-flyin-recovery';
+  recordVfCleanupFromEnvelope({ cleanupPending: true }, key);
+  assert.equal(isVfCleanupLatched(key), true);
+  for (const unproven of [null, undefined, {}, { success: false }]) {
+    assert.equal(recordVfRecoveryReply(unproven, key).latched, true);
+    assert.equal(isVfCleanupLatched(key), true);
+  }
+  assert.deepEqual(recordVfRecoveryReply({ success: true }, key),
+    { deviceKey: key, latched: false, firstDiagnostic: null });
+  assert.equal(isVfCleanupLatched(key), false);
 });
 
 test('real deferred operations fail closed for save, activation and journal failures', async () => {

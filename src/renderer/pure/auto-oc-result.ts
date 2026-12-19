@@ -1,7 +1,7 @@
 import type { AutoOcBaseline } from '../auto-oc-runner.ts';
 import { isValidNativeVfCurve, type VfCurvePoint } from './vf-curve.ts';
 import type { ApplyResponse, VfCurveRange } from '../types.ts';
-import { vfCurveWithinAdoption, vfProfileSaveSettings, VF_SCAN_RESTORE_ORIGIN_TOLERANCE_V, type VfApplyResponse } from './vf-scan.ts';
+import { vfCurveWithinAdoption, vfProfileSaveSettings, vfRestoreMatches, VF_SCAN_RESTORE_ORIGIN_TOLERANCE_V, type VfApplyResponse } from './vf-scan.ts';
 import { autoOcStageSupported, type AutoOcCapsLike } from './auto-oc.ts';
 import type { VfDiagnostic } from './vf-apply-outcome.ts';
 import type { VfUndervoltStatus } from '../vf-undervolt-runner.ts';
@@ -136,7 +136,12 @@ export async function applyVerifiedVfResult(input: {
   let live = await input.readLive();
   if (!isValidNativeVfCurve(live, range) || live.length !== target.length || baseline.length !== target.length) throw new Error('The live VF curve or baseline is unavailable, invalid, or has a different point count.');
   if (input.cleanupPending()) throw new Error('VF cleanup is pending; verified stock recovery is required.');
-  if (live.length === target.length && live.every((p, i) => p.voltageV === target[i].voltageV && p.freqMhz === target[i].freqMhz)) {
+  // The Auto Tuning winner is a driver read-back captured at the run's voltage
+  // origin; LIVE may since have re-solved that common origin. When the target
+  // is the LIVE curve up to the documented origin drift (exact MHz, one common
+  // origin within 150 mV, <= 1 mV residual), it is already applied: writing the
+  // stale absolute coordinates would only displace the whole curve.
+  if (vfRestoreMatches(live, target)) {
     return live.map((point) => ({ ...point }));
   }
   let result = await input.write(target, live);

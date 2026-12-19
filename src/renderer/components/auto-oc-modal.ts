@@ -29,7 +29,7 @@ import {
   type HostSegmentWarning, type HostVerdictReason,
 } from '../pure/auto-oc.ts';
 import { autoOcPassMark } from '../pure/auto-oc-pass.ts';
-import { isVfCleanupLatched, recordVfCleanupFromEnvelope } from '../pure/vf-apply-outcome.ts';
+import { isVfCleanupLatched, recordVfCleanupFromEnvelope, recordVfRecoveryReply } from '../pure/vf-apply-outcome.ts';
 import {
   autoOcRetestAllowed, autoOcRetestCandidate, sweepJournalInterruptedNotice,
   type InterruptedVerifiedSummary, type RetestCandidate,
@@ -768,6 +768,14 @@ export function showAutoOcModal(
     return { available: reason === null, reason, busy: false, done: false, message: null, rows: null };
   }
 
+  /** Re-derive the latch-gated fly-in actions (the modal's counterpart of
+   *  tuning.ts syncVfLatchActive). This is a READ: it never clears a latch. */
+  function syncVfLatchActive(deviceKey?: string | null): boolean {
+    const latched = isVfCleanupLatched(deviceKey);
+    if (latched) pendingRetryAvailable = false;
+    return latched;
+  }
+
   function updatePendingFlyin(): void {
     if (!pendingResult || !flyin) return;
     flyin.update({
@@ -780,7 +788,10 @@ export function showAutoOcModal(
       profileActive: pendingProfileActive,
       reset: pendingReset ?? pendingResetIdle(),
       errorKind: pendingErrorKind,
-      retryAvailable: pendingRetryAvailable,
+      // A VF cleanup latch blocks the next VF write, so Retry Apply is not
+      // offered while it is active: the host Reset is the only path out.
+      retryAvailable: pendingRetryAvailable
+        && !(pendingResult.snapshot.mode === 'vf' && isVfCleanupLatched(pendingResult.snapshot.deviceKey)),
       cleanupPending: pendingCleanupPending,
     });
   }
@@ -1103,6 +1114,11 @@ export function showAutoOcModal(
       const outcome = recoveryReplyOutcome(reply);
       const ui = recoveryReplyUiState(outcome);
       if (outcome.success) {
+        // The host proved stock and settled the journal: this is the one reply
+        // allowed to clear the shared VF cleanup latch. A refusal, timeout or
+        // unproven read never reaches this branch and never clears it.
+        recordVfRecoveryReply(outcome, pending.snapshot.deviceKey);
+        syncVfLatchActive(pending.snapshot.deviceKey);
         pendingReset = {
           ...base, busy: false, done: true, message: null,
           rows: resetComparisonRows(pending.comparison.rows, reply?.state ?? null, pending.snapshot.units),

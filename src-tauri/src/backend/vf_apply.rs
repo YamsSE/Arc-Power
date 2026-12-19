@@ -12,6 +12,10 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
+/// Bounded retries for a transient native read error while a restore is being
+/// verified: one flaky LIVE read must not latch a cleanup-pending device.
+const RESTORE_READ_RETRIES: usize = 2;
+
 /// Sub-grid read-back noise floor for the core offsets: the driver's voltage
 /// grid is 1 mV, so anything strictly below it is noise. A full 1 mV is a real
 /// offset and counts as active in the zero-offset bracket and the stock
@@ -205,6 +209,41 @@ fn shape_key(points: &[VfCurvePoint]) -> Vec<(i64, i64)> {
             )
         })
         .collect()
+}
+
+/// A voltage-only shift is a whole-curve voltage edit, but the driver still
+/// re-solves the frequency table after the write (the documented B580
+/// behavior every other post-write policy tolerates). Judge that read-back by
+/// the same acceptance policy as the apply instead of exact relative-shape
+/// equality: search admission judges the resolved top against the adoption
+/// allowance, strict stays exact, and the bounded/adaptive modes allow the
+/// documented 10 MHz per-point re-solve. Voltage residuals stay with the
+/// envelope verdict, which keeps the upward/plateau refusals.
+fn voltage_only_readback_accepted(
+    after: &[VfCurvePoint],
+    prepared: &[VfCurvePoint],
+    mode: EnvelopeMode,
+    search_admission: bool,
+) -> bool {
+    if after.len() != prepared.len() {
+        return false;
+    }
+    if search_admission {
+        let top = |points: &[VfCurvePoint]| {
+            points
+                .iter()
+                .map(|point| point.freq_mhz)
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        return ((top(after) - top(prepared)).round() as i64) <= VF_SEARCH_ADOPTION_MHZ;
+    }
+    // Compare whole MHz like the envelope verdict, so a fractional driver
+    // read-back is judged by the same rounded deltas.
+    let tolerance_mhz = if mode == EnvelopeMode::Strict { 0 } else { 10 };
+    after
+        .iter()
+        .zip(prepared)
+        .all(|(got, want)| (mh_i64(got) - mh_i64(want)).abs() <= tolerance_mhz)
 }
 
 fn uniform_voltage_shift_mv(left: &[VfCurvePoint], right: &[VfCurvePoint]) -> Option<i64> {
@@ -1442,12 +1481,21 @@ impl VfCapture<'_> {
         // within 1 mV. Keep the last observed LIVE even if another
         // getter invalidates the proof.
         let quorum = options.quorum.clamp(1, options.max_attempts.max(1)).max(2);
-        for index in 0..quorum {
+        let mut index = 0;
+        let mut retries = 0;
+        while index < quorum {
             if index != 0 && options.poll_ms != 0 {
                 std::thread::sleep(std::time::Duration::from_millis(options.poll_ms));
             }
-            let Ok(points) = backend.read_live() else {
-                return false;
+            let points = match backend.read_live() {
+                Ok(points) => points,
+                // A transient native read error is retried a bounded number
+                // of times before the restore is declared unverified.
+                Err(_) if retries < RESTORE_READ_RETRIES => {
+                    retries += 1;
+                    continue;
+                }
+                Err(_) => return false,
             };
             let unstable = residual
                 .as_ref()
@@ -1456,6 +1504,7 @@ impl VfCapture<'_> {
             if unstable {
                 return false;
             }
+            index += 1;
         }
         let (Ok(stock), Some(points)) = (stock, residual.as_ref()) else {
             return false;
@@ -1474,7 +1523,10 @@ impl VfCapture<'_> {
         let Some(expected) = self.target(&stock) else {
             return false;
         };
-        normalized_native_match(&expected, points)
+        // Judge with the shared normalized model (exact MHz, one common origin
+        // within the documented tolerance, 1 mV residual) and keep `residual`
+        // as the recorded read-back when it still fails.
+        normalized_points_match(&canonical(&expected), &canonical(points))
     }
 }
 
@@ -1714,6 +1766,16 @@ fn apply_vf_curve_inner(
         prepared = rebased;
     }
     let mode = resolve_envelope_mode(settings, options, reset);
+    // Auto Tuning's search apply sends the validated winner (a driver
+    // read-back captured at the run's voltage origin) with the current LIVE
+    // curve as its baseline. When the winner is the LIVE curve up to the
+    // documented common-origin drift, the relative curve is already live:
+    // writing the stale absolute coordinates would only displace it, so this
+    // is decided on the pre-re-anchor curve and reported as a verified no-op.
+    let search_already_live = options.search_admission
+        && !reset
+        && settings.get("vfCurveBaseline").is_some()
+        && normalized_points_match(&prepared, &live_canonical);
     // The driver re-solves the VF table's common voltage origin between reads
     // (the documented B580 drift, up to 150 mV), so the pre-write bracket is
     // judged in normalized shape exactly like the rollback quorum - never by
@@ -1747,7 +1809,11 @@ fn apply_vf_curve_inner(
     }
     // A baseline or reset target is relative to the captured table: re-anchor
     // it to the fresh origin so the write lands at the validated position.
-    if (reset || settings.get("vfCurveBaseline").is_some()) && origin_shift != 0 {
+    // An already-live search result is not written, so it is not re-anchored.
+    if !search_already_live
+        && (reset || settings.get("vfCurveBaseline").is_some())
+        && origin_shift != 0
+    {
         let shifted: Vec<VfCurvePoint> = prepared
             .iter()
             .map(|point| VfCurvePoint {
@@ -1794,12 +1860,13 @@ fn apply_vf_curve_inner(
             }}});
         }
     }
-    if same_vf_curve(Some(&prepared), Some(&live_canonical), 0.0, 0.0)
-        || (reset && uniform_voltage_shift_mv(&prepared, &live_canonical).is_some())
-    {
+    let exact_noop = same_vf_curve(Some(&prepared), Some(&live_canonical), 0.0, 0.0);
+    let reset_noop = reset && uniform_voltage_shift_mv(&prepared, &live_canonical).is_some();
+    let normalized_noop = search_already_live && !exact_noop && !reset_noop;
+    if exact_noop || reset_noop || search_already_live {
         return json!({"ok": true, "perControl": {"vfCurve": {
-            "ok": true, "readBackEqual": true, "normalized": false,
-            "activationVerdict": VF_VERDICT_EXACT,
+            "ok": true, "readBackEqual": true, "normalized": normalized_noop,
+            "activationVerdict": if normalized_noop { VF_VERDICT_SMALL } else { VF_VERDICT_EXACT },
             "frequencyDeltas": vec![0_i64; live_canonical.len()],
             "maxFrequencyDeltaMhz": 0,
             "readBackCurve": curve_json(&live_canonical),
@@ -1972,10 +2039,12 @@ fn apply_vf_curve_inner(
             "the driver returned an invalid ordered LIVE curve".to_owned(),
         );
     }
-    if voltage_only_shift && shape_key(&after) != shape_key(&prepared) {
+    if voltage_only_shift
+        && !voltage_only_readback_accepted(&after, &prepared, mode, options.search_admission)
+    {
         return restore_previous_curve(
             backend, &capture, &device_key, Some(&after), options, "driver-invalid-readback",
-            "A voltage-only shift returned a read-back with different frequencies or a different relative curve shape; the curve was not accepted.".to_owned(),
+            "A voltage-only shift returned a read-back outside the acceptance policy's frequency tolerance; the curve was not accepted.".to_owned(),
         );
     }
     let exact = same_vf_curve(Some(&prepared), Some(&after), 0.0, 0.0);
@@ -3520,6 +3589,105 @@ mod tests {
     }
 
     #[test]
+    fn flyin_winner_at_a_shifted_origin_is_already_live_and_not_written() {
+        // The Auto Tuning fly-in sends the validated winner (a driver read-back
+        // captured at the run's voltage origin) with the CURRENT LIVE curve as
+        // its baseline. LIVE has since re-solved its common origin, so the
+        // winner is the same relative curve at another origin: it is already
+        // live and must not be re-written at the stale absolute coordinates,
+        // which would displace the whole curve by the origin drift.
+        let live = shifted(70);
+        let settings = json!({
+            "vfCurve": points(),
+            "vfCurveBaseline": super::curve_json(&canonical(&live)),
+        });
+        let mut backend = Mock {
+            live: live.clone(),
+            ..Mock::default()
+        };
+        let result = apply_vf_curve(&settings, &caps(), &mut backend, &search_opts());
+        assert_eq!(result["ok"], true, "{result}");
+        assert!(
+            backend.writes.is_empty(),
+            "an already-live winner must not be written: {:?}",
+            backend.writes
+        );
+        assert_eq!(
+            result["perControl"]["vfCurve"]["readBackCurve"],
+            super::curve_json(&canonical(&live))
+        );
+    }
+
+    #[test]
+    fn a_voltage_only_shift_tolerates_the_documented_frequency_resolve() {
+        // The driver re-solves the frequency table after a voltage-only write.
+        // A 5 MHz / 1 mV read-back is inside the bounded envelope (10 MHz /
+        // 1 mV), so it must not be rejected solely by exact shape equality.
+        let _serial = lock_stores();
+        clear_cleanup_latch_and_proofs("test-voltage-resolve");
+        let reference = native();
+        let undervolt: Vec<(u32, u32)> = reference
+            .iter()
+            .map(|&(voltage, frequency)| (voltage - 30, frequency))
+            .collect();
+        let settings = json!({
+            "vfCurve": super::curve_json(&canonical(&undervolt)),
+            "vfCurveBaseline": super::curve_json(&canonical(&reference)),
+        });
+        let resolved: Vec<(u32, u32)> = undervolt
+            .iter()
+            .map(|&(voltage, frequency)| (voltage - 1, frequency + 5))
+            .collect();
+        let mut backend = Mock {
+            live: reference,
+            after: Some(resolved),
+            ..Mock::default()
+        };
+        let result = apply_vf_curve(
+            &settings,
+            &caps_with_device_key("test-voltage-resolve"),
+            &mut backend,
+            &opts(true),
+        );
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(backend.writes.len(), 1, "the voltage-only edit was written once");
+    }
+
+    #[test]
+    fn search_admission_judges_a_voltage_only_resolve_by_the_top_allowance() {
+        // A voltage-only request whose origin is beyond the already-live
+        // tolerance is a real write. Its read-back is judged by the search
+        // top allowance: a downward frequency re-solve is the driver's own
+        // solution and must not be re-labelled as a divergent curve.
+        let reference = native();
+        let requested: Vec<(u32, u32)> = reference
+            .iter()
+            .map(|&(voltage, frequency)| (voltage + 200, frequency))
+            .collect();
+        let settings = json!({
+            "vfCurve": super::curve_json(&canonical(&requested)),
+            "vfCurveBaseline": super::curve_json(&canonical(&reference)),
+        });
+        let resolved: Vec<(u32, u32)> = requested
+            .iter()
+            .map(|&(voltage, frequency)| (voltage, frequency - 120))
+            .collect();
+        let mut backend = Mock {
+            live: reference.clone(),
+            after: Some(resolved),
+            restore_after: Some(reference),
+            ..Mock::default()
+        };
+        let result = apply_vf_curve(&settings, &caps(), &mut backend, &search_opts());
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(
+            result["perControl"]["vfCurve"]["searchAdmission"],
+            json!(true)
+        );
+        assert_eq!(result["perControl"]["vfCurve"]["topDeltaMhz"], json!(-120));
+    }
+
+    #[test]
     fn reset_uses_fresh_stock_and_skips_equivalent_shifted_live() {
         let battlemage = json!({"deviceName":"Arc B580","vfCurveRange":serde_json::from_str::<Value>(RANGE).unwrap()});
         let settings = json!({"vfCurve":points(),"vfCurveResetToDefault":true});
@@ -3620,6 +3788,8 @@ mod tests {
         live: [Grid; 3],
         /// Injected read faults as (write phase, kind 0=stock 1=live 2=offsets, read number).
         faults: Vec<(usize, usize, usize)>,
+        /// Injected read ERRORS as (write phase, kind 0=stock 1=live, read number).
+        read_errors: Vec<(usize, usize, usize)>,
         /// Voltage origin shift a faulted curve read reports, in mV.
         voltage_drift: i64,
         /// Frequency shift a faulted curve read reports, in MHz.
@@ -3652,6 +3822,7 @@ mod tests {
                 stock: [a, b, c].map(|v| b580(v, false)),
                 live: [b580(a, true), rejected, b580(c, true)],
                 faults: Vec::new(),
+                read_errors: Vec::new(),
                 voltage_drift: 1,
                 frequency_drift: 0,
                 offsets_drift: 0.0005,
@@ -3698,8 +3869,13 @@ mod tests {
 
     impl VfBackend for Script {
         fn read_stock(&mut self) -> Result<Grid, u32> {
-            let mut grid = self.stock[self.writes.len()].clone();
-            if self.faulted(0) {
+            let phase = self.writes.len();
+            let drifted = self.faulted(0);
+            if self.read_errors.contains(&(phase, 0, self.reads[phase][0])) {
+                return Err(79);
+            }
+            let mut grid = self.stock[phase].clone();
+            if drifted {
                 for point in &mut grid {
                     point.0 = (i64::from(point.0) + self.voltage_drift) as u32;
                     point.1 = (i64::from(point.1) + self.frequency_drift) as u32;
@@ -3712,8 +3888,13 @@ mod tests {
             }
         }
         fn read_live(&mut self) -> Result<Grid, u32> {
-            let mut grid = self.live[self.writes.len()].clone();
-            if self.faulted(1) {
+            let phase = self.writes.len();
+            let drifted = self.faulted(1);
+            if self.read_errors.contains(&(phase, 1, self.reads[phase][1])) {
+                return Err(78);
+            }
+            let mut grid = self.live[phase].clone();
+            if drifted {
                 for point in &mut grid {
                     point.0 = (i64::from(point.0) + self.voltage_drift) as u32;
                     point.1 = (i64::from(point.1) + self.frequency_drift) as u32;
@@ -3947,6 +4128,25 @@ mod tests {
         assert_eq!(restore_mv(1, 0, 2), None);
         assert_eq!(restore_mv(u32::MAX, 2, 1), None);
         assert_eq!(restore_mv(670, 797, 807), Some(660));
+    }
+
+    #[test]
+    fn rollback_verify_retries_one_transient_read_error() {
+        // The first LIVE read of the compensation verify fails once: a
+        // transient native error must not latch a cleanup-pending device.
+        let mut s = Script::new(670, 807, 807);
+        s.read_errors = vec![(2, 1, 1)];
+        s.restored();
+        assert_eq!(s.writes.len(), 2);
+    }
+
+    #[test]
+    fn rollback_verify_keeps_the_latch_after_the_retry_budget() {
+        // Every retry fails: the bounded budget is exhausted and the honest
+        // cleanup-pending verdict (with the residual) is kept.
+        let mut s = Script::new(670, 807, 807);
+        s.read_errors = vec![(2, 1, 1), (2, 1, 2), (2, 1, 3)];
+        s.pending(true);
     }
 
     #[test]
