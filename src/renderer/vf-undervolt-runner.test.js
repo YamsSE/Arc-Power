@@ -5,7 +5,7 @@ import { runVfUndervolt } from './vf-undervolt-runner.ts';
 const stock = Array.from({ length: 12 }, (_, i) => ({ voltageV: 0.7 + i * 0.02, freqMhz: 500 + i * 200 }));
 const copy = (curve) => curve.map((point) => ({ ...point }));
 
-function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false } = {}) {
+function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false, cancelFails = false } = {}) {
   let time = 0, vram = start, live = copy(stock), next = 0, event = 0, eventAt = null, validations = 0, curveApplied = false;
   const runs = new Map(), writes = [], saves = [], cancellations = [], cleared = [];
   const api = {
@@ -33,7 +33,7 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
         tempC: failed && fatal === 'thermal' ? 100 : 60, vramTempC: 70, vramClockMhz: vram,
         workloadUniqueBytes: run.polls * 2e12, vramAllocationComplete: true, curveSamples: ring };
     },
-    cancelSession: async () => { cancellations.push(time); },
+    cancelSession: async () => { cancellations.push(time); if (cancelFails && event) throw new Error('cancel failed'); },
     applyCurve: async (curve) => { curveApplied = true; live = copy(curve); return { ok: true, readBackCurve: copy(curve), driverAdjusted: false, silentNoop: false, cleanupPending: false, deviceKey: 'fake' }; },
     readCurve: async () => copy(live),
     applyVram: async (value) => { writes.push(value); if (value !== stuckAt) vram = value; return value; },
@@ -136,6 +136,16 @@ test('VF failed fallback readback retains recovery evidence and blocks result', 
   assert.notEqual(result.phase, 'completed');
   assert.equal(result.resultReady, false);
   assert.equal(result.cleanupPending, true);
+  assert.equal(cleared.length, 0);
+});
+
+test('VF failed artifact cancellation never writes a fallback and keeps recovery evidence', async () => {
+  const { api, writes, cleared } = rig({ failAt: 2425, cancelFails: true });
+  const result = await runVfUndervolt(api, options);
+  assert.notEqual(result.phase, 'completed');
+  assert.equal(result.cleanupPending, true);
+  assert.equal(result.resultReady, false);
+  assert.equal(writes.at(-1), 2425);
   assert.equal(cleared.length, 0);
 });
 
