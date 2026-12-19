@@ -124,7 +124,7 @@ function hostRig(terminalFor = () => null) {
     preserveCurve: async () => {},
     restoreMode: async () => 'stock',
     setMode: async (mode) => mode,
-    saveProfile: async () => { saves.push(1); return { saved: true, activated: true, status: 'success' }; },
+    saveProfile: async (profile) => { saves.push(profile); return { saved: true, activated: true, status: 'success' }; },
     now: () => { clock += 1; return clock; },
   };
   const options = {
@@ -393,6 +393,27 @@ test('an inconclusive first VRAM step falls back to baseline and validates the r
   assert.equal(status.phase, 'completed');
   assert.match(status.stages.find((stage) => stage.stage === 'vram')?.detail ?? '', /unverified|inconclusive/i);
   assert.ok(status.steps.some((step) => step.finalValidation && step.state === 'passed'));
+});
+
+test('OC fallback preserves tuned axes and saves the verified VRAM value', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages.unshift(
+    { stage: 'pl', label: 'Power limit', units: 'W', control: 'powerLimitW', supported: true, skipReason: null, current: 150, steps: [160], stepSize: 10, limit: 160, skipDetail: null, soakSeconds: 5 },
+    { stage: 'voltage', label: 'Voltage', units: 'V', control: 'gpuVoltOffsetV', supported: true, skipReason: null, current: 0, steps: [0.05], stepSize: 0.05, limit: 0.05, skipDetail: null, soakSeconds: 5 },
+  );
+  vramPlan.stages.find((stage) => stage.stage === 'vram').skipReason = null;
+  vramPlan.stages.find((stage) => stage.stage === 'vram').steps = [2425, 2450];
+  const rig = hostRig((run, state) => {
+    if (run.seconds === 5 && run.polls >= 3) return hostTerminal();
+    if (run.seconds >= 400 && state.vram === 2450) return hostTerminal({ outcome: 'warning', verdictClass: 'inconclusive', verdictReasons: [{ code: 'fresh-ratio-low', class: 'inconclusive' }] });
+    return null;
+  });
+  rig.options.deferApply = false;
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  assert.equal(status.phase, 'completed', status.message);
+  assert.equal(rig.saves.length, 1);
+  assert.deepEqual(rig.saves[0], { gpuFreqOffsetMhz: 50, fanMode: 'auto', powerLimitW: 160, gpuVoltOffsetV: 0.05, vramFreqOffsetGts: 2425 });
+  assert.match(status.stages.find((stage) => stage.stage === 'vram')?.detail ?? '', /unverified/i);
 });
 
 test('OC failed VRAM cancellation blocks fallback and retains recovery evidence', async () => {

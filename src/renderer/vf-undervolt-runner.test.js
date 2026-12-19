@@ -6,7 +6,7 @@ const stock = Array.from({ length: 12 }, (_, i) => ({ voltageV: 0.7 + i * 0.02, 
 const copy = (curve) => curve.map((point) => ({ ...point }));
 
 function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false, cancelFails = false, hangFallback = null } = {}) {
-  let time = 0, vram = start, live = copy(stock), next = 0, event = 0, eventAt = null, validations = 0, curveApplied = false, candidatePolls = 0;
+  let time = 0, vram = start, live = copy(stock), next = 0, event = 0, eventAt = null, validations = 0, curveApplied = false, candidatePolls = 0, curveAtFailure = null, curveWritesAtFailure = null;
   const runs = new Map(), writes = [], saves = [], cancellations = [], cleared = [], curveWrites = [], restores = [];
   const api = {
     capture: async () => ({ stock: copy(stock), live: copy(live), range: { freqMinMhz: 500, freqMaxMhz: 3500 },
@@ -20,7 +20,7 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
       run.polls++;
       const ring = Array.from({ length: 8 }, (_, i) => ({ s: ++run.seq, l: ['h', 'm', 'l'][i % 3], f: 1000 + i * 120 }));
       const failed = failAt !== null && vram === failAt;
-      if (failed) { event = 1; eventAt ??= time; }
+      if (failed) { event = 1; eventAt ??= time; curveAtFailure ??= copy(live); curveWritesAtFailure ??= curveWrites.length; }
       const fatalNow = (fatalValidation && run.validation && run.polls >= 3) || (lateFatal?.armed && vram === 2400)
         || (fatalCandidate === true && curveApplied);
       const candidateThermal = fatalCandidate === 'thermal' && curveApplied;
@@ -45,7 +45,8 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
     restoreMode: async () => {}, saveProfile: async (value) => { saves.push(value); return { saved: true, activated: true, status: 'success' }; },
     now: () => { time += 1000; return time; },
   };
-  return { api, writes, curveWrites, saves, cancellations, cleared, restores, eventAt: () => eventAt };
+  return { api, writes, curveWrites, saves, cancellations, cleared, restores, eventAt: () => eventAt,
+    curveAtFailure: () => curveAtFailure, curveWritesAtFailure: () => curveWritesAtFailure };
 }
 const options = { isCancelled: () => false, onStatus: () => {}, sleep: async () => {}, pollMs: 100, deferApply: true };
 
@@ -67,6 +68,20 @@ test('VF failed first VRAM rung retains the captured baseline and reports the re
   assert.equal(result.winnerVramMhz, 2375);
   assert.ok(writes.includes(2375));
   assert.match(result.winnerNote ?? '', /vram.*(failed|artifact|baseline)/i);
+});
+
+test('VF profile saves the retained VRAM and curve for passing-rung and baseline fallback', async () => {
+  for (const [failAt, expected] of [[2425, 2400], [2400, 2375]]) {
+    const harness = rig({ failAt });
+    const result = await runVfUndervolt(harness.api, { ...options, deferApply: false });
+    assert.equal(result.phase, 'completed', result.fatal ?? result.message);
+    assert.equal(harness.saves.length, 1);
+    assert.equal(harness.saves[0].vramMhz, expected);
+    assert.equal(harness.saves[0].powerLimitW, 150);
+    assert.deepEqual(harness.saves[0].curve, harness.curveAtFailure());
+    assert.equal(harness.curveWrites.length, harness.curveWritesAtFailure());
+    assert.deepEqual(harness.restores, []);
+  }
 });
 
 test('VF fatal TDR, thermal and WHEA win over VRAM fallback', async () => {
