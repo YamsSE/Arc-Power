@@ -162,6 +162,21 @@ test('OC core TDR stops without testing another tuning candidate', async () => {
   assert.equal(rig.applies.length, appliesAtTdr, 'no tuning write follows the TDR: ' + JSON.stringify({ applies: rig.applies, failure: status.failure, steps: status.steps }));
 });
 
+test('OC final core validation TDR does not reapply a tuning rung', async () => {
+  let eventWrites = null;
+  const rig = hostRig((run) => {
+    if (run.validation && run.polls >= 3) {
+      eventWrites ??= rig.applies.length;
+      return hostTerminal({ state: 'aborted', outcome: 'tdr', abortReason: 'tdr', tdrCount: 1 });
+    }
+    return null;
+  });
+  const status = await runAutoOc(hostPlan(), baseline, rig.api, rig.options);
+  assert.notEqual(eventWrites, null);
+  assert.notEqual(status.phase, 'completed');
+  assert.equal(rig.applies.length, eventWrites);
+});
+
 test('combined VRAM validation TDR stops instead of testing a lower tuple', async () => {
   const vramPlan = hostPlan([25, 50]);
   vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425, 2450] };

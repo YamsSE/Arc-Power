@@ -1626,64 +1626,14 @@ export async function runAutoOc(
         }
         try { await api.cancelSoak(sessionId); } catch { /* already final */ }
         if (result.outcome === 'cancelled') return { verdict: 'cancelled', runId: null };
-        // Policy A: a first TDR here steps down to the next previous passing
-        // value for its own fresh 60 s window (the loop re-apply is the
-        // recovery re-apply, and the new session re-baselines tdrCount).
         if (isTdrEvidence({ outcome: result.outcome, abortReason: result.abortReason, tdrDelta: result.tdr, causes: result.causes })) {
-          consecutiveFailures += 1;
-          if (candidateIndex + 1 < candidates.length) {
-            const copy = tdrRecoveryDetail('winner');
-            setStep(row, { outcome: 'tdr', detail: copy, causes: [{ kind: 'tdr' }] });
-            status.failure = { stage: 'core', at: value, outcome: 'tdr', detail: copy };
-            continue;
-          }
-          const prior = baseline.gpuFreqOffsetMhz;
-          if (prior === null || !Number.isFinite(prior)) {
-            const detail = AUTO_OC_TDR_BASELINE_UNSTABLE_DETAIL;
-            status.abortReason = 'tdr: ' + detail;
-            status.failure = { stage: 'core', at: value, outcome: 'tdr', detail };
-            setStep(row, { outcome: 'tdr', detail, causes: [{ kind: 'tdr' }] });
-            return { verdict: 'aborted', runId: null };
-          }
-          const copy = tdrRecoveryDetail('presweep');
-          setStep(row, { outcome: 'tdr', detail: copy, causes: [{ kind: 'tdr' }] });
-          status.failure = { stage: 'core', at: value, outcome: 'tdr', detail: copy };
-          try {
-            await api.journal({ phase: 'step-back', stage: 'core', target: prior, lastVerifiedMhz: status.lastVerifiedMhz });
-            await api.applyControl('core', prior);
-          } catch (error) {
-            fatalError = true;
-            const detail = error instanceof Error ? error.message : String(error);
-            status.failure = { stage: 'core', at: value, outcome: 'tdr', detail };
-            return { verdict: 'aborted', runId: null };
-          }
-          const retest = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The final stability test TDR recovery retest', true);
-          if (isTdrEvidence({ outcome: retest.outcome, abortReason: retest.abortReason, tdrDelta: retest.tdr, causes: retest.causes })) {
-            status.abortReason = 'tdr: ' + retest.detail;
-            status.failure = { stage: 'core', at: value, outcome: 'tdr', detail: retest.detail };
-            return { verdict: 'aborted', runId: null };
-          }
-          if (retest.outcome === 'cancelled') return { verdict: 'cancelled', runId: null };
-        if (hostInconclusive(retest)) {
-          hostUnverified = true;
-          return { verdict: 'unverified', runId: null };
-        }
-        if (hostBenignPass(retest)) {
-          winners.core = prior;
-          status.lastVerifiedMhz = prior;
-          status.validated = true;
-          status.finalValidatedMhz = prior;
-          return { verdict: 'passed', runId: null };
-        }
-          if (retest.outcome === 'passed') {
-            consecutiveFailures = 0;
-            winners.core = prior;
-            status.lastVerifiedMhz = prior;
-            status.validated = true;
-            status.finalValidatedMhz = prior;
-            return { verdict: 'passed', runId: null };
-          }
-          return { verdict: 'failed', runId: null };
+          const detail = result.detail || 'TDR ended final validation.';
+          status.abortReason = 'tdr: ' + detail;
+          status.failure = { stage: 'core', at: value, outcome: 'tdr', detail };
+          setStep(row, { state: 'failed', outcome: 'tdr', detail, causes: [{ kind: 'tdr' }] });
+          status.validated = false;
+          status.finalValidatedMhz = null;
+          return { verdict: 'aborted', runId: null };
         }
         if (hostInconclusive(result)) {
           const note = hostNoteText(result);
@@ -1751,65 +1701,14 @@ export async function runAutoOc(
       // A slow window (workload-hung/stalled) ends THIS validation row, not the
       // sweep: it falls through and the next step-down candidate gets its own
       // 60 s window.
-      // Policy A: a first TDR in final validation steps down to the next
-      // previous passing value and retests it for 60 s (the loop re-apply +
-      // fresh soak re-baselines tdrCount). A second TDR falls through to the
-      // abort block below.
       if (isTdrEvidence({ outcome: result.outcome, abortReason: result.abortReason, tdrDelta: result.tdr, causes: result.causes })) {
-        consecutiveFailures += 1;
-        if (candidateIndex + 1 < candidates.length) {
-          const copy = tdrRecoveryDetail('winner');
-          setStep(row, { outcome: 'tdr', detail: copy, causes: [{ kind: 'tdr' }] });
-          status.failure = { stage: 'core', at: value, outcome: 'tdr', detail: copy };
-          continue;
-        }
-        const prior = baseline.gpuFreqOffsetMhz;
-        if (prior === null || !Number.isFinite(prior)) {
-          const detail = AUTO_OC_TDR_BASELINE_UNSTABLE_DETAIL;
-          status.abortReason = 'tdr: ' + detail;
-          status.failure = { stage: 'core', at: value, outcome: 'tdr', detail };
-          setStep(row, { outcome: 'tdr', detail, causes: [{ kind: 'tdr' }] });
-          return { verdict: 'aborted', runId: null };
-        }
-        const copy = tdrRecoveryDetail('presweep');
-        setStep(row, { outcome: 'tdr', detail: copy, causes: [{ kind: 'tdr' }] });
-        status.failure = { stage: 'core', at: value, outcome: 'tdr', detail: copy };
-        try {
-          await api.journal({ phase: 'step-back', stage: 'core', target: prior, lastVerifiedMhz: status.lastVerifiedMhz });
-          await api.applyControl('core', prior);
-        } catch (error) {
-          fatalError = true;
-          const detail = error instanceof Error ? error.message : String(error);
-          status.failure = { stage: 'core', at: value, outcome: 'tdr', detail };
-          return { verdict: 'aborted', runId: null };
-        }
-        const retest = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The final stability test TDR recovery retest', true);
-        if (isTdrEvidence({ outcome: retest.outcome, abortReason: retest.abortReason, tdrDelta: retest.tdr, causes: retest.causes })) {
-          status.abortReason = 'tdr: ' + retest.detail;
-          status.failure = { stage: 'core', at: value, outcome: 'tdr', detail: retest.detail };
-          return { verdict: 'aborted', runId: null };
-        }
-        if (retest.outcome === 'cancelled') return { verdict: 'cancelled', runId: null };
-        if (hostInconclusive(retest)) {
-          hostUnverified = true;
-          return { verdict: 'unverified', runId: null };
-        }
-        if (hostBenignPass(retest)) {
-          winners.core = prior;
-          status.lastVerifiedMhz = prior;
-          status.validated = true;
-          status.finalValidatedMhz = prior;
-          return { verdict: 'passed', runId: null };
-        }
-        if (retest.outcome === 'passed') {
-          consecutiveFailures = 0;
-          winners.core = prior;
-          status.lastVerifiedMhz = prior;
-          status.validated = true;
-          status.finalValidatedMhz = prior;
-          return { verdict: 'passed', runId: null };
-        }
-        return { verdict: 'failed', runId: null };
+        const detail = result.detail || 'TDR ended final validation.';
+        status.abortReason = 'tdr: ' + detail;
+        status.failure = { stage: 'core', at: value, outcome: 'tdr', detail };
+        setStep(row, { state: 'failed', outcome: 'tdr', detail, causes: [{ kind: 'tdr' }] });
+        status.validated = false;
+        status.finalValidatedMhz = null;
+        return { verdict: 'aborted', runId: null };
       }
       // Host taxonomy: inconclusive STOPS the ladder (row unverified, no
       // step-down, pre-sweep tuple restored); benign keeps the candidate with
