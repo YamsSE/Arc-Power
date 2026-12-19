@@ -1208,7 +1208,9 @@ export async function runAutoOc(
         tempC: null, memMhz: null, samples: 0, artifacts: 0, whea: 0, tdr: 0, artifactErrors: 0, thresholds: 0, wheaUnavailable: false, allocationComplete: null,
       };
     }
-    if (started.sessionNeverStarted === true) return started;
+    // A terminal status at the boundary is evidence itself. A subsequent
+    // running or missing poll must never erase the fatal event it carried.
+    if (started.outcome !== 'passed') return started;
     let latest = await pollTracked(runId);
     // A session that already ended before this window: its terminal counters
     // are the window evidence. Basing deltas on that same terminal sample
@@ -3215,92 +3217,23 @@ export async function runAutoOc(
         }
         if (outcome === 'cancelled') { cancelledByUser = true; break; }
         status.failure = { stage, at: value, outcome, detail: result.detail };
-        // Bounded escalation ladder (pre-VRAM: primary axis first, VRAM is
-        // still untouched/stock so it is never stepped below stock here):
-        // a TDR steps back to the last passing value (or the proven
-        // pre-sweep baseline on the first step), re-applies it, and
-        // retests 60 s. A consecutive failure (TDR or soft) at that retest
-        // advances to the next lower passing value (floor: baseline), up
-        // to three retests. PL/voltage have a single target, so their
-        // ladder is the one proven prior value. Exhaustion aborts+restores.
-        if (isTdrEvidence({ outcome, abortReason: result.abortReason, tdrDelta: result.tdr, causes: result.causes })) {
-          consecutiveFailures += 1;
-          const hasWinner = stage === 'core' && corePassing.length > 0;
-          const firstPrior = hasWinner ? corePassing[corePassing.length - 1]
-            : stage === 'core' ? baseline.gpuFreqOffsetMhz : winner;
-          if (firstPrior === null || firstPrior === undefined || !Number.isFinite(firstPrior)) {
-            const detail = AUTO_OC_TDR_BASELINE_UNSTABLE_DETAIL;
-            status.abortReason = 'tdr: ' + detail;
-            status.failure = { stage, at: value, outcome: 'tdr', detail };
-            setStep(index, { outcome: 'tdr', detail, causes: [{ kind: 'tdr' }] });
-            aborted = true;
-            stageFailed = true;
-            break;
-          }
-          const copy = tdrRecoveryDetail(hasWinner ? 'winner' : 'presweep');
-          setStep(index, { outcome: 'tdr', detail: copy, causes: [{ kind: 'tdr' }] });
-          status.failure = { stage, at: value, outcome: 'tdr', detail: copy };
-          status.message = copy;
-          emit();
-          if (coreSessionId) {
-            try { await api.cancelSoak(coreSessionId); } catch { /* already final */ }
-            coreSessionId = null;
-          }
-          const ladderTargets: number[] = stage === 'core'
-            ? [...corePassing].reverse().concat(
-              typeof baseline.gpuFreqOffsetMhz === 'number' && Number.isFinite(baseline.gpuFreqOffsetMhz)
-                && !corePassing.includes(baseline.gpuFreqOffsetMhz) ? [baseline.gpuFreqOffsetMhz] : [])
-            : [firstPrior];
-          let recoveredTarget: number | null = null;
-          let lastRetest: SoakWindowResult | null = null;
-          let applyFailed = false;
-          for (const target of ladderTargets.slice(0, 3)) {
-            let retest: SoakWindowResult;
-            try {
-              await api.journal({ phase: 'step-back', stage, target, lastVerifiedMhz: status.lastVerifiedMhz });
-              await api.applyControl(stage, target);
-              retest = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The core TDR recovery retest', true);
-            } catch (error) {
-              const detail = error instanceof Error ? error.message : String(error);
-              status.abortReason = 'tdr: ' + detail;
-              status.failure = { stage, at: value, outcome: 'tdr', detail };
-              aborted = true;
-              applyFailed = true;
-              break;
-            }
-            if (retest.outcome === 'cancelled') { cancelledByUser = true; break; }
-            if (hostInconclusive(retest)) { lastRetest = retest; break; }
-            if (hostBenignPass(retest)) { recoveredTarget = target; rampProvenCore = target; break; }
-            if (retest.outcome === 'passed') { recoveredTarget = target; rampProvenCore = target; consecutiveFailures = 0; break; }
-            lastRetest = retest;
-            consecutiveFailures += 1;
-            const failedIndex = corePassing.indexOf(target);
-            if (failedIndex >= 0) corePassing.splice(failedIndex, 1);
-          }
-          if (applyFailed || cancelledByUser) { stageFailed = true; break; }
-          if (hostInconclusive(lastRetest)) {
-            const note = hostNoteText(lastRetest);
-            status.failure = { stage, at: value, outcome: 'unverified', detail: 'Unverified: ' + note };
-            hostUnverified = true;
-            aborted = true;
-            stageFailed = true;
-            break;
-          }
-          if (recoveredTarget === null) {
-            const lastWasTdr = lastRetest !== null && isTdrEvidence({ outcome: lastRetest.outcome, abortReason: lastRetest.abortReason, tdrDelta: lastRetest.tdr, causes: lastRetest.causes });
-            const detail = lastRetest ? lastRetest.detail : copy;
-            status.abortReason = (lastWasTdr ? 'tdr: ' : '') + detail;
-            status.failure = { stage, at: value, outcome: lastWasTdr ? 'tdr' : (lastRetest?.outcome ?? 'tdr'), detail };
-            aborted = true;
-            stageFailed = true;
-            break;
-          }
-          winner = recoveredTarget;
-          winners[stage] = recoveredTarget;
-          if (stage === 'core') {
-            status.lastVerifiedMhz = recoveredTarget;
-            if (!corePassing.includes(recoveredTarget)) corePassing.push(recoveredTarget);
-          }
+        // Fatal hardware evidence always ends the ramp; it cannot start a
+        // tuning retest or be hidden by a softer host verdict.
+        const rampFatal = classifyVramFailure({
+          outcome, abortReason: result.abortReason, tdrDelta: result.tdr,
+          wheaDelta: result.whea, tempC: result.tempC,
+          abortTemperatureC: plan.abortTemperatureC, causes: result.causes,
+          hostClass: result.hostClass,
+        });
+        if (rampFatal === 'fatal') {
+          const tdr = isTdrEvidence({ outcome, abortReason: result.abortReason, tdrDelta: result.tdr, causes: result.causes });
+          const detail = result.detail || 'A fatal hardware event ended the tuning ramp.';
+          status.abortReason = detail;
+          status.failure = { stage, at: value, outcome: tdr ? 'tdr' : outcome, detail };
+          setStep(index, { state: 'failed', outcome: tdr ? 'tdr' : 'failed', detail, causes: result.causes });
+          status.validated = false;
+          status.finalValidatedMhz = null;
+          aborted = true;
           stageFailed = true;
           break;
         }

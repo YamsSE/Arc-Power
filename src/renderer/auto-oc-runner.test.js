@@ -91,16 +91,18 @@ function hostRig(terminalFor = () => null) {
   let clock = 0;
   let seq = 0;
   let vram = 2400;
+  let core = 0;
   const runs = new Map();
   const restores = [];
   const verifies = [];
   const saves = [];
   const journals = [];
   const cancellations = [];
+  const applies = [];
   const api = {
     journal: async (entry) => { journals.push(entry); },
     clearJournal: async () => {},
-    applyControl: async (stage, value) => { if (stage === 'vram') vram = value; },
+    applyControl: async (stage, value) => { applies.push({ stage, value }); if (stage === 'vram') vram = value; if (stage === 'core') core = value; },
     readVram: async () => vram,
     startSoak: async (seconds, options) => {
       const id = 'host-run-' + (++seq);
@@ -111,7 +113,7 @@ function hostRig(terminalFor = () => null) {
       const run = runs.get(id);
       if (!run) return null;
       run.polls += 1;
-      return terminalFor(run, { vram, clock }) ?? hostRunning(run);
+      return terminalFor(run, { vram, core, clock }) ?? hostRunning(run);
     },
     cancelSoak: async () => { cancellations.push(clock); },
     restoreBaseline: async () => { restores.push(1); },
@@ -129,7 +131,7 @@ function hostRig(terminalFor = () => null) {
     pollMs: 100,
     deferApply: true,
   };
-  return { api, options, restores, verifies, saves, journals, runs, cancellations };
+  return { api, options, restores, verifies, saves, journals, runs, cancellations, applies };
 }
 
 test('VRAM 2450 to 2460 is verified as a ten MHz rung, not a 25 MHz no-movement', async () => {
@@ -140,6 +142,24 @@ test('VRAM 2450 to 2460 is verified as a ten MHz rung, not a 25 MHz no-movement'
   const row = status.steps.find((step) => step.stage === 'vram' && step.value === 2460);
   assert.notEqual(row?.outcome, 'no-move');
   assert.equal(row?.state, 'passed');
+});
+
+test('OC core TDR stops without testing another tuning candidate', async () => {
+  let injected = false, appliesAtTdr = 0;
+  const rig = hostRig((run, state) => {
+    if (run.seconds === 120 && state.core >= 50 && run.polls >= 10 && !injected) {
+      injected = true;
+      appliesAtTdr = rig.applies.length;
+      return hostTerminal({ state: 'aborted', outcome: 'tdr', abortReason: 'tdr', tdrCount: 1 });
+    }
+    return null;
+  });
+  const status = await runAutoOc(hostPlan(), baseline, rig.api, rig.options);
+  assert.equal(injected, true);
+  assert.notEqual(status.phase, 'completed');
+  assert.equal(status.resultReady, false);
+  assert.equal(status.steps.some((row) => row.chip === 'retest'), false);
+  assert.equal(rig.applies.length, appliesAtTdr, 'no tuning write follows the TDR: ' + JSON.stringify({ applies: rig.applies, failure: status.failure, steps: status.steps }));
 });
 
 test('combined VRAM validation TDR stops instead of testing a lower tuple', async () => {
