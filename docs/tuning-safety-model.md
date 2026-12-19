@@ -603,7 +603,12 @@ left as-is.
 Every arm except the read-only inventory refuses a mock host with `"mock host"`
 before it touches the broker, so no test and no mock session reads or writes a
 GPU control. `restore_stock` is the one reset flow: prove, revalidate, reset
-(or patch when the driver exports no whole-device reset), prove the read-back.
+(or patch when the driver exports no whole-device reset), prove the read-back,
+then settle the core frequency offset to an absolute 0 MHz - a driver that
+calls the applied offset its own `Default` is corrected with one patch and
+re-read, and a residual offset is an error, never a success. A proven stock
+also drops the session frequency-offset guard so the renderer's next read is
+the driver's own value.
 The interactive `reset-to-defaults` is exactly that call, so it carries no
 policy, no identity resolution and no stock comparison of its own, and it fails
 closed when the admission is refused or the proof is `Unprovable`.

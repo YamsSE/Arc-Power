@@ -124,6 +124,19 @@ test('a proven status without the read-back or a settled journal is not a succes
   assert.equal(recoveryReplyOutcome(null).success, false);
 });
 
+test('a proven reply whose own read-back still carries a core offset is not a success', () => {
+  const residual = recoveryReplyOutcome(provenReply({ state: { gpuFreqOffsetMhz: 175 } }));
+  assert.equal(residual.success, false);
+  assert.equal(residual.tone, 'error');
+  assert.match(residual.message, /core frequency offset is still 175 MHz/);
+  assert.equal(recoveryReplyUiState(residual).canRetry, true,
+    'the reset stays available for a retry');
+  // Zero, absent or unjudgeable offsets keep the proven verdict.
+  assert.equal(recoveryReplyOutcome(provenReply({ state: { gpuFreqOffsetMhz: 0 } })).success, true);
+  assert.equal(recoveryReplyOutcome(provenReply({ state: {} })).success, true);
+  assert.equal(recoveryReplyOutcome(provenReply({ state: null })).success, true);
+});
+
 test('a timeout keeps the busy state, forbids a retry and re-reads with bounded backoff', () => {
   const outcome = recoveryReplyOutcome({
     status: 'timeout',

@@ -215,14 +215,25 @@ export function profileLoadTargetDetail(
   profile: Pick<Profile, 'deviceKey' | 'deviceName'>,
 ): string {
   if (profileBindsViaAlias(state, profile)) {
-    return `This profile is bound to ${profileOwnerLabel(profile)} through an old GPU alias that could not be pinned to exactly one adapter, so nothing was applied. Re-save it from this GPU's current settings.`;
+    return `This profile is bound to ${profileOwnerLabel(profile, state.devices)} through an old GPU alias that could not be pinned to exactly one adapter, so nothing was applied. Re-save it from this GPU's current settings.`;
   }
-  return `This profile belongs to ${profileOwnerLabel(profile)}, which is not currently available.`;
+  return `This profile belongs to ${profileOwnerLabel(profile, state.devices)}, which is not currently available.`;
 }
 
-/** M156: every tuning profile card identifies its owning physical adapter. */
-export function profileOwnerLabel(profile: Pick<Profile, 'deviceKey' | 'deviceName'>): string {
-  const model = chipLabelGpu(profile.deviceName ?? '');
+/** M156: every tuning profile card identifies its owning physical adapter.
+ *  A profile saved before its adapter's name was persisted still resolves it
+ *  from the live inventory by device key, so the card never claims "Unknown"
+ *  while the owning GPU is right there. */
+export function profileOwnerLabel(
+  profile: Pick<Profile, 'deviceKey' | 'deviceName'>,
+  devices: DeviceInfo[] = [],
+): string {
+  const key = typeof profile.deviceKey === 'string' && profile.deviceKey.trim() ? profile.deviceKey : null;
+  const owner = key
+    ? devices.find((device) => device.deviceKey === key
+      || device.deviceKeys?.includes(key) === true) ?? null
+    : null;
+  const model = chipLabelGpu(profile.deviceName || owner?.name || '');
   if (model) {
     // Inventory names may carry a test-fixture marker or the VRAM suffix
     // (for example, "A770 fixture 16GB GDDR6"). A profile badge identifies
@@ -1132,7 +1143,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       : '';
     const tuning = buildDropdown(selectedTuningProfileId, [
       { value: '', label: `Normal (${gameGpuLabel(targetDevice)} active profile)` },
-      ...availableProfiles.map((profile) => ({ value: profile.id, label: `${profile.name} · ${profileOwnerLabel(profile).replace(/^GPU:\s*/, '')}` })),
+      ...availableProfiles.map((profile) => ({ value: profile.id, label: `${profile.name} · ${profileOwnerLabel(profile, targetDevice ? [targetDevice] : []).replace(/^GPU:\s*/, '')}` })),
     ], { className: 'profile-setting-control game-setting-control', ariaLabel: 'Overclock preset' });
     const graphics: GameProfileGraphics = gpuSettings.graphics ?? {};
     const endurance = buildDropdown(graphics.enduranceGaming ?? 'off', [
@@ -1887,7 +1898,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       tabindex: '-1',
     }, [
       el('h2', { class: 'modal-title', id: titleId, text: 'Edit ' + profile.name }),
-      el('p', { class: 'modal-device', text: profileOwnerLabel(profile) }),
+      el('p', { class: 'modal-device', text: profileOwnerLabel(profile, openedState.devices) }),
       form,
     ]);
     root.append(el('div', { class: 'modal-overlay profile-editor-overlay' }, [dialog]));
@@ -1987,8 +1998,8 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
 
   const profileRow = (p: Profile, active: boolean, deviceKey: string | null): HTMLElement => {
     const usableOnCurrentGpu = profileMatchesGpu(p, deviceKey);
-    const gpuLabel = profileOwnerLabel(p);
     const live = ctx.store.get();
+    const gpuLabel = profileOwnerLabel(p, live.devices);
     const selectedKey = profileGpuIdentity(live).key;
     const selectedDevice = gameProfileTargetDevice(gameProfileTargetDevices(live.devices), selectedKey);
     let editReason = profileEditUnavailableReason(p, selectedKey, live.deviceId, selectedDevice);
@@ -2293,7 +2304,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       // focused adapter; this path does not persist a new binding.
       let targetCaps = targetDeviceId === live.deviceId ? live.caps : await api.getCapabilities(targetDeviceId);
       let targetState = targetDeviceId === live.deviceId ? live.state : await api.getCurrentSettings(targetDeviceId);
-      if (!targetCaps || !targetState) throw new Error(`Could not read ${profileOwnerLabel(p)} before loading the profile.`);
+      if (!targetCaps || !targetState) throw new Error(`Could not read ${profileOwnerLabel(p, live.devices)} before loading the profile.`);
 
       // M3-C review F4: the waiver gate reads the target adapter's LIVE caps,
       // not the focused GPU's caps.

@@ -192,7 +192,7 @@ async function resultRig() {
   const identity = { deviceKey: 'gpu', physicalTarget: { pciVendorId: 1, pciDeviceId: 2, bdf: { bus: 1, device: 2, function: 0 } } };
   const unit = { toRaw: n => n, toDisplay: n => n };
   const baseline = { gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0, powerLimitW: 150, vramFreqOffsetGts: 0, vfCurve: baselineCurve };
-  const caps = { controls: {}, ranges: {}, vfCurveRange: { voltageMinV: .5, voltageMaxV: 1.5, freqMinMhz: 0, freqMaxMhz: 3000, maxPoints: 8 } };
+  const caps = { deviceName: 'Intel(R) Arc(TM) B580 Graphics', controls: {}, ranges: {}, vfCurveRange: { voltageMinV: .5, voltageMaxV: 1.5, freqMinMhz: 0, freqMaxMhz: 3000, maxPoints: 8 } };
   const snapshot = { baseline, deviceId: 1, deviceKey: 'gpu', expectedTarget: identity, caps, startMode: 'stock',
     units: { core: unit, voltage: unit, pl: unit, vram: unit }, vfCurveDefault: baselineCurve };
   const selected = { coreOffsetMhz: null, voltOffsetMv: 20, powerLimitW: 150, vramMhz: null, vfCurve: requested };
@@ -486,17 +486,20 @@ test('core activation keeps the captured curve but clears the journal once the m
   const r = await resultRig();
   const result = await r.runCore();
   assert.equal(result.transaction.kind, 'success'); assert.equal(result.journalCleared, true);
-  assert.match(result.curveWarning, /not restored/);
+  assert.match(result.curveWarning, /activated profile owns the VF curve/);
+  assert.doesNotMatch(result.curveWarning, /exclusive access|not restored/);
   assert.equal(r.state.writes.some(p => p.vfCurve), false);
   assert.equal(r.state.journalCalls, 1); assert.equal(r.state.journal, false);
   assert.equal(r.state.active, r.state.profiles[0].id);
+  assert.equal(r.state.profiles[0].deviceName, 'Intel(R) Arc(TM) B580 Graphics',
+    'the saved profile carries the owner label the profiles page renders');
 });
 
 test('a retained journal after a core apply is reported and retried without re-applying', async () => {
   const r = await resultRig(); r.state.failJournal = true;
   const result = await r.runCore();
   assert.equal(result.transaction.kind, 'success'); assert.equal(result.journalCleared, false);
-  assert.match(result.curveWarning, /not restored/);
+  assert.match(result.curveWarning, /activated profile owns the VF curve/);
   assert.equal(r.state.journalCalls, 2); assert.equal(r.state.journal, true);
   const writes = r.state.writes.length;
   r.state.failJournal = false;

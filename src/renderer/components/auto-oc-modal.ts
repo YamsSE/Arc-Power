@@ -941,9 +941,7 @@ export function showAutoOcModal(
           if (status) status.applied = false;
           pendingCleanupPending = true;
           pending.outcome = 'error';
-          pending.error = curveWarning
-            ? 'The profile was activated, but the captured VF curve was not restored. The tuning state is unverified; the journal remains set. Retry clearing the journal, or use Reset to Defaults to run the host recovery.'
-            : 'The settings are applied, but the recovery journal could not be cleared. Retry clearing the journal, or use Reset to Defaults to run the host recovery; the journal remains set until the host clears it.';
+          pending.error = 'The settings are applied, but the recovery journal could not be cleared. Retry clearing the journal, or use Reset to Defaults to run the host recovery; the journal remains set until the host clears it.';
           pendingErrorKind = 'save-failed';
           pendingProfileActive = true;
           pendingStatusLine = 'Cleanup pending.';
@@ -954,7 +952,7 @@ export function showAutoOcModal(
         teardownPendingFlyin();
         void refresh();
         const title = kind === 'safe' ? 'Safe Auto Tune applied' : 'Auto Tuning applied';
-        if (curveWarning) toast('warn', title, 'The pre-run VF curve was not restored: ' + curveWarning);
+        if (curveWarning) toast('info', title, curveWarning);
         // The one-step-safer tuple was never re-tested: only the exact tuple
         // the run validated may be called verified.
         else if (kind === 'safe') toast('success', title, 'Safer settings applied; profile saved. The safer step was not re-tested.');

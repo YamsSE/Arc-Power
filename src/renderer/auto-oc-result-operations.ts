@@ -186,6 +186,9 @@ export function createDeferredResultOperations(deps: {
       const envelope = await api.profilesSave({
         id, name: 'Auto OC', settings, ocOnBoot: false,
         ...(key ? { deviceKey: key } : {}),
+        // The profiles page labels the owner from this; without it the card
+        // falls back to "GPU: Unknown" for every saved Auto OC profile.
+        ...(snapshot.caps?.deviceName ? { deviceName: snapshot.caps.deviceName } : {}),
       });
       return { envelope, id };
     }
@@ -200,6 +203,7 @@ export function createDeferredResultOperations(deps: {
     const envelope = await api.profilesSave({
       id, name: 'Auto UV', settings: payload, ocOnBoot: false,
       ...(key ? { deviceKey: key } : {}),
+      ...(snapshot.caps?.deviceName ? { deviceName: snapshot.caps.deviceName } : {}),
     });
     return { envelope, id };
   }
@@ -421,9 +425,9 @@ export function createDeferredResultOperations(deps: {
     // Activation proved the saved profile is this GPU's mapping, so it is the
     // intended final state: the journal's pre-run tuple must not be restored
     // at the next boot. A captured curve is deliberately NOT written over the
-    // new profile, but that note is a warning and never keeps the journal.
+    // new profile: activation owns the curve. That note never keeps the journal.
     const curveWarning: string | null = mode === 'core' && snapshot.baseline.vfCurve && snapshot.baseline.vfCurve.length >= 2
-      ? 'The captured VF curve was not restored because exclusive access cannot be verified.'
+      ? 'The pre-run VF curve was left unchanged: the activated profile owns the VF curve.'
       : null;
     const journalCleared = await clearJournalWithRetry(() => api.autoOcJournalClear());
     return { transaction, journalCleared, curveWarning };
