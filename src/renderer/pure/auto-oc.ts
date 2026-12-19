@@ -168,6 +168,8 @@ export interface AutoOcStagePlan {
   limit: number | null;
   /** Human copy explaining why the stage will not run (null when it runs). */
   skipDetail: string | null;
+  /** Requested VRAM rungs excluded because the native setter would move them. */
+  unusableRungs?: { requested: number; mapped: number; native: number; reason: string }[];
   /** Stability soak window for every step of THIS stage. */
   soakSeconds: number;
 }
@@ -421,14 +423,16 @@ export interface AutoOcStagedInput {
  * rounded up, and the live value is the first baseline (never a guessed 0).
  */
 export function planVramStage(input: AutoOcStageInput, options: AutoOcPlanOptions = {}): AutoOcStagePlan {
-  const targetCap = Math.max(0, Number(options.vramTargetMhz ?? AUTO_OC_VRAM_TARGET_MHZ));
-  const requestedStep = Math.max(1, Math.abs(Number(options.vramStepMhz ?? AUTO_OC_VRAM_STEP_MHZ)));
+  const targetCap = Math.min(AUTO_OC_VRAM_TARGET_MHZ, Number(options.vramTargetMhz ?? AUTO_OC_VRAM_TARGET_MHZ));
+  const requestedStep = AUTO_OC_VRAM_STEP_MHZ;
   const current = Number.isFinite(input.current) ? Number(input.current) : null;
   if (options.includeVram === false) return skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'excluded', current, requestedStep);
   if (!input.supported || !input.range) return skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'unsupported', current, requestedStep);
   const min = Number(input.range.min);
   const max = Number(input.range.max);
-  if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min) {
+  const deviceStep = Number(input.range.step);
+  if (!Number.isFinite(min) || !Number.isFinite(max) || !Number.isFinite(deviceStep)
+      || deviceStep <= 0 || max <= min || !Number.isFinite(targetCap) || targetCap <= 0) {
     return skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'degenerate', current, requestedStep);
   }
   if (current === null) return skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'unknown-current', null, requestedStep);
@@ -437,24 +441,36 @@ export function planVramStage(input: AutoOcStageInput, options: AutoOcPlanOption
     return skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'at-ceiling', current, requestedStep,
       { vramTargetMhz: target });
   }
-  const deviceStep = Math.abs(Number(input.range.step ?? 0)) > 0 ? Math.abs(Number(input.range.step)) : 1;
-  const step = Math.max(requestedStep, deviceStep);
+  if (current < min - 1e-9 || current > max + 1e-9) {
+    return skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'degenerate', current, requestedStep);
+  }
   const steps: number[] = [];
-  for (let candidate = current + step; candidate <= target + 1e-9; candidate += step) {
-    const snapped = round(snapToDeviceGrid(candidate, min, deviceStep), 3);
+  const unusableRungs: NonNullable<AutoOcStagePlan['unusableRungs']> = [];
+  for (const candidate of [2400, 2425, 2450, 2460, 2470, 2480, 2490, 2500]) {
+    const ceiling = Math.min(candidate, target);
+    if (ceiling < min) continue;
+    const snapped = Number((min + Math.floor((ceiling - min) / deviceStep + 1e-9) * deviceStep).toPrecision(12));
     if (snapped <= current + 1e-9) continue;
-    if (snapped > target + 1e-9) break;
+    const native = Math.min(max, Math.max(min, Math.round(snapped / deviceStep) * deviceStep));
+    if (Math.abs(native - snapped) > Math.max(1e-9, deviceStep * 1e-8)) {
+      unusableRungs.push({ requested: candidate, mapped: snapped, native, reason: 'Native snap changes the device-grid target.' });
+      continue;
+    }
     steps.push(snapped);
   }
   const unique = dedupeSorted(steps);
   if (unique.length === 0) {
-    return skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'at-ceiling', current, step,
+    const result = skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'at-ceiling', current, requestedStep,
       { vramTargetMhz: target });
+    if (unusableRungs.length) result.skipDetail = 'VRAM rungs unusable: native snap changes the device-grid target.';
+    result.unusableRungs = unusableRungs;
+    return result;
   }
   return {
     stage: 'vram', label: 'VRAM clock', units: 'MHz', control: 'vramFreqOffsetGts',
     supported: true, skipReason: null, current,
-    steps: unique, stepSize: step, limit: target,
+    steps: unique, stepSize: requestedStep, limit: target,
+    unusableRungs,
     skipDetail: null,
     soakSeconds: autoOcStageSoakSeconds('vram'),
   };
@@ -539,8 +555,7 @@ export function autoOcStageUnits(
     // The contract key says GTS, but Battlemage reports whole MHz. Read the
     // capability units at runtime; only a GTS-shaped range converts x1000.
     const units = String(range.units ?? '');
-    const gts = /gts|gt\/s|gtps/i.test(units)
-      || (!/mhz/i.test(units) && Math.abs(Number(range.max)) <= 100);
+    const gts = /^(gts|gt\/s|gtps)$/i.test(units);
     return gts
       ? { toDisplay: (value) => value * 1000, toRaw: (value) => value / 1000 }
       : IDENTITY_UNITS;
@@ -573,6 +588,8 @@ export function autoOcStageRange(
 ): { min: number; max: number; step: number } | null {
   const range = caps?.ranges?.[autoOcControlKey(stage)];
   if (!range || !Number.isFinite(range.min) || !Number.isFinite(range.max)) return null;
+  if (stage === 'vram' && (!/^(mhz|gts|gt\/s|gtps)$/i.test(String(range.units ?? ''))
+    || !Number.isFinite(range.step) || Number(range.step) <= 0 || range.max <= range.min)) return null;
   const units = autoOcStageUnits(stage, caps, deviceName);
   const step = stage === 'core'
     ? Math.abs(Number.isFinite(range.step) && range.step > 0 ? range.step : 1)
