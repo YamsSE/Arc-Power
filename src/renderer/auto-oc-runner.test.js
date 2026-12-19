@@ -177,6 +177,24 @@ test('OC final core validation TDR does not reapply a tuning rung', async () => 
   assert.equal(rig.applies.length, eventWrites);
 });
 
+test('OC power-limit TDR never starts a recovery retest', async () => {
+  const plPlan = hostPlan();
+  plPlan.stages.unshift({ stage: 'pl', label: 'Power limit', units: 'W', control: 'powerLimitW', supported: true,
+    skipReason: null, current: 150, steps: [160], stepSize: 10, limit: 160, skipDetail: null, soakSeconds: 5 });
+  let eventWrites = null;
+  const rig = hostRig((run) => {
+    if (run.seconds === 5 && run.polls >= 3) {
+      eventWrites ??= rig.applies.length;
+      return hostTerminal({ state: 'aborted', outcome: 'tdr', abortReason: 'tdr', tdrCount: 1 });
+    }
+    return null;
+  });
+  const status = await runAutoOc(plPlan, baseline, rig.api, rig.options);
+  assert.notEqual(eventWrites, null);
+  assert.notEqual(status.phase, 'completed');
+  assert.equal(rig.applies.length, eventWrites);
+});
+
 test('combined VRAM validation TDR stops instead of testing a lower tuple', async () => {
   const vramPlan = hostPlan([25, 50]);
   vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425, 2450] };

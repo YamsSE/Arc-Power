@@ -2571,6 +2571,25 @@ export async function runAutoOc(
         renderFault: first.renderFault ?? undefined,
         state: first.outcome === 'passed' ? 'passed' : 'failed',
       });
+      const stopOnFatal = (window: SoakWindowResult, row: number): boolean => {
+        const action = classifyVramFailure({
+          outcome: window.outcome, abortReason: window.abortReason, tdrDelta: window.tdr,
+          wheaDelta: window.whea, tempC: window.tempC, abortTemperatureC: plan.abortTemperatureC,
+          causes: window.causes, hostClass: window.hostClass,
+        });
+        if (action !== 'fatal') return false;
+        const tdr = isTdrEvidence({ outcome: window.outcome, abortReason: window.abortReason, tdrDelta: window.tdr, causes: window.causes });
+        const detail = window.detail || 'A fatal hardware event ended the tuning window.';
+        status.abortReason = detail;
+        status.failure = { stage, at: value, outcome: tdr ? 'tdr' : window.outcome, detail };
+        setStep(row, { state: 'failed', outcome: tdr ? 'tdr' : 'failed', detail, causes: window.causes });
+        setStage(stage, { state: 'failed', winner: stagePlan.current ?? null });
+        status.validated = false;
+        status.finalValidatedMhz = null;
+        aborted = true;
+        return true;
+      };
+      if (stopOnFatal(first, index)) return false;
       // Zero artifact checks is "not measured", not "failed": retry the same
       // window once. thermal / tdr / whea / artifact / aborted / timeout /
       // no-workload / cancelled are final and never retried. A driver-fault is
@@ -2603,6 +2622,7 @@ export async function runAutoOc(
         && !retestedStages.has(stage)) {
         retestedStages.add(stage);
         result = await retestZeroCheckWindow(stage, value, soakSeconds);
+        if (stopOnFatal(result, status.steps.length - 1)) return false;
         if (hostInconclusive(result)) {
           const note = hostNoteText(result);
           setStep(status.steps.length - 1, { state: 'unverified', causes: hostCauses(result), detail: 'Unverified: ' + note + ' The ladder stops; the pre-sweep settings are restored.' });
@@ -2631,70 +2651,6 @@ export async function runAutoOc(
         cancelledByUser = true;
         setStage(stage, { state: 'held', winner: stagePlan.current ?? null });
         return false;
-      }
-      // PL/voltage have a single target, so their ladder is one rung: a TDR
-      // steps this stage back to its pre-sweep value, re-applies it (existing
-      // read-back in applyControl), and retests it on a FRESH 60 s soak. A
-      // TDR at that retest exhausts this stage's ladder and hard-stops.
-      if (isTdrEvidence({ outcome: result.outcome, abortReason: result.abortReason, tdrDelta: result.tdr, causes: result.causes })) {
-        consecutiveFailures += 1;
-        const prior = stagePlan.current;
-        if (prior === null || !Number.isFinite(prior)) {
-          const detail = AUTO_OC_TDR_BASELINE_UNSTABLE_DETAIL;
-          status.abortReason = 'tdr: ' + detail;
-          status.failure = { stage, at: value, outcome: 'tdr', detail };
-          setStep(index, { outcome: 'tdr', detail, causes: [{ kind: 'tdr' }] });
-          aborted = true;
-          setStage(stage, { state: 'failed', winner: null });
-          return false;
-        }
-        const copy = tdrRecoveryDetail('presweep');
-        setStep(index, { outcome: 'tdr', detail: copy, causes: [{ kind: 'tdr' }] });
-        status.failure = { stage, at: value, outcome: 'tdr', detail: copy };
-        try {
-          await api.journal({ phase: 'step-back', stage, target: prior, lastVerifiedMhz: status.lastVerifiedMhz });
-          await api.applyControl(stage, prior);
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          status.abortReason = 'tdr: ' + detail;
-          status.failure = { stage, at: value, outcome: 'tdr', detail };
-          aborted = true;
-          setStage(stage, { state: 'failed', winner: prior });
-          return false;
-        }
-        winners[stage] = prior;
-        const retest = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The ' + stageLabel(stage) + ' TDR recovery retest', true);
-        if (isTdrEvidence({ outcome: retest.outcome, abortReason: retest.abortReason, tdrDelta: retest.tdr, causes: retest.causes })) {
-          status.abortReason = 'tdr: ' + retest.detail;
-          status.failure = { stage, at: value, outcome: 'tdr', detail: retest.detail };
-          aborted = true;
-          setStage(stage, { state: 'failed', winner: prior });
-          return false;
-        }
-        if (retest.outcome === 'cancelled') {
-          cancelledByUser = true;
-          setStage(stage, { state: 'held', winner: prior });
-          return false;
-        }
-        if (hostInconclusive(retest)) {
-          const note = hostNoteText(retest);
-          setStep(index, { state: 'unverified', causes: hostCauses(retest), detail: 'Unverified: ' + note + ' The ladder stops; the pre-sweep settings are restored.' });
-          status.failure = { stage, at: value, outcome: 'unverified', detail: 'Unverified: ' + note };
-          setStage(stage, { state: 'failed', winner: prior, detail: 'Unverified: ' + note });
-          hostUnverified = true;
-          fatalError = true;
-          return false;
-        }
-        if (hostBenignPass(retest)) {
-          setStage(stage, { state: 'held', winner: prior, detail: 'Host note: ' + hostNoteText(retest) });
-          continue;
-        }
-        // Passed or non-TDR failed: existing step-down already happened (the
-        // stage sits at its pre-sweep value); the sweep continues. A passing
-        // retest resets the consecutive-failure chain for the next stage.
-        if (retest.outcome === 'passed') consecutiveFailures = 0; else consecutiveFailures += 1;
-        setStage(stage, { state: 'held', winner: prior, detail: retest.outcome === 'passed' ? copy : retest.detail });
-        continue;
       }
       if (hostClassOfResult(result) === 'fatal') {
         const note = hostNoteText(result);
