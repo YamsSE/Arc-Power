@@ -378,7 +378,7 @@ export async function runVfUndervolt(
   api: VfUndervoltApi,
   options: VfUndervoltOptions,
 ): Promise<VfUndervoltStatus> {
-  const pollMs = options.pollMs ?? 1000;
+  const pollMs = Math.min(1000, Math.max(1, options.pollMs ?? 1000));
   const abortC = options.abortTemperatureC ?? 85;
   // Opt-in DEFERRED apply: the validated tuple stays live and unsaved, and the
   // result is exposed for the fly-in. Absent/false keeps today's behaviour.
@@ -772,13 +772,32 @@ export async function runVfUndervolt(
     // when it arrives) in `lastWindow`, so the window's verdict is the native
     // verdict instead of a stale "running" snapshot.
     const cutoff = deadline + VF_UNDERVOLT_TERMINAL_GRACE_MS;
-    while (api.now() < cutoff) {
+    let artifactStopped = false;
+    const stopOnFreshArtifact = async (sample: VfUndervoltWindow | null): Promise<boolean> => {
+      if (!vramEvidence || !sample) return false;
+      const base = counterBoundary?.artifactErrorCount ?? boundary?.artifactErrorCount;
+      const current = sample.artifactErrorCount;
+      const fresh = typeof base === 'number' && Number.isFinite(base)
+        && typeof current === 'number' && Number.isFinite(current) && current > base;
+      if (!fresh && sample.abortReason !== 'artifact-error') return false;
+      if (sessionId) {
+        try { await api.cancelSession(sessionId); }
+        catch (error) { status.cleanupPending = true; throw error; }
+      }
+      sessionEnded = true;
+      sessionEndDetail = 'A fresh artifact mismatch stopped the VRAM window.';
+      artifactStopped = true;
+      return true;
+    };
+    await stopOnFreshArtifact(boundary);
+    while (!artifactStopped && api.now() < cutoff) {
       if (options.isCancelled()) { cancelled = true; break; }
       if (!terminalBoundary) await options.sleep(pollMs);
       const sample = terminalBoundary ?? await poll(sessionId ?? '');
       const fromBoundary = terminalBoundary !== null;
       terminalBoundary = null;
       if (!sample) continue;
+      if (await stopOnFreshArtifact(sample)) break;
       const state = sample.state ?? 'running';
       if (!Array.isArray(sample.curveSamples)) missingSamples = true;
       else if (!fromBoundary) {
@@ -829,7 +848,7 @@ export async function runVfUndervolt(
     }
     // Close the live window explicitly; the last scheduled poll can precede
     // the host publishing a fault. Never replace an already observed terminal.
-    if (!cancelled && terminalAt === null) {
+    if (!cancelled && !artifactStopped && terminalAt === null) {
       const closeout = await poll(sessionId ?? '');
       if (closeout && closeout.state && closeout.state !== 'running' && closeout.state !== 'starting') {
         terminalAt = api.now();
@@ -1925,7 +1944,7 @@ export async function runVfUndervolt(
             // the kept value, and continue on a FRESH session so the 60 s
             // combined validation can still run.
             const restored = await failVramStep(index, step, priorGood,
-              sessionEndDetail ?? window.fatal ?? 'the Stability session ended.', 'failed', window.causes);
+              sessionEndDetail ?? window.fatal ?? 'the Stability session ended.', 'failed', [...window.causes, ...window.sharedCauses]);
             vramStopped = true;
             if (!restored) throw new Error('the VRAM step-back to ' + priorGood + ' MHz did not read back.');
             await restartSession();

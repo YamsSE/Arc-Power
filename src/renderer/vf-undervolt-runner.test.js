@@ -6,7 +6,7 @@ const stock = Array.from({ length: 12 }, (_, i) => ({ voltageV: 0.7 + i * 0.02, 
 const copy = (curve) => curve.map((point) => ({ ...point }));
 
 function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, start = 2375, step = 5, stuckAt = null } = {}) {
-  let time = 0, vram = start, live = copy(stock), next = 0, event = 0;
+  let time = 0, vram = start, live = copy(stock), next = 0, event = 0, eventAt = null;
   const runs = new Map(), writes = [], saves = [], cancellations = [], cleared = [];
   const api = {
     capture: async () => ({ stock: copy(stock), live: copy(live), range: { freqMinMhz: 500, freqMaxMhz: 3500 },
@@ -20,7 +20,7 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
       run.polls++;
       const ring = Array.from({ length: 8 }, (_, i) => ({ s: ++run.seq, l: ['h', 'm', 'l'][i % 3], f: 1000 + i * 120 }));
       const failed = failAt !== null && vram === failAt;
-      if (failed) event = 1;
+      if (failed) { event = 1; eventAt ??= time; }
       const terminal = run.validation && time - run.start >= run.seconds * 1000;
       return { state: terminal ? 'completed' : 'running', outcome: terminal ? 'passed' : null,
         sampleCount: run.polls, artifactChecks: run.polls * 2, tdrCount: failed && fatal === 'tdr' ? 1 : 0,
@@ -38,7 +38,7 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
     restoreMode: async () => {}, saveProfile: async (value) => { saves.push(value); return { saved: true, activated: true, status: 'success' }; },
     now: () => { time += 1000; return time; },
   };
-  return { api, writes, saves, cancellations, cleared };
+  return { api, writes, saves, cancellations, cleared, eventAt: () => eventAt };
 }
 const options = { isCancelled: () => false, onStatus: () => {}, sleep: async () => {}, pollMs: 100, deferApply: true };
 
@@ -84,4 +84,12 @@ test('VF failed fallback readback retains recovery evidence and blocks result', 
   assert.equal(result.resultReady, false);
   assert.equal(result.cleanupPending, true);
   assert.equal(cleared.length, 0);
+});
+
+test('VF requests cancellation within one second of a fresh artifact', async () => {
+  const { api, cancellations, eventAt } = rig({ failAt: 2425 });
+  await runVfUndervolt(api, options);
+  assert.notEqual(eventAt(), null);
+  const afterEvent = cancellations.find((at) => at >= eventAt());
+  assert.ok(afterEvent !== undefined && afterEvent - eventAt() <= 1000, `event ${eventAt()}, cancellations ${cancellations}`);
 });
