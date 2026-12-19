@@ -26,6 +26,7 @@ async function scenario(retests = ['passed'], options = {}) {
     },
     pollSoak: async (id) => {
       const run = runs.get(id); if (!run) return null;
+      if (run.cancelled) return { state: 'aborted', outcome: 'cancelled' };
       run.polls++;
       const initialTdr = vram === 2500 && !run.validation && run.polls >= 3 && !injected;
       if (initialTdr) injected = true;
@@ -38,7 +39,7 @@ async function scenario(retests = ['passed'], options = {}) {
         artifactErrorCount: 0, thresholdBreaches: 0, driverFaultCount: 0, whea: { errorCount: 0 }, workloadUniqueBytes: run.polls * 2e12,
         workloadFramesInFlight: 3, vramAllocationComplete: true, metrics: { currentTempC: 60, vramTempC: 70, vramClockMhz: vram } };
     },
-    cancelSoak: async (id) => { if (options.dropEvidenceOnCancel && runs.get(id)?.result === 'stale-tdr') runs.get(id).lostEvidence = true; }, restoreBaseline: async () => { restored = true; }, verifyBaseline: async () => options.verifiedRestore !== false,
+    cancelSoak: async (id) => { const run = runs.get(id); if (run) run.cancelled = true; if (options.dropEvidenceOnCancel && run?.result === 'stale-tdr') run.lostEvidence = true; }, restoreBaseline: async () => { restored = true; }, verifyBaseline: async () => options.verifiedRestore !== false,
     preserveCurve: async () => {}, restoreMode: async () => 'stock', setMode: async (mode) => mode,
     saveProfile: async () => { saved++; return { saved: true, activated: true, status: 'success' }; }, now: () => { time += 1000; return time; },
   };
@@ -98,6 +99,7 @@ function hostRig(terminalFor = () => null) {
   const saves = [];
   const journals = [];
   const cancellations = [];
+  const cancelledRuns = new Set();
   const applies = [];
   const api = {
     journal: async (entry) => { journals.push(entry); },
@@ -112,10 +114,11 @@ function hostRig(terminalFor = () => null) {
     pollSoak: async (id) => {
       const run = runs.get(id);
       if (!run) return null;
+      if (cancelledRuns.has(id)) return hostTerminal({ state: 'aborted', outcome: 'cancelled' });
       run.polls += 1;
       return terminalFor(run, { vram, core, clock }) ?? hostRunning(run);
     },
-    cancelSoak: async () => { cancellations.push(clock); },
+    cancelSoak: async (id) => { cancellations.push(clock); cancelledRuns.add(id); },
     restoreBaseline: async () => { restores.push(1); },
     verifyBaseline: async () => { verifies.push(1); return true; },
     preserveCurve: async () => {},
@@ -374,6 +377,70 @@ test('OC failed VRAM cancellation blocks fallback and retains recovery evidence'
   assert.notEqual(status.phase, 'completed');
   assert.equal(status.cleanupPending, true);
   assert.equal(status.journalCleared, false);
+  assert.equal(rig.applies.length, eventWrites);
+});
+
+test('OC fallback times out when a cancelled window never drains', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425] };
+  let eventWrites = null, cancelled = false;
+  const rig = hostRig((run) => {
+    if (run.seconds >= 400 && run.polls >= 10 && !cancelled) {
+      eventWrites ??= rig.applies.length;
+      return hostTerminal({ outcome: 'warning', sampleCount: 100, artifactChecks: 200, verdictClass: 'inconclusive', verdictReasons: [{ code: 'fresh-ratio-low', class: 'inconclusive' }] });
+    }
+    return null;
+  });
+  rig.api.cancelSoak = async () => { if (eventWrites !== null) cancelled = true; };
+  rig.options.drainTimeoutMs = 10;
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  assert.notEqual(eventWrites, null);
+  assert.equal(cancelled, true);
+  assert.notEqual(status.phase, 'completed');
+  assert.equal(status.cleanupPending, true);
+  assert.equal(status.journalCleared, false);
+  assert.equal(rig.applies.length, eventWrites);
+  assert.equal(rig.restores.length, 0, 'unconfirmed drain must not race a restore');
+});
+
+test('OC fallback cancellation timeout does not race a restore', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425] };
+  let eventWrites = null;
+  const rig = hostRig((run) => {
+    if (run.seconds >= 400 && run.polls >= 10) {
+      eventWrites ??= rig.applies.length;
+      return hostTerminal({ outcome: 'warning', sampleCount: 100, artifactChecks: 200, verdictClass: 'inconclusive', verdictReasons: [{ code: 'fresh-ratio-low', class: 'inconclusive' }] });
+    }
+    return null;
+  });
+  rig.api.cancelSoak = async () => { if (eventWrites !== null) await new Promise(() => {}); };
+  rig.options.drainTimeoutMs = 10;
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  assert.notEqual(eventWrites, null);
+  assert.notEqual(status.phase, 'completed');
+  assert.equal(status.cleanupPending, true);
+  assert.equal(rig.applies.length, eventWrites);
+  assert.equal(rig.restores.length, 0);
+});
+
+test('OC late TDR reported by drain prevents fallback and validation', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425] };
+  let eventWrites = null, draining = false;
+  const rig = hostRig((run) => {
+    if (run.seconds >= 400 && run.polls >= 10 && !draining) {
+      eventWrites ??= rig.applies.length;
+      return hostTerminal({ outcome: 'warning', sampleCount: 100, artifactChecks: 200, verdictClass: 'inconclusive', verdictReasons: [{ code: 'fresh-ratio-low', class: 'inconclusive' }] });
+    }
+    if (run.seconds >= 400 && draining) return hostTerminal({ state: 'aborted', outcome: 'tdr', abortReason: 'tdr', tdrCount: 1 });
+    return null;
+  });
+  rig.api.cancelSoak = async () => { if (eventWrites !== null) draining = true; };
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  assert.equal(draining, true);
+  assert.notEqual(status.phase, 'completed');
+  assert.equal(status.validated, false);
   assert.equal(rig.applies.length, eventWrites);
 });
 

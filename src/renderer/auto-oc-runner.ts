@@ -371,6 +371,8 @@ export interface AutoOcRunOptions {
   onStatus(status: AutoOcStatus): void;
   sleep(ms: number): Promise<void>;
   pollMs?: number;
+  /** Maximum wait for a cancelled VRAM session to become terminal. */
+  drainTimeoutMs?: number;
   /** What the host does when a soak aborts. The Auto Tuning modal passes
    *  'none' because the runner owns recovery; the terminal copy then never
    *  appends a host-revert sentence. */
@@ -475,6 +477,9 @@ export async function runAutoOc(
     endedAt: null,
   };
   const emit = (): void => options.onStatus(snapshot(status));
+  // An unconfirmed host drain may still be touching the device. Do not race
+  // it with a renderer restore; retain the journal for recovery instead.
+  let drainUncertain = false;
   /** Clear the sweep journal, retrying once. A persistent failure is REPORTED
    *  (journalCleared:false + cleanupPending), never folded into a clean finish:
    *  the tuple stays applied and a boot recovery may still run. */
@@ -490,10 +495,12 @@ export async function runAutoOc(
     return false;
   };
   const noWheaRows = new Set<number>();
+  const lastSamples = new Map<string, AutoOcSoakStatus>();
   const pollTracked = async (id: string) => {
     const raw = await api.pollSoak(id);
     const sample = raw ? { ...raw, wheaRecords: normalizeWheaRecords(raw.wheaRecords) } : null;
     if (sample) {
+      lastSamples.set(id, sample);
       const records = sample.wheaRecords;
       const activeStep = status.steps[status.activeIndex];
       if (activeStep && records !== undefined) activeStep.wheaRecords = records;
@@ -710,6 +717,54 @@ export async function runAutoOc(
     }, options.onAbort, pollMs);
     if (settled) lastTerminalRevert = revertFields(settled) ?? lastTerminalRevert;
     return settled;
+  };
+
+  const drainVramSession = async (runId: string): Promise<void> => {
+    const requested = options.drainTimeoutMs ?? 5000;
+    const timeoutMs = Number.isFinite(requested) && requested > 0 ? Math.min(requested, 30000) : 5000;
+    const deadline = api.now() + timeoutMs;
+    const bounded = async <T>(operation: Promise<T>, remaining: number): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([operation, new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error('VRAM session drain timed out.')), Math.max(1, remaining));
+        })]);
+      } finally { if (timer !== undefined) clearTimeout(timer); }
+    };
+    const before = lastSamples.get(runId);
+    let confirmed = false;
+    try {
+      await bounded(api.cancelSoak(runId), timeoutMs);
+      while (api.now() < deadline) {
+        const remaining = Math.max(1, deadline - api.now());
+        const sample = await bounded(pollTracked(runId), remaining);
+        if (sample && (sample.state === 'completed' || sample.state === 'aborted')
+          && sample.revertState !== 'pending') {
+          confirmed = true;
+          const reason = String(sample.abortReason ?? '');
+          const increased = (after: number | null | undefined, previous: number | null | undefined): boolean =>
+            typeof after === 'number' && Number.isFinite(after) && typeof previous === 'number'
+            && Number.isFinite(previous) && after > previous;
+          if (['tdr', 'device-removed', 'whea', 'gpu-temperature'].includes(reason)
+            || (reason === 'artifact-error' && before?.abortReason !== 'artifact-error')
+            || increased(sample.tdrCount, before?.tdrCount)
+            || increased(sample.whea?.errorCount, before?.whea?.errorCount)
+            || increased(sample.artifactErrorCount, before?.artifactErrorCount)
+            || (typeof sample.metrics?.currentTempC === 'number' && sample.metrics.currentTempC > plan.abortTemperatureC)) {
+            throw new Error('A new hardware or artifact event was reported while draining the VRAM session.');
+          }
+          return;
+        }
+        await bounded(options.sleep(Math.min(100, remaining)), remaining);
+      }
+      throw new Error('VRAM session drain timed out.');
+    } catch (error) {
+      if (!confirmed) {
+        drainUncertain = true;
+        status.cleanupPending = true;
+      }
+      throw error;
+    }
   };
 
   const soak = async (
@@ -1294,8 +1349,7 @@ export async function runAutoOc(
       if (label === 'VRAM' && sample && typeof sample.artifactErrorCount === 'number'
         && Number.isFinite(sample.artifactErrorCount) && typeof base?.artifactErrorCount === 'number'
         && Number.isFinite(base.artifactErrorCount) && sample.artifactErrorCount > base.artifactErrorCount) {
-        try { await api.cancelSoak(runId); }
-        catch (error) { status.cleanupPending = true; throw error; }
+        await drainVramSession(runId);
         break;
       }
     }
@@ -2188,15 +2242,11 @@ export async function runAutoOc(
       fatalError = true;
       return false;
     }
-    if (vramStopped !== null) {
-      try { await api.cancelSoak(runId); }
-      catch (error) {
-        status.cleanupPending = true;
-        status.failure = { stage: 'vram', at: lastGood, outcome: 'cancellation', detail: error instanceof Error ? error.message : String(error) };
-        fatalError = true;
-        return false;
-      }
-      await settleRecovery(runId, null);
+    try { await drainVramSession(runId); }
+    catch (error) {
+      status.failure = { stage: 'vram', at: lastGood, outcome: 'cancellation', detail: error instanceof Error ? error.message : String(error) };
+      fatalError = true;
+      return false;
     }
     if (!await applyVramValue(lastGood)) return false;
     status.vramEffectiveMhz = lastGood;
@@ -2232,15 +2282,7 @@ export async function runAutoOc(
     let validationRunId: string | null = null;
     let freshValidation = false;
 
-    // The VRAM session belongs to the stage. Cancel it and give every
-    // validation row its own live 60 s + margin session; a terminal stage run
-    // must never be polled for the combined window.
-    try { await api.cancelSoak(runId); } catch { /* already final */ }
-
     const ensureValidationSession = async (): Promise<string | null> => {
-      if (validationRunId) {
-        try { await api.cancelSoak(validationRunId); } catch { /* already final */ }
-      }
       try {
         // The combined core+VRAM validation sessions (60 s windows) run autonomous.
         validationRunId = await startSession(vramValidationSessionSeconds(), 'The stability session', undefined, false, 'autonomous');
@@ -2292,6 +2334,14 @@ export async function runAutoOc(
       emit();
       await api.journal({ phase: 'soaking', stage: 'core', target: candidateCore, lastVerifiedMhz: status.lastVerifiedMhz });
       const result = await runWindow(session, AUTO_OC_FINAL_VALIDATION_SEC, 'final stability test');
+      try { await drainVramSession(session); }
+      catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        status.failure = { stage: 'vram', at: candidateVram, outcome: 'cancellation', detail };
+        fatalError = true;
+        return null;
+      }
+      validationRunId = null;
       setStep(row, {
         tempC: result.tempC, vramTempC: result.vramTempC,
         outcome: result.outcome === 'passed' ? 'passed'
@@ -2452,8 +2502,8 @@ export async function runAutoOc(
       fatalError = true;
       return false;
     } finally {
-      if (freshValidation && validationRunId) {
-        try { await api.cancelSoak(validationRunId); } catch { /* already final */ }
+      if (freshValidation && validationRunId && !drainUncertain) {
+        try { await drainVramSession(validationRunId); } catch { fatalError = true; }
       }
     }
 
@@ -3190,7 +3240,9 @@ export async function runAutoOc(
           const session = await startVramSession();
           if (!session) break;
           const vramOk = await runVramStage(session);
-          try { await api.cancelSoak(session); } catch { /* already final */ }
+          if (!vramOk && !drainUncertain) {
+            try { await drainVramSession(session); } catch { /* status is already failed */ }
+          }
           if (!vramOk) {
             setStage(stage, { state: 'failed', winner });
             break;
@@ -3475,7 +3527,7 @@ export async function runAutoOc(
       }
     }
 
-    if (!keptLive) {
+    if (!keptLive && !drainUncertain) {
       status.phase = 'restoring';
       if (!finalized) status.message = 'Restoring the pre-sweep settings…';
       emit();
@@ -3506,6 +3558,12 @@ export async function runAutoOc(
         status.message = 'The Auto Tuning profile was not activated; the pre-sweep settings were restored.';
         finalized = true;
       }
+    }
+    if (!keptLive && drainUncertain) {
+      status.restored = false;
+      status.journalCleared = false;
+      status.cleanupPending = true;
+      status.restoreError = 'The Stability session did not confirm it stopped; no restore write was attempted.';
     }
 
     status.activeIndex = -1;
