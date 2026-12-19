@@ -38,6 +38,9 @@ import { normalizeBuildCommit } from './pure/build-commit.ts';
 import type { RecordingEngineState, TelemetrySample } from './types.ts';
 import { closeDropdownMenus } from './components/dropdown.ts';
 import { showAutoOcModal } from './components/auto-oc-modal.ts';
+import { createSnowLayer, createSnowToggle } from './components/snow.ts';
+import { runNavIntro } from './components/nav-intro.ts';
+import { dockCollapseActive, dockCollapseLabel, readDockCollapsed, writeDockCollapsed } from './pure/dock-collapse.ts';
 
 const PAGES: Record<PageId, Page> = {
   dashboard: dashboardPage,
@@ -56,6 +59,44 @@ const PAGES: Record<PageId, Page> = {
 };
 
 const store = new Store();
+
+// --- local chrome state (snow, dock collapse, startup intro) ---------------
+// The collapsed dock is read at module evaluation (before the first paint), so
+// a persisted collapse never flashes open. The classic sidebar ignores the
+// class through CSS (see styles.css) while the button stays hidden.
+let dockCollapsed = readDockCollapsed();
+document.getElementById('app-body')?.classList.toggle('dock-collapsed', dockCollapsed);
+let snowLayer: ReturnType<typeof createSnowLayer> | null = null;
+const snowToggle = createSnowToggle({
+  onChange: (enabled) => { snowLayer?.setEnabled(enabled); },
+});
+let navIntroRun: ReturnType<typeof runNavIntro> | null = null;
+
+function applyDockCollapseChrome(): void {
+  const theme = document.documentElement.dataset.theme ?? DEFAULT_THEME;
+  const active = dockCollapseActive(dockCollapsed, theme);
+  const button = document.querySelector<HTMLButtonElement>('.sidebar-dock-collapse');
+  if (!button) return;
+  const label = dockCollapseLabel(active);
+  button.setAttribute('aria-expanded', String(!active));
+  button.setAttribute('aria-label', label);
+  button.title = label;
+}
+
+function setDockCollapsed(next: boolean): void {
+  dockCollapsed = next;
+  writeDockCollapsed(next);
+  document.getElementById('app-body')?.classList.toggle('dock-collapsed', next);
+  applyDockCollapseChrome();
+  // Re-measure instantly: the indicator must not slide from the old width.
+  syncDockIndicator(false);
+}
+
+/** Launch, visibility/focus regain and a once-a-minute re-check share this. */
+function refreshSnowSeason(): void {
+  if (!snowLayer) return;
+  snowLayer.setEnabled(snowToggle.refresh(new Date()));
+}
 
 // Registered at module level, synchronously during evaluation: the host
 // holds its restart notice pending until renderer_ready, and renderer_ready
@@ -107,7 +148,7 @@ api.onRenderProcessRestarted?.((payload) => {
     if (!selected || !selectedKeys.includes(run.deviceKey)) {
       toast('error', 'Auto Tuning interrupted', restored
         ? 'Interrupted run restored. Open Auto Tuning on the Tuning page to review.'
-        : 'Restore not verified. Open Auto Tuning, then Reset before starting again.');
+        : 'Restore not verified. Open Auto Tuning to re-check or reset this GPU.');
       return;
     }
     // Reopen STOPPED on the interrupted tab. No runner starts here: a
@@ -120,6 +161,9 @@ api.onRenderProcessRestarted?.((payload) => {
         mode: run.mode,
         outcome: restored ? 'restored' : 'failed',
         error,
+        // The host's verified summary rides along untrusted; the modal
+        // validates it (and an old host simply sends none).
+        verified: run.verified ?? null,
       },
     });
   })();
@@ -169,6 +213,13 @@ export function applyTheme(theme: string): void {
     // A non-browser unit harness may not expose a mutable location/history.
   }
   redrawMonitoringGraphs();
+  // Theme-dependent chrome: the intro belongs to the classic navbar only, so
+  // a mid-play theme change restores it immediately; snow picks its palette;
+  // the collapsed dock is a dock-only affordance.
+  navIntroRun?.cancel();
+  snowLayer?.refreshTheme();
+  applyDockCollapseChrome();
+  syncDockIndicator(false);
 }
 let featuresetSwapInFlight = false;
 
@@ -623,6 +674,26 @@ function createUpdaterControl(): HTMLButtonElement {
   return button;
 }
 
+/** Trailing dock affordance: collapse to icons / expand with labels. */
+function createDockCollapseControl(): HTMLButtonElement {
+  const icon = svgEl('svg', {
+    viewBox: '0 0 24 24', width: 14, height: 14, fill: 'none', stroke: 'currentColor',
+    'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true',
+  });
+  icon.append(
+    svgEl('path', { d: 'M13 6l-5 6 5 6' }),
+    svgEl('path', { d: 'M19 6l-5 6 5 6' }),
+  );
+  return el('button', {
+    class: 'sidebar-dock-collapse',
+    type: 'button',
+    'aria-expanded': 'true',
+    'aria-label': 'Collapse dock to icons',
+    title: 'Collapse dock to icons',
+    onClick: () => setDockCollapsed(!dockCollapsed),
+  }, [icon]) as HTMLButtonElement;
+}
+
 // Driver Library is a contextual page reached from the Dashboard's Intel
 // GPU card, not a sidebar tab. When it is active, softly mark its parent
 // (Dashboard) so the sidebar still answers "where am I?" - without claiming
@@ -677,10 +748,12 @@ function renderSidebar() {
           el('span', { class: 'sidebar-icon sidebar-icon-settings' }),
           el('span', { class: 'sidebar-link-label', text: NAV_LABELS.settings }),
         ]),
+        snowToggle.button,
         el('div', { class: 'sidebar-version-group' }, [
           el('span', { class: 'sidebar-app-version', 'aria-hidden': 'true' }),
           sidebarUpdateButton,
         ]),
+        createDockCollapseControl(),
       ]),
     ]),
   );
@@ -688,6 +761,7 @@ function renderSidebar() {
   initUpdaterControl(sidebarUpdateButton);
   installSidebarResize();
   updateSidebarVersion();
+  applyDockCollapseChrome();
 }
 
 /**
@@ -821,10 +895,46 @@ export async function markChangelogVersionSeen(version: string): Promise<void> {
   }
 }
 
+/**
+ * Startup navbar intro (classic navbar only): detached, decorative, and
+ * never a tuning-run start. It resolves when the intro finishes, is skipped,
+ * deferred or cancelled; only a completed play (or reduced motion) writes the
+ * durable navIntroSeenVersion marker.
+ */
+async function startNavIntro(
+  currentVersion: unknown,
+  seenVersion: unknown,
+  firstPaint: Promise<void>,
+): Promise<void> {
+  await firstPaint;
+  const sidebar = document.getElementById('sidebar');
+  if (!sidebar) return;
+  const run = runNavIntro({
+    document,
+    window,
+    sidebar,
+    currentVersion,
+    seenVersion,
+    compactSidebar: (document.getElementById('app-body') as HTMLElement | null)?.dataset.sidebarCompact === 'true',
+    changelogOpen: isChangelogDialogOpen(),
+    saveSeen: async (version) => {
+      await api.profilesSettingsSave({ navIntroSeenVersion: version });
+    },
+    onWarning: (message) => console.warn(message),
+  });
+  navIntroRun = run;
+  try {
+    await run.promise;
+  } finally {
+    if (navIntroRun === run) navIntroRun = null;
+  }
+}
+
 let changelogBootStarted = false;
 async function runBootChangelog(
   input: { current: unknown; lastSeen: unknown },
   firstPaint: Promise<void>,
+  beforeDialog: Promise<void> = Promise.resolve(),
 ): Promise<void> {
   if (changelogBootStarted) return;
   changelogBootStarted = true;
@@ -852,6 +962,8 @@ async function runBootChangelog(
       await markChangelogVersionSeen(decision.version);
       return;
     }
+    // The navbar intro always comes first; only the fetch path waits.
+    await beforeDialog;
     let dismissMarked = false;
     queueChangelogDialog({
       version: decision.version,
@@ -1003,6 +1115,19 @@ async function boot() {
   window.addEventListener('resize', () => syncDockIndicator(false));
   void document.fonts?.ready.then(() => syncDockIndicator(false));
 
+  // Christmas snow (decorative): one fixed click-through canvas behind the
+  // chrome. The season is re-evaluated on launch, visibility/focus regain and
+  // at most once a minute while running; the button writes immediately.
+  snowLayer = createSnowLayer();
+  refreshSnowSeason();
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) refreshSnowSeason();
+  });
+  window.addEventListener('focus', refreshSnowSeason);
+  window.setInterval(() => {
+    if (!document.hidden) refreshSnowSeason();
+  }, 60000);
+
   // --- boot sequence -------------------------------------------------------
   let health;
   try {
@@ -1048,10 +1173,12 @@ async function boot() {
   // classic default + logging off (never blocks boot).
   let persistedTheme = DEFAULT_THEME;
   let changelogLastSeen: unknown;
+  let navIntroSeenVersion: unknown;
   let changelogEnvelopeLoaded = false;
   try {
     const env = await api.profilesList();
     changelogLastSeen = env.settings.lastSeenChangelogVersion;
+    navIntroSeenVersion = env.settings.navIntroSeenVersion;
     changelogEnvelopeLoaded = true;
     persistedTheme = isValidTheme(env.settings.theme) ? env.settings.theme : DEFAULT_THEME;
     setMonitorLogToFile(env.settings.monitorLogToFile === true);
@@ -1160,11 +1287,19 @@ async function boot() {
   }
   updateSidebarVersion();
 
+  // Startup navbar intro (classic only, detached): starts after first paint
+  // and after the persisted theme + app version are known. The changelog
+  // queue awaits it on the fetch path so the intro always comes first; the
+  // boot sequence itself never awaits it.
+  const navIntroDone: Promise<void> = changelogEnvelopeLoaded
+    ? startNavIntro(bootAppVersion, navIntroSeenVersion, firstPaint)
+    : Promise.resolve();
+
   // First-launch changelog (detached): only once the version + the profiles
   // envelope are in hand; the helper awaits first paint itself and swallows
   // every failure so GPU bootstrap/splash are never blocked.
   if (changelogEnvelopeLoaded) {
-    void runBootChangelog({ current: bootAppVersion, lastSeen: changelogLastSeen }, firstPaint);
+    void runBootChangelog({ current: bootAppVersion, lastSeen: changelogLastSeen }, firstPaint, navIntroDone);
   }
 
 

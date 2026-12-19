@@ -2473,7 +2473,7 @@ export async function runVfUndervolt(
       if (cancelled) {
         status.message = status.restored
           ? 'Cancelled; the pre-sweep settings were restored.'
-          : 'Cancelled; the pre-sweep settings could not be verified as restored - reset from the recovery card.';
+          : 'Cancelled; the pre-sweep settings could not be verified as restored - use Reset in the recovery card.';
       }
       else if (!status.message || status.message === 'Restoring the pre-sweep settings…') {
         status.message = status.fatal ?? 'Undervolt stopped; the pre-sweep settings were restored.';

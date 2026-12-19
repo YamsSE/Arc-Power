@@ -1,0 +1,87 @@
+{
+  "label": "renderer preview (fixture backend, software raster) — not native-host proof",
+  "method": "Production createApplyFlyin and styles.css, isolated fixture without preload/native bridge; headless Edge --disable-gpu; ephemeral loopback and CDP; temporary profile.",
+  "edgeVersion": "159.0.4402.55",
+  "captures": [
+    {
+      "label": "renderer preview (fixture backend, software raster) — not native-host proof",
+      "file": "undervolt-normal-900.png",
+      "state": "normal",
+      "width": 900,
+      "height": 720,
+      "sha256": "b88ea362e4f9a7c5d9fe17ac1a4d4d8193c6cfb616e5f1c687038212ea3232ac",
+      "proof": {
+        "title": "Auto Tune Result",
+        "table": "TABLE",
+        "panelWidth": 660,
+        "scrollWidth": 658,
+        "clientWidth": 658,
+        "leaveVisible": true,
+        "error": null,
+        "busy": "false",
+        "focus": "btn btn-primary auto-oc-flyin-apply-exact",
+        "denied": 0
+      }
+    },
+    {
+      "label": "renderer preview (fixture backend, software raster) — not native-host proof",
+      "file": "recovery-unverified-900.png",
+      "state": "recovery",
+      "width": 900,
+      "height": 720,
+      "sha256": "e8fee37bee5b3d432ad83f8a7e6a6b904921e6d52bb2ce6e5acf808514644922",
+      "proof": {
+        "title": "Auto Tune Result",
+        "table": "TABLE",
+        "panelWidth": 660,
+        "scrollWidth": 658,
+        "clientWidth": 658,
+        "leaveVisible": true,
+        "error": "Automatic restore is unavailable because exclusive access cannot be verified. Settings remain unverified and the recovery journal was retained. Leave for recovery to exit without changes; the next boot may attempt recovery, whose safety is unverified.",
+        "busy": "false",
+        "focus": "btn btn-ghost auto-oc-flyin-leave-recovery",
+        "denied": 0
+      }
+    },
+    {
+      "label": "renderer preview (fixture backend, software raster) — not native-host proof",
+      "file": "undervolt-narrow-360.png",
+      "state": "normal",
+      "width": 360,
+      "height": 800,
+      "sha256": "704d688cbcf9da3bd89bfb51c7371871a74ad26d9da7f6650bfd20be5fe9d1d7",
+      "proof": {
+        "title": "Auto Tune Result",
+        "table": "TABLE",
+        "panelWidth": 340,
+        "scrollWidth": 338,
+        "clientWidth": 338,
+        "leaveVisible": true,
+        "error": null,
+        "busy": "false",
+        "focus": "btn btn-ghost auto-oc-flyin-leave-recovery",
+        "denied": 0
+      }
+    },
+    {
+      "label": "renderer preview (fixture backend, software raster) — not native-host proof",
+      "file": "busy-900.png",
+      "state": "busy",
+      "width": 900,
+      "height": 720,
+      "sha256": "5488504d9128e24495be57ce16c106edcc41eef7ce2b8c693f71d6dd14c31d4d",
+      "proof": {
+        "title": "Auto Tune Result",
+        "table": "TABLE",
+        "panelWidth": 660,
+        "scrollWidth": 658,
+        "clientWidth": 658,
+        "leaveVisible": true,
+        "error": null,
+        "busy": "true",
+        "focus": "auto-oc-flyin",
+        "denied": 0
+      }
+    }
+  ]
+}

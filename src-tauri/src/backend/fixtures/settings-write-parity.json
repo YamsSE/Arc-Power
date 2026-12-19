@@ -10697,7 +10697,64 @@
       "arcSleepJournal",
       "arcSleepPendingBaseDisable",
       "arcSleepPendingBaseDisableExpected"
-    ]
+    ],
+    {
+      "lastSeenChangelogVersion": "1.4.1",
+      "navIntroSeenVersion": "1.4.2"
+    },
+    [
+      "schemaVersion",
+      "waiverAccepted",
+      "ocOnBoot",
+      "activeProfileId",
+      "ocMode",
+      "advancedModeAccepted",
+      "startWithWindows",
+      "startMinimized",
+      "closeToTray",
+      "monitorLogToFile",
+      "deviceId",
+      "deviceKey",
+      "theme",
+      "overlayEnabled",
+      "overlayHotkeyLetter",
+      "postprocessScaleHotkey",
+      "overlayPosition",
+      "overlayScale",
+      "overlayColor",
+      "overlayLabelColor",
+      "overlayValueColor",
+      "overlayTemperatureUnit",
+      "overlayDeviceKeys",
+      "overlayStats",
+      "overlayBgEnabled",
+      "overlayBgColor",
+      "overlayBgOpacity",
+      "overlayChipNames",
+      "overlayPollMs",
+      "overlayTheme",
+      "overlayRecordingPill",
+      "advancedOverlayEnabled",
+      "advancedOverlayHotkeyLetter",
+      "advancedOverlayPosition",
+      "arcSleep",
+      "lastSeenChangelogVersion",
+      "navIntroSeenVersion",
+      "arcSleepFrameLimitBase",
+      "arcSleepJournal",
+      "arcSleepPendingBaseDisable",
+      "arcSleepPendingBaseDisableExpected"
+    ],
+    {
+      "persisted": {
+        "lastSeenChangelogVersion": "1.4.1",
+        "navIntroSeenVersion": "1.4.2"
+      },
+      "cache": {
+        "lastSeenChangelogVersion": "1.4.1",
+        "navIntroSeenVersion": "1.4.2"
+      }
+    }
   ],
   "fixtures": [
     {
@@ -13109,6 +13166,14 @@
       "mode": "stock",
       "expectedChanges": 3,
       "persistedKeys": 4
+    },
+    {
+      "settings": 188,
+      "cached": 0,
+      "patch": 2,
+      "mode": "stock",
+      "expectedChanges": 190,
+      "persistedKeys": 189
     }
   ]
 }

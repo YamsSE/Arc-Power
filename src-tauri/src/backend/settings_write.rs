@@ -108,6 +108,13 @@ pub fn prepare_settings_write(
         persisted.insert("lastSeenChangelogVersion".into(), value.clone());
         effective.insert("lastSeenChangelogVersion".into(), value.clone());
     }
+    // The navbar-intro marker is its own durable field: persisted when the
+    // patch (or the cache) carries it, never derived from the changelog one.
+    if let Some(value) = settings.get("navIntroSeenVersion").filter(|value| value.is_string())
+        .or_else(|| cached.get("navIntroSeenVersion").filter(|value| value.is_string())) {
+        persisted.insert("navIntroSeenVersion".into(), value.clone());
+        effective.insert("navIntroSeenVersion".into(), value.clone());
+    }
     if let Some(value) = settings.get("recordingToastsEnabled").or_else(|| cached.get("recordingToastsEnabled")) {
         // Intentionally not copied to effective: the original cache rebuild
         // spreads settings, so an omitted inherited true becomes false in cache.
@@ -173,7 +180,7 @@ mod tests {
         let fixture_data: Value = serde_json::from_str(include_str!("fixtures/settings-write-parity.json")).unwrap();
         let values = fixture_data["values"].as_array().unwrap();
         let fixtures = fixture_data["fixtures"].as_array().unwrap();
-        assert_eq!(fixtures.len(), 302);
+        assert_eq!(fixtures.len(), 303);
         for (index, fixture) in fixtures.iter().enumerate() {
             let get = |key: &str| &values[fixture[key].as_u64().unwrap() as usize];
             let result = prepare_settings_write(get("settings"), get("cached"), Some(get("patch")), fixture["mode"].as_str().unwrap());
@@ -238,6 +245,28 @@ mod tests {
             &json!({"lastSeenChangelogVersion": "1.3.0"}), None, "stock").unwrap();
         assert_eq!(inherited.persisted["lastSeenChangelogVersion"], "1.3.0");
         assert_eq!(inherited.cache["lastSeenChangelogVersion"], "1.3.0");
+    }
+
+    #[test]
+    fn nav_intro_seen_version_persists_and_caches_as_string_only() {
+        let result = prepare_settings_write(
+            &json!({"navIntroSeenVersion": "1.4.2", "theme": "light"}),
+            &json!({}), None, "stock").unwrap();
+        assert_eq!(result.persisted["navIntroSeenVersion"], "1.4.2");
+        assert_eq!(result.cache["navIntroSeenVersion"], "1.4.2");
+        assert_eq!(result.persisted["theme"], "light");
+        // Non-string patch values drop the field but keep siblings, and a
+        // cached string survives an unrelated snapshot that omits the key.
+        let dropped = prepare_settings_write(
+            &json!({"navIntroSeenVersion": 42, "theme": "light"}),
+            &json!({}), None, "stock").unwrap();
+        assert!(dropped.persisted.get("navIntroSeenVersion").is_none());
+        assert_eq!(dropped.persisted["theme"], "light");
+        let inherited = prepare_settings_write(
+            &json!({"theme": "light"}),
+            &json!({"navIntroSeenVersion": "1.4.1"}), None, "stock").unwrap();
+        assert_eq!(inherited.persisted["navIntroSeenVersion"], "1.4.1");
+        assert_eq!(inherited.cache["navIntroSeenVersion"], "1.4.1");
     }
 
     #[test]

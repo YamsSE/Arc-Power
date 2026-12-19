@@ -306,6 +306,38 @@ export interface ResetResponse {
   state: DeviceState;
 }
 
+/** The renderer's hint for one host-coordinated Auto Tuning recovery. The
+ *  host resolves the adapter itself; a hint that disagrees is refused. */
+export interface RecoveryTransactionRequest {
+  kind: 'reset' | 'deactivate-reset';
+  expectedTarget: {
+    deviceKey: string;
+    physicalTarget: {
+      deviceKey: string;
+      pciVendorId: string;
+      pciDeviceId: string;
+      bdf: { bus: number; device: number; function: number };
+      luid?: string | null;
+    };
+  };
+  expectedActiveProfileId: string | null;
+}
+
+/** The host's recovery decision. A success status is only returned with
+ *  `readBackProven` and a settled journal step. */
+export interface RecoveryTransactionReply {
+  status: 'stock-proven' | 'stock-proven-profile-cleared' | 'already-stock'
+    | 'refused' | 'failed' | 'timeout' | 'journal-changed' | 'profile-changed';
+  code?: 'busy' | 'mock' | 'identity' | 'manual-lease' | 'journal-unreadable'
+    | 'profile-changed' | 'journal-changed' | 'restore-failed' | 'profile-clear-failed' | 'timeout';
+  message: string;
+  state: Settings | null;
+  readBackProven: boolean;
+  journal: 'cleared' | 'kept' | 'none';
+  activeProfile: 'cleared' | 'none' | 'kept';
+  steps: Record<string, unknown>;
+}
+
 export interface DeviceInfo {
   id: number;
   name: string;
@@ -1247,6 +1279,9 @@ export interface ProfileSettingsState {
   rtssOnBoot?: boolean;
   /** First-launch changelog version last shown to the user (absent on old files). */
   lastSeenChangelogVersion?: string;
+  /** App version whose startup navbar intro already played (absent on old files;
+   *  dedicated to the intro - never the changelog marker). */
+  navIntroSeenVersion?: string;
   startMinimized: boolean;
   /** M4-D: closing the window hides it to the tray instead of quitting. */
   closeToTray: boolean;

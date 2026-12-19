@@ -8,11 +8,11 @@
 import { el } from '../dom.ts';
 import type { TelemetrySample } from '../types.ts';
 import type { AutoOcRunStep, AutoOcStatus } from '../auto-oc-runner.ts';
-import type { AutoOcStagedPlan } from '../pure/auto-oc.ts';
+import type { AutoOcOffsetStatus, AutoOcStagedPlan } from '../pure/auto-oc.ts';
 import {
-  autoOcClockText, autoOcCredit, autoOcDialState, autoOcPassTally, autoOcPercent,
-  autoOcPlannedRows, autoOcPlannedSeconds, autoOcProgressAriaText, autoOcRowLabelParts,
-  autoOcStepText, autoOcTallyText, autoOcWindowRatio, autoOcWindowSeconds,
+  autoOcClockText, autoOcCredit, autoOcDialState, autoOcDisplayTotal, autoOcPassTally,
+  autoOcPercent, autoOcPlannedRows, autoOcPlannedSeconds, autoOcProgressAriaText,
+  autoOcRowLabelParts, autoOcStepText, autoOcTallyText, autoOcWindowRatio, autoOcWindowSeconds,
   type AutoOcProgressAriaState,
 } from '../pure/auto-oc-progress.ts';
 
@@ -41,6 +41,8 @@ export interface AutoOcProgressInput {
   totalRows?: number;
   /** The active row's expected window in seconds (search rows differ). */
   windowSeconds?: number;
+  /** Crash-recovery tri-state of the frequency-offset control. */
+  offsetStatus?: AutoOcOffsetStatus;
 }
 
 export interface AutoOcProgressView {
@@ -436,7 +438,11 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
       renderedPercent = shownPercent;
       percentNumber.textContent = String(shownPercent);
     }
-    const countText = credit.resolved + ' / ' + credit.total;
+    // A terminal run reads n / n: the planned upper bound is not a count the
+    // finished run can still fill. The percent above keeps the planned total
+    // (and its 99 % cap), so n / n never implies success.
+    const countText = credit.resolved + ' / '
+      + autoOcDisplayTotal(credit.resolved, credit.total, state?.status?.phase);
     if (countText !== renderedCount) {
       renderedCount = countText;
       dialCount.textContent = countText;
@@ -567,7 +573,7 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
     frame = window.requestAnimationFrame(stepFrame);
   };
 
-  const describeTone = (status: AutoOcStatus | null, running: boolean, cancelled: boolean, preview: boolean, gateEnabled: boolean, gateReason: string, refusal: string | null, message: string): void => {
+  const describeTone = (status: AutoOcStatus | null, running: boolean, cancelled: boolean, preview: boolean, gateEnabled: boolean, gateReason: string, refusal: string | null, message: string, offsetStatus?: AutoOcOffsetStatus): void => {
     const state = autoOcDialState({
       running,
       cancelled,
@@ -576,6 +582,7 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
       gateReason,
       refusal,
       message,
+      offsetStatus,
       status: status
         ? {
           phase: status.phase,
@@ -613,7 +620,10 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
       chip.textContent = '';
       delete chip.dataset.tone;
     }
-    step.textContent = autoOcStepText(cachedResolved, cachedTotal);
+    step.textContent = autoOcStepText(
+      cachedResolved,
+      autoOcDisplayTotal(cachedResolved, cachedTotal, input?.status?.phase),
+    );
     tally.textContent = autoOcTallyText(autoOcPassTally(status?.steps ?? null));
     if (!status) {
       tally.textContent = '—';
@@ -657,7 +667,7 @@ export function createAutoOcProgressView(headingId: string): AutoOcProgressView 
       activeKey = key;
       windowStart = Date.now();
     }
-    describeTone(status, running, next.cancelled, next.preview, next.gateEnabled, next.gateReason, next.refusal, next.message);
+    describeTone(status, running, next.cancelled, next.preview, next.gateEnabled, next.gateReason, next.refusal, next.message, next.offsetStatus);
     paintLabels(status, running);
     root.dataset.pace = running && !next.cancelled ? 'in-flight' : 'idle';
     const nextTarget = credit.fraction * 100;

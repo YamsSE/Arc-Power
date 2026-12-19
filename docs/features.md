@@ -259,6 +259,11 @@ the file is published. A rejected encoder is pushed back to the page as
 Automatic with an explicit error, and a stop that times out reconciles the
 engine instead of reporting success over a recorder that is still running.
 
+GIF export generates a 256-colour palette from the clip and dithers it
+instead of using FFmpeg's fixed 8x8x4 GIF palette, so dark UI colours stay
+accurate. HDR recordings (PQ or HLG) are refused for GIF with an explicit
+message until tone mapping is available; export an MP4 clip instead.
+
 ## Resizable BAR (ReBAR)
 
 The ReBAR pill is decided from the BAR the OS assigned (Windows ConfigMgr's
@@ -322,22 +327,25 @@ every build, release included, whenever Arc Power is running elevated and the
 GPU passes the preflight; no environment variable or special build is needed. A
 mock host offers a labelled no-write preview. Before every apply the sweep
 writes the durable `auto-oc-journal.json`, which blocks the boot profile apply
-while it is pending; stock is restored and read back on abort, cancel or crash,
-and the step/stress-test budget is bounded. Thermal, TDR, WHEA and artifact evidence
-abort the run.
+while it is pending; the pre-sweep settings are restored and read back on abort
+or cancel, while a crash leaves the journal pending for the next boot's gate,
+and the step/stress-test budget is bounded. Thermal, TDR and WHEA evidence abort
+the run; an artifact mismatch ends the step at the last passing value instead
+of killing the sweep.
 
 A successful run keeps the tested settings live but unsaved and opens an
-**Auto Tune Result** panel above the dialog with a **Setting | Stock | Apply |
-Safe** comparison. **Apply Auto Tune** applies the tested tuple, **Apply Safe
-Auto Tune** applies one tuner step safer (core and VRAM back one step, clamped
-at stock and the pre-run VRAM clock, power limit and voltage unchanged - the
-safer tuple is not re-tested), and **Dismiss** restores the settings captured
-before the run. The dialog stays inert behind the panel, which takes focus on
-the safe action. In a mock host the run is a labelled no-write preview: the
-panel opens for both Overclock and Undervolt, but both apply actions stay
-disabled and Dismiss only closes it.
+**Auto Tune Result** panel above the dialog with a **Setting | Before test |
+Tested | Safer step** comparison. **Apply tested** applies the tested tuple,
+**Apply safer step** applies one tuner step safer (core and VRAM back one step,
+clamped at stock and the pre-run VRAM clock, power limit and voltage unchanged
+- the safer tuple is not re-tested), and **Dismiss** closes only a preview or a
+proven reset: a live result is never discarded by dismissal and waits for an
+apply, a reset, or an explicit close of an error result. The dialog stays inert
+behind the panel, which takes focus on its tested action when available. In a mock host the run is a labelled no-write
+preview: the panel opens for both Overclock and Undervolt, but both apply
+actions stay disabled and Dismiss only closes it.
 
-The dialog also has a **VF curve** mode, which now offers **Undervolt** only:
+The dialog also has an **Undervolt** mode:
 VF Overclock (the per-point VF-curve lift) was removed in this release. Saved
 curve-only Auto Tuning profiles (`vfCurveAutoTuned:true`) still apply
 unchanged. Undervolt keeps the current power limit, which it does not raise,

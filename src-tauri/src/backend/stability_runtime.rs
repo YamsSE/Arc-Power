@@ -4,9 +4,10 @@
 //! can be verified without a GPU, the Event Log or `%APPDATA%`.
 use super::{
     stability_contract::{
-        classify_stability_run, js_number, normalize_stability_report, normalize_stability_request,
-        normalize_stability_sample, normalize_stable_device_key, tdr_policy_view, tdr_policy_warning,
-        workload_evidence_of, StabilityClock, STABILITY_CADENCE_DEFAULT_MS,
+        classify_stability_run, first_non_pass_segment, js_number, normalize_stability_report,
+        normalize_stability_request, normalize_stability_sample, normalize_stable_device_key,
+        tdr_policy_view, tdr_policy_warning, workload_evidence_of, StabilityClock,
+        STABILITY_CADENCE_DEFAULT_MS,
     },
     stability_store::StabilityStore,
     stability_sysman::SysmanLane,
@@ -476,6 +477,13 @@ struct RunState {
     vram_allocation_complete: Option<bool>,
     abort_reason: Option<String>,
     abort_details: Value,
+    /// The additive verdict taxonomy for this run, filled at finish: the
+    /// classifier's class and ordered reasons, and the first non-pass segment.
+    /// Options so a status built before finish (or a host that never
+    /// classified) emits none of them and keeps its exact legacy key set.
+    verdict_class: Option<String>,
+    verdict_reasons: Option<Vec<Value>>,
+    segment_summary: Option<Value>,
     outcome: Option<&'static str>,
     reason: Option<String>,
     finished: bool,
@@ -1390,6 +1398,9 @@ impl StabilityRuntime {
                     vram_allocation_complete: None,
                     abort_reason: None,
                     abort_details: Value::Null,
+                    verdict_class: None,
+                    verdict_reasons: None,
+                    segment_summary: None,
                     outcome: None,
                     reason: None,
                     finished: false,
@@ -1615,7 +1626,7 @@ impl StabilityRuntime {
     }
 
     /// Record a WebView2 process failure against the ACTIVE run and fail that
-    /// window with reason `driver-fault`.
+    /// window with reason `render-fault`.
     ///
     /// A GPU-process exit is recoverable for the app but not for the evidence:
     /// the user can be watching corrupted output while every workload counter
@@ -1623,6 +1634,11 @@ impl StabilityRuntime {
     /// active run id) and finishes the run as an abort, so the runner's next
     /// poll fails the row and applies its normal step-back. With no run active
     /// this returns false and the host shows its ordinary process notice.
+    ///
+    /// `render-fault` is deliberately DISTINCT from `driver-fault`: this is a
+    /// UI-process fault (WebView2 GPU/render process), so the taxonomy files it
+    /// as an inconclusive host gap, while a real Display driver fault from the
+    /// WHEA display lane stays fatal.
     pub fn note_render_fault(&self, kind: &str) -> bool {
         let Some(run) = self.inner.active.lock().ok().and_then(|slot| slot.clone()) else {
             return false;
@@ -1634,7 +1650,7 @@ impl StabilityRuntime {
             if state.finished { return false; }
             let evidence = json!({"kind": kind, "at": at, "runId": run.id});
             state.render_faults.push(evidence.clone());
-            state.abort_reason = Some("driver-fault".into());
+            state.abort_reason = Some("render-fault".into());
             state.abort_details = json!({
                 "source": "webview2",
                 "kind": kind,
@@ -1645,7 +1661,7 @@ impl StabilityRuntime {
         }
         self.inner.publish(&run);
         drop(tick);
-        let _ = self.inner.finish(&run, "aborted", Some("driver-fault".into()));
+        let _ = self.inner.finish(&run, "aborted", Some("render-fault".into()));
         true
     }
 
@@ -1895,6 +1911,11 @@ impl RuntimeInner {
             None => "none",
         });
         status["validation"] = json!(state.validation);
+        // Verdict taxonomy, additive and opt-in: only a finished run carries
+        // it, so a fresh status keeps its exact legacy key set.
+        if let Some(class) = &state.verdict_class { status["verdictClass"] = json!(class); }
+        if let Some(reasons) = &state.verdict_reasons { status["verdictReasons"] = Value::Array(reasons.clone()); }
+        if let Some(summary) = &state.segment_summary { status["segmentSummary"] = summary.clone(); }
         // Autonomous surface, additive and autonomous-only so existing
         // status shapes stay byte-identical: the segment the workload is
         // in, how far into it, and the seed that built the schedule.
@@ -1973,10 +1994,11 @@ impl RuntimeInner {
             let Ok(state) = run.state.lock() else { return TickOutcome::Stop; };
             if state.finished { return TickOutcome::Stop; }
             // A WebView2 process fault recorded by the host is authoritative:
-            // the next tick must finish with `driver-fault`, never race the
-            // duration check into a clean completion.
+            // the next tick must finish with `render-fault` (a UI-process
+            // gap, never a display driver failure), never race the duration
+            // check into a clean completion.
             if !state.render_faults.is_empty() {
-                return TickOutcome::Finish("aborted", Some("driver-fault".into()));
+                return TickOutcome::Finish("aborted", Some("render-fault".into()));
             }
             (state.finished, state.started_ms, state.duration_sec, state.cadence_ms,
                 state.target.get("deviceKey").and_then(Value::as_str).map(str::to_owned),
@@ -2668,6 +2690,26 @@ impl RuntimeInner {
                 state.reason = Some("tdr".into());
                 if state.abort_reason.is_none() { state.abort_reason = Some("tdr".into()); }
             }
+            // The additive taxonomy is the classifier's verdict on the FINAL
+            // run: the load gate above can rewrite a pass into a named abort
+            // after the first classification, so the actual abort reason is
+            // fed back in and the class is re-derived. A stored class can then
+            // never contradict the stored outcome, and a named abort is filed
+            // by its reason instead of as unattributed. The legacy outcome,
+            // the revert decision and the run's reason are untouched.
+            verdict_input["aborted"] = json!(verdict["outcome"] == json!("aborted"));
+            if let Some(reason) = state.abort_reason.as_deref() { verdict_input["abortReason"] = json!(reason); }
+            // The metrics the sampler could not read are a measurement gap of
+            // their own. They reach only the taxonomy, never the legacy
+            // outcome: the contract preserves the outcome vocabulary and the
+            // revert decision, while the class (which the renderer already
+            // treats as fail-closed) records that the window was not fully
+            // measured.
+            verdict_input["missingMetricsCount"] = json!(state.missing_metrics.len());
+            let taxonomy = classify_stability_run(&verdict_input);
+            state.verdict_class = taxonomy.get("verdictClass").and_then(Value::as_str).map(str::to_owned);
+            state.verdict_reasons = taxonomy.get("verdictReasons").and_then(Value::as_array).cloned();
+            state.segment_summary = first_non_pass_segment(Some(&segment_evidence));
             // Transport the CLASSIFIED verdict on the run itself, before the
             // report and every status surface are built, so the terminal status
             // (live and retained) agrees with the report. Without this a
@@ -2690,7 +2732,7 @@ impl RuntimeInner {
             if validation_pass { validation_passed = true; }
             let wrote_or_sampled = state.sample_count > 0 || state.tdr_count > 0 || device_lost_growth
                 || matches!(run_reason, Some("tdr" | "whea" | "gpu-temperature"
-                    | "sysman-reset-required" | "sysman-memory-degraded" | "driver-fault"));
+                    | "sysman-reset-required" | "sysman-memory-degraded" | "driver-fault" | "render-fault"));
             // A SUPERVISED non-pass has tuning at stake even when the window
             // observed nothing: the manual-apply lease says a Tuning-page write
             // is being held only for this run's clean verdict. A window that
@@ -2851,6 +2893,12 @@ impl RuntimeInner {
                     None => "none",
                 }));
                 map.insert("validation".into(), json!(state.validation));
+                // Verdict taxonomy: additive and opt-in. A run that carries
+                // none persists no key, so a legacy report stays byte-identical;
+                // the contract whitelist owns their stored shape.
+                if let Some(class) = &state.verdict_class { map.insert("verdictClass".into(), json!(class)); }
+                if let Some(reasons) = &state.verdict_reasons { map.insert("verdictReasons".into(), Value::Array(reasons.clone())); }
+                if let Some(summary) = &state.segment_summary { map.insert("segmentSummary".into(), summary.clone()); }
                 // The persisted report must say whether the power gate ran in
                 // watts or was skipped, and which unit each limit used.
                 map.insert("thresholdUnits".into(), state.threshold_units.clone());
@@ -4722,7 +4770,7 @@ mod tests {
     }
 
     #[test]
-    fn a_webview_process_fault_fails_an_active_run_with_driver_fault_evidence() {
+    fn a_webview_process_fault_fails_an_active_run_with_render_fault_evidence() {
         let h = default_harness();
         let started = h.runtime.start(&start_payload(500, 30)).unwrap();
         let run_id = started["runId"].clone();
@@ -4733,8 +4781,11 @@ mod tests {
         assert!(h.runtime.note_render_fault("gpu-process-exited"));
         let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
         assert_eq!(report["outcome"], json!("aborted"));
-        assert_eq!(report["reason"], json!("driver-fault"));
-        assert_eq!(report["abortReason"], json!("driver-fault"));
+        // A UI-process fault names itself, never the display driver.
+        assert_eq!(report["reason"], json!("render-fault"));
+        assert_eq!(report["abortReason"], json!("render-fault"));
+        // ... and the taxonomy files it as a host measurement gap, not fatal.
+        assert_eq!(report["verdictClass"], json!("inconclusive"), "{report}");
         assert_eq!(report["renderFaults"][0]["kind"], json!("gpu-process-exited"));
         assert_eq!(report["renderFaults"][0]["runId"], run_id);
         assert!(report["renderFaults"][0]["at"].as_f64().is_some());
@@ -6144,6 +6195,9 @@ mod tests {
         let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
         assert_eq!(report["outcome"], json!("aborted"));
         assert_eq!(report["reason"], json!("driver-fault"));
+        // A REAL display driver fault stays fatal - only the WebView2 process
+        // fault is an inconclusive host gap.
+        assert_eq!(report["verdictClass"], json!("fatal"), "{report}");
         assert_eq!(report["driverFaultCount"], json!(1.0));
         assert_eq!(report["driverFaults"][0]["id"], json!(4101.0));
         assert_eq!(report["driverFaults"][0]["recordId"], json!(900.0));
@@ -8295,5 +8349,191 @@ mod tests {
         assert_eq!(report["revertState"], json!("none"),
             "the no-revert disposition must survive the tdr rewrite");
         assert_eq!(tuning.calls(), Vec::<&str>::new());
+    }
+
+    // ---- Host failure taxonomy (S2) -----------------------------------------
+
+    #[test]
+    fn the_verdict_taxonomy_is_emitted_only_when_a_run_carries_it() {
+        let h = default_harness();
+        let started = h.runtime.start(&start_payload(500, 30)).unwrap();
+        for key in ["verdictClass", "verdictReasons", "segmentSummary"] {
+            assert!(started.get(key).is_none(), "a fresh status must not gain {key}: {started}");
+        }
+        h.spawner.run_all();
+        let terminal = h.statuses.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(terminal["state"], json!("completed"));
+        assert_eq!(terminal["verdictClass"], json!("pass"), "{terminal}");
+        assert_eq!(terminal["verdictReasons"], json!([]));
+        assert!(terminal.get("segmentSummary").is_none(), "no segments, no summary: {terminal}");
+        // The persisted report carries the same additive fields, and the
+        // retained terminal status is the one the request surface answers.
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["verdictClass"], json!("pass"));
+        assert_eq!(report["verdictReasons"], json!([]));
+        assert!(report.get("segmentSummary").is_none());
+        let run_id = started["runId"].as_str().unwrap().to_owned();
+        assert_eq!(h.runtime.status(Some(&run_id)).unwrap(), terminal);
+    }
+
+    #[test]
+    fn a_copy_engine_evidence_gap_is_benign_in_the_taxonomy() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let workload = FakeWorkload::new(log.clone(), stressing_workload_result());
+        let h = harness_build(static_resolver(Some(target("gpu-a"))), |_| good_sample(),
+            json!({}), Some(workload.clone()), log,
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}),
+            None, Value::Null, None, None, None);
+        let mut payload = start_payload(500, 30);
+        payload["loadProfile"] = json!("autonomous");
+        h.runtime.start(&payload).unwrap();
+        {
+            let mut status = workload.status.lock().unwrap();
+            status["currentMode"] = json!("copy-engine");
+            status["segmentIndex"] = json!(0);
+            status["artifactChecks"] = json!(5);
+            status["segmentCopies"] = json!(42);
+        }
+        let run = h.runtime.inner.active.lock().unwrap().as_ref().unwrap().clone();
+        assert!(matches!(h.runtime.inner.tick_body(&run), TickOutcome::Continue));
+        let report = h.runtime.inner.finish(&run, "completed", None);
+        // The copy engine's own evidence gap is the ONLY finding: benign, never
+        // a fabricated pass and never a host-looking inconclusive.
+        assert_eq!(report["outcome"], json!("warning"));
+        assert_eq!(report["segmentEvidence"][0]["verdict"], json!("inconclusive"));
+        assert_eq!(report["verdictClass"], json!("benign"), "{report}");
+        assert_eq!(report["verdictReasons"], json!([{"code":"segment-copy-evidence","class":"benign"}]));
+        assert_eq!(report["segmentSummary"], json!({"mode":"copy-engine","verdict":"inconclusive",
+            "failingGate":"copy-evidence","segmentIndex":0}));
+    }
+
+    #[test]
+    fn a_not_measured_window_is_inconclusive_in_the_taxonomy() {
+        // Missing metrics: the sampler published a sample without temperature
+        // or power, so the window has holes, not a pass.
+        let missing = harness(Some(target("gpu-a")), |_| json!({
+            "sample":{"gpuClockMhz":2400,"gpuUtilPct":95},
+            "fpsSample":{"fps":60},"foregroundProcess":{"pid":42}
+        }), json!({}), Some(json!({"started":true,"artifactChecks":4})),
+            json!({"available":true,"checked":true,"errorCount":0}), None);
+        missing.runtime.start(&start_payload(1000, 10)).unwrap();
+        missing.spawner.run_all();
+        let report = missing.reports.reports.lock().unwrap().last().cloned().unwrap();
+        // The legacy outcome is untouched by the taxonomy (the contract keeps
+        // the outcome vocabulary and the revert decision); the class is the
+        // additive fail-closed signal the renderer gates on.
+        assert_eq!(report["outcome"], json!("passed"));
+        assert_eq!(report["verdictClass"], json!("inconclusive"), "{report}");
+        assert!(report["verdictReasons"].as_array().unwrap().iter()
+            .any(|row| row["code"] == json!("missing-metrics")), "{report}");
+
+        // Stale: every sample is older than the freshness window.
+        let clock = TestClock::new(1_800_000_000_000.0);
+        let stale_clock = clock.clone();
+        let stale = harness(Some(target("gpu-a")), move |_| {
+            let mut sample = good_sample();
+            sample["receivedAtMs"] = json!(stale_clock.now_ms() - 5000.0);
+            sample
+        }, json!({}), Some(json!({"started":true,"artifactChecks":4})),
+            json!({"available":true,"checked":true,"errorCount":0}), None);
+        stale.runtime.start(&start_payload(1000, 10)).unwrap();
+        stale.spawner.run_all();
+        let report = stale.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["verdictClass"], json!("inconclusive"), "{report}");
+        assert!(report["verdictReasons"].as_array().unwrap().iter()
+            .any(|row| row["code"] == json!("fresh-ratio-low")), "{report}");
+
+        // Allocation incomplete: the render target never reached its size.
+        let allocation = harness(Some(target("gpu-a")), |_| good_sample(), json!({}),
+            Some(json!({"started":true,"artifactChecks":4,"allocation":{
+                "targetBytes":9_600_000_000u64,"allocatedBytes":3_774_873_600u64,"complete":false
+            }})),
+            json!({"available":true,"checked":true,"errorCount":0}), None);
+        allocation.runtime.start(&start_payload(1000, 10)).unwrap();
+        allocation.spawner.run_all();
+        let report = allocation.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["verdictClass"], json!("inconclusive"), "{report}");
+        assert!(report["verdictReasons"].as_array().unwrap().iter()
+            .any(|row| row["code"] == json!("allocation-incomplete")), "{report}");
+    }
+
+    #[test]
+    fn a_threshold_breach_is_setting_in_the_taxonomy() {
+        let sample = |_: &Value| json!({"sample":{"gpuClockMhz":2400,"gpuUtilPct":95,
+            "tempC":60,"powerW":300},"fpsSample":{"fps":60},"foregroundProcess":{"pid":42}});
+        let h = harness(Some(target("gpu-a")), sample, json!({
+            "stabilityThresholdInputs":structured_power_inputs(Some(247.38), None)
+        }), Some(json!({"started":true,"artifactChecks":4})),
+            json!({"available":true,"checked":true,"errorCount":0}), None);
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("warning"));
+        assert_eq!(report["verdictClass"], json!("setting"), "{report}");
+        assert!(report["verdictReasons"].as_array().unwrap().iter()
+            .any(|row| row["code"] == json!("threshold") && row["class"] == json!("setting")), "{report}");
+    }
+
+    #[test]
+    fn a_whea_record_is_fatal_in_the_taxonomy() {
+        let h = default_harness();
+        h.runtime.start(&start_payload(500, 30)).unwrap();
+        h.whea.state.lock().unwrap()["errorCount"] = json!(1);
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["verdictClass"], json!("fatal"), "{report}");
+        assert!(report["verdictReasons"].as_array().unwrap().iter()
+            .any(|row| row["code"] == json!("whea") && row["class"] == json!("fatal")), "{report}");
+    }
+
+    #[test]
+    fn a_device_removed_event_is_fatal_in_the_taxonomy() {
+        let h = default_harness();
+        *h.workload.as_ref().unwrap().status.lock().unwrap() = json!({
+            "active":true,"tdrCount":1,"artifactErrorCount":0,
+            "workloadError":"D3D11 device hung (TDR) (0x887a0006) during the stability workload"
+        });
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["outcome"], json!("aborted"));
+        assert_eq!(report["verdictClass"], json!("fatal"), "{report}");
+        assert!(report["verdictReasons"].as_array().unwrap().iter()
+            .any(|row| row["code"] == json!("tdr") && row["class"] == json!("fatal")), "{report}");
+    }
+
+    #[test]
+    fn a_named_abort_is_classified_by_its_reason_not_unattributed() {
+        let h = default_harness();
+        *h.workload.as_ref().unwrap().status.lock().unwrap() = json!({
+            "active":true,"artifactChecks":4,"workloadHangs":1,
+            "workloadError":"the stability workload stopped retiring work"
+        });
+        h.runtime.start(&start_payload(1000, 10)).unwrap();
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["abortReason"], json!("workload-hung"));
+        assert_eq!(report["verdictClass"], json!("setting"), "{report}");
+        let reasons = report["verdictReasons"].as_array().unwrap();
+        assert!(reasons.iter().any(|row| row == &json!({"code":"workload-hung","class":"setting"})),
+            "the named abort reason classifies the run: {report}");
+        assert!(!reasons.iter().any(|row| row["code"] == json!("abort-unattributed")),
+            "a named abort is never filed as unattributed: {report}");
+    }
+
+    #[test]
+    fn a_legacy_report_without_taxonomy_fields_normalizes_byte_identically() {
+        let clock = ContractClock { ms: 1000.0, iso: "fixed".into() };
+        let legacy = json!({"target":{"deviceKey":"gpu-a"},"outcome":"warning","sampleCount":10,
+            "freshSampleCount":9,"thresholdBreaches":1,"driverErrorCount":0,"wheaErrorCount":0,
+            "segmentEvidence":[{"mode":"load","segmentIndex":0,"verdict":"pass","artifactChecks":12,
+                "meanPowerW":100.0,"meanUtilPct":90.0}]});
+        let normalized = normalize_stability_report(&legacy, &clock).unwrap().unwrap();
+        for key in ["verdictClass", "verdictReasons", "segmentSummary"] {
+            assert!(normalized.get(key).is_none(), "a legacy report must not gain {key}: {normalized}");
+        }
+        assert_eq!(normalize_stability_report(&normalized, &clock).unwrap().unwrap(), normalized,
+            "re-normalization is byte-identical");
     }
 }

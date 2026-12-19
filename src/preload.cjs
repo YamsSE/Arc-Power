@@ -70,6 +70,7 @@ contextBridge.exposeInMainWorld('arcPower', {
     return () => ipcRenderer.removeListener('fan-resume:status', listener);
   },
   resetToDefaults: (deviceId) => ipcRenderer.invoke('reset-to-defaults', deviceId),
+  recoveryTransaction: (deviceId, request) => ipcRenderer.invoke('tuning-recovery-transaction', deviceId, request),
   waiverGet: (deviceId) => ipcRenderer.invoke('waiver-get', deviceId),
   // The native handler validates deviceId AND uses expectedTarget for its
   // same-target proof in Installed/Portable builds (it refuses when identity

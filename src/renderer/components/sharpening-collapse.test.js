@@ -454,6 +454,15 @@ function createFakeEnv() {
   installGlobal('requestAnimationFrame', () => 1);
   installGlobal('cancelAnimationFrame', () => {});
   installGlobal('CSS', { escape: (value) => String(value) });
+  // Reduced motion by default so at-rest assertions see the shared animated
+  // mode settle synchronously; the animation test flips this off.
+  let reducedMotion = true;
+  installGlobal('matchMedia', (query) => ({
+    matches: reducedMotion && String(query).includes('prefers-reduced-motion'),
+    media: String(query),
+    addEventListener() {},
+    removeEventListener() {},
+  }));
 
   function reset(initialStorage = {}) {
     storageMap.clear();
@@ -486,6 +495,7 @@ function createFakeEnv() {
     reset,
     emitStatus,
     emitSettings,
+    setReducedMotion: (value) => { reducedMotion = Boolean(value); },
     restore() {
       while (restores.length) restores.pop()();
     },
@@ -806,7 +816,8 @@ test('toggling collapses in place with instant persistence and never rebuilds in
   assert.ok(sliderAfterPush);
   const statesBeforeToggle = states.length;
 
-  // Collapse the outer card: instant mode persists first, hides the whole body.
+  // Collapse the outer card: the shared animated mode persists first and,
+  // under reduced motion, settles the whole body hidden in the same tick.
   toggle.click();
   assert.deepEqual(env.writes, [[STORAGE_KEY, 'true']]);
   assert.equal(body.hidden, true);
@@ -865,6 +876,45 @@ test('toggling collapses in place with instant persistence and never rebuilds in
   assert.deepEqual(env.writes, [[STORAGE_KEY, 'true'], [STORAGE_KEY, 'false']], 'draft edits never write collapse storage');
 });
 
+test('outer collapse runs the shared animated mode and restores hidden only at rest', async () => {
+  env.reset();
+  env.setReducedMotion(false);
+  try {
+    const root = renderCard();
+    await settle();
+    const body = root.querySelector('#' + BODY_ID);
+    const toggle = root.querySelector('[aria-controls="' + BODY_ID + '"]');
+    const chevron = toggle.querySelector('.collapsible-section-chevron');
+    const settleHeight = () => fire(body, 'transitionend', { target: body, propertyName: 'height' });
+
+    toggle.click();
+    assert.deepEqual(env.writes, [[STORAGE_KEY, 'true']]);
+    assert.equal(body.hidden, false, 'hidden lifts while the height transition runs');
+    assert.equal(body.classList.contains('is-hidden'), false);
+    assert.equal(body.classList.contains('is-collapsed'), true);
+    assert.equal(body.style.height, '0px');
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(chevron.textContent, '▸');
+    settleHeight();
+    assert.equal(body.hidden, true);
+    assert.equal(body.classList.contains('is-hidden'), true);
+    assert.equal(body.style.height, '');
+
+    toggle.click();
+    assert.deepEqual(env.writes, [[STORAGE_KEY, 'true'], [STORAGE_KEY, 'false']]);
+    assert.equal(body.hidden, false);
+    assert.equal(body.classList.contains('is-collapsed'), false);
+    assert.equal(body.style.height, '320px');
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+    assert.equal(chevron.textContent, '▾');
+    settleHeight();
+    assert.equal(body.classList.contains('is-hidden'), false);
+    assert.equal(body.style.height, '');
+  } finally {
+    env.setReducedMotion(true);
+  }
+});
+
 test('status and settings pushes preserve the outer collapse state and never write storage', async () => {
   env.reset({ [STORAGE_KEY]: 'true' });
   const root = renderCard();
@@ -918,7 +968,9 @@ test('source pins outer-only collapse wiring, preserved selectors, and untouched
   assert.equal((sharpeningSource.match(/writeCardCollapsed\(/g) ?? []).length, 1, 'exactly one persisted write in sharpening.ts');
   assert.match(sharpeningSource, /readCardCollapsed\('graphicsDisplayEffects'\)/);
   assert.match(sharpeningSource, /writeCardCollapsed\('graphicsDisplayEffects'/);
-  assert.match(sharpeningSource, /mode: 'instant'/);
+  assert.match(sharpeningSource, /mode: 'animated'/);
+  assert.match(sharpeningSource, /animate: true/);
+  assert.match(sharpeningSource, /hiddenAtRest: true/);
   assert.match(sharpeningSource, /persist: \(\) => writeCardCollapsed\('graphicsDisplayEffects'/);
   assert.match(sharpeningSource, /postprocess-suite-card collapsible-card/);
   assert.match(sharpeningSource, /postprocess-suite-header collapsible-section-heading collapsible-card-heading/);

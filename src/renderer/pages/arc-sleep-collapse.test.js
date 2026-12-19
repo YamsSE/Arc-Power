@@ -196,6 +196,8 @@ class FakeElement {
     this.parentNode = null;
     this.scrollTop = 0;
     this.scrollLeft = 0;
+    this.scrollHeight = 320;
+    this.offsetHeight = 10;
     this.style = {};
     this.value = '';
     this.checked = false;
@@ -264,6 +266,18 @@ class FakeElement {
   }
   hasAttribute(name) {
     return Object.hasOwn(this.attributes, name);
+  }
+  removeAttribute(name) {
+    delete this.attributes[name];
+  }
+  toggleAttribute(name, force) {
+    const next = force === undefined ? !this.hasAttribute(name) : Boolean(force);
+    if (next) this.setAttribute(name, '');
+    else this.removeAttribute(name);
+    return next;
+  }
+  getBoundingClientRect() {
+    return { left: 0, top: 0, right: 120, bottom: 40, width: 120, height: 40 };
   }
   addEventListener(name, listener) {
     if (!this.listeners.has(name)) this.listeners.set(name, []);
@@ -393,6 +407,25 @@ const fakeWindow = {
 
 globalThis.document = fakeDocument;
 globalThis.window = fakeWindow;
+
+// At-rest tests run under reduced motion so the shared animated mode
+// settles synchronously; the animation test flips this off around its run.
+let reducedMotion = true;
+globalThis.matchMedia = (query) => ({
+  matches: reducedMotion && String(query).includes('prefers-reduced-motion'),
+  media: String(query),
+  addEventListener() {},
+  removeEventListener() {},
+});
+
+async function withReducedMotion(matches, run) {
+  reducedMotion = Boolean(matches);
+  try {
+    return await run();
+  } finally {
+    reducedMotion = true;
+  }
+}
 
 const { arcSleepPage } = await import('./arc-sleep.ts');
 
@@ -998,4 +1031,38 @@ test('existing Arc Sleep layout classes and live selectors are preserved', async
     assert.equal(container.querySelectorAll('[data-arc-sleep-base-cap-status]').length, 1);
     assert.ok(container.querySelector('.arc-sleep-footer'));
   });
+});
+
+test('every card animates in the shared animated mode and restores hidden only at rest', async () => {
+  await withReducedMotion(false, () => withPage({}, async ({ container, storage }) => {
+    for (const cardSpec of CARDS) {
+      const { body, toggle } = cardFor(container, cardSpec.bodyId);
+      const chevron = toggle.querySelector('.collapsible-section-chevron');
+      const settle = () => body.dispatchEvent('transitionend', { propertyName: 'height' });
+
+      toggle.click();
+      assert.equal(body.hidden, false, cardSpec.id + ': hidden lifts while the height transition runs');
+      assert.equal(body.classList.contains('is-hidden'), false, cardSpec.id);
+      assert.equal(body.classList.contains('is-collapsed'), true, cardSpec.id);
+      assert.equal(body.style.height, '0px', cardSpec.id);
+      assert.equal(toggle.getAttribute('aria-expanded'), 'false', cardSpec.id);
+      assert.equal(chevron.textContent, '▸', cardSpec.id);
+      assert.deepEqual(storage.writes.at(-1), [cardSpec.storageKey, 'true'], cardSpec.id);
+      settle();
+      assert.equal(body.hidden, true, cardSpec.id + ': transitionend settles hidden');
+      assert.equal(body.classList.contains('is-hidden'), true, cardSpec.id);
+      assert.equal(body.style.height, '', cardSpec.id);
+
+      toggle.click();
+      assert.equal(body.hidden, false, cardSpec.id);
+      assert.equal(body.classList.contains('is-collapsed'), false, cardSpec.id);
+      assert.equal(body.style.height, '320px', cardSpec.id);
+      assert.equal(toggle.getAttribute('aria-expanded'), 'true', cardSpec.id);
+      assert.equal(chevron.textContent, '▾', cardSpec.id);
+      assert.deepEqual(storage.writes.at(-1), [cardSpec.storageKey, 'false'], cardSpec.id);
+      settle();
+      assert.equal(body.classList.contains('is-hidden'), false, cardSpec.id);
+      assert.equal(body.style.height, '', cardSpec.id);
+    }
+  }));
 });

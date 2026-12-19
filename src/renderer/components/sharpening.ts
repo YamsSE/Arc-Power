@@ -521,7 +521,9 @@ export function renderScreenPostprocessCard(
     onToggle: () => {
       collapsed = !collapsed;
       setCollapsibleSectionCollapsed(body, toggle, name, collapsed, {
-        mode: 'instant',
+        mode: 'animated',
+        animate: true,
+        hiddenAtRest: true,
         persist: () => writeCardCollapsed('graphicsDisplayEffects', collapsed),
       });
     },

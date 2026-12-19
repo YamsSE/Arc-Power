@@ -851,6 +851,28 @@ fn canonical_row(row: &Value) -> Option<Value> {
         .map(|_| canonical)
 }
 
+/// Proof that the caller already holds the one documented write-gate order
+/// (apply FIFO turn, process apply lock and the reset write fence) on this
+/// thread.
+///
+/// The token grants no authority by itself: it only tells a
+/// [`RecoveryHardware`] implementation that re-acquiring those non-reentrant
+/// gates would deadlock. Only the owner of the gate order may mint it; a
+/// hardware implementation must never treat a token as a substitute for the
+/// real locks.
+#[derive(Clone, Copy, Debug)]
+pub struct HeldWriteGates {
+    _private: (),
+}
+
+impl HeldWriteGates {
+    /// Mint the token. The caller must already hold the gates; tests use it
+    /// to model a gate owner without touching the OS locks.
+    pub fn held_by_gate_owner() -> Self {
+        Self { _private: () }
+    }
+}
+
 /// The read/write seam for automatic recovery.
 ///
 /// Every method takes the already-resolved target: implementations must bind
@@ -867,8 +889,28 @@ pub trait RecoveryHardware: Send + Sync {
     fn read_state(&self, t: &RecoveryTarget) -> Result<Value, String>;
     /// The driver's whole-device OC reset.
     fn driver_reset(&self, t: &RecoveryTarget) -> Result<DriverReset, String>;
+    /// [`Self::driver_reset`] when the caller already holds the write gates.
+    /// The default refuses: a hardware that cannot separate acquisition from
+    /// the write must never be called under externally held gates.
+    fn driver_reset_with_gates(
+        &self,
+        _t: &RecoveryTarget,
+        _held: HeldWriteGates,
+    ) -> Result<DriverReset, String> {
+        Err("recovery: this hardware cannot write under externally held gates".to_owned())
+    }
     /// The per-control default patch for drivers without a whole-device reset.
     fn patch_reset(&self, t: &RecoveryTarget, settings: &Value) -> Result<Value, String>;
+    /// [`Self::patch_reset`] when the caller already holds the write gates.
+    /// The default refuses for the same reason as `driver_reset_with_gates`.
+    fn patch_reset_with_gates(
+        &self,
+        _t: &RecoveryTarget,
+        _settings: &Value,
+        _held: HeldWriteGates,
+    ) -> Result<Value, String> {
+        Err("recovery: this hardware cannot write under externally held gates".to_owned())
+    }
     /// The leased temperature lane: the ONLY lane that may write a
     /// temperature limit. The direct apply channel behind patch_reset
     /// declines every temperature-bearing payload, so a restore that must
@@ -881,6 +923,11 @@ pub trait RecoveryHardware: Send + Sync {
     fn wait_idle(&self, deadline: std::time::Duration) -> bool;
     /// True while another apply still owns a write.
     fn write_in_flight(&self) -> bool;
+    /// Called once the card is proven at stock, before any success is
+    /// reported. Hosts use it to drop session-only display masks (for example
+    /// the Alchemist frequency-offset guard) so the next renderer read is the
+    /// driver's own value; the default does nothing.
+    fn stock_proven(&self, _t: &RecoveryTarget) {}
 }
 
 /// Prove the target is already at the driver's stock defaults. The verdict
@@ -917,6 +964,66 @@ fn confirmation_stock_prove(
     Ok(witness.prove(&state, t.device_key()))
 }
 
+/// The last step before any restore success: the core frequency offset is an
+/// OFFSET, so stock is exactly ZERO - never merely whatever the driver's
+/// property block calls its `Default`. A driver that reports the applied
+/// offset as its own default would otherwise prove "stock" while the offset
+/// stays applied. A non-zero fresh read is corrected once through the
+/// per-control patch lane and re-read; a failed write or a residual offset is
+/// an error, never a success.
+fn settle_core_offset(
+    hw: &dyn RecoveryHardware,
+    t: &RecoveryTarget,
+    witness: &RecoveryWitness,
+) -> Result<(), String> {
+    if !matches!(
+        witness.control("gpuFreqOffsetMhz"),
+        Some(ControlRead::Supported { .. })
+    ) {
+        // The driver exposes no core offset: there is nothing to write and
+        // nothing to prove.
+        return Ok(());
+    }
+    let offset = |state: &Value| state.get("gpuFreqOffsetMhz").and_then(Value::as_f64);
+    let state = hw.read_state(t)?;
+    let Some(value) = offset(&state) else {
+        return Err("recovery: the core frequency offset could not be read back".to_owned());
+    };
+    if auto_oc::stock_matches(0.0, value) {
+        return Ok(());
+    }
+    hw.patch_reset(t, &json!({"gpuFreqOffsetMhz": 0.0}))
+        .map_err(|error| {
+            format!(
+                "recovery: the core frequency offset ({value} MHz) could not be written back to 0: {error}"
+            )
+        })?;
+    let after = hw.read_state(t)?;
+    match offset(&after) {
+        Some(value) if auto_oc::stock_matches(0.0, value) => Ok(()),
+        Some(value) => Err(format!(
+            "recovery: the core frequency offset is still {value} MHz after writing 0"
+        )),
+        None => Err(
+            "recovery: the core frequency offset could not be read back after writing 0"
+                .to_owned(),
+        ),
+    }
+}
+
+/// Finish a proven restore: settle the one control whose driver default is an
+/// offset, then clear the VF cleanup latch and any host display mask only now.
+fn settle_stock(
+    hw: &dyn RecoveryHardware,
+    t: &RecoveryTarget,
+    witness: &RecoveryWitness,
+) -> Result<StockVerdict, String> {
+    settle_core_offset(hw, t, witness)?;
+    super::vf_apply::clear_cleanup_latch_for_device(t.device_key());
+    hw.stock_proven(t);
+    Ok(StockVerdict::Stock)
+}
+
 /// Drive the target back to stock and prove it from the read-back.
 ///
 /// Order is fixed: evidence, prove, and only when the state is not stock
@@ -934,10 +1041,7 @@ pub fn restore_stock(
             // consecutive prove; the latch clears on that confirmation, in
             // this arm as in every other.
             return match confirmation_stock_prove(hw, t, &witness)? {
-                StockVerdict::Stock => {
-                    super::vf_apply::clear_cleanup_latch_for_device(t.device_key());
-                    Ok(StockVerdict::Stock)
-                }
+                StockVerdict::Stock => settle_stock(hw, t, &witness),
                 StockVerdict::Unprovable(reason) => Err(unprovable_restore(&reason)),
                 StockVerdict::NotStock(reason) => Err(format!(
                     "recovery: {reason}; the confirmation read did not prove stock"
@@ -966,8 +1070,7 @@ pub fn restore_stock(
                         // A single prove_stock read never clears it.
                         match confirmation_stock_prove(hw, t, &witness)? {
                             StockVerdict::Stock => {
-                                super::vf_apply::clear_cleanup_latch_for_device(t.device_key());
-                                return Ok(StockVerdict::Stock);
+                                return settle_stock(hw, t, &witness);
                             }
                             StockVerdict::Unprovable(reason) => {
                                 return Err(unprovable_restore(&reason))
@@ -995,10 +1098,7 @@ pub fn restore_stock(
                     // to clear the latch: a fresh confirmation prove must
                     // also prove stock, exactly as in the other arms.
                     match confirmation_stock_prove(hw, t, &witness)? {
-                        StockVerdict::Stock => {
-                            super::vf_apply::clear_cleanup_latch_for_device(t.device_key());
-                            Ok(StockVerdict::Stock)
-                        }
+                        StockVerdict::Stock => settle_stock(hw, t, &witness),
                         StockVerdict::Unprovable(reason) => Err(unprovable_restore(&reason)),
                         StockVerdict::NotStock(reason) => {
                             Err(format!("recovery: {reason}; the GPU may be partly reset"))
@@ -1107,7 +1207,7 @@ mod tests {
         ctl_fan_config_t, ctl_oc_properties_t, ctl_oc_vf_pair_t, ctl_voltage_frequency_point_t,
     };
     use serde_json::json;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     fn control(
@@ -1477,6 +1577,10 @@ mod tests {
         reset: DriverReset,
         swap_after_evidence: Option<Vec<Value>>,
         read_states: Mutex<Vec<Value>>,
+        /// What a patch write leaves behind; `None` leaves `reset_state`.
+        patch_state: Mutex<Option<Value>>,
+        patch_applied: AtomicBool,
+        stock_proven_calls: AtomicUsize,
     }
 
     impl FakeHardware {
@@ -1497,6 +1601,9 @@ mod tests {
                 reset: DriverReset::Reset,
                 swap_after_evidence: None,
                 read_states: Mutex::new(Vec::new()),
+                patch_state: Mutex::new(None),
+                patch_applied: AtomicBool::new(false),
+                stock_proven_calls: AtomicUsize::new(0),
             }
         }
 
@@ -1539,6 +1646,11 @@ mod tests {
             self.record("read_state", t);
             let mut queued = self.read_states.lock().expect("fake read states");
             if queued.is_empty() {
+                if self.patch_applied.load(Ordering::SeqCst) {
+                    if let Some(state) = self.patch_state.lock().expect("fake patch state").clone() {
+                        return Ok(state);
+                    }
+                }
                 Ok(self.reset_state.clone())
             } else {
                 Ok(queued.remove(0))
@@ -1563,6 +1675,10 @@ mod tests {
                 "settings": settings,
             }));
             self.writes.fetch_add(1, Ordering::SeqCst);
+            self.patch_applied.store(true, Ordering::SeqCst);
+            if let Some(state) = self.patch_state.lock().expect("fake patch state").clone() {
+                return Ok(state);
+            }
             Ok(self.reset_state.clone())
         }
 
@@ -1572,6 +1688,11 @@ mod tests {
 
         fn write_in_flight(&self) -> bool {
             false
+        }
+
+        fn stock_proven(&self, t: &RecoveryTarget) {
+            self.record("stock_proven", t);
+            self.stock_proven_calls.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -1837,6 +1958,8 @@ mod tests {
             StockVerdict::Stock
         );
         assert_eq!(hardware.writes(), 0, "an already-stock target must not write");
+        assert_eq!(hardware.stock_proven_calls.load(Ordering::SeqCst), 1,
+            "the host display mask is dropped on a proven stock state");
         assert!(
             !crate::backend::vf_apply::cleanup_latched_for_device(&key),
             "the confirmation prove must clear the latch"
@@ -1912,6 +2035,64 @@ mod tests {
         assert!(
             crate::backend::vf_apply::cleanup_latched_for_device(&key),
             "a patch write alone must never clear the latch"
+        );
+        crate::backend::vf_apply::clear_cleanup_latch_for_device(&key);
+    }
+
+    #[test]
+    fn restore_stock_writes_core_zero_even_when_the_driver_calls_the_applied_offset_its_default() {
+        let row_a = recovery_row(1, 3, LUID_A);
+        let target = RecoveryTarget::resolve_in(&[row_a.clone()], KEY_A).unwrap();
+        let key = target.device_key().to_string();
+        let mut hardware = FakeHardware::new(&row_a);
+        // The driver's property block reports the applied 175 MHz as the core
+        // offset's own Default, so the witness alone would prove "stock".
+        hardware.evidence.witness.controls.insert(
+            "gpuFreqOffsetMhz",
+            ControlRead::Supported { default: Some(175.0) },
+        );
+        hardware.reset_state["gpuFreqOffsetMhz"] = json!(175.0);
+        *hardware.patch_state.lock().unwrap() = Some(json!({"gpuFreqOffsetMhz": 0.0}));
+        crate::backend::vf_apply::set_cleanup_latch_for_device(&key);
+        assert_eq!(
+            restore_stock(&hardware, &target).unwrap(),
+            StockVerdict::Stock
+        );
+        assert_eq!(
+            hardware.entry_for("patch_reset")["settings"],
+            json!({"gpuFreqOffsetMhz": 0.0}),
+            "the offset is an offset: stock is written as 0, not the driver's claimed default"
+        );
+        assert_eq!(hardware.stock_proven_calls.load(Ordering::SeqCst), 1,
+            "the host is told only after the absolute zero is proven");
+        assert!(
+            !crate::backend::vf_apply::cleanup_latched_for_device(&key),
+            "a proven core zero clears the latch"
+        );
+    }
+
+    #[test]
+    fn a_core_offset_that_does_not_take_is_an_honest_failure_and_keeps_the_latch() {
+        let row_a = recovery_row(1, 3, LUID_A);
+        let target = RecoveryTarget::resolve_in(&[row_a.clone()], KEY_A).unwrap();
+        let key = target.device_key().to_string();
+        let mut hardware = FakeHardware::new(&row_a);
+        hardware.evidence.witness.controls.insert(
+            "gpuFreqOffsetMhz",
+            ControlRead::Supported { default: Some(175.0) },
+        );
+        hardware.reset_state["gpuFreqOffsetMhz"] = json!(175.0);
+        hardware.evidence.state = hardware.reset_state.clone();
+        // The patch reports the unchanged state: the offset never lands.
+        *hardware.patch_state.lock().unwrap() = Some(json!({"gpuFreqOffsetMhz": 175.0}));
+        crate::backend::vf_apply::set_cleanup_latch_for_device(&key);
+        let error = restore_stock(&hardware, &target).unwrap_err();
+        assert!(error.contains("still 175"), "{error}");
+        assert_eq!(hardware.stock_proven_calls.load(Ordering::SeqCst), 0,
+            "a residual offset is never reported as proven stock");
+        assert!(
+            crate::backend::vf_apply::cleanup_latched_for_device(&key),
+            "an unverified core offset keeps the latch"
         );
         crate::backend::vf_apply::clear_cleanup_latch_for_device(&key);
     }

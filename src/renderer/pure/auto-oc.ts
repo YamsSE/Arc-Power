@@ -820,7 +820,7 @@ export function isAutoOcSlowWindowAbortReason(reason: string | null | undefined)
 
 /** What a VRAM window's failure means for the sweep. Shared by every runner
  *  so the same VRAM evidence is handled identically in Core, VF and Undervolt. */
-export type VramFailureAction = 'pass' | 'step-back' | 'tdr-recovery' | 'fatal' | 'cancelled';
+export type VramFailureAction = 'pass' | 'step-back' | 'tdr-recovery' | 'fatal' | 'cancelled' | 'unverified';
 
 export interface VramFailureEvidence {
   outcome?: string | null;
@@ -841,6 +841,8 @@ export interface VramFailureEvidence {
   tempC?: number | null;
   abortTemperatureC?: number | null;
   causes?: ReadonlyArray<{ kind: string }> | null;
+  /** Host taxonomy class for this window (null/absent = legacy host). */
+  hostClass?: HostVerdictClass | null;
 }
 
 /** Native abort reasons that are evidence about the value under test (or an
@@ -920,6 +922,12 @@ export function classifyVramFailure(evidence: VramFailureEvidence): VramFailureA
     || (typeof evidence.tdrDelta === 'number' && evidence.tdrDelta > 0)
     || causes.some((cause) => cause.kind === 'tdr');
   if (tdr) return 'tdr-recovery';
+  // Host taxonomy: a benign window never blames the setting; an inconclusive
+  // one stops the ladder (never a step-down); a fatal one aborts.
+  const hostClass = hostClassOf(evidence.hostClass);
+  if (hostClass === 'benign') return 'pass';
+  if (hostClass === 'inconclusive') return 'unverified';
+  if (hostClass === 'fatal') return 'fatal';
   if (outcome === 'passed') return 'pass';
   if (reason !== null && VRAM_STEP_BACK_ABORT_REASONS.includes(reason)) return 'step-back';
   const positive = (value: number | null | undefined): boolean => typeof value === 'number' && value > 0;
@@ -1012,6 +1020,145 @@ export function wheaCoverageWarning(whea: AutoOcSoakStatus['whea'], warning?: Au
   return 'WHEA log not readable (' + stage + '): ' + message + '.';
 }
 
+// ---------------------------------------------------------------------------
+// Host-level failure taxonomy (native verdictClass / verdictReasons)
+// ---------------------------------------------------------------------------
+
+/**
+ * The host's failure-taxonomy class for one Stability window:
+ * `pass` (nothing found), `benign` (a host/measurement condition that does not
+ * blame the setting), `setting` (the value under test is unstable),
+ * `inconclusive` (no usable evidence - never a pass) or `fatal` (the run,
+ * device or host must stop and restore).
+ */
+export type HostVerdictClass = 'pass' | 'benign' | 'setting' | 'inconclusive' | 'fatal';
+
+/** One native finding: a stable code plus the class it was charged to. */
+export interface HostVerdictReason {
+  code?: string | null;
+  class?: HostVerdictClass | string | null;
+}
+
+/** The host's per-segment note (copy/idle/short segments, sampler errors). */
+export interface HostSegmentWarning {
+  mode?: string | null;
+  verdict?: string | null;
+  failingGate?: string | null;
+  segmentIndex?: number | null;
+}
+
+/**
+ * Severity order. A reason may only RAISE the declared class: the renderer
+ * never downgrades evidence the host published.
+ */
+export const HOST_VERDICT_RANK: Readonly<Record<HostVerdictClass, number>> = {
+  pass: 0, benign: 1, setting: 2, inconclusive: 3, fatal: 4,
+};
+
+export function hostClassOf(value: unknown): HostVerdictClass | null {
+  const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return text === 'pass' || text === 'benign' || text === 'setting' || text === 'inconclusive' || text === 'fatal'
+    ? text : null;
+}
+
+export function hostVerdictReasons(status: AutoOcSoakStatus | null | undefined): HostVerdictReason[] {
+  return Array.isArray(status?.verdictReasons) ? status!.verdictReasons! : [];
+}
+
+/**
+ * The effective host class: the declared `verdictClass` raised by the highest
+ * reason class. Null when the host published neither - a legacy host keeps the
+ * old behavior exactly.
+ */
+export function hostVerdictOf(status: AutoOcSoakStatus | null | undefined): HostVerdictClass | null {
+  let highest = hostClassOf(status?.verdictClass);
+  for (const reason of hostVerdictReasons(status)) {
+    const klass = hostClassOf(reason?.class);
+    if (klass !== null && (highest === null || HOST_VERDICT_RANK[klass] > HOST_VERDICT_RANK[highest])) highest = klass;
+  }
+  return highest;
+}
+
+/** Short renderer copy for a native verdict reason code. */
+export const HOST_REASON_TEXT: Readonly<Record<string, string>> = {
+  'tdr': 'Failed: TDR/device removed',
+  'device-removed': 'Failed: TDR/device removed',
+  'whea': 'Failed: WHEA hardware error',
+  'driver-fault': 'Failed: display driver fault',
+  'sysman-reset': 'Failed: Sysman device reset required',
+  'sysman-reset-required': 'Failed: Sysman device reset required',
+  'sysman-degraded': 'Failed: Sysman memory degraded',
+  'sysman-memory-degraded': 'Failed: Sysman memory degraded',
+  'artifact': 'Failed: artifact mismatch',
+  'artifact-mismatch': 'Failed: artifact mismatch',
+  'threshold': 'Failed: power/temperature limit',
+  'gpu-temperature': 'Failed: GPU temperature limit',
+  'workload-hung': 'Failed: workload stopped',
+  'workload-stalled': 'Failed: workload stopped',
+  'workload-error': 'Unverified: workload error',
+  'artifact-checks-zero': 'Unverified: no artifact checks',
+  'fresh-ratio-low': 'Unverified: stale samples',
+  'missing-metrics': 'Unverified: telemetry missing',
+  'allocation-incomplete': 'Unverified: VRAM allocation incomplete',
+  'no-proof': 'Unverified: no sample/check proof',
+  'unmeasured-throughput': 'Unverified: throughput unmeasured',
+  'load-collapse': 'Unverified: workload not loading the GPU',
+  'early-session-end': 'Unverified: session ended early',
+  'timeout': 'Unverified: no terminal status',
+  'no-workload': 'Unverified: run unavailable',
+  'unavailable': 'Unverified: run unavailable',
+  'render-fault': 'Unverified: UI process fault',
+  'segment-copy-evidence': 'host note: copy engine not measured',
+  'segment-idle': 'host note: idle segment',
+  'segment-short': 'host note: segment too short',
+  'driver-sampler-errors': 'host note: driver sampler error',
+  'sysman-unreadable': 'host note: device-health lane unreadable',
+};
+
+export function hostReasonText(code: unknown): string | null {
+  const key = typeof code === 'string' ? code.trim().toLowerCase() : '';
+  return key.length > 0 ? HOST_REASON_TEXT[key] ?? null : null;
+}
+
+/** The note text without a leading `host note:` marker, for prefixed copy. */
+export function hostNoteBody(note: string | null | undefined): string {
+  return String(note ?? '').trim().replace(/^host note:\s*/i, '').trim();
+}
+
+/** The reason code as displayable text: the shared copy, else the raw code. */
+export function hostReasonLabel(code: unknown): string | null {
+  const raw = typeof code === 'string' ? code.trim() : '';
+  if (!raw) return null;
+  return hostReasonText(raw) ?? raw;
+}
+
+export function hostSegmentNote(status: AutoOcSoakStatus | null | undefined): string | null {
+  const warning = status?.segmentWarning;
+  if (!warning) return null;
+  const parts: string[] = [];
+  if (typeof warning.segmentIndex === 'number' && Number.isFinite(warning.segmentIndex)) parts.push('segment ' + warning.segmentIndex);
+  if (warning.mode) parts.push(String(warning.mode));
+  if (warning.verdict) parts.push(String(warning.verdict));
+  if (warning.failingGate) parts.push('gate ' + warning.failingGate);
+  return parts.length > 0 ? 'host note: ' + parts.join(' ') : null;
+}
+
+/**
+ * One-line host note naming EVERY published reason (deduped), plus missing
+ * telemetry and the segment note. Null when the host published nothing.
+ */
+export function hostVerdictNote(status: AutoOcSoakStatus | null | undefined): string | null {
+  const parts: string[] = [];
+  const push = (text: string | null): void => { if (text && !parts.includes(text)) parts.push(text); };
+  for (const reason of hostVerdictReasons(status)) push(hostReasonLabel(reason?.code));
+  const missing = Array.isArray(status?.missingMetrics)
+    ? status!.missingMetrics!.filter((metric) => typeof metric === 'string' && metric.trim().length > 0)
+    : [];
+  if (missing.length > 0) push('Unverified: telemetry missing (' + missing.join(', ') + ')');
+  push(hostSegmentNote(status));
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
 export interface AutoOcSoakStatus {
   wheaRecords?: number | readonly unknown[];
   wheaWarning?: import('../types.ts').WheaWarning | null;
@@ -1076,6 +1223,14 @@ export interface AutoOcSoakStatus {
     runId?: string | null;
     renderFaults?: AutoOcRenderFault[] | null;
   } | null;
+  /** Host taxonomy (S1): the class it charged this window to, the individual
+   *  reasons, and the measurement gaps behind them. Absent = a legacy host:
+   *  every consumer keeps its old behavior exactly. */
+  missingMetrics?: string[] | null;
+  freshSampleCount?: number | null;
+  verdictClass?: HostVerdictClass | null;
+  verdictReasons?: HostVerdictReason[] | null;
+  segmentWarning?: HostSegmentWarning | null;
   /** Contract B1 revert fields carried through the modal's live adapter. */
   revertState?: 'none' | 'pending' | 'reverted' | 'failed' | 'unavailable' | string | null;
   reverted?: boolean | null;
@@ -1215,7 +1370,7 @@ export function autoOcStressEvidence(
 }
 
 /** Classify one completed (or aborted) soak using the stability test data. */
-export function classifyAutoOcSoak(
+function classifyAutoOcSoakBase(
   status: AutoOcSoakStatus | null | undefined,
   abortTemperatureC = AUTO_OC_ABORT_TEMP_C,
   /** The window's nominal length, used only to report checks/second. */
@@ -1338,4 +1493,293 @@ export function classifyAutoOcSoak(
     return { outcome: 'unavailable', detail: 'The artifact probe did not run, so this step is not verified.' };
   }
   return { outcome: 'unavailable', detail: 'The run produced no usable samples.' };
+}
+
+export interface AutoOcSoakClassification {
+  outcome: AutoOcSoakOutcome;
+  detail: string;
+  /** The host taxonomy class this window carried (null/absent = legacy host). */
+  hostClass?: HostVerdictClass | null;
+  /** The host's short note (benign rows show it). */
+  hostNote?: string | null;
+}
+
+/** Guard: never downgrade a window whose counters already prove a hard fault. */
+function hostHardCounters(status: AutoOcSoakStatus): boolean {
+  return Number(status.thresholdBreaches ?? 0) > 0
+    || Number(status.artifactErrorCount ?? 0) > 0
+    || Number(status.tdrCount ?? 0) > 0
+    || Number(status.driverFaultCount ?? 0) > 0;
+}
+
+/**
+ * Classify one completed (or aborted) soak using the stability test data and,
+ * when the host publishes it, its failure-taxonomy class.
+ *
+ * The host class only ever narrows what the legacy evidence says:
+ * - benign downgrades a bare `warning` (or a Sysman-unreadable `unavailable`
+ *   with samples) to a pass WITH a note - only when the declared class is
+ *   benign and no reason raised it;
+ * - inconclusive transports a non-hard window as `unavailable` so every ladder
+ *   stops and the row is shown unverified ("Unverified: ...");
+ * - setting/fatal keep the legacy mapping.
+ * An absent class returns the legacy classification unchanged.
+ */
+export function classifyAutoOcSoak(
+  status: AutoOcSoakStatus | null | undefined,
+  abortTemperatureC = AUTO_OC_ABORT_TEMP_C,
+  windowSeconds?: number,
+): AutoOcSoakClassification {
+  const base = classifyAutoOcSoakBase(status, abortTemperatureC, windowSeconds);
+  const hostClass = hostVerdictOf(status);
+  if (hostClass === null || hostClass === 'pass') return base;
+  const reasonNote = hostVerdictNote(status);
+  if (hostClass === 'benign') {
+    const declared = hostClassOf(status?.verdictClass);
+    const reasons = hostVerdictReasons(status);
+    const onlySysmanUnreadable = reasons.length > 0 && reasons.every((reason) =>
+      String(reason?.code ?? '').trim().toLowerCase() === 'sysman-unreadable');
+    const samples = Number(status?.sampleCount ?? 0);
+    const downgradable = declared === 'benign'
+      && !hostHardCounters(status as AutoOcSoakStatus)
+      && (base.outcome === 'warning'
+        || (base.outcome === 'unavailable' && onlySysmanUnreadable && samples > 0));
+    if (downgradable) {
+      const note = reasonNote ?? 'host-reported benign condition';
+      return {
+        outcome: 'passed',
+        detail: 'Host note: ' + (hostNoteBody(note) || 'benign condition') + ' The setting was not blamed.',
+        hostClass, hostNote: note,
+      };
+    }
+    return { ...base, hostClass, ...(reasonNote ? { hostNote: reasonNote } : {}) };
+  }
+  if (hostClass === 'inconclusive') {
+    if (base.outcome === 'passed' || base.outcome === 'warning' || base.outcome === 'unavailable' || base.outcome === 'aborted') {
+      return {
+        outcome: 'unavailable',
+        detail: 'Unverified: ' + (hostNoteBody(reasonNote) || 'the host window was inconclusive') + '.',
+        hostClass,
+      };
+    }
+    return { ...base, hostClass };
+  }
+  if (hostClass === 'setting') {
+    if (base.outcome === 'passed') {
+      return {
+        outcome: 'warning',
+        detail: 'Host verdict: the setting under test is unstable.'
+          + (reasonNote ? ' ' + reasonNote + '.' : ''),
+        hostClass,
+      };
+    }
+    return { ...base, hostClass };
+  }
+  // fatal: a window that looked clean must still stop the run.
+  if (base.outcome === 'passed' || base.outcome === 'warning' || base.outcome === 'unavailable') {
+    return {
+      outcome: 'aborted',
+      detail: 'Host verdict: a fatal run condition.'
+        + (reasonNote ? ' ' + reasonNote + '.' : ''),
+      hostClass,
+    };
+  }
+  return { ...base, hostClass };
+}
+
+// ---------------------------------------------------------------------------
+// Crash-recovery capability tri-state + bounded re-read (pure, DOM-free)
+// ---------------------------------------------------------------------------
+
+/**
+ * What the UI may claim about the frequency-offset control after a crash.
+ *
+ * - `supported`: a FRESH read proved the control and a usable range.
+ * - `unsupported`: a fresh successful read proved there is no usable control,
+ *   with no crash context and no pending journal to explain it away.
+ * - `unavailable`: the read failed, or it came back unsupported while a crash
+ *   context / pending journal exists. The UI must never turn that into
+ *   "this GPU has no frequency offset": it cannot prove driver truth.
+ */
+export type AutoOcOffsetStatus = 'supported' | 'unsupported' | 'unavailable';
+
+/** The caption for `unavailable` - never the unsupported driver claim. */
+export const AUTO_OC_FREQUENCY_UNAVAILABLE_MESSAGE = 'Frequency control is currently unavailable.';
+
+export interface AutoOcOffsetStatusInput {
+  /** The capabilities read itself succeeded. */
+  readOk: boolean;
+  /** `controls.gpuFreqOffset === true` from that read. */
+  supported: boolean;
+  /** `ranges.gpuFreqOffsetMhz` from that read. */
+  range: AutoOcRange | null | undefined;
+  /** A crash/interrupted-run context exists for this GPU. */
+  crashContext?: boolean;
+  /** A pending sweep journal belongs to this GPU. */
+  pendingJournal?: boolean;
+}
+
+/** A range the planner can actually use (finite bounds, positive ceiling). */
+export function autoOcUsableRange(range: AutoOcRange | null | undefined): boolean {
+  return !!range && Number.isFinite(Number(range.min)) && Number.isFinite(Number(range.max))
+    && Number(range.max) > 0;
+}
+
+/**
+ * Tri-state zero check for the core offsets.
+ *
+ * `true` only when a live read proved BOTH offsets are zero, `false` when
+ * either is non-zero, and `null` when either value is missing or unreadable.
+ * Unknown is never a pass: the caller must render it as unknown, not `✓`.
+ */
+export function coreOffsetsZero(
+  freqMhz: number | null | undefined,
+  voltV: number | null | undefined,
+): boolean | null {
+  const freqKnown = typeof freqMhz === 'number' && Number.isFinite(freqMhz);
+  const voltKnown = typeof voltV === 'number' && Number.isFinite(voltV);
+  if (!freqKnown || !voltKnown) return null;
+  return freqMhz === 0 && voltV === 0;
+}
+
+/**
+ * Classify the frequency-offset control from ONE read plus the crash context.
+ * A failed read is always `unavailable`; an unsupported answer is only
+ * accepted as `unsupported` when nothing (a crash, a pending journal) makes an
+ * unreadable control the likelier explanation.
+ */
+export function autoOcOffsetStatus(input: AutoOcOffsetStatusInput): AutoOcOffsetStatus {
+  if (!input.readOk) return 'unavailable';
+  if (input.supported && autoOcUsableRange(input.range)) return 'supported';
+  if (input.crashContext === true || input.pendingJournal === true) return 'unavailable';
+  return 'unsupported';
+}
+
+/**
+ * The refusal the crash-recovery tri-state imposes on admission.
+ *
+ * An 'unavailable' control blocks every start (Run and VF) with the honest
+ * sentence: stale cached caps must never keep a CTA enabled while the dial
+ * already says the control is unavailable. A more specific existing refusal
+ * (identity, not-stock, fan, ...) is kept - it blocks anyway - except the
+ * unproven "no writable frequency offset" claim, which is replaced.
+ */
+export function autoOcRecoveryRefusal(
+  offsetStatus: AutoOcOffsetStatus,
+  refusal: AutoOcRefusal | null,
+): AutoOcRefusal | null {
+  if (offsetStatus !== 'unavailable') return refusal;
+  if (refusal !== null && refusal.code !== 'no-frequency-offset') return refusal;
+  return { code: 'frequency-unavailable', message: AUTO_OC_FREQUENCY_UNAVAILABLE_MESSAGE };
+}
+
+/**
+ * The one-step retest plan: re-apply a verified core value (the caller's
+ * verified-curve hook handles a VF tuple) and let the runner's existing 60 s
+ * final validation judge it. Every other stage is explicitly skipped with NO
+ * current value, so a retest can never rewrite PL/voltage/VRAM just because
+ * they happened to be live.
+ *
+ * The core stage carries NO planned step rows: the retest's one row is the
+ * final validation emitted by the runner, so the dial denominator matches
+ * what a retest can actually emit (no reserved sweep/retest rows it would
+ * never fill).
+ */
+export function autoOcRetestPlan(plan: AutoOcStagedPlan | null, coreMhz: number): AutoOcStagedPlan {
+  const core = plan?.stages.find((stage) => stage.stage === 'core') ?? null;
+  const skippedForRetest = (
+    stage: AutoOcStageName, label: string, units: AutoOcStageUnits, control: AutoOcStagePlan['control'],
+  ): AutoOcStagePlan => ({
+    stage, label, units, control, supported: false, skipReason: 'excluded', current: null,
+    steps: [], stepSize: 0, limit: null,
+    skipDetail: 'Not part of the retest - only the last verified settings are re-tested.',
+    soakSeconds: autoOcStageSoakSeconds(stage),
+  });
+  const value = Number.isFinite(coreMhz) ? coreMhz : 0;
+  return {
+    stages: [
+      skippedForRetest('pl', 'Power limit', 'W', 'powerLimitW'),
+      skippedForRetest('voltage', 'Voltage offset', 'V', 'gpuVoltOffsetV'),
+      {
+        stage: 'core', label: 'Core offset', units: 'MHz', control: 'gpuFreqOffsetMhz',
+        supported: true, skipReason: null, current: 0,
+        // The value is applied by the retest itself, not by a planned step
+        // row: a row here would stay pending forever beside the validation.
+        steps: [], stepSize: Math.max(1, Number(core?.stepSize) || AUTO_OC_STEP_MHZ),
+        limit: value, skipDetail: null, soakSeconds: AUTO_OC_CORE_SOAK_SEC,
+      },
+      skippedForRetest('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts'),
+    ],
+    soakSeconds: plan?.soakSeconds ?? AUTO_OC_SOAK_SEC,
+    abortTemperatureC: plan?.abortTemperatureC ?? AUTO_OC_ABORT_TEMP_C,
+  };
+}
+
+/**
+ * The bounded re-read delays: the first attempt is immediate, then 250 ms and
+ * 750 ms later. Exactly three attempts - no background polling.
+ */
+export const AUTO_OC_CAPS_RETRY_DELAYS_MS: readonly number[] = [0, 250, 750];
+
+/**
+ * The ONE announced result of a Re-check GPU action. An aborted re-read has no
+ * verdict (its surface is gone); anything other than a proven supported read
+ * stays "Still unavailable." - never the unsupported driver claim.
+ */
+export function autoOcRecheckAnnouncement(
+  result: 'ok' | 'failed' | 'aborted',
+  status: AutoOcOffsetStatus,
+): string | null {
+  if (result === 'aborted') return null;
+  return result === 'ok' && status === 'supported'
+    ? 'GPU control is available again.'
+    : 'Still unavailable.';
+}
+
+export type AutoOcCapsRetryResult<T> =
+  | { ok: true; value: T; attempts: number }
+  | { ok: false; aborted: boolean; attempts: number; error: string | null };
+
+export interface AutoOcCapsRetryInput<T> {
+  read(): Promise<T>;
+  sleep(ms: number): Promise<void>;
+  /** True once the modal closed or the selected device changed. */
+  aborted(): boolean;
+  delaysMs?: readonly number[];
+}
+
+/**
+ * Re-read a capability payload at most three times (0/250/750 ms apart).
+ *
+ * The loop ends on the first success, the last failure, or an abort (modal
+ * closed / device changed), whichever comes first. A result that arrives after
+ * an abort is discarded: it belongs to a surface that no longer exists. There
+ * is no background polling - nothing outlives this call.
+ */
+export async function readAutoOcCapsWithRetry<T>(
+  input: AutoOcCapsRetryInput<T>,
+): Promise<AutoOcCapsRetryResult<T>> {
+  const delays = (input.delaysMs ?? AUTO_OC_CAPS_RETRY_DELAYS_MS).slice(0, 3);
+  const schedule = delays.length > 0 ? delays : [0];
+  let attempts = 0;
+  let error: string | null = null;
+  for (const delay of schedule) {
+    if (input.aborted()) return { ok: false, aborted: true, attempts, error };
+    const wait = Number.isFinite(delay) ? Math.max(0, delay) : 0;
+    if (wait > 0) {
+      await input.sleep(wait);
+      if (input.aborted()) return { ok: false, aborted: true, attempts, error };
+    }
+    attempts += 1;
+    try {
+      const value = await input.read();
+      // A read that completed after the modal closed/device changed belongs
+      // to nobody: never paint it as the live selection's capabilities.
+      if (input.aborted()) return { ok: false, aborted: true, attempts, error };
+      return { ok: true, value, attempts };
+    } catch (caught) {
+      error = caught instanceof Error ? caught.message : String(caught);
+    }
+  }
+  return { ok: false, aborted: false, attempts, error };
 }

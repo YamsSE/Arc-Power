@@ -792,17 +792,45 @@ pub fn journal_restore_settings(journal: &Journal) -> Value {
     Value::Object(settings)
 }
 
+/// The verified tuning a pre-recovery journal recorded, so the rebuilt
+/// renderer can offer an explicit retest instead of guessing. Every value is
+/// copied from the validated journal record: nothing is derived or invented.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InterruptedRunVerified {
+    /// The offset the interrupted sweep was attempting.
+    pub target_mhz: i64,
+    /// The last offset the sweep verified.
+    pub last_verified_mhz: i64,
+    /// The last curve the VF sweep verified; absent on a core run and on
+    /// older records, which then simply offer no VF retest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_curve: Option<Vec<VfCurvePoint>>,
+}
+
 /// One interrupted Auto Tuning run, derived from its pre-recovery journal
 /// record. The mode is the TAB the sweep was running on: a VF journal (or a
 /// 'vf' stage) is the Undervolt tab; every other sweep stage is Overclock.
 /// A manual lease is not an Auto Tuning run and never names one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Serialized as the restart-notice payload (`runId`, `deviceKey`, `mode`,
+/// `stage`, optional `verified`): consumers treat every field as a hint and
+/// re-validate it, so an old host (no `verified`) and an old renderer
+/// (ignores it) both degrade to no retest.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InterruptedRun {
     pub run_id: String,
     pub device_key: String,
     /// 'core' (Overclock) or 'vf' (Undervolt) — the modal's tab ids.
     pub mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
+    /// Verified summary from the SAME snapshot taken before recovery clears
+    /// the journal; absent when the record proves none (never for a manual
+    /// lease, which is not an interrupted run at all).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified: Option<InterruptedRunVerified>,
 }
 
 pub fn interrupted_run(journal: &Journal) -> Option<InterruptedRun> {
@@ -814,11 +842,19 @@ pub fn interrupted_run(journal: &Journal) -> Option<InterruptedRun> {
     } else {
         "core"
     };
+    // The journal was parsed and validated by the store before it got here,
+    // so these are the record's own numbers - never a default.
+    let verified = InterruptedRunVerified {
+        target_mhz: journal.target_mhz,
+        last_verified_mhz: journal.last_verified_mhz,
+        verified_curve: journal.vf.as_ref().map(|vf| vf.verified_curve.clone()),
+    };
     Some(InterruptedRun {
         run_id: journal.run_id.clone(),
         device_key: journal.device_key.clone(),
         mode,
         stage: journal.stage.clone(),
+        verified: Some(verified),
     })
 }
 
@@ -1758,6 +1794,65 @@ mod tests {
         let manual = stock_manual_lease_document("manual-1", "pci:0x8086:0xe20b");
         let manual: Journal = serde_json::from_value(manual).unwrap();
         assert_eq!(interrupted_run(&manual), None, "a manual lease is not an Auto Tuning run");
+    }
+
+    #[test]
+    fn interrupted_run_verified_summary_is_present_from_the_journal_snapshot() {
+        let journal = mixed_temp_journal();
+        let run = interrupted_run(&journal).expect("a pending sweep journal names its run");
+        let verified = run.verified.as_ref().expect("a valid sweep record proves its summary");
+        assert_eq!(verified.target_mhz, journal.target_mhz);
+        assert_eq!(verified.last_verified_mhz, journal.last_verified_mhz);
+        assert_eq!(verified.verified_curve, journal.vf.as_ref().map(|vf| vf.verified_curve.clone()));
+        // The restart-notice payload carries the camelCase summary the
+        // renderer validates; the curve is included when the record has one.
+        let payload = serde_json::to_value(&run).unwrap();
+        assert_eq!(payload["mode"], json!("vf"));
+        assert_eq!(payload["verified"]["targetMhz"], json!(journal.target_mhz));
+        assert_eq!(payload["verified"]["lastVerifiedMhz"], json!(journal.last_verified_mhz));
+        assert!(payload["verified"]["verifiedCurve"].is_array());
+    }
+
+    #[test]
+    fn interrupted_run_verified_summary_omits_the_curve_when_absent() {
+        let temp = Temp::new();
+        let store = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+        let mut value = record("applying");
+        value["stage"] = json!("core");
+        value["targetMhz"] = json!(75);
+        value["lastVerifiedMhz"] = json!(50);
+        let core = store.write(&value).and_then(|_| store.read()).unwrap().unwrap();
+        let run = interrupted_run(&core).unwrap();
+        let verified = run.verified.as_ref().expect("a core sweep still proves its scalar summary");
+        assert_eq!((verified.target_mhz, verified.last_verified_mhz), (75, 50));
+        assert_eq!(verified.verified_curve, None);
+        let payload = serde_json::to_value(&run).unwrap();
+        assert!(payload.get("verified").is_some());
+        assert!(payload["verified"].get("verifiedCurve").is_none(),
+            "an absent curve is omitted, never sent as null or fabricated");
+    }
+
+    #[test]
+    fn interrupted_run_verified_summary_degrades_across_mixed_versions() {
+        // An OLD host payload (no curve field) parses with no curve, so the
+        // renderer's validator yields no VF retest instead of inventing one.
+        let old: InterruptedRunVerified = serde_json::from_value(
+            json!({"targetMhz": 0, "lastVerifiedMhz": 0})).unwrap();
+        assert_eq!(old.verified_curve, None);
+        // A malformed/unknown-field payload is rejected outright.
+        assert!(serde_json::from_value::<InterruptedRunVerified>(
+            json!({"targetMhz": 0, "lastVerifiedMhz": 0, "verifiedCurve": "nope"})).is_err());
+        assert!(serde_json::from_value::<InterruptedRunVerified>(
+            json!({"lastVerifiedMhz": 0})).is_err(), "a missing number is never defaulted");
+        assert!(serde_json::from_value::<InterruptedRunVerified>(
+            json!({"targetMhz": 0, "lastVerifiedMhz": 0, "futureField": 1})).is_err());
+        // An old renderer receiving a new payload just ignores `verified`;
+        // the old notice shape (no verified) stays valid JSON for it.
+        let run = interrupted_run(&mixed_temp_journal()).unwrap();
+        let mut payload = serde_json::to_value(&run).unwrap();
+        payload.as_object_mut().unwrap().remove("verified");
+        assert_eq!(payload["runId"], json!(run.run_id));
+        assert!(payload.get("verified").is_none());
     }
 
     #[test]

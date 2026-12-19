@@ -138,6 +138,20 @@ export function recordVfVerifiedStockRecovery(deviceKey?: string | null): VfClea
   return { ...next };
 }
 
+/**
+ * Apply a recovery-transaction reply to the shared latch store. Only a proven
+ * success (the host's readBackProven + settled journal verdict) clears; a
+ * refusal, timeout or unproven read keeps the latch exactly as it was.
+ */
+export function recordVfRecoveryReply(
+  outcome: { success: boolean } | null | undefined,
+  deviceKey?: string | null,
+): VfCleanupDeviceState {
+  return outcome?.success === true
+    ? recordVfVerifiedStockRecovery(deviceKey)
+    : vfCleanupStateForDevice(deviceKey);
+}
+
 const signed = (value: number): string => (value >= 0 ? '+' : '') + value;
 
 function largestResidual(points: VfDiagnosticPoint[]): VfDiagnosticPoint | null {

@@ -298,12 +298,19 @@ fn clean_segment_evidence(value:&Value)->Result<Option<Value>,String> {
     Ok(Some(Value::Array(clean)))
 }
 
-pub fn classify_stability_run(input:&Value)->Value {
+/// The four derived readings the outcome and the finding taxonomy share, so
+/// the two can never disagree about what the input measured.
+fn classifier_sample_facts(input:&Value)->(f64,f64,f64,bool) {
     let count=numeric_or_zero(input.get("sampleCount")).max(0.0);
     let missing=numeric_or_zero(nullish(input,&["missingSampleCount","missingMetricsCount"])).max(0.0);
     let fresh=nullish(input,&["freshSampleCount"]).map(|v|numeric_or_zero(Some(v))).unwrap_or(count-missing);
     let fresh=if fresh.is_nan(){0.0}else{fresh.max(0.0)};
     let evidence=input.get("workloadEvidence")==Some(&Value::Bool(true))||workload_evidence_of(input);
+    (count,missing,fresh,evidence)
+}
+
+pub fn classify_stability_run(input:&Value)->Value {
+    let (count,missing,fresh,evidence)=classifier_sample_facts(input);
     let hint=input.get("outcomeHint").and_then(Value::as_str);
     let outcome=if input.get("cancelled")==Some(&Value::Bool(true))||hint==Some("cancelled"){"cancelled"}
         // A device-removed event inside the window is hardware evidence, not
@@ -337,9 +344,253 @@ pub fn classify_stability_run(input:&Value)->Value {
         else if fresh/count<0.8||missing>0.0||numeric_or_zero(input.get("driverErrorCount"))>0.0||numeric_or_zero(input.get("thresholdBreaches"))>0.0||numeric_or_zero(input.get("wheaErrorCount"))>0.0||input.get("allocationComplete")==Some(&Value::Bool(false)){"warning"}
         else{"passed"};
     let mut seen=HashSet::new();let missing_metrics:Vec<String>=input["missingMetrics"].as_array().into_iter().flatten().map(js_string).filter(|s|seen.insert(s.clone())).take(32).collect();
+    // Additive taxonomy: the legacy outcome above is untouched, and the class
+    // is the maximum of the ordered findings (pass when there are none).
+    let findings=dedupe_findings(&stability_findings(input));
+    let verdict_class=findings.iter().map(|finding|finding.class).max().unwrap_or(StabilityClass::Pass);
+    let verdict_reasons:Vec<Value>=findings.iter().map(|finding|finding.to_json()).collect();
     json!({"outcome":outcome,"workloadEvidence":evidence,"freshSampleCount":fresh,"sampleCount":count,"freshRatio":if count!=0.0{fresh/count}else{0.0},"missingMetrics":missing_metrics,
-        "thresholdBreaches":numeric_or_zero(input.get("thresholdBreaches")).max(0.0),"driverErrorCount":numeric_or_zero(input.get("driverErrorCount")).max(0.0),"wheaErrorCount":numeric_or_zero(input.get("wheaErrorCount")).max(0.0)})
+        "thresholdBreaches":numeric_or_zero(input.get("thresholdBreaches")).max(0.0),"driverErrorCount":numeric_or_zero(input.get("driverErrorCount")).max(0.0),"wheaErrorCount":numeric_or_zero(input.get("wheaErrorCount")).max(0.0),
+        "verdictClass":verdict_class.as_str(),"verdictReasons":verdict_reasons})
 }
+
+/// The failure class of one native finding, ordered weakest to strongest so a
+/// run verdict is the maximum of its findings. `Benign` and `Inconclusive` are
+/// host measurement gaps; `Setting` and `Fatal` are real instability.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
+pub enum StabilityClass { Pass, Benign, Inconclusive, Setting, Fatal }
+
+impl StabilityClass {
+    pub fn as_str(self)->&'static str {
+        match self { Self::Pass=>"pass",Self::Benign=>"benign",Self::Inconclusive=>"inconclusive",Self::Setting=>"setting",Self::Fatal=>"fatal" }
+    }
+    fn named(value:&str)->Option<Self> {
+        match value { "pass"=>Some(Self::Pass),"benign"=>Some(Self::Benign),"inconclusive"=>Some(Self::Inconclusive),"setting"=>Some(Self::Setting),"fatal"=>Some(Self::Fatal),_=>None }
+    }
+}
+
+/// One stable, host-independent reason. `code` is a fixed vocabulary token,
+/// never host text; `class` says what it means for the tuning.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct StabilityFinding { pub code:&'static str, pub class:StabilityClass }
+
+impl StabilityFinding {
+    const fn new(code:&'static str,class:StabilityClass)->Self { Self{code,class} }
+    fn to_json(self)->Value { json!({"code":self.code,"class":self.class.as_str()}) }
+}
+
+/// Every code the taxonomy emits, with its fixed class. Persistence
+/// whitelists against this table, so a stored reason can never smuggle host
+/// free text into a report.
+const STABILITY_FINDING_CODES:&[(&str,StabilityClass)]=&[
+    ("tdr",StabilityClass::Fatal),("whea",StabilityClass::Fatal),
+    ("driver-fault",StabilityClass::Fatal),("sysman-reset",StabilityClass::Fatal),
+    ("artifact",StabilityClass::Setting),("gpu-temperature",StabilityClass::Setting),
+    ("threshold",StabilityClass::Setting),("workload-hung",StabilityClass::Setting),
+    ("workload-stalled",StabilityClass::Setting),
+    ("workload-error",StabilityClass::Inconclusive),("abort-unattributed",StabilityClass::Inconclusive),
+    ("unavailable",StabilityClass::Inconclusive),("no-samples",StabilityClass::Inconclusive),
+    ("no-workload",StabilityClass::Inconclusive),("artifact-checks-zero",StabilityClass::Inconclusive),
+    ("fresh-ratio-low",StabilityClass::Inconclusive),("missing-metrics",StabilityClass::Inconclusive),
+    ("allocation-incomplete",StabilityClass::Inconclusive),("segment-fail",StabilityClass::Inconclusive),
+    ("segment-inconclusive",StabilityClass::Inconclusive),("segment-no-samples",StabilityClass::Inconclusive),
+    ("segment-no-power",StabilityClass::Inconclusive),("segment-no-util",StabilityClass::Inconclusive),
+    ("segment-idle-mid",StabilityClass::Inconclusive),
+    ("segment-copy-evidence",StabilityClass::Benign),("driver-sampler-errors",StabilityClass::Benign),
+    ("sysman-unreadable",StabilityClass::Benign),("segment-idle",StabilityClass::Benign),
+];
+fn finding_class_for_code(code:&str)->Option<StabilityClass> {
+    STABILITY_FINDING_CODES.iter().find(|(known,_)|*known==code).map(|(_,class)|*class)
+}
+
+/// The hard-gate vocabulary of `autonomous_segment_verdict`, mapped onto the
+/// fixed finding classes. `None` means the gate is not a recognised hard gate.
+fn gate_finding(gate:&str)->Option<StabilityFinding> {
+    Some(match gate {
+        "tdr"=>StabilityFinding::new("tdr",StabilityClass::Fatal),
+        "artifact"=>StabilityFinding::new("artifact",StabilityClass::Setting),
+        "whea"=>StabilityFinding::new("whea",StabilityClass::Fatal),
+        "gpu-temperature"=>StabilityFinding::new("gpu-temperature",StabilityClass::Setting),
+        "sysman-reset"=>StabilityFinding::new("sysman-reset",StabilityClass::Fatal),
+        "workload-hung"=>StabilityFinding::new("workload-hung",StabilityClass::Setting),
+        "workload-stalled"=>StabilityFinding::new("workload-stalled",StabilityClass::Setting),
+        "workload-error"=>StabilityFinding::new("workload-error",StabilityClass::Inconclusive),
+        "driver-fault"=>StabilityFinding::new("driver-fault",StabilityClass::Fatal),
+        _=>return None,
+    })
+}
+
+/// The existing abort-reason vocabulary (`segment_gate_for_abort`) mapped onto
+/// the same gate names, so a named reason classifies exactly like its segment.
+fn abort_reason_gate(reason:&str)->Option<&'static str> {
+    Some(match reason {
+        "tdr"=>"tdr","artifact-error"=>"artifact","whea"=>"whea","gpu-temperature"=>"gpu-temperature",
+        "sysman-reset-required"|"sysman-memory-degraded"=>"sysman-reset",
+        "workload-hung"=>"workload-hung","workload-stalled"=>"workload-stalled",
+        "workload-error"=>"workload-error","driver-fault"=>"driver-fault",
+        _=>return None,
+    })
+}
+
+/// Whether the aborted run already carries a counter finding, so a nameless
+/// abort is only called unattributed when there is truly nothing else.
+fn abort_has_counter(input:&Value)->bool {
+    numeric_or_zero(input.get("tdrCount"))>0.0
+        || numeric_or_zero(input.get("wheaErrorCount"))>0.0
+        || input.get("driverFaultCount").is_some_and(|value|numeric_or_zero(Some(value))>0.0)
+        || input.get("sysmanResetRequired")==Some(&Value::Bool(true))
+        || input.get("sysmanMemoryDegraded")==Some(&Value::Bool(true))
+        || input.get("segmentEvidence").and_then(Value::as_array)
+            .is_some_and(|rows|rows.iter().any(|row|row.get("verdict").and_then(Value::as_str)==Some("fail")))
+}
+
+fn segment_has_reading(row:&Value,keys:&[&str])->bool {
+    keys.iter().any(|key|finite(row.get(*key)).is_some())
+}
+
+/// One recorded segment's finding, mirroring `autonomous_segment_verdict`:
+/// a hard gate decides first, the copy engine is judged by its own
+/// utilization, and idle/unknown or unmeasured segments are never a
+/// fabricated pass. A stored non-pass always yields a reason, and a stored
+/// pass is still cross-checked against its readings (fail-closed).
+fn segment_finding(row:&Value,index:usize,total:usize)->Option<StabilityFinding> {
+    let mode=row.get("mode").and_then(Value::as_str).unwrap_or("unknown");
+    let verdict=row.get("verdict").and_then(Value::as_str).unwrap_or("inconclusive");
+    if verdict=="fail" {
+        return Some(row.get("failingGate").and_then(Value::as_str).and_then(gate_finding)
+            .unwrap_or(StabilityFinding::new("segment-fail",StabilityClass::Setting)));
+    }
+    if mode=="copy-engine" {
+        let judged=finite(row.get("copyEnginePeakUtilPct")).is_some_and(|peak|peak>=50.0)
+            && finite(row.get("segmentCopies")).is_some_and(|copies|copies>0.0);
+        return (!judged).then(||StabilityFinding::new("segment-copy-evidence",StabilityClass::Benign));
+    }
+    let edge=index==0||index+1>=total;
+    if mode=="idle"||mode=="unknown" {
+        return Some(if edge {StabilityFinding::new("segment-idle",StabilityClass::Benign)}
+            else {StabilityFinding::new("segment-idle-mid",StabilityClass::Inconclusive)});
+    }
+    if row.get("samples").is_some_and(|value|numeric_or_zero(Some(value))<=0.0) {
+        return Some(StabilityFinding::new("segment-no-samples",StabilityClass::Inconclusive));
+    }
+    if row.get("artifactChecks").is_some_and(|value|numeric_or_zero(Some(value))<=0.0) {
+        return Some(StabilityFinding::new("artifact-checks-zero",StabilityClass::Inconclusive));
+    }
+    if !segment_has_reading(row,&["meanPowerW","maxPowerW"]) {
+        return Some(StabilityFinding::new("segment-no-power",StabilityClass::Inconclusive));
+    }
+    if !segment_has_reading(row,&["meanUtilPct","maxUtilPct"]) {
+        return Some(StabilityFinding::new("segment-no-util",StabilityClass::Inconclusive));
+    }
+    (verdict!="pass").then(||StabilityFinding::new("segment-inconclusive",StabilityClass::Inconclusive))
+}
+
+/// Ordered native findings for one classifier input, in the taxonomy's
+/// precedence order: run-level evidence first, then segment evidence (fails
+/// before other non-passes), then the soft counters. The class of the run is
+/// their maximum, and `Pass` when the list is empty.
+pub fn stability_findings(input:&Value)->Vec<StabilityFinding> {
+    let (count,missing,fresh,evidence)=classifier_sample_facts(input);
+    let hint=input.get("outcomeHint").and_then(Value::as_str);
+    let aborted=input.get("aborted")==Some(&Value::Bool(true))||hint==Some("aborted");
+    let mut findings=Vec::new();
+    // A cancellation has no finding of its own: the user ended the run. Other
+    // evidence recorded before that still classifies.
+    if numeric_or_zero(input.get("tdrCount"))>0.0 {
+        findings.push(StabilityFinding::new("tdr",StabilityClass::Fatal));
+    }
+    if aborted {
+        let reason=input.get("abortReason").and_then(Value::as_str)
+            .or_else(||input.get("reason").and_then(Value::as_str));
+        match reason.and_then(abort_reason_gate).and_then(gate_finding) {
+            Some(finding)=>findings.push(finding),
+            None if !abort_has_counter(input)=>findings.push(StabilityFinding::new("abort-unattributed",StabilityClass::Inconclusive)),
+            None=>{}
+        }
+    }
+    if input.get("unavailable")==Some(&Value::Bool(true))||hint==Some("unavailable") {
+        findings.push(StabilityFinding::new("unavailable",StabilityClass::Inconclusive));
+    } else if count==0.0 {
+        findings.push(StabilityFinding::new("no-samples",StabilityClass::Inconclusive));
+    }
+    if !evidence {
+        findings.push(StabilityFinding::new("no-workload",StabilityClass::Inconclusive));
+    }
+    if input.get("sysmanAvailable")==Some(&Value::Bool(false))&&input.get("sysmanUnsupported")!=Some(&Value::Bool(true)) {
+        findings.push(StabilityFinding::new("sysman-unreadable",StabilityClass::Benign));
+    }
+    if input.get("sysmanResetRequired")==Some(&Value::Bool(true))||input.get("sysmanMemoryDegraded")==Some(&Value::Bool(true)) {
+        findings.push(StabilityFinding::new("sysman-reset",StabilityClass::Fatal));
+    }
+    if input.get("driverFaultCount").is_some_and(|value|numeric_or_zero(Some(value))>0.0) {
+        findings.push(StabilityFinding::new("driver-fault",StabilityClass::Fatal));
+    }
+    if let Some(rows)=input.get("segmentEvidence").and_then(Value::as_array) {
+        for (index,row) in rows.iter().enumerate() {
+            if row.get("verdict").and_then(Value::as_str)==Some("fail") {
+                if let Some(finding)=segment_finding(row,index,rows.len()) { findings.push(finding); }
+            }
+        }
+        for (index,row) in rows.iter().enumerate() {
+            if row.get("verdict").and_then(Value::as_str)!=Some("fail") {
+                if let Some(finding)=segment_finding(row,index,rows.len()) { findings.push(finding); }
+            }
+        }
+    }
+    if input.get("artifactChecks").is_some_and(|value|numeric_or_zero(Some(value))<=0.0) {
+        findings.push(StabilityFinding::new("artifact-checks-zero",StabilityClass::Inconclusive));
+    }
+    if fresh/count<0.8 {
+        findings.push(StabilityFinding::new("fresh-ratio-low",StabilityClass::Inconclusive));
+    }
+    if missing>0.0 {
+        findings.push(StabilityFinding::new("missing-metrics",StabilityClass::Inconclusive));
+    }
+    if numeric_or_zero(input.get("driverErrorCount"))>0.0 {
+        findings.push(StabilityFinding::new("driver-sampler-errors",StabilityClass::Benign));
+    }
+    if numeric_or_zero(input.get("thresholdBreaches"))>0.0 {
+        findings.push(StabilityFinding::new("threshold",StabilityClass::Setting));
+    }
+    if numeric_or_zero(input.get("wheaErrorCount"))>0.0 {
+        findings.push(StabilityFinding::new("whea",StabilityClass::Fatal));
+    }
+    if input.get("allocationComplete")==Some(&Value::Bool(false)) {
+        findings.push(StabilityFinding::new("allocation-incomplete",StabilityClass::Inconclusive));
+    }
+    findings
+}
+
+/// Dedupe by code (first occurrence wins), keep the precedence order and cap
+/// the list at the eight reasons the wire contract carries.
+fn dedupe_findings(findings:&[StabilityFinding])->Vec<StabilityFinding> {
+    let mut seen=HashSet::new();
+    findings.iter().copied().filter(|finding|seen.insert(finding.code)).take(8).collect()
+}
+
+/// The first segment that did not pass, in the shape later plumbing persists:
+/// `{mode, verdict, failingGate, segmentIndex}`. A row without a recognised
+/// verdict is a non-pass, never an assumed pass; `None` when every row passed
+/// or no rows were recorded.
+pub fn first_non_pass_segment(value:Option<&Value>)->Option<Value> {
+    let rows=value?.as_array()?;
+    rows.iter().enumerate().find_map(|(index,row)|{
+        if row.get("verdict").and_then(Value::as_str)==Some("pass") { return None; }
+        let verdict=match row.get("verdict").and_then(Value::as_str) {
+            Some(verdict @ ("fail"|"inconclusive"))=>verdict,
+            _=>"inconclusive",
+        };
+        let segment_index=finite(row.get("segmentIndex")).filter(|value|*value>=0.0&&value.fract()==0.0)
+            .map(|value|value as u64).unwrap_or(index as u64);
+        Some(json!({
+            "mode":row.get("mode").and_then(Value::as_str).unwrap_or("unknown"),
+            "verdict":verdict,
+            "failingGate":row.get("failingGate").and_then(Value::as_str).map_or(Value::Null,|gate|json!(gate)),
+            "segmentIndex":segment_index,
+        }))
+    })
+}
+
 /// Canonicalise the three policy values. Each entry is a whole number or
 /// null (absent = the documented Windows default); anything else becomes null
 /// rather than a guess.
@@ -983,6 +1234,44 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
     if let Some(error)=report.get("lkgError").and_then(Value::as_str).filter(|error|!error.is_empty()) {
         normalized["lkgError"]=json!(slice(error,240)?);
     }
+    // Verdict taxonomy: additive and opt-in. A report written before the
+    // taxonomy existed carries none of these keys and normalizes exactly as
+    // it did. Reason codes are whitelisted to the fixed vocabulary (never
+    // host text), their class is derived from the code, duplicates are
+    // dropped and the list is capped like the classifier output. The stored
+    // class is raised to the maximum reason class, so a persisted pass can
+    // never hide a fatal reason.
+    if report.get("verdictClass").is_some() || report.get("verdictReasons").is_some() {
+        let mut reasons=Vec::new();
+        let mut seen=HashSet::new();
+        for row in report.get("verdictReasons").and_then(Value::as_array).into_iter().flatten() {
+            let Some(code)=row.get("code").and_then(Value::as_str) else { continue; };
+            let Some(class)=finding_class_for_code(code) else { continue; };
+            if !seen.insert(code.to_owned()) { continue; }
+            reasons.push(json!({"code":code,"class":class.as_str()}));
+            if reasons.len()>=8 { break; }
+        }
+        let measured=reasons.iter().filter_map(|row|row.get("class").and_then(Value::as_str))
+            .filter_map(StabilityClass::named).max();
+        let stored=report.get("verdictClass").and_then(Value::as_str).and_then(StabilityClass::named);
+        let class=match (stored,measured) {
+            (Some(stored),Some(measured))=>stored.max(measured),
+            (Some(stored),None)=>stored,
+            (None,Some(measured))=>measured,
+            (None,None)=>StabilityClass::Inconclusive,
+        };
+        normalized["verdictClass"]=json!(class.as_str());
+        normalized["verdictReasons"]=Value::Array(reasons);
+    }
+    if let Some(summary)=report.get("segmentSummary").filter(|value|value.is_object()) {
+        let mode=summary.get("mode").and_then(Value::as_str).map(|mode|slice(mode,64)).transpose()?;
+        let verdict=summary.get("verdict").and_then(Value::as_str)
+            .filter(|verdict|["pass","fail","inconclusive"].contains(verdict)).unwrap_or("inconclusive");
+        let failing_gate=summary.get("failingGate").and_then(Value::as_str).map(|gate|slice(gate,80)).transpose()?;
+        let segment_index=finite(summary.get("segmentIndex")).filter(|value|*value>=0.0&&value.fract()==0.0)
+            .map(|value|value as u64);
+        normalized["segmentSummary"]=json!({"mode":mode,"verdict":verdict,"failingGate":failing_gate,"segmentIndex":segment_index});
+    }
     Ok(Some(normalized))
 }
 
@@ -1269,6 +1558,18 @@ mod tests {
             };
             if case["rustRefusal"]==json!(true){assert!(actual.is_err(),"case {index} {op} must refuse split UTF16 surrogate");}
             else if let Some(error)=case.get("error"){assert_eq!(actual.unwrap_err(),error.as_str().unwrap(),"case {index} {op}");}
+            else if op=="classifyStabilityRun" {
+                // The taxonomy fields are additive on top of the oracle shape:
+                // every legacy key is still compared exactly, then the new
+                // fields are checked for their own contract.
+                let actual=actual.unwrap();
+                for (key,value) in case["result"].as_object().unwrap() {
+                    assert_eq!(semantic_numbers(actual.get(key).cloned().unwrap_or(Value::Null)),
+                        semantic_numbers(value.clone()),"case {index} {op} {key}");
+                }
+                assert!(matches!(actual["verdictClass"].as_str(),Some("pass"|"benign"|"inconclusive"|"setting"|"fatal")),"case {index} {op}");
+                assert!(actual["verdictReasons"].is_array(),"case {index} {op}");
+            }
             else{assert_eq!(semantic_numbers(actual.unwrap()),semantic_numbers(case["result"].clone()),"case {index} {op}");}
         }
     }
@@ -1807,5 +2108,219 @@ mod tests {
             let clean=normalize_stability_report(&input,&clock).unwrap().unwrap();
             assert!(clean.get("lkgError").is_none(),"absence must stay absent: {clean}");
         }
+    }
+
+    #[test]
+    fn verdict_taxonomy_matrix_keeps_outcome_and_class_consistent() {
+        // Every row is a representative native outcome. `exception` marks the
+        // taxonomy's documented N/A cases: a plain cancel has no finding, and a
+        // workload-error or unattributed abort is a host gap (inconclusive),
+        // so it is the one class outside {fatal,setting} for an abort.
+        let base=json!({"sampleCount":10,"workloadEvidence":true,"artifactChecks":12});
+        let with=|extra:Value|{
+            let mut input=base.clone();
+            for (key,value) in extra.as_object().unwrap() { input[key]=value.clone(); }
+            input
+        };
+        let rows:Vec<(Value,&str,&str,bool)>=vec![
+            (base.clone(),"passed","pass",false),
+            (with(json!({"freshSampleCount":7})),"warning","inconclusive",false),
+            (with(json!({"missingSampleCount":1})),"warning","inconclusive",false),
+            (with(json!({"allocationComplete":false})),"warning","inconclusive",false),
+            (with(json!({"artifactChecks":0})),"warning","inconclusive",false),
+            (with(json!({"driverErrorCount":1})),"warning","benign",false),
+            (with(json!({"thresholdBreaches":1})),"warning","setting",false),
+            (with(json!({"wheaErrorCount":1})),"warning","fatal",false),
+            (with(json!({"tdrCount":1})),"aborted","fatal",false),
+            (with(json!({"aborted":true,"abortReason":"workload-hung"})),"aborted","setting",false),
+            (with(json!({"aborted":true,"abortReason":"tdr"})),"aborted","fatal",false),
+            (with(json!({"aborted":true,"abortReason":"workload-error"})),"aborted","inconclusive",true),
+            (with(json!({"aborted":true})),"aborted","inconclusive",true),
+            (with(json!({"sysmanResetRequired":true})),"aborted","fatal",false),
+            (with(json!({"driverFaultCount":1})),"aborted","fatal",false),
+            (with(json!({"segmentEvidence":[{"mode":"load","segmentIndex":0,"verdict":"fail","failingGate":"tdr"}]})),"aborted","fatal",false),
+            (with(json!({"segmentEvidence":[{"mode":"load","segmentIndex":0,"verdict":"fail","failingGate":"artifact"}]})),"aborted","setting",false),
+            (with(json!({"unavailable":true})),"unavailable","inconclusive",false),
+            (with(json!({"sampleCount":0})),"unavailable","inconclusive",false),
+            (with(json!({"workloadEvidence":false,"sampleCount":10})),"no-workload","inconclusive",false),
+            (with(json!({"sysmanAvailable":false})),"unavailable","benign",false),
+            (with(json!({"cancelled":true})),"cancelled","pass",true),
+            (with(json!({"segmentEvidence":[{"mode":"copy-engine","segmentIndex":0,"verdict":"inconclusive","failingGate":"copy-evidence"}]})),"warning","benign",false),
+        ];
+        for (input,outcome,class,exception) in rows {
+            let verdict=classify_stability_run(&input);
+            assert_eq!(verdict["outcome"],json!(outcome),"outcome for {input}");
+            assert_eq!(verdict["verdictClass"],json!(class),"class for {input}");
+            if !exception {
+                assert_eq!(verdict["outcome"]==json!("passed"),verdict["verdictClass"]==json!("pass"),
+                    "passed iff pass for {input}");
+                if verdict["outcome"]==json!("aborted") {
+                    assert!(matches!(class,"fatal"|"setting"),"an abort is fatal or setting: {input}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn finding_class_precedence_is_the_maximum() {
+        assert!(StabilityClass::Fatal>StabilityClass::Setting);
+        assert!(StabilityClass::Setting>StabilityClass::Inconclusive);
+        assert!(StabilityClass::Inconclusive>StabilityClass::Benign);
+        assert!(StabilityClass::Benign>StabilityClass::Pass);
+        let base=json!({"sampleCount":10,"workloadEvidence":true,"artifactChecks":12,"driverErrorCount":1});
+        let class=|extra:Value|{
+            let mut input=base.clone();
+            for (key,value) in extra.as_object().unwrap() { input[key]=value.clone(); }
+            classify_stability_run(&input)["verdictClass"].clone()
+        };
+        assert_eq!(class(json!({})),json!("benign"),"a benign finding alone is benign");
+        assert_eq!(class(json!({"segmentEvidence":[{"mode":"load","segmentIndex":0,"verdict":"fail","failingGate":"artifact"}]})),
+            json!("setting"),"benign + artifact gate is setting");
+        assert_eq!(class(json!({"tdrCount":1})),json!("fatal"),"benign + tdr is fatal");
+        assert_eq!(class(json!({"thresholdBreaches":1})),json!("setting"),"benign + threshold is setting");
+    }
+
+    #[test]
+    fn copy_engine_segments_are_benign_only_for_their_own_evidence_gap() {
+        let input=json!({"sampleCount":10,"workloadEvidence":true,"artifactChecks":12,
+            "segmentEvidence":[{"mode":"copy-engine","segmentIndex":0,"verdict":"inconclusive","failingGate":"copy-evidence"}]});
+        let verdict=classify_stability_run(&input);
+        assert_eq!(verdict["outcome"],json!("warning"));
+        assert_eq!(verdict["verdictClass"],json!("benign"));
+        assert_eq!(verdict["verdictReasons"],json!([{"code":"segment-copy-evidence","class":"benign"}]));
+        let judged=json!({"sampleCount":10,"workloadEvidence":true,"artifactChecks":12,
+            "segmentEvidence":[{"mode":"copy-engine","segmentIndex":0,"verdict":"pass",
+                "copyEnginePeakUtilPct":80.0,"segmentCopies":42}]});
+        let verdict=classify_stability_run(&judged);
+        assert_eq!(verdict["outcome"],json!("passed"));
+        assert_eq!(verdict["verdictClass"],json!("pass"));
+        assert_eq!(verdict["verdictReasons"],json!([]));
+    }
+
+    #[test]
+    fn host_measurement_gaps_are_inconclusive() {
+        for extra in [json!({"missingSampleCount":1}),json!({"freshSampleCount":7}),
+            json!({"allocationComplete":false}),json!({"artifactChecks":0})] {
+            let mut input=json!({"sampleCount":10,"workloadEvidence":true,"artifactChecks":12});
+            for (key,value) in extra.as_object().unwrap() { input[key]=value.clone(); }
+            let verdict=classify_stability_run(&input);
+            assert_eq!(verdict["outcome"],json!("warning"),"{extra}");
+            assert_eq!(verdict["verdictClass"],json!("inconclusive"),"{extra}");
+        }
+    }
+
+    #[test]
+    fn whea_and_tdr_findings_are_fatal_and_ordered() {
+        let whea=classify_stability_run(&json!({"sampleCount":10,"workloadEvidence":true,"artifactChecks":12,"wheaErrorCount":1}));
+        assert_eq!(whea["outcome"],json!("warning"));
+        assert_eq!(whea["verdictClass"],json!("fatal"));
+        assert_eq!(whea["verdictReasons"],json!([{"code":"whea","class":"fatal"}]));
+        let tdr=classify_stability_run(&json!({"sampleCount":10,"workloadEvidence":true,"artifactChecks":12,"tdrCount":1}));
+        assert_eq!(tdr["outcome"],json!("aborted"));
+        assert_eq!(tdr["verdictClass"],json!("fatal"));
+        assert_eq!(tdr["verdictReasons"],json!([{"code":"tdr","class":"fatal"}]));
+        let both=classify_stability_run(&json!({"sampleCount":10,"workloadEvidence":true,"artifactChecks":12,"tdrCount":1,"wheaErrorCount":1}));
+        assert_eq!(both["verdictReasons"],json!([{"code":"tdr","class":"fatal"},{"code":"whea","class":"fatal"}]));
+    }
+
+    #[test]
+    fn idle_segments_are_benign_at_the_edges_and_inconclusive_mid_run() {
+        let edge=classify_stability_run(&json!({"sampleCount":10,"workloadEvidence":true,"artifactChecks":12,
+            "segmentEvidence":[{"mode":"idle","segmentIndex":0,"verdict":"inconclusive"}]}));
+        assert_eq!(edge["verdictClass"],json!("benign"));
+        let mid=classify_stability_run(&json!({"sampleCount":10,"workloadEvidence":true,"artifactChecks":12,
+            "segmentEvidence":[
+                {"mode":"load","segmentIndex":0,"verdict":"pass","artifactChecks":5,"meanPowerW":100.0,"meanUtilPct":90.0},
+                {"mode":"idle","segmentIndex":1,"verdict":"inconclusive"},
+                {"mode":"load","segmentIndex":2,"verdict":"pass","artifactChecks":5,"meanPowerW":100.0,"meanUtilPct":90.0}]}));
+        assert_eq!(mid["verdictClass"],json!("inconclusive"));
+    }
+
+    #[test]
+    fn verdict_reasons_dedupe_by_code_cap_at_eight_and_keep_precedence() {
+        let verdict=classify_stability_run(&json!({
+            "sampleCount":10,"workloadEvidence":true,
+            "tdrCount":1,"aborted":true,"abortReason":"whea",
+            "wheaErrorCount":2,"driverFaultCount":1,"sysmanResetRequired":true,
+            "sysmanAvailable":false,"artifactChecks":0,"freshSampleCount":1,
+            "missingSampleCount":2,"driverErrorCount":1,"thresholdBreaches":1,
+            "allocationComplete":false,
+            "segmentEvidence":[
+                {"mode":"load","segmentIndex":0,"verdict":"fail","failingGate":"artifact"},
+                {"mode":"idle","segmentIndex":1,"verdict":"inconclusive"},
+                {"mode":"load","segmentIndex":2,"verdict":"pass","artifactChecks":5,"meanPowerW":100.0,"meanUtilPct":90.0}
+            ]
+        }));
+        assert_eq!(verdict["verdictClass"],json!("fatal"));
+        let reasons=verdict["verdictReasons"].as_array().unwrap();
+        assert_eq!(reasons.len(),8,"the list is capped");
+        let codes:Vec<&str>=reasons.iter().map(|row|row["code"].as_str().unwrap()).collect();
+        assert_eq!(codes,["tdr","whea","sysman-unreadable","sysman-reset","driver-fault",
+            "artifact","segment-idle-mid","artifact-checks-zero"]);
+        let unique:HashSet<&str>=codes.iter().copied().collect();
+        assert_eq!(unique.len(),codes.len(),"no duplicate code survives");
+    }
+
+    #[test]
+    fn segment_summary_names_the_first_non_pass_segment() {
+        let rows=json!([
+            {"mode":"load","segmentIndex":0,"verdict":"pass","failingGate":null},
+            {"mode":"copy-engine","segmentIndex":1,"verdict":"inconclusive","failingGate":"copy-evidence"},
+            {"mode":"load","segmentIndex":2,"verdict":"fail","failingGate":"tdr"}
+        ]);
+        assert_eq!(first_non_pass_segment(Some(&rows)),Some(json!({
+            "mode":"copy-engine","verdict":"inconclusive","failingGate":"copy-evidence","segmentIndex":1})));
+        assert_eq!(first_non_pass_segment(Some(&json!([{"mode":"load","verdict":"pass"}]))),None);
+        assert_eq!(first_non_pass_segment(None),None);
+        assert_eq!(first_non_pass_segment(Some(&json!([{"mode":"mystery"}]))),Some(json!({
+            "mode":"mystery","verdict":"inconclusive","failingGate":null,"segmentIndex":0})),
+            "a row without a verdict is never assumed a pass");
+    }
+
+    #[test]
+    fn legacy_report_without_taxonomy_fields_normalizes_unchanged() {
+        let clock=Clock{ms:1000.0,iso:"fixed".into()};
+        let legacy=json!({"target":{"deviceKey":"gpu-a"},"outcome":"warning","sampleCount":10,
+            "freshSampleCount":9,"thresholdBreaches":1,"driverErrorCount":0,"wheaErrorCount":0,
+            "segmentEvidence":[{"mode":"load","segmentIndex":0,"verdict":"pass","artifactChecks":12,
+                "meanPowerW":100.0,"meanUtilPct":90.0}]});
+        let report=normalize_stability_report(&legacy,&clock).unwrap().unwrap();
+        for key in ["verdictClass","verdictReasons","segmentSummary"] {
+            assert!(report.get(key).is_none(),"legacy report must not gain {key}: {report}");
+        }
+        assert_eq!(normalize_stability_report(&report,&clock).unwrap().unwrap(),report,
+            "re-normalization is byte-identical");
+    }
+
+    #[test]
+    fn verdict_taxonomy_round_trips_through_the_report_whitelist() {
+        let clock=Clock{ms:1000.0,iso:"fixed".into()};
+        let report=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},"outcome":"warning",
+            "verdictClass":"setting",
+            "verdictReasons":[
+                {"code":"threshold","class":"fatal"},
+                {"code":"host free text","class":"fatal"},
+                {"code":"threshold","class":"setting"},
+                {"code":"driver-sampler-errors","class":"benign"}],
+            "segmentSummary":{"mode":"load","segmentIndex":3,"verdict":"fail","failingGate":"tdr","extra":1}}),
+            &clock).unwrap().unwrap();
+        assert_eq!(report["verdictClass"],json!("setting"));
+        assert_eq!(report["verdictReasons"],json!([
+            {"code":"threshold","class":"setting"},
+            {"code":"driver-sampler-errors","class":"benign"}]));
+        assert_eq!(report["segmentSummary"],json!({
+            "mode":"load","verdict":"fail","failingGate":"tdr","segmentIndex":3}));
+        assert_eq!(normalize_stability_report(&report,&clock).unwrap().unwrap(),report,
+            "the persisted shape re-normalizes byte-identically");
+        // A stored pass is raised to the strongest persisted reason, never kept.
+        let raised=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "verdictClass":"pass","verdictReasons":[{"code":"tdr","class":"pass"}]}),&clock).unwrap().unwrap();
+        assert_eq!(raised["verdictClass"],json!("fatal"));
+        assert_eq!(raised["verdictReasons"],json!([{"code":"tdr","class":"fatal"}]),
+            "the class is derived from the code, never trusted from the row");
+        // An invalid class is inconclusive, never a pass.
+        let invalid=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "verdictClass":"excellent"}),&clock).unwrap().unwrap();
+        assert_eq!(invalid["verdictClass"],json!("inconclusive"));
     }
 }

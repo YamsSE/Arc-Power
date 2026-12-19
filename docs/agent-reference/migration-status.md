@@ -30,7 +30,7 @@
   `profiles-save`, `profiles-delete`, `profiles-export` and `profiles-import`:
   15-control settings sanitizer, profile/id/name identity, createdAt
   preservation, transfer envelope/plan, and compensating three-sidecar import.
-  `profiles-settings-save` is native for Phase 2 (`settings_patch.rs`): all 35
+  `profiles-settings-save` is native for Phase 2 (`settings_patch.rs`): all 37
   keys are native; only unknown keys and values the tagged codec cannot reduce
   to plain JSON still delegate. Successful non-mock native saves push
   a whole `settings-cache` snapshot to the compatibility service, updating
@@ -281,6 +281,19 @@
   `tdrPolicy` object is added to the existing `registry-catalog` reply and to
   run start/status/report. Fake/fixture tested; no live TDR-policy or watchdog
   pass has been performed.
+  **Host failure taxonomy (additive):** a finished status and its saved report
+  may also carry `verdictClass` (`pass|benign|inconclusive|setting|fatal`),
+  `verdictReasons` (`[{code,class}]` from a fixed host-independent
+  vocabulary) and `segmentSummary` (the first non-pass segment). Precedence is
+  fatal > setting > inconclusive > benign > pass, and the class is the maximum
+  of the run's findings. The renderer treats benign as a noted pass, setting as
+  a step-down, inconclusive as a ladder stop (row unverified, pre-sweep tuple
+  restored, no retry) and fatal as abort/restore; a legacy host that publishes
+  none of the fields keeps the old behavior. The native `outcome`, the revert
+  decision and the combined-session `validation` flag are unchanged.
+  Verification limits: fake/fixture only - native contract/runtime unit
+  fixtures and fake-bridge renderer tests; no live GPU, driver, WebView2 or
+  Event Log proof.
   **Renderer abort/revert surfaces (contract B1, B4):** `stability-run-start`
   accepts additive `onAbort` ('none'|'restore-lkg'|'reset-default') and
   `validation` fields, and status/report may carry `revertState`,

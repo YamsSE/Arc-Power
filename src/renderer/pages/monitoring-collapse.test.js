@@ -390,6 +390,16 @@ function createFakeEnv(initialStorage = {}) {
     overflowX: 'visible',
     overflowY: 'visible',
   }));
+  // Reduced motion by default: every at-rest assertion below expects the
+  // shared animated mode to settle synchronously. The dedicated animation
+  // test flips this off and drives transitionend by hand.
+  let reducedMotion = true;
+  installGlobal('matchMedia', (query) => ({
+    matches: reducedMotion && String(query).includes('prefers-reduced-motion'),
+    media: String(query),
+    addEventListener() {},
+    removeEventListener() {},
+  }));
 
   function flushRaf() {
     let guard = 0;
@@ -409,6 +419,7 @@ function createFakeEnv(initialStorage = {}) {
     writes,
     flushRaf,
     pendingRaf: () => rafCallbacks.size,
+    setReducedMotion: (value) => { reducedMotion = Boolean(value); },
     restore() {
       while (restores.length) restores.pop()();
     },
@@ -837,6 +848,48 @@ test('a metrics card loaded while collapsed redraws on first expand', async () =
     env.flushRaf();
     assert.ok(totalClearRects(container) > baseline, 'first expand redraws the hidden canvases');
     assert.deepEqual(env.writes, [[METRICS_KEY, 'false']]);
+  });
+});
+
+test('collapse runs the shared animated mode: height transition first, hidden only at rest, persistence and chevron preserved', async () => {
+  await withMonitoring({}, async ({ env, page, container, ctx }) => {
+    env.setReducedMotion(false);
+    renderPage(env, page, container, ctx);
+    const stability = stabilityCard(container);
+    const heading = directChildWithClass(stability, 'telemetry-section-heading');
+    const toggle = heading.querySelector('[aria-controls="' + STABILITY_BODY_ID + '"]');
+    const body = bodyById(stability, STABILITY_BODY_ID);
+    const chevron = toggle.querySelector('.collapsible-section-chevron');
+    const stressDialog = directChildByDataset(stability, 'stabilityStressDialog', 'true');
+
+    toggle.click();
+    // The body stays in the layout while the height transition runs; only
+    // the zero state class and the target height are applied.
+    assert.equal(body.hidden, false, 'hidden is restored at rest, not at transition start');
+    assert.equal(body.classList.contains('is-hidden'), false);
+    assert.equal(body.classList.contains('is-collapsed'), true);
+    assert.equal(body.style.height, '0px');
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(chevron.textContent, '▸');
+    assert.deepEqual(env.writes, [[STABILITY_KEY, 'true']]);
+
+    body.dispatchEvent({ type: 'transitionend', target: body, propertyName: 'height' });
+    assert.equal(body.hidden, true, 'transitionend settles hidden at rest');
+    assert.equal(body.classList.contains('is-hidden'), true);
+    assert.equal(body.style.height, '');
+    assert.equal(stressDialog.parentNode, stability, 'stress dialog stays a direct sibling');
+
+    toggle.click();
+    assert.equal(body.hidden, false, 'expand lifts hidden before measuring');
+    assert.equal(body.classList.contains('is-collapsed'), false);
+    assert.equal(body.style.height, '320px');
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+    assert.equal(chevron.textContent, '▾');
+    body.dispatchEvent({ type: 'transitionend', target: body, propertyName: 'height' });
+    assert.equal(body.classList.contains('is-hidden'), false);
+    assert.equal(body.style.height, '');
+    assert.deepEqual(env.writes, [[STABILITY_KEY, 'true'], [STABILITY_KEY, 'false']]);
+    env.flushRaf();
   });
 });
 

@@ -4625,6 +4625,74 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         // software HUD. No broker probe is needed.
         return arc_power_tauri::backend::wire::encode_json(&broker.rtss_osd.foreground_metrics());
     }
+    if role == "main" && channel == "tuning-recovery-transaction" {
+        // Native-owned INCLUDING refusal: this channel never falls through to
+        // the compatibility broker, in mock mode or on any malformed request.
+        use arc_power_tauri::backend::recovery_transaction as transaction;
+        let args_json = arc_power_tauri::backend::wire::decode(&args)?.into_json()?;
+        let items = args_json
+            .as_array()
+            .filter(|items| items.len() == 2)
+            .ok_or("tuning-recovery-transaction expects a device id and a request")?;
+        let device_id = items[0]
+            .as_u64()
+            .ok_or("tuning-recovery-transaction: invalid device id")?;
+        let parsed = transaction::RecoveryRequest::parse(&items[1]);
+        if broker.mock_mode {
+            // Refuse before any inventory read or GPU access.
+            let reply = match parsed {
+                Ok(_) => transaction::RecoveryReply::refused(
+                    Some(transaction::RecoveryCode::Mock),
+                    "The recovery transaction is not available in mock mode.",
+                ),
+                Err(error) => transaction::RecoveryReply::refused(None, error),
+            };
+            return arc_power_tauri::backend::wire::encode_json(&reply.to_json());
+        }
+        let request = parsed.map_err(|error| format!("tuning-recovery-transaction: {error}"))?;
+        let broker = broker.clone();
+        let app = window.app_handle().clone();
+        let active_invocation = active_invocation;
+        return tauri::async_runtime::spawn_blocking(move || {
+            let session = match admit_recovery(
+                &broker,
+                arc_power_tauri::backend::stability_runtime::RecoveryOwner::InteractiveReset,
+            ) {
+                Ok(session) => session,
+                Err(error) => {
+                    return arc_power_tauri::backend::wire::encode_json(
+                        &transaction::RecoveryReply::refused(
+                            Some(transaction::RecoveryCode::Busy),
+                            format!("tuning-recovery-transaction: {error}"),
+                        )
+                        .to_json(),
+                    );
+                }
+            };
+            let worker_broker = broker.clone();
+            let worker_app = app.clone();
+            let reply = transaction::run_bounded(
+                Duration::from_millis(transaction::RECOVERY_TRANSACTION_DEADLINE_MS),
+                move || {
+                    // The invocation guard lives with the worker, not the
+                    // caller: a timed-out recovery still owns it until its
+                    // decision is durable, so maintenance cannot restart the
+                    // host under a live GPU write.
+                    let _active_invocation = active_invocation;
+                    execute_recovery_transaction(
+                        &worker_broker,
+                        &worker_app,
+                        device_id,
+                        &request,
+                        session,
+                    )
+                },
+            );
+            arc_power_tauri::backend::wire::encode_json(&reply.to_json())
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    }
     if role == "main" && !broker.mock_mode && channel == "reset-to-defaults" {
         let args_json = arc_power_tauri::backend::wire::decode(&args)?.into_json()?;
         let device_id = args_json.as_array()
@@ -5660,6 +5728,106 @@ impl arc_power_tauri::backend::auto_oc_journal::JournalRecoveryIo for NativeJour
     }
 }
 
+/// The production journal seam for the Auto Tuning recovery transaction.
+/// `inspect` is the store's one read; `clear_if_matches` is its exact-record
+/// conditional removal, so a record replaced between the two is kept.
+struct HostJournalIo<'a> {
+    store: &'a arc_power_tauri::backend::auto_oc_journal::AutoOcJournalStore,
+}
+
+impl arc_power_tauri::backend::recovery_transaction::RecoveryJournalIo for HostJournalIo<'_> {
+    fn inspect(&self) -> arc_power_tauri::backend::auto_oc_journal::PendingJournal {
+        arc_power_tauri::backend::auto_oc_journal::inspect_pending(self.store)
+    }
+
+    fn clear_if_matches(
+        &self,
+        expected: &arc_power_tauri::backend::auto_oc::Journal,
+    ) -> Result<bool, String> {
+        match self.store.clear_if_matches(expected) {
+            Ok(()) => Ok(true),
+            // The record is no longer the one inspected (replaced by a sweep
+            // or a manual lease): it is kept, never consumed by a stale
+            // decision.
+            Err(error) if error.contains("changed") || error.contains("pending") => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// The production settings seam. Every read/write runs while the gate owns
+/// `SAVE_QUEUE`; the save uses the under-queue variant (the mutex is not
+/// reentrant). The tray/cache publication runs after the gates are released.
+struct HostSettingsIo<'a> {
+    broker: &'a Arc<Broker>,
+    app: &'a tauri::AppHandle,
+}
+
+impl arc_power_tauri::backend::recovery_transaction::RecoverySettingsIo
+    for HostSettingsIo<'_>
+{
+    fn load(&self) -> Result<arc_power_tauri::backend::recovery_transaction::SettingsDocuments, String> {
+        let settings = self.broker.native_store.settings_store().load_settings()?;
+        let profiles = native_store_json(&self.broker.native_store, "load-profiles")?;
+        let profiles = profiles
+            .as_array()
+            .cloned()
+            .ok_or_else(|| "the profiles document is not an array".to_owned())?;
+        Ok(arc_power_tauri::backend::recovery_transaction::SettingsDocuments {
+            settings,
+            profiles,
+        })
+    }
+
+    fn save_deactivation(
+        &self,
+        patch: &Value,
+    ) -> Result<Value, arc_power_tauri::backend::recovery_transaction::SettingsSaveFailure> {
+        arc_power_tauri::backend::settings_patch::save_under_save_queue(
+            &self.broker.native_store,
+            patch,
+            self.broker.build_kind,
+        )
+        .map_err(|error| arc_power_tauri::backend::recovery_transaction::SettingsSaveFailure {
+            message: error.message,
+            committed: error.committed,
+        })
+    }
+
+    fn publish_commit(&self, _settings: &Value) {
+        push_settings_cache(self.broker);
+        let _ = tray::rebuild(self.app, &self.broker.native_store);
+    }
+}
+
+/// Run one admitted Auto Tuning recovery transaction on its worker thread.
+/// The session is dropped only after the decision is durable: a caller that
+/// timed out no longer holds it, but the worker does.
+fn execute_recovery_transaction(
+    broker: &Arc<Broker>,
+    app: &tauri::AppHandle,
+    device_id: u64,
+    request: &arc_power_tauri::backend::recovery_transaction::RecoveryRequest,
+    session: native_tuning_safety::RecoverySession,
+) -> arc_power_tauri::backend::recovery_transaction::RecoveryReply {
+    use arc_power_tauri::backend::recovery_transaction as transaction;
+    let hardware = native_tuning_safety::BrokerHardware::new(broker);
+    let journal = HostJournalIo { store: broker.native_store.auto_oc_journal() };
+    let settings = HostSettingsIo { broker, app };
+    let gates = native_tuning_safety::HostWriteGates { broker };
+    let context = transaction::RecoveryContext {
+        device_id,
+        mock: broker.mock_mode,
+        hardware: &hardware,
+        journal: &journal,
+        settings: &settings,
+        gates: &gates,
+    };
+    let reply = transaction::run_recovery_transaction(request, &context);
+    drop(session);
+    reply
+}
+
 /// Admit one recovery through the single owner, logging a refusal. A refusal
 /// means a Stability run or another recovery still owns the GPU: the caller
 /// must skip its action rather than run it alongside that owner.
@@ -6140,12 +6308,10 @@ fn restore_after_webview_process_failure(
         "kind": kind,
         "process": process,
         "recovery": recovery,
-        "interruptedRun": interrupted.as_ref().map(|run| json!({
-            "runId": run.run_id,
-            "deviceKey": run.device_key,
-            "mode": run.mode,
-            "stage": run.stage,
-        })),
+        // The pre-recovery journal snapshot serializes as-is (camelCase):
+        // its optional verified summary lets the rebuilt renderer offer an
+        // explicit retest, and an old renderer simply ignores the field.
+        "interruptedRun": interrupted.as_ref().map(|run| serde_json::to_value(run).unwrap_or(Value::Null)),
     });
     // Reload rather than destroy: the window, its bounds and role survive.
     // Whether the notice is delayed or immediate, it is sent exactly once.
@@ -8318,7 +8484,8 @@ mod tests {
         assert_eq!(source.matches("RecoveryOwner::ShutdownRecovery").count(), 2,
             "close-failure and shutdown are both shutdown recoveries");
         assert_eq!(source.matches("RecoveryOwner::WebViewFaultRecovery").count(), 1);
-        assert_eq!(source.matches("RecoveryOwner::InteractiveReset").count(), 1);
+        // The interactive reset and the recovery transaction each admit once.
+        assert_eq!(source.matches("RecoveryOwner::InteractiveReset").count(), 2);
         // The interactive reset is admitted, and a refused admit reports busy
         // instead of writing.
         let reset = source.find("channel == \"reset-to-defaults\"").expect("reset dispatch");
@@ -8327,6 +8494,30 @@ mod tests {
         assert!(body.contains("Err(error) => Err(format!(\"reset-to-defaults: {error}\"))"),
             "a refused admission must surface as the busy/refusal error");
     }    #[test]
+    fn the_recovery_transaction_channel_is_native_owned_and_never_falls_through() {
+        const MAIN: &str = include_str!("main.rs");
+        const PRELOAD: &str = include_str!("../../src/preload.cjs");
+        let source = production_source(MAIN);
+        let start = source.find("channel == \"tuning-recovery-transaction\"")
+            .expect("recovery transaction dispatch");
+        let body = &source[start..];
+        let end = body.find("if role == \"main\" && !broker.mock_mode && channel == \"reset-to-defaults\"")
+            .expect("next native branch");
+        let body = &body[..end];
+        // Every path answers natively - including mock and a malformed request
+        // - so the channel can never reach the compatibility broker.
+        assert!(body.contains("return"));
+        assert!(body.contains("RecoveryCode::Mock"), "mock refuses natively");
+        assert!(body.contains("RecoveryRequest::parse"), "the payload is validated natively");
+        assert!(!body.contains("broker.send") && !body.contains("broker.request"),
+            "the channel never forwards to the broker");
+        assert!(!body.contains("ordinary_apply_fallback"));
+        assert!(PRELOAD.contains(
+            "recoveryTransaction: (deviceId, request) => ipcRenderer.invoke('tuning-recovery-transaction', deviceId, request)"),
+            "the preload bridge exposes the native channel");
+    }
+
+    #[test]
     fn recovery_inspects_once_and_returns_unreadable_before_any_write_guard() {
         const MAIN: &str = include_str!("main.rs");
         let source = production_source(MAIN);

@@ -61,9 +61,20 @@ import { FLOATING_APPLY_TEXT, FLOATING_APPLY_BUSY_TEXT, buildFloatingApplySettin
 import { applyFailureText, CONTROL_LABELS, shouldRetryWaiverApply, offsetResetFailureText, unverifiedApplyText, voltageNotRestoredText } from '../pure/errors.ts';
 import { buildScalarSettings, validateSettingsPayload, isNoopApply, isControlDirtyVsApplied, isScalarDirtyVsApplied, driverSyncState, ocStateChanged, ocCapsChanged, cardSliderRange, parseGpuLockInput, formatLockPair, gpuLockToastPair, clampGpuLock, formatLockRange, fanStateSignature, tuningStateIsStock, GPU_LOCK_VOLT_MAX_V, GPU_LOCK_FREQ_MAX_MHZ } from '../pure/settings.ts';
 import { resetStockIsProven } from '../pure/auto-tuning-reset.ts';
+import {
+  resetReadStillTargets,
+  runTuningReset,
+  tuningResetAvailability,
+  TUNING_RESET_BUSY_LABEL,
+  TUNING_RESET_CONFIRM_BODY,
+  TUNING_RESET_CONFIRM_LABEL,
+  TUNING_RESET_CONFIRM_TITLE,
+  TUNING_RESET_LABEL,
+} from '../tuning-reset.ts';
 import { formatPlReadout } from '../pure/pl-readout.ts';
 import { ensureWaiver } from '../components/waiver-dialog.ts';
 import { showAdvancedModeConfirm } from '../components/confirm-dialog.ts';
+import { showConfirmModal } from '../components/modal-dialog.ts';
 import { toast } from '../components/toast.ts';
 import { buildDeviceSelect } from '../components/device-select.ts';
 import { paintOcChip } from '../components/paint-oc-chip.ts';
@@ -101,7 +112,7 @@ import {
 // settingsFromState helper, reused by the "Save as Profile" card (the
 // profiles page's own create/save flows stay).
 import { activeProfileForGpu, captureProfileSettings, newProfileId, profileGpuIdentity, promptModal } from './profiles.ts';
-import type { RangeInfo, Capabilities, DeviceState, OcMode, Profile, Settings, PowerLimitsRead, StabilityRunStatus, VoltageOffsetRead, TelemetrySample } from '../types.ts';
+import type { RangeInfo, Capabilities, DeviceInfo, DeviceState, OcMode, Profile, Settings, PowerLimitsRead, StabilityRunStatus, VoltageOffsetRead, TelemetrySample } from '../types.ts';
 import {
   TUNING_SOAK_CONTROLS,
   TUNING_SOAK_DURATION_SEC,
@@ -218,6 +229,9 @@ const chipNodes = new Map<string, HTMLElement>();
 const diffNodes = new Map<string, HTMLElement>();
 const resultNodes = new Map<string, HTMLElement>();
 let dismissResultExplanation: (() => void) | null = null;
+// The Tuning header's Active-profile tag has no push channel: re-read it when
+// the page becomes visible again, and release the listener on leave.
+let profileTagVisibilityCleanup: (() => void) | null = null;
 let resultExplanationId = 0;
 // M9: the per-card Apply button (the chip state machine) - visible ONLY
 // while that card is dirty; clicking it applies THAT card only.
@@ -334,6 +348,16 @@ let writeOwner: TuningWriteOwner | null = null;
 let writeOwnerSeq = 0;
 /** The CURRENT render's busy painter (re-bound on every render). */
 let busyUi: ((busy: boolean) => void) | null = null;
+
+/**
+ * General "Reset to Defaults" (the host recovery transaction). The busy flag
+ * and its notice survive renders like the write slot; the painter below is
+ * rebound per render and dies with the page.
+ */
+let generalResetBusy = false;
+/** The honest tail of the last reset, kept only for the device it ran on. */
+let generalResetNotice: { deviceId: number; text: string } | null = null;
+let generalResetPaint: (() => void) | null = null;
 
 /** Take the write slot, or null when another operation owns it. */
 function claimTuningWrite(kind: TuningWriteKind, deviceId: number, deviceKey: string): number | null {
@@ -476,6 +500,7 @@ function resetPageState(state: DeviceState, caps: Capabilities) {
   // busy, and only its own token can release it.
   applying = writeOwner !== null;
   busyUi = null;
+  generalResetPaint = null;
   applyBtn = null;
   pendingSummaryNode = null;
   floatingActionsNode = null;
@@ -1290,6 +1315,9 @@ async function reReadTuningAfterSupervisedRevert(
 }
 
 function paintSupervise(): void {
+  // The general reset shares this window's write block: repaint it whenever
+  // the supervised phase opens or settles.
+  generalResetPaint?.();
   const host = superviseHost;
   if (!host) return;
   const store = superviseCtx?.store.get() ?? null;
@@ -1949,6 +1977,7 @@ export const tuningPage: Page = {
       // any apply is in flight - the same reentry guard as the floating one).
       for (const b of chipApplyNodes.values()) b.disabled = busy;
       resetAllBtn.disabled = busy;
+      generalResetPaint?.();
       redrawVfCurveEditor?.();
       updateVfCurveEditorNote?.();
       refreshCard('gpuFreqOffsetMhz');
@@ -3423,6 +3452,9 @@ export const tuningPage: Page = {
     const saveProfileBtn = el('button', { class: 'btn btn-ghost btn-sm profile-save-btn', text: 'Save as Profile' }) as HTMLButtonElement;
     const profileTagRow = el('div', { class: 'profile-tag-row' }, [saveProfileBtn]);
     let activeProfileTag: HTMLElement | null = null;
+    // Re-run the tag's authoritative read after a host reset: the mapping can
+    // change without a visibility event or a save.
+    let refreshProfileTag: (() => Promise<void>) | null = null;
     {
       const refreshLabel = async (): Promise<void> => {
         try {
@@ -3452,6 +3484,13 @@ export const tuningPage: Page = {
           // degraded: keep the current label + tag (the click re-reads anyway)
         }
       };
+      refreshProfileTag = refreshLabel;
+      profileTagVisibilityCleanup?.();
+      const onProfileTagVisibility = (): void => {
+        if (document.visibilityState === 'visible') void refreshLabel();
+      };
+      document.addEventListener('visibilitychange', onProfileTagVisibility);
+      profileTagVisibilityCleanup = () => document.removeEventListener('visibilitychange', onProfileTagVisibility);
       void refreshLabel();
       saveProfileBtn.addEventListener('click', () => {
         void (async () => {
@@ -3525,6 +3564,158 @@ export const tuningPage: Page = {
         })
       : null;
     if (ocModeToggle) ocModeControl = ocModeToggle;
+    // --- General Reset to Defaults: host-coordinated recovery transaction ---
+    // The host owns admission, this GPU's profile reconciliation, the journal
+    // disposition and the stock read-back proof. The renderer only asks: a
+    // host that cannot run the transaction disables the action with the
+    // visible reason below instead of falling back to an unguarded
+    // api.resetToDefaults write that could desynchronize an active profile.
+    const generalResetButton = el('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-sm tuning-reset-defaults',
+      text: TUNING_RESET_LABEL,
+      'aria-describedby': 'tuning-reset-reason',
+    }) as HTMLButtonElement;
+    const generalResetReason = el('span', {
+      id: 'tuning-reset-reason',
+      class: 'tuning-control-description tuning-reset-reason',
+      hidden: true,
+      text: '',
+    });
+    const generalResetCol = el('div', { class: 'oc-mode-col tuning-reset-col' }, [
+      generalResetButton,
+      generalResetReason,
+    ]);
+    const resetDeviceNow = (): DeviceInfo | null => {
+      const live = ctx.store.get();
+      return live.devices.find((row) => row.id === live.deviceId) ?? null;
+    };
+    const resetAvailabilityNow = () => tuningResetAvailability({
+      bridge: api,
+      mockOrPreview: ctx.store.get().health?.backend === 'mock',
+      expectedTarget: gpuApplyTargetOptions(resetDeviceNow()).expectedTarget ?? null,
+      writeBusy: writeOwner !== null || tuningSuperviseBlocksWrites(supervise),
+    });
+    const paintGeneralReset = (): void => {
+      const availability = resetAvailabilityNow();
+      const busy = generalResetBusy;
+      generalResetButton.textContent = busy ? TUNING_RESET_BUSY_LABEL : TUNING_RESET_LABEL;
+      generalResetButton.disabled = busy || !availability.available;
+      generalResetButton.setAttribute('aria-busy', busy ? 'true' : 'false');
+      const focusedId = ctx.store.get().deviceId;
+      const notice = generalResetNotice && generalResetNotice.deviceId === focusedId
+        ? generalResetNotice.text
+        : null;
+      const reason = notice ?? (busy ? null : availability.reason);
+      generalResetReason.textContent = reason ?? '';
+      generalResetReason.hidden = !reason;
+      generalResetButton.title = reason
+        ?? 'Restore driver defaults through the host recovery transaction.';
+    };
+    generalResetPaint = paintGeneralReset;
+    generalResetButton.addEventListener('click', () => {
+      if (generalResetBusy) return;
+      generalResetNotice = null;
+      paintGeneralReset();
+      void (async () => {
+        const deviceId = ctx.store.get().deviceId;
+        if (deviceId === null) return;
+        // Bind every step of THIS reset to the device it was invoked on: a
+        // focus switch behind the confirmation dialog must never pair one
+        // adapter's id with another's identity hint.
+        const resetDevice = (): DeviceInfo | null => {
+          const live = ctx.store.get();
+          return live.devices.find((row) => row.id === deviceId) ?? null;
+        };
+        // The physical key the write was claimed on: the post-reply read must
+        // still be THAT adapter before it is published or trusted as proof.
+        let claimedDeviceKey = '';
+        const result = await runTuningReset({
+          api,
+          deviceId,
+          deviceKey: resetDevice()?.deviceKey ?? ctx.store.get().caps?.deviceKey ?? '',
+          resolveDevice: resetDevice,
+          mockOrPreview: ctx.store.get().health?.backend === 'mock',
+          confirm: () => {
+            const target = resetDevice();
+            return showConfirmModal({
+              title: TUNING_RESET_CONFIRM_TITLE,
+              subtitle: target?.name ?? caps.deviceName ?? undefined,
+              body: TUNING_RESET_CONFIRM_BODY,
+              confirmLabel: TUNING_RESET_CONFIRM_LABEL,
+              confirmClass: 'btn btn-danger',
+            });
+          },
+          isWriteBusy: () => writeOwner !== null || tuningSuperviseBlocksWrites(supervise),
+          claimWrite: () => {
+            const live = ctx.store.get();
+            const key = resetDevice()?.deviceKey ?? live.caps?.deviceKey ?? '';
+            const token = claimTuningWrite('reset', deviceId, key);
+            if (token === null) return null;
+            claimedDeviceKey = key;
+            return () => { releaseTuningWrite(token); };
+          },
+          onBusy: (busy) => {
+            generalResetBusy = busy;
+            generalResetPaint?.();
+          },
+          announce: (tone, title, message) => toast(tone, title, message),
+          refresh: async (id) => {
+            const [freshState, freshCaps, modeResult] = await Promise.all([
+              api.getCurrentSettings(id),
+              api.getCapabilities(id),
+              api.ocModeGet(id).catch(() => null),
+            ]);
+            // A device switch while the reset was in flight: the session id
+            // alone is not identity (it can be reused), so require the same
+            // physical key the write was claimed on before publishing - and
+            // therefore before onProvenStock can clear the VF latch.
+            const live = ctx.store.get();
+            if (!resetReadStillTargets({
+              focusedDeviceId: live.deviceId,
+              focusedDeviceKey: focusedDeviceKey(live),
+              expectedDeviceId: id,
+              expectedDeviceKey: claimedDeviceKey,
+            })) return null;
+            ctx.store.set({
+              state: freshState,
+              caps: freshCaps,
+              ...(modeResult ? { ocMode: modeResult.ocMode === 'advanced' ? 'advanced' : 'stock' } : {}),
+            });
+            return { state: freshState, caps: freshCaps };
+          },
+          onProvenStock: (freshState, freshCaps) => {
+            const key = freshCaps.deviceKey ?? resetDevice()?.deviceKey ?? '';
+            if (!key) return;
+            const curve = freshCaps.controls?.vfCurve === true;
+            // The same POSITIVE stock proof the supervised reset requires:
+            // an unproven read never clears the shared VF cleanup latch.
+            if (!resetStockIsProven(freshState as unknown as Record<string, unknown>, freshCaps, { curve })) return;
+            recordVfVerifiedStockRecovery(key);
+            syncVfLatchActive(key);
+            updateFloating();
+          },
+        });
+        // The host may have deactivated this GPU's profile: re-read the
+        // mapping so the toolbar tag and the Save/Override label cannot stay
+        // stale (a plain reset is refreshed too - it is the same read).
+        if (result.kind === 'success') void refreshProfileTag?.();
+        // A timeout that has not settled keeps its notice: the host worker
+        // still owns the flight and a retry must wait for it.
+        const notice = result.kind === 'success' || result.kind === 'cancelled'
+          ? null
+          : result.kind === 'timeout' && result.settled
+            ? 'Recovery settled. Verify the settings before further tuning.'
+            : result.message || null;
+        generalResetNotice = notice === null ? null : { deviceId, text: notice };
+        generalResetPaint?.();
+      })().catch((caught) => {
+        toast('error', 'Reset to defaults failed', caught instanceof Error ? caught.message : String(caught));
+      });
+    });
+    paintGeneralReset();
+    // --- end General Reset to Defaults ---
+
     const modeRow = el('div', { class: 'oc-mode-row' }, [
       // Battlemage has one native tuning surface, so the legacy global
       // Stock/Advanced control is hidden there. Alchemist-only and mixed
@@ -3536,6 +3727,7 @@ export const tuningPage: Page = {
           ])]
         : []),
       el('div', { class: 'profile-save-col' }, [profileTagRow]),
+      generalResetCol,
     ]);
 
     const metric = (key: 'fan' | 'temperature' | 'power', label: string): HTMLElement => {
@@ -4286,10 +4478,13 @@ export const tuningPage: Page = {
   // open explanation tooltip - a detached page must not keep painting.
   leave() {
     stopSuperviseTick();
+    generalResetPaint = null;
     supervisePollToken += 1;
     activeVfEditingCleanup?.();
     activeVfEditingCleanup = null;
     dismissResultExplanation?.();
+    profileTagVisibilityCleanup?.();
+    profileTagVisibilityCleanup = null;
   },
 
   onUpdate(container: HTMLElement, ctx: PageContext) {

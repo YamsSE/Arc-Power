@@ -386,3 +386,67 @@ test('compact Stability Load dropdown stays inside its column while desktop row 
   assert.match(children.body, /min-width:\s*0/);
   assert.match(children.body, /max-width:\s*100%/);
 });
+
+test('collapsible-card bodies carry the shared animated mode and reduced-motion opt-out', () => {
+  const body = ruleFor('.collapsible-card-body').body;
+  assert.match(body, /overflow:\s*hidden/);
+  assert.match(body, /transition:\s*height \.2s ease-in-out, opacity \.2s ease-in-out/);
+
+  const collapsed = ruleFor('.collapsible-card-body.is-collapsed').body;
+  assert.match(collapsed, /height:\s*0/);
+  assert.match(collapsed, /opacity:\s*0/);
+
+  const reduced = atRuleBlockContaining('@media (prefers-reduced-motion: reduce)', '.collapsible-card-body');
+  assert.match(ruleInCss(reduced.body, '.collapsible-card-body').body, /transition:\s*none/);
+});
+
+test('every collapsible-card heading shares the originals hover, focus-visible and active paint', () => {
+  for (const state of [':hover', ':focus-visible', ':active']) {
+    assert.ok(
+      stylesCss.includes(`.collapsible-section-heading:has(.collapsible-section-toggle${state})`),
+      'shared heading paint must cover ' + state,
+    );
+    assert.ok(
+      stylesCss.includes(`.collapsible-section-toggle${state} .collapsible-section-chevron`),
+      'shared chevron paint must cover ' + state,
+    );
+  }
+});
+
+test('Display Effects header repaints the shared hover/focus/active tint above its gradient', () => {
+  for (const [state, tint] of [[':hover', '6'], [':focus-visible', '9'], [':active', '12']]) {
+    const { body } = ruleFor(`.postprocess-suite-header:has(.collapsible-section-toggle${state})`);
+    assert.match(
+      body,
+      new RegExp(`linear-gradient\\(color-mix\\(in srgb, var\\(--accent\\) ${tint}%, transparent\\), color-mix\\(in srgb, var\\(--accent\\) ${tint}%, transparent\\)\\)`),
+      'hover layer carries the shared ' + state + ' token',
+    );
+    assert.match(body, /linear-gradient\(112deg, rgba\(41, 110, 220, \.12\), rgba\(69, 157, 139, \.035\)\)/, 'decorative gradient stays underneath');
+  }
+});
+
+test('every rollout card uses the shared animated mode with hidden restored at rest', () => {
+  const rolloutSources = [
+    new URL('../pages/monitoring.ts', import.meta.url),
+    new URL('../pages/profiles.ts', import.meta.url),
+    new URL('../pages/arc-sleep.ts', import.meta.url),
+    new URL('../components/sharpening.ts', import.meta.url),
+  ];
+  const expectedSetters = [2, 3, 3, 1];
+  let setters = 0;
+  rolloutSources.forEach((url, index) => {
+    const source = readFileSync(url, 'utf8');
+    assert.doesNotMatch(source, /mode: 'instant'/, url.pathname + ': no card keeps the instant mode');
+    const animated = source.match(/mode: 'animated'/g) ?? [];
+    assert.equal(animated.length, expectedSetters[index], url.pathname + ': one animated setter per card builder');
+    assert.equal((source.match(/animate: true/g) ?? []).length, animated.length, url.pathname + ': every setter animates the height');
+    assert.equal((source.match(/hiddenAtRest: true/g) ?? []).length, animated.length, url.pathname + ': every setter restores hidden at rest');
+    assert.equal((source.match(/persist: \(\) => writeCardCollapsed\(/g) ?? []).length, animated.length, url.pathname + ': persistence stays on the setter');
+    assert.match(source, /collapsible-section-heading collapsible-card-heading/, url.pathname + ': heading keeps the shared hover paint');
+    setters += animated.length;
+  });
+  // Arc Sleep shares one panel() builder between Idle Cap and Load Adaptive,
+  // so 9 setter call sites cover the 10 registry cards.
+  assert.equal(setters, 9);
+  assert.equal(CARD_COLLAPSE_IDS.length, 10);
+});
