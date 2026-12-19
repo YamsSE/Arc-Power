@@ -931,14 +931,19 @@ export function planEscalationLadder(input: {
 
 export function classifyVramFailure(evidence: VramFailureEvidence): VramFailureAction {
   const outcome = String(evidence.outcome ?? '');
-  if (outcome === 'cancelled') return 'cancelled';
-  if (evidence.sessionStarted === false) return 'fatal';
   const reason = evidence.abortReason ?? null;
   const causes = evidence.causes ?? [];
+  const positive = (value: number | null | undefined): boolean => typeof value === 'number' && value > 0;
   const tdr = outcome === 'tdr' || reason === 'tdr' || reason === 'device-removed'
     || (typeof evidence.tdrDelta === 'number' && evidence.tdrDelta > 0)
     || causes.some((cause) => cause.kind === 'tdr');
-  if (tdr) return 'tdr-recovery';
+  const whea = outcome === 'whea' || reason === 'whea' || positive(evidence.wheaDelta)
+    || causes.some((cause) => cause.kind === 'whea');
+  const thermal = outcome === 'thermal' || outcome === 'thermal-abort' || reason === 'gpu-temperature'
+    || (typeof evidence.tempC === 'number' && typeof evidence.abortTemperatureC === 'number'
+      && evidence.tempC > evidence.abortTemperatureC);
+  if (tdr || whea || thermal || evidence.sessionStarted === false) return 'fatal';
+  if (outcome === 'cancelled') return 'cancelled';
   // Host taxonomy: a benign window never blames the setting; an inconclusive
   // one stops the ladder (never a step-down); a fatal one aborts.
   const hostClass = hostClassOf(evidence.hostClass);
@@ -947,7 +952,6 @@ export function classifyVramFailure(evidence: VramFailureEvidence): VramFailureA
   if (hostClass === 'fatal') return 'fatal';
   if (outcome === 'passed') return 'pass';
   if (reason !== null && VRAM_STEP_BACK_ABORT_REASONS.includes(reason)) return 'step-back';
-  const positive = (value: number | null | undefined): boolean => typeof value === 'number' && value > 0;
   if (positive(evidence.artifactDelta) || positive(evidence.wheaDelta)
     || positive(evidence.thresholdDelta) || positive(evidence.driverFaultDelta)) return 'step-back';
   const softCauses = new Set(['artifact', 'whea', 'threshold', 'driver-fault', 'allocation-incomplete', 'load-collapse', 'unmeasured-throughput', 'clock-loss', 'early-session-end', 'reach-shortfall']);
