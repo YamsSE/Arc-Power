@@ -78,7 +78,7 @@ export async function activateResultProfile(id: string, activate: () => Promise<
 }
 
 export function vfResultResponse(response: ApplyResponse): VfApplyResponse & {
-  vfDiagnostic?: VfDiagnostic | null; cleanupPending?: boolean | null; deviceKey?: string | null;
+  vfDiagnostic?: VfDiagnostic | null; cleanupPending?: boolean | null; deviceKey?: string | null; rollbackPresent?: boolean;
 } {
   const per = response?.result?.perControl?.vfCurve;
   return { ok: response?.result?.ok === true && per?.ok === true,
@@ -90,7 +90,7 @@ export function vfResultResponse(response: ApplyResponse): VfApplyResponse & {
     searchAdmission: per?.searchAdmission === true, originDriftMv: Number.isFinite(per?.originDriftMv) ? Number(per?.originDriftMv) : null,
     driverAdjusted: per?.driverAdjusted === true, message: typeof per?.message === 'string' && per.message.length > 0 ? per.message : null,
     vfDiagnostic: per?.vfDiagnostic ?? null, cleanupPending: typeof per?.cleanupPending === 'boolean' ? per.cleanupPending : null,
-    deviceKey: per?.deviceKey ?? null };
+    deviceKey: per?.deviceKey ?? null, rollbackPresent: per?.rollback != null };
 }
 
 export function applyVfResultStatus(status: VfUndervoltStatus, target: TuningTarget, selected: TuningTarget,
@@ -107,13 +107,13 @@ export function applyVfResultStatus(status: VfUndervoltStatus, target: TuningTar
   status.claim = claim;
 }
 
-type ResultResponse = VfApplyResponse & { cleanupPending?: boolean | null; vfDiagnostic?: { code?: string } | null };
+type ResultResponse = VfApplyResponse & { cleanupPending?: boolean | null; vfDiagnostic?: { code?: string } | null; rollbackPresent?: boolean };
 
 /** A refusal that provably came from the pre-write capture bracket: the host
- *  sent no setter, so there is no read-back curve and no cleanup to settle. */
+ *  sent no setter, so there is no read-back curve, rollback, or cleanup to settle. */
 function preWriteCaptureRefusal(result: ResultResponse): boolean {
   return result.ok !== true && result.code === 'readback-unstable'
-    && result.readBackCurve === null && result.cleanupPending !== true;
+    && result.readBackCurve === null && result.cleanupPending !== true && result.rollbackPresent !== true;
 }
 
 /** Use the stricter native normalized-curve shape proof for every point,
@@ -153,7 +153,7 @@ export async function applyVerifiedVfResult(input: {
     // The host refused before its setter: two driver reads disagreed on the
     // VF capture. The driver re-solves the table's common voltage origin, so
     // one fresh capture is re-planned instead of dead-ending the result on
-    // the same stale read. A refusal that carries a read-back is a real
+    // the same stale read. A refusal carrying a read-back or rollback is a
     // post-write failure and is never re-written here.
     live = await input.readLive();
     if (!isValidNativeVfCurve(live, range) || live.length !== target.length) {
