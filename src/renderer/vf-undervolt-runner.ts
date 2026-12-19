@@ -1679,6 +1679,7 @@ export async function runVfUndervolt(
     /** The last value a 24 s window PROVED. Only a verified write moves it. */
     let lastGoodVram = vramStart;
     let vramStopped = false;
+    let vramStopReason: string | null = null;
     let closedVram: { index: number; step: number; prior: number; snapshot: VfUndervoltWindow } | null = null;
     /**
      * Write one VRAM value and require the driver to READ IT BACK. A setter
@@ -1735,6 +1736,9 @@ export async function runVfUndervolt(
     ): Promise<boolean> => {
       let restored = true;
       try { await stepBackVram(priorGood); } catch { restored = false; status.cleanupPending = true; }
+      vramStopReason = 'VRAM ' + step + ' MHz ' + state + ': ' + clause(reason)
+        + (priorGood === vramStart ? ' No passing VRAM rung; retained the pre-sweep baseline ' : ' Retained the last passing rung ')
+        + priorGood + ' MHz.';
       rowState(index, {
         state, causes, vramMhz: step,
         detail: 'VRAM ' + step + ' MHz failed: ' + clause(reason)
@@ -2369,6 +2373,9 @@ export async function runVfUndervolt(
       status.claim = tuningFinishedUndervolt(
         vramExcluded ? null : validated.vram, claimDeltaMv <= 0 ? null : claimDeltaMv,
       );
+      if (vramStopReason) {
+        status.winnerNote = [status.winnerNote, vramStopReason].filter((note): note is string => !!note).join(' ');
+      }
       if (vramExcluded) {
         status.winnerNote = [status.winnerNote, 'VRAM overclock excluded; VRAM left unchanged.']
           .filter((note): note is string => !!note).join(' ');

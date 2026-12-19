@@ -53,12 +53,23 @@ test('VF VRAM failure falls back to the last passing rung and freshly validates'
   assert.ok(result.rows.some((row) => row.kind === 'validation' && row.state === 'passed'));
 });
 
-test('VF fatal WHEA wins over VRAM fallback and never produces a result', async () => {
-  const { api, writes } = rig({ failAt: 2425, fatal: 'whea' });
+test('VF failed first VRAM rung retains the captured baseline and reports the reason', async () => {
+  const { api, writes } = rig({ failAt: 2400 });
   const result = await runVfUndervolt(api, options);
-  assert.ok(writes.includes(2425), result.fatal ?? result.message);
-  assert.notEqual(result.phase, 'completed');
-  assert.equal(result.resultReady, false);
+  assert.equal(result.phase, 'completed', result.fatal ?? result.message);
+  assert.equal(result.winnerVramMhz, 2375);
+  assert.ok(writes.includes(2375));
+  assert.match(result.winnerNote ?? '', /vram.*(failed|artifact|baseline)/i);
+});
+
+test('VF fatal TDR, thermal and WHEA win over VRAM fallback', async () => {
+  for (const fatal of ['tdr', 'thermal', 'whea']) {
+    const { api, writes } = rig({ failAt: 2425, fatal });
+    const result = await runVfUndervolt(api, options);
+    assert.ok(writes.includes(2425), fatal + ': ' + (result.fatal ?? result.message));
+    assert.notEqual(result.phase, 'completed', fatal);
+    assert.equal(result.resultReady, false, fatal);
+  }
 });
 
 test('VF full eight-rung ladder fits within host session limits', async () => {
