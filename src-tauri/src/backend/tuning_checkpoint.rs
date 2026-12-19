@@ -227,21 +227,37 @@ pub fn capture_pre_sweep_from_reader(store: &TuningCheckpointStore, reader: &mut
     store.capture_pre_sweep(identity, binding, &tuple, read_at_ms)
 }
 
+/// Proof that the host observed an item of evidence in THIS process.
+///
+/// The witness is never serialized: a deserialized document always carries
+/// the default (unobserved), so JSON alone can never mint host authority.
+/// Only native constructors set it, and the checkpoint store re-adopts
+/// persisted evidence on its own host-owned read path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostObserved(bool);
+
+impl HostObserved {
+    fn native() -> Self { Self(true) }
+    fn is_native(self) -> bool { self.0 }
+}
+
 /// Host-only provenance of one complete tuple read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadProvenance {
-    pub source: EvidenceSource,
+    source: EvidenceSource,
     pub session_id: String,
     pub session_epoch: u64,
     pub write_generation: u64,
     pub read_at_ms: u64,
     pub tuple_digest: String,
     pub axes_read: BTreeSet<Axis>,
+    #[serde(skip)] host_observed: HostObserved,
 }
 
 impl ReadProvenance {
-    pub fn host(tuple: &RawTuple, binding: &CheckpointBinding, read_at_ms: u64) -> Self {
+    /// Native host provenance: the only way to claim a host read.
+    fn host(tuple: &RawTuple, binding: &CheckpointBinding, read_at_ms: u64) -> Self {
         Self {
             source: EvidenceSource::Host,
             session_id: binding.session_id.clone(),
@@ -250,7 +266,22 @@ impl ReadProvenance {
             read_at_ms,
             tuple_digest: tuple.digest(),
             axes_read: tuple.retained_axes.clone(),
+            host_observed: HostObserved::native(),
         }
+    }
+
+    pub fn source(&self) -> EvidenceSource { self.source }
+
+    /// Host authority requires the recorded source AND the native witness.
+    /// A deserialized "host" claim carries no witness.
+    fn is_host(&self) -> bool {
+        self.source == EvidenceSource::Host && self.host_observed.is_native()
+    }
+
+    /// Adopt evidence loaded from the host-owned sidecar. Reachable only from
+    /// the store's own read path, never from deserialization alone.
+    fn adopt_host_source(&mut self) {
+        if self.source == EvidenceSource::Host { self.host_observed = HostObserved::native(); }
     }
 
     fn matches_binding(&self, binding: &CheckpointBinding) -> bool {
@@ -466,7 +497,8 @@ pub struct StabilityWindow {
     pub window_id: String,
     pub identity: CheckpointIdentity,
     pub binding: CheckpointBinding,
-    pub source: EvidenceSource,
+    source: EvidenceSource,
+    #[serde(skip)] host_observed: HostObserved,
     /// The classifier's legacy run outcome ("passed", "warning", ...).
     pub run_outcome: String,
     /// The classifier's ordered verdict class.
@@ -479,6 +511,22 @@ pub struct StabilityWindow {
 }
 
 impl StabilityWindow {
+    /// The recorded provenance class. Host authority additionally requires
+    /// the native observation witness; see `is_host`.
+    pub fn source(&self) -> EvidenceSource { self.source }
+
+    /// Host authority requires the recorded source AND the native witness.
+    /// A deserialized "host" claim carries no witness.
+    fn is_host(&self) -> bool {
+        self.source == EvidenceSource::Host && self.host_observed.is_native()
+    }
+
+    /// Adopt evidence loaded from the host-owned sidecar. Reachable only from
+    /// the store's own read path, never from deserialization alone.
+    fn adopt_host_source(&mut self) {
+        if self.source == EvidenceSource::Host { self.host_observed = HostObserved::native(); }
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.window_id.is_empty() || self.window_id.len() > 128 || self.window_id.contains('\0') {
             return Err("the Stability window id is invalid".into());
@@ -496,18 +544,24 @@ impl StabilityWindow {
     }
 
     /// Qualifying means: host-sourced, bound to this exact identity/binding,
-    /// classified as a pass, and covering every required axis and gate. The
-    /// `run_outcome` must agree with the class - a legacy "warning" is never
-    /// promoted by a stray "pass" class.
-    pub fn qualifies(&self, identity: &CheckpointIdentity, binding: &CheckpointBinding)
-        -> Result<(), CheckpointRefusal> {
-        if self.source != EvidenceSource::Host { return Err(CheckpointRefusal::StabilityNotHostSourced); }
+    /// classified as a pass, and covering every required axis and gate, and
+    /// covering every axis the checkpoint retains. The `run_outcome` must
+    /// agree with the class - a legacy "warning" is never promoted by a stray
+    /// "pass" class.
+    pub fn qualifies(&self, identity: &CheckpointIdentity, binding: &CheckpointBinding,
+        retained_axes: &BTreeSet<Axis>) -> Result<(), CheckpointRefusal> {
+        if !self.is_host() { return Err(CheckpointRefusal::StabilityNotHostSourced); }
         if &self.identity != identity { return Err(CheckpointRefusal::StabilityIdentityMismatch); }
         if &self.binding != binding { return Err(CheckpointRefusal::StabilityBindingMismatch); }
         if self.run_outcome != "passed" || !self.outcome.qualifies() {
             return Err(CheckpointRefusal::StabilityNotQualifying);
         }
         self.coverage.validate().map_err(|_| CheckpointRefusal::StabilityCoverage)?;
+        // The window's own required set must cover every retained axis: a
+        // core-only window never proves a five-axis checkpoint.
+        if !retained_axes.is_subset(&self.coverage.required_axes) {
+            return Err(CheckpointRefusal::StabilityCoverage);
+        }
         Ok(())
     }
 }
@@ -557,6 +611,7 @@ pub fn qualify_host_window(facts: HostWindowFacts, report: &Value)
         identity: facts.identity,
         binding: facts.binding,
         source: EvidenceSource::Host,
+        host_observed: HostObserved::native(),
         run_outcome,
         outcome,
         coverage: StabilityCoverage {
@@ -892,6 +947,17 @@ impl CheckpointDocument {
         self.ledger.validate()
     }
 
+    /// Re-adopt host provenance for evidence loaded from the host-owned
+    /// sidecar. This is the single trusted read path: deserialization alone
+    /// never carries host authority.
+    fn adopt_host_evidence(&mut self) {
+        if let Some(checkpoint) = &mut self.last_passing {
+            checkpoint.stability.adopt_host_source();
+            checkpoint.read_before.adopt_host_source();
+            checkpoint.read_after.adopt_host_source();
+        }
+    }
+
     /// Whether the last passing checkpoint is still the CURRENT hardware proof
     /// (no write since it was published) or only a historical candidate.
     pub fn checkpoint_is_current(&self) -> bool {
@@ -932,6 +998,13 @@ impl CheckpointDocument {
         if self.journal_run_id.as_deref() != Some(journal.run_id)
             || self.journal_device_key.as_deref() != Some(journal.device_key) {
             return baseline("the checkpoint does not belong to this journal run");
+        }
+        // A pending journal apply may have written a tuple that is not the
+        // checkpoint. While it is mid-apply or crashed-pending, the accepted
+        // tuple is not authority - the same state the candidate rule refuses
+        // as a competing operation.
+        if journal.pending {
+            return baseline("the Auto-OC journal has a pending apply; the accepted tuple is not authority until it settles");
         }
         RestoreAuthority::Checkpoint {
             checkpoint: Box::new(checkpoint.clone()),
@@ -997,10 +1070,10 @@ impl TuningCheckpoint {
         self.tuple.validate()?;
         if self.pre_sweep_digest.is_empty() { return Err("the checkpoint has no pre-sweep binding".into()); }
         self.stability.validate()?;
-        self.stability.qualifies(&self.identity, &self.binding)
+        self.stability.qualifies(&self.identity, &self.binding, &self.tuple.retained_axes)
             .map_err(|refusal| format!("the Stability window is not qualifying: {refusal}"))?;
         for provenance in [&self.read_before, &self.read_after] {
-            if provenance.source != EvidenceSource::Host
+            if !provenance.is_host()
                 || !provenance.matches_binding(&self.binding)
                 || provenance.axes_read != self.tuple.retained_axes
                 || provenance.tuple_digest.len() != 64
@@ -1055,7 +1128,7 @@ pub fn qualify_candidate(observation: CandidateObservation, ledger: &WriteLedger
         return Err(CheckpointRefusal::ReadMismatch);
     }
     for provenance in [&observation.before, &observation.after] {
-        if provenance.source != EvidenceSource::Host {
+        if !provenance.is_host() {
             return Err(CheckpointRefusal::StabilityNotHostSourced);
         }
         if !provenance.matches_binding(&observation.binding) {
@@ -1071,7 +1144,8 @@ pub fn qualify_candidate(observation: CandidateObservation, ledger: &WriteLedger
         || observation.after.tuple_digest != observation.read_after.digest() {
         return Err(CheckpointRefusal::ReadMismatch);
     }
-    observation.stability.qualifies(&observation.identity, &observation.binding)?;
+    observation.stability.qualifies(&observation.identity, &observation.binding,
+        &observation.expected.retained_axes)?;
     // Explicit intervening evidence is the most specific refusal, so it wins
     // over the ledger's derived staleness.
     if let Some(event) = observation.events.first() { return Err(event.refusal()); }
@@ -1179,8 +1253,11 @@ impl TuningCheckpointStore {
 
     fn parse(previous: Option<Value>) -> Result<CheckpointDocument, String> {
         let Some(previous) = previous else { return Ok(CheckpointDocument::default()); };
-        let document: CheckpointDocument = serde_json::from_value(previous)
+        let mut document: CheckpointDocument = serde_json::from_value(previous)
             .map_err(|error| format!("the tuning checkpoint has an invalid format: {error}"))?;
+        // The sidecar is host-owned, so this read path may adopt its evidence
+        // as host authority. A value deserialized anywhere else keeps none.
+        document.adopt_host_evidence();
         document.validate()?;
         Ok(document)
     }
@@ -1252,6 +1329,15 @@ impl TuningCheckpointStore {
             let mut document = Self::parse(previous)?;
             if let Some(pending) = &document.ledger.pending {
                 return Err(format!("a GPU write (generation {}) is already dispatched", pending.generation));
+            }
+            // Structural guarantee, not caller discipline: the complete
+            // pre-sweep baseline is captured before the first write, and it
+            // must belong to the run this write is bound to.
+            let Some(pre_sweep) = &document.pre_sweep else {
+                return Err("no pre-sweep tuple was captured; refusing to dispatch a GPU write".into());
+            };
+            if pre_sweep.binding.run_id != request.binding.run_id {
+                return Err("the pre-sweep capture belongs to another run".into());
             }
             if request.binding.write_generation != document.ledger.generation {
                 return Err("the write request is stale; another write advanced the generation".into());
@@ -1612,7 +1698,8 @@ mod tests {
         StabilityWindow {
             window_id: format!("window-{}", binding.write_generation),
             identity: identity.clone(), binding: binding.clone(),
-            source: EvidenceSource::Host, run_outcome: "passed".into(),
+            source: EvidenceSource::Host, host_observed: HostObserved::native(),
+            run_outcome: "passed".into(),
             outcome: HostOutcome::Pass, coverage: coverage(),
             duration_ms: 30_000, required_duration_ms: 30_000,
             started_at_ms: 1_000, finished_at_ms: 31_000,
@@ -1710,6 +1797,17 @@ mod tests {
     }
 
     #[test]
+    fn a_window_that_does_not_cover_every_checkpoint_axis_is_refused() {
+        // A core-only window is internally valid (required is a subset of
+        // observed) but it cannot prove a five-axis checkpoint.
+        let ledger = WriteLedger { generation: 1, ..Default::default() };
+        let mut candidate = observation(1);
+        candidate.stability.coverage.required_axes = [Axis::Core].into();
+        assert_eq!(qualify_candidate(candidate, &ledger).unwrap_err(),
+            CheckpointRefusal::StabilityCoverage);
+    }
+
+    #[test]
     fn renderer_asserted_evidence_is_never_authority() {
         let ledger = WriteLedger { generation: 1, ..Default::default() };
         let mut observation = observation(1);
@@ -1723,7 +1821,7 @@ mod tests {
         let mut forged_value = value;
         forged_value["source"] = json!("renderer");
         let forged: StabilityWindow = serde_json::from_value(forged_value).unwrap();
-        assert_eq!(forged.qualifies(&identity(), &binding(1)).unwrap_err(),
+        assert_eq!(forged.qualifies(&identity(), &binding(1), &axes()).unwrap_err(),
             CheckpointRefusal::StabilityNotHostSourced);
 
         // The native classifier ignores a renderer "passed" hint when the run
@@ -1732,6 +1830,30 @@ mod tests {
             "tdrCount": 1, "outcomeHint": "passed"});
         assert_eq!(qualify_host_window(host_facts(), &report).unwrap_err(),
             CheckpointRefusal::StabilityNotQualifying);
+    }
+
+    #[test]
+    fn a_deserialized_host_source_is_not_host_authority() {
+        // The persisted text says "host", but deserialization alone is not a
+        // native observation: a document supplied from outside the host must
+        // not mint host authority.
+        let value = serde_json::to_value(window(&binding(1), &identity())).unwrap();
+        assert_eq!(value["source"], json!("host"));
+        let deserialized: StabilityWindow = serde_json::from_value(value).unwrap();
+        assert_eq!(deserialized.qualifies(&identity(), &binding(1), &axes()).unwrap_err(),
+            CheckpointRefusal::StabilityNotHostSourced);
+
+        let mut candidate = observation(1);
+        candidate.before = serde_json::from_value(
+            serde_json::to_value(ReadProvenance::host(&tuple(), &binding(1), 1_000)).unwrap()).unwrap();
+        assert_eq!(qualify_candidate(candidate, &WriteLedger { generation: 1, ..Default::default() }).unwrap_err(),
+            CheckpointRefusal::StabilityNotHostSourced);
+
+        // The store's own host-owned read path re-adopts persisted evidence,
+        // so a real published checkpoint still restores after a restart.
+        let (_temp, store, _checkpoint) = published_store();
+        assert!(matches!(store.restore_authority(&identity(), true, Some(journal_ref())),
+            RestoreAuthority::Checkpoint { .. }));
     }
 
     fn host_facts() -> HostWindowFacts {
@@ -1750,7 +1872,7 @@ mod tests {
         let report = json!({"sampleCount": 10, "workloadEvidence": true,
             "artifactChecks": 12, "wheaAvailable": true});
         let window = qualify_host_window(host_facts(), &report).unwrap();
-        assert_eq!(window.source, EvidenceSource::Host);
+        assert_eq!(window.source(), EvidenceSource::Host);
         assert_eq!(window.outcome, HostOutcome::Pass);
         assert!(window.coverage.required_axes.contains(&Axis::Vram));
         assert_eq!(required_axes_for(&axes()), axes());
@@ -1800,6 +1922,21 @@ mod tests {
 
         // The stored checkpoint itself is the one proven above.
         assert_eq!(store.current().unwrap().last_passing, Some(checkpoint));
+    }
+
+    #[test]
+    fn a_pending_journal_withdraws_checkpoint_authority() {
+        let (_temp, store, _checkpoint) = published_store();
+        // The Auto-OC journal is mid-apply or crashed-pending: a write may have
+        // landed that is not the checkpoint, so the accepted tuple is not
+        // authority until the journal settles (the candidate rule refuses the
+        // same state as a competing operation).
+        let pending = JournalRef { pending: true, ..journal_ref() };
+        assert!(matches!(store.restore_authority(&identity(), true, Some(pending)),
+            RestoreAuthority::BaselineOnly { tuple: Some(_), .. }));
+        // The same journal once settled still grants the checkpoint.
+        assert!(matches!(store.restore_authority(&identity(), true, Some(journal_ref())),
+            RestoreAuthority::Checkpoint { .. }));
     }
 
     #[test]
@@ -1856,6 +1993,20 @@ mod tests {
         assert!(document.ledger.pending.is_none());
         assert_eq!(document.ledger.generation, 1);
         assert_eq!(document.ledger.records[0].observed, Some(tuple()));
+    }
+
+    #[test]
+    fn a_write_requires_the_pre_sweep_capture_of_its_own_run() {
+        let temp = Temp::new();
+        let store = TuningCheckpointStore::new(temp.0.clone()).unwrap();
+        // No pre-sweep evidence: no GPU mutation may be dispatched.
+        assert!(store.begin_write(begin_request(0)).is_err());
+        store.capture_pre_sweep(&identity(), &binding(0), &tuple(), 50).unwrap();
+        // Another run's capture is not this run's baseline.
+        let other = CheckpointBinding { run_id: "run-other".into(), ..binding(0) };
+        assert!(store.begin_write(BeginWriteRequest { binding: other, ..begin_request(0) }).is_err());
+        // The bound run proceeds.
+        assert!(store.begin_write(begin_request(0)).is_ok());
     }
 
     #[test]
