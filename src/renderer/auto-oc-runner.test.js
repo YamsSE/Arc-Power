@@ -225,6 +225,25 @@ test('OC cancels within one second of a fresh VRAM artifact', async () => {
   assert.ok(cancelled !== undefined && cancelled - eventAt <= 1000, `event ${eventAt}, cancellations ${rig.cancellations}`);
 });
 
+test('OC artifact cancellation error retains recovery evidence', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425] };
+  let event = false, vramPolls = 0;
+  const rig = hostRig((run, state) => {
+    if (run.seconds >= 400 && state.vram === 2425 && ++vramPolls >= 3) {
+      event = true;
+      return { ...hostRunning(run), artifactErrorCount: 1 };
+    }
+    return null;
+  });
+  rig.api.cancelSoak = async () => { if (event) throw new Error('cancel failed'); };
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  assert.equal(event, true);
+  assert.notEqual(status.phase, 'completed');
+  assert.equal(status.cleanupPending, true);
+  assert.equal(status.journalCleared, false);
+});
+
 /** Terminal only after the baseline poll, so the window has real deltas. */
 const afterBaseline = (run, patch) => (run.validation && run.polls >= 3 ? hostTerminal(patch) : null);
 

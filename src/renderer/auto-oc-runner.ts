@@ -1294,7 +1294,8 @@ export async function runAutoOc(
       if (label === 'VRAM' && sample && typeof sample.artifactErrorCount === 'number'
         && Number.isFinite(sample.artifactErrorCount) && typeof base?.artifactErrorCount === 'number'
         && Number.isFinite(base.artifactErrorCount) && sample.artifactErrorCount > base.artifactErrorCount) {
-        await api.cancelSoak(runId);
+        try { await api.cancelSoak(runId); }
+        catch (error) { status.cleanupPending = true; throw error; }
         break;
       }
     }
