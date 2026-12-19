@@ -18,6 +18,7 @@ client cannot see.
 node src-tauri/tests/webview2/verify.mjs --self-check
 node src-tauri/tests/webview2/verify.mjs --suites dashboard --timeout 45000
 node src-tauri/tests/webview2/verify.mjs --suites dashboard,tuning,monitoring,profiles
+node src-tauri/tests/webview2/verify.mjs --suites recovered-retest --timeout 45000
 ```
 
 Options: `--port`, `--suites`, `--evidence`, `--exe`, `--timeout`, `--seed`,
@@ -41,6 +42,13 @@ later failure: the suite stops at its first red step and the process exits
 non-zero.
 
 ## Kept: the 4 agreed CDP suites
+
+The opt-in `recovered-retest` suite writes only fixed fixture names in its
+isolated mock root. It reloads the WebView for all nine status/reason variants,
+checks the notice text (ordinary unsupported startup is silent) and absence of a retest button, and calls the mock
+start channel with a stale revision and twice with the current fixture values;
+all must reject. This proves mock UI/bridge behavior, not hardware safety or
+future single-use admission. Production ignores the fixture file.
 
 | CDP suite | Steps | Ports from `runUiVerify` | Notes |
 | --- | --- | --- | --- |

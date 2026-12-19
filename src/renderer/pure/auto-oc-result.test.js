@@ -186,7 +186,7 @@ test('production profile mapping persists the adopted curve and excludes scalar 
 
 // In-memory bridge: the production transaction owns planning, writes, profile
 // mapping, activation, restoration and journal handling. No host is contacted.
-async function resultRig() {
+async function resultRig(options = {}) {
   const { createDeferredResultOperations } = await import('../auto-oc-result-operations.ts');
   const baselineCurve = [{ voltageV: .8, freqMhz: 900 }, { voltageV: 1, freqMhz: 1900 }];
   const adjusted = [{ voltageV: .8, freqMhz: 1020 }, { voltageV: 1, freqMhz: 2020 }];
@@ -245,7 +245,7 @@ async function resultRig() {
     if (patch.vfCurve) perControl.vfCurve.readBackCurve = structuredClone(state.live.vfCurve);
     return { result: { ok: true, perControl } };
   };
-  const ops = createDeferredResultOperations({ api, currentBinding: () => ({ deviceId: 1, expectedTarget: identity, caps }),
+  const ops = createDeferredResultOperations({ api, clearJournal: options.clearJournal, currentBinding: () => ({ deviceId: 1, expectedTarget: identity, caps }),
     selection: () => ({ deviceId: state.selectedId, expectedTarget: identity }), applyPatch: apply, applyWithDeadline: apply,
     cleanupPending: () => state.latched, recordCleanup: result => { if (typeof result.cleanupPending === 'boolean') state.latched = result.cleanupPending; }, baselineMeanMhz: () => status.baselineMeanMhz });
   state.live.vfCurveDefault = structuredClone(baselineCurve);
@@ -253,6 +253,14 @@ async function resultRig() {
   const runCore = () => { const core = { ...selected, coreOffsetMhz: 100, voltOffsetMv: null, vfCurve: null }; return ops.applyResult(snapshot, 'core', core, core, 'exact', null, () => {}); };
   return { state, snapshot, selected, status, run, runCore, ops, baselineCurve, adjusted };
 }
+
+test('result journal retry uses the runner-owned clear path', async () => {
+  let clears = 0;
+  const r = await resultRig({ clearJournal: async () => { clears++; } });
+  assert.equal(await r.ops.retryJournalClear(), true);
+  assert.equal(clears, 1);
+  assert.equal(r.state.journalCalls, 0);
+});
 
 test('real deferred operations persist adopted readback and accurate status', async () => {
   const r = await resultRig();

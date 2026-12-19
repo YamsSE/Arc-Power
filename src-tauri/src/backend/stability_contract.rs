@@ -342,6 +342,9 @@ pub fn classify_stability_run(input:&Value)->Value {
         // live runtime always sends the explicit counter.
         else if input.get("artifactChecks").is_some_and(|value|numeric_or_zero(Some(value))<=0.0){"warning"}
         else if fresh/count<0.8||missing>0.0||numeric_or_zero(input.get("driverErrorCount"))>0.0||numeric_or_zero(input.get("thresholdBreaches"))>0.0||numeric_or_zero(input.get("wheaErrorCount"))>0.0||input.get("allocationComplete")==Some(&Value::Bool(false)){"warning"}
+        // A render fault the runner acknowledged is not a forced abort, but
+        // the window is still a host measurement gap: never a pass.
+        else if render_fault_count(input)>0.0{"warning"}
         else{"passed"};
     let mut seen=HashSet::new();let missing_metrics:Vec<String>=input["missingMetrics"].as_array().into_iter().flatten().map(js_string).filter(|s|seen.insert(s.clone())).take(32).collect();
     // Additive taxonomy: the legacy outcome above is untouched, and the class
@@ -398,6 +401,7 @@ const STABILITY_FINDING_CODES:&[(&str,StabilityClass)]=&[
     ("segment-idle-mid",StabilityClass::Inconclusive),
     ("segment-copy-evidence",StabilityClass::Benign),("driver-sampler-errors",StabilityClass::Benign),
     ("sysman-unreadable",StabilityClass::Benign),("segment-idle",StabilityClass::Benign),
+    ("render-fault",StabilityClass::Inconclusive),
 ];
 fn finding_class_for_code(code:&str)->Option<StabilityClass> {
     STABILITY_FINDING_CODES.iter().find(|(known,_)|*known==code).map(|(_,class)|*class)
@@ -430,6 +434,15 @@ fn abort_reason_gate(reason:&str)->Option<&'static str> {
         "workload-error"=>"workload-error","driver-fault"=>"driver-fault",
         _=>return None,
     })
+}
+
+/// WebView2 process faults the host recorded while the run was active. The
+/// runner's acknowledgement suppresses only the forced abort, never the
+/// evidence: any fault is a host measurement gap that can never be a pass.
+fn render_fault_count(input:&Value)->f64 {
+    let count=numeric_or_zero(input.get("renderFaultCount"));
+    if count>0.0 { return count; }
+    input.get("renderFaults").and_then(Value::as_array).map_or(0.0,|rows|rows.len() as f64)
 }
 
 /// Whether the aborted run already carries a counter finding, so a nameless
@@ -507,6 +520,11 @@ pub fn stability_findings(input:&Value)->Vec<StabilityFinding> {
             None if !abort_has_counter(input)=>findings.push(StabilityFinding::new("abort-unattributed",StabilityClass::Inconclusive)),
             None=>{}
         }
+    }
+    // A render fault is host evidence whatever its abortReason says: an
+    // acknowledged fault may let the run continue, but it can never pass.
+    if render_fault_count(input)>0.0 {
+        findings.push(StabilityFinding::new("render-fault",StabilityClass::Inconclusive));
     }
     if input.get("unavailable")==Some(&Value::Bool(true))||hint==Some("unavailable") {
         findings.push(StabilityFinding::new("unavailable",StabilityClass::Inconclusive));
@@ -2146,6 +2164,11 @@ mod tests {
             (with(json!({"sysmanAvailable":false})),"unavailable","benign",false),
             (with(json!({"cancelled":true})),"cancelled","pass",true),
             (with(json!({"segmentEvidence":[{"mode":"copy-engine","segmentIndex":0,"verdict":"inconclusive","failingGate":"copy-evidence"}]})),"warning","benign",false),
+            // An acknowledged render fault: the run may complete, never pass.
+            (with(json!({"renderFaultCount":1})),"warning","inconclusive",false),
+            // A render-fault abort is a host gap, so it joins the documented
+            // inconclusive-abort exception instead of claiming fatal evidence.
+            (with(json!({"aborted":true,"abortReason":"render-fault","renderFaultCount":1})),"aborted","inconclusive",true),
         ];
         for (input,outcome,class,exception) in rows {
             let verdict=classify_stability_run(&input);

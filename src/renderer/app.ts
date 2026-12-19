@@ -38,6 +38,7 @@ import { normalizeBuildCommit } from './pure/build-commit.ts';
 import type { RecordingEngineState, TelemetrySample } from './types.ts';
 import { closeDropdownMenus } from './components/dropdown.ts';
 import { showAutoOcModal } from './components/auto-oc-modal.ts';
+import { createRecoveredRetestNotice } from './recovered-retest.ts';
 import { createSnowLayer, createSnowToggle } from './components/snow.ts';
 import { runNavIntro } from './components/nav-intro.ts';
 import { dockCollapseActive, dockCollapseLabel, readDockCollapsed, writeDockCollapsed } from './pure/dock-collapse.ts';
@@ -105,6 +106,11 @@ function refreshSnowSeason(): void {
 // One interrupted Auto Tuning run gets one return trip: a duplicate notice
 // for the same run id never reopens (or replaces) the modal twice.
 let lastInterruptedRunId: string | null = null;
+const refreshRecoveredRetest = createRecoveredRetestNotice(
+  () => api.recoveredRetestStatus(),
+  message => toast('info', 'Recovered settings', message),
+);
+void refreshRecoveredRetest();
 const waitForSelectedDevice = (): Promise<boolean> => new Promise((resolve) => {
   const ready = () => {
     const live = store.get();
@@ -117,6 +123,7 @@ const waitForSelectedDevice = (): Promise<boolean> => new Promise((resolve) => {
   });
 });
 api.onRenderProcessRestarted?.((payload) => {
+  void refreshRecoveredRetest(payload);
   const process = payload?.process && payload.process !== 'unknown' ? payload.process : payload?.kind ?? 'WebView2 process';
   const run = payload?.interruptedRun;
   if (!run?.runId || (run.mode !== 'core' && run.mode !== 'vf')) {

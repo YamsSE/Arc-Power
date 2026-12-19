@@ -19,7 +19,8 @@ const withoutClickHandlers = (body) => body.replace(/onClick: \(\) => void (run|
 
 test('VF cancellation adapter propagates host cancellation errors', () => {
   const adapter = section(modal, 'cancelSession: async (id)', 'applyCurve: async');
-  assert.match(adapter, /await api\.stabilityRunCancel\(id\)/);
+  assert.match(adapter, /await runnerActions\.cancel\(id\)/);
+  assert.doesNotMatch(adapter, /api\.stabilityRunCancel\(id\)/);
   assert.doesNotMatch(adapter, /\.catch\(/);
 });
 
@@ -35,12 +36,13 @@ test('opening with an interrupted notice never starts a runner', () => {
   }
 });
 
-test('the interrupted copy offers only paths that exist and promises no retest on failure', () => {
-  assert.match(modal, /No verified settings from the last run are available\./);
+test('the interrupted copy offers only paths that exist and no recovered retest in phase one', () => {
+  assert.match(modal, /Retesting recovered settings is not supported yet\./);
   assert.match(modal, /Re-run to continue\./);
   assert.match(modal, /No re-test is offered until the restore is verified\./);
   assert.match(modal, /Re-check GPU/);
-  assert.match(modal, /Re-test last verified settings/);
+  assert.doesNotMatch(modal, /Re-test last verified settings|rows\.push\(retestButton\(/);
+  assert.match(modal, /if \(freshPath\) \{\s*rows\.push\(el\('p', \{ class: 'auto-oc-modal-note auto-oc-rerun-note'/);
   // The restored notice stays a quiet status; the failed one is an assertive alert.
   assert.match(modal, /dataset: \{ outcome: 'restored' \},\s*role: 'status'/);
   assert.match(modal, /dataset: \{ outcome: 'failed' \},\s*role: 'alert'/);
@@ -59,8 +61,10 @@ test('Re-check is busy-aware, only offered while unavailable, and announces its 
   // The announced result renders as a status line, and focus handling keeps
   // the button on failure / moves to Run when it disappears.
   assert.match(modal, /class: 'auto-oc-recheck-status', role: 'status'/);
-  const focus = section(modal, 'function focusAfterRecheck(): void {', 'function restoreVerified()');
+  const focus = section(modal, 'function focusAfterRecheck(): void {', 'function phaseOneRetest()');
+  assert.match(focus, /if \(recheck && !\(recheck as HTMLButtonElement\)\.disabled\) \{ recheck\.focus\(\); return; \}/);
   assert.match(focus, /querySelector<HTMLElement>\('\.auto-oc-run'\)/);
+  assert.match(focus, /runButton\.focus\(\)/);
 });
 
 
@@ -91,8 +95,9 @@ test('a proven recovery reply clears the VF latch and a latched retry is not off
 test('the modal re-reads caps through the bounded helper and the pure tri-state', () => {
   assert.match(modal, /await readAutoOcCapsWithRetry<Capabilities>\(/);
   assert.match(modal, /offsetStatus = autoOcOffsetStatus\(\{/);
-  assert.match(modal, /autoOcRetestCandidate\(\{/);
-  assert.match(modal, /autoOcRetestAllowed\(\{/);
+  assert.match(modal, /function phaseOneRetest\(\): RetestCandidate \| null \{ return null; \}/);
+  assert.match(modal, /const retest = phaseOneRetest\(\)/);
+  assert.doesNotMatch(modal, /autoOcRetestCandidate\(\{|autoOcRetestAllowed\(\{|retestTuple\s*=\s*candidate/);
   // A late caps result is never painted for a closed modal or another device.
   assert.match(modal, /if \(closed\) return true;/);
 });

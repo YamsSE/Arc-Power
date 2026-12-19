@@ -31,12 +31,14 @@ import {
 import { autoOcPassMark } from '../pure/auto-oc-pass.ts';
 import { isVfCleanupLatched, recordVfCleanupFromEnvelope, recordVfRecoveryReply } from '../pure/vf-apply-outcome.ts';
 import {
-  autoOcRetestAllowed, autoOcRetestCandidate, sweepJournalInterruptedNotice,
+  sweepJournalInterruptedNotice,
   type InterruptedVerifiedSummary, type RetestCandidate,
 } from '../pure/auto-oc-interrupted.ts';
 import { formatAutoTuningSummary, formatRowFailure } from '../pure/window-verdict.ts';
 import { formatValidationRowFailure } from '../pure/validation-terminal.ts';
 import { toWindowStatus } from '../pure/window-status.ts';
+import { createRunnerLiveness } from '../pure/runner-liveness.ts';
+import { createRunnerActions } from '../pure/runner-actions.ts';
 import { coreVramTempCell } from '../pure/temp-display.ts';
 import {
   AUTO_TUNING_UNSUPPORTED_NOTE, autoOcEntryVisible, autoOcLiveRunAllowed, autoTuningModelOf,
@@ -472,6 +474,7 @@ export function showAutoOcModal(
   let status: AutoOcStatus | null = null;
   let lastProfile: AutoOcProfile | null = null;
   let lastMessage = '';
+  const runnerActions = createRunnerActions(api, (message) => toast('warn', 'Auto Tuning recovery', message));
   let scanMode: 'core' | 'vf' = options?.initialMode ?? 'core';
   // Optional VRAM stage, ON by default for every run this modal opens.
   // Per-open state only: never persisted, so reopening always starts
@@ -503,8 +506,6 @@ export function showAutoOcModal(
   /** The environment the last device read observed (the capability facts). */
   let arcSleepActive = false;
   let stabilityRunning = false;
-  /** Armed by the Re-test button for exactly the next run(). */
-  let retestTuple: RetestCandidate | null = null;
   /** Set by close(): an in-flight caps re-read must not paint afterwards. */
   let closed = false;
   let undervoltStatus: VfUndervoltStatus | null = null;
@@ -720,6 +721,7 @@ export function showAutoOcModal(
 
   const resultOps = createDeferredResultOperations({
     api, currentBinding,
+    clearJournal: () => runnerActions.clear(),
     selection: () => ({ deviceId: device?.id ?? null, expectedTarget }),
     applyPatch, applyWithDeadline,
     cleanupPending: isVfCleanupLatched,
@@ -1379,51 +1381,10 @@ export function showAutoOcModal(
     panel.focus();
   }
 
-  /** Restore is verified when the notice says restored, or no journal is pending. */
-  function restoreVerified(): boolean {
-    if (interrupted?.outcome === 'failed') return false;
-    return interrupted?.outcome === 'restored' || !pendingJournalForGpu;
-  }
-
-  /** Every condition the Re-test button needs; re-checked on click. The
-   *  caller also requires a validated retest candidate before it renders. */
-  function retestAllowed(): boolean {
-    return autoOcRetestAllowed({
-      offsetStatus,
-      capsUnverified,
-      restoreVerified: restoreVerified(),
-      tdrDecisionPending: tdrDecisionPending(),
-      runActive: running || undervoltRun || recoveryBusy || recoveryUnsettled
-        || operation !== null || pendingResult !== null,
-    });
-  }
-
-  /** The validated retest tuple from the untrusted notice + live caps. */
-  function currentRetestCandidate(): RetestCandidate | null {
-    if (!interrupted) return null;
-    return autoOcRetestCandidate({
-      mode: interrupted.mode,
-      verified: interrupted.verified ?? null,
-      coreRange: autoOcStageRange('core', caps, deviceName),
-      vfRange: caps?.vfCurveRange ?? null,
-    });
-  }
-
-  function retestButton(candidate: RetestCandidate): HTMLElement {
-    return el('button', {
-      type: 'button',
-      class: 'btn btn-primary btn-sm auto-oc-retest',
-      text: 'Re-test last verified settings',
-      title: 'Re-apply the last verified settings and run the 60 s validation',
-      onClick: () => {
-        // One click arms exactly one run: a second click while the first is
-        // in flight must not leave a tuple armed for a later run.
-        if (!retestAllowed() || running || operation !== null) return;
-        retestTuple = candidate;
-        void run();
-      },
-    });
-  }
+  // Phase 1 never derives a retest tuple from the untrusted restart notice.
+  // Keep the existing runner machinery unreachable until native admission is
+  // implemented in a later phase.
+  function phaseOneRetest(): RetestCandidate | null { return null; }
 
   /**
    * The ONE admission decision for the Undervolt CTA and its handler.
@@ -1568,10 +1529,20 @@ export function showAutoOcModal(
     paint();
   }
 
-  function applyPatch(patch: Settings, binding: WriteBinding | null = currentBinding()): Promise<ApplyResponse> {
+  type RunnerLease = { runId: string; generation: number };
+
+  function applyPatch(
+    patch: Settings,
+    binding: WriteBinding | null = currentBinding(),
+    runnerLease?: RunnerLease,
+  ): Promise<ApplyResponse> {
     if (!binding) throw new Error('No GPU is selected.');
+    const opts = {
+      ...(binding.expectedTarget ? { expectedTarget: binding.expectedTarget } : {}),
+      ...(runnerLease ? { runnerLease } : {}),
+    };
     return api.applySettings(binding.deviceId, patch,
-      binding.expectedTarget ? { expectedTarget: binding.expectedTarget } : undefined);
+      Object.keys(opts).length > 0 ? opts : undefined);
   }
 
   type ModalJournalEntry = {
@@ -1699,6 +1670,7 @@ export function showAutoOcModal(
   async function applyWithDeadline(
     patch: Settings,
     binding: WriteBinding | null = currentBinding(),
+    runnerLease?: RunnerLease,
   ) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_resolve, reject) => {
@@ -1710,25 +1682,37 @@ export function showAutoOcModal(
         + ' s; the driver may be wedged.')), GPU_WRITE_DEADLINE_MS);
     });
     try {
-      return await Promise.race([applyPatch(patch, binding), deadline]);
+      return await Promise.race([applyPatch(patch, binding, runnerLease), deadline]);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
   }
 
-  function liveApi(runId: string, startedAt: string, pushed: StabilityRunStatus[]): AutoOcRunApi {
+  function liveApi(runId: string, startedAt: string, pushed: StabilityRunStatus[], liveness: ReturnType<typeof createRunnerLiveness>): AutoOcRunApi {
     // The status channel returns null once a run is finalised, so the last
     // non-null status (usually the pushed terminal event) is the only proof.
     const lastSoak = new Map<string, AutoOcSoakStatus & { state: 'running' | 'completed' | 'aborted' }>();
+    // The newest host-issued runner lease. Every sweep apply presents it, so a
+    // takeover's revocation refuses a stale write instead of letting it land.
+    let runnerLease: RunnerLease | null = null;
+    const noteRunnerLease = (status: { runnerLease?: { runId?: unknown; generation?: unknown } | null } | null | undefined): void => {
+      const lease = status?.runnerLease;
+      const generation = Number(lease?.generation);
+      if (lease && typeof lease.runId === 'string' && lease.runId.length > 0
+        && Number.isFinite(generation) && generation >= 1) {
+        runnerLease = { runId: lease.runId, generation };
+      }
+    };
     return {
       journal: async (entry: AutoOcJournalEntry) => {
         await writeJournal(runId, startedAt, entry);
       },
-      clearJournal: async () => { await api.autoOcJournalClear(); },
+      clearJournal: async () => { await runnerActions.clear(); },
       applyControl: async (stage, value) => {
         const key = CONTROL_KEY[stage];
         const raw = units[stage].toRaw(value);
-        const response = await applyWithDeadline({ [key]: raw } as Settings);
+        const response = await applyWithDeadline({ [key]: raw } as Settings,
+          currentBinding(), runnerLease ?? undefined);
         const control = response?.result?.perControl?.[key];
         if (response?.result?.ok !== true || control?.ok !== true || control?.readBackEqual !== true) {
           throw driverFailureError('The driver did not verify ' + STAGE_LABEL[stage].toLowerCase() + ' '
@@ -1757,7 +1741,8 @@ export function showAutoOcModal(
             const coreOffset = Number(fresh?.gpuFreqOffsetMhz ?? 0);
             const voltOffset = Number(fresh?.gpuVoltOffsetV ?? 0);
             if (coreOffset !== 0 || voltOffset !== 0) {
-              const zeroed = await applyWithDeadline({ gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0 });
+              const zeroed = await applyWithDeadline({ gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0 },
+                currentBinding(), runnerLease ?? undefined);
               if (zeroed?.result?.ok !== true) {
                 throw new Error('The core offsets could not be cleared for the VF retest.');
               }
@@ -1766,7 +1751,7 @@ export function showAutoOcModal(
               vfCurve: requested,
               vfCurveBaseline: previous,
               vfCurveSearchAdmission: true,
-            });
+            }, currentBinding(), runnerLease ?? undefined);
             return vfResultResponse(response);
           },
           journal: async (phase, verifiedCurve) => {
@@ -1786,6 +1771,7 @@ export function showAutoOcModal(
         if (!outcome.ok) throw new Error(outcome.message);
       },
       startSoak: async (seconds: number, options?: { probeInterval?: number; validation?: boolean; loadProfile?: StabilityLoadProfile }) => {
+        liveness.beginStart();
         const run = await api.stabilityRunStart({
           deviceKey, cadenceMs: AUTO_OC_CADENCE_MS, durationSec: seconds,
           // The runner owns recovery, so the host never reverts this run.
@@ -1799,11 +1785,16 @@ export function showAutoOcModal(
           ...(options?.probeInterval === undefined ? {} : { probeInterval: options.probeInterval }),
           ...(options?.loadProfile === undefined ? {} : { loadProfile: options.loadProfile }),
         });
+        noteRunnerLease(run);
+        runnerActions.observe(run);
+        liveness.adopt(run);
         return run.runId;
       },
       pollSoak: async (runId) => {
         const cached = lastSoak.get(runId) ?? null;
         const polled = await api.stabilityRunStatus(runId).catch(() => null);
+        if (polled) liveness.observe(polled);
+        if (polled) runnerActions.observe(polled);
         // An id the host no longer tracks answers `state: 'unknown'`, never
         // null. Treat it as "no data" (the cached/pushed proof still wins)
         // instead of mapping it to 'running' and stalling the step forever.
@@ -1832,6 +1823,7 @@ export function showAutoOcModal(
         // pending: a later settled result must replace it.
         const latest = preferSettledSoak(cached, later);
         if (!latest) return null;
+        noteRunnerLease(latest);
         if (latest === cached) return cached;
         const state: 'running' | 'completed' | 'aborted' = latest.state === 'aborted'
           ? 'aborted'
@@ -1859,7 +1851,7 @@ export function showAutoOcModal(
         }
         return status;
       },
-      cancelSoak: async (runId) => { await api.stabilityRunCancel(runId); },
+      cancelSoak: async (runId) => { await runnerActions.cancel(runId); },
       readVram: async () => {
         if (!device) return null;
         const live = await api.getCurrentSettings(device.id).catch(() => null);
@@ -2164,10 +2156,7 @@ export function showAutoOcModal(
   }
 
   async function run(): Promise<void> {
-    // Consume the retest arming SYNCHRONOUSLY: one click owns exactly one run,
-    // and a refused run never leaves a tuple armed for a later one.
-    const retest = retestTuple;
-    retestTuple = null;
+    const retest = phaseOneRetest();
     // One operation at a time, and never while the preflight is still loading.
     if (running || recoveryBusy || recoveryUnsettled || !plan || !facts || !device || tdrGateBusy
       || loading || operation !== null || pendingResult !== null) return;
@@ -2206,6 +2195,7 @@ export function showAutoOcModal(
       return;
     }
     running = true;
+    runnerActions.reset();
     cancelled = false;
     status = null;
     lastProfile = null;
@@ -2219,6 +2209,13 @@ export function showAutoOcModal(
     // table is fed by the runner status (onStatus), never by this array, so
     // entries are dropped once pollSoak has folded them into its run cache.
     const pushed: StabilityRunStatus[] = [];
+    const liveness = createRunnerLiveness(
+      (ack) => api.stabilityRunLivenessAck(ack),
+      () => {
+        cancelled = true;
+        toast('warn', 'Auto Tuning recovery', 'The tuning run may be stale and recovery may be in progress. Wait for recovery to finish before tuning again.');
+      },
+    );
     try {
       if (!preview) {
         // Everything before the runner starts is a "pre-run" step: the journal
@@ -2290,6 +2287,7 @@ export function showAutoOcModal(
           // Only terminal entries are ever read; a running entry would sit
           // here for the rest of the run.
           unsubscribe = api.onStabilityStatus((entry) => {
+            liveness.observe(entry);
             if (entry.state === 'completed' || entry.state === 'aborted') pushed.push(entry);
           });
         } catch (caught) {
@@ -2324,7 +2322,7 @@ export function showAutoOcModal(
           ? preRunState.vramFreqOffsetGts
           : null,
       };
-      const runner = preview ? previewApi() : liveApi(runId, startedAt, pushed);
+      const runner = preview ? previewApi() : liveApi(runId, startedAt, pushed, liveness);
       progressPlan = runPlan;
       progressPhase = 'running';
       progressHadProfile = false;
@@ -2405,6 +2403,7 @@ export function showAutoOcModal(
       lastMessage = caught instanceof Error ? caught.message : String(caught);
       toast('error', 'Auto Tuning could not run', lastMessage);
     } finally {
+      liveness.close();
       unsubscribe?.();
       running = false;
       releaseOperation(runToken);
@@ -2841,6 +2840,7 @@ export function showAutoOcModal(
       return;
     }
     undervoltRun = true;
+    runnerActions.reset();
     undervoltCancelled = false;
     undervoltStatus = null;
     lastMessage = 'Starting the VF Undervolt…';
@@ -2868,6 +2868,14 @@ export function showAutoOcModal(
         ? capture.baseline.vramFreqOffsetGts
         : (typeof currentState?.vramFreqOffsetGts === 'number' ? currentState.vramFreqOffsetGts : null),
     };
+    const liveness = createRunnerLiveness(
+      (ack) => api.stabilityRunLivenessAck(ack),
+      () => {
+        undervoltCancelled = true;
+        toast('warn', 'Auto Tuning recovery', 'The tuning run may be stale and recovery may be in progress. Wait for recovery to finish before tuning again.');
+      },
+    );
+    const unsubscribeLiveness = api.onStabilityStatus((entry) => liveness.observe(entry));
     const uvApi: VfUndervoltApi = {
       capture: async () => capture,
       journal: async (entry) => {
@@ -2885,8 +2893,9 @@ export function showAutoOcModal(
           },
         });
       },
-      clearJournal: async () => { await api.autoOcJournalClear(); },
+      clearJournal: async () => { await runnerActions.clear(); },
       startSession: async (seconds, options) => {
+        liveness.beginStart();
         const run = await api.stabilityRunStart({
           deviceKey, cadenceMs: AUTO_OC_CADENCE_MS, durationSec: seconds,
           onAbort: 'none',
@@ -2894,6 +2903,8 @@ export function showAutoOcModal(
           ...(options?.loadProfile === undefined ? {} : { loadProfile: options.loadProfile }),
           ...(options?.probeInterval === undefined ? {} : { probeInterval: options.probeInterval }),
         });
+        liveness.adopt(run);
+        runnerActions.observe(run);
         return run.runId;
       },
       pollSession: async (id) => {
@@ -2901,6 +2912,8 @@ export function showAutoOcModal(
           api.stabilityRunStatus(id).catch(() => null),
           device ? api.telemetryLatest(device.id).catch(() => null) : Promise.resolve(null),
         ]);
+        if (latest) liveness.observe(latest);
+        if (latest) runnerActions.observe(latest);
         // `state: 'unknown'` is the host saying "no such run", not a live sample.
         if (!latest || latest.state === 'unknown') return null;
         const total = Number(latest.whea?.errorCount ?? 0);
@@ -2955,7 +2968,7 @@ export function showAutoOcModal(
           workloadUniqueBytesPerSec: latest.workloadUniqueBytesPerSec ?? null,
         };
       },
-      cancelSession: async (id) => { await api.stabilityRunCancel(id); },
+      cancelSession: async (id) => { await runnerActions.cancel(id); },
       applyCurve: async (curve, previous) => {
         const response = await applyPatch({
           vfCurve: curve, vfCurveBaseline: previous, vfCurveSearchAdmission: true,
@@ -3121,6 +3134,8 @@ export function showAutoOcModal(
       lastMessage = caught instanceof Error ? caught.message : String(caught);
       toast('error', 'VF Undervolt could not run', lastMessage);
     } finally {
+      liveness.close();
+      unsubscribeLiveness();
       undervoltRun = false;
       releaseOperation(uvToken);
       void refresh();
@@ -3473,15 +3488,13 @@ export function showAutoOcModal(
    *  failed restore is an assertive alert naming the host error, the
    *  Re-check action and the host-backed Reset (disabled only when the host
    *  cannot run it or is busy); a verified restore is
-   *  a quiet stopped status that only offers a retest it can prove. Either
+   *  a quiet stopped status. Either
    *  way the modal opens STOPPED - nothing here starts a runner. */
   function interruptedAlertSection(): HTMLElement | null {
     if (!interrupted) return null;
     const modeLabel = interrupted.mode === 'vf' ? 'Undervolt' : 'Overclock';
     const recheck = recheckButton();
     if (interrupted.outcome === 'restored') {
-      const candidate = currentRetestCandidate();
-      const canRetest = candidate !== null && retestAllowed();
       // A fresh run is a real path only when the preflight actually admits it.
       const freshPath = !interruptedBlocked() && autoOcLiveRunAllowed({
         preview, refusal, gateEnabled: gate?.enabled === true, hasTarget: expectedTarget !== null,
@@ -3489,15 +3502,12 @@ export function showAutoOcModal(
       const rows: HTMLElement[] = [
         el('p', { text: 'Auto Tuning stopped — settings restored. No run in progress.' }),
       ];
-      if (canRetest) rows.push(retestButton(candidate));
-      else if (candidate === null) {
-        rows.push(el('p', {
-          class: 'auto-oc-modal-note auto-oc-retest-absent',
-          text: 'No verified settings from the last run are available.',
-        }));
-      }
+      rows.push(el('p', {
+        class: 'auto-oc-modal-note auto-oc-retest-absent',
+        text: 'Retesting recovered settings is not supported yet.',
+      }));
       // Only promise a way forward that actually exists.
-      if (canRetest || freshPath) {
+      if (freshPath) {
         rows.push(el('p', { class: 'auto-oc-modal-note auto-oc-rerun-note', text: 'Re-run to continue.' }));
       }
       if (recheck) rows.push(recheck);
@@ -3673,7 +3683,7 @@ export function showAutoOcModal(
         type: 'button',
         class: 'btn btn-primary btn-sm auto-oc-run',
         // With nothing verified to retest, the honest next step is a new run.
-        text: interrupted !== null && interrupted.outcome === 'restored' && currentRetestCandidate() === null
+        text: interrupted !== null && interrupted.outcome === 'restored'
           ? 'Start a new run'
           : preview ? 'Run preview' : 'Run test',
         title: interruptedBlocked()

@@ -1,0 +1,1175 @@
+//! Host wiring for the tuning checkpoint authority and runner takeover
+//! (VRAM recovery P3).
+//!
+//! The pure decisions live in `backend::tuning_checkpoint` and
+//! `backend::tuning_takeover`; this module binds them to the running host:
+//! the native tuple read/write, the durable takeover sequence and the
+//! mediation ticket an apply takes before it dispatches.
+//!
+//! Rules kept here, not in the pure modules:
+//! - a takeover records its intent durably BEFORE it takes any gate;
+//! - it drains already-admitted writes with a bounded wait, and a timeout
+//!   keeps the record blocking (an unknown hardware write is never cancelled
+//!   and never raced with a competing restore);
+//! - recovery state is cleared only after the restore was verified axis by
+//!   axis AND its durable transition succeeded;
+//! - a baseline restore is never called a driver-default reset.
+
+use arc_power_tauri::backend::{
+    services,
+    tuning_checkpoint::{
+        Axis, AxisRead, BeginWriteRequest, CheckpointBinding, CheckpointIdentity, JournalRef,
+        RawTuple, TuningCheckpointStore, WriteIntent, WriteOutcome,
+    },
+    tuning_takeover::{
+        select_recovery_target, DrainOutcome, DrainReport, RunnerLease, RunnerLeases,
+        TakeoverReason, TakeoverRecord, TakeoverRecoveryReport, TupleIo,
+        WriteAdmissions,
+    },
+    tuning_recovery::{HeldWriteGates, RecoveryHardware, RecoveryTarget},
+    vf_curve::VfCurvePoint,
+    wire,
+};
+use serde_json::{Map, Value};
+use std::collections::BTreeSet;
+
+/// The settings keys one raw tuple writes. They are the same canonical keys
+/// the journal restore and the renderer apply already use, so a restore is an
+/// ordinary apply, not a second interpretation of the card.
+pub fn axis_settings(tuple: &RawTuple) -> Map<String, Value> {
+    let mut settings = Map::new();
+    for axis in &tuple.retained_axes {
+        match axis {
+            Axis::Power => if let Some(value) = tuple.power_limit_raw { settings.insert("powerLimitW".into(), Value::from(value)); },
+            Axis::Core => if let Some(value) = tuple.core_offset_mhz { settings.insert("gpuFreqOffsetMhz".into(), Value::from(value)); },
+            Axis::Voltage => if let Some(value) = tuple.volt_offset_raw { settings.insert("gpuVoltOffsetV".into(), Value::from(value)); },
+            Axis::Vram => if let Some(value) = tuple.vram_freq_raw { settings.insert("vramFreqOffsetGts".into(), Value::from(value)); },
+            Axis::Vf => if let Some(curve) = &tuple.vf_curve { settings.insert("vfCurve".into(), serde_json::to_value(curve).unwrap_or(Value::Null)); },
+        }
+    }
+    settings
+}
+
+/// Project one RAW driver state read into the complete tuple. An axis is
+/// retained only when the driver actually reports a value; a null is absent
+/// (unsupported or unreadable) and is never invented as zero. A state that
+/// retains no axis fails `RawTuple::validate`, so an all-null read refuses the
+/// capture instead of recording an empty baseline.
+pub fn tuple_from_state(state: &Value) -> RawTuple {
+    let scalar = |key: &str| state.get(key).and_then(Value::as_f64).filter(|value| value.is_finite());
+    let curve: Option<Vec<VfCurvePoint>> = state.get("vfCurve").and_then(|value| serde_json::from_value(value.clone()).ok())
+        .filter(|curve: &Vec<VfCurvePoint>| !curve.is_empty());
+    let mut tuple = RawTuple {
+        power_limit_raw: scalar("powerLimitW"),
+        core_offset_mhz: scalar("gpuFreqOffsetMhz"),
+        volt_offset_raw: scalar("gpuVoltOffsetV"),
+        vram_freq_raw: scalar("vramFreqOffsetGts"),
+        vf_curve: curve,
+        retained_axes: BTreeSet::new(),
+    };
+    for axis in Axis::ALL {
+        if tuple.has_value(axis) { tuple.retained_axes.insert(axis); }
+    }
+    tuple
+}
+
+/// One axis of a RAW driver state read.
+pub fn axis_read_from_state(state: &Value, axis: Axis) -> AxisRead {
+    match axis {
+        Axis::Vf => AxisRead::curve(state.get("vfCurve").and_then(|value| serde_json::from_value(value.clone()).ok())),
+        Axis::Power => AxisRead::scalar(axis, state.get("powerLimitW").and_then(Value::as_f64)),
+        Axis::Core => AxisRead::scalar(axis, state.get("gpuFreqOffsetMhz").and_then(Value::as_f64)),
+        Axis::Voltage => AxisRead::scalar(axis, state.get("gpuVoltOffsetV").and_then(Value::as_f64)),
+        Axis::Vram => AxisRead::scalar(axis, state.get("vramFreqOffsetGts").and_then(Value::as_f64)),
+    }
+}
+
+/// The host complete-tuple reader for pre-sweep capture.
+pub struct NativeTupleReader<'a> {
+    pub broker: &'a std::sync::Arc<crate::Broker>,
+    pub physical_target: Value,
+}
+
+impl arc_power_tauri::backend::tuning_checkpoint::TupleReader for NativeTupleReader<'_> {
+    fn read_complete_tuple(&mut self) -> Result<RawTuple, String> {
+        let _ = self.broker;
+        let state = services::recovery_state_for_target(&self.physical_target)?;
+        Ok(tuple_from_state(&state))
+    }
+}
+
+/// Run one takeover body under the documented recovery lock order WITHOUT
+/// the apply worker: while a takeover owns the run the worker refuses writes,
+/// so the restore must run inline under the gates the takeover holds.
+///
+/// The single recovery admission (`RecoveryFlight`) is the caller's and stays
+/// outermost. This takes SAVE_QUEUE, one apply FIFO turn, the process apply
+/// lock and the write fence - the established order - and drops them in
+/// reverse order after the body returns.
+pub fn with_takeover_gates<T>(
+    broker: &std::sync::Arc<crate::Broker>,
+    body: impl FnOnce(HeldWriteGates) -> Result<T, String>,
+) -> Result<T, String> {
+    use arc_power_tauri::backend::{apply_lock, settings_patch};
+    settings_patch::with_save_queue(|| {
+        // Drain immediately BEFORE the FIFO turn: waiting while holding the
+        // turn would wait on queued jobs blocked by that same turn.
+        if !crate::native_apply_wait_idle(std::time::Duration::from_secs(3)) {
+            return Err("a GPU write did not finish draining; the takeover did not start".into());
+        }
+        let fifo = broker.apply_transactions.acquire_internal("tuning-takeover", None)?;
+        let lock = apply_lock::acquire()?;
+        let fence = crate::native_tuning_safety::acquire_write_fence()?;
+        let result = body(HeldWriteGates::held_by_gate_owner());
+        drop(fence);
+        drop(lock);
+        drop(fifo);
+        result
+    })
+}
+
+/// The tuple IO that runs INSIDE the held gates: the write is the ordinary
+/// inline patch lane and every axis proof is one identity-bound read.
+pub struct GatedTupleIo<'a> {
+    pub broker: &'a std::sync::Arc<crate::Broker>,
+    pub target: RecoveryTarget,
+    pub held: HeldWriteGates,
+}
+
+impl TupleIo for GatedTupleIo<'_> {
+    fn write_tuple(&mut self, tuple: &RawTuple) -> Result<(), String> {
+        let settings = Value::Object(axis_settings(tuple));
+        let hardware = crate::native_tuning_safety::BrokerHardware::new(self.broker);
+        hardware.patch_reset_with_gates(&self.target, &settings, self.held).map(|_| ())
+    }
+
+    fn read_axis(&mut self, axis: Axis) -> Result<AxisRead, String> {
+        let hardware = crate::native_tuning_safety::BrokerHardware::new(self.broker);
+        let state = hardware.read_state(&self.target)?;
+        Ok(axis_read_from_state(&state, axis))
+    }
+}
+
+/// One takeover request. `run_id` is the checkpoint/journal run the durable
+/// evidence belongs to; `lease_run_id` is the Stability run whose lease is
+/// revoked.
+#[derive(Clone)]
+pub struct TakeoverRequest<'a> {
+    pub takeover_id: &'a str,
+    pub run_id: &'a str,
+    pub lease_run_id: &'a str,
+    pub generation: u64,
+    pub reason: TakeoverReason,
+    pub at_ms: u64,
+    pub identity: CheckpointIdentity,
+    pub policy_allows: bool,
+    pub journal: Option<JournalRef<'a>>,
+}
+
+impl TakeoverRequest<'_> {
+    fn drain_deadline_ms() -> u64 {
+        arc_power_tauri::backend::tuning_takeover::TAKEOVER_DRAIN_DEADLINE_MS
+    }
+}
+
+#[derive(Debug)]
+pub enum TakeoverStep {
+    /// Restore verified and durably recorded; the record is cleared.
+    Settled(TakeoverRecord),
+    /// No safe completion yet (no target, failed restore, competing owner).
+    /// The record stays durable and blocks tuning.
+    Blocked { record: TakeoverRecord, reason: String },
+    /// Writes were still admitted at the deadline: their hardware completion
+    /// is UNKNOWN. Keep the gates and evidence; never issue a competing
+    /// restore.
+    DrainTimeout(TakeoverRecord),
+}
+
+/// The state after the durable half of a takeover.
+#[derive(Debug)]
+pub enum TakeoverBegin {
+    /// The intent is durable and every admitted write drained: the caller
+    /// holds the single recovery admission and may settle.
+    Ready(TakeoverRecord),
+    /// The intent is durable but nothing may be restored yet (a competing
+    /// drain owner, or an intent that could not be recorded). The record
+    /// stays blocking.
+    Blocked { record: TakeoverRecord, reason: String },
+    /// Writes were still admitted at the deadline: their hardware completion
+    /// is UNKNOWN. Keep the gates and evidence; never issue a competing
+    /// restore.
+    DrainTimeout(TakeoverRecord),
+}
+
+/// The durable-first half of a takeover, run BEFORE the single recovery
+/// admission: revoke the runner generation and persist the intent. Any
+/// observer - or a crash - then sees the takeover before any in-memory gate
+/// is taken.
+#[derive(Debug)]
+pub enum TakeoverIntent {
+    /// The intent is on disk; the caller may take the recovery admission and
+    /// drain.
+    Recorded(TakeoverRecord),
+    /// The intent could not be recorded (an unresolved takeover owns the
+    /// record). Nothing drained and no gate was taken.
+    Blocked { record: TakeoverRecord, reason: String },
+}
+
+pub fn record_takeover_intent(
+    store: &TuningCheckpointStore,
+    leases: &RunnerLeases,
+    request: &TakeoverRequest<'_>,
+) -> Result<TakeoverIntent, String> {
+    // 1. Revoke first: every later runner action is stale from this point.
+    leases.revoke(request.lease_run_id, request.reason.as_str(), request.at_ms)
+        .map_err(|error| error.to_string())?;
+    // 2. Durable intent BEFORE any gate.
+    let mut record = TakeoverRecord::new(request.takeover_id, request.run_id,
+        request.generation, request.reason, request.at_ms)
+        .map_err(|error| error.message())?;
+    match store.record_takeover(&record) {
+        Ok(stored) => record = stored,
+        Err(error) => {
+            return Ok(TakeoverIntent::Blocked { record,
+                reason: format!("the takeover intent could not be recorded: {error}") });
+        }
+    }
+    let _ = leases.mark_takeover(request.lease_run_id, request.takeover_id);
+    Ok(TakeoverIntent::Recorded(record))
+}
+
+/// Close write admission and drain every already-admitted operation, bounded.
+/// Runs under the caller's single recovery admission: a timed-out drain keeps
+/// the record blocking and issues no restore.
+pub fn drain_takeover(
+    store: &TuningCheckpointStore,
+    admissions: &WriteAdmissions,
+    request: &TakeoverRequest<'_>,
+) -> Result<TakeoverBegin, String> {
+    if !admissions.begin_drain() {
+        let record = store.takeover()?
+            .ok_or("another takeover owns the drain but no record is readable")?;
+        return Ok(TakeoverBegin::Blocked { record,
+            reason: "another takeover already owns the drain".into() });
+    }
+    let started = std::time::Instant::now();
+    let outcome = admissions.wait(std::time::Duration::from_millis(TakeoverRequest::drain_deadline_ms()));
+    let waited_ms = started.elapsed().as_millis() as u64;
+    let report = match outcome {
+        DrainOutcome::Drained => DrainReport { drained: true, waited_ms, outstanding_at_deadline: 0 },
+        DrainOutcome::TimedOut { outstanding } =>
+            DrainReport { drained: false, waited_ms, outstanding_at_deadline: outstanding },
+    };
+    let record = store.record_takeover_drain(request.takeover_id, report)
+        .map_err(|error| format!("the takeover drain could not be recorded: {error}"))?;
+    if !matches!(outcome, DrainOutcome::Drained) {
+        // An unknown write keeps the block: no restore is issued.
+        return Ok(TakeoverBegin::DrainTimeout(record));
+    }
+    Ok(TakeoverBegin::Ready(record))
+}
+
+/// Run one takeover end to end: intent, drain, then restore. Used where
+/// admission is already held (tests and callers with no recovery gate); the
+/// host records the intent before its recovery admission and drains after it.
+pub fn run_takeover(
+    store: &TuningCheckpointStore,
+    leases: &RunnerLeases,
+    admissions: &WriteAdmissions,
+    request: &TakeoverRequest<'_>,
+    restore: impl FnOnce(&RawTuple) -> arc_power_tauri::backend::tuning_takeover::RestoreVerification,
+) -> Result<TakeoverStep, String> {
+    match record_takeover_intent(store, leases, request)? {
+        TakeoverIntent::Recorded(_) => {}
+        TakeoverIntent::Blocked { record, reason } => return Ok(TakeoverStep::Blocked { record, reason }),
+    }
+    match drain_takeover(store, admissions, request)? {
+        TakeoverBegin::Ready(record) =>
+            settle_takeover(store, leases, admissions, request, record, restore),
+        TakeoverBegin::Blocked { record, reason } => Ok(TakeoverStep::Blocked { record, reason }),
+        TakeoverBegin::DrainTimeout(record) => Ok(TakeoverStep::DrainTimeout(record)),
+    }
+}
+
+/// The restoring half: select a target from the durable evidence, restore it
+/// under the caller's GPU write gates, verify EVERY axis by an independent
+/// read, record the result and only then clear. The caller holds the single
+/// recovery admission until this returns and the decision is durable.
+pub fn settle_takeover(
+    store: &TuningCheckpointStore,
+    leases: &RunnerLeases,
+    admissions: &WriteAdmissions,
+    request: &TakeoverRequest<'_>,
+    mut record: TakeoverRecord,
+    restore: impl FnOnce(&RawTuple) -> arc_power_tauri::backend::tuning_takeover::RestoreVerification,
+) -> Result<TakeoverStep, String> {
+    if record.takeover_id != request.takeover_id {
+        return Err("the takeover record changed; evidence is kept".into());
+    }
+    if record.phase != arc_power_tauri::backend::tuning_takeover::TakeoverPhase::Drained {
+        return Err("the takeover was not drained; no restore is issued".into());
+    }
+    // 4. Select a target from the durable evidence.
+    let authority = store.restore_authority(&request.identity, request.policy_allows, request.journal);
+    let selection = match select_recovery_target(authority) {
+        Ok(selection) => selection,
+        Err(refusal) => {
+            return Ok(TakeoverStep::Blocked { record, reason: refusal.message() });
+        }
+    };
+    // 5. Restore and verify EVERY axis by an independent read. The closure
+    //    owns the write gates; it is never called before the drain is proven.
+    let verification = restore(selection.tuple());
+    let recovery = TakeoverRecoveryReport {
+        authority: selection.authority().into(),
+        target_axes: selection.tuple().retained_axes.clone(),
+        verified: verification.verified,
+        mismatched_axes: verification.mismatched_axes.clone(),
+        error: verification.error.clone(),
+        settled_at_ms: request.at_ms,
+    };
+    record = store.record_takeover_recovery(request.takeover_id, recovery)
+        .map_err(|error| format!("the takeover restore could not be recorded: {error}"))?;
+    // 6. Only a verified, durably recorded restore may clear the state.
+    if !record.may_clear() {
+        return Ok(TakeoverStep::Blocked { record, reason: "the restore was not verified".into() });
+    }
+    store.clear_takeover(request.takeover_id)?;
+    let _ = leases.clear_takeover(request.lease_run_id, request.takeover_id);
+    let _ = leases.retire(request.lease_run_id);
+    // The decision is durable: admission may reopen for the next run. A
+    // refused reopen (a write still admitted) leaves it closed, never open
+    // with an unknown write.
+    let _ = admissions.cancel_drain();
+    Ok(TakeoverStep::Settled(record))
+}
+
+/// A checkpoint needs fresh identity; failed reads retain baseline-only policy.
+pub fn checkpoint_identity_for_takeover(
+    previous: &CheckpointIdentity,
+    policy_allows: bool,
+    read_current: impl FnOnce() -> Result<CheckpointIdentity, String>,
+) -> (CheckpointIdentity, bool) {
+    if !policy_allows { return (previous.clone(), false); }
+    match read_current() {
+        Ok(current) if current.validate().is_ok() => (current, true),
+        _ => (previous.clone(), false),
+    }
+}
+
+/// Select against the journal observed inside the caller's recovery gates.
+/// A journal read failure refuses without restoring or clearing the intent.
+pub fn settle_takeover_with_journal(
+    store: &TuningCheckpointStore,
+    journal_store: &arc_power_tauri::backend::auto_oc_journal::AutoOcJournalStore,
+    leases: &RunnerLeases,
+    admissions: &WriteAdmissions,
+    request: &TakeoverRequest<'_>,
+    record: TakeoverRecord,
+    read_identity: impl FnOnce() -> Result<CheckpointIdentity, String>,
+    restore: impl FnOnce(&RawTuple) -> arc_power_tauri::backend::tuning_takeover::RestoreVerification,
+) -> Result<TakeoverStep, String> {
+    let journal = arc_power_tauri::backend::tuning_checkpoint::takeover_journal_association(journal_store)?;
+    let document = store.read()?;
+    let eligible_for_recheck = request.policy_allows
+        && document.as_ref().is_some_and(|doc| doc.mediation_complete && doc.last_passing.is_some())
+        && journal.as_ref().is_some_and(|record| !arc_power_tauri::backend::auto_oc::journal_pending(record)
+            && record.run_id == request.run_id && record.device_key == request.identity.device_key);
+    let (identity, policy_allows) = if eligible_for_recheck {
+        checkpoint_identity_for_takeover(&request.identity, true, read_identity)
+    } else {
+        // Preserve the actual policy so the authority can report the real
+        // reason (pending journal, missing proof, or incomplete mediation).
+        (request.identity.clone(), request.policy_allows)
+    };
+    let checked = TakeoverRequest {
+        journal: journal.as_ref().map(JournalRef::from_journal),
+        identity,
+        policy_allows,
+        ..request.clone()
+    };
+    settle_takeover(store, leases, admissions, &checked, record, restore)
+}
+
+/// The runner lease an `apply-settings` payload presents, when it carries one.
+/// The options are the third wire argument. A malformed lease is refused
+/// rather than ignored: an unreadable fence is never an absent fence.
+pub fn presented_runner_lease(channel: &str, args: &Value) -> Result<Option<RunnerLease>, String> {
+    if channel != "apply-settings" { return Ok(None); }
+    let decoded = wire::decode(args)
+        .map_err(|error| format!("the apply payload is unreadable: {error}"))?
+        .into_json()
+        .map_err(|error| format!("the apply payload is unreadable: {error}"))?;
+    let Some(options) = decoded.as_array().and_then(|items| items.get(2)).and_then(Value::as_object)
+    else { return Ok(None); };
+    let Some(lease) = options.get("runnerLease").filter(|lease| !lease.is_null()) else { return Ok(None); };
+    let run_id = lease.get("runId").and_then(Value::as_str)
+        .ok_or("the apply runner lease has no run id")?;
+    let generation = lease.get("generation").and_then(|value| value.as_u64().or_else(||
+        value.as_f64().filter(|number| number.is_finite() && *number >= 1.0 && number.fract() == 0.0)
+            .map(|number| number as u64)))
+        .ok_or("the apply runner lease has no generation")?;
+    let lease = RunnerLease { run_id: run_id.to_owned(), generation };
+    lease.validate()?;
+    Ok(Some(lease))
+}
+
+/// One mediated apply. The intent was persisted before dispatch; completing it
+/// accounts for the write. If completion cannot be persisted the mutation is
+/// recorded as unaccounted (sticky), never silently forgotten.
+pub struct MediationTicket<'a> {
+    store: &'a TuningCheckpointStore,
+    intent: WriteIntent,
+}
+
+impl std::fmt::Debug for MediationTicket<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("MediationTicket")
+            .field("generation", &self.intent.generation)
+            .field("axes", &self.intent.axes)
+            .finish()
+    }
+}
+
+impl<'a> MediationTicket<'a> {
+    /// Take the write intent for one apply, when a checkpointed run is active.
+    /// `None` means there is nothing to mediate (no run, no checkpointed axis).
+    /// An error means the caller must NOT dispatch: the write is stale, a
+    /// takeover owns the card, or the write could not be made recoverable.
+    ///
+    /// The presented runner lease is validated against the LIVE lease book,
+    /// never only against the durable checkpoint record: a revocation may not
+    /// have reached the record yet, and only the book knows it.
+    pub fn begin(store: &'a TuningCheckpointStore, leases: &RunnerLeases,
+        channel: &str, args: &Value, at_ms: u64) -> Result<Option<Self>, String> {
+        let presented = presented_runner_lease(channel, args)?;
+        if let Some(lease) = &presented {
+            leases.validate(Some(lease)).map_err(|error| error.to_string())?;
+        }
+        let document = match store.read() {
+            Ok(Some(document)) => document,
+            Ok(None) => return Ok(None),
+            // An unreadable authority is unknown, never absent: a write that
+            // could be under an unresolved takeover is refused.
+            Err(error) => return Err(format!("the tuning checkpoint is unreadable: {error}")),
+        };
+        if let Some(takeover) = document.takeover.as_ref().filter(|takeover| takeover.blocks_tuning()) {
+            // A takeover owns the card: a runner write is stale work and must
+            // not reach the setter. The takeover's own restore runs inline
+            // under its gates, never through this worker.
+            return Err(format!("stale-run:takeover-in-progress runId={} takeoverId={}",
+                takeover.run_id, takeover.takeover_id));
+        }
+        let Some(pre_sweep) = document.pre_sweep.as_ref() else { return Ok(None) };
+        // The checkpointed run is fenced even when the caller sends no lease
+        // (the legacy renderer): a revoked or takeover-owned run refuses.
+        leases.validate_active(&pre_sweep.binding.run_id, None)
+            .map_err(|error| error.to_string())?;
+        let Some((axes, target)) = intended_axes(channel, args) else { return Ok(None) };
+        if axes.is_empty() { return Ok(None); }
+        let binding = CheckpointBinding {
+            write_generation: document.ledger.generation,
+            ..pre_sweep.binding.clone()
+        };
+        let intent = store.begin_write(BeginWriteRequest {
+            axes, target, reason: format!("native apply on {channel}"), binding, at_ms,
+        })?;
+        Ok(Some(Self { store, intent }))
+    }
+
+    /// Account for the dispatched write. A failure to record it makes the
+    /// mutation unaccounted instead of pretending it never happened.
+    pub fn complete(self, outcome: WriteOutcome, observed: Option<&RawTuple>, at_ms: u64) {
+        if let Err(error) = self.store.complete_write(&self.intent, outcome, observed, at_ms) {
+            let _ = self.store.note_unaccounted(
+                &format!("a write could not be accounted: {error}"), at_ms);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn intent(&self) -> &WriteIntent { &self.intent }
+}
+
+/// The checkpointed axes and intended values one apply names. Unknown payloads
+/// are unmediated rather than guessed: a wrong target in the ledger would be
+/// worse than an honest "not mediated" (which keeps accepted-tuple recovery
+/// disabled).
+pub fn intended_axes(channel: &str, args: &Value) -> Option<(BTreeSet<Axis>, RawTuple)> {
+    if channel != "apply-settings" { return None; }
+    let decoded = wire::decode(args).ok()?.into_json().ok()?;
+    let settings = decoded.as_array()?.get(1)?.as_object()?;
+    let mut tuple = RawTuple::default();
+    let mut axes = BTreeSet::new();
+    for (key, axis) in [
+        ("powerLimitW", Axis::Power), ("gpuFreqOffsetMhz", Axis::Core),
+        ("gpuVoltOffsetV", Axis::Voltage), ("vramFreqOffsetGts", Axis::Vram),
+    ] {
+        if let Some(value) = settings.get(key).and_then(Value::as_f64).filter(|value| value.is_finite()) {
+            axes.insert(axis);
+            match axis {
+                Axis::Power => tuple.power_limit_raw = Some(value),
+                Axis::Core => tuple.core_offset_mhz = Some(value),
+                Axis::Voltage => tuple.volt_offset_raw = Some(value),
+                Axis::Vram => tuple.vram_freq_raw = Some(value),
+                Axis::Vf => {}
+            }
+        }
+    }
+    if let Some(curve) = settings.get("vfCurve").and_then(|value| serde_json::from_value(value.clone()).ok()) {
+        axes.insert(Axis::Vf);
+        tuple.vf_curve = Some(curve);
+    }
+    if axes.is_empty() { return None; }
+    tuple.retained_axes = axes.clone();
+    Some((axes, tuple))
+}
+
+/// The post-write tuple a native apply reply observed, when it carries the
+/// RAW state. A reply without one is accounted for without an observation.
+pub fn observed_from_reply(encoded: &Value) -> Option<RawTuple> {
+    let reply = wire::decode(encoded).ok()?.into_json().ok()?;
+    let state = reply.get("state").unwrap_or(&reply);
+    let tuple = tuple_from_state(state);
+    if tuple.retained_axes.is_empty() { None } else { Some(tuple) }
+}
+
+/// Capture the complete pre-sweep tuple before a sweep's FIRST journal write,
+/// or refuse the sweep. The capability identity is read natively (the same
+/// read-only channel the renderer uses); the tuple is one identity-bound
+/// complete read. A previous run's evidence is superseded only when it is
+/// settled (no pending journal for it and no unresolved takeover).
+pub fn capture_pre_sweep_for_sweep(broker: &std::sync::Arc<crate::Broker>, record: &Value)
+    -> Result<(), String> {
+    use arc_power_tauri::backend::{
+        auto_oc,
+        auto_oc_journal::{inspect_pending, PendingJournal},
+        tuning_checkpoint::{host_session, TupleReader},
+    };
+    if broker.mock_mode { return Ok(()); }
+    let journal: auto_oc::Journal = serde_json::from_value(record.clone())
+        .map_err(|error| format!("auto-oc-journal-write: {error}"))?;
+    if !auto_oc::journal_pending(&journal) { return Ok(()); }
+    // A manual lease is not a sweep and has its own durable evidence.
+    if journal.stage.as_deref() == Some("manual") { return Ok(()); }
+    // Bind the durable run identity to the runner lease book: after a
+    // takeover revokes it, every later journal action for this run is stale.
+    if let Some(stability) = broker.stability.as_ref() {
+        let _ = stability.leases().issue(&journal.run_id);
+    }
+    // Only the first record of a sweep captures; later updates carry the run id.
+    let pending = inspect_pending(&broker.native_store.auto_oc_journal());
+    if let PendingJournal::Exact(existing) = &pending {
+        if auto_oc::journal_pending(existing) && existing.run_id == journal.run_id { return Ok(()); }
+    }
+    let store = broker.native_store.tuning_checkpoint();
+    let target = RecoveryTarget::resolve(&journal.device_key)
+        .map_err(|error| format!("the sweep's GPU cannot be bound: {error}"))?;
+    let capabilities = services::invoke(
+        "get-capabilities",
+        &wire::encode_json(&serde_json::json!([target.ordinal()]))?,
+        services::ServiceContext {
+            build_kind: broker.build_kind, mock_mode: false, store: &broker.native_store,
+        },
+    ).ok_or("get-capabilities is unavailable")??;
+    let capabilities = wire::decode(&capabilities)?.into_json()?;
+    let identity = CheckpointIdentity::from_capabilities(target.device_key(), &capabilities)?;
+    let session = host_session()?;
+    let generation = store.current()?.ledger.generation;
+    let binding = session.binding(&journal.run_id, generation);
+    let mut reader = NativeTupleReader {
+        broker,
+        physical_target: target.expected_target()["physicalTarget"].clone(),
+    };
+    let tuple = reader.read_complete_tuple()
+        .map_err(|error| format!("the pre-sweep tuple could not be read: {error}"))?;
+    // A different run's evidence may be superseded only when it is settled.
+    let previous_settled = store.takeover()?.is_none()
+        && !matches!(&pending, PendingJournal::Exact(existing)
+            if auto_oc::journal_pending(existing) && existing.run_id != journal.run_id);
+    store.begin_sweep(&identity, &binding, &tuple, crate::wall_clock_ms() as u64,
+        previous_settled)?;
+    Ok(())
+}
+
+/// Record an out-of-band mutation (a whole-device reset, a driver default
+/// reset) against the checkpoint authority. Sticky for every checkpoint at or
+/// below the current generation.
+pub fn note_unaccounted_mutation(store: &TuningCheckpointStore, reason: &str, at_ms: u64) {
+    if store.read().ok().flatten().is_none() { return; }
+    let _ = store.note_unaccounted(reason, at_ms);
+}
+
+/// Clear the sweep journal for a runner action. Validate any presented window
+/// lease and independently fence the pending durable run. An unreadable record
+/// or unresolved takeover keeps the evidence until it can safely settle.
+pub fn clear_sweep_journal_for_runner(
+    broker: &std::sync::Arc<crate::Broker>,
+    args: &Value,
+) -> Result<Value, String> {
+    let items = match wire::decode(args)? {
+        wire::WireValue::Array(items) if items.len() <= 1 => items,
+        _ => return Err("stale-run:lease-missing runId=unknown".into()),
+    };
+    let options = match items.first() {
+        None | Some(wire::WireValue::Undefined) => None,
+        Some(value) => Some(value.clone().into_json().map_err(|_| "stale-run:lease-missing runId=unknown".to_owned())?),
+    };
+    let presented = arc_power_tauri::backend::tuning_takeover::runner_action_lease(options.as_ref())?;
+    let leases = broker.stability.as_ref().map(|stability| stability.leases()).unwrap_or_default();
+    clear_sweep_journal_checked(broker.native_store.auto_oc_journal(),
+        broker.native_store.tuning_checkpoint(), &leases, &broker.tuning_admissions, presented.as_ref())
+}
+
+fn clear_sweep_journal_checked(
+    store: &arc_power_tauri::backend::auto_oc_journal::AutoOcJournalStore,
+    checkpoint: &TuningCheckpointStore,
+    leases: &RunnerLeases,
+    admissions: &WriteAdmissions,
+    presented: Option<&RunnerLease>,
+) -> Result<Value, String> {
+    use arc_power_tauri::backend::{auto_oc, auto_oc_journal::{inspect_pending, PendingJournal}};
+    let _admission = admissions.admit()
+        .map_err(|_| "stale-run:takeover-in-progress runId=unknown".to_owned())?;
+    leases.with_action(|| {
+        if let Some(lease) = presented {
+            leases.validate(Some(lease)).map_err(|error| error.to_string())?;
+        }
+        let journal = match inspect_pending(store) {
+            PendingJournal::Exact(journal) if auto_oc::journal_pending(&journal) => {
+                leases.validate_active(&journal.run_id, None).map_err(|error| error.to_string())?;
+                Some(journal)
+            }
+            PendingJournal::Unreadable(error) => return Err(format!(
+                "auto-oc-journal-clear: the journal is unreadable ({error}); evidence is kept")),
+            PendingJournal::Exact(journal) => Some(journal),
+            PendingJournal::None => None,
+        };
+        match checkpoint.takeover() {
+            Ok(Some(takeover)) if takeover.blocks_tuning() => return Err(format!(
+                "stale-run:takeover-in-progress runId={}", takeover.run_id)),
+            Ok(_) => {}
+            Err(error) => return Err(format!(
+                "auto-oc-journal-clear: the tuning checkpoint is unreadable ({error}); evidence is kept")),
+        }
+        match journal { Some(journal) => store.clear_if_unchanged(&journal)?, None => store.clear_if_absent()? }
+        Ok(Value::Null)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arc_power_tauri::backend::tuning_checkpoint::{
+        CheckpointBinding, CheckpointIdentity, TuningCheckpointStore,
+    };
+    use arc_power_tauri::backend::tuning_takeover::{
+        TakeoverPhase, WriteAdmissions,
+    };
+    use arc_power_tauri::backend::tuning_takeover::restore_and_verify;
+    use std::path::PathBuf;
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("arc-native-checkpoint-{:032x}", rand::random::<u128>()));
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    fn identity() -> CheckpointIdentity {
+        CheckpointIdentity {
+            device_key: "pci:0x8086:0xe20b@3:0.0".into(),
+            capability_fingerprint: "a".repeat(64),
+            unit_fingerprint: "b".repeat(64),
+        }
+    }
+
+    fn binding() -> CheckpointBinding {
+        CheckpointBinding {
+            run_id: "run-7".into(), session_id: "session-1".into(),
+            session_epoch: 9, write_generation: 0,
+        }
+    }
+
+    fn tuple() -> RawTuple {
+        RawTuple {
+            power_limit_raw: Some(115.0), core_offset_mhz: Some(175.0),
+            volt_offset_raw: Some(-0.05), vram_freq_raw: Some(500.0),
+            vf_curve: Some(vec![
+                VfCurvePoint { voltage_v: 0.9, freq_mhz: 2450.0 },
+                VfCurvePoint { voltage_v: 1.0, freq_mhz: 2700.0 },
+            ]),
+            retained_axes: [Axis::Power, Axis::Core, Axis::Voltage, Axis::Vram, Axis::Vf].into(),
+        }
+    }
+
+    fn prepared_store() -> (Temp, TuningCheckpointStore) {
+        let temp = Temp::new();
+        let store = TuningCheckpointStore::new(temp.0.clone()).unwrap();
+        store.begin_sweep(&identity(), &binding(), &tuple(), 10, true).unwrap();
+        (temp, store)
+    }
+
+    #[test]
+    fn presented_runner_clear_fences_evidence_and_preserves_legacy_fence() {
+        use arc_power_tauri::backend::auto_oc_journal::AutoOcJournalStore;
+        use arc_power_tauri::backend::tuning_takeover::runner_action_lease;
+        let (temp, checkpoint) = prepared_store();
+        let journal = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+        let record = serde_json::json!({
+            "schemaVersion": 1, "runId": "run-7", "deviceKey": "pci:0x8086:0xe20b@3:0.0",
+            "phase": "applying", "attempt": 0, "targetMhz": 50, "lastVerifiedMhz": 0,
+            "stage": "pl", "stockPowerLimit": 140.0, "stockTempLimit": 85.0,
+            "stockFanMode": "auto", "startedAt": "2026-12-08T00:00:00Z", "updatedAt": "2026-12-08T00:00:01Z"
+        });
+        journal.write(&record).unwrap();
+        let leases = RunnerLeases::new();
+        leases.issue("run-7").unwrap();
+        let lease = leases.issue("stability-7").unwrap();
+        let admissions = WriteAdmissions::new();
+        let stale = RunnerLease { generation: lease.generation + 1, ..lease.clone() };
+        assert!(clear_sweep_journal_checked(&journal, &checkpoint, &leases, &admissions, Some(&stale))
+            .unwrap_err().contains("stale-run:generation-mismatch"));
+        assert!(runner_action_lease(Some(&serde_json::json!({"runnerLease":{"runId":"stability-7"}})))
+            .unwrap_err().starts_with("stale-run:"));
+        assert!(journal.read().unwrap().is_some());
+        assert!(admissions.begin_drain());
+        assert!(clear_sweep_journal_checked(&journal, &checkpoint, &leases, &admissions, Some(&lease))
+            .unwrap_err().contains("stale-run:takeover-in-progress"));
+        assert!(journal.read().unwrap().is_some());
+        admissions.cancel_drain().unwrap();
+        leases.revoke("stability-7", "timeout", 1).unwrap();
+        assert!(clear_sweep_journal_checked(&journal, &checkpoint, &leases, &admissions, Some(&lease))
+            .unwrap_err().contains("stale-run:revoked"));
+        leases.revoke("run-7", "timeout", 1).unwrap();
+        assert!(clear_sweep_journal_checked(&journal, &checkpoint, &leases, &admissions, None)
+            .unwrap_err().contains("stale-run:revoked"));
+        assert!(journal.read().unwrap().is_some());
+        let fresh = RunnerLeases::new();
+        fresh.issue("run-7").unwrap();
+        let fresh_lease = fresh.issue("stability-8").unwrap();
+        checkpoint.record_takeover(&TakeoverRecord::new("takeover-1", "run-7", 1,
+            TakeoverReason::LivenessTimeout, 5).unwrap()).unwrap();
+        assert!(clear_sweep_journal_checked(&journal, &checkpoint, &fresh, &admissions, Some(&fresh_lease))
+            .unwrap_err().contains("stale-run:takeover-in-progress"));
+        assert!(journal.read().unwrap().is_some());
+        checkpoint.clear_takeover("takeover-1").unwrap_err(); // unresolved takeovers stay durable
+        let (temp2, checkpoint2) = prepared_store();
+        let journal2 = AutoOcJournalStore::new(temp2.0.clone()).unwrap();
+        journal2.write(&record).unwrap();
+        assert!(clear_sweep_journal_checked(&journal2, &checkpoint2, &fresh, &admissions, Some(&fresh_lease)).is_ok());
+        assert!(journal2.read().unwrap().is_none());
+        journal2.write(&record).unwrap();
+        assert!(clear_sweep_journal_checked(&journal2, &checkpoint2, &fresh, &admissions, None).is_ok());
+        assert!(journal2.read().unwrap().is_none());
+    }
+
+    struct FakeIo {
+        written: Vec<RawTuple>,
+        mismatch: Option<Axis>,
+    }
+
+    impl FakeIo {
+        fn honest() -> Self { Self { written: Vec::new(), mismatch: None } }
+    }
+
+    impl TupleIo for FakeIo {
+        fn write_tuple(&mut self, tuple: &RawTuple) -> Result<(), String> {
+            self.written.push(tuple.clone());
+            Ok(())
+        }
+        fn read_axis(&mut self, axis: Axis) -> Result<AxisRead, String> {
+            if self.mismatch == Some(axis) {
+                return Ok(AxisRead::scalar(axis, Some(-1.0)));
+            }
+            let tuple = tuple();
+            Ok(match axis {
+                Axis::Vf => AxisRead::curve(tuple.vf_curve),
+                other => AxisRead::scalar(other, tuple.scalar(other)),
+            })
+        }
+    }
+
+    fn request<'a>(takeover_id: &'a str) -> TakeoverRequest<'a> {
+        TakeoverRequest {
+            takeover_id, run_id: "run-7", lease_run_id: "stability-7", generation: 2,
+            reason: TakeoverReason::LivenessTimeout, at_ms: 1000,
+            identity: identity(), policy_allows: true, journal: None,
+        }
+    }
+
+    #[test]
+    fn the_axis_mapping_round_trips_every_checkpointed_axis() {
+        let tuple = tuple();
+        let settings = Value::Object(axis_settings(&tuple));
+        for key in ["powerLimitW", "gpuFreqOffsetMhz", "gpuVoltOffsetV", "vramFreqOffsetGts", "vfCurve"] {
+            assert!(settings.get(key).is_some(), "missing {key}");
+        }
+        let state = settings;
+        assert_eq!(tuple_from_state(&state), tuple);
+        for axis in Axis::ALL {
+            let read = axis_read_from_state(&state, axis);
+            assert_eq!(read.axis, axis);
+        }
+    }
+
+    #[test]
+    fn an_all_null_state_is_not_a_baseline() {
+        let tuple = tuple_from_state(&serde_json::json!({}));
+        assert!(tuple.retained_axes.is_empty());
+        assert!(tuple.validate().is_err(), "an empty read must refuse the capture");
+    }
+
+    #[test]
+    fn a_timed_out_drain_blocks_recovery_and_writes_nothing() {
+        let (_temp, store) = prepared_store();
+        let admissions = WriteAdmissions::new();
+        let in_flight = admissions.admit().unwrap();
+        let leases = RunnerLeases::new();
+        let _lease = leases.issue("stability-7").unwrap();
+        let mut io = FakeIo::honest();
+        let step = run_takeover(&store, &leases, &admissions, &request("takeover-1"), |tuple| restore_and_verify(&mut io, tuple)).unwrap();
+        let TakeoverStep::DrainTimeout(record) = step else { panic!("expected a drain timeout") };
+        assert_eq!(record.phase, TakeoverPhase::DrainTimeout);
+        assert!(record.blocks_tuning());
+        assert!(io.written.is_empty(), "an unknown write is never raced with a restore");
+        assert!(store.takeover().unwrap().unwrap().blocks_tuning());
+        in_flight.complete();
+    }
+
+    #[test]
+    fn the_durable_intent_precedes_the_recovery_gate_and_the_drain_follows_it() {
+        let (_temp, store) = prepared_store();
+        let admissions = WriteAdmissions::new();
+        let leases = RunnerLeases::new();
+        let _lease = leases.issue("stability-7").unwrap();
+        // The caller has NOT taken any recovery admission yet: only the
+        // durable intent is recorded at this point.
+        let intent = record_takeover_intent(&store, &leases, &request("takeover-1")).unwrap();
+        assert!(matches!(intent, TakeoverIntent::Recorded(_)), "got {intent:?}");
+        assert!(store.takeover().unwrap().unwrap().blocks_tuning());
+        // Admission is still open: closing and draining belongs under the gate.
+        let probe = admissions.admit().expect("the drain has not started");
+        drop(probe);
+        // Under the caller's admission: drain, then settle.
+        let begin = drain_takeover(&store, &admissions, &request("takeover-1")).unwrap();
+        let TakeoverBegin::Ready(record) = begin else { panic!("expected a drained begin, got {begin:?}") };
+        assert_eq!(record.phase, TakeoverPhase::Drained);
+        assert!(admissions.admit().is_err(), "admission is closed by the drain");
+        let mut io = FakeIo::honest();
+        let step = settle_takeover(&store, &leases, &admissions, &request("takeover-1"),
+            record, |tuple| restore_and_verify(&mut io, tuple)).unwrap();
+        assert!(matches!(step, TakeoverStep::Settled(_)), "got {step:?}");
+        assert!(store.takeover().unwrap().is_none());
+        assert!(admissions.admit().is_ok(), "a settled takeover reopens admission");
+    }
+
+    #[test]
+    fn an_unrecordable_intent_takes_no_gate_and_keeps_the_first_record() {
+        let (_temp, store) = prepared_store();
+        store.record_takeover(&TakeoverRecord::new("takeover-1", "run-7", 2,
+            TakeoverReason::LivenessTimeout, 10).unwrap()).unwrap();
+        let admissions = WriteAdmissions::new();
+        let leases = RunnerLeases::new();
+        let _lease = leases.issue("stability-7").unwrap();
+        let intent = record_takeover_intent(&store, &leases, &request("takeover-2")).unwrap();
+        assert!(matches!(intent, TakeoverIntent::Blocked { .. }), "got {intent:?}");
+        // Nothing drained: the first record still owns the block, and a new
+        // write is still admitted (only the record refuses it downstream).
+        assert_eq!(store.takeover().unwrap().unwrap().takeover_id, "takeover-1");
+        assert!(admissions.admit().is_ok());
+    }
+
+    #[test]
+    fn a_verified_baseline_restore_is_durable_before_the_takeover_clears() {
+        let (_temp, store) = prepared_store();
+        let admissions = WriteAdmissions::new();
+        let leases = RunnerLeases::new();
+        let _lease = leases.issue("stability-7").unwrap();
+        let mut io = FakeIo::honest();
+        let step = run_takeover(&store, &leases, &admissions, &request("takeover-1"), |tuple| restore_and_verify(&mut io, tuple)).unwrap();
+        let TakeoverStep::Settled(record) = step else { panic!("expected settled, got {step:?}") };
+        assert_eq!(record.phase, TakeoverPhase::Restored);
+        assert!(record.may_clear());
+        assert_eq!(io.written, vec![tuple()], "the recorded pre-sweep tuple is what was restored");
+        assert!(store.takeover().unwrap().is_none());
+        // The lease is retired, so a new run can issue a fresh one.
+        assert!(leases.validate(Some(&arc_power_tauri::backend::tuning_takeover::RunnerLease {
+            run_id: "stability-7".into(), generation: 2 })).is_err());
+    }
+
+    #[test]
+    fn unreadable_takeover_journal_never_restores_or_clears_intent() {
+        use arc_power_tauri::backend::auto_oc_journal::AutoOcJournalStore;
+        use std::cell::Cell;
+        let (temp, store) = prepared_store();
+        let journal = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+        std::fs::write(temp.0.join("auto-oc-journal.json"), b"{invalid").unwrap();
+        let admissions = WriteAdmissions::new();
+        let leases = RunnerLeases::new();
+        leases.issue("stability-7").unwrap();
+        let request = request("takeover-unreadable");
+        assert!(matches!(record_takeover_intent(&store, &leases, &request).unwrap(), TakeoverIntent::Recorded(_)));
+        let TakeoverBegin::Ready(record) = drain_takeover(&store, &admissions, &request).unwrap()
+            else { panic!("the empty drain must finish") };
+        let called = Cell::new(false);
+        let result = settle_takeover_with_journal(&store, &journal, &leases, &admissions,
+            &request, record, || panic!("unreadable journal must not read capabilities"), |_| {
+                called.set(true);
+                panic!("unreadable journal must never trigger a restore")
+            });
+        assert!(result.unwrap_err().contains("journal is unreadable"));
+        assert!(!called.get());
+        assert!(store.takeover().unwrap().unwrap().blocks_tuning());
+        assert!(admissions.draining());
+    }
+
+    #[test]
+    fn takeover_checkpoint_authority_requires_fresh_identity() {
+        use std::cell::Cell;
+        let expected = identity();
+        let calls = Cell::new(0);
+        let (current, allowed) = checkpoint_identity_for_takeover(&expected, false, || {
+            calls.set(calls.get() + 1);
+            Ok(expected.clone())
+        });
+        assert_eq!(current, expected);
+        assert!(!allowed);
+        assert_eq!(calls.get(), 0, "baseline-only recovery does not read capabilities");
+        let (current, allowed) = checkpoint_identity_for_takeover(&expected, true, || Err("unavailable".into()));
+        assert_eq!(current, expected);
+        assert!(!allowed, "an unreadable capability identity cannot authorize a checkpoint");
+        let (current, allowed) = checkpoint_identity_for_takeover(&expected, true, || Ok(expected.clone()));
+        assert_eq!(current, expected);
+        assert!(allowed);
+        let mut changed = expected.clone();
+        changed.capability_fingerprint = "c".repeat(64);
+        let (current, allowed) = checkpoint_identity_for_takeover(&expected, true, || Ok(changed.clone()));
+        assert_eq!(current, changed);
+        assert!(allowed, "the authority compares the fresh identity to the checkpoint");
+    }
+
+    #[test]
+    fn baseline_only_takeover_does_not_read_checkpoint_capabilities() {
+        use arc_power_tauri::backend::auto_oc_journal::AutoOcJournalStore;
+        let (temp, store) = prepared_store();
+        let journal = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+        journal.write(&serde_json::json!({
+            "schemaVersion": 1, "runId": "run-7", "deviceKey": "pci:0x8086:0xe20b@3:0.0",
+            "phase": "completed", "attempt": 0, "targetMhz": 50, "lastVerifiedMhz": 0,
+            "stockPowerLimit": 140.0, "stockTempLimit": 85.0, "stockFanMode": "auto",
+            "startedAt": "2026-12-08T00:00:00Z", "updatedAt": "2026-12-08T00:00:01Z"
+        })).unwrap();
+        let admissions = WriteAdmissions::new();
+        let leases = RunnerLeases::new();
+        leases.issue("stability-7").unwrap();
+        let request = request("takeover-baseline");
+        assert!(matches!(record_takeover_intent(&store, &leases, &request).unwrap(), TakeoverIntent::Recorded(_)));
+        let TakeoverBegin::Ready(record) = drain_takeover(&store, &admissions, &request).unwrap()
+            else { panic!("the empty drain must finish") };
+        let mut io = FakeIo::honest();
+        let result = settle_takeover_with_journal(&store, &journal, &leases, &admissions,
+            &request, record, || panic!("baseline-only must not read capabilities"),
+            |tuple| restore_and_verify(&mut io, tuple)).unwrap();
+        let TakeoverStep::Settled(record) = result else { panic!("baseline restore must settle") };
+        assert_eq!(record.recovery.unwrap().authority, "pre-sweep-baseline");
+        assert_eq!(io.written, vec![tuple()]);
+    }
+
+    #[test]
+    fn takeover_uses_only_a_settled_matching_journal_for_checkpoint_restore() {
+        use arc_power_tauri::backend::{auto_oc_journal::AutoOcJournalStore,
+            tuning_checkpoint::{self, HostWindowFacts, StabilityWindow, StabilityWindowRunner, TupleReader}};
+        use std::{cell::Cell, collections::BTreeSet};
+        struct Reader;
+        impl TupleReader for Reader {
+            fn read_complete_tuple(&mut self) -> Result<RawTuple, String> { Ok(tuple()) }
+        }
+        struct Windows;
+        impl StabilityWindowRunner for Windows {
+            fn run_qualifying_window(&mut self, identity: &CheckpointIdentity, binding: &CheckpointBinding,
+                axes: &BTreeSet<Axis>) -> Result<StabilityWindow, String> {
+                tuning_checkpoint::qualify_host_window(HostWindowFacts {
+                    window_id: "fake-window".into(), identity: identity.clone(), binding: binding.clone(),
+                    observed_axes: axes.clone(), required_axes: axes.clone(), artifact_checks: 12,
+                    required_artifact_checks: 1, whea_available: true, other_coverage_complete: true,
+                    duration_ms: 30_000, required_duration_ms: 30_000, started_at_ms: 100, finished_at_ms: 30_100,
+                }, &serde_json::json!({"sampleCount": 10, "workloadEvidence": true,
+                    "artifactChecks": 12, "wheaAvailable": true})).map_err(|error| error.to_string())
+            }
+        }
+        for (phase, changed) in [("applying", false), ("completed", false), ("completed", true)] {
+            let (temp, store) = prepared_store();
+            let candidate = tuning_checkpoint::run_candidate(&store, &mut Reader, &mut Windows,
+                &identity(), &binding(), 1, "checkpoint-1", 31_000).unwrap();
+            store.publish(&candidate).unwrap();
+            // Test-only policy assertion. Production never calls this method.
+            store.enable_accepted_tuple_recovery().unwrap();
+            let journal = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+            journal.write(&serde_json::json!({
+                "schemaVersion": 1, "runId": "run-7", "deviceKey": "pci:0x8086:0xe20b@3:0.0",
+                "phase": phase, "attempt": 0, "targetMhz": 50, "lastVerifiedMhz": 0,
+                "stockPowerLimit": 140.0, "stockTempLimit": 85.0, "stockFanMode": "auto",
+                "startedAt": "2026-12-08T00:00:00Z", "updatedAt": "2026-12-08T00:00:01Z"
+            })).unwrap();
+            let admissions = WriteAdmissions::new();
+            let leases = RunnerLeases::new();
+            leases.issue("stability-7").unwrap();
+            let request = request("takeover-selection");
+            assert!(matches!(record_takeover_intent(&store, &leases, &request).unwrap(), TakeoverIntent::Recorded(_)));
+            let TakeoverBegin::Ready(record) = drain_takeover(&store, &admissions, &request).unwrap()
+                else { panic!("the empty drain must finish") };
+            let identity_reads = Cell::new(0);
+            let mut io = FakeIo::honest();
+            let result = settle_takeover_with_journal(&store, &journal, &leases, &admissions,
+                &request, record, || {
+                    identity_reads.set(identity_reads.get() + 1);
+                    let mut current = identity();
+                    if changed { current.capability_fingerprint = "c".repeat(64); }
+                    Ok(current)
+                }, |tuple| restore_and_verify(&mut io, tuple)).unwrap();
+            if changed {
+                assert!(matches!(result, TakeoverStep::Blocked { .. }));
+                assert!(io.written.is_empty());
+            } else {
+                let TakeoverStep::Settled(record) = result else { panic!("eligible restore must settle") };
+                assert_eq!(record.recovery.unwrap().authority,
+                    if phase == "completed" { "checkpoint" } else { "pre-sweep-baseline" });
+                assert_eq!(io.written, vec![tuple()]);
+            }
+            assert_eq!(identity_reads.get(), usize::from(phase == "completed"));
+        }
+    }
+
+    #[test]
+    fn a_mismatched_read_back_keeps_the_takeover_and_blocks_tuning() {
+        let (_temp, store) = prepared_store();
+        let admissions = WriteAdmissions::new();
+        let leases = RunnerLeases::new();
+        let _lease = leases.issue("stability-7").unwrap();
+        let mut io = FakeIo { written: Vec::new(), mismatch: Some(Axis::Vram) };
+        let step = run_takeover(&store, &leases, &admissions, &request("takeover-1"), |tuple| restore_and_verify(&mut io, tuple)).unwrap();
+        let TakeoverStep::Blocked { record, .. } = step else { panic!("expected blocked, got {step:?}") };
+        assert_eq!(record.phase, TakeoverPhase::Failed);
+        assert!(!record.may_clear());
+        assert!(store.takeover().unwrap().unwrap().blocks_tuning(), "evidence is retained");
+    }
+
+    #[test]
+    fn an_incomplete_baseline_blocks_without_a_write() {
+        let temp = Temp::new();
+        let store = TuningCheckpointStore::new(temp.0.clone()).unwrap();
+        let admissions = WriteAdmissions::new();
+        let leases = RunnerLeases::new();
+        let _lease = leases.issue("stability-7").unwrap();
+        let mut io = FakeIo::honest();
+        let step = run_takeover(&store, &leases, &admissions, &request("takeover-1"), |tuple| restore_and_verify(&mut io, tuple)).unwrap();
+        let TakeoverStep::Blocked { reason, .. } = step else { panic!("expected blocked, got {step:?}") };
+        assert!(reason.contains("no recovery target"));
+        assert!(io.written.is_empty());
+    }
+
+    #[test]
+    fn a_second_takeover_is_busy_while_the_first_is_unresolved() {
+        let (_temp, store) = prepared_store();
+        let admissions = WriteAdmissions::new();
+        let leases = RunnerLeases::new();
+        let _lease = leases.issue("stability-7").unwrap();
+        let in_flight = admissions.admit().unwrap();
+        let mut io = FakeIo::honest();
+        run_takeover(&store, &leases, &admissions, &request("takeover-1"), |tuple| restore_and_verify(&mut io, tuple)).unwrap();
+        // The first drain is still open with an unknown write.
+        let step = run_takeover(&store, &leases, &admissions, &request("takeover-2"), |tuple| restore_and_verify(&mut io, tuple)).unwrap();
+        assert!(matches!(step, TakeoverStep::Blocked { .. } | TakeoverStep::DrainTimeout(_)));
+        in_flight.complete();
+    }
+
+    #[test]
+    fn mediation_is_skipped_without_a_run_and_refused_after_a_takeover() {
+        let temp = Temp::new();
+        let store = TuningCheckpointStore::new(temp.0.clone()).unwrap();
+        let leases = RunnerLeases::new();
+        let args = wire::encode_json(&serde_json::json!([0, {"powerLimitW": 100.0}])).unwrap();
+        assert!(MediationTicket::begin(&store, &leases, "apply-settings", &args, 5).unwrap().is_none());
+        let (_temp, store) = prepared_store();
+        store.record_takeover(&TakeoverRecord::new("takeover-1", "run-7", 2,
+            TakeoverReason::LivenessTimeout, 10).unwrap()).unwrap();
+        // A takeover owns the card: the runner write is refused, not mediated.
+        let refusal = MediationTicket::begin(&store, &leases, "apply-settings", &args, 5).unwrap_err();
+        assert!(refusal.contains("stale-run:takeover-in-progress"), "{refusal}");
+    }
+
+    #[test]
+    fn a_revoked_run_refuses_a_mediated_apply_even_without_a_presented_lease() {
+        let (_temp, store) = prepared_store();
+        let leases = RunnerLeases::new();
+        let _lease = leases.issue("run-7").unwrap();
+        leases.revoke("run-7", "liveness-timeout", 10).unwrap();
+        let args = wire::encode_json(&serde_json::json!([0, {"gpuFreqOffsetMhz": 150.0}])).unwrap();
+        // The durable record names the run, so the legacy no-lease payload is
+        // still fenced against the live lease book.
+        let refusal = MediationTicket::begin(&store, &leases, "apply-settings", &args, 5).unwrap_err();
+        assert!(refusal.contains("stale-run:revoked"), "{refusal}");
+    }
+
+    #[test]
+    fn a_presented_lease_must_be_current_and_well_formed() {
+        let (_temp, store) = prepared_store();
+        let leases = RunnerLeases::new();
+        let lease = leases.issue("run-7").unwrap();
+        let payload = |lease: Value| wire::encode_json(&serde_json::json!(
+            [0, {"gpuFreqOffsetMhz": 150.0}, {"runnerLease": lease}])).unwrap();
+        // The current lease mediates the write.
+        assert!(MediationTicket::begin(&store, &leases,
+            "apply-settings", &payload(serde_json::json!({"runId": "run-7", "generation": lease.generation})), 5)
+            .unwrap().is_some());
+        // A forged generation is refused by the live book.
+        let refusal = MediationTicket::begin(&store, &leases, "apply-settings",
+            &payload(serde_json::json!({"runId": "run-7", "generation": 99})), 5).unwrap_err();
+        assert!(refusal.contains("stale-run:generation-mismatch"), "{refusal}");
+        // An unknown run cannot borrow authority.
+        let refusal = MediationTicket::begin(&store, &leases, "apply-settings",
+            &payload(serde_json::json!({"runId": "run-9", "generation": 1})), 5).unwrap_err();
+        assert!(refusal.contains("stale-run:lease-missing"), "{refusal}");
+        // A malformed lease is refused, never treated as absent.
+        let refusal = MediationTicket::begin(&store, &leases, "apply-settings",
+            &payload(serde_json::json!({"runId": "run-7"})), 5).unwrap_err();
+        assert!(refusal.contains("no generation"), "{refusal}");
+        // After revocation the same presented lease is stale.
+        leases.revoke("run-7", "liveness-timeout", 10).unwrap();
+        let refusal = MediationTicket::begin(&store, &leases, "apply-settings",
+            &payload(serde_json::json!({"runId": "run-7", "generation": lease.generation})), 5).unwrap_err();
+        assert!(refusal.contains("stale-run:revoked"), "{refusal}");
+    }
+
+    #[test]
+    fn an_unreadable_checkpoint_refuses_a_mediated_apply() {
+        let temp = Temp::new();
+        std::fs::write(temp.0.join("tuning-checkpoint.json"), b"{not json").unwrap();
+        let store = TuningCheckpointStore::new(temp.0.clone()).unwrap();
+        let leases = RunnerLeases::new();
+        let args = wire::encode_json(&serde_json::json!([0, {"gpuFreqOffsetMhz": 150.0}])).unwrap();
+        let refusal = MediationTicket::begin(&store, &leases, "apply-settings", &args, 5).unwrap_err();
+        assert!(refusal.contains("unreadable"), "{refusal}");
+    }
+
+    #[test]
+    fn a_mediated_apply_persists_its_intent_before_dispatch_and_accounts_for_it() {
+        let (_temp, store) = prepared_store();
+        let leases = RunnerLeases::new();
+        let args = wire::encode_json(&serde_json::json!([0, {"gpuFreqOffsetMhz": 150.0}])).unwrap();
+        let ticket = MediationTicket::begin(&store, &leases, "apply-settings", &args, 5).unwrap()
+            .expect("a checkpointed run mediates the write");
+        assert_eq!(ticket.intent().generation, 1);
+        assert!(store.current().unwrap().ledger.pending.is_some());
+        ticket.complete(WriteOutcome::Completed, Some(&tuple()), 20);
+        let document = store.current().unwrap();
+        assert!(document.ledger.pending.is_none());
+        assert_eq!(document.ledger.records.len(), 1);
+    }
+}

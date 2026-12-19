@@ -29,7 +29,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { CdpClient } from './cdp.mjs';
-import { createMockRoot, launchHost, resolveExecutable, seedSettings } from './launch.mjs';
+import { createMockRoot, launchHost, resolveExecutable, seedSettings, setRecoveredRetestFixture } from './launch.mjs';
 import { SUITES } from './suites.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -256,7 +256,8 @@ async function run(options) {
     await cdp.waitFor(`document.readyState === 'complete' || document.readyState === 'interactive'`, { timeoutMs: options.timeout, description: 'document ready' });
     summary.userAgent = await cdp.evaluate('navigator.userAgent');
     summary.boot = await settleBoot(cdp, options.timeout);
-    const context = { cdp, timeoutMs: options.timeout, boot: summary.boot };
+    const context = { cdp, timeoutMs: options.timeout, boot: summary.boot,
+      setRecoveredRetestFixture: fixture => setRecoveredRetestFixture(mockRoot, fixture) };
     for (const name of options.suites) {
       const suite = SUITES[name];
       const steps = [];

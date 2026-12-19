@@ -95,6 +95,51 @@ async function clickProfileRowButton(ctx, name, label) {
 }
 
 export const SUITES = {
+  'recovered-retest': {
+    description: 'Mock-only recovered retest status, reload and fail-closed start',
+    steps: [{
+      name: 'retest-variants-and-reload',
+      async run(ctx) {
+        const fixtures = [
+          ['available', '60-second test'], ['recovery_pending', 'recovery is pending'],
+          ['authority_unproven', 'authority could not be established'],
+          ['reconciliation_required', 'until recovery is reconciled'],
+          ['device_unavailable', 'device is unavailable'], ['no_proven_candidate', 'No proven settings'],
+          ['not_supported', 'not supported yet'], ['consumed', 'no longer available'], ['stale', 'out of date'],
+        ];
+        for (const [fixture, expected] of fixtures) {
+          ctx.setRecoveredRetestFixture(fixture);
+          const loaded = new Promise(resolve => {
+            const off = ctx.cdp.on('Page.loadEventFired', () => { off(); resolve(); });
+          });
+          await ctx.cdp.send('Page.reload');
+          await loaded;
+          if (fixture === 'not_supported') {
+            await ctx.cdp.waitFor(`typeof window.arcPower?.recoveredRetestStatus === 'function' && !!document.querySelector('.card-grid .device-card')`,
+              { timeoutMs: ctx.timeoutMs, description: 'bridge and ordinary startup ready' });
+            const status = await ctx.cdp.evaluate('window.arcPower.recoveredRetestStatus()');
+            if (status.state !== 'unavailable' || status.reason !== 'not_supported') throw new Error('unsupported fixture status missing');
+            const displayed = await ctx.cdp.evaluate(`Array.from(document.querySelectorAll('.toast')).some(t => (t.textContent ?? '').includes(${q(expected)}))`);
+            if (displayed) throw new Error('unsupported status appeared on ordinary startup');
+          } else {
+            await ctx.cdp.waitFor(`Array.from(document.querySelectorAll('.toast')).some(t => (t.textContent ?? '').includes(${q(expected)}))`,
+              { timeoutMs: ctx.timeoutMs, description: `retest ${fixture} after reload` });
+          }
+          const hasAction = await ctx.cdp.evaluate(`Array.from(document.querySelectorAll('button')).some(b => (b.textContent ?? '').includes('Retest recovered settings'))`);
+          if (hasAction) throw new Error(`unexpected retest button for ${fixture}`);
+        }
+        ctx.setRecoveredRetestFixture('available');
+        const results = await ctx.cdp.evaluate(`Promise.all([
+          window.arcPower.startRecoveredRetest({offerId:'mock-offer',revision:'old'}),
+          window.arcPower.startRecoveredRetest({offerId:'mock-offer',revision:'mock-revision'}),
+          window.arcPower.startRecoveredRetest({offerId:'mock-offer',revision:'mock-revision'})])`);
+        if (results.some(result => result.outcome !== 'rejected') || results[0].status.state !== 'stale') {
+          throw new Error(`retest rejection mismatch: ${JSON.stringify(results)}`);
+        }
+        return 'all nine statuses read on reload; ordinary unsupported startup stays quiet; no CTA; stale identity and repeated start reject';
+      },
+    }],
+  },
   dashboard: {
     description: 'Shell chrome, dashboard cards and the live Performance Pulse',
     steps: [

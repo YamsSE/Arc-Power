@@ -802,3 +802,180 @@ The Auto-OC journal schema stays **2**; changes are additive:
   read-back. The journal still accepts `stockVfCurve` for the lease.
 - **B4**: surface the block in the Stability UI/report list, including the
   loud failed state, the pending window and `lkgError`.
+
+## Host-owned tuning checkpoint authority (VRAM recovery, Phase 2)
+
+The LKG store restores a tuple the user already proved *in this session*. The
+VRAM-recovery work adds a stricter, separately persisted proof for a
+multi-axis tuple (power, core, voltage, VF, VRAM): `backend::tuning_checkpoint`
+in `%APPDATA%\ArcPower\tuning-checkpoint.json`. It is not an LKG substitute
+and never writes or relaxes `tuning-lkg.json`.
+
+- **Host evidence only.** The complete raw supported tuple is read natively.
+  A `StabilityWindow` carries host provenance, a host window id, the native
+  classifier's outcome AND verdict class, and coverage of every required axis
+  (a VRAM/multi-axis window must observe VRAM) plus artifact/workload/WHEA
+  coverage. A renderer-asserted window is refused; an explicit driver default
+  (`Some(0)`) is kept distinct from an unsupported axis (absent).
+- **Pre-sweep baseline first.** The pre-sweep tuple is captured and flushed
+  before the first sweep write. An incomplete read refuses the sweep; it is
+  never recorded as a partial baseline.
+- **Candidate rule.** A checkpoint is published only when the pre-window read,
+  a qualifying identity-bound window and the post-window read all agree, the
+  read provenance matches the binding, and no write, device change, reset,
+  unknown mutation, timeout or competing operation intervened.
+- **Write coordination.** Every mutation takes a persisted write intent that
+  advances the generation BEFORE dispatch. A crash leaves the intent pending,
+  so a later tuple can never look untouched; an unaccounted mutation is
+  sticky. The checkpoint is a historical restore candidate across later
+  accounted writes, never proof the hardware is currently there. A failed
+  rung is recorded beside, never over, the last passing checkpoint.
+- **Mediation gate.** Accepted-tuple recovery stays DISABLED (baseline-only)
+  until the host admission explicitly asserts that every mutation path
+  participates. This slice does not wire that admission: Phase 3 owns the
+  `main.rs` fencing/recovery-admission work.
+- **Corrupt is never overwritten.** Exact schema version, `deny_unknown_fields`,
+  whole-document validation and the existing atomic replace mean a torn,
+  future, tampered or mismatched document grants no authority and keeps its
+  bytes.
+- **Grid reconciliation.** `gpu_units::clamp_and_snap` remains the
+  JavaScript-parity oracle (zero-anchored drift guard). The native apply path
+  uses `clamp_and_snap_device_grid`, which keeps the min-anchored capability
+  grid so a planned rung is never silently re-rounded.
+## Runner leases, liveness and native takeover (VRAM recovery, Phase 3)
+
+The checkpoint authority above answers "what tuple did the host prove". Phase 3
+answers "may this runner still act on it". It is implemented by
+`backend::tuning_takeover` plus the host wiring in `native_checkpoint.rs`.
+
+### Lease and stale-run fencing
+
+- Every Stability run is issued a host lease `{runId, generation}` at start;
+  the generation only increases. Revocation bumps it, so the old value can
+  never match again.
+- Runner actions that can write, start/cancel a relevant window, move run
+  state or clear recovery evidence validate the lease at dispatch. A refusal
+  is the typed stale-run error (`stale-run:<code> runId=...`), never host
+  prose: `lease-missing`, `run-mismatch`, `generation-mismatch`, `revoked`,
+  `takeover-in-progress`.
+- The durable sweep run id is bound to the same lease book when the pre-sweep
+  baseline is captured. A revoked generation refuses `stability-run-cancel`,
+  `auto-oc-journal-write` and `auto-oc-journal-clear` with no side effect,
+  while `stability-run-status` stays readable (a takeover may be observed,
+  never inherited).
+- `apply-settings` carries an optional `opts.runnerLease` `{runId,
+  generation}`; the apply worker validates it against the live lease book in
+  `MediationTicket::begin` before any write is dispatched. Even without a
+  presented lease, a checkpointed run is fenced by `validate_active` on its
+  durable run id, so a revoked or takeover-owned sweep can never write. A
+  malformed lease is refused, never treated as absent.
+- `auto-oc-journal-clear` is a runner action too: it validates the pending
+  record's run and refuses while a takeover record is unresolved or the
+  journal/checkpoint is unreadable (evidence is kept, never guessed away).
+- The Auto Tuning renderer presents its host-issued Stability lease in the
+  optional `runnerLease` options on cancel and journal clear, including result
+  review. The host rejects malformed, revoked or stale presented leases, and
+  independently fences the durable journal run when the lease is absent. A
+  lease is never reconstructed from a journal. Cancel and clear retain an
+  admission guard and serialize their check/effect with lease revocation;
+  journal removal also verifies the inspected record still matches.
+- A run that was never leased keeps the legacy path: the older renderer sends
+  no lease, and the host must not break it while the renderer adoption lands.
+
+### Liveness challenge
+
+A WebView2 GPU-process fault (or an unresponsive renderer) during an active
+run records the render fault as run evidence and sends a challenge bound to
+`{challengeId, runId, generation}`; the status push carries it
+(`livenessChallenge`) and the runner answers on
+`stability-run-liveness-ack`. The runner has **2 s**:
+
+- a valid ack settles the challenge as acknowledged. The run continues, but the
+  fault stays in the evidence and the existing classifier still decides the
+  window: an ack proves liveness, not stability. A render fault is always
+  filed as a fixed `render-fault` **inconclusive** finding, so an
+  acknowledged fault can complete but never pass, and `abortReason:
+  render-fault` is never left unattributed. The fatal taxonomy is unchanged;
+- an invalid ack (wrong run/generation/challenge, or late) is rejected and can
+  never revive the challenge;
+- no ack, a destroyed renderer or an invalid answer after the deadline starts
+  the takeover.
+
+### Takeover
+
+The takeover sequence is fixed and durable-first:
+
+1. revoke the runner generation (both the window lease and the checkpoint run
+   lease), so every later action is stale;
+2. finish the unresponsive run (a runner that acknowledged in the race keeps
+   its run);
+3. persist the takeover intent in the checkpoint document - the durable step,
+   BEFORE any gate;
+4. take the single Stability recovery admission (`RecoveryFlight`) and the
+   established gate order: RecoveryFlight -> SAVE_QUEUE -> apply FIFO turn ->
+   process apply lock -> write fence -> journal mutex;
+5. close write admission and drain every already-admitted write/window
+   operation with a **5 s** deadline;
+6. select the last eligible host checkpoint when policy permits, otherwise the
+   recorded complete pre-sweep baseline;
+7. restore it and verify EVERY axis by an independent read;
+8. record the result and clear the takeover only when the restore was verified
+   and the durable transition succeeded.
+
+Checkpoint selection inspects the actual journal only after the admission
+drain and under the recovery write gates. Admitted sweep-journal updates are
+included in that drain; a timed-out manual-lease worker retains its write
+fence. A pending journal permits only the baseline, a completed matching
+journal can associate an otherwise eligible checkpoint, and a missing journal
+does not manufacture an association. An unreadable journal blocks recovery
+and keeps the durable takeover rather than being treated as absent. This does
+not assert `mediationComplete` or enable checkpoint recovery in production.
+If that admission is established later, a settled matching record also requires
+a fresh identity-bound capability and unit fingerprint before checkpoint
+selection. This read never invokes the reversible fan probe; a failed read
+falls back to baseline-only, and a changed identity cannot authorize the
+stored checkpoint. Baseline-only recovery does not perform that read.
+
+A drain timeout does **not** cancel an unknown hardware write: the takeover
+stays in `drain-timeout`, keeps the gate and the evidence, and issues no
+competing restore. A failed or partial restore is kept as `failed`, visible and
+blocking. An incomplete or unreadable baseline is a refusal that blocks tuning,
+never a "defaults" restore: the driver-default reset remains the separate
+`reset-to-defaults` operation, explicitly verified.
+
+The durable takeover record lives in `tuning-checkpoint.json`
+(`takeover`), written before any gate is taken. `auto-oc-journal-write` and
+journal recovery refuse while it is unresolved, so a crash mid-takeover is
+visible and blocking on the next start instead of looking like a clean run.
+
+### Mediation status
+
+Every native apply on the shared apply worker takes a write-admission guard,
+validates the runner lease against the live lease book, and - when a sweep is
+active - a persisted checkpoint write intent before the setter. Gated recovery
+patches and whole-device driver resets are recorded as unaccounted mutations
+instead. The host does **not** assert
+`mediationComplete`: accepted-tuple recovery remains disabled and recovery is
+baseline-only until a later slice proves every mutation path participates.
+
+### Bridge surface
+
+`stability-run-liveness-ack` is the only new invoke channel (main role); the
+status document adds `runnerLease` and `livenessChallenge`. The private
+transport and role model are unchanged.
+
+The Auto Tuning core and VF runners subscribe while their run is active and
+answer a challenge immediately, only after the start response established the
+matching run and generation. A challenge arriving during start is held until
+that response; a reloaded renderer cannot adopt another run's lease. Duplicate
+and already-expired challenges are not answered again. A refusal or failed
+bridge call stops the renderer runner and warns that recovery may be in
+progress; it does not claim that recovery succeeded. An accepted answer does
+not remove render-fault evidence or establish stability.
+
+### Verification limits
+
+Leases, challenge races, drain outcomes, takeover phases and the per-axis
+read-back are verified by native unit tests with fake hardware. No live GPU,
+WebView2 or driver proof has been performed; a live run remains an approval
+gate.

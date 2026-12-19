@@ -18,6 +18,7 @@ export interface WriteBinding { deviceId: number; expectedTarget: ExpectedGpuApp
 type BoundaryApi = Pick<ArcPowerApi, 'getCurrentSettings' | 'getCapabilities' | 'ocModeSet' | 'profilesList' | 'profilesSave' | 'profilesActivateSnapshot' | 'autoOcJournalClear' | 'recoveryTransaction'>;
 export function createDeferredResultOperations(deps: {
   api: BoundaryApi;
+  clearJournal?: () => Promise<unknown>;
   currentBinding: () => WriteBinding | null;
   selection: () => { deviceId: number | null; expectedTarget: ExpectedGpuApplyTarget | null };
   applyPatch: (patch: Settings, binding: WriteBinding | null) => Promise<ApplyResponse>;
@@ -26,7 +27,10 @@ export function createDeferredResultOperations(deps: {
   recordCleanup: (result: ReturnType<typeof vfResultResponse>, key: string) => void;
   baselineMeanMhz: () => number | null | undefined;
 }) {
-  const { api, currentBinding, applyPatch, applyWithDeadline } = deps;
+  const { currentBinding, applyPatch, applyWithDeadline } = deps;
+  const api: BoundaryApi = deps.clearJournal
+    ? { ...deps.api, autoOcJournalClear: async () => { await deps.clearJournal!(); return null; } }
+    : deps.api;
   const bindingForSnapshot = (snapshot: RunSnapshot): WriteBinding => ({ deviceId: snapshot.deviceId, expectedTarget: snapshot.expectedTarget, caps: snapshot.caps });
   function driverFailureError(summary: string, payload: unknown): Error {
     let diagnostic = '';
