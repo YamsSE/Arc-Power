@@ -67,13 +67,16 @@ export function ghzFreqText(mhz: number | null | undefined): string {
 }
 
 /** Shared clock presentation; never invent a live frequency or source. */
-export function cpuClockDisplay(mhz: number | null | undefined, baseMhz: number | null | undefined, source: import('../types.ts').TelemetrySample['cpuFreqSource']): { value: string; unit: string; title: string } {
+export function cpuClockDisplay(mhz: number | null | undefined, _baseMhz: number | null | undefined, source: import('../types.ts').TelemetrySample['cpuFreqSource']): { value: string; unit: string; title: string } {
   const value = ghzFreq(mhz);
-  const base = ghzFreq(baseMhz);
   const estimated = value !== '-' && (source === 'pdh-estimate' || source === 'power-information' || source === 'registry-base');
   return {
     value,
-    unit: value === '-' || base === '-' ? 'GHz' : `GHz · base ${base} GHz`,
+    // Display-only (user request): the base-frequency suffix ('GHz · base
+    // 3.5 GHz') is redundant next to the actual clock on both the
+    // Monitoring tile and the Dashboard live row, so the unit is plain
+    // 'GHz'. The baseMhz parameter is retained for call-site compatibility.
+    unit: 'GHz',
     title: estimated ? `Estimated CPU clock (${source})` : '',
   };
 }

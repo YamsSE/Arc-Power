@@ -26,9 +26,10 @@ pub fn trusted_url(label: &str, url: &url::Url) -> bool {
 
 pub fn passive(role: &str) -> bool { matches!(role, "overlay" | "recording-toast" | "recording-status-pill") }
 
+// keep in sync with DEFAULT_THEME (pure/theme.ts); enforced by test/theme-mirror.test.js
 pub fn theme_background(theme: &str) -> Option<(u8, u8, u8)> {
     match theme {
-        "dark" => Some((0x0f, 0x11, 0x16)), "midnight" => Some((0x0b, 0x10, 0x20)),
+        "classic" => Some((0x07, 0x0a, 0x1c)), "dark" => Some((0x07, 0x0a, 0x1c)), "midnight" => Some((0x0b, 0x10, 0x20)),
         "light" => Some((0xf2, 0xf4, 0xf8)), "red" => Some((0x1a, 0x0d, 0x10)),
         "yellow" => Some((0x1a, 0x16, 0x08)), _ => None,
     }
@@ -82,7 +83,7 @@ mod tests {
 
     #[test]
     fn native_first_paint_matches_all_software_themes() {
-        for theme in ["dark", "midnight", "light", "red", "yellow"] { assert!(theme_background(theme).is_some()); }
+        for theme in ["classic", "dark", "midnight", "light", "red", "yellow"] { assert!(theme_background(theme).is_some()); }
         assert_eq!(theme_background("midnight"), Some((11, 16, 32)));
         assert!(theme_background("system").is_none());
     }

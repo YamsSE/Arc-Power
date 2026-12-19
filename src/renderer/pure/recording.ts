@@ -1,7 +1,22 @@
 // User-facing recording messages stay independent of the bundled runtime's
 // internal product name.
 
-import type { DeviceInfo, RecordingEncoderState } from '../types.ts';
+import type { DeviceInfo, RecordingCaptureTarget, RecordingCaptureTargets, RecordingEncoderState, RecordingResolution, RecordingSettings, RecordingSettingsPatch, RecordingTargetUsage } from '../types.ts';
+
+/** True only when the host reports the mock backend (health.backend === 'mock').
+ *  A mock run has no capture runtime, recording hub actions, pill, toasts or
+ *  media playback, so recording surfaces render an explicit unavailable state
+ *  instead of starting work that can only fail. */
+export function isMockHost(health: { backend?: string } | null | undefined): boolean {
+  return health?.backend === 'mock';
+}
+
+// The one copy both recording surfaces (the page and the Advanced Overlay)
+// show on a mock host. The media line matches the host's mock media 404 body
+// exactly, so the UI never invents a different message for the same failure.
+export const RECORDING_MOCK_UNAVAILABLE_TITLE = 'Recording is unavailable in mock mode';
+export const RECORDING_MOCK_UNAVAILABLE_DETAIL = 'Recordings need the native recording runtime on a real host.';
+export const RECORDING_MOCK_MEDIA_MESSAGE = 'Media playback is unavailable in mock mode';
 
 export const RECORDING_BITRATE_RANGES = {
   default: { min: 4000, max: 8000, step: 100, default: 8000, label: '4,000–8,000 Kbps' },
@@ -139,6 +154,9 @@ type RecordingGpuLike = Pick<DeviceInfo, 'name' | 'pciVendorId' | 'gpuVendor' | 
   bdf?: Partial<RecordingAdapterBdf> | null;
   osController?: { luid?: unknown } | null;
   osLuid?: unknown;
+  luid?: unknown;
+  adapterLuid?: unknown;
+  utilizationLuid?: unknown;
 };
 type RecordingEncoderLike = Pick<RecordingEncoderState, 'type' | 'description' | 'probeValid' | 'startTested' | 'startSupported'> & {
   deviceKey?: string | null;
@@ -221,22 +239,57 @@ function integerOf(value: unknown): number | null {
   return Number.isSafeInteger(number) ? number : null;
 }
 
-function luidOf(value: unknown): string | null {
-  if (typeof value === 'string' && value.trim()) return value.trim();
-  if (typeof value === 'number' || typeof value === 'bigint') return String(value);
-  if (Array.isArray(value) && value.length >= 2) {
-    const low = luidOf(value[0]);
-    const high = luidOf(value[1]);
-    return low && high ? `${high}:${low}` : null;
+function luidPartOf(value: unknown): number | null {
+  if (typeof value === 'bigint') {
+    const number = Number(value);
+    return Number.isSafeInteger(number) ? number : null;
   }
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? value : null;
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (!/^-?(?:0x)?[0-9a-f]+$/i.test(text)) return null;
+  const base = /^-?0x/i.test(text) || /[a-f]/i.test(text) ? 16 : 10;
+  const number = Number.parseInt(text, base);
+  return Number.isSafeInteger(number) ? number : null;
+}
+
+function formatLuidOf(low: unknown, high: unknown): string | null {
+  const lowPart = luidPartOf(low);
+  const highPart = luidPartOf(high);
+  if (lowPart === null || highPart === null) return null;
+  const hex = (part: number) => `0x${(part >>> 0).toString(16).padStart(8, '0').toUpperCase()}`;
+  return `${hex(highPart)}:${hex(lowPart)}`;
+}
+
+/** Normalize a DXGI LUID to Ascent's hex pair, or null when malformed.
+ *  A bare number/string is not a LUID and is never coerced into one. */
+function luidOf(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const match = value.trim().match(/^(-?(?:0x)?[0-9a-f]+):(-?(?:0x)?[0-9a-f]+)$/i);
+    return match ? formatLuidOf(match[2], match[1]) : null;
+  }
+  if (Array.isArray(value) && value.length >= 2) return formatLuidOf(value[0], value[1]);
   if (!value || typeof value !== 'object') return null;
   const record = value as Record<string, unknown>;
   const low = record.low ?? record.LowPart ?? record.lowPart;
   const high = record.high ?? record.HighPart ?? record.highPart;
-  if (low !== undefined && high !== undefined) {
-    const lowText = luidOf(low);
-    const highText = luidOf(high);
-    return lowText && highText ? `${highText}:${lowText}` : null;
+  if (low === undefined || high === undefined) return null;
+  return formatLuidOf(low, high);
+}
+
+/** Unified LUID precedence: first normalizable candidate wins, malformed
+ *  values are skipped. OS-only adapters may only carry utilizationLuid. */
+function deviceLuidOf(device: RecordingGpuLike): string | null {
+  const candidates: unknown[] = [
+    device?.osLuid,
+    device?.osController?.luid,
+    device?.luid,
+    device?.adapterLuid,
+    device?.utilizationLuid,
+  ];
+  for (const candidate of candidates) {
+    const luid = luidOf(candidate);
+    if (luid) return luid;
   }
   return null;
 }
@@ -260,7 +313,7 @@ export function recordingAdapterTargetOf(device: RecordingGpuLike): RecordingAda
   if (deviceKey) target.deviceKey = deviceKey;
   const bdf = bdfOf(device?.bdf);
   if (bdf) target.bdf = bdf;
-  const luid = luidOf(device?.osLuid ?? device?.osController?.luid);
+  const luid = deviceLuidOf(device);
   if (luid) target.luid = luid;
   return Object.keys(target).length ? target : null;
 }
@@ -281,13 +334,16 @@ function normalizedTarget(value: unknown): RecordingAdapterTarget | null {
 }
 
 function compactTargetOf(target: RecordingAdapterTarget): Record<string, unknown> {
-  // The runtime resolves encoder hardware through the DXGI LUID. Keep BDF and
-  // deviceKey as app-side identity evidence, but never reduce a concrete
-  // encoder choice to an ordinal or to a BDF that the recording runtime cannot
-  // resolve by itself.
+  // The runtime resolves encoder hardware through the DXGI LUID, so a LUID
+  // pins the adapter on its own. Without one, keep BOTH app-side identity
+  // fields (deviceKey and BDF) for start-time inventory resolution instead
+  // of reducing the choice to a BDF alone; the start path resolves that
+  // evidence to a LUID and never sends a BDF-only target to the runtime.
   if (target.luid) return { l: target.luid };
-  if (target.bdf) return { b: [target.bdf.domain, target.bdf.bus, target.bdf.device, target.bdf.function] };
-  return { k: target.deviceKey };
+  const compact: Record<string, unknown> = {};
+  if (target.deviceKey) compact.k = target.deviceKey;
+  if (target.bdf) compact.b = [target.bdf.domain, target.bdf.bus, target.bdf.device, target.bdf.function];
+  return compact;
 }
 
 function base64UrlEncode(value: string): string {
@@ -497,7 +553,287 @@ export function recordingGpuEncoderRows(
   return rows.length ? rows : [{ deviceKey: null, deviceName: 'Detected GPU', encoderLabels: labels }];
 }
 
+function isGenericRecordingErrorDetail(message: string): boolean {
+  const normalized = message.trim().toLowerCase();
+  return normalized === ''
+    || ['error', 'failed', 'failure', 'command failed', 'ascent command failed', 'recording failed',
+      'recording engine command failed', 'engine error', 'unknown error', 'unknown'].includes(normalized);
+}
+
 export function recordingMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  return message.replace(/ascent(?:-obs)?/gi, 'recording engine');
+  const cleaned = message.replace(/ascent(?:-obs)?/gi, 'recording engine');
+  const rawCode = (error as { code?: unknown } | null)?.code;
+  const code = typeof rawCode === 'number' && Number.isFinite(rawCode)
+    ? Math.trunc(rawCode)
+    : typeof rawCode === 'string' && /^-?\d+$/.test(rawCode.trim())
+      ? Number.parseInt(rawCode.trim(), 10)
+      : null;
+  if (code !== null && isGenericRecordingErrorDetail(cleaned)) {
+    return `Recording failed (engine error ${code})`;
+  }
+  return cleaned;
+}
+
+// ---------------------------------------------------------------------------
+// Shared Recording page / advanced-overlay quick-settings helpers.
+// Both surfaces render the same settings through different presentations
+// (CSS classes and grouped-vs-flat dropdowns), so settings cloning, option
+// construction, and preset lists live here once. Where the surfaces had
+// drifted, the Recording page is canonical: capture-target groups keep the
+// primary-display resolution and saved-target fallback, and converting a
+// selected key back into a target keeps executablePath/windowClass.
+// ---------------------------------------------------------------------------
+
+export function cloneRecordingSettings(value: RecordingSettings): RecordingSettings {
+  return {
+    ...value,
+    keyframeIntervalSec: normalizeKeyframeIntervalSec(value.keyframeIntervalSec),
+    targetUsage: normalizeTargetUsage(value.targetUsage),
+    bFrames: normalizeBFrames(value.bFrames),
+    audio: {
+      ...value.audio,
+      microphone: { ...value.audio.microphone },
+      system: { ...value.audio.system },
+      customProcesses: [...value.audio.customProcesses],
+    },
+    hotkeys: { ...value.hotkeys },
+    captureTarget: { ...value.captureTarget },
+  };
+}
+
+export function mergeRecordingSettings(base: RecordingSettings, patch: RecordingSettingsPatch): RecordingSettings {
+  const audioPatch = patch.audio;
+  return {
+    ...base,
+    ...patch,
+    audio: {
+      ...base.audio,
+      ...(audioPatch ?? {}),
+      microphone: { ...base.audio.microphone, ...(audioPatch?.microphone ?? {}) },
+      system: { ...base.audio.system, ...(audioPatch?.system ?? {}) },
+      customProcesses: audioPatch?.customProcesses ? [...audioPatch.customProcesses] : [...base.audio.customProcesses],
+    },
+    hotkeys: { ...base.hotkeys, ...(patch.hotkeys ?? {}) },
+    captureTarget: { ...base.captureTarget, ...(patch.captureTarget ?? {}) },
+    // Explicit null (Auto) in the patch wins over base; an absent/undefined
+    // patch field keeps base. Either way the result is validated, so a
+    // missing or out-of-range value on both sides normalizes to Auto (null).
+    keyframeIntervalSec: normalizeKeyframeIntervalSec(
+      patch.keyframeIntervalSec !== undefined ? patch.keyframeIntervalSec : base.keyframeIntervalSec,
+    ),
+    targetUsage: normalizeTargetUsage(
+      patch.targetUsage !== undefined ? patch.targetUsage : base.targetUsage,
+    ),
+    bFrames: normalizeBFrames(patch.bFrames !== undefined ? patch.bFrames : base.bFrames),
+  } as RecordingSettings;
+}
+
+export const RECORDING_RESOLUTION_OPTIONS: Array<[RecordingResolution, string]> = [
+  ['default', 'Auto (source)'],
+  ['480p', '480p'],
+  ['720p', '720p'],
+  ['900p', '900p'],
+  ['1080p', '1080p'],
+  ['1440p', '1440p'],
+  ['4k', '4K'],
+];
+
+export function recordingResolutionLabel(resolution: string): string {
+  return RECORDING_RESOLUTION_OPTIONS.find(([id]) => id === resolution)?.[1] ?? resolution;
+}
+
+export const RECORDING_FPS_PRESETS: readonly number[] = [30, 60, 120];
+export const RECORDING_FPS_MIN = 1;
+export const RECORDING_FPS_MAX = 360;
+
+export function clampRecordingFps(value: number): number {
+  return Math.min(RECORDING_FPS_MAX, Math.max(RECORDING_FPS_MIN, Math.round(value)));
+}
+
+/** Intel QSV keyframe intervals offered in the Quality panel. 1s/2s keep
+ *  the established per-codec defaults selectable explicitly; 4s/6s trade
+ *  seeking granularity for compression on local recordings. */
+export const RECORDING_KEYFRAME_INTERVAL_SEC_VALUES = [1, 2, 4, 6] as const;
+export const RECORDING_BFRAMES_VALUES = [0, 1, 2, 3] as const;
+export const RECORDING_TARGET_USAGE_VALUES: readonly RecordingTargetUsage[] = ['quality', 'balanced', 'speed'];
+
+/** Auto (null) for any missing/invalid keyframe interval; only 1, 2, 4, 6 pass. */
+export function normalizeKeyframeIntervalSec(value: unknown): number | null {
+  return typeof value === 'number' && (RECORDING_KEYFRAME_INTERVAL_SEC_VALUES as readonly number[]).includes(value)
+    ? value
+    : null;
+}
+
+/** Auto (null) for any missing/invalid target usage; only 'quality', 'balanced', 'speed' pass. */
+export function normalizeTargetUsage(value: unknown): RecordingTargetUsage | null {
+  return (RECORDING_TARGET_USAGE_VALUES as readonly unknown[]).includes(value)
+    ? value as RecordingTargetUsage
+    : null;
+}
+
+/** Auto (null) for any missing/invalid B-frame count; only integers 0-3 pass. */
+export function normalizeBFrames(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && (RECORDING_BFRAMES_VALUES as readonly number[]).includes(value)
+    ? value
+    : null;
+}
+
+/** Keyframe options for the shared dropdown; 'auto' maps to null (Auto). */
+export function recordingKeyframeIntervalSecOptions(): Array<[string, string]> {
+  return [['auto', 'Auto'], ...RECORDING_KEYFRAME_INTERVAL_SEC_VALUES.map((value) => [String(value), `${value}s`] as [string, string])];
+}
+
+/** B-frame options for the shared dropdown; 'auto' maps to null (Auto). */
+export function recordingBFramesOptions(): Array<[string, string]> {
+  return [['auto', 'Auto'], ...RECORDING_BFRAMES_VALUES.map((value) => [String(value), String(value)] as [string, string])];
+}
+
+/** Target-usage options for the shared dropdown; 'auto' maps to null (Auto). */
+export function recordingTargetUsageOptions(): Array<[string, string]> {
+  return [['auto', 'Auto'], ['quality', 'Quality'], ['balanced', 'Balanced'], ['speed', 'Speed']];
+}
+
+/**
+ * True when the selected encoder is an Intel QSV encoder: an explicit
+ * obs_qsv / obs_qsv11 id (including a physical arc-gpu-encoder selection
+ * whose codec is one), or Automatic while the runtime inventory reports a
+ * usable QSV encoder. Software/unknown encoders return false.
+ */
+export function recordingEncoderIsIntelQsv(
+  selectedId: string,
+  encoders: readonly RecordingEncoderLike[] = [],
+): boolean {
+  const codec = parseRecordingEncoderSelection(selectedId)?.codec ?? String(selectedId ?? '').trim();
+  if (codec.startsWith('obs_qsv')) return true;
+  if (codec !== 'automatic') return false;
+  return (Array.isArray(encoders) ? encoders : []).some(
+    (encoder) => encoderIsUsable(encoder) && String(encoder?.type ?? '').startsWith('obs_qsv'),
+  );
+}
+
+/** Preset frame-rate options, keeping a non-preset current value selectable. */
+export function recordingFpsOptions(currentFps: number): Array<[string, string]> {
+  const options: Array<[string, string]> = RECORDING_FPS_PRESETS.map((fps) => [String(fps), `${fps} FPS`]);
+  if (!RECORDING_FPS_PRESETS.includes(currentFps)) options.push([String(currentFps), `${currentFps} FPS (custom)`]);
+  return options;
+}
+
+export function recordingSelectedEncoderLabel(
+  id: string,
+  devices: RecordingGpuLike[] = [],
+  encoders: RecordingEncoderLike[] = [],
+): string {
+  const effectiveId = recordingPhysicalSelectionForId(id, devices, encoders) ?? id;
+  if (effectiveId === 'automatic') return 'Automatic';
+  const selectionLabel = recordingEncoderSelectionLabel(effectiveId, devices, encoders);
+  if (selectionLabel) return selectionLabel;
+  return recordingEncoderNameForId(effectiveId, encoders) ?? 'Automatic';
+}
+
+/** Encoder select options: Automatic, physical GPU choices when known,
+ *  otherwise the global QSV fallbacks, plus the saved choice when detached. */
+export function recordingEncoderSelectOptions(
+  selectedId: string,
+  devices: RecordingGpuLike[] = [],
+  encoders: RecordingEncoderLike[] = [],
+): Array<[string, string]> {
+  const options: Array<[string, string]> = [['automatic', 'Automatic']];
+  const concrete = recordingGpuEncoderOptions(devices, encoders);
+  const effectiveSelectedId = recordingPhysicalSelectionForId(selectedId, devices, encoders) ?? selectedId;
+  const addOption = (option: [string, string]): void => {
+    if (!options.some(([id]) => id === option[0])) options.push(option);
+  };
+  concrete.forEach(addOption);
+  if (!concrete.length) {
+    for (const option of recordingGlobalEncoderOptions(encoders)) {
+      addOption(option);
+    }
+  }
+  if (effectiveSelectedId && !options.some(([id]) => id === effectiveSelectedId) && !recordingEncoderIdIsGlobal(effectiveSelectedId)) {
+    const label = recordingSelectedEncoderLabel(effectiveSelectedId, devices, encoders);
+    if (label !== 'Automatic') addOption([effectiveSelectedId, label]);
+  }
+  return options;
+}
+
+export function recordingCaptureTargetKey(target: RecordingCaptureTarget): string {
+  return target.type === 'window' ? `window:${target.windowHandle}` : `display:${target.displayId}`;
+}
+
+export function recordingCaptureTargetFromKey(
+  key: string,
+  targets: RecordingCaptureTargets,
+): RecordingCaptureTarget | null {
+  if (key.startsWith('window:')) {
+    const windowHandle = Number(key.slice('window:'.length));
+    const window = targets.windows.find((item) => item.handle === windowHandle);
+    if (!windowHandle || !window) return null;
+    return {
+      type: 'window',
+      displayId: 'primary',
+      windowHandle,
+      processName: window.processName,
+      executablePath: window.executablePath ?? '',
+      windowTitle: window.title,
+      windowClass: window.windowClass ?? '',
+    };
+  }
+  if (key.startsWith('display:')) {
+    const displayId = key.slice('display:'.length);
+    if (!displayId) return null;
+    return { type: 'display', displayId, windowHandle: 0, processName: '', executablePath: '', windowTitle: '', windowClass: '' };
+  }
+  return null;
+}
+
+export type RecordingCaptureTargetOptionGroup = [string, Array<[string, string]>];
+
+export function recordingCaptureTargetOptionGroups(
+  selected: RecordingCaptureTarget,
+  targets: RecordingCaptureTargets,
+): Array<RecordingCaptureTargetOptionGroup> {
+  const displays: Array<[string, string]> = targets.displays
+    .slice()
+    .sort((a, b) => Number(b.primary) - Number(a.primary) || a.label.localeCompare(b.label))
+    .map((display) => [
+      `display:${display.id}`,
+      `${display.primary ? 'Primary display' : display.label}${display.hdr ? ' · HDR' : ''}`,
+    ]);
+  if (!displays.length) displays.push(['display:primary', 'Primary display']);
+
+  const programs: Array<[string, string]> = targets.windows
+    .slice()
+    .sort((a, b) => a.title.localeCompare(b.title) || a.processName.localeCompare(b.processName))
+    .map((window) => [
+      `window:${window.handle}`,
+      `${window.title || 'Untitled window'} · ${window.processName || 'Window'}`,
+    ]);
+
+  const selectedKey = recordingCaptureTargetKey(selected);
+  const selectedGroup = selected.type === 'window' ? programs : displays;
+  const selectedDisplayIsAvailable = selected.type === 'display'
+    && (selected.displayId === 'primary'
+      ? targets.displays.length > 0
+      : targets.displays.some((display) => display.id === selected.displayId));
+  const selectedIsAvailable = selected.type === 'window'
+    ? selectedGroup.some(([key]) => key === selectedKey)
+    : selectedDisplayIsAvailable;
+  if (!selectedIsAvailable) {
+    selectedGroup.push([selectedKey, selected.type === 'window'
+      ? `${selected.windowTitle || 'Selected window'} (saved)`
+      : `${selected.displayId} (saved)`]);
+  }
+  const groups: Array<RecordingCaptureTargetOptionGroup> = [['Displays', displays]];
+  if (programs.length) groups.push(['Programs', programs]);
+  return groups;
+}
+
+export function recordingCaptureTargetControlKey(
+  target: RecordingCaptureTarget,
+  targets: RecordingCaptureTargets,
+): string {
+  if (target.type !== 'display' || target.displayId !== 'primary') return recordingCaptureTargetKey(target);
+  const primary = targets.displays.find((display) => display.primary) ?? targets.displays[0];
+  return primary ? `display:${primary.id}` : 'display:primary';
 }

@@ -15,6 +15,12 @@ export const INTEL_DRIVER_PAGES = Object.freeze({
 });
 
 const FETCH_TIMEOUT_MS = 8000;
+// Intel's Akamai edge 403s browser-shaped, bare-product, reqwest and undici
+// UAs but returns 200 for known non-browser HTTP-library tokens (curl,
+// node-fetch, python-requests, Go-http-client verified live on every
+// catalog root). Product token leads for attribution; keep the version in
+// step with package.json (pinned by test).
+export const INTEL_FETCH_USER_AGENT = 'ArcPower/1.4.2 node-fetch';
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const CACHE_TTL_MS = 15 * 60 * 1000;
 const MAX_CHANGELOG_ITEMS = 20;
@@ -63,18 +69,19 @@ export function validIntelDriverReleaseUrl(value, kind) {
     const url = new URL(value, pages.officialPageUrl);
     if (url.protocol !== 'https:' || url.hostname !== 'www.intel.com' || url.port
       || url.username || url.password || url.search || url.hash) return false;
+    // D1: any slug under a matched product root is accepted; the numeric
+    // root ID and detail ID, https/intel.com/no-query authority, and the
+    // us/en locale still gate the URL.
     const roots = [pages.officialPageUrl, pages.historicalPageUrl].map((pageUrl) => {
       const parsed = new URL(pageUrl);
       return {
         pathname: parsed.pathname,
         id: parsed.pathname.match(/\/download\/(\d+)\//i)?.[1],
-        slug: parsed.pathname.match(/\/download\/\d+\/([^/]+\.html)$/i)?.[1],
       };
     });
     if (roots.some((root) => url.pathname === root.pathname)) return true;
     const match = url.pathname.match(/^\/content\/www\/us\/en\/download\/(\d+)\/(\d+)\/([^/]+\.html)$/i);
-    return Boolean(match?.[2]) && roots.some((root) => match?.[1] === root.id
-      && match?.[3].toLowerCase() === root.slug?.toLowerCase());
+    return Boolean(match?.[2]) && roots.some((root) => match?.[1] === root.id);
   } catch { return false; }
 }
 
@@ -82,23 +89,64 @@ function releaseSelectorHtml(source) {
   return String(source ?? '').match(/<select\b(?=[^>]*\bid\s*=\s*(["'])version-driver-select\1)[^>]*>([\s\S]*?)<\/select\s*>/i)?.[2] ?? null;
 }
 
-function extractReleaseOptions(source, kind, baseUrl = INTEL_DRIVER_PAGES[kind]?.officialPageUrl) {
-  const select = releaseSelectorHtml(source);
-  if (!select || !baseUrl) return [];
-  const options = [];
-  for (const match of select.matchAll(/<option\b([^>]*)>([\s\S]*?)<\/option\s*>/gi)) {
-    const value = match[1].match(/\bvalue\s*=\s*(["'])(.*?)\1/i)?.[2];
-    if (!value) continue;
-    const version = decodeHtmlText(match[2]).match(/\b(\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5})\b/)?.[1];
-    if (!version) continue;
-    try {
-      const url = new URL(value, baseUrl).href;
-      if (validIntelDriverReleaseUrl(url, kind)) options.push({ url, version });
-    } catch { /* Ignore malformed Intel option values. */ }
-  }
-  return [...new Map(options.map((option) => [option.version, option])).values()];
+function releaseTableHtml(source) {
+  return String(source ?? '').match(/<table\b[^>]*\bclass\s*=\s*(["'])[^"']*\bcmp-previous-versions__table\b[^"']*\1[^>]*>([\s\S]*?)<\/table\s*>/i)?.[2] ?? null;
 }
 
+// Both Intel mechanisms may appear on any root: the legacy version
+// <select> and the newer cmp-previous-versions table. Absence of one is
+// not an error when the other parses fully.
+function parseReleaseEntries(source, kind, baseUrl = INTEL_DRIVER_PAGES[kind]?.officialPageUrl) {
+  const parsed = {
+    options: [], selectFound: false, selectCount: 0,
+    tableFound: false, tableRowCount: 0,
+    droppedInvalidVersion: 0, droppedInvalidUrl: 0,
+  };
+  if (!baseUrl) return parsed;
+  const versionRe = /\b(\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5})\b/;
+  const candidates = [];
+  const select = releaseSelectorHtml(source);
+  if (select) {
+    parsed.selectFound = true;
+    for (const match of select.matchAll(/<option\b([^>]*)>([\s\S]*?)<\/option\s*>/gi)) {
+      const version = decodeHtmlText(match[2]).match(versionRe)?.[1];
+      if (!version) continue;
+      parsed.selectCount += 1;
+      const value = match[1].match(/\bvalue\s*=\s*(["'])(.*?)\1/i)?.[2];
+      if (!value) { parsed.droppedInvalidUrl += 1; continue; }
+      candidates.push({ version, value });
+    }
+  }
+  const table = releaseTableHtml(source);
+  if (table) {
+    parsed.tableFound = true;
+    for (const rowMatch of table.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr\s*>/gi)) {
+      const row = rowMatch[1];
+      const cell = row.match(/<td\b[^>]*data-label\s*=\s*"Version"[^>]*>([\s\S]*?)<\/td\s*>/i);
+      if (!cell) continue;
+      const version = decodeHtmlText(cell[1]).match(versionRe)?.[1];
+      if (!version) { parsed.droppedInvalidVersion += 1; continue; }
+      parsed.tableRowCount += 1;
+      const href = row.match(/<a\b[^>]*\bhref\s*=\s*(["'])(.*?)\1/i)?.[2];
+      if (!href) { parsed.droppedInvalidUrl += 1; continue; }
+      candidates.push({ version, value: href });
+    }
+  }
+  const byVersion = new Map();
+  for (const { version, value } of candidates) {
+    try {
+      const url = new URL(value, baseUrl).href;
+      if (validIntelDriverReleaseUrl(url, kind)) byVersion.set(version, { url, version });
+      else parsed.droppedInvalidUrl += 1;
+    } catch { parsed.droppedInvalidUrl += 1; }
+  }
+  parsed.options = [...byVersion.values()];
+  return parsed;
+}
+
+function extractReleaseOptions(source, kind, baseUrl = INTEL_DRIVER_PAGES[kind]?.officialPageUrl) {
+  return parseReleaseEntries(source, kind, baseUrl).options;
+}
 function stripMarkup(value) {
   return String(value ?? '')
     .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, ' ')
@@ -316,7 +364,10 @@ export function parseIntelDriverMetadata(source) {
   const versionPattern = /(\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5})(?!\d)(?!\.\d)/;
   const metaVersion = metaAttribute(source, 'DownloadVersion')?.trim().match(/^\s*(\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5})(?!\d)(?!\.\d)/)?.[1] ?? null;
   const bodyVersion = text.match(/Intel(?:®)?\s+Graphics\s+Driver\s+(\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5})(?!\d)(?!\.\d)/i)?.[1] ?? null;
-  const version = metaVersion ?? bodyVersion;
+  // New template: current release announced by a teaser span
+  // ("Version 32.0.101.9261 WHQL Certified") with no meta/body sentence.
+  const teaserVersion = text.match(/\bVersion\s+(\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5})(?!\d)(?!\.\d)/i)?.[1] ?? null;
+  const version = metaVersion ?? bodyVersion ?? teaserVersion;
   if (!version) return null;
 
   let releaseDate = null;
@@ -337,12 +388,34 @@ export function parseIntelDriverMetadata(source) {
   };
 }
 
+function metadataError(message, reason) {
+  const error = new Error(message);
+  error.reason = reason;
+  return error;
+}
+
+function classifyCatalogError(error) {
+  if (error?.reason) return error.reason;
+  const message = String(error?.message ?? error ?? '');
+  if (/too large/i.test(message)) return 'too_large';
+  if (/redirect/i.test(message)) return 'redirect_blocked';
+  if (error?.name === 'AbortError' || error?.name === 'TimeoutError' || /abort|timed?\s*out|timeout/i.test(message)) return 'timeout';
+  if (/validation/i.test(message)) return 'http_status';
+  return 'network_error';
+}
+
+function logCatalogSource(diagnostics) {
+  // Structured one line per attempted source; counts and the numeric root
+  // id only (no page body, no query URLs, no secrets).
+  console.warn(`[intel-catalog] source kind=${diagnostics.kind} root=${diagnostics.rootId} outcome=${diagnostics.outcome} reason=${diagnostics.reason} bytes=${diagnostics.bytes} select_found=${diagnostics.selectFound} select_count=${diagnostics.selectCount} table_found=${diagnostics.tableFound} table_row_count=${diagnostics.tableRowCount} accepted=${diagnostics.accepted} dropped_invalid_version=${diagnostics.droppedByReason.invalidVersion} dropped_invalid_url=${diagnostics.droppedByReason.invalidUrl}`);
+}
+
 async function readBoundedBody(response, maxBytes) {
   const declaredLength = Number(response.headers?.get?.('content-length'));
-  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) throw new Error('Intel metadata response too large');
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) throw metadataError('Intel metadata response too large', 'too_large');
   if (!response.body?.getReader) {
     const text = await response.text();
-    if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new Error('Intel metadata response too large');
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) throw metadataError('Intel metadata response too large', 'too_large');
     return text;
   }
   const reader = response.body.getReader();
@@ -355,7 +428,7 @@ async function readBoundedBody(response, maxBytes) {
       size += value.byteLength;
       if (size > maxBytes) {
         await reader.cancel();
-        throw new Error('Intel metadata response too large');
+        throw metadataError('Intel metadata response too large', 'too_large');
       }
       chunks.push(Buffer.from(value));
     }
@@ -381,8 +454,9 @@ export function createIntelDriverUpdateService({
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-      const response = await fetchImpl(url, { signal: requestSignal, redirect: 'error' });
-      if (!response.ok || !validOfficialUrl(response.url || expectedUrl, expectedUrl)) throw new Error('Intel metadata request failed validation');
+      const response = await fetchImpl(url, { signal: requestSignal, redirect: 'error', headers: { 'User-Agent': INTEL_FETCH_USER_AGENT } });
+      if (response.status >= 300 && response.status < 400) throw metadataError('Intel metadata request failed validation', 'redirect_blocked');
+      if (!response.ok || !validOfficialUrl(response.url || expectedUrl, expectedUrl)) throw metadataError('Intel metadata request failed validation', 'http_status');
       return await readBoundedBody(response, maxResponseBytes);
     } finally { clearTimeout(timer); }
   }
@@ -391,7 +465,9 @@ export function createIntelDriverUpdateService({
     const source = await fetchHtml(url, url, signal);
     const metadata = parseIntelDriverMetadata(source);
     if (!metadata) throw new Error('Intel driver metadata was not found');
-    const sizeMatch = source.match(/\bSize\b\s*:?\s*(?:<[^>]*>\s*)*(\d+(?:\.\d+)?)\s*(GB|MB|KB|bytes?)\b/i);
+    const sizeMatch = source.match(/\bSize\b\s*:?\s*(?:<[^>]*>\s*)*(\d+(?:\.\d+)?)\s*(GB|MB|KB|bytes?)\b/i)
+      // New template: cmp-button-list EXE meta ("EXE</span> 862.6 MB").
+      ?? source.match(/cmp-button-list__meta-type[^>]*>\s*EXE\s*<\/span>\s*(\d+(?:\.\d+)?)\s*(GB|MB|KB|bytes?)\b/i);
     let sizeBytes = null;
     if (sizeMatch) {
       const unit = sizeMatch[2].toLowerCase();
@@ -433,21 +509,39 @@ export function createIntelDriverUpdateService({
       const request = (async () => {
         const pages = INTEL_DRIVER_PAGES[kind];
         const sources = await Promise.all([pages.officialPageUrl, pages.historicalPageUrl].map(async (pageUrl, index) => {
+          const rootId = pageUrl.match(/\/download\/(\d+)\//)?.[1] ?? '';
+          const emptyDiagnostics = (outcome, reason, bytes) => ({
+            kind, rootId, outcome, reason, bytes,
+            selectFound: false, tableFound: false, selectCount: 0, tableRowCount: 0,
+            accepted: 0, droppedByReason: { invalidVersion: 0, invalidUrl: 0 },
+          });
           try {
             const html = await fetchHtml(pageUrl);
-            const selector = releaseSelectorHtml(html);
-            const optionCount = selector
-              ? [...selector.matchAll(/<option\b([^>]*)>([\s\S]*?)<\/option\s*>/gi)]
-                .filter((match) => /\b\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5}\b/.test(decodeHtmlText(match[2]))).length
-              : 0;
-            const options = extractReleaseOptions(html, kind, pageUrl);
+            const parsed = parseReleaseEntries(html, kind, pageUrl);
             const latest = index === 0 ? parseIntelDriverMetadata(html) : null;
-            return { pageUrl, index, options, latest, partial: !selector || optionCount === 0 || options.length < optionCount };
-          } catch {
-            return { pageUrl, index, options: [], latest: null, partial: true };
+            const seenAny = parsed.selectCount + parsed.tableRowCount + parsed.droppedInvalidVersion > 0;
+            const partial = !seenAny || parsed.droppedInvalidVersion > 0 || parsed.droppedInvalidUrl > 0;
+            const outcome = !partial ? 'ok' : (parsed.options.length === 0 && !latest ? 'failed' : 'partial');
+            const diagnostics = {
+              kind, rootId, outcome,
+              reason: outcome === 'failed' ? 'no_parseable_entries' : 'ok',
+              bytes: Buffer.byteLength(html, 'utf8'),
+              selectFound: parsed.selectFound, tableFound: parsed.tableFound,
+              selectCount: parsed.selectCount, tableRowCount: parsed.tableRowCount,
+              accepted: parsed.options.length,
+              droppedByReason: {
+                invalidVersion: parsed.droppedInvalidVersion,
+                invalidUrl: parsed.droppedInvalidUrl,
+              },
+            };
+            logCatalogSource(diagnostics);
+            return { pageUrl, index, options: parsed.options, latest, partial, diagnostics };
+          } catch (error) {
+            const diagnostics = emptyDiagnostics('failed', classifyCatalogError(error), 0);
+            logCatalogSource(diagnostics);
+            return { pageUrl, index, options: [], latest: null, partial: true, diagnostics };
           }
-        }));
-        const options = [];
+        }));        const options = [];
         const seen = new Set();
         for (const source of sources) {
           for (const option of source.options) {
@@ -461,7 +555,7 @@ export function createIntelDriverUpdateService({
         const partial = sources.some((source) => source.partial) || options.length > MAX_CATALOG_RELEASES;
         const versions = orderCatalogueNewestFirst(options).slice(0, MAX_CATALOG_RELEASES).map((option) => option.version);
         if (!versions.length) throw new Error('Intel driver catalog contains no readable versions');
-        const value = { versions, partial };
+        const value = { versions, partial, sourceDiagnostics: sources.map((source) => source.diagnostics) };
         catalogCache.set(kind, {
           value,
           expiresAt: now() + (value.partial ? PARTIAL_CATALOG_CACHE_TTL_MS : CATALOG_CACHE_TTL_MS),

@@ -144,10 +144,13 @@ pub fn normalize_recording_settings(raw:Option<&Value>)->Value{
     let bitrate=normalize_recording_bitrate(get("bitrateKbps"),None);let max_bitrate=normalize_recording_bitrate(get("maxBitrateKbps"),None).as_f64().unwrap().max(bitrate.as_f64().unwrap());
     let rate=enum_string(get("rateControl"),RECORDING_RATE_CONTROLS,"CBR");let encoder=bounded(get("encoderId"),"automatic",128);let quality_max=recording_rate_control_quality_max(&rate,Some(&json!(encoder)));
     let quality=safe_integer(get("rateControlQuality")).map(|n|n.clamp(1.0,quality_max as f64)).unwrap_or(23.0);
+    let keyframe_interval_sec=safe_integer(get("keyframeIntervalSec")).filter(|n|matches!(*n,1.0|2.0|4.0|6.0)).map(|n|json!(n as i64)).unwrap_or(Value::Null);
+    let target_usage=get("targetUsage").and_then(Value::as_str).filter(|s|["quality","balanced","speed"].contains(s)).map(|s|Value::String(s.to_owned())).unwrap_or(Value::Null);
+    let b_frames=safe_integer(get("bFrames")).filter(|n|matches!(*n,0.0|1.0|2.0|3.0)).map(|n|json!(n as i64)).unwrap_or(Value::Null);
     let keys=get("hotkeys");let start=hotkey(prop(keys,"start"),"F9");let stop=hotkey(prop(keys,"stop"),"F10");let toggle=if let Some(v)=prop(keys,"toggle"){hotkey(Some(v),"F9")}else if start!=json!("F9"){start}else if stop!=json!("F10"){stop}else{start};
     let mode=match get("mode").and_then(Value::as_str){Some("clips"|"clips-only")=>"clips",_=>"manual"};
-    json!({"location":bounded(get("location"),"",4096),"runtimePath":bounded(get("runtimePath"),"",4096),"mode":mode,"fps":normalize_recording_fps(get("fps"),None),"resolution":resolution,"encoderId":encoder,"rateControl":rate,"bitrateKbps":bitrate,"maxBitrateKbps":max_bitrate,"rateControlQuality":quality,
-        "captureTarget":normalize_recording_capture_target(get("captureTarget")),"captureColorMode":enum_string(get("captureColorMode"),RECORDING_CAPTURE_COLOR_MODES,"auto"),"showCursor":strict_true(get("showCursor")),"memorySavingMode":strict_true(get("memorySavingMode")),"replayLengthSec":finite(get("replayLengthSec")).map(|n|js_round(n).clamp(5.0,3600.0)).unwrap_or(30.0),"audio":normalize_recording_audio_settings(get("audio")),"hotkeys":{"toggle":toggle,"saveClip":hotkey(prop(keys,"saveClip"),"F8"),"screenshot":hotkey(prop(keys,"screenshot"),"F7"),"marker":hotkey(prop(keys,"marker"),"F6")},"instantReplayAutoStart":strict_true(get("instantReplayAutoStart")),"replayMarkersEnabled":not_false(get("replayMarkersEnabled"))})
+    json!({"location":bounded(get("location"),"",4096),"runtimePath":bounded(get("runtimePath"),"",4096),"mode":mode,"fps":normalize_recording_fps(get("fps"),None),"resolution":resolution,"encoderId":encoder,"rateControl":rate,"bitrateKbps":bitrate,"maxBitrateKbps":max_bitrate,"rateControlQuality":quality,"keyframeIntervalSec":keyframe_interval_sec,"targetUsage":target_usage,"bFrames":b_frames,
+        "captureTarget":normalize_recording_capture_target(get("captureTarget")),"captureColorMode":enum_string(get("captureColorMode"),RECORDING_CAPTURE_COLOR_MODES,"auto"),"showCursor":strict_true(get("showCursor")),"replayLengthSec":finite(get("replayLengthSec")).map(|n|js_round(n).clamp(5.0,3600.0)).unwrap_or(30.0),"audio":normalize_recording_audio_settings(get("audio")),"hotkeys":{"toggle":toggle,"saveClip":hotkey(prop(keys,"saveClip"),"F8"),"screenshot":hotkey(prop(keys,"screenshot"),"F7"),"marker":hotkey(prop(keys,"marker"),"F6")},"instantReplayAutoStart":strict_true(get("instantReplayAutoStart")),"replayMarkersEnabled":not_false(get("replayMarkersEnabled"))})
 }
 
 fn marker_text(value:Option<&Value>)->Result<String,String>{
@@ -207,7 +210,25 @@ pub fn normalize_encoder_states(value:Option<&Value>)->Result<Vec<Value>,String>
 fn uint32(n:f64)->u32{n.rem_euclid(4_294_967_296.0)as u32}
 pub fn format_dxgi_luid(value:Option<&Value>)->Option<String>{let value=value?;let low=number(value.get("low")).filter(|n|n.fract()==0.0 && n.abs()<=9_007_199_254_740_991.0)?;let high=number(value.get("high")).filter(|n|n.fract()==0.0 && n.abs()<=9_007_199_254_740_991.0)?;Some(format!("0x{:08X}:0x{:08X}",uint32(high),uint32(low)))}
 pub fn normalize_dxgi_luid(value:Option<&Value>)->Option<String>{
-    let value=value?;if value.is_object()||value.is_array(){return format_dxgi_luid(Some(value));}let s=trim(value.as_str()?);let (high,low)=s.split_once(':')?;
+    let value=value?;
+    // [low, high] sibling shape accepted by normalizeRecordingLuid (JS) and
+    // luidOf (renderer): low first, extra elements ignored, <2 rejected.
+    // Delegates to format_dxgi_luid so part coercion/wrapping is unchanged.
+    if let Some(parts)=value.as_array(){
+        if parts.len()<2{return None;}
+        return format_dxgi_luid(Some(&json!({"low":parts[0],"high":parts[1]})));
+    }
+    if value.is_object(){
+        if value.get("low").is_some()&&value.get("high").is_some(){return format_dxgi_luid(Some(value));}
+        // Windows snapshot aliases (LowPart/lowPart, HighPart/highPart) are
+        // accepted by the recording normalizers only when the canonical key
+        // is absent; a present "low"/"high" (even null) keeps the existing
+        // formatDxgiLuid coercion, so previously accepted shapes are unchanged.
+        let low=value.get("low").or_else(||value.get("LowPart")).or_else(||value.get("lowPart"))?;
+        let high=value.get("high").or_else(||value.get("HighPart")).or_else(||value.get("highPart"))?;
+        return format_dxgi_luid(Some(&json!({"low":low,"high":high})));
+    }
+    let s=trim(value.as_str()?);let (high,low)=s.split_once(':')?;
     let parse=|text:&str|->Option<f64>{let neg=text.starts_with('-');let text=text.strip_prefix('-').unwrap_or(text);let hex=text.starts_with("0x")||text.starts_with("0X")||text.bytes().any(|b|matches!(b,b'a'..=b'f'|b'A'..=b'F'));let digits=if hex{text.strip_prefix("0x").or_else(||text.strip_prefix("0X")).unwrap_or(text)}else{text};if digits.is_empty()||!digits.bytes().all(|b|b.is_ascii_hexdigit()){return None;}let radix=if hex{16}else{10};let mut n=0.0;for c in digits.chars(){n=n*f64::from(radix)+f64::from(c.to_digit(radix)?);}if neg{n=-n;} (n.abs()<=9_007_199_254_740_991.0).then_some(n)};
     format_dxgi_luid(Some(&json!({"high":parse(high)?,"low":parse(low)?})))
 }
@@ -261,6 +282,30 @@ mod tests{
         for(index,fixture)in data["fixtures"].as_array().unwrap().iter().enumerate(){let name=fixture["method"].as_str().unwrap();let result=call(name,fixture["args"].as_array().unwrap());
             if let Some(error)=fixture.get("error"){let actual=result.unwrap_err();if error.as_str()==Some("json-parse"){assert!(actual.starts_with("Invalid Ascent JSON message:"));}else{assert_eq!(actual,error.as_str().unwrap(),"fixture {index}");}}else{let actual=result.unwrap_or_else(|error|panic!("fixture {index} {name}: {error}"));assert!(equivalent(&actual,&fixture["expected"]),"fixture {index} {name} args={} actual={actual} expected={}",fixture["args"],fixture["expected"]);}}
         assert!(equivalent(&default_recording_settings(),&data["defaults"]));assert_eq!(recording_resolutions(),data["resolutions"]);assert!(equivalent(&recording_bitrate_ranges(),&data["bitrateRanges"]));
+    }
+    #[test]
+    fn normalize_dxgi_luid_accepts_array_and_part_alias_shapes_like_recording_normalizers(){
+        // [low, high] numeric array (gpu_devices sibling shape): low first.
+        assert_eq!(normalize_dxgi_luid(Some(&json!([0xB390,0]))).as_deref(),Some("0x00000000:0x0000B390"));
+        assert_eq!(normalize_dxgi_luid(Some(&json!([1,2]))).as_deref(),Some("0x00000002:0x00000001"));
+        assert_eq!(normalize_dxgi_luid(Some(&json!([1,2,999]))).as_deref(),Some("0x00000002:0x00000001"));
+        assert_eq!(normalize_dxgi_luid(Some(&json!(["0xA","42"]))).as_deref(),Some("0x0000002A:0x0000000A"));
+        assert_eq!(normalize_dxgi_luid(Some(&json!([0,-1]))).as_deref(),Some("0xFFFFFFFF:0x00000000"));
+        assert_eq!(normalize_dxgi_luid(Some(&json!([4294967297_i64,9007199254740991_i64]))).as_deref(),Some("0xFFFFFFFF:0x00000001"));
+        // Rejection parity: short/non-integer/malformed/out-of-safe-range.
+        assert_eq!(normalize_dxgi_luid(Some(&json!([]))),None);
+        assert_eq!(normalize_dxgi_luid(Some(&json!([1]))),None);
+        assert_eq!(normalize_dxgi_luid(Some(&json!([1.5,0]))),None);
+        assert_eq!(normalize_dxgi_luid(Some(&json!(["nope",0]))),None);
+        assert_eq!(normalize_dxgi_luid(Some(&json!([{"low":1},0]))),None);
+        assert_eq!(normalize_dxgi_luid(Some(&json!([9007199254740992_i64,0]))),None);
+        assert_eq!(normalize_dxgi_luid(Some(&json!(42))),None);
+        // Windows snapshot object aliases accepted by the recording normalizers.
+        assert_eq!(normalize_dxgi_luid(Some(&json!({"LowPart":0xB390,"HighPart":0}))).as_deref(),Some("0x00000000:0x0000B390"));
+        assert_eq!(normalize_dxgi_luid(Some(&json!({"lowPart":1,"highPart":2}))).as_deref(),Some("0x00000002:0x00000001"));
+        assert_eq!(normalize_dxgi_luid(Some(&json!({"LowPart":"nope","HighPart":0}))),None);
+        // format_dxgi_luid keeps its narrower JS formatDxgiLuid contract.
+        assert_eq!(format_dxgi_luid(Some(&json!([0xB390,0]))),None);
     }
     #[test]
     fn marker_cap_keeps_last_unique_entries_and_sample_sort_is_stable(){

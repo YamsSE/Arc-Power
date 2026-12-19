@@ -67,6 +67,7 @@ import {
 import { overlayCapabilityReason } from '../pure/overlay-capability-notes.ts';
 import type { OverlayCapability } from '../pure/overlay-capabilities.ts';
 import { arcpowerLayout } from '../pure/overlay-sizing.ts';
+import { errorText } from '../pure/error-text.ts';
 import {
   arcpowerPanelModel,
   arcpowerPanelSectionVisible,
@@ -194,10 +195,6 @@ const SAMPLE_TELEMETRY: OverlayEditorTelemetry = {
   ramTotalBytes: 32e9,
 };
 
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function cloneRows(rows: readonly OverlayRow[]): OverlayRow[] {
   return rows.map((row) => ({
     ...row,
@@ -265,9 +262,12 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
   let cancelButton: HTMLButtonElement | null = null;
   let resetButton: HTMLButtonElement | null = null;
 
+  // Coalesce store/telemetry pushes into one preview paint per frame.
+  let previewFrame: number | null = null;
+  let lastPreviewSignature = '';
   const unsubscribe = host.subscribe(() => {
     telemetry = host.telemetry();
-    if (editing) updatePreview();
+    if (editing) schedulePreview();
   });
 
   function currentTelemetry(): OverlayEditorTelemetry {
@@ -340,7 +340,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       syncVisualSelection();
       paintVisuals();
       updatePreview();
-      toast('error', 'Overlay appearance could not be changed', message(error));
+      toast('error', 'Overlay appearance could not be changed', errorText(error));
     }
   }
 
@@ -370,7 +370,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       visuals = { ...visuals, monitoredDeviceKeys: previous };
       paintVisuals();
       updatePreview();
-      toast('error', 'Overlay GPU monitoring could not be changed', message(error));
+      toast('error', 'Overlay GPU monitoring could not be changed', errorText(error));
     }
   }
 
@@ -483,7 +483,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       if (typeof api.overlayLayoutsList !== 'function') throw new Error('Overlay layouts are unavailable in this build.');
       doc = await api.overlayLayoutsList();
     } catch (error) {
-      loadError = message(error);
+      loadError = errorText(error);
     } finally {
       // Every async shell path clears the in-flight flag before repainting.
       busy = false;
@@ -520,7 +520,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       toast('success', 'Overlay layout saved', 'The layout is active for the HUD.');
       host.onApplied();
     } catch (error) {
-      saveError = message(error);
+      saveError = errorText(error);
       toast('error', 'Overlay layout could not be saved', saveError);
     } finally {
       // Clear the in-flight flag BEFORE repainting. paintShell()/paintList()
@@ -558,7 +558,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       toast('success', 'Overlay layout applied', 'The HUD re-renders with the selected sections.');
       host.onApplied();
     } catch (error) {
-      toast('error', 'Overlay layout could not be applied', message(error));
+      toast('error', 'Overlay layout could not be applied', errorText(error));
     } finally {
       busy = false;
       paintList();
@@ -583,7 +583,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       toast('success', 'Overlay layout deleted', 'The remaining layouts are unchanged.');
       host.onApplied();
     } catch (error) {
-      toast('error', 'Overlay layout could not be deleted', message(error));
+      toast('error', 'Overlay layout could not be deleted', errorText(error));
     } finally {
       busy = false;
       paintShell();
@@ -608,7 +608,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
         paintVisuals();
         updatePreview();
       }
-      toast('error', 'Overlay provider could not be changed', message(error));
+      toast('error', 'Overlay provider could not be changed', errorText(error));
     }
   }
 
@@ -1508,6 +1508,15 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
     return panel;
   }
 
+  /** One preview paint per animation frame, however many pushes land. */
+  function schedulePreview(): void {
+    if (previewFrame !== null) return;
+    previewFrame = requestAnimationFrame(() => {
+      previewFrame = null;
+      updatePreview();
+    });
+  }
+
   function updatePreview(): void {
     if (!previewStage || !previewBadge) return;
     const surface = overlayPreviewSurface(renderer);
@@ -1522,6 +1531,11 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
         ? 'RTSS · flat fixed-order lines from the publisher'
         : 'Arc Power Overlay · panel with your section plan';
     }
+    // The host subscription drops the changed-slot set, so a value signature
+    // is what distinguishes a real preview change from unrelated store churn.
+    const signature = JSON.stringify([surface, draftRows, visuals, data]);
+    if (signature === lastPreviewSignature) return;
+    lastPreviewSignature = signature;
     clear(previewStage);
     previewStage.className = `overlay-preview-stage preview-position-${visuals.position}`;
     previewStage.style.setProperty('--overlay-preview-scale', String(visuals.scale));
@@ -1568,6 +1582,8 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
     previewStage = null;
     previewBadge = null;
     previewCaption = null;
+    // A new stage element means the cached signature no longer describes it.
+    lastPreviewSignature = '';
     dirtyBadge = null;
     dirtyStatus = null;
     errorEl = null;
@@ -1721,5 +1737,12 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
   paintShell();
   void load();
 
-  return { element: root, destroy: unsubscribe };
+  return {
+    element: root,
+    destroy: () => {
+      unsubscribe();
+      if (previewFrame !== null) cancelAnimationFrame(previewFrame);
+      previewFrame = null;
+    },
+  };
 }

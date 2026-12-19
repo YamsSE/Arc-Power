@@ -346,6 +346,22 @@ const LISTED_ROWS: Record<string, (input: DeviceLimitsInput, advanced: boolean) 
 /** DG2/Alchemist device ids are 0x56xx (the A-series); Battlemage is
  *  0xe2xx. Used to keep the -200 mV Alchemist floor on unlisted DG2 rows
  *  (mobile/Pro parts) while leaving the default row to Battlemage. */
+/** Panther Lake iGPU PCI device ids (8086:B080/B081/B082/B084/B090 - the
+ *  family Task 1 fixtures use). D-PTL: these laptop iGPUs report driver state
+ *  for display, but their tuning parameters cannot be changed - the Battlemage
+ *  default row (252/315 W, 90/115 C, -0.500/-0.800 V) must NEVER apply to them,
+ *  in either shape. Keyed on the PCI device id only, never on the name. */
+export const PANTHER_LAKE_PCI_DEVICE_IDS: readonly string[] = ['0x0000b080', '0x0000b081', '0x0000b082', '0x0000b084', '0x0000b090'];
+
+/** True when the PCI device id is a Panther Lake family id. */
+export function isPantherLakePciDeviceId(pciDeviceId: string | null | undefined): boolean {
+  if (typeof pciDeviceId !== 'string') return false;
+  const text = pciDeviceId.trim().replace(/^0x/i, '').toLowerCase();
+  if (!/^[0-9a-f]{1,8}$/.test(text)) return false;
+  const device4 = text.slice(-4).padStart(4, '0');
+  return PANTHER_LAKE_PCI_DEVICE_IDS.some((id) => id.slice(-4) === device4);
+}
+
 function isAlchemistDeviceId(pciDeviceId: string | null | undefined): boolean {
   if (typeof pciDeviceId !== 'string') return false;
   const text = pciDeviceId.trim().replace(/^0x/i, '').toLowerCase();
@@ -383,6 +399,14 @@ export function deviceLimitsOf(input: DeviceLimitsInput | null | undefined, opti
   const advanced = options?.advanced === true;
   const pciId = typeof input.pciDeviceId === 'string' ? input.pciDeviceId.toLowerCase() : '';
   const rowFactory = pciId.length > 0 ? LISTED_ROWS[pciId] : undefined;
+  if (isPantherLakePciDeviceId(input.pciDeviceId)) {
+    // D-PTL: Panther Lake laptop iGPUs get NO tuning row - no Battlemage
+    // PL/TL ceilings and no negative voltage floor (min 0 offers no offset).
+    // listed stays false so the legacy/extended path never opens for PTL;
+    // the apply cores hold every write (see PANTHER_LAKE_TUNING_HELD_MESSAGE
+    // in the native port). Both shapes are identical by design.
+    return { listed: false, gpuVoltOffsetV: { min: 0, step: 0.001 } };
+  }
   if (!rowFactory) {
     // Any DG2/A-series card, including an unlisted mobile/Pro row, keeps the
     // Alchemist -200 mV floor in BOTH shapes. The default row (Battlemage

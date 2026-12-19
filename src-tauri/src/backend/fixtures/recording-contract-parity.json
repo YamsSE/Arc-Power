@@ -10,6 +10,9 @@
     "bitrateKbps": 8000,
     "maxBitrateKbps": 8000,
     "rateControlQuality": 23,
+    "keyframeIntervalSec": null,
+    "targetUsage": null,
+    "bFrames": null,
     "captureTarget": {
       "type": "display",
       "displayId": "primary",
@@ -21,7 +24,6 @@
     },
     "captureColorMode": "auto",
     "showCursor": false,
-    "memorySavingMode": false,
     "replayLengthSec": 30,
     "instantReplayAutoStart": false,
     "replayMarkersEnabled": true,
@@ -157,6 +159,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -168,7 +173,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -264,6 +268,9 @@
         "bitrateKbps": 12345.5,
         "maxBitrateKbps": 12345.5,
         "rateControlQuality": 63,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "window",
           "displayId": "gpu1",
@@ -275,7 +282,6 @@
         },
         "captureColorMode": "hdr",
         "showCursor": true,
-        "memorySavingMode": true,
         "replayLengthSec": 56,
         "audio": {
           "microphone": {
@@ -342,6 +348,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -353,7 +362,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -416,6 +424,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -427,7 +438,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -490,6 +500,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -501,7 +514,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": true,
-        "memorySavingMode": true,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -564,6 +576,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 1,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -575,7 +590,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 5,
         "audio": {
           "microphone": {
@@ -638,6 +652,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 1,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -649,7 +666,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 5,
         "audio": {
           "microphone": {
@@ -712,6 +728,9 @@
         "bitrateKbps": 1.625,
         "maxBitrateKbps": 1.625,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -723,7 +742,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 5,
         "audio": {
           "microphone": {
@@ -786,6 +804,9 @@
         "bitrateKbps": 10000,
         "maxBitrateKbps": 10000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -797,7 +818,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 3600,
         "audio": {
           "microphone": {
@@ -860,6 +880,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -871,7 +894,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -934,6 +956,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -945,7 +970,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -1008,6 +1032,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -1019,7 +1046,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -1082,6 +1108,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -1093,7 +1122,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -1194,6 +1222,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -1205,7 +1236,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -1268,6 +1298,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -1279,7 +1312,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -2292,6 +2324,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -2303,7 +2338,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -2348,6 +2382,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -2359,7 +2396,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -2404,6 +2440,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -2415,7 +2454,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -2460,6 +2498,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -2471,7 +2512,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -2516,6 +2556,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -2527,7 +2570,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -2572,6 +2614,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -2583,7 +2628,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -2628,6 +2672,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -2639,7 +2686,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -2717,6 +2763,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -2728,7 +2777,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -2783,6 +2831,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -2794,7 +2845,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -2849,6 +2899,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 63,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -2860,7 +2913,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -2915,6 +2967,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -2926,7 +2981,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -3004,6 +3058,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -3015,7 +3072,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -3070,6 +3126,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -3081,7 +3140,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -3136,6 +3194,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -3147,7 +3208,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -3202,6 +3262,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -3213,7 +3276,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -3291,6 +3353,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -3302,7 +3367,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -3357,6 +3421,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -3368,7 +3435,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -3423,6 +3489,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -3434,7 +3503,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -3489,6 +3557,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -3500,7 +3571,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -3578,6 +3648,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -3589,7 +3662,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -3644,6 +3716,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -3655,7 +3730,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -3710,6 +3784,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -3721,7 +3798,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -3776,6 +3852,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -3787,7 +3866,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -3865,6 +3943,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -3876,7 +3957,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -3931,6 +4011,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -3942,7 +4025,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -3997,6 +4079,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -4008,7 +4093,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -4063,6 +4147,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 51,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -4074,7 +4161,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -4444,6 +4530,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -4455,7 +4544,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -4513,6 +4601,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -4524,7 +4615,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -4582,6 +4672,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -4593,7 +4686,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -4651,6 +4743,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -4662,7 +4757,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -4720,6 +4814,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -4731,7 +4828,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -4789,6 +4885,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -4800,7 +4899,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -4858,6 +4956,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -4869,7 +4970,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -4927,6 +5027,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -4938,7 +5041,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -4996,6 +5098,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -5007,7 +5112,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -5065,6 +5169,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -5076,7 +5183,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -5134,6 +5240,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -5145,7 +5254,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -5203,6 +5311,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -5214,7 +5325,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -5272,6 +5382,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -5283,7 +5396,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -5331,6 +5443,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -5342,7 +5457,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -5390,6 +5504,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -5401,7 +5518,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -5449,6 +5565,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -5460,7 +5579,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -5508,6 +5626,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -5519,7 +5640,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {
@@ -5567,6 +5687,9 @@
         "bitrateKbps": 8000,
         "maxBitrateKbps": 8000,
         "rateControlQuality": 23,
+        "keyframeIntervalSec": null,
+        "targetUsage": null,
+        "bFrames": null,
         "captureTarget": {
           "type": "display",
           "displayId": "primary",
@@ -5578,7 +5701,6 @@
         },
         "captureColorMode": "auto",
         "showCursor": false,
-        "memorySavingMode": false,
         "replayLengthSec": 30,
         "audio": {
           "microphone": {

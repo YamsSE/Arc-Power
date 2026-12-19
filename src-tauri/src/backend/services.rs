@@ -119,6 +119,118 @@ fn registry_catalog_with_tdr_policy(mut catalog: Value, tdr_policy: Value) -> Va
     catalog
 }
 
+/// Session-only manual adaptive VF normalization gate for the native
+/// apply options: direct (non-profile) applies only, explicit Bool(true)
+/// settings only, and never together with search admission. The VF core
+/// re-checks the same conditions, so a profile or autotune/search apply
+/// can never inherit it by bleed.
+fn vf_manual_adaptive_normalization(settings: &Value, profile_apply: bool, search_admission: bool) -> bool {
+    !profile_apply
+        && !search_admission
+        && settings.get("vfCurveAdaptiveNormalization") == Some(&Value::Bool(true))
+        && settings.get("vfCurveAutoTuned") != Some(&Value::Bool(true))
+        && settings.get("vfCurveResetToDefault") != Some(&Value::Bool(true))
+        && settings.get("vfCurveStrictNormalization") != Some(&Value::Bool(true))
+        && settings.get("vfCurveRestoreWrite") != Some(&Value::Bool(true))
+}
+
+/// Session-only manual strict VF normalization gate (MD2): direct
+/// (non-profile) applies only, explicit Bool(true) settings only, and
+/// never together with search admission, a reset, or a restore marker —
+/// strict is an editor-session opt-in, never the default. The VF core
+/// re-checks the same conditions.
+fn vf_manual_strict_normalization(settings: &Value, profile_apply: bool, search_admission: bool) -> bool {
+    !profile_apply
+        && !search_admission
+        && settings.get("vfCurveStrictNormalization") == Some(&Value::Bool(true))
+        && settings.get("vfCurveAutoTuned") != Some(&Value::Bool(true))
+        && settings.get("vfCurveResetToDefault") != Some(&Value::Bool(true))
+        && settings.get("vfCurveRestoreWrite") != Some(&Value::Bool(true))
+}
+
+/// Restore-leg classification (UD1): the stock-reset leg
+/// (vfCurveResetToDefault), an explicit vfCurveRestoreWrite baseline
+/// restore, or the journal-restore curve leg (which sends the same
+/// marker). Profile applies — including a saved profile's stock marker,
+/// which resolves to a reset-shaped settings map — and search/autotuned
+/// applies can never classify as restore here; the VF core re-checks the
+/// marker (or its already-validated reset intent) before admitting it.
+/// B1 journal authorization for the marker restore leg: the journal
+/// document alone is NOT authority (it is renderer-writable). Authority
+/// is the native-captured provenance record: captured from a device
+/// read at the first sweep-journal write, bound to this device, this
+/// run and its start time, first-capture-wins within bounded retention
+/// (32 records; after eviction only a fresh native capture re-authorizes).
+/// The pending journal must
+/// belong to this device, its recorded target must still shape-match
+/// the provenance capture, and the requested curve must shape-match
+/// it too. Any missing/mismatched link fails closed.
+fn vf_restore_journal_authorized(
+    settings: &Value,
+    journal: Option<&crate::backend::auto_oc::Journal>,
+    provenance: Option<&crate::backend::auto_oc_journal::RestoreProvenance>,
+    device_key: &str,
+) -> bool {
+    let (Some(journal), Some(provenance)) = (journal, provenance) else { return false; };
+    if journal.device_key != device_key || !super::auto_oc::journal_pending(journal) {
+        return false;
+    }
+    if provenance.retired || provenance.capture_failed || provenance.device_key != device_key
+        || provenance.run_id != journal.run_id || provenance.started_at != journal.started_at {
+        return false;
+    }
+    // Two independent native obligations (B1.3): the original LIVE
+    // baseline and STOCK, both captured from the device at admission.
+    // A journal-recorded target (schema v2 / manual lease), when
+    // present, must match one of them; the requested curve must match
+    // one of them. Schema-v1 journals carry no target and authorize
+    // on the baseline obligation alone.
+    let matches_obligation = |curve: &[crate::backend::vf_curve::VfCurvePoint]| {
+        super::auto_oc::vf_restore_curve_matches(&provenance.baseline_target_curve, curve)
+            || provenance.stock_target_curve.as_deref().is_some_and(|stock| {
+                super::auto_oc::vf_restore_curve_matches(stock, curve)
+            })
+    };
+    if let Some(journal_target) = journal.vf.as_ref().map(|vf| &vf.restore_curve)
+        .or(journal.stock_vf_curve.as_ref()) {
+        if !matches_obligation(journal_target) { return false; }
+    }
+    let Some(requested_value) = settings.get("vfCurve") else { return false; };
+    let Ok(requested) = serde_json::from_value::<Vec<crate::backend::vf_curve::VfCurvePoint>>(
+        requested_value.clone()) else { return false; };
+    matches_obligation(&requested)
+}
+
+fn vf_restore_normalization(
+    settings: &Value,
+    profile_apply: bool,
+    search_admission: bool,
+    journal: Option<&crate::backend::auto_oc::Journal>,
+    provenance: Option<&crate::backend::auto_oc_journal::RestoreProvenance>,
+    device_key: &str,
+) -> bool {
+    if profile_apply || search_admission
+        || settings.get("vfCurveAutoTuned") == Some(&Value::Bool(true)) {
+        return false;
+    }
+    // Stock-reset leg: the VF core replaces any caller-supplied target
+    // with a freshly read driver STOCK curve before writing, so an
+    // arbitrary reset target can never reach the setter -- the target
+    // is native-read and device-bound by construction.
+    if settings.get("vfCurveResetToDefault") == Some(&Value::Bool(true)) { return true; }
+    if settings.get("vfCurveRestoreWrite") != Some(&Value::Bool(true)) { return false; }
+    // Marker leg (B1): exact validated restore shape AND native journal
+    // authorization bound to this device and the captured target. The
+    // direct boolean/shape alone never suffices; the VF core re-checks
+    // the shape, and journal verification stays exact downstream.
+    let Some(map) = settings.as_object() else { return false; };
+    map.contains_key("vfCurve")
+        && map.keys().all(|key| matches!(
+            key.as_str(),
+            "vfCurve" | "vfCurveBaseline" | "vfCurveRestoreWrite"))
+        && vf_restore_journal_authorized(settings, journal, provenance, device_key)
+}
+
 pub fn invoke<'a>(channel: &str, args: &Value, context: ServiceContext<'a>) -> Option<Result<Value, String>> {
     let mut attempted_temperature = None;
     invoke_inner(channel, args, context, None, &mut attempted_temperature)
@@ -149,14 +261,36 @@ fn invoke_inner<'a>(
     temperature_lease: Option<&WireValue>,
     attempted_temperature: &mut Option<f64>,
 ) -> Option<Result<Value, String>> {
-    if context.mock_mode && channel.starts_with("stream-") { return None; }
+    // Mock dispatch is FIRST (TD1): the native mock owns the channel before
+    // any real backend arm, and an unserved mock channel fails closed below
+    // instead of reaching the compatibility broker.
+    if context.mock_mode {
+        if let Some(reply) = super::mock::invoke(channel, args, context.store) {
+            return Some(match reply {
+                Ok(super::mock::MockReply::Json(value)) => encode_json(&value),
+                Ok(super::mock::MockReply::Undefined) => Ok(json!({"t":"undefined"})),
+                Err(error) => Err(error),
+            });
+        }
+    }
+    // Stream channels stay broker-owned in real runs; mock runs never reach
+    // the broker, so they are honestly unavailable here.
+    if context.mock_mode && channel.starts_with("stream-") {
+        return Some(Err(format!("{channel} is not available in mock mode")));
+    }
     if let Some(result) = native_system::invoke(channel, args, context.build_kind, context.mock_mode) {
         return Some(result);
     }
-    match channel {
+    let reply = match channel {
         "app-version" => Some((|| {
             no_payload(channel, args)?;
-            encode_json(&json!({"version":env!("CARGO_PKG_VERSION")}))
+            encode_json(&json!({"version":env!("CARGO_PKG_VERSION"),"commit":option_env!("ARC_POWER_BUILD_COMMIT").unwrap_or("unknown")}))
+        })()),
+        // First-launch changelog. Registered here so it resolves before the
+        // Electron-broker fallthrough; every failure answers wire null.
+        "changelog:latest" => Some((|| {
+            let requested = changelog_requested_version(args)?;
+            encode_json(&changelog_latest_payload(context.mock_mode, requested.as_deref()).unwrap_or(Value::Null))
         })()),
         "diagnostics-text" => Some((|| {
             no_payload(channel, args)?;
@@ -206,6 +340,22 @@ fn invoke_inner<'a>(
             let result = super::driver_monitor::check(context.store.root().to_path_buf(), &devices,
                 driver_date.as_deref(), now)?;
             encode_json(&result)
+        })()),
+        // RGB MVP vendor launch: claimed unconditionally (no mock guard);
+        // mock/non-Windows hosts get the module's honest error instead of
+        // falling through to the compatibility service.
+        "rgb-vendor-status" | "rgb-vendor-open" => Some((|| {
+            encode_json(&super::rgb_vendor::invoke(channel, args, context.mock_mode)?)
+        })()),
+        // Intel A770 LE native RGB: claimed unconditionally beside the
+        // vendor seam; the module answers mock/non-Windows honestly.
+        "intel-rgb-status" | "intel-rgb-set" | "intel-rgb-effect-play" | "intel-rgb-effect-stop" | "intel-rgb-effect-status" => Some((|| {
+            encode_json(&super::intel_le_rgb::invoke(channel, args, context.mock_mode)?)
+        })()),
+        // Intel LE RGB profiles: dedicated sidecar store beside the
+        // intel-rgb claim; the module answers mock honestly itself.
+        "rgb-profile-list" | "rgb-profile-save" | "rgb-profile-rename" | "rgb-profile-delete" | "rgb-profile-set-startup" => Some((|| {
+            encode_json(&super::rgb_profile_store::invoke(channel, args, context.store.root(), context.mock_mode)?)
         })()),
         "intel-driver-update-check" if !context.mock_mode => Some((|| {
             no_payload_exact(channel, args)?;
@@ -366,7 +516,12 @@ fn invoke_inner<'a>(
             let WireValue::Object(sample) = &args[0] else {
                 return Err("monitor-log-append: sample must be a plain object".into());
             };
-            encode_json(&super::monitor_log::append(sample))
+            let persisted = if std::env::var_os("RID_MOCK_LOG_DIR").is_some_and(|value| !value.is_empty()) {
+                None
+            } else {
+                monitor_log_dir_setting(context.store)
+            };
+            encode_json(&super::monitor_log::append(sample, persisted.as_deref()))
         })()),
         "stream-connect" => Some((|| {
             let payload = optional_object(args)?.unwrap_or_else(|| json!({}));
@@ -442,6 +597,24 @@ fn invoke_inner<'a>(
             let default = recording_folder_path(context.store).ok();
             encode_json(&recording_folder_selection(context.store, super::dialogs::pick_folder(default.as_deref())?)?)
         })()),
+        "monitor-log-choose-folder" => Some((|| {
+            no_payload(channel, args)?;
+            let persisted = monitor_log_dir_setting(context.store);
+            let effective = super::monitor_log::effective_log_dir(persisted.as_deref())?;
+            let dir = effective.to_string_lossy().into_owned();
+            if context.mock_mode {
+                return encode_json(&json!({"canceled": true, "dir": dir}));
+            }
+            match super::dialogs::pick_folder_titled(Some(&dir), "Select a log folder")? {
+                Some(selected) => {
+                    let location = super::recording_paths::recording_absolute_path(
+                        Some(&json!(selected)), "location",
+                        &super::recording_paths::SystemWin32Paths)?;
+                    encode_json(&json!({"canceled": false, "dir": location}))
+                }
+                None => encode_json(&json!({"canceled": true, "dir": dir})),
+            }
+        })()),
         "game-catalog-add" => Some((|| {
             no_payload(channel, args)?;
             let reply = match super::dialogs::pick_executable(None)? {
@@ -473,7 +646,9 @@ fn invoke_inner<'a>(
                 encode_json(&super::profile_transfer::import_payload(context.store, &payload, &devices)?)
             })
         })()),
-        "profiles-save" if !context.mock_mode => Some((|| {
+        // Store-only: safe in mock mode too (the mock keeps the native store
+        // as the owner of the persisted profile rows).
+        "profiles-save" => Some((|| {
             super::settings_patch::with_save_queue(|| {
                 let WireValue::Array(items) = decode(args)? else { return Err("Expected argument array".into()); };
                 let payload = items.first().cloned().unwrap_or(WireValue::Undefined);
@@ -499,8 +674,8 @@ fn invoke_inner<'a>(
         // The settings patch owns the settings-domain keys, the four cache
         // flags, Advanced Overlay fields whose panel/hotkey reactions are
         // native, and the RTSS boot preference. Remaining callback-owned
-        // patches (classic overlay, Scale hotkey, memory saving, unknown
-        // keys) delegate WHOLE before any read or write.
+        // patches (classic overlay, unknown keys) delegate WHOLE before
+        // any read or write.
         "profiles-settings-save" if !context.mock_mode => {
             // `settings_patch` owns a plain-JSON reply. Every other native
             // channel returns wire-encoded values, and the renderer bridge
@@ -727,25 +902,45 @@ fn invoke_inner<'a>(
             if caps["overclockingSupported"].as_bool() == Some(false) {
                 return Some(encode_json(&json!({"accepted": false, "required": false})));
             }
+            // D-PTL: accepting the OC waiver is itself a tuning write (the
+            // IGCL waiver setter plus the persisted waiverAccepted flag), so
+            // Panther Lake is held before either. This channel's reply shape
+            // {accepted, required} cannot carry the held ok/errorCode/message
+            // verdict, so the held refusal uses this channel's existing
+            // Err(String) refusal shape (the same one an apply_waiver failure
+            // or waiver_read_failure already returns): the exact held message
+            // as the error text. The renderer treats a waiverAccept error as
+            // a cancelled gate and proceeds with no write. The identity and
+            // caps already resolved above prove PTL here. Non-PTL success
+            // reply {accepted: true, required: true} is unchanged.
+            let panther_lake = is_panther_lake_target(&caps, &identity);
             let (mut igcl, raw_index, _) = match super::gpu_capabilities::open_for_identity(&path, &identity) {
                 Ok(session) => session,
                 Err(error) => return waiver_read_failure(context.build_kind, &error),
             };
-            let status = igcl.apply_waiver(raw_index);
-            let _ = igcl.close();
-            if let Err(error) = status { return Some(Err(error.to_string())); }
-            Some(super::settings_patch::with_save_queue(|| {
-                let mut settings = native_json(context.store, "load-settings", json!([]))?;
-                if !settings.is_object() { settings = json!({}); }
-                settings["waiverAccepted"] = json!(true);
-                native_json(context.store, "save-settings", json!([settings]))?;
-                encode_json(&json!({"accepted": true, "required": true}))
-            }))
+            let store = context.store;
+            match gated_waiver_accept(panther_lake, || {
+                let status = igcl.apply_waiver(raw_index);
+                let _ = igcl.close();
+                status.map_err(|error| error.to_string())?;
+                super::settings_patch::with_save_queue(|| {
+                    let mut settings = native_json(store, "load-settings", json!([]))?;
+                    if !settings.is_object() { settings = json!({}); }
+                    settings["waiverAccepted"] = json!(true);
+                    native_json(store, "save-settings", json!([settings]))?;
+                    Ok(())
+                })
+            }) {
+                Ok(reply) => Some(encode_json(&reply)),
+                Err(error) => Some(Err(error)),
+            }
         }
         "apply-settings" if !context.mock_mode && !process_is_elevated() => {
             match native_apply_payload(args) {
                 Err(error) => Some(Err(error)),
-                Ok(_) => None,
+                // B-1: a PTL proof is held here too; None would forward the
+                // write to the compatibility broker (no PTL predicate).
+                Ok(_) => panther_lake_held_decline(panther_lake_identity_in_args(args)),
             }
         }
         "apply-settings" if !context.mock_mode && process_is_elevated() => {
@@ -762,6 +957,11 @@ fn invoke_inner<'a>(
                 None => match native_apply_payload_with_temperature(args, temperature_lease.is_some()) {
                     Ok(Some(payload)) => payload,
                     Ok(None) => {
+                        // B-1: shape-declined payloads whose proof is PTL are
+                        // held here; the compat broker has no PTL predicate.
+                        if panther_lake_identity_in_args(args) {
+                            return Some(Err(super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE.to_owned()));
+                        }
                         if !matches!(context.build_kind, BuildKind::Dev) {
                             if let Some(reason) = native_direct_apply_decline_reason(args) { return Some(Err(reason.into())); }
                         }
@@ -770,15 +970,18 @@ fn invoke_inner<'a>(
                     Err(error) => return Some(Err(error)),
                 },
             };
+            // B-1: PTL PCI proof from the payload identity, computed before
+            // any early broker delegation below can return None.
+            let panther_lake_early = is_panther_lake_identity(&expected_identity);
             let requested_temperature = requested_settings.get("tempLimitC")
                 .and_then(Value::as_f64).filter(|value| value.is_finite());
             let leased_temperature = temperature_lease.is_some() && requested_temperature.is_some();
-            if temperature_lease.is_some() && !leased_temperature { return None; }
+            if temperature_lease.is_some() && !leased_temperature { return panther_lake_held_decline(panther_lake_early); }
             // A profile is never an excuse for a second, unleased temperature
             // writer: an unleased profile temperature keeps its compatibility
             // broker route (lease begin/finish publication included).
             if profile_apply && requested_temperature.is_some() && temperature_lease.is_none() {
-                return None;
+                return panther_lake_held_decline(panther_lake_early);
             }
             // The caller's selected key and PCI/BDF proof must match this
             // inventory snapshot before any capability read or write.
@@ -789,9 +992,9 @@ fn invoke_inner<'a>(
                     Err(error) => return Some(Err(error)),
                 }
             };
-            let path = match super::gpu_devices::locate_dll() { Some(path) => path, None => return None };
+            let path = match super::gpu_devices::locate_dll() { Some(path) => path, None => return panther_lake_held_decline(panther_lake_early) };
             if let Err(error) = validate_apply_target(&path, device_id, &expected_identity) {
-                return if leased_temperature { None } else { Some(Err(error)) };
+                return if leased_temperature { panther_lake_held_decline(panther_lake_early) } else { Some(Err(error)) };
             }
             if leased_temperature || profile_apply {
                 // Duplicate rows or a conflicting LUID are ambiguous identity:
@@ -799,10 +1002,10 @@ fn invoke_inner<'a>(
                 // adapter.
                 let fresh_identity = match refusal_cache_identity_for_device_id(&path, device_id) {
                     Ok(identity) => identity,
-                    Err(_) => return None,
+                    Err(_) => return panther_lake_held_decline(panther_lake_early),
                 };
                 if super::gpu_apply_identity::ensure_same_target(&expected_identity, &fresh_identity).is_err() {
-                    return None;
+                    return panther_lake_held_decline(panther_lake_early);
                 }
             }
             let (stored_mode, waiver) = match native_mode_waiver_for_key(context.store, &expected_identity.device_key) {
@@ -825,8 +1028,8 @@ fn invoke_inner<'a>(
                         Err(error) => return Some(Err(error)),
                     }
                 }
-                Err(error) if native_capability_error_deferable(&error) => return None,
-                Err(_error) if leased_temperature => return None,
+                Err(error) if native_capability_error_deferable(&error) => return panther_lake_held_decline(panther_lake_early),
+                Err(_error) if leased_temperature => return panther_lake_held_decline(panther_lake_early),
                 Err(error) => return Some(Err(error)),
             };
             if leased_temperature {
@@ -841,16 +1044,16 @@ fn invoke_inner<'a>(
                 };
                 let cache_identity = match refusal_cache_identity_for_device_id(&path, device_id) {
                     Ok(identity) => identity,
-                    Err(_) => return None,
+                    Err(_) => return panther_lake_held_decline(panther_lake_early),
                 };
                 if super::gpu_apply_identity::ensure_same_target(&expected_identity, &cache_identity).is_err() {
-                    return None;
+                    return panther_lake_held_decline(panther_lake_early);
                 }
                 let cache = match super::profile_apply_preflight::ProfileTempCeilings::snapshot_for_device(
                     &cache_identity.device_key,
                 ) {
                     Ok(cache) => cache,
-                    Err(_) => return None,
+                    Err(_) => return panther_lake_held_decline(panther_lake_early),
                 };
                 let current_ceiling = cache.get("ceilings").and_then(|ceilings| ceilings.get("tempLimitC"))
                     .and_then(Value::as_f64);
@@ -858,7 +1061,7 @@ fn invoke_inner<'a>(
                 if cache.get("status").and_then(Value::as_str) != Some("available")
                     || cache_generation != Some(lease.cache_generation)
                     || current_ceiling != lease.learned_ceiling {
-                    return None;
+                    return panther_lake_held_decline(panther_lake_early);
                 }
                 // The lease snapshots capabilities using the stored mode;
                 // profile applies separately use advanced mode for write gating.
@@ -867,7 +1070,7 @@ fn invoke_inner<'a>(
                         caps.get("ranges").and_then(|ranges| ranges.get("tempLimitC")),
                         &lease.range,
                     ) {
-                    return None;
+                    return panther_lake_held_decline(panther_lake_early);
                 }
                 caps["ranges"]["tempLimitC"] = lease.range.clone();
                 if let Some(ceiling) = lease.learned_ceiling {
@@ -910,6 +1113,12 @@ fn invoke_inner<'a>(
                 pci_device_id: limits_pci_device_id.as_deref(),
                 aib_vendor: limits_aib_vendor.as_deref(),
             };
+            // D-PTL follow-up: the caps row plus the inventory-validated
+            // expected identity identify a Panther Lake target once for every
+            // services-owned routing gate below (Sysman power pair, Sysman
+            // voltage apply/clear, legacy extended W/C, and the in-transaction
+            // IGCL waiver). Reads are unaffected; only tuning writes are held.
+            let panther_lake = is_panther_lake_target(&caps, &expected_identity);
             if let Some(refusal) = super::apply_gates::oc_mode_refusal(&mode, &requested_settings, ranges, Some(limits)) {
                 let state = super::gpu_capabilities::current_settings_for_identity(&path, &expected_identity).ok().unwrap_or(Value::Null);
                 let result = json!({"ok": false, "perControl": super::apply_gates::refusal_per_control(&refusal)});
@@ -1028,7 +1237,7 @@ fn invoke_inner<'a>(
                     &expected_identity.device_key, &settings, &caps,
                 ) {
                     Ok(plan) => plan,
-                    Err(_) => return None,
+                    Err(_) => return panther_lake_held_decline(panther_lake),
                 };
                 let refused_count = plan.refused_per_control.as_object().map(|map| map.len()).unwrap_or(0);
                 let routed_count = plan.routed_settings.as_object().map(|map| map.len()).unwrap_or(0);
@@ -1069,7 +1278,7 @@ fn invoke_inner<'a>(
             let ranges = caps.get("ranges");
             let mut sysman_context = if sysman_power_requested || voltage_request.is_some() {
                 let (bus, device, function) = (expected_identity.bus, expected_identity.slot, expected_identity.function);
-                let mut session = match super::sysman::SysmanSession::load() { Ok(session) => session, Err(_) => return None };
+                let mut session = match super::sysman::SysmanSession::load() { Ok(session) => session, Err(_) => return panther_lake_held_decline(panther_lake) };
                 let bdf = super::sysman::Bdf { domain: 0, bus, device, function };
                 let Some(mut device) = session.device(bdf) else {
                     return Some(Err("the requested GPU has no unique Sysman domain match".into()));
@@ -1091,7 +1300,7 @@ fn invoke_inner<'a>(
             };
             let snapshot = match igcl.controls_snapshot(raw_index) {
                 Ok(snapshot) => snapshot,
-                Err(_) => { let _ = igcl.close(); return None; }
+                Err(_) => { let _ = igcl.close(); return panther_lake_held_decline(panther_lake); }
             };
             // The legacy Sysman undervolt extends the V/F curve and can make
             // the IGCL frequency-offset getter report a derived positive value
@@ -1127,11 +1336,17 @@ fn invoke_inner<'a>(
                 }
             }
             let target_names = legacy_targets.iter().map(|(key, _)| *key).collect::<Vec<_>>();
-            if !super::apply_gates::unsupported_legacy_targets(&target_names, &caps).is_empty() {
+            if !panther_lake
+                && !super::apply_gates::unsupported_legacy_targets(&target_names, &caps).is_empty() {
                 let _ = igcl.close();
                 return None;
             }
-            let legacy_context = if legacy_targets.is_empty() { None } else {
+            // PTL legacy targets are held below without loading the legacy
+            // runtime (or delegating to the broker, which could write): the
+            // targets stay in legacy_targets so scalar routing still removes
+            // them, and the synthetic held verdict is emitted at the legacy
+            // apply point.
+            let legacy_context = if panther_lake || legacy_targets.is_empty() { None } else {
                 let legacy_path = match super::legacy_igcl::locate_dll() { Some(path) => path, None => return None };
                 let legacy = match super::legacy_igcl::LegacyIgcl::load(&legacy_path) { Ok(legacy) => legacy, Err(_) => return None };
                 let (index, pci_fallback) = match legacy.unique_index_for_identity(&expected_identity) {
@@ -1151,11 +1366,11 @@ fn invoke_inner<'a>(
             if leased_temperature_control && !temp_legacy_requested
                 && caps.get("controls").and_then(|controls| controls.get("tempLimit")) != Some(&Value::Bool(true)) {
                 let _ = igcl.close();
-                return None;
+                return panther_lake_held_decline(panther_lake);
             }
             if leased_temperature_control && !temp_legacy_requested && igcl.scalar_backend(raw_index).is_none() {
                 let _ = igcl.close();
-                return None;
+                return panther_lake_held_decline(panther_lake);
             }
             // The broker FIFO is already held. Acquire the cross-process GPU
             // mutex only after every identity/capability/runtime preflight.
@@ -1177,7 +1392,9 @@ fn invoke_inner<'a>(
                     return Some(Err(error));
                 }
             }
-            if waiver {
+            // A PTL apply sends no tuning write at all, including the waiver
+            // setter that normally precedes them in this transaction.
+            if waiver && !panther_lake {
                 if let Err(error) = igcl.apply_waiver(raw_index) {
                     let _ = igcl.close();
                     return Some(Err(error.to_string()));
@@ -1193,7 +1410,7 @@ fn invoke_inner<'a>(
             let mut voltage_cleanup_failure: Option<Value> = None;
             if positive_voltage {
                 if let Some((session, bdf)) = sysman_context.as_mut() {
-                    let result = sysman_voltage_clear(session, *bdf, waiver);
+                    let result = sysman_voltage_clear(session, *bdf, waiver, panther_lake);
                     if result.get("ok") != Some(&Value::Bool(true)) {
                         voltage_cleanup_failure = Some(result);
                     }
@@ -1257,7 +1474,7 @@ fn invoke_inner<'a>(
                 if negative_voltage && !lock_nonzero {
                     if applied["perControl"]["gpuVoltOffsetV"].get("readBackEqual") == Some(&Value::Bool(true)) {
                         let offset_v = settings.get("gpuVoltOffsetV").and_then(Value::as_f64).unwrap_or(0.0);
-                        let mut result = sysman_voltage_apply(session, *bdf, offset_v, waiver);
+                        let mut result = sysman_voltage_apply(session, *bdf, offset_v, waiver, panther_lake);
                         if result.get("ok") != Some(&Value::Bool(true)) {
                             // The IGCL offset was already cleared and verified
                             // before entering Sysman. Even a Sysman preflight
@@ -1276,7 +1493,7 @@ fn invoke_inner<'a>(
                     // A zero request resets both writers. A lock-owned pair
                     // also clears any stale Sysman undervolt instead of
                     // layering the requested offset under the lock.
-                    let result = sysman_voltage_clear(session, *bdf, waiver);
+                    let result = sysman_voltage_clear(session, *bdf, waiver, panther_lake);
                     let ok = result.get("ok") == Some(&Value::Bool(true));
                     if negative_voltage && lock_nonzero {
                         applied["perControl"]["gpuVoltOffsetV"] = if ok {
@@ -1293,7 +1510,7 @@ fn invoke_inner<'a>(
                 let mut legacy_result = json!({"ok": true, "perControl": {}});
                 for (key, value) in legacy_targets {
                     let result = if key == "powerLimitW" {
-                        super::legacy_igcl::apply_extended_power(&mut legacy, legacy_index, value, super::legacy_igcl::DELAYED_VERIFY_MS)
+                        gated_legacy_extended_apply(&mut legacy, key, legacy_index, value, panther_lake, super::legacy_igcl::DELAYED_VERIFY_MS)
                     } else {
                         let target = super::gpu_units::clamp_and_snap(value, super::gpu_units::Range {
                             min: super::legacy_igcl::EXTENDED_TL_MIN_C,
@@ -1301,7 +1518,7 @@ fn invoke_inner<'a>(
                             step: 1.0,
                         });
                         if leased_temperature { *attempted_temperature = Some(target); }
-                        let result = super::legacy_igcl::apply_extended_temp(&mut legacy, legacy_index, target, super::legacy_igcl::DELAYED_VERIFY_MS);
+                        let result = gated_legacy_extended_apply(&mut legacy, key, legacy_index, target, panther_lake, super::legacy_igcl::DELAYED_VERIFY_MS);
                         if result.get("ok") == Some(&Value::Bool(true)) {
                             remember_accepted_temperature(&expected_identity.device_key, target);
                         }
@@ -1311,13 +1528,31 @@ fn invoke_inner<'a>(
                     legacy_result["perControl"][key] = result;
                 }
                 merge_per_control(&mut applied, &legacy_result);
+            } else if panther_lake && !legacy_targets.is_empty() {
+                // D-PTL: split/profile routing generated legacy W/C targets
+                // the scalar/Sysman gates do not own. Hold each with the
+                // shared message; no legacy runtime is loaded and no setter
+                // runs. The leased-temperature attempted value mirrors the
+                // legacy loop above minus the setter.
+                let mut legacy_result = json!({"ok": false, "perControl": {}});
+                for (key, value) in &legacy_targets {
+                    if *key == "tempLimitC" && leased_temperature {
+                        *attempted_temperature = Some(super::gpu_units::clamp_and_snap(*value, super::gpu_units::Range {
+                            min: super::legacy_igcl::EXTENDED_TL_MIN_C,
+                            max: super::legacy_igcl::EXTENDED_TL_MAX_C,
+                            step: 1.0,
+                        }));
+                    }
+                    legacy_result["perControl"][*key] = panther_lake_held();
+                }
+                merge_per_control(&mut applied, &legacy_result);
             }
             if let (Some((mut session, bdf)), Some(watts)) = (
                 sysman_context.take(),
                 sysman_power_requested.then(|| power_value.unwrap_or(315.0)),
             ) {
                 let result = match session.device(bdf) {
-                    Some(mut device) => super::sysman_power::apply_power_pair(&mut device, watts),
+                    Some(mut device) => gated_sysman_power_apply(&mut device, watts, panther_lake),
                     None => json!({"ok": false, "errorCode": "unsupported", "message": "the requested GPU has no unique Sysman power-domain match"}),
                 };
                 let mut sysman_result = json!({"ok": true, "perControl": {}});
@@ -1343,10 +1578,33 @@ fn invoke_inner<'a>(
                 merge_per_control(&mut applied, &fan);
             }
             if has_vf {
+                let search_admission = settings.get("vfCurveSearchAdmission") == Some(&Value::Bool(true))
+                    || settings.get("vfCurveAutoTuned") == Some(&Value::Bool(true));
+                // B1: the marker leg is authorized only by the native
+                // journal for THIS device (read fail-closed: no journal
+                // or a read error means unauthorized).
+                let restore_journal = if settings.get("vfCurveRestoreWrite") == Some(&Value::Bool(true)) {
+                    context.store.auto_oc_journal().read().ok().flatten()
+                } else { None };
+                let restore_provenance = restore_journal.as_ref().and_then(|journal| {
+                    context.store.auto_oc_journal().restore_provenance(
+                        &expected_identity.device_key, &journal.run_id, &journal.started_at)
+                });
                 let options = super::vf_apply::VfVerifyOptions {
                     driver_authoritative: super::vf_apply::is_battlemage(&caps),
-                    search_admission: settings.get("vfCurveSearchAdmission") == Some(&Value::Bool(true))
-                        || settings.get("vfCurveAutoTuned") == Some(&Value::Bool(true)),
+                    search_admission,
+                    manual_adaptive_normalization: vf_manual_adaptive_normalization(
+                        &settings, profile_apply, search_admission,
+                    ),
+                    manual_strict_normalization: vf_manual_strict_normalization(
+                        &settings, profile_apply, search_admission,
+                    ),
+                    restore_normalization: vf_restore_normalization(
+                        &settings, profile_apply, search_admission,
+                        restore_journal.as_ref(),
+                        restore_provenance.as_ref(),
+                        &expected_identity.device_key,
+                    ),
                     ..Default::default()
                 };
                 let backend_unavailable = || json!({"ok": false, "perControl": {"vfCurve": {
@@ -1384,6 +1642,20 @@ fn invoke_inner<'a>(
                         "readBackEqual": false, "silentNoop": false,
                         "readBackCurve": vf["perControl"]["vfCurve"]["readBackCurve"],
                     }}});
+                }
+                // Authoritative per-device latch state on the existing
+                // vfCurve envelope. vf_apply stamps its own key first;
+                // fill only what a replacement/unavailable envelope lacks,
+                // and never touch the retained diagnostic.
+                if let Some(entry) = vf["perControl"]["vfCurve"].as_object_mut() {
+                    entry
+                        .entry("deviceKey")
+                        .or_insert_with(|| json!(expected_identity.device_key));
+                    entry.entry("cleanupPending").or_insert_with(|| {
+                        json!(super::vf_apply::cleanup_latched_for_device(
+                            &expected_identity.device_key,
+                        ))
+                    });
                 }
                 merge_per_control(&mut applied, &vf);
             }
@@ -1886,7 +2158,11 @@ fn invoke_inner<'a>(
             Some(encode_json(&value))
         }
         _ => None,
+    };
+    if reply.is_none() && context.mock_mode {
+        return Some(Err(format!("{channel} is not available in mock mode")));
     }
+    reply
 }
 
 fn optional_object(args: &Value) -> Result<Option<Value>, String> {
@@ -4100,6 +4376,7 @@ fn native_apply_payload_of_shape(args: &Value, shape: NativeApplyShape) -> Resul
         && (!entries.iter().any(|(key, _)| key == "vfCurve")
             || entries.iter().any(|(key, _)| ![
                 "vfCurve", "vfCurveBaseline", "vfCurveResetToDefault", "vfCurveSearchAdmission",
+                "vfCurveAdaptiveNormalization", "vfCurveStrictNormalization", "vfCurveRestoreWrite",
             ].contains(&key.as_str()))) {
         return Ok(None);
     }
@@ -4122,6 +4399,18 @@ fn native_apply_payload_of_shape(args: &Value, shape: NativeApplyShape) -> Resul
     // An empty profile payload has no proven Electron counterpart here;
     // delegate it rather than guess its envelope.
     if matches!(shape, NativeApplyShape::Profile) && entries.is_empty() { return Ok(None); }
+    // S4 restore context (checked before the consuming loop): a Direct
+    // payload carrying vfCurveRestoreWrite is well-formed only in the
+    // exact validated restore shape. Anything else delegates and fails
+    // closed in the Electron sanitizer.
+    if shape == NativeApplyShape::Direct
+        && entries.iter().any(|(entry_key, _)| entry_key == "vfCurveRestoreWrite")
+        && (!entries.iter().any(|(entry_key, _)| entry_key == "vfCurve")
+            || entries.iter().any(|(entry_key, _)| !matches!(
+                entry_key.as_str(),
+                "vfCurve" | "vfCurveBaseline" | "vfCurveRestoreWrite"))) {
+        return Ok(None);
+    }
     for (key, value) in entries {
         let Ok(value) = value.into_json() else { return Ok(None); };
         if key == "vfCurve" && shape == NativeApplyShape::Profile {
@@ -4140,6 +4429,27 @@ fn native_apply_payload_of_shape(args: &Value, shape: NativeApplyShape) -> Resul
             if value != Value::Bool(true) { return Ok(None); }
         } else if key == "vfCurveSearchAdmission" && shape == NativeApplyShape::Direct {
             // Tuner admission: never accepted on a saved profile as a loose flag.
+            if value != Value::Bool(true) { return Ok(None); }
+        } else if key == "vfCurveAdaptiveNormalization" && shape == NativeApplyShape::Direct {
+            // Manual session-only opt-in. Any value passes through; the VF
+            // core treats only Bool(true) as adaptive and everything else
+            // (absent/false/non-boolean) as the bounded default. Profile
+            // shapes fall through to the delegate branch below, so a saved
+            // profile can never enable it.
+        } else if key == "vfCurveStrictNormalization" && shape == NativeApplyShape::Direct {
+            // Manual session-only strict opt-in (MD2), mirroring the
+            // adaptive key: any value passes through and the VF core
+            // treats only Bool(true) as strict. Profile shapes delegate,
+            // so a saved profile can never enable it.
+        } else if key == "vfCurveRestoreWrite" && shape == NativeApplyShape::Direct {
+            // Restore-leg marker (UD1/S4): only Bool(true) in the exact
+            // validated restore shape is well-formed -- keys limited to
+            // vfCurve/vfCurveBaseline/vfCurveRestoreWrite with a curve.
+            // Anything else (manual batch, mode flags, scalars) keeps
+            // its broker route and fails closed in the Electron
+            // sanitizer instead of reaching the restore verdict.
+            // Profile shapes fall through to the delegate branch below,
+            // so a saved profile payload can never carry it natively.
             if value != Value::Bool(true) { return Ok(None); }
         } else if key == "vfCurveAutoTuned" && shape == NativeApplyShape::Profile {
             // Marks a saved curve produced by Auto Tuning so apply/activation
@@ -4206,8 +4516,12 @@ fn native_direct_apply_decline_reason(args: &Value) -> Option<&'static str> {
     if settings.contains_key("tempLimitC") && settings.len() > 1 {
         return Some("Apply the temperature limit separately from other tuning controls; no settings were written.");
     }
+    let vf_metadata_len = settings.len()
+        - usize::from(settings.contains_key("vfCurveAdaptiveNormalization"))
+        - usize::from(settings.contains_key("vfCurveStrictNormalization"))
+        - usize::from(settings.contains_key("vfCurveRestoreWrite"));
     if (settings.contains_key("vfCurveBaseline") || settings.contains_key("vfCurveResetToDefault"))
-        && settings.len() > 2 {
+        && vf_metadata_len > 2 {
         return Some("Apply the VF curve separately from other tuning controls; no settings were written.");
     }
     None
@@ -4235,7 +4549,7 @@ fn resolve_profile_vf_settings(
         return Err(profile_vf_failure(settings, "readback-unverified", "The driver STOCK VF curve could not be read. No profile settings were written.", Value::Null));
     };
     let stock = state.get("vfCurveDefault").and_then(Value::as_array)
-        .and_then(|points| serde_json::from_value::<Vec<super::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
+        .and_then(|points| serde_json::from_value::<Vec<crate::backend::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
     if !super::vf_curve::is_valid_native_vf_curve(stock.as_deref(), &range) {
         return Err(profile_vf_failure(settings, "readback-unverified", "The driver STOCK VF curve could not be read and verified. No profile settings were written.", state));
     }
@@ -4254,12 +4568,12 @@ fn resolve_profile_vf_settings(
             "Baseline-referenced VF profiles are not supported by the native apply path. No settings were written.", state));
     }
     let requested = map.get("vfCurve").and_then(Value::as_array)
-        .and_then(|points| serde_json::from_value::<Vec<super::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
+        .and_then(|points| serde_json::from_value::<Vec<crate::backend::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
     if !super::vf_curve::is_valid_native_vf_curve(requested.as_deref(), &range) {
         return Err(profile_vf_failure(settings, "out-of-range", "The saved VF curve is invalid for this GPU. No profile settings were written.", state));
     }
     let reference = map.get("vfCurveStockReference").and_then(Value::as_array)
-        .and_then(|points| serde_json::from_value::<Vec<super::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
+        .and_then(|points| serde_json::from_value::<Vec<crate::backend::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
     if map.contains_key("vfCurveStockReference") {
         if !super::vf_curve::is_valid_native_vf_curve(reference.as_deref(), &range)
             || !super::vf_curve::matches_vf_profile_reference(reference.as_deref(), stock.as_deref()) {
@@ -4331,7 +4645,7 @@ fn profile_vf_failure(settings: &Value, code: &str, message: &str, state: Value)
 
 fn stock_vf_readback_matches(settings: &Value, result: &Value) -> bool {
     let points = |value: Option<&Value>| value.and_then(Value::as_array)
-        .and_then(|points| serde_json::from_value::<Vec<super::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
+        .and_then(|points| serde_json::from_value::<Vec<crate::backend::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
     let requested = points(settings.get("vfCurve"));
     let read_back = points(result.get("perControl").and_then(|controls| controls.get("vfCurve"))
         .and_then(|control| control.get("readBackCurve")));
@@ -4806,12 +5120,118 @@ pub fn read_power_limits_for_device(device_id: u64) -> Value {
     }
 }
 
+/// D-PTL held verdict, identical in shape to the Task 6 apply-core gates
+/// (graphics/gpu_apply/fan_apply/vf_apply/lock_apply/game_profile_apply):
+/// every services-owned tuning write to a Panther Lake target answers with
+/// this refusal and sends no setter call to its backend.
+fn panther_lake_held() -> Value {
+    json!({"ok": false, "errorCode": "unsupported", "message": super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE})
+}
+
+/// B-1 decline conversion: an early apply-settings decline that would
+/// otherwise return None (forwarding the write to the compatibility broker,
+/// which has no PTL predicate) answers with the held refusal for a Panther
+/// Lake target instead. Non-PTL declines keep the exact None delegation.
+fn panther_lake_held_decline(panther_lake: bool) -> Option<Result<Value, String>> {
+    if panther_lake {
+        Some(Err(super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE.to_owned()))
+    } else {
+        None
+    }
+}
+
+/// PCI-only PTL proof from an inventory-validated apply identity.
+fn is_panther_lake_identity(identity: &super::gpu_apply_identity::ApplyIdentity) -> bool {
+    super::device_limits::is_panther_lake_pci(
+        Some(&format!("{:x}", identity.vendor)),
+        Some(&format!("{:x}", identity.device)),
+    )
+}
+
+/// Shape-independent PTL proof read straight from a raw apply-settings
+/// payload's expectedTarget physical proof. Used on the payload-declined
+/// and unelevated routes, where no NativeApplyPayload exists yet but the
+/// proof may still identify a Panther Lake target that must not delegate.
+fn panther_lake_identity_in_args(args: &Value) -> bool {
+    let Ok(decoded) = decode(args) else { return false };
+    let WireValue::Array(items) = decoded else { return false };
+    let Some(options) = items.get(2) else { return false };
+    let WireValue::Object(options) = options else { return false };
+    let Some((_, proof_value)) = options.iter().find(|(key, _)| key == "expectedTarget") else { return false };
+    if matches!(proof_value, WireValue::Undefined | WireValue::Null) { return false; }
+    let Ok(expected) = proof_value.clone().into_json() else { return false };
+    let Some(proof) = expected.get("physicalTarget") else { return false };
+    let Ok(identity) = super::gpu_apply_identity::identity_from_row(proof) else { return false };
+    is_panther_lake_identity(&identity)
+}
+
+/// Gated waiver-accept write segment (IGCL waiver setter + persisted
+/// waiverAccepted). Panther Lake returns the held message as this channel's
+/// Err refusal without invoking the closure, so neither the setter nor the
+/// settings save runs; the non-PTL success reply is unchanged.
+fn gated_waiver_accept<F>(panther_lake: bool, apply_and_persist: F) -> Result<Value, String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    if panther_lake {
+        return Err(super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE.to_owned());
+    }
+    apply_and_persist()?;
+    Ok(json!({"accepted": true, "required": true}))
+}
+
+/// Panther Lake identity for services routing. The caps row and the
+/// inventory-validated expected identity are two views of the same proof
+/// (both already required to agree before this apply runs); either one
+/// proving PTL via the shared device_limits predicate holds the write. PCI
+/// only - marketing names are never consulted, and a non-PTL PCI keeps the
+/// existing route byte-identically.
+fn is_panther_lake_target(caps: &Value, identity: &super::gpu_apply_identity::ApplyIdentity) -> bool {
+    super::device_limits::is_panther_lake_device(caps) || is_panther_lake_identity(identity)
+}
+
+fn gated_sysman_power_apply(
+    backend: &mut dyn super::sysman_power::SysmanPower,
+    watts: f64,
+    panther_lake: bool,
+) -> Value {
+    if panther_lake { return panther_lake_held(); }
+    super::sysman_power::apply_power_pair(backend, watts)
+}
+
+fn gated_sysman_voltage_clear(
+    backend: &mut dyn super::sysman_voltage::SysmanVoltage,
+    waiver: bool,
+    panther_lake: bool,
+) -> Value {
+    if panther_lake { return panther_lake_held(); }
+    super::sysman_voltage::clear_voltage_offset(backend, waiver)
+}
+
+fn gated_legacy_extended_apply(
+    backend: &mut dyn super::legacy_igcl::LegacyBackend,
+    key: &str,
+    index: usize,
+    value: f64,
+    panther_lake: bool,
+    delayed_verify_ms: u64,
+) -> Value {
+    if panther_lake { return panther_lake_held(); }
+    if key == "powerLimitW" {
+        super::legacy_igcl::apply_extended_power(backend, index, value, delayed_verify_ms)
+    } else {
+        super::legacy_igcl::apply_extended_temp(backend, index, value, delayed_verify_ms)
+    }
+}
+
 fn sysman_voltage_apply(
     session: &mut super::sysman::SysmanSession,
     bdf: super::sysman::Bdf,
     offset_v: f64,
     waiver: bool,
+    panther_lake: bool,
 ) -> Value {
+    if panther_lake { return panther_lake_held(); }
     let request = super::sysman_voltage::VoltageRequest {
         offset_v, target_v: None, frequency_target_mhz: None, waiver_accepted: waiver,
     };
@@ -4843,14 +5263,16 @@ fn sysman_voltage_clear(
     session: &mut super::sysman::SysmanSession,
     bdf: super::sysman::Bdf,
     waiver: bool,
+    panther_lake: bool,
 ) -> Value {
+    if panther_lake { return panther_lake_held(); }
     let Some(mut device) = session.device(bdf) else {
         return json!({
             "ok": false, "errorCode": "unsupported",
             "message": "the requested GPU has no unique Sysman frequency-domain match",
         });
     };
-    super::sysman_voltage::clear_voltage_offset(&mut device, waiver)
+    gated_sysman_voltage_clear(&mut device, waiver, panther_lake)
 }
 
 #[cfg(test)]
@@ -4860,6 +5282,160 @@ fn stock_waiver(settings: &Value, device_key: &str) -> Option<bool> {
         .unwrap_or("stock");
     if mode != "stock" { return None; }
     Some(settings["waiverAccepted"].as_bool().unwrap_or(false))
+}
+
+
+const CHANGELOG_RELEASE_API: &str = "https://api.github.com/repos/YamsSE/Arc-Power/releases/latest";
+const CHANGELOG_RELEASE_TAG_API: &str = "https://api.github.com/repos/YamsSE/Arc-Power/releases/tags/";
+const CHANGELOG_MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
+const CHANGELOG_MAX_BODY_BYTES: usize = 256 * 1024;
+
+/// Strict version from a GitHub tag: one optional trailing line terminator
+/// and an optional "v" prefix normalize away, then strict x.y.z must parse.
+fn changelog_version(tag: &str) -> Option<String> {
+    let tag = tag.strip_suffix("\r\n")
+        .or_else(|| tag.strip_suffix('\n'))
+        .or_else(|| tag.strip_suffix('\r'))
+        .or_else(|| tag.strip_suffix('\u{2028}'))
+        .or_else(|| tag.strip_suffix('\u{2029}'))
+        .unwrap_or(tag);
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    super::update_release::parse_strict_version(version).map(|_| version.to_owned())
+}
+
+/// Build the changelog payload from a GitHub latest-release object. An
+/// invalid version or an oversized body fails the payload; an html_url
+/// outside this repository nulls only that field.
+pub fn changelog_payload_from_release(release: &Value) -> Option<Value> {
+    let version = changelog_version(release.get("tag_name")?.as_str()?)?;
+    let body = release.get("body").and_then(Value::as_str);
+    if body.is_some_and(|body| body.len() > CHANGELOG_MAX_BODY_BYTES) {
+        return None;
+    }
+    let html_url = release.get("html_url").and_then(Value::as_str)
+        .filter(|url| url.starts_with("https://github.com/YamsSE/Arc-Power/"))
+        .map(str::to_owned);
+    Some(json!({
+        "version": version,
+        "name": release.get("name").and_then(Value::as_str).map(str::to_owned),
+        "body": body.map(str::to_owned),
+        "htmlUrl": html_url,
+        "publishedAt": release.get("published_at").and_then(Value::as_str).map(str::to_owned),
+    }))
+}
+
+/// Mock-only fixture; never touches the network. The version is the mock
+/// runtime app version when it parses strictly, else the packaged fallback.
+pub fn mock_changelog_fixture() -> Value {
+    let version = changelog_version(env!("CARGO_PKG_VERSION"))
+        .unwrap_or_else(|| "1.4.2".to_owned());
+    json!({
+        "version": version,
+        "name": format!("Arc Power {version}"),
+        "body": "Mock changelog body for first-launch verification.",
+        "htmlUrl": format!("https://github.com/YamsSE/Arc-Power/releases/tag/v{version}"),
+        "publishedAt": "2026-01-01T00:00:00Z",
+    })
+}
+
+/// Real latest-release fetch mirroring the updater transport constraints:
+/// 15s timeout, Arc-Power UA, GitHub Accept header, no redirects, a 1 MiB
+/// response cap. Any failure resolves to None (wire null at the boundary).
+fn fetch_changelog_from_url(url: &str) -> Option<Value> {
+    use std::io::Read;
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent(format!("Arc-Power/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .ok()?;
+    let mut response = client.get(url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github.v3+json")
+        .send()
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    if response.content_length().is_some_and(|length| length > CHANGELOG_MAX_RESPONSE_BYTES) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    response.take(CHANGELOG_MAX_RESPONSE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > CHANGELOG_MAX_RESPONSE_BYTES {
+        return None;
+    }
+    let release: Value = serde_json::from_slice(&bytes).ok()?;
+    changelog_payload_from_release(&release)
+}
+
+pub fn fetch_latest_changelog() -> Option<Value> {
+    fetch_changelog_from_url(CHANGELOG_RELEASE_API)
+}
+
+/// By-tag endpoint for a version/tag input, or None when it cannot be named
+/// strictly (the digits-and-dots normalized form is URL-safe by construction).
+pub fn changelog_by_tag_url(version: &str) -> Option<String> {
+    let normalized = changelog_version(version)?;
+    Some(format!("{CHANGELOG_RELEASE_TAG_API}v{normalized}"))
+}
+
+/// Fetch the release matching one exact version. The payload must name that
+/// exact normalized version; any mismatch resolves to None (wire null).
+pub fn fetch_changelog_by_tag(version: &str) -> Option<Value> {
+    let normalized = changelog_version(version)?;
+    let url = changelog_by_tag_url(&normalized)?;
+    let payload = fetch_changelog_from_url(&url)?;
+    if payload.get("version").and_then(Value::as_str) == Some(normalized.as_str()) {
+        Some(payload)
+    } else {
+        None
+    }
+}
+
+/// Optional version argument for changelog:latest: no payload (boot latest),
+/// one version/tag string, or one {version: string} object (Settings manual).
+/// Anything else is a contract error the renderer surfaces as load failure.
+fn changelog_requested_version(args: &Value) -> Result<Option<String>, String> {
+    let WireValue::Array(items) = decode(args)? else { return Err("Expected argument array".into()); };
+    match items.as_slice() {
+        [] => Ok(None),
+        [WireValue::String(text)] => changelog_version(text)
+            .ok_or_else(|| "changelog:latest version must be a strict version or tag".to_owned())
+            .map(Some),
+        [WireValue::Object(entries)] => {
+            let text = entries.iter()
+                .find(|(key, _)| key == "version")
+                .and_then(|(_, value)| if let WireValue::String(text) = value { Some(text.as_str()) } else { None })
+                .ok_or_else(|| "changelog:latest object payload must carry a version string".to_owned())?;
+            changelog_version(text)
+                .ok_or_else(|| "changelog:latest version must be a strict version or tag".to_owned())
+                .map(Some)
+        }
+        _ => Err("changelog:latest expects no payload or one version".into()),
+    }
+}
+
+/// The changelog channel payload: the fixture only in mock mode under the
+/// RID_MOCK_CHANGELOG=1 opt-in, a real fetch otherwise, and None (zero
+/// network) for default mock runs.
+fn changelog_latest_payload(mock_mode: bool, requested: Option<&str>) -> Option<Value> {
+    if mock_mode {
+        if std::env::var("RID_MOCK_CHANGELOG").ok().as_deref() == Some("1") {
+            let fixture = mock_changelog_fixture();
+            // By-tag mock answers the fixture only for its own version.
+            match requested {
+                Some(version) if fixture.get("version").and_then(Value::as_str) != Some(version) => None,
+                _ => Some(fixture),
+            }
+        } else {
+            None
+        }
+    } else {
+        match requested {
+            Some(version) => fetch_changelog_by_tag(version),
+            None => fetch_latest_changelog(),
+        }
+    }
 }
 
 fn no_payload(channel: &str, args: &Value) -> Result<(), String> {
@@ -4916,6 +5492,11 @@ pub fn recording_settings(store: &NativeStore) -> Result<Value, String> {
     // DomainStore wraps recording replies as {result, cache}; accept the raw
     // settings object too so this remains valid if the wrapper changes.
     Ok(response.get("result").cloned().unwrap_or(response))
+}
+
+pub(crate) fn monitor_log_dir_setting(store: &NativeStore) -> Option<String> {
+    let settings = native_json(store, "load-settings", json!([])).ok()?;
+    super::settings::valid_monitor_log_dir(settings.get("monitorLogDir"))
 }
 
 pub fn recording_folder_path(store: &NativeStore) -> Result<String, String> {
@@ -5141,6 +5722,183 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
     }
 
     #[test]
+    fn panther_lake_target_uses_caps_and_identity_pci_only() {
+        let identity = |vendor: u32, device: u32| super::super::gpu_apply_identity::ApplyIdentity {
+            device_key: format!("pci:0x{vendor:08x}:0x{device:08x}@3:0.0"),
+            vendor, device, bus: 3, slot: 0, function: 0, luid: None,
+        };
+        // Caps row proves PTL even when the identity row cannot (and vice versa).
+        assert!(is_panther_lake_target(
+            &json!({"pciDeviceId": "0x0000b080", "pciVendorId": "0x00008086"}),
+            &identity(0x8086, 0xe20b)));
+        assert!(is_panther_lake_target(&json!({}), &identity(0x8086, 0xb082)));
+        // B580 (e20b) is not PTL by either source.
+        assert!(!is_panther_lake_target(
+            &json!({"pciDeviceId": "0x0000e20b", "pciVendorId": "0x00008086"}),
+            &identity(0x8086, 0xe20b)));
+        // A non-Intel vendor on a PTL-shaped device id is not PTL.
+        assert!(!is_panther_lake_target(
+            &json!({"pciDeviceId": "0x0000b080", "pciVendorId": "0x000010de"}),
+            &identity(0x10de, 0xb080)));
+        // The held shape is exactly the Task 6 gate shape.
+        assert_eq!(panther_lake_held(), json!({
+            "ok": false, "errorCode": "unsupported",
+            "message": super::super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE,
+        }));
+    }
+
+    #[test]
+    fn panther_lake_held_decline_converts_only_ptl_declines() {
+        // B-1: PTL early declines become the held refusal (never None); every
+        // non-PTL decline keeps delegating byte-identically (None).
+        assert_eq!(
+            panther_lake_held_decline(true),
+            Some(Err(super::super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE.to_owned())));
+        assert_eq!(panther_lake_held_decline(false), None);
+        let identity = |vendor: u32, device: u32| super::super::gpu_apply_identity::ApplyIdentity {
+            device_key: format!("pci:0x{vendor:08x}:0x{device:08x}@3:0.0"),
+            vendor, device, bus: 3, slot: 0, function: 0, luid: None,
+        };
+        assert!(is_panther_lake_identity(&identity(0x8086, 0xb080)));
+        assert!(!is_panther_lake_identity(&identity(0x8086, 0xe20b)));
+        assert!(!is_panther_lake_identity(&identity(0x10de, 0xb080)));
+    }
+
+    #[test]
+    fn panther_lake_identity_in_args_reads_raw_proof_regardless_of_shape() {
+        let ptl_row = json!({"deviceKey":"pci:0x00008086:0x0000b080@3:0.0",
+            "pciVendorId":"0x00008086","pciDeviceId":"0x0000b080",
+            "bdf":{"bus":3,"device":0,"function":0},"luid":"0x00000001:0x00000002"});
+        // An extra option declines every native shape, but the PTL proof in
+        // the raw payload must still be recognized (never delegated).
+        let ptl_args = encode_json(&json!([0, {"powerLimitW":240}, {
+            "expectedTarget": {"deviceKey":"pci:0x00008086:0x0000b080@3:0.0","physicalTarget":ptl_row},
+            "futureOption": true}])).unwrap();
+        assert!(panther_lake_identity_in_args(&ptl_args));
+        let b580_args = encode_json(&json!([0, {"powerLimitW":240}, {
+            "expectedTarget": apply_target("pci:0x00008086:0x0000e20b@3:0.0", 3),
+            "futureOption": true}])).unwrap();
+        assert!(!panther_lake_identity_in_args(&b580_args));
+        let no_proof = encode_json(&json!([0, {"powerLimitW":240}])).unwrap();
+        assert!(!panther_lake_identity_in_args(&no_proof));
+        let bad_proof = encode_json(&json!([0, {"powerLimitW":240}, {
+            "expectedTarget": {"deviceKey":"gpu-a","physicalTarget":{}}}])).unwrap();
+        assert!(!panther_lake_identity_in_args(&bad_proof));
+    }
+
+    #[test]
+    fn panther_lake_sysman_power_apply_is_held_with_zero_setter_calls() {
+        struct FakePower {
+            limits: super::super::sysman_power::PowerLimits,
+            reads: usize, sets: usize,
+        }
+        impl super::super::sysman_power::SysmanPower for FakePower {
+            fn read_limits(&mut self) -> Result<super::super::sysman_power::PowerLimits, u32> {
+                self.reads += 1; Ok(self.limits)
+            }
+            fn set_limits(&mut self, sustained_w: f64, burst_w: f64, interval_ms: i32) -> u32 {
+                self.sets += 1;
+                self.limits.sustained_w = sustained_w;
+                self.limits.burst_w = burst_w;
+                self.limits.interval_ms = interval_ms;
+                0
+            }
+        }
+        let before = super::super::sysman_power::PowerLimits {
+            sustained_enabled: 1, sustained_w: 190.0, burst_enabled: 1,
+            burst_w: 205.0, peak_w: 300.0, interval_ms: 2500,
+        };
+        let mut ptl = FakePower { limits: before, reads: 0, sets: 0 };
+        let held = gated_sysman_power_apply(&mut ptl, 320.0, true);
+        assert_eq!(held, panther_lake_held());
+        assert_eq!((ptl.reads, ptl.sets), (0, 0), "PTL held before any backend call");
+
+        let mut b580 = FakePower { limits: before, reads: 0, sets: 0 };
+        let applied = gated_sysman_power_apply(&mut b580, 315.0, false);
+        assert_eq!(applied["ok"], json!(true));
+        assert_eq!(applied["sustainedW"], json!(315.0));
+        assert_eq!(b580.sets, 1, "non-PTL advanced PL still reaches the setter once");
+    }
+
+    #[test]
+    fn panther_lake_sysman_voltage_clear_is_held_with_zero_setter_calls() {
+        struct FakeVoltage { reads: usize, sets: usize }
+        impl super::super::sysman_voltage::SysmanVoltage for FakeVoltage {
+            fn read_voltage(&mut self) -> Result<super::super::sysman_voltage::VoltageReading, u32> {
+                self.reads += 1;
+                Ok(super::super::sysman_voltage::VoltageReading::default())
+            }
+            fn max_frequency_mhz(&self) -> f64 { 2400.0 }
+            fn read_capabilities(&mut self) -> Option<super::super::sysman_voltage::VoltageCapabilities> { None }
+            fn set_mode(&mut self, _mode: u32) -> u32 { self.sets += 1; 0 }
+            fn set_frequency_target(&mut self, _mhz: f64) -> u32 { self.sets += 1; 0 }
+            fn set_voltage_target(&mut self, _target: f64, _offset: f64) -> u32 { self.sets += 1; 0 }
+            fn apply_waiver(&mut self) -> Option<u32> { self.sets += 1; Some(0) }
+        }
+        let mut ptl = FakeVoltage { reads: 0, sets: 0 };
+        let held = gated_sysman_voltage_clear(&mut ptl, true, true);
+        assert_eq!(held, panther_lake_held());
+        assert_eq!((ptl.reads, ptl.sets), (0, 0), "PTL zero-clear held before any backend call");
+
+        // Non-PTL: an already-clear offset still clears untouched (existing path).
+        let mut b580 = FakeVoltage { reads: 0, sets: 0 };
+        let cleared = gated_sysman_voltage_clear(&mut b580, false, false);
+        assert_eq!(cleared, json!({"ok": true, "readBackEqual": true}));
+        assert_eq!(b580.sets, 0);
+    }
+
+    #[test]
+    fn panther_lake_legacy_extended_apply_is_held_with_zero_setter_calls() {
+        struct FakeLegacy { power_w: f64, temp_c: f64, sets: usize }
+        impl super::super::legacy_igcl::LegacyBackend for FakeLegacy {
+            fn set_power_limit_mw(&mut self, _index: usize, milliwatts: f64) -> Result<(), u32> {
+                self.sets += 1; self.power_w = milliwatts / 1000.0; Ok(())
+            }
+            fn get_power_limit_w(&mut self, _index: usize) -> Result<f64, u32> { Ok(self.power_w) }
+            fn set_temp_limit_c(&mut self, _index: usize, celsius: f64) -> Result<(), u32> {
+                self.sets += 1; self.temp_c = celsius; Ok(())
+            }
+            fn get_temp_limit_c(&mut self, _index: usize) -> Result<f64, u32> { Ok(self.temp_c) }
+        }
+        let mut ptl = FakeLegacy { power_w: 190.0, temp_c: 90.0, sets: 0 };
+        for key in ["powerLimitW", "tempLimitC"] {
+            let held = gated_legacy_extended_apply(&mut ptl, key, 0, 320.0, true, 0);
+            assert_eq!(held, panther_lake_held(), "{key}");
+        }
+        assert_eq!(ptl.sets, 0, "PTL legacy extended writes held before any setter");
+        assert_eq!((ptl.power_w, ptl.temp_c), (190.0, 90.0));
+
+        // Non-PTL regression: power still applies through the legacy setter.
+        let mut b580 = FakeLegacy { power_w: 190.0, temp_c: 90.0, sets: 0 };
+        let applied = gated_legacy_extended_apply(&mut b580, "powerLimitW", 0, 250.0, false, 0);
+        assert_eq!(applied["ok"], json!(true));
+        assert_eq!(b580.sets, 1);
+        assert_eq!(b580.power_w, 250.0);
+    }
+
+    #[test]
+    fn panther_lake_waiver_accept_is_held_with_zero_setter_calls() {
+        // PTL: held before the IGCL waiver setter and before the settings
+        // save that persists waiverAccepted - the closure never runs.
+        let mut calls = 0usize;
+        let held = gated_waiver_accept(true, || { calls += 1; Ok(()) }).unwrap_err();
+        assert_eq!(held, super::super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE);
+        assert_eq!(calls, 0, "PTL waiver held before any setter/persist");
+
+        // Non-PTL: applied+persisted exactly once, success reply unchanged.
+        let mut calls = 0usize;
+        let accepted = gated_waiver_accept(false, || { calls += 1; Ok(()) }).unwrap();
+        assert_eq!(accepted, json!({"accepted": true, "required": true}));
+        assert_eq!(calls, 1);
+
+        // Non-PTL failure passthrough is unchanged (the channel's Err shape).
+        let mut calls = 0usize;
+        let failed = gated_waiver_accept(false, || { calls += 1; Err("boom".to_owned()) }).unwrap_err();
+        assert_eq!(failed, "boom");
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
     fn the_auto_oc_gate_follows_mock_and_elevation_only() {
         let (_root, store) = fixture();
         let live = decode(&invoke("auto-oc-gate", &encode_json(&json!([])).unwrap(), context(&store))
@@ -5305,8 +6063,9 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         ];
         for channel in channels {
             assert!(invoke(channel, &encode_json(&json!([])).unwrap(),
-                ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store }).is_none(),
-                "{channel} must stay broker-owned in mock mode");
+                ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store })
+                .expect("mock mode claims the channel").is_err(),
+                "{channel} must fail closed in mock mode");
         }
         let get = invoke("postprocess-sharpening:get", &encode_json(&json!([])).unwrap(), context(&store))
             .unwrap().unwrap();
@@ -5368,10 +6127,12 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn version_keeps_existing_frontend_shape() {
+    fn version_payload_carries_version_and_commit() {
         let (root, store) = fixture();
         let result = invoke("app-version", &json!({"t":"array","v":[]}), context(&store)).unwrap().unwrap();
-        assert_eq!(decode(&result).unwrap().into_json().unwrap(), json!({"version":"1.4.0"}));
+        let payload = decode(&result).unwrap().into_json().unwrap();
+        assert_eq!(payload["version"], json!(env!("CARGO_PKG_VERSION")));
+        assert!(payload["commit"].as_str().is_some_and(|commit| !commit.is_empty()));
         assert!(invoke("app-version", &json!({"t":"array","v":[{"t":"undefined"}]}), context(&store)).unwrap().is_err());
         let elevated = invoke("app-elevated", &json!({"t":"array","v":[]}), context(&store)).unwrap().unwrap();
         let elevated = decode(&elevated).unwrap().into_json().unwrap();
@@ -5386,7 +6147,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let build = invoke("app:build-info", &json!({"t":"array","v":[]}), context(&store)).unwrap().unwrap();
         assert_eq!(decode(&build).unwrap().into_json().unwrap(), json!({"kind":"dev"}));
         assert!(invoke("driver-info", &json!({"t":"array","v":[]}),
-            ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store }).is_none());
+            ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store })
+            .expect("mock mode claims the channel").is_err());
         assert!(invoke("open-external", &json!({"t":"array","v":[{"t":"string","v":"https://github.com.evil.example/YamsSE/Arc-Power"}]}), context(&store)).unwrap().is_err());
         assert!(invoke("open-external", &json!({"t":"array","v":[]}), context(&store)).unwrap().is_err());
         std::fs::remove_dir_all(root).unwrap();
@@ -5547,7 +6309,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         assert_eq!(latest["c:\\games\\game.exe"]["id"], "a");
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         for channel in ["game-session-list", "game-session-latest"] {
-            assert!(invoke(channel, &json!({"t":"array","v":[]}), mock).is_none(), "{channel} delegates in mock mode");
+            assert!(invoke(channel, &json!({"t":"array","v":[]}), mock).expect("mock mode claims the channel").is_err(),
+                "{channel} fails closed in mock mode");
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -5581,7 +6344,10 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         assert_eq!(store.settings_store().load_settings_sync().unwrap().unwrap()["overlayPosition"], "top-left");
 
         // Mock mode keeps the compatibility service for every channel.
-        for channel in CHANNELS { assert!(invoke(channel, &list_args, mock).is_none(), "{channel} delegates in mock mode"); }
+        for channel in CHANNELS {
+            assert!(invoke(channel, &list_args, mock).expect("mock mode claims the channel").is_err(),
+                "{channel} fails closed in mock mode");
+        }
 
         // Direct special-number and bigint values in fields with known JS
         // coercions are handled natively. A top-level null keeps its TypeError.
@@ -5651,7 +6417,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         for patch in [json!({"theme":"light"}), json!({"startWithWindows":true}), json!({"arcSleep":{"idleEnabled":true}})] {
             let args = encode_json(&json!([patch])).unwrap();
-            assert!(invoke("profiles-settings-save", &args, mock).is_none(), "mock mode delegates");
+            assert!(invoke("profiles-settings-save", &args, mock).expect("mock mode claims the channel").is_err(),
+                "mock mode fails closed");
         }
         // Every React-owned key, and every mixed patch, delegates the WHOLE
         // patch before the settings file is read or written.
@@ -5704,14 +6471,15 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
             "format": "arc-power-profile-transfer", "schemaVersion": 1, "profiles": [],
         }]))
         .unwrap();
+        // profiles-save is store-only and stays native in mock mode.
         for (channel, args) in [
             ("profiles-export", &export_args),
-            ("profiles-save", &save_args),
             ("profiles-update-settings", &update_mock_args),
             ("profiles-delete", &delete_args),
             ("profiles-import", &import_args),
         ] {
-            assert!(invoke(channel, args, mock).is_none(), "{channel}");
+            assert!(invoke(channel, args, mock).expect("mock mode claims the channel").is_err(),
+                "{channel} fails closed in mock mode");
         }
         let saved = invoke("profiles-save", &save_args, context(&store))
             .unwrap()
@@ -6070,14 +6838,17 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         let get = encode_json(&json!([null])).unwrap();
         let set = encode_json(&json!(["stock", null, null, "advanced"])).unwrap();
-        assert!(invoke("oc-mode-get", &get, mock).is_none());
-        assert!(invoke("oc-mode-set", &set, mock).is_none());
-        // Nothing native ran: the store still holds the fixture's mode.
-        let untouched = native_json(&store, "load-settings", json!([])).unwrap();
-        assert_eq!(untouched["ocMode"], "advanced");
-        // The real host still claims both channels and persists the write.
-        let read = invoke("oc-mode-get", &get, context(&store)).unwrap().unwrap();
+        let read = invoke("oc-mode-get", &get, mock).expect("mock owns the read").unwrap();
         assert_eq!(decode(&read).unwrap().into_json().unwrap()["ocMode"], "advanced");
+        let written = invoke("oc-mode-set", &set, mock).expect("mock owns the write").unwrap();
+        assert_eq!(decode(&written).unwrap().into_json().unwrap()["ocMode"], "stock");
+        // The no-id form owns the scalar fallback, exactly like the JS mock.
+        let saved = native_json(&store, "load-settings", json!([])).unwrap();
+        assert_eq!(saved["ocMode"], "stock");
+        // The real host still claims both channels and persists the write.
+        // The mock above already persisted the scalar, so the host reads stock.
+        let read = invoke("oc-mode-get", &get, context(&store)).unwrap().unwrap();
+        assert_eq!(decode(&read).unwrap().into_json().unwrap()["ocMode"], "stock");
         let written = invoke("oc-mode-set", &set, context(&store)).unwrap().unwrap();
         assert_eq!(decode(&written).unwrap().into_json().unwrap()["ocMode"], "stock");
         let saved = native_json(&store, "load-settings", json!([])).unwrap();
@@ -6085,24 +6856,31 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn list_devices_proxies_in_mock_mode() {
+    fn list_devices_is_mock_owned_in_mock_mode() {
         let (root, store) = fixture();
-        assert!(invoke("list-devices", &json!({"t":"array","v":[]}),
-            ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store }).is_none());
+        let reply = invoke("list-devices", &json!({"t":"array","v":[]}),
+            ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store })
+            .expect("mock owns list-devices").unwrap();
+        let devices = decode(&reply).unwrap().into_json().unwrap();
+        assert!(devices.as_array().is_some_and(|rows| !rows.is_empty()));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn device_selection_channels_proxy_in_mock_mode() {
         let (root, store) = fixture();
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
+        // device-set is mock-owned (it persists the selection); the other
+        // selection channels have no mock implementation and fail closed.
+        assert!(invoke("device-set", &encode_json(&json!([0])).unwrap(), mock)
+            .expect("mock owns device-set").is_ok());
         for (channel, payload) in [
             ("device-preferred-get", json!([])),
-            ("device-set", json!([0])),
             ("device-selection-generation-get", json!([])),
             ("device-selection-request", json!(["pci:gpu"])),
             ("device-selection-push", json!([{"deviceId": 0, "deviceKey": null, "caps": {}, "state": {}}])),
         ] {
-            assert!(invoke(channel, &encode_json(&payload).unwrap(), mock).is_none(), "{channel}");
+            assert!(invoke(channel, &encode_json(&payload).unwrap(), mock)
+                .expect("mock mode claims the channel").is_err(), "{channel}");
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -6111,8 +6889,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let (root, store) = fixture();
         let encoded = encode_json(&json!([0])).unwrap();
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
-        assert!(invoke("get-capabilities", &encoded, mock).is_none());
-        assert!(invoke("get-current-settings", &encoded, mock).is_none());
+        assert!(invoke("get-capabilities", &encoded, mock).expect("mock owns caps").is_ok());
+        assert!(invoke("get-current-settings", &encoded, mock).expect("mock owns state").is_ok());
         assert!(invoke("get-capabilities", &json!({"t":"array","v":[]}), context(&store)).unwrap().is_err());
         assert!(invoke("get-current-settings", &json!({"t":"array","v":[-1]}), context(&store)).unwrap().is_err());
         assert_eq!(device_id_arg("test", &encoded).unwrap(), 0);
@@ -6146,8 +6924,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let (root, store) = fixture();
         let args = encode_json(&json!([0])).unwrap();
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
-        assert!(invoke("waiver-get", &args, mock).is_none());
-        assert!(invoke("waiver-accept", &args, mock).is_none());
+        assert!(invoke("waiver-get", &args, mock).expect("mock owns the read").is_ok());
+        assert!(invoke("waiver-accept", &args, mock).expect("mock owns the write").is_ok());
         assert!(invoke("waiver-get", &json!({"t":"array","v":[]}), context(&store)).unwrap().is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -6352,6 +7130,19 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
     }
 
     #[test]
+    fn monitor_log_choose_folder_in_mock_mode_cancels_without_a_dialog() {
+        let (root, store) = fixture();
+        let mock_context = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
+        let reply = invoke("monitor-log-choose-folder", &encode_json(&json!([])).unwrap(), mock_context).unwrap().unwrap();
+        let decoded = decode(&reply).unwrap().into_json().unwrap();
+        assert_eq!(decoded["canceled"], json!(true));
+        assert!(decoded["dir"].as_str().is_some_and(|dir| !dir.is_empty()), "mock reply carries the effective dir");
+        let payload_context = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
+        assert!(invoke("monitor-log-choose-folder", &encode_json(&json!([true])).unwrap(), payload_context).unwrap().is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn monitor_log_rejects_malformed_payloads() {
         let (root, store) = fixture();
         assert!(invoke("monitor-log-append", &json!({"t":"array","v":[]}), context(&store)).unwrap().is_err());
@@ -6526,6 +7317,328 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         assert!(native_apply_payload(&bad_baseline).unwrap().is_none());
     }
 
+    #[test]
+    fn manual_adaptive_normalization_is_direct_only_and_explicit() {
+        let expected = apply_target("pci:0x00008086:0x0000e20b@3:0.0", 3);
+        let curve = json!([{"voltageV":0.8,"freqMhz":2000},{"voltageV":1.0,"freqMhz":2500}]);
+        let direct = |settings: Value| {
+            encode_json(&json!([0, settings, {"expectedTarget": expected.clone()}])).unwrap()
+        };
+        // Explicit true on a direct manual apply parses natively.
+        let adaptive = direct(json!({"vfCurve": curve, "vfCurveAdaptiveNormalization": true}));
+        assert!(native_apply_payload(&adaptive).unwrap().is_some());
+        assert_eq!(native_direct_apply_decline_reason(&adaptive), None);
+        // With a baseline the flag is VF metadata, not a mixed-control apply.
+        let based = direct(json!({
+            "vfCurve": curve, "vfCurveBaseline": curve, "vfCurveAdaptiveNormalization": true,
+        }));
+        assert!(native_apply_payload(&based).unwrap().is_some());
+        assert_eq!(native_direct_apply_decline_reason(&based), None);
+        let mixed = direct(json!({
+            "vfCurve": curve, "vfCurveBaseline": curve,
+            "vfCurveAdaptiveNormalization": true, "powerLimitW": 150,
+        }));
+        assert!(native_direct_apply_decline_reason(&mixed).unwrap().contains("VF curve separately"));
+        // Invalid values still parse on the direct shape; vf_apply treats
+        // anything but Bool(true) as strict, never as adaptive.
+        let invalid = direct(json!({"vfCurve": curve, "vfCurveAdaptiveNormalization": "true"}));
+        assert!(native_apply_payload(&invalid).unwrap().is_some());
+
+        // The same key on a saved profile never reaches the native profile
+        // path (no profile bleed): it stays broker-owned.
+        let profile = encode_json(&json!([0,
+            {"vfCurve": curve, "vfCurveAdaptiveNormalization": true},
+            {"profileApply": true, "expectedTarget": expected}])).unwrap();
+        assert!(native_profile_apply_candidate(&profile).unwrap().is_none());
+
+        // The options gate itself: direct + explicit true + not search.
+        let settings = json!({"vfCurveAdaptiveNormalization": true});
+        assert!(vf_manual_adaptive_normalization(&settings, false, false));
+        assert!(!vf_manual_adaptive_normalization(&settings, true, false), "profile bleed");
+        assert!(!vf_manual_adaptive_normalization(&settings, false, true), "search bleed");
+        assert!(!vf_manual_adaptive_normalization(&json!({}), false, false), "absent is strict");
+        assert!(!vf_manual_adaptive_normalization(
+            &json!({"vfCurveAdaptiveNormalization": 1}), false, false), "invalid is strict");
+    }
+
+    #[test]
+    fn manual_strict_and_restore_markers_are_direct_only_and_explicit() {
+        let expected = apply_target("pci:0x00008086:0x0000e20b@3:0.0", 3);
+        let curve = json!([{"voltageV":0.8,"freqMhz":2000},{"voltageV":1.0,"freqMhz":2500}]);
+        let direct = |settings: Value| {
+            encode_json(&json!([0, settings, {"expectedTarget": expected.clone()}])).unwrap()
+        };
+        let profile = |settings: Value| {
+            encode_json(&json!([0, settings,
+                {"profileApply": true, "expectedTarget": expected.clone()}])).unwrap()
+        };
+
+        // Strict marker: parses direct, delegates on a saved profile, and
+        // as VF metadata it does not turn a baseline apply mixed.
+        let strict = direct(json!({"vfCurve": curve, "vfCurveStrictNormalization": true}));
+        assert!(native_apply_payload(&strict).unwrap().is_some());
+        assert_eq!(native_direct_apply_decline_reason(&strict), None);
+        let strict_based = direct(json!({
+            "vfCurve": curve, "vfCurveBaseline": curve, "vfCurveStrictNormalization": true,
+        }));
+        assert!(native_apply_payload(&strict_based).unwrap().is_some());
+        assert_eq!(native_direct_apply_decline_reason(&strict_based), None);
+        let strict_profile = profile(json!({"vfCurve": curve, "vfCurveStrictNormalization": true}));
+        assert!(native_profile_apply_candidate(&strict_profile).unwrap().is_none(),
+            "a saved profile can never enable strict");
+
+        // Restore marker: Bool(true) parses direct (alone or with a
+        // baseline, still isolated VF metadata); any other value and any
+        // profile shape delegate instead of being guessed.
+        let restore = direct(json!({"vfCurve": curve, "vfCurveRestoreWrite": true}));
+        assert!(native_apply_payload(&restore).unwrap().is_some());
+        assert_eq!(native_direct_apply_decline_reason(&restore), None);
+        let restore_based = direct(json!({
+            "vfCurve": curve, "vfCurveBaseline": curve, "vfCurveRestoreWrite": true,
+        }));
+        assert!(native_apply_payload(&restore_based).unwrap().is_some());
+        assert_eq!(native_direct_apply_decline_reason(&restore_based), None);
+        let restore_mixed = direct(json!({
+            "vfCurve": curve, "vfCurveBaseline": curve,
+            "vfCurveRestoreWrite": true, "powerLimitW": 150,
+        }));
+        assert!(native_direct_apply_decline_reason(&restore_mixed).unwrap().contains("VF curve separately"));
+        assert!(native_apply_payload(&restore_mixed).unwrap().is_none(),
+            "S4: a manual batch shape carrying restore delegates fail-closed, never native restore");
+        let restore_invalid = direct(json!({"vfCurve": curve, "vfCurveRestoreWrite": 1}));
+        assert!(native_apply_payload(&restore_invalid).unwrap().is_none());
+        let restore_profile = profile(json!({"vfCurve": curve, "vfCurveRestoreWrite": true}));
+        assert!(native_profile_apply_candidate(&restore_profile).unwrap().is_none(),
+            "a saved profile can never classify as restore");
+
+        // Classification gates themselves.
+        let strict_settings = json!({"vfCurveStrictNormalization": true});
+        assert!(vf_manual_strict_normalization(&strict_settings, false, false));
+        assert!(!vf_manual_strict_normalization(&strict_settings, true, false), "profile bleed");
+        assert!(!vf_manual_strict_normalization(&strict_settings, false, true), "search bleed");
+        assert!(!vf_manual_strict_normalization(&json!({}), false, false), "absent is bounded");
+        assert!(!vf_manual_strict_normalization(
+            &json!({"vfCurveStrictNormalization": 1}), false, false), "invalid is bounded");
+        assert!(!vf_manual_strict_normalization(
+            &json!({"vfCurveStrictNormalization": true, "vfCurveRestoreWrite": true}),
+            false, false), "restore wins over strict");
+        assert!(!vf_manual_adaptive_normalization(
+            &json!({"vfCurveAdaptiveNormalization": true, "vfCurveStrictNormalization": true}),
+            false, false), "strict strips adaptive");
+
+        // B1: restore authority is the native journal, never the direct
+        // marker/shape. Without journal authorization every marker
+        // shape fails closed; only a pending journal for THIS device
+        // whose captured target matches the requested curve authorizes.
+        let journal_curve = vec![
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 0.8, freq_mhz: 2000.0 },
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 1.0, freq_mhz: 2500.0 },
+        ];
+        let make_journal = |device_key: &str, phase: &str| crate::backend::auto_oc::Journal {
+            schema_version: 2, run_id: "run-1".into(), device_key: device_key.into(),
+            phase: phase.into(), attempt: 1, target_mhz: 0, last_verified_mhz: 0,
+            stock_power_limit: None, stock_temp_limit: None, stock_fan_mode: None,
+            started_at: "2026-12-14T00:00:00Z".into(), updated_at: "2026-12-14T00:00:00Z".into(),
+            stage: Some("manual".into()), target: None, stock_volt_offset_raw: None,
+            stock_freq_offset_mhz: None, stock_vram_freq_offset: None, vf: None,
+            stock_vf_curve: Some(journal_curve.clone()),
+            tdr_policy_override: false, tdr_policy: None,
+        };
+        let authorized = make_journal("gpu-a", "soaking");
+        let no_journal: Option<&crate::backend::auto_oc::Journal> = None;
+        let restore_settings = json!({"vfCurveRestoreWrite": true});
+        assert!(!vf_restore_normalization(&restore_settings, false, false, no_journal, None, "gpu-a"),
+            "B1: the marker boolean alone is never proof");
+        let restore_exact = json!({"vfCurve": curve, "vfCurveRestoreWrite": true});
+        let restore_based_settings = json!({"vfCurve": curve, "vfCurveBaseline": curve, "vfCurveRestoreWrite": true});
+        assert!(!vf_restore_normalization(&restore_exact, false, false, no_journal, None, "gpu-a"),
+            "B1: syntactically valid direct restore without journal authorization fails closed");
+        assert!(!vf_restore_normalization(&restore_based_settings, false, false, no_journal, None, "gpu-a"),
+            "B1: baseline shape alone is not authorization");
+        // B1 provenance: a renderer-writable journal alone never
+        // authorizes. The native-captured provenance record (device
+        // read at first journal write, first-capture-wins) must exist
+        // and match BOTH the journal target and the requested curve.
+        let stock_curve_points = vec![
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 0.8, freq_mhz: 1900.0 },
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 1.0, freq_mhz: 2400.0 },
+        ];
+        let provenance = crate::backend::auto_oc_journal::RestoreProvenance {
+            device_key: "gpu-a".into(), run_id: "run-1".into(), started_at: "2026-12-14T00:00:00Z".into(),
+            baseline_target_curve: journal_curve.clone(),
+            stock_target_curve: Some(stock_curve_points.clone()),
+            retired: false, capture_failed: false,
+        };
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&authorized), None, "gpu-a"),
+            "B1: pending matching journal WITHOUT native provenance fails closed (renderer-writable path)");
+        assert!(vf_restore_normalization(&restore_exact, false, false, Some(&authorized), Some(&provenance), "gpu-a"),
+            "journal curve-leg shape with matching pending journal + provenance");
+        assert!(vf_restore_normalization(&restore_based_settings, false, false, Some(&authorized), Some(&provenance), "gpu-a"),
+            "validated baseline restore shape with matching pending journal + provenance");
+        let mutated_journal = make_journal("gpu-a", "soaking");
+        let mut mutated_journal = mutated_journal;
+        mutated_journal.stock_vf_curve = Some(vec![
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 0.8, freq_mhz: 2100.0 },
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 1.0, freq_mhz: 2500.0 },
+        ]);
+        let forged_request = json!({"vfCurve": [{"voltageV":0.8,"freqMhz":2100},{"voltageV":1.0,"freqMhz":2500}], "vfCurveRestoreWrite": true});
+        assert!(!vf_restore_normalization(&forged_request, false, false, Some(&mutated_journal), Some(&provenance), "gpu-a"),
+            "B1: a journal rewritten after capture cannot confer authority on a forged target");
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&mutated_journal), Some(&provenance), "gpu-a"),
+            "B1: journal target mutated away from provenance fails closed");
+        // B1.3: schema-v1 journal (no stockVfCurve target at all) still
+        // authorizes against the native baseline obligation alone.
+        let mut v1_journal = authorized.clone();
+        v1_journal.stock_vf_curve = None;
+        assert!(vf_restore_normalization(&restore_exact, false, false, Some(&v1_journal), Some(&provenance), "gpu-a"),
+            "B1.3: schema-v1 journal + native baseline obligation authorizes");
+        // B1.3: schema-v2 journal records STOCK as its restore curve while
+        // the modal finally restores the distinct captured baseline.
+        // Both obligations are native; either requested target authorizes
+        // as long as the journal target matches its own obligation.
+        let mut v2_journal = authorized.clone();
+        v2_journal.stock_vf_curve = None;
+        v2_journal.vf = Some(crate::backend::auto_oc::VfJournal {
+            point_index: 1, point_voltage_v: 1.0, target_freq_mhz: 2400.0,
+            voltage_trial_mv: -10, step: 1,
+            stock_curve: stock_curve_points.clone(),
+            restore_curve: stock_curve_points.clone(),
+            verified_curve: stock_curve_points.clone(),
+        });
+        assert!(vf_restore_normalization(&restore_exact, false, false, Some(&v2_journal), Some(&provenance), "gpu-a"),
+            "B1.3: v2 journal (stock target) + baseline request authorize independently");
+        let stock_request = json!({"vfCurve": [{"voltageV":0.8,"freqMhz":1900},{"voltageV":1.0,"freqMhz":2400}], "vfCurveRestoreWrite": true});
+        assert!(vf_restore_normalization(&stock_request, false, false, Some(&v2_journal), Some(&provenance), "gpu-a"),
+            "B1.3: v2 journal + stock-obligation request authorizes");
+        let mut v2_forged = v2_journal.clone();
+        v2_forged.vf.as_mut().unwrap().restore_curve = vec![
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 0.8, freq_mhz: 2100.0 },
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 1.0, freq_mhz: 2500.0 },
+        ];
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&v2_forged), Some(&provenance), "gpu-a"),
+            "B1.3: a journal target matching NEITHER obligation fails closed");
+        let retired_provenance = crate::backend::auto_oc_journal::RestoreProvenance {
+            retired: true, ..provenance.clone()
+        };
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&authorized), Some(&retired_provenance), "gpu-a"),
+            "B1.1: retired provenance (completed run) never authorizes a replay");
+        let wrong_device_provenance = crate::backend::auto_oc_journal::RestoreProvenance {
+            device_key: "gpu-b".into(), ..provenance.clone()
+        };
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&authorized), Some(&wrong_device_provenance), "gpu-a"),
+            "B1: provenance for another device never authorizes");
+        let wrong_device = make_journal("gpu-b", "soaking");
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&wrong_device), Some(&provenance), "gpu-a"),
+            "B1: a journal for another device never authorizes");
+        let completed = make_journal("gpu-a", "completed");
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&completed), Some(&provenance), "gpu-a"),
+            "B1: a completed journal is not a live restore authority");
+        let mismatched = json!({"vfCurve": [{"voltageV":0.8,"freqMhz":2100},{"voltageV":1.0,"freqMhz":2500}], "vfCurveRestoreWrite": true});
+        assert!(!vf_restore_normalization(&mismatched, false, false, Some(&authorized), Some(&provenance), "gpu-a"),
+            "B1: a target mismatching the journal capture fails closed");
+        assert!(!vf_restore_normalization(&restore_exact, true, false, Some(&authorized), Some(&provenance), "gpu-a"), "profile bleed");
+        assert!(!vf_restore_normalization(&restore_exact, false, true, Some(&authorized), Some(&provenance), "gpu-a"), "search bleed");
+        assert!(!vf_restore_normalization(&json!({}), false, false, Some(&authorized), Some(&provenance), "gpu-a"), "absent is not restore");
+        assert!(!vf_restore_normalization(
+            &json!({"vfCurve": curve, "vfCurveRestoreWrite": true, "vfCurveAutoTuned": true}),
+            false, false, Some(&authorized), Some(&provenance), "gpu-a"), "autotuned bleed");
+        assert!(!vf_restore_normalization(
+            &json!({"vfCurve": curve, "vfCurveBaseline": curve, "vfCurveRestoreWrite": true, "powerLimitW": 150}),
+            false, false, Some(&authorized), Some(&provenance), "gpu-a"), "B1: a manual batch shape carrying the marker fails closed even with a journal");
+        assert!(!vf_restore_normalization(
+            &json!({"vfCurve": curve, "vfCurveRestoreWrite": true, "vfCurveStrictNormalization": true}),
+            false, false, Some(&authorized), Some(&provenance), "gpu-a"), "B1: a crafted dual-marker payload fails closed, never restore");
+        assert!(vf_restore_normalization(
+            &json!({"vfCurveResetToDefault": true}), false, false, no_journal, None, "gpu-a"),
+            "the stock-reset leg classifies restore (core binds the target to a fresh STOCK read)");
+        assert!(!vf_restore_normalization(
+            &json!({"vfCurveResetToDefault": true}), true, false, Some(&authorized), Some(&provenance), "gpu-a"),
+            "a resolved saved-profile stock reset is a profile apply, never restore");
+        assert!(!vf_manual_adaptive_normalization(
+            &json!({"vfCurveAdaptiveNormalization": true, "vfCurveRestoreWrite": true}),
+            false, false), "restore strips adaptive");
+    }
+
+    #[test]
+    fn restore_admission_sequence_blocks_forgery_replay_and_survives_restart() {
+        // B1.1-B1.3 admission sequence against a real durable store:
+        // malformed rejection leaves no authority; genuine admission
+        // (journal write, then native capture) authorizes the baseline;
+        // a forged journal rewrite cannot confer authority; authority
+        // survives restart; completion tombstones it so replay fails.
+        let (root, store) = fixture();
+        let journal_store = store.auto_oc_journal();
+        let pt = |voltage_v: f64, freq_mhz: f64| crate::backend::vf_curve::VfCurvePoint { voltage_v, freq_mhz };
+        let baseline = vec![pt(0.8, 2000.0), pt(1.0, 2500.0)];
+        let stock = vec![pt(0.8, 1900.0), pt(1.0, 2400.0)];
+        let v1 = json!({"schemaVersion": 1, "runId": "run-9", "deviceKey": "gpu-a",
+            "phase": "soaking", "attempt": 1, "targetMhz": 0, "lastVerifiedMhz": 0,
+            "stockPowerLimit": null, "stockTempLimit": null, "stockFanMode": null,
+            "startedAt": "t0", "updatedAt": "t0"});
+        assert!(journal_store.write(&json!({"runId": "run-9"})).is_err(), "malformed record rejected");
+        assert!(journal_store.restore_provenance("gpu-a", "run-9", "t0").is_none(),
+            "rejected admission leaves no authority");
+        journal_store.write(&v1).unwrap();
+        journal_store.capture_restore_provenance("gpu-a", "run-9", "t0", &baseline, Some(&stock)).unwrap();
+        let journal = journal_store.read().unwrap().unwrap();
+        let provenance = journal_store.restore_provenance("gpu-a", "run-9", "t0");
+        let baseline_req = json!({"vfCurve": [{"voltageV": 0.8, "freqMhz": 2000}, {"voltageV": 1.0, "freqMhz": 2500}], "vfCurveRestoreWrite": true});
+        assert!(vf_restore_normalization(&baseline_req, false, false, Some(&journal), provenance.as_ref(), "gpu-a"),
+            "genuine admission authorizes the captured baseline (schema v1, no journal target)");
+        let mut forged = v1.clone();
+        forged["startedAt"] = json!("t-forged");
+        forged["updatedAt"] = json!("t-forged");
+        journal_store.write(&forged).unwrap();
+        let journal2 = journal_store.read().unwrap().unwrap();
+        let prov2 = journal_store.restore_provenance("gpu-a", "run-9", "t0");
+        let forged_req = json!({"vfCurve": [{"voltageV": 0.8, "freqMhz": 2100}, {"voltageV": 1.0, "freqMhz": 2500}], "vfCurveRestoreWrite": true});
+        assert!(!vf_restore_normalization(&forged_req, false, false, Some(&journal2), prov2.as_ref(), "gpu-a"),
+            "forged journal update (rebound start) cannot confer authority");
+        assert!(!vf_restore_normalization(&baseline_req, false, false, Some(&journal2), prov2.as_ref(), "gpu-a"),
+            "journal target mutated away from both obligations fails closed");
+        drop(store);
+        let reopened = crate::backend::auto_oc_journal::AutoOcJournalStore::new(root.clone()).unwrap();
+        assert!(reopened.restore_provenance("gpu-a", "run-9", "t0").is_some_and(|p| !p.retired),
+            "provenance survives restart");
+        reopened.write(&v1).unwrap();
+        let journal4 = reopened.read().unwrap().unwrap();
+        let prov4 = reopened.restore_provenance("gpu-a", "run-9", "t0");
+        assert!(vf_restore_normalization(&baseline_req, false, false, Some(&journal4), prov4.as_ref(), "gpu-a"),
+            "restarted genuine admission still authorizes");
+        reopened.clear_if_matches(&journal4).unwrap();
+        assert!(reopened.restore_provenance("gpu-a", "run-9", "t0").is_some_and(|p| p.retired),
+            "completion tombstones the provenance");
+        reopened.write(&v1).unwrap();
+        let journal5 = reopened.read().unwrap().unwrap();
+        let recaptured = reopened.capture_restore_provenance("gpu-a", "run-9", "t0", &baseline, Some(&stock)).unwrap();
+        assert!(recaptured.retired, "replayed retired ids cannot recapture authority");
+        assert!(!vf_restore_normalization(&baseline_req, false, false, Some(&journal5), Some(&recaptured), "gpu-a"),
+            "replayed retired run never re-authorizes");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mixed_adaptive_search_flags_parse_direct_and_autotuned_direct_delegates() {
+        let expected = apply_target("pci:0x00008086:0x0000e20b@3:0.0", 3);
+        let curve = json!([{"voltageV":0.8,"freqMhz":2000},{"voltageV":1.0,"freqMhz":2500}]);
+        let direct = |settings: Value| {
+            encode_json(&json!([0, settings, {"expectedTarget": expected.clone()}])).unwrap()
+        };
+        // Mixed adaptive+search on a direct payload parses natively; the
+        // handler strips adaptive in the search context (search wins).
+        let mixed = direct(json!({
+            "vfCurve": curve, "vfCurveBaseline": curve,
+            "vfCurveSearchAdmission": true, "vfCurveAdaptiveNormalization": true,
+        }));
+        assert!(native_apply_payload(&mixed).unwrap().is_some());
+        // vfCurveAutoTuned is not a Direct key: it delegate-fails-closed
+        // rather than reaching the native writer with ambiguous flags.
+        let autotuned_direct = direct(json!({
+            "vfCurve": curve, "vfCurveAdaptiveNormalization": true, "vfCurveAutoTuned": true,
+        }));
+        assert!(native_apply_payload(&autotuned_direct).unwrap().is_none());
+    }
     #[test]
     fn profile_candidate_parses_native_vf_profiles_and_delegates_unsupported_metadata() {
         let expected = apply_target("pci:0x00008086:0x0000e20b@3:0.0", 3);
@@ -6722,8 +7835,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
                 "temperature cache synchronization and apply serialization remain broker-owned");
             assert!(invoke("apply-settings", &encoded, context(&store)).is_none(),
                 "normal Tauri routing keeps temperature writes in the broker");
-            assert!(invoke("apply-settings", &encoded, mock).is_none(),
-                "mock apply behavior remains broker-owned");
+            let mock_reply = invoke("apply-settings", &encoded, mock).expect("mock owns apply");
+            assert!(mock_reply.is_ok(), "{mock_reply:?}");
         }
         let broker_profile = encode_json(&json!([0, {"tempLimitC": 100}, {
             "profileApply": true, "expectedTarget": expected,
@@ -6732,6 +7845,34 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
             "profile applies retain broker-side preparation");
         assert!(invoke("apply-settings", &broker_profile, context(&store)).is_none(),
             "profile temperature applies retain broker FIFO and refusal-cache publication");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn panther_lake_apply_settings_never_delegates_on_early_declines() {
+        // B-1: PTL proof must convert the pre-gate broker delegations to the
+        // held refusal; None would forward the write to the compatibility
+        // broker, which has no PTL predicate.
+        let (root, store) = fixture();
+        let ptl_expected = json!({"deviceKey":"pci:0x00008086:0x0000b080@3:0.0","physicalTarget":{
+            "deviceKey":"pci:0x00008086:0x0000b080@3:0.0","pciVendorId":"0x00008086","pciDeviceId":"0x0000b080",
+            "bdf":{"bus":3,"device":0,"function":0},"luid":"0x00000001:0x00000002"}});
+        let held = super::super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE;
+        // Profile + temperature with no lease (pre-gate return None today).
+        let profile_args = encode_json(&json!([0, {"tempLimitC": 88},
+            {"profileApply": true, "expectedTarget": ptl_expected.clone()}])).unwrap();
+        assert_eq!(
+            invoke("apply-settings", &profile_args, context(&store)).expect("PTL must not delegate"),
+            Err(held.to_owned()),
+            "profile+temp no-lease PTL decline must be held, never None");
+        // Leased call carrying no temperature control (pre-gate return None today).
+        let leased_args = encode_json(&json!([0, {"powerLimitW": 240},
+            {"expectedTarget": ptl_expected}])).unwrap();
+        let (reply, _) = invoke_with_temperature_lease(
+            "apply-settings", &leased_args, context(&store), &WireValue::Null)
+            .expect("PTL must not delegate");
+        assert_eq!(reply, Err(held.to_owned()),
+            "leased no-temperature PTL decline must be held, never None");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -6901,7 +8042,7 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         let empty = json!({"t":"array","v":[]});
         for channel in ["stream-status", "stream-scenes", "stream-connect", "stream-disconnect", "stream-start", "stream-stop", "stream-duck", "stream-duck-restore"] {
-            assert!(invoke(channel, &empty, mock).is_none(), "{channel}");
+            assert!(invoke(channel, &empty, mock).expect("mock mode claims the channel").is_err(), "{channel}");
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -6909,11 +8050,10 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
     fn apply_settings_is_native_and_fails_closed_before_any_deferral() {
         let (root, store) = fixture();
         let empty = json!({"t":"array","v":[]});
-        // Mock sessions keep the compatibility broker route: that is the only
-        // ownership this channel still shares with an unported command.
+        // The native mock owns apply in mock mode; a payload without a device
+        // id is refused there exactly like the JS mock's assertValidDeviceId.
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
-        assert!(invoke("apply-settings", &empty, mock).is_none(),
-            "mock runs stay broker-owned");
+        assert!(invoke("apply-settings", &empty, mock).expect("mock owns apply").is_err());
         // In a real run an absent renderer target proof no longer fails
         // closed; it delegates to the broker, which performs its own target
         // handling. Only a *present but malformed* proof refuses.
@@ -6928,7 +8068,7 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let empty = json!({"t":"array","v":[]});
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         for channel in ["driver-monitor-status", "driver-monitor-check"] {
-            assert!(invoke(channel, &empty, mock).is_none(), "{channel}");
+            assert!(invoke(channel, &empty, mock).expect("mock mode claims the channel").is_err(), "{channel}");
         }
         assert!(!root.join("driver-observations.json").exists(), "mock mode must not write the sidecar");
         for channel in ["driver-monitor-status", "driver-monitor-check"] {
@@ -6969,7 +8109,7 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         for channel in ["intel-driver-update-check", "intel-driver-library", "intel-driver-release",
             "intel-driver-download-status", "intel-driver-download-page-open"] {
-            assert!(invoke(channel, &empty, mock).is_none(), "{channel}");
+            assert!(invoke(channel, &empty, mock).expect("mock mode claims the channel").is_err(), "{channel}");
         }
         let error = |channel: &str, payload: Value| {
             invoke(channel, &encode_json(&payload).unwrap(), context(&store)).unwrap().unwrap_err()
@@ -7004,7 +8144,7 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         for channel in ["intel-driver-download-start", "intel-driver-download-cancel",
             "intel-driver-download-delete", "intel-driver-install"] {
-            assert!(invoke(channel, &empty, mock).is_none(), "{channel}");
+            assert!(invoke(channel, &empty, mock).expect("mock mode claims the channel").is_err(), "{channel}");
         }
         let error = |channel: &str, payload: Value| {
             invoke(channel, &encode_json(&payload).unwrap(), context(&store)).unwrap().unwrap_err()
@@ -7028,9 +8168,9 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         // Mock runs remain Electron-owned. Supplying the new expected-key
         // argument must not enable native display reads in mock mode.
-        assert!(invoke("display:get", &encode_json(&json!([0])).unwrap(), mock).is_none());
-        assert!(invoke("display:get", &encode_json(&json!([0, "pci:gpu-a"])).unwrap(), mock).is_none());
-        assert!(invoke("display:apply", &encode_json(&json!([0, {}])).unwrap(), mock).is_none());
+        assert!(invoke("display:get", &encode_json(&json!([0])).unwrap(), mock).expect("mock owns display reads").is_ok());
+        assert!(invoke("display:get", &encode_json(&json!([0, "pci:gpu-a"])).unwrap(), mock).expect("mock owns display reads").is_ok());
+        assert!(invoke("display:apply", &encode_json(&json!([0, {}])).unwrap(), mock).expect("mock mode claims the channel").is_err());
         // The guard is irrelevant while the arm is absent, but it must not
         // admit an unelevated host either.
         assert!(!graphics_native_available(false, false));
@@ -10195,10 +11335,10 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         let get = encode_json(&json!([0])).unwrap();
         let apply = encode_json(&json!([0, {"flipMode": "vsync-on"}])).unwrap();
-        assert!(invoke("graphics:get", &get, mock).is_none());
-        assert!(invoke("graphics:apply", &apply, mock).is_none());
+        assert!(invoke("graphics:get", &get, mock).expect("mock owns graphics reads").is_ok());
+        assert!(invoke("graphics:apply", &apply, mock).expect("mock mode claims the channel").is_err());
         // The Arc Sleep Base FPS Cap read rides the same guard and gate.
-        assert!(invoke("arc-sleep-base-cap-get", &get, mock).is_none());
+        assert!(invoke("arc-sleep-base-cap-get", &get, mock).expect("mock mode claims the channel").is_err());
         // Delegation must not create or touch any durable state.
         assert!(!root.join("settings.json").exists());
         std::fs::remove_dir_all(root).unwrap();
@@ -10210,7 +11350,7 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let empty = encode_json(&json!([])).unwrap();
         // Mock runs keep Electron ownership.
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
-        assert!(invoke("arc-sleep-state-get", &empty, mock).is_none());
+        assert!(invoke("arc-sleep-state-get", &empty, mock).expect("mock mode claims the channel").is_err());
         // Lib tests never install the process-wide controller, so the native arm
         // must stay absent rather than answering a fabricated snapshot: Electron
         // starts its controller in exactly this situation (mock, unelevated, or a
@@ -10255,6 +11395,95 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
     }
 
     #[test]
+    fn changelog_payload_normalizes_and_validates_release() {
+        let payload = changelog_payload_from_release(&json!({
+            "tag_name": "v1.4.1",
+            "name": "Arc Power 1.4.1",
+            "body": "notes",
+            "html_url": "https://github.com/YamsSE/Arc-Power/releases/tag/v1.4.1",
+            "published_at": "2026-01-01T00:00:00Z",
+        })).unwrap();
+        assert_eq!(payload["version"], "1.4.1");
+        assert_eq!(payload["name"], "Arc Power 1.4.1");
+        assert_eq!(payload["htmlUrl"], "https://github.com/YamsSE/Arc-Power/releases/tag/v1.4.1");
+        // Invalid tag fails the whole payload.
+        assert!(changelog_payload_from_release(&json!({"tag_name": "release-1"})).is_none());
+        // Foreign html_url nulls only that field.
+        let foreign = changelog_payload_from_release(&json!({
+            "tag_name": "1.4.1", "html_url": "https://example.com/x",
+        })).unwrap();
+        assert_eq!(foreign["htmlUrl"], Value::Null);
+        assert_eq!(foreign["version"], "1.4.1");
+        // Non-string optional fields become null without failing.
+        let sparse = changelog_payload_from_release(&json!({"tag_name": "v2.0.0", "body": 7})).unwrap();
+        assert_eq!(sparse["body"], Value::Null);
+        assert_eq!(sparse["name"], Value::Null);
+    }
+
+    #[test]
+    fn changelog_channel_defaults_to_null_in_mock_mode_without_network() {
+        // Default mock (opt-in env absent in the test runner) must answer
+        // wire null from the native seam and never delegate to the broker.
+        let (_root, store) = fixture();
+        let context = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
+        let result = invoke("changelog:latest", &encode_json(&json!([])).unwrap(), context)
+            .expect("changelog channel is native-owned");
+        let value = result.unwrap();
+        let decoded = decode(&value).unwrap().into_json().unwrap();
+        if std::env::var("RID_MOCK_CHANGELOG").ok().as_deref() != Some("1") {
+            assert_eq!(decoded, Value::Null);
+        }
+    }
+
+    #[test]
+    fn changelog_by_tag_url_normalizes_and_rejects() {
+        assert_eq!(
+            changelog_by_tag_url("1.4.1").as_deref(),
+            Some("https://api.github.com/repos/YamsSE/Arc-Power/releases/tags/v1.4.1")
+        );
+        assert_eq!(changelog_by_tag_url("v1.4.1"), changelog_by_tag_url("1.4.1"));
+        assert!(changelog_by_tag_url("release-1").is_none());
+        assert!(changelog_by_tag_url("").is_none());
+        assert!(changelog_by_tag_url("1.2").is_none());
+        assert!(changelog_by_tag_url("../latest").is_none());
+    }
+
+    #[test]
+    fn changelog_requested_version_parses_optional_payload() {
+        let none = changelog_requested_version(&encode_json(&json!([])).unwrap()).unwrap();
+        assert_eq!(none, None);
+        let by_string = changelog_requested_version(&encode_json(&json!(["1.4.1"])).unwrap()).unwrap();
+        assert_eq!(by_string.as_deref(), Some("1.4.1"));
+        let by_tag = changelog_requested_version(&encode_json(&json!(["v1.4.1"])).unwrap()).unwrap();
+        assert_eq!(by_tag.as_deref(), Some("1.4.1"));
+        let by_object = changelog_requested_version(&encode_json(&json!([{"version": "v2.0.0"}])).unwrap()).unwrap();
+        assert_eq!(by_object.as_deref(), Some("2.0.0"));
+        assert!(changelog_requested_version(&encode_json(&json!(["bogus"])).unwrap()).is_err());
+        assert!(changelog_requested_version(&encode_json(&json!([7])).unwrap()).is_err());
+        assert!(changelog_requested_version(&encode_json(&json!(["1.4.1", "1.4.2"])).unwrap()).is_err());
+        assert!(changelog_requested_version(&encode_json(&json!([{}])).unwrap()).is_err());
+    }
+
+    #[test]
+    fn changelog_channel_by_tag_in_mock_never_networks() {
+        // Default/by-tag mock must answer wire null (or the fixture under the
+        // opt-in, only for its own version) without touching the network.
+        let (_root, store) = fixture();
+        let context = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
+        let result = invoke("changelog:latest", &encode_json(&json!(["1.4.1"])).unwrap(), context)
+            .expect("changelog channel is native-owned");
+        let decoded = decode(&result.unwrap()).unwrap().into_json().unwrap();
+        if std::env::var("RID_MOCK_CHANGELOG").ok().as_deref() != Some("1") {
+            assert_eq!(decoded, Value::Null);
+        } else if decoded != Value::Null {
+            assert_eq!(decoded["version"], mock_changelog_fixture()["version"]);
+        }
+        // Invalid requested versions are contract errors, never fetches.
+        let (_root2, store2) = fixture();
+        let context2 = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store2 };
+        assert!(invoke("changelog:latest", &encode_json(&json!(["bogus"])).unwrap(), context2).unwrap().is_err());
+    }
+
     fn the_elevation_predicates_stay_identical() {
         // The boot-apply owner (arc_sleep_system::host_elevated) decides what
         // startup-get may claim, and the service gate (process_is_elevated)

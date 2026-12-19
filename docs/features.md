@@ -79,12 +79,12 @@ requests above the ceiling are refused honestly, never clamped.
   error with a message you can act on, never a silent failure or a fake success
   state.
 
-## Stability Lab
+## Stability test
 
-A Stability run drives a native D3D11 workload that keeps several submissions
+A stability test drives a native D3D11 workload that keeps several submissions
 in flight and adds a streaming sweep over the whole resident set. On the
 owner's B580 a 60 s stock run moved from 42% mean utilisation and ~2.4 GB
-touched to ~96% and ~11.6 GB of the card's 12 GB, so the stress test exercises the
+touched to ~96% and ~11.6 GB of the card's 12 GB, so the stability test exercises the
 memory system instead of idling between submissions. The run gates on WHEA,
 Display driver-fault events, WebView2 process faults, telemetry freshness, a
 rotating band integrity probe and VRAM evidence; the power threshold is 114%
@@ -133,7 +133,7 @@ into `unavailable`; the live driver-error lane counts host-flagged samples
 (identity mismatch or a lost-device read) as `driverErrorCount`, so a driver
 fault surfaces even when the event log has no matching record. `workload-hung`,
 `workload-stalled` and `tdr-policy-unsafe` each render their own
-"Aborted — …" line in the Stability panel; an unrecognised reason still falls
+"Aborted — …" line in the stability test panel; an unrecognised reason still falls
 back to a bare "Aborted".
 
 ## Runtime capability detection
@@ -259,6 +259,11 @@ the file is published. A rejected encoder is pushed back to the page as
 Automatic with an explicit error, and a stop that times out reconciles the
 engine instead of reporting success over a recorder that is still running.
 
+GIF export generates a 256-colour palette from the clip and dithers it
+instead of using FFmpeg's fixed 8x8x4 GIF palette, so dark UI colours stay
+accurate. HDR recordings (PQ or HLG) are refused for GIF with an explicit
+message until tone mapping is available; export an MP4 clip instead.
+
 ## Resizable BAR (ReBAR)
 
 The ReBAR pill is decided from the BAR the OS assigned (Windows ConfigMgr's
@@ -301,36 +306,52 @@ of starting a run that cannot land.
 ## Auto Tuning
 
 The Tuning Controls header has an **Auto Tuning** button that opens a compact
-floating dialog. It stages three controls: the **power limit to the device
-maximum**, the **voltage offset to +30 mV** (when the range allows positive
-offsets; a negative-only range keeps a bounded -10 mV sweep), and the **core
-offset in 25 MHz steps to 175 MHz**. PL and voltage each get their **own 5 s
-window** (10 s total); the +30 mV voltage step runs after PL and before the core
+floating dialog. It runs four stages by default: the **power limit to the
+device maximum**, the **voltage offset to +30 mV** (when the range allows
+positive offsets; a negative-only range keeps a bounded -10 mV sweep), the
+**core offset in 25 MHz steps to 175 MHz**, and the **VRAM offset in 25 MHz
+steps to 2500 MHz** (the VRAM stage is on by default and can be unchecked).
+PL and voltage each get their **own 5 s window** (10 s total); the +30 mV voltage step runs after PL and before the core
 ramp, is kept for the rest of the run and saved in the profile. Each core step
-runs a **20 s** window and the last passing step a **60 s** final validation;
+runs a **20 s** window and the last passing step a **60 s** final stability test;
 VRAM then walks **25 MHz steps to 2500 MHz** with a 3 s settle, an **8 s**
 window and a **60 s** confirmation. Every window
 requires fresh samples and a positive artifact-check delta and checks WHEA,
 TDR, artifact readbacks, thresholds and temperature. The dialog shows
 a collapsed preflight summary (the full check list expands in place), the dial with
 live progress per step and the saved profile
-(named **Auto Tuning**). A pass means no crash, TDR, artifact or WHEA in the
+(named **Auto OC**; the legacy matcher still reads the old **Auto Tuning**
+name when migrating a profile). A pass means no crash, TDR, artifact or WHEA in the
 stress-test window - a starting point, not a guarantee. The live run is available in
 every build, release included, whenever Arc Power is running elevated and the
 GPU passes the preflight; no environment variable or special build is needed. A
 mock host offers a labelled no-write preview. Before every apply the sweep
 writes the durable `auto-oc-journal.json`, which blocks the boot profile apply
-while it is pending; stock is restored and read back on abort, cancel or crash,
-and the step/stress-test budget is bounded. Thermal, TDR, WHEA and artifact evidence
-abort the run.
+while it is pending; the pre-sweep settings are restored and read back on abort
+or cancel, while a crash leaves the journal pending for the next boot's gate,
+and the step/stress-test budget is bounded. Thermal, TDR and WHEA evidence abort
+the run; an artifact mismatch ends the step at the last passing value instead
+of killing the sweep.
 
-The dialog also has a **VF curve** mode, which now offers **Undervolt** only:
+A successful run keeps the tested settings live but unsaved and opens an
+**Auto Tune Result** panel above the dialog with a **Setting | Before test |
+Tested | Safer step** comparison. **Apply tested** applies the tested tuple,
+**Apply safer step** applies one tuner step safer (core and VRAM back one step,
+clamped at stock and the pre-run VRAM clock, power limit and voltage unchanged
+- the safer tuple is not re-tested), and **Dismiss** closes only a preview or a
+proven reset: a live result is never discarded by dismissal and waits for an
+apply, a reset, or an explicit close of an error result. The dialog stays inert
+behind the panel, which takes focus on its tested action when available. In a mock host the run is a labelled no-write
+preview: the panel opens for both Overclock and Undervolt, but both apply
+actions stay disabled and Dismiss only closes it.
+
+The dialog also has an **Undervolt** mode:
 VF Overclock (the per-point VF-curve lift) was removed in this release. Saved
 curve-only Auto Tuning profiles (`vfCurveAutoTuned:true`) still apply
 unchanged. Undervolt keeps the current power limit, which it does not raise,
 captures a 24 s STOCK clock baseline (plus one noise retry when the first
-window is noisy), then walks the voltage rungs downward in a **-20 to -100 mV**
-ladder (five candidates) and keeps the deepest candidate that holds the stock
+window is noisy), then walks the voltage rungs downward in a **-20/-40/-60 mV**
+ladder (three candidates) and keeps the deepest candidate that holds the stock
 clock inside the baseline noise band. Each candidate settles 3 s and runs a
 24 s evidence window; the walk then runs the same 25 MHz VRAM steps as
 Overclock, and the kept tuple gets one 60 s validation (a failing tuple steps

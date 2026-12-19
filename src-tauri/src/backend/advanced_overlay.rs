@@ -8,6 +8,7 @@
 //! patch path and the host's hotkey/panel observers apply their changes.
 use super::{
     native_store::NativeStore,
+    settings::DEFAULT_THEME,
     wire::{self, WireValue},
 };
 use serde_json::{json, Value};
@@ -22,7 +23,7 @@ pub const PANEL_WIDTH: f64 = 360.0;
 pub const PANEL_HEIGHT: f64 = 616.0;
 pub const PANEL_MARGIN: f64 = 8.0;
 
-const THEMES: &[&str] = &["dark", "midnight", "light", "red", "yellow"];
+const THEMES: &[&str] = &["classic", "dark", "midnight", "light", "red", "yellow"];
 const STATS: &[&str] = &[
     "fps", "fps-avg", "fps-01pct-low", "fps-1pct-low", "fps-99pct", "api",
     "cpu-util", "cpu-clock", "cpu-temp", "cpu-power", "memory-util", "gpu-util",
@@ -125,7 +126,7 @@ impl Default for PanelSettings {
             enabled: false,
             position: Position::Right,
             hotkey_letter: "Control+P".into(),
-            theme: "dark".into(),
+            theme: DEFAULT_THEME.into(),
             stats: DEFAULT_STATS.iter().map(|id| (*id).to_owned()).collect(),
         }
     }
@@ -154,7 +155,7 @@ impl PanelSettings {
                 .and_then(canonical_accelerator)
                 .unwrap_or_else(|| "Control+P".into()),
             theme: raw.get("theme").and_then(Value::as_str)
-                .filter(|theme| THEMES.contains(theme)).unwrap_or("dark").to_owned(),
+                .filter(|theme| THEMES.contains(theme)).unwrap_or(DEFAULT_THEME).to_owned(),
             stats,
         }
     }

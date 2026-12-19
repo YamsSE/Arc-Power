@@ -3,8 +3,8 @@
 //!
 //! `ipc-core.js` treats the channel as a read-modify-write of the persisted
 //! settings document plus a set of main-process reactions: the startup
-//! registration, the Scale-hotkey re-registration, the overlay re-render, the
-//! memory-saving probe and the recorded senders of the recording-pill/toast
+//! registration, the Scale-hotkey re-registration, the overlay re-render and
+//! the recorded senders of the recording-pill/toast
 //! preferences. Rust owns the persistence half for the keys that never reach
 //! those reactions. Every other patch - including a mixed patch that carries
 //! one React-owned key - delegates the WHOLE patch before any read or write.
@@ -24,8 +24,8 @@
 //! after the settings write persists but answers an error, so it pushes nothing.
 //!
 //! The reply is the handler's `next` envelope, never the normalized store
-//! cache. The two intentionally differ (`memorySavingMode` inheritance, the
-//! `recordingToastsEnabled` cache rebuild, an unvalidated `activeProfileId`)
+//! cache. The two intentionally differ (the `recordingToastsEnabled` cache
+//! rebuild, an unvalidated `activeProfileId`)
 //! and the renderer replays `next` into its own view.
 //!
 //! Two further payloads stay delegated even with native keys only: a value the
@@ -174,7 +174,7 @@ fn overlay_device_keys(value: &Value) -> Value {
 
 /// Settings-domain keys with no main-process reaction, so a native
 /// read-modify-write is observationally identical to the Electron handler.
-pub const PHASE1_KEYS: [&str; 35] = [
+pub const PHASE1_KEYS: [&str; 37] = [
     "startWithWindows",
     "ocOnBoot",
     "activeProfileId",
@@ -182,6 +182,7 @@ pub const PHASE1_KEYS: [&str; 35] = [
     "theme",
     "monitorLogToFile",
     "monitorLogMetrics",
+    "monitorLogDir",
     "arcSleep",
     "startMinimized",
     "closeToTray",
@@ -190,11 +191,12 @@ pub const PHASE1_KEYS: [&str; 35] = [
     // Phase 2 tranche 1: these already have a native writer and a native
     // post-save reaction (Scale hotkey reload, Advanced Overlay poll).
     "rtssOnBoot",
+    "lastSeenChangelogVersion",
+    "navIntroSeenVersion",
     "postprocessScaleHotkey",
     "advancedOverlayEnabled",
     "advancedOverlayHotkeyLetter",
     "advancedOverlayPosition",
-    "memorySavingMode",
     // Phase 2 tranche 3: the remaining overlay fields. Their Electron
     // validators are mirrored above, so the whole settings domain is native.
     "overlayEnabled",
@@ -804,17 +806,53 @@ pub fn with_save_queue<T>(operation: impl FnOnce() -> Result<T, String>) -> Resu
     operation()
 }
 
+/// A settings save failure. `committed` is the persisted document when the
+/// failure happened AFTER the settings write (a startup-registration failure),
+/// so the caller must still publish the committed state instead of reporting
+/// the change as unapplied.
+#[derive(Debug)]
+pub struct SettingsSaveError {
+    pub message: String,
+    pub committed: Option<Value>,
+}
+
+impl SettingsSaveError {
+    fn before_commit(message: impl Into<String>) -> Self {
+        Self { message: message.into(), committed: None }
+    }
+}
+
+/// Persist one settings patch when the caller already owns `SAVE_QUEUE`.
+///
+/// The recovery transaction enters the queue once and then saves under it, so
+/// this must not re-enter the non-reentrant mutex. Calling it without the queue
+/// is only safe when the caller provides equivalent serialization.
+pub fn save_under_save_queue(
+    store: &NativeStore,
+    patch: &Value,
+    kind: BuildKind,
+) -> Result<Value, SettingsSaveError> {
+    apply_detailed(store, patch, kind, |enabled| super::startup::set_registration(kind, enabled))
+}
+
 /// The handler body: derive `next`, write the startup registration, persist,
 /// then answer `next`. `register` is injected so the registration write is
 /// exercised without touching the real Run value or logon task.
 fn apply(store: &NativeStore, patch: &Value, kind: BuildKind,
-    mut register: impl FnMut(bool) -> Result<(), String>) -> Result<Value, String> {
-    let patch = patch.as_object().ok_or_else(|| PATCH_ERROR.to_owned())?;
+    register: impl FnMut(bool) -> Result<(), String>) -> Result<Value, String> {
+    apply_detailed(store, patch, kind, register).map_err(|error| error.message)
+}
+
+/// `apply`, keeping the post-commit distinction: a startup-registration
+/// failure is reported WITH the settings document that already persisted.
+fn apply_detailed(store: &NativeStore, patch: &Value, kind: BuildKind,
+    mut register: impl FnMut(bool) -> Result<(), String>) -> Result<Value, SettingsSaveError> {
+    let patch = patch.as_object().ok_or_else(|| SettingsSaveError::before_commit(PATCH_ERROR))?;
     // The read also publishes the store cache, exactly like the handler's
     // `store.loadSettings()`; the write below therefore sees the same cache.
-    let cur = store.settings_store().load_settings()?;
+    let cur = store.settings_store().load_settings().map_err(SettingsSaveError::before_commit)?;
     let mut next = next_envelope(&cur, patch);
-    apply_advanced_overlay_patch(&mut next, &cur, patch)?;
+    apply_advanced_overlay_patch(&mut next, &cur, patch).map_err(SettingsSaveError::before_commit)?;
 
     // The scalar fallback survives a missing profile on purpose: it is the
     // legacy compatibility slot. Only the multi-GPU map proves an active
@@ -838,16 +876,17 @@ fn apply(store: &NativeStore, patch: &Value, kind: BuildKind,
     let startup_error = register(wanted).err();
 
     let settings = store.settings_store();
-    if patch.contains_key("arcSleep") {
+    let saved = if patch.contains_key("arcSleep") {
         // Only this path refreshes the cached policy the Arc Sleep controller
         // adopts on its next cadence; the generic write cannot replace it.
-        settings.save_settings_with_arc_sleep(&next, &next["arcSleep"])?;
+        settings.save_settings_with_arc_sleep(&next, &next["arcSleep"])
     } else {
-        settings.save_settings(&next)?;
-    }
+        settings.save_settings(&next)
+    };
+    saved.map_err(SettingsSaveError::before_commit)?;
     if let Some(error) = startup_error {
         if kind != BuildKind::Dev && STARTUP_INTENT_KEYS.iter().any(|key| patch.contains_key(*key)) {
-            return Err(error);
+            return Err(SettingsSaveError { message: error, committed: Some(next) });
         }
     }
     Ok(next)
@@ -1007,6 +1046,20 @@ fn next_envelope(cur: &Value, patch: &Map<String, Value>) -> Value {
     if patch.contains_key("rtssOnBoot") || cur.get("rtssOnBoot").is_some() {
         next.insert("rtssOnBoot".into(), flag("rtssOnBoot"));
     }
+    if patch.get("lastSeenChangelogVersion").and_then(Value::as_str).is_some()
+        || cur.get("lastSeenChangelogVersion").and_then(Value::as_str).is_some() {
+        next.insert("lastSeenChangelogVersion".into(),
+            patch.get("lastSeenChangelogVersion").and_then(Value::as_str)
+                .map(|version| json!(version))
+                .unwrap_or_else(|| current("lastSeenChangelogVersion")));
+    }
+    if patch.get("navIntroSeenVersion").and_then(Value::as_str).is_some()
+        || cur.get("navIntroSeenVersion").and_then(Value::as_str).is_some() {
+        next.insert("navIntroSeenVersion".into(),
+            patch.get("navIntroSeenVersion").and_then(Value::as_str)
+                .map(|version| json!(version))
+                .unwrap_or_else(|| current("navIntroSeenVersion")));
+    }
     next.insert("startMinimized".into(), flag("startMinimized"));
     next.insert("closeToTray".into(), flag("closeToTray"));
     next.insert("arcSleep".into(), next_arc_sleep(cur, patch));
@@ -1017,6 +1070,11 @@ fn next_envelope(cur: &Value, patch: &Map<String, Value>) -> Value {
             Some(value) => normalized_field("monitorLogMetrics", value, oc_mode_default(cur)),
         };
         next.insert("monitorLogMetrics".into(), metrics);
+    }
+    {
+        let dir = super::settings::valid_monitor_log_dir(patch.get("monitorLogDir"))
+            .or_else(|| super::settings::valid_monitor_log_dir(cur.get("monitorLogDir")));
+        if let Some(dir) = dir { next.insert("monitorLogDir".into(), json!(dir)); }
     }
     next.insert("deviceId".into(), whole_non_negative(cur.get("deviceId")));
     next.insert("deviceKey".into(), match cur.get("deviceKey") {
@@ -1052,7 +1110,6 @@ fn next_envelope(cur: &Value, patch: &Map<String, Value>) -> Value {
     next.insert("overlayTheme".into(), current("overlayTheme"));
     next.insert("overlayRecordingPill".into(), flag("overlayRecordingPill"));
     next.insert("recordingToastsEnabled".into(), flag("recordingToastsEnabled"));
-    next.insert("memorySavingMode".into(), flag("memorySavingMode"));
     next.insert("advancedOverlayEnabled".into(), current("advancedOverlayEnabled"));
     next.insert("advancedOverlayHotkeyLetter".into(), current("advancedOverlayHotkeyLetter"));
     next.insert("advancedOverlayPosition".into(), current("advancedOverlayPosition"));
@@ -1307,10 +1364,16 @@ mod tests {
                         // value, so the registration provably runs first.
                         assert_eq!(before["ocOnBoot"], json!(settings["ocOnBoot"] == json!(true)),
                             "the registration runs before the settings write: {label}");
-                        assert_eq!(before["theme"], json!(match settings["theme"].as_str() {
-                            Some(theme) if THEMES.contains(&theme) => theme,
-                            _ => "dark",
-                        }), "the registration runs before the settings write: {label}");
+                        // Derive the fallback from the normalizer (the store
+                        // runs in advanced mode here) so a future default flip
+                        // cannot break this assertion.
+                        let expected_theme = settings["theme"].as_str()
+                            .filter(|theme| THEMES.contains(theme))
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| crate::backend::settings::normalize_settings(None, "advanced")["theme"]
+                                .as_str().unwrap().to_owned());
+                        assert_eq!(before["theme"], json!(expected_theme),
+                            "the registration runs before the settings write: {label}");
                         let expected_error = !register_ok && kind != BuildKind::Dev && explicit_intent;
                         match result {
                             Ok(next) => {
@@ -1462,6 +1525,27 @@ mod tests {
         assert_eq!(flags(&next), json!([false, true, false, false]));
         assert_eq!(flags(&store.settings_store().load_settings_sync().unwrap().unwrap()),
             json!([false, true, false, false]));
+    }
+
+    /// The navbar-intro marker is a native settings key: its save persists,
+    /// answers in the reply, and survives an unrelated later save via the cache.
+    #[test]
+    fn nav_intro_seen_version_is_a_native_save_and_survives_the_reply() {
+        let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"theme":"light","lastSeenChangelogVersion":"1.4.1"}"#),
+            "{\"schemaVersion\":3,\"profiles\":[]}");
+        let store = fixture.store("advanced");
+        let next = handle(&store, &encode_json(&json!([{"navIntroSeenVersion":"1.4.2"}])).unwrap(), BuildKind::Dev)
+            .expect("the marker is a native settings key").unwrap();
+        assert_eq!(next["navIntroSeenVersion"], "1.4.2");
+        assert_eq!(next["lastSeenChangelogVersion"], "1.4.1", "the changelog marker is independent");
+        let persisted: Value = serde_json::from_slice(&fixture.bytes("settings.json").unwrap()).unwrap();
+        assert_eq!(persisted["navIntroSeenVersion"], "1.4.2");
+        assert_eq!(persisted["lastSeenChangelogVersion"], "1.4.1");
+        // An unrelated save inherits the marker from the settings cache.
+        handle(&store, &encode_json(&json!([{"theme":"red"}])).unwrap(), BuildKind::Dev).unwrap().unwrap();
+        let persisted: Value = serde_json::from_slice(&fixture.bytes("settings.json").unwrap()).unwrap();
+        assert_eq!(persisted["navIntroSeenVersion"], "1.4.2");
+        assert_eq!(persisted["theme"], "red");
     }
 
     #[test]
@@ -2081,7 +2165,7 @@ mod tests {
     #[test]
     fn phase1_and_delegated_key_lists_cover_the_handler_patch_keys() {
         assert_eq!(PHASE1_KEYS.iter().filter(|key| DELEGATED_KEYS.contains(key)).count(), 0);
-        assert_eq!(PHASE1_KEYS.len() + DELEGATED_KEYS.len(), 35);
+        assert_eq!(PHASE1_KEYS.len() + DELEGATED_KEYS.len(), 37);
         for key in DELEGATED_KEYS { assert!(!PHASE1_KEYS.contains(&key)); }
     }
 

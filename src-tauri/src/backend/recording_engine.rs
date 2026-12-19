@@ -63,6 +63,12 @@ const ASCENT_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Child stderr is unbounded input; keep the unterminated remainder inside
 /// this many bytes so one enormous line cannot grow the buffer without limit.
 const STDERR_MAX_REMAINDER_BYTES: usize = 64 * 1024;
+const ASCENT_START_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// D-R3: automatic EVENT_ERR retries stay inside one start attempt for at
+/// most this long overall (per-request timeout above is retained).
+const AUTOMATIC_START_DEADLINE: Duration = Duration::from_secs(45);
+/// Bounded single-line child-stderr tail kept for start-failure diagnostics.
+const STDERR_TAIL_MAX_CHARS: usize = 512;
 
 fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|value| value.as_millis() as i64).unwrap_or(0)
@@ -189,6 +195,7 @@ struct Core {
     replay_capture: Option<ReplayCapture>,
     replay_capture_ready_at: i64,
     fresh_child_required: bool,
+    stderr_tail: String,
     replay_save_in_flight: bool,
     disposed: bool,
     retiring: bool,
@@ -199,14 +206,21 @@ pub struct EngineError {
     pub message: String,
     pub code: Option<i64>,
     pub timeout: bool,
+    /// True only for an Ascent EVENT_ERR reply (any code). Spawn, pipe,
+    /// timeout and process-death failures keep this false so the automatic
+    /// retry loop (D-R3) can tell a retryable engine rejection apart.
+    pub event_error: bool,
 }
 
 impl EngineError {
     fn message(message: impl Into<String>) -> Self {
-        Self { message: message.into(), code: None, timeout: false }
+        Self { message: message.into(), code: None, timeout: false, event_error: false }
     }
     fn timeout() -> Self {
-        Self { message: "Timed out waiting for Ascent".into(), code: None, timeout: true }
+        Self { message: "Timed out waiting for Ascent".into(), code: None, timeout: true, event_error: false }
+    }
+    fn event(message: String, code: Option<i64>) -> Self {
+        Self { message, code, timeout: false, event_error: true }
     }
     fn is_encoder_rejection(&self) -> bool {
         matches!(self.code, Some(-6 | -8))
@@ -258,6 +272,7 @@ impl RecordingEngine {
                     replay_capture: None,
                     replay_capture_ready_at: 0,
                     fresh_child_required: false,
+                    stderr_tail: String::new(),
                     replay_save_in_flight: false,
                     disposed: false,
                     retiring: false,
@@ -297,8 +312,8 @@ impl RecordingEngine {
     pub fn save_replay_clip(&self, store: &NativeStore, path: &str, head_duration: i64, thumbnail_folder: &str) -> EngineResult<Value> {
         self.inner.save_replay_clip(store, path, head_duration, thumbnail_folder)
     }
-    pub fn shutdown_if_idle(&self, store: &NativeStore, memory_saving: bool) -> EngineResult<Value> {
-        self.inner.shutdown_if_idle(store, memory_saving)
+    pub fn shutdown_if_idle(&self, store: &NativeStore) -> EngineResult<Value> {
+        self.inner.shutdown_if_idle(store)
     }
     pub fn shutdown(&self, store: &NativeStore) -> EngineResult<Value> { self.inner.shutdown(store) }
 }
@@ -354,7 +369,6 @@ impl EngineInner {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(parent) = exe.parent() {
                 roots.push(parent.join("resources").join("recording-runtime"));
-                roots.push(parent.join("compatibility-backend").join("resources").join("recording-runtime"));
                 roots.push(parent.join("recording-runtime"));
             }
         }
@@ -436,6 +450,10 @@ impl EngineInner {
         self.handle_exit();
     }
 
+    fn stderr_tail(&self) -> String {
+        self.core.lock().map(|core| core.stderr_tail.clone()).unwrap_or_default()
+    }
+
     fn read_stderr(self: Arc<Self>, mut stderr: impl Read) {
         let mut buffer = [0u8; 4096];
         let mut lines = StderrBuffer::default();
@@ -447,6 +465,7 @@ impl EngineInner {
                     if !diagnostic.is_empty() {
                         let diagnostic: String = diagnostic.chars().take(512).collect();
                         let mut core = self.core.lock().unwrap();
+                        core.stderr_tail = append_stderr_tail(&core.stderr_tail, &diagnostic);
                         core.state.error = Some(diagnostic);
                         drop(core);
                         self.publish();
@@ -458,6 +477,7 @@ impl EngineInner {
         if !diagnostic.is_empty() {
             let diagnostic: String = diagnostic.chars().take(512).collect();
             let mut core = self.core.lock().unwrap();
+            core.stderr_tail = append_stderr_tail(&core.stderr_tail, &diagnostic);
             core.state.error = Some(diagnostic);
             drop(core);
             self.publish();
@@ -523,7 +543,11 @@ impl EngineInner {
             core.state.error = if disposed { None } else { Some(format!("Ascent exited ({})", code.map(|code| code.to_string()).unwrap_or_else(|| "unknown".into()))) };
             Self::refresh_capture(&mut core);
         }
-        self.reject_pending(EngineError::message("Ascent process exited"));
+        let exit_message = match code {
+            Some(value) => format!("Ascent process exited ({value})"),
+            None => "Ascent process exited (unknown)".into(),
+        };
+        self.reject_pending(EngineError { message: exit_message, code: code.map(|value| i64::from(value)), timeout: false, event_error: false });
         self.publish();
         if let Some(settings) = crash_settings {
             (self.crash)(settings);
@@ -540,7 +564,7 @@ impl EngineInner {
 
     fn reject_pending(&self, error: EngineError) {
         if let Ok(mut pending) = self.pending.lock() {
-            for (_, request) in pending.drain() { let _ = request.sender.send(Err(EngineError::message(error.message.clone()))); }
+            for (_, request) in pending.drain() { let _ = request.sender.send(Err(EngineError { message: error.message.clone(), code: error.code, timeout: error.timeout, event_error: error.event_error })); }
         }
     }
 
@@ -713,9 +737,8 @@ impl EngineInner {
         let request = self.pending.lock().unwrap().remove(&pending_id);
         let Some(request) = request else { return };
         if matches!(event, EVENT_ERR | EVENT_REPLAY_ERROR) {
-            let message_text = message.get("desc").and_then(Value::as_str)
-                .map(str::to_owned).unwrap_or_else(|| format!("Ascent command failed ({})", message.get("code").and_then(Value::as_i64).unwrap_or(0)));
-            let error = EngineError { message: message_text, code: message.get("code").and_then(Value::as_i64), timeout: false };
+            let code = message.get("code").and_then(Value::as_i64);
+            let error = EngineError::event(engine_error_message(message.get("desc").and_then(Value::as_str), code), code);
             let _ = request.sender.send(Err(error));
         } else if request.events.contains(&event) {
             let _ = request.sender.send(Ok(message));
@@ -813,9 +836,24 @@ impl EngineInner {
         if let Some(target) = adapter_target.clone() {
             match resolve_encoder_target(&target, &encoder_id) {
                 Ok(resolution) => {
+                    // D-R2: an explicit/physical selection (incl. an Instant
+                    // Replay pin) whose adapter has no resolvable DXGI LUID
+                    // fails locally here; no ASCENT_START is sent.
+                    let resolved_luid = resolution.target.get("luid")
+                        .and_then(|value| contract::normalize_dxgi_luid(Some(value)));
+                    if resolved_luid.is_none() {
+                        return Err(EngineError::message(unresolved_luid_message(
+                            settings.get("encoderId").and_then(Value::as_str).unwrap_or("automatic"))));
+                    }
                     adapter_target = Some(resolution.target);
                     display_ownership = Some(resolution.ownership);
-                    if let Some(runtime) = resolution.runtime { runtime_encoder = runtime; }
+                    if let Some(runtime) = resolution.runtime {
+                        // REQ-R4: never emit an unvalidated _soft variant.
+                        match validated_runtime_encoder(&encoder_id, Some(&runtime), &encoders) {
+                            Ok(validated) => runtime_encoder = validated,
+                            Err(message) => return Err(EngineError::message(message)),
+                        }
+                    }
                 }
                 Err(failure) => {
                     return Err(EngineError::message(failure.message(
@@ -839,14 +877,38 @@ impl EngineInner {
         }
         let recorder_type = if mode == "replay" { RECORDER_REPLAY } else { RECORDER_VIDEO };
         let output_path = settings.get("outputPath").and_then(Value::as_str).map(str::to_owned);
+        let requested_encoder = settings.get("encoderId").and_then(Value::as_str).unwrap_or("automatic").to_owned();
+        let automatic = requested_encoder == "automatic";
+        let start_started_at = Instant::now();
+        let mut attempt_encoder = encoder_id.clone();
+        let mut attempt_runtime = runtime_encoder.clone();
+        let mut attempt_target = adapter_target.clone();
+        let mut is_retry_attempt = false;
+        let mut tried_encoders: HashSet<String> = HashSet::new();
+        tried_encoders.insert(attempt_encoder.clone());
         if display_ownership.is_none() {
-            diagnostic(&unresolved_ownership_diagnostic(&encoder_id,
-                settings.get("encoderId").and_then(Value::as_str).unwrap_or("automatic")));
+            diagnostic(&unresolved_ownership_diagnostic(&encoder_id, &requested_encoder));
         }
+        // D-R3 (automatic only): an EVENT_ERR from ASCENT_START demotes the
+        // failed codec+target and retries the next probe-usable candidate
+        // in QSV_PREFERENCE order, bounded by candidate exhaustion and the
+        // 45s overall deadline. Explicit selections keep the single-attempt
+        // path below. Spawn/pipe/timeout/process-death errors never retry.
+        loop {
+        // O-1: a retry that starts after the 45s deadline fails instead of
+        // issuing another full 15s request past it.
+        let attempt_timeout = match automatic_attempt_timeout(automatic, is_retry_attempt, start_started_at.elapsed()) {
+            Some(timeout) => timeout,
+            None => return Err(EngineError::message(
+                "automatic recording start exceeded the 45s overall deadline before retrying")),
+        };
+        effective["encoderId"] = json!(attempt_encoder);
+        effective["runtimeEncoderId"] = json!(attempt_runtime);
+        effective["encoderTarget"] = attempt_target.clone().unwrap_or(Value::Null);
+        effective["runtimeAdapterTarget"] = attempt_target.clone().unwrap_or(Value::Null);
         let display_active = display_ownership.map(DisplayOwnership::label).unwrap_or("unresolved");
-        let variant = if runtime_encoder != encoder_id { "soft" } else { "texture" };
-        diagnostic(&format!("start mode={mode} requested={} encoder={encoder_id} runtime={runtime_encoder} target={adapter_target:?} displayActive={display_active} variant={variant} output={output_path:?}",
-            settings.get("encoderId").and_then(Value::as_str).unwrap_or("automatic")));
+        let variant = if attempt_runtime != attempt_encoder { "soft" } else { "texture" };
+        diagnostic(&format!("start mode={mode} requested={requested_encoder} encoder={attempt_encoder} runtime={attempt_runtime} target={attempt_target:?} displayActive={display_active} variant={variant} output={output_path:?}"));
         let payload = build_start_payload(&effective, output_path.as_deref().unwrap_or(""), recorder_type);
         let fields = payload.as_object().cloned().unwrap_or_default();
         let identifier = self.next_identifier.fetch_add(1, Ordering::SeqCst);
@@ -857,7 +919,7 @@ impl EngineInner {
             ready: false,
             session_id: format!("{mode}:{identifier}"),
             started_at: now_ms(),
-            output_path,
+            output_path: output_path.clone(),
             settings: settings.clone(),
             cancel_requested: false,
             stop_in_flight: false,
@@ -873,13 +935,13 @@ impl EngineInner {
         self.publish();
         let command = Value::Object(fields);
         let expected = if mode == "replay" { EVENT_REPLAY_STARTED } else { EVENT_RECORDING_STARTED };
-        match self.request(ASCENT_START, recorder_type, command, &[expected], Duration::from_secs(15), Some(identifier), false) {
+        match self.request(ASCENT_START, recorder_type, command, &[expected], attempt_timeout, Some(identifier), false) {
             Ok(_) => {
                 diagnostic("started");
-                let target = selection.as_ref().and_then(|value| value.target.clone()).or(adapter_target);
+                let target = selection.as_ref().and_then(|value| value.target.clone()).or_else(|| attempt_target.clone());
                 {
                     let mut core = self.core.lock().unwrap();
-                    let successful = runtime_encoder.clone();
+                    let successful = attempt_runtime.clone();
                     for encoder in core.state.encoders.iter_mut() {
                         if encoder["type"].as_str() == Some(successful.as_str()) && encoder_target_matches(encoder, target.as_ref()) {
                             encoder["startTested"] = json!(true);
@@ -890,10 +952,10 @@ impl EngineInner {
                     core.state.error = None;
                 }
                 if mode == "replay" { self.publish_instant("ready", None, None); } else { self.publish(); }
-                Ok(self.snapshot())
+                return Ok(self.snapshot());
             }
             Err(error) => {
-                diagnostic(&format!("start-error code={:?} timedOut={} message={}", error.code, error.timeout, error.message));
+                diagnostic(&format!("start-error code={:?} timedOut={} message={} stderrTail={}", error.code, error.timeout, error.message, stderr_tail_for_log(&self.stderr_tail())));
                 let timed_out_ready = {
                     let core = self.core.lock().unwrap();
                     core.starting.get(mode).is_some_and(|recorder| recorder.identifier == identifier && recorder.ready)
@@ -917,15 +979,31 @@ impl EngineInner {
                 // A failed start on a bundled oneVPL encoder is treated the
                 // same way: demote it so the automatic path falls back to the
                 // built-in QSV encoder on the next attempt.
-                let plugin_start_failure = encoder_id.starts_with("obs_qsv11_vpl_")
+                let plugin_start_failure = attempt_encoder.starts_with("obs_qsv11_vpl_")
                     && matches!(error.code, Some(-6 | -8 | -14));
-                if error.is_encoder_rejection() || plugin_start_failure {
-                    let failed_target = selection.as_ref().and_then(|value| value.target.clone()).or(adapter_target);
-                    let requested = settings.get("encoderId").cloned().unwrap_or_else(|| json!(encoder_id));
-                    self.record_encoder_demotion(store, &requested, &encoder_id, failed_target.as_ref(), error.code);
+                let failed_target = selection.as_ref().and_then(|value| value.target.clone()).or_else(|| attempt_target.clone());
+                let requested = settings.get("encoderId").cloned().unwrap_or_else(|| json!(attempt_encoder));
+                if automatic && error.event_error && !error.timeout {
+                    self.record_encoder_demotion(store, &requested, &attempt_encoder, failed_target.as_ref(), error.code);
+                    let encoders_now = self.core.lock().unwrap().state.encoders.clone();
+                    let next_candidate = next_automatic_candidate(&encoders_now, &tried_encoders);
+                    if should_retry_automatic(&error, automatic, start_started_at.elapsed(), next_candidate.is_some()) {
+                        let next = next_candidate.unwrap();
+                        tried_encoders.insert(next.clone());
+                        attempt_encoder = next.clone();
+                        attempt_runtime = next;
+                        attempt_target = None;
+                        is_retry_attempt = true;
+                        continue;
+                    }
+                    return Err(error);
                 }
-                Err(error)
+                if error.is_encoder_rejection() || plugin_start_failure {
+                    self.record_encoder_demotion(store, &requested, &attempt_encoder, failed_target.as_ref(), error.code);
+                }
+                return Err(error);
             }
+        }
         }
     }
 
@@ -1316,9 +1394,9 @@ impl EngineInner {
         Err(EngineError::message("Replay clip could not be limited to the requested duration"))
     }
 
-    fn shutdown_if_idle(self: &Arc<Self>, _store: &NativeStore, memory_saving: bool) -> EngineResult<Value> {
+    fn shutdown_if_idle(self: &Arc<Self>, _store: &NativeStore) -> EngineResult<Value> {
         let _lifecycle = self.lifecycle.lock().unwrap();
-        if !memory_saving || self.demand.load(Ordering::Acquire) > 0 { return Ok(self.snapshot()); }
+        if self.demand.load(Ordering::Acquire) > 0 { return Ok(self.snapshot()); }
         let should_close = {
             let core = self.core.lock().unwrap();
             core.active.is_empty() && core.starting.is_empty() && core.replay_capture.is_none() && !core.replay_save_in_flight
@@ -1464,6 +1542,48 @@ pub fn filter_recording_stderr(text: &str) -> String {
         .collect::<Vec<_>>().join("\n")
 }
 
+/// Append one filtered stderr line to the bounded tail: whitespace is
+/// collapsed to a single line and only the last STDERR_TAIL_MAX_CHARS remain.
+fn append_stderr_tail(tail: &str, line: &str) -> String {
+    let normalized = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() { return tail.to_owned(); }
+    let combined = if tail.is_empty() { normalized } else { format!("{tail} {normalized}") };
+    let chars: Vec<char> = combined.chars().collect();
+    if chars.len() <= STDERR_TAIL_MAX_CHARS { combined }
+    else { chars[chars.len() - STDERR_TAIL_MAX_CHARS..].iter().collect() }
+}
+
+fn stderr_tail_for_log(tail: &str) -> String {
+    let normalized = tail.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = normalized.chars().collect();
+    if chars.len() <= STDERR_TAIL_MAX_CHARS { normalized }
+    else { chars[chars.len() - STDERR_TAIL_MAX_CHARS..].iter().collect() }
+}
+
+fn is_generic_engine_desc(desc: &str) -> bool {
+    let normalized = desc.trim().to_ascii_lowercase();
+    normalized.is_empty() || matches!(normalized.as_str(),
+        "error" | "failed" | "failure" | "command failed" | "ascent command failed"
+        | "recording failed" | "recording engine command failed" | "engine error"
+        | "unknown" | "unknown error")
+}
+
+/// REQ-R5: a generic/empty engine desc surfaces the numeric code; a specific
+/// desc is preserved verbatim.
+fn engine_error_message(desc: Option<&str>, code: Option<i64>) -> String {
+    match desc {
+        Some(value) if !is_generic_engine_desc(value) => value.to_owned(),
+        _ => match code {
+            Some(code) => format!("Recording failed (engine error {code})"),
+            None => "Recording failed (engine error)".into(),
+        },
+    }
+}
+
+fn unresolved_luid_message(requested: &str) -> String {
+    format!("Encoder selection '{requested}' could not be resolved to a DXGI adapter LUID for the selected GPU. Try Automatic instead, or select another GPU.")
+}
+
 fn normalize_audio_devices(value: Option<&Value>) -> Vec<Value> {
     let Some(items) = value.and_then(Value::as_array) else { return Vec::new() };
     items.iter().enumerate().filter_map(|(index, item)| {
@@ -1526,43 +1646,63 @@ pub fn build_start_payload(settings: &Value, output_path: &str, recorder_type: u
     let selection = parse_encoder_selection(settings.get("encoderId").and_then(Value::as_str).unwrap_or("automatic")).ok().flatten();
     let runtime_target = normalized_target(settings.get("runtimeAdapterTarget"));
     let target = normalized_target(settings.get("encoderTarget")).or_else(|| selection.and_then(|value| value.target));
-    let adapter_payload = runtime_target.as_ref().and_then(|value| value.get("luid")).filter(|value| !value.is_null())
-        .map(|luid| json!({"luid":luid}))
-        .or_else(|| target.map(|value| {
-            let mut object = Map::new();
-            if let Some(key) = value.get("deviceKey").filter(|value| value.is_string()) { object.insert("device_key".into(), key.clone()); }
-            if let Some(bdf) = value.get("bdf").filter(|value| !value.is_null()) { object.insert("bdf".into(), bdf.clone()); }
-            if let Some(luid) = value.get("luid").filter(|value| !value.is_null()) { object.insert("luid".into(), luid.clone()); }
-            Value::Object(object)
-        }));
+    // D-R2: never send a {device_key,bdf}-only adapter_target. Only a
+    // resolved, normalized DXGI LUID is emitted; without one the key is
+    // omitted entirely (automatic target-less start). Explicit selections
+    // without a LUID fail before START in start_internal.
+    let adapter_payload = runtime_target.as_ref().and_then(|value| value.get("luid"))
+        .and_then(|value| contract::normalize_dxgi_luid(Some(value)))
+        .or_else(|| target.as_ref().and_then(|value| value.get("luid")).and_then(|value| contract::normalize_dxgi_luid(Some(value))))
+        .map(|luid| json!({"luid": luid}));
     let rate = settings.get("rateControl").and_then(Value::as_str).unwrap_or("CBR");
     let h264 = encoder.contains("qsv11_v2") || encoder.contains("qsv11_soft_v2") || encoder.contains("qsv_vpl_h264") || encoder.contains("qsv11_vpl_h264");
     let quality = settings.get("rateControlQuality").and_then(Value::as_f64).unwrap_or(23.0);
     let plugin_encoder = encoder.starts_with("obs_qsv_vpl_") || encoder.starts_with("obs_qsv11_vpl_");
+    // Intel QSV encoder tuning (null = Auto). Untouched settings keep the
+    // established per-codec defaults byte-identically. Plugin TU labels are
+    // the bundled obs-qsvonevpl.dll vocabulary (TU1 (Veryslow) .. TU7
+    // (Veryfast); same strings in its en-US.ini locale). The built-in QSV
+    // path uses the obs-qsv11 preset words quality/balanced/speed (all three
+    // present in obs-qsv11.dll beside target_usage), where "quality" is TU1.
+    let keyframe_interval_sec = settings.get("keyframeIntervalSec").and_then(Value::as_f64)
+        .filter(|value| value.fract() == 0.0 && matches!(*value, 1.0 | 2.0 | 4.0 | 6.0));
+    let explicit_bframes = settings.get("bFrames").and_then(Value::as_f64)
+        .filter(|value| value.fract() == 0.0 && matches!(*value, 0.0 | 1.0 | 2.0 | 3.0));
+    let target_usage_setting = settings.get("targetUsage").and_then(Value::as_str)
+        .filter(|value| matches!(*value, "quality" | "balanced" | "speed"));
+    let keyint_sec = keyframe_interval_sec.map(|value| value as i64).unwrap_or(if h264 { 1 } else { 2 });
     let mut video_encoder = if plugin_encoder {
         // obs-qsvonevpl uses its own target-usage vocabulary and oneVPL option
         // names; the OBS-style preset/latency keys are ignored by that plugin.
+        // Its B-frames equivalent is gop_ref_dist = bframes + 1 (0->1, 3->4).
+        let plugin_target_usage = match target_usage_setting {
+            Some("quality") => "TU1 (Veryslow)",
+            Some("speed") => "TU7 (Veryfast)",
+            _ => "TU4 (Balanced)",
+        };
+        let gop_ref_dist = explicit_bframes.map(|value| value as i64 + 1).unwrap_or(if h264 { 1 } else { 4 });
         json!({
             "id": encoder,
-            "target_usage": "TU4 (Balanced)",
+            "target_usage": plugin_target_usage,
             "rate_control": rate,
             "profile": encoder_profile(encoder),
-            "keyint_sec": if h264 { 1 } else { 2 },
-            "gop_ref_dist": if h264 { 1 } else { 4 },
+            "keyint_sec": keyint_sec,
+            "gop_ref_dist": gop_ref_dist,
             "async_depth": 4,
             "low_power": "ON",
         })
     } else {
+        let preset = target_usage_setting.unwrap_or("quality");
         json!({
             "id": encoder,
-            "preset": "quality",
-            "target_usage": "quality",
+            "preset": preset,
+            "target_usage": preset,
             "rate_control": rate,
             "cbr": rate == "CBR",
             "profile": encoder_profile(encoder),
-            "keyint_sec": if h264 { 1 } else { 2 },
+            "keyint_sec": keyint_sec,
             "latency": "normal",
-            "bframes": if h264 { 0 } else { 3 },
+            "bframes": explicit_bframes.map(|value| value as i64).unwrap_or(if h264 { 0 } else { 3 }),
             "enhancements": true,
         })
     };
@@ -1745,12 +1885,18 @@ fn normalized_target(value: Option<&Value>) -> Option<Value> {
     } else if let Some(object) = bdf_raw.filter(|value| value.is_object()) {
         Some(json!({"domain":object.get("domain").and_then(Value::as_u64).unwrap_or(0),"bus":object.get("bus").and_then(Value::as_u64),"device":object.get("device").and_then(Value::as_u64),"function":object.get("function").or_else(|| object.get("func")).and_then(Value::as_u64).unwrap_or(0)}))
     } else { None };
-    let luid = value.get("luid").or_else(|| value.get("adapterLuid")).or_else(|| value.get("adapter_luid")).or_else(|| value.get("l")).cloned().unwrap_or(Value::Null);
-    if key.is_none() && bdf.is_none() && luid.is_null() { return None; }
+    let os_controller_luid = value.get("osController").and_then(|controller| controller.get("luid"));
+    let luid_keys = ["luid", "adapterLuid", "adapter_luid", "utilizationLuid", "l", "osLuid"];
+    // O-2: normalize per key in precedence order so a malformed earlier key
+    // never shadows a valid later one (osController.luid is last).
+    let luid = luid_keys.iter().find_map(|name| {
+        value.get(*name).and_then(|raw| contract::normalize_dxgi_luid(Some(raw)))
+    }).or_else(|| os_controller_luid.and_then(|raw| contract::normalize_dxgi_luid(Some(raw))));
+    if key.is_none() && bdf.is_none() && luid.is_none() { return None; }
     let mut output = Map::new();
     if let Some(key) = key { output.insert("deviceKey".into(), json!(key)); }
     if let Some(bdf) = bdf { output.insert("bdf".into(), bdf); }
-    if !luid.is_null() { output.insert("luid".into(), luid); }
+    if let Some(luid) = luid { output.insert("luid".into(), json!(luid)); }
     Some(Value::Object(output))
 }
 
@@ -1800,6 +1946,66 @@ fn targets_match(left: &Value, right: &Value) -> bool {
 
 fn is_usable(encoder: &Value) -> bool {
     encoder["enumerated"].as_bool() == Some(true) && encoder["probeValid"].as_bool() == Some(true) && encoder["startSupported"].as_bool() == Some(true)
+}
+
+/// Probe-usable ids (vid_encs valid==true, or processed probeValid rows),
+/// excluding start-rejected rows. Used to validate _soft variants (REQ-R4)
+/// and to enumerate automatic retry candidates (REQ-R3).
+fn probe_usable_encoder_ids(encoders: &[Value]) -> HashSet<String> {
+    encoders.iter().filter_map(|encoder| {
+        let kind = encoder["type"].as_str()?;
+        if encoder["startTested"].as_bool() == Some(true) && encoder["startSupported"].as_bool() == Some(false) { return None; }
+        if encoder["probeValid"].as_bool() == Some(false) { return None; }
+        (encoder["valid"].as_bool() == Some(true) || encoder["probeValid"].as_bool() == Some(true))
+            .then(|| kind.to_owned())
+    }).collect()
+}
+
+/// REQ-R4: a resolved _soft runtime id is emitted only when probe-usable;
+/// otherwise keep the canonical texture id when usable, else fail specifically.
+fn validated_runtime_encoder(canonical: &str, proposed: Option<&str>, encoders: &[Value]) -> Result<String, String> {
+    let proposed = proposed.unwrap_or(canonical);
+    let usable = probe_usable_encoder_ids(encoders);
+    if usable.contains(proposed) { return Ok(proposed.to_owned()); }
+    if proposed != canonical && usable.contains(canonical) { return Ok(canonical.to_owned()); }
+    let mut available: Vec<&str> = usable.iter().map(String::as_str).collect();
+    available.sort();
+    Err(format!("Runtime encoder '{proposed}' is not reported usable by the recording runtime (probe-valid encoders: {}).", if available.is_empty() { "none".to_owned() } else { available.join(", ") }))
+}
+
+/// REQ-R3: next probe-usable candidate in QSV_PREFERENCE order that has not
+/// already been tried in this start attempt.
+fn next_automatic_candidate(encoders: &[Value], tried: &HashSet<String>) -> Option<String> {
+    let usable = probe_usable_encoder_ids(encoders);
+    QSV_PREFERENCE.iter()
+        .find(|candidate| !tried.contains(**candidate) && usable.contains(**candidate))
+        .map(|candidate| (*candidate).to_owned())
+}
+
+fn automatic_retry_timeout(elapsed: Duration) -> Option<Duration> {
+    let remaining = AUTOMATIC_START_DEADLINE.checked_sub(elapsed)?;
+    if remaining.is_zero() { return None; }
+    Some(remaining.min(ASCENT_START_REQUEST_TIMEOUT))
+}
+
+/// O-1: attempt timeout for the automatic start loop. First attempts keep
+/// the pre-existing full request timeout past the deadline; retry attempts
+/// must never issue a fresh full request once the 45s D-R3 deadline is
+/// exhausted (None tells the caller to fail with the deadline error).
+fn automatic_attempt_timeout(automatic: bool, is_retry: bool, elapsed: Duration) -> Option<Duration> {
+    if !automatic { return Some(ASCENT_START_REQUEST_TIMEOUT); }
+    match automatic_retry_timeout(elapsed) {
+        Some(timeout) => Some(timeout),
+        None if is_retry => None,
+        None => Some(ASCENT_START_REQUEST_TIMEOUT),
+    }
+}
+
+/// D-R3 gate: automatic mode, any EVENT_ERR (never timeout/spawn/death),
+/// a next candidate exists, and the 45s overall deadline has not passed.
+fn should_retry_automatic(error: &EngineError, automatic: bool, elapsed: Duration, has_next_candidate: bool) -> bool {
+    automatic && error.event_error && !error.timeout && has_next_candidate
+        && automatic_retry_timeout(elapsed).is_some()
 }
 
 /// A stop within this window is treated as an engine-side failure when the
@@ -1948,9 +2154,14 @@ impl EncoderTargetFailure {
     }
     fn message(&self, requested: &str) -> String {
         match self {
-            Self::NoMatch { searched } => format!(
-                "Encoder selection '{requested}' did not match any adapter in the recording runtime inventory ({}).",
-                searched.describe()),
+            Self::NoMatch { searched } => {
+                let message = format!(
+                    "Encoder selection '{requested}' did not match any adapter in the recording runtime inventory ({}).",
+                    searched.describe());
+                if searched.luid.is_none() {
+                    format!("{message} The selected adapter could not be resolved to a DXGI LUID. Try Automatic instead, or select another GPU.")
+                } else { message }
+            }
             Self::Ambiguous { matches, searched } => format!(
                 "Encoder selection '{requested}' matched {matches} adapters in the recording runtime inventory; the physical identity is ambiguous ({}).",
                 searched.describe()),
@@ -2035,9 +2246,19 @@ fn bdf_text(value: &Value) -> Option<String> {
 }
 
 fn device_luid(device: &Value) -> Option<String> {
-    device.get("osLuid").and_then(|value| contract::normalize_dxgi_luid(Some(value)))
-        .or_else(|| device.get("luid").and_then(|value| contract::normalize_dxgi_luid(Some(value))))
-        .or_else(|| device.get("adapterLuid").and_then(|value| contract::normalize_dxgi_luid(Some(value))))
+    // Unified precedence, first normalizable wins (malformed skipped):
+    // osLuid/osController.luid -> luid -> adapterLuid -> utilizationLuid.
+    // OS-only adapters may only carry utilizationLuid.
+    let os_controller_luid = device.get("osController").and_then(|value| value.get("luid"));
+    let candidates = [
+        device.get("osLuid"),
+        os_controller_luid,
+        device.get("luid"),
+        device.get("adapterLuid"),
+        device.get("utilizationLuid"),
+    ];
+    candidates.into_iter()
+        .find_map(|value| value.and_then(|value| contract::normalize_dxgi_luid(Some(value))))
 }
 
 fn usable_file(path: &Path) -> bool {
@@ -2165,6 +2386,95 @@ mod tests {
         assert_eq!(payload["file_output"]["filename"], "C:\\clips\\out.mp4");
         assert!(payload.get("replay").is_none());
         assert_eq!(payload["sources"]["monitor"]["monitor_handle"], 42);
+    }
+
+    #[test]
+    fn start_payload_intel_tuning_defaults_and_explicit_overrides() {
+        let base = |encoder: &str| json!({
+            "resolution":"1080p","fps":60,"encoderId":encoder,"runtimeEncoderId":encoder,
+            "rateControl":"CBR","bitrateKbps":6000,"audio":{},
+        });
+        let encoder_of = |settings: &Value| build_start_payload(settings, "C:\\clips\\out.mp4", RECORDER_VIDEO)["video_settings"]["video_encoder"].clone();
+        // Untouched (null/Auto) settings keep the established defaults.
+        let plugin_av1 = encoder_of(&base("obs_qsv11_vpl_av1"));
+        assert_eq!(plugin_av1["target_usage"], "TU4 (Balanced)");
+        assert_eq!(plugin_av1["keyint_sec"], 2);
+        assert_eq!(plugin_av1["gop_ref_dist"], 4);
+        let plugin_h264 = encoder_of(&base("obs_qsv11_vpl_h264"));
+        assert_eq!(plugin_h264["keyint_sec"], 1);
+        assert_eq!(plugin_h264["gop_ref_dist"], 1);
+        let builtin_av1 = encoder_of(&base("obs_qsv11_av1"));
+        assert_eq!(builtin_av1["preset"], "quality");
+        assert_eq!(builtin_av1["target_usage"], "quality");
+        assert_eq!(builtin_av1["keyint_sec"], 2);
+        assert_eq!(builtin_av1["bframes"], 3);
+        let builtin_h264 = encoder_of(&base("obs_qsv11_v2"));
+        assert_eq!(builtin_h264["keyint_sec"], 1);
+        assert_eq!(builtin_h264["bframes"], 0);
+        // Explicit values override per family.
+        let mut explicit = base("obs_qsv11_vpl_av1");
+        explicit["keyframeIntervalSec"] = json!(4);
+        explicit["targetUsage"] = json!("quality");
+        explicit["bFrames"] = json!(0);
+        let plugin_explicit = encoder_of(&explicit);
+        assert_eq!(plugin_explicit["target_usage"], "TU1 (Veryslow)");
+        assert_eq!(plugin_explicit["keyint_sec"], 4);
+        assert_eq!(plugin_explicit["gop_ref_dist"], 1);
+        assert!(plugin_explicit.get("bframes").is_none());
+        let mut explicit = base("obs_qsv11_av1");
+        explicit["keyframeIntervalSec"] = json!(6);
+        explicit["targetUsage"] = json!("speed");
+        explicit["bFrames"] = json!(2);
+        let builtin_explicit = encoder_of(&explicit);
+        assert_eq!(builtin_explicit["preset"], "speed");
+        assert_eq!(builtin_explicit["target_usage"], "speed");
+        assert_eq!(builtin_explicit["keyint_sec"], 6);
+        assert_eq!(builtin_explicit["bframes"], 2);
+        // Explicit nulls are Auto, exactly like absent keys.
+        let mut nulls = base("obs_qsv11_av1");
+        nulls["keyframeIntervalSec"] = Value::Null;
+        nulls["targetUsage"] = Value::Null;
+        nulls["bFrames"] = Value::Null;
+        let builtin_nulls = encoder_of(&nulls);
+        assert_eq!(builtin_nulls["target_usage"], "quality");
+        assert_eq!(builtin_nulls["keyint_sec"], 2);
+        assert_eq!(builtin_nulls["bframes"], 3);
+        // Plugin explicit speed/balanced on H.264 and AV1: TU7/TU4, and
+        // gop_ref_dist is always bFrames + 1 with no bframes key emitted.
+        let mut explicit = base("obs_qsv11_vpl_h264");
+        explicit["keyframeIntervalSec"] = json!(2);
+        explicit["targetUsage"] = json!("speed");
+        explicit["bFrames"] = json!(3);
+        let plugin_h264_explicit = encoder_of(&explicit);
+        assert_eq!(plugin_h264_explicit["target_usage"], "TU7 (Veryfast)");
+        assert_eq!(plugin_h264_explicit["keyint_sec"], 2);
+        assert_eq!(plugin_h264_explicit["gop_ref_dist"], 4);
+        assert!(plugin_h264_explicit.get("bframes").is_none());
+        let mut explicit = base("obs_qsv11_vpl_av1");
+        explicit["targetUsage"] = json!("balanced");
+        explicit["bFrames"] = json!(1);
+        let plugin_balanced = encoder_of(&explicit);
+        assert_eq!(plugin_balanced["target_usage"], "TU4 (Balanced)");
+        assert_eq!(plugin_balanced["gop_ref_dist"], 2);
+        // Built-in explicit balanced on H.264 keeps the semantic word.
+        let mut explicit = base("obs_qsv11_v2");
+        explicit["keyframeIntervalSec"] = json!(6);
+        explicit["targetUsage"] = json!("balanced");
+        explicit["bFrames"] = json!(1);
+        let builtin_h264_explicit = encoder_of(&explicit);
+        assert_eq!(builtin_h264_explicit["preset"], "balanced");
+        assert_eq!(builtin_h264_explicit["target_usage"], "balanced");
+        assert_eq!(builtin_h264_explicit["keyint_sec"], 6);
+        assert_eq!(builtin_h264_explicit["bframes"], 1);
+        // Invalid explicit values fall back to the Auto defaults.
+        let mut invalid = base("obs_qsv11_vpl_h264");
+        invalid["keyframeIntervalSec"] = json!(3);
+        invalid["targetUsage"] = json!("turbo");
+        invalid["bFrames"] = json!(9);
+        let fallback = encoder_of(&invalid);
+        assert_eq!(fallback["target_usage"], "TU4 (Balanced)");
+        assert_eq!(fallback["keyint_sec"], 1);
+        assert_eq!(fallback["gop_ref_dist"], 1);
     }
 
     #[test]
@@ -2455,6 +2765,145 @@ mod tests {
         let log = diagnostic_log::take();
         assert!(log.iter().any(|line| line.contains("encoder-demoted") && line.contains("-8")), "{log:?}");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+
+    #[test]
+    fn device_luid_threads_utilization_with_unified_precedence() {
+        let os_only = json!({"luid":null,"osLuid":null,"utilizationLuid":"0x00000000:0x0000B390"});
+        assert_eq!(device_luid(&os_only).as_deref(), Some("0x00000000:0x0000B390"));
+        let malformed_first = json!({"osLuid":"junk","osController":{"luid":"bad"},"luid":"0x00000000:0x0000aaaa","utilizationLuid":"0x00000000:0x0000bbbb"});
+        assert_eq!(device_luid(&malformed_first).as_deref(), Some("0x00000000:0x0000AAAA"));
+        let os_controller = json!({"osLuid":null,"osController":{"luid":"0x00000000:0x00001111"},"luid":"0x00000000:0x00002222"});
+        assert_eq!(device_luid(&os_controller).as_deref(), Some("0x00000000:0x00001111"));
+        let adapter_luid = json!({"luid":"nope","adapterLuid":"0x00000000:0x00003333","utilizationLuid":"0x00000000:0x00004444"});
+        assert_eq!(device_luid(&adapter_luid).as_deref(), Some("0x00000000:0x00003333"));
+        let none = json!({"osLuid":42,"utilizationLuid":"nope"});
+        assert_eq!(device_luid(&none), None);
+    }
+
+    #[test]
+    fn os_only_resolution_target_carries_the_luid() {
+        let devices = vec![json!({"deviceKey":"pci:0x8086:0xb390@0:2.0","name":"Arc B390","bdf":{"bus":0,"device":2,"function":0},"luid":null,"osLuid":null,"utilizationLuid":"0x00000000:0x0000B390"})];
+        let target = json!({"deviceKey":"pci:0x8086:0xb390@0:2.0"});
+        let resolution = resolve_encoder_target_from(&devices, &target, "obs_qsv11_av1", None).unwrap();
+        assert_eq!(resolution.target["luid"], "0x00000000:0x0000B390");
+    }
+
+    #[test]
+    fn start_payload_never_emits_a_bdf_only_adapter_target() {
+        let base = |target: Value| json!({
+            "resolution":"1080p","fps":60,"encoderId":"automatic","runtimeEncoderId":"obs_qsv11_av1",
+            "rateControl":"CBR","bitrateKbps":6000,"maxBitrateKbps":6000,"rateControlQuality":23,
+            "encoderTarget":target.clone(),"runtimeAdapterTarget":target,
+            "audio":{},
+        });
+        let bdf_only = base(json!({"deviceKey":"pci:0x8086:0xb390@0:2.0","bdf":{"domain":0,"bus":0,"device":2,"function":0}}));
+        let payload = build_start_payload(&bdf_only, "C:\\clips\\out.mp4", RECORDER_VIDEO);
+        assert!(payload["video_settings"].get("adapter_target").is_none(), "{payload}");
+        assert!(payload["video_settings"]["video_encoder"].get("adapter_target").is_none(), "{payload}");
+        let malformed = base(json!({"deviceKey":"k","bdf":{"domain":0,"bus":0,"device":2,"function":0},"luid":"junk"}));
+        let payload = build_start_payload(&malformed, "C:\\clips\\out.mp4", RECORDER_VIDEO);
+        assert!(payload["video_settings"].get("adapter_target").is_none(), "{payload}");
+        let with_luid = base(json!({"deviceKey":"pci:0x8086:0xb390@0:2.0","luid":"0x00000000:0x0000B390"}));
+        let payload = build_start_payload(&with_luid, "C:\\clips\\out.mp4", RECORDER_VIDEO);
+        assert_eq!(payload["video_settings"]["adapter_target"], json!({"luid":"0x00000000:0x0000B390"}));
+        assert_eq!(payload["video_settings"]["video_encoder"]["adapter_target"], json!({"luid":"0x00000000:0x0000B390"}));
+    }
+
+    #[test]
+    fn explicit_unresolved_luid_message_mentions_try_automatic() {
+        assert!(unresolved_luid_message("arc-gpu-encoder:v1:xxx").contains("Try Automatic"));
+        let failure = EncoderTargetFailure::NoMatch { searched: TargetProbe { device_key: Some("k".into()), bdf: None, luid: None } };
+        assert!(failure.message("sel").contains("Try Automatic"), "{}", failure.message("sel"));
+    }
+
+    #[test]
+    fn soft_variant_is_emitted_only_when_probe_usable() {
+        let texture_only = vec![json!({"type":"obs_qsv11_av1","valid":true})];
+        assert_eq!(validated_runtime_encoder("obs_qsv11_av1", Some("obs_qsv11_av1_soft"), &texture_only).unwrap(), "obs_qsv11_av1");
+        let with_soft = vec![json!({"type":"obs_qsv11_av1","valid":true}), json!({"type":"obs_qsv11_av1_soft","valid":true})];
+        assert_eq!(validated_runtime_encoder("obs_qsv11_av1", Some("obs_qsv11_av1_soft"), &with_soft).unwrap(), "obs_qsv11_av1_soft");
+        let demoted_soft = vec![
+            json!({"type":"obs_qsv11_av1_soft","valid":true,"probeValid":false,"startTested":true,"startSupported":false}),
+            json!({"type":"obs_qsv11_av1","probeValid":true}),
+        ];
+        assert_eq!(validated_runtime_encoder("obs_qsv11_av1", Some("obs_qsv11_av1_soft"), &demoted_soft).unwrap(), "obs_qsv11_av1");
+        let error = validated_runtime_encoder("obs_qsv11_av1", Some("obs_qsv11_av1_soft"), &[]).unwrap_err();
+        assert!(error.contains("obs_qsv11_av1_soft") && error.contains("not reported usable"), "{error}");
+    }
+
+    #[test]
+    fn generic_engine_desc_surfaces_the_numeric_code() {
+        assert_eq!(engine_error_message(Some(""), Some(-8)), "Recording failed (engine error -8)");
+        assert_eq!(engine_error_message(Some("command failed"), Some(-8)), "Recording failed (engine error -8)");
+        assert_eq!(engine_error_message(None, Some(-6)), "Recording failed (engine error -6)");
+        assert_eq!(engine_error_message(Some("Encoder hardware busy"), Some(-8)), "Encoder hardware busy");
+    }
+
+    #[test]
+    fn automatic_retry_candidates_follow_qsv_preference_and_deadline() {
+        let encoders = vec![
+            json!({"type":"obs_qsv_vpl_hevc_tex","valid":true}),
+            json!({"type":"obs_qsv_vpl_av1","valid":true}),
+            json!({"type":"obs_qsv11_av1","valid":true}),
+            json!({"type":"obs_qsv_vpl_h264_tex","valid":false}),
+        ];
+        let tried: HashSet<String> = ["obs_qsv_vpl_hevc_tex".to_owned()].into_iter().collect();
+        assert_eq!(next_automatic_candidate(&encoders, &tried).as_deref(), Some("obs_qsv_vpl_av1"));
+        let tried_all: HashSet<String> = QSV_PREFERENCE.iter().map(|value| (*value).to_owned()).collect();
+        assert_eq!(next_automatic_candidate(&encoders, &tried_all), None);
+        let event_error = EngineError::event("boom".into(), Some(-999));
+        assert!(should_retry_automatic(&event_error, true, Duration::from_secs(1), true));
+        assert!(!should_retry_automatic(&event_error, true, Duration::from_secs(46), true), "the 45s deadline must stop retries");
+        assert!(!should_retry_automatic(&event_error, false, Duration::from_secs(1), true), "explicit selections never retry in-loop");
+        assert!(!should_retry_automatic(&event_error, true, Duration::from_secs(1), false));
+        assert!(!should_retry_automatic(&EngineError::timeout(), true, Duration::from_secs(1), true));
+        assert!(!should_retry_automatic(&EngineError::message("Ascent process exited (1)"), true, Duration::from_secs(1), true));
+        assert_eq!(automatic_retry_timeout(Duration::from_secs(10)), Some(Duration::from_secs(15)));
+        assert_eq!(automatic_retry_timeout(Duration::from_secs(40)), Some(Duration::from_secs(5)));
+        assert_eq!(automatic_retry_timeout(Duration::from_secs(45)), None);
+        // O-1 boundary: retries never start past the 45s deadline, while the
+        // first attempt and explicit selections keep the full timeout.
+        assert_eq!(automatic_attempt_timeout(true, true, Duration::from_secs(45)), None);
+        assert_eq!(automatic_attempt_timeout(true, true, Duration::from_secs(46)), None);
+        assert_eq!(automatic_attempt_timeout(true, true, Duration::from_secs(40)), Some(Duration::from_secs(5)));
+        assert_eq!(automatic_attempt_timeout(true, true, Duration::from_secs(10)), Some(Duration::from_secs(15)));
+        assert_eq!(automatic_attempt_timeout(true, false, Duration::from_secs(45)), Some(ASCENT_START_REQUEST_TIMEOUT));
+        assert_eq!(automatic_attempt_timeout(false, true, Duration::from_secs(45)), Some(ASCENT_START_REQUEST_TIMEOUT));
+    }
+
+    #[test]
+    fn normalized_target_skips_malformed_luid_keys() {
+        // O-2: a malformed earlier LUID key must not shadow a valid later key.
+        let valid = "0x00000000:0x0000B390";
+        let target = normalized_target(Some(&json!({"luid": "garbage", "osLuid": valid})))
+            .expect("valid osLuid wins over malformed luid");
+        assert_eq!(target["luid"], json!(valid));
+        let target = normalized_target(Some(&json!({"osLuid": "garbage", "utilizationLuid": valid})))
+            .expect("valid utilizationLuid wins over malformed osLuid");
+        assert_eq!(target["luid"], json!(valid));
+        let target = normalized_target(Some(&json!({"luid": "garbage", "osController": {"luid": valid}})))
+            .expect("osController luid wins when direct keys are malformed");
+        assert_eq!(target["luid"], json!(valid));
+        assert_eq!(normalized_target(Some(&json!({"luid": "garbage", "osLuid": "also-bad"}))), None,
+            "all-malformed LUID keys yield no target");
+        // Precedence preserved: the first valid key still wins.
+        let target = normalized_target(Some(&json!({
+            "luid": "0x00000000:0x00000001", "osLuid": valid }))).unwrap();
+        assert_eq!(target["luid"], json!("0x00000000:0x00000001"));
+    }
+
+    #[test]
+    fn stderr_tail_is_single_line_and_bounded() {
+        let tail = append_stderr_tail("", &"word ".repeat(300));
+        assert!(!tail.contains('\n') && !tail.contains('\r'), "tail must be single-line");
+        assert!(tail.chars().count() <= STDERR_TAIL_MAX_CHARS, "tail must stay bounded");
+        assert!(tail.ends_with("word"));
+        let tail = append_stderr_tail(&tail, "final\nline\there");
+        assert!(!tail.contains('\n') && !tail.contains('\t'));
+        assert!(tail.ends_with("final line here"));
+        assert_eq!(stderr_tail_for_log(&tail), tail);
     }
 
     #[test]

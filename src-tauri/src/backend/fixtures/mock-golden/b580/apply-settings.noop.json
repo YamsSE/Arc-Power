@@ -1,0 +1,118 @@
+{
+  "_provenance": {
+    "captureScript": "src-tauri/tests/mock-golden/capture.mjs",
+    "nodeVersion": "v24.22.1",
+    "date": "2026-12-16",
+    "featureset": "b580",
+    "sourceHashes": {
+      "src/main/ipc-core.js": "sha256:3151254efb1cd1611a5faa4298cb4d1a2c8956fa91ede2a39791abcfe3bb18cb",
+      "src/main/backend/mock-backend.js": "sha256:1cd1c656d34d904ec5b18197a918641b0711084c888fb650fa2d21d7434598ec",
+      "src/main/backend/featuresets.js": "sha256:1aad06b1e8f62b6717ee0da9c87a38c917bd1b21d47d44da4c5f0f6a53fc0ef8",
+      "mock/featuresets/b580.json": "sha256:003d92f0ef7d55fdff908cb72b235a68e1b6617659b42fbaf683ce6380013286"
+    }
+  },
+  "channel": "apply-settings",
+  "case": "apply-settings.noop",
+  "request": {
+    "args": [
+      0,
+      {}
+    ]
+  },
+  "response": {
+    "result": {
+      "ok": true,
+      "perControl": {},
+      "pl2Note": null
+    },
+    "state": {
+      "powerLimitW": 100,
+      "gpuVoltOffsetV": 0,
+      "gpuFreqOffsetMhz": 0,
+      "tempLimitC": 100,
+      "vramFreqOffsetGts": 2375,
+      "vramVoltOffsetV": null,
+      "gpuLock": null,
+      "vfCurve": [
+        {
+          "voltageV": 0.7,
+          "freqMhz": 1800
+        },
+        {
+          "voltageV": 0.8,
+          "freqMhz": 2200
+        },
+        {
+          "voltageV": 0.9,
+          "freqMhz": 2600
+        },
+        {
+          "voltageV": 1,
+          "freqMhz": 2850
+        }
+      ],
+      "vfCurveDefault": [
+        {
+          "voltageV": 0.7,
+          "freqMhz": 1800
+        },
+        {
+          "voltageV": 0.8,
+          "freqMhz": 2200
+        },
+        {
+          "voltageV": 0.9,
+          "freqMhz": 2600
+        },
+        {
+          "voltageV": 1,
+          "freqMhz": 2850
+        }
+      ],
+      "fanMode": "curve",
+      "fanCurve": [
+        {
+          "t": 20,
+          "speedPct": 20
+        },
+        {
+          "t": 30,
+          "speedPct": 22
+        },
+        {
+          "t": 40,
+          "speedPct": 25
+        },
+        {
+          "t": 50,
+          "speedPct": 28
+        },
+        {
+          "t": 60,
+          "speedPct": 32
+        },
+        {
+          "t": 65,
+          "speedPct": 35
+        },
+        {
+          "t": 70,
+          "speedPct": 40
+        },
+        {
+          "t": 75,
+          "speedPct": 44
+        },
+        {
+          "t": 80,
+          "speedPct": 47
+        },
+        {
+          "t": 85,
+          "speedPct": 50
+        }
+      ],
+      "fixedFanPct": null
+    }
+  }
+}

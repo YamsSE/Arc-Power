@@ -114,9 +114,9 @@ pub fn valid_mirror_url(value: &str) -> bool {
     regex::Regex::new(r"^/\d+/gfx_win_101\.\d+\.exe$").unwrap().is_match(url.path())
 }
 
-/// Redirect hops may use either fixed official Intel hostname, but still may
+/// Redirect hops may use the fixed official Intel hostname, but still may
 /// not add userinfo, a port, query, hash, or another scheme/host.
-pub fn valid_www_intel_url(value: &str) -> bool { safe_url(value, &["www.intel.com", "www.intel.cn"]) }
+pub fn valid_www_intel_url(value: &str) -> bool { safe_url(value, &["www.intel.com"]) }
 
 fn redirect_target(current: &str, location: &str, validator: impl Fn(&str) -> bool) -> Result<String, String> {
     let base = Url::parse(current).map_err(|_| "Intel redirect base URL is invalid".to_owned())?;
@@ -137,18 +137,45 @@ fn extract_size(source: &str) -> Option<(f64, f64, u32)> {
     Some((value, multiplier, decimals))
 }
 
-fn extract_regional_size(source: &str) -> Option<(f64, f64, u32)> {
-    let text = intel_driver_catalog::decode_html_text(source);
-    let regex = regex::Regex::new(r"(?i)(?:文件大小|大小)\s*[:：]\s*(\d+(?:\.\d+)?)\s*(GB|MB|KB|bytes?)\b").ok()?;
-    let captures = regex.captures(&text)?;
-    let value_text = captures.get(1)?.as_str();
-    let value = value_text.parse::<f64>().ok()?;
+fn extract_exe_meta_size(source: &str) -> Option<(f64, f64, u32)> {
+    // New template: size is the cmp-button-list EXE meta (EXE span +
+    // "862.6 MB") with no "Size:" label. Same tuple shape as extract_size.
+    let regex = regex::Regex::new(r"(?is)cmp-button-list__meta-type[^>]*>\s*EXE\s*</span>\s*(\d+(?:\.\d+)?)\s*(GB|MB|KB|bytes?)\b").ok()?;
+    let captures = regex.captures(source)?;
+    let value = captures.get(1)?.as_str().parse::<f64>().ok()?;
     let unit = captures.get(2)?.as_str().to_ascii_lowercase();
     let multiplier = if unit.starts_with('g') { 1024f64.powi(3) } else if unit.starts_with('m') { 1024f64.powi(2) } else if unit.starts_with('k') { 1024.0 } else { 1.0 };
-    let decimals = value_text.split('.').nth(1).map(|part| part.len() as u32).unwrap_or(0);
+    let decimals = captures.get(1)?.as_str().split('.').nth(1).map(|part| part.len() as u32).unwrap_or(0);
     Some((value, multiplier, decimals))
 }
 
+fn detail_version_boundary_ok(text: &str, end: usize) -> bool {
+    let rest = &text[end..];
+    if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) { return false; }
+    !(rest.starts_with('.') && rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+}
+
+/// Version sources for detail pages whose template dropped the
+/// DownloadVersion meta: the teaser span ("Version 32.0.101.9175 WHQL
+/// Certified") and the body sentence ("Intel Graphics Driver
+/// 32.0.101.9175 ..."). Only a full four-part token with clean boundaries
+/// is accepted; the installer tail cross-check below still applies, and
+/// callers require the returned version to equal the requested version.
+fn fallback_detail_version(source: &str) -> Option<String> {
+    let text = intel_driver_catalog::decode_html_text(source);
+    let patterns = [
+        r"(?i)\bVersion\s+(\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5})",
+        "(?i)Intel(?:\u{00AE})?\\s+Graphics\\s+Driver\\s+(\\d{1,5}\\.\\d{1,5}\\.\\d{1,5}\\.\\d{1,5})",
+    ];
+    for pattern in patterns {
+        let regex = regex::Regex::new(pattern).ok()?;
+        for captures in regex.captures_iter(&text) {
+            let matched = captures.get(1)?;
+            if detail_version_boundary_ok(&text, matched.end()) { return Some(matched.as_str().to_owned()); }
+        }
+    }
+    None
+}
 /// Exact `parseIntelDownloadPage` rules, including the mandatory size and
 /// digest fields and the installer-name/version cross-check.
 pub fn parse_intel_download_page(source: &str, kind: &str) -> Result<DownloadPage, String> {
@@ -156,40 +183,32 @@ pub fn parse_intel_download_page(source: &str, kind: &str) -> Result<DownloadPag
 }
 
 /// Parse a selected detail page after its fixed product URL has been checked.
-/// The localized labels and quarter suffix are accepted only for Intel's four
-/// fixed `www.intel.cn` Arc/Arc Pro roots and their numeric detail pages.
+/// Only Intel's fixed `www.intel.com` Arc/Arc Pro roots and their numeric
+/// detail pages are accepted (`.cn` regional pages are not used).
 pub fn parse_intel_download_page_for_url(source: &str, kind: &str, page_url: &str) -> Result<DownloadPage, String> {
     if !intel_driver_catalog::valid_intel_driver_release_url(page_url, kind) {
         return Err("Intel release page is not valid".into());
     }
-    let regional = Url::parse(page_url).ok().is_some_and(|url| url.host_str() == Some("www.intel.cn"));
-    parse_intel_download_page_inner(source, kind, Some((page_url, regional)))
+    parse_intel_download_page_inner(source, kind, Some(page_url))
 }
 
-fn parse_intel_download_page_inner(source: &str, kind: &str, page: Option<(&str, bool)>) -> Result<DownloadPage, String> {
+fn parse_intel_download_page_inner(source: &str, kind: &str, page_url: Option<&str>) -> Result<DownloadPage, String> {
     if !valid_kind(kind) { return Err("invalid kind".into()); }
-    let regional = page.is_some_and(|(_, regional)| regional);
     let version_text = meta_attribute(source, "DownloadVersion").unwrap_or_default();
-    let version_pattern = if regional {
-        r"(?i)^(\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5})(?:(?:\s+-\s+Q\d{1,2}\.\d{2}(?:\.R\d+)?)|(?:(?:\s+-\s+|\s+)(?:WHQL(?:\s+Certified)?|Non-WHQL|Beta)))?$"
-    } else {
-        r"(?i)^(\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5})(?:(?:\s+-\s+Q\d{1,2}\.\d{2}\.R\d+)|(?:(?:\s+-\s+|\s+)(?:WHQL(?:\s+Certified)?|Non-WHQL|Beta)))?$"
-    };
+    let version_pattern = r"(?i)^(\d{1,5}\.\d{1,5}\.\d{1,5}\.\d{1,5})(?:(?:\s+-\s+Q\d{1,2}\.\d{2}\.R\d+)|(?:(?:\s+-\s+|\s+)(?:WHQL(?:\s+Certified)?|Non-WHQL|Beta)))?$";
     let version_match = regex::Regex::new(version_pattern).unwrap().captures(version_text.trim());
-    let Some(version) = version_match.and_then(|captures| captures.get(1)).map(|value| value.as_str().to_owned()) else {
-        return Err("Intel release page has an invalid driver version".into());
-    };
+    let version = version_match.and_then(|captures| captures.get(1)).map(|value| value.as_str().to_owned())
+        .or_else(|| fallback_detail_version(source))
+        .ok_or("Intel release page has an invalid driver version")?;
     let mut hrefs = Vec::new();
-    if kind == "pro" || regional {
+    if kind == "pro" {
         if let Some(recommended) = meta_attribute(source, "RecommendedDownloadUrl") { hrefs.push(normalized_href(&recommended)); }
     }
     let links = regex::Regex::new(r#"(?i)\b(?:data-href|href)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap();
     for captures in links.captures_iter(source) {
         if let Some(value) = captures.get(1).or_else(|| captures.get(2)) { hrefs.push(normalized_href(value.as_str())); }
     }
-    let base_url = if let Some((page_url, true)) = page { page_url } else {
-        match kind { "arc" => intel_driver_catalog::ARC_OFFICIAL_PAGE_URL, _ => intel_driver_catalog::PRO_OFFICIAL_PAGE_URL }
-    };
+    let base_url = page_url.unwrap_or(match kind { "arc" => intel_driver_catalog::ARC_OFFICIAL_PAGE_URL, _ => intel_driver_catalog::PRO_OFFICIAL_PAGE_URL });
     let base = Url::parse(base_url).map_err(|_| "Intel official page URL is invalid".to_owned())?;
     let url = hrefs.iter().filter_map(|href| base.join(href).ok()).find(|url| valid_mirror_url(url.as_str()))
         .ok_or("Intel release page has no valid installer link")?;
@@ -199,7 +218,7 @@ fn parse_intel_download_page_inner(source: &str, kind: &str, page: Option<(&str,
         .ok_or("Intel release page has no valid installer link")?;
     let expected_digits = version.rsplit('.').next().unwrap_or("");
     if installer_digits != expected_digits { return Err("Intel installer link version does not match the page version".into()); }
-    let size_info = if regional { extract_regional_size(source).or_else(|| extract_size(source)) } else { extract_size(source) };
+    let size_info = extract_size(source).or_else(|| extract_exe_meta_size(source));
     let Some((size_value, multiplier, decimals)) = size_info else {
         return Err("Intel release page has no valid installer size".into());
     };
@@ -208,12 +227,8 @@ fn parse_intel_download_page_inner(source: &str, kind: &str, page: Option<(&str,
         return Err("Intel installer size is outside the allowed limit".into());
     }
     let size_tolerance_bytes = 1024f64.max((multiplier * 0.5 * 10f64.powi(-(decimals as i32))).ceil()) as u64;
-    let (sha_source, sha_pattern) = if regional {
-        (intel_driver_catalog::decode_html_text(source), r"(?i)\bSHA\s*[- ]?(256|512)\s*[:：]\s*([a-f\d]+)\b")
-    } else {
-        (source.to_owned(), r"(?i)\bSHA\s*[- ]?(256|512)\b\s*:?\s*(?:<[^>]*>\s*)*([a-f\d]{128}|[a-f\d]{64})")
-    };
-    let sha = regex::Regex::new(sha_pattern).unwrap().captures(&sha_source)
+    let sha_pattern = r"(?i)\bSHA\s*[- ]?(256|512)\b\s*:?\s*(?:<[^>]*>\s*)*([a-f\d]{128}|[a-f\d]{64})";
+    let sha = regex::Regex::new(sha_pattern).unwrap().captures(source)
         .ok_or("Intel release page has no valid SHA256 or SHA512 digest")?;
     let label = sha.get(1).map(|value| value.as_str()).ok_or("Intel release page has no valid SHA256 or SHA512 digest")?;
     let algorithm = HashAlgorithm::from_label(label).ok_or("Intel release page has no valid SHA256 or SHA512 digest")?;
@@ -229,7 +244,6 @@ fn parse_intel_download_page_inner(source: &str, kind: &str, page: Option<(&str,
         digest,
     })
 }
-
 #[derive(Clone, Debug)]
 pub struct DownloadReport {
     pub final_url: String,
@@ -961,66 +975,36 @@ mod tests {
     }
 
     #[test]
-    fn regional_detail_parser_is_scoped_and_requires_exact_version_size_hash_and_mirror() {
-        let regional_arc = "https://www.intel.cn/content/www/cn/zh/download/785597/123456/intel-arc-graphics-windows.html";
-        let regional_pro = "https://www.intel.cn/content/www/cn/zh/download/741626/654321/intel-arc-pro-graphics-windows.html";
-        let arc_hash = "a".repeat(128);
-        let arc_html = format!(
-            "<meta name=\"DownloadVersion\" content=\"32.0.101.9175 WHQL Certified\"><meta name=\"RecommendedDownloadUrl\" content=\"https://downloadmirror.intel.com/932449/gfx_win_101.9175.exe\"><li>大小&#xff1a;862.6 MB</li><li>SHA512&#xff1a;{arc_hash}</li>"
-        );
-        let arc = parse_intel_download_page_for_url(&arc_html, "arc", regional_arc).unwrap();
-        assert_eq!(arc.version, "32.0.101.9175");
-        assert_eq!(arc.size_bytes, (862.6f64 * 1024f64.powi(2)).round() as u64);
-        assert_eq!(arc.algorithm, HashAlgorithm::Sha512);
-        assert_eq!(arc.digest, arc_hash);
-        assert_eq!(arc.url, "https://downloadmirror.intel.com/932449/gfx_win_101.9175.exe");
-        assert!(!valid_mirror_url("https://www.intel.cn/content/www/cn/zh/download/785597/gfx_win_101.9175.exe"));
-
-        let pro_hash = "b".repeat(64);
-        let pro_html = format!(
-            "<meta name=\"DownloadVersion\" content=\"32.0.101.8976 - Q3.26\"><meta name=\"RecommendedDownloadUrl\" content=\"https://downloadmirror.intel.com/929467/gfx_win_101.8976.exe\"><li>大小：855 MB</li><li>SHA256：{pro_hash}</li>"
-        );
-        let pro = parse_intel_download_page_for_url(&pro_html, "pro", regional_pro).unwrap();
-        assert_eq!(pro.version, "32.0.101.8976");
-        assert_eq!(pro.size_bytes, 855 * 1024 * 1024);
-        assert_eq!(pro.algorithm, HashAlgorithm::Sha256);
-        assert_eq!(pro.digest, pro_hash);
-
-        let arc_history_url = "https://www.intel.cn/content/www/cn/zh/download/857252/222222/historical-intel-arc-graphics-drivers.html";
-        let arc_history_hash = "c".repeat(64);
-        let arc_history_html = format!(
-            "<meta name=\"DownloadVersion\" content=\"32.0.101.8824\"><meta name=\"RecommendedDownloadUrl\" content=\"https://downloadmirror.intel.com/926935/gfx_win_101.8824.exe\"><li>大小：784.9 MB</li><li>SHA256：{arc_history_hash}</li>"
-        );
-        let arc_history = parse_intel_download_page_for_url(&arc_history_html, "arc", arc_history_url).unwrap();
-        assert_eq!(arc_history.version, "32.0.101.8824");
-        assert_eq!(arc_history.algorithm, HashAlgorithm::Sha256);
-        assert_eq!(arc_history.digest, arc_history_hash);
-        assert_eq!(arc_history.url, "https://downloadmirror.intel.com/926935/gfx_win_101.8824.exe");
-
-        let pro_history_url = "https://www.intel.cn/content/www/cn/zh/download/857390/333333/historical-intel-arc-pro-graphics-drivers.html";
-        let pro_history_hash = "d".repeat(64);
-        let pro_history_html = format!(
-            "<meta name=\"DownloadVersion\" content=\"32.0.101.6637 - Q1.25\"><meta name=\"RecommendedDownloadUrl\" content=\"https://downloadmirror.intel.com/869841/gfx_win_101.6637.exe\"><li>大小：628.2 MB</li><li>SHA256：{pro_history_hash}</li>"
-        );
-        let pro_history = parse_intel_download_page_for_url(&pro_history_html, "pro", pro_history_url).unwrap();
-        assert_eq!(pro_history.version, "32.0.101.6637");
-        assert_eq!(pro_history.algorithm, HashAlgorithm::Sha256);
-        assert_eq!(pro_history.digest, pro_history_hash);
-        assert_eq!(pro_history.url, "https://downloadmirror.intel.com/869841/gfx_win_101.6637.exe");
-
-        assert!(parse_intel_download_page(&arc_html, "arc").is_err(), "localized fields require validated regional URL context");
-        assert!(parse_intel_download_page_for_url(&pro_html, "arc", regional_pro).is_err(), "product path cannot be relabeled Arc");
-        assert!(parse_intel_download_page_for_url(&arc_html.replace("9175.exe", "9176.exe"), "arc", regional_arc)
+    fn new_template_detail_parser_accepts_teaser_version_and_exe_meta_size() {
+        // T0 9175 detail shape (intel.com): no DownloadVersion meta, no
+        // "Size:" label. Version comes from the teaser/body sentences,
+        // size from the cmp-button-list EXE meta.
+        let detail = "https://www.intel.com/content/www/us/en/download/785597/932449/intel-arc-graphics-windows.html";
+        let hash = "c1c7a858a5c977df59a3b6352a925100fbf97199b235eb5c3e45a5d037850b363bbc7605206a85bc5dcaeac0c751a06875f91b9bc13b31e59115d784c9c14111";
+        let html = format!("<span class=\"cmp-teaser__required-info\">Version 32.0.101.9175 WHQL Certified</span><p>Intel\u{00AE} Graphics Driver 32.0.101.9175 WHQL Certified</p><p><span>SHA512: </span>{hash}</p><p><span class=\"cmp-button-list__meta-type\">EXE</span> 862.6 MB</p><a id=\"button-download-0\" href=\"https://downloadmirror.intel.com/932449/gfx_win_101.9175.exe\" download>Download</a>");
+        let parsed = parse_intel_download_page_for_url(&html, "arc", detail).unwrap();
+        assert_eq!(parsed.version, "32.0.101.9175");
+        assert_eq!(parsed.size_bytes, (862.6f64 * 1024f64.powi(2)).round() as u64);
+        assert_eq!(parsed.algorithm, HashAlgorithm::Sha512);
+        assert_eq!(parsed.digest, hash);
+        assert_eq!(parsed.url, "https://downloadmirror.intel.com/932449/gfx_win_101.9175.exe");
+        // The unscoped parser accepts the same new-template shape.
+        assert_eq!(parse_intel_download_page(&html, "arc").unwrap().version, "32.0.101.9175");
+        // Mismatched installer tail and mismatched page version are rejected.
+        assert!(parse_intel_download_page_for_url(&html.replace("gfx_win_101.9175.exe", "gfx_win_101.9176.exe"), "arc", detail)
             .unwrap_err().contains("does not match"));
-        assert!(parse_intel_download_page_for_url(&arc_html.replace(&arc_hash, "a".repeat(127).as_str()), "arc", regional_arc)
+        assert!(parse_intel_download_page_for_url(&html.replace("32.0.101.9175", "32.0.101.9174"), "arc", detail)
+            .unwrap_err().contains("does not match"));
+        assert!(parse_intel_download_page_for_url(&html.replace(&hash, "a".repeat(127).as_str()), "arc", detail)
             .unwrap_err().contains("digest length"));
-        assert!(parse_intel_download_page_for_url(&arc_html.replace("downloadmirror.intel.com", "evil.example"), "arc", regional_arc)
+        assert!(parse_intel_download_page_for_url(&html.replace("downloadmirror.intel.com", "evil.example"), "arc", detail)
             .unwrap_err().contains("installer link"));
-        assert!(parse_intel_download_page_for_url(&arc_html, "arc", "https://www.intel.cn/content/www/cn/zh/download/785597/123456/other.html").is_err());
+        assert!(parse_intel_download_page_for_url(&html, "pro", detail).is_err(), "product path cannot be relabeled Pro");
+        assert!(parse_intel_download_page_for_url(&html, "arc", "https://www.intel.cn/content/www/cn/zh/download/785597/932449/intel-arc-graphics-windows.html").is_err(), ".cn detail pages are not accepted");
+        assert!(!valid_mirror_url("https://www.intel.cn/content/www/cn/zh/download/785597/gfx_win_101.9175.exe"));
     }
 
-    #[test]
-    fn redirect_targets_are_revalidated_at_every_hop() {
+    #[test]    fn redirect_targets_are_revalidated_at_every_hop() {
         let current = "https://www.intel.com/content/www/us/en/download/785597/1/intel-arc-graphics-windows.html";
         assert!(redirect_target(current, "/content/www/us/en/download/785597/2/intel-arc-graphics-windows.html", valid_www_intel_url).is_ok());
         for target in ["https://evil.example/x", "http://www.intel.com/x", "https://www.intel.com/x?q=1", "https://www.intel.com:8443/x", "https://www.intel.com@evil.example/x"] {
@@ -1029,11 +1013,8 @@ mod tests {
         let mirror = "https://downloadmirror.intel.com/123456/gfx_win_101.9030.exe";
         assert!(redirect_target(mirror, "/654321/gfx_win_101.9030.exe", valid_mirror_url).is_ok());
         assert!(redirect_target(mirror, "https://evil.example/654321/gfx_win_101.9030.exe", valid_mirror_url).is_err());
-        let regional = "https://www.intel.cn/content/www/cn/zh/download/785597/123456/intel-arc-graphics-windows.html";
-        let regional_host_only = |value: &str| valid_www_intel_url(value)
-            && Url::parse(value).ok().and_then(|url| url.host_str().map(str::to_owned)).as_deref() == Some("www.intel.cn");
-        assert!(redirect_target(regional, "/content/www/cn/zh/download/785597/123457/intel-arc-graphics-windows.html", regional_host_only).is_ok());
-        assert!(redirect_target(regional, "https://www.intel.com/content/www/us/en/download/785597/123456/intel-arc-graphics-windows.html", regional_host_only).is_err());
+        assert!(!valid_www_intel_url("https://www.intel.cn/content/www/cn/zh/download/785597/123456/intel-arc-graphics-windows.html"), ".cn hosts are not redirect targets");
+        assert!(redirect_target(current, "https://www.intel.cn/content/www/cn/zh/download/785597/123456/intel-arc-graphics-windows.html", valid_www_intel_url).is_err());
     }
 
     #[test]

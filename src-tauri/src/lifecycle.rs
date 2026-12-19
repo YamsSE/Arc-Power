@@ -1,7 +1,6 @@
 use std::{path::{Path, PathBuf}, process::Command, time::Duration};
 
 pub fn validate_launch_args(args: &[String]) -> Result<(), String> {
-    if is_boot_apply(args) { return Ok(()); }
     if args.len() > 4 { return Err("Too many host launch arguments".into()); }
     let mut seen = std::collections::HashSet::new();
     let mut maintenance = 0;
@@ -45,12 +44,8 @@ pub fn ui_test_port(args: &[String]) -> Result<Option<u16>, String> {
         .map(Some).ok_or_else(|| "Invalid local UI test port".into())
 }
 
-pub fn is_boot_apply(args: &[String]) -> bool { args.len() == 1 && args[0] == "--boot-apply" }
-
 fn validate_relaunch_args(args: &[String]) -> Result<(), String> {
-    validate_launch_args(args)?;
-    if is_boot_apply(args) { return Err("Headless boot-apply cannot be requested by a UI relaunch".into()); }
-    Ok(())
+    validate_launch_args(args)
 }
 
 fn command_at(executable: &Path) -> Command {
@@ -667,7 +662,7 @@ mod tests {
     #[test]
     fn installer_modes_are_early_strict_and_only_classify_the_installed_update_supervisor() {
         assert_eq!(installer_mode(&[]).unwrap(), None);
-        for args in [arguments(&["--mock"]), arguments(&["--boot-apply"]), arguments(&["--profile-boot"]),
+        for args in [arguments(&["--mock"]), arguments(&["--profile-boot"]),
             arguments(&["--uninstall"]), arguments(&["--install"]), arguments(&["--update"])] {
             assert_eq!(installer_mode(&args).unwrap(), None);
         }
@@ -792,7 +787,7 @@ mod tests {
     }
 
     #[test]
-    fn waiter_rejects_headless_boot_apply_before_waiting_or_launching() {
+    fn waiter_rejects_unsupported_launch_arguments_before_waiting_or_launching() {
         assert!(run_relaunch_waiter(&["--relaunch-after".into(), "1".into(), "--".into(), "--boot-apply".into()]).is_err());
         assert!(validate_relaunch_args(&["--mock".into(), "--profile-boot".into(), "--clear-cache".into()]).is_ok());
         assert!(validate_relaunch_args(&["--mock".into(), "--arc-power-maintenance=reset:1234567890123456".into()]).is_ok());
@@ -800,12 +795,10 @@ mod tests {
 
     #[test]
     fn launch_args_reject_arbitrary_commands_and_duplicate_reset() {
-        assert!(is_boot_apply(&["--boot-apply".into()]));
-        assert!(!is_boot_apply(&["--boot-apply".into(), "--mock".into()]));
         assert!(validate_relaunch_args(&["--boot-apply".into()]).is_err());
         assert!(validate_launch_args(&["--mock".into(), "--clear-cache".into()]).is_ok());
         assert!(validate_launch_args(&["--arc-power-maintenance=reset:12345678-1234-1234-1234-123456789012".into()]).is_ok());
-        for args in [vec!["--headless".into()], vec!["C:\\other.exe".into()], vec!["--clear-cache".into(), "--arc-power-maintenance=reset:1234567890123456".into()], vec!["--arc-power-maintenance=reset:../../private".into()], vec!["--mock".into(), "--mock".into()]] {
+        for args in [vec!["--headless".into()], vec!["--boot-apply".into()], vec!["C:\\other.exe".into()], vec!["--clear-cache".into(), "--arc-power-maintenance=reset:1234567890123456".into()], vec!["--arc-power-maintenance=reset:../../private".into()], vec!["--mock".into(), "--mock".into()]] {
             assert!(validate_launch_args(&args).is_err());
         }
     }

@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 #[cfg(windows)]
 use std::time::{Duration, Instant};
 
-const CATALOG_JSON: &str = include_str!("../../../src/main/registry-catalog.json");
+const CATALOG_JSON: &str = include_str!("../../../src/shared/registry-catalog.json");
 const REG_NOT_FOUND: i32 = 1;
 const MAX_CAPTURED_BYTES: usize = 64 * 1024;
 #[cfg(windows)]

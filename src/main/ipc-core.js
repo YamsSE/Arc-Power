@@ -50,7 +50,7 @@ import { amdComputeUnitsOf } from '../shared/amd-static-info.ts';
 import { normalizeArcSleepSettings } from './arc-sleep-policy.js';
 import { executeApply, withCapabilityFlags, createNullOldIgcl, ocModeRefusal, refusalPerControl, extendedUnavailableRefusal, extendedUnavailablePerControl, extendedRangesFor, tempCapabilityRefusal, tempCapabilityPerControl, isSysmanPrimaryPowerRequest, wcUnitControls, EXTENDED_UNAVAILABLE_MSG, OC_MODES, OC_MODE_ADVANCED, ALCHEMIST_NEGATIVE_VOLT_OFFSET_MIN_V, applyStateMayHaveChanged } from './apply-routing.js';
 import { isElevated as detectElevated } from './elevation.js';
-import { THEMES, OVERLAY_POSITIONS, OVERLAY_STAT_IDS, OVERLAY_STATS_DEFAULT, OVERLAY_POLL_MS_DEFAULT, OVERLAY_RENDERERS, normalizeOverlayRenderer, normalizeMonitorLogMetrics, activeProfileEntries, normalizeActiveProfileIds, normalizeProfileGpuKey } from './store/profile-store.js';
+import { THEMES, OVERLAY_POSITIONS, OVERLAY_STAT_IDS, OVERLAY_STATS_DEFAULT, OVERLAY_POLL_MS_DEFAULT, OVERLAY_RENDERERS, normalizeOverlayRenderer, normalizeMonitorLogMetrics, normalizeMonitorLogDir, activeProfileEntries, normalizeActiveProfileIds, normalizeProfileGpuKey } from './store/profile-store.js';
 // M17c: the vendor-telemetry lane (non-Intel GPU readouts - NVML/ADL via
 // koffi, hook = the no-device telemetry path, mock fixtures under
 // RID_MOCK_VENDOR).
@@ -75,7 +75,7 @@ const require = createRequire(import.meta.url);
 // when no electron app exists (tests).
 const PKG_VERSION = require('../../package.json').version ?? '0.0.0';
 
-const RECORDING_PATCH_KEYS = new Set(['location', 'runtimePath', 'mode', 'fps', 'resolution', 'encoderId', 'rateControl', 'bitrateKbps', 'maxBitrateKbps', 'rateControlQuality', 'captureTarget', 'captureColorMode', 'showCursor', 'memorySavingMode', 'replayLengthSec', 'instantReplayAutoStart', 'replayMarkersEnabled', 'hotkeys', 'audio']);
+const RECORDING_PATCH_KEYS = new Set(['location', 'runtimePath', 'mode', 'fps', 'resolution', 'encoderId', 'rateControl', 'bitrateKbps', 'maxBitrateKbps', 'rateControlQuality', 'keyframeIntervalSec', 'targetUsage', 'bFrames', 'captureTarget', 'captureColorMode', 'showCursor', 'replayLengthSec', 'instantReplayAutoStart', 'replayMarkersEnabled', 'hotkeys', 'audio']);
 export { recordingAbsolutePath };
 
 const execFileAsync = promisify(execFile);
@@ -238,9 +238,11 @@ function recordingPatch(patch) {
   if (patch.rateControl !== undefined && !['CBR', 'VBR', 'CQP', 'ICQ'].includes(patch.rateControl)) throw new Error('recording-settings-save: invalid rate control');
   if (patch.rateControlQuality !== undefined && (!Number.isSafeInteger(patch.rateControlQuality) || patch.rateControlQuality < 1 || patch.rateControlQuality > 63)) throw new Error('recording-settings-save: quality must be an integer from 1 to 63');
   if (patch.rateControl === 'ICQ' && patch.rateControlQuality !== undefined && patch.rateControlQuality > 51) throw new Error('recording-settings-save: ICQ quality must be an integer from 1 to 51');
+  if (patch.keyframeIntervalSec !== undefined && patch.keyframeIntervalSec !== null && ![1, 2, 4, 6].includes(patch.keyframeIntervalSec)) throw new Error('recording-settings-save: invalid keyframe interval');
+  if (patch.targetUsage !== undefined && patch.targetUsage !== null && !['quality', 'balanced', 'speed'].includes(patch.targetUsage)) throw new Error('recording-settings-save: invalid target usage');
+  if (patch.bFrames !== undefined && patch.bFrames !== null && ![0, 1, 2, 3].includes(patch.bFrames)) throw new Error('recording-settings-save: invalid B-frames value');
   if (patch.captureColorMode !== undefined && !RECORDING_CAPTURE_COLOR_MODES.includes(patch.captureColorMode)) throw new Error('recording-settings-save: invalid capture color mode');
   if (patch.showCursor !== undefined && typeof patch.showCursor !== 'boolean') throw new Error('recording-settings-save: show cursor must be a boolean');
-  if (patch.memorySavingMode !== undefined && typeof patch.memorySavingMode !== 'boolean') throw new Error('recording-settings-save: memory saving mode must be a boolean');
   if (patch.instantReplayAutoStart !== undefined && typeof patch.instantReplayAutoStart !== 'boolean') throw new Error('recording-settings-save: auto-start must be a boolean');
   if (patch.replayMarkersEnabled !== undefined && typeof patch.replayMarkersEnabled !== 'boolean') throw new Error('recording-settings-save: replay markers must be a boolean');
   if (patch.captureTarget !== undefined) {
@@ -764,6 +766,9 @@ export function sanitizeSettings(payload) {
     } else if (key === 'vfCurveProfileStock') {
       if (value !== true) throw new Error('vfCurveProfileStock must be true');
       out[key] = true;
+    } else if (key === 'vfCurveAdaptiveNormalization' || key === 'vfCurveStrictNormalization' || key === 'vfCurveRestoreWrite') {
+      if (value !== true) throw new Error(`${key} must be true`);
+      out[key] = true;
     } else if (key === 'vfCurve' || key === 'vfCurveBaseline' || key === 'vfCurveStockReference' || key === 'fanCurve') {
       if (!Array.isArray(value) || value.length < 1 || value.length > MAX_CURVE_POINTS) {
         throw new Error(`${key} must be a non-empty array of at most ${MAX_CURVE_POINTS} points`);
@@ -790,6 +795,32 @@ export function sanitizeSettings(payload) {
   if (out.vfCurveResetToDefault === true && !Array.isArray(out.vfCurve)) {
     throw new Error('vfCurveResetToDefault requires vfCurve');
   }
+  if (out.vfCurveAdaptiveNormalization === true && !Array.isArray(out.vfCurve)) {
+    throw new Error('vfCurveAdaptiveNormalization requires vfCurve');
+  }
+  if (out.vfCurveAdaptiveNormalization === true && out.vfCurveResetToDefault === true) {
+    throw new Error('vfCurveAdaptiveNormalization cannot be combined with reset intent');
+  }
+  if (out.vfCurveStrictNormalization === true && !Array.isArray(out.vfCurve)) {
+    throw new Error('vfCurveStrictNormalization requires vfCurve');
+  }
+  if (out.vfCurveStrictNormalization === true && out.vfCurveResetToDefault === true) {
+    throw new Error('vfCurveStrictNormalization cannot be combined with reset intent');
+  }
+  if (out.vfCurveStrictNormalization === true && out.vfCurveAdaptiveNormalization === true) {
+    throw new Error('vfCurveStrictNormalization cannot be combined with vfCurveAdaptiveNormalization');
+  }
+  // Restore context (UD1): trusted only in the exact validated restore
+  // shape -- vfCurve plus optional vfCurveBaseline and the marker,
+  // nothing else. A manual batch, profile, reset, or mode-flag payload
+  // carrying the marker fails closed here so it can never bypass the
+  // manual bracket-safety verdict through the restore verdict.
+  if (out.vfCurveRestoreWrite === true) {
+    const allowed = new Set(['vfCurve', 'vfCurveBaseline', 'vfCurveRestoreWrite']);
+    if (!Array.isArray(out.vfCurve) || !Object.keys(out).every((key) => allowed.has(key))) {
+      throw new Error('vfCurveRestoreWrite requires the exact validated restore shape');
+    }
+  }
   if (out.vfCurveProfileStock === true
     && (Array.isArray(out.vfCurve) || refs.length > 0 || out.vfCurveResetToDefault === true)) {
     throw new Error('vfCurveProfileStock cannot include explicit VF curve points or reference metadata');
@@ -800,6 +831,32 @@ export function sanitizeSettings(payload) {
     throw new Error('vfCurveProfileStock cannot be combined with nonzero core offsets');
   }
   return out;
+}
+
+// Session/restore markers a persisted profile must never carry: a manual
+// mode flag or the restore marker re-entering a later profile apply would
+// bypass bracket safety. Shared by profiles-save, profiles-update-settings
+// and profiles-import so every persistence path enforces the same shape.
+const PROFILE_SESSION_MARKER_KEYS = [
+  'vfCurveAdaptiveNormalization', 'vfCurveStrictNormalization', 'vfCurveRestoreWrite',
+  'vfCurveSearchAdmission', 'vfCurveAutoTuned',
+];
+
+/**
+ * Sanitize profile tuning settings for persistence: strip the session
+ * markers, then run the full apply-settings validator (unknown or malformed
+ * controls throw). Import callers catch the throw per profile and report it
+ * instead of persisting a partially understood settings object.
+ * @param {unknown} settings
+ * @returns {import('./backend/backend.interface.js').Settings}
+ */
+export function sanitizeProfileSettingsForPersist(settings) {
+  if (typeof settings !== 'object' || settings === null || Array.isArray(settings)) {
+    throw new Error('apply-settings payload must be a plain object');
+  }
+  const stripped = { ...settings };
+  for (const key of PROFILE_SESSION_MARKER_KEYS) delete stripped[key];
+  return sanitizeSettings(stripped);
 }
 
 function validateProfileUpdateFanTuple(settings, previous) {
@@ -1475,6 +1532,7 @@ export async function resolveBootDeviceId(backend, store, { getPnpLocationSnapsh
  *   monitorLog?: { append: (sample: object) => Promise<{ ok: boolean, error?: string }> },  // M4-D2: log-to-file writer (monitor-YYYYMMDD.txt)
  *   rebuildTray?: () => Promise<unknown>,
  *   appVersion?: string,
+ *   buildCommit?: string,  // About-row build commit (app-version payload); main.js injects it (mock = fixture), default 'unknown'
  *   appLifecycle?: { maintenanceAndRestart?: (action: 'clear-cache'|'reset'|'reset-with-drivers') => Promise<{ ok: boolean, restarting: boolean }>, clearCacheAndRestart: () => Promise<{ ok: boolean, restarting: boolean }> },
  *   buildKind?: 'installed' | 'portable' | 'dev' | 'unknown',  // M4-E: app:build-info
  *   portableWrapperPath?: string | null,  // M98: validated portable wrapper target shared by classification and replacement
@@ -1531,7 +1589,6 @@ export async function resolveBootDeviceId(backend, store, { getPnpLocationSnapsh
  *                                  // advancedOverlay* field; main.js applies
  *                                  // geometry/visibility/hotkey + sends
  *                                  // 'advanced-overlay:settings' to the panel.
- *   onRecordingMemorySavingSettings?: (enabled: boolean) => Promise<unknown>, // keep the capture runtime warm/idle after a settings change
  * }} ctx
  */
 export function createIpcHandlers({
@@ -1630,6 +1687,7 @@ export function createIpcHandlers({
   memoryUtil = { detect: async () => null },
   rebuildTray = async () => {},
   appVersion = PKG_VERSION,
+  buildCommit = 'unknown',
   // M52: injected app lifecycle seam; default/test action does not exit.
   appLifecycle = { maintenanceAndRestart: async () => ({ ok: false, restarting: false }), clearCacheAndRestart: async () => ({ ok: false, restarting: false }) },
   // M4-E: the distribution kind for the app:build-info channel ('dev' in
@@ -1681,8 +1739,6 @@ export function createIpcHandlers({
   onAdvancedOverlaySettings = async () => {},
   onPostprocessScaleHotkeySettings = async () => ({ registered: false }),
   getPostprocessScaleHotkeyState = async () => ({ registered: false }),
-  onRecordingMemorySavingSettings = async () => {},
-  getRecordingMemorySavingMode = () => false,
   // M23: the panel's custom close op - the dedicated 'advanced-overlay:close'
   // channel's handler (the DEFAULT is a no-op; main.js wires it to the panel
   // handle's session hide - the main window is never closed by the panel).
@@ -1716,6 +1772,7 @@ export function createIpcHandlers({
   recordingLifecycle = null,
   recordingEditor = null,
   chooseRecordingDirectory = async () => null,
+  chooseMonitorLogDirectory = async () => null,
   openRecordingFolder = async () => {},
   refreshRecordingHotkeys = async () => null,
   getRecordingHotkeyState = () => ({ registered: {}, conflicts: {}, error: null }),
@@ -1840,6 +1897,10 @@ export function createIpcHandlers({
       },
       startSlowLane: (...args) => holder.current?.startSlowLane?.(...args),
       stopSlowLane: (...args) => holder.current?.stopSlowLane?.(...args),
+      // Slice B (F2): effective-cadence seam for the dedicated GPU-util
+      // lane (forwarded like the slow-lane lifecycle pair above).
+      setGpuUtilLaneCadenceMs: (...args) => holder.current?.setGpuUtilLaneCadenceMs?.(...args),
+      getGpuUtilLaneCadenceMs: (...args) => holder.current?.getGpuUtilLaneCadenceMs?.(...args),
     };
   }
   // M3-A/M3-B mock defaults: the read + apply mock adapters share ONE mock
@@ -2134,6 +2195,10 @@ export function createIpcHandlers({
       // a store read failure keeps the default cadence
     }
     if (generation !== telemetryGeneration) return;
+    // Slice B (F2): the dedicated GPU-util lane follows the same effective
+    // cadence as this push (stored in sys-stats; applied at timer
+    // creation/recreation - a running timer is re-created cleanly there).
+    try { sysStats.setGpuUtilLaneCadenceMs?.(pollMs); } catch { /* best effort */ }
     if (lhmTelemetry) {
       const sampleNow = async () => {
         const hybrid = await composeHybridTelemetry(null);
@@ -2227,6 +2292,9 @@ export function createIpcHandlers({
       // a store read failure keeps the default cadence
     }
     if (generation !== telemetryGeneration) return;
+    // Slice B (F2): the dedicated GPU-util lane follows this lane's
+    // effective cadence (see startNullTelemetry).
+    try { sysStats.setGpuUtilLaneCadenceMs?.(pollMs); } catch { /* best effort */ }
     // M30: an OS-only inventory row keeps the same selected-device telemetry
     // contract, but its measurements come from the matching vendor adapter
     // (or the selected OS stats only).  It must never enter the IGCL service
@@ -2513,6 +2581,9 @@ export function createIpcHandlers({
       pollMs = clampOverlayPollMs(s.overlayPollMs);
     } catch { /* retain the default cadence */ }
     if (generation !== overlayTelemetryGeneration) return;
+    // Slice B (F2): secondary overlay lanes share the one sys-stats GPU
+    // lane, so they apply the same effective cadence (idempotent there).
+    try { sysStats.setGpuUtilLaneCadenceMs?.(pollMs); } catch { /* best effort */ }
     const devices = await backend.listDevices();
     if (generation !== overlayTelemetryGeneration) return;
     const wantedRequests = Array.isArray(requests) ? requests : [];
@@ -2788,6 +2859,13 @@ export function createIpcHandlers({
   reconcileSysStatsReady = async () => {
     if (telemetry.size === 0 && overlayTelemetry.size === 0 && telemetryStarting.size === 0) return;
     try { await sysStats.startSlowLane?.(undefined, telemetryGeneration); } catch { /* best effort */ }
+    // Slice B (F2): a lane that started before the sys-stats holder landed
+    // applied its cadence to a no-op seam - re-apply the stored cadence now
+    // that the real adapter owns the GPU timer.
+    try {
+      const s = await store.loadSettings();
+      sysStats.setGpuUtilLaneCadenceMs?.(clampOverlayPollMs(s.overlayPollMs));
+    } catch { /* best effort */ }
     await Promise.all([...telemetry.values()].map(async (service) => {
       try { await service.sampleNow?.(); } catch { /* retain the live lane */ }
     }));
@@ -4637,7 +4715,7 @@ export function createIpcHandlers({
       // device key is the only target authority; numeric ids stay internal
       // to the current telemetry session.
       'stability-run-start': async (payload) => {
-        if (!stabilityService?.start) throw new Error('Stability Lab is unavailable');
+        if (!stabilityService?.start) throw new Error('Stability test is unavailable');
         return stabilityService.start(payload);
       },
       'stability-run-status': async (runId) => {
@@ -4962,10 +5040,11 @@ export function createIpcHandlers({
 
       // App version for the header line (M2C-B B3, read-only): the product
       // path injects electron's app.getVersion(); the default reads
-      // package.json so tests and --ui-verify never need electron.
+      // package.json so tests and --ui-verify never need electron. The
+      // commit rides the same payload (full hash, '-dirty', or 'unknown').
       'app-version': async (...args) => {
         assertNoPayload(args, 'app-version');
-        return { version: appVersion };
+        return { version: appVersion, commit: buildCommit };
       },
 
       // M4-E (build kind, read-only): which distribution this process is -
@@ -5049,7 +5128,39 @@ export function createIpcHandlers({
         return checkForUpdates({ buildKind });
       },
 
+      // First-launch changelog: fixture only under the RID_MOCK_CHANGELOG=1
+      // opt-in; the dev/mock broker otherwise answers null without touching
+      // the network. Packaged builds fetch through the dedicated helper
+      // (never the updater result/cache).
+      'changelog:latest': async (...args) => {
+        // Optional single version/tag argument (Settings "What's new" asks
+        // for the running version's exact release); no-arg stays the boot
+        // latest-release fetch. Anything else is a contract error.
+        let requestedVersion = null;
+        if (args.length === 1) {
+          if (typeof args[0] !== 'string' || args[0].length === 0) {
+            throw new Error('changelog:latest expects no payload or one version string');
+          }
+          requestedVersion = args[0];
+        } else if (args.length !== 0) {
+          throw new Error('changelog:latest expects no payload or one version string');
+        }
+        if (process.env.RID_MOCK_CHANGELOG !== '1' && buildKind === 'dev') return null;
+        const { fetchLatestChangelog, fetchChangelogByTag } = await import('./auto-update.js');
+        return requestedVersion === null
+          ? fetchLatestChangelog()
+          : fetchChangelogByTag(requestedVersion);
+      },
+
       // M25: download an update asset and return only its opaque main-process receipt.
+      // The https check here is SHAPE-ONLY: the authoritative asset-identity
+      // check (the URL must be the asset selected by the latest main-process
+      // release check) lives in downloadUpdate in auto-update.js, which
+      // compares the URL against the checked-assets map that checkForUpdates
+      // populates. That map is module-private to auto-update.js, so this
+      // handler cannot repeat the comparison without widening the updater's
+      // public surface; every accepted call still goes through downloadUpdate
+      // below, so an arbitrary https URL is rejected before any network I/O.
       'update:download': async (assetUrl) => {
         if (typeof assetUrl !== 'string' || !assetUrl.startsWith('https://')) {
           throw new Error('invalid asset URL');
@@ -5114,6 +5225,27 @@ export function createIpcHandlers({
         return monitorLog.append(sample);
       },
 
+      // Monitoring "Log to file" folder picker: the host resolves the
+      // effective directory; the renderer never sends a path per sample.
+      // The injected chooser defaults to null (tests/mock never dialog).
+      'monitor-log-choose-folder': async (...args) => {
+        assertNoPayload(args, 'monitor-log-choose-folder');
+        let effectiveDir = '';
+        try {
+          const fromWriter = typeof monitorLog?.resolveDir === 'function'
+            ? monitorLog.resolveDir()
+            : (typeof monitorLog?.getDir === 'function' ? monitorLog.getDir() : undefined);
+          effectiveDir = (typeof fromWriter === 'string' && fromWriter)
+            || normalizeMonitorLogDir(store?.loadSettingsSync?.()?.monitorLogDir)
+            || process.env.RID_MOCK_LOG_DIR
+            || '';
+        } catch { effectiveDir = ''; }
+        const selected = normalizeMonitorLogDir(await chooseMonitorLogDirectory(effectiveDir || undefined));
+        if (selected === undefined) return { canceled: true, dir: effectiveDir };
+        fs.mkdirSync(selected, { recursive: true });
+        return { canceled: false, dir: selected };
+      },
+
       // M99: Recording remains a narrow main-owned surface. Renderer input
       // is only a normalized settings patch or an opaque clip id; paths and
       // child-process arguments are resolved here.
@@ -5126,17 +5258,12 @@ export function createIpcHandlers({
         if (nextPatch.location) fs.mkdirSync(nextPatch.location, { recursive: true });
         const settings = recordingStore?.saveSettings ? await recordingStore.saveSettings(nextPatch) : normalizeRecordingSettings(nextPatch);
         const hotkeys = await refreshRecordingHotkeys() ?? getRecordingHotkeyState();
-        // Re-enabling Memory Saving Mode must take effect at the next idle
-        // boundary, including when the runtime was kept warm while the
-        // Recorder page was closed. Active capture still vetoes shutdown in
-        // the engine, so changing the setting never interrupts a recording.
-        if (nextPatch.memorySavingMode === true) await Promise.resolve(recordingRuntimeShutdownIfIdle()).catch(() => {});
         return { settings, hotkeys };
       },
       'recording-runtime-probe': async (...args) => {
         assertNoPayload(args, 'recording-runtime-probe');
-        if (!recordingEngine?.probe) return { available: false, running: false, mode: null, startedAt: null, error: 'Bundled ascent-obs runtime is unavailable', encoders: [], audioInputs: [], audioOutputs: [], memorySavingMode: getRecordingMemorySavingMode() === true, hotkeys: getRecordingHotkeyState() };
-        return { ...(await recordingEngine.probe()), memorySavingMode: getRecordingMemorySavingMode() === true, hotkeys: getRecordingHotkeyState() };
+        if (!recordingEngine?.probe) return { available: false, running: false, mode: null, startedAt: null, error: 'Bundled ascent-obs runtime is unavailable', encoders: [], audioInputs: [], audioOutputs: [], hotkeys: getRecordingHotkeyState() };
+        return { ...(await recordingEngine.probe()), hotkeys: getRecordingHotkeyState() };
       },
       'recording-runtime-acquire': async (...args) => {
         assertNoPayload(args, 'recording-runtime-acquire');
@@ -5148,7 +5275,7 @@ export function createIpcHandlers({
       },
       'recording-status': async (...args) => {
         assertNoPayload(args, 'recording-status');
-        return { ...(recordingEngine?.getState?.() ?? { available: false, running: false, mode: null, startedAt: null, error: 'Bundled ascent-obs runtime is unavailable', encoders: [], audioInputs: [], audioOutputs: [] }), memorySavingMode: getRecordingMemorySavingMode() === true, hotkeys: getRecordingHotkeyState() };
+        return { ...(recordingEngine?.getState?.() ?? { available: false, running: false, mode: null, startedAt: null, error: 'Bundled ascent-obs runtime is unavailable', encoders: [], audioInputs: [], audioOutputs: [] }), hotkeys: getRecordingHotkeyState() };
       },
       'recording-start': async (...args) => {
         assertNoPayload(args, 'recording-start');
@@ -5428,7 +5555,13 @@ export function createIpcHandlers({
         const existing = await store.loadProfiles();
         const currentSettings = await store.loadSettings();
         const devices = await backend.listDevices();
-        const plan = planProfileTransferImport({ incoming: payload, existing, devices, currentSettings });
+        const plan = planProfileTransferImport({
+          incoming: payload, existing, devices, currentSettings,
+          // Persist-only settings: the same marker strip + full validator as
+          // profiles-save. A profile whose settings fail is rejected and
+          // reported by the planner, never written.
+          sanitizeProfileSettings: sanitizeProfileSettingsForPersist,
+        });
         const recordingSettings = recordingStore?.settings ? await recordingStore.settings() : null;
         try {
           await store.saveProfiles(plan.profiles);
@@ -5999,7 +6132,10 @@ export function createIpcHandlers({
         if (typeof profile.ocOnBoot !== 'boolean') {
           throw new Error('profiles-save: ocOnBoot must be a boolean');
         }
-        const settings = sanitizeSettings(profile.settings ?? {});
+        // Session/restore metadata is never persisted: a saved profile
+        // can never carry a manual mode flag or the restore marker into
+        // a later profile apply (which would bypass bracket safety).
+        const settings = sanitizeProfileSettingsForPersist(profile.settings ?? {});
         const existing = (await store.loadProfiles()).find((p) => p.id === profile.id);
         await store.saveProfile({
           id: profile.id,
@@ -6036,12 +6172,12 @@ export function createIpcHandlers({
         }
         // VF data is hidden in this editor. Never accept it from the client:
         // the store retains the current row's exact values after its stale check.
-        const vfKeys = ['vfCurve', 'vfCurveResetToDefault', 'vfCurveProfileStock', 'vfCurveBaseline', 'vfCurveStockReference'];
+        const vfKeys = ['vfCurve', 'vfCurveResetToDefault', 'vfCurveProfileStock', 'vfCurveBaseline', 'vfCurveStockReference', 'vfCurveAdaptiveNormalization', 'vfCurveStrictNormalization', 'vfCurveRestoreWrite', 'vfCurveSearchAdmission', 'vfCurveAutoTuned'];
         const rawSettings = request.settings;
         if (!rawSettings || typeof rawSettings !== 'object' || Array.isArray(rawSettings)) {
           throw new Error('apply-settings payload must be a plain object');
         }
-        const settings = sanitizeSettings(Object.fromEntries(Object.entries(rawSettings).filter(([key]) => !vfKeys.includes(key))));
+        const settings = sanitizeProfileSettingsForPersist(Object.fromEntries(Object.entries(rawSettings).filter(([key]) => !vfKeys.includes(key))));
         const previous = request.expectedProfile.settings ?? {};
         const stockKeys = ['gpuVoltOffsetV', 'gpuFreqOffsetMhz'];
         const offsetsUnchanged = stockKeys.every((key) => Object.hasOwn(settings, key) === Object.hasOwn(previous, key)
@@ -6266,6 +6402,7 @@ export function createIpcHandlers({
           throw new Error('profiles-settings-save: patch must be an object');
         }
         const cur = await store.loadSettings();
+        const monitorLogDir = normalizeMonitorLogDir(patch.monitorLogDir) ?? normalizeMonitorLogDir(cur.monitorLogDir);
         const next = {
           waiverAccepted: cur.waiverAccepted,
           ocOnBoot: patch.ocOnBoot === undefined ? cur.ocOnBoot : patch.ocOnBoot === true,
@@ -6305,6 +6442,13 @@ export function createIpcHandlers({
                   : patch.rtssOnBoot === true,
               }
             : {}),
+          ...(typeof patch.lastSeenChangelogVersion === 'string' || typeof cur.lastSeenChangelogVersion === 'string'
+            ? {
+                lastSeenChangelogVersion: typeof patch.lastSeenChangelogVersion === 'string'
+                  ? patch.lastSeenChangelogVersion
+                  : cur.lastSeenChangelogVersion,
+              }
+            : {}),
           startMinimized: patch.startMinimized === undefined
             ? cur.startMinimized
             : patch.startMinimized === true,
@@ -6328,6 +6472,7 @@ export function createIpcHandlers({
                   : normalizeMonitorLogMetrics(patch.monitorLogMetrics),
               }
             : {}),
+          ...(monitorLogDir !== undefined ? { monitorLogDir } : {}),
           // M4-F (S3): the persisted GPU selection is NEVER chosen by the
           // profiles patch - the envelope carries it read-modify-write so
           // a Settings/Profiles save can never clobber device-set's write
@@ -6337,9 +6482,9 @@ export function createIpcHandlers({
           deviceKey: typeof cur.deviceKey === 'string' && cur.deviceKey.length > 0 ? cur.deviceKey : null,
           // 1.0.1 Themes (M4): the persisted UI theme rides the envelope
           // read-modify-write like the rest. An INVALID patch.theme keeps
-          // the CURRENT theme - never a silent reset to 'dark' (the store
-          // fallback stays 'dark' for absent fields on old files, but a
-          // garbage patch must not blow away the user's choice).
+          // the CURRENT theme - never a silent reset to 'classic' (the
+          // store fallback is 'classic' for absent fields on old files, but
+          // a garbage patch must not blow away the user's choice).
           theme: patch.theme === undefined
             ? cur.theme
             : (THEMES.includes(patch.theme) ? patch.theme : cur.theme),
@@ -6441,12 +6586,6 @@ export function createIpcHandlers({
           recordingToastsEnabled: patch.recordingToastsEnabled === undefined
             ? cur.recordingToastsEnabled === true
             : patch.recordingToastsEnabled === true,
-          // The capture-runtime retention preference is global, but it rides
-          // this read-modify-write envelope so unrelated settings saves
-          // cannot reset it. Missing legacy values default to a warm runtime.
-          memorySavingMode: patch.memorySavingMode === undefined
-            ? cur.memorySavingMode === true
-            : patch.memorySavingMode === true,
           // M23: the ADVANCED-overlay fields (the Overlay view's Advanced
           // card persists them through this channel - the M5 overlaySettings
           // pattern, new keys). The letter REJECTS with an honest error when
@@ -6553,15 +6692,6 @@ export function createIpcHandlers({
             console.log(`[postprocess] Scale hotkey reaction failed: ${err.message}`);
           }
         }
-        if (patch.memorySavingMode !== undefined && next.memorySavingMode !== cur.memorySavingMode) {
-          try {
-            await onRecordingMemorySavingSettings(next.memorySavingMode);
-          } catch (err) {
-            // The preference is durable even when a probe/idle close is
-            // unavailable; the next runtime transition will reconcile it.
-            console.log(`[recording] memory-saving setting reaction failed: ${err.message}`);
-          }
-        }
         const hasExplicitStartupIntent = ['startWithWindows', 'ocOnBoot', 'activeProfileId', 'activeProfileIds']
           .some((key) => patch[key] !== undefined);
         if (startupError && startup.registrationMode === 'task' && hasExplicitStartupIntent) throw startupError;
@@ -6631,6 +6761,11 @@ export function createIpcHandlers({
         // did; the null lane never read the value before - the slider was
         // dead on the GTX 980 box).
         if (overlayChanged.overlayPollMs !== undefined) {
+          // Slice B (F2): the dedicated GPU-util lane follows the new
+          // effective cadence too - re-created cleanly inside sys-stats
+          // (one timer), even when no push lane is currently running to
+          // restart below (the lane-start wiring re-applies it then).
+          try { sysStats.setGpuUtilLaneCadenceMs?.(overlayChanged.overlayPollMs); } catch { /* best effort */ }
           const ids = [...telemetry.entries()]
             .filter(([, svc]) => typeof svc.stop === 'function')
             .map(([id]) => id);

@@ -68,7 +68,7 @@ pub const ON_BATTERY: Refusal = Refusal { code: "ac-power-required", message:
 pub const ARC_SLEEP_ACTIVE: Refusal = Refusal { code: "arc-sleep-active", message:
     "Arc Sleep is currently changing the frame limiter. Stop Arc Sleep before running Auto Tuning. Nothing was changed." };
 pub const STABILITY_ACTIVE: Refusal = Refusal { code: "stability-active", message:
-    "A Stability Lab run is already active. Wait for it to finish. Nothing was changed." };
+    "A Stability test run is already active. Wait for it to finish. Nothing was changed." };
 pub const NOT_ELEVATED: Refusal = Refusal { code: "not-elevated", message:
     "Auto Tuning needs an elevated Arc Power host. Restart Arc Power as administrator. Nothing was changed." };
 pub const MANUAL_PROFILE_ACTIVE: Refusal = Refusal { code: "manual-profile-active", message:

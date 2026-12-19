@@ -3,6 +3,10 @@ import { api } from '../ipc.ts';
 import type { Page } from '../router.ts';
 import type { ArcSleepSettings, ArcSleepSnapshot } from '../types.ts';
 import { clampFrameLimitValue, frameLimitRange } from '../pure/graphics.ts';
+import { pageVisitIsAlive } from '../pure/page-visit.ts';
+import { pageHero } from '../components/page-hero.ts';
+import { collapsibleSectionBody, collapsibleSectionToggleButton, setCollapsibleSectionCollapsed } from '../components/collapsible-section.ts';
+import { CARD_COLLAPSE_REGISTRY, readCardCollapsed, writeCardCollapsed } from '../pure/card-collapse.ts';
 
 const defaults: ArcSleepSettings = { idleEnabled: false, idleAfterSeconds: 300, idleFps: 30, adaptiveEnabled: false, adaptiveMinFps: 60, adaptiveMaxFps: 144, adaptiveTargetLoadPct: 85 };
 // Serialize saves across visits. A visit may stop waiting, but never cancels an accepted save.
@@ -26,7 +30,7 @@ export const arcSleepPage: Page = {
   render(container, ctx): void {
     clear(container);
     const visit = ++generation;
-    const alive = (): boolean => visit === generation && container.isConnected;
+    const alive = (): boolean => pageVisitIsAlive(visit, generation, container.isConnected);
     let settings = { ...defaults };
     let revision = 0;
     let snapshotRevision = 0;
@@ -53,10 +57,46 @@ export const arcSleepPage: Page = {
     };
     const controls = [idle, adaptive, delay, idleFps, min, max, target];
     const field = (label: string, input: HTMLInputElement, unit: string): HTMLElement => el('label', { class: 'arc-sleep-field' }, [el('span', { text: label }), el('span', { class: 'arc-sleep-input-wrap' }, [input, el('span', { text: unit, 'aria-hidden': 'true' })])]);
-    const panel = (title: string, subtitle: string, input: HTMLInputElement, fields: HTMLElement[], note: string): HTMLElement => el('section', { class: 'card arc-sleep-panel' }, [
-      el('div', { class: 'arc-sleep-panel-heading' }, [el('div', {}, [el('h2', { class: 'card-title', text: title }), el('p', { class: 'card-note', text: subtitle })]), input]),
-      el('div', { class: 'arc-sleep-fields' }, fields), el('p', { class: 'arc-sleep-panel-note', text: note }),
-    ]);
+    const panel = (id: 'arcSleepIdleCap' | 'arcSleepLoadAdaptive', title: string, subtitle: string, input: HTMLInputElement, fields: HTMLElement[], note: string): HTMLElement => {
+      let collapsed = readCardCollapsed(id);
+      const bodyId = CARD_COLLAPSE_REGISTRY[id].bodyId;
+      const switchRow = el('label', { class: 'arc-sleep-field arc-sleep-panel-enable' }, [el('span', { text: 'Enabled' }), input]);
+      const body = collapsibleSectionBody({
+        id: bodyId,
+        className: `arc-sleep-panel-body collapsible-card-body${collapsed ? ' is-hidden' : ''}`,
+        hidden: collapsed,
+        children: [
+          switchRow,
+          el('div', { class: 'arc-sleep-fields' }, fields),
+          el('p', { class: 'arc-sleep-panel-note', text: note }),
+        ],
+      });
+      let toggle: HTMLButtonElement;
+      toggle = collapsibleSectionToggleButton({
+        name: title,
+        controlsId: bodyId,
+        collapsed,
+        toggleClass: 'arc-sleep-panel-toggle',
+        headingCopyClass: 'arc-sleep-panel-heading-copy',
+        chevronClass: 'arc-sleep-panel-chevron',
+        title: { text: title, className: 'card-title' },
+        trailing: { text: subtitle, className: 'card-note' },
+        onToggle: () => {
+          const next = !collapsed;
+          collapsed = next;
+          setCollapsibleSectionCollapsed(body, toggle, title, next, {
+            mode: 'animated',
+            animate: true,
+            hiddenAtRest: true,
+            persist: () => writeCardCollapsed(id, next),
+          });
+        },
+      });
+      return el('section', { class: 'card arc-sleep-panel collapsible-card' }, [
+        el('div', { class: 'arc-sleep-panel-heading collapsible-section-heading collapsible-card-heading' }, [toggle]),
+        body,
+      ]);
+    };
     const footer = el('div', { class: 'arc-sleep-footer' });
     const updateFooter = (state: ReturnType<typeof ctx.store.get>): void => {
       const selected = selectedDevice(state);
@@ -75,17 +115,59 @@ export const arcSleepPage: Page = {
     let currentDeviceSignature = deviceSignature(selectedState);
     baseCapPanel = buildBaseCapPanel(selectedDevice(selectedState), currentDeviceSignature);
     const panels = el('div', { class: 'arc-sleep-panels' }, [
-      panel('Idle Cap', 'Save power during input inactivity.', idle, [field('Inactive for', delay, 'sec'), field('Cap at', idleFps, 'FPS')], 'Uses Windows keyboard and mouse input inactivity across your session. It does not detect character or camera movement. Input resumes your normal cap. Idle Cap takes priority over Load Adaptive.'),
-      panel('Load Adaptive', 'Adjust the frame cap to your GPU workload.', adaptive, [field('Minimum', min, 'FPS'), field('Maximum', max, 'FPS'), field('Target GPU load', target, '%')], 'Uses fresh utilization from the selected GPU. The cap holds near your target, adjusts gradually nearby and faster as load moves farther away, and releases if telemetry is unavailable for five seconds.'),
+      panel('arcSleepIdleCap', 'Idle Cap', 'Save power during input inactivity.', idle, [field('Inactive for', delay, 'sec'), field('Cap at', idleFps, 'FPS')], 'Uses Windows keyboard and mouse input inactivity across your session. It does not detect character or camera movement. Input resumes your normal cap. Idle Cap takes priority over Load Adaptive.'),
+      panel('arcSleepLoadAdaptive', 'Load Adaptive', 'Adjust the frame cap to your GPU workload.', adaptive, [field('Minimum', min, 'FPS'), field('Maximum', max, 'FPS'), field('Target GPU load', target, '%')], 'Uses fresh utilization from the selected GPU. The cap holds near your target, adjusts gradually nearby and faster as load moves farther away, and releases if telemetry is unavailable for five seconds.'),
       baseCapPanel,
+    ]);
+    let runtimeCollapsed = readCardCollapsed('arcSleepRuntime');
+    const runtimeBodyId = CARD_COLLAPSE_REGISTRY.arcSleepRuntime.bodyId;
+    const runtimeBody = collapsibleSectionBody({
+      id: runtimeBodyId,
+      className: `arc-sleep-runtime-body collapsible-card-body${runtimeCollapsed ? ' is-hidden' : ''}`,
+      hidden: runtimeCollapsed,
+      children: [
+        el('div', { class: 'arc-sleep-summary', dataset: { arcSleepCaps: '' } }, [el('div', {}, [el('span', { text: 'FPS limiter' }), rtss]), el('div', {}, [el('span', { text: 'Base cap' }), base]), el('div', {}, [el('span', { text: 'Effective cap' }), effective])]),
+        status,
+        diagnostics,
+      ],
+    });
+    let runtimeToggle: HTMLButtonElement;
+    runtimeToggle = collapsibleSectionToggleButton({
+      name: 'Runtime summary',
+      controlsId: runtimeBodyId,
+      collapsed: runtimeCollapsed,
+      toggleClass: 'arc-sleep-runtime-toggle',
+      headingCopyClass: 'arc-sleep-runtime-heading-copy',
+      chevronClass: 'arc-sleep-runtime-chevron',
+      title: { text: 'Runtime summary', className: 'card-title' },
+      onToggle: () => {
+        const next = !runtimeCollapsed;
+        runtimeCollapsed = next;
+        setCollapsibleSectionCollapsed(runtimeBody, runtimeToggle, 'Runtime summary', next, {
+          mode: 'animated',
+          animate: true,
+          hiddenAtRest: true,
+          persist: () => writeCardCollapsed('arcSleepRuntime', next),
+        });
+      },
+    });
+    const runtimeCard = el('section', { class: 'card arc-sleep-runtime collapsible-card' }, [
+      el('div', { class: 'arc-sleep-runtime-heading collapsible-section-heading collapsible-card-heading' }, [runtimeToggle]),
+      runtimeBody,
     ]);
     updateFooter(selectedState);
     container.append(el('div', { class: 'arc-sleep-page', dataset: { control: 'arcSleep' } }, [
-      el('section', { class: 'arc-sleep-hero' }, [
-        el('div', { class: 'arc-page-hero-copy' }, [el('span', { class: 'arc-sleep-eyebrow', text: 'SMART FRAME CONTROL' }), el('h1', { class: 'page-title', text: 'Arc Sleep' }), el('p', { class: 'page-subtitle', title: 'Ease the frame cap when you step away. Balance GPU load while you play.', text: 'Ease the frame cap when you step away. Balance GPU load while you play.' })]),
-        el('div', { class: 'arc-page-hero-side' }, [saveState]),
-      ]),
-      el('section', { class: 'card arc-sleep-runtime' }, [el('div', { class: 'arc-sleep-summary', dataset: { arcSleepCaps: '' } }, [el('div', {}, [el('span', { text: 'FPS limiter' }), rtss]), el('div', {}, [el('span', { text: 'Base cap' }), base]), el('div', {}, [el('span', { text: 'Effective cap' }), effective])]), status, diagnostics]),
+      pageHero({
+        heroTag: 'section',
+        heroClass: 'arc-sleep-hero',
+        kickerClass: 'arc-sleep-eyebrow',
+        kicker: 'SMART FRAME CONTROL',
+        title: 'Arc Sleep',
+        subtitle: 'Ease the frame cap when you step away. Balance GPU load while you play.',
+        sideClass: 'arc-page-hero-side',
+        side: saveState,
+      }),
+      runtimeCard,
       panels,
       footer,
     ]));
@@ -184,19 +266,45 @@ export const arcSleepPage: Page = {
       const rangeMin = el('span', { text: `${range.min} FPS` });
       const rangeMax = el('span', { text: `${range.max} FPS` });
       const fields = el('div', { class: 'arc-sleep-cap-control' }, [sliderHead, sliderTrack, el('div', { class: 'arc-sleep-cap-range' }, [rangeMin, rangeMax])]);
-      const panel = el('section', { class: 'card arc-sleep-panel arc-sleep-base-cap', dataset: { arcSleepBaseCap: '' } }, [
-        el('div', { class: 'arc-sleep-cap-heading' }, [
-          el('div', { class: 'arc-sleep-cap-title' }, [
-            el('div', { class: 'arc-sleep-cap-title-row' }, [el('h2', { class: 'card-title', text: 'Base FPS Cap' }), gpuContext]),
-            el('p', { class: 'card-note', text: 'Set the normal frame cap shared with Graphics. Arc Sleep temporarily adjusts the effective cap when its policies are active.' }),
-          ]),
+      let collapsed = readCardCollapsed('arcSleepBaseCap');
+      const bodyId = CARD_COLLAPSE_REGISTRY.arcSleepBaseCap.bodyId;
+      const baseCapBody = collapsibleSectionBody({
+        id: bodyId,
+        className: `arc-sleep-base-cap-body collapsible-card-body${collapsed ? ' is-hidden' : ''}`,
+        hidden: collapsed,
+        children: [
           capToggle,
-        ]),
-        fields,
-        el('div', { class: 'arc-sleep-cap-bottom' }, [
-          baseCapStatus,
-          el('div', { class: 'arc-sleep-base-cap-actions' }, [retry, apply]),
-        ]),
+          fields,
+          el('div', { class: 'arc-sleep-cap-bottom' }, [
+            baseCapStatus,
+            el('div', { class: 'arc-sleep-base-cap-actions' }, [retry, apply]),
+          ]),
+        ],
+      });
+      let collapseToggle: HTMLButtonElement;
+      collapseToggle = collapsibleSectionToggleButton({
+        name: 'Base FPS Cap',
+        controlsId: bodyId,
+        collapsed,
+        toggleClass: 'arc-sleep-cap-toggle',
+        headingCopyClass: 'arc-sleep-cap-title arc-sleep-cap-heading-copy',
+        chevronClass: 'arc-sleep-cap-chevron',
+        title: { text: 'Base FPS Cap', className: 'card-title' },
+        trailing: { text: 'Set the normal frame cap shared with Graphics. Arc Sleep temporarily adjusts the effective cap when its policies are active.', className: 'card-note' },
+        onToggle: () => {
+          const next = !collapsed;
+          collapsed = next;
+          setCollapsibleSectionCollapsed(baseCapBody, collapseToggle, 'Base FPS Cap', next, {
+            mode: 'animated',
+            animate: true,
+            hiddenAtRest: true,
+            persist: () => writeCardCollapsed('arcSleepBaseCap', next),
+          });
+        },
+      });
+      const panel = el('section', { class: 'card arc-sleep-panel arc-sleep-base-cap collapsible-card', dataset: { arcSleepBaseCap: '' } }, [
+        el('div', { class: 'arc-sleep-cap-heading collapsible-section-heading collapsible-card-heading' }, [collapseToggle, gpuContext]),
+        baseCapBody,
       ]);
       if (!eligible) {
         enabled.disabled = true;

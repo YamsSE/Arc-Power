@@ -2,15 +2,16 @@ import { el, clear, resetScrollPositions } from '../dom.ts';
 import type { Page, PageContext } from '../router.ts';
 import { api } from '../ipc.ts';
 import { intelDriverKind, type IntelDriverKind, type IntelDriverRelease } from '../pure/intel-driver-updates.ts';
-import { decodeDriverVersion } from '../pure/driver.ts';
+import { decodeDriverVersion, formatDriverSize } from '../pure/driver.ts';
 import {
-  catalogRollbackTarget, parseDriverTransitions, rollbackTargetFor, shouldOfferRollback,
+  catalogRollbackTarget, parseDriverTransitions, rollbackErrorCopy, rollbackTargetFor, shouldOfferRollback,
   type DriverVersionTransition,
 } from '../pure/driver-rollback.ts';
 import { showIntelDriverUpdateDialog } from '../components/intel-driver-update-dialog.ts';
 import { showIntelDriverDownloadDeleteConfirm } from '../components/intel-driver-download-delete-dialog.ts';
 import { renderIntelDriverChangelog } from '../components/intel-driver-changelog.ts';
 import { buildDropdown } from '../components/dropdown.ts';
+import { pageHero } from '../components/page-hero.ts';
 
 type DriverLibraryApi = {
   intelDriverLibrary(kind: IntelDriverKind): Promise<{ versions: string[]; partial: boolean }>;
@@ -23,7 +24,7 @@ const libraryApi = api as typeof api & DriverLibraryApi;
 
 function sizeLabel(bytes: number | null | undefined): string {
   if (!Number.isFinite(bytes) || !bytes || bytes <= 0) return 'Size unavailable';
-  return bytes >= 1024 ** 3 ? `${(bytes / (1024 ** 3)).toFixed(2)} GB` : `${(bytes / (1024 ** 2)).toFixed(0)} MB`;
+  return formatDriverSize(bytes);
 }
 
 function releaseDate(value: string | null): string {
@@ -55,6 +56,7 @@ export const driverLibraryPage: Page = {
     let requestId = 0;
     let detailsLoading = false;
     let detailsError = false;
+    let detailsErrorCopy: string | null = null;
     const releaseCache = new Map<string, IntelDriverRelease>();
     let catalogError = false;
     let catalogOpenError = false;
@@ -112,6 +114,7 @@ export const driverLibraryPage: Page = {
       deleteErrorVersion = null;
       detailsLoading = !selected;
       detailsError = false;
+      detailsErrorCopy = null;
       const request = ++requestId;
       render();
       if (selected) {
@@ -135,10 +138,11 @@ export const driverLibraryPage: Page = {
         detailsLoading = false;
         render();
         updateDownloaded(release);
-      }).catch(() => {
+      }).catch((err) => {
         if (!root.isConnected || request !== requestId || selectedVersion !== version) return;
         detailsLoading = false;
         detailsError = true;
+        detailsErrorCopy = rollbackErrorCopy(version, err);
         render();
       });
     };
@@ -162,7 +166,7 @@ export const driverLibraryPage: Page = {
         showIntelDriverUpdateDialog(releaseKind, installed, release, false, () => {
           if (root.isConnected) render();
         });
-      }).catch(() => {
+      }).catch((err) => {
         if (!root.isConnected) return;
         if (kind !== releaseKind || selectedInstalledVersion() !== installed) {
           rollbackBusy = false;
@@ -170,7 +174,7 @@ export const driverLibraryPage: Page = {
           return;
         }
         rollbackBusy = false;
-        rollbackError = `Could not load Intel driver ${version}. Check your connection and try again.`;
+        rollbackError = rollbackErrorCopy(version, err);
         render();
       });
     };
@@ -246,7 +250,7 @@ export const driverLibraryPage: Page = {
       clear(details);
       if (!selected) {
         details.append(el('p', { class: 'driver-library-empty', text: selectedVersion
-          ? (detailsLoading ? 'Loading this release from Intel…' : detailsError ? 'Could not load this release. Select it again to retry.' : 'Select a driver version to review its release notes and download options.')
+          ? (detailsLoading ? 'Loading this release from Intel…' : detailsError ? (detailsErrorCopy ?? 'Could not load this release. Select it again to retry.') : 'Select a driver version to review its release notes and download options.')
           : 'Select a driver version to review its release notes and download options.' }));
         return;
       }
@@ -330,20 +334,21 @@ export const driverLibraryPage: Page = {
       const device = selectedDevice();
       const installedVersion = selectedInstalledVersion();
       root.append(el('div', { class: 'driver-library-hero-block' }, [
-        el('header', { class: 'arc-page-hero driver-library-hero' }, [
-          el('div', { class: 'arc-page-hero-copy' }, [
-            el('span', { class: 'arc-section-kicker', text: 'INTEL DRIVER CATALOG' }),
-            el('h1', { class: 'page-title', text: 'Driver Library' }),
-            el('p', { class: 'page-subtitle', title: 'Browse Intel releases for this GPU, review release details, and download an installer.', text: 'Browse Intel releases for this GPU, review release details, and download an installer.' }),
-          ]),
-          el('div', { class: 'arc-page-hero-status', role: 'status' }, [
+        pageHero({
+          kicker: 'INTEL DRIVER CATALOG',
+          title: 'Driver Library',
+          subtitle: 'Browse Intel releases for this GPU, review release details, and download an installer.',
+          heroClass: 'arc-page-hero driver-library-hero',
+          sideClass: 'arc-page-hero-status',
+          sideAttrs: { role: 'status' },
+          side: [
             el('span', { class: 'arc-status-dot', 'aria-hidden': 'true' }),
             el('span', { class: 'arc-status-copy' }, [
               el('strong', { text: kind ? device?.name ?? 'Selected Intel GPU' : 'No supported Intel GPU selected' }),
               el('small', { text: kind ? `Installed driver ${installedVersion}` : 'Select an Intel Arc or Arc Pro GPU' }),
             ]),
-          ]),
-        ]),
+          ],
+        }),
         el('div', { class: 'driver-library-hero-notes' }, [
           el('p', { class: 'driver-library-catalog-note', text: 'The catalog includes versions Intel currently exposes on its current and historical driver pages.' }),
           el('p', { class: 'driver-library-catalog-note driver-rollback-guidance', text: 'Rollback guidance: when Arc Power detected the previous driver version on this GPU, it can download and launch that older official Intel installer from its catalog. That is a normal installer downgrade, not a Windows Device Manager rollback. Compatibility is not guaranteed and availability depends on Intel still listing the version. Arc Power does not automatically roll back drivers.' }),

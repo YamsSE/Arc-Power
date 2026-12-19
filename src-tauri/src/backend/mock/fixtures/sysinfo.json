@@ -1,0 +1,36 @@
+{
+  "cpu": {
+    "name": "Intel(R) Core(TM) i7-14700K",
+    "cores": 20,
+    "threads": 28,
+    "maxClockMhz": 5600,
+    "manufacturer": null
+  },
+  "ram": {
+    "totalBytes": 34359738368,
+    "speedMhz": 6000,
+    "manufacturer": "G.Skill",
+    "memoryType": 34
+  },
+  "baseboard": {
+    "manufacturer": "ASUSTeK COMPUTER INC.",
+    "product": "MAXIMUS VII RANGER"
+  },
+  "laptop": {
+    "manufacturer": "ASUSTeK COMPUTER INC.",
+    "model": "MAXIMUS VII RANGER",
+    "pcSystemType": 3,
+    "chassisTypes": [
+      7
+    ]
+  },
+  "videoControllers": [
+    {
+      "name": "Intel(R) Arc(TM) A770 Graphics",
+      "vramBytes": 17179869184,
+      "pnpDeviceId": "PCI\\VEN_8086&DEV_56A0&SUBSYS_00000000&REV_08",
+      "driverVersion": "32.0.101.8861",
+      "rebarActive": true
+    }
+  ]
+}

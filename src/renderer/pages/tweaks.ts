@@ -20,6 +20,7 @@ import { el, clear } from '../dom.ts';
 import type { Page, PageContext } from '../router.ts';
 import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
+import { pageHero } from '../components/page-hero.ts';
 import type { RegistryApplyCapability, RegistryApplyStep, RegistryCatalogResponse, RegistryEntry, RegistryEntryState, RegistryState } from '../types.ts';
 
 const STATE_LABEL: Record<RegistryState, string> = {
@@ -41,11 +42,11 @@ const ACTION_LABEL = { enable: 'Enable', disable: 'Disable', revert: 'Revert' } 
 type ApplyAction = keyof typeof ACTION_LABEL;
 
 const TWEAK_META: Record<string, { category: string; risk: string }> = {
-  mpo: { category: 'Display', risk: 'Test carefully' },
-  hags: { category: 'Scheduling', risk: 'Restart required' },
+  mpo: { category: 'Display', risk: 'Test Carefully' },
+  hags: { category: 'Scheduling', risk: 'Restart Required' },
   'game-dvr': { category: 'Recording', risk: 'System-wide' },
   'wu-driver-exclusion': { category: 'Drivers', risk: 'Policy' },
-  'tdr-delay': { category: 'Stability', risk: 'Restart required' },
+  'tdr-delay': { category: 'Stability', risk: 'Restart Required' },
 };
 
 /** One elevated apply is in flight - all apply buttons disable until it returns. */
@@ -289,13 +290,12 @@ export const tweaksPage: Page = {
     });
     container.append(
       el('section', { class: 'arc-page-shell tweaks-page-shell' }, [
-        el('header', { class: 'arc-page-hero tweaks-page-hero' }, [
-          el('div', { class: 'arc-page-hero-copy' }, [
-            el('span', { class: 'arc-section-kicker', text: 'SYSTEM ADJUSTMENTS' }),
-            el('h1', { class: 'page-title', text: 'Tweaks' }),
-            el('p', { class: 'page-subtitle', title: 'Reversible GPU registry tweaks. Applying a change requests administrator approval.', text: 'Reversible GPU registry tweaks. Applying a change requests administrator approval.' }),
-          ]),
-        ]),
+        pageHero({
+          kicker: 'SYSTEM ADJUSTMENTS',
+          title: 'Tweaks',
+          subtitle: 'Reversible GPU registry tweaks. Applying a change requests administrator approval.',
+          heroClass: 'arc-page-hero tweaks-page-hero',
+        }),
         el('div', { class: 'arc-page-toolbar tweaks-page-toolbar' }, [refreshButton]),
         catalog === null
           ? el('p', { class: 'text-unknown', text: 'Loading registry state…' })

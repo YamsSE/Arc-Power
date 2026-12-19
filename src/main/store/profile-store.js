@@ -15,10 +15,11 @@ import { isValidProfileId } from './profile-identity.js';
 // 1.0.1 Themes: the canonical theme ids - the persisted-truth owner of the
 // list. The renderer mirror lives in src/renderer/pure/theme.ts and the
 // envelope-validation mirror in src/main/ipc-core.js (keep the three in
-// lockstep). Absent on old settings files -> 'dark'; a garbage value
-// degrades to 'dark' at the STORE (the channel keeps the current theme -
-// never a silent reset).
-const THEMES = ['dark', 'midnight', 'light', 'red', 'yellow'];
+// lockstep). Arc Classic is the stock theme: absent on old settings files
+// -> 'classic'; a garbage value degrades to 'classic' at the STORE (the
+// channel keeps the current theme - never a silent reset).
+// keep in sync with DEFAULT_THEME (pure/theme.ts); enforced by test/theme-mirror.test.js
+const THEMES = ['classic', 'dark', 'midnight', 'light', 'red', 'yellow'];
 
 const ARC_SLEEP_DEFAULTS = Object.freeze({
   idleEnabled: false,
@@ -129,6 +130,11 @@ const MONITOR_LOG_METRICS = [
   'system-memory', 'system-memory-capacity',
   'fps', 'frame-time', 'fps-average', 'fps-1-low', 'fps-0.1-low', 'fps-p99',
 ];
+
+/** Additive log directory: only a non-empty absolute Win32 path survives. */
+export function normalizeMonitorLogDir(v) {
+  return typeof v === 'string' && /^[A-Za-z]:[\\/]|^\\\\/.test(v) ? v : undefined;
+}
 
 function normalizeMonitorLogMetrics(v) {
   if (!Array.isArray(v)) return [...MONITOR_LOG_METRICS];
@@ -369,11 +375,26 @@ export class ProfileStore {
     // (and refreshed by every subsequent one); saveSettings updates it in
     // the same write, so the sync view never lags the persisted truth.
     this._settingsCache = null;
+    // Slice A fingerprint caches: the game-tuning poll (400 ms) re-reads
+    // profiles/settings/catalog every tick. Keyed by stat fingerprint
+    // (ino/mtimeMs/size/ctimeMs), dropped before every write through this
+    // store, so an unchanged file costs one stat instead of read+parse.
+    this._profilesCache = null;
+    this._settingsFingerprint = null;
     this._settingsWriteQueue = Promise.resolve();
   }
 
   _ensureDir() {
     fs.mkdirSync(this.dir, { recursive: true });
+  }
+
+  _fileFingerprint(filePath) {
+    try {
+      const s = fs.statSync(filePath);
+      return `${s.ino}:${s.mtimeMs}:${s.size}:${s.ctimeMs}`;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -386,6 +407,12 @@ export class ProfileStore {
    * @param {object} data
    */
   _writeAtomic(filePath, data) {
+    // Drop fingerprint caches BEFORE the write: a failed write must never
+    // leave mutated-but-unpersisted data servable from cache. The settings
+    // fingerprint is re-stamped by _saveSettingsNow after a landed write;
+    // the value cache (_settingsCache) itself is refreshed there too.
+    if (filePath === this.profilesPath) this._profilesCache = null;
+    if (filePath === this.settingsPath) this._settingsFingerprint = null;
     this._ensureDir();
     const tmp = `${filePath}.tmp`;
     const fd = fs.openSync(tmp, 'w');
@@ -432,11 +459,22 @@ export class ProfileStore {
    * @returns {Promise<Profile[]>}
    */
   async loadProfiles() {
+    const fingerprint = this._fileFingerprint(this.profilesPath);
+    if (fingerprint !== null && this._profilesCache?.fingerprint === fingerprint) {
+      return this._profilesCache.profiles;
+    }
     const data = this._readMigrated(this.profilesPath, 'profiles');
     if (data === null) return [];
     if (!Array.isArray(data.profiles)) {
       throw new Error('profiles.json is missing the "profiles" array');
     }
+    // Fingerprint AFTER the read: a schema migration inside _readMigrated
+    // persists a rewritten file, and the cache must key on that content.
+    // Callers receive the cached array by reference (the same sharing
+    // loadSettings already had with _settingsCache): the store's own
+    // mutate-then-save paths write synchronously, and _writeAtomic drops
+    // the cache before writing, so a failed save cannot serve stale data.
+    this._profilesCache = { fingerprint: this._fileFingerprint(this.profilesPath), profiles: data.profiles };
     return data.profiles;
   }
 
@@ -550,12 +588,17 @@ export class ProfileStore {
    * files -> the defaults (off / 'P' / 'right'; the M5 overlaySettings
    * pattern, NO schema bump - NO scale key, the panel is a fixed compact
    * size).
-   * @returns {Promise<{ waiverAccepted: boolean, ocOnBoot: boolean, activeProfileId: string|null, activeProfileIds?: Record<string,string>, ocMode: 'stock'|'advanced', ocModes?: Record<string,'stock'|'advanced'>, advancedModeAccepted: boolean, startWithWindows: boolean, rtssOnBoot?: boolean, startMinimized: boolean, closeToTray: boolean, monitorLogToFile: boolean, monitorLogMetrics?: string[], deviceId: number|null, theme: 'dark'|'midnight'|'light', memorySavingMode: boolean, overlayEnabled: boolean, overlayRenderer?: 'rtss'|'arcpower', overlayHotkeyLetter: string, overlayPosition: string, overlayScale: number, overlayColor: string, overlayLabelColor: string, overlayValueColor: string, overlayTemperatureUnit: 'C'|'F', overlayStats: string[], overlayBgEnabled: boolean, overlayBgColor: string, overlayBgOpacity: number, overlayChipNames: boolean, overlayPollMs: number, overlayTheme: 'classic'|'arc', overlayRecordingPill: boolean, recordingToastsEnabled: boolean, advancedOverlayEnabled: boolean, advancedOverlayHotkeyLetter: string, advancedOverlayPosition: 'left'|'right' }>}
+   * @returns {Promise<{ waiverAccepted: boolean, ocOnBoot: boolean, activeProfileId: string|null, activeProfileIds?: Record<string,string>, ocMode: 'stock'|'advanced', ocModes?: Record<string,'stock'|'advanced'>, advancedModeAccepted: boolean, startWithWindows: boolean, rtssOnBoot?: boolean, lastSeenChangelogVersion?: string, startMinimized: boolean, closeToTray: boolean, monitorLogToFile: boolean, monitorLogMetrics?: string[], monitorLogDir?: string, deviceId: number|null, theme: 'classic'|'dark'|'midnight'|'light'|'red'|'yellow', overlayEnabled: boolean, overlayRenderer?: 'rtss'|'arcpower', overlayHotkeyLetter: string, overlayPosition: string, overlayScale: number, overlayColor: string, overlayLabelColor: string, overlayValueColor: string, overlayTemperatureUnit: 'C'|'F', overlayStats: string[], overlayBgEnabled: boolean, overlayBgColor: string, overlayBgOpacity: number, overlayChipNames: boolean, overlayPollMs: number, overlayTheme: 'classic'|'arc', overlayRecordingPill: boolean, recordingToastsEnabled: boolean, advancedOverlayEnabled: boolean, advancedOverlayHotkeyLetter: string, advancedOverlayPosition: 'left'|'right' }>}
    */
   async loadSettings() {
+    if (this._settingsCache && this._settingsFingerprint !== null
+      && this._settingsFingerprint === this._fileFingerprint(this.settingsPath)) {
+      return this._settingsCache;
+    }
     const data = this._readMigrated(this.settingsPath, 'settings');
     const settings = this._settingsFromData(data);
     this._settingsCache = settings;
+    this._settingsFingerprint = this._fileFingerprint(this.settingsPath);
     return settings;
   }
 
@@ -586,10 +629,8 @@ export class ProfileStore {
         monitorLogToFile: false,
         deviceId: null,
         deviceKey: null,
-        theme: 'dark',
-        // The default keeps the capture runtime warm after first start.
-        // The additive field needs no schema migration.
-        memorySavingMode: false,
+        // keep in sync with DEFAULT_THEME (pure/theme.ts); enforced by test/theme-mirror.test.js
+        theme: 'classic',
         // M5: the software-overlay settings. Absent on old files -> the
         // defaults (enabled off, letter 'O', top-left, scale 1.0 - the same
         // absent-field mechanism, NO schema bump).
@@ -660,10 +701,7 @@ export class ProfileStore {
       // boot resolution writes the matching durable PCI/BDF key.
       deviceId: Number.isInteger(data.deviceId) && data.deviceId >= 0 ? data.deviceId : null,
       deviceKey: typeof data.deviceKey === 'string' && data.deviceKey.length > 0 ? data.deviceKey : null,
-      theme: THEMES.includes(data.theme) ? data.theme : 'dark',
-      // Missing legacy values keep the runtime warm. Preserve an explicitly
-      // saved true opt-in to memory saving.
-      memorySavingMode: data.memorySavingMode === true,
+      theme: THEMES.includes(data.theme) ? data.theme : 'classic',
       overlayEnabled: data.overlayEnabled === true,
       overlayHotkeyLetter: data.overlayHotkeyLetter === 'None' ? 'None' : typeof data.overlayHotkeyLetter === 'string'
         && (/^[A-Za-z]$/.test(data.overlayHotkeyLetter) || /^(?:Control|Alt|Shift)(?:\+(?:Control|Alt|Shift)){0,2}\+(?:[A-Za-z0-9]|F(?:[1-9]|1[0-9]|2[0-4]))$/.test(data.overlayHotkeyLetter))
@@ -751,10 +789,12 @@ export class ProfileStore {
     // Monitoring log selection is additive for the same reason: old settings
     // default to every field, while an explicit [] means log nothing.
     if (data.monitorLogMetrics !== undefined) out.monitorLogMetrics = normalizeMonitorLogMetrics(data.monitorLogMetrics);
+    if (normalizeMonitorLogDir(data.monitorLogDir) !== undefined) out.monitorLogDir = normalizeMonitorLogDir(data.monitorLogDir);
     // RTSS startup is additive. Keep the field absent for legacy settings
     // envelopes until the user explicitly changes the new setting, while
     // every consumer treats an absent value as disabled.
     if (data.rtssOnBoot !== undefined) out.rtssOnBoot = data.rtssOnBoot === true;
+    if (typeof data.lastSeenChangelogVersion === 'string') out.lastSeenChangelogVersion = data.lastSeenChangelogVersion;
     if (data.overlayRenderer !== undefined) {
       out.overlayRenderer = normalizeOverlayRenderer(data.overlayRenderer) ?? 'rtss';
     }
@@ -762,7 +802,7 @@ export class ProfileStore {
   }
 
   /**
-   * @param {{ waiverAccepted?: boolean, ocOnBoot?: boolean, activeProfileId?: string|null, activeProfileIds?: Record<string,string>, ocMode?: 'stock'|'advanced', ocModes?: Record<string,'stock'|'advanced'>, advancedModeAccepted?: boolean, startWithWindows?: boolean, rtssOnBoot?: boolean, startMinimized?: boolean, closeToTray?: boolean, monitorLogToFile?: boolean, monitorLogMetrics?: string[], deviceId?: number|null, theme?: 'dark'|'midnight'|'light', memorySavingMode?: boolean, overlayEnabled?: boolean, overlayRenderer?: 'rtss'|'arcpower', overlayHotkeyLetter?: string, overlayPosition?: string, overlayScale?: number, overlayColor?: string, overlayTemperatureUnit?: 'C'|'F', overlayStats?: string[], overlayDeviceKeys?: string[]|null, overlayBgEnabled?: boolean, overlayBgColor?: string, overlayBgOpacity?: number, overlayChipNames?: boolean, overlayPollMs?: number, overlayTheme?: 'classic'|'arc', overlayRecordingPill?: boolean, recordingToastsEnabled?: boolean, advancedOverlayEnabled?: boolean, advancedOverlayHotkeyLetter?: string, advancedOverlayPosition?: 'left'|'right' }} settings
+   * @param {{ waiverAccepted?: boolean, ocOnBoot?: boolean, activeProfileId?: string|null, activeProfileIds?: Record<string,string>, ocMode?: 'stock'|'advanced', ocModes?: Record<string,'stock'|'advanced'>, advancedModeAccepted?: boolean, startWithWindows?: boolean, rtssOnBoot?: boolean, lastSeenChangelogVersion?: string, startMinimized?: boolean, closeToTray?: boolean, monitorLogToFile?: boolean, monitorLogMetrics?: string[], monitorLogDir?: string, deviceId?: number|null, theme?: 'classic'|'dark'|'midnight'|'light'|'red'|'yellow', overlayEnabled?: boolean, overlayRenderer?: 'rtss'|'arcpower', overlayHotkeyLetter?: string, overlayPosition?: string, overlayScale?: number, overlayColor?: string, overlayTemperatureUnit?: 'C'|'F', overlayStats?: string[], overlayDeviceKeys?: string[]|null, overlayBgEnabled?: boolean, overlayBgColor?: string, overlayBgOpacity?: number, overlayChipNames?: boolean, overlayPollMs?: number, overlayTheme?: 'classic'|'arc', overlayRecordingPill?: boolean, recordingToastsEnabled?: boolean, advancedOverlayEnabled?: boolean, advancedOverlayHotkeyLetter?: string, advancedOverlayPosition?: 'left'|'right' }} settings
    */
   _enqueueSettingsWrite(write) {
     const result = this._settingsWriteQueue.then(write);
@@ -813,12 +853,9 @@ export class ProfileStore {
       // Durable PCI/BDF identity; absent/garbage remains unverified.
       deviceId: Number.isInteger(settings.deviceId) && settings.deviceId >= 0 ? settings.deviceId : null,
       deviceKey: typeof settings.deviceKey === 'string' && settings.deviceKey.length > 0 ? settings.deviceKey : null,
-      // as 'dark' (the channel already guards patch.theme, so the store
+      // as 'classic' (the channel already guards patch.theme, so the store
       // fallback only ever sees absent fields on direct callers).
-      theme: THEMES.includes(settings.theme) ? settings.theme : 'dark',
-      memorySavingMode: settings.memorySavingMode !== undefined
-        ? settings.memorySavingMode === true
-        : this._settingsCache?.memorySavingMode === true,
+      theme: THEMES.includes(settings.theme) ? settings.theme : 'classic',
       // M5: the software-overlay settings - validated on save like the
       // theme (the channel validates first; the store fallback covers
       // direct callers).
@@ -900,6 +937,8 @@ export class ProfileStore {
       ? normalizeMonitorLogMetrics(settings.monitorLogMetrics)
       : this._settingsCache?.monitorLogMetrics;
     if (monitorLogMetrics !== undefined) persisted.monitorLogMetrics = normalizeMonitorLogMetrics(monitorLogMetrics);
+    const monitorLogDir = normalizeMonitorLogDir(settings.monitorLogDir) ?? normalizeMonitorLogDir(this._settingsCache?.monitorLogDir);
+    if (monitorLogDir !== undefined) persisted.monitorLogDir = monitorLogDir;
     // M152: read-modify-write callers that predate the map (including the
     // existing IPC settings patch) must not erase active profiles for other
     // adapters. An explicit map, including {}, is authoritative; omission
@@ -916,10 +955,12 @@ export class ProfileStore {
       ? settings.rtssOnBoot === true
       : this._settingsCache?.rtssOnBoot;
     if (rtssOnBoot !== undefined) persisted.rtssOnBoot = rtssOnBoot === true;
-    const memorySavingMode = settings.memorySavingMode !== undefined
-      ? settings.memorySavingMode === true
-      : this._settingsCache?.memorySavingMode === true;
-    persisted.memorySavingMode = memorySavingMode;
+    const lastSeenChangelogVersion = typeof settings.lastSeenChangelogVersion === 'string'
+      ? settings.lastSeenChangelogVersion
+      : typeof this._settingsCache?.lastSeenChangelogVersion === 'string'
+        ? this._settingsCache.lastSeenChangelogVersion
+        : undefined;
+    if (lastSeenChangelogVersion !== undefined) persisted.lastSeenChangelogVersion = lastSeenChangelogVersion;
     const recordingToastsEnabled = settings.recordingToastsEnabled !== undefined
       ? settings.recordingToastsEnabled === true
       : this._settingsCache?.recordingToastsEnabled;
@@ -949,13 +990,15 @@ export class ProfileStore {
     this._writeAtomic(this.settingsPath, persisted);
     // M4-D2: keep the sync cache in lockstep with the persisted write - the
     // close handler must see the very toggle it just persisted.
+    this._settingsFingerprint = this._fileFingerprint(this.settingsPath);
     this._settingsCache = this._settingsFromData({
       ...settings,
       ...(activeProfileMap !== undefined ? { activeProfileIds: activeProfileMap } : {}),
       ...(ocModeMap !== undefined ? { ocModes: ocModeMap } : {}),
       ...(monitorLogMetrics !== undefined ? { monitorLogMetrics } : {}),
+      ...(monitorLogDir !== undefined ? { monitorLogDir } : {}),
       ...(rtssOnBoot !== undefined ? { rtssOnBoot } : {}),
-      memorySavingMode,
+      ...(lastSeenChangelogVersion !== undefined ? { lastSeenChangelogVersion } : {}),
       ...(overlayRenderer !== undefined ? { overlayRenderer } : {}),
       arcSleep: persisted.arcSleep,
       ...(arcSleepFrameLimitBase !== undefined ? { arcSleepFrameLimitBase } : {}),

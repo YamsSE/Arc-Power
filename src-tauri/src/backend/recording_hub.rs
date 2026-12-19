@@ -25,7 +25,6 @@ const HOST_EVENT_STATE: &str = "recording-state";
 const HOST_EVENT_ACTION: &str = "recording-action-result";
 
 struct Meta {
-    memory_saving: bool,
     hotkeys: Value,
 }
 
@@ -45,7 +44,6 @@ impl RecordingHub {
     pub fn new(app: AppHandle, host_events: mpsc::SyncSender<(String, String, Value)>, store: Arc<NativeStore>, enabled: bool) -> Arc<Self> {
         let settings = super::services::recording_settings(&store).unwrap_or_else(|_| contract::normalize_recording_settings(None));
         let meta = Arc::new(Mutex::new(Meta {
-            memory_saving: profile_memory_saving(),
             hotkeys: json!({"registered":{},"conflicts":{},"error":null}),
         }));
         let emit_meta = meta.clone();
@@ -106,10 +104,7 @@ impl RecordingHub {
                 std::thread::sleep(std::time::Duration::from_millis(4_000));
                 let Some(hub) = weak.upgrade() else { return };
                 let config = match hub.settings() { Ok(settings) => settings, Err(_) => return };
-                let keep_warm = !profile_memory_saving();
                 let auto_start = config.get("instantReplayAutoStart").and_then(Value::as_bool) == Some(true);
-                if !keep_warm && !auto_start { return; }
-                if !keep_warm { hub.update_demand(); }
                 let mut probed = false;
                 for attempt in 0..3 {
                     match hub.engine.probe(&hub.store) {
@@ -126,12 +121,6 @@ impl RecordingHub {
                             eprintln!("[recording] Instant Replay auto-start failed: {}", error.message);
                         }
                     }
-                }
-                // Memory saving may have been enabled while probing. Release
-                // an idle child after the probe completes in that case.
-                if profile_memory_saving() {
-                    hub.update_demand();
-                    let _ = hub.engine.shutdown_if_idle(&hub.store, true);
                 }
             }).ok();
         }
@@ -217,16 +206,6 @@ impl RecordingHub {
         self.editor.shutdown();
     }
 
-    /// React to a native `profiles-settings-save` that may have changed
-    /// `memorySavingMode`. Reads the authoritative store rather than trusting a
-    /// pushed cache, then refreshes the engine demand and the state envelope.
-    pub fn on_settings_saved(&self) {
-        let memory_saving = profile_memory_saving();
-        if let Ok(mut meta) = self.meta.lock() { meta.memory_saving = memory_saving; }
-        self.update_demand();
-        if memory_saving { let _ = self.engine.shutdown_if_idle(&self.store, true); }
-        self.emit_current_state();
-    }
 
     /// Best-effort, read-only state for the native host's pill reconciliation.
     /// A contended engine/meta lock skips this cadence; recording workers never
@@ -234,7 +213,6 @@ impl RecordingHub {
     pub fn try_latest_state(&self) -> Option<Value> {
         let mut state = self.engine.try_snapshot()?;
         let meta = self.meta.try_lock().ok()?;
-        state["memorySavingMode"] = json!(meta.memory_saving);
         state["hotkeys"] = meta.hotkeys.clone();
         Some(state)
     }
@@ -250,7 +228,6 @@ impl RecordingHub {
     fn status(&self) -> Result<Value, String> {
         let mut state = self.engine.snapshot();
         let meta = self.meta.lock().map_err(|_| "recording meta lock failed")?;
-        state["memorySavingMode"] = json!(meta.memory_saving);
         state["hotkeys"] = meta.hotkeys.clone();
         drop(meta);
         self.emit_current_state();
@@ -273,15 +250,13 @@ impl RecordingHub {
             Some(leases.saturating_sub(1))
         });
         self.update_demand();
-        if self.memory_saving() {
-            let _ = self.engine.shutdown_if_idle(&self.store, true);
-        }
+        let _ = self.engine.shutdown_if_idle(&self.store);
         self.status()
     }
 
     fn update_demand(&self) {
-        let keep_warm = !profile_memory_saving();
-        self.engine.set_demand(self.leases.load(Ordering::SeqCst) + usize::from(keep_warm));
+        // Permanent warm lease: the capture runtime stays ready.
+        self.engine.set_demand(self.leases.load(Ordering::SeqCst) + 1);
     }
 
     fn settings_save(&self, args: &Value) -> Result<Value, String> {
@@ -297,16 +272,12 @@ impl RecordingHub {
             std::fs::create_dir_all(location).map_err(|error| error.to_string())?;
         }
         let settings = self.store_result("recording-save-settings", json!([patch]))?;
-        let memory_saving = profile_memory_saving();
-        if let Ok(mut meta) = self.meta.lock() { meta.memory_saving = memory_saving; }
         let reserved = reserved_accelerators(&self.store);
         let hotkeys = if self.enabled { self.hotkeys.reload(&settings, &reserved) }
             else { self.meta.lock().map(|meta| meta.hotkeys.clone()).unwrap_or_else(|_| json!({"registered":{},"conflicts":{},"error":null})) };
         self.set_hotkey_state(hotkeys.clone());
         self.update_demand();
-        if memory_saving {
-            let _ = self.engine.shutdown_if_idle(&self.store, true);
-        }
+        let _ = self.engine.shutdown_if_idle(&self.store);
         emit_recording_settings(&self.app, &settings);
         self.emit_current_state();
         Ok(json!({"settings":settings,"hotkeys":hotkeys}))
@@ -321,7 +292,7 @@ impl RecordingHub {
         match self.engine.start(&self.store, &merged_output(&settings, &output), "video") {
             Ok(state) => Ok(json!({"state":state,"outputPath":Path::new(&output).file_name().map(|value| value.to_string_lossy()).unwrap_or_default()})),
             Err(error) => {
-                let _ = self.engine.shutdown_if_idle(&self.store, self.memory_saving());
+                let _ = self.engine.shutdown_if_idle(&self.store);
                 Err(error.message)
             }
         }
@@ -335,7 +306,7 @@ impl RecordingHub {
         match self.engine.start(&self.store, &settings, "replay") {
             Ok(state) => Ok(json!({"state":state,"outputPath":Value::Null})),
             Err(error) => {
-                let _ = self.engine.shutdown_if_idle(&self.store, self.memory_saving());
+                let _ = self.engine.shutdown_if_idle(&self.store);
                 Err(error.message)
             }
         }
@@ -351,12 +322,12 @@ impl RecordingHub {
         };
         let state = self.engine.stop(&self.store, mode).map_err(|error| error.message)?;
         if mode == Some("replay") {
-            let _ = self.engine.shutdown_if_idle(&self.store, self.memory_saving());
+            let _ = self.engine.shutdown_if_idle(&self.store);
             return Ok(state);
         }
         let completed = self.engine.take_completed("video");
         let Some(completed) = completed else {
-            let _ = self.engine.shutdown_if_idle(&self.store, self.memory_saving());
+            let _ = self.engine.shutdown_if_idle(&self.store);
             return Ok(state);
         };
         let settings = self.settings()?;
@@ -369,11 +340,11 @@ impl RecordingHub {
             if let Ok(metadata) = self.persist_clip_metadata(&root, output, &completed) {
                 let mut state = state;
                 state["completedClip"] = metadata.get("clip").cloned().unwrap_or(Value::Null);
-                let _ = self.engine.shutdown_if_idle(&self.store, self.memory_saving());
+                let _ = self.engine.shutdown_if_idle(&self.store);
                 return Ok(state);
             }
         }
-        let _ = self.engine.shutdown_if_idle(&self.store, self.memory_saving());
+        let _ = self.engine.shutdown_if_idle(&self.store);
         Ok(state)
     }
 
@@ -387,7 +358,7 @@ impl RecordingHub {
             return Ok(json!({"started":false,"reason":"already-active","state":before}));
         }
         let result = self.engine.start(&self.store, &settings, "replay");
-        let _ = self.engine.shutdown_if_idle(&self.store, self.memory_saving());
+        let _ = self.engine.shutdown_if_idle(&self.store);
         match result {
             Ok(state) => Ok(json!({"started":true,"reason":Value::Null,"state":state})),
             Err(error) => Err(error.message),
@@ -421,7 +392,7 @@ impl RecordingHub {
                 "instantReplaySave": self.engine.snapshot().get("instantReplaySave").cloned().unwrap_or(Value::Null),
             }))
         })();
-        let _ = self.engine.shutdown_if_idle(&self.store, self.memory_saving());
+        let _ = self.engine.shutdown_if_idle(&self.store);
         result
     }
 
@@ -496,9 +467,6 @@ impl RecordingHub {
         Ok(value.get("result").cloned().unwrap_or(value))
     }
 
-    fn memory_saving(&self) -> bool {
-        self.meta.lock().map(|meta| meta.memory_saving).unwrap_or(false)
-    }
 
     fn set_hotkey_state(&self, state: Value) {
         if let Ok(mut meta) = self.meta.lock() { meta.hotkeys = state; }
@@ -571,7 +539,7 @@ impl RecordingHub {
             _ => return,
         }
         if action == "saveClip" || error.is_some() {
-            let _ = self.engine.shutdown_if_idle(&self.store, self.memory_saving());
+            let _ = self.engine.shutdown_if_idle(&self.store);
         }
         let state = self.engine.snapshot();
         let mut result = json!({
@@ -616,7 +584,7 @@ impl RecordingHub {
 
 fn validate_patch(patch: &mut Value) -> Result<(), String> {
     const KEYS: &[&str] = &["location","runtimePath","mode","fps","resolution","encoderId","rateControl","bitrateKbps",
-        "maxBitrateKbps","rateControlQuality","captureTarget","captureColorMode","showCursor","memorySavingMode",
+        "maxBitrateKbps","rateControlQuality","keyframeIntervalSec","targetUsage","bFrames","captureTarget","captureColorMode","showCursor",
         "replayLengthSec","instantReplayAutoStart","replayMarkersEnabled","hotkeys","audio"];
     let object = patch.as_object().cloned().ok_or("recording-settings-save: patch must be an object")?;
     for key in object.keys() {
@@ -669,10 +637,25 @@ fn validate_patch(patch: &mut Value) -> Result<(), String> {
         && object.get("rateControlQuality").and_then(Value::as_f64).is_some_and(|value| value > 51.0) {
         return Err("recording-settings-save: ICQ quality must be an integer from 1 to 51".into());
     }
+    if let Some(value) = object.get("keyframeIntervalSec") {
+        if !value.is_null() && !value.as_f64().is_some_and(|value| value.fract() == 0.0 && matches!(value, 1.0 | 2.0 | 4.0 | 6.0)) {
+            return Err("recording-settings-save: invalid keyframe interval".into());
+        }
+    }
+    if let Some(value) = object.get("targetUsage") {
+        if !value.is_null() && !matches!(value.as_str(), Some("quality" | "balanced" | "speed")) {
+            return Err("recording-settings-save: invalid target usage".into());
+        }
+    }
+    if let Some(value) = object.get("bFrames") {
+        if !value.is_null() && !value.as_f64().is_some_and(|value| value.fract() == 0.0 && matches!(value, 0.0 | 1.0 | 2.0 | 3.0)) {
+            return Err("recording-settings-save: invalid B-frames value".into());
+        }
+    }
     if let Some(value) = object.get("captureColorMode") {
         if !matches!(value.as_str(), Some("auto" | "sdr" | "hdr")) { return Err("recording-settings-save: invalid capture color mode".into()); }
     }
-    for key in ["showCursor", "memorySavingMode", "instantReplayAutoStart", "replayMarkersEnabled"] {
+    for key in ["showCursor", "instantReplayAutoStart", "replayMarkersEnabled"] {
         if let Some(value) = object.get(key) {
             if !value.is_boolean() { return Err(format!("recording-settings-save: {key} must be a boolean")); }
         }
@@ -746,9 +729,8 @@ fn recording_state_label_allowed(label: &str, native_pill_owner: bool) -> bool {
 
 fn emit_state(meta: &Arc<Mutex<Meta>>, app: &AppHandle, host_events: &mpsc::SyncSender<(String, String, Value)>,
     native_pill_owner: bool, mut state: Value) {
-    let (memory_saving, hotkeys) = meta.lock().map(|meta| (meta.memory_saving, meta.hotkeys.clone()))
-        .unwrap_or((false, json!({"registered":{},"conflicts":{},"error":null})));
-    state["memorySavingMode"] = json!(memory_saving);
+    let hotkeys = meta.lock().map(|meta| meta.hotkeys.clone())
+        .unwrap_or_else(|_| json!({"registered":{},"conflicts":{},"error":null}));
     state["hotkeys"] = hotkeys;
     if let Ok(args) = encode_json(&json!([state.clone()])) {
         let event = json!({"channel":"recording:state","args":args});
@@ -839,10 +821,6 @@ fn profile_settings() -> Value {
     let root = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("ArcPower");
     std::fs::read_to_string(root.join("settings.json")).ok()
         .and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_else(|| json!({}))
-}
-
-fn profile_memory_saving() -> bool {
-    profile_settings().get("memorySavingMode").and_then(Value::as_bool) == Some(true)
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 // The supervised manual-apply window (Task B, B4b).
 //
 // A manual Tuning apply writes the driver and - only when the user opted in -
-// asks the host for one short validation stress test. This module is the
+// asks the host for one short stability test as validation. This module is the
 // DISPLAY-ONLY state machine for that window: it decides what the banner says
 // and which recovery action it may offer, from the host's own run status and
 // revert fields.
@@ -29,25 +29,36 @@ import {
   revertSuffix, stabilityAbortReasonCopy, stabilityRevertFields,
   type StabilityRevert,
 } from './stability-outcome.ts';
+import { stabilityTestSummary, type StabilityTestParams } from './stability-copy.ts';
 
-/** The supervised stress test's cadence: the same cadence every Auto Tuning
+/** The supervised stability test's cadence: the same cadence every Auto Tuning
  *  window asks for (never a page-local literal). */
 export const TUNING_SOAK_CADENCE_MS = AUTO_OC_CADENCE_MS;
 /**
- * One manual apply gets the SAME window Auto Tuning's final validation runs.
+ * One manual apply gets the SAME window Auto Tuning's final stability test runs.
  * 60 s is the window that actually catches the VRAM instability (2475 MHz) on
  * the user's machine; a shorter window let a marginal tuning pass by luck.
  */
 export const TUNING_SOAK_DURATION_SEC = AUTO_OC_FINAL_VALIDATION_SEC;
 /**
  * The workload's probe cadence for the supervised window: one render-integrity
- * readback per submission (interval 1) - the cadence the final validation's
+ * readback per submission (interval 1) - the cadence the final stability test's
  * combined session uses. The native default (8) produced ~1 check/s, which a
  * 1/64-per-check corruption can pass by luck. Interval 1 measures ~2.5–3
  * checks/s (~183 checks per 60 s): two readback slots and ~794 ms readback
  * age cap the completed readback rate.
  */
 export const TUNING_SOAK_PROBE_INTERVAL = 1;
+/**
+ * The supervised window's REAL request values, in the shared summary order
+ * (duration · load · cadence): the same 60 s autonomous window at the same
+ * cadence as Auto Tuning's final stability test.
+ */
+export const TUNING_SOAK_PARAMS: StabilityTestParams = {
+  durationSec: TUNING_SOAK_DURATION_SEC,
+  loadProfile: 'autonomous',
+  cadenceMs: TUNING_SOAK_CADENCE_MS,
+};
 /**
  * A validation claim needs measured coverage AND measured load. 150 checks is
  * five times the interval-8 default's ~30-check window; the rate alternative
@@ -73,7 +84,7 @@ export const TUNING_SOAK_REVERT_GRACE_MS = 25_000;
 
 /**
  * The payload keys a supervised window guards. A write that landed one of
- * these changed the GPU's tuning surface and must be stress tested; the companion
+ * these changed the GPU's tuning surface and must run a stability test; the companion
  * keys (vfCurveBaseline, vfCurveResetToDefault) are not controls themselves.
  */
 export const TUNING_SOAK_CONTROLS: readonly string[] = [
@@ -83,10 +94,10 @@ export const TUNING_SOAK_CONTROLS: readonly string[] = [
 
 /** The Apply card's opt-in toggle label. Shared so the page and its tests
  *  cannot drift apart. */
-export const TUNING_STRESS_TEST_OPT_IN_LABEL = 'Run stress test after apply';
+export const TUNING_STRESS_TEST_OPT_IN_LABEL = 'Run stability test after apply';
 
 /**
- * Whether a landed apply must open the supervised stress test.
+ * Whether a landed apply must open the supervised stability test.
  *
  * The test is OPT-IN and never runs for a write that leaves the tuning surface
  * at stock: a reset-to-default, a stock-equalling apply, or a GPU-lock apply
@@ -483,7 +494,7 @@ export function refuseTuningSupervise(state: TuningSuperviseState, reason: unkno
     resetPrompt: true,
     refusedStart: true,
     appliedUnvalidated: true,
-    detail: 'The supervised stress test could not start: ' + sentence(reasonText(reason))
+    detail: 'The stability test could not start: ' + sentence(reasonText(reason))
       + ' The tuning is applied but NOT validated; reset it to return to stock.',
   };
 }
@@ -506,7 +517,7 @@ export function loseTuningSupervise(state: TuningSuperviseState, reason: unknown
     // read as "the tuning was kept".
     outcomeUnknown: true,
     appliedUnvalidated: true,
-    detail: 'The supervised stress test could not be confirmed: ' + sentence(reasonText(reason))
+    detail: 'The stability test could not be confirmed: ' + sentence(reasonText(reason))
       + ' The tuning is applied but NOT validated, and its outcome is unknown.',
   };
 }
@@ -615,7 +626,7 @@ export function advanceTuningSupervise(
       outcomeUnknown: true,
       appliedUnvalidated: true,
       ...evidence,
-      detail: 'The host no longer tracks this stress test run, so its outcome is UNKNOWN.'
+      detail: 'The host no longer tracks this stability test run, so its outcome is UNKNOWN.'
         + ' The tuning is applied but NOT validated — reset it or check the controls before the next apply.',
     };
   }
@@ -653,7 +664,7 @@ export function advanceTuningSupervise(
         resetPrompt: true,
         outcomeUnknown: true,
         ...evidence,
-        detail: 'The host did not confirm that this stress test run belongs to this GPU,'
+        detail: 'The host did not confirm that this stability test run belongs to this GPU,'
           + ' so this tuning is not validated.',
       };
     }
@@ -714,7 +725,7 @@ export function advanceTuningSupervise(
       revert: null,
       resetPrompt: false,
       ...evidence,
-      detail: 'The ' + durationSec + ' s supervised stress test passed ('
+      detail: 'The ' + durationSec + ' s stability test passed ('
         + coverage.text + '); the tuning stays applied.',
     };
   }
@@ -767,7 +778,7 @@ export function dismissTuningSupervise(state: TuningSuperviseState): TuningSuper
   return { ...state, dismissed: true };
 }
 
-/** The user chose "Revert now": the host is ending the stress test and its
+/** The user chose "Revert now": the host is ending the stability test and its
  *  revert-on-abort policy is restoring the last verified tuning. */
 export function requestTuningSuperviseRevert(state: TuningSuperviseState): TuningSuperviseState {
   if (state.phase !== 'soaking' || state.revertRequested) return state;
@@ -945,8 +956,8 @@ export function tuningSuperviseView(
       if (state.runId === null) {
         return {
           visible: true,
-          title: 'Supervised Stress Test',
-          message: 'Starting the supervised stress test…',
+          title: 'Stability test',
+          message: 'Starting the stability test… ' + stabilityTestSummary(TUNING_SOAK_PARAMS),
           tone: 'info',
           progress: null,
           actions: [{ id: 'cancel', label: 'Cancel', tone: 'ghost' }],
@@ -956,7 +967,7 @@ export function tuningSuperviseView(
       if (state.revertRequested) {
         return {
           visible: true,
-          title: 'Supervised Stress Test',
+          title: 'Stability test',
           message: 'Reverting the tuning now…',
           tone: 'info',
           progress: null,
@@ -970,14 +981,16 @@ export function tuningSuperviseView(
         : Math.max(0, nowMs - state.startedAtMs) / 1000;
       return {
         visible: true,
-        title: 'Supervised Stress Test',
+        title: 'Stability test',
         // The remaining seconds always name their window, so a mid-run
         // "next 10 s" can never be read as a 10 s test.
         message: remaining > 0
           ? 'Keeping this tuning if the next ' + remaining + ' s stay clean'
-            + (remaining < state.durationSec ? ' (of the ' + state.durationSec + ' s test)' : '')
+            + (remaining < state.durationSec
+              ? ' (test: ' + stabilityTestSummary({ ...TUNING_SOAK_PARAMS, durationSec: state.durationSec }) + ')'
+              : '')
             + ' — Revert now'
-          : 'Finishing the supervised stress test — Revert now',
+          : 'Finishing the stability test — Revert now',
         tone: 'info',
         progress: state.durationSec > 0
           ? Math.min(1, Math.max(0, elapsedSec / state.durationSec))
@@ -1023,12 +1036,12 @@ export function tuningSuperviseView(
       return {
         visible: true,
         // A refused start is not a failed test, and a lost run is NOT "kept
-        // without a stress test": each state names itself exactly.
+        // without a stability test": each state names itself exactly.
         title: state.refusedStart
-          ? 'Stress Test could not start'
+          ? 'Stability test could not start'
           : state.outcomeUnknown
-            ? 'Stress Test outcome unknown'
-            : state.resetPrompt ? 'Stress Test did not pass' : 'Tuning kept without a stress test',
+            ? 'Stability test outcome unknown'
+            : state.resetPrompt ? 'Stability test did not pass' : 'Tuning kept without a stability test',
         message: state.detail + suffix,
         tone: state.resetPrompt ? 'error' : 'info',
         progress: null,
@@ -1041,7 +1054,7 @@ export function tuningSuperviseView(
 }
 
 /**
- * Whether a landed GPU-lock pair needs the supervised stress test.
+ * Whether a landed GPU-lock pair needs the supervised stability test.
  *
  * A real lock pins the clock/voltage (a wrong pair is a high-risk write), so
  * it is tested like any other landed control. The clamped { 0 V, 0 MHz } pair
@@ -1059,7 +1072,7 @@ export function lockApplyNeedsSoak(
 /**
  * Which tuning controls this apply actually landed.
  *
- * A no-op write changed nothing and needs no stress test; the page passes its
+ * A no-op write changed nothing and needs no stability test; the page passes its
  * own no-op test. An absent per-control block is no evidence, so nothing is
  * reported as landed. `stateIsStock` is the post-write verdict from the app's
  * own stock comparison: a write that leaves the surface at stock (a reset to
@@ -1121,31 +1134,31 @@ function stressVerdictText(
     case 'aborted': {
       const copy = stabilityAbortReasonCopy(abortReason, abortDetails);
       const prefix = 'Aborted — ';
-      if (copy.startsWith(prefix)) return 'The stress test aborted — ' + copy.slice(prefix.length);
+      if (copy.startsWith(prefix)) return 'The stability test aborted — ' + copy.slice(prefix.length);
       return workloadReason === null
-        ? 'The stress test aborted'
-        : 'The stress test aborted — ' + workloadReason;
+        ? 'The stability test aborted'
+        : 'The stability test aborted — ' + workloadReason;
     }
-    case 'cancelled': return 'The stress test was cancelled';
+    case 'cancelled': return 'The stability test was cancelled';
     case 'no-workload':
       return workloadReason === null
-        ? 'No GPU workload was detected during the stress test'
-        : 'No GPU workload was detected during the stress test — ' + workloadReason;
+        ? 'No GPU workload was detected during the stability test'
+        : 'No GPU workload was detected during the stability test — ' + workloadReason;
     case 'unavailable':
       return workloadReason === null
-        ? 'The stress test could not measure this GPU'
-        : 'The stress test could not measure this GPU — ' + workloadReason;
-    case 'warning': return 'The stress test finished with threshold warnings';
+        ? 'The stability test could not measure this GPU'
+        : 'The stability test could not measure this GPU — ' + workloadReason;
+    case 'warning': return 'The stability test finished with threshold warnings';
     case 'failed':
       return workloadReason === null
-        ? 'The stress test failed'
-        : 'The stress test failed — ' + workloadReason;
-    case 'completed': return 'The stress test finished without a pass verdict';
-    case 'passed': return 'The stress test passed';
+        ? 'The stability test failed'
+        : 'The stability test failed — ' + workloadReason;
+    case 'completed': return 'The stability test finished without a pass verdict';
+    case 'passed': return 'The stability test passed';
     default:
       return workloadReason === null
-        ? 'The stress test ended without a verdict'
-        : 'The stress test ended without a verdict — ' + workloadReason;
+        ? 'The stability test ended without a verdict'
+        : 'The stability test ended without a verdict — ' + workloadReason;
   }
 }
 

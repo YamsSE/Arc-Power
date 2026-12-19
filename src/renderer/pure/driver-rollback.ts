@@ -110,6 +110,35 @@ export function catalogRollbackTarget(installed: string, versions: readonly stri
   return best;
 }
 
+/**
+ * Honest user copy for a failed release load (rollback or detail view).
+ * The backend distinguishes "version not in the current catalog" from
+ * transport failures; everything else gets a verify-and-retry message.
+ * Raw backend strings are matched for classification but never shown.
+ */
+export function rollbackErrorCopy(version: string, err: unknown): string {
+  const message = err instanceof Error
+    ? err.message
+    : typeof err === 'string'
+      ? err
+      : err && typeof err === 'object' && 'message' in err
+        ? String((err as { message?: unknown }).message ?? '')
+        : '';
+  const name = err && typeof err === 'object' && 'name' in err
+    ? String((err as { name?: unknown }).name ?? '')
+    : '';
+  if (message.includes('not available in the official catalog')) {
+    return `Intel driver ${version} isn't available in Intel's current catalog. It may have been removed or isn't offered for this device — check Intel's download page, then try again.`;
+  }
+  const transport = err instanceof TypeError
+    || name === 'AbortError'
+    || name === 'TimeoutError'
+    || /fetch|network|offline|timed?\s*out|connection|ECONN|ENOTFOUND|load failed/i.test(message);
+  if (transport) {
+    return `Could not load Intel driver ${version}. Check your connection and try again.`;
+  }
+  return `Couldn't verify Intel driver ${version} against Intel's catalog. Please try again.`;
+}
 /** A rollback is only offered when the target is strictly older and orderable. */
 export function shouldOfferRollback(
   installed: string,

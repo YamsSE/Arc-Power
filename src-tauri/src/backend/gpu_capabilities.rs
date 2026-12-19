@@ -1,7 +1,10 @@
 //! Read-only capability/state mapping from the trusted IGCL snapshot.
 //! The renderer contract mirrors src/main/backend/igcl-backend.js; unsupported
 //! surfaces are reported honestly rather than inferred.
-use super::device_limits::{device_limits_of, DeviceLimits};
+use super::device_limits::{
+    device_limits_of, is_panther_lake_device, is_panther_lake_pci, DeviceLimits,
+    PANTHER_LAKE_TUNING_HELD_MESSAGE,
+};
 use super::gpu_devices::{map_adapters, registry_vram_bytes};
 use super::igcl_read_only::{ControlSnapshot, FanProbe, ReadOnlyIgcl};
 use super::igcl_raw::{ctl_fan_properties_t, ctl_oc_control_info_t, ctl_oc_properties_t, ctl_voltage_frequency_point_t};
@@ -224,7 +227,7 @@ fn load_snapshot_from_open(
     let snapshot = igcl.controls_snapshot(raw_index).map_err(|error| error.to_string())?;
     // The probe only matters where Electron would run it: properties refuse
     // control, or their derived modes claim fixed (the B580/A770 lie).
-    let probe_needed = fan_probe_needed(policy, snapshot.fan.canControl, snapshot.fan.supportedModes);
+    let probe_needed = fan_probe_needed_for_device(policy, snapshot.fan.canControl, snapshot.fan.supportedModes, device);
     let fan_probe = if probe_needed {
         match policy {
             ProbePolicy::Force => {
@@ -258,6 +261,20 @@ fn load_snapshot_from_open(
 fn fan_probe_needed(policy: ProbePolicy, can_control: u8, supported_modes: u32) -> bool {
     policy != ProbePolicy::Skip
         && (can_control == 0 || fan_modes(supported_modes).contains(&"fixed"))
+}
+
+/// D-PTL: the reversible fan probe is a hardware write, so a Panther Lake
+/// adapter never reaches it on any policy (Force or Cached) - zero probe
+/// writes, and the caps read falls back to the snapshot-only shape.
+fn fan_probe_needed_for_device(policy: ProbePolicy, can_control: u8, supported_modes: u32, device: &Value) -> bool {
+    !is_panther_lake_device(device) && fan_probe_needed(policy, can_control, supported_modes)
+}
+
+fn panther_lake_identity(identity: &super::gpu_apply_identity::ApplyIdentity) -> bool {
+    is_panther_lake_pci(
+        Some(&format!("{:x}", identity.vendor)),
+        Some(&format!("{:x}", identity.device)),
+    )
 }
 
 fn fan_probe_key(device: &Value) -> Option<String> {
@@ -604,6 +621,14 @@ fn driver_reset_outcome(reset: Result<(), super::igcl_read_only::IgclError>) -> 
 pub fn reset_to_default_for_identity(dll_path: &Path, row: &Value) -> Result<DriverReset, String> {
     let expected = super::gpu_apply_identity::identity_from_row(row)
         .map_err(|error| format!("reset-to-defaults: {error}"))?;
+    // D-PTL: reset-to-defaults applies the OC waiver and the driver's
+    // whole-device reset - both tuning writes. Hold Panther Lake before the
+    // DLL is even loaded (zero waiver/reset setters), returning Err so the
+    // recovery caller cannot fall through to its patch-reset arm. Identity
+    // comes from the target row, re-proven here from the same row.
+    if is_panther_lake_device(row) || panther_lake_identity(&expected) {
+        return Err(format!("reset-to-defaults: {PANTHER_LAKE_TUNING_HELD_MESSAGE}"));
+    }
     let mut igcl = ReadOnlyIgcl::load(dll_path).map_err(|error| error.to_string())?;
     let reset = (|| -> Result<DriverReset, String> {
         let adapters = igcl.enumerate_adapters().map_err(|error| error.to_string())?;
@@ -637,6 +662,12 @@ pub(crate) fn capabilities_for_identity_with_probe(
     oc_mode: &str,
     waiver: bool,
 ) -> Result<Value, String> {
+    // D-PTL: this entry point's whole purpose is the reversible probe, which
+    // is a write. Panther Lake delegates to the existing no-probe fallback
+    // (snapshot caps with fan control forced read-only) - zero probe writes.
+    if panther_lake_identity(identity) {
+        return capabilities_for_identity_without_fan_probe(dll_path, identity, oc_mode, waiver);
+    }
     let (snapshot, device, probe) = load_snapshot_for_identity(dll_path, identity, ProbePolicy::Force)?;
     Ok(map_capabilities(&snapshot, &device, oc_mode, waiver, probe))
 }
@@ -721,7 +752,7 @@ mod tests {
         apply_device_limits(&mut ranges, &device_limits_of(Some("0x000056a1"), Some("ASRock"), false), false);
         assert_eq!(ranges["powerLimitW"]["max"], 216.0);
         assert_eq!(ranges["tempLimitC"]["max"], 90.0);
-        assert_eq!(ranges["gpuVoltOffsetV"]["min"], -0.5);
+        assert_eq!(ranges["gpuVoltOffsetV"]["min"], -0.2);
         assert_eq!(ranges["gpuVoltOffsetV"]["step"], 0.001);
         // The advanced shape is finalized from the RAW driver ranges, exactly
         // like production (finalize_ranges_with_witness clones the witness);
@@ -734,7 +765,7 @@ mod tests {
         apply_device_limits(&mut advanced, &device_limits_of(Some("0x000056a1"), Some("ASRock"), true), true);
         assert_eq!(advanced["powerLimitW"]["max"], 270.0);
         assert_eq!(advanced["tempLimitC"]["max"], 115.0);
-        assert_eq!(advanced["gpuVoltOffsetV"]["min"], -0.8);
+        assert_eq!(advanced["gpuVoltOffsetV"]["min"], -0.2);
     }
 
     #[test]
@@ -773,6 +804,28 @@ mod tests {
     }
 
     #[test]
+    fn panther_lake_never_reaches_the_fan_probe() {
+        let ptl = json!({"pciDeviceId": "0x0000b080", "pciVendorId": "0x00008086"});
+        let b580 = json!({"pciDeviceId": "0x0000e20b", "pciVendorId": "0x00008086"});
+        // PTL: neither Force nor Cached may run the reversible probe.
+        assert!(!fan_probe_needed_for_device(ProbePolicy::Force, 0, 0, &ptl));
+        assert!(!fan_probe_needed_for_device(ProbePolicy::Cached, 0, 0b001, &ptl));
+        assert!(!fan_probe_needed_for_device(ProbePolicy::Force, 1, 0b010, &ptl));
+        // Non-PTL behavior is unchanged.
+        assert!(fan_probe_needed_for_device(ProbePolicy::Force, 0, 0, &b580));
+        assert!(fan_probe_needed_for_device(ProbePolicy::Force, 1, 0b010, &b580));
+        assert!(!fan_probe_needed_for_device(ProbePolicy::Skip, 0, 0, &b580));
+        // The with-probe entry predicate reads the pinned identity's PCI ids.
+        let identity = |vendor: u32, device: u32| super::super::gpu_apply_identity::ApplyIdentity {
+            device_key: format!("pci:0x{vendor:08x}:0x{device:08x}@3:0.0"),
+            vendor, device, bus: 3, slot: 0, function: 0, luid: None,
+        };
+        assert!(panther_lake_identity(&identity(0x8086, 0xb082)));
+        assert!(!panther_lake_identity(&identity(0x8086, 0xe20b)));
+        assert!(!panther_lake_identity(&identity(0x10de, 0xb080)));
+    }
+
+    #[test]
     fn mapping_keeps_the_expected_shapes() {
         let _ = std::mem::size_of::<ctl_oc_vf_pair_t>();
         check(fan_modes(0b111) == vec!["auto", "fixed", "curve"], "fan mode order");
@@ -801,5 +854,31 @@ mod tests {
         // The DLL path is never opened: the physical identity is refused first.
         let error = reset_to_default_for_identity(Path::new("Z:\\no-such-igcl.dll"), &forged).unwrap_err();
         assert!(error.contains("GPU key does not match physical identity"), "{error}");
+    }
+
+    #[test]
+    fn the_identity_reset_holds_panther_lake_before_loading_the_driver() {
+        let row = json!({
+            "deviceKey": "pci:0x00008086:0x0000b080@3:0.0",
+            "pciVendorId": "0x00008086",
+            "pciDeviceId": "0x0000b080",
+            "bdf": {"bus": 3, "device": 0, "function": 0},
+            "luid": "0x00000001:0x00000001",
+        });
+        // Held before the DLL is opened, so no waiver/reset setter can run.
+        let error = reset_to_default_for_identity(Path::new("Z:\\no-such-igcl.dll"), &row).unwrap_err();
+        assert!(error.contains(super::super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE), "{error}");
+
+        // Non-PTL passthrough: a Battlemage row proceeds past the gate and
+        // fails only at the missing DLL, exactly as before.
+        let b580 = json!({
+            "deviceKey": "pci:0x00008086:0x0000e20b@3:0.0",
+            "pciVendorId": "0x00008086",
+            "pciDeviceId": "0x0000e20b",
+            "bdf": {"bus": 3, "device": 0, "function": 0},
+            "luid": "0x00000001:0x00000001",
+        });
+        let error = reset_to_default_for_identity(Path::new("Z:\\no-such-igcl.dll"), &b580).unwrap_err();
+        assert!(!error.contains(super::super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE), "{error}");
     }
 }

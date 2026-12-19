@@ -4,6 +4,14 @@
 // button exposes aria-pressed so assistive tech sees the selected state, and
 // the existing .oc-mode-toggle/.oc-mode-btn styles provide the app's compact
 // pill look without a new type scale.
+//
+// Migrated hand-rolled sites (graphics/monitoring view toggles, the tuning
+// lock + VF-curve + OC-mode toggles, the advanced-overlay OC toggle, and the
+// profiles view toggle) pass rootClass/buttonClass verbatim plus datasetName
+// and noLabelSpan so their bespoke classes, dataset keys, titles and bare
+// text labels are preserved instead of inheriting the overlay look. External
+// sync goes through setValue/setDisabled (no onChange fires), and a site
+// whose handler can refuse a change reverts with setValue.
 
 import { el } from '../dom.ts';
 
@@ -29,12 +37,36 @@ export function createSegmentedControl<T extends string>(options: {
   ariaLabel: string;
   className?: string;
   onChange?: (value: T) => void;
+  /** Dataset key carrying the option value (default 'value'). */
+  datasetName?: string;
+  /**
+   * Full root class, replacing the default
+   * 'oc-mode-toggle overlay-segmented' (className is still appended). Sites
+   * whose hand-rolled root carried no overlay-segmented class pass their
+   * exact root class here.
+   */
+  rootClass?: string;
+  /**
+   * Full button class, replacing the default
+   * 'oc-mode-btn overlay-segmented-btn'.
+   */
+  buttonClass?: string;
+  /** Render the label as bare text instead of span.overlay-segmented-label. */
+  noLabelSpan?: boolean;
+  /** Omit the helper-derived per-button aria-label (the text content is the accessible name). */
+  noButtonAriaLabel?: boolean;
+  /** Omit the synthesized title tooltip (an explicit option.title still renders). */
+  noButtonTitle?: boolean;
+  /** Fire onChange on a same-value click too (default false: same-value clicks are ignored). */
+  fireOnSameValue?: boolean;
 }): SegmentedControl<T> {
   let value = options.value;
   let disabled = false;
   const buttons = new Map<T, HTMLButtonElement>();
+  const datasetName = options.datasetName ?? 'value';
+  const buttonClass = options.buttonClass ?? 'oc-mode-btn overlay-segmented-btn';
   const root = el('div', {
-    class: `oc-mode-toggle overlay-segmented${options.className ? ` ${options.className}` : ''}`,
+    class: `${options.rootClass ?? 'oc-mode-toggle overlay-segmented'}${options.className ? ` ${options.className}` : ''}`,
     role: 'group',
     'aria-label': options.ariaLabel,
   });
@@ -51,17 +83,20 @@ export function createSegmentedControl<T extends string>(options: {
   for (const option of options.options) {
     const button = el('button', {
       type: 'button',
-      class: 'oc-mode-btn overlay-segmented-btn',
-      dataset: { value: option.value },
-      'aria-label': option.title ?? option.label,
-      title: option.title ?? option.label,
+      class: buttonClass,
+      dataset: { [datasetName]: option.value },
+      'aria-label': options.noButtonAriaLabel ? undefined : (option.title ?? option.label),
+      title: options.noButtonTitle ? option.title : (option.title ?? option.label),
       disabled: option.disabled === true,
     }, [
       option.icon ?? null,
-      el('span', { class: 'overlay-segmented-label', text: option.label }),
+      options.noLabelSpan
+        ? document.createTextNode(option.label)
+        : el('span', { class: 'overlay-segmented-label', text: option.label }),
     ]);
     button.addEventListener('click', () => {
-      if (disabled || option.disabled === true || option.value === value) return;
+      if (disabled || option.disabled === true) return;
+      if (option.value === value && options.fireOnSameValue !== true) return;
       value = option.value;
       sync();
       options.onChange?.(value);

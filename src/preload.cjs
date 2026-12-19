@@ -70,10 +70,15 @@ contextBridge.exposeInMainWorld('arcPower', {
     return () => ipcRenderer.removeListener('fan-resume:status', listener);
   },
   resetToDefaults: (deviceId) => ipcRenderer.invoke('reset-to-defaults', deviceId),
+  recoveryTransaction: (deviceId, request) => ipcRenderer.invoke('tuning-recovery-transaction', deviceId, request),
   waiverGet: (deviceId) => ipcRenderer.invoke('waiver-get', deviceId),
-  waiverAccept: (deviceId, expectedTarget) => expectedTarget === undefined
+  // The native handler validates deviceId AND uses expectedTarget for its
+  // same-target proof in Installed/Portable builds (it refuses when identity
+  // is unavailable), so the preload must forward it. Callers that have no
+  // target yet keep the one-argument form.
+  waiverAccept: (deviceId, expectedTarget) => (expectedTarget === undefined
     ? ipcRenderer.invoke('waiver-accept', deviceId)
-    : ipcRenderer.invoke('waiver-accept', deviceId, expectedTarget),
+    : ipcRenderer.invoke('waiver-accept', deviceId, expectedTarget)),
   telemetryStart: (deviceId, options) => ipcRenderer.invoke('telemetry-start', deviceId, options),
   telemetryLatest: (deviceId) => ipcRenderer.invoke('telemetry-latest', deviceId),
   // Basic Overlay secondary adapters; the selected main-device lane remains
@@ -121,6 +126,24 @@ contextBridge.exposeInMainWorld('arcPower', {
   // via shell.openExternal (STRICTLY validated in ipc-core.js: https: +
   // github.com + the /YamsSE/Arc-Power path).
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
+  // RGB MVP: the renderer supplies only a vendor key, never a path or URL;
+  // the native seam resolves the app (or its fixed page) host-side.
+  rgbVendorStatus: (vendor) => ipcRenderer.invoke('rgb-vendor-status', vendor),
+  rgbVendorOpen: (vendor) => ipcRenderer.invoke('rgb-vendor-open', vendor),
+  // Intel A770 LE native RGB: no path/serial ever crosses the bridge;
+  // the native seam enumerates the controller host-side.
+  intelRgbStatus: () => ipcRenderer.invoke('intel-rgb-status'),
+  intelRgbSet: (payload) => ipcRenderer.invoke('intel-rgb-set', payload),
+  intelRgbEffectPlay: (payload) => ipcRenderer.invoke('intel-rgb-effect-play', payload),
+  intelRgbEffectStop: () => ipcRenderer.invoke('intel-rgb-effect-stop'),
+  intelRgbEffectStatus: () => ipcRenderer.invoke('intel-rgb-effect-status'),
+  // Intel LE RGB profiles live in Arc Power (host sidecar), never on
+  // the card; these wrappers carry names/zones only, no file paths.
+  rgbProfileList: () => ipcRenderer.invoke('rgb-profile-list'),
+  rgbProfileSave: (payload) => ipcRenderer.invoke('rgb-profile-save', payload),
+  rgbProfileRename: (payload) => ipcRenderer.invoke('rgb-profile-rename', payload),
+  rgbProfileDelete: (payload) => ipcRenderer.invoke('rgb-profile-delete', payload),
+  rgbProfileSetStartup: (payload) => ipcRenderer.invoke('rgb-profile-set-startup', payload),
   intelDriverUpdateCheck: () => ipcRenderer.invoke('intel-driver-update-check'),
   intelDriverLibrary: (kind) => ipcRenderer.invoke('intel-driver-library', kind),
   intelDriverRelease: (kind, version) => ipcRenderer.invoke('intel-driver-release', kind, version),
@@ -155,6 +178,7 @@ contextBridge.exposeInMainWorld('arcPower', {
   // M4-D2/M4J: append one full telemetry sample as an aligned fixed-width
   // line (Log to file - monitor-YYYYMMDD.txt).
   monitorLogAppend: (sample) => ipcRenderer.invoke('monitor-log-append', sample),
+  monitorLogChooseFolder: () => ipcRenderer.invoke('monitor-log-choose-folder'),
   profilesList: () => ipcRenderer.invoke('profiles-list'),
   profilesSave: (profile) => ipcRenderer.invoke('profiles-save', profile),
   profilesUpdateSettings: (request) => ipcRenderer.invoke('profiles-update-settings', request),
@@ -376,6 +400,9 @@ contextBridge.exposeInMainWorld('arcPower', {
   trayMenuCommand: (command) => ipcRenderer.invoke('tray-menu-command', command),
   // M25: auto-update IPC (GitHub Releases check/download/install).
   updateCheck: (intent = 'startup') => ipcRenderer.invoke('update:check', { intent }),
+  changelogLatest: (version) => version === undefined
+    ? ipcRenderer.invoke('changelog:latest')
+    : ipcRenderer.invoke('changelog:latest', version),
   updateDownload: (assetUrl) => ipcRenderer.invoke('update:download', assetUrl),
   updateInstall: (token) => ipcRenderer.invoke('update:install', token),
 });

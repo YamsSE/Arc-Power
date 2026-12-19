@@ -1,156 +1,31 @@
 {
-    "name":  "arc-power",
-    "version":  "1.4.1",
-    "license":  "GPL-2.0-only",
-    "private":  true,
-    "description":  "Arc Power",
-    "type":  "module",
-    "main":  "src/main/main.js",
-    "engines":  {
-                    "node":  "\u003e=20"
-                },
-    "scripts":  {
-                    "start":  "electron .",
-                    "smoke":  "electron . --headless",
-                    "smoke:mock":  "electron . --headless --mock",
-                    "make:icon":  "node scripts/make-icon.js",
-                    "make:og":  "electron scripts/make-og.js",
-                    "make:banner":  "electron scripts/make-banner.js",
-                    "build:renderer":  "esbuild src/renderer/app.ts --bundle --outfile=src/renderer/out/app.js --format=iife --target=chrome138 && esbuild src/renderer/overlay.ts --bundle --outfile=src/renderer/out/overlay.js --format=iife --target=chrome138 && esbuild src/renderer/advanced-overlay.ts --bundle --outfile=src/renderer/out/advanced-overlay.js --format=iife --target=chrome138 && esbuild src/renderer/recording-toast.ts --bundle --outfile=src/renderer/out/recording-toast.js --format=iife --target=chrome138 && esbuild src/renderer/recording-status-pill.ts --bundle --outfile=src/renderer/out/recording-status-pill.js --format=iife --target=chrome138 && esbuild src/renderer/tray-menu.ts --bundle --outfile=src/renderer/out/tray-menu.js --format=iife --target=chrome138",
-                    "typecheck":  "tsc --noEmit",
-                    "dist":  "node scripts/build-tauri-dist.mjs"
-                },
-    "build":  {
-                  "appId":  "com.yams.arcpower.desktop.v5",
-                  "productName":  "Arc Power",
-                  "icon":  "build/icon.ico",
-                  "files":  [
-                                "src/**/*",
-                                "!src/main/sharpening-postprocess.js",
-                                "!src/main/sharpening-runtime.js",
-                                "!src/main/sharpening-runtime/build-source-runtime.ps1",
-                                "!src/main/sharpening-runtime/source-build-local.patch",
-                                "!src/main/sharpening-runtime/SUBMODULE-SHAs.txt",
-                                "!src/main/sharpening-runtime/PROVENANCE.md",
-                                "!src/main/sharpening-runtime/build.log",
-                                "!src/main/sharpening-runtime/ArcPower.ScreenSharpen.cpp",
-                                "!src/main/sharpening-runtime/build-screen-sharpen.ps1",
-                                "!src/main/sharpening-runtime/managed-control-client.cpp",
-                                "!src/main/sharpening-runtime/managed-control-client.README.md",
-                                "!src/main/sharpening-runtime/build-managed-control-client.ps1",
-                                "!src/main/sharpening-runtime/managed-game-launcher.cpp",
-                                "!src/main/sharpening-runtime/build-managed-game-launcher.ps1",
-                                "!src/main/sharpening-runtime/*.obj",
-                                "!src/main/backend/presentmon/**",
-                                "!src/main/telemetry/lhm-runtime/**",
-                                "!src/main/fps-etw.js",
-                                "!src/main/fps-pm.js",
-                                "!src/main/pm-bindings.js",
-                                "!src/main/pm-service.js",
-                                "!src/renderer/pure/presentmon-csv.ts",
-                                "!src/renderer/pure/fps-pm-layout.ts",
-                                "src/main/backend/IntelMSR.bin",
-                                "src/main/backend/AMDFamily17.bin",
-                                "src/main/backend/COPYING",
-                                "src/main/backend/PawnIO_setup.exe",
-                                "THIRD_PARTY_NOTICES.txt",
-                                "LICENSES/MPL-2.0.txt",
-                                "LICENSE",
-                                "package.json",
-                                "!node_modules/koffi/CHANGELOG.md",
-                                "!node_modules/koffi/README.md",
-                                "!node_modules/koffi/index.d.ts",
-                                "!node_modules/koffi/doc/**",
-                                "!node_modules/koffi/src/**",
-                                "!node_modules/koffi/lib/**",
-                                "!node_modules/koffi/vendor/**",
-                                "!node_modules/koffi/build/koffi/darwin_arm64/**",
-                                "!node_modules/koffi/build/koffi/darwin_x64/**",
-                                "!node_modules/koffi/build/koffi/freebsd_arm64/**",
-                                "!node_modules/koffi/build/koffi/freebsd_ia32/**",
-                                "!node_modules/koffi/build/koffi/freebsd_x64/**",
-                                "!node_modules/koffi/build/koffi/linux_arm64/**",
-                                "!node_modules/koffi/build/koffi/linux_armhf/**",
-                                "!node_modules/koffi/build/koffi/linux_ia32/**",
-                                "!node_modules/koffi/build/koffi/linux_loong64/**",
-                                "!node_modules/koffi/build/koffi/linux_riscv64d/**",
-                                "!node_modules/koffi/build/koffi/linux_x64/**",
-                                "!node_modules/koffi/build/koffi/musl_arm64/**",
-                                "!node_modules/koffi/build/koffi/musl_x64/**",
-                                "!node_modules/koffi/build/koffi/openbsd_ia32/**",
-                                "!node_modules/koffi/build/koffi/openbsd_x64/**",
-                                "!node_modules/koffi/build/koffi/win32_arm64/**",
-                                "!node_modules/koffi/build/koffi/win32_ia32/**",
-                                "!node_modules/koffi/build/koffi/win32_x64/koffi.exp",
-                                "!node_modules/koffi/build/koffi/win32_x64/koffi.lib"
-                            ],
-                  "asarUnpack":  [
-                                     "node_modules/koffi/build/koffi/win32_x64/koffi.node",
-                                     "src/main/native/ArcPower.D3D12UploadHeapQuery.exe",
-                                     "src/main/backend/igcl2023/**",
-                                     "src/main/sharpening-runtime/ArcPower.ScreenSharpen.exe",
-                                     "src/main/sharpening-runtime/fsr1/**",
-                                     "src/main/sharpening-runtime/ArcPower.GameSharpening.exe",
-                                     "src/main/sharpening-runtime/ArcPower.ManagedSharpeningControl.exe",
-                                     "src/main/sharpening-runtime/ArcPower.ReShade64.dll",
-                                     "src/main/shaders/ArcPowerSharpen.fx",
-                                     "src/main/backend/PawnIO_setup.exe"
-                                 ],
-                  "extraResources":  [
-                                        {
-                                          "from":  "recording-runtime",
-                                          "to":  "recording-runtime",
-                                          "filter":  [
-                                                        "**/*"
-                                                    ]
-                                        },
-                                        {
-                                          "from":  "src/assets/app-icon.ico",
-                                          "to":  "app-icon.ico"
-                                        },
-                                        {
-                                          "from":  "src/assets/app-icon.ico",
-                                          "to":  "ArcPowerTaskbar-blue-gradient.ico"
-                                        },
-                                        {
-                                          "from":  "build/icon.ico",
-                                          "to":  "app-icon-fallback.ico"
-                                        },
-                                        {
-                                          "from":  "src/main/telemetry/lhm-runtime",
-                                          "to":  "lhm",
-                                          "filter":  [
-                                                        "**/*"
-                                                    ]
-                                        }
-                                    ],
-                  "win":  {
-                               "target":  [
-                                             "portable"
-                                         ],
-                               "requestedExecutionLevel":  "requireAdministrator"
-                          },
-                  "portable":  {
-                                   "artifactName":  "Arc-Power_Portable.exe",
-                                   "requestExecutionLevel":  "admin"
-                               },
-                  "directories":  {
-                                      "output":  "dist"
-                                  }
-              },
-    "dependencies":  {
-                         "koffi":  "^2.9.0"
-                     },
-    "devDependencies":  {
-                            "@types/node":  "^24.13.3",
-                            "electron":  "^37.0.0",
-                            "electron-builder":  "^26.15.3",
-                            "esbuild":  "^0.25.12",
-                            "typescript":  "^5.9.3"
-                        },
-    "allowScripts":  {
-                         "electron@37.10.3":  true,
-                         "koffi@2.16.3":  true,
-                         "esbuild@0.25.12":  true
-                     }
+  "name": "arc-power",
+  "version": "1.4.2",
+  "license": "GPL-2.0-only",
+  "private": true,
+  "description": "Arc Power",
+  "type": "module",
+  "engines": {
+    "node": ">=22.6"
+  },
+  "scripts": {
+    "start": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/run-tauri.ps1",
+    "start:mock": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/run-tauri.ps1 -Mock",
+    "smoke": "cargo test --manifest-path src-tauri/Cargo.toml --test mock_smoke",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test",
+    "dist": "node scripts/build-tauri-dist.mjs"
+  },
+  "dependencies": {
+    "koffi": "^2.9.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.13.3",
+    "esbuild": "^0.25.12",
+    "typescript": "^5.9.3"
+  },
+  "allowScripts": {
+    "koffi@2.16.3": true,
+    "esbuild@0.25.12": true
+  }
 }

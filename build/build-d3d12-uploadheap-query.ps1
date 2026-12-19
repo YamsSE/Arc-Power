@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $repoDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $source = Join-Path $PSScriptRoot 'native\d3d12-uploadheap-query.cpp'
-$outputDir = Join-Path $repoDir 'src\main\native'
+$outputDir = Join-Path $repoDir 'src-tauri\resources\native'
 $output = Join-Path $outputDir 'ArcPower.D3D12UploadHeapQuery.exe'
 $programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
 $vsRoot = $env:VSINSTALLDIR

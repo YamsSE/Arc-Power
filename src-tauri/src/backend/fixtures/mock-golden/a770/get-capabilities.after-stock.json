@@ -1,0 +1,98 @@
+{
+  "_provenance": {
+    "captureScript": "src-tauri/tests/mock-golden/capture.mjs",
+    "nodeVersion": "v24.22.1",
+    "date": "2026-12-16",
+    "featureset": "a770",
+    "sourceHashes": {
+      "src/main/ipc-core.js": "sha256:3151254efb1cd1611a5faa4298cb4d1a2c8956fa91ede2a39791abcfe3bb18cb",
+      "src/main/backend/mock-backend.js": "sha256:1cd1c656d34d904ec5b18197a918641b0711084c888fb650fa2d21d7434598ec",
+      "src/main/backend/featuresets.js": "sha256:1aad06b1e8f62b6717ee0da9c87a38c917bd1b21d47d44da4c5f0f6a53fc0ef8",
+      "mock/featuresets/a770.json": "sha256:2e8f4ed43bf532cf89d01ae4815f8ad78817782dda2a16642e6aa3fe20a94e91"
+    }
+  },
+  "channel": "get-capabilities",
+  "case": "get-capabilities.after-stock",
+  "request": {
+    "args": [
+      0
+    ]
+  },
+  "response": {
+    "oemName": "Intel (mock)",
+    "deviceKey": "pnp:PCI\\VEN_8086&DEV_56A0&SUBSYS_00000000&REV_08",
+    "deviceName": "Mock Arc A770 Graphics (fixture) 16GB GDDR6",
+    "memType": "GDDR6",
+    "controls": {
+      "gpuFreqOffset": true,
+      "gpuVoltOffset": true,
+      "gpuLock": true,
+      "vramFreqOffset": false,
+      "vramVoltOffset": false,
+      "powerLimit": true,
+      "tempLimit": true,
+      "vfCurve": false
+    },
+    "overclockingSupported": true,
+    "ranges": {
+      "gpuFreqOffsetMhz": {
+        "units": "MHz",
+        "min": -300,
+        "max": 300,
+        "step": 1,
+        "default": 0
+      },
+      "gpuVoltOffsetV": {
+        "units": "V",
+        "min": -0.2,
+        "max": 0.234,
+        "step": 0.001,
+        "default": 0
+      },
+      "powerLimitW": {
+        "units": "W",
+        "min": 105,
+        "max": 252,
+        "step": 1,
+        "default": 210
+      },
+      "tempLimitC": {
+        "units": "C",
+        "min": 60,
+        "max": 90,
+        "step": 1,
+        "default": 90
+      }
+    },
+    "fan": {
+      "canControl": true,
+      "modes": [
+        "auto",
+        "curve"
+      ],
+      "maxRpm": 3000,
+      "maxCurvePoints": 10
+    },
+    "extendedControls": {
+      "powerLimitW": true,
+      "tempLimitC": true
+    },
+    "ocMode": "stock",
+    "pciDeviceId": "0x000056a0",
+    "lockRange": {
+      "voltMin": 0,
+      "voltMax": 1.1,
+      "freqMin": 0,
+      "freqMax": 5000
+    },
+    "aibVendor": "ASRock",
+    "aibModel": "Phantom Gaming",
+    "waiverAccepted": false,
+    "deviceKeys": [
+      "pci:0x00008086:0x000056a0@3:0.0",
+      "pnp:PCI\\VEN_8086&DEV_56A0&SUBSYS_00000000&REV_08",
+      "pci:0x8086:0x56a0@0000:03:00.0",
+      "pci:0x8086:0x56a0@3:0.0"
+    ]
+  }
+}

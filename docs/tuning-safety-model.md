@@ -27,7 +27,7 @@ reported honestly - including when it fails.
 | --- | --- | --- |
 | `onAbort` | `"none"`, `"restore-lkg"`, `"reset-default"` | `"none"` |
 | `validation` | boolean | `false` |
-| `loadProfile` | `"soak"`, `"curve-sweep"` | `"soak"` |
+| `loadProfile` | `"soak"`, `"curve-sweep"`, `"autonomous"` | `"soak"` |
 
 `normalize_stability_request` echoes `onAbort` and `validation` on every normalized request.
 Only an **omitted** `onAbort` defaults to `"none"`; an explicit null or any
@@ -55,6 +55,9 @@ periods are 1000/500/225/500 ms (about 2.1 s per cycle); H is the soak plan,
 M is 50 % and L is 12.5 %, never zero, retaining at least two frames in flight.
 The light phase is intended to move DVFS through the mid-curve; actual response
 still needs the live stock validation noted in the migration ledger.
+
+`autonomous` is the segmented profile whose per-segment evidence rides the
+report; Auto Tuning starts every window with it (`auto-oc-runner.ts`).
 
 The host publishes `curveCoverage: {profile, applicable, covered, reason,
 clockLevels, clockSpreadMhz, samples:{h,m,l}, cycleMs, intensity}`.
@@ -129,6 +132,136 @@ same block. `normalize_stability_report` whitelists the four fields when
 keeps its exact old shape. The stability store round-trips the block, and a
 duplicate append for the same `runId` replaces the pending record with the
 final one.
+
+## Host failure taxonomy (verdictClass / verdictReasons / segmentSummary)
+
+Every finished Stability run also carries an **additive** failure taxonomy
+beside the legacy `outcome`. The legacy outcome vocabulary (`passed`,
+`warning`, `no-workload`, `unavailable`, `aborted`, `cancelled`), the revert
+decision and the `validation` request flag are unchanged: a class never
+rewrites them. A host that predates the taxonomy publishes none of these
+fields and every consumer keeps its old behavior exactly (see "Legacy host"
+below).
+
+### Classes and precedence
+
+`pass < benign < inconclusive < setting < fatal`
+
+| Class | Meaning | Ladder response |
+| --- | --- | --- |
+| `fatal` | the run, device or host must stop | abort the sweep and restore |
+| `setting` | the value under test is unstable | step the axis back |
+| `inconclusive` | no usable evidence; never a pass | stop the ladder, report not verified, restore |
+| `benign` | host/measurement condition that does not blame the setting | keep the candidate as a noted pass |
+| `pass` | nothing found | pass |
+
+A run's class is the **maximum** of its findings (`pass` when there are
+none): fatal outranks setting, setting outranks inconclusive, inconclusive
+outranks benign, benign outranks pass. The renderer derives the same maximum
+from the declared `verdictClass` plus every reason class, so a reason can
+only **raise** the declared class - it never downgrades the host's evidence.
+
+### Condition table (summary)
+
+| Class | Codes |
+| --- | --- |
+| fatal | `tdr`, `whea`, `driver-fault`, `sysman-reset` |
+| setting | `artifact`, `gpu-temperature`, `threshold`, `workload-hung`, `workload-stalled` |
+| inconclusive | `workload-error`, `abort-unattributed`, `unavailable`, `no-samples`, `no-workload`, `artifact-checks-zero`, `fresh-ratio-low`, `missing-metrics`, `allocation-incomplete`, `segment-fail`, `segment-inconclusive`, `segment-no-samples`, `segment-no-power`, `segment-no-util`, `segment-idle-mid` |
+| benign | `segment-copy-evidence`, `driver-sampler-errors`, `sysman-unreadable`, `segment-idle` |
+| pass | no finding |
+
+The vocabulary is fixed and host-independent: a reason is a stable token plus
+its class, never host free text. Persistence derives the class from the code
+(a stored report cannot carry a class/code mismatch), drops duplicates and
+caps the list at eight.
+
+### Additive fields
+
+- `verdictClass`: `"pass" | "benign" | "inconclusive" | "setting" | "fatal"`.
+- `verdictReasons`: ordered `[{ code, class }]`, deduped, at most eight.
+- `segmentSummary`: `{ mode, verdict, failingGate, segmentIndex }` for the
+  first non-pass segment; absent when every segment passed or none was
+  recorded.
+
+They appear on the live status, the retained terminal status and the saved
+report. A fresh/running status carries none of them. `normalize_stability_report`
+keeps a pre-taxonomy report byte-identical, raises a stored class to the
+maximum stored reason class and normalizes an unrecognized stored class to
+`inconclusive`, so a persisted `pass` can never hide a fatal reason.
+`segmentSummary` strings are bounded and its index must be a non-negative
+integer.
+
+### Ladder rules (Auto Tuning)
+
+- **benign = a noted pass.** The row stays `passed` (with a host note), the
+  candidate is kept and validated, and no consecutive failure is counted.
+- **setting = step down.** The row fails and the axis steps back; the kept
+  tuple is validated again.
+- **inconclusive = stop.** The ladder stops at once: no step-down and no
+  retry. The row is shown `unverified`, `validated`/`finalValidatedMhz`/
+  `keptMessage` are dropped, and the pre-sweep tuple is restored.
+- **fatal = abort/restore** the whole sweep.
+- **legacy host = no class:** every old rule (including the bounded
+  escalation ladder and the single zero-artifact-check retest) applies
+  exactly as before.
+
+The taxonomy never upgrades hard counter evidence: a thermal, artifact,
+WHEA/TDR or threshold finding keeps its failed verdict whatever the class
+says. Below that, a `benign` class excuses measurement-shaped findings, an
+`inconclusive` class is `unverified`, and `setting`/`fatal` keep the legacy
+evidence mapping.
+
+### Honest terminal states
+
+A run ends in exactly one of three claims:
+
+- **validated** - the tuned tuple survived its 60 s validation
+  (`validated: true`, `finalValidatedMhz` reported) and the profile/result is
+  offered or applied;
+- **failed** - the setting or tuple failed, the run stepped back or restored,
+  and the failure is named;
+- **not verified** - the taxonomy stopped on an inconclusive window. The phase
+  is `failed` (it is not a success), but the message says **Not verified
+  (...)**, never "failed" as a verdict on the setting and never "validated".
+  A restored tuple is reported with its read-back result.
+
+### Accepted tradeoffs and approval defaults
+
+- WHEA is **fatal**: a hardware error is never blamed on the setting.
+- Driver sampler errors are **benign**: they are a host measurement lane.
+- An unreadable Sysman lane is **benign**; an AVAILABLE lane that requires a
+  device reset or reports degraded memory is **fatal**.
+- An incomplete VRAM allocation is **inconclusive**: the workload measured a
+  smaller target, so the window is not evidence about the setting.
+- A final load collapse is **inconclusive**: the native `not-stressing`
+  abort has no named gate and is filed as `abort-unattributed`, so an
+  idle-GPU window can never be reported as a pass.
+- A slow window (`workload-hung`/`workload-stalled`) is
+  **setting-attributable**: the workload stopped retiring work while that
+  setting was live.
+- A render fault is a host-side condition, never a validated tuning: the
+  WebView2 fault is recorded as `driver-fault` run evidence and the row
+  fails/steps back.
+- **No retry on inconclusive**: the ladder stops; the one bounded
+  zero-artifact-check retest is not available to an inconclusive window.
+- The native `outcome` stays `warning` (or whatever the legacy classifier
+  said) with the class added beside it.
+- The combined-session `validation` request flag is unchanged.
+
+A benign copy-engine gap is a **note, not a stability oracle**:
+`segment-copy-evidence` says the host could not measure the copy engine, not
+that the tuned setting was proven stable. It is displayed on the row and
+never turns a window into a pass on its own: the benign downgrade only
+applies when the declared class is benign, no reason raised it and no hard
+counter is present.
+
+### Verification limits
+
+The taxonomy is verified by fake/fixture evidence only: native contract and
+runtime unit fixtures, and renderer tests over a fake bridge API. No live
+GPU, driver, WebView2 or Event Log proof has been performed for these
+classes; a live pass on real hardware remains an approval gate.
 
 ## Seam
 
@@ -466,11 +599,21 @@ left as-is.
   `run_native_apply_tracked`; a timed-out patch keeps its queue turn.
 - `wait_idle` / `write_in_flight` -> the existing apply-worker wait and the
   process-wide reset write fence.
+- `stock_proven` -> `services::forget_frequency_offset_guard(t.device_key())`:
+  the session frequency-offset display mask is dropped only after the read-back
+  proved stock. The S6 transaction drives a `GatedHardware` wrapper, which
+  forwards this hook to the host hardware - the trait default is a no-op, so a
+  wrapper that did not forward would silently keep the stale offset on screen.
 
 Every arm except the read-only inventory refuses a mock host with `"mock host"`
 before it touches the broker, so no test and no mock session reads or writes a
 GPU control. `restore_stock` is the one reset flow: prove, revalidate, reset
-(or patch when the driver exports no whole-device reset), prove the read-back.
+(or patch when the driver exports no whole-device reset), prove the read-back,
+then settle the core frequency offset to an absolute 0 MHz - a driver that
+calls the applied offset its own `Default` is corrected with one patch and
+re-read, and a residual offset is an error, never a success. A proven stock
+also drops the session frequency-offset guard so the renderer's next read is
+the driver's own value.
 The interactive `reset-to-defaults` is exactly that call, so it carries no
 policy, no identity resolution and no stock comparison of its own, and it fails
 closed when the admission is refused or the proof is `Unprovable`.
@@ -483,6 +626,117 @@ but the fence does not, and `stability-run-start` stays refused until it clears.
 The same fence is acquired by boot recovery around its direct reset. A
 timed-out fallback patch keeps its queued job alive so the fence cannot be
 released early.
+
+#### Auto Tuning recovery transaction (S6)
+
+The interactive Reset / Deactivate & Revert path is one host-coordinated
+transaction on the native-owned `tuning-recovery-transaction` channel (role
+`main`). It never falls through to the compatibility broker: a mock host, a
+malformed request and every refusal are answered natively. The bridge method is
+`recoveryTransaction(deviceId, request)`.
+
+Request: `{kind: 'reset' | 'deactivate-reset', expectedTarget:
+gpuApplyTargetOptions(device)-style physical target, expectedActiveProfileId:
+string | null}`. Every renderer value is a HINT: the host resolves the adapter
+from its own inventory by ordinal AND key, re-reads settings/profiles, and
+re-inspects the journal. A hint that disagrees is a refusal, never a target.
+
+Reply: `{status, code?, message, state, readBackProven, journal, activeProfile,
+steps}` with statuses `stock-proven | stock-proven-profile-cleared |
+already-stock | refused | failed | timeout | journal-changed | profile-changed`
+and codes `busy | mock | identity | manual-lease | journal-unreadable |
+profile-changed | journal-changed | restore-failed | profile-clear-failed |
+timeout`. No success status is ever returned unless the read-back is proven
+and the journal step is settled.
+
+#### One lock order
+
+RecoveryFlight -> Settings SAVE_QUEUE -> apply FIFO turn -> process apply lock -> journal mutex
+
+- The `RecoveryFlight` admission (`InteractiveReset`) is outermost and is the
+  same gate a Stability run start takes.
+- `SAVE_QUEUE` spans the settings/profiles re-read, the deactivation commit and
+  its verification. The save uses the under-queue variant; the queue is not
+  reentrant.
+- One apply FIFO turn and the process apply lock follow, exactly like
+  `driver_reset`. The reset write fence is acquired inside FIFO ownership.
+- The journal store's internal mutex is the innermost lock: it is entered per
+  operation from inside the held gates and never held across another
+  acquisition.
+- The bounded apply-worker drain runs immediately BEFORE the FIFO turn:
+  waiting while holding the turn would wait on queued jobs that are blocked by
+  that same turn. Once the turn and the apply lock are held,
+  `write_in_flight()` is re-confirmed without blocking.
+- This transaction deliberately holds `SAVE_QUEUE` before it waits for the
+  FIFO turn - that IS the documented order. The invariant that makes it safe
+  is the absence of the reverse: no path waits for `SAVE_QUEUE` while holding
+  a FIFO turn. Renderer/apply channels never touch the save queue inside a
+  write, and the tray activation releases FIFO before it persists. Every
+  other fence holder (run revert, boot recovery, sweep lease resolution)
+  already owns the `RecoveryFlight`, so FIFO-then-fence here cannot deadlock
+  with fence-then-FIFO there.
+
+#### Writer/activation inventory (what the transaction excludes)
+
+Serialized by the gate order above:
+
+- renderer `apply-settings` (FIFO + apply lock);
+- profile apply (`profileApply`) and Auto-OC sweep applies (FIFO);
+- `reset-to-defaults` (FIFO; refused while this transaction holds the flight);
+- game-profile applies (FIFO);
+- `profiles-activate-snapshot`, `profiles-settings-save`, tray activation and
+  every other active-map writer (`SAVE_QUEUE`);
+- tray apply (FIFO for the write, `SAVE_QUEUE` for the activation);
+- the boot apply worker (boot `RecoveryFlight`; it also skips the profile
+  apply while an Auto-OC journal is pending);
+- every journal recovery owner (`RecoveryFlight`).
+
+The compatibility fallback is excluded structurally: the channel is
+native-owned, so it refuses instead of returning `None` to the broker.
+
+External third-party writers (Intel Graphics Software, another Arc Power
+process, any IGCL client) are OUTSIDE the in-process guard. The named-pipe
+session auth and the single-instance host are the arbitration for another
+host; for a foreign process only the identity-bound read-back defends - the
+stock verdict compares the driver's own RAW defaults to a fresh read after the
+write, and a successful write is never evidence.
+
+#### Journal disposition
+
+- `inspect_pending` runs exactly ONCE, before any GPU read or write.
+- Unreadable document: refused with no GPU IO (the boot rule).
+- `stage:"manual"` lease: a NonBoot authority refuses and leaves it for the
+  finalizer, boot recovery or a clean shutdown; no write, no clear.
+- A pending sweep record: the card is restored and proven at stock first, then
+  the profile step runs, and only then the exact inspected record is cleared
+  through `clear_if_matches(expected)` LAST.
+- A record replaced between inspection and clear: `journal-changed`, kept.
+- The restore-provenance file is never deleted or rewritten by the
+  transaction itself. The store's exact-record clear retires that record's
+  provenance by run id as part of the same guarded operation; a kept journal
+  keeps its provenance, so a later boot recovery still owns the same evidence.
+
+#### Timeout and crash ordering
+
+The caller waits at most 20 s (`RECOVERY_TRANSACTION_DEADLINE_MS`, the same
+bound as the Stability revert). On timeout it returns `timeout` and never claims
+a journal change; the worker keeps the session (flight), the gates and the
+write fence until its decision is durable. The renderer must not retry: the
+next transaction is refused by the flight until the worker releases it.
+
+Crash windows, all safe:
+
+1. before the reset: the journal is intact, boot recovery restores;
+2. after the reset, before the clear: the journal is intact and the card is
+   stock; the next recovery's stock proof is idempotent and then clears;
+3. after the profile commit, before the clear: the profile is already
+   deactivated, so a same-hint retry is refused as `profile-changed` - safe,
+   not identical. Re-reading the profile state and retrying with the fresh
+   hint clears the retained record; the card is stock either way.
+4. after the exact-record clear: the decision is durable.
+
+The VF cleanup latch is cleared only by `restore_stock`'s existing
+two-consecutive-prove rule; this transaction adds no other latch writer.
 
 ### Residuals
 

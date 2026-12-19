@@ -1,7 +1,7 @@
 param(
   [Parameter(Mandatory = $true)]
   [string]$LibreHardwareMonitorDirectory,
-  [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\src\main\telemetry\lhm-runtime')
+  [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\src-tauri\resources\lhm-runtime')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,7 +12,7 @@ $source = (Resolve-Path $LibreHardwareMonitorDirectory).Path
 $output = [System.IO.Path]::GetFullPath($OutputDirectory)
 $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $library = Join-Path $source 'LibreHardwareMonitorLib.dll'
-$bridgeSource = Join-Path $PSScriptRoot '..\src\main\telemetry\lhm-bridge\ArcPower.LhmBridge.cs'
+$bridgeSource = Join-Path $PSScriptRoot '..\src-tauri\source\lhm-bridge\ArcPower.LhmBridge.cs'
 
 if (-not (Test-Path -LiteralPath $csc)) { throw "The .NET Framework C# compiler was not found: $csc" }
 if (-not (Test-Path -LiteralPath $library)) { throw "LibreHardwareMonitorLib.dll was not found in $source" }

@@ -16,6 +16,12 @@ let downloadReceipt: string | null = null;
 let downloadPercent = 0;
 let downloadedBytes = 0;
 
+function downloadProgressText(): string {
+  return Number.isFinite(downloadPercent)
+    ? `${Math.round(downloadPercent)}%`
+    : `${(downloadedBytes / (1024 * 1024)).toFixed(1)} MB downloaded`;
+}
+
 function setUpdateBtn(state: UpdateState): void {
   updateState = state;
   const btn = document.getElementById('titlebar-update-btn') as HTMLButtonElement | null;
@@ -58,9 +64,7 @@ function setUpdateBtn(state: UpdateState): void {
       (iconDownload as HTMLElement).style.display = '';
       btn.classList.add('update-downloading', 'update-spinning');
       {
-        const progressText = Number.isFinite(downloadPercent)
-          ? `${Math.round(downloadPercent)}%`
-          : `${(downloadedBytes / (1024 * 1024)).toFixed(1)} MB downloaded`;
+        const progressText = downloadProgressText();
         btn.title = `Downloading update... ${progressText}`;
         btn.setAttribute('aria-label', `Downloading update... ${progressText}`);
       }
@@ -153,9 +157,7 @@ export function initTitlebar(): void {
       : Number.NaN;
     const btn = document.getElementById('titlebar-update-btn');
     if (!btn) return;
-    const progressText = Number.isFinite(downloadPercent)
-      ? `${Math.round(downloadPercent)}%`
-      : `${(downloadedBytes / (1024 * 1024)).toFixed(1)} MB downloaded`;
+    const progressText = downloadProgressText();
     const label = `Downloading update... ${progressText}`;
     btn.title = label;
     btn.setAttribute('aria-label', label);

@@ -192,7 +192,7 @@ re-run because Windows canceled its UAC approval prompt; it remains unverified.
 
 The user's on-disk soak runs held `coreClockMhz` min/mean/max at
 2900/2900/2900 across 103 samples and 3166/3166/3166 across 100 samples over
-the 876 s window. The crashing Auto-UV curve lifted its mid-rungs hardest:
+the roughly 15-minute soak window. The crashing Auto-UV curve lifted its mid-rungs hardest:
 0.81 V 1730 → 2140 MHz (+410), 0.86 V 2090 → 2490 (+400), and 0.91 V
 2420 → 2800 (+380). The soak sat on the 1.01 V rung: 569 clean checks at
 one voltage did not exercise those points. Games vary load and traverse the
@@ -227,3 +227,45 @@ origin range) while requiring exact integer MHz and the same relative voltage
 shape. The native journal recovery uses the same tolerance. A first live B580
 run observed a 75 mV common shift; a second observed -7 mV after the
 reset-to-default restore.
+
+The same normalized judgement now guards the pre-write capture bracket in
+`apply_vf_curve`: STOCK and LIVE must each stay the same curve (exact MHz, one
+common origin shift within tolerance, 1 mV residual) and must move by the
+**same** origin shift, and the core offsets must stay within the active
+epsilon. A raw-equality bracket refused a legitimate Apply after a validated
+Undervolt run - the driver had re-solved the common origin between reads - and
+left the result dead-ended. A baseline or reset target is re-anchored to the
+fresh origin before the write, so the write lands at the validated position.
+A refusal that carries no read-back curve is re-captured once by the renderer
+before it is surfaced; a refusal with a read-back is never re-written.
+
+## Auto Tuning result apply: already-live winner and bounded read-back policies
+
+The Auto Tuning fly-in sends the validated winner - a driver read-back captured
+at the run's voltage origin - with the current LIVE curve as its baseline. LIVE
+may have re-solved its common origin since the run, so the winner can be the
+LIVE curve up to that drift. Before writing, the result path now compares the
+target with LIVE in the shared normalized model (exact MHz, one common origin
+within 150 mV, at most 1 mV residual): a normalized-equal target is already
+applied, so no write is sent and the saved profile carries LIVE. The native
+core repeats that decision for search applies that carry a baseline: an
+already-live winner is reported as a verified no-op instead of being re-written
+at stale absolute coordinates (which would displace the whole curve by the
+origin drift).
+
+After a voltage-only write the driver may re-solve the frequency table. That
+read-back is no longer rejected by exact relative-shape equality: the guard
+uses the apply's own policy (10 MHz per point for bounded/adaptive, exact for
+strict, the 50 MHz resolved-top allowance for search admission), while the
+envelope verdict keeps the upward, plateau, ignored-edit and 1 mV voltage
+refusals.
+
+Restore verification retries a transient native read error a bounded number of
+times and judges the final read-back with the same normalized model, keeping
+the observed curve as the recorded residual when it still fails.
+
+When a recovery-transaction reply proves stock (read-back proven, journal
+settled, no residual core offset), the renderer clears its mirror of the VF
+cleanup latch; a refusal, timeout or unproven read never clears it. The fly-in
+stops offering Retry Apply while the latch is active - the host Reset is the
+only path out.

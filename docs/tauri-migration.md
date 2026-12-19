@@ -1,5 +1,20 @@
 # Tauri / WebView2 migration
 
+> Historical: describes the Electron-compatibility era; current state is tracked in docs/electron-removal-plan.md
+
+> Wave 2 state (1.4.2): dev and mock runs are brokerless native - `run-tauri.ps1`
+> launches the Tauri host without spawning the Electron compatibility service.
+> The Electron `--ui-verify` driver is replaced by the CDP driver in
+> `src-tauri/tests/webview2/` (coverage ledger:
+> `docs/agent-reference/ui-verify-coverage.md`). Recording and advanced-overlay
+> mock surfaces are deferred to Wave 2.5. The text below describes the earlier
+> Electron-compatibility era and is kept as history.
+>
+> Wave 3 state (1.4.2): the Electron host in `src/main` is deleted, assets moved
+> to `src-tauri/resources` and shared JS to `src/shared`, and the Electron
+> devDependency is removed; residual compatibility references in the
+> build/launcher scripts and the deferred Wave 2.5 mock surfaces remain.
+
 > Version 1.3.0 release and 1.2.5 in-app upgrade contract:
 > see [v1.3-rust-migration-release.md](v1.3-rust-migration-release.md).
 
@@ -1124,7 +1139,7 @@ keys are `rtssOnBoot`; the 17 remaining `overlay*` keys (`overlayEnabled`,
 `overlayTemperatureUnit`, `overlayStats`, `overlayDeviceKeys`,
 `overlayBgEnabled`, `overlayBgColor`, `overlayBgOpacity`, `overlayChipNames`,
 `overlayPollMs`, `overlayTheme`); `postprocessScaleHotkey`,
-`memorySavingMode`, `advancedOverlayEnabled`,
+`advancedOverlayEnabled`,
 `advancedOverlayHotkeyLetter` and `advancedOverlayPosition`. Any patch
 containing a delegated or unknown key delegates WHOLE before the store is read
 or written. A frame the tagged codec rejects, and a value it cannot reduce to
@@ -1145,7 +1160,7 @@ settings fresh at boot. The four promoted boolean keys use patch-aware
 `=== true` coercion in `next`; if a key is absent, its stored value is retained.
 
 The reply remains the handler's `next` envelope, never the normalized store
-cache: the two intentionally differ (`memorySavingMode` inheritance, the
+cache: the two intentionally differ (the
 `recordingToastsEnabled` rebuild, an unvalidated `activeProfileId`), and the
 renderer replays `next` into its own view, so the native envelope keeps
 Electron's keys and key order.

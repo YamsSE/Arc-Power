@@ -1,0 +1,25 @@
+{
+  "_provenance": {
+    "captureScript": "src-tauri/tests/mock-golden/capture.mjs",
+    "nodeVersion": "v24.22.1",
+    "date": "2026-12-16",
+    "featureset": "a770",
+    "sourceHashes": {
+      "src/main/ipc-core.js": "sha256:3151254efb1cd1611a5faa4298cb4d1a2c8956fa91ede2a39791abcfe3bb18cb",
+      "src/main/backend/mock-backend.js": "sha256:1cd1c656d34d904ec5b18197a918641b0711084c888fb650fa2d21d7434598ec",
+      "src/main/backend/featuresets.js": "sha256:1aad06b1e8f62b6717ee0da9c87a38c917bd1b21d47d44da4c5f0f6a53fc0ef8",
+      "mock/featuresets/a770.json": "sha256:2e8f4ed43bf532cf89d01ae4815f8ad78817782dda2a16642e6aa3fe20a94e91"
+    }
+  },
+  "channel": "waiver-get",
+  "case": "waiver-get.after-accept",
+  "request": {
+    "args": [
+      0
+    ]
+  },
+  "response": {
+    "accepted": true,
+    "required": true
+  }
+}

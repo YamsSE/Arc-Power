@@ -52,28 +52,49 @@ import { el, clear, svgEl } from '../dom.ts';
 import type { Page, PageContext } from '../router.ts';
 import { consumeFanViewRequest, currentPage } from '../router.ts';
 import { tuningVfCurveSupported } from '../pure/tuning-surface.ts';
+import { readTuningSectionCollapsed, writeTuningSectionCollapsed } from '../pure/tuning-sections.ts';
 import { api } from '../ipc.ts';
 import { snapToRange, normalizedPosition, formatControlValue, formatControlDriverValue, controlDisplay, controlDisplayRange, controlValueFromDisplay, controlValueToDisplay, isOffGrid } from '../pure/slider.ts';
 import { chipState } from '../pure/chip.ts';
+import { STABILITY_TEST_NAME } from '../pure/stability-copy.ts';
 import { FLOATING_APPLY_TEXT, FLOATING_APPLY_BUSY_TEXT, buildFloatingApplySettings, floatingApplyKeys, floatingApplyOutcome, floatingApplySummary } from '../pure/floating-apply.ts';
 import { applyFailureText, CONTROL_LABELS, shouldRetryWaiverApply, offsetResetFailureText, unverifiedApplyText, voltageNotRestoredText } from '../pure/errors.ts';
 import { buildScalarSettings, validateSettingsPayload, isNoopApply, isControlDirtyVsApplied, isScalarDirtyVsApplied, driverSyncState, ocStateChanged, ocCapsChanged, cardSliderRange, parseGpuLockInput, formatLockPair, gpuLockToastPair, clampGpuLock, formatLockRange, fanStateSignature, tuningStateIsStock, GPU_LOCK_VOLT_MAX_V, GPU_LOCK_FREQ_MAX_MHZ } from '../pure/settings.ts';
 import { resetStockIsProven } from '../pure/auto-tuning-reset.ts';
+import {
+  resetReadStillTargets,
+  runTuningReset,
+  tuningResetAvailability,
+  TUNING_RESET_BUSY_LABEL,
+  TUNING_RESET_CONFIRM_BODY,
+  TUNING_RESET_CONFIRM_LABEL,
+  TUNING_RESET_CONFIRM_TITLE,
+  TUNING_RESET_LABEL,
+} from '../tuning-reset.ts';
 import { formatPlReadout } from '../pure/pl-readout.ts';
 import { ensureWaiver } from '../components/waiver-dialog.ts';
 import { showAdvancedModeConfirm } from '../components/confirm-dialog.ts';
+import { showConfirmModal } from '../components/modal-dialog.ts';
 import { toast } from '../components/toast.ts';
 import { buildDeviceSelect } from '../components/device-select.ts';
-import { createAutoOcOpenButton } from '../components/auto-oc-modal.ts';
+import { paintOcChip } from '../components/paint-oc-chip.ts';
+import { pageHero, gpuFocusSide } from '../components/page-hero.ts';
+import { AUTO_OC_ENTRY_NOTE_ID, createAutoOcOpenButton } from '../components/auto-oc-modal.ts';
+import { collapsibleSectionBody, collapsibleSectionToggleButton, paintCollapsibleSectionToggle, setCollapsibleSectionCollapsed } from '../components/collapsible-section.ts';
 import { selectDevice } from '../app.ts';
 import { activeDeviceLabel } from '../pure/device.ts';
 import { gpuApplyTargetOptions } from '../pure/gpu-apply-target.ts';
-import { renderFanEditor, updateFanReadout, currentFanSignature } from './fan-editor.ts';
+import { renderFanEditor, updateFanReadout, currentFanSignature, currentFanEditorMode, fanEditorDraftDirty } from './fan-editor.ts';
 import { isAlchemistGpuName, isBattlemageGpuName } from '../pure/hardware-icons.ts';
-import { discardVfCurveDraft, observeVfCurveSnapshot, verifiedVfCurveApplySnapshot, vfCurveEditorContextIsCurrent, vfCurveVoltageOriginShiftMv } from '../pure/vf-curve-recovery.ts';
+import { adoptVerifiedEffective, countNormalizedVfPoints, discardVfCurveDraft, observeVfCurveSnapshot, snapshotVfCurve, verifiedVfCurveApplySnapshot, vfCurveEditorContextIsCurrent, vfCurveVoltageOriginShiftMv } from '../pure/vf-curve-recovery.ts';
+import { classifyVfApplyOutcome, isVfCleanupLatched, recordVfVerifiedStockRecovery } from '../pure/vf-apply-outcome.ts';
 import { vfCurveVoltageViewport } from '../pure/vf-curve-viewport.ts';
+import { VF_NORMALIZATION_ADAPTIVE_SUBTITLE, VF_NORMALIZATION_BOUNDED_SUBTITLE, VF_NORMALIZATION_DEFAULT_MODE, VF_NORMALIZATION_STRICT_SUBTITLE, vfNormalizationHelpText, vfNormalizationInputsDisabled, withVfNormalizationMode } from '../pure/vf-normalization-mode.ts';
+import type { VfNormalizationSettings } from '../pure/vf-normalization-mode.ts';
+import type { VfNormalizationMode } from '../pure/vf-normalization-mode.ts';
 import { renderVfCurvePlot } from '../components/vf-curve-view.ts';
 import { createScalarSliderRangeInput } from '../components/scalar-slider.ts';
+import { createSegmentedControl, type SegmentedControl } from '../components/segmented-control.ts';
 import type { VfCurvePoint } from '../pure/vf-curve.ts';
 import {
   VF_EDITOR_MAX_POINTS,
@@ -83,6 +104,7 @@ import {
   normalizeVfCurvePoints,
   selectVfCurveEditorCurve,
   shouldCommitVfCurveRefresh,
+  sameVfCurve,
   vfCurvePointLabel,
   vfVoltageMv,
 } from '../pure/vf-curve.ts';
@@ -90,7 +112,7 @@ import {
 // settingsFromState helper, reused by the "Save as Profile" card (the
 // profiles page's own create/save flows stay).
 import { activeProfileForGpu, captureProfileSettings, newProfileId, profileGpuIdentity, promptModal } from './profiles.ts';
-import type { RangeInfo, Capabilities, DeviceState, OcMode, Profile, Settings, PowerLimitsRead, StabilityRunStatus, VoltageOffsetRead, TelemetrySample } from '../types.ts';
+import type { RangeInfo, Capabilities, DeviceInfo, DeviceState, OcMode, Profile, Settings, PowerLimitsRead, StabilityRunStatus, VoltageOffsetRead, TelemetrySample } from '../types.ts';
 import {
   TUNING_SOAK_CONTROLS,
   TUNING_SOAK_DURATION_SEC,
@@ -207,6 +229,9 @@ const chipNodes = new Map<string, HTMLElement>();
 const diffNodes = new Map<string, HTMLElement>();
 const resultNodes = new Map<string, HTMLElement>();
 let dismissResultExplanation: (() => void) | null = null;
+// The Tuning header's Active-profile tag has no push channel: re-read it when
+// the page becomes visible again, and release the listener on leave.
+let profileTagVisibilityCleanup: (() => void) | null = null;
 let resultExplanationId = 0;
 // M9: the per-card Apply button (the chip state machine) - visible ONLY
 // while that card is dirty; clicking it applies THAT card only.
@@ -226,6 +251,10 @@ let lockOptInToggle: HTMLElement | null = null;
 // clears even while the driver read-back lags).
 let appliedLock: { voltageV: number; freqMhz: number } | null = null;
 let vfCurveMode = false;
+// Session-only manual normalization mode: bounded by default on every
+// device/page render (MD2); strict/adaptive are explicit session
+// opt-ins. Never persisted, and changing it alone never marks dirty.
+let vfNormalizationMode: VfNormalizationMode = VF_NORMALIZATION_DEFAULT_MODE;
 let vfCurveSupported = false;
 let vfCurveDraft: Array<{ voltageV: number; freqMhz: number }> = [];
 let vfCurveApplied: Array<{ voltageV: number; freqMhz: number }> = [];
@@ -233,6 +262,16 @@ let vfCurveApplied: Array<{ voltageV: number; freqMhz: number }> = [];
 // can contain more points than the editor displays, so retain that native
 // payload separately until the user edits the display or applies it.
 let vfCurveNativeApplyDraft: Array<{ voltageV: number; freqMhz: number }> | null = null;
+// Stable requested-vs-effective display state (MD4): the submitted curve
+// is deep-copied at submit time and retained ONLY as a dashed
+// display-only overlay after a verified normalized adopt (the verified
+// effective curve is then the clean draft/applied curve); the solid
+// line comes from verified effective data (or the live draft while
+// editing). The overlay is cleared explicitly, on refresh, and on
+// discard; cleanliness never depends on clearing it.
+let vfCurveRequested: Array<{ voltageV: number; freqMhz: number }> | null = null;
+let vfCurveVerifiedEffective: Array<{ voltageV: number; freqMhz: number }> | null = null;
+let vfCurveApplyPending = false;
 let vfCurveDefaultDisplay: Array<{ voltageV: number; freqMhz: number }> | null = null;
 let vfCurveDefault: Array<{ voltageV: number; freqMhz: number }> | null = null;
 let vfCurveDisplaySource: 'live' | 'stock-reference' | 'draft' | 'draft-unverified' | 'unavailable' = 'unavailable';
@@ -242,6 +281,7 @@ let vfCurveWasApplied = false;
 // but require an explicit read before allowing any curve operation.
 let vfCurveStale = false;
 let vfCurveObservedLive: DeviceState['vfCurve'] = null;
+let vfLatchActive = false;
 let vfCurveObservedStock: DeviceState['vfCurveDefault'] = null;
 let vfCurveRefreshBusy = false;
 let vfCurveRefreshGeneration = 0;
@@ -274,6 +314,25 @@ let sysmanVoltageRefreshToken = 0;
 const pl2SetByDevice = new Map<number, { landed: boolean; valueW: number; ceilingW?: number; requestedW?: number }>();
 let tuningTelemetryNodes: { fan: HTMLElement; temperature: HTMLElement; power: HTMLElement } | null = null;
 let fanEditorHost: HTMLElement | null = null;
+// Collapsible sections (persisted via pure/tuning-sections.ts, default
+// expanded): the Tuning Controls body and the fan-curve editor block are
+// independent - neither toggle reads or writes the other's state. The
+// fan mode row + fan Apply live OUTSIDE the fan collapse body (fan-editor.ts),
+// and the global Apply bar lives outside the controls collapse body (below),
+// so collapsing never strands an Apply. Collapsing only toggles classes /
+// ARIA on the existing DOM - it never re-renders, so slider, typed and
+// curve drafts survive a collapse/expand round trip untouched.
+let tuningControlsBody: HTMLElement | null = null;
+let tuningControlsToggle: HTMLButtonElement | null = null;
+let fanSectionToggle: HTMLButtonElement | null = null;
+let fanSectionBody: HTMLElement | null = null;
+let fanHeadingModeNode: HTMLElement | null = null;
+let fanPendingDotNode: HTMLElement | null = null;
+let fanPendingSrNode: HTMLElement | null = null;
+let fanStoreMode: string | null = null;
+let fanDraftEventWired = false;
+let tuningControlsCollapsedState = false;
+let fanEditorCollapsedState = false;
 let applying = false;
 /**
  * The ONE write slot for this page.
@@ -289,6 +348,16 @@ let writeOwner: TuningWriteOwner | null = null;
 let writeOwnerSeq = 0;
 /** The CURRENT render's busy painter (re-bound on every render). */
 let busyUi: ((busy: boolean) => void) | null = null;
+
+/**
+ * General "Reset to Defaults" (the host recovery transaction). The busy flag
+ * and its notice survive renders like the write slot; the painter below is
+ * rebound per render and dies with the page.
+ */
+let generalResetBusy = false;
+/** The honest tail of the last reset, kept only for the device it ran on. */
+let generalResetNotice: { deviceId: number; text: string } | null = null;
+let generalResetPaint: (() => void) | null = null;
 
 /** Take the write slot, or null when another operation owns it. */
 function claimTuningWrite(kind: TuningWriteKind, deviceId: number, deviceKey: string): number | null {
@@ -331,6 +400,7 @@ let viewContainer: HTMLElement | null = null;
 let applyBtn: HTMLButtonElement | null = null;
 let pendingSummaryNode: HTMLElement | null = null;
 let floatingActionsNode: HTMLElement | null = null;
+let vfLockHintNode: HTMLElement | null = null;
 
 // The Apply card's opt-in stress test. Session-only: no settings store owns a
 // tuning preference, and a session flag can never turn itself back on for the
@@ -430,18 +500,24 @@ function resetPageState(state: DeviceState, caps: Capabilities) {
   // busy, and only its own token can release it.
   applying = writeOwner !== null;
   busyUi = null;
+  generalResetPaint = null;
   applyBtn = null;
   pendingSummaryNode = null;
   floatingActionsNode = null;
+  vfLockHintNode = null;
   // M17f (step-4 N1): `lockMode` is NOT reset here - it is the same
   // module-level session state. A caps-change re-render mid-Lock-mode must
   // keep the mode; renderTuningSurface re-applies the presentation from it.
   appliedLock = null;
   vfCurveMode = false;
+  vfNormalizationMode = VF_NORMALIZATION_DEFAULT_MODE;
   vfCurveSupported = false;
   vfCurveDraft = [];
   vfCurveApplied = [];
   vfCurveNativeApplyDraft = null;
+  vfCurveRequested = null;
+  vfCurveVerifiedEffective = null;
+  vfCurveApplyPending = false;
   vfCurveDefaultDisplay = null;
   vfCurveDefault = null;
   vfCurveDisplaySource = 'unavailable';
@@ -449,6 +525,9 @@ function resetPageState(state: DeviceState, caps: Capabilities) {
   vfCurveStale = false;
   vfCurveObservedLive = null;
   vfCurveObservedStock = null;
+  // Device switch / re-render RE-DERIVES the latch from the shared
+  // per-device store; it never clears it (refresh/read/render cannot).
+  syncVfLatchActive(caps.deviceKey ?? null);
   vfCurveRefreshBusy = false;
   vfCurveRefreshGeneration += 1;
   vfCurvePageGeneration += 1;
@@ -473,6 +552,15 @@ function resetPageState(state: DeviceState, caps: Capabilities) {
   sysmanLimitsNode = null;
   tuningTelemetryNodes = null;
   fanEditorHost = null;
+  // Collapse refs die with the DOM; the persisted STATES survive (they are
+  // re-read from storage on the next render).
+  tuningControlsBody = null;
+  tuningControlsToggle = null;
+  fanSectionToggle = null;
+  fanSectionBody = null;
+  fanHeadingModeNode = null;
+  fanPendingDotNode = null;
+  fanPendingSrNode = null;
   viewContainer = null;
   // The DOM is thrown away, never the window: a running stress test survives a
   // caps-change re-render (and a navigation away), so only the host reference
@@ -486,13 +574,82 @@ function resetPageState(state: DeviceState, caps: Capabilities) {
   superviseProgressFill = null;
 }
 
+// --- Collapsible sections (Tweaks pattern, tweaks.ts tweakCard): the
+// shared builder/paint/animated-setter/body live in
+// components/collapsible-section.ts; the thin adapters below only pin
+// the Tuning animated mode. Behaviour is unchanged: symmetric 200ms
+// height + opacity, display:none (is-hidden on the inner) only at rest,
+// aria-expanded flips in the click handler, focus is rescued out of a
+// collapsing body onto its toggle, and prefers-reduced-motion settles
+// now. Persistence stays in the click handlers
+// (pure/tuning-sections.ts); collapsing never touches drafts.
+function paintTuningSectionToggle(toggle: HTMLButtonElement | null, name: string, collapsed: boolean): void {
+  paintCollapsibleSectionToggle(toggle, name, collapsed);
+}
+
+function setTuningSectionCollapsed(
+  body: HTMLElement | null,
+  toggle: HTMLButtonElement | null,
+  name: string,
+  collapsed: boolean,
+  animate: boolean,
+): void {
+  setCollapsibleSectionCollapsed(body, toggle, name, collapsed, { mode: 'animated', animate });
+}
+
+// The whole Fan Curve section collapses as one unit. Because the mode row
+// hides with it, the heading carries the active mode ("Fan Curve \u2014
+// Manual") plus a pending-changes dot while the editor draft differs from
+// its last applied state - derived live from fan-editor.ts, never from
+// remembered clicks. The store fanMode is the fallback for the read-only /
+// no-editor states. Collapsing never touches the draft itself.
+const FAN_MODE_LABELS: Record<string, string> = { auto: 'Auto', curve: 'Manual', fixed: 'Fixed' };
+
+function fanModeLabel(): string {
+  const mode = currentFanEditorMode() ?? fanStoreMode;
+  return mode ? (FAN_MODE_LABELS[mode] ?? mode) : '';
+}
+
+function fanToggleName(): string {
+  const label = fanModeLabel();
+  return label ? `Fan Curve \u2014 ${label}` : 'Fan Curve';
+}
+
+function paintFanHeadingState(): void {
+  const label = fanModeLabel();
+  if (fanHeadingModeNode) fanHeadingModeNode.textContent = label ? ` \u2014 ${label}` : '';
+  const dirty = fanEditorDraftDirty();
+  if (fanPendingDotNode) fanPendingDotNode.hidden = !dirty;
+  if (fanPendingSrNode) fanPendingSrNode.hidden = !dirty;
+  paintTuningSectionToggle(fanSectionToggle, fanToggleName(), fanEditorCollapsedState);
+}
+
+function applyFanEditorCollapseState(animate = false): void {
+  setTuningSectionCollapsed(fanSectionBody, fanSectionToggle, fanToggleName(), fanEditorCollapsedState, animate);
+}
+
 function vfCurveDirty(): boolean {
   return vfCurveNativeApplyDraft !== null
     || JSON.stringify(vfCurveDraft) !== JSON.stringify(vfCurveApplied);
 }
 
+function vfRequestedOverlayActive(): boolean {
+  return vfCurveRequested !== null && vfCurveVerifiedEffective !== null
+    && !sameVfCurve(vfCurveRequested, vfCurveVerifiedEffective, 0, 0);
+}
+
+/** Re-derive the page latch flag from the shared per-device store. This is
+ *  a READ of native-reported state only: it never clears a latch, so a
+ *  refresh/read/render/device-switch can neither resurrect nor erase it. */
+function syncVfLatchActive(deviceKey?: string | null): boolean {
+  const key = typeof deviceKey === 'string' && deviceKey.length > 0 ? deviceKey : renderCaps?.deviceKey ?? null;
+  vfLatchActive = isVfCleanupLatched(key);
+  return vfLatchActive;
+}
+
 function canApplyVfCurve(): boolean {
-  return !vfCurveStale && !vfCurveRefreshBusy && (vfCurveNativeApplyDraft !== null
+  const latchBlocks = syncVfLatchActive() && vfCurveNativeApplyDraft === null;
+  return !vfCurveApplyPending && !latchBlocks && !vfCurveStale && !vfCurveRefreshBusy && (vfCurveNativeApplyDraft !== null
     || vfCurveDisplaySource === 'live'
     || vfCurveDisplaySource === 'draft'
     || vfCurveDisplaySource === 'draft-unverified');
@@ -537,6 +694,9 @@ function floatingApplyKeysNow(): string[] {
 function updateFloating(): void {
   const count = floatingApplyKeysNow().length;
   const pending = count > 0;
+  const vfLatched = syncVfLatchActive();
+  const vfCustomBlocked = vfLatched && vfCurveNativeApplyDraft === null && vfApplyActive() && vfCurveDirty();
+  const vfStagedStock = vfLatched && vfCurveNativeApplyDraft !== null;
   if (floatingActionsNode) {
     floatingActionsNode.classList.toggle('is-clean', !pending);
     floatingActionsNode.classList.toggle('has-pending', pending);
@@ -547,15 +707,23 @@ function updateFloating(): void {
     pendingSummaryNode.textContent = floatingApplySummary(count);
     pendingSummaryNode.classList.toggle('has-pending', pending);
   }
+  if (vfLockHintNode) {
+    vfLockHintNode.hidden = !vfCustomBlocked;
+    if (vfCustomBlocked) vfLockHintNode.textContent = 'Locked until stock is recovered';
+  }
   if (!applyBtn) return;
   applyBtn.hidden = !pending;
   // A supervised stress test owns the tuning surface until it settles.
   const blocked = applying || tuningSuperviseBlocksWrites(supervise);
-  applyBtn.disabled = blocked;
+  // While the VF cleanup latch is active a custom curve Apply stays visible
+  // but DISABLED (never looks clickable-successful); the staged-stock
+  // confirmation is the one enabled path, explicitly labelled as such.
+  applyBtn.disabled = blocked || vfCustomBlocked;
   // The opt-in can never be flipped mid-apply or while a window owns the
   // surface: the flag the bridge received and every rendered box must agree.
   for (const input of stressTestToggleInputs()) input.disabled = blocked;
-  applyBtn.textContent = applying ? FLOATING_APPLY_BUSY_TEXT : FLOATING_APPLY_TEXT;
+  applyBtn.textContent = applying ? FLOATING_APPLY_BUSY_TEXT
+    : vfStagedStock ? 'Apply stock curve' : FLOATING_APPLY_TEXT;
 }
 
 /** Every rendered opt-in box (the Apply row + the GPU-lock row). Queried,
@@ -585,7 +753,7 @@ function buildStressTestOptInToggle(): HTMLElement {
   input.disabled = applying || tuningSuperviseBlocksWrites(supervise);
   return el('label', {
     class: 'tuning-stress-toggle',
-    title: `After this apply, run the ${TUNING_SOAK_DURATION_SEC} s supervised stress test - the same window Auto Tuning's final validation runs. It reverts to your last verified tuning on any failure. Leave it off to apply only: no stress test run, no countdown window, no validation claim.`,
+    title: `After this apply, run the ${TUNING_SOAK_DURATION_SEC} s ${STABILITY_TEST_NAME} - the same window Auto Tuning's final stability test runs. It reverts to your last verified tuning on any failure. Leave it off to apply only: no stability test run, no countdown window, no validation claim.`,
   }, [
     input,
     el('span', { class: 'tuning-stress-toggle-label', text: TUNING_STRESS_TEST_OPT_IN_LABEL }),
@@ -616,9 +784,12 @@ function setCardResult(key: string, ok: boolean, text: string, warning: boolean 
   let focused = false;
   let focusFrame: number | null = null;
   let observer: MutationObserver | null = null;
+  let observerFrame: number | null = null;
   const dismiss = () => {
     if (focusFrame !== null) window.cancelAnimationFrame(focusFrame);
     focusFrame = null;
+    if (observerFrame !== null) window.cancelAnimationFrame(observerFrame);
+    observerFrame = null;
     if (tooltip.matches(':popover-open')) tooltip.hidePopover();
     observer?.disconnect();
     observer = null;
@@ -645,8 +816,17 @@ function setCardResult(key: string, ok: boolean, text: string, warning: boolean 
     window.addEventListener('scroll', dismiss, true);
     window.addEventListener('resize', dismiss);
     window.addEventListener('hashchange', dismiss);
-    observer = new MutationObserver(() => { if (!info.isConnected || !info.getClientRects().length) dismiss(); });
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] });
+    // Observe only the node that owns the icon: a document-wide observer fired
+    // on every HUD mutation and forced getClientRects() each time. The rAF
+    // debounce collapses a batch of row rebuilds into one check.
+    observer = new MutationObserver(() => {
+      if (observerFrame !== null) return;
+      observerFrame = window.requestAnimationFrame(() => {
+        observerFrame = null;
+        if (!info.isConnected || !info.getClientRects().length) dismiss();
+      });
+    });
+    observer.observe(node, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] });
   };
   const maybeDismiss = () => {
     // Allow the pointer to cross the small gap into the explanation itself.
@@ -688,11 +868,7 @@ function refreshChip(key: string) {
   // An unreadable control can prove nothing about the driver, so it never
   // shows the green "Applied" chip nor offers its own Apply.
   if (currentState === null || unknownControls.has(key)) {
-    chip.hidden = true;
-    chip.textContent = '';
-    chip.className = 'chip oc-chip-status';
-    const unknownApply = chipApplyNodes.get(key);
-    if (unknownApply) unknownApply.hidden = true;
+    paintOcChip(chip, chipApplyNodes.get(key) ?? null, 'none');
     const unknownCurveReset = cards.get(key)?.querySelector<HTMLButtonElement>('[data-vf-reset]');
     if (unknownCurveReset) unknownCurveReset.disabled = true;
     updateFloating();
@@ -703,16 +879,21 @@ function refreshChip(key: string) {
     const curveReset = cards.get(key)?.querySelector<HTMLButtonElement>('[data-vf-reset]');
     if (curveReset) curveReset.disabled = applying || vfCurveDefault === null || vfCurveStale || vfCurveRefreshBusy;
     const dirty = vfCurveDirty();
-    chip.hidden = !(!dirty && vfCurveWasApplied);
-    chip.textContent = !dirty && vfCurveWasApplied ? 'Applied' : '';
-    chip.className = !dirty && vfCurveWasApplied ? 'chip oc-chip-status chip-ok' : 'chip oc-chip-status';
+    // MD4: the Applied chip is never eligible during vfCurveApplyPending.
+    // After a verified adopt it becomes eligible again even while the
+    // display-only requested overlay remains visible (draft === applied).
+    const appliedEligible = !dirty && vfCurveWasApplied && !vfCurveApplyPending;
+    paintOcChip(chip, chipApplyNodes.get(key) ?? null, dirty ? 'dirty' : appliedEligible ? 'applied' : 'none');
     const curveApply = chipApplyNodes.get(key);
     if (curveApply) {
-      curveApply.hidden = !dirty;
-      curveApply.disabled = applying || vfCurveStale || vfCurveRefreshBusy;
-      curveApply.title = vfCurveStale
-        ? 'Refresh the VF curve from the driver before applying.'
-        : vfCurveRefreshBusy ? 'Wait for the VF curve refresh to finish before applying.' : '';
+      const vfCustomBlocked = syncVfLatchActive() && vfCurveNativeApplyDraft === null;
+      curveApply.disabled = applying || vfCurveStale || vfCurveRefreshBusy || vfCustomBlocked;
+      curveApply.textContent = vfCurveNativeApplyDraft !== null && vfLatchActive ? 'Apply stock curve' : 'Apply';
+      curveApply.title = vfCustomBlocked
+        ? 'Locked until stock is recovered'
+        : vfCurveStale
+          ? 'Refresh the VF curve from the driver before applying.'
+          : vfCurveRefreshBusy ? 'Wait for the VF curve refresh to finish before applying.' : '';
     }
     updateFloating();
     return;
@@ -721,19 +902,7 @@ function refreshChip(key: string) {
   const driverValue = hiddenNegativeControls.has(key) && key === 'gpuVoltOffsetV'
     && typeof rawDriverValue === 'number' && rawDriverValue < 0 && !(key in applied) ? 0 : rawDriverValue;
   const state = chipState(key, values, applied, driverValue, true);
-  chip.hidden = state !== 'applied';
-  if (state === 'applied') {
-    chip.textContent = 'Applied';
-    chip.className = 'chip oc-chip-status chip-ok';
-  } else {
-    // M9 review finding 3: leaving 'applied' must reset the className -
-    // the hidden ('none') + button ('dirty') states never carry a stale
-    // chip-ok (green) class.
-    chip.textContent = '';
-    chip.className = 'chip oc-chip-status';
-  }
-  const btn = chipApplyNodes.get(key);
-  if (btn) btn.hidden = state !== 'dirty';
+  paintOcChip(chip, chipApplyNodes.get(key) ?? null, state);
   updateFloating();
 }
 
@@ -1071,6 +1240,8 @@ async function reReadTuningAfterSupervisedRevert(
   applied = {};
   appliedLock = null;
   vfCurveNativeApplyDraft = null;
+  vfCurveRequested = null;
+  vfCurveVerifiedEffective = null;
   vfCurveWasApplied = false;
   unknownControls = new Set<string>();
   if (freshState === null) {
@@ -1144,6 +1315,9 @@ async function reReadTuningAfterSupervisedRevert(
 }
 
 function paintSupervise(): void {
+  // The general reset shares this window's write block: repaint it whenever
+  // the supervised phase opens or settles.
+  generalResetPaint?.();
   const host = superviseHost;
   if (!host) return;
   const store = superviseCtx?.store.get() ?? null;
@@ -1322,7 +1496,7 @@ async function startSupervisedSoak(deviceId: number, deviceKey: string): Promise
   paintSupervise();
   updateFloating();
   if (deviceKey.trim().length === 0) {
-    settleSupervise(refuseTuningSupervise(supervise, 'this GPU could not be identified for a native stress test'));
+    settleSupervise(refuseTuningSupervise(supervise, `this GPU could not be identified for a native ${STABILITY_TEST_NAME}`));
     return;
   }
   const owns = (): boolean => token === supervisePollToken && supervise.generation === generation;
@@ -1344,6 +1518,9 @@ async function startSupervisedSoak(deviceId: number, deviceKey: string): Promise
       // the manual lease it wrote for this apply when the run passes.
       onAbort: 'restore-lkg',
       validation: true,
+      // This supervised window is the same 60 s final validation Auto Tuning
+      // runs, so it asks for the autonomous profile too.
+      loadProfile: 'autonomous',
     });
   } catch (caught) {
     if (!owns() || supervise.phase !== 'soaking') return;
@@ -1357,7 +1534,7 @@ async function startSupervisedSoak(deviceId: number, deviceKey: string): Promise
   if (!owns() || supervise.phase !== 'soaking') return;
   const runId = typeof started?.runId === 'string' && started.runId.length > 0 ? started.runId : null;
   if (runId === null) {
-    settleSupervise(loseTuningSupervise(supervise, 'the host did not return a stress test run id'));
+    settleSupervise(loseTuningSupervise(supervise, `the host did not return a ${STABILITY_TEST_NAME} run id`));
     return;
   }
   // The START reply must name THIS GPU BEFORE its run id is adopted: a reply
@@ -1366,7 +1543,7 @@ async function startSupervisedSoak(deviceId: number, deviceKey: string): Promise
   const startedKey = typeof started?.target?.deviceKey === 'string' ? started.target.deviceKey : null;
   if (startedKey !== null && startedKey.length > 0 && startedKey !== deviceKey) {
     settleSupervise(loseTuningSupervise(supervise,
-      'the host started this stress test on a different GPU'));
+      `the host started this ${STABILITY_TEST_NAME} on a different GPU`));
     return;
   }
   // The start reply is also a status: it names the window the host is really
@@ -1432,7 +1609,7 @@ async function pollSupervisedSoak(
     paintSupervise();
   }
   if (!owns()) return;
-  settleSupervise(loseTuningSupervise(supervise, 'the host stopped answering this stress test run'));
+  settleSupervise(loseTuningSupervise(supervise, `the host stopped answering this ${STABILITY_TEST_NAME} run`));
 }
 
 /** "Revert now": ask the host to end the stress test; its abort policy restores. */
@@ -1521,6 +1698,12 @@ async function resetSupervisedTuning(): Promise<void> {
         lastApply: { ok: true, at: Date.now(), detail: 'Reset to defaults (stock verified)' },
       });
     }
+    // resetStockIsProven passed above: this proven-stock reset is an
+    // allowed clearance for the shared latch store (never a UI-only bypass
+    // on a read/refresh/render).
+    const wasVfLatched = isVfCleanupLatched(target.deviceKey);
+    recordVfVerifiedStockRecovery(target.deviceKey);
+    syncVfLatchActive(target.deviceKey);
     supervise = markTuningSuperviseReset(supervise,
       'Reset to defaults verified stock values on this GPU');
     stopSuperviseTick();
@@ -1530,7 +1713,9 @@ async function resetSupervisedTuning(): Promise<void> {
     // the cards from the hardware, clearing the applied markers of the write
     // the reset replaced (the reset reply alone leaves them on screen).
     void reReadTuningAfterSupervisedRevert(supervise);
-    toast('success', 'Reset to defaults', 'The driver reports stock tuning on this GPU.');
+    toast('success', 'Reset to defaults', wasVfLatched
+      ? 'The driver reports stock tuning on this GPU. Stock VF curve applied — VF editing unlocked.'
+      : 'The driver reports stock tuning on this GPU.');
   } catch (caught) {
     toast('error', 'Reset to defaults failed', caught instanceof Error ? caught.message : String(caught));
   } finally {
@@ -1556,13 +1741,13 @@ function runSuperviseAction(id: TuningSuperviseActionId): void {
     // guarding it, so Apply stays refused until the window settles.
     supervise = dismissTuningSupervise(supervise);
     paintSupervise();
-    toast('info', 'Supervised Stress Test continues',
-      'The stress test still guards this tuning; Apply stays disabled until it settles.');
+    toast('info', STABILITY_TEST_NAME + ' continues',
+      'The stability test still guards this tuning; Apply stays disabled until it settles.');
     return;
   }
   const runId = supervise.runId;
   if (runId === null) {
-    toast('info', 'Supervised Stress Test starting', 'Wait for the stress test to start before reverting.');
+    toast('info', STABILITY_TEST_NAME + ' starting', 'Wait for the stability test to start before reverting.');
     return;
   }
   void requestSuperviseRevert(runId);
@@ -1576,6 +1761,12 @@ export const tuningPage: Page = {
     // The supervised window outlives any single render; its reset action uses
     // the shared store, never a captured device selection.
     superviseCtx = ctx;
+    // Fan draft edits (mode switch / drag / preset) repaint the fan
+    // heading mode + pending dot without a store round trip.
+    if (!fanDraftEventWired) {
+      fanDraftEventWired = true;
+      document.addEventListener('arcpower:fan-draft-changed', () => paintFanHeadingState());
+    }
     const caps = s.caps;
     const state = s.state;
     clear(container);
@@ -1603,6 +1794,14 @@ export const tuningPage: Page = {
     // in the main card stack (CONTROL_ORDER) on Battlemage devices.
     vfCurveSupported = tuningVfCurveSupported(caps);
     vfCurveMode = false;
+    vfNormalizationMode = VF_NORMALIZATION_DEFAULT_MODE;
+    // Segmented-control handles for this render (lock / VF-curve / OC mode):
+    // buildCard assigns the lock + VF controls, the mode row assigns the OC
+    // control; the presentation/apply paths below sync them via setValue /
+    // setDisabled instead of querySelectorAll toggles.
+    let lockModeControl: SegmentedControl<'offset' | 'lock'> | null = null;
+    let vfModeControl: SegmentedControl<'offset' | 'curve'> | null = null;
+    let ocModeControl: SegmentedControl<OcMode> | null = null;
     const curveBounds = caps.vfCurveRange ?? {
       voltageMinV: 0.4, voltageMaxV: 1.5, freqMinMhz: 400, freqMaxMhz: 4300, maxPoints: 32,
     };
@@ -1625,6 +1824,7 @@ export const tuningPage: Page = {
     vfCurveDisplaySource = initialCurve.source;
     vfCurveDraft = normalizeVfCurvePoints(initialCurve.points, curveBounds, vfEditorMaxPoints);
     vfCurveApplied = vfCurveDraft.map((point) => ({ ...point }));
+    if (vfCurveDisplaySource === 'live') vfCurveVerifiedEffective = snapshotVfCurve(vfCurveDraft, curveBounds);
     vfCurveNativeApplyDraft = null;
     vfCurveObservedLive = observeVfCurveSnapshot(null, state.vfCurve, curveBounds, isBattlemageGpuName(caps.deviceName)).points;
     vfCurveObservedStock = observeVfCurveSnapshot(null, state.vfCurveDefault, curveBounds, isBattlemageGpuName(caps.deviceName)).points;
@@ -1675,12 +1875,15 @@ export const tuningPage: Page = {
     const stageVfCurveReset = (): boolean => {
       if (applying || !vfCurveSupported || !vfCurveDefault || vfCurveStale || vfCurveRefreshBusy) return false;
       vfCurveNativeApplyDraft = vfCurveDefault.map((point) => ({ ...point }));
+      vfCurveRequested = null;
       vfCurveDraft = vfCurveDefaultDisplay
         ? vfCurveDefaultDisplay.map((point) => ({ ...point }))
         : normalizeVfCurvePoints(vfCurveDefault, curveBounds, vfEditorMaxPoints);
       vfCurveWasApplied = false;
       redrawVfCurveEditor?.();
       refreshCard('gpuFreqOffsetMhz');
+      updateVfCurveEditorNote?.();
+      updateFloating();
       return true;
     };
 
@@ -1747,12 +1950,19 @@ export const tuningPage: Page = {
       text: 'No pending changes',
       'aria-live': 'polite',
     });
+    vfLockHintNode = el('span', {
+      class: 'vf-lock-hint',
+      text: 'Locked until stock is recovered',
+      role: 'status',
+      hidden: true,
+    });
     floatingActionsNode = el('div', { class: 'graphics-general-actions tuning-general-actions is-clean' }, [
       // The opt-in stress test lives here, left of the pending summary, and
       // renders ONLY while a change is pending (the whole bar is hidden when
       // clean and in Lock mode).
       ...(applyBtn ? [buildStressTestOptInToggle() as Node] : []),
       pendingSummaryNode,
+      vfLockHintNode,
       ...(applyBtn ? [applyBtn as Node] : []),
       resetAllBtn,
     ]);
@@ -1762,13 +1972,12 @@ export const tuningPage: Page = {
       // authority (applying only mirrors it, and an owner keeps the page busy
       // across a re-render).
       applying = busy || writeOwner !== null;
-      cards.get('gpuFreqOffsetMhz')?.querySelectorAll<HTMLButtonElement>('.oc-vf-mode-btn').forEach((button) => {
-        button.disabled = busy;
-      });
+      vfModeControl?.setDisabled(busy);
       // M9: the per-card Apply buttons share the busy state (disabled while
       // any apply is in flight - the same reentry guard as the floating one).
       for (const b of chipApplyNodes.values()) b.disabled = busy;
       resetAllBtn.disabled = busy;
+      generalResetPaint?.();
       redrawVfCurveEditor?.();
       updateVfCurveEditorNote?.();
       refreshCard('gpuFreqOffsetMhz');
@@ -1779,7 +1988,15 @@ export const tuningPage: Page = {
     applying = writeOwner !== null;
 
     const drawVfCurve = (svg: SVGSVGElement): void => {
-      renderVfCurvePlot(svg, vfCurveDraft, vfViewport, curveBounds, vfCurveDisplaySource);
+      if (vfRequestedOverlayActive() && vfCurveDisplaySource === 'draft' && vfCurveDraft.length > 0) {
+        // Editing after a normalized adopt: solid is the user's unapplied
+        // draft edits; dashed stays the display-only requested overlay.
+        renderVfCurvePlot(svg, vfCurveDraft, vfViewport, curveBounds, 'draft', vfCurveRequested);
+      } else if (vfRequestedOverlayActive()) {
+        renderVfCurvePlot(svg, vfCurveVerifiedEffective!, vfViewport, curveBounds, 'live', vfCurveRequested);
+      } else {
+        renderVfCurvePlot(svg, vfCurveDraft, vfViewport, curveBounds, vfCurveDisplaySource);
+      }
     };
 
     const buildVfCurveEditor = (): HTMLElement => {
@@ -1825,7 +2042,7 @@ export const tuningPage: Page = {
         const textFocused = committingText || hoverReadout.contains(document.activeElement);
         if (label && !textFocused) {
           const sourcePrefix = vfCurveDisplaySource === 'stock-reference' ? 'STOCK reference · ' : '';
-          label.textContent = `${sourcePrefix}${vfCurvePointLabel(point, index)}`;
+          label.textContent = `${sourcePrefix}${vfCurvePointLabel(point, index, vfViewportAnchor?.[0]?.voltageV)}`;
         }
         if (voltageInput && document.activeElement !== voltageInput) voltageInput.value = String(vfVoltageMv(point.voltageV));
         if (frequencyInput && document.activeElement !== frequencyInput) frequencyInput.value = String(Math.round(point.freqMhz));
@@ -1932,6 +2149,8 @@ export const tuningPage: Page = {
         }
       };
       const renderDots = (): void => {
+        const focusedDotIdx = dotsLayer.contains(document.activeElement)
+          ? Number((document.activeElement as HTMLElement).dataset['idx'] ?? -1) : null;
         dotsLayer.querySelectorAll('.vf-curve-dot').forEach((dot) => dot.remove());
         vfCurveDraft.forEach((point, index) => {
           const xPct = ((point.voltageV - vfViewport.voltageMinV) / (vfViewport.voltageMaxV - vfViewport.voltageMinV)) * 100;
@@ -1940,7 +2159,7 @@ export const tuningPage: Page = {
             class: `vf-curve-dot${index === selectedIdx ? ' vf-curve-dot-selected' : ''}${vfCurveDisplaySource === 'stock-reference' ? ' vf-curve-dot-reference' : ''}${vfCurveStale ? ' vf-curve-dot-reference' : ''}`,
             role: vfCurveDisplaySource === 'stock-reference' || vfCurveStale ? 'img' : 'button',
             tabindex: vfCurveDisplaySource === 'stock-reference' || vfCurveStale ? '-1' : '0',
-            'aria-label': `${vfCurveStale ? 'Stale snapshot point' : vfCurveDisplaySource === 'stock-reference' ? 'STOCK reference point' : 'Point'} ${index + 1}: ${vfCurvePointLabel(point, index)}`,
+            'aria-label': `${vfCurveStale ? 'Stale snapshot point' : vfCurveDisplaySource === 'stock-reference' ? 'STOCK reference point' : 'Point'} ${index + 1}: ${vfCurvePointLabel(point, index, vfViewportAnchor?.[0]?.voltageV)}`,
             dataset: { idx: String(index) },
           });
           dot.style.left = `${xPct}%`;
@@ -1952,6 +2171,37 @@ export const tuningPage: Page = {
             if (dragActive || editingIdx !== null) return;
             if (readoutContains(event.relatedTarget) || pointerInsideReadout) return;
             hideReadout();
+          });
+          dot.addEventListener('keydown', (event: KeyboardEvent) => {
+            if (!canEditVfCurve()) return;
+            const point = vfCurveDraft[index];
+            if (!point) return;
+            if (event.key === 'Enter') {
+              event.preventDefault();
+              startEditing(index);
+              hoverReadout?.querySelector<HTMLInputElement>('input[data-readout-field="voltage"]')?.focus();
+              return;
+            }
+            const voltStepV = curveBounds.voltageStepV && curveBounds.voltageStepV > 0 ? curveBounds.voltageStepV : 0.01;
+            let voltage = point.voltageV;
+            let frequency = point.freqMhz;
+            if (event.key === 'ArrowUp') frequency += 1;
+            else if (event.key === 'ArrowDown') frequency -= 1;
+            else if (event.key === 'ArrowRight') voltage += voltStepV;
+            else if (event.key === 'ArrowLeft') voltage -= voltStepV;
+            else return;
+            event.preventDefault();
+            const linkPlateau = vfCurveDefault?.length === vfCurveDraft.length
+              && hasLinkedVfTerminalPlateau(vfCurveDefault, curveBounds, isBattlemageGpuName(caps.deviceName));
+            vfCurveNativeApplyDraft = null;
+            vfCurveDraft = moveVfPoint(vfCurveDraft, index, voltage, frequency, curveBounds, linkPlateau);
+            vfCurveDisplaySource = 'draft';
+            selectedIdx = index;
+            readoutIdx = index;
+            redraw();
+            updateVfCurveEditorNote?.();
+            refreshChip('gpuFreqOffsetMhz');
+            showReadout(index, true);
           });
           dot.addEventListener('pointerdown', (event: PointerEvent) => {
             // Commit to the old point before the selected index changes.
@@ -2008,6 +2258,9 @@ export const tuningPage: Page = {
           });
           dotsLayer.append(dot);
         });
+        if (focusedDotIdx !== null && focusedDotIdx >= 0) {
+          dotsLayer.querySelector<HTMLElement>(`.vf-curve-dot[data-idx="${focusedDotIdx}"]`)?.focus({ preventScroll: true });
+        }
         if (!hoverReadout) {
           hoverReadout = el('div', { class: 'vf-curve-readout', hidden: true }, [
           el('span', { class: 'vf-curve-readout-label' }),
@@ -2086,7 +2339,10 @@ export const tuningPage: Page = {
         removePointButton.disabled = true;
         drawVfCurve(svg);
         host.querySelectorAll<HTMLElement>('.vf-curve-axis span').forEach((label, index) => {
-          label.textContent = `${vfVoltageMv(index === 0 ? vfViewport.voltageMinV : vfViewport.voltageMaxV)} mV`;
+          const edge = index === 0 ? vfViewport.voltageMinV : vfViewport.voltageMaxV;
+          const ref = vfViewportAnchor?.[0]?.voltageV;
+          const rel = ref !== undefined ? Math.round((edge - ref) * 1000) : null;
+          label.textContent = rel !== null ? `Δ${rel > 0 ? '+' : ''}${rel} mV` : `${vfVoltageMv(edge)} mV`;
         });
         renderDots();
         updateVfCurveEditorNote?.();
@@ -2101,11 +2357,85 @@ export const tuningPage: Page = {
         : '';
       // Keep the instructions and everything above the chart independent of
       // draft/read-back status so editing cannot move the plotting surface.
-      const curveHelpNode = el('p', { class: 'card-note vf-curve-help', text: `Hover a point for values; click to edit voltage or frequency. The driver-defined point count stays fixed. Voltage ${vfVoltageMv(curveBounds.voltageMinV)}–${vfVoltageMv(curveBounds.voltageMaxV)} mV · frequency ${Math.round(curveBounds.freqMinMhz)}–${Math.round(curveBounds.freqMaxMhz)} MHz. Set both core offsets to zero before applying. Core offsets cannot be combined with a custom curve.` });
+      const curveHelpLead = el('p', { class: 'vf-curve-help-lead', text: `Hover a point for values; click to edit voltage or frequency. Voltage ${vfVoltageMv(curveBounds.voltageMinV)}–${vfVoltageMv(curveBounds.voltageMaxV)} mV · frequency ${Math.round(curveBounds.freqMinMhz)}–${Math.round(curveBounds.freqMaxMhz)} MHz.` });
+      const curveHelpNode = el('div', { class: 'card-note vf-curve-help' }, [
+        curveHelpLead,
+        el('ul', { class: 'vf-curve-help-constraints', 'aria-label': 'Curve apply constraints' }, [
+          el('li', { text: 'point count fixed' }),
+          el('li', { text: 'zero offsets required' }),
+          el('li', { text: 'no curve + offsets together' }),
+        ]),
+      ]);
       if (hasLinkedVfTerminalPlateau(vfCurveDefault, curveBounds, isBattlemageGpuName(caps.deviceName))) {
-        curveHelpNode.textContent += ' The final two points share a linked frequency plateau: editing either frequency moves both points.';
+        curveHelpLead.textContent += ' The final two points share a linked frequency plateau: editing either frequency moves both points.';
       }
       const curveNoteNode = el('p', { class: 'card-note vf-curve-status', role: 'status' });
+      const vfNormalizationStatusId = 'vf-normalization-status';
+      const vfNormalizationStatusNode = el('p', {
+        class: 'card-note vf-normalization-status', role: 'status', id: vfNormalizationStatusId,
+        text: vfNormalizationHelpText(vfNormalizationMode),
+      });
+      const boundedNormalizationRadio = el('input', {
+        type: 'radio', name: 'vf-normalization-mode', value: 'bounded',
+        'aria-describedby': vfNormalizationStatusId,
+      });
+      const strictNormalizationRadio = el('input', {
+        type: 'radio', name: 'vf-normalization-mode', value: 'strict',
+        'aria-describedby': vfNormalizationStatusId,
+      });
+      const adaptiveNormalizationRadio = el('input', {
+        type: 'radio', name: 'vf-normalization-mode', value: 'adaptive',
+        'aria-describedby': vfNormalizationStatusId,
+      });
+      boundedNormalizationRadio.checked = vfNormalizationMode === 'bounded';
+      strictNormalizationRadio.checked = vfNormalizationMode === 'strict';
+      adaptiveNormalizationRadio.checked = vfNormalizationMode === 'adaptive';
+      const onVfNormalizationMode = (mode: VfNormalizationMode) => (): void => {
+        vfNormalizationMode = mode;
+        vfNormalizationStatusNode.textContent = vfNormalizationHelpText(mode);
+        updateVfCurveEditorNote?.();
+      };
+      boundedNormalizationRadio.addEventListener('change', onVfNormalizationMode('bounded'));
+      strictNormalizationRadio.addEventListener('change', onVfNormalizationMode('strict'));
+      adaptiveNormalizationRadio.addEventListener('change', onVfNormalizationMode('adaptive'));
+      const vfLatchModeNote = el('p', {
+        class: 'card-note vf-latch-mode-note', role: 'status', hidden: true,
+        text: "Bounded / Adaptive doesn't unlock VF while cleanup is pending.",
+      });
+      const vfNormalizationGroup = el('fieldset', { class: 'vf-normalization-group' }, [
+        el('legend', { text: 'Normalization' }),
+        el('label', { class: 'vf-normalization-option' }, [
+          boundedNormalizationRadio,
+          el('span', { class: 'vf-normalization-name', text: 'Bounded' }),
+          el('span', { class: 'vf-normalization-subtitle', text: VF_NORMALIZATION_BOUNDED_SUBTITLE }),
+        ]),
+        el('label', { class: 'vf-normalization-option' }, [
+          strictNormalizationRadio,
+          el('span', { class: 'vf-normalization-name', text: 'Strict' }),
+          el('span', { class: 'vf-normalization-subtitle', text: VF_NORMALIZATION_STRICT_SUBTITLE }),
+        ]),
+        el('label', { class: 'vf-normalization-option' }, [
+          adaptiveNormalizationRadio,
+          el('span', { class: 'vf-normalization-name', text: 'Adaptive' }),
+          el('span', { class: 'vf-normalization-subtitle', text: VF_NORMALIZATION_ADAPTIVE_SUBTITLE }),
+        ]),
+        vfNormalizationStatusNode,
+        vfLatchModeNote,
+      ]);
+      const vfLatchTitleNode = el('span', { class: 'vf-latch-title', text: 'VF cleanup pending — custom curve locked' });
+      const vfLatchBodyNode = el('span', {
+        class: 'vf-latch-body',
+        text: "Arc Power is waiting for a verified stock recovery. Your draft is kept, but Apply won't write a custom curve.",
+      });
+      const vfLatchStageButton = el('button', {
+        class: 'btn btn-ghost btn-sm',
+        text: 'Stage stock recovery',
+        onClick: () => { resetAllBtn.click(); updateVfCurveEditorNote?.(); updateFloating(); },
+      });
+      const vfLatchBannerNode = el('div', { class: 'vf-latch-banner', hidden: true }, [
+        el('span', { class: 'vf-latch-text' }, [vfLatchTitleNode, vfLatchBodyNode]),
+        vfLatchStageButton,
+      ]);
       let refreshOriginNote = '';
       const refreshCurveButton = el('button', {
         class: 'btn btn-ghost btn-sm',
@@ -2117,6 +2447,12 @@ export const tuningPage: Page = {
         class: 'btn btn-ghost btn-sm',
         text: 'Discard draft and refresh',
         title: 'Discard pending VF edits and read the latest driver curves.',
+        hidden: true,
+      });
+      const useEffectiveButton = el('button', {
+        class: 'btn btn-ghost btn-sm',
+        text: 'Clear requested overlay',
+        title: 'Clear the dashed requested overlay. The verified effective curve is already your clean draft.',
         hidden: true,
       });
     const refreshCurveFromDriver = async (): Promise<void> => {
@@ -2189,10 +2525,12 @@ export const tuningPage: Page = {
           vfCurveDraft = normalizeVfCurvePoints(selection.points, caps.vfCurveRange, maxPoints);
           vfCurveApplied = vfCurveDraft.map((point) => ({ ...point }));
           vfCurveNativeApplyDraft = null;
+          vfCurveRequested = null;
           vfCurveDisplaySource = selection.source;
           vfCurveWasApplied = selection.source === 'live';
           vfCurveStale = false;
           vfCurveObservedLive = observeVfCurveSnapshot(null, fresh.vfCurve, caps.vfCurveRange, isBattlemageGpuName(caps.deviceName)).points;
+          if (selection.source === 'live') vfCurveVerifiedEffective = snapshotVfCurve(fresh.vfCurve, caps.vfCurveRange);
           vfCurveObservedStock = nativeStock;
           // Refresh the store's VF fields too, so the next scalar-only state
           // update does not compare this fresh chart against an older stored
@@ -2233,18 +2571,54 @@ export const tuningPage: Page = {
         const discarded = discardVfCurveDraft(vfCurveApplied);
         vfCurveDraft = discarded.draft;
         vfCurveNativeApplyDraft = discarded.nativeApplyDraft;
+        vfCurveRequested = null;
         redrawVfCurveEditor?.();
         refreshCard('gpuFreqOffsetMhz');
-        
+        updateVfCurveEditorNote?.();
+        updateFloating();
         void refreshCurveFromDriver();
       });
+      useEffectiveButton.addEventListener('click', () => {
+        if (applying || vfCurveRefreshBusy || !vfCurveVerifiedEffective) return;
+        // MD4: clearing the overlay only clears the overlay. The verified
+        // effective curve already became the clean draft at adopt time,
+        // so cleanliness never depends on this button and any later
+        // draft edits are left untouched.
+        vfCurveRequested = null;
+        redrawVfCurveEditor?.();
+        updateVfCurveEditorNote?.();
+        refreshCard('gpuFreqOffsetMhz');
+      });
       const updateNote = (): void => {
+        const latchedNow = syncVfLatchActive(caps.deviceKey ?? null);
+        const stagedStock = vfCurveNativeApplyDraft !== null;
+        vfLatchBannerNode.hidden = !latchedNow;
+        vfLatchModeNote.hidden = !latchedNow;
+        if (latchedNow && stagedStock) {
+          vfLatchTitleNode.textContent = 'Stock curve staged — not written yet';
+          vfLatchBodyNode.textContent = 'Nothing has been written to the GPU. Press “Apply stock curve” to confirm writing stock.';
+          vfLatchStageButton.textContent = 'Stock staged';
+          vfLatchStageButton.disabled = true;
+        } else if (latchedNow) {
+          vfLatchTitleNode.textContent = 'VF cleanup pending — custom curve locked';
+          vfLatchBodyNode.textContent = "Arc Power is waiting for a verified stock recovery. Your draft is kept, but Apply won't write a custom curve.";
+          vfLatchStageButton.textContent = 'Stage stock recovery';
+          vfLatchStageButton.disabled = applying || vfCurveStale || vfCurveRefreshBusy;
+        }
+        const normalizationDisabled = vfNormalizationInputsDisabled({
+          applying, stale: vfCurveStale, refreshBusy: vfCurveRefreshBusy, applyPending: vfCurveApplyPending,
+        });
+        boundedNormalizationRadio.disabled = normalizationDisabled;
+        strictNormalizationRadio.disabled = normalizationDisabled;
+        adaptiveNormalizationRadio.disabled = normalizationDisabled;
         if (vfCurveDisplaySource !== 'live' || vfCurveStale) refreshOriginNote = '';
         refreshCurveButton.disabled = applying || vfCurveDirty() || vfCurveRefreshBusy;
         discardCurveButton.hidden = !vfCurveDirty();
         discardCurveButton.disabled = applying || vfCurveRefreshBusy;
         if (vfCurveStale) {
           curveNoteNode.textContent = `The driver’s LIVE or STOCK curve changed while this page was open. This chart and any staged reset are preserved as a snapshot, but are stale and cannot be edited, applied, or reset.${vfCurveDirty() ? ' Discard draft and refresh to load the current curves.' : ' Refresh from driver to load current curves.'}${vfProbeNote}`;
+        } else if (vfCurveNativeApplyDraft !== null) {
+          curveNoteNode.textContent = `STOCK reset staged \u2014 not yet applied. Apply will write the driver STOCK curve and repeat the safety checks.${vfProbeNote}`;
         } else if (vfCurveDisplaySource === 'stock-reference') {
           curveNoteNode.textContent = `LIVE VF curve is unavailable. Showing the driver's STOCK curve for reference. Editing is paused until LIVE can be read; Reset to default can still be staged and Apply will repeat the safety checks.${vfProbeNote}`;
         } else if (vfCurveDisplaySource === 'draft-unverified') {
@@ -2257,10 +2631,27 @@ export const tuningPage: Page = {
           curveNoteNode.textContent = vfProbeNote.trim();
         }
         if (vfCurveDisplaySource === 'live' && !vfCurveStale) curveNoteNode.textContent += refreshOriginNote;
+        if (vfCurveApplyPending) {
+          curveNoteNode.textContent = 'Applying — requested curve pending verification; not yet applied.'
+            + (curveNoteNode.textContent ? ' ' + curveNoteNode.textContent : '');
+        }
+        useEffectiveButton.hidden = !vfRequestedOverlayActive();
+        useEffectiveButton.disabled = applying || vfCurveRefreshBusy || vfCurveStale || vfCurveApplyPending;
+        if (!vfCurveStale && vfRequestedOverlayActive()) {
+          if (vfCurveDirty()) {
+            curveNoteNode.textContent += ' Dashed: requested (display-only); solid: your unapplied draft.';
+          } else {
+            const normalizedCount = countNormalizedVfPoints(vfCurveRequested, vfCurveVerifiedEffective);
+            curveNoteNode.textContent += ' Solid: driver accepted · Dashed: requested'
+              + (normalizedCount > 0 ? ' — ' + normalizedCount + (normalizedCount === 1 ? ' point normalized.' : ' points normalized.') : '.')
+              + ' The verified effective curve is your clean applied draft.';
+          }
+        }
       };
       updateVfCurveEditorNote = updateNote;
       host.append(
         curveHelpNode,
+        vfNormalizationGroup,
         el('div', { class: 'vf-curve-point-count' }, [pointCountNode]),
         stage,
         el('div', { class: 'vf-curve-axis' }, [
@@ -2271,7 +2662,8 @@ export const tuningPage: Page = {
           addPointButton,
           removePointButton,
         ]),
-        el('div', { class: 'vf-curve-actions' }, [refreshCurveButton, discardCurveButton]),
+        el('div', { class: 'vf-curve-actions' }, [refreshCurveButton, discardCurveButton, useEffectiveButton]),
+        vfLatchBannerNode,
         curveNoteNode,
       );
       updateNote();
@@ -2287,7 +2679,7 @@ export const tuningPage: Page = {
       const editor = card?.querySelector<HTMLElement>('.vf-curve-editor');
       if (editor) editor.hidden = !vfCurveMode;
       card?.querySelector<HTMLElement>('.card-title')?.replaceChildren(document.createTextNode(vfCurveMode ? 'Voltage-Frequency Curve' : (CONTROL_LABELS.gpuFreqOffsetMhz ?? 'Core clock')));
-      card?.querySelectorAll<HTMLButtonElement>('.oc-vf-mode-btn').forEach((button) => button.classList.toggle('active', button.dataset.vfMode === mode));
+      vfModeControl?.setValue(mode);
       refreshChip('gpuFreqOffsetMhz');
       
     };
@@ -2361,8 +2753,8 @@ export const tuningPage: Page = {
         };
         const applyLock = async (): Promise<void> => {
           if (tuningSuperviseBlocksWrites(supervise)) {
-            toast('info', 'Supervised Stress Test in progress',
-              'Wait for the validation stress test to settle before writing the GPU lock.');
+            toast('info', STABILITY_TEST_NAME + ' in progress',
+              'Wait for the stability test to settle before writing the GPU lock.');
             return;
           }
           const live = ctx.store.get();
@@ -2671,6 +3063,61 @@ export const tuningPage: Page = {
       // Keep the legacy text readout in the DOM for existing UI verification
       // and accessibility probes; the editable field is the visible control.
       const valueText = el('span', { class: 'oc-value', text: formatControlValue(values[key], key, sliderRange, caps.deviceName), 'aria-hidden': 'true' });
+      // R11: the freq card's Offset|Lock and Offset|VF-Curve segmented
+      // toggles via the shared helper (bespoke root/button classes, dataset
+      // keys and lock titles preserved; no label span - the hand-rolled
+      // buttons carried bare text).
+      const lockControlForCard = key === 'gpuFreqOffsetMhz' && lockSupported
+        ? createSegmentedControl<'offset' | 'lock'>({
+            value: lockMode ? 'lock' : 'offset',
+            ariaLabel: 'Core clock mode',
+            rootClass: 'oc-mode-toggle oc-lock-mode-toggle',
+            buttonClass: 'oc-mode-btn oc-lock-mode-btn',
+            datasetName: 'lockMode',
+            noLabelSpan: true,
+            noButtonAriaLabel: true,
+            options: [
+              {
+                value: 'offset',
+                label: 'Offset',
+                // M22: "the offset apply unlocks" is DEAD - an offset
+                // apply while a REAL lock is held REFUSES (the driver's
+                // IN_VOLTAGE_LOCKED_MODE; the lock stays until reboot).
+                title: 'Set the frequency as an offset (the lock apply zeroes the offsets; applying offsets while a lock is held is refused)',
+              },
+              {
+                value: 'lock',
+                label: 'Lock',
+                title: 'Lock the GPU to an absolute voltage/frequency pair (switching resets the offsets to 0)',
+              },
+            ],
+            onChange: (mode) => setLockMode(mode),
+          })
+        : null;
+      if (lockControlForCard) lockModeControl = lockControlForCard;
+      const vfControlForCard = key === 'gpuFreqOffsetMhz' && vfCurveSupported
+        ? createSegmentedControl<'offset' | 'curve'>({
+            value: vfCurveMode ? 'curve' : 'offset',
+            ariaLabel: 'Core clock mode',
+            rootClass: 'oc-mode-toggle oc-vf-mode-toggle',
+            buttonClass: 'oc-mode-btn oc-vf-mode-btn',
+            datasetName: 'vfMode',
+            noLabelSpan: true,
+            noButtonAriaLabel: true,
+            noButtonTitle: true,
+            options: [
+              { value: 'offset', label: 'Offset' },
+              { value: 'curve', label: 'VF-Curve' },
+            ],
+            // setVfCurveMode refuses while an apply is running; revert the
+            // helper's flipped active state to the module mode on refusal.
+            onChange: (mode) => {
+              setVfCurveMode(mode);
+              if ((mode === 'curve') !== vfCurveMode) vfModeControl?.setValue(vfCurveMode ? 'curve' : 'offset');
+            },
+          })
+        : null;
+      if (vfControlForCard) vfModeControl = vfControlForCard;
       const card = el('section', { class: 'card oc-card', dataset: { control: key } }, [
         el('div', { class: 'oc-card-head' }, [
           el('h2', { class: 'card-title', text: CONTROL_LABELS[key] ?? key }),
@@ -2704,42 +3151,11 @@ export const tuningPage: Page = {
         // cards (a card WITHOUT lock support - b580 - shows the offset card
         // with NO toggle). Lock mode renders the gpuLock editor INSIDE the
         // card; switching modes resets the other side in the DRAFT.
-        ...(key === 'gpuFreqOffsetMhz' && lockSupported
-          ? [el('div', { class: 'oc-freq-mode-row' }, [
-              el('div', { class: 'oc-mode-toggle oc-lock-mode-toggle', role: 'group', 'aria-label': 'Core clock mode' }, [
-                el('button', {
-                  class: `oc-mode-btn oc-lock-mode-btn${lockMode ? '' : ' active'}`,
-                  dataset: { lockMode: 'offset' },
-                  text: 'Offset',
-                  // M22: "the offset apply unlocks" is DEAD - an offset
-                  // apply while a REAL lock is held REFUSES (the driver's
-                  // IN_VOLTAGE_LOCKED_MODE; the lock stays until reboot).
-                  title: 'Set the frequency as an offset (the lock apply zeroes the offsets; applying offsets while a lock is held is refused)',
-                  onClick: () => setLockMode('offset'),
-                }),
-                el('button', {
-                  class: `oc-mode-btn oc-lock-mode-btn${lockMode ? ' active' : ''}`,
-                  dataset: { lockMode: 'lock' },
-                  text: 'Lock',
-                  title: 'Lock the GPU to an absolute voltage/frequency pair (switching resets the offsets to 0)',
-                  onClick: () => setLockMode('lock'),
-                }),
-              ]),
-            ])]
+        ...(lockControlForCard
+          ? [el('div', { class: 'oc-freq-mode-row' }, [lockControlForCard.element])]
           : []),
-        ...(key === 'gpuFreqOffsetMhz' && vfCurveSupported
-          ? [el('div', { class: 'oc-freq-mode-row' }, [
-              el('div', { class: 'oc-mode-toggle oc-vf-mode-toggle', role: 'group', 'aria-label': 'Core clock mode' }, [
-                el('button', {
-                  class: 'oc-mode-btn oc-vf-mode-btn active', dataset: { vfMode: 'offset' }, text: 'Offset',
-                  onClick: () => setVfCurveMode('offset'),
-                }),
-                el('button', {
-                  class: 'oc-mode-btn oc-vf-mode-btn', dataset: { vfMode: 'curve' }, text: 'VF-Curve',
-                  onClick: () => setVfCurveMode('curve'),
-                }),
-              ]),
-            ])]
+        ...(vfControlForCard
+          ? [el('div', { class: 'oc-freq-mode-row' }, [vfControlForCard.element])]
           : []),
         // M3-C-G: the preset chips are gone - the meta row is the range line
         // only (single line; the freed space makes the tab more compact).
@@ -2860,6 +3276,10 @@ export const tuningPage: Page = {
     // leave the mixed editor+slider surface with the reverted title.
     const applyLockPresentation = (): void => {
       const card = cards.get('gpuFreqOffsetMhz');
+      // External sync: keep the segmented control's active/aria-pressed with
+      // the module lockMode (covers the re-render re-apply in
+      // renderTuningSurface as well as the runtime setLockMode toggle).
+      lockModeControl?.setValue(lockMode ? 'lock' : 'offset');
       const editor = card?.querySelector<HTMLElement>('.gpu-lock-editor');
       if (editor) editor.hidden = !lockMode;
       // M17f: the CARD-REPLACEMENT toggle - the offset slider row + the
@@ -2918,10 +3338,6 @@ export const tuningPage: Page = {
     const setLockMode = (mode: 'offset' | 'lock') => {
       if (lockMode === (mode === 'lock')) return;
       lockMode = mode === 'lock';
-      const card = cards.get('gpuFreqOffsetMhz');
-      card?.querySelectorAll<HTMLButtonElement>('.oc-lock-mode-btn').forEach((b) => {
-        b.classList.toggle('active', b.dataset.lockMode === mode);
-      });
       applyLockPresentation();
       refreshLockEditor();
       refreshLockReadout();
@@ -3036,6 +3452,9 @@ export const tuningPage: Page = {
     const saveProfileBtn = el('button', { class: 'btn btn-ghost btn-sm profile-save-btn', text: 'Save as Profile' }) as HTMLButtonElement;
     const profileTagRow = el('div', { class: 'profile-tag-row' }, [saveProfileBtn]);
     let activeProfileTag: HTMLElement | null = null;
+    // Re-run the tag's authoritative read after a host reset: the mapping can
+    // change without a visibility event or a save.
+    let refreshProfileTag: (() => Promise<void>) | null = null;
     {
       const refreshLabel = async (): Promise<void> => {
         try {
@@ -3065,6 +3484,13 @@ export const tuningPage: Page = {
           // degraded: keep the current label + tag (the click re-reads anyway)
         }
       };
+      refreshProfileTag = refreshLabel;
+      profileTagVisibilityCleanup?.();
+      const onProfileTagVisibility = (): void => {
+        if (document.visibilityState === 'visible') void refreshLabel();
+      };
+      document.addEventListener('visibilitychange', onProfileTagVisibility);
+      profileTagVisibilityCleanup = () => document.removeEventListener('visibilitychange', onProfileTagVisibility);
       void refreshLabel();
       saveProfileBtn.addEventListener('click', () => {
         void (async () => {
@@ -3111,28 +3537,197 @@ export const tuningPage: Page = {
     // Keep the OC mode choice for devices that support it and keep the
     // profile action in the page toolbar. Fan editing now lives directly
     // inside the Tuning surface, so there is no secondary view switch.
+    const ocModeToggle = !isBattlemageGpuName(caps.deviceName)
+      ? createSegmentedControl<OcMode>({
+          value: s.ocMode,
+          ariaLabel: 'OC mode',
+          rootClass: 'oc-mode-toggle',
+          buttonClass: 'oc-mode-btn',
+          datasetName: 'ocMode',
+          noLabelSpan: true,
+          noButtonAriaLabel: true,
+          noButtonTitle: true,
+          options: [
+            { value: 'stock', label: 'Stock' },
+            { value: 'advanced', label: 'Advanced' },
+          ],
+          // setMode can refuse (device gone, Battlemage guard, Advanced
+          // confirm cancelled, backend failure): the helper flips active
+          // optimistically, so revert to the store's authoritative mode
+          // whenever the store did not land on the clicked value. On
+          // success the store set re-renders this page with a fresh control.
+          onChange: async (mode) => {
+            await setMode(mode);
+            const liveMode = ctx.store.get().ocMode;
+            if (liveMode !== mode) ocModeControl?.setValue(liveMode);
+          },
+        })
+      : null;
+    if (ocModeToggle) ocModeControl = ocModeToggle;
+    // --- General Reset to Defaults: host-coordinated recovery transaction ---
+    // The host owns admission, this GPU's profile reconciliation, the journal
+    // disposition and the stock read-back proof. The renderer only asks: a
+    // host that cannot run the transaction disables the action with the
+    // visible reason below instead of falling back to an unguarded
+    // api.resetToDefaults write that could desynchronize an active profile.
+    const generalResetButton = el('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-sm tuning-reset-defaults',
+      text: TUNING_RESET_LABEL,
+      'aria-describedby': 'tuning-reset-reason',
+    }) as HTMLButtonElement;
+    const generalResetReason = el('span', {
+      id: 'tuning-reset-reason',
+      class: 'tuning-control-description tuning-reset-reason',
+      hidden: true,
+      text: '',
+    });
+    const generalResetCol = el('div', { class: 'oc-mode-col tuning-reset-col' }, [
+      generalResetButton,
+      generalResetReason,
+    ]);
+    const resetDeviceNow = (): DeviceInfo | null => {
+      const live = ctx.store.get();
+      return live.devices.find((row) => row.id === live.deviceId) ?? null;
+    };
+    const resetAvailabilityNow = () => tuningResetAvailability({
+      bridge: api,
+      mockOrPreview: ctx.store.get().health?.backend === 'mock',
+      expectedTarget: gpuApplyTargetOptions(resetDeviceNow()).expectedTarget ?? null,
+      writeBusy: writeOwner !== null || tuningSuperviseBlocksWrites(supervise),
+    });
+    const paintGeneralReset = (): void => {
+      const availability = resetAvailabilityNow();
+      const busy = generalResetBusy;
+      generalResetButton.textContent = busy ? TUNING_RESET_BUSY_LABEL : TUNING_RESET_LABEL;
+      generalResetButton.disabled = busy || !availability.available;
+      generalResetButton.setAttribute('aria-busy', busy ? 'true' : 'false');
+      const focusedId = ctx.store.get().deviceId;
+      const notice = generalResetNotice && generalResetNotice.deviceId === focusedId
+        ? generalResetNotice.text
+        : null;
+      const reason = notice ?? (busy ? null : availability.reason);
+      generalResetReason.textContent = reason ?? '';
+      generalResetReason.hidden = !reason;
+      generalResetButton.title = reason
+        ?? 'Restore driver defaults through the host recovery transaction.';
+    };
+    generalResetPaint = paintGeneralReset;
+    generalResetButton.addEventListener('click', () => {
+      if (generalResetBusy) return;
+      generalResetNotice = null;
+      paintGeneralReset();
+      void (async () => {
+        const deviceId = ctx.store.get().deviceId;
+        if (deviceId === null) return;
+        // Bind every step of THIS reset to the device it was invoked on: a
+        // focus switch behind the confirmation dialog must never pair one
+        // adapter's id with another's identity hint.
+        const resetDevice = (): DeviceInfo | null => {
+          const live = ctx.store.get();
+          return live.devices.find((row) => row.id === deviceId) ?? null;
+        };
+        // The physical key the write was claimed on: the post-reply read must
+        // still be THAT adapter before it is published or trusted as proof.
+        let claimedDeviceKey = '';
+        const result = await runTuningReset({
+          api,
+          deviceId,
+          deviceKey: resetDevice()?.deviceKey ?? ctx.store.get().caps?.deviceKey ?? '',
+          resolveDevice: resetDevice,
+          mockOrPreview: ctx.store.get().health?.backend === 'mock',
+          confirm: () => {
+            const target = resetDevice();
+            return showConfirmModal({
+              title: TUNING_RESET_CONFIRM_TITLE,
+              subtitle: target?.name ?? caps.deviceName ?? undefined,
+              body: TUNING_RESET_CONFIRM_BODY,
+              confirmLabel: TUNING_RESET_CONFIRM_LABEL,
+              confirmClass: 'btn btn-danger',
+            });
+          },
+          isWriteBusy: () => writeOwner !== null || tuningSuperviseBlocksWrites(supervise),
+          claimWrite: () => {
+            const live = ctx.store.get();
+            const key = resetDevice()?.deviceKey ?? live.caps?.deviceKey ?? '';
+            const token = claimTuningWrite('reset', deviceId, key);
+            if (token === null) return null;
+            claimedDeviceKey = key;
+            return () => { releaseTuningWrite(token); };
+          },
+          onBusy: (busy) => {
+            generalResetBusy = busy;
+            generalResetPaint?.();
+          },
+          announce: (tone, title, message) => toast(tone, title, message),
+          refresh: async (id) => {
+            const [freshState, freshCaps, modeResult] = await Promise.all([
+              api.getCurrentSettings(id),
+              api.getCapabilities(id),
+              api.ocModeGet(id).catch(() => null),
+            ]);
+            // A device switch while the reset was in flight: the session id
+            // alone is not identity (it can be reused), so require the same
+            // physical key the write was claimed on before publishing - and
+            // therefore before onProvenStock can clear the VF latch.
+            const live = ctx.store.get();
+            if (!resetReadStillTargets({
+              focusedDeviceId: live.deviceId,
+              focusedDeviceKey: focusedDeviceKey(live),
+              expectedDeviceId: id,
+              expectedDeviceKey: claimedDeviceKey,
+            })) return null;
+            ctx.store.set({
+              state: freshState,
+              caps: freshCaps,
+              ...(modeResult ? { ocMode: modeResult.ocMode === 'advanced' ? 'advanced' : 'stock' } : {}),
+            });
+            return { state: freshState, caps: freshCaps };
+          },
+          onProvenStock: (freshState, freshCaps) => {
+            const key = freshCaps.deviceKey ?? resetDevice()?.deviceKey ?? '';
+            if (!key) return;
+            const curve = freshCaps.controls?.vfCurve === true;
+            // The same POSITIVE stock proof the supervised reset requires:
+            // an unproven read never clears the shared VF cleanup latch.
+            if (!resetStockIsProven(freshState as unknown as Record<string, unknown>, freshCaps, { curve })) return;
+            recordVfVerifiedStockRecovery(key);
+            syncVfLatchActive(key);
+            updateFloating();
+          },
+        });
+        // The host may have deactivated this GPU's profile: re-read the
+        // mapping so the toolbar tag and the Save/Override label cannot stay
+        // stale (a plain reset is refreshed too - it is the same read).
+        if (result.kind === 'success') void refreshProfileTag?.();
+        // A timeout that has not settled keeps its notice: the host worker
+        // still owns the flight and a retry must wait for it.
+        const notice = result.kind === 'success' || result.kind === 'cancelled'
+          ? null
+          : result.kind === 'timeout' && result.settled
+            ? 'Recovery settled. Verify the settings before further tuning.'
+            : result.message || null;
+        generalResetNotice = notice === null ? null : { deviceId, text: notice };
+        generalResetPaint?.();
+      })().catch((caught) => {
+        toast('error', 'Reset to defaults failed', caught instanceof Error ? caught.message : String(caught));
+      });
+    });
+    paintGeneralReset();
+    // --- end General Reset to Defaults ---
+
     const modeRow = el('div', { class: 'oc-mode-row' }, [
       // Battlemage has one native tuning surface, so the legacy global
       // Stock/Advanced control is hidden there. Alchemist-only and mixed
       // configurations keep the control when the focused adapter is A-series.
-      ...(!isBattlemageGpuName(caps.deviceName)
+      ...(ocModeToggle
         ? [el('div', { class: 'oc-mode-col oc-mode-col-mode' }, [
             el('span', { class: 'oc-mode-label', text: 'OC mode' }),
-            el('div', { class: 'oc-mode-toggle', role: 'group', 'aria-label': 'OC mode' }, [
-              el('button', {
-                class: `oc-mode-btn${s.ocMode === 'stock' ? ' active' : ''}`,
-                text: 'Stock',
-                onClick: () => void setMode('stock'),
-              }),
-              el('button', {
-                class: `oc-mode-btn${s.ocMode === 'advanced' ? ' active' : ''}`,
-                text: 'Advanced',
-                onClick: () => void setMode('advanced'),
-              }),
-            ]),
+            ocModeToggle.element,
           ])]
         : []),
       el('div', { class: 'profile-save-col' }, [profileTagRow]),
+      generalResetCol,
     ]);
 
     const metric = (key: 'fan' | 'temperature' | 'power', label: string): HTMLElement => {
@@ -3158,29 +3753,106 @@ export const tuningPage: Page = {
       const orderedControls = controlOrder.filter((key) => controls.includes(key));
       fanEditorHost = el('div', { class: 'tuning-fan-editor-host', 'aria-label': 'Fan tuning and hibernation settings' });
       renderFanEditor(fanEditorHost, ctx);
-      const controlSurface = el('section', { class: 'card tuning-control-surface', 'aria-label': 'Tuning Controls' }, [
-        el('div', { class: 'tuning-control-heading' }, [
-          el('div', {}, [
-            el('h2', { class: 'card-title', text: 'Tuning Controls' }),
-            el('p', { class: 'tuning-control-description', text: 'Only controls and ranges supported by this GPU are shown.' }),
-          ]),
-          // Auto Tuning opens an in-app floating modal. The entry point is
-          // present in every build kind; the native gate decides live runs.
-          createAutoOcOpenButton(ctx),
+      // Two INDEPENDENT collapsible sections. Each toggle flips + persists
+      // only its own state (default expanded). Collapsing never re-renders:
+      // the bodies below are the same DOM the controls/editor already built,
+      // so drafts (slider, typed value, curve points) survive untouched.
+      tuningControlsCollapsedState = readTuningSectionCollapsed('controls');
+      fanEditorCollapsedState = readTuningSectionCollapsed('fanEditor');
+      // The Auto Tuning entry (note or button) is built first so a visible
+      // availability note can be referenced as the toggle's description.
+      // It stays a SIBLING of the toggle in the heading actions: the
+      // aria-label keeps the toggle's accessible name ("Collapse Tuning
+      // Controls") unpolluted, and the note is never a nested control.
+      const autoOcEntry = createAutoOcOpenButton(ctx);
+      const autoOcNote = autoOcEntry.querySelector<HTMLElement>('.auto-oc-entry-note');
+      const controlsToggle = collapsibleSectionToggleButton({
+        name: 'Tuning Controls',
+        controlsId: 'tuning-controls-collapse-body',
+        collapsed: tuningControlsCollapsedState,
+        toggleClass: 'tuning-section-toggle',
+        headingCopyClass: 'tuning-section-heading-copy',
+        chevronClass: 'tuning-section-chevron',
+        title: { text: 'Tuning Controls', className: 'card-title tuning-section-title', wrapText: true },
+        trailing: { text: 'Only controls and ranges supported by this GPU are shown.', className: 'tuning-control-description' },
+        describedBy: autoOcNote && !autoOcNote.hidden ? AUTO_OC_ENTRY_NOTE_ID : null,
+        onToggle: () => {
+          tuningControlsCollapsedState = !tuningControlsCollapsedState;
+          writeTuningSectionCollapsed('controls', tuningControlsCollapsedState);
+          setTuningSectionCollapsed(tuningControlsBody, tuningControlsToggle, 'Tuning Controls', tuningControlsCollapsedState, true);
+        },
+      });
+      tuningControlsToggle = controlsToggle;
+      fanStoreMode = ctx.store.get().state?.fanMode ?? null;
+      const fanHeadingModeNodeLocal = el('span', { class: 'fan-heading-mode', text: '' });
+      fanHeadingModeNode = fanHeadingModeNodeLocal;
+      const fanPendingDot = el('span', { class: 'tuning-pending-dot', hidden: true, title: 'Unapplied fan changes', 'aria-hidden': 'true' });
+      fanPendingDotNode = fanPendingDot;
+      const fanPendingSr = el('span', { class: 'tuning-section-sr-only', hidden: true, text: ' unapplied changes' });
+      fanPendingSrNode = fanPendingSr;
+      const fanToggle = collapsibleSectionToggleButton({
+        name: fanToggleName(),
+        controlsId: 'fan-section-collapse-body',
+        collapsed: fanEditorCollapsedState,
+        toggleClass: 'tuning-section-toggle',
+        headingCopyClass: 'tuning-section-heading-copy',
+        chevronClass: 'tuning-section-chevron',
+        title: { text: 'Fan Curve', className: 'card-title tuning-section-title', wrapText: true, extra: [fanHeadingModeNodeLocal, fanPendingDot, fanPendingSr] },
+        trailing: { text: 'Fan mode and curve settings for this GPU.', className: 'tuning-control-description' },
+        onToggle: () => {
+          fanEditorCollapsedState = !fanEditorCollapsedState;
+          writeTuningSectionCollapsed('fanEditor', fanEditorCollapsedState);
+          applyFanEditorCollapseState(true);
+        },
+      });
+      fanSectionToggle = fanToggle;
+      // M25: the Advanced (VRAM overclocking) section is REMOVED - VRAM now
+      // lives in the main card stack (CONTROL_ORDER) below Core-Offset on
+      // Battlemage devices. The gpuLock editor + vfCurve/vramVoltOffset rows
+      // are gone per the user (profiles can still apply those values via the
+      // state machinery - documented).
+      tuningControlsBody = collapsibleSectionBody({ id: 'tuning-controls-collapse-body', className: 'tuning-collapse-body', children: [
+        el('div', { class: 'tuning-collapse-inner' }, [
+          controls.length > 0
+            ? el('div', {
+                class: `card-stack oc-stack${isAlchemistGpuName(caps.deviceName, caps) ? ' oc-stack-alchemist-power-half' : ''}`,
+              }, orderedControls.map(buildCard))
+            : el('div', { class: 'card', text: 'No overclocking controls are available on this device.' }),
         ]),
-        controls.length > 0
-          ? el('div', { class: 'card-stack oc-stack' }, orderedControls.map(buildCard))
-          : el('div', { class: 'card', text: 'No overclocking controls are available on this device.' }),
-        // Global Apply lives on the right, directly above the Arc
-        // Hibernation Fix card (the fan editor host). The old footer row is gone.
+      ] });
+      const controlsHeading = el('h2', { class: 'tuning-section-heading' }, [controlsToggle]);
+      const controlSurface = el('section', { class: 'card tuning-control-surface', 'aria-label': 'Tuning Controls' }, [
+        el('div', { class: 'tuning-control-heading collapsible-section-heading' }, [
+          controlsHeading,
+          el('div', { class: 'tuning-control-heading-actions' }, [
+            // Auto Tuning opens an in-app floating modal. The entry point is
+            // present in every build kind; the native gate decides live runs.
+            // It stays a SIBLING of the heading toggle: two independent
+            // controls, never a nested button.
+            autoOcEntry,
+          ]),
+        ]),
+        tuningControlsBody,
+        // Global Apply stays OUTSIDE the collapsible body, in its existing
+        // slot directly above the fan section: collapsing Tuning Controls
+        // can never hide a pending Apply (the bar itself is display:none
+        // while clean, exactly as before). The old footer row is gone.
         generalActions,
-        fanEditorHost,
-
-        // M25: the Advanced (VRAM overclocking) section is REMOVED - VRAM
-        // now lives in the main card stack (CONTROL_ORDER) below Core-Offset
-        // on Battlemage devices. The gpuLock editor + vfCurve/vramVoltOffset
-        // rows are gone per the user (profiles can still apply those values
-        // via the state machinery - documented).
+      ]);
+      // The fan editor is its own section (same flat surface + heading
+      // grammar as Tuning Controls, reusing the tuning-control-surface class
+      // so the scoped fan-card CSS keeps applying). The WHOLE section
+      // collapses as one unit - mode row, curve editor, Arc Hibernation
+      // Fix and the fan Apply button - leaving only this heading: the
+      // heading suffix + pending dot (paintFanHeadingState) carry the
+      // active mode and unapplied-change signal while collapsed.
+      fanSectionBody = collapsibleSectionBody({ id: 'fan-section-collapse-body', className: 'tuning-collapse-body', children: [
+        el('div', { class: 'tuning-collapse-inner' }, [fanEditorHost]),
+      ] });
+      const fanHeading = el('h2', { class: 'tuning-section-heading' }, [fanToggle]);
+      const fanSection = el('section', { class: 'card tuning-control-surface tuning-fan-section', 'aria-label': 'Fan Curve' }, [
+        el('div', { class: 'tuning-control-heading tuning-fan-heading collapsible-section-heading' }, [fanHeading]),
+        fanSectionBody,
       ]);
       // B4b: the supervised window renders inside the control surface, above
       // the heading (order 0), and repaints from the live state on every
@@ -3189,11 +3861,16 @@ export const tuningPage: Page = {
       superviseHost = el('section', {
         class: 'card tuning-supervise',
         hidden: true,
-        'aria-label': 'Supervised tuning stress test',
+        'aria-label': STABILITY_TEST_NAME + ' (supervised tuning)',
       });
       controlSurface.prepend(superviseHost);
       paintSupervise();
-      viewContainer.append(controlSurface);
+      viewContainer.append(controlSurface, fanSection);
+      // Restore the persisted collapse states on this fresh DOM (no
+      // animation - a re-render must land in its settled state).
+      setTuningSectionCollapsed(tuningControlsBody, tuningControlsToggle, 'Tuning Controls', tuningControlsCollapsedState, false);
+      applyFanEditorCollapseState(false);
+      paintFanHeadingState();
       lockCurrentNode = viewContainer.querySelector<HTMLElement>('.gpu-lock-current');
       // M17f: the power-limit card's sysman read-out - the boot one-shot
       // fetch (per-apply refreshes happen in the apply paths).
@@ -3224,8 +3901,8 @@ export const tuningPage: Page = {
       // B4b: the open window owns the tuning surface until it settles, so a
       // second apply can never race the host's validation/revert decision.
       if (tuningSuperviseBlocksWrites(supervise)) {
-        toast('info', 'Supervised Stress Test in progress',
-          'Wait for the validation stress test to settle before applying again.');
+        toast('info', STABILITY_TEST_NAME + ' in progress',
+          'Wait for the stability test to settle before applying again.');
         return;
       }
       // Keyboard activation can reach Apply without a native input blur.
@@ -3267,6 +3944,10 @@ export const tuningPage: Page = {
       // lock). The LOCK apply is composed by the lock editor itself (the
       // lock-mode branch - the floating apply is force-hidden in Lock mode).
       if (only === 'vfCurve' && !canApplyVfCurve()) {
+        if (vfLatchActive && vfCurveNativeApplyDraft === null) {
+          toast('error', 'VF cleanup pending — custom curve locked', 'Stage stock recovery in the VF banner, apply stock, then retry.');
+          return;
+        }
         if (vfCurveStale) {
           toast('info', 'VF curve snapshot is stale', 'Refresh from driver before applying this curve.');
           return;
@@ -3274,7 +3955,7 @@ export const tuningPage: Page = {
         toast('info', 'LIVE VF curve unavailable', 'The STOCK curve is shown as a reference. A verified LIVE curve or an explicit STOCK reset is required before applying.');
         return;
       }
-      let settings: Settings;
+      let settings: VfNormalizationSettings;
       const vfCurveApplyPayload = (): Array<{ voltageV: number; freqMhz: number }> => (
         vfCurveNativeApplyDraft ?? vfCurveDraft
       ).map((point) => ({ ...point }));
@@ -3296,7 +3977,9 @@ export const tuningPage: Page = {
         }
         const curveRequested = keys.includes('vfCurve');
         if (curveRequested && !canApplyVfCurve()) {
-          if (vfCurveStale) {
+          if (vfLatchActive && vfCurveNativeApplyDraft === null) {
+            toast('error', 'VF cleanup pending — custom curve locked', 'Stage stock recovery in the VF banner, apply stock, then retry.');
+          } else if (vfCurveStale) {
             toast('info', 'VF curve snapshot is stale', 'Refresh from driver before applying this curve.');
           } else {
             toast('info', 'LIVE VF curve unavailable', 'The STOCK curve is shown as a reference. A verified LIVE curve or an explicit STOCK reset is required before applying.');
@@ -3322,12 +4005,22 @@ export const tuningPage: Page = {
         // explicit voltage edits against its fresh native voltage origin.
         settings.vfCurveBaseline = vfCurveApplied.map((point) => ({ ...point }));
       }
+      // Session-only manual mode flags (MD2): bounded omits both flags
+      // (the S1 Bounded contract); explicit strict/adaptive ride this
+      // direct manual payload only (never a STOCK reset). Profile/
+      // search/Auto Tuning paths never compose settings here, so they
+      // can never carry a flag, and manual composition strips any
+      // restore marker so this path can never take the restore verdict.
+      settings = withVfNormalizationMode(
+        settings, vfNormalizationMode, vfCurveNativeApplyDraft !== null,
+      );
       if (!validateSettingsPayload(settings)) {
         toast('error', 'Apply aborted', 'The settings payload failed validation - this is a bug.');
         return;
       }
       const requestedKeys = Object.keys(settings)
-        .filter((key) => key !== 'vfCurveBaseline' && key !== 'vfCurveResetToDefault');
+        .filter((key) => key !== 'vfCurveBaseline' && key !== 'vfCurveResetToDefault'
+          && key !== 'vfCurveAdaptiveNormalization' && key !== 'vfCurveStrictNormalization');
       const batchToast = only === undefined && requestedKeys.length > 1;
       // The opt-in stress test, resolved ONCE and sent to the native owner:
       // it writes the durable manual-apply lease ONLY when this is true, so an
@@ -3352,6 +4045,11 @@ export const tuningPage: Page = {
         toast('info', 'Apply in progress', 'Wait for the current write to finish.');
         return;
       }
+      vfCurveApplyPending = true;
+      // MD4 pending accuracy: repaint now so the editor never claims
+      // 'Applied' (or a verified overlay) for a still-pending request.
+      updateVfCurveEditorNote?.();
+      refreshChip('gpuFreqOffsetMhz');
       // A newer write retires an older SETTLED verdict before it starts, and
       // every write claims the next generation: a settled banner from an older
       // write must not keep describing a tuple this write replaces.
@@ -3398,6 +4096,9 @@ export const tuningPage: Page = {
         // control whose value already equals the driver read-back stays
         // silent on success.
         const before = currentState;
+        // Deep-copy the submitted curve BEFORE it leaves the editor: the
+        // retained requested (dashed) curve must never alias the payload.
+        if (settings.vfCurve) vfCurveRequested = settings.vfCurve.map((point) => ({ ...point }));
         const { result, state: fresh } = await api.applySettings(deviceId, settings, applyOptions);
         // A LANDED opted-in write starts its BOUND run HERE - before any page
         // context guard. Supervision belongs to the apply's origin (the device
@@ -3481,7 +4182,21 @@ export const tuningPage: Page = {
         }
         for (const [key, per] of Object.entries(result.perControl)) {
           const range = caps.ranges[key];
-          if (!per.ok) {
+          const vfOutcome = key === 'vfCurve'
+            ? classifyVfApplyOutcome(per, settings.vfCurve, per.readBackCurve, requestedDeviceKey)
+            : null;
+          let vfStockUnlockToast = false;
+          if (vfOutcome?.latched) {
+            syncVfLatchActive(requestedDeviceKey);
+            updateVfCurveEditorNote?.();
+            updateFloating();
+          }
+          // ok:true with cleanupPending:true (latched reset whose post-verify
+          // failed) is a FAILURE presentation: never 'Applied', never unlocked.
+          if (!per.ok || vfOutcome?.latched) {
+            if (key === 'vfCurve' && isValidNativeVfCurve(per.readBackCurve, curveBounds) && applyContextIsCurrent()) {
+              vfCurveVerifiedEffective = per.readBackCurve.map((point) => ({ ...point }));
+            }
             // Keep the requested draft on a failed or unverified write.
             // F3 instant: refusals carry the composed actionable message;
             // hard errors keep the errorCode mapping (M17d item 0b: the
@@ -3516,6 +4231,8 @@ export const tuningPage: Page = {
             if (notRestoredVoltage) delete applied[key];
             if (unverified) {
               toast('warn', `${CONTROL_LABELS[key] ?? key} unverified`, unverifiedApplyText(per));
+            } else if (vfOutcome?.rejectText) {
+              toast('error', 'VF curve not applied', vfOutcome.rejectText);
             } else if (!driverKeptCurve) {
               toast(
                 driverAdjustedCurve ? 'warn' : 'error',
@@ -3528,7 +4245,7 @@ export const tuningPage: Page = {
               false,
               unverified ? 'Unverified' : driverKeptCurve ? keptNotice : driverAdjustedCurve ? 'Draft kept; LIVE differs' : 'Not applied',
               unverified ? 'neutral' : driverKeptCurve ? 'neutral' : driverAdjustedCurve,
-              notRestoredVoltage ?? (unverified
+              vfOutcome?.rejectText ?? notRestoredVoltage ?? (unverified
                 ? 'The driver accepted the write but its read-back could not confirm it. The value may or may not be applied; refresh after the driver settles and re-check this card.'
                 : driverKeptCurve ? 'Intel’s driver kept the current LIVE curve. Your requested draft is still editable; it has not been confirmed as applied.' : undefined),
               notRestoredVoltage ? 'Explain voltage result' : 'Explain Intel curve result',
@@ -3547,16 +4264,25 @@ export const tuningPage: Page = {
               const readBackCurve = Array.isArray(per.readBackCurve)
                 ? per.readBackCurve
                 : currentState?.vfCurve;
-              const verifiedCurve = verifiedVfCurveApplySnapshot(per.ok, applyContextIsCurrent(), readBackCurve, curveBounds);
+              const verifiedCurve = verifiedVfCurveApplySnapshot(per.ok && vfOutcome?.adopt === true, applyContextIsCurrent(), readBackCurve, curveBounds);
               if (verifiedCurve) {
+                const adoption = adoptVerifiedEffective(vfCurveRequested, verifiedCurve, curveBounds);
+                vfCurveVerifiedEffective = adoption.effective;
                 updateVfViewport(verifiedCurve);
                 if (Array.isArray(fresh?.vfCurveDefault) && isValidNativeVfCurve(fresh.vfCurveDefault, curveBounds)) {
                   vfCurveDefault = fresh.vfCurveDefault.map(point => ({ ...point }));
                   vfCurveDefaultDisplay = normalizeVfCurvePoints(vfCurveDefault, curveBounds, vfEditorMaxPoints);
                 }
                 vfCurveApplied = normalizeVfCurvePoints(verifiedCurve, curveBounds, vfEditorMaxPoints);
+                // MD4: draft := applied := verified effective (in editor
+                // projection), so a normalized adopt is immediately clean
+                // and the Applied chip is eligible. The requested curve
+                // survives only as the dashed display-only overlay.
                 vfCurveDraft = vfCurveApplied.map((point) => ({ ...point }));
                 vfCurveDisplaySource = 'live';
+                vfCurveRequested = adoption.requestedOverlay
+                  ? adoption.requestedOverlay.map((point) => ({ ...point }))
+                  : null;
                 vfCurveObservedLive = verifiedCurve;
                 vfCurveObservedStock = observeVfCurveSnapshot(vfCurveObservedStock ?? null, fresh?.vfCurveDefault, curveBounds, isBattlemageGpuName(caps.deviceName)).points;
                 // The native state broadcast may precede this response and
@@ -3566,6 +4292,23 @@ export const tuningPage: Page = {
                 vfCurveWasApplied = per.alreadyActive !== true;
                 redrawVfCurveEditor?.();
               }
+              // Verified staged-stock success is the ONE in-page clearance:
+              // it requires an adopted verified snapshot (verifiedCurve),
+              // the explicit stock-reset payload, and no authoritative
+              // cleanupPending:true. An absent boolean alone never clears.
+              if (verifiedCurve && settings.vfCurveResetToDefault === true
+                && vfOutcome?.adopt === true && per.cleanupPending !== true) {
+                vfStockUnlockToast = isVfCleanupLatched(requestedDeviceKey ?? caps.deviceKey ?? null);
+                recordVfVerifiedStockRecovery(requestedDeviceKey ?? per.deviceKey ?? caps.deviceKey ?? null);
+              }
+              syncVfLatchActive(requestedDeviceKey ?? caps.deviceKey ?? null);
+              updateVfCurveEditorNote?.();
+              updateFloating();
+              if (vfStockUnlockToast && !batchToast) {
+                toast('success', 'Stock VF curve applied — VF editing unlocked', '');
+              } else if (vfOutcome?.notice && !batchToast) {
+                toast('info', 'VF curve applied', vfOutcome.notice);
+              }
             }
             // M17e/M22: the (0,0) unlock entries RODE the M17e-era offset
             // applies - that companion is REMOVED (a {0,0} GpuLockSet write
@@ -3573,7 +4316,7 @@ export const tuningPage: Page = {
             // so the offset applies can no longer reach this reference; the
             // LOCK editor's own apply path owns the appliedLock sync.
             const adjustedVfCurve = key === 'vfCurve' && (per.normalized === true || per.alreadyActive === true);
-            if (!isNoopApply(key, settings, before as DeviceState) && !adjustedVfCurve && !batchToast) {
+            if (!isNoopApply(key, settings, before as DeviceState) && !adjustedVfCurve && !batchToast && !vfStockUnlockToast) {
               const detail = typeof wanted === 'number' && range
                 ? formatControlValue(wanted, key, range, caps.deviceName)
                 : '';
@@ -3685,6 +4428,7 @@ export const tuningPage: Page = {
       } finally {
         // Release ONLY our own token: a stale reply can never free a slot a
         // newer operation owns, and a stale page never keeps Apply wedged.
+        vfCurveApplyPending = false;
         releaseTuningWrite(ownerToken);
       }
       // Release busy before re-entering, retaining the original card scope.
@@ -3698,19 +4442,21 @@ export const tuningPage: Page = {
     // adapter context. The shared selector still owns stable physical-GPU
     // routing and intentionally disappears for a single-device session.
     const deviceSelect = buildDeviceSelect(ctx.store, (id) => void selectDevice(id));
-    const tuningHero = el('header', { class: 'arc-page-hero tuning-page-hero' }, [
-      el('div', { class: 'arc-page-hero-copy' }, [
-        el('span', { class: 'arc-section-kicker', text: 'GPU CONTROL' }),
-        el('h1', { class: 'page-title', text: 'Tuning' }),
-        el('p', { class: 'page-subtitle', title: tuningSubtitle, text: tuningSubtitle }),
-      ]),
-      el('div', { class: 'arc-page-hero-side tuning-gpu-selector arc-gpu-focus' }, [
-        el('span', { class: 'arc-hero-label arc-gpu-focus-label', text: 'ACTIVE GPU' }),
-        ...(deviceSelect ? [deviceSelect] : [el('span', { class: 'arc-hero-value', text: activeDeviceLabel(ctx.store.get().devices) })]),
-      ]),
-    ]);
+    const tuningHero = pageHero({
+      kicker: 'GPU CONTROL',
+      title: 'Tuning',
+      subtitle: tuningSubtitle,
+      heroClass: 'arc-page-hero tuning-page-hero',
+      side: gpuFocusSide({
+        sideClass: 'arc-page-hero-side tuning-gpu-selector arc-gpu-focus',
+        deviceSelect,
+        fallbackLabel: activeDeviceLabel(ctx.store.get().devices),
+      }),
+    });
 
-    // The tuning controls and fan editor now share a single page surface.
+    // The tuning controls and the fan editor are two sibling sections in
+    // one page stack (see renderTuningSurface), each independently
+    // collapsible.
     viewContainer = el('div', { class: 'tuning-view' });
     container.append(
       tuningHero,
@@ -3726,6 +4472,21 @@ export const tuningPage: Page = {
     }
   },
 
+  // The router calls this on navigation and the app calls it when the window
+  // is hidden/minimized. Stop the countdown repaint, invalidate every in-flight
+  // supervised poll, release the VF editor's window listeners and close the
+  // open explanation tooltip - a detached page must not keep painting.
+  leave() {
+    stopSuperviseTick();
+    generalResetPaint = null;
+    supervisePollToken += 1;
+    activeVfEditingCleanup?.();
+    activeVfEditingCleanup = null;
+    dismissResultExplanation?.();
+    profileTagVisibilityCleanup?.();
+    profileTagVisibilityCleanup = null;
+  },
+
   onUpdate(container: HTMLElement, ctx: PageContext) {
     const s = ctx.store.get();
     updateTuningTelemetry(s.latestSample);
@@ -3736,6 +4497,8 @@ export const tuningPage: Page = {
       viewContainer.style.opacity = snapshotUnavailable ? '0.65' : '';
     }
     if (snapshotUnavailable) return;
+    fanStoreMode = s.state?.fanMode ?? null;
+    paintFanHeadingState();
     // M3-C-F: a mode toggle / featureset swap changed the capability
     // SURFACE - full re-render (ranges/units change; the in-place refresh
     // cannot). Content comparison: the page's own post-apply caps re-set
@@ -3751,6 +4514,11 @@ export const tuningPage: Page = {
     const storeSig = fanStateSignature(s.state);
     if (currentSig !== null && currentSig !== storeSig && fanEditorHost) {
       renderFanEditor(fanEditorHost, ctx);
+      // The re-render recreated the editor (the collapse body around the
+      // host survives): re-land it in the persisted state, settled, and
+      // repaint the heading mode from the refreshed editor.
+      applyFanEditorCollapseState(false);
+      paintFanHeadingState();
       updateFanReadout(container, ctx);
     }
     // M3-C-F: refresh the cards IN PLACE when the store's state slot changed

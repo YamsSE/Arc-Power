@@ -1,14 +1,16 @@
 // Arc Power - Monitoring page (M2b-B/M168): a compact Metrics surface fed by
-// the telemetry IPC push. FPS, CPU, system memory, and every physical GPU get
+// the telemetry IPC push. CPU, system memory, and every physical GPU get
 // their own independently collapsible readout panel; GPU history remains in
 // one rolling Canvas trend per signal and per adapter with the same 60-sample
 // pulse window as Dashboard (about 35 seconds at the stock 600 ms cadence).
 // Trend cards start collapsed so the page stays dense on entry.
-// FPS comes from the fps-poll IPC channel (the ETW/PresentMon lane first -
-// the foreground program's per-frame present stream; the DXGI
-// frame-statistics / output-duplication adapter as the fallback); when no
-// present data is being captured the page shows "FPS unavailable"
-// gracefully - never an error.
+// There is no FPS card: while Monitoring is mounted, pollFps still polls the
+// fps-poll IPC channel (the ETW/PresentMon lane first - the foreground
+// program's per-frame present stream; the DXGI frame-statistics /
+// output-duplication adapter as the fallback) invisibly, feeding only the
+// shared latest sample the monitor-log FPS columns and the overlay-settings
+// preview read. When no present data is being captured the sample is null
+// and those consumers degrade honestly - never an error.
 //
 // M168: the former two-group readout is replaced by the Metrics panel grid;
 // each panel owns its own dropdown and all fields stay bound to the matching
@@ -23,8 +25,9 @@ import { temperatureSeverity, type ThermalSeverity } from '../pure/thermal.ts';
 import type { AppState, Page, PageContext } from '../router.ts';
 import { consumeOverlayViewRequest } from '../router.ts';
 import { api } from '../ipc.ts';
-import type { DeviceInfo, FpsSample, StabilityRunStatus, StabilityThreshold, TelemetrySample } from '../types.ts';
-import { getMonitorLogMetrics, getMonitorLogToFile, setLatestFpsSample, setMonitorLogMetrics, setMonitorLogToFile } from '../log-state.ts';
+import type { DeviceInfo, FpsSample, StabilityLoadProfile, StabilityRunStatus, StabilityThreshold, TelemetrySample } from '../types.ts';
+import { effectiveMonitorLogPath, getMonitorLogMetrics, getMonitorLogToFile, setLatestFpsSample, setMonitorLogDir, setMonitorLogMetrics, setMonitorLogToFile } from '../log-state.ts';
+import { toast } from '../components/toast.ts';
 import { cpuClockDisplay } from '../pure/sysinfo.ts';
 import { formatGpuMemoryGb, gpuMemoryLabel } from '../pure/gpu-memory.ts';
 import { chipLabelGpu } from '../pure/chip-label.ts';
@@ -32,6 +35,10 @@ import { deviceHardwareKey, stripVramSuffix } from '../pure/device.ts';
 import { dashboardGpuOrder, gpuSectionLabel } from '../pure/dashboard.ts';
 import { clearOverlayHeroStatus, renderOverlaySettings } from './overlay-settings.ts';
 import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
+import { createSegmentedControl, type SegmentedControl } from '../components/segmented-control.ts';
+import { pageHero } from '../components/page-hero.ts';
+import { collapsibleSectionBody, collapsibleSectionToggleButton, setCollapsibleSectionCollapsed } from '../components/collapsible-section.ts';
+import { readCardCollapsed, writeCardCollapsed } from '../pure/card-collapse.ts';
 import {
   upsertSeriesPoint,
   trimSeriesWindow,
@@ -49,28 +56,29 @@ import {
   monitoringGraphSegment,
 } from '../pure/monitoring-graph.ts';
 import {
+  createGraphPaletteCache,
   TELEMETRY_HISTORY_POINTS,
   TELEMETRY_HISTORY_WINDOW_LABEL,
   TELEMETRY_HISTORY_WINDOW_S,
   TELEMETRY_POLL_MS_DEFAULT,
-  TELEMETRY_PULSE_COLORS,
+  telemetrySeriesRole,
+  type GraphPalette,
 } from '../pure/telemetry-visuals.ts';
 import {
   STABILITY_ABORT_REASON_COPY, STABILITY_CADENCE_DEFAULT_MS, stabilityAbortReasonCopy,
-  stabilityDialogOutcome, stabilityLabBadgeView, stabilityLabStatusView, stabilityRevertView, stabilityStressRevertView,
+  stabilityDialogOutcome, stabilityLabBadgeView, stabilityLabStatusView, stabilityRevertView,
+  stabilitySegmentOutcome, stabilityStressRevertView,
 } from '../pure/stability-outcome.ts';
+import { STABILITY_TEST_NAME, stabilityLoadLabel, stabilityTestSummary } from '../pure/stability-copy.ts';
 import { TDR_RESTART_NOTE } from '../pure/tdr-policy.ts';
 import { formatTelemetryValue } from '../pure/telemetry-value.ts';
 
 const FPS_POLL_MS = 1000;
-// M4-D2 (plan-review M5): the PresentMon mention is gone - the FPS source is
-// the DXGI frame-statistics/duplication adapter; unavailable -> honest '-'.
-// M17c: the preferred source is the ETW/PresentMon lane (the foreground
-// program's per-frame present stream); the DXGI desktop-presentation tier
-// is the fallback. The unavailable note covers BOTH sources being silent
-// (the 'FPS unavailable' ui-verify prefix is pinned).
-const FPS_UNAVAILABLE_NOTE = 'FPS unavailable - no present data is being captured for the foreground program.';
-const FPS_CHECKING_NOTE = 'Checking FPS…';
+// Retained invisible poll (no FPS card on this page): pollFps feeds only the
+// shared latest FPS sample (log-state) for the monitor-log FPS columns and
+// the overlay-settings preview. M4-D2/M17c source lane is unchanged - the
+// ETW/PresentMon lane first, the DXGI desktop-presentation tier as fallback;
+// both silent -> a null sample, never an error.
 
 interface MonState {
   deviceId: number | null;
@@ -79,12 +87,9 @@ interface MonState {
   fullRedrawPending: boolean;
   metricCanvases: Map<string, HTMLCanvasElement>;
   graphCeilings: Map<string, number>;
-  rangeNodes: Map<string, { min: HTMLElement; max: HTMLElement }>;
+  rangeNodes: Map<string, { line: HTMLElement; unit: HTMLElement }>;
   metricGraphs: Map<string, MetricGraphOverlay>;
-  fpsTileValue: HTMLElement | null;
-  fpsNote: HTMLElement | null;
   metricBindings: MetricBinding[];
-  fpsBindings: FpsBinding[];
 }
 
 interface MetricReadout {
@@ -102,16 +107,6 @@ interface MetricBinding {
   valueNode: HTMLElement;
   unitNode: HTMLElement;
   read: (state: AppState) => MetricReadout;
-}
-
-interface FpsBinding {
-  category: 'fps';
-  label: string;
-  node: HTMLElement;
-  id: 'fps' | 'frame-time' | 'average' | 'low-1' | 'low-01' | 'p99';
-  seriesId: string;
-  valueNode: HTMLElement;
-  unitNode: HTMLElement;
 }
 
 let mon: MonState | null = null;
@@ -151,13 +146,19 @@ function clearMonitoringGraphBindings(): void {
   mon.rangeNodes.clear();
   mon.metricGraphs.clear();
   mon.metricBindings = [];
-  mon.fpsBindings = [];
-  mon.fpsTileValue = null;
-  mon.fpsNote = null;
 }
 
-function cssVar(name: string): string {
-  return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || '#4cc2ff';
+const graphPaletteCache = createGraphPaletteCache();
+
+/**
+ * Resolved graph palette for the current theme. getComputedStyle forces style
+ * resolution, so the cache re-reads the tokens only when the data-theme key
+ * changes (applyTheme sets the attribute, then redrawMonitoringGraphs forces a
+ * repaint) - never once per animation frame.
+ */
+function graphPalette(): GraphPalette {
+  const themeKey = document.documentElement.dataset.theme ?? 'dark';
+  return graphPaletteCache.get(themeKey, (name) => getComputedStyle(document.documentElement).getPropertyValue(name));
 }
 
 function memoryGb(bytes: number | null | undefined): string {
@@ -255,10 +256,6 @@ function refreshMonitoringGraphCeilings(state: AppState): void {
   }
 }
 
-function fpsGraphKey(id: FpsBinding['id']): string {
-  return `fps-${id}`;
-}
-
 function graphSegment(seriesId: string): string {
   return monitoringGraphSegment(seriesId);
 }
@@ -313,13 +310,11 @@ function metricNode(
       : sparkline,
   ]);
   if (seriesId && mon) {
-    const min = el('strong', { text: '—' });
-    const max = el('strong', { text: '—' });
-    mon.rangeNodes.set(seriesId, { min, max });
-    graph.append(el('div', { class: 'telemetry-graph-range', 'aria-label': `${label} graph range` }, [
-      el('span', {}, [el('span', { class: 'telemetry-graph-range-label', text: 'Min' }), min]),
-      el('span', {}, [el('span', { class: 'telemetry-graph-range-label', text: 'Max' }), max]),
-    ]));
+    // One compact "12 - 98 %" line instead of two labelled readouts; the unit
+    // stays live because it reads the same unit node the value line updates.
+    const rangeLine = el('span', { class: 'telemetry-graph-range-line', text: '—' });
+    mon.rangeNodes.set(seriesId, { line: rangeLine, unit: unitNode });
+    graph.append(el('div', { class: 'telemetry-graph-range', 'aria-label': `${label} graph range` }, [rangeLine]));
   }
   const node = el('div', { class: `telemetry-metric stat-tile${extraClass ? ` ${extraClass}` : ''}`, dataset: { metricId: `${category}:${label}` } }, [
     el('div', { class: 'telemetry-metric-copy' }, [
@@ -395,75 +390,12 @@ function gpuMemoryMetricNodes(device: DeviceInfo | null, state: AppState): HTMLE
       return { value: formatGpuMemoryGb(v?.gpuMemUsedBytes), unit: gpuMemoryLabel(v?.gpuMemorySource) === 'VRAM' ? 'GB' : 'GB shared' };
     }, state, '', category, gpuGraphKey(device ? deviceKeyOf(device) : 'vendor', 'vram'), 'gpu-vram'),
     metricNode('Memory clock', (s) => ({ value: formatTelemetryValue(readSample(s)?.memClockMhz), unit: 'MHz' }), state, '', category, gpuGraphKey(device ? deviceKeyOf(device) : 'vendor', 'mem-clock'), 'gpu-memory-clock'),
-    metricNode('VramTemp', (s) => { const value = readSample(s)?.vramTempC; return { value: formatTelemetryValue(value), unit: '°C', severity: temperatureSeverity(value, 'vram') }; }, state, '', category, gpuGraphKey(device ? deviceKeyOf(device) : 'vendor', 'vram-temp'), 'gpu-vram-temperature'),
+    metricNode('VRAM temp', (s) => { const value = readSample(s)?.vramTempC; return { value: formatTelemetryValue(value), unit: '°C', severity: temperatureSeverity(value, 'vram') }; }, state, '', category, gpuGraphKey(device ? deviceKeyOf(device) : 'vendor', 'vram-temp'), 'gpu-vram-temperature'),
   ];
 }
 
-function fpsMetricNode(label: string, id: FpsBinding['id'], unit: string): HTMLElement {
-  const valueNode = el('div', { class: 'telemetry-metric-value stat-value', text: '-' });
-  const unitNode = el('div', { class: 'telemetry-metric-unit stat-unit', text: unit });
-  const seriesId = fpsGraphKey(id);
-  const canvas = el('canvas', { class: 'telemetry-metric-sparkline' });
-  const min = el('strong', { text: '—' });
-  const max = el('strong', { text: '—' });
-  const graph = el('div', { class: 'telemetry-metric-graph' }, [
-    graphSurface(seriesId, label, canvas),
-    el('div', { class: 'telemetry-graph-range', 'aria-label': `${label} graph range` }, [
-      el('span', {}, [el('span', { class: 'telemetry-graph-range-label', text: 'Min' }), min]),
-      el('span', {}, [el('span', { class: 'telemetry-graph-range-label', text: 'Max' }), max]),
-    ]),
-  ]);
-  const node = el('div', { class: `telemetry-metric stat-tile${id === 'fps' ? ' mon-fps-tile' : ''}`, dataset: { metricId: `fps:${label}` } }, [
-    el('div', { class: 'telemetry-metric-copy' }, [
-      el('div', { class: 'telemetry-metric-value-line' }, [valueNode, unitNode]),
-      el('div', { class: 'telemetry-metric-label stat-label', text: label }),
-    ]),
-    graph,
-  ]);
-  if (mon) {
-    mon.fpsBindings.push({ category: 'fps', label, node, id, seriesId, valueNode, unitNode });
-    mon.rangeNodes.set(seriesId, { min, max });
-    mon.metricCanvases.set(seriesId, canvas);
-  }
-  return node;
-}
-
-function refreshFpsMetrics(sample: FpsSample | null): void {
-  if (!mon) return;
-  const values: Record<FpsBinding['id'], { value: string; unit: string }> = {
-    fps: { value: formatTelemetryValue(sample?.fps), unit: 'FPS' },
-    'frame-time': { value: formatTelemetryValue(sample?.frameTimeMs, 1), unit: 'ms' },
-    average: { value: formatTelemetryValue(sample?.avgFps), unit: 'FPS' },
-    'low-1': { value: formatTelemetryValue(sample?.low1Pct), unit: 'FPS' },
-    'low-01': { value: formatTelemetryValue(sample?.low01Pct), unit: 'FPS' },
-    p99: { value: formatTelemetryValue(sample?.p99), unit: 'FPS' },
-  };
-  const rawValue = (id: FpsBinding['id']): number | undefined => {
-    if (!sample) return undefined;
-    switch (id) {
-      case 'fps': return sample.fps ?? undefined;
-      case 'frame-time': return sample.frameTimeMs ?? undefined;
-      case 'average': return sample.avgFps ?? undefined;
-      case 'low-1': return sample.low1Pct ?? undefined;
-      case 'low-01': return sample.low01Pct ?? undefined;
-      case 'p99': return sample.p99 ?? undefined;
-    }
-  };
-  const now = Date.now() / 1000;
-  for (const binding of mon.fpsBindings) {
-    binding.valueNode.textContent = values[binding.id].value;
-    binding.unitNode.textContent = values[binding.id].unit;
-    pushMetricSeries(binding.seriesId, now, rawValue(binding.id));
-  }
-}
-
-function monitoringSeriesColor(seriesId: string, accentColor = cssVar('--accent')): string {
-  const segment = graphSegment(seriesId);
-  if (segment === 'util' || segment === 'cpu-util') return TELEMETRY_PULSE_COLORS.utilization;
-  if (segment === 'temp' || segment === 'vram-temp' || segment === 'cpu-temp') return TELEMETRY_PULSE_COLORS.temperature;
-  if (segment === 'power' || segment === 'cpu-power' || segment === 'voltage') return TELEMETRY_PULSE_COLORS.power;
-  if (segment === 'vram' || segment === 'ram-used' || segment === 'ram-capacity' || segment === 'fan') return TELEMETRY_PULSE_COLORS.memory;
-  return accentColor;
+function monitoringSeriesColor(seriesId: string, palette: GraphPalette): string {
+  return palette.series[telemetrySeriesRole(graphSegment(seriesId))];
 }
 
 function graphRangeValue(seriesId: string, value: number): string {
@@ -584,7 +516,7 @@ function updateMetricGraphOverlay(seriesId: string, observed?: { min: number; ma
 }
 
 /** Dashboard-style compact history strip for each readout row. */
-function drawMiniSeries(canvas: HTMLCanvasElement, points: SeriesPoint[], seriesId: string, color = cssVar('--accent'), ceiling?: number): { min: number; max: number } | null {
+function drawMiniSeries(canvas: HTMLCanvasElement, points: SeriesPoint[], seriesId: string, color: string, ceiling?: number): { min: number; max: number } | null {
   const dpr = Math.max(1, window.devicePixelRatio || 1);
   const w = Math.round(canvas.clientWidth);
   const h = Math.round(canvas.clientHeight);
@@ -659,16 +591,6 @@ async function pollFps(): Promise<void> {
   // Monitoring page is not the current page (the BOOT-level subscription
   // does the logging).
   setLatestFpsSample(sample as unknown as Record<string, unknown> | null);
-  refreshFpsMetrics(sample);
-  if (mon.fpsTileValue && mon.fpsNote) {
-    if (sample && sample.fps !== null && Number.isFinite(sample.fps)) {
-      mon.fpsTileValue.textContent = String(Math.round(sample.fps));
-      mon.fpsNote.textContent = sample.frameTimeMs !== null ? `Frame time ${sample.frameTimeMs.toFixed(1)} ms` : '';
-    } else {
-      mon.fpsTileValue.textContent = '-';
-      mon.fpsNote.textContent = FPS_UNAVAILABLE_NOTE;
-    }
-  }
 }
 
 export const monitoringPage: Page = {
@@ -690,10 +612,7 @@ export const monitoringPage: Page = {
       graphCeilings: new Map(),
       rangeNodes: new Map(),
       metricGraphs: new Map(),
-      fpsTileValue: null,
-      fpsNote: null,
       metricBindings: [],
-      fpsBindings: [],
     };
 
     // M9: the old #/overlay hash + the Settings-button path arrive with the
@@ -703,53 +622,52 @@ export const monitoringPage: Page = {
     if (consumeOverlayViewRequest()) monView = 'overlay';
 
     clear(container);
+    let monViewControl: SegmentedControl<'monitoring' | 'overlay'> | null = null;
+    const monViewControlLocal = createSegmentedControl<'monitoring' | 'overlay'>({
+      value: monView,
+      ariaLabel: 'Monitoring view',
+      rootClass: 'oc-mode-toggle mon-view-toggle',
+      buttonClass: 'oc-mode-btn mon-view-btn',
+      datasetName: 'view',
+      noLabelSpan: true,
+      noButtonAriaLabel: true,
+      noButtonTitle: true,
+      options: [
+        { value: 'monitoring', label: 'Monitoring' },
+        { value: 'overlay', label: 'Overlay' },
+      ],
+      onChange: (view) => setMonView(view),
+    });
+    monViewControl = monViewControlLocal;
     const viewToggle = el('div', { class: 'mon-view-toggle-row' }, [
       el('div', { class: 'oc-mode-col' }, [
         el('span', { class: 'oc-mode-label', text: 'VIEW' }),
-        el('div', { class: 'oc-mode-toggle mon-view-toggle', role: 'group', 'aria-label': 'Monitoring view' }, [
-        el('button', {
-          class: `oc-mode-btn mon-view-btn${monView === 'monitoring' ? ' active' : ''}`,
-          dataset: { view: 'monitoring' },
-          text: 'Monitoring',
-          onClick: () => setMonView('monitoring'),
-        }),
-        el('button', {
-          class: `oc-mode-btn mon-view-btn${monView === 'overlay' ? ' active' : ''}`,
-          dataset: { view: 'overlay' },
-          text: 'Overlay',
-          onClick: () => setMonView('overlay'),
-        }),
-        ]),
+        monViewControlLocal.element,
       ]),
     ]);
-    const pageKicker = el('span', { class: 'arc-section-kicker', text: monView === 'overlay' ? 'OVERLAY CONTROLS' : 'SYSTEM MONITORING' });
-    const pageTitle = el('h1', { class: 'page-title', text: monView === 'overlay' ? 'Overlay' : 'Monitoring' });
     const heroLabel = el('span', { class: 'arc-hero-label', text: monView === 'overlay' ? 'IN-GAME HUD' : 'LIVE TELEMETRY' });
     const heroValue = el('span', { class: 'arc-hero-value', text: monView === 'overlay' ? 'Display and appearance' : 'System and GPU metrics' });
     const monitoringSubtitle = monView === 'overlay'
       ? 'The in-game HUD - enable it, pick the stats, colors, size, position and hotkey.'
       : `Live values and ${TELEMETRY_HISTORY_WINDOW_LABEL} rolling graphs from the GPU.`;
-    const pageSubtitle = el('p', {
-      class: 'page-subtitle',
-      title: monitoringSubtitle,
-      text: monitoringSubtitle,
-    });
     // UI package 2: the Overlay sub-view no longer renders a second hero;
     // its live HUD status pill mounts into this hero-side slot instead.
     const overlayStatusHost = el('div', { class: 'overlay-status-host' });
+    const monitoringHero = pageHero({
+      kicker: monView === 'overlay' ? 'OVERLAY CONTROLS' : 'SYSTEM MONITORING',
+      title: monView === 'overlay' ? 'Overlay' : 'Monitoring',
+      subtitle: monitoringSubtitle,
+      heroClass: 'arc-page-hero monitoring-page-hero',
+      sideClass: 'arc-page-hero-side',
+      side: [heroLabel, heroValue, overlayStatusHost],
+    });
+    // The view switch mutates the hero copy in place (see setMonView
+    // below), so re-acquire the nodes pageHero built for the copy column.
+    const pageKicker = monitoringHero.querySelector<HTMLElement>('.arc-section-kicker')!;
+    const pageTitle = monitoringHero.querySelector<HTMLElement>('.page-title')!;
+    const pageSubtitle = monitoringHero.querySelector<HTMLParagraphElement>('.page-subtitle')!;
     const pageShell = el('div', { class: 'arc-page-shell monitoring-page-shell' }, [
-      el('header', { class: 'arc-page-hero monitoring-page-hero' }, [
-        el('div', { class: 'arc-page-hero-copy' }, [
-          pageKicker,
-          pageTitle,
-          pageSubtitle,
-        ]),
-        el('div', { class: 'arc-page-hero-side' }, [
-          heroLabel,
-          heroValue,
-          overlayStatusHost,
-        ]),
-      ]),
+      monitoringHero,
       el('div', { class: 'arc-page-toolbar' }, [viewToggle]),
     ]);
     viewContainer = el('div', { class: 'mon-view' });
@@ -757,8 +675,8 @@ export const monitoringPage: Page = {
     container.append(pageShell);
     // M9: the view switch re-renders ONLY the sub-view container - the
     // telemetry series (module-level mon.series) survive the round trip,
-    // and every monitoring-view rebuild re-registers the metric canvases +
-    // the FPS tile + the note (the S2 contract in renderMonitoringView).
+    // and every monitoring-view rebuild re-registers the metric canvases
+    // (the S2 contract in renderMonitoringView).
     const renderMonView = (): void => {
       if (!viewContainer) return;
       if (monView === 'overlay') {
@@ -782,9 +700,7 @@ export const monitoringPage: Page = {
       pageSubtitle.textContent = monitoringSubtitleText;
       pageSubtitle.title = monitoringSubtitleText;
       renderMonView();
-      viewToggle.querySelectorAll<HTMLButtonElement>('.mon-view-btn').forEach((b) => {
-        b.classList.toggle('active', b.dataset.view === monView);
-      });
+      monViewControl?.setValue(monView);
     };
     renderMonView();
 
@@ -849,8 +765,8 @@ export const monitoringPage: Page = {
 };
 
 /** M9: the monitoring sub-view build. Every rebuild re-registers the live
- *  metric canvases, FPS tile and note so navigation never leaves detached
- *  controls receiving updates. */
+ *  metric canvases so navigation never leaves detached controls receiving
+ *  updates. */
 function telemetryPanel(
   key: string,
   title: string,
@@ -954,7 +870,15 @@ function renderTrackingPanel(state: AppState): HTMLElement {
     byCategory.set(category, list);
   };
   mon.metricBindings.forEach((binding) => add(binding.category, binding.label, binding.logMetricId));
-  mon.fpsBindings.forEach((binding) => add(binding.category, binding.label, binding.id === 'fps' ? 'fps' : binding.id === 'frame-time' ? 'frame-time' : binding.id === 'average' ? 'fps-average' : binding.id === 'low-1' ? 'fps-1-low' : binding.id === 'low-01' ? 'fps-0.1-low' : 'fps-p99'));
+  // FPS log metrics are static now that the FPS card is gone: same ids/labels
+  // as the former tiles, so monitorLogMetrics persistence and log columns
+  // seeded by older settings load unchanged.
+  add('fps', 'Frame rate', 'fps');
+  add('fps', 'Frame time', 'frame-time');
+  add('fps', 'Average', 'fps-average');
+  add('fps', '1% low', 'fps-1-low');
+  add('fps', '0.1% low', 'fps-0.1-low');
+  add('fps', 'P99', 'fps-p99');
   const groups: Array<{ key: string; title: string; subtitle: string }> = [
     { key: 'fps', title: 'FPS', subtitle: 'Frame pacing' },
     { key: 'cpu', title: 'CPU', subtitle: 'Processor' },
@@ -977,6 +901,7 @@ function renderTrackingPanel(state: AppState): HTMLElement {
     .filter(({ entries }) => entries.length > 0)
     .map(({ group, entries }) => trackingGroup(group.key, group.title, group.subtitle, entries));
 
+  const badge = el('span', { class: 'telemetry-tracking-live', text: getMonitorLogToFile() ? 'Logging' : 'Ready' });
   const logButton = el('button', {
     class: 'btn btn-primary telemetry-log-button',
     type: 'button',
@@ -988,10 +913,46 @@ function renderTrackingPanel(state: AppState): HTMLElement {
         await api.profilesSettingsSave({ monitorLogToFile: next });
         setMonitorLogToFile(next);
         logButton.textContent = next ? 'Stop logging' : 'Start logging';
-      } catch {
+        badge.textContent = next ? 'Logging' : 'Ready';
+        if (next) toast('success', 'Logging to file started', effectiveMonitorLogPath());
+        else toast('info', 'Logging to file stopped', effectiveMonitorLogPath());
+      } catch (err) {
         logButton.textContent = 'Logging unavailable';
+        toast('error', 'Log to file could not be changed', err instanceof Error ? err.message : String(err));
       } finally {
         logButton.disabled = false;
+      }
+    },
+  });
+  const initialLogPath = effectiveMonitorLogPath();
+  const pathValue = el('span', {
+    class: 'telemetry-monitor-log-path-value',
+    title: initialLogPath,
+    text: initialLogPath,
+    dataset: { monitorLogPath: '' },
+  });
+  const refreshLogPath = (): void => {
+    const path = effectiveMonitorLogPath();
+    pathValue.textContent = path;
+    pathValue.title = path;
+  };
+  const changeButton = el('button', {
+    class: 'btn telemetry-monitor-log-change',
+    type: 'button',
+    text: 'Change\u2026',
+    onClick: async () => {
+      changeButton.disabled = true;
+      try {
+        const result = await api.monitorLogChooseFolder();
+        if (!result || result.canceled || !result.dir) return;
+        await api.profilesSettingsSave({ monitorLogDir: result.dir });
+        setMonitorLogDir(result.dir);
+        refreshLogPath();
+        toast('info', 'Log folder changed', effectiveMonitorLogPath());
+      } catch (err) {
+        toast('error', 'Log folder could not be changed', err instanceof Error ? err.message : String(err));
+      } finally {
+        changeButton.disabled = false;
       }
     },
   });
@@ -999,9 +960,14 @@ function renderTrackingPanel(state: AppState): HTMLElement {
   return el('aside', { class: 'card arc-surface-card telemetry-tracking-card', dataset: { logCard: 'true' } }, [
     el('div', { class: 'telemetry-tracking-heading' }, [
       el('div', {}, [el('h2', { class: 'card-title', text: 'Log to file' }), el('p', { class: 'card-note', text: 'Choose the metrics written to the telemetry log.' })]),
-      el('span', { class: 'telemetry-tracking-live', text: getMonitorLogToFile() ? 'Logging' : 'Ready' }),
+      badge,
     ]),
     logButton,
+    el('div', { class: 'telemetry-monitor-log-path-row' }, [
+      el('span', { class: 'telemetry-monitor-log-path-label', text: 'Log folder' }),
+      pathValue,
+      changeButton,
+    ]),
     el('div', { class: 'telemetry-sampling-row' }, [
       el('span', { text: 'Sampling interval' }),
       el('strong', { text: `${(TELEMETRY_POLL_MS_DEFAULT / 1000).toFixed(1)} s` }),
@@ -1149,16 +1115,16 @@ function renderStabilityStressDialog(): HTMLElement {
     class: 'modal stress-dialog',
     role: 'dialog',
     'aria-modal': 'false',
-    'aria-label': 'Arc Power stress test',
+    'aria-label': 'Arc Power stability test',
     hidden: true,
     dataset: { stabilityStressDialog: 'true', dismissed: 'false' },
   }, [
     el('header', { class: 'sd-head' }, [
       el('div', {}, [
-        el('h2', { class: 'sd-title', text: 'Stress Test' }),
+        el('h2', { class: 'sd-title', text: STABILITY_TEST_NAME }),
         el('p', { class: 'sd-device', dataset: { stabilityStressDevice: 'true' }, text: 'Selected GPU' }),
       ]),
-      el('button', { class: 'sd-close', type: 'button', title: 'Close', 'aria-label': 'Close stress test', dataset: { stabilityStressClose: 'true' }, text: '×' }),
+      el('button', { class: 'sd-close', type: 'button', title: 'Close', 'aria-label': 'Close stability test', dataset: { stabilityStressClose: 'true' }, text: '×' }),
     ]),
     el('div', { class: 'sd-status', dataset: { stabilityStressStatus: 'true', outcome: 'ready' } }, [
       el('span', { class: 'status-dot status-unknown', dataset: { stabilityStressDot: 'true' } }),
@@ -1186,6 +1152,7 @@ function renderStabilityStressDialog(): HTMLElement {
         metric('GPU temp', 'currentTempC', '°C'),
         metric('VRAM temp', 'vramTempC', '°C'),
       ]),
+      el('p', { class: 'sd-note', dataset: { stabilityStressParams: 'true' } }),
       el('p', { class: 'sd-note', dataset: { stabilityStressNote: 'true' } }),
       el('p', { class: 'sd-note', dataset: { stabilityStressTdrPolicy: 'true' }, hidden: true }),
     ]),
@@ -1207,7 +1174,7 @@ function renderStabilityStressDialog(): HTMLElement {
         el('span', { class: 'sd-foot-text', dataset: { stabilityStressFootText: 'true' }, hidden: true }),
       ]),
       el('div', { class: 'sd-foot-actions' }, [
-        el('button', { class: 'btn btn-primary', type: 'button', dataset: { stabilityStressAction: 'true' }, text: 'Start stress test' }),
+        el('button', { class: 'btn btn-primary', type: 'button', dataset: { stabilityStressAction: 'true' }, text: 'Start stability test' }),
       ]),
     ]),
   ]);
@@ -1255,6 +1222,21 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
   const targetName = run?.target?.name ?? selectedDevice?.name ?? 'Selected GPU';
   const device = dialog.querySelector<HTMLElement>('[data-stability-stress-device]');
   if (device) device.textContent = targetName;
+
+  // The same parameter line as the panel, from the run's REAL values once one
+  // exists - otherwise from the configuration about to be sent.
+  const paramsNode = dialog.querySelector<HTMLElement>('[data-stability-stress-params]');
+  if (paramsNode) {
+    const configuredLoad = root.querySelector<DropdownElement>('.stability-lab-load-profile')?.value;
+    const configuredCadence = Number(root.querySelector<HTMLInputElement>('.stability-lab-cadence')?.value);
+    paramsNode.textContent = run
+      ? stabilityTestSummary({ durationSec: run.effectiveDurationSec, loadProfile: run.loadProfile ?? null, cadenceMs: run.effectiveCadenceMs })
+      : stabilityTestSummary({
+        durationSec: Number(durationInput?.value ?? durationSelect?.value ?? 30),
+        loadProfile: (configuredLoad || null) as StabilityLoadProfile | null,
+        cadenceMs: configuredCadence,
+      });
+  }
 
   const metrics = run?.metrics ?? null;
   const telemetryUnavailable = run?.telemetryStatus === 'unavailable';
@@ -1368,7 +1350,7 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
   if (action) {
     action.disabled = false;
     action.className = `btn ${!run ? 'btn-primary' : active ? 'btn-danger' : ''}`.trim();
-    action.textContent = !run ? 'Start stress test' : active ? 'Stop' : 'Close results';
+    action.textContent = !run ? 'Start stability test' : active ? 'Stop' : 'Close results';
   }
   if (footText) {
     footText.hidden = !run;
@@ -1466,6 +1448,15 @@ function updateStabilityLabPanel(root: HTMLElement, state: AppState): void {
   // no longer tracks (state 'unknown') must never read as this report's
   // verdict, and a finished run keeps its terminal status instead of "Ready".
   const view = stabilityLabStatusView(run, report?.outcome, sampleCount, thresholdBreaches);
+  // Autonomous (segmented) runs are summarized fail-closed from their segment
+  // evidence: inconclusive/absent evidence can never read as passed here.
+  const segmentOutcome = (report?.segmentEvidence !== undefined || run?.loadProfile === 'autonomous' || typeof run?.mode === 'string')
+    ? stabilitySegmentOutcome(report?.segmentEvidence, report?.outcome ?? run?.outcome ?? null, {
+      loadProfile: run?.loadProfile ?? null, mode: run?.mode ?? null, sampleCount, thresholdBreaches,
+    })
+    : null;
+  const showSegmentSummary = segmentOutcome?.segmented === true && report !== null
+    && run?.state !== 'running' && run?.state !== 'unknown';
   if (status) {
     // Reported revert failures show even on a cancelled terminal, and the same
     // evidence drives the text and the error styling (data-revert-severity).
@@ -1474,14 +1465,46 @@ function updateStabilityLabPanel(root: HTMLElement, state: AppState): void {
     status.dataset.outcome = view.tone;
     status.dataset.revert = badge.state ?? 'none';
     status.dataset.revertSeverity = badge.severity;
+    if (showSegmentSummary && segmentOutcome) {
+      const revertSuffixText = badge.text.startsWith(view.text) ? badge.text.slice(view.text.length) : '';
+      status.textContent = segmentOutcome.label + revertSuffixText;
+      status.dataset.outcome = segmentOutcome.verdict;
+    }
   }
   if (counters) counters.textContent = run ? (run.state === 'unknown' ? 'No live data for this run' : `${run.sampleCount} samples · ${run.freshSampleCount} fresh · ${run.workloadEvidence ? 'GPU workload active' : run.workloadStatus === 'unavailable' ? 'workload unavailable' : run.workloadStatus === 'monitor-only' ? 'monitoring only' : run.workloadStatus === 'running' ? 'workload started · waiting for GPU utilization' : 'starting GPU workload'}`) : report ? `${report.sampleCount} samples · ${report.workloadEvidence ? 'workload evidence' : 'no workload evidence'}` : 'No run yet';
+  if (counters && run?.state === 'running' && (run.mode || run.segmentIndex !== undefined)) {
+    const segmentParts = [
+      run.mode ? 'mode ' + run.mode : '',
+      typeof run.segmentIndex === 'number' ? 'segment ' + run.segmentIndex : '',
+    ].filter(Boolean);
+    if (segmentParts.length > 0) counters.textContent = counters.textContent + ' · ' + segmentParts.join(' · ');
+  }
   if (note) {
     note.textContent = view.note ?? run?.reason
       ?? (run?.workloadStatus === 'unavailable' ? `GPU workload unavailable: ${run.workloadReason ?? 'the selected adapter could not be opened'}`
         : run?.workloadStatus === 'monitor-only' ? 'Monitoring the selected GPU without a built-in workload.'
           : run?.workloadStatus === 'running' ? (run.workloadEvidence ? `GPU workload active on ${run.target?.name ?? 'the selected GPU'}.` : `Workload started on ${run.target?.name ?? 'the selected GPU'}; waiting for utilization telemetry.`)
             : report?.reason ?? 'Runs stay tied to the selected physical GPU.');
+    if (showSegmentSummary && segmentOutcome) {
+      note.textContent = segmentOutcome.copy
+        + ' Segments: ' + segmentOutcome.passCount + ' passed · '
+        + segmentOutcome.failCount + ' failed · ' + segmentOutcome.inconclusiveCount + ' inconclusive.';
+    }
+  }
+  // The one parameter line (duration · load · cadence): the run's REAL values
+  // while one exists, otherwise the configuration about to be sent.
+  const paramsLine = root.querySelector<HTMLElement>('[data-stability-params]');
+  if (paramsLine) {
+    const configuredLoad = root.querySelector<DropdownElement>('.stability-lab-load-profile')?.value;
+    const configuredCadence = Number(root.querySelector<HTMLInputElement>('.stability-lab-cadence')?.value);
+    const configuredDuration = Number(root.querySelector<HTMLInputElement>('.stability-lab-duration')?.value);
+    paramsLine.textContent = run
+      ? stabilityTestSummary({ durationSec: run.effectiveDurationSec, loadProfile: run.loadProfile ?? null, cadenceMs: run.effectiveCadenceMs })
+      : stabilityTestSummary({
+        durationSec: configuredDuration,
+        loadProfile: (configuredLoad || null) as StabilityLoadProfile | null,
+        cadenceMs: configuredCadence,
+      });
   }
   if (start) start.disabled = active;
   if (cancel) cancel.disabled = !active;
@@ -1495,27 +1518,70 @@ function renderStabilityLabPanel(state: AppState, ctx: PageContext): HTMLElement
     label: shortGpuName(device),
   })), {
     className: 'stability-lab-device',
-    ariaLabel: 'Stability Lab GPU',
+    ariaLabel: STABILITY_TEST_NAME + ' GPU',
   });
   if (selected) select.value = selected.deviceKey ?? deviceHardwareKey(selected);
+  // Load profile: Autonomous (mixed load) is preselected for the test
+  // distributable; Soak remains selectable for A/B (its payload carries no
+  // loadProfile, byte-identical to older hosts);
+  // 'curve-sweep' is VF-internal only and is deliberately not offered here.
+  const loadProfile = buildDropdown('', [
+    { value: 'soak', label: stabilityLoadLabel('soak') ?? 'Soak' },
+    { value: 'autonomous', label: stabilityLoadLabel('autonomous') ?? 'Autonomous' },
+  ], {
+    className: 'stability-lab-load-profile',
+    ariaLabel: STABILITY_TEST_NAME + ' load profile',
+  });
+  loadProfile.value = 'autonomous';
   const cadence = el('input', { class: 'stability-lab-cadence', type: 'number', min: '250', max: '2000', step: '50', value: String(STABILITY_CADENCE_DEFAULT_MS), 'aria-label': 'Sampling interval in milliseconds' }) as HTMLInputElement;
   const duration = el('input', { class: 'stability-lab-duration', type: 'number', min: '10', max: '900', step: '10', value: '30', 'aria-label': 'Run duration in seconds' }) as HTMLInputElement;
-  const start = el('button', { class: 'btn btn-primary', type: 'button', text: 'Start Test', dataset: { stabilityStart: 'true' } }) as HTMLButtonElement;
+  const start = el('button', { class: 'btn btn-primary', type: 'button', text: 'Start stability test', dataset: { stabilityStart: 'true' } }) as HTMLButtonElement;
   const cancel = el('button', { class: 'btn btn-secondary', type: 'button', text: 'Cancel', dataset: { stabilityCancel: 'true' } }) as HTMLButtonElement;
   const stressDialog = renderStabilityStressDialog();
-  const root = el('section', { class: 'card stability-lab-panel', dataset: { stabilityLab: 'true' } }, [
-    el('div', { class: 'telemetry-section-heading' }, [
-      el('div', {}, [el('h2', { class: 'card-title', text: 'Stability Lab' }), el('p', { class: 'card-note', text: 'Runs a bounded workload on the selected GPU while sampling telemetry.' })]),
+  const paramsLine = el('p', { class: 'card-note', dataset: { stabilityParams: 'true' } });
+  let collapsed = readCardCollapsed('monitoringStability');
+  const body = collapsibleSectionBody({
+    id: 'monitoring-stability-collapse-body',
+    className: 'stability-lab-body collapsible-card-body' + (collapsed ? ' is-hidden' : ''),
+    hidden: collapsed,
+    children: [
+      el('div', { class: 'stability-lab-controls' }, [
+        el('label', { text: 'GPU' }, [select]),
+        el('label', { text: 'Interval (ms)' }, [cadence]),
+        el('label', { text: 'Duration (s)' }, [duration]),
+        el('label', { text: 'Load' }, [loadProfile]),
+        el('div', { class: 'stability-lab-actions' }, [start, cancel]),
+      ]),
+      paramsLine,
+      el('p', { class: 'card-note', dataset: { stabilityCounters: 'true' }, text: 'No run yet' }),
+      el('p', { class: 'card-note', dataset: { stabilityNote: 'true' }, text: 'Runs stay tied to the selected physical GPU.' }),
+    ],
+  });
+  const toggle = collapsibleSectionToggleButton({
+    name: STABILITY_TEST_NAME,
+    controlsId: 'monitoring-stability-collapse-body',
+    collapsed,
+    toggleClass: 'telemetry-section-toggle',
+    headingCopyClass: 'telemetry-section-heading-copy',
+    chevronClass: 'telemetry-section-chevron',
+    title: { text: STABILITY_TEST_NAME, className: 'card-title' },
+    trailing: { text: 'Runs a bounded workload on the selected GPU while sampling telemetry.', className: 'card-note' },
+    onToggle: () => {
+      collapsed = !collapsed;
+      setCollapsibleSectionCollapsed(body, toggle, STABILITY_TEST_NAME, collapsed, {
+        mode: 'animated',
+        animate: true,
+        hiddenAtRest: true,
+        persist: () => writeCardCollapsed('monitoringStability', collapsed),
+      });
+    },
+  });
+  const root = el('section', { class: 'card stability-lab-panel collapsible-card', dataset: { stabilityLab: 'true' } }, [
+    el('div', { class: 'telemetry-section-heading collapsible-section-heading collapsible-card-heading' }, [
+      toggle,
       el('span', { class: 'telemetry-live-badge', dataset: { stabilityStatus: 'true' }, text: 'Ready' }),
     ]),
-    el('div', { class: 'stability-lab-controls' }, [
-      el('label', { text: 'GPU' }, [select]),
-      el('label', { text: 'Interval (ms)' }, [cadence]),
-      el('label', { text: 'Duration (s)' }, [duration]),
-      el('div', { class: 'stability-lab-actions' }, [start, cancel]),
-    ]),
-    el('p', { class: 'card-note', dataset: { stabilityCounters: 'true' }, text: 'No run yet' }),
-    el('p', { class: 'card-note', dataset: { stabilityNote: 'true' }, text: 'Runs stay tied to the selected physical GPU.' }),
+    body,
     stressDialog,
   ]);
   const startRun = async () => {
@@ -1533,6 +1599,9 @@ function renderStabilityLabPanel(state: AppState, ctx: PageContext): HTMLElement
         cadenceMs: Number(cadence.value),
         durationSec: Number(duration.value),
         onAbort: 'none',
+        // Autonomous (the default) asks for the segmented profile; an
+        // explicit Soak choice sends nothing, so its payload is unchanged.
+        ...(loadProfile.value === 'autonomous' ? { loadProfile: 'autonomous' as const } : {}),
       });
       dismissedStabilityRunId = null;
       ctx.store.set({ stabilityRun: nextRun });
@@ -1541,6 +1610,11 @@ function renderStabilityLabPanel(state: AppState, ctx: PageContext): HTMLElement
     finally { updateStabilityLabPanel(root, ctx.store.get()); }
   };
   start.addEventListener('click', () => { void startRun(); });
+  // Keep the parameter line live while the user edits the configuration.
+  const refreshParamsLine = (): void => updateStabilityLabPanel(root, ctx.store.get());
+  duration.addEventListener('input', refreshParamsLine);
+  cadence.addEventListener('input', refreshParamsLine);
+  loadProfile.addEventListener('change', refreshParamsLine);
   cancel.addEventListener('click', async () => {
     const runId = ctx.store.get().stabilityRun?.runId;
     if (!runId) return;
@@ -1614,26 +1688,23 @@ function renderMonitoringView(container: HTMLElement, ctx: PageContext): void {
   m.rangeNodes = new Map();
   m.metricGraphs = new Map();
   m.metricBindings = [];
-  m.fpsBindings = [];
-  const fpsNote = el('p', { class: 'card-note mon-fps-note', text: FPS_CHECKING_NOTE });
-  m.fpsNote = fpsNote;
 
   const monitoringSummary = el('div', { class: 'monitoring-summary-strip' }, [
     el('div', { class: 'monitoring-summary-live' }, [el('span', { class: 'status-dot status-ok' }), el('strong', { text: 'Live telemetry' })]),
     el('span', { class: 'monitoring-summary-note', text: 'Live values with compact rolling history' }),
   ]);
 
-  const panels = el('div', { class: 'telemetry-metrics' });
-  panels.append(
+  let metricsCollapsed = readCardCollapsed('monitoringMetrics');
+  const panelNodes: HTMLElement[] = [
     telemetryPanel('cpu', 'CPU', 'System', cpuMetricNodes(s), true, 'mon-readout-cpu'),
     telemetryPanel('system-memory', 'System memory', 'System', systemMetricNodes(s), true, 'mon-readout-system-memory'),
-  );
+  ];
   const gpuOrder = dashboardGpuOrder(s.devices, s.deviceId);
   const appendGpuPair = (device: DeviceInfo | null, index: number, badge: string): void => {
     const label = gpuSectionLabel(index, gpuOrder.count);
     const gpuPanel = telemetryPanel(`gpu-${device?.id ?? 'vendor'}`, label, badge, gpuMetricNodes(device, s), true, index === 0 ? 'mon-readout-gpu' : `mon-readout-gpu-${index + 1}`);
     const memoryPanel = telemetryPanel(`gpu-memory-${device?.id ?? 'vendor'}`, `${label} memory`, badge, gpuMemoryMetricNodes(device, s), true, index === 0 ? 'mon-readout-gpu-memory' : `mon-readout-gpu-memory-${index + 1}`);
-    panels.append(el('div', { class: 'telemetry-gpu-pair', dataset: { telemetryGpuPair: String(device?.id ?? 'vendor') } }, [gpuPanel, memoryPanel]));
+    panelNodes.push(el('div', { class: 'telemetry-gpu-pair', dataset: { telemetryGpuPair: String(device?.id ?? 'vendor') } }, [gpuPanel, memoryPanel]));
   };
   gpuOrder.devices.forEach((device, index) => {
     appendGpuPair(device, index, shortGpuName(device));
@@ -1642,29 +1713,51 @@ function renderMonitoringView(container: HTMLElement, ctx: PageContext): void {
     const badge = shortGpuNameFromName(s.osGpu.name);
     appendGpuPair(null, 0, badge);
   }
-  // CPU/GPU/system rows stay above the frame-pacing cards: FPS is the last
-  // group in Metrics, not the first.
-  panels.append(telemetryPanel('fps', 'FPS & frame pacing', 'Present data', [
-    fpsMetricNode('Frame rate', 'fps', 'FPS'),
-    fpsMetricNode('Frame time', 'frame-time', 'ms'),
-    fpsMetricNode('Average', 'average', 'FPS'),
-    fpsMetricNode('1% low', 'low-1', 'FPS'),
-    fpsMetricNode('0.1% low', 'low-01', 'FPS'),
-    fpsMetricNode('P99', 'p99', 'FPS'),
-  ], true, 'mon-readout-fps'));
-  m.fpsTileValue = panels.querySelector('.mon-fps-tile .stat-value') as HTMLElement;
-
-  const readout = el('section', { class: 'card arc-surface-card telemetry-metrics-card' }, [
-    el('div', { class: 'telemetry-section-heading' }, [
-      el('div', {}, [el('h2', { class: 'card-title', text: 'Metrics' }), el('p', { class: 'card-note', text: 'Choose a section to expand its complete live readout.' })]),
+  const panels = collapsibleSectionBody({
+    id: 'monitoring-metrics-collapse-body',
+    className: 'telemetry-metrics collapsible-card-body' + (metricsCollapsed ? ' is-hidden' : ''),
+    hidden: metricsCollapsed,
+    children: panelNodes,
+  });
+  // Hidden sparkline canvases have no layout box; force a full redraw on the
+  // frame after the body becomes visible (and on the first expand when the
+  // card was loaded collapsed) so the graphs paint at their real size.
+  const scheduleMetricsRedraw = (): void => {
+    window.requestAnimationFrame(() => {
+      if (metricsCollapsed || !mon || monView !== 'monitoring') return;
+      redrawAll(true);
+    });
+  };
+  const metricsToggle = collapsibleSectionToggleButton({
+    name: 'Metrics',
+    controlsId: 'monitoring-metrics-collapse-body',
+    collapsed: metricsCollapsed,
+    toggleClass: 'telemetry-section-toggle',
+    headingCopyClass: 'telemetry-section-heading-copy',
+    chevronClass: 'telemetry-section-chevron',
+    title: { text: 'Metrics', className: 'card-title' },
+    trailing: { text: 'Choose a section to expand its complete live readout.', className: 'card-note' },
+    onToggle: () => {
+      metricsCollapsed = !metricsCollapsed;
+      setCollapsibleSectionCollapsed(panels, metricsToggle, 'Metrics', metricsCollapsed, {
+        mode: 'animated',
+        animate: true,
+        hiddenAtRest: true,
+        persist: () => writeCardCollapsed('monitoringMetrics', metricsCollapsed),
+      });
+      if (!metricsCollapsed) scheduleMetricsRedraw();
+    },
+  });
+  const readout = el('section', { class: 'card arc-surface-card telemetry-metrics-card collapsible-card' }, [
+    el('div', { class: 'telemetry-section-heading collapsible-section-heading collapsible-card-heading' }, [
+      metricsToggle,
       el('span', { class: 'telemetry-live-badge', text: `${gpuOrder.count} GPU${gpuOrder.count === 1 ? '' : 's'}` }),
     ]),
     panels,
-    fpsNote,
   ]);
 
   // The strip stays in the left column's track but outside the metrics
-  // column itself, so the Log to file rail starts at the Stability Lab row
+  // column itself, so the Log to file rail starts at the Stability test row
   // instead of at the top of the strip (see .monitoring-workspace grid rows).
   const workspace = el('div', { class: 'monitoring-workspace' }, [
     monitoringSummary,
@@ -1696,15 +1789,19 @@ function redrawAll(force = false): void {
     const dirty = drawAll ? new Set(mon.metricCanvases.keys()) : new Set(mon.dirtySeries);
     mon.dirtySeries.clear();
     if (dirty.size === 0) return;
-    const accentColor = cssVar('--accent');
+    // One cached palette read per theme (not per frame): every dirty series
+    // below reuses the same resolved colors.
+    const palette = graphPalette();
     for (const id of dirty) {
       const canvas = mon.metricCanvases.get(id);
       if (!canvas) continue;
-      const range = drawMiniSeries(canvas, mon.series[id] ?? [], id, monitoringSeriesColor(id, accentColor), mon.graphCeilings.get(id));
+      const range = drawMiniSeries(canvas, mon.series[id] ?? [], id, monitoringSeriesColor(id, palette), mon.graphCeilings.get(id));
       const nodes = mon.rangeNodes.get(id);
       if (nodes) {
-        nodes.min.textContent = range ? graphRangeValue(id, range.min) : '—';
-        nodes.max.textContent = range ? graphRangeValue(id, range.max) : '—';
+        const unit = nodes.unit.textContent ?? '';
+        nodes.line.textContent = range
+          ? `${graphRangeValue(id, range.min)} - ${graphRangeValue(id, range.max)}${unit ? ` ${unit}` : ''}`
+          : '—';
       }
       updateMetricGraphOverlay(id, range);
     }

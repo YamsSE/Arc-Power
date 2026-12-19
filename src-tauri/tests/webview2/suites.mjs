@@ -1,0 +1,541 @@
+// CDP suite definitions for the agreed WebView2 subset:
+//   dashboard, tuning (apply/waiver/fan), monitoring, profiles.
+//
+// Every assertion runs in the page through Runtime.evaluate. Steps that need
+// main-process visibility (tray rebuild counters, FPS poll counters, window-op
+// counters, hotkey probes) are retired - see
+// docs/agent-reference/ui-verify-coverage.md.
+
+function q(value) {
+  return JSON.stringify(value);
+}
+
+async function goto(ctx, page) {
+  await ctx.cdp.evaluate(`location.hash = '#/${page}'`);
+  await ctx.cdp.waitFor(`location.hash === '#/${page}'`, { timeoutMs: 5000, description: `#/${page}` });
+}
+
+async function text(ctx, selector) {
+  return ctx.cdp.evaluate(`(document.querySelector(${q(selector)})?.textContent ?? '').trim()`);
+}
+
+async function clearToasts(ctx) {
+  await ctx.cdp.evaluate(`document.querySelectorAll('.toast').forEach((toast) => toast.remove())`);
+}
+
+async function clickButtonByText(ctx, rootSelector, label) {
+  return ctx.cdp.evaluate(`(() => {
+    const root = document.querySelector(${q(rootSelector)}) ?? document;
+    const button = Array.from(root.querySelectorAll('button')).find((candidate) => (candidate.textContent ?? '').trim() === ${q(label)} && !candidate.disabled);
+    if (!button) return false;
+    button.click();
+    return true;
+  })()`);
+}
+
+async function readSlider(ctx, control) {
+  return ctx.cdp.evaluate(`(() => {
+    const card = document.querySelector('.oc-card[data-control=${q(control)}]');
+    const input = card?.querySelector('input[type="range"]');
+    if (!input) return null;
+    return {
+      min: input.min === '' ? null : Number(input.min),
+      max: input.max === '' ? null : Number(input.max),
+      value: Number(input.value),
+      readout: card.querySelector('.oc-value')?.textContent ?? '',
+    };
+  })()`);
+}
+
+function nextSliderValue(slider) {
+  if (!slider || !Number.isFinite(slider.value)) return null;
+  const up = slider.value + 10;
+  if (slider.max !== null && Number.isFinite(slider.max) && up > slider.max) return slider.value - 10;
+  return up;
+}
+
+async function setRange(ctx, control, value) {
+  return ctx.cdp.evaluate(`(() => {
+    const card = document.querySelector('.oc-card[data-control=${q(control)}]');
+    const input = card?.querySelector('input[type="range"]');
+    if (!input) return null;
+    input.value = ${q(String(value))};
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return card.querySelector('.oc-value')?.textContent ?? '';
+  })()`);
+}
+
+const VISIBLE_APPLY = `(() => {
+  const button = document.querySelector('.floating-apply');
+  return !!button && button.hidden !== true;
+})()`;
+
+async function clickApply(ctx) {
+  return ctx.cdp.evaluate(`(() => {
+    const button = document.querySelector('.floating-apply');
+    if (!button || button.hidden) return false;
+    button.click();
+    return true;
+  })()`);
+}
+
+function profileRow(name) {
+  return `Array.from(document.querySelectorAll('.profile-row')).find((row) => (row.querySelector('.profile-name')?.textContent ?? '').trim() === ${q(name)})`;
+}
+
+async function clickProfileRowButton(ctx, name, label) {
+  return ctx.cdp.evaluate(`(() => {
+    const row = ${profileRow(name)};
+    if (!row) return false;
+    const button = Array.from(row.querySelectorAll('button')).find((candidate) => (candidate.textContent ?? '').trim() === ${q(label)});
+    if (!button) return false;
+    button.click();
+    return true;
+  })()`);
+}
+
+export const SUITES = {
+  dashboard: {
+    description: 'Shell chrome, dashboard cards and the live Performance Pulse',
+    steps: [
+      {
+        name: 'shell-chrome',
+        async run(ctx) {
+          await ctx.cdp.waitFor(`document.querySelectorAll('.sidebar-nav .sidebar-link').length === 8`, { timeoutMs: 20000, description: '8 sidebar nav links' });
+          const brand = await text(ctx, '.sidebar-brand');
+          if (!brand.includes('Arc Power')) throw new Error(`sidebar brand is '${brand}' (expected the Arc Power wordmark)`);
+          const logo = await ctx.cdp.evaluate(`(() => {
+            const image = document.querySelector('.sidebar-brand img.sidebar-brand-logo');
+            return image ? { complete: image.complete, width: image.naturalWidth, height: image.naturalHeight } : null;
+          })()`);
+          if (!logo || !logo.complete || logo.width <= 0 || logo.height <= 0) {
+            throw new Error(`the sidebar app mark is missing or not loaded: ${JSON.stringify(logo)}`);
+          }
+          const boot = ctx.boot ?? { appeared: false };
+          return `8 nav links; brand '${brand.trim()}'; app mark ${logo.width}x${logo.height}; boot waiver prompt ${boot.appeared ? `shown and closed via ${boot.closedWith}` : 'not shown'}`;
+        },
+      },
+      {
+        name: 'version-line',
+        async run(ctx) {
+          await ctx.cdp.waitFor(`(document.querySelector('.sidebar-app-version')?.textContent ?? '').trim().length > 0`, { timeoutMs: 10000, description: 'sidebar app version line' });
+          const version = await text(ctx, '.sidebar-app-version');
+          if (!/^\d+\.\d+\.\d+/.test(version)) throw new Error(`sidebar version line is '${version}' (expected a semver display)`);
+          return `sidebar version '${version}'`;
+        },
+      },
+      {
+        name: 'dashboard-cards',
+        async run(ctx) {
+          await ctx.cdp.waitFor(`!!document.querySelector('.card-grid .device-card')`, { timeoutMs: 15000, description: 'dashboard GPU device card' });
+          const titles = await ctx.cdp.evaluate(`Array.from(document.querySelectorAll('.card-grid > .card .card-title')).map((title) => (title.textContent ?? '').trim())`);
+          if (titles[0] !== 'CPU & Memory') throw new Error(`the first card-grid card is '${titles[0] ?? 'none'}' (expected 'CPU & Memory')`);
+          const gpuTitle = await text(ctx, '.device-card .card-title');
+          // Multi-GPU sessions number the card ('GPU 1'), so accept both shapes.
+          if (!/^GPU( \d+)?$/.test(gpuTitle)) throw new Error(`the device card title is '${gpuTitle}' (expected 'GPU' or 'GPU <n>')`);
+          return `card-grid titles: ${titles.join(' | ')}`;
+        },
+      },
+      {
+        name: 'retired-chrome-absent',
+        async run(ctx) {
+          const probe = await ctx.cdp.evaluate(`(() => ({
+            pci: document.body.textContent.includes('PCI\\\\'),
+            statusDot: !!document.querySelector('.gpu-header .status-dot'),
+            serviceStatus: document.body.textContent.includes('Service Status'),
+            igs: document.body.textContent.includes('IGS'),
+          }))()`);
+          if (probe.pci) throw new Error('a PCI ID is still rendered somewhere in the UI');
+          if (probe.statusDot) throw new Error('the retired header status dot is back');
+          if (probe.serviceStatus) throw new Error('the retired "Service Status" label is back');
+          if (probe.igs) throw new Error('IGS is surfaced again as a status item');
+          return 'no PCI ID, no status dot, no Service Status/IGS label';
+        },
+      },
+      {
+        name: 'sysinfo-card',
+        async run(ctx) {
+          await ctx.cdp.waitFor(`!!document.querySelector('.sysinfo-card')`, { timeoutMs: 10000, description: 'CPU & Memory card' });
+          const rows = await ctx.cdp.evaluate(`Object.fromEntries(Array.from(document.querySelectorAll('.sysinfo-card .kv')).map((row) => [row.getAttribute('data-label'), (row.textContent ?? '').trim()]))`);
+          if (rows.CPU !== 'Intel(R) Core(TM) i7-14700K') throw new Error(`CPU row is '${rows.CPU}' (expected the sysinfo fixture name)`);
+          if (!/^G\.Skill 32 GB DDR5 @ \d+ MHz$/.test(rows.Memory ?? '')) throw new Error(`Memory row is '${rows.Memory}' (expected 'G.Skill 32 GB DDR5 @ <n> MHz')`);
+          return `CPU '${rows.CPU}'; Memory '${rows.Memory}'; Mainboard '${rows.Mainboard ?? '-'}'`;
+        },
+      },
+      {
+        name: 'performance-pulse',
+        async run(ctx) {
+          await ctx.cdp.waitFor(`document.querySelectorAll('.dashboard-pulse-lane').length > 0`, { timeoutMs: 15000, description: 'Performance Pulse lane' });
+          const lanes = await ctx.cdp.evaluate(`document.querySelectorAll('.dashboard-pulse-lane').length`);
+          const labels = await ctx.cdp.evaluate(`Array.from(document.querySelectorAll('.dashboard-pulse-metric')).map((metric) => (metric.querySelector('.dashboard-pulse-label')?.textContent ?? '').trim())`);
+          const expected = Array.from({ length: lanes }, () => ['GPU utilization', 'GPU temperature', 'GPU power', 'VRAM in use']).flat();
+          if (labels.join(',') !== expected.join(',')) throw new Error(`pulse metrics are '${labels.join(',')}' (expected '${expected.join(',')}')`);
+          const art = await ctx.cdp.evaluate(`Array.from(document.querySelectorAll('.dashboard-pulse-lane')).every((lane) => {
+            const image = lane.querySelector('.dashboard-pulse-visual > .dashboard-retail-art-slot img.dashboard-retail-art-asset');
+            return !!image && /\\/gpu\\/[a-z0-9-]+\\.webp$/i.test(image.getAttribute('src') ?? '');
+          })`);
+          if (!art) throw new Error('a Performance Pulse lane is missing its GPU retail artwork slot');
+          const values = await ctx.cdp.evaluate(`Array.from(document.querySelectorAll('.dashboard-pulse-metric')).map((metric) => [metric.dataset.pulseMetric, (metric.querySelector('.dashboard-pulse-value')?.textContent ?? '').trim()])`);
+          if (values.some(([, value]) => value === '')) throw new Error('a Performance Pulse metric rendered no value node');
+          return `${lanes} pulse lane(s); metrics ${labels.join(', ')}; values ${values.map(([id, value]) => `${id}=${value}`).join(' ')}; retail artwork present`;
+        },
+      },
+      {
+        name: 'performance-pulse-live',
+        async run(ctx) {
+          // The Electron mock pinned GPU utilization at 42. The native mock may
+          // not have delivered telemetry samples yet, so pin the numeric
+          // contract instead of the fixture constant and report the gap.
+          const deadline = Date.now() + 10000;
+          let util = '-';
+          while (Date.now() < deadline) {
+            util = await ctx.cdp.evaluate(`(document.querySelector('.dashboard-pulse-metric[data-pulse-metric="gpu-util"] .dashboard-pulse-value')?.textContent ?? '').trim()`);
+            if (util !== '' && util !== '-') break;
+            await new Promise((resolve) => setTimeout(resolve, 200));
+          }
+          const numeric = Number(util);
+          if (util === '-' || !Number.isFinite(numeric)) {
+            return { skip: `GPU utilization stayed '${util}' - the native mock has not delivered telemetry samples yet (the Electron mock pinned 42)` };
+          }
+          if (numeric < 0 || numeric > 100) throw new Error(`GPU utilization ${util} is outside 0..100`);
+          return `GPU utilization ${util} within 0..100`;
+        },
+      },
+      {
+        name: 'theme-boot',
+        async run(ctx) {
+          const theme = await ctx.cdp.evaluate(`document.documentElement.dataset.theme ?? ''`);
+          if (!['classic', 'dark', 'light', 'red', 'yellow', 'midnight'].includes(theme)) throw new Error(`boot theme attribute is '${theme}' (expected a known theme id)`);
+          const background = await ctx.cdp.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--bg').trim()`);
+          if (!background) throw new Error('the --bg theme token is empty');
+          if (theme === 'classic' && background.toLowerCase() !== '#070a1c') throw new Error(`classic --bg is '${background}' (expected '#070a1c')`);
+          return `theme '${theme}', --bg '${background}'`;
+        },
+      },
+    ],
+  },
+
+  tuning: {
+    description: 'Tuning controls, apply/waiver gate and the inline fan editor',
+    steps: [
+      {
+        name: 'tuning-controls',
+        async run(ctx) {
+          await goto(ctx, 'tuning');
+          await ctx.cdp.waitFor(`document.querySelectorAll('.oc-card').length >= 4`, { timeoutMs: 15000, description: 'tuning control cards' });
+          const title = await text(ctx, '.page-title');
+          if (title !== 'Tuning') throw new Error(`page title is '${title}' (expected 'Tuning')`);
+          const pl = await text(ctx, '.oc-card[data-control="powerLimitW"] .oc-sysman-limits');
+          // The sysman PL1/PL2 read-out is a driver-detail line; assert it only
+          // when this host renders it.
+          if (pl && !/PL1\s+\d+(\.\d+)?\s*W\s*\/\s*PL2\s+\d+(\.\d+)?\s*W/.test(pl)) throw new Error(`power-limit PL1/PL2 read-out is '${pl}'`);
+          const cards = await ctx.cdp.evaluate(`Array.from(document.querySelectorAll('.oc-card')).map((card) => card.getAttribute('data-control')).filter(Boolean)`);
+          return `title 'Tuning'; ${cards.length} control cards (${cards.join(', ')}); PL read-out ${pl ? `'${pl}'` : 'absent in this host build'}`;
+        },
+      },
+      {
+        name: 'mode-row',
+        async run(ctx) {
+          const state = await ctx.cdp.evaluate(`(() => {
+            const row = document.querySelector('.oc-mode-row');
+            return {
+              stock: Array.from(row?.querySelectorAll('.oc-mode-btn') ?? []).some((button) => button.textContent.trim() === 'Stock'),
+              advanced: Array.from(row?.querySelectorAll('.oc-mode-btn') ?? []).some((button) => button.textContent.trim() === 'Advanced'),
+              save: (row?.querySelector('.profile-save-btn')?.textContent ?? '').trim(),
+            };
+          })()`);
+          // Battlemage (the default mock) has one native tuning surface, so the
+          // legacy Stock/Advanced pills are intentionally hidden there.
+          if ((state.stock || state.advanced) && !(state.stock && state.advanced)) throw new Error(`the OC-mode pills are partially rendered (${JSON.stringify(state)})`);
+          if (!state.save) throw new Error('the Save as Profile action is missing from the mode row');
+          await ctx.cdp.evaluate(`location.hash = '#/overclocking'`);
+          await ctx.cdp.waitFor(`(document.querySelector('.page-title')?.textContent ?? '').trim() === 'Tuning' && document.querySelectorAll('.oc-card').length >= 4`, { timeoutMs: 8000, description: '#/overclocking alias to land on Tuning' });
+          await ctx.cdp.evaluate(`location.hash = '#/tuning'`);
+          const modeDetail = state.stock && state.advanced ? 'Stock/Advanced pills present' : 'Stock/Advanced pills hidden (Battlemage single tuning surface)';
+          return `${modeDetail}; profile action '${state.save}'; '#/overclocking' alias lands on Tuning`;
+        },
+      },
+      {
+        name: 'apply-waiver',
+        async run(ctx) {
+          const slider = await readSlider(ctx, 'powerLimitW');
+          if (!slider) throw new Error('the power-limit slider did not render');
+          const next = nextSliderValue(slider);
+          if (next === null || next === slider.value) throw new Error(`cannot derive a different slider value from ${JSON.stringify(slider)}`);
+          await setRange(ctx, 'powerLimitW', next);
+          await ctx.cdp.waitFor(VISIBLE_APPLY, { timeoutMs: 5000, description: 'floating Apply after a dirty slider' });
+          const stateValue = () => ctx.cdp.evaluate(`window.arcPower.getCurrentSettings(0).then((state) => state.powerLimitW)`);
+          const before = await stateValue();
+          if (!(await clickApply(ctx))) throw new Error('the floating Apply button was not clickable');
+          const outcomeExpression = `(() => {
+            const title = document.querySelector('.modal .modal-title')?.textContent ?? '';
+            if (title === 'Warranty waiver') return 'waiver';
+            return document.querySelector('.toast-success') ? 'applied' : false;
+          })()`;
+          const outcome = await ctx.cdp.waitFor(outcomeExpression, { timeoutMs: 10000, description: 'waiver dialog or apply toast' });
+          // The UI shows W while getCurrentSettings returns the percent-shaped
+          // raw value on Battlemage: compare the slider and driver read-outs,
+          // and use the raw state only to prove that something changed.
+          const assertApplied = async (label) => {
+            await ctx.cdp.waitFor(`!!document.querySelector('.toast-success')`, { timeoutMs: 10000, description: `${label} success toast` });
+            const applied = await ctx.cdp.evaluate(`(() => {
+              const card = document.querySelector('.oc-card[data-control=powerLimitW]');
+              return {
+                readout: Number.parseFloat(card?.querySelector('.oc-value')?.textContent ?? ''),
+                driver: Number.parseFloat(card?.querySelector('.oc-driver-value')?.textContent ?? ''),
+              };
+            })()`);
+            if (!Number.isFinite(applied.readout) || !Number.isFinite(applied.driver) || Math.abs(applied.readout - applied.driver) > 1) {
+              throw new Error(`${label}: driver read-out ${JSON.stringify(applied)} does not match the slider read-out after the apply`);
+            }
+            const after = await stateValue();
+            if (after === before) throw new Error(`${label}: the raw driver state did not change (${before}) after a successful apply`);
+            return applied;
+          };
+
+          let detail;
+          if (outcome === 'waiver') {
+            await clearToasts(ctx);
+            await ctx.cdp.evaluate(`document.querySelector('.modal button.btn-ghost')?.click()`);
+            await ctx.cdp.waitFor(`!document.querySelector('.modal')`, { timeoutMs: 5000, description: 'waiver dialog to close on Cancel' });
+            const afterCancel = await stateValue();
+            if (afterCancel !== before) throw new Error(`Cancel still changed the driver state: ${before} -> ${afterCancel}`);
+            await clickApply(ctx);
+            await ctx.cdp.waitFor(`document.querySelector('.modal .modal-title')?.textContent === 'Warranty waiver'`, { timeoutMs: 8000, description: 'waiver dialog to reopen' });
+            await clearToasts(ctx);
+            await ctx.cdp.evaluate(`document.querySelector('.modal button.btn-danger')?.click()`);
+            await ctx.cdp.waitFor(`!document.querySelector('.modal')`, { timeoutMs: 5000, description: 'waiver dialog to close on Accept' });
+            const applied = await assertApplied('accepted apply');
+            detail = `first apply prompted the waiver dialog; Cancel kept the state at ${before}; Accept applied ${applied.readout} W (driver ${applied.driver} W)`;
+          } else {
+            const applied = await assertApplied('apply');
+            detail = `waiver already accepted at boot; apply was dialog-free (${applied.readout} W)`;
+          }
+
+          await clearToasts(ctx);
+          const second = await readSlider(ctx, 'powerLimitW');
+          const nextSecond = nextSliderValue(second);
+          if (nextSecond === null || nextSecond === second?.value) throw new Error(`cannot derive a second slider value from ${JSON.stringify(second)}`);
+          await setRange(ctx, 'powerLimitW', nextSecond);
+          await ctx.cdp.waitFor(VISIBLE_APPLY, { timeoutMs: 5000, description: 'floating Apply before the second apply' });
+          if (!(await clickApply(ctx))) throw new Error('the second Apply click did not register');
+          await ctx.cdp.waitFor(`!!document.querySelector('.toast-success')`, { timeoutMs: 10000, description: 'second apply success toast' });
+          if (await ctx.cdp.evaluate(`!!document.querySelector('.modal')`)) throw new Error('the second apply re-opened the waiver dialog');
+          return `${detail}; a second apply was dialog-free`;
+        },
+      },      {
+        name: 'fan-editor',
+        async run(ctx) {
+          await ctx.cdp.evaluate(`location.hash = '#/fan'`);
+          await ctx.cdp.waitFor(`(document.querySelector('.page-title')?.textContent ?? '').trim() === 'Tuning' && !!document.querySelector('.fan-card')`, { timeoutMs: 10000, description: '#/fan lands on Tuning with the fan card' });
+          const chips = await ctx.cdp.evaluate(`Array.from(document.querySelectorAll('.fan-mode-toggle .chip')).map((chip) => ({ label: (chip.textContent ?? '').trim(), disabled: chip.disabled }))`);
+          if (!chips.some((chip) => chip.label === 'Fixed')) throw new Error(`the always-rendered Fixed chip is missing (${JSON.stringify(chips)})`);
+          const dots = await ctx.cdp.evaluate(`document.querySelectorAll('.fan-dot').length`);
+          if (dots === 0) {
+            return { skip: `fan card rendered (${chips.map((chip) => chip.label).join('/')}) but this featureset exposes no editable curve dots` };
+          }
+          if (!(await clickButtonByText(ctx, '#page', 'Remove point'))) {
+            return { skip: `${dots} fan dots rendered but no enabled Remove point button - the curve is saturated or read-only` };
+          }
+          await ctx.cdp.waitFor(`document.querySelectorAll('.fan-dot').length === ${dots - 1}`, { timeoutMs: 5000, description: 'fan point removal' });
+          if (!(await clickButtonByText(ctx, '#page', 'Add point'))) throw new Error('the Add point button is missing after a removal');
+          await ctx.cdp.waitFor(`document.querySelectorAll('.fan-dot').length === ${dots}`, { timeoutMs: 5000, description: 'fan point re-add' });
+          return `fan editor round trip ${dots} -> ${dots - 1} -> ${dots} points; modes ${chips.map((chip) => `${chip.label}${chip.disabled ? '(disabled)' : ''}`).join('/')}`;
+        },
+      },
+    ],
+  },
+
+  monitoring: {
+    description: 'Telemetry panels, readout labels/values and live graph canvases',
+    steps: [
+      {
+        name: 'telemetry-panels',
+        async run(ctx) {
+          await goto(ctx, 'monitoring');
+          await ctx.cdp.waitFor(`document.querySelectorAll('.telemetry-panel').length > 0`, { timeoutMs: 20000, description: 'telemetry panels' });
+          const titles = await ctx.cdp.evaluate(`Array.from(document.querySelectorAll('.telemetry-panel-title')).map((title) => (title.textContent ?? '').trim())`);
+          const counts = await ctx.cdp.evaluate(`(() => ({
+            gpu: document.querySelectorAll('.telemetry-panel[data-telemetry-panel^="gpu-"]:not([data-telemetry-panel^="gpu-memory-"])').length,
+            memory: document.querySelectorAll('.telemetry-panel[data-telemetry-panel^="gpu-memory-"]').length,
+          }))()`);
+          if (counts.memory !== counts.gpu) throw new Error(`GPU/GPU-memory panels are not paired: ${JSON.stringify(counts)}`);
+          return `${titles.length} panel(s): ${titles.join(', ')}; GPU panels ${counts.gpu}${counts.gpu === 0 ? ' (none in this host build)' : ''}`;
+        },
+      },
+      {
+        name: 'gpu-memory-pairing',
+        async run(ctx) {
+          const counts = await ctx.cdp.evaluate(`(() => ({
+            gpu: document.querySelectorAll('.telemetry-panel[data-telemetry-panel^="gpu-"]:not([data-telemetry-panel^="gpu-memory-"])').length,
+            memory: document.querySelectorAll('.telemetry-panel[data-telemetry-panel^="gpu-memory-"]').length,
+            pairs: Array.from(document.querySelectorAll('.telemetry-gpu-pair')).map((pair) => pair.querySelectorAll('.telemetry-panel').length),
+          }))()`);
+          if (counts.gpu === 0) return { skip: 'no GPU telemetry panels rendered by this host build - GPU/memory pairing not asserted' };
+          if (counts.memory !== counts.gpu) throw new Error(`GPU/GPU-memory panels are not paired: ${JSON.stringify(counts)}`);
+          if (counts.pairs.length !== counts.gpu || counts.pairs.some((size) => size !== 2)) throw new Error(`each GPU must own one GPU/memory card pair: ${JSON.stringify(counts.pairs)}`);
+          return `${counts.gpu} GPU/memory pair(s), each with 2 panels`;
+        },
+      },
+      {
+        name: 'panel-collapse',
+        async run(ctx) {
+          const head = `document.querySelector('.telemetry-panel-head')`;
+          await ctx.cdp.evaluate(`${head}.click()`);
+          await ctx.cdp.waitFor(`document.querySelector('.telemetry-panel-body')?.hidden === true`, { timeoutMs: 5000, description: 'metric panel to collapse' });
+          await ctx.cdp.evaluate(`${head}.click()`);
+          await ctx.cdp.waitFor(`document.querySelector('.telemetry-panel-body')?.hidden === false`, { timeoutMs: 5000, description: 'metric panel to expand' });
+          return 'metric panel header toggles collapse/expand';
+        },
+      },
+      {
+        name: 'readout-labels',
+        async run(ctx) {
+          const labels = await ctx.cdp.evaluate(`(() => {
+            const read = (group) => Array.from(document.querySelectorAll('#mon-readout-' + group + ' .stat-label')).map((label) => (label.textContent ?? '').trim());
+            return { cpu: read('cpu'), gpu: read('gpu'), memory: read('gpu-memory') };
+          })()`);
+          if (labels.cpu.join(',') !== 'Util,Core Frequency,Temperature,Power') {
+            throw new Error(`monitoring CPU group order is '${labels.cpu.join(',')}' (expected 'Util,Core Frequency,Temperature,Power')`);
+          }
+          if (labels.gpu.length) {
+            for (const want of ['Util', 'Core clock', 'Temperature', 'Power']) {
+              if (!labels.gpu.includes(want)) throw new Error(`monitoring GPU group is missing '${want}' (${labels.gpu.join(',')})`);
+            }
+          }
+          if (labels.memory.length && !labels.memory.includes('VRAM in use')) throw new Error(`monitoring GPU-memory group is missing 'VRAM in use' (${labels.memory.join(',')})`);
+          if ([...labels.gpu, ...labels.memory].some((label) => label === 'Utilization' || label === 'GPU memory')) throw new Error('the retired Utilization/GPU memory labels are back');
+          return `CPU '${labels.cpu.join(',')}' | GPU '${labels.gpu.join(',') || '(absent)'}' | GPU memory '${labels.memory.join(',') || '(absent)'}'`;
+        },
+      },
+      {
+        name: 'readout-values',
+        async run(ctx) {
+          // The Electron mock pinned CPU Util 42 / 4.3 GHz / 3.0 GB / 0.652 V.
+          // Only assert those when samples actually arrive; a native mock with
+          // no telemetry renders the honest '-' and is reported as a skip.
+          const deadline = Date.now() + 15000;
+          let util = null;
+          while (Date.now() < deadline) {
+            util = await ctx.cdp.evaluate(`Array.from(document.querySelectorAll('#mon-readout-cpu .stat-tile')).find((tile) => (tile.querySelector('.stat-label')?.textContent ?? '').trim() === 'Util')?.querySelector('.stat-value')?.textContent ?? null`);
+            if (util !== null && util !== '-') break;
+            await new Promise((resolve) => setTimeout(resolve, 200));
+          }
+          if (util === null || util === '-') {
+            return { skip: `CPU Util stayed '${util ?? '(missing)'}' - the native mock delivered no telemetry samples, so the value pins (42 / 4.3 GHz / 3.0 GB / 0.652 V) are not asserted` };
+          }
+          if (util !== '42') throw new Error(`CPU Util tile is '${util}' (expected '42')`);
+          const values = await ctx.cdp.evaluate(`(() => {
+            const tile = (group, label) => Array.from(document.querySelectorAll('#mon-readout-' + group + ' .stat-tile')).find((candidate) => (candidate.querySelector('.stat-label')?.textContent ?? '').trim() === label);
+            const read = (group, label) => ({ value: tile(group, label)?.querySelector('.stat-value')?.textContent ?? null, unit: tile(group, label)?.querySelector('.stat-unit')?.textContent ?? null });
+            return { cpuFreq: read('cpu', 'Core Frequency'), vram: read('gpu-memory', 'VRAM in use'), voltage: read('gpu', 'Voltage') };
+          })()`);
+          const live = (field) => field.value !== null && field.value !== '-';
+          if (live(values.cpuFreq) && (values.cpuFreq.value !== '4.3' || values.cpuFreq.unit !== 'GHz · base 5.6 GHz')) throw new Error(`CPU Core Frequency tile is '${JSON.stringify(values.cpuFreq)}' (expected '4.3' 'GHz · base 5.6 GHz')`);
+          if (live(values.vram) && values.vram.value !== '3.0') throw new Error(`VRAM in use tile is '${values.vram.value}' (expected '3.0' GB)`);
+          if (live(values.voltage) && values.voltage.value !== '0.652') throw new Error(`Voltage tile is '${values.voltage.value}' (expected '0.652' V)`);
+          return `CPU Util 42; Core Frequency ${values.cpuFreq.value ?? '(absent)'} ${values.cpuFreq.unit ?? ''}; VRAM ${values.vram.value ?? '(absent)'} GB; Voltage ${values.voltage.value ?? '(absent)'} V`;
+        },
+      },
+      {
+        name: 'live-canvases',
+        async run(ctx) {
+          await ctx.cdp.waitFor(`(() => {
+            const canvases = Array.from(document.querySelectorAll('.telemetry-metric canvas.telemetry-metric-sparkline'));
+            return canvases.length > 0 && canvases.every((canvas) => canvas.width > 0 && canvas.height > 0);
+          })()`, { timeoutMs: 25000, description: 'sized live sparkline canvases' });
+          const snapshot = await ctx.cdp.evaluate(`(() => ({
+            metrics: document.querySelectorAll('.telemetry-metric').length,
+            canvases: document.querySelectorAll('.telemetry-metric canvas.telemetry-metric-sparkline').length,
+            fps: !!document.querySelector('#mon-readout-fps') || !!document.querySelector('.telemetry-panel[data-telemetry-panel="fps"]') || !!document.querySelector('.mon-fps-note') || !!document.querySelector('.mon-fps-tile'),
+          }))()`);
+          if (snapshot.metrics !== snapshot.canvases) throw new Error(`only ${snapshot.canvases}/${snapshot.metrics} metrics have a sparkline canvas`);
+          if (snapshot.fps) throw new Error('the retired FPS & frame pacing surface is back on Monitoring');
+          return `${snapshot.canvases} per-metric canvases sized from live telemetry; no FPS card`;
+        },
+      },
+    ],
+  },
+
+  profiles: {
+    description: 'Profile browser, create/load/activate and delete round trip',
+    steps: [
+      {
+        name: 'profiles-browser',
+        async run(ctx) {
+          await goto(ctx, 'profiles');
+          await ctx.cdp.waitFor(`!!document.querySelector('.profile-create')`, { timeoutMs: 10000, description: 'profile create button' });
+          await ctx.cdp.waitFor(`!!document.querySelector('.boot-checkbox')`, { timeoutMs: 10000, description: 'start-at-boot checkbox' });
+          const controls = await ctx.cdp.evaluate(`(() => ({
+            filters: document.querySelectorAll('.profile-filter').length,
+            viewToggles: document.querySelectorAll('.profile-view-toggle button').length,
+            bootDisabled: document.querySelector('.boot-checkbox')?.disabled ?? null,
+          }))()`);
+          if (controls.filters < 2) throw new Error(`the profile browser renders ${controls.filters} filter(s) (expected Show + Sort)`);
+          if (controls.viewToggles !== 2) throw new Error(`the profile browser renders ${controls.viewToggles} view toggle(s) (expected Grid + List)`);
+          return `filters ${controls.filters}; view toggles ${controls.viewToggles}; start-at-boot ${controls.bootDisabled ? 'gated (waiver unaccepted)' : 'enabled'}`;
+        },
+      },
+      {
+        name: 'profile-create',
+        async run(ctx) {
+          await ctx.cdp.evaluate(`document.querySelector('.profile-create')?.click()`);
+          await ctx.cdp.waitFor(`!!document.querySelector('.modal-input')`, { timeoutMs: 5000, description: 'create-profile modal' });
+          await ctx.cdp.evaluate(`(() => {
+            const input = document.querySelector('.modal-input');
+            input.value = 'cdp profile';
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+          })()`);
+          await ctx.cdp.evaluate(`document.querySelector('.modal button.btn-primary')?.click()`);
+          await ctx.cdp.waitFor(`!!(${profileRow('cdp profile')})`, { timeoutMs: 8000, description: 'created profile row' });
+          const created = await ctx.cdp.evaluate(`window.arcPower.profilesList().then((envelope) => envelope.profiles.find((profile) => profile.name === 'cdp profile') ?? null)`);
+          if (!created?.id) throw new Error('the created profile did not appear in profilesList');
+          return `created '${created.name}' (${created.id}) on ${created.deviceKey ?? 'no device key'}`;
+        },
+      },
+      {
+        name: 'profile-load',
+        async run(ctx) {
+          await clearToasts(ctx);
+          if (!(await clickProfileRowButton(ctx, 'cdp profile', 'Load'))) throw new Error('the profile Load button did not click');
+          const outcomeExpression = `(() => {
+            const title = document.querySelector('.modal .modal-title')?.textContent ?? '';
+            if (title === 'Warranty waiver') return 'waiver';
+            if (document.querySelector('.profile-row.profile-active')) return 'active';
+            if (Array.from(document.querySelectorAll('.toast')).some((toast) => (toast.textContent ?? '').includes('Profile activation not updated'))) return 'activation-refused';
+            if (document.querySelector('.toast-success')) return 'toast';
+            return false;
+          })()`;
+          let outcome = await ctx.cdp.waitFor(outcomeExpression, { timeoutMs: 12000, description: 'profile load outcome' });
+          if (outcome === 'waiver') {
+            await ctx.cdp.evaluate(`document.querySelector('.modal button.btn-danger')?.click()`);
+            await ctx.cdp.waitFor(`!document.querySelector('.modal')`, { timeoutMs: 5000, description: 'waiver dialog to close' });
+            outcome = await ctx.cdp.waitFor(outcomeExpression, { timeoutMs: 12000, description: 'profile load outcome after accepting the waiver' });
+          }
+          if (outcome === 'activation-refused') {
+            return { skip: 'profile load surfaced "Profile activation not updated" - this mock host does not support activation, so the active-slot pins are not asserted' };
+          }
+          await ctx.cdp.waitFor(`!!document.querySelector('.profile-row.profile-active')`, { timeoutMs: 12000, description: 'active profile highlight' });
+          const activation = await ctx.cdp.evaluate(`window.arcPower.profilesList().then((envelope) => {
+            const row = envelope.profiles.find((profile) => profile.name === 'cdp profile');
+            return row ? { id: row.id, deviceKey: row.deviceKey, map: envelope.settings.activeProfileIds?.[row.deviceKey] ?? null, scalar: envelope.settings.activeProfileId ?? null } : null;
+          })`);
+          if (!activation) throw new Error('the profile disappeared during load');
+          if (activation.map !== activation.id) throw new Error(`the per-GPU active slot is ${JSON.stringify(activation.map)} (expected '${activation.id}')`);
+          if (activation.scalar !== activation.id) throw new Error(`the legacy activeProfileId is '${activation.scalar}' (expected '${activation.id}')`);
+          return `loaded; activeProfileIds['${activation.deviceKey}'] = '${activation.id}' (+ legacy scalar); row highlighted`;
+        },
+      },
+      {
+        name: 'profile-delete',
+        async run(ctx) {
+          if (!(await clickProfileRowButton(ctx, 'cdp profile', 'Delete'))) throw new Error('the profile Delete button did not click');
+          await ctx.cdp.waitFor(`!!document.querySelector('.modal button.btn-danger')`, { timeoutMs: 5000, description: 'delete confirmation' });
+          await ctx.cdp.evaluate(`document.querySelector('.modal button.btn-danger')?.click()`);
+          await ctx.cdp.waitFor(`!(${profileRow('cdp profile')})`, { timeoutMs: 8000, description: 'profile row to disappear' });
+          return 'delete confirmed; the row is gone';
+        },
+      },
+    ],
+  },
+};

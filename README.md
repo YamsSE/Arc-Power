@@ -1,18 +1,27 @@
 <p align="center">
-  <img src="docs/branding/Arc-Power-Main-Logo-Navy.png?v=1.4.1" alt="Arc Power" width="540">
+  <img src="docs/branding/Arc-Power-Main-Logo-Navy.png?v=1.4.2" alt="Arc Power" width="540">
 </p>
 
 <p align="center">
-  <a href="https://discord.gg/nXAjasHy6e"><img src="https://api.iconify.design/simple-icons/discord.svg?color=%235865F2" alt="Join the Arc Power Discord" title="Join the Arc Power Discord" width="22" height="22"></a>
+  <a href="https://discord.gg/nXAjasHy6e">
+    <img src="https://api.iconify.design/simple-icons/discord.svg?color=%235865F2" alt="Join the Arc Power Discord" title="Join the Arc Power Discord" width="56" height="56" style="vertical-align: middle;">
+  </a>
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://ko-fi.com/arcpower">
+    <img src="docs/branding/support-us-ko-fi.png" alt="Support Us on Ko-fi" title="Support Us on Ko-fi" width="260" style="vertical-align: middle;">
+  </a>
 </p>
 
-# Arc Power Ver. 1.4.1
+
+# Arc Power Ver. 1.4.2
 
 Arc Power is an open source Windows application for Intel Arc GPU tuning, monitoring, and control. Version 1.4.0 adds **Auto Tuning** for Arc B570 and B580 - one supervised run to a stable overclock and undervolt - and a new **Overlay Editor** for the in-game overlay, alongside a UI refresh across the app.
 
+Arc Power is a free, non-profit tool, built and maintained at our own expense — there are no paid tiers or ads, only optional support through [Ko-fi](https://ko-fi.com/arcpower) for anyone who wants to help cover the costs.
+
 ## Version 1.4.0 highlights
 
-- **Auto Tuning, for Intel Arc B570 and B580.** One supervised run finds a stable overclock and undervolt: power limit to the accepted maximum, a +30 mV voltage offset, core in 25 MHz steps to +175 MHz, then VRAM in 25 MHz steps to 2500 MHz, validated in a single 60 s run.
+- **Auto Tuning, for Intel Arc B570 and B580.** One supervised run finds a stable overclock and undervolt: power limit to the accepted maximum, a +30 mV voltage offset, core in 25 MHz steps to +175 MHz, then VRAM in 25 MHz steps to 2500 MHz, validated by 60 s final checks (core, then the combined core + VRAM tuple).
 - **New Overlay Editor.** One place for the renderer, your saved layouts and the metrics, with a live preview built from the same formatter the in-game overlay uses. Layouts are assembled from up to 12 rows of 32 stats, and anything saved before this release migrates on first save.
 - **A UI refresh across the app.** Dashboard, Graphics, Tuning and Overlay now share one page grammar, with tighter cards, capsule controls and dropdowns that no longer clip long GPU names.
 
@@ -57,21 +66,26 @@ Arc Power requires Windows 10 or 11, 64 bit, and an installed Intel graphics dri
 
 Both distributed builds request Windows administrator approval at launch.
 
-To run from source, install Node.js 20 or newer:
+To run from source, install Node.js 22.6 or newer:
 
 ```bash
 npm install
 npm start
 ```
 
-Build the Tauri renderer and compile the Windows release host with your Rust and Windows SDK toolchain. Then package the host with NSIS. The packaging command reads the runtime files directly from this checkout.
+`npm start` builds and launches the native Tauri host through `scripts/run-tauri.ps1`; `npm run start:mock` runs the same with the mock backend. The first run also needs the Tauri frontend dependencies (`npm ci --prefix src-tauri/frontend-deps`, below).
+
+`scripts/run-tauri.ps1` is local-only (git-ignored), so `npm start` and `npm run start:mock` need it supplied. The other build scripts (`build-tauri-frontend.mjs`, `build-tauri-dist.mjs`, `build-nsis-setup.mjs`, `build-installer-art.mjs`, `capability-coverage.mjs`) are tracked, and `npm run dist` runs from the repository - it needs the built release host, plus NSIS for `--with-installer`. Packaged builds and the WebView2 CDP drivers under `src-tauri/tests/webview2/` do not need `run-tauri.ps1`.
+
+Build the Tauri renderer and the Windows release host with your Rust and Windows SDK toolchain, then stage the distribution with NSIS. `run-tauri.ps1 -BuildOnly -Release` builds the frontend and the host; the staging command reads the runtime files directly from this checkout.
 
 ```powershell
 npm ci --prefix src-tauri/frontend-deps
-node scripts/build-tauri-frontend.mjs
-cargo build --manifest-path src-tauri/Cargo.toml --locked --release
-npm run dist -- src-tauri/target/release/arc-power-tauri.exe dist-tauri/1.4.1
+powershell -File ./scripts/run-tauri.ps1 -BuildOnly -Release
+node scripts/build-tauri-dist.mjs src-tauri/target/release/arc-power-tauri.exe dist-tauri/1.4.2 --native-only
 ```
+
+Add `--with-installer` to also compile `Arc-Power_Installer.exe`, the per-machine NSIS setup; without it only the portable wrapper is staged. `npm run dist -- <exe> <outdir> [--with-installer] --native-only` runs the same command, and bare `npm run dist` prints the usage. Choose a new output folder for every build: staging writes `latest.json` beside the output and at the repository root (the canonical pointer), where `folder` is relative to the repository root and `kind` is `release`, or `test` for `dist-test-*` folders.
 
 ## First steps
 
@@ -81,7 +95,7 @@ npm run dist -- src-tauri/target/release/arc-power-tauri.exe dist-tauri/1.4.1
 4. Visit Graphics for supported display and frame options, or Tweaks for reversible Windows settings.
 5. Open Monitoring, then Overlay to configure the in-game display and its shortcuts.
 
-Profiles can save, load, rename, and delete tuning configurations. Enable Start at boot to apply the active profile when Arc Power starts. Settings include Windows startup behavior, themes, telemetry logging, cache maintenance, and Memory Saving Mode, which is off by default.
+Profiles can save, load, rename, and delete tuning configurations. Enable Start at boot to apply the active profile when Arc Power starts. Settings include Windows startup behavior, themes, telemetry logging, and cache maintenance.
 
 The default overlay shortcuts are **CTRL+O** for the Arc Power overlay and **CTRL+P** for the advanced panel. Change them in Overlay settings if another application uses the same shortcut.
 

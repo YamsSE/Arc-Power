@@ -244,6 +244,19 @@ pub fn read(dll_path: &Path, device_id: u64, exe_path: &str) -> Result<Value, St
 
 fn apply_with(io: &mut dyn FeatureIo, index: usize, device: &Value, exe_path: &str, settings: &Value, enabled: bool) -> Value {    let app = basename(exe_path);
     if app.is_empty() { return json!({"ok": false, "perControl": {"profileScope": {"ok": false, "errorCode": "invalid-argument", "message": "an executable name is required"}}}); }
+    // D-PTL: per-game Graphics writes are held for Panther Lake laptop iGPUs
+    // before the scope selector or any feature write can run (reads in
+    // read_with are untouched).
+    if super::device_limits::is_panther_lake_device(device) {
+        let mut result = json!({"ok": false, "perControl": {}});
+        fail(&mut result, "profileScope", "unsupported", super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE);
+        for control in ["enduranceGaming", "frameGenOverride", "flipMode", "lowLatency", "frameLimit", "sharpening"] {
+            if settings.get(control).is_some_and(|value| !value.is_null()) {
+                fail(&mut result, control, "unsupported", super::device_limits::PANTHER_LAKE_TUNING_HELD_MESSAGE);
+            }
+        }
+        return result;
+    }
     let features = match io.features(index) {
         Ok(features) => features,
         Err(error) => return json!({"ok": false, "perControl": {"profileScope": {"ok": false, "errorCode": error_code(&error), "message": error.to_string()}}}),
@@ -408,6 +421,23 @@ mod tests {
             let stored = if self.fail_readback { (enabled, value.wrapping_add(1)) } else { (enabled, value) };
             self.ints.insert((feature, application.to_owned()), stored); Ok(())
         }
+    }
+
+    #[test]
+    fn panther_lake_per_game_writes_are_held_without_io_writes() {
+        let mut io = FakeIo::new();
+        let device = json!({"integrated": true, "mobile": true, "pciVendorId": "0x00008086", "pciDeviceId": "0x0000b080"});
+        let result = apply_with(&mut io, 0, &device, r"C:\Games\Game.exe",
+            &json!({"enduranceGaming": "on", "flipMode": "vsync-on", "frameLimit": {"enabled": true, "value": 60}}), true);
+        assert_eq!(result["ok"], false, "{result}");
+        for control in ["profileScope", "enduranceGaming", "flipMode", "frameLimit"] {
+            assert_eq!(result["perControl"][control]["errorCode"], "unsupported", "{control}: {result}");
+            assert!(
+                result["perControl"][control]["message"].as_str().unwrap_or_default().contains("not yet validated for Panther Lake"),
+                "{control}: {result}",
+            );
+        }
+        assert!(io.enums.is_empty() && io.ints.is_empty(), "no per-game driver write may run for Panther Lake");
     }
 
     #[test]

@@ -1,4 +1,7 @@
-import { autoOcStressEvidence } from './auto-oc.ts';
+import {
+  autoOcStressEvidence, hostClassOf, hostReasonText, HOST_VERDICT_RANK,
+  type HostVerdictClass,
+} from './auto-oc.ts';
 
 /**
  * Shared, window-local evidence gates. Faults visible at close-out or the
@@ -23,12 +26,13 @@ export type WindowCause = 'thermal-missing' | 'thermal' | 'health' | 'artifact-a
 /** Presentation metadata; it never participates in the window verdict. */
 export type CauseKind = 'artifact' | 'tdr' | 'whea' | 'driver-fault' | 'threshold'
   | 'unmeasured-throughput' | 'load-collapse' | 'clock-loss' | 'early-session-end'
-  | 'reach-shortfall' | 'allocation-incomplete' | 'other';
+  | 'reach-shortfall' | 'allocation-incomplete' | 'host-measurement' | 'other';
 export interface RowCause { kind: CauseKind; text?: string }
 const CAUSE_ORDER: Record<CauseKind, number> = {
   artifact: 0, tdr: 1, whea: 2, 'driver-fault': 3, threshold: 4,
   'unmeasured-throughput': 5, 'load-collapse': 6, 'clock-loss': 7,
-  'early-session-end': 8, 'reach-shortfall': 9, 'allocation-incomplete': 10, other: 11,
+  'early-session-end': 8, 'reach-shortfall': 9, 'allocation-incomplete': 10,
+  'host-measurement': 11, other: 12,
 };
 const CAUSE_TEXT: Record<CauseKind, string> = {
   artifact: 'artifact error', tdr: 'TDR/device removed', whea: 'WHEA error',
@@ -36,8 +40,95 @@ const CAUSE_TEXT: Record<CauseKind, string> = {
   'unmeasured-throughput': 'throughput unmeasured', 'load-collapse': 'workload not stressing GPU',
   'clock-loss': 'clock lost beyond noise band', 'early-session-end': 'session ended early',
   'reach-shortfall': 'clock reach shortfall', 'allocation-incomplete': 'allocation target not reached',
+  'host-measurement': 'host measurement unavailable',
   other: 'cause unavailable',
 };
+/** The named cause kind for a known native reason code. */
+const HOST_CAUSE_KIND: Readonly<Record<string, CauseKind>> = {
+  'tdr': 'tdr', 'device-removed': 'tdr',
+  'whea': 'whea',
+  'driver-fault': 'driver-fault', 'render-fault': 'driver-fault',
+  'artifact': 'artifact', 'artifact-mismatch': 'artifact',
+  'threshold': 'threshold', 'gpu-temperature': 'threshold',
+  'unmeasured-throughput': 'unmeasured-throughput',
+  'load-collapse': 'load-collapse', 'workload-hung': 'load-collapse',
+  'workload-stalled': 'load-collapse', 'workload-error': 'load-collapse',
+  'early-session-end': 'early-session-end', 'timeout': 'early-session-end',
+  'allocation-incomplete': 'allocation-incomplete',
+};
+
+/** Deduplicate causes by kind + text, preserving order. */
+export function dedupeRowCauses(causes: readonly RowCause[]): RowCause[] {
+  const seen = new Set<string>();
+  const out: RowCause[] = [];
+  for (const cause of causes) {
+    const key = cause.kind + '\0' + (cause.text ?? '');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cause);
+  }
+  return out;
+}
+
+/**
+ * The named row cause for one native reason: a known code always maps to a
+ * named kind; `other` is used ONLY for a genuinely unknown code and carries
+ * the raw code as its text.
+ */
+export function hostReasonCause(reason: { code?: string | null; class?: string | null } | null | undefined): RowCause | null {
+  const code = typeof reason?.code === 'string' ? reason.code.trim() : '';
+  if (!code) return null;
+  const text = hostReasonText(code);
+  if (text === null) return { kind: 'other', text: code };
+  return { kind: HOST_CAUSE_KIND[code.toLowerCase()] ?? 'host-measurement', text };
+}
+
+/** The highest-class reason (first wins on ties), for the row's ONE cause. */
+export function highestHostReason(
+  reasons: ReadonlyArray<{ code?: string | null; class?: string | null }> | null | undefined,
+): { code?: string | null; class?: string | null } | null {
+  let best: { code?: string | null; class?: string | null } | null = null;
+  let bestRank = -1;
+  for (const reason of reasons ?? []) {
+    const klass = hostClassOf(reason?.class);
+    const rank = klass === null ? 0 : HOST_VERDICT_RANK[klass];
+    if (rank > bestRank) { best = reason; bestRank = rank; }
+  }
+  return best;
+}
+
+/** The row's single visible host cause (highest class only). */
+export function hostRowCauses(
+  reasons: ReadonlyArray<{ code?: string | null; class?: string | null }> | null | undefined,
+  hostClass?: HostVerdictClass | null,
+): RowCause[] {
+  const top = highestHostReason(reasons);
+  const cause = top ? hostReasonCause(top) : null;
+  if (cause) return [cause];
+  if (hostClass === 'benign') return [{ kind: 'host-measurement', text: 'host-reported benign condition' }];
+  if (hostClass === 'inconclusive') return [{ kind: 'host-measurement', text: 'host window inconclusive' }];
+  return [];
+}
+
+/** Every reason as text (the row detail keeps them all). */
+export function hostRowNote(
+  reasons: ReadonlyArray<{ code?: string | null; class?: string | null }> | null | undefined,
+  hostClass?: HostVerdictClass | null,
+): string | null {
+  const parts: string[] = [];
+  for (const reason of reasons ?? []) {
+    const code = typeof reason?.code === 'string' ? reason.code.trim() : '';
+    if (!code) continue;
+    const text = hostReasonText(code) ?? code;
+    if (!parts.includes(text)) parts.push(text);
+  }
+  if (parts.length === 0) {
+    if (hostClass === 'benign') return 'host-reported benign condition';
+    if (hostClass === 'inconclusive') return 'host window inconclusive';
+    return null;
+  }
+  return parts.join(' · ');
+}
 
 export function formatRowFailure(
   stage: string, state: 'failed' | 'unverified', causes: readonly RowCause[], rawDetail: string,
@@ -56,6 +147,26 @@ export function formatRowFailure(
   return { text: prefix + visible + suffix + '.', detail: descriptions.join(' · ') + (rawDetail ? '\n' + rawDetail : '') };
 }
 
+/** Hard cap for any Auto Tuning text shown in the modal body (CD2). */
+export const AUTO_TUNING_SUMMARY_MAX = 120;
+
+/**
+ * Visible summary for dynamic/host/driver text in the Auto Tuning modal:
+ * at most AUTO_TUNING_SUMMARY_MAX chars, marked with an ellipsis when cut.
+ * The full verbatim text stays available through the caller's Details
+ * disclosure (or the toast Copy-diagnostics path); never truncated at the
+ * source, only at render. When the text carries diagnostic detail on
+ * following lines (e.g. a driver payload after the short first line), the
+ * summary is that first line alone — payload lines never leak into the
+ * visible summary, and callers keep the full text as their detail.
+ */
+export function formatAutoTuningSummary(text: unknown, max: number = AUTO_TUNING_SUMMARY_MAX): string {
+  const value = typeof text === 'string' ? text : text == null ? '' : String(text);
+  const firstLine = value.split(/\r?\n/, 1)[0];
+  if (firstLine.length <= max) return firstLine;
+  return firstLine.slice(0, Math.max(0, max - 1)).trimEnd() + '…';
+}
+
 export interface WindowInput {
   before: WindowCounters;
   after: WindowCounters;
@@ -64,6 +175,8 @@ export interface WindowInput {
   stress: { uniqueBytes: number | null; elapsedMs: number | null; publishedBytesPerSec: number | null };
   allocationComplete: boolean | null;
   terminalAbortReason: string | null;
+  /** Host taxonomy class for this window (null/absent = legacy host). */
+  hostClass?: HostVerdictClass | null;
 }
 
 export type WindowInputContext = Omit<WindowInput, 'before' | 'after' | 'stress'> & {
@@ -85,10 +198,11 @@ export function buildWindowInput(before: WindowCounters, after: WindowCounters, 
     stress: { uniqueBytes: base !== null && latest !== null && base >= 0 && latest >= base ? latest - base : null,
       elapsedMs: finite(context.elapsedMs), publishedBytesPerSec: finite(context.publishedBytesPerSec) },
     allocationComplete: context.allocationComplete, terminalAbortReason: context.terminalAbortReason,
+    hostClass: hostClassOf(context.hostClass),
   };
 }
 
-export function classifyWindow(input: WindowInput): { verdict: 'passed' | 'failed'; cause: WindowCause; allocationFailed: boolean } {
+function classifyWindowEvidence(input: WindowInput): { verdict: 'passed' | 'failed'; cause: WindowCause; allocationFailed: boolean } {
   const delta = (key: keyof WindowCounters): number =>
     Math.max(0, Number(input.after[key] ?? 0) - Number(input.before[key] ?? 0));
   const allocationFailed = input.allocationComplete === false;
@@ -105,4 +219,27 @@ export function classifyWindow(input: WindowInput): { verdict: 'passed' | 'faile
   if (stress.collapsed) return fail('load');
   if (allocationFailed) return fail('allocation');
   return { verdict: 'passed', cause: null, allocationFailed };
+}
+
+/**
+ * The window verdict with the host taxonomy applied.
+ *
+ * A host class never upgrades hard counter evidence: a thermal, artifact,
+ * WHEA/TDR or threshold finding keeps its failed verdict whatever the class
+ * says. Below that:
+ * - benign excuses measurement-shaped findings (the host owns them);
+ * - inconclusive returns `unverified` - the ladder must stop, never step down;
+ * - setting/fatal keep the legacy evidence mapping.
+ * An absent class (legacy host) returns the evidence verdict unchanged.
+ */
+export function classifyWindow(input: WindowInput): { verdict: 'passed' | 'failed' | 'unverified'; cause: WindowCause; allocationFailed: boolean } {
+  const base = classifyWindowEvidence(input);
+  const hostClass = hostClassOf(input.hostClass);
+  if (hostClass === null || hostClass === 'pass') return base;
+  const hard = base.cause === 'thermal' || base.cause === 'health'
+    || base.cause === 'artifact-abort' || base.cause === 'threshold';
+  if (hard) return base;
+  if (hostClass === 'benign') return { verdict: 'passed', cause: null, allocationFailed: false };
+  if (hostClass === 'inconclusive') return { verdict: 'unverified', cause: base.cause, allocationFailed: base.allocationFailed };
+  return base;
 }

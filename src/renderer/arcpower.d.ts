@@ -58,6 +58,8 @@ import type {
   RecordingSettings,
   RecordingSettingsPatch,
   RecordingStorageInfo,
+  RecoveryTransactionReply,
+  RecoveryTransactionRequest,
   RecordingEditorJob,
   ResetResponse,
   Settings,
@@ -66,6 +68,7 @@ import type {
   SysInfo,
   TelemetrySample,
   StabilityReport,
+  StabilityRunRequest,
   StabilityRunStatus,
   OverlayLayout,
   OverlayLayoutsEnvelope,
@@ -75,6 +78,8 @@ import type {
 } from './types.ts';
 import type { IntelDriverChangelogEntry } from './pure/intel-driver-updates.ts';
 import type { DriverVersionTransition } from './pure/driver-rollback.ts';
+import type { RgbEffectPlayPayload, RgbWireZones } from './pure/rgb-support.ts';
+import type { RgbProfileListData, RgbProfileSaveInput, RgbStoredProfile } from './pure/rgb-profiles.ts';
 
 export interface DeviceSelectionPayload {
   deviceId: number;
@@ -87,11 +92,30 @@ export interface DeviceSelectionPayload {
 
 /** M3-C-E: keyed capability/state refresh after an OC-mode write. A null
  * pair is an explicit invalidation when the mode changed but readback failed. */
+/** One Auto Tuning run a WebView2 process death interrupted, snapshotted by
+ *  the host BEFORE reconciliation may clear its journal. mode is the modal
+ *  tab the sweep was running on: 'core' (Overclock) or 'vf' (Undervolt). */
+export interface InterruptedRunPayload {
+  runId: string;
+  deviceKey: string;
+  mode: 'core' | 'vf';
+  stage?: string | null;
+  /** Verified summary snapshotted before recovery cleared the journal.
+   *  UNTRUSTED: the Auto Tuning modal validates every field before offering
+   *  a retest. Absent on an older host, which degrades to no retest. */
+  verified?: {
+    targetMhz?: number;
+    lastVerifiedMhz?: number;
+    verifiedCurve?: Array<{ voltageV: number; freqMhz: number }>;
+  } | null;
+}
+
 export interface RenderProcessRestartedPayload {
   reason?: string;
   kind?: string | null;
   process?: string | null;
   recovery?: string | null;
+  interruptedRun?: InterruptedRunPayload | null;
 }
 
 export interface RenderProcessFailedPayload {
@@ -113,6 +137,34 @@ interface OcModeUpdatedPayload {
 
 /** DriverMonitor persistence reply: the latest observation per durable
  *  device key plus the recorded version transitions. */
+export interface VfDiagnosticPoint {
+  idx: number;
+  reqNormFMhz: number;
+  reqNormVMv: number;
+  effNormFMhz: number;
+  effNormVMv: number;
+  deltaFMhz: number;
+  deltaVMv: number;
+  toleranceFMhz: number;
+  toleranceVMv: number;
+}
+
+export interface VfRollbackDiagnostic {
+  attempted: boolean;
+  setterCount: number;
+  reason: string;
+}
+
+export interface VfDiagnostic {
+  code: string;
+  phase: string;
+  points: VfDiagnosticPoint[];
+  flags: string[];
+  setterCount: number;
+  rollback: VfRollbackDiagnostic;
+  verifyReason: string;
+  proofSource: string;
+}
 /** The schema-v2 VF block of a durable live-sweep record. */
 export interface AutoOcJournalVf {
   pointIndex: number;
@@ -219,6 +271,15 @@ export type TrayMenuCommand =
   | { op: 'action'; id: string }
   | { op: 'dismiss' };
 
+/** Latest-release changelog payload for the first-launch window. */
+export interface ChangelogLatest {
+  version: string;
+  name: string | null;
+  body: string | null;
+  htmlUrl: string | null;
+  publishedAt: string | null;
+}
+
 export interface ArcPowerApi {
   health(): Promise<HealthReport>;
   listDevices(): Promise<DeviceInfo[]>;
@@ -283,7 +344,7 @@ export interface ArcPowerApi {
    *  only requests to the compatibility broker. */
   applySettings(deviceId: number, settings: Settings, opts?: {
     profileApply?: boolean;
-    /** The Tuning Apply row's opt-in stress test. `true` asks the native
+    /** The Tuning Apply row's opt-in Stability test. `true` asks the native
      *  owner to write the durable manual-apply lease for this write; `false`
      *  (or absent) is apply-only - no lease, no boot restore, no Auto Tuning
      *  block. Every other apply caller omits it, so their payload is
@@ -305,6 +366,10 @@ export interface ArcPowerApi {
   fanResumeSet(payload: { enabled: boolean; deviceId: number; deviceKey: string }): Promise<{ enabled: boolean; state: string; error: string | null }>;
   onFanResumeStatus(callback: () => void): () => void;
   resetToDefaults(deviceId: number): Promise<ResetResponse>;
+  /** Host-coordinated Auto Tuning recovery: one admitted transaction performs
+   *  the stock reset, this GPU's profile reconciliation and the exact journal
+   *  clear. Every renderer value is a hint the host re-derives. */
+  recoveryTransaction(deviceId: number, request: RecoveryTransactionRequest): Promise<RecoveryTransactionReply>;
   waiverGet(deviceId: number): Promise<{ accepted: boolean }>;
   waiverAccept(deviceId: number, expectedTarget?: import('./pure/gpu-apply-target.ts').ExpectedGpuApplyTarget): Promise<{ accepted: boolean }>;
   /** 1.0.1 no-Intel round: telemetryStart(null) starts the no-device mode
@@ -320,16 +385,7 @@ export interface ArcPowerApi {
   /** 1.0.1 no-Intel round: telemetryStop(null) is the symmetric stop for
    *  the no-device mode. */
   telemetryStop(deviceId: number | null, options?: { expectReplacement?: boolean }): Promise<void>;
-  stabilityRunStart(payload: {
-    deviceKey: string;
-    cadenceMs?: number;
-    durationSec?: number;
-    probeInterval?: number;
-    /** Contract B1: what the host does when the run aborts. Omitted = 'none'. */
-    onAbort?: 'none' | 'restore-lkg' | 'reset-default';
-    /** True only when this run is a genuine post-change validation soak. */
-    validation?: boolean;
-  }): Promise<StabilityRunStatus>;
+  stabilityRunStart(payload: StabilityRunRequest): Promise<StabilityRunStatus>;
   stabilityRunStatus(runId?: string): Promise<StabilityRunStatus | null>;
   stabilityRunCancel(runId?: string): Promise<StabilityReport | StabilityRunStatus | null>;
   stabilityReportsList(): Promise<StabilityReport[]>;
@@ -377,6 +433,32 @@ export interface ArcPowerApi {
    *  (shell.openExternal in main). STRICTLY validated: https: + github.com
    *  + the '/YamsSE/Arc-Power' path - anything else rejects. */
   openExternal(url: string): Promise<void>;
+  /** RGB MVP: whether the board maker's RGB app is installed. The native
+   *  seam scans only the vendor's Program Files root; no path is exposed. */
+  rgbVendorStatus(vendor: 'intel' | 'asrock' | 'acer'): Promise<{ installed: boolean }>;
+  /** RGB MVP: launch the vendor RGB app when installed, else open its
+   *  fixed vendor page. Renderer-supplied paths/URLs are never accepted. */
+  rgbVendorOpen(vendor: 'intel' | 'asrock' | 'acer'): Promise<{ opened: 'app' | 'page' }>;
+  /** Intel A770 LE native RGB: controller presence only; no path or
+   *  serial is exposed. Zero reports are sent by this status call. */
+  intelRgbStatus(): Promise<{ state: 'native-ready' | 'controller-not-found' | 'controller-ambiguous' }>;
+  /** Intel A770 LE native RGB: send one colour (or black for Off)
+   *  directly to the controller. Rejects on any send failure. */
+  intelRgbSet(payload: { zones: RgbWireZones }): Promise<{ applied: true }>;
+  /** Intel A770 LE effects: play blocks until frame 0 lands, then
+   *  streams host-side until Stop/page-leave/first failure. */
+  intelRgbEffectPlay(payload: RgbEffectPlayPayload): Promise<{ playing: true; effect: 'breathe' | 'rainbow' }>;
+  /** Stop streaming and restore the pre-Play static lighting once. */
+  intelRgbEffectStop(): Promise<{ playing: false; restored: boolean }>;
+  /** Effect stream state; never writes. */
+  intelRgbEffectStatus(): Promise<{ state: 'stopped' | 'playing' | 'failed'; effect: 'breathe' | 'rainbow' | null }>;
+  /** Intel LE RGB profiles (stored in Arc Power on this PC, never on
+   *  the card). Mock sessions report available:false, never persist. */
+  rgbProfileList(): Promise<RgbProfileListData>;
+  rgbProfileSave(payload: { name: string; zones: RgbWireZones; effectArmed: 'static' | 'breathe' | 'rainbow'; effect: { kind: 'breathe' | 'rainbow'; colourHex: string; speed: number; targets: string[] }; board?: { subsysVendor: number; subsysId: number | null; deviceId: string }; id?: string }): Promise<{ profile: RgbStoredProfile } & RgbProfileListData>;
+  rgbProfileRename(payload: { id: string; name: string }): Promise<RgbProfileListData>;
+  rgbProfileDelete(payload: { id: string }): Promise<RgbProfileListData>;
+  rgbProfileSetStartup(payload: { id: string | null }): Promise<RgbProfileListData>;
   /** Read latest Intel Arc consumer/iGPU and Arc Pro driver metadata. */
   intelDriverUpdateCheck(): Promise<{
     arc: { version: string; releaseDate: string | null; officialPageUrl: string; changelog: string[]; changelogSections?: IntelDriverChangelogEntry[] } | null;
@@ -401,8 +483,9 @@ export interface ArcPowerApi {
   /** Subscribe to bounded package-download progress from the main process. */
   onIntelDriverDownloadProgress(callback: (progress: IntelDriverDownloadProgress) => void): () => void;
   driverInfo(): Promise<{ driverDate: string | null }>;
-  /** M2C-B B3: the app version for the header line ("Arc Power Ver. X.XX"). */
-  appVersion(): Promise<{ version: string }>;
+  /** M2C-B B3: the app version for the header line ("Arc Power Ver. X.XX")
+   *  plus the build commit (full git hash, '-dirty', or 'unknown'). */
+  appVersion(): Promise<{ version: string; commit: string }>;
   /** Version/platform/GPU/log snapshot for the error-toast diagnostics copy. */
   diagnosticsText(): Promise<string>;
   /** Native clipboard writer for text (no WebView clipboard permissions). */
@@ -466,6 +549,7 @@ export interface ArcPowerApi {
    *  optional fps rides along (the renderer's latest FPS, best-effort -
    *  the sample itself carries the rest of the 12 fields). */
   monitorLogAppend(sample: TelemetrySample & { fps?: number | null }): Promise<{ ok: boolean; error?: string; file?: string }>;
+  monitorLogChooseFolder(): Promise<{ canceled: boolean; dir: string }>;
   profilesList(): Promise<ProfilesEnvelope>;
   profilesSave(profile: Partial<Profile> & { id: string; name: string; settings: Settings; ocOnBoot: boolean }): Promise<ProfilesEnvelope>;
   /** Update settings only if the opened profile snapshot and GPU owner are still current; never upserts. */
@@ -486,7 +570,7 @@ export interface ArcPowerApi {
   arcSleepStateGet(): Promise<ArcSleepSnapshot | null>;
   profilesExport(): Promise<Record<string, unknown>>;
   profilesImport(payload: Record<string, unknown>): Promise<ProfilesEnvelope & { imported: number }>;
-  /** Native Auto-OC gate (live sweep is debug-build + env + elevation only). */
+  /** Native Auto-OC gate (live sweep needs elevation on a real host; no build-kind or env switch). */
   autoOcGate(): Promise<AutoOcGate>;
   /** Durable Auto-OC sweep journal (developer live test; null when absent). */
   autoOcJournalGet(): Promise<AutoOcJournal | null>;
@@ -622,6 +706,12 @@ export interface ArcPowerApi {
   trayMenuCommand(command: TrayMenuCommand): Promise<void>;
   /** M25: check GitHub Releases for a newer version. */
   updateCheck(intent?: 'startup' | 'manual'): Promise<{ available: boolean; version?: string; assetUrl?: string; assetName?: string; assetSize?: number | null }>;
+  /**
+   * Changelog for the latest GitHub release (boot), or - when a version is
+   * given - for that exact release tag (Settings "What's new"). Null when
+   * unavailable (network/404/invalid/mismatch are host-side nulls).
+   */
+  changelogLatest(version?: string): Promise<ChangelogLatest | null>;
   /** M25: download a release asset to temp. */
   updateDownload(assetUrl: string): Promise<{ ok: boolean; token: string }>;
   /** M25: receive live byte-based progress while a release asset downloads. */

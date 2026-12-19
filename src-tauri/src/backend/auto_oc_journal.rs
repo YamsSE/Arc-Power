@@ -26,7 +26,58 @@ use std::{
 /// this store mutex across the read and the write makes claim/validate/clear
 /// single-transaction operations for every writer in this process (the
 /// renderer sweep and the revert finalizer share the one store).
-pub struct AutoOcJournalStore { file: SidecarFile, lock: Mutex<()> }
+/// Native-captured restore provenance (B1): the target curve as read from
+/// the physical device by native code at the first sweep-journal write,
+/// bound to (device_key, run_id, started_at). The journal document itself
+/// is renderer-writable, so it can never be its own authority; this
+/// separate record is written only by native capture paths, is
+/// first-capture-wins while retained (32-record bounded history), and
+/// tombstoned when its journal completes.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RestoreProvenance {
+    pub device_key: String,
+    pub run_id: String,
+    pub started_at: String,
+    /// Original pre-sweep LIVE curve, read natively at admission.
+    pub baseline_target_curve: Vec<VfCurvePoint>,
+    /// Driver STOCK curve read natively at admission, when readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_target_curve: Option<Vec<VfCurvePoint>>,
+    /// Tombstone: set on journal completion/clear. A retired record
+    /// authorizes nothing while retained; its key cannot be recaptured
+    /// until the bounded retention cap (32 records) evicts it, after
+    /// which only a fresh native capture under a new admission can
+    /// authorize that identity again (bounded replay contract).
+    #[serde(default)]
+    pub retired: bool,
+    /// Admission-time capture failed (evidence or persistence): this
+    /// run holds no restore authority and later updates
+    /// never retry capture (which could bind a mutated curve).
+    #[serde(default)]
+    pub capture_failed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct RestoreProvenanceFile {
+    records: Vec<RestoreProvenance>,
+}
+
+fn same_provenance_key(a: &RestoreProvenance, b: &RestoreProvenance) -> bool {
+    a.device_key == b.device_key && a.run_id == b.run_id && a.started_at == b.started_at
+}
+
+/// Bound retained provenance history (active + tombstones). Eviction
+/// drops only the oldest retired records beyond the cap.
+fn cap_provenance_records(records: &mut Vec<RestoreProvenance>) {
+    const MAX_PROVENANCE_RECORDS: usize = 32;
+    while records.len() > MAX_PROVENANCE_RECORDS {
+        let Some(index) = records.iter().position(|record| record.retired) else { break; };
+        records.remove(index);
+    }
+}
+
+pub struct AutoOcJournalStore { file: SidecarFile, provenance_file: SidecarFile, lock: Mutex<()> }
 
 /// Which pending manual record a revert plan (or a sweep start) may adopt.
 ///
@@ -49,7 +100,11 @@ pub enum ManualLeaseAdoption {
 
 impl AutoOcJournalStore {
     pub fn new(root: PathBuf) -> Result<Self, String> {
-        Ok(Self { file: SidecarFile::new(root, Sidecar::AutoOc)?, lock: Mutex::new(()) })
+        Ok(Self {
+            file: SidecarFile::new(root.clone(), Sidecar::AutoOc)?,
+            provenance_file: SidecarFile::new(root, Sidecar::AutoOcProvenance)?,
+            lock: Mutex::new(()),
+        })
     }
 
     fn guard(&self) -> Result<MutexGuard<'_, ()>, String> {
@@ -91,6 +146,224 @@ impl AutoOcJournalStore {
         }
     }
 
+    fn parse_provenance(value: Value) -> Result<RestoreProvenance, String> {
+        serde_json::from_value(value).map_err(|error| format!("Invalid restore provenance: {error}"))
+    }
+
+    fn parse_provenance_file(value: Value) -> Result<RestoreProvenanceFile, String> {
+        if let Ok(file) = serde_json::from_value::<RestoreProvenanceFile>(value.clone()) {
+            return Ok(file);
+        }
+        // Legacy single-record file (pre-map format): one record.
+        Ok(RestoreProvenanceFile { records: vec![Self::parse_provenance(value)?] })
+    }
+
+    fn read_provenance_file(&self) -> Result<RestoreProvenanceFile, String> {
+        match self.provenance_file.read()? {
+            Some(value) => Self::parse_provenance_file(value),
+            None => Ok(RestoreProvenanceFile::default()),
+        }
+    }
+
+    /// Begin restore admission (B1.1a phase 1, under the store lock):
+    /// commit a placeholder for this identity -- or return the existing
+    /// record unchanged when the key is already decided (active,
+    /// capture-failed, or retired tombstone). A placeholder authorizes
+    /// nothing by itself (empty baseline); phase 2 fills it from native
+    /// evidence or marks it capture-failed. Beginning admission under a
+    /// new key retires any other active record by supersession.
+    pub fn begin_restore_admission(
+        &self, device_key: &str, run_id: &str, started_at: &str,
+    ) -> Result<RestoreProvenance, String> {
+        let _guard = self.guard()?;
+        self.begin_restore_admission_locked(device_key, run_id, started_at)
+    }
+
+    fn begin_restore_admission_locked(
+        &self, device_key: &str, run_id: &str, started_at: &str,
+    ) -> Result<RestoreProvenance, String> {
+        let probe = RestoreProvenance {
+            device_key: device_key.to_owned(), run_id: run_id.to_owned(),
+            started_at: started_at.to_owned(), baseline_target_curve: Vec::new(),
+            stock_target_curve: None, retired: false, capture_failed: false,
+        };
+        self.provenance_file.transaction_optional(|previous| {
+            let mut file = match previous {
+                Some(value) => Self::parse_provenance_file(value)?,
+                None => RestoreProvenanceFile::default(),
+            };
+            if let Some(existing) = file.records.iter().find(|existing| same_provenance_key(existing, &probe)) {
+                return Ok((None, existing.clone()));
+            }
+            for existing in file.records.iter_mut() { existing.retired = true; }
+            file.records.push(probe.clone());
+            cap_provenance_records(&mut file.records);
+            let value = serde_json::to_value(&file).map_err(|error| error.to_string())?;
+            Ok((Some(value), probe))
+        })
+    }
+
+    /// Complete restore capture (B1.1a phase 2): revalidate that the
+    /// journal still holds this exact pending identity, then fill the
+    /// placeholder from native evidence -- or durably mark the run
+    /// capture-failed when evidence is unavailable. Already-decided
+    /// records (active, failed, retired) are returned unchanged.
+    pub fn complete_restore_capture(
+        &self, device_key: &str, run_id: &str, started_at: &str,
+        evidence: Option<(Vec<VfCurvePoint>, Option<Vec<VfCurvePoint>>)>,
+    ) -> Result<Option<RestoreProvenance>, String> {
+        let _guard = self.guard()?;
+        let current = self.read_locked()?;
+        let journal_ok = current.as_ref().is_some_and(|journal| journal_pending(journal)
+            && journal.device_key == device_key && journal.run_id == run_id
+            && journal.started_at == started_at);
+        if !journal_ok { return Ok(None); }
+        if let Some((baseline, stock)) = &evidence {
+            if baseline.len() < 2 || stock.as_ref().is_some_and(|curve| curve.len() < 2) {
+                return Err("restore provenance targets must carry at least two points".into());
+            }
+        }
+        self.provenance_file.transaction_optional(|previous| {
+            let mut file = match previous {
+                Some(value) => Self::parse_provenance_file(value)?,
+                None => RestoreProvenanceFile::default(),
+            };
+            let Some(record) = file.records.iter_mut().find(|existing|
+                existing.device_key == device_key && existing.run_id == run_id
+                && existing.started_at == started_at) else {
+                // No placeholder (post-resolution path): commit directly.
+                for existing in file.records.iter_mut() { existing.retired = true; }
+                let record = match &evidence {
+                    Some((baseline, stock)) => RestoreProvenance {
+                        device_key: device_key.to_owned(), run_id: run_id.to_owned(),
+                        started_at: started_at.to_owned(),
+                        baseline_target_curve: baseline.clone(),
+                        stock_target_curve: stock.clone(),
+                        retired: false, capture_failed: false,
+                    },
+                    None => RestoreProvenance {
+                        device_key: device_key.to_owned(), run_id: run_id.to_owned(),
+                        started_at: started_at.to_owned(), baseline_target_curve: Vec::new(),
+                        stock_target_curve: None, retired: false, capture_failed: true,
+                    },
+                };
+                file.records.push(record.clone());
+                cap_provenance_records(&mut file.records);
+                let value = serde_json::to_value(&file).map_err(|error| error.to_string())?;
+                return Ok((Some(value), Some(record)));
+            };
+            if record.retired || record.capture_failed || !record.baseline_target_curve.is_empty() {
+                return Ok((None, Some(record.clone())));
+            }
+            match &evidence {
+                Some((baseline, stock)) => {
+                    record.baseline_target_curve = baseline.clone();
+                    record.stock_target_curve = stock.clone();
+                }
+                None => record.capture_failed = true,
+            }
+            let completed = record.clone();
+            let value = serde_json::to_value(&file).map_err(|error| error.to_string())?;
+            Ok((Some(value), Some(completed)))
+        })
+    }
+
+    /// Mark an admission capture-failed without evidence (kept for the
+    /// resolution path): durable, never retried for this identity.
+    pub fn capture_restore_provenance(
+        &self, device_key: &str, run_id: &str, started_at: &str,
+        baseline_target_curve: &[VfCurvePoint], stock_target_curve: Option<&[VfCurvePoint]>,
+    ) -> Result<RestoreProvenance, String> {
+        if baseline_target_curve.len() < 2 {
+            return Err("restore provenance baseline must carry at least two points".into());
+        }
+        if stock_target_curve.is_some_and(|curve| curve.len() < 2) {
+            return Err("restore provenance stock target must carry at least two points".into());
+        }
+        self.complete_restore_capture(device_key, run_id, started_at,
+            Some((baseline_target_curve.to_vec(), stock_target_curve.map(<[VfCurvePoint]>::to_vec))))
+            .map(|record| record.unwrap_or_else(|| RestoreProvenance {
+                device_key: device_key.to_owned(), run_id: run_id.to_owned(),
+                started_at: started_at.to_owned(), baseline_target_curve: Vec::new(),
+                stock_target_curve: None, retired: false, capture_failed: true,
+            }))
+    }
+
+    /// Record a failed admission-time capture (B1.1a): evidence or
+    /// persistence failed at initial admission. The run holds no
+    /// authority; later journal updates never retry capture (a fresh
+    /// capture is possible only after the bounded retention cap
+    /// evicts this record and a new admission captures natively).
+    pub fn mark_restore_capture_failed(
+        &self, device_key: &str, run_id: &str, started_at: &str,
+    ) -> Result<RestoreProvenance, String> {
+        let _guard = self.guard()?;
+        let record = RestoreProvenance {
+            device_key: device_key.to_owned(), run_id: run_id.to_owned(),
+            started_at: started_at.to_owned(), baseline_target_curve: Vec::new(),
+            stock_target_curve: None, retired: false, capture_failed: true,
+        };
+        self.provenance_file.transaction_optional(|previous| {
+            let mut file = match previous {
+                Some(value) => Self::parse_provenance_file(value)?,
+                None => RestoreProvenanceFile::default(),
+            };
+            if let Some(existing) = file.records.iter().find(|existing| same_provenance_key(existing, &record)) {
+                return Ok((None, existing.clone()));
+            }
+            for existing in file.records.iter_mut() { existing.retired = true; }
+            file.records.push(record.clone());
+            cap_provenance_records(&mut file.records);
+            let value = serde_json::to_value(&file).map_err(|error| error.to_string())?;
+            Ok((Some(value), record))
+        })
+    }
+
+    /// The provenance record bound to exactly this device/run/start, or
+    /// None (fail closed) when absent, mismatched, or unreadable.
+    pub fn restore_provenance(
+        &self, device_key: &str, run_id: &str, started_at: &str,
+    ) -> Option<RestoreProvenance> {
+        let _guard = self.guard().ok()?;
+        let file = self.read_provenance_file().ok()?;
+        file.records.into_iter().find(|record| record.device_key == device_key
+            && record.run_id == run_id && record.started_at == started_at)
+    }
+
+    /// Clear provenance for one run (journal completion/clear). A record
+    /// for a different run is left alone.
+    pub fn clear_restore_provenance(&self, run_id: &str) -> Result<(), String> {
+        let _guard = self.guard()?;
+        self.clear_restore_provenance_locked(run_id)
+    }
+
+    /// Tombstone the run's provenance (B1.1): rewrite it retired instead
+    /// of removing it, so a failed removal step can never leave a
+    /// reusable orphan -- the retired key itself blocks recapture.
+    fn clear_restore_provenance_locked(&self, run_id: &str) -> Result<(), String> {
+        #[cfg(test)]
+        if FAIL_NEXT_PROVENANCE_RETIRE.with(|fail| fail.replace(false)) {
+            return Err("restore provenance retirement failed (injected)".into());
+        }
+        let mut file = match self.provenance_file.read()? {
+            Some(value) => match Self::parse_provenance_file(value) {
+                Ok(file) => file,
+                Err(_) => return self.provenance_file.remove(),
+            },
+            None => return Ok(()),
+        };
+        let mut changed = false;
+        for record in file.records.iter_mut() {
+            if record.run_id == run_id && !record.retired {
+                record.retired = true;
+                changed = true;
+            }
+        }
+        if !changed { return Ok(()); }
+        let value = serde_json::to_value(&file).map_err(|error| error.to_string())?;
+        self.provenance_file.replace(&value)
+    }
+
     /// Write a journal record. A pending MANUAL lease is owned by the revert
     /// finalizer: an unrelated writer (a sweep) is refused instead of
     /// overwriting the only evidence that a stock reset is pending.
@@ -109,6 +382,73 @@ impl AutoOcJournalStore {
             }
         }
         self.write_locked(&incoming)
+    }
+
+    /// Coordinated sweep admission (B1.1a/b): the whole transition --
+    /// classify against the current journal, write it, and begin
+    /// provenance -- runs under the store lock, so two concurrent
+    /// initial admissions cannot both win. Native evidence is gathered
+    /// AFTER the lock is released (phase 2) and completion revalidates
+    /// journal identity before publishing authority, so no device IO
+    /// runs under the lock and no deadlock cycle is introduced.
+    /// Updates to the admitted identity never recapture.
+    pub fn admit_sweep_record(
+        &self, value: &Value,
+        evidence: impl FnOnce(&str) -> Option<(Vec<VfCurvePoint>, Option<Vec<VfCurvePoint>>)>,
+    ) -> Result<Value, String> {
+        let incoming = Self::parse(value.clone())?;
+        if incoming.stage.as_deref() == Some("manual") {
+            return Err("manual tuning-revert leases can only be written by the host lease API".into());
+        }
+        let key = (incoming.device_key.clone(), incoming.run_id.clone(), incoming.started_at.clone());
+        let (initial, written) = {
+            let _guard = self.guard()?;
+            let current = self.read_locked()?;
+            let initial = match &current {
+                None => true,
+                Some(current) if !journal_pending(current) => true,
+                // Host-owned pending manual leases take precedence over
+                // matching sweep identifiers: updates are sweep-to-sweep
+                // only, never sweep-over-manual-lease.
+                Some(current) if current.stage.as_deref() == Some("manual") && journal_pending(current) => {
+                    return Err("the manual tuning-revert lease is pending; an unrelated journal write was refused".into());
+                }
+                Some(current) if current.device_key == key.0 && current.run_id == key.1
+                    && current.started_at == key.2 => false,
+                Some(_) => {
+                    return Err("a pending Auto-OC journal for another run or device already exists; the sweep was not admitted".into());
+                }
+            };
+            if initial {
+                if let Some(existing) = self.restore_provenance_locked(&key.0, &key.1, &key.2) {
+                    if existing.retired || existing.capture_failed {
+                        return Err("this run identity is retired or its admission capture failed; it cannot regain restore authority".into());
+                    }
+                    if !existing.baseline_target_curve.is_empty() {
+                        return Err("restore provenance already exists for this run identity".into());
+                    }
+                    // Placeholder from a crashed/interrupted initial
+                    // admission: resume completion below, never recapture
+                    // from a later read as if it were admission-time.
+                }
+                self.begin_restore_admission_locked(&key.0, &key.1, &key.2)?;
+            }
+            let written = self.write_locked(&incoming)?;
+            (initial, written)
+        };
+        if initial {
+            let captured = evidence(&key.0);
+            self.complete_restore_capture(&key.0, &key.1, &key.2, captured)?;
+        }
+        Ok(written)
+    }
+
+    fn restore_provenance_locked(
+        &self, device_key: &str, run_id: &str, started_at: &str,
+    ) -> Option<RestoreProvenance> {
+        let file = self.read_provenance_file().ok()?;
+        file.records.into_iter().find(|record| record.device_key == device_key
+            && record.run_id == run_id && record.started_at == started_at)
     }
 
     /// Atomically claim the manual lease. Returns `Err` when ANY pending
@@ -235,6 +575,9 @@ impl AutoOcJournalStore {
             "completed" => {}
             _ => return Err("the manual tuning-revert lease is not pending".into()),
         }
+        // B1.1c: retire provenance BEFORE removing the journal, so no
+        // crash window can leave active authority behind a gone journal.
+        self.clear_restore_provenance_locked(run_id)?;
         #[cfg(test)]
         if FAIL_NEXT_MANUAL_REMOVE.with(|fail| fail.replace(false)) {
             return Err("the manual tuning-revert lease could not be removed (injected)".into());
@@ -246,13 +589,18 @@ impl AutoOcJournalStore {
     /// different record between the read and this call is left alone.
     pub fn clear_if_matches(&self, expected: &Journal) -> Result<(), String> {
         let _guard = self.guard()?;
-        let Some(current) = self.read_locked()? else { return Ok(()); };
+        let Some(current) = self.read_locked()? else {
+            self.clear_restore_provenance_locked(&expected.run_id)?;
+            return Ok(());
+        };
         if current.stage.as_deref() == Some("manual") && journal_pending(&current) {
             return Err("the manual tuning-revert lease is pending; it can only be completed by its owner".into());
         }
         if !same_journal_record(expected, &current) {
             return Err("the journal changed before it could be cleared".into());
         }
+        let run_id = current.run_id.clone();
+        self.clear_restore_provenance_locked(&run_id)?;
         self.file.remove()
     }
 
@@ -261,11 +609,18 @@ impl AutoOcJournalStore {
     /// `complete_manual_lease`.
     pub fn clear(&self) -> Result<(), String> {
         let _guard = self.guard()?;
+        let mut cleared_run: Option<String> = None;
         if let Some(current) = self.read_locked()? {
             if current.stage.as_deref() == Some("manual") && journal_pending(&current) {
                 return Err("the manual tuning-revert lease is pending; it can only be completed by its owner".into());
             }
+            cleared_run = Some(current.run_id.clone());
         }
+        let run_id = match cleared_run {
+            Some(run_id) => Some(run_id),
+            None => self.read_provenance_file().ok().and_then(|file| file.records.iter().find(|r| !r.retired).map(|r| r.run_id.clone())),
+        };
+        if let Some(run_id) = run_id { self.clear_restore_provenance_locked(&run_id)?; }
         self.file.remove()
     }
 
@@ -284,6 +639,8 @@ impl AutoOcJournalStore {
 #[cfg(test)]
 thread_local! {
     static FAIL_NEXT_MANUAL_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_NEXT_PROVENANCE_RETIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+static PAUSE_AFTER_LEASE_COMPLETE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static FAIL_NEXT_JOURNAL_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -294,6 +651,23 @@ pub(crate) fn fail_next_manual_lease_remove() {
 
 /// Make the next store read fail, so the fail-closed path can be proven to
 /// take no GPU IO.
+#[cfg(test)]
+/// Make the next provenance retirement (tombstone) fail, so the
+/// retire-before-delete ordering can be proven under interruption.
+#[cfg(test)]
+/// Test-only pause invoked once immediately after a manual lease is
+/// completed inside lease resolution, so a competing admission can be
+/// deterministically interleaved in that window.
+#[cfg(test)]
+pub(crate) fn pause_after_next_lease_complete(hook: impl FnOnce() + 'static) {
+    PAUSE_AFTER_LEASE_COMPLETE.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_provenance_retire() {
+    FAIL_NEXT_PROVENANCE_RETIRE.with(|fail| fail.set(true));
+}
+
 #[cfg(test)]
 pub(crate) fn fail_next_journal_read() {
     FAIL_NEXT_JOURNAL_READ.with(|fail| fail.set(true));
@@ -418,6 +792,203 @@ pub fn journal_restore_settings(journal: &Journal) -> Value {
     Value::Object(settings)
 }
 
+/// The verified tuning a pre-recovery journal recorded, so the rebuilt
+/// renderer can offer an explicit retest instead of guessing. Every value is
+/// copied from the validated journal record: nothing is derived or invented.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InterruptedRunVerified {
+    /// The offset the interrupted sweep was attempting.
+    pub target_mhz: i64,
+    /// The last offset the sweep verified.
+    pub last_verified_mhz: i64,
+    /// The last curve the VF sweep verified; absent on a core run and on
+    /// older records, which then simply offer no VF retest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_curve: Option<Vec<VfCurvePoint>>,
+}
+
+/// One interrupted Auto Tuning run, derived from its pre-recovery journal
+/// record. The mode is the TAB the sweep was running on: a VF journal (or a
+/// 'vf' stage) is the Undervolt tab; every other sweep stage is Overclock.
+/// A manual lease is not an Auto Tuning run and never names one.
+///
+/// Serialized as the restart-notice payload (`runId`, `deviceKey`, `mode`,
+/// `stage`, optional `verified`): consumers treat every field as a hint and
+/// re-validate it, so an old host (no `verified`) and an old renderer
+/// (ignores it) both degrade to no retest.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterruptedRun {
+    pub run_id: String,
+    pub device_key: String,
+    /// 'core' (Overclock) or 'vf' (Undervolt) — the modal's tab ids.
+    pub mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// Verified summary from the SAME snapshot taken before recovery clears
+    /// the journal; absent when the record proves none (never for a manual
+    /// lease, which is not an interrupted run at all).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified: Option<InterruptedRunVerified>,
+}
+
+pub fn interrupted_run(journal: &Journal) -> Option<InterruptedRun> {
+    if journal.stage.as_deref() == Some("manual") {
+        return None;
+    }
+    let mode = if journal.stage.as_deref() == Some("vf") || journal.vf.is_some() {
+        "vf"
+    } else {
+        "core"
+    };
+    // The journal was parsed and validated by the store before it got here,
+    // so these are the record's own numbers - never a default.
+    let verified = InterruptedRunVerified {
+        target_mhz: journal.target_mhz,
+        last_verified_mhz: journal.last_verified_mhz,
+        verified_curve: journal.vf.as_ref().map(|vf| vf.verified_curve.clone()),
+    };
+    Some(InterruptedRun {
+        run_id: journal.run_id.clone(),
+        device_key: journal.device_key.clone(),
+        mode,
+        stage: journal.stage.clone(),
+        verified: Some(verified),
+    })
+}
+
+fn journal_patch_value_matches(expected: &Value, actual: Option<&Value>) -> bool {
+    match (expected, actual) {
+        (Value::Number(want), Some(Value::Number(got))) => {
+            want.as_f64().zip(got.as_f64()).is_some_and(|(want, got)| (want - got).abs() <= 0.01)
+        }
+        (Value::String(want), Some(Value::String(got))) => want == got,
+        (Value::Array(want), Some(Value::Array(got))) => {
+            // A VF curve: same point count, each point's voltage/frequency
+            // read back within rounding. The recovery driver's post-read
+            // re-checks the curve exactly before the journal may clear.
+            want.len() == got.len() && want.iter().zip(got.iter()).all(|(point, read)| {
+                let close = |key: &str| {
+                    point.get(key).and_then(Value::as_f64)
+                        .zip(read.get(key).and_then(Value::as_f64))
+                        .is_some_and(|(a, b)| (a - b).abs() <= 0.01)
+                };
+                close("voltageV") && close("freqMhz")
+            })
+        }
+        (want, Some(got)) => want == got,
+        _ => false,
+    }
+}
+
+/// Verify one restore patch against the state its own apply returned. A
+/// control the apply refused (or silently dropped) reads back different —
+/// or not at all — and fails here, before any later patch runs.
+fn verify_journal_patch_readback(patch: &Value, state: &Value) -> Result<(), String> {
+    let object = patch.as_object().expect("patch object");
+    for (key, expected) in object {
+        if !journal_patch_value_matches(expected, state.get(key)) {
+            return Err(format!(
+                "the journal restore read-back does not match the recorded {key} value"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Apply a journal restore tuple through the apply channel's own contract.
+///
+/// The temperature limit goes FIRST through the leased temperature lane
+/// (patch_temperature): the direct apply channel declines every
+/// temperature-bearing payload before any write, so the recorded tuple as
+/// one direct patch — and even a single-key direct temp patch — restores
+/// nothing. Every other recorded setting follows through the plain patch
+/// lane, with an explicit curve sequence when a VF curve is recorded:
+/// verified zero core offsets, the curve alone, then the recorded scalars
+/// and fan mode (including the recorded offsets), because the driver only
+/// accepts a curve write with both core offsets at zero. Each leg is
+/// verified against the state its own apply returned, and the first
+/// failure stops the restore: the caller keeps the journal, and a retry
+/// redoes the same idempotent legs in the same order.
+pub fn apply_journal_restore(
+    settings: &Value,
+    patch: &dyn Fn(&Value) -> Result<Value, String>,
+    patch_temperature: &dyn Fn(&Value) -> Result<Value, String>,
+) -> Result<(), String> {
+    let mut remainder = settings.as_object().cloned()
+        .ok_or("the journal restore settings must be an object")?;
+    // The temperature leg goes through the LEASED lane only: the direct
+    // apply channel declines every temperature-bearing payload, leased or
+    // not, so routing temp through patch would write nothing.
+    if let Some(temp) = remainder.remove("tempLimitC") {
+        let temp_patch = Value::Object(
+            serde_json::Map::from_iter([("tempLimitC".to_owned(), temp)]));
+        let state = patch_temperature(&temp_patch).map_err(|error| {
+            format!("the temperature-limit restore could not be applied through the leased temperature lane: {error}")
+        })?;
+        verify_journal_patch_readback(&temp_patch, &state).map_err(|error| {
+            format!("the temperature-limit restore could not be verified: {error}")
+        })?;
+    }
+    if remainder.is_empty() {
+        return Ok(());
+    }
+    // A curve write is only accepted with both core offsets at zero, and
+    // the plain patch lane does not bracket that for a restore: sequence it
+    // explicitly — verified zero offsets, then the curve alone, then the
+    // recorded scalars (including the recorded offsets) and fan mode.
+    // A failure at any leg stops the restore with the journal retained;
+    // a retry redoes the same idempotent legs in the same order.
+    let curve = remainder.remove("vfCurve");
+    if let Some(curve) = curve {
+        let mut zero = serde_json::Map::new();
+        for key in ["gpuFreqOffsetMhz", "gpuVoltOffsetV"] {
+            if remainder.contains_key(key) {
+                zero.insert(key.to_owned(), json!(0.0));
+            }
+        }
+        if !zero.is_empty() {
+            let zero_patch = Value::Object(zero);
+            let state = patch(&zero_patch).map_err(|error| {
+                format!("the zero-offset step before the VF curve restore could not be applied: {error}")
+            })?;
+            verify_journal_patch_readback(&zero_patch, &state).map_err(|error| {
+                format!("the zero-offset step before the VF curve restore could not be verified: {error}")
+            })?;
+        }
+        // The journal curve leg is a restore (UD1): the host stamps the
+        // marker only here, on this internal patch lane, so services
+        // classifies the write restore instead of a manual apply. The
+        // marker is classification metadata, not a setting — the
+        // read-back verification below stays on the curve-only patch, so
+        // final restoration verification is not weakened.
+        let curve_verify_patch = Value::Object(
+            serde_json::Map::from_iter([("vfCurve".to_owned(), curve.clone())]));
+        let curve_patch = Value::Object(
+            serde_json::Map::from_iter([
+                ("vfCurve".to_owned(), curve),
+                ("vfCurveRestoreWrite".to_owned(), json!(true)),
+            ]));
+        let state = patch(&curve_patch).map_err(|error| {
+            format!("the VF curve restore could not be applied: {error}")
+        })?;
+        verify_journal_patch_readback(&curve_verify_patch, &state).map_err(|error| {
+            format!("the VF curve restore could not be verified: {error}")
+        })?;
+    }
+    if remainder.is_empty() {
+        return Ok(());
+    }
+    let rest = Value::Object(remainder);
+    let state = patch(&rest).map_err(|error| {
+        format!("the remaining journal restore settings could not be applied: {error}")
+    })?;
+    verify_journal_patch_readback(&rest, &state).map_err(|error| {
+        format!("the remaining journal restore settings could not be verified: {error}")
+    })
+}
+
 /// The durable zero/None manual-apply lease a Tuning-page apply writes
 /// before its setter and a sweep-start resolution adopts.
 pub fn stock_manual_lease_document(run_id: &str, device_key: &str) -> Value {
@@ -487,6 +1058,18 @@ pub fn retarget_sweep_restore_to_stock(record: &mut Value, stock: &Value) -> Res
 /// target is rewritten to THAT stock tuple before the journal is written. Any
 /// other pending record (another device, a sweep, a manual lease that records
 /// a tuple) is left for the store's existing loud refusal.
+/// Native obligations from an identity-bound evidence state (B1.3):
+/// baseline = LIVE vfCurve, stock = vfCurveDefault, both parsed only
+/// from the device read -- never from the renderer record.
+fn evidence_obligations(state: &Value) -> Option<(Vec<VfCurvePoint>, Option<Vec<VfCurvePoint>>)> {
+    let baseline: Vec<VfCurvePoint> = serde_json::from_value(state.get("vfCurve")?.clone()).ok()?;
+    if baseline.len() < 2 { return None; }
+    let stock = state.get("vfCurveDefault")
+        .and_then(|value| serde_json::from_value::<Vec<VfCurvePoint>>(value.clone()).ok())
+        .filter(|curve| curve.len() >= 2);
+    Some((baseline, stock))
+}
+
 pub fn write_sweep_journal(
     store: &AutoOcJournalStore,
     hardware: &dyn RecoveryHardware,
@@ -498,13 +1081,25 @@ pub fn write_sweep_journal(
     if stage == "manual" || device_key.is_empty() {
         return store.write(record);
     }
+    // B2: the retargeted (and uncontested) record enters through the same
+    // coordinated admission as ordinary sweeps -- pending-identity and
+    // retained-history checks included -- instead of a generic overwrite
+    // that a competing admission landing after lease completion could
+    // silently lose to (or be lost by). Evidence still comes from the
+    // post-resolution device read inside admission completion.
+    let evidence_for = |device_key: &str| -> Option<(Vec<VfCurvePoint>, Option<Vec<VfCurvePoint>>)> {
+        let rows = hardware.inventory().ok()?;
+        let target = RecoveryTarget::resolve_in(&rows, device_key).ok()?;
+        let evidence = hardware.evidence(&target).ok()?;
+        evidence_obligations(&evidence.state)
+    };
     match resolve_manual_lease_for_sweep(store, hardware, device_key, resolution_run_id)? {
         Some(stock) => {
             let mut retargeted = record.clone();
             retarget_sweep_restore_to_stock(&mut retargeted, &stock)?;
-            store.write(&retargeted)
+            store.admit_sweep_record(&retargeted, evidence_for)
         }
-        None => store.write(record),
+        None => store.admit_sweep_record(record, evidence_for),
     }
 }
 
@@ -543,6 +1138,8 @@ fn resolve_manual_lease_for_sweep(
     }
     let stock = hardware.read_state(&target)?;
     store.complete_manual_lease(&claim.0, &claim.1)?;
+    #[cfg(test)]
+    if let Some(hook) = PAUSE_AFTER_LEASE_COMPLETE.with(|cell| cell.borrow_mut().take()) { hook(); }
     Ok(Some(stock))
 }
 
@@ -931,6 +1528,331 @@ mod tests {
         assert_eq!(patch["vramFreqOffsetGts"], json!(2375.0));
         assert_eq!(patch["fanMode"], json!("auto"));
         assert_eq!(patch["vfCurve"], serde_json::to_value(&journal.vf.as_ref().unwrap().restore_curve).unwrap());
+    }
+
+    /// A realistic fake apply pair. The DIRECT lane mirrors the real
+    /// channel: it declines every temperature-bearing patch (any shape)
+    /// before any write, and it refuses a VF curve write while the live
+    /// core offsets are nonzero. The LEASED lane accepts exactly one
+    /// single-key temperature patch. Both return the fake live state as
+    /// their read-back.
+    struct FakePatch {
+        calls: std::cell::RefCell<Vec<Value>>,
+        temp_calls: std::cell::RefCell<Vec<Value>>,
+        state: std::cell::RefCell<Value>,
+        fail_temp: std::cell::Cell<bool>,
+        fail_curve: std::cell::Cell<bool>,
+        fail_remainder: std::cell::Cell<bool>,
+        corrupt_temp_readback: std::cell::Cell<bool>,
+    }
+
+    impl FakePatch {
+        fn new() -> Self {
+            Self {
+                calls: std::cell::RefCell::new(Vec::new()),
+                temp_calls: std::cell::RefCell::new(Vec::new()),
+                state: std::cell::RefCell::new(json!({
+                    "powerLimitW": 114.0, "tempLimitC": 70.0, "fanMode": "manual",
+                    "gpuFreqOffsetMhz": 150.0, "gpuVoltOffsetV": -30.0,
+                    "vramFreqOffsetGts": 2600.0, "vfCurve": [],
+                })),
+                fail_temp: std::cell::Cell::new(false),
+                fail_curve: std::cell::Cell::new(false),
+                fail_remainder: std::cell::Cell::new(false),
+                corrupt_temp_readback: std::cell::Cell::new(false),
+            }
+        }
+
+        fn apply(&self, patch: &Value) -> Result<Value, String> {
+            self.calls.borrow_mut().push(patch.clone());
+            let object = patch.as_object().expect("patch object");
+            if object.contains_key("tempLimitC") {
+                return Err("the direct apply channel declined the temperature payload before any write".into());
+            }
+            if object.contains_key("vfCurve") {
+                if self.fail_curve.get() {
+                    return Err("the VF curve write was refused".into());
+                }
+                let state = self.state.borrow();
+                let freq = state["gpuFreqOffsetMhz"].as_f64().unwrap_or(0.0);
+                let volt = state["gpuVoltOffsetV"].as_f64().unwrap_or(0.0);
+                if freq.abs() > 0.01 || volt.abs() > 0.01 {
+                    return Err("Reset the GPU core frequency and voltage offsets to zero before applying a custom VF curve.".into());
+                }
+            }
+            if self.fail_remainder.get() && object.contains_key("powerLimitW") {
+                return Err("the remaining restore writes were refused".into());
+            }
+            {
+                let mut state = self.state.borrow_mut();
+                for (key, value) in object {
+                    state[key] = value.clone();
+                }
+            }
+            Ok(self.state.borrow().clone())
+        }
+
+        fn apply_temp(&self, patch: &Value) -> Result<Value, String> {
+            self.temp_calls.borrow_mut().push(patch.clone());
+            let object = patch.as_object().expect("patch object");
+            if object.len() != 1 || !object.contains_key("tempLimitC") {
+                return Err("the leased temperature lane accepts exactly one tempLimitC setting".into());
+            }
+            if self.fail_temp.get() {
+                return Err("the temperature limit write was refused".into());
+            }
+            {
+                let mut state = self.state.borrow_mut();
+                state["tempLimitC"] = object["tempLimitC"].clone();
+                if self.corrupt_temp_readback.get() {
+                    state["tempLimitC"] = json!(1.0);
+                }
+            }
+            Ok(self.state.borrow().clone())
+        }
+    }
+
+    fn mixed_temp_journal() -> Journal {
+        let temp = Temp::new();
+        let store = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+        let mut value = vf_record("applying");
+        value["stockVoltOffsetRaw"] = json!(0.0);
+        value["stockFreqOffsetMhz"] = json!(0.0);
+        value["stockVramFreqOffset"] = json!(2375.0);
+        store.write(&value).and_then(|_| store.read()).unwrap().unwrap()
+    }
+
+    fn journal_with_offsets(freq: f64, volt_raw: f64) -> Journal {
+        let temp = Temp::new();
+        let store = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+        let mut value = vf_record("applying");
+        value["stockVoltOffsetRaw"] = json!(volt_raw);
+        value["stockFreqOffsetMhz"] = json!(freq);
+        value["stockVramFreqOffset"] = json!(2375.0);
+        store.write(&value).and_then(|_| store.read()).unwrap().unwrap()
+    }
+
+    #[test]
+    fn journal_restore_isolates_the_temperature_limit_first_through_the_leased_lane() {
+        let journal = mixed_temp_journal();
+        let settings = journal_restore_settings(&journal);
+        assert!(settings["tempLimitC"].is_number() && settings.as_object().unwrap().len() > 1,
+            "the fixture really is a mixed patch: {settings}");
+        let fake = FakePatch::new();
+        apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).unwrap();
+        assert_eq!(fake.temp_calls.borrow().clone(), vec![json!({"tempLimitC": journal.stock_temp_limit.unwrap()})],
+            "the temperature limit goes first, alone, through the leased lane");
+        let calls = fake.calls.borrow();
+        assert_eq!(calls.len(), 3, "zero offsets, curve, then ONE remainder patch: {calls:?}");
+        assert_eq!(calls[0], json!({"gpuFreqOffsetMhz": 0.0, "gpuVoltOffsetV": 0.0}),
+            "the curve is bracketed by a verified zero-offset step");
+        assert_eq!(calls[1].as_object().unwrap().keys().collect::<Vec<_>>(),
+            vec!["vfCurve", "vfCurveRestoreWrite"],
+            "the curve rides alone, stamped as a restore leg (UD1)");
+        assert_eq!(calls[1]["vfCurveRestoreWrite"], json!(true),
+            "the journal curve leg carries the restore marker");
+        let remainder = calls[2].as_object().unwrap();
+        assert!(!remainder.contains_key("tempLimitC") && !remainder.contains_key("vfCurve"),
+            "the remainder carries neither temp nor curve: {remainder:?}");
+        for key in ["powerLimitW", "fanMode", "gpuFreqOffsetMhz", "gpuVoltOffsetV", "vramFreqOffsetGts"] {
+            assert!(remainder.contains_key(key), "the remainder keeps {key}: {remainder:?}");
+        }
+    }
+
+    #[test]
+    fn the_temperature_limit_never_uses_the_direct_patch_lane() {
+        // The direct lane declines temp in EVERY shape (services Direct
+        // payload): a temp-only settings object must still succeed here
+        // because it routes only through the leased closure.
+        let settings = json!({"tempLimitC": 90.0});
+        let fake = FakePatch::new();
+        apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).unwrap();
+        assert!(fake.calls.borrow().is_empty(), "the direct lane never saw the temperature");
+        assert_eq!(fake.temp_calls.borrow().len(), 1);
+        assert_eq!(fake.state.borrow()["tempLimitC"], json!(90.0));
+    }
+
+    #[test]
+    fn a_failed_temperature_restore_stops_before_the_remainder() {
+        let settings = journal_restore_settings(&mixed_temp_journal());
+        let fake = FakePatch::new();
+        fake.fail_temp.set(true);
+        let error = apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).unwrap_err();
+        assert!(error.contains("temperature"), "{error}");
+        assert_eq!(fake.temp_calls.borrow().len(), 1);
+        assert!(fake.calls.borrow().is_empty(), "no direct-lane write after a temp failure");
+    }
+
+    #[test]
+    fn a_failed_remainder_stops_the_restore_after_the_temperature_lands() {
+        let settings = journal_restore_settings(&mixed_temp_journal());
+        let fake = FakePatch::new();
+        fake.fail_remainder.set(true);
+        let error = apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).unwrap_err();
+        assert!(error.contains("remaining"), "{error}");
+        assert_eq!(fake.state.borrow()["tempLimitC"], json!(90.0),
+            "temp already landed; the caller keeps the journal for retry");
+    }
+
+    #[test]
+    fn an_unverified_temperature_readback_stops_before_the_remainder() {
+        let settings = journal_restore_settings(&mixed_temp_journal());
+        let fake = FakePatch::new();
+        fake.corrupt_temp_readback.set(true);
+        let error = apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).unwrap_err();
+        assert!(error.contains("could not be verified"), "{error}");
+        assert!(fake.calls.borrow().is_empty(), "a lied-to read-back never reaches the direct lane");
+    }
+
+    #[test]
+    fn journal_restore_retry_reapplies_the_same_patches_idempotently() {
+        let settings = journal_restore_settings(&mixed_temp_journal());
+        let fake = FakePatch::new();
+        fake.fail_remainder.set(true);
+        assert!(apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).is_err());
+        fake.fail_remainder.set(false);
+        apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).unwrap();
+        assert_eq!(fake.temp_calls.borrow().len(), 2, "the leased temp leg reruns identically");
+        let calls = fake.calls.borrow();
+        assert_eq!(calls.len(), 6, "zero+curve+remainder, twice: {calls:?}");
+        assert_eq!(calls[3], calls[0]);
+        assert_eq!(calls[4], calls[1]);
+        assert_eq!(calls[5], calls[2]);
+    }
+
+    #[test]
+    fn an_applied_overclock_restores_to_stock_zero_through_the_curve_bracket() {
+        // The incident shape: a finished Auto OC sweep left +175 MHz and
+        // +30 mV applied; the journal recorded stock (0 / 0). The strict
+        // fake refuses any curve write at nonzero offsets, so passing
+        // proves the zero -> curve -> recorded-offsets sequence.
+        let journal = journal_with_offsets(0.0, 0.0);
+        let settings = journal_restore_settings(&journal);
+        let fake = FakePatch::new();
+        {
+            let mut state = fake.state.borrow_mut();
+            state["gpuFreqOffsetMhz"] = json!(175.0);
+            state["gpuVoltOffsetV"] = json!(30.0);
+        }
+        apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).unwrap();
+        let state = fake.state.borrow();
+        assert_eq!(state["gpuFreqOffsetMhz"], json!(0.0));
+        assert_eq!(state["gpuVoltOffsetV"], json!(0.0));
+        assert_eq!(state["tempLimitC"], json!(90.0));
+        assert_eq!(state["vfCurve"], serde_json::to_value(&journal.vf.as_ref().unwrap().restore_curve).unwrap());
+    }
+
+    #[test]
+    fn a_nonzero_recorded_offset_is_restored_after_the_curve() {
+        let journal = journal_with_offsets(50.0, 30.0);
+        let settings = journal_restore_settings(&journal);
+        let fake = FakePatch::new();
+        {
+            let mut state = fake.state.borrow_mut();
+            state["gpuFreqOffsetMhz"] = json!(175.0);
+            state["gpuVoltOffsetV"] = json!(30.0);
+        }
+        apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).unwrap();
+        let state = fake.state.borrow();
+        assert_eq!(state["gpuFreqOffsetMhz"], json!(50.0), "the recorded offset lands after the curve");
+        assert_eq!(state["gpuVoltOffsetV"], json!(30.0));
+        assert_eq!(state["vfCurve"], serde_json::to_value(&journal.vf.as_ref().unwrap().restore_curve).unwrap());
+    }
+
+    #[test]
+    fn a_failed_curve_write_stops_before_the_recorded_offsets_with_the_journal_retained() {
+        let journal = journal_with_offsets(50.0, 30.0);
+        let settings = journal_restore_settings(&journal);
+        let fake = FakePatch::new();
+        fake.fail_curve.set(true);
+        let error = apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).unwrap_err();
+        assert!(error.contains("VF curve"), "{error}");
+        let calls = fake.calls.borrow();
+        assert_eq!(calls.len(), 2, "zero leg, curve leg, then stop: {calls:?}");
+        let state = fake.state.borrow();
+        assert_eq!(state["gpuFreqOffsetMhz"], json!(0.0), "offsets are zeroed but NOT yet restored");
+        assert_eq!(state["gpuVoltOffsetV"], json!(0.0));
+    }
+
+    #[test]
+    fn interrupted_run_derives_the_undervolt_tab_from_a_vf_journal() {
+        let journal = mixed_temp_journal();
+        let run = interrupted_run(&journal).expect("a pending sweep journal names its run");
+        assert_eq!(run.mode, "vf");
+        assert_eq!(run.run_id, journal.run_id);
+        assert_eq!(run.device_key, journal.device_key);
+    }
+
+    #[test]
+    fn interrupted_run_derives_the_overclock_tab_and_skips_manual_leases() {
+        let temp = Temp::new();
+        let store = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+        let mut value = record("applying");
+        value["stage"] = json!("core");
+        let core = store.write(&value).and_then(|_| store.read()).unwrap().unwrap();
+        assert_eq!(interrupted_run(&core).unwrap().mode, "core");
+        let manual = stock_manual_lease_document("manual-1", "pci:0x8086:0xe20b");
+        let manual: Journal = serde_json::from_value(manual).unwrap();
+        assert_eq!(interrupted_run(&manual), None, "a manual lease is not an Auto Tuning run");
+    }
+
+    #[test]
+    fn interrupted_run_verified_summary_is_present_from_the_journal_snapshot() {
+        let journal = mixed_temp_journal();
+        let run = interrupted_run(&journal).expect("a pending sweep journal names its run");
+        let verified = run.verified.as_ref().expect("a valid sweep record proves its summary");
+        assert_eq!(verified.target_mhz, journal.target_mhz);
+        assert_eq!(verified.last_verified_mhz, journal.last_verified_mhz);
+        assert_eq!(verified.verified_curve, journal.vf.as_ref().map(|vf| vf.verified_curve.clone()));
+        // The restart-notice payload carries the camelCase summary the
+        // renderer validates; the curve is included when the record has one.
+        let payload = serde_json::to_value(&run).unwrap();
+        assert_eq!(payload["mode"], json!("vf"));
+        assert_eq!(payload["verified"]["targetMhz"], json!(journal.target_mhz));
+        assert_eq!(payload["verified"]["lastVerifiedMhz"], json!(journal.last_verified_mhz));
+        assert!(payload["verified"]["verifiedCurve"].is_array());
+    }
+
+    #[test]
+    fn interrupted_run_verified_summary_omits_the_curve_when_absent() {
+        let temp = Temp::new();
+        let store = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+        let mut value = record("applying");
+        value["stage"] = json!("core");
+        value["targetMhz"] = json!(75);
+        value["lastVerifiedMhz"] = json!(50);
+        let core = store.write(&value).and_then(|_| store.read()).unwrap().unwrap();
+        let run = interrupted_run(&core).unwrap();
+        let verified = run.verified.as_ref().expect("a core sweep still proves its scalar summary");
+        assert_eq!((verified.target_mhz, verified.last_verified_mhz), (75, 50));
+        assert_eq!(verified.verified_curve, None);
+        let payload = serde_json::to_value(&run).unwrap();
+        assert!(payload.get("verified").is_some());
+        assert!(payload["verified"].get("verifiedCurve").is_none(),
+            "an absent curve is omitted, never sent as null or fabricated");
+    }
+
+    #[test]
+    fn interrupted_run_verified_summary_degrades_across_mixed_versions() {
+        // An OLD host payload (no curve field) parses with no curve, so the
+        // renderer's validator yields no VF retest instead of inventing one.
+        let old: InterruptedRunVerified = serde_json::from_value(
+            json!({"targetMhz": 0, "lastVerifiedMhz": 0})).unwrap();
+        assert_eq!(old.verified_curve, None);
+        // A malformed/unknown-field payload is rejected outright.
+        assert!(serde_json::from_value::<InterruptedRunVerified>(
+            json!({"targetMhz": 0, "lastVerifiedMhz": 0, "verifiedCurve": "nope"})).is_err());
+        assert!(serde_json::from_value::<InterruptedRunVerified>(
+            json!({"lastVerifiedMhz": 0})).is_err(), "a missing number is never defaulted");
+        assert!(serde_json::from_value::<InterruptedRunVerified>(
+            json!({"targetMhz": 0, "lastVerifiedMhz": 0, "futureField": 1})).is_err());
+        // An old renderer receiving a new payload just ignores `verified`;
+        // the old notice shape (no verified) stays valid JSON for it.
+        let run = interrupted_run(&mixed_temp_journal()).unwrap();
+        let mut payload = serde_json::to_value(&run).unwrap();
+        payload.as_object_mut().unwrap().remove("verified");
+        assert_eq!(payload["runId"], json!(run.run_id));
+        assert!(payload.get("verified").is_none());
     }
 
     #[test]
@@ -1609,17 +2531,94 @@ mod tests {
     }
 
     #[test]
+    fn admission_rejects_sweep_matching_tuple_bearing_manual_lease_ids() {
+        // B1 (round-4): a pending host-owned manual lease takes precedence
+        // over matching device/run/start identifiers. A sweep-shaped
+        // record reusing the exact lease ids must not replace it via the
+        // same-identity update branch -- updates are sweep-to-sweep only.
+        let temp = Temp::new();
+        let store = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+        store.write_manual_lease(&lkg_lease_record("run-1", CANONICAL_DEVICE, &lkg_tuple())).unwrap();
+        let impostor = json!({
+            "schemaVersion": 1, "runId": "run-1", "deviceKey": CANONICAL_DEVICE,
+            "phase": "applying", "attempt": 0, "targetMhz": 0, "lastVerifiedMhz": 0,
+            "stage": "pl", "stockPowerLimit": 140.0,
+            "startedAt": "2026-12-08T00:00:00Z", "updatedAt": "2026-12-08T00:00:01Z",
+        });
+        let evidence = |_d: &str| Some((vec![
+            VfCurvePoint { voltage_v: 0.8, freq_mhz: 2000.0 },
+            VfCurvePoint { voltage_v: 1.0, freq_mhz: 2500.0 },
+        ], None));
+        let error = store.admit_sweep_record(&impostor, evidence).unwrap_err();
+        assert!(error.contains("manual"), "{error}");
+        let held = store.read().unwrap().unwrap();
+        assert_eq!(held.stage.as_deref(), Some("manual"), "manual lease record unchanged");
+        assert_eq!(held.run_id, "run-1");
+        assert!(store.restore_provenance(CANONICAL_DEVICE, "run-1", "2026-12-08T00:00:00Z").is_none(),
+            "rejected impostor holds no authority");
+    }
+
+    #[test]
+    fn resumed_resolution_cannot_replace_competing_admission() {
+        // B2 (round-4): deterministic pause AFTER manual-lease completion
+        // but BEFORE the retargeted sweep is written. A competing ordinary
+        // admission lands in that window; the resumed resolution routes
+        // through coordinated admission and is rejected -- the competitor
+        // journal and its provenance survive untouched.
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+        let temp = Temp::new();
+        let store = Arc::new(AutoOcJournalStore::new(temp.0.clone()).unwrap());
+        store.write_manual_lease(&manual_stock_record("manual-apply-1")).unwrap();
+        let hardware = FakeSweepHardware::stock();
+        let (paused_tx, paused_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let thread_store = store.clone();
+        let resolution = std::thread::spawn(move || {
+            let (paused_tx, release_rx) = (paused_tx, release_rx);
+            pause_after_next_lease_complete(move || {
+                let _ = paused_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(15));
+            });
+            write_sweep_journal(&thread_store, &hardware, &sweep_pl_record(), "sweep-resolve-1")
+        });
+        paused_rx.recv_timeout(Duration::from_secs(15)).expect("resolution paused after lease completion");
+        assert!(store.read().unwrap().is_none(), "manual lease completed in the pause window");
+        let mut competitor = sweep_pl_record();
+        competitor["runId"] = json!("competitor-1");
+        competitor["startedAt"] = json!("t-comp");
+        competitor["updatedAt"] = json!("t-comp");
+        let curves = || (vec![
+            VfCurvePoint { voltage_v: 0.8, freq_mhz: 2000.0 },
+            VfCurvePoint { voltage_v: 1.0, freq_mhz: 2500.0 },
+        ], None);
+        store.admit_sweep_record(&competitor, |_d: &str| Some(curves())).unwrap();
+        release_tx.send(()).unwrap();
+        let resumed = resolution.join().unwrap();
+        assert!(resumed.is_err(), "resumed resolution must not replace the competitor: {resumed:?}");
+        let held = store.read().unwrap().unwrap();
+        assert_eq!(held.run_id, "competitor-1", "competitor journal survives");
+        let provenance = store.restore_provenance(LEGACY_ALIAS, "competitor-1", "t-comp").unwrap();
+        assert!(!provenance.retired && !provenance.capture_failed && !provenance.baseline_target_curve.is_empty());
+        assert!(store.restore_provenance(LEGACY_ALIAS, "auto-oc-1", "2026-12-08T00:00:00Z").is_none(),
+            "losing resolution publishes no authority");
+    }
+
+    #[test]
     fn a_pending_sweep_record_is_never_treated_as_a_manual_lease() {
         let temp = Temp::new();
         let store = AutoOcJournalStore::new(temp.0.clone()).unwrap();
         store.write(&vf_record("soaking")).unwrap();
         let hardware = FakeSweepHardware::stock();
-        let written = write_sweep_journal(
-            &store, &hardware, &sweep_pl_record(), "sweep-resolve-1").unwrap();
-        assert_eq!(written["stage"], json!("pl"));
+        // B2: the resolution entry routes through coordinated admission --
+        // a pending sweep under another identity rejects instead of
+        // being generically overwritten (no resolution ran).
+        let error = write_sweep_journal(
+            &store, &hardware, &sweep_pl_record(), "sweep-resolve-1").unwrap_err();
+        assert!(error.contains("pending"), "{error}");
         assert_eq!(hardware.writes.load(std::sync::atomic::Ordering::SeqCst), 0,
             "no resolution ran for a sweep record");
-        assert_eq!(store.read().unwrap().unwrap().stage.as_deref(), Some("pl"));
+        assert_eq!(store.read().unwrap().unwrap().stage.as_deref(), Some("vf"), "pending sweep unchanged");
     }
     #[test]
     fn a_generic_write_cannot_mutate_a_manual_lease_even_with_matching_ids() {
@@ -1818,5 +2817,79 @@ mod tests {
         assert_eq!(io.applies.get(), 0, "a proven stock tuple is not rewritten");
         assert_eq!(io.clears.get(), 1);
         assert!(store.read().unwrap().is_none());
+    }
+    #[test]
+    fn restore_provenance_is_first_capture_wins_device_bound_and_clearable() {
+        // B1.1/B1.3 provenance: two independent native obligations
+        // (original LIVE baseline, STOCK) are committed only on
+        // admission. Same-key recapture never replaces the first
+        // capture; clearing tombstones the key so a replayed run id
+        // cannot resurrect authority while retained; a genuinely new admission
+        // (different key) replaces a retired/active record.
+        let temp = Temp::new();
+        let store = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+        let baseline = vec![
+            VfCurvePoint { voltage_v: 0.8, freq_mhz: 2000.0 },
+            VfCurvePoint { voltage_v: 1.0, freq_mhz: 2500.0 },
+        ];
+        let stock = vec![
+            VfCurvePoint { voltage_v: 0.8, freq_mhz: 1900.0 },
+            VfCurvePoint { voltage_v: 1.0, freq_mhz: 2400.0 },
+        ];
+        let forged = vec![
+            VfCurvePoint { voltage_v: 0.8, freq_mhz: 2100.0 },
+            VfCurvePoint { voltage_v: 1.0, freq_mhz: 2500.0 },
+        ];
+        // Admission flow: journal admitted first, begin placeholder,
+        // then complete from native evidence (journal revalidated).
+        store.write(&record("applying")).unwrap();
+        let device = "pci:0x8086:0xe20b";
+        let run = "auto-oc-1";
+        let started = "2026-11-30T00:00:00Z";
+        let placeholder = store.begin_restore_admission(device, run, started).unwrap();
+        assert!(placeholder.baseline_target_curve.is_empty() && !placeholder.retired && !placeholder.capture_failed,
+            "placeholder authorizes nothing until completed");
+        let first = store.complete_restore_capture(device, run, started, Some((baseline.clone(), Some(stock.clone())))).unwrap().unwrap();
+        assert_eq!(first.baseline_target_curve, baseline);
+        assert_eq!(first.stock_target_curve.as_deref(), Some(stock.as_slice()));
+        assert!(!first.retired && !first.capture_failed);
+        let again = store.complete_restore_capture(device, run, started, Some((forged.clone(), None))).unwrap().unwrap();
+        assert_eq!(again.baseline_target_curve, baseline, "same-key completion never replaces the admission capture");
+        assert_eq!(store.restore_provenance(device, run, started).unwrap().baseline_target_curve, baseline);
+        assert!(store.restore_provenance(device, run, "t1").is_none(), "started_at binds the capture");
+        assert!(store.restore_provenance("gpu-b", run, started).is_none(), "device binds the capture");
+        assert!(store.restore_provenance(device, "run-2", started).is_none(), "run id binds the capture");
+        // Clearing tombstones by run id; replay of the same identity
+        // cannot recapture while retained (begin/complete return the tombstone).
+        store.clear_restore_provenance(run).unwrap();
+        assert!(store.restore_provenance(device, run, started).unwrap().retired);
+        let replay_begin = store.begin_restore_admission(device, run, started).unwrap();
+        assert!(replay_begin.retired, "retired identity cannot be recaptured");
+        let replay_complete = store.complete_restore_capture(device, run, started, Some((baseline.clone(), Some(stock.clone())))).unwrap().unwrap();
+        assert!(replay_complete.retired && replay_complete.baseline_target_curve == baseline,
+            "replay completion leaves the tombstone unchanged");
+    }
+
+    #[test]
+    fn interrupted_retirement_keeps_journal_and_retries_safely() {
+        // B1.1c: retirement precedes journal removal. An injected
+        // retirement failure leaves the journal in place (retryable);
+        // the retry tombstones first, then removes the journal.
+        let temp = Temp::new();
+        let store = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+        let baseline = vec![
+            VfCurvePoint { voltage_v: 0.8, freq_mhz: 2000.0 },
+            VfCurvePoint { voltage_v: 1.0, freq_mhz: 2500.0 },
+        ];
+        store.write(&record("soaking")).unwrap();
+        store.capture_restore_provenance("pci:0x8086:0xe20b", "auto-oc-1", "2026-11-30T00:00:00Z", &baseline, None).unwrap();
+        let journal = store.read().unwrap().unwrap();
+        fail_next_provenance_retire();
+        assert!(store.clear_if_matches(&journal).is_err(), "retirement failure surfaces");
+        assert!(store.read().unwrap().is_some(), "journal survives a failed retirement (retire-before-delete)");
+        assert!(!store.restore_provenance("pci:0x8086:0xe20b", "auto-oc-1", "2026-11-30T00:00:00Z").unwrap().retired);
+        store.clear_if_matches(&journal).unwrap();
+        assert!(store.read().unwrap().is_none(), "retry removes the journal after tombstoning");
+        assert!(store.restore_provenance("pci:0x8086:0xe20b", "auto-oc-1", "2026-11-30T00:00:00Z").unwrap().retired);
     }
 }

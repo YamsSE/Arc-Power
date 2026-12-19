@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.4.2 — 2026-12-17
+
+### Added
+
+- **Review Auto Tuning results before they are applied.** A finished run keeps the tested settings live but unsaved and opens an **Auto Tune Result** panel above the dialog with a **Setting | Stock | Apply | Safe** comparison. **Apply Auto Tune** applies the tested settings, **Apply Safe Auto Tune** applies one tuner step safer (not re-tested), and **Dismiss** restores the settings from before the run.
+- **RGB lighting for the Intel Arc A770 Limited Edition.** A new RGB lighting page provides native USB-HID RGB controls, profiles and startup lighting options for the A770 Limited Edition. ASRock and Acer cards get a launch shortcut for their vendor lighting software, and other GPUs show an unsupported state.
+- **Collapsible cards across the app.** Monitoring (Stability test, Metrics), Profiles (Start at boot, Profiles, Installed Games), Arc Sleep (Runtime summary, Idle Cap, Load Adaptive, Base FPS Cap) and Graphics (Display Effects) cards can now be collapsed, alongside the existing collapsible Tuning Controls/Fan Curve and Recording sections. Cards start expanded, remember their state per card, and toggle without rebuilding content or losing live data or drafts. Arc Sleep gains the Runtime summary card and moves its enable switches into the card bodies.
+- **Arc Classic theme and bottom dock.** Arc Classic is the new default theme, joining dark, midnight, light, red and yellow. Navigation uses a floating bottom dock, while Arc Classic keeps the classic sidebar layout.
+- **QSV recording options.** Target usage, Keyframes and B-Frames can now be configured for Intel QSV recording.
+- **Monitoring log folder picker.** The log folder can be changed from Monitoring with a Change… picker; the FPS and frame-pacing card is removed.
+- **What's New and build info.** Settings includes a What's New view and shows the build commit.
+
+### Changed
+
+- **Stability test naming and copy.** Stability Lab/Stress Test is now Stability test, with a one-line duration, load and interval summary. D3D12 copy-engine workloads are validated and reported with diagnostics, including an inconclusive warning when copy-engine evidence is missing or out of range.
+- **Clearer Auto Tuning and Auto Undervolt results.** Runs recover from a single TDR by retesting the prior step, VRAM read-back marks unverified values instead of echoing the request, and recovery-journal cleanup failures are retried once and reported as a warning. Validation terminal messages now distinguish `Validation completed without a passing result` from `Validation completion not verified`.
+
+### Fixed
+
+- **Driver Library catalog and layout.** The Driver Library handles Intel's updated catalog template and rollback layout.
+- **B390/Panther Lake graphics and recording fixes.** Graphics and recorder paths were fixed for B390 (Panther Lake); B390 is not yet claimed as supported and tuning writes remain held.
+- **VF apply restores the original offset.** A failed legacy VF curve apply now restores the original core offsets instead of the requested ones.
+- **A-series -200 mV voltage floor.** The Alchemist (DG2/A-series) floor now applies to both stock and advanced control shapes.
+- **Dialogs close on Escape and restore focus.**
+- **Error toasts persist until dismissed**, and overlay/editor cleanup was tightened.
+- **Electron development host removed.** The remaining Electron dev host and dependency were removed; release builds were already Electron-free.
+
 ## 1.4.1 — 2026-12-11
 
 ### Fixed
@@ -15,7 +42,7 @@
 
 ### Added
 
-- **Auto Tuning, for B570 and B580.** It finds a stable overclock and undervolt: power limit, a +30 mV voltage offset, core in 25 MHz steps to +175 MHz, then VRAM in 25 MHz steps to 2500 MHz, validated in one 60 s run. Needs an elevated packaged build, and every apply is journalled and verified by read-back.
+- **Auto Tuning, for B570 and B580.** It finds a stable overclock and undervolt: power limit, a +30 mV voltage offset, core in 25 MHz steps to +175 MHz, then VRAM in 25 MHz steps to 2500 MHz, validated by 60 s final checks (core, then the combined core + VRAM tuple). Runs in any build, release included, when Arc Power is elevated on a real host, and every apply is journalled and verified by read-back.
 - **New Overlay Editor.** The Layouts, Stats and Appearance cards are gone, replaced by one editor that holds the renderer picker, your saved layouts, a searchable metric picker and the visual options in a single view. The editor previews layouts with the HUD's own formatter, so the preview and the in-game overlay cannot drift apart. Layouts are assembled from up to 12 rows of 32 stats with per-row alignment, gaps and an 8 px grid, and anything saved before this release opens as the old six-line stack and migrates on the first save.
 - **Per-game session summaries.** Duration, average and min/max FPS, 1% low, GPU temperature, power, utilisation and VRAM peak, following the game process rather than the window.
 - **Tray quick actions**, listing saved profiles with the active one checked, plus recording, Instant Replay and overlay toggles.

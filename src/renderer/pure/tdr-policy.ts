@@ -35,14 +35,14 @@ export const TDR_REVERT_WRITTEN = 'Revert written.';
  *  and an outside edit both need the same restart, so the note never claims a
  *  specific value or direction. */
 export const TDR_RESTART_NOTE =
-  'Restart Windows to apply the TDR policy change — the current boot still uses its boot-time TDR policy.';
+  'Restart Windows — this boot keeps its boot-time TDR policy.';
 
 /**
  * Shown when the host publishes no verdict at all (Electron/mock dev broker).
  * This is a note, never a "safe" claim: the gate cannot confirm the timeout.
  */
 export const TDR_DEV_UNKNOWN_NOTE =
-  'TDR policy unknown (dev build): this host publishes no TDR verdict, so the safe GPU timeout cannot be confirmed.';
+  'TDR policy unknown (dev build) — safe timeout unconfirmed.';
 
 export const TDR_UNSAFE_HEADLINE = 'TDR policy unsafe';
 export const TDR_UNKNOWN_HEADLINE = 'TDR policy unknown';
@@ -73,7 +73,7 @@ export function tdrPolicyGate(policy: StabilityTdrPolicy | null | undefined): Td
   if (!policy) {
     return unknownGate(
       'tdr-policy-unknown',
-      'The host did not report a TDR policy verdict; long-run tuning stays blocked until it can be assessed.',
+      'No TDR policy verdict reported. Tuning stays blocked.',
     );
   }
   const code = typeof policy.code === 'string' && policy.code.length > 0 ? policy.code : null;

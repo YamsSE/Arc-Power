@@ -199,11 +199,11 @@ pub fn flush_now() {
     }
 }
 
-pub(crate) fn append(sample: &[(String, WireValue)]) -> Value {
+pub(crate) fn append(sample: &[(String, WireValue)], persisted_dir: Option<&str>) -> Value {
     ensure_flush_thread();
     let result = (|| {
         let now = local_now()?;
-        let dir = log_dir()?;
+        let dir = effective_log_dir(persisted_dir)?;
         let mut state = MONITOR_LOG.get_or_init(|| Mutex::new(MonitorLog::new()))
             .lock().map_err(|_| "monitor log lock is poisoned".to_owned())?;
         state.append(sample, &dir, now)
@@ -214,8 +214,11 @@ pub(crate) fn append(sample: &[(String, WireValue)]) -> Value {
     }
 }
 
-fn log_dir() -> Result<PathBuf, String> {
+pub(crate) fn effective_log_dir(persisted_dir: Option<&str>) -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("RID_MOCK_LOG_DIR").filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    if let Some(dir) = persisted_dir.filter(|text| super::settings::is_absolute_win32_path(text)) {
         return Ok(PathBuf::from(dir));
     }
     known_folder_path(KnownFolder::Documents)

@@ -8,6 +8,9 @@ export const RECORDING_AUDIO_SOURCE_MODES = Object.freeze(['system', 'custom']);
 export const RECORDING_CAPTURE_TARGET_TYPES = Object.freeze(['display', 'window']);
 export const RECORDING_CAPTURE_COLOR_MODES = Object.freeze(['auto', 'sdr', 'hdr']);
 export const RECORDING_RATE_CONTROLS = Object.freeze(['CBR', 'VBR', 'CQP', 'ICQ']);
+export const RECORDING_KEYFRAME_INTERVAL_SEC_VALUES = Object.freeze([1, 2, 4, 6]);
+export const RECORDING_TARGET_USAGES = Object.freeze(['quality', 'balanced', 'speed']);
+export const RECORDING_BFRAMES_VALUES = Object.freeze([0, 1, 2, 3]);
 export const RECORDING_RATE_CONTROL_QUALITY_MIN = 1;
 export const RECORDING_RATE_CONTROL_QUALITY_MAX = 63;
 // The texture-sharing QSV encoders can only consume frames created on the
@@ -95,6 +98,12 @@ export const DEFAULT_RECORDING_SETTINGS = Object.freeze({
   bitrateKbps: 8000,
   maxBitrateKbps: 8000,
   rateControlQuality: 23,
+  // Intel QSV-only encoder tuning. Null means Auto: the payload builders
+  // keep the established per-codec defaults (keyint 1s H.264 / 2s else,
+  // B-frames 0 / 3, plugin TU4 vs built-in quality) byte-identically.
+  keyframeIntervalSec: null,
+  targetUsage: null,
+  bFrames: null,
   captureTarget: {
     type: 'display',
     displayId: 'primary',
@@ -106,8 +115,6 @@ export const DEFAULT_RECORDING_SETTINGS = Object.freeze({
   },
   captureColorMode: 'auto',
   showCursor: false,
-  // Retained for legacy recording settings; the user preference lives in Settings.
-  memorySavingMode: false,
   replayLengthSec: 30,
   instantReplayAutoStart: false,
   replayMarkersEnabled: true,
@@ -150,6 +157,91 @@ export function normalizeDxgiLuid(value) {
   const high = parsePart(match[1]);
   const low = parsePart(match[2]);
   return high === null || low === null ? null : formatDxgiLuid({ high, low });
+}
+
+/** One LUID part, gated like TS luidPartOf but stricter on bare strings:
+ *  numbers keep the safe-integer check; strings must be decimal digits or
+ *  0x-prefixed hex. Every other type (boolean, null, object) and every
+ *  other string form ("", "1e3", ...) is rejected, never Number()-coerced. */
+function recordingLuidPart(value) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? value : null;
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (!/^-?(?:0x[0-9a-f]+|\d+)$/i.test(text)) return null;
+  const number = Number.parseInt(text, /^-?0x/i.test(text) ? 16 : 10);
+  return Number.isSafeInteger(number) ? number : null;
+}
+
+/** Normalize any LUID-bearing shape (hex/dec pair, {low,high}, [low,high])
+ *  to Ascent's hex pair. Malformed values return null, never coerced. */
+export function normalizeRecordingLuid(value) {
+  if (typeof value === 'string') return normalizeDxgiLuid(value);
+  if (Array.isArray(value) && value.length >= 2) {
+    const low = recordingLuidPart(value[0]);
+    const high = recordingLuidPart(value[1]);
+    return low === null || high === null ? null : formatDxgiLuid({ low, high });
+  }
+  if (value && typeof value === 'object') {
+    const low = value.low ?? value.LowPart ?? value.lowPart;
+    const high = value.high ?? value.HighPart ?? value.highPart;
+    if (low === undefined || high === undefined) return null;
+    const lowNumber = recordingLuidPart(low);
+    const highNumber = recordingLuidPart(high);
+    return lowNumber === null || highNumber === null
+      ? null
+      : formatDxgiLuid({ low: lowNumber, high: highNumber });
+  }
+  return null;
+}
+
+/** Unified device LUID precedence: osLuid/osController.luid -> luid ->
+ *  adapterLuid -> utilizationLuid. First normalizable candidate wins. */
+export function recordingDeviceLuid(device) {
+  if (!device || typeof device !== 'object') return null;
+  const candidates = [device.osLuid, device.osController?.luid, device.luid, device.adapterLuid, device.utilizationLuid];
+  for (const candidate of candidates) {
+    const luid = normalizeRecordingLuid(candidate);
+    if (luid) return luid;
+  }
+  return null;
+}
+
+/** Probe-usable encoder ids from a vid_encs/state inventory: raw valid==true
+ *  rows and processed probeValid rows, excluding start-rejected rows. */
+export function recordingProbeUsableEncoderIds(encoders) {
+  const usable = new Set();
+  for (const encoder of Array.isArray(encoders) ? encoders : []) {
+    if (!encoder || typeof encoder.type !== 'string' || !encoder.type) continue;
+    if (encoder.startTested === true && encoder.startSupported === false) continue;
+    if (encoder.probeValid === false) continue;
+    if (encoder.valid === true || encoder.probeValid === true) usable.add(encoder.type);
+  }
+  return usable;
+}
+
+/** Resolve the runtime encoder id, validating a proposed _soft variant
+ *  against the probe-usable set when an inventory is supplied. Falls back
+ *  to the texture/display id when usable; otherwise fails specifically. */
+export function recordingValidatedRuntimeEncoderId(encoderId, displayActive, encoders) {
+  const proposed = recordingRuntimeEncoderIdForTarget(encoderId, displayActive);
+  if (!Array.isArray(encoders)) return proposed;
+  const usable = recordingProbeUsableEncoderIds(encoders);
+  if (usable.has(proposed)) return proposed;
+  if (proposed !== encoderId && usable.has(encoderId)) return encoderId;
+  const error = new Error(`Runtime encoder '${proposed}' is not reported usable by the recording runtime. Usable encoders: ${[...usable].join(', ') || 'none'}.`);
+  error.code = 'UNSUPPORTED_ENCODER';
+  throw error;
+}
+
+/** The only adapter_target shape ever sent to Ascent: a resolved LUID. */
+export function recordingAdapterTargetPayload(target) {
+  if (!target || typeof target !== 'object') return null;
+  const candidates = [target.luid, target.adapterLuid, target.adapter_luid, target.utilizationLuid, target.l, target.osLuid, target.osController?.luid];
+  for (const candidate of candidates) {
+    const luid = normalizeRecordingLuid(candidate);
+    if (luid) return { luid };
+  }
+  return null;
 }
 
 export function recordingBitrateRange(resolution = DEFAULT_RECORDING_SETTINGS.resolution) {
@@ -371,6 +463,10 @@ export function normalizeRecordingSettings(raw = {}) {
     ? Math.min(qualityMax, Math.max(RECORDING_RATE_CONTROL_QUALITY_MIN, source.rateControlQuality))
     : DEFAULT_RECORDING_SETTINGS.rateControlQuality;
   const replayLength = Number.isFinite(source.replayLengthSec) ? Math.round(source.replayLengthSec) : DEFAULT_RECORDING_SETTINGS.replayLengthSec;
+  const keyframeIntervalSec = RECORDING_KEYFRAME_INTERVAL_SEC_VALUES.includes(source.keyframeIntervalSec)
+    ? source.keyframeIntervalSec : null;
+  const targetUsage = RECORDING_TARGET_USAGES.includes(source.targetUsage) ? source.targetUsage : null;
+  const bFrames = RECORDING_BFRAMES_VALUES.includes(source.bFrames) ? source.bFrames : null;
   const hotkeys = source.hotkeys && typeof source.hotkeys === 'object' ? source.hotkeys : {};
   // Prefer an explicitly saved toggle, including an empty value. For older
   // settings, retain a customized Start key; if Start is still the historic
@@ -395,12 +491,14 @@ export function normalizeRecordingSettings(raw = {}) {
     bitrateKbps: bitrate,
     maxBitrateKbps: maxBitrate,
     rateControlQuality: quality,
+    keyframeIntervalSec,
+    targetUsage,
+    bFrames,
     captureTarget: normalizeRecordingCaptureTarget(source.captureTarget),
     captureColorMode: RECORDING_CAPTURE_COLOR_MODES.includes(source.captureColorMode)
       ? source.captureColorMode
       : DEFAULT_RECORDING_SETTINGS.captureColorMode,
     showCursor: source.showCursor === true,
-    memorySavingMode: source.memorySavingMode === true,
     replayLengthSec: Math.min(3600, Math.max(5, replayLength)),
     audio: normalizeRecordingAudioSettings({ ...DEFAULT_RECORDING_SETTINGS.audio, ...(source.audio ?? {}) }),
     hotkeys: {

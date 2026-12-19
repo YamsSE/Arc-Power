@@ -1,0 +1,107 @@
+{
+  "_provenance": {
+    "captureScript": "src-tauri/tests/mock-golden/capture.mjs",
+    "nodeVersion": "v24.22.1",
+    "date": "2026-12-16",
+    "featureset": "b580",
+    "sourceHashes": {
+      "src/main/ipc-core.js": "sha256:3151254efb1cd1611a5faa4298cb4d1a2c8956fa91ede2a39791abcfe3bb18cb",
+      "src/main/backend/mock-backend.js": "sha256:1cd1c656d34d904ec5b18197a918641b0711084c888fb650fa2d21d7434598ec",
+      "src/main/backend/featuresets.js": "sha256:1aad06b1e8f62b6717ee0da9c87a38c917bd1b21d47d44da4c5f0f6a53fc0ef8",
+      "mock/featuresets/b580.json": "sha256:003d92f0ef7d55fdff908cb72b235a68e1b6617659b42fbaf683ce6380013286"
+    }
+  },
+  "channel": "profiles-save",
+  "case": "profiles-save",
+  "request": {
+    "args": [
+      {
+        "id": "golden-profile",
+        "name": "Golden Profile",
+        "ocOnBoot": false,
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "settings": {
+          "powerLimitW": 100
+        }
+      }
+    ]
+  },
+  "response": {
+    "profiles": [
+      {
+        "id": "golden-profile",
+        "name": "Golden Profile",
+        "createdAt": "<timestamp>",
+        "settings": {
+          "powerLimitW": 100
+        },
+        "ocOnBoot": false,
+        "schemaVersion": 3
+      }
+    ],
+    "settings": {
+      "waiverAccepted": true,
+      "ocOnBoot": false,
+      "activeProfileId": null,
+      "ocMode": "advanced",
+      "advancedModeAccepted": false,
+      "startWithWindows": false,
+      "startMinimized": false,
+      "closeToTray": false,
+      "monitorLogToFile": false,
+      "deviceId": 0,
+      "deviceKey": "pci:0x8086:0xe20b@0000:03:00.0",
+      "theme": "classic",
+      "overlayEnabled": false,
+      "overlayHotkeyLetter": "Alt+F8",
+      "postprocessScaleHotkey": "Alt+F10",
+      "overlayPosition": "top-left",
+      "overlayScale": 1,
+      "overlayColor": "#ffffff",
+      "overlayLabelColor": "#ffffff",
+      "overlayValueColor": "#ffffff",
+      "overlayTemperatureUnit": "C",
+      "overlayDeviceKeys": null,
+      "overlayStats": [
+        "cpu-util",
+        "cpu-temp",
+        "cpu-power",
+        "memory-util",
+        "gpu-util",
+        "gpu-temp",
+        "gpu-power",
+        "gpu-vram",
+        "fps",
+        "api",
+        "frametime"
+      ],
+      "overlayBgEnabled": false,
+      "overlayBgColor": "#000000",
+      "overlayBgOpacity": 0.5,
+      "overlayChipNames": false,
+      "overlayPollMs": 600,
+      "overlayTheme": "classic",
+      "overlayRecordingPill": false,
+      "recordingToastsEnabled": false,
+      "arcSleep": {
+        "idleEnabled": false,
+        "adaptiveEnabled": false,
+        "idleAfterSeconds": 300,
+        "idleFps": 30,
+        "adaptiveMinFps": 60,
+        "adaptiveMaxFps": 144,
+        "adaptiveTargetLoadPct": 85
+      },
+      "arcSleepFrameLimitBase": null,
+      "arcSleepJournal": null,
+      "arcSleepPendingBaseDisable": false,
+      "arcSleepPendingBaseDisableExpected": null,
+      "advancedOverlayEnabled": false,
+      "advancedOverlayHotkeyLetter": "Alt+F9",
+      "advancedOverlayPosition": "right",
+      "ocModes": {
+        "pci:0x8086:0xe20b@0000:03:00.0": "advanced"
+      }
+    }
+  }
+}

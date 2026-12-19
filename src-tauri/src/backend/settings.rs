@@ -9,9 +9,13 @@ use std::collections::BTreeSet;
 /// cadence, so the Rust and renderer defaults cannot drift apart.
 pub const TELEMETRY_POLL_MS_DEFAULT: u64 = 600;
 
+/// The stock UI theme. It must stay `THEMES[0]`; every host mirror is pinned to
+/// it by test/theme-mirror.test.js.
+pub const DEFAULT_THEME: &str = "classic";
+
 /// The persisted UI themes. The settings patch validator reuses this list so a
 /// garbage `theme` patch keeps the current value instead of resetting it.
-pub(crate) const THEMES: &[&str] = &["dark", "midnight", "light", "red", "yellow"];
+pub(crate) const THEMES: &[&str] = &["classic", "dark", "midnight", "light", "red", "yellow"];
 const POSITIONS: &[&str] = &["top-left", "top-right", "bottom-left", "bottom-right"];
 const STATS: &[&str] = &["fps", "fps-avg", "fps-01pct-low", "fps-1pct-low", "fps-99pct", "api", "cpu-util", "cpu-clock", "cpu-temp", "cpu-power", "memory-util", "gpu-util", "gpu-clock", "gpu-voltage", "gpu-temp", "gpu-power", "gpu-fan", "gpu-mem-clock", "gpu-vram", "gpu-vram-temp", "frametime"];
 const DEFAULT_STATS: &[&str] = &["cpu-util", "cpu-temp", "cpu-power", "memory-util", "gpu-util", "gpu-temp", "gpu-power", "gpu-vram", "fps", "api", "frametime"];
@@ -144,18 +148,32 @@ fn arc_sleep(value: Option<&Value>) -> Value {
 /// missing-settings envelope. Optional additive fields stay absent unless the
 /// input contained them. Non-object JSON matches JS boxed-property defaults.
 /// oc_mode_default follows ProfileStore constructor normalization.
+pub(crate) fn is_absolute_win32_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        || value.starts_with("\\\\")
+}
+
+/// The additive log directory: only a non-empty absolute Win32 path string
+/// survives; anything else is treated as unset (the Documents default).
+pub(crate) fn valid_monitor_log_dir(value: Option<&Value>) -> Option<String> {
+    value.and_then(Value::as_str)
+        .filter(|text| is_absolute_win32_path(text))
+        .map(str::to_owned)
+}
+
 pub fn normalize_settings(data: Option<&Value>, oc_mode_default: &str) -> Value {
     let data = data.filter(|v| !v.is_null());
     let get = |key| data.and_then(Value::as_object).and_then(|v| v.get(key));
     let mut out = Map::new();
-    for key in ["waiverAccepted", "ocOnBoot", "advancedModeAccepted", "startWithWindows", "startMinimized", "closeToTray", "monitorLogToFile", "memorySavingMode", "overlayEnabled", "overlayBgEnabled", "overlayChipNames", "overlayRecordingPill", "recordingToastsEnabled", "arcSleepPendingBaseDisable", "advancedOverlayEnabled"] {
+    for key in ["waiverAccepted", "ocOnBoot", "advancedModeAccepted", "startWithWindows", "startMinimized", "closeToTray", "monitorLogToFile", "overlayEnabled", "overlayBgEnabled", "overlayChipNames", "overlayRecordingPill", "recordingToastsEnabled", "arcSleepPendingBaseDisable", "advancedOverlayEnabled"] {
         out.insert(key.into(), json!(true_value(get(key))));
     }
     out.insert("activeProfileId".into(), get("activeProfileId").filter(|v| v.is_string()).cloned().unwrap_or(Value::Null));
     out.insert("ocMode".into(), enum_value(get("ocMode"), &["advanced", "stock"], if oc_mode_default == "advanced" {"advanced"} else {"stock"}));
     out.insert("deviceId".into(), get("deviceId").filter(|_| integer(get("deviceId"), f64::MAX)).cloned().unwrap_or(Value::Null));
     out.insert("deviceKey".into(), get("deviceKey").filter(|v| v.as_str().is_some_and(|s| !s.is_empty())).cloned().unwrap_or(Value::Null));
-    out.insert("theme".into(), enum_value(get("theme"), THEMES, "dark"));
+    out.insert("theme".into(), enum_value(get("theme"), THEMES, DEFAULT_THEME));
     out.insert("overlayHotkeyLetter".into(), hotkey(get("overlayHotkeyLetter"), "Alt+F8", true, false));
     out.insert("postprocessScaleHotkey".into(), hotkey(get("postprocessScaleHotkey"), "Alt+F10", false, false));
     out.insert("advancedOverlayHotkeyLetter".into(), hotkey(get("advancedOverlayHotkeyLetter"), "Alt+F9", true, true));
@@ -184,7 +202,12 @@ pub fn normalize_settings(data: Option<&Value>, oc_mode_default: &str) -> Value 
     out.insert("arcSleepPendingBaseDisableExpected".into(), expected);
     for (key, modes) in [("activeProfileIds", false), ("ocModes", true)] { if get(key).is_some() { out.insert(key.into(), normalized_map(get(key), modes)); } }
     if get("monitorLogMetrics").is_some() { out.insert("monitorLogMetrics".into(), filtered_strings(get("monitorLogMetrics"), Some(LOG_METRICS), json!(LOG_METRICS))); }
+    if let Some(dir) = valid_monitor_log_dir(get("monitorLogDir")) { out.insert("monitorLogDir".into(), json!(dir)); }
     if get("rtssOnBoot").is_some() { out.insert("rtssOnBoot".into(), json!(true_value(get("rtssOnBoot")))); }
+    if let Some(version) = get("lastSeenChangelogVersion").and_then(Value::as_str) { out.insert("lastSeenChangelogVersion".into(), json!(version)); }
+    // Dedicated navbar-intro marker (never the changelog marker): strings are
+    // kept verbatim; absent/garbage stays absent for old files.
+    if let Some(version) = get("navIntroSeenVersion").and_then(Value::as_str) { out.insert("navIntroSeenVersion".into(), json!(version)); }
     if get("overlayRenderer").is_some() { out.insert("overlayRenderer".into(), overlay_renderer(get("overlayRenderer"))); }
     Value::Object(out)
 }
@@ -243,6 +266,44 @@ mod tests {
         assert_eq!(output["monitorLogMetrics"], json!([]));
         assert_eq!(output["rtssOnBoot"], false);
         assert_eq!(output["overlayRenderer"], "rtss");
+    }
+
+    #[test]
+    fn monitor_log_dir_keeps_only_absolute_win32_paths() {
+        assert!(normalize_settings(Some(&json!({"theme": "light"})), "stock").get("monitorLogDir").is_none(), "absent stays absent for old files");
+        assert_eq!(normalize_settings(Some(&json!({"monitorLogDir": "C:\\Logs\\ArcPower"})), "stock")["monitorLogDir"], json!("C:\\Logs\\ArcPower"));
+        assert_eq!(normalize_settings(Some(&json!({"monitorLogDir": "\\\\server\\share\\logs"})), "stock")["monitorLogDir"], json!("\\\\server\\share\\logs"));
+        for garbage in [json!("relative\\path"), json!(""), json!(42), json!(null), json!(["C:\\Logs"])] {
+            assert!(normalize_settings(Some(&json!({"monitorLogDir": garbage})), "stock").get("monitorLogDir").is_none(), "garbage {garbage} is treated as unset");
+        }
+    }
+
+    #[test]
+    fn last_seen_changelog_version_round_trips_verbatim_or_stays_absent() {
+        let old = normalize_settings(Some(&json!({"theme": "light"})), "stock");
+        assert!(old.get("lastSeenChangelogVersion").is_none(), "absent stays absent for old files");
+        let kept = normalize_settings(Some(&json!({"lastSeenChangelogVersion": " 1.4.1 ", "theme": "light"})), "stock");
+        assert_eq!(kept["lastSeenChangelogVersion"], " 1.4.1 ", "strings are kept verbatim (no trim)");
+        assert_eq!(kept["theme"], "light");
+        let dropped = normalize_settings(Some(&json!({"lastSeenChangelogVersion": 42, "theme": "light"})), "stock");
+        assert!(dropped.get("lastSeenChangelogVersion").is_none(), "non-strings drop without dropping siblings");
+        assert_eq!(dropped["theme"], "light");
+    }
+
+    #[test]
+    fn nav_intro_seen_version_round_trips_verbatim_or_stays_absent() {
+        let old = normalize_settings(Some(&json!({"theme": "light"})), "stock");
+        assert!(old.get("navIntroSeenVersion").is_none(), "absent stays absent for old files");
+        let kept = normalize_settings(Some(&json!({"navIntroSeenVersion": "1.4.2", "theme": "light"})), "stock");
+        assert_eq!(kept["navIntroSeenVersion"], "1.4.2");
+        assert_eq!(kept["theme"], "light");
+        let dropped = normalize_settings(Some(&json!({"navIntroSeenVersion": 42, "theme": "light"})), "stock");
+        assert!(dropped.get("navIntroSeenVersion").is_none(), "non-strings drop without dropping siblings");
+        assert_eq!(dropped["theme"], "light");
+        // The intro marker is independent from the changelog marker.
+        let both = normalize_settings(Some(&json!({"lastSeenChangelogVersion": "1.4.1", "navIntroSeenVersion": "1.4.2"})), "stock");
+        assert_eq!(both["lastSeenChangelogVersion"], "1.4.1");
+        assert_eq!(both["navIntroSeenVersion"], "1.4.2");
     }
 
     #[test]

@@ -49,7 +49,7 @@ pub fn prepare_settings_write(
     for key in [
         "waiverAccepted", "ocOnBoot", "activeProfileId", "ocMode", "advancedModeAccepted",
         "startWithWindows", "startMinimized", "closeToTray", "monitorLogToFile",
-        "deviceId", "deviceKey", "theme", "memorySavingMode", "overlayEnabled",
+        "deviceId", "deviceKey", "theme", "overlayEnabled",
         "overlayHotkeyLetter", "postprocessScaleHotkey", "overlayPosition", "overlayScale",
         "overlayColor", "overlayLabelColor", "overlayValueColor", "overlayTemperatureUnit",
         "overlayDeviceKeys", "overlayStats", "overlayBgEnabled", "overlayBgColor",
@@ -61,9 +61,6 @@ pub fn prepare_settings_write(
     }
     // Save uses ?? null here; read normalization accepts strings only.
     persisted.insert("activeProfileId".into(), settings.get("activeProfileId").cloned().unwrap_or(Value::Null));
-    let memory_saving = json!(is_true(settings.get("memorySavingMode").or_else(|| cached.get("memorySavingMode"))));
-    persisted.insert("memorySavingMode".into(), memory_saving.clone());
-
     let mut arc_sleep = cached.get("arcSleep").cloned().unwrap_or(Value::Null);
     if let Some(patch) = arc_sleep_patch.and_then(|p| p.get("arcSleep")) {
         // Object spread only contributes named policy keys from JSON objects;
@@ -81,7 +78,20 @@ pub fn prepare_settings_write(
     // Inherited values are normalized on persist for maps/metrics, while a
     // cached renderer value is persisted as-is, matching the existing writer.
     let mut effective = Map::new();
-    for key in ["monitorLogMetrics", "activeProfileIds", "ocModes"] {
+    for key in ["monitorLogMetrics"] {
+        if let Some(value) = settings.get(key).or_else(|| cached.get(key)) {
+            let value = normalized_field(key, value, oc_mode_default);
+            persisted.insert(key.into(), value.clone());
+            effective.insert(key.into(), value);
+        }
+    }
+    if let Some(dir) = super::settings::valid_monitor_log_dir(settings.get("monitorLogDir"))
+        .or_else(|| super::settings::valid_monitor_log_dir(cached.get("monitorLogDir"))) {
+        let value = json!(dir);
+        persisted.insert("monitorLogDir".into(), value.clone());
+        effective.insert("monitorLogDir".into(), value);
+    }
+    for key in ["activeProfileIds", "ocModes"] {
         if let Some(value) = settings.get(key).or_else(|| cached.get(key)) {
             let value = normalized_field(key, value, oc_mode_default);
             persisted.insert(key.into(), value.clone());
@@ -92,6 +102,18 @@ pub fn prepare_settings_write(
         let value = json!(is_true(Some(value)));
         persisted.insert("rtssOnBoot".into(), value.clone());
         effective.insert("rtssOnBoot".into(), value);
+    }
+    if let Some(value) = settings.get("lastSeenChangelogVersion").filter(|value| value.is_string())
+        .or_else(|| cached.get("lastSeenChangelogVersion").filter(|value| value.is_string())) {
+        persisted.insert("lastSeenChangelogVersion".into(), value.clone());
+        effective.insert("lastSeenChangelogVersion".into(), value.clone());
+    }
+    // The navbar-intro marker is its own durable field: persisted when the
+    // patch (or the cache) carries it, never derived from the changelog one.
+    if let Some(value) = settings.get("navIntroSeenVersion").filter(|value| value.is_string())
+        .or_else(|| cached.get("navIntroSeenVersion").filter(|value| value.is_string())) {
+        persisted.insert("navIntroSeenVersion".into(), value.clone());
+        effective.insert("navIntroSeenVersion".into(), value.clone());
     }
     if let Some(value) = settings.get("recordingToastsEnabled").or_else(|| cached.get("recordingToastsEnabled")) {
         // Intentionally not copied to effective: the original cache rebuild
@@ -128,7 +150,6 @@ pub fn prepare_settings_write(
 
     let mut cache_input = settings.as_object().cloned().unwrap_or_default();
     for (key, value) in effective { cache_input.insert(key, value); }
-    cache_input.insert("memorySavingMode".into(), memory_saving);
     cache_input.insert("arcSleep".into(), arc_sleep);
     for key in ["arcSleepFrameLimitBase", "arcSleepJournal", "arcSleepPendingBaseDisable", "arcSleepPendingBaseDisableExpected"] {
         cache_input.insert(key.into(), persisted[key].clone());
@@ -159,7 +180,7 @@ mod tests {
         let fixture_data: Value = serde_json::from_str(include_str!("fixtures/settings-write-parity.json")).unwrap();
         let values = fixture_data["values"].as_array().unwrap();
         let fixtures = fixture_data["fixtures"].as_array().unwrap();
-        assert_eq!(fixtures.len(), 300);
+        assert_eq!(fixtures.len(), 303);
         for (index, fixture) in fixtures.iter().enumerate() {
             let get = |key: &str| &values[fixture[key].as_u64().unwrap() as usize];
             let result = prepare_settings_write(get("settings"), get("cached"), Some(get("patch")), fixture["mode"].as_str().unwrap());
@@ -202,6 +223,50 @@ mod tests {
         assert_eq!(patched.persisted["arcSleep"]["idleEnabled"], false);
         assert_eq!(patched.persisted["arcSleep"]["idleAfterSeconds"], 720);
         assert_eq!(patched.persisted["arcSleepPendingBaseDisableExpected"], Value::Null);
+    }
+
+    #[test]
+    fn last_seen_changelog_version_persists_and_caches_as_string_only() {
+        let result = prepare_settings_write(
+            &json!({"lastSeenChangelogVersion": "1.4.1", "theme": "light"}),
+            &json!({}), None, "stock").unwrap();
+        assert_eq!(result.persisted["lastSeenChangelogVersion"], "1.4.1");
+        assert_eq!(result.cache["lastSeenChangelogVersion"], "1.4.1");
+        assert_eq!(result.persisted["theme"], "light");
+        // Non-string patch values drop the field but keep siblings, and a
+        // cached string survives an unrelated snapshot that omits the key.
+        let dropped = prepare_settings_write(
+            &json!({"lastSeenChangelogVersion": 42, "theme": "light"}),
+            &json!({}), None, "stock").unwrap();
+        assert!(dropped.persisted.get("lastSeenChangelogVersion").is_none());
+        assert_eq!(dropped.persisted["theme"], "light");
+        let inherited = prepare_settings_write(
+            &json!({"theme": "light"}),
+            &json!({"lastSeenChangelogVersion": "1.3.0"}), None, "stock").unwrap();
+        assert_eq!(inherited.persisted["lastSeenChangelogVersion"], "1.3.0");
+        assert_eq!(inherited.cache["lastSeenChangelogVersion"], "1.3.0");
+    }
+
+    #[test]
+    fn nav_intro_seen_version_persists_and_caches_as_string_only() {
+        let result = prepare_settings_write(
+            &json!({"navIntroSeenVersion": "1.4.2", "theme": "light"}),
+            &json!({}), None, "stock").unwrap();
+        assert_eq!(result.persisted["navIntroSeenVersion"], "1.4.2");
+        assert_eq!(result.cache["navIntroSeenVersion"], "1.4.2");
+        assert_eq!(result.persisted["theme"], "light");
+        // Non-string patch values drop the field but keep siblings, and a
+        // cached string survives an unrelated snapshot that omits the key.
+        let dropped = prepare_settings_write(
+            &json!({"navIntroSeenVersion": 42, "theme": "light"}),
+            &json!({}), None, "stock").unwrap();
+        assert!(dropped.persisted.get("navIntroSeenVersion").is_none());
+        assert_eq!(dropped.persisted["theme"], "light");
+        let inherited = prepare_settings_write(
+            &json!({"theme": "light"}),
+            &json!({"navIntroSeenVersion": "1.4.1"}), None, "stock").unwrap();
+        assert_eq!(inherited.persisted["navIntroSeenVersion"], "1.4.1");
+        assert_eq!(inherited.cache["navIntroSeenVersion"], "1.4.1");
     }
 
     #[test]

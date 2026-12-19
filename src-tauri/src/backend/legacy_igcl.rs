@@ -254,13 +254,11 @@ fn dll_candidates() -> Vec<PathBuf> {
     if let Some(path) = std::env::var_os("ARC_POWER_OLD_IGCL_DLL") { candidates.push(PathBuf::from(path)); }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(root) = exe.parent() {
-            candidates.push(root.join("compatibility-backend/resources/app.asar.unpacked/src/main/backend/igcl2023/IntelControlLib.dll"));
             candidates.push(root.join("resources/app.asar.unpacked/src/main/backend/igcl2023/IntelControlLib.dll"));
-            candidates.push(root.join("compatibility-backend/src/main/backend/igcl2023/IntelControlLib.dll"));
         }
     }
     candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
-        .join("src/main/backend/igcl2023/IntelControlLib.dll"));
+        .join("src-tauri/resources/igcl2023/IntelControlLib.dll"));
     candidates
 }
 

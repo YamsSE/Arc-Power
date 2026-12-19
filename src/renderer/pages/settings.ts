@@ -16,45 +16,47 @@ import { el, clear } from '../dom.ts';
 import type { Page, PageContext } from '../router.ts';
 import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
+import { showConfirmModal } from '../components/modal-dialog.ts';
 import { showRecordingHotkeyDialog } from '../components/recording-hotkey-dialog.ts';
+import { pageHero } from '../components/page-hero.ts';
+import { openChangelogDialog, isChangelogDialogOpen } from '../components/changelog-dialog.ts';
+import { PREVIEW_CHANGELOG, normalizeCurrentVersion, resolveManualChangelog } from '../pure/changelog.ts';
 // M5 (N3): displayVersion is imported ALIASED - the settings page used to
 // define its OWN `displayVersion` local (the version-row formatter); the
 // alias keeps the header's pure helper without a name collision.
 import { displayVersion as displayVersionLine } from '../components/header.ts';
-import { applyTheme } from '../app.ts';
-import { isValidTheme, reconcileThemeSave, THEMES, type Theme } from '../pure/theme.ts';
+import { displayBuildCommit } from '../pure/build-commit.ts';
+import { applyTheme, markChangelogVersionSeen } from '../app.ts';
+import { DEFAULT_THEME, isValidTheme, reconcileThemeSave, THEMES, type Theme } from '../pure/theme.ts';
 import { HIDEABLE_TABS, HIDDEN_TABS_EVENT, readHiddenTabs, writeHiddenTabs } from '../pure/hidden-tabs.ts';
 import type { StartupGetState } from '../types.ts';
 import { launchPreferenceCheckbox, launchPreferenceState, saveLaunchPreference, startupBlocked, startupRemovalPatch, startupRemovalVisible, startupWarningText } from '../pure/startup-preferences.ts';
 import { pageVisitIsAlive } from '../pure/page-visit.ts';
+import { MAINTENANCE_CONSEQUENCES, maintenanceConsequence, maintenanceConsequenceSummary, type MaintenanceAction } from '../pure/maintenance-consequence.ts';
 
-function showMaintenanceConfirm(title: string, message: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const root = document.getElementById('modal-root') ?? (() => {
-      const node = el('div', { id: 'modal-root' });
-      document.body.append(node);
-      return node;
-    })();
-    clear(root);
-    const close = (confirmed: boolean): void => {
-      clear(root);
-      resolve(confirmed);
-    };
-    root.append(el('div', { class: 'modal-overlay' }, [
-      el('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true' }, [
-        el('h2', { class: 'modal-title', text: title }),
-        el('p', { class: 'modal-text', text: message }),
-        el('div', { class: 'modal-actions' }, [
-          el('button', { class: 'btn btn-ghost', text: 'Cancel', onClick: () => close(false) }),
-          el('button', { class: 'btn btn-danger', text: title, onClick: () => close(true) }),
-        ]),
-      ]),
-    ]));
+// The confirm reuses the action's own one-line consequence (see
+// pure/maintenance-consequence.ts) instead of repeating the title; Escape
+// cancels through the shared modal.
+function showMaintenanceConfirm(action: MaintenanceAction): Promise<boolean> {
+  return showConfirmModal({
+    title: maintenanceConsequence(action).label,
+    body: maintenanceConsequenceSummary(action),
+    confirmLabel: 'Reset and restart',
+    confirmClass: 'btn btn-danger',
   });
+}
+
+// Row hierarchy reuses the existing tokens: neutral cache clear, warn Stock
+// Reset, danger Full Reset (the .btn-danger AA fix - no new colors).
+function maintenanceActionClass(action: MaintenanceAction): string {
+  if (action === 'reset-with-drivers') return 'maintenance-action btn-danger';
+  if (action === 'reset') return 'maintenance-action maintenance-action-warn';
+  return 'maintenance-action';
 }
 
 /** 1.0.4 Themes: the display label per theme id (the swatch buttons). */
 const THEME_LABELS: Record<Theme, string> = {
+  classic: 'Arc Classic',
   dark: 'Dark Steel',
   midnight: 'Midnight',
   light: 'Arctic Light',
@@ -90,12 +92,16 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
   const root = container.querySelector<HTMLElement>('#settings-root');
   if (!root) return;
   const s = ctx.store.get();
+  // Mock-only changelog preview gate: the store health signal app.ts sets
+  // right after api.health() at boot (same snapshot pattern as appVersion).
+  const isMockBackend = s.health?.backend === 'mock';
   const versionDisplay = s.appVersion && s.appVersion !== '0.0.0' ? displayVersionLine(s.appVersion) : '-';
+  const commitDisplay = displayBuildCommit(s.buildCommit);
 
   // M6-amd3: the shrunk Overlay card is BUTTON-ONLY (the enable toggle
   // moved to the Overlay view - M6 the #/overlay page, M9 the Monitoring
   // page's Overlay view; the old #/overlay page is gone).
-  let persisted: { startWithWindows: boolean; startMinimized: boolean; closeToTray: boolean; memorySavingMode: boolean; ocOnBoot: boolean; activeProfileId: string | null; theme: Theme };
+  let persisted: { startWithWindows: boolean; startMinimized: boolean; closeToTray: boolean; ocOnBoot: boolean; activeProfileId: string | null; theme: Theme };
   // One row per global shortcut. Overlay chords use 'None' for off; recording
   // accelerators use '' - that is what each backing store expects.
   const hotkeys: Record<string, string> = {
@@ -112,6 +118,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
   let startupCheckPending = false;
   let startupIntentKnown = true;
   let maintenancePending = false;
+  let whatsNewPending = false;
   try {
     // The persisted Settings-tab fields ride in the profiles envelope
     // (settings.json via ProfileStore - the same read the Profiles page uses).
@@ -121,12 +128,11 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       startWithWindows: envelope.settings.startWithWindows === true,
       startMinimized: envelope.settings.startMinimized === true,
       closeToTray: envelope.settings.closeToTray === true,
-      memorySavingMode: envelope.settings.memorySavingMode === true,
       ocOnBoot: envelope.settings.ocOnBoot === true,
       activeProfileId: envelope.settings.activeProfileId,
       // 1.0.1: the persisted theme (the store normalizes - an unexpected
-      // value degrades to the dark default defensively).
-      theme: isValidTheme(envelope.settings.theme) ? envelope.settings.theme : 'dark',
+      // value degrades to the classic default defensively).
+      theme: isValidTheme(envelope.settings.theme) ? envelope.settings.theme : DEFAULT_THEME,
     };
     committedTheme = persisted.theme;
     hotkeys.overlay = envelope.settings.overlayHotkeyLetter ?? 'None';
@@ -285,52 +291,41 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       }),
     ]);
 
-    const memorySavingCard = el('section', { class: 'card settings-card settings-memory-card arc-surface-card' }, [
-      el('h2', { class: 'card-title', text: 'Memory Saving Mode' }),
-      el('div', { class: 'settings-row' }, [
-        el('label', { class: 'boot-toggle' }, [
-          el('input', {
-            type: 'checkbox',
-            class: 'settings-checkbox',
-            dataset: { setting: 'memorySavingMode' },
-            checked: persisted.memorySavingMode,
-            onchange: (ev: Event) => void onMemorySavingToggle((ev.target as HTMLInputElement).checked),
-          }),
-          el('span', { text: 'Unload the capture runtime when it is idle' }),
-        ]),
-      ]),
-      el('p', {
-        class: 'card-note settings-state',
-        text: persisted.memorySavingMode
-          ? 'On - saves RAM by loading the recording runtime only when needed.'
-          : 'Off - keeps the capture runtime ready for faster recording starts and uses more RAM.',
-      }),
-    ]);
-
+    // Maintenance: one consequence table shared with the confirm dialog
+    // (pure/maintenance-consequence.ts). Each action button keeps its
+    // data-action name (clear-cache-restart for the cache clear) so the
+    // ui-verify pin and the pending-disable query keep working.
     const maintenanceCard = el('section', { class: 'card settings-card maintenance-card arc-surface-card' }, [
       el('h2', { class: 'card-title', text: 'Maintenance' }),
-      el('div', { class: 'card-note maintenance-descriptions' }, [
-        el('p', { text: 'Clear Cache: Removes Cache and Restarts Arc Power.' }),
-        el('p', { text: 'Stock Reset: Clears Cache and Deletes Settings and Presets.' }),
-        el('p', { text: 'Full Reset: Clears Cache, Deletes Settings, Presets and Downloaded Drivers.' }),
-      ]),
-      el('div', { class: 'settings-row maintenance-row' }, [
-        ...([
-          { action: 'clear-cache' as const, label: 'Clear Cache' },
-          { action: 'reset' as const, label: 'Stock Reset' },
-          { action: 'reset-with-drivers' as const, label: 'Full Reset' },
-        ].map(({ action, label }) => el('button', {
-          type: 'button',
-          class: 'maintenance-action',
-          dataset: { action: action === 'clear-cache' ? 'clear-cache-restart' : action },
-          disabled: maintenancePending,
-          onclick: () => void onMaintenanceAction(action),
-        }, [el('span', { text: label })]))),
+      el('div', { class: 'maintenance-table-wrap' }, [
+        el('p', { class: 'card-note maintenance-intro', text: 'Restarts Arc Power after any action.' }),
+        el('table', { class: 'maintenance-table' }, [
+          el('thead', {}, [
+            el('tr', {}, [
+              el('th', { scope: 'col', text: 'Action' }),
+              el('th', { scope: 'col', text: 'Deletes' }),
+              el('th', { scope: 'col', text: 'Keeps' }),
+              el('th', { scope: 'col', text: 'Restarts' }),
+            ]),
+          ]),
+          el('tbody', {}, MAINTENANCE_CONSEQUENCES.map((consequence) => el('tr', {}, [
+            el('td', {}, [el('button', {
+              type: 'button',
+              class: maintenanceActionClass(consequence.action),
+              dataset: { action: consequence.action === 'clear-cache' ? 'clear-cache-restart' : consequence.action },
+              disabled: maintenancePending,
+              onclick: () => void onMaintenanceAction(consequence.action),
+            }, [el('span', { text: consequence.label })])]),
+            el('td', { text: consequence.deletes }),
+            el('td', { text: consequence.keeps }),
+            el('td', { text: consequence.restarts ? 'Yes' : 'No' }),
+          ]))),
+        ]),
       ]),
     ]);
 
     // 1.0.1 Themes: the Theme card - one swatch per theme
-    // (button[data-theme-option="dark|midnight|light"]). The color chips
+    // (button[data-theme-option="classic|dark|midnight|light"]). The color chips
     // are CSS-class driven (.swatch-*) - CSP style-src 'self' blocks inline
     // style attributes (plan-review N10). The current theme's swatch is
     // marked .active.
@@ -342,6 +337,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
           type: 'button',
           class: `theme-option${persisted.theme === t ? ' active' : ''}`,
           dataset: { themeOption: t },
+          'aria-pressed': persisted.theme === t ? 'true' : 'false',
           onclick: () => void onThemeSelect(t),
         }, [
           el('span', { class: `swatch-chip swatch-${t}` }),
@@ -354,7 +350,21 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       el('h2', { class: 'card-title', text: 'About' }),
       el('div', { class: 'card-body kv-grid' }, [
         el('div', { class: 'kv', 'data-label': 'Version' }, [el('span', { class: 'settings-version', text: versionDisplay })]),
+        el('div', { class: 'kv', 'data-label': 'Commit' }, [el('span', { class: 'settings-version', title: commitDisplay.title, text: commitDisplay.label })]),
       ]),
+      // "What's new" is always present. Mock keeps the exact preview
+      // behavior (fixture only, no fetch, no dismiss write - see
+      // onWhatsNewClick); every other backend fetches the running
+      // version's own release by tag and shows it - or an honest error
+      // dialog - in release mode. Full-width button below the
+      // Version/Commit rows (see .changelog-preview-btn).
+      el('button', {
+        type: 'button',
+        class: 'btn btn-ghost changelog-preview-btn',
+        text: "What's New",
+        disabled: whatsNewPending,
+        onClick: () => void onWhatsNewClick(),
+      }),
     ]);
 
     type HotkeyRow = {
@@ -466,16 +476,16 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       el('p', { class: 'recording-panel-note', text: 'Hide tabs you do not use. Dashboard, Tuning and Settings always stay visible.' }),
       ...HIDEABLE_TABS.map(navigationRow),
     ]);
-    const settingCards = [startWithCard, startMinimizedCard, closeToTrayCard, memorySavingCard, maintenanceCard, themeCard, aboutCard, hotkeysCard, navigationCard];
+    const settingCards = [startWithCard, startMinimizedCard, closeToTrayCard, maintenanceCard, themeCard, aboutCard, hotkeysCard, navigationCard];
     const preferencesGroup = el('section', { class: 'settings-group settings-preferences-group' }, [
       el('div', { class: 'settings-group-heading' }, [
         el('div', {}, [
           el('h2', { text: 'Startup & behavior' }),
-          el('p', { text: 'Choose how Arc Power opens and manages capture memory.' }),
+          el('p', { text: 'Choose how Arc Power opens.' }),
         ]),
         el('span', { class: 'settings-group-index', text: '01' }),
       ]),
-      el('div', { class: 'settings-preferences-grid' }, [startWithCard, startMinimizedCard, closeToTrayCard, memorySavingCard]),
+      el('div', { class: 'settings-preferences-grid' }, [startWithCard, startMinimizedCard, closeToTrayCard]),
     ]);
     const interfaceGroup = el('section', { class: 'settings-group settings-interface-group' }, [
       el('div', { class: 'settings-group-heading' }, [
@@ -522,23 +532,23 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     // and cards then sit on shared subgrid rows).
     const hotkeysRow = el('div', { class: 'settings-hotkeys-row' }, [hotkeysGroup, navigationGroup]);
     const settingGroups = [
-      { node: preferencesGroup, cards: [startWithCard, startMinimizedCard, closeToTrayCard, memorySavingCard] },
+      { node: preferencesGroup, cards: [startWithCard, startMinimizedCard, closeToTrayCard] },
       { node: interfaceGroup, cards: [themeCard] },
       { node: maintenanceGroup, cards: [maintenanceCard, aboutCard] },
       { node: hotkeysGroup, cards: [hotkeysCard] },
       { node: navigationGroup, cards: [navigationCard] },
     ];
-    const settingsHero = el('header', { class: 'arc-page-hero settings-page-hero' }, [
-      el('div', { class: 'arc-page-hero-copy' }, [
-        el('span', { class: 'arc-section-kicker', text: 'SYSTEM CONTROL' }),
-        el('h1', { class: 'page-title', text: 'Settings' }),
-        el('p', { class: 'page-subtitle', title: 'Configure startup behavior, appearance, and local Arc Power maintenance.', text: 'Configure startup behavior, appearance, and local Arc Power maintenance.' }),
-      ]),
-      el('div', { class: 'arc-page-hero-side' }, [
+    const settingsHero = pageHero({
+      kicker: 'SYSTEM CONTROL',
+      title: 'Settings',
+      subtitle: 'Configure startup behavior, appearance, and local Arc Power maintenance.',
+      heroClass: 'arc-page-hero settings-page-hero',
+      sideClass: 'arc-page-hero-side',
+      side: [
         el('span', { class: 'arc-hero-label', text: 'APP PREFERENCES' }),
         el('span', { class: 'arc-hero-value', text: 'Arc Power' }),
-      ]),
-    ]);
+      ],
+    });
     const search = el('input', {
       class: 'settings-search',
       type: 'search',
@@ -645,35 +655,10 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     await refresh();
   };
 
-  const onMemorySavingToggle = async (checked: boolean): Promise<void> => {
-    if (!alive()) return;
-    const previous = persisted.memorySavingMode;
-    const box = root.querySelector<HTMLInputElement>('.settings-checkbox[data-setting="memorySavingMode"]');
-    persisted.memorySavingMode = checked;
-    render();
-    try {
-      const result = await api.profilesSettingsSave({ memorySavingMode: checked });
-      if (!alive()) return;
-      persisted.memorySavingMode = result.memorySavingMode === true;
-      toast(checked ? 'success' : 'info', checked ? 'Memory Saving Mode enabled' : 'Memory Saving Mode disabled', checked
-        ? 'The capture runtime will unload when idle.'
-        : 'The capture runtime will stay ready for faster starts.');
-    } catch (err) {
-      if (!alive()) return;
-      persisted.memorySavingMode = previous;
-      if (box) box.checked = previous;
-      toast('error', 'Memory Saving Mode could not be changed', err instanceof Error ? err.message : String(err));
-    }
-    render();
-  };
-
-  const onMaintenanceAction = async (action: 'clear-cache' | 'reset' | 'reset-with-drivers'): Promise<void> => {
+  const onMaintenanceAction = async (action: MaintenanceAction): Promise<void> => {
     if (!alive() || maintenancePending) return;
     if (action !== 'clear-cache') {
-      const message = action === 'reset'
-        ? 'Stock Reset clears the cache and deletes settings and presets. Downloaded drivers and your clip library, recording folder, and recorded files will be kept. Continue?'
-        : 'Full Reset clears the cache and deletes settings, presets, and downloaded drivers. Your clip library, recording folder, and recorded files will be kept. Continue?';
-      if (!await showMaintenanceConfirm(action === 'reset' ? 'Stock Reset' : 'Full Reset', message)) return;
+      if (!await showMaintenanceConfirm(action)) return;
       if (!alive()) return;
     }
     maintenancePending = true;
@@ -696,6 +681,80 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       }
     }
   };
+  // Settings "What's new" (manual open). Mock: the canonical preview
+  // fixture exactly as before - no api.changelogLatest() call and no
+  // onExplicitDismiss, so no network and no settings write. Non-mock:
+  // fetch the RUNNING version's own release by tag (changelogLatest with
+  // the normalized current version); resolveManualChangelog refuses any
+  // other version's notes. Fetch failure opens the dialog's error
+  // presentation instead of staying silent. Explicit dismiss in release
+  // mode marks the current version seen (exactly once; same guarded
+  // write as boot, harmless when already current).
+  const onWhatsNewClick = async (): Promise<void> => {
+    if (whatsNewPending || isChangelogDialogOpen()) return;
+    if (document.querySelector('#modal-root [aria-modal="true"]')) return;
+    if (isMockBackend) {
+      void openChangelogDialog({
+        version: PREVIEW_CHANGELOG.version,
+        name: PREVIEW_CHANGELOG.name,
+        body: PREVIEW_CHANGELOG.body,
+        htmlUrl: PREVIEW_CHANGELOG.htmlUrl,
+        mode: 'preview',
+        notice: PREVIEW_CHANGELOG.notice,
+      }).catch(() => { /* preview surface only */ });
+      return;
+    }
+    whatsNewPending = true;
+    const button = root.querySelector<HTMLButtonElement>('.changelog-preview-btn');
+    if (button) button.disabled = true;
+    try {
+      let current = normalizeCurrentVersion(ctx.store.get().appVersion ?? s.appVersion);
+      if (!current) {
+        try {
+          const versionInfo = await api.appVersion();
+          current = normalizeCurrentVersion(versionInfo?.version);
+        } catch { /* fall through to the error presentation */ }
+      }
+      if (!alive()) return;
+      let payload: Awaited<ReturnType<typeof api.changelogLatest>> = null;
+      if (current) {
+        try {
+          payload = await api.changelogLatest(current);
+        } catch { payload = null; }
+      }
+      if (!alive() || isChangelogDialogOpen()) return;
+      const resolved = resolveManualChangelog(current, payload);
+      let dismissMarked = false;
+      const onExplicitDismiss = resolved.version !== '0.0.0'
+        ? () => {
+            if (dismissMarked) return;
+            dismissMarked = true;
+            void markChangelogVersionSeen(resolved.version);
+          }
+        : undefined;
+      await openChangelogDialog(resolved.kind === 'release' ? {
+        version: resolved.version,
+        name: resolved.name,
+        body: resolved.body,
+        htmlUrl: resolved.htmlUrl,
+        mode: 'release',
+        onExplicitDismiss,
+      } : {
+        version: resolved.version,
+        name: null,
+        body: '',
+        htmlUrl: null,
+        mode: 'release',
+        errorText: resolved.errorText,
+        onExplicitDismiss,
+      }).catch(() => { /* dialog surface only */ });
+    } finally {
+      whatsNewPending = false;
+      const enabled = root.querySelector<HTMLButtonElement>('.changelog-preview-btn');
+      if (enabled) enabled.disabled = false;
+    }
+  };
+
   // 1.0.1 Themes: one swatch selected - apply IMMEDIATELY (the <html>
   // attribute + the canvas recolor via app.ts) and persist through
   // profiles-settings-save. A failed save rolls back only when its request
@@ -707,6 +766,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     const syncSwatches = (active: Theme): void => {
       root.querySelectorAll<HTMLElement>('.theme-option').forEach((b) => {
         b.classList.toggle('active', b.dataset.themeOption === active);
+        b.setAttribute('aria-pressed', String(b.dataset.themeOption === active));
       });
     };
     // The live selection may advance while this request waits in the queue.

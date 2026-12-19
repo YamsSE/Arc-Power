@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { spawn as spawnProcess } from 'node:child_process';
-import { consumeAscentJsonObjects, ASCENT_MAX_MESSAGE_BYTES, recordingOutputDimensions, resolveRecordingRuntimeCandidates, normalizeRecordingAudioSettings, recordingRuntimeEncoderIdForTarget } from './recording-pure.js';
+import { consumeAscentJsonObjects, ASCENT_MAX_MESSAGE_BYTES, recordingOutputDimensions, resolveRecordingRuntimeCandidates, normalizeRecordingAudioSettings, recordingRuntimeEncoderIdForTarget, normalizeRecordingLuid, recordingValidatedRuntimeEncoderId } from './recording-pure.js';
 import { createInstantReplaySaveState, INSTANT_REPLAY_SAVE_STATUS } from './recording-lifecycle.js';
 import { createApmCapture } from './apm-capture.js';
 
@@ -126,9 +126,13 @@ function encoderProfileOf(encoderId) {
   return encoderId === 'obs_qsv11_v2' || encoderId === 'obs_qsv11_soft_v2' ? 'high' : 'main';
 }
 
-function runtimeEncoderIdOf(encoderId, requestedRuntimeEncoderId) {
+function runtimeEncoderIdOf(encoderId, requestedRuntimeEncoderId, encoders) {
   const expectedNonDisplayId = recordingRuntimeEncoderIdForTarget(encoderId, false);
-  return requestedRuntimeEncoderId === expectedNonDisplayId ? requestedRuntimeEncoderId : encoderId;
+  const proposed = requestedRuntimeEncoderId === expectedNonDisplayId ? requestedRuntimeEncoderId : encoderId;
+  if (!Array.isArray(encoders)) return proposed;
+  // Never emit an unvalidated _soft variant: fall back to the canonical
+  // texture id when usable, otherwise recordingValidated... throws.
+  return recordingValidatedRuntimeEncoderId(encoderId, proposed !== encoderId ? false : true, encoders);
 }
 
 function replayCaptureDurationMsOf(requestedDurationMs, replayLengthSec = null) {
@@ -184,20 +188,20 @@ function integerOf(value) {
 }
 
 function luidOf(value) {
-  if (typeof value === 'string' && value.trim()) return value.trim();
-  if (typeof value === 'number' || typeof value === 'bigint') return String(value);
-  if (Array.isArray(value) && value.length >= 2) {
-    const low = luidOf(value[0]);
-    const high = luidOf(value[1]);
-    return low && high ? `${high}:${low}` : null;
+  return normalizeRecordingLuid(value);
+}
+
+/** Unified device LUID precedence (first normalizable wins, malformed
+ *  skipped): osLuid/osController.luid -> luid -> adapterLuid ->
+ *  utilizationLuid. OS-only adapters may only carry utilizationLuid. */
+export function recordingDeviceLuidOf(device) {
+  if (!device || typeof device !== 'object') return null;
+  const candidates = [device.osLuid, device.osController?.luid, device.luid, device.adapterLuid, device.utilizationLuid];
+  for (const candidate of candidates) {
+    const luid = luidOf(candidate);
+    if (luid) return luid;
   }
-  if (!value || typeof value !== 'object') return null;
-  const low = value.low ?? value.LowPart ?? value.lowPart;
-  const high = value.high ?? value.HighPart ?? value.highPart;
-  if (low === undefined || high === undefined) return null;
-  const lowText = luidOf(low);
-  const highText = luidOf(high);
-  return lowText && highText ? `${highText}:${lowText}` : null;
+  return null;
 }
 
 function normalizedAdapterTarget(value) {
@@ -215,7 +219,8 @@ function normalizedAdapterTarget(value) {
   const bdf = bus !== null && device !== null && func !== null && domain >= 0 && bus >= 0 && device >= 0 && func >= 0
     ? { domain, bus, device, function: func }
     : null;
-  const luid = luidOf(value.luid ?? value.adapterLuid ?? value.adapter_luid ?? value.l);
+  const luid = recordingDeviceLuidOf(value)
+    ?? luidOf(value.adapter_luid) ?? luidOf(value.l);
   if (!deviceKey && !bdf && !luid) return null;
   return {
     ...(deviceKey ? { deviceKey } : {}),
@@ -431,8 +436,21 @@ export function buildAscentStartPayload(settings, outputPath, recorderType = ASC
   // Only the internal runtime ID changes for a concrete non-display target;
   // this selects Ascent's cross-adapter QSV path without losing GPU ownership
   // in the UI or profile store.
-  const runtimeEncoderId = runtimeEncoderIdOf(encoderId, settings.runtimeEncoderId);
+  const runtimeEncoderId = runtimeEncoderIdOf(encoderId, settings.runtimeEncoderId, settings.encoders);
   const h264Encoder = runtimeEncoderId === 'obs_qsv11_v2' || runtimeEncoderId === 'obs_qsv11_soft_v2';
+  // Intel QSV encoder tuning (null = Auto per-codec default, so untouched
+  // settings keep the established payload byte-identically). This Electron
+  // builder resolves to built-in QSV ids; the oneVPL plugin vocabulary
+  // (TU labels + gop_ref_dist) is applied by the native Rust builder in
+  // src-tauri/src/backend/recording_engine.rs. Limitation: only 'quality'
+  // has pre-existing in-repo proof as an Ascent built-in preset word (see
+  // the preset comment below); 'balanced'/'speed' are passed through
+  // semantically to mirror the native built-in builder, without live
+  // runtime verification (the bundled ascent-obs binary is not present
+  // in this checkout to string-check or START against).
+  const keyframeIntervalSec = [1, 2, 4, 6].includes(settings.keyframeIntervalSec) ? settings.keyframeIntervalSec : null;
+  const bFrames = [0, 1, 2, 3].includes(settings.bFrames) ? settings.bFrames : null;
+  const targetUsage = ['quality', 'balanced', 'speed'].includes(settings.targetUsage) ? settings.targetUsage : 'quality';
   const adapterTarget = normalizedAdapterTarget(settings.encoderTarget ?? selection?.target);
   // The app keeps the complete stable identity (device key/BDF/LUID) for
   // matching, persistence, and diagnostics. The recording runtime must get
@@ -441,13 +459,12 @@ export function buildAscentStartPayload(settings, outputPath, recorderType = ASC
   // (the display-output GPU) before QSV is created. `runtimeAdapterTarget` is
   // supplied by the main-process resolver immediately before START.
   const runtimeAdapterTarget = normalizedAdapterTarget(settings.runtimeAdapterTarget);
+  // D-R2: never send a {device_key,bdf}-only adapter_target. Only a
+  // resolved DXGI LUID is emitted; explicit selections without one fail
+  // before START in startInternal, Automatic proceeds target-less.
   const adapterTargetPayload = runtimeAdapterTarget?.luid
     ? { luid: runtimeAdapterTarget.luid }
-    : adapterTarget ? {
-      ...(adapterTarget.deviceKey ? { device_key: adapterTarget.deviceKey } : {}),
-      ...(adapterTarget.bdf ? { bdf: adapterTarget.bdf } : {}),
-      ...(adapterTarget.luid ? { luid: adapterTarget.luid } : {}),
-    } : null;
+    : adapterTarget?.luid ? { luid: adapterTarget.luid } : null;
   return buildAscentCommand(ASCENT_COMMANDS.START, identifier, recorderType, {
     sources: captureSourceOf(settings),
     video_settings: {
@@ -473,8 +490,8 @@ export function buildAscentStartPayload(settings, outputPath, recorderType = ASC
         // Intel Media SDK best-quality target usage. Sending the semantic
         // value keeps the setting explicit and avoids relying on a numeric
         // default while retaining the user-controlled CBR bitrate.
-        preset: 'quality',
-        target_usage: 'quality',
+        preset: targetUsage,
+        target_usage: targetUsage,
         rate_control: settings.rateControl,
         // Legacy Ascent builds honor `cbr` ahead of rate_control. Keep it
         // aligned with the selected mode so it cannot override VBR/quality.
@@ -490,9 +507,9 @@ export function buildAscentStartPayload(settings, outputPath, recorderType = ASC
         // bundled runtime can otherwise emit a short B-frame lead-in before
         // the first keyframe, which makes the first second appear corrupted
         // to players even though the remainder of the file is valid.
-        keyint_sec: h264Encoder ? 1 : 2,
+        keyint_sec: keyframeIntervalSec ?? (h264Encoder ? 1 : 2),
         latency: 'normal',
-        bframes: h264Encoder ? 0 : 3,
+        bframes: bFrames ?? (h264Encoder ? 0 : 3),
         enhancements: true,
       },
     },
@@ -1095,6 +1112,11 @@ export function createAscentEngine({ runtimeResolver = resolveAscentRuntime, spa
       // is propagated: a concrete choice must never start unresolved.
       const targetResolution = await resolveEncoderTarget(resolvedAdapterTarget, resolvedEncoder.encoderId);
       resolvedAdapterTarget = normalizedAdapterTarget(targetResolution) ?? resolvedAdapterTarget;
+      if (!resolvedAdapterTarget?.luid) {
+        const error = new Error(`Encoder selection '${settings.encoderId}' could not be resolved to a DXGI adapter LUID. Try Automatic instead, or select another GPU.`);
+        error.code = 'ENCODER_TARGET_UNAVAILABLE';
+        throw error;
+      }
       if (typeof targetResolution?.runtimeEncoderId === 'string') runtimeEncoderId = targetResolution.runtimeEncoderId;
     }
     const demotionKeys = new Set([
@@ -1115,6 +1137,7 @@ export function createAscentEngine({ runtimeResolver = resolveAscentRuntime, spa
       // the START payload.
       encoderTarget: resolvedEncoder.adapterTarget,
       runtimeAdapterTarget: resolvedAdapterTarget,
+      encoders: state.encoders,
       ...captureDimensions,
     }, outputPath, type);
     const identifier = nextIdentifier++;

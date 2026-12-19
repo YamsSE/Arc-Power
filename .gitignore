@@ -10,6 +10,15 @@ out/
 # Testing (kept locally - npm test / smoke:mock / ui-verify need them on disk)
 test/
 mock/
+# Re-include only what the build/tests load from mock/: the featureset JSON
+# fixtures (the native mock and golden parity tests load them by id) and the
+# native mock backend source. Everything else under mock/ stays local-only.
+!/mock/
+/mock/*
+!/mock/featuresets/
+/mock/featuresets/*
+!/mock/featuresets/*.json
+!src-tauri/src/backend/mock/
 
 # Notes / pipeline docs (kept locally; not part of the software or website)
 plan.md
@@ -36,6 +45,10 @@ scripts/
 native-1.3-dist/
 /native-1.3-dist-*/
 /dist-tauri/
+# Test staging folders (full packaged builds kept for comparison, never tracked).
+/dist-test-*/
+# Canonical latest-build pointer written by scripts/build-tauri-dist.mjs.
+/latest.json
 /tauri-dist-progress-*/
 /tauri-compat-build-*/
 /tauri-compat-repaired-*/
@@ -45,10 +58,17 @@ native-1.3-dist/
 /AGENTS.ASTRA.md
 /_debug-apply.mjs
 /_inspect-fixture.cjs
-/_live-restore-electron.json
+/_guard_poll_tmp.ps1
 /check-log.txt
 /check2.txt
 /src-tauri/check.err
 /src-tauri/check.out
 /src-tauri/examples/
 /ScalingMethodCombo=*
+
+# Development screenshots, design drafts and scratch captures are local-only
+# evidence (kept on disk, never tracked).
+/docs/screenshots/
+/docs/design/
+/_recording-shots/
+

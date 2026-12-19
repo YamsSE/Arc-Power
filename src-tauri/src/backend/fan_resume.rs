@@ -132,6 +132,13 @@ fn mode_waiver(store: &NativeStore, device_key: &str) -> (String, bool) {
     (mode, settings.get("waiverAccepted").and_then(Value::as_bool) == Some(true))
 }
 
+/// Sleep-resume waiver replay, gated for Panther Lake: the waiver setter is
+/// skipped for PTL (zero setter calls) while the Task-6 fan_apply gate stays
+/// as defense-in-depth. Non-PTL replay is unchanged.
+fn gated_resume_waiver<F: FnOnce()>(waiver: bool, panther_lake: bool, apply: F) {
+    if waiver && !panther_lake { apply(); }
+}
+
 fn apply_fan_to_device(store: &NativeStore, device_id: u64, device_key: &str, settings: &Value) -> Result<Value, String> {
     let path = gpu_devices::locate_dll().ok_or("fan-resume: IGCL runtime is unavailable")?;
     let (mode, waiver) = mode_waiver(store, device_key);
@@ -149,7 +156,8 @@ fn apply_fan_to_device(store: &NativeStore, device_id: u64, device_key: &str, se
     }
     let _lock = apply_lock::acquire()?;
     let (mut igcl, raw_index, _) = gpu_capabilities::open_for_device(&path, device_id)?;
-    if waiver { let _ = igcl.apply_waiver(raw_index); }
+    let panther_lake = super::device_limits::is_panther_lake_device(&caps);
+    gated_resume_waiver(waiver, panther_lake, || { let _ = igcl.apply_waiver(raw_index); });
     let result = match igcl.fan_backend(raw_index) {
         Some(mut backend) => fan_apply::apply_fan(settings, &caps, &mut backend),
         None => json!({"ok": false, "perControl": {"fanMode": {"ok": false, "errorCode": "unsupported", "message": "no fans enumerated on this device"}}}),
@@ -478,6 +486,22 @@ mod tests {
         assert_eq!(capture_fan_settings(&json!({"fanMode":"auto"}), &caps).unwrap(), json!({"fanMode":"auto"}));
         assert_eq!(capture_fan_settings(&json!({"fanMode":"fixed","fixedFanPct":42}), &caps).unwrap(), json!({"fanMode":"fixed","fixedFanPct":42}));
         assert!(capture_fan_settings(&json!({"fanMode":"curve","fanCurve":[{"t":40,"speedPct":20}]}), &caps).is_err());
+    }
+
+    #[test]
+    fn panther_lake_resume_waiver_is_skipped_with_zero_setter_calls() {
+        let mut calls = 0usize;
+        gated_resume_waiver(true, true, || calls += 1);
+        assert_eq!(calls, 0, "PTL resume waiver held before the setter");
+        gated_resume_waiver(true, false, || calls += 1);
+        assert_eq!(calls, 1, "non-PTL resume waiver still replayed once");
+        gated_resume_waiver(false, false, || calls += 1);
+        assert_eq!(calls, 1, "no accepted waiver: no replay, as before");
+        // Identity source at the call site: the caps row's PCI ids.
+        assert!(super::super::device_limits::is_panther_lake_device(
+            &json!({"pciDeviceId": "0x0000b080", "pciVendorId": "0x00008086"})));
+        assert!(!super::super::device_limits::is_panther_lake_device(
+            &json!({"pciDeviceId": "0x0000e20b", "pciVendorId": "0x00008086"})));
     }
 
     #[test]

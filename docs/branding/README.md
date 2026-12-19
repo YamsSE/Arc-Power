@@ -102,9 +102,11 @@ same installer bytes, so the pair is deterministic on this host:
 | `Arc-Power_Installer.exe` | 47,086,420 | `cf86b20926be79eee38e2faf437c87bc8ed43ee0dbabe9846fdf6a84cc720c79` |
 | `Arc-Power_Portable.exe` | 46,304,982 | `b53d740ae6064455922115423729d35fce013f16054f157039f6d8b2340ae526` |
 
-Compiler: NSIS v3.04 (`makensis.exe` from
-`%LOCALAPPDATA%\electron-builder\Cache\nsis-3.0.4.1\nsis-3.0.4.1-1mx3n\Bin`,
-which is what `scripts/build-nsis-setup.mjs` finds first). `Arc-Power_Tauri.zip`
+Compiler: NSIS v3.04 (`makensis.exe`). `scripts/build-nsis-setup.mjs`
+resolves it from `MAKENSIS_PATH` first, then `PATH`; the electron-builder cache
+under
+`%LOCALAPPDATA%\electron-builder\Cache\nsis-3.0.4.1\nsis-3.0.4.1-1mx3n\Bin`
+is only a fallback. `Arc-Power_Tauri.zip`
 is deliberately not pinned: `tar` stores member timestamps, so its bytes change
 between two builds of identical files.
 

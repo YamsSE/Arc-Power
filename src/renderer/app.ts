@@ -5,13 +5,16 @@
 import { api } from './ipc.ts';
 import { bootFocusedDevice, createDeviceSwitcher, stopTelemetry, startTelemetry } from './device.ts';
 import { el, svgEl, clear, preserveScrollPositions, resetScrollPositions } from './dom.ts';
-import { Store, currentPage, NAV_LABELS, PAGE_IDS } from './router.ts';
+import { Store, currentPage, isTelemetryOnlyUpdate, NAV_LABELS, PAGE_IDS } from './router.ts';
 import type { Page, PageId } from './router.ts';
 import { displayVersion, GpuHeader } from './components/header.ts';
 import { setErrorDiagnosticsHandler, toast } from './components/toast.ts';
+import { lastVfDiagnostic } from './pure/vf-apply-outcome.ts';
 import { headerNeedsRender } from './pure/header-slots.ts';
 import { initTitlebar, initUpdaterControl, startupUpdateCheck } from './components/titlebar.ts';
 import { promptWaiverAtBoot } from './components/waiver-dialog.ts';
+import { openChangelogDialog, isChangelogDialogOpen } from './components/changelog-dialog.ts';
+import { decideChangelog, parseStrictVersion, validateReleaseHtmlUrl, PREVIEW_CHANGELOG } from './pure/changelog.ts';
 import { dashboardPage } from './pages/dashboard.ts';
 import { tuningPage } from './pages/tuning.ts';
 import { graphicsPage } from './pages/graphics.ts';
@@ -22,14 +25,22 @@ import { profilesPage } from './pages/profiles.ts';
 import { tweaksPage } from './pages/tweaks.ts';
 import { settingsPage } from './pages/settings.ts';
 import { driverLibraryPage } from './pages/driver-library.ts';
-import { getLatestFpsSample, getMonitorLogToFile, filterMonitorLogSample, setMonitorLogMetrics, setMonitorLogToFile } from './log-state.ts';
+import { rgbPage } from './pages/rgb.ts';
+import { rgbStartupDecision } from './pure/rgb-profiles.ts';
+import { rgbEffectPlayPayload, rgbZonesPayload } from './pure/rgb-support.ts';
+import { getLatestFpsSample, getMonitorLogToFile, filterMonitorLogSample, setMonitorLogMetrics, setMonitorLogToFile, setMonitorLogDir, setLastMonitorLogFile } from './log-state.ts';
 import { deviceHardwareKey, resolveBootDevice, resolveFeaturesetSwapSelection } from './pure/device.ts';
 import { mergeRebarByStableIdentity } from './pure/rebar-refresh.ts';
 import { HIDDEN_TABS_EVENT, isTabHidden, readHiddenTabs } from './pure/hidden-tabs.ts';
-import { isValidTheme } from './pure/theme.ts';
+import { DEFAULT_THEME, isValidTheme } from './pure/theme.ts';
 import { primaryVideoController } from './pure/sysinfo.ts';
+import { normalizeBuildCommit } from './pure/build-commit.ts';
 import type { RecordingEngineState, TelemetrySample } from './types.ts';
 import { closeDropdownMenus } from './components/dropdown.ts';
+import { showAutoOcModal } from './components/auto-oc-modal.ts';
+import { createSnowLayer, createSnowToggle } from './components/snow.ts';
+import { runNavIntro } from './components/nav-intro.ts';
+import { dockCollapseActive, dockCollapseLabel, readDockCollapsed, writeDockCollapsed } from './pure/dock-collapse.ts';
 
 const PAGES: Record<PageId, Page> = {
   dashboard: dashboardPage,
@@ -43,10 +54,120 @@ const PAGES: Record<PageId, Page> = {
   profiles: profilesPage,
   tweaks: tweaksPage,
   'driver-library': driverLibraryPage,
+  rgb: rgbPage,
   settings: settingsPage,
 };
 
 const store = new Store();
+
+// --- local chrome state (snow, dock collapse, startup intro) ---------------
+// The collapsed dock is read at module evaluation (before the first paint), so
+// a persisted collapse never flashes open. The classic sidebar ignores the
+// class through CSS (see styles.css) while the button stays hidden.
+let dockCollapsed = readDockCollapsed();
+document.getElementById('app-body')?.classList.toggle('dock-collapsed', dockCollapsed);
+let snowLayer: ReturnType<typeof createSnowLayer> | null = null;
+const snowToggle = createSnowToggle({
+  onChange: (enabled) => { snowLayer?.setEnabled(enabled); },
+});
+let navIntroRun: ReturnType<typeof runNavIntro> | null = null;
+
+function applyDockCollapseChrome(): void {
+  const theme = document.documentElement.dataset.theme ?? DEFAULT_THEME;
+  const active = dockCollapseActive(dockCollapsed, theme);
+  const button = document.querySelector<HTMLButtonElement>('.sidebar-dock-collapse');
+  if (!button) return;
+  const label = dockCollapseLabel(active);
+  button.setAttribute('aria-expanded', String(!active));
+  button.setAttribute('aria-label', label);
+  button.title = label;
+}
+
+function setDockCollapsed(next: boolean): void {
+  dockCollapsed = next;
+  writeDockCollapsed(next);
+  document.getElementById('app-body')?.classList.toggle('dock-collapsed', next);
+  applyDockCollapseChrome();
+  // Re-measure instantly: the indicator must not slide from the old width.
+  syncDockIndicator(false);
+}
+
+/** Launch, visibility/focus regain and a once-a-minute re-check share this. */
+function refreshSnowSeason(): void {
+  if (!snowLayer) return;
+  snowLayer.setEnabled(snowToggle.refresh(new Date()));
+}
+
+// Registered at module level, synchronously during evaluation: the host
+// holds its restart notice pending until renderer_ready, and renderer_ready
+// only fires after this module (and therefore this listener) has evaluated.
+// Registering inside boot() would race that flush against boot's awaits.
+// One interrupted Auto Tuning run gets one return trip: a duplicate notice
+// for the same run id never reopens (or replaces) the modal twice.
+let lastInterruptedRunId: string | null = null;
+const waitForSelectedDevice = (): Promise<boolean> => new Promise((resolve) => {
+  const ready = () => {
+    const live = store.get();
+    return Array.isArray(live.devices) && live.devices.length > 0 && live.deviceId !== null && live.deviceId !== undefined;
+  };
+  if (ready()) { resolve(true); return; }
+  const timer = setTimeout(() => { unsubscribe(); resolve(ready()); }, 15000);
+  const unsubscribe = store.subscribe(() => {
+    if (ready()) { clearTimeout(timer); unsubscribe(); resolve(true); }
+  });
+});
+api.onRenderProcessRestarted?.((payload) => {
+  const process = payload?.process && payload.process !== 'unknown' ? payload.process : payload?.kind ?? 'WebView2 process';
+  const run = payload?.interruptedRun;
+  if (!run?.runId || (run.mode !== 'core' && run.mode !== 'vf')) {
+    const recovery = payload?.recovery === 'restored' || payload?.recovery === 'already-stock'
+      ? ' The pre-sweep GPU settings were restored.'
+      : payload?.recovery && payload.recovery.startsWith('failed:')
+        ? ' The pre-sweep restore could not be verified; it will be retried.'
+        : '';
+    toast('warn', 'Renderer restarted', process + ' stopped responding and the window was rebuilt.' + recovery);
+    return;
+  }
+  if (run.runId === lastInterruptedRunId) return;
+  lastInterruptedRunId = run.runId;
+  const recoveryCode = payload?.recovery ?? '';
+  const restored = recoveryCode === 'restored' || recoveryCode === 'already-stock';
+  const error = recoveryCode.startsWith('failed:')
+    ? recoveryCode.slice('failed:'.length).trim() || undefined
+    : restored ? undefined : recoveryCode || undefined;
+  window.location.hash = '#/tuning';
+  void (async () => {
+    const deviceReady = await waitForSelectedDevice();
+    const live = store.get();
+    const selected = deviceReady
+      ? live.devices?.find((device) => device.id === live.deviceId) ?? null
+      : null;
+    const selectedKeys = selected
+      ? [selected.deviceKey, ...(selected.deviceKeys ?? []), deviceHardwareKey(selected)]
+      : [];
+    if (!selected || !selectedKeys.includes(run.deviceKey)) {
+      toast('error', 'Auto Tuning interrupted', restored
+        ? 'Interrupted run restored. Open Auto Tuning on the Tuning page to review.'
+        : 'Restore not verified. Open Auto Tuning to re-check or reset this GPU.');
+      return;
+    }
+    // Reopen STOPPED on the interrupted tab. No runner starts here: a
+    // failed restore opens blocked (alert + gated starts in the modal),
+    // a verified restore opens with the stopped/restored status.
+    showAutoOcModal({ store }, null, {
+      initialMode: run.mode,
+      interrupted: {
+        runId: run.runId,
+        mode: run.mode,
+        outcome: restored ? 'restored' : 'failed',
+        error,
+        // The host's verified summary rides along untrusted; the modal
+        // validates it (and an old host simply sends none).
+        verified: run.verified ?? null,
+      },
+    });
+  })();
+});
 let sidebarUpdateButton: HTMLButtonElement | null = null;
 
 const CAPTURE_ENGINE_IDLE_MESSAGE = 'Capture engine idle until recording is requested';
@@ -54,7 +175,6 @@ const INITIAL_RECORDING_STATUS: RecordingEngineState = {
   available: false,
   running: false,
   mode: null,
-  memorySavingMode: false,
   startedAt: null,
   error: CAPTURE_ENGINE_IDLE_MESSAGE,
   encoders: [],
@@ -79,11 +199,11 @@ function setGlobalRecordingStatus(next: RecordingEngineState): void {
 // canvases NOW (N9 - drawMiniSeries reads the CSS vars at draw time; a theme
 // switch must not wait for the next telemetry tick). The dataset write
 // lives HERE (and in settings.ts), never in pure/theme.ts (N8 - that module
-// stays DOM-free). An invalid id degrades to 'dark' (the same fallback the
-// store applies). The query is kept in sync without a reload so a later
+// stays DOM-free). An invalid id degrades to 'classic' (the same fallback
+// the store applies). The query is kept in sync without a reload so a later
 // navigation/reload bootstraps the current persisted theme.
 export function applyTheme(theme: string): void {
-  const normalized = isValidTheme(theme) ? theme : 'dark';
+  const normalized = isValidTheme(theme) ? theme : DEFAULT_THEME;
   document.documentElement.dataset.theme = normalized;
   try {
     const url = new URL(window.location.href);
@@ -93,6 +213,13 @@ export function applyTheme(theme: string): void {
     // A non-browser unit harness may not expose a mutable location/history.
   }
   redrawMonitoringGraphs();
+  // Theme-dependent chrome: the intro belongs to the classic navbar only, so
+  // a mid-play theme change restores it immediately; snow picks its palette;
+  // the collapsed dock is a dock-only affordance.
+  navIntroRun?.cancel();
+  snowLayer?.refreshTheme();
+  applyDockCollapseChrome();
+  syncDockIndicator(false);
 }
 let featuresetSwapInFlight = false;
 
@@ -399,6 +526,7 @@ window.addEventListener(HIDDEN_TABS_EVENT, () => {
   }
   renderSidebar();
   renderPage(page);
+  syncDockIndicator(false);
 });
 
 // Minimized or occluded windows keep only the shell. The active page stops
@@ -546,12 +674,33 @@ function createUpdaterControl(): HTMLButtonElement {
   return button;
 }
 
+/** Trailing dock affordance: collapse to icons / expand with labels. */
+function createDockCollapseControl(): HTMLButtonElement {
+  const icon = svgEl('svg', {
+    viewBox: '0 0 24 24', width: 14, height: 14, fill: 'none', stroke: 'currentColor',
+    'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true',
+  });
+  icon.append(
+    svgEl('path', { d: 'M13 6l-5 6 5 6' }),
+    svgEl('path', { d: 'M19 6l-5 6 5 6' }),
+  );
+  return el('button', {
+    class: 'sidebar-dock-collapse',
+    type: 'button',
+    'aria-expanded': 'true',
+    'aria-label': 'Collapse dock to icons',
+    title: 'Collapse dock to icons',
+    onClick: () => setDockCollapsed(!dockCollapsed),
+  }, [icon]) as HTMLButtonElement;
+}
+
 // Driver Library is a contextual page reached from the Dashboard's Intel
 // GPU card, not a sidebar tab. When it is active, softly mark its parent
 // (Dashboard) so the sidebar still answers "where am I?" - without claiming
 // that Dashboard is the current page (no aria-current, no .active class).
 const DERIVED_NAV_PARENT: Partial<Record<PageId, PageId>> = {
   'driver-library': 'dashboard',
+  rgb: 'dashboard',
 };
 
 function renderSidebar() {
@@ -559,11 +708,14 @@ function renderSidebar() {
   const active = currentPage();
   const parent = DERIVED_NAV_PARENT[active] ?? null;
   sidebarUpdateButton ??= createUpdaterControl();
+  // The sliding dock pill survives sidebar rebuilds so its inline
+  // position persists across navigations (see syncDockIndicator).
+  const existingIndicator = nav.querySelector<HTMLElement>('.dock-active-indicator');
   clear(nav);
   // Settings stays at the foot of the navigation. Tweaks and the Driver
   // Library remain discoverable from the main menu as well as their existing
   // contextual entry points.
-  const navIds = PAGE_IDS.filter((id) => id !== 'settings' && id !== 'driver-library'
+  const navIds = PAGE_IDS.filter((id) => id !== 'settings' && id !== 'driver-library' && id !== 'rgb'
     && !readHiddenTabs().has(id));
   nav.append(
     el('div', { class: 'sidebar-brand' }, [
@@ -596,16 +748,302 @@ function renderSidebar() {
           el('span', { class: 'sidebar-icon sidebar-icon-settings' }),
           el('span', { class: 'sidebar-link-label', text: NAV_LABELS.settings }),
         ]),
+        snowToggle.button,
         el('div', { class: 'sidebar-version-group' }, [
           el('span', { class: 'sidebar-app-version', 'aria-hidden': 'true' }),
           sidebarUpdateButton,
         ]),
+        createDockCollapseControl(),
       ]),
     ]),
   );
+  nav.prepend(existingIndicator ?? el('span', { class: 'dock-active-indicator', 'aria-hidden': 'true' }));
   initUpdaterControl(sidebarUpdateButton);
   installSidebarResize();
   updateSidebarVersion();
+  applyDockCollapseChrome();
+}
+
+/**
+ * Sliding dock pill: positions the shared gradient indicator over the
+ * active dock item. The indicator element is preserved across
+ * renderSidebar() rebuilds, so its inline left/width carry the previous
+ * pill position and the CSS transition slides it to the new item on
+ * navigation. Programmatic repositions (first placement, resize,
+ * hidden-tab changes, font load) run under .dock-pill-instant so they
+ * never animate. If the active item cannot be measured, the ready
+ * class is dropped and the dock falls back to the static active-pill
+ * gradients in styles.css.
+ */
+function syncDockIndicator(animate: boolean): void {
+  const dock = document.getElementById('sidebar');
+  const indicator = dock?.querySelector<HTMLElement>('.dock-active-indicator');
+  const active = dock?.querySelector<HTMLElement>('.sidebar-link.active');
+  if (!dock || !indicator || !active) return;
+  if (document.documentElement.dataset.theme === 'classic') {
+    // Arc Classic uses the pre-dock sidebar: no sliding pill, static
+    // active treatment only. The ResizeObserver/font syncs land here too.
+    dock.classList.remove('dock-indicator-ready');
+    indicator.style.display = 'none';
+    return;
+  }
+  const dockRect = dock.getBoundingClientRect();
+  const activeRect = active.getBoundingClientRect();
+  if (!activeRect.width || !activeRect.height) {
+    dock.classList.remove('dock-indicator-ready');
+    indicator.style.display = 'none';
+    return;
+  }
+  const firstPlace = !dock.classList.contains('dock-indicator-ready');
+  const instant = !animate || firstPlace;
+  if (instant) indicator.classList.add('dock-pill-instant');
+  indicator.style.display = '';
+  // Absolute positioning is relative to the dock padding box, so the
+  // border widths come off the rect diff for an exact fit.
+  const dockStyle = getComputedStyle(dock);
+  const borderLeft = Number.parseFloat(dockStyle.borderLeftWidth) || 0;
+  const borderTop = Number.parseFloat(dockStyle.borderTopWidth) || 0;
+  indicator.style.left = `${activeRect.left - dockRect.left - borderLeft}px`;
+  indicator.style.top = `${activeRect.top - dockRect.top - borderTop}px`;
+  indicator.style.width = `${activeRect.width}px`;
+  indicator.style.height = `${activeRect.height}px`;
+  if (instant) {
+    void indicator.offsetWidth;
+    indicator.classList.remove('dock-pill-instant');
+  } else {
+    // The rebuilt active label starts at its new colour in the same
+    // frame; hold it at the inactive colour for one frame so the CSS
+    // colour transition carries it to --on-accent with the slide.
+    active.classList.add('dock-label-pending');
+    void active.offsetWidth;
+    requestAnimationFrame(() => active.classList.remove('dock-label-pending'));
+  }
+  dock.classList.add('dock-indicator-ready');
+}
+
+// --- First-launch changelog wiring (Slice 3) ---------------------------------
+// Pure decision/rendering lives in pure/changelog.ts + changelog-dialog.ts;
+// this block only drives boot-time timing, the modal queue, and mark-seen.
+let resolveBootWaiverSettled: () => void = () => {};
+const bootWaiverSettled = new Promise<void>((resolve) => { resolveBootWaiverSettled = resolve; });
+let bootWaiverSettledDone = false;
+/** Resolved once the boot waiver branch has fully completed (all outcomes). */
+function settleBootWaiver(): void {
+  if (bootWaiverSettledDone) return;
+  bootWaiverSettledDone = true;
+  resolveBootWaiverSettled();
+}
+
+type QueuedChangelogDialog = Parameters<typeof openChangelogDialog>[0];
+let pendingChangelogDialog: QueuedChangelogDialog | null = null;
+let changelogDialogOpenerRunning = false;
+
+function isOtherModalOpen(): boolean {
+  try {
+    return document.querySelector('#modal-root [aria-modal="true"], #auto-oc-modal-root [aria-modal="true"]') !== null;
+  } catch { return false; }
+}
+
+async function openQueuedChangelogDialog(): Promise<void> {
+  if (changelogDialogOpenerRunning) return;
+  changelogDialogOpenerRunning = true;
+  try {
+    await bootWaiverSettled;
+    while (pendingChangelogDialog) {
+      const opts = pendingChangelogDialog;
+      // Never two aria-modal overlays: wait out the waiver / any other modal.
+      if (isChangelogDialogOpen() || isOtherModalOpen()) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 200));
+        continue;
+      }
+      pendingChangelogDialog = null;
+      await openChangelogDialog(opts).catch(() => { /* dialog surface only */ });
+    }
+  } catch {
+    // The queue must never reject into boot.
+  } finally {
+    changelogDialogOpenerRunning = false;
+  }
+}
+
+function queueChangelogDialog(opts: QueuedChangelogDialog): void {
+  // Second trigger while the changelog is open = no-op.
+  if (isChangelogDialogOpen()) return;
+  pendingChangelogDialog = opts;
+  void openQueuedChangelogDialog();
+}
+
+function openChangelogPreview(): void {
+  // Preview entry (query flag): fixture only. This path intentionally never
+  // calls api.changelogLatest() and passes no onExplicitDismiss, so a preview
+  // dismiss writes nothing and performs no network fetch.
+  queueChangelogDialog({
+    version: PREVIEW_CHANGELOG.version,
+    name: PREVIEW_CHANGELOG.name,
+    body: PREVIEW_CHANGELOG.body,
+    htmlUrl: PREVIEW_CHANGELOG.htmlUrl,
+    mode: 'preview',
+    notice: PREVIEW_CHANGELOG.notice,
+  });
+}
+
+export async function markChangelogVersionSeen(version: string): Promise<void> {
+  try {
+    await api.profilesSettingsSave({ lastSeenChangelogVersion: version });
+  } catch (err) {
+    console.warn('[changelog] could not save lastSeenChangelogVersion', err);
+  }
+}
+
+/**
+ * Startup navbar intro (classic navbar only): detached, decorative, and
+ * never a tuning-run start. It resolves when the intro finishes, is skipped,
+ * deferred or cancelled; only a completed play (or reduced motion) writes the
+ * durable navIntroSeenVersion marker.
+ */
+async function startNavIntro(
+  currentVersion: unknown,
+  seenVersion: unknown,
+  firstPaint: Promise<void>,
+): Promise<void> {
+  await firstPaint;
+  const sidebar = document.getElementById('sidebar');
+  if (!sidebar) return;
+  const run = runNavIntro({
+    document,
+    window,
+    sidebar,
+    currentVersion,
+    seenVersion,
+    compactSidebar: (document.getElementById('app-body') as HTMLElement | null)?.dataset.sidebarCompact === 'true',
+    changelogOpen: isChangelogDialogOpen(),
+    saveSeen: async (version) => {
+      await api.profilesSettingsSave({ navIntroSeenVersion: version });
+    },
+    onWarning: (message) => console.warn(message),
+  });
+  navIntroRun = run;
+  try {
+    await run.promise;
+  } finally {
+    if (navIntroRun === run) navIntroRun = null;
+  }
+}
+
+let changelogBootStarted = false;
+async function runBootChangelog(
+  input: { current: unknown; lastSeen: unknown },
+  firstPaint: Promise<void>,
+  beforeDialog: Promise<void> = Promise.resolve(),
+): Promise<void> {
+  if (changelogBootStarted) return;
+  changelogBootStarted = true;
+  try {
+    await firstPaint;
+    const decision = decideChangelog({ current: input.current, lastSeen: input.lastSeen });
+    if (decision.action === 'noop') return;
+    if (decision.action === 'seed') {
+      if (input.lastSeen !== decision.version) await markChangelogVersionSeen(decision.version);
+      return;
+    }
+    // fetch: exactly once. Failure/null/malformed -> no window, NO mark-seen
+    // (the next launch retries instead of permanently swallowing the notes).
+    let payload: Awaited<ReturnType<typeof api.changelogLatest>>;
+    try {
+      payload = await api.changelogLatest();
+    } catch { return; }
+    if (!payload || typeof payload !== 'object') return;
+    const parsed = parseStrictVersion(payload.version);
+    if (!parsed || (parsed.major === 0 && parsed.minor === 0 && parsed.patch === 0)) return;
+    const payloadVersion = parsed.major + '.' + parsed.minor + '.' + parsed.patch;
+    if (payloadVersion !== decision.version) {
+      // A different release than the running build: silently seed current so
+      // a later matching release still shows exactly once.
+      await markChangelogVersionSeen(decision.version);
+      return;
+    }
+    // The navbar intro always comes first; only the fetch path waits.
+    await beforeDialog;
+    let dismissMarked = false;
+    queueChangelogDialog({
+      version: decision.version,
+      previousVersion: decision.previousVersion,
+      name: typeof payload.name === 'string' ? payload.name : null,
+      body: typeof payload.body === 'string' ? payload.body : '',
+      // The dialog re-validates too; validate here so only the pinned
+      // github.com/YamsSE/Arc-Power shape can ever carry a link button.
+      htmlUrl: validateReleaseHtmlUrl(payload.htmlUrl),
+      mode: 'release',
+      onExplicitDismiss: () => {
+        if (dismissMarked) return;
+        dismissMarked = true;
+        void markChangelogVersionSeen(decision.version);
+      },
+    });
+  } catch (err) {
+    console.warn('[changelog] boot check failed; continuing startup', err);
+  }
+}
+
+let rgbStartupHookRan = false;
+
+/**
+ * Intel LE startup RGB profile (detached, once per launch): sends the
+ * startup profile's static zones once, or — user override — STREAMS
+ * its effect when the profile is effect-armed with targets (restore
+ * snapshot = the profile's own static zones). Skips silently when
+ * unavailable, no LE board, or no startup profile. Failure records
+ * rgbStartupResult + exactly one warn toast; success is silent.
+ */
+async function applyStartupRgbProfile(devices: Array<{ id: number; pciDeviceId?: unknown; pciSubsysVendorId?: unknown; pciSubsysId?: unknown }>): Promise<void> {
+  if (rgbStartupHookRan) return;
+  rgbStartupHookRan = true;
+  let list;
+  try {
+    list = await api.rgbProfileList();
+  } catch {
+    return;
+  }
+  const decision = rgbStartupDecision({ devices, list });
+  if (decision.action === 'skip') return;
+  const profile = decision.profile;
+  const isEffect = decision.action === 'play-effect';
+  const fail = (): void => {
+    store.set({ rgbStartupResult: { status: 'failed', profileName: profile.name, effect: isEffect, at: Date.now() } });
+    toast('warn', 'Startup RGB profile not applied', isEffect
+      ? `“${profile.name}” could not be started at startup. Open the RGB page to apply it manually.`
+      : `“${profile.name}” could not be sent to the card at startup. Open the RGB page to apply it manually.`);
+  };
+  let ready = false;
+  try {
+    const status = await api.intelRgbStatus();
+    ready = (status as { state?: unknown } | null)?.state === 'native-ready';
+  } catch {
+    ready = false;
+  }
+  if (!ready) {
+    fail();
+    return;
+  }
+  try {
+    if (isEffect) {
+      await api.intelRgbEffectPlay(rgbEffectPlayPayload({
+        effect: profile.effect.kind,
+        colourHex: profile.effect.colourHex,
+        speed: profile.effect.speed,
+        targets: profile.effect.targets,
+        zones: profile.zones,
+        restoreZones: profile.zones,
+      }));
+    } else {
+      await api.intelRgbSet({ zones: rgbZonesPayload(profile.zones) });
+    }
+    // Success is silent, but the applied zones seed the RGB page's
+    // acknowledged state so it can honestly say "applied" later.
+    store.set({ rgbStartupResult: { status: 'applied', profileName: profile.name, effect: isEffect, zones: profile.zones, at: Date.now() } });
+  } catch {
+    fail();
+  }
 }
 
 async function boot() {
@@ -618,6 +1056,12 @@ async function boot() {
     if (profileBoot) console.log(`[profile-boot] renderer:${name}`);
   };
   if (profileBoot) requestAnimationFrame(() => requestAnimationFrame(() => pb('first-paint')));
+  // First-launch changelog: same double-rAF first-paint precedent, awaited by
+  // the detached boot check so it never extends the boot-critical path.
+  const firstPaint = new Promise<void>((resolve) => {
+    if (typeof requestAnimationFrame !== 'function') { resolve(); return; }
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  });
 
   // M4-D: the integrated title bar (frameless window) - the window
   // buttons + the maximized-state icon subscription. Static markup, wired
@@ -645,17 +1089,44 @@ async function boot() {
     if (current?.onUpdate) {
       const container = document.getElementById('page') as HTMLElement;
       const page = current;
-      try { preserveScrollPositions(container, () => page.onUpdate?.(container, { store })); } catch { /* keep UI alive */ }
+      try {
+        // Telemetry-only ticks refresh bindings/canvas in place - no
+        // structural replacement happens, so capturing scroll positions
+        // (ancestor walks + forced-layout scroll reads) is pure waste.
+        // Structural or mixed updates keep the preservation wrapper.
+        if (isTelemetryOnlyUpdate(changed)) page.onUpdate?.(container, { store });
+        else preserveScrollPositions(container, () => page.onUpdate?.(container, { store }));
+      } catch { /* keep UI alive */ }
     }
   });
 
   window.addEventListener('hashchange', () => {
     renderSidebar();
     renderPage(currentPage());
+    syncDockIndicator(true);
   });
 
   renderSidebar();
   renderPage(currentPage());
+  syncDockIndicator(false);
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => syncDockIndicator(false)).observe(document.getElementById('sidebar') as HTMLElement);
+  }
+  window.addEventListener('resize', () => syncDockIndicator(false));
+  void document.fonts?.ready.then(() => syncDockIndicator(false));
+
+  // Christmas snow (decorative): one fixed click-through canvas behind the
+  // chrome. The season is re-evaluated on launch, visibility/focus regain and
+  // at most once a minute while running; the button writes immediately.
+  snowLayer = createSnowLayer();
+  refreshSnowSeason();
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) refreshSnowSeason();
+  });
+  window.addEventListener('focus', refreshSnowSeason);
+  window.setInterval(() => {
+    if (!document.hidden) refreshSnowSeason();
+  }, 60000);
 
   // --- boot sequence -------------------------------------------------------
   let health;
@@ -668,21 +1139,55 @@ async function boot() {
   }
   store.set({ health });
 
+  // Changelog preview query gate (mock only, R7). Parsed only after health
+  // resolves, and only in mock builds; in every other build the flag is
+  // ignored entirely (no fetch, no write, no window).
+  //
+  // Exact preview entry points:
+  // - Canonical, reachable today on BOTH hosts: launch mock, then
+  //   Settings -> Maintenance & version -> "What's new" (settings.ts).
+  //   Electron mock: `npm start -- --mock` (main.js: --mock flag).
+  //   Tauri mock: `powershell -File ./scripts/run-tauri.ps1 -Mock`.
+  // - Query entry: this parser accepts ?changelogPreview=<strict x.y.z> only
+  //   when the host injects it into the renderer URL. Verified hosts do NOT
+  //   inject it yet: Electron's loadFile query carries only theme/profileBoot
+  //   (src/main/main.js createWindow) and Tauri loads renderer/index.html
+  //   without a query (src-tauri/src/main.rs main window builder). Mirroring
+  //   the profileBoot injection needs a host change outside this slice; until
+  //   then the Settings button above is the canonical preview path.
+  if (health.backend === 'mock') {
+    try {
+      const rawPreview = new URLSearchParams(window.location.search).get('changelogPreview');
+      const parsedPreview = rawPreview ? parseStrictVersion(rawPreview) : null;
+      if (parsedPreview && !(parsedPreview.major === 0 && parsedPreview.minor === 0 && parsedPreview.patch === 0)) {
+        openChangelogPreview();
+      }
+    } catch { /* a malformed query never blocks boot */ }
+  }
+
   // 1.0.1 Themes (M3): the persisted UI theme + the M4-D2 log-to-file
   // toggle ride the SAME profiles envelope read, hoisted right after health
   // so the theme applies EARLY (the first paint is already on the persisted
   // theme - no visible flash) and the boot-level telemetry subscription
-  // below sees the log toggle in time. A read failure degrades to the dark
-  // default + logging off (never blocks boot).
-  let persistedTheme = 'dark';
+  // below sees the log toggle in time. A read failure degrades to the
+  // classic default + logging off (never blocks boot).
+  let persistedTheme = DEFAULT_THEME;
+  let changelogLastSeen: unknown;
+  let navIntroSeenVersion: unknown;
+  let changelogEnvelopeLoaded = false;
   try {
     const env = await api.profilesList();
-    persistedTheme = isValidTheme(env.settings.theme) ? env.settings.theme : 'dark';
+    changelogLastSeen = env.settings.lastSeenChangelogVersion;
+    navIntroSeenVersion = env.settings.navIntroSeenVersion;
+    changelogEnvelopeLoaded = true;
+    persistedTheme = isValidTheme(env.settings.theme) ? env.settings.theme : DEFAULT_THEME;
     setMonitorLogToFile(env.settings.monitorLogToFile === true);
     setMonitorLogMetrics(env.settings.monitorLogMetrics);
+    setMonitorLogDir(env.settings.monitorLogDir);
   } catch {
     setMonitorLogToFile(false);
     setMonitorLogMetrics(undefined);
+    setMonitorLogDir(undefined);
   }
   applyTheme(persistedTheme);
 
@@ -701,6 +1206,8 @@ async function boot() {
   } catch (err) {
     store.set({ bootError: `Device enumeration failed: ${err instanceof Error ? err.message : String(err)}` });
     toast('error', 'No devices', err instanceof Error ? err.message : String(err));
+    // Boot ends here: no waiver branch will run, release the changelog queue.
+    settleBootWaiver();
     return;
   }
   store.set({ devices, latestSamples: {} });
@@ -760,18 +1267,40 @@ async function boot() {
   setErrorDiagnosticsHandler(async ({ kind, title, message }) => {
     const snapshot = await api.diagnosticsText();
     const header = `[${kind}] ${title}${message ? `: ${message}` : ''}`;
-    await api.clipboardCopyText(`${header}\n\n${snapshot}`);
+    const vfDiagnostic = lastVfDiagnostic();
+    const vfText = vfDiagnostic
+      ? `\n\nLast VF diagnostic:\n${JSON.stringify(vfDiagnostic).slice(0, 2048)}`
+      : '';
+    await api.clipboardCopyText(`${header}\n\n${snapshot}${vfText}`);
   });
 
   // App version in the sidebar footer. Failure degrades to the 0.0.0
   // placeholder while keeping updater behavior available.
+  let bootAppVersion: string | undefined;
   try {
     const v = await api.appVersion();
-    store.set({ appVersion: v?.version ?? '0.0.0' });
+    bootAppVersion = v?.version ?? '0.0.0';
+    store.set({ appVersion: bootAppVersion, buildCommit: normalizeBuildCommit(v?.commit) });
   } catch {
-    store.set({ appVersion: '0.0.0' });
+    bootAppVersion = '0.0.0';
+    store.set({ appVersion: '0.0.0', buildCommit: 'unknown' });
   }
   updateSidebarVersion();
+
+  // Startup navbar intro (classic only, detached): starts after first paint
+  // and after the persisted theme + app version are known. The changelog
+  // queue awaits it on the fetch path so the intro always comes first; the
+  // boot sequence itself never awaits it.
+  const navIntroDone: Promise<void> = changelogEnvelopeLoaded
+    ? startNavIntro(bootAppVersion, navIntroSeenVersion, firstPaint)
+    : Promise.resolve();
+
+  // First-launch changelog (detached): only once the version + the profiles
+  // envelope are in hand; the helper awaits first paint itself and swallows
+  // every failure so GPU bootstrap/splash are never blocked.
+  if (changelogEnvelopeLoaded) {
+    void runBootChangelog({ current: bootAppVersion, lastSeen: changelogLastSeen }, firstPaint, navIntroDone);
+  }
 
 
   // M4-E: the distribution kind (app:build-info IPC) - the Settings
@@ -910,6 +1439,11 @@ async function boot() {
       // Keep the first safe selection when the late preference probe fails.
     }
   }
+  // Intel LE startup RGB profile: dispatched ONCE against the SETTLED
+  // inventory (post-recovery freshDevices), detached fire-and-forget;
+  // never blocks paint, page render never sends. An initially empty
+  // first snapshot can still recover to an LE board above.
+  void applyStartupRgbProfile(freshDevices);
   // 1.0.1 no-Intel round: the OS GPU - the sysinfo PRIMARY non-basic video
   // controller (mirror matchVideoController's pick for a model-less device
   // name; pure helper). Set on the no-Intel path only (the Intel path
@@ -1021,6 +1555,13 @@ async function boot() {
         ...getLatestFpsSample(),
         memoryCapacityBytes: live.sysinfo?.ram.totalBytes ?? null,
       }) as unknown as TelemetrySample & { fps?: number | null })
+        .then((result) => {
+          if (result?.file) {
+            setLastMonitorLogFile(result.file);
+            const node = document.querySelector<HTMLElement>('[data-monitor-log-path]');
+            if (node) { node.textContent = result.file; node.title = result.file; }
+          }
+        })
         .catch(() => { /* a failed append never breaks the UI */ });
     }
   };
@@ -1028,15 +1569,8 @@ async function boot() {
   // A rebuilt view after a WebView2 process death must explain itself: the
   // tuning panel closed because the GPU/renderer process restarted, and the
   // journal recovery says whether the pre-sweep settings came back.
-  api.onRenderProcessRestarted?.((payload) => {
-    const process = payload?.process && payload.process !== 'unknown' ? payload.process : payload?.kind ?? 'WebView2 process';
-    const recovery = payload?.recovery === 'restored'
-      ? ' The pre-sweep GPU settings were restored.'
-      : payload?.recovery && payload.recovery.startsWith('failed:')
-        ? ' The pre-sweep restore could not be verified; it will be retried.'
-        : '';
-    toast('warn', 'Renderer restarted', process + ' stopped responding and the window was rebuilt.' + recovery);
-  });
+  // (The render-process-restarted handler is registered at module level below
+  // the imports so it is listening before renderer_ready can flush.)
 
   // A GPU-process exit / unresponsive renderer can leave the window up while
   // the active Stability window is failed as `driver-fault`. The host has
@@ -1102,6 +1636,9 @@ async function boot() {
     // S1: the noIntel store flag lands AFTER the null-mode start (and in
     // the same set as osGpu so the dashboard GPU card re-renders once).
     store.set({ noIntel: true, osGpu });
+    // No caps read on this path, so no boot waiver branch will ever run:
+    // settle the changelog queue signal here.
+    settleBootWaiver();
     console.log('[renderer] boot complete - no Intel GPU');
     pb('boot-complete');
   } else if (focusUnavailable || deviceId === null) {
@@ -1111,10 +1648,12 @@ async function boot() {
     try { await api.telemetryStart(null); } catch { /* OS telemetry is best effort */ }
     await configureDashboardTelemetry(null, []);
     store.set({ noIntel: false, osGpu: null, vendorInfo: null });
+    settleBootWaiver();
     console.log('[renderer] boot complete - no safe automatic GPU focus');
     pb('boot-complete');
   } else {
     pb('pre-caps');
+    let onCapsRan = false;
     const bootDevice = await bootFocusedDevice({
       deviceId: deviceId as number,
       devices: store.get().devices,
@@ -1122,6 +1661,7 @@ async function boot() {
       configureTelemetry: async (id, devices) => { await configureDashboardTelemetry(id, devices); },
       acceptSample: acceptTelemetrySample,
       onCaps: (caps, state) => {
+        onCapsRan = true;
         const live = store.get();
         const waiverDevice = live.devices.find((device) => device.id === deviceId);
         const liveDevice = live.devices.find((device) => device.id === deviceId);
@@ -1150,14 +1690,25 @@ async function boot() {
           && store.get().deviceId === deviceId
           && store.get().devices.find((device) => device.id === deviceId)?.deviceKey === waiverDevice.deviceKey) {
           void (async () => {
-            const decision = await promptWaiverAtBoot(deviceId as number, caps.deviceName || 'this GPU', waiverDevice);
-            if (decision !== 'accepted') return;
-            const after = store.get();
-            if (after.deviceId === deviceId && after.devices.find((device) => device.id === deviceId)?.deviceKey === waiverDevice.deviceKey
-              && after.caps && after.caps.deviceKey === waiverDevice.deviceKey && after.caps.waiverAccepted !== true) {
-              store.set({ caps: { ...after.caps, waiverAccepted: true } });
+            try {
+              const decision = await promptWaiverAtBoot(deviceId as number, caps.deviceName || 'this GPU', waiverDevice);
+              if (decision !== 'accepted') return;
+              const after = store.get();
+              if (after.deviceId === deviceId && after.devices.find((device) => device.id === deviceId)?.deviceKey === waiverDevice.deviceKey
+                && after.caps && after.caps.deviceKey === waiverDevice.deviceKey && after.caps.waiverAccepted !== true) {
+                store.set({ caps: { ...after.caps, waiverAccepted: true } });
+              }
+            } catch {
+              // promptWaiverAtBoot surfaces its own save errors; the queue
+              // signal must still settle so the changelog is never stranded.
+            } finally {
+              settleBootWaiver();
             }
           })();
+        } else {
+          // Waiver already accepted / not required / stale target: the boot
+          // waiver branch completed vacuously - release the queue now.
+          settleBootWaiver();
         }
       },
       onBootError: (message) => {
@@ -1166,6 +1717,8 @@ async function boot() {
       },
       onTelemetryError: (message) => toast('warn', 'Telemetry unavailable', message),
     });
+    // Caps read failed before onCaps ran: no waiver branch will run.
+    if (!onCapsRan) settleBootWaiver();
     const selected = store.get().devices.find((d) => d.id === deviceId) ?? null;
     // M30: `noIntel` is the machine-level empty-inventory mode, not a
     // selected-device capability. An OS-only AMD/NVIDIA row beside an IGCL

@@ -26,6 +26,7 @@
 //! request and every other feature was already in-process; the remaining
 //! exposure is documented rather than mitigated.
 use super::arc_sleep_limiter::{parse_journal, parse_raw_state, RawState};
+use super::device_limits::{is_panther_lake_device, PANTHER_LAKE_TUNING_HELD_MESSAGE};
 use super::game_profile_apply::{enum_supported, error_code, feature, int_range};
 use super::game_profile_capabilities::intel_integrated_or_mobile;
 use super::gpu_capabilities::open_for_device;
@@ -611,6 +612,10 @@ fn low_latency_table() -> [(&'static str, u32); 3] {
 }
 
 fn is_battlemage(name: &str, device: &Value) -> bool {
+    // D-PTL: Panther Lake PCI identity wins over every name signal - a
+    // B080-family device named "B390" is a laptop iGPU, never Battlemage.
+    // A B390 name on an e2xx PCI id is unaffected (not PTL by PCI here).
+    if is_panther_lake_device(device) { return false; }
     let name = name.trim().to_ascii_lowercase();
     if name.contains("battlemage") { return true; }
     let is_b_series = {
@@ -1296,6 +1301,21 @@ fn apply_with_io(
     let features = features_result.unwrap_or_default();
     let mut result = json!({"ok": true, "perControl": {}});
 
+    // D-PTL: every Graphics write is held for Panther Lake laptop iGPUs -
+    // reads already reported the driver state above; no feature, endurance
+    // or shared-memory write leaves this function for a PTL adapter.
+    if is_panther_lake_device(device) {
+        for control in [
+            "sharedMemoryOverride", "sharpening", "enduranceGaming", "enduranceGamingMode",
+            "frameGenOverride", "flipMode", "lowLatency", "prebuiltShaderDownload", "frameLimit",
+        ] {
+            if settings.get(control).is_some_and(|value| !value.is_null()) {
+                fail(&mut result, control, "unsupported", PANTHER_LAKE_TUNING_HELD_MESSAGE);
+            }
+        }
+        return result;
+    }
+
     // Shared GPU/NPU memory is a Windows memory-manager setting and is
     // intentionally independent of the 3D-feature surface.
     if let Some(value) = settings.get("sharedMemoryOverride").filter(|value| !value.is_null()) {
@@ -1495,6 +1515,20 @@ pub(crate) fn get_with(
     Ok(Some(read_state(runtime, resolved.id, &resolved.target, true, gate, &runtime.settings)))
 }
 
+/// Best-effort PTL probe for the Graphics write path only (reads delegate
+/// unchanged). Uses the same stable-key resolution as the main flow; when
+/// no stable key resolves, the device-id ordinal row is the only candidate
+/// the compatibility broker could act on for this request, so it is the
+/// probe candidate. Resolved non-PTL rows never fall back to the ordinal.
+fn panther_lake_apply_target_probe(runtime: &Runtime, device_id: u64, supplied_key: Option<&str>) -> bool {
+    if let Ok(expected) = expected_device_key(&runtime.settings, device_id, supplied_key) {
+        if let Ok(resolved) = resolve_selected(&runtime.devices, device_id, expected.as_deref()) {
+            return is_panther_lake_device(&resolved.target);
+        }
+    }
+    runtime.devices.get(device_id as usize).is_some_and(is_panther_lake_device)
+}
+
 pub(crate) fn apply_with(
     runtime: &Runtime,
     device_id: u64,
@@ -1503,8 +1537,16 @@ pub(crate) fn apply_with(
     mut owner: Option<&mut dyn FrameLimitOwner>,
     settings_after: Option<&dyn Fn() -> Value>,
 ) -> Result<Option<Value>, String> {
+    // B-1: resolve the target and PTL-check it BEFORE any Delegate or
+    // owner-none return can forward this write to the compatibility broker
+    // (which has no PTL predicate). A proven PTL target never delegates on
+    // the write path: it falls through to the post-sanitize PTL gate below,
+    // which answers with the held verdict and the driver-reported read
+    // state. Non-PTL targets keep the exact delegation behavior.
+    let panther_lake_target = panther_lake_apply_target_probe(runtime, device_id, supplied_key);
     let gate = match gate(&runtime.settings) {
-        GateDecision::Delegate => return Ok(None),
+        GateDecision::Delegate if !panther_lake_target => return Ok(None),
+        GateDecision::Delegate => SleepGate { base_present: false, base_enabled: false },
         GateDecision::Proceed(gate) => gate,
     };
     // Without a Base Cap owner the persisted Base Cap still owns the global
@@ -1512,7 +1554,7 @@ pub(crate) fn apply_with(
     // registry: this host must never write the base cap or journal itself.
     // (Validation of the rest of the payload happens after this point,
     // matching the delegation guarantee that no read/write precedes the gate.)
-    if owner.is_none() && gate.base_present && payload.get("frameLimit").is_some_and(|value| !value.is_null()) {
+    if owner.is_none() && gate.base_present && payload.get("frameLimit").is_some_and(|value| !value.is_null()) && !panther_lake_target {
         return Ok(None);
     }
     let expected = expected_device_key(&runtime.settings, device_id, supplied_key)?;
@@ -1558,6 +1600,27 @@ pub(crate) fn apply_with(
         }
         return Ok(Some(json!({
             "ok": per_control.is_empty(),
+            "perControl": Value::Object(per_control),
+            "graphicsState": decorate_graphics_state(&base_state, None),
+        })));
+    }
+
+    // D-PTL: hold every Graphics write for Panther Lake before the RTSS /
+    // Arc Sleep Base Cap frame-limit routes or the driver apply can run.
+    // Reads are untouched: base_state above already carries the driver-
+    // reported surface (with no unavailable member for a healthy PTL read).
+    if is_panther_lake_device(&target)
+        && settings.as_object().is_some_and(|object| !object.is_empty())
+    {
+        let mut per_control = Map::new();
+        for key in settings.as_object().map(|object| object.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() {
+            per_control.insert(
+                key,
+                json!({"ok": false, "errorCode": "unsupported", "message": PANTHER_LAKE_TUNING_HELD_MESSAGE}),
+            );
+        }
+        return Ok(Some(json!({
+            "ok": false,
             "perControl": Value::Object(per_control),
             "graphicsState": decorate_graphics_state(&base_state, None),
         })));
@@ -2193,6 +2256,11 @@ pub(crate) fn sleep_frame_limit_apply(store: &NativeStore, request: &Value) -> V
         Ok(parts) => parts,
         Err(reply) => return reply,
     };
+    // D-PTL: the Arc Sleep driver frame-limit write is held for Panther Lake
+    // exactly like every other Graphics write (reads above stay available).
+    if is_panther_lake_device(&target) || is_panther_lake_device(&session.device) {
+        return json!({"ok": false, "used": false, "errorCode": "unsupported", "error": PANTHER_LAKE_TUNING_HELD_MESSAGE});
+    }
     let current = match read_sleep_limit(&mut session) {
         Ok(state) => state,
         Err(error) => return sleep_limit_unavailable(error),
@@ -2255,6 +2323,9 @@ mod tests {
     use std::rc::Rc;
 
     const KEY: &str = "pci:0x00008086:0x0000e20b@3:0.0";
+    /// Panther Lake iGPU at its real identity (REQ-G4): B390 is PCI
+    /// 8086:B080 on BDF 0:2.0, not the Battlemage B580 (0xe20b @ 3:0.0).
+    const B390_KEY: &str = "pci:0x00008086:0x0000b080@0:2.0";
     const ERROR_UNSUPPORTED_STATUS: u32 = 0x4000_000a;
 
     // -----------------------------------------------------------------------
@@ -2516,15 +2587,20 @@ mod tests {
     fn mobile_device() -> Value {
         json!({
             "id": 0, "name": "Intel(R) Arc(TM) B390 Graphics",
-            "pciVendorId": "0x00008086", "pciDeviceId": "0x0000e20b",
-            "integrated": true, "mobile": true, "deviceKey": KEY,
+            "pciVendorId": "0x00008086", "pciDeviceId": "0x0000b080",
+            "bdf": {"bus":0,"device":2,"function":0},
+            "integrated": true, "mobile": true, "deviceKey": B390_KEY,
         })
     }
 
-    fn settings() -> Value {
+    fn settings() -> Value { settings_for(KEY) }
+
+    fn mobile_settings() -> Value { settings_for(B390_KEY) }
+
+    fn settings_for(key: &str) -> Value {
         json!({
             "deviceId": 0,
-            "deviceKey": KEY,
+            "deviceKey": key,
             "arcSleep": {"idleEnabled": false, "adaptiveEnabled": false},
             "arcSleepFrameLimitBase": Value::Null,
             "arcSleepJournal": Value::Null,
@@ -2814,7 +2890,7 @@ mod tests {
         // A failed 3D feature read must not delete data read independently: the
         // mobile shared-memory registry control still reads successfully.
         let mobile = Env { device: mobile_device(), ..env };
-        let state = get_state(&mobile, settings(), &frame_limit, &registry);
+        let state = get_state(&mobile, mobile_settings(), &frame_limit, &registry);
         assert_eq!(state["unavailable"]["code"], json!("igcl-feature-read-failed"));
         assert!(
             state["unavailable"]["message"].as_str().unwrap()
@@ -2834,6 +2910,41 @@ mod tests {
         assert_eq!(state["sharedMemoryRange"], json!({"min": 13, "max": 100, "step": 1, "default": 57}));
         assert_eq!(state["values"]["sharedMemoryOverride"], json!({"enabled": false, "percentage": 57}));
         assert_eq!(mobile.state.borrow().writes, Vec::<String>::new());
+    }
+
+    #[test]
+    fn b390_family_pci_ids_open_the_fake_driver_without_unavailable() {
+        // REQ-G4: the Panther Lake family at its real PCI ids (B080/B081/
+        // B082/B084/B090), each on the iGPU BDF 0:2.0, opens the fake IGCL
+        // driver through get_with and reports no unavailable member.
+        for device_id in ["b080", "b081", "b082", "b084", "b090"] {
+            let mut env = Env::mobile(b580_features(false));
+            env.device["pciDeviceId"] = json!(format!("0x0000{device_id}"));
+            let key = format!("pci:0x00008086:0x0000{device_id}@0:2.0");
+            env.device["deviceKey"] = json!(key);
+            let frame_limit = FakeFrameLimit::unavailable();
+            let registry = FakeRegistry::with_max(100);
+            let state = get_state(&env, settings_for(&key), &frame_limit, &registry);
+            assert_eq!(env.opens(), 1, "{device_id}: the fake driver must be opened");
+            assert_eq!(state.get("unavailable"), None, "{device_id}: {state}");
+            assert_eq!(state["supported"]["frameLimit"], json!(true), "{device_id}: {state}");
+        }
+        let device = mobile_device();
+        assert_eq!(device["pciDeviceId"], json!("0x0000b080"), "the B390 fixture must not reuse the B580 id");
+        assert_eq!(device["bdf"], json!({"bus":0,"device":2,"function":0}));
+        assert_eq!(device["deviceKey"], json!(B390_KEY));
+    }
+
+    #[test]
+    fn a_zero_feature_b390_driver_has_no_unavailable_member() {
+        // REQ-G3: a genuine zero-feature table is absent-member, never a
+        // fabricated failure, for the B390 row too.
+        let env = Env::mobile(Vec::new());
+        let frame_limit = FakeFrameLimit::unavailable();
+        let registry = FakeRegistry::with_max(100);
+        let state = get_state(&env, mobile_settings(), &frame_limit, &registry);
+        assert_eq!(env.opens(), 1);
+        assert_eq!(state.get("unavailable"), None, "an honest empty feature table must not look like a failure: {state}");
     }
 
     #[test]
@@ -2935,7 +3046,7 @@ mod tests {
         env.state.borrow_mut().enm(FEATURE_ENDURANCE_GAMING, 2);
         let frame_limit = FakeFrameLimit::unavailable();
         let registry = FakeRegistry::with_max(100);
-        let state = get_state(&env, settings(), &frame_limit, &registry);
+        let state = get_state(&env, mobile_settings(), &frame_limit, &registry);
         assert_eq!(state["supported"]["enduranceGaming"], json!(true));
         assert_eq!(state["supportedOptions"]["enduranceGaming"], json!(["off", "on"]));
         assert_eq!(state["supportedOptions"]["enduranceGamingModes"], json!([]));
@@ -2951,7 +3062,7 @@ mod tests {
         env.state.borrow_mut().int(FEATURE_ENDURANCE_GAMING, true, 40);
         let frame_limit = FakeFrameLimit::unavailable();
         let registry = FakeRegistry::with_max(100);
-        let state = get_state(&env, settings(), &frame_limit, &registry);
+        let state = get_state(&env, mobile_settings(), &frame_limit, &registry);
         assert_eq!(state["supportedOptions"]["enduranceGaming"], json!(["off", "on"]));
         assert_eq!(state["supportedOptions"]["enduranceGamingModes"], json!(["performance", "balanced", "battery"]));
         assert_eq!(state["values"]["enduranceGaming"], json!("on"));
@@ -2966,7 +3077,7 @@ mod tests {
         env.state.borrow_mut().int(FEATURE_ENDURANCE_GAMING, true, 60);
         let frame_limit = FakeFrameLimit::unavailable();
         let registry = FakeRegistry::with_max(100);
-        let state = get_state(&env, settings(), &frame_limit, &registry);
+        let state = get_state(&env, mobile_settings(), &frame_limit, &registry);
         assert_eq!(state["supported"]["enduranceGaming"], json!(true));
         assert_eq!(state["supportedOptions"]["enduranceGamingModes"], json!(["performance", "balanced", "battery"]));
         assert_eq!(state["values"]["enduranceGaming"], json!("on"));
@@ -3004,7 +3115,7 @@ mod tests {
             64,
         );
         let mobile = Env::mobile(b580_features(false));
-        let state = get_state(&mobile, settings(), &frame_limit, &registry);
+        let state = get_state(&mobile, mobile_settings(), &frame_limit, &registry);
         assert_eq!(state["values"]["sharedMemoryOverride"], json!({"enabled": true, "percentage": 64}));
         assert_eq!(state["sharedMemoryRange"], json!({"min": 13, "max": 100, "step": 1, "default": 57}));
 
@@ -3062,7 +3173,15 @@ mod tests {
     fn apply_every_control_writes_then_reads_back() {
         let mut features = b580_features(true);
         features.push(int_detail(FEATURE_ENDURANCE_GAMING, 30, 60, 1, 60));
-        let env = Env::mobile(features);
+        // Battlemage write regression (D-PTL): the endurance platform gate
+        // keys on the integrated/mobile row flags, so this B580/e20b device
+        // carries them artificially; PTL devices are pinned held below.
+        let mut env = Env::new(features);
+        env.device = json!({
+            "id": 0, "name": "Intel(R) Arc(TM) B580 Graphics",
+            "pciVendorId": "0x00008086", "pciDeviceId": "0x0000e20b",
+            "integrated": true, "mobile": true, "deviceKey": KEY,
+        });
         env.state.borrow_mut().int(FEATURE_ENDURANCE_GAMING, false, 30);
         let frame_limit = FakeFrameLimit::unavailable();
         let registry = FakeRegistry::with_max(100);
@@ -3099,6 +3218,117 @@ mod tests {
         }
         assert_eq!(registry.values.borrow()[shared_memory_override::SHARED_MEMORY_OVERRIDE_VALUE], 60);
         assert_eq!(reply["graphicsState"]["values"]["sharpening"], json!({"enabled": true, "percentage": 40}));
+    }
+
+    #[test]
+    fn panther_lake_writes_are_held_with_zero_driver_writes() {
+        // D-PTL: reads on the B390/B080 fixture succeed (Task 1), but every
+        // Graphics/tuning write is held and nothing reaches the fake driver,
+        // RTSS, the Arc Sleep owner seam, or the registry.
+        let mut features = b580_features(true);
+        features.push(int_detail(FEATURE_ENDURANCE_GAMING, 30, 60, 1, 60));
+        let env = Env::mobile(features);
+        env.state.borrow_mut().int(FEATURE_ENDURANCE_GAMING, false, 30);
+        let frame_limit = FakeFrameLimit::with_rtss(60, true);
+        let registry = FakeRegistry::with_max(100);
+        let payload = json!({
+            "enduranceGaming": "on",
+            "enduranceGamingMode": "balanced",
+            "sharedMemoryOverride": {"enabled": true, "percentage": 60},
+            "frameGenOverride": "3x",
+            "flipMode": "smooth-sync",
+            "lowLatency": "on-boost",
+            "prebuiltShaderDownload": true,
+            "sharpening": {"enabled": true, "percentage": 40},
+            "frameLimit": {"enabled": true, "value": 60},
+        });
+        let reply = apply_payload(&env, mobile_settings(), payload, &frame_limit, &registry).expect("must not delegate");
+        assert_eq!(reply["ok"], json!(false), "{reply}");
+        for control in [
+            "enduranceGaming", "enduranceGamingMode", "sharedMemoryOverride", "frameGenOverride",
+            "flipMode", "lowLatency", "prebuiltShaderDownload", "sharpening", "frameLimit",
+        ] {
+            let entry = &reply["perControl"][control];
+            assert_eq!(entry["ok"], json!(false), "{control}: {reply}");
+            assert_eq!(entry["errorCode"], json!("unsupported"), "{control}: {reply}");
+            assert!(
+                entry["message"].as_str().unwrap_or_default().contains("not yet validated for Panther Lake"),
+                "{control}: {reply}",
+            );
+        }
+        assert_eq!(env.writes(), Vec::<String>::new(), "no driver write may leave the gate");
+        assert_eq!(registry.writes(), 0, "no registry write may leave the gate");
+        assert!(frame_limit.applied().is_empty(), "no RTSS frame-limit write may leave the gate: {:?}", frame_limit.applied());
+        // The read-back state still displays the driver-reported surface.
+        assert_eq!(reply["graphicsState"].get("unavailable"), None, "{reply}");
+    }
+
+    #[test]
+    fn panther_lake_apply_is_held_instead_of_delegating_via_foreign_journal() {
+        // B-1: a foreign-journal Delegate must not forward a PTL write to the
+        // compatibility broker (which has no PTL predicate).
+        let env = Env::mobile(b580_features(false));
+        let frame_limit = FakeFrameLimit::with_rtss(90, true);
+        let registry = FakeRegistry::with_max(100);
+        let mut ptl_settings = mobile_settings();
+        ptl_settings["arcSleepJournal"] = json!({"deviceKey": B390_KEY});
+        let open = open_closure(env.state.clone(), env.opens.clone(), env.device.clone());
+        let rt = runtime(&env, ptl_settings, &frame_limit, &registry, &open);
+        let reply = apply_with(&rt, 0, &json!({"flipMode": "vsync-on"}), None, None, None)
+            .expect("PTL apply must not delegate").expect("PTL apply must be held, never None");
+        assert_eq!(reply["ok"], json!(false), "{reply}");
+        assert_eq!(reply["perControl"]["flipMode"]["errorCode"], json!("unsupported"), "{reply}");
+        assert!(reply["perControl"]["flipMode"]["message"].as_str().unwrap_or_default()
+            .contains("not yet validated for Panther Lake"), "{reply}");
+        assert!(env.writes().is_empty(), "no driver write may leave the PTL gate");
+        assert!(frame_limit.applied().is_empty(), "no RTSS write may leave the PTL gate");
+        assert_eq!(registry.writes(), 0, "no registry write may leave the PTL gate");
+        // Non-PTL control: the same foreign journal still delegates (unchanged).
+        let env = Env::new(b580_features(false));
+        let open = open_closure(env.state.clone(), env.opens.clone(), env.device.clone());
+        let mut b580_settings = settings();
+        b580_settings["arcSleepJournal"] = json!({"deviceKey": KEY});
+        let rt = runtime(&env, b580_settings, &frame_limit, &registry, &open);
+        assert!(apply_with(&rt, 0, &json!({"flipMode": "vsync-on"}), None, None, None).unwrap().is_none(),
+            "non-PTL foreign journal apply still delegates");
+    }
+
+    #[test]
+    fn panther_lake_frame_limit_apply_is_held_without_base_cap_owner() {
+        // B-1: the owner-none early None must not forward a PTL frame-limit
+        // write either; the PTL gate holds it natively.
+        let env = Env::mobile(b580_features(false));
+        let frame_limit = FakeFrameLimit::with_rtss(60, true);
+        let registry = FakeRegistry::with_max(100);
+        let mut settings = mobile_settings();
+        settings["arcSleepFrameLimitBase"] = json!({"enabled": true, "value": 75});
+        let open = open_closure(env.state.clone(), env.opens.clone(), env.device.clone());
+        let rt = runtime(&env, settings, &frame_limit, &registry, &open);
+        let reply = apply_with(&rt, 0, &json!({"frameLimit": {"enabled": true, "value": 60}}), None, None, None)
+            .expect("PTL apply must not delegate").expect("PTL apply must be held, never None");
+        assert_eq!(reply["perControl"]["frameLimit"]["errorCode"], json!("unsupported"), "{reply}");
+        assert!(reply["perControl"]["frameLimit"]["message"].as_str().unwrap_or_default()
+            .contains("not yet validated for Panther Lake"), "{reply}");
+        assert!(env.writes().is_empty(), "no driver write may leave the PTL gate");
+        assert!(frame_limit.applied().is_empty(), "no RTSS write may leave the PTL gate");
+        assert_eq!(registry.writes(), 0);
+    }
+
+    #[test]
+    fn panther_lake_detection_is_pci_keyed_not_name_keyed() {
+        // B080 PCI with a generic name IS Panther Lake; a B390 name on a
+        // Battlemage e20b PCI id is NOT (name alone never classifies PTL).
+        let generic_b080 = json!({"name": "Intel Graphics", "pciVendorId": "0x00008086", "pciDeviceId": "0x0000b080"});
+        let named_b082 = json!({"name": "Intel(R) Arc(TM) B390 Graphics", "pciVendorId": "0x00008086", "pciDeviceId": "0x0000b082"});
+        let b390_on_e20b = json!({"name": "Intel(R) Arc(TM) B390 Graphics", "pciVendorId": "0x00008086", "pciDeviceId": "0x0000e20b"});
+        let b580 = b580_device();
+        assert!(is_panther_lake_device(&generic_b080));
+        assert!(is_panther_lake_device(&named_b082));
+        assert!(!is_panther_lake_device(&b390_on_e20b));
+        assert!(!is_panther_lake_device(&b580));
+        assert!(!is_battlemage("Intel(R) Arc(TM) B390 Graphics", &named_b082), "PTL PCI wins over the B390 name");
+        assert!(is_battlemage("Intel(R) Arc(TM) B390 Graphics", &b390_on_e20b), "e20b PCI keeps Battlemage semantics");
+        assert!(is_battlemage("Intel(R) Arc(TM) B580 Graphics", &b580));
     }
 
     #[test]
@@ -3578,6 +3808,31 @@ mod tests {
     #[test]
     fn the_graphics_diagnostic_keeps_a_multi_line_driver_message_on_one_line() {
         assert_eq!(one_line("first line\nsecond line\r\nthird"), "first line second line third");
+    }
+
+    #[test]
+    fn locate_failure_codes_stay_distinct_in_diagnostic_lines() {
+        // REQ-G2 hook: the gpu_devices locate/enumerate reasons reach this
+        // writer as three distinct codes, logged once per (device, code).
+        use crate::backend::gpu_devices::{enumerate_failure_code, DLL_NOT_FOUND_CODE, ENUMERATE_EMPTY_CODE};
+        let codes = [
+            DLL_NOT_FOUND_CODE.to_owned(),
+            enumerate_failure_code(Some(0x4000_0009)),
+            ENUMERATE_EMPTY_CODE.to_owned(),
+        ];
+        let lines: Vec<String> = codes.iter()
+            .map(|code| graphics_diagnostic_line(code, "igcl-enumeration", "unknown adapter", "iigd_dch.inf", "probe failed"))
+            .collect();
+        assert!(lines[0].contains("code=dll-not-found"), "{}", lines[0]);
+        assert!(lines[1].contains("code=enumerate-error:0x40000009"), "{}", lines[1]);
+        assert!(lines[2].contains("code=enumerate-empty"), "{}", lines[2]);
+        let unique: HashSet<&String> = lines.iter().collect();
+        assert_eq!(unique.len(), 3, "the three failure reasons must not collapse: {lines:?}");
+        let mut seen = HashSet::new();
+        for code in &codes {
+            assert!(should_log(&mut seen, "igcl-enumeration", code));
+            assert!(!should_log(&mut seen, "igcl-enumeration", code), "once per process: {code}");
+        }
     }
 
     #[test]

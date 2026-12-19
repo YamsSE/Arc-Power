@@ -1,4 +1,4 @@
-name: Windows Server startup smoke
+name: Windows Server native checks
 
 on:
   pull_request:
@@ -10,16 +10,22 @@ permissions:
   contents: read
 
 jobs:
-  sandboxed-smoke:
+  native-checks:
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: npm
-      - run: npm ci
-      - run: npm run build:renderer
-      - name: Run the headless mock smoke
-        run: npm run smoke:mock
+      - name: Install dependencies
+        run: npm ci
+      - name: Install Tauri frontend dependencies
+        run: npm ci --prefix src-tauri/frontend-deps
+      - name: Build the Tauri frontend
+        run: node scripts/build-tauri-frontend.mjs
+      - name: Run the native mock smoke
+        run: cargo test --manifest-path src-tauri/Cargo.toml --test mock_smoke
+      - name: Typecheck
+        run: npx tsc --noEmit

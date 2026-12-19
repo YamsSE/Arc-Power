@@ -40,7 +40,6 @@ pub fn runtime_executable(store: &NativeStore, name: &str) -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             roots.push(parent.join("resources").join("recording-runtime"));
-            roots.push(parent.join("compatibility-backend").join("resources").join("recording-runtime"));
             roots.push(parent.join("recording-runtime"));
         }
     }
