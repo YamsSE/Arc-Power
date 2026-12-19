@@ -5038,6 +5038,15 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
                     return Err("auto-oc-journal-write expects one journal record".into()),
                 _ => return Err("Expected argument array".into()),
             };
+            // The journal is the runner's run state and its recovery
+            // evidence: a revoked generation may not move it. A run that was
+            // never leased keeps the legacy behavior.
+            if let Some(stability) = broker.stability.as_ref() {
+                if let Some(run_id) = record.get("runId").and_then(Value::as_str) {
+                    stability.leases().validate_active(run_id, None)
+                        .map_err(|error| error.to_string())?;
+                }
+            }
             // Capture the complete baseline BEFORE the first sweep write; a
             // read failure refuses the sweep (it would need native recovery).
             native_checkpoint::capture_pre_sweep_for_sweep(&broker, &record)?;
@@ -6349,22 +6358,48 @@ fn begin_render_fault_takeover(
 ) {
     let Some(stability) = broker.stability.clone() else { return; };
     let at_ms = wall_clock_ms() as u64;
-    // 1. Revoke first: every later runner action - apply, window start/cancel,
-    //    run-state update, evidence clear - is stale from this point.
-    let leases = stability.leases();
-    match leases.revoke(&challenge.run_id, "liveness-timeout", at_ms) {
-        Ok(revocation) => append_diagnostic("auto-oc.log", &format!(
-            "{} pid={} event=takeover-revoke runId={} previousGeneration={} revokedGeneration={}",
-            wall_clock_ms(), std::process::id(), revocation.run_id,
-            revocation.previous_generation, revocation.revoked_generation,
-        )),
+    // The checkpoint authority for this run, when a sweep recorded one. An
+    // unreadable document grants no authority and is never repaired.
+    let store = broker.native_store.tuning_checkpoint();
+    let checkpoint_run = match store.read() {
+        Ok(Some(document)) => document.pre_sweep.as_ref()
+            .map(|record| (record.binding.run_id.clone(), record.identity.clone())),
+        Ok(None) => None,
         Err(error) => {
             append_diagnostic("auto-oc.log", &format!(
-                "{} pid={} event=takeover-revoke outcome=refused runId={} error={error}",
-                wall_clock_ms(), std::process::id(), challenge.run_id,
+                "{} pid={} event=takeover checkpoint=unreadable error={error}",
+                wall_clock_ms(), std::process::id(),
             ));
-            return;
+            None
         }
+    };
+    // 1. Revoke first: every later runner action - apply, window start/cancel,
+    //    run-state update, evidence clear - is stale from this point. Both the
+    //    Stability window's lease and the durable checkpoint run's lease are
+    //    revoked, so no id form can reauthorize the runner.
+    let leases = stability.leases();
+    let mut revoke = |run_id: &str| -> bool {
+        match leases.revoke(run_id, "liveness-timeout", at_ms) {
+            Ok(revocation) => {
+                append_diagnostic("auto-oc.log", &format!(
+                    "{} pid={} event=takeover-revoke runId={} previousGeneration={} revokedGeneration={}",
+                    wall_clock_ms(), std::process::id(), revocation.run_id,
+                    revocation.previous_generation, revocation.revoked_generation,
+                ));
+                true
+            }
+            Err(error) => {
+                append_diagnostic("auto-oc.log", &format!(
+                    "{} pid={} event=takeover-revoke outcome=refused runId={run_id} error={error}",
+                    wall_clock_ms(), std::process::id(),
+                ));
+                false
+            }
+        }
+    };
+    if !revoke(&challenge.run_id) { return; }
+    if let Some((run_id, _)) = &checkpoint_run {
+        if run_id != &challenge.run_id { revoke(run_id); }
     }
     // 2. Finish the run: the recovery admission refuses while one is active.
     //    A runner that acknowledged in the race keeps its run.
@@ -6386,21 +6421,6 @@ fn begin_render_fault_takeover(
                 wall_clock_ms(), std::process::id(), challenge.run_id,
             ));
             return;
-        }
-    };
-    // 4. The checkpoint authority for this run, when a sweep recorded one.
-    //    An unreadable document grants no authority and is never repaired.
-    let store = broker.native_store.tuning_checkpoint();
-    let checkpoint_run = match store.read() {
-        Ok(Some(document)) => document.pre_sweep.as_ref()
-            .map(|record| (record.binding.run_id.clone(), record.identity.clone())),
-        Ok(None) => None,
-        Err(error) => {
-            append_diagnostic("auto-oc.log", &format!(
-                "{} pid={} event=takeover checkpoint=unreadable error={error}",
-                wall_clock_ms(), std::process::id(),
-            ));
-            None
         }
     };
     let (summary, settled) = match checkpoint_run {

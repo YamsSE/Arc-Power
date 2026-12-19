@@ -1233,7 +1233,7 @@ impl StabilityRuntime {
         match channel {
             "stability-run-start" => self.start(&start_payload(channel, args)?),
             "stability-run-status" => Ok(self.status(run_id_arg(channel, args)?.as_deref()).unwrap_or(Value::Null)),
-            "stability-run-cancel" => Ok(self.cancel(run_id_arg(channel, args)?.as_deref())),
+            "stability-run-cancel" => self.cancel_admitted(run_id_arg(channel, args)?.as_deref()),
             "stability-run-liveness-ack" => {
                 let ack = liveness_ack_arg(args)?;
                 Ok(self.acknowledge_liveness(&ack).to_json())
@@ -1679,6 +1679,19 @@ impl StabilityRuntime {
         };
         if run_id.is_some_and(|id| !id.is_empty() && id != run.id) { return self.inner.status_of(&run); }
         self.inner.finish(&run, "cancelled", Some("cancelled by user".into()))
+    }
+
+    /// Cancel admission: a runner action that moves run state. A revoked or
+    /// takeover-owned run is refused with the typed stale-run error and its
+    /// state is untouched; status stays readable.
+    fn cancel_admitted(&self, run_id: Option<&str>) -> Result<Value, String> {
+        let active_id = self.inner.active.lock().ok().and_then(|slot| slot.clone())
+            .map(|run| run.id.clone());
+        let id = run_id.map(str::to_owned).or(active_id);
+        if let Some(id) = &id {
+            self.inner.leases.validate_active(id, None).map_err(|error| error.to_string())?;
+        }
+        Ok(self.cancel(run_id))
     }
 
     /// Record a WebView2 process failure against the ACTIVE run and fail that
@@ -4947,6 +4960,21 @@ mod tests {
         // The ack never turned the fault into a pass: the taxonomy files it as
         // a host measurement gap, not a driver failure.
         assert_eq!(report["verdictClass"], json!("inconclusive"), "{report}");
+    }
+
+    #[test]
+    fn a_revoked_run_may_observe_status_but_never_cancel() {
+        let h = default_harness();
+        let started = h.runtime.start(&start_payload(500, 30)).unwrap();
+        let run_id = started["runId"].as_str().unwrap().to_owned();
+        h.runtime.leases().revoke(&run_id, "liveness-timeout", 1).unwrap();
+        // Status stays observable during the takeover...
+        assert_eq!(h.runtime.status(Some(&run_id)).unwrap()["runId"], json!(run_id));
+        // ...but cancel moves run state and is refused with no side effect.
+        let error = h.runtime.handle("stability-run-cancel",
+            &wire::encode_json(&json!([run_id])).unwrap()).unwrap_err();
+        assert!(error.starts_with("stale-run:"), "{error}");
+        assert!(h.runtime.status(Some(&run_id)).is_some(), "the run was not cancelled");
     }
 
     #[test]

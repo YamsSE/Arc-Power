@@ -386,6 +386,11 @@ pub fn capture_pre_sweep_for_sweep(broker: &std::sync::Arc<crate::Broker>, recor
     if !auto_oc::journal_pending(&journal) { return Ok(()); }
     // A manual lease is not a sweep and has its own durable evidence.
     if journal.stage.as_deref() == Some("manual") { return Ok(()); }
+    // Bind the durable run identity to the runner lease book: after a
+    // takeover revokes it, every later journal action for this run is stale.
+    if let Some(stability) = broker.stability.as_ref() {
+        let _ = stability.leases().issue(&journal.run_id);
+    }
     // Only the first record of a sweep captures; later updates carry the run id.
     let pending = inspect_pending(&broker.native_store.auto_oc_journal());
     if let PendingJournal::Exact(existing) = &pending {

@@ -308,6 +308,39 @@ impl RunnerLeases {
         Ok(presented.clone())
     }
 
+    /// Transitional admission for actions that name a Stability run.
+    ///
+    /// A run that was never leased keeps the legacy behavior (the older
+    /// renderer sends no lease). A revoked or takeover-owned run refuses even
+    /// when the caller presents nothing: a reloaded renderer must never
+    /// inherit work it did not own. A presented lease is always validated.
+    pub fn validate_active(&self, run_id: &str, presented: Option<&RunnerLease>)
+        -> Result<Option<RunnerLease>, StaleRunError> {
+        let (revocation, takeover_id, generation) = {
+            let book = lock(&self.inner);
+            match book.runs.get(run_id) {
+                Some(state) => (state.revocation.clone(), state.takeover_id.clone(), state.generation),
+                None => return Ok(presented.cloned()),
+            }
+        };
+        if let Some(revocation) = revocation {
+            return Err(StaleRunError::new(StaleRunCode::Revoked, run_id)
+                .with_generations(revocation.revoked_generation,
+                    presented.map(|lease| lease.generation).unwrap_or(0))
+                .with_reason(revocation.reason));
+        }
+        if let Some(takeover_id) = takeover_id {
+            return Err(StaleRunError::new(StaleRunCode::TakeoverInProgress, run_id)
+                .with_generations(generation,
+                    presented.map(|lease| lease.generation).unwrap_or(0))
+                .with_reason(format!("takeover {takeover_id} owns the run")));
+        }
+        match presented {
+            None => Ok(None),
+            Some(lease) => self.validate(Some(lease)).map(Some),
+        }
+    }
+
     /// Atomically revoke the run's generation. Every later action - with the
     /// old lease, a forged higher one, or none - is refused. Idempotent: a
     /// second revoke returns the recorded decision instead of bumping again.
