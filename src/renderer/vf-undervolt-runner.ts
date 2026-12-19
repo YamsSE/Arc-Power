@@ -1715,7 +1715,7 @@ export async function runVfUndervolt(
       state: 'failed' | 'unverified', causes: RowCause[] = [{ kind: 'other' }],
     ): Promise<boolean> => {
       let restored = true;
-      try { await stepBackVram(priorGood); } catch { restored = false; }
+      try { await stepBackVram(priorGood); } catch { restored = false; status.cleanupPending = true; }
       rowState(index, {
         state, causes, vramMhz: step,
         detail: 'VRAM ' + step + ' MHz failed: ' + clause(reason)
@@ -2457,7 +2457,7 @@ export async function runVfUndervolt(
           scalarsOk = await api.verifyBaseline(captured.baseline);
         } catch { scalarsOk = false; }
         status.restored = curveOk && scalarsOk;
-        if (status.restored) {
+        if (status.restored && !status.cleanupPending) {
           try { await api.clearJournal(); status.journalCleared = true; } catch { status.journalCleared = false; }
         }
         try { await api.restoreMode(); } catch { /* best effort */ }

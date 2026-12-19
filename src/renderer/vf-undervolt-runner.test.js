@@ -7,13 +7,13 @@ const copy = (curve) => curve.map((point) => ({ ...point }));
 
 function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, start = 2375, step = 5, stuckAt = null } = {}) {
   let time = 0, vram = start, live = copy(stock), next = 0, event = 0;
-  const runs = new Map(), writes = [], saves = [], cancellations = [];
+  const runs = new Map(), writes = [], saves = [], cancellations = [], cleared = [];
   const api = {
     capture: async () => ({ stock: copy(stock), live: copy(live), range: { freqMinMhz: 500, freqMaxMhz: 3500 },
       baseline: { gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0, powerLimitW: 150, vramFreqOffsetGts: start },
       deviceKey: 'fake', mode: 'advanced', powerLimitW: 150, vramMhz: start,
       vram: { supported: true, current: start, range: { min: 2000, max, step } }, vramExcluded: false }),
-    journal: async () => {}, clearJournal: async () => {},
+    journal: async () => {}, clearJournal: async () => { cleared.push(true); },
     startSession: async (seconds, options) => { const id = String(++next); runs.set(id, { seconds, validation: !!options?.validation, start: time, polls: 0, seq: 0 }); return id; },
     pollSession: async (id) => {
       const run = runs.get(id); if (!run) return null;
@@ -38,7 +38,7 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
     restoreMode: async () => {}, saveProfile: async (value) => { saves.push(value); return { saved: true, activated: true, status: 'success' }; },
     now: () => { time += 1000; return time; },
   };
-  return { api, writes, saves, cancellations };
+  return { api, writes, saves, cancellations, cleared };
 }
 const options = { isCancelled: () => false, onStatus: () => {}, sleep: async () => {}, pollMs: 100, deferApply: true };
 
@@ -75,4 +75,13 @@ test('VF small adjacent rung cannot pass when readback did not move', async () =
   const result = await runVfUndervolt(api, options);
   assert.ok(writes.includes(2450), 'the target must not be mistaken for an already-held value');
   assert.notEqual(result.rows.find((row) => row.kind === 'vram' && row.vramMhz === 2450)?.state, 'passed');
+});
+
+test('VF failed fallback readback retains recovery evidence and blocks result', async () => {
+  const { api, cleared } = rig({ failAt: 2425, mismatchFallback: true });
+  const result = await runVfUndervolt(api, options);
+  assert.notEqual(result.phase, 'completed');
+  assert.equal(result.resultReady, false);
+  assert.equal(result.cleanupPending, true);
+  assert.equal(cleared.length, 0);
 });
