@@ -301,6 +301,8 @@ export interface VfUndervoltOptions {
   onStatus(status: VfUndervoltStatus): void;
   sleep(ms: number): Promise<void>;
   pollMs?: number;
+  /** Maximum wait for a VRAM setter or read-back. */
+  vramTimeoutMs?: number;
   abortTemperatureC?: number;
   /** End the run with the validated tuple LIVE but not saved or activated,
    *  and expose it through a `resultReady` status for the result panel.
@@ -444,6 +446,21 @@ export async function runVfUndervolt(
   // path's saved/activated profile, or a deferred validated result. The
   // finally restore runs only when nothing was kept. Never exposed.
   let keptLive = false;
+  let vramOperationUncertain = false;
+  const boundedVram = async <T>(operation: Promise<T>, label: string): Promise<T> => {
+    const requested = options.vramTimeoutMs ?? 15000;
+    const timeoutMs = Number.isFinite(requested) && requested > 0 ? Math.min(requested, 30000) : 15000;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([operation, new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          vramOperationUncertain = true;
+          status.cleanupPending = true;
+          reject(new Error(label + ' timed out; the device state is uncertain.'));
+        }, timeoutMs);
+      })]);
+    } finally { if (timer !== undefined) clearTimeout(timer); }
+  };
   let lastWindow: VfUndervoltWindow | null = null;
   let currentEvidence = { sweep: '', reach: '' };
   let windowTerminalGate: { ok: boolean; blocking: string | null } = { ok: true, blocking: null };
@@ -1651,11 +1668,14 @@ export async function runVfUndervolt(
       if (!api.applyVram) throw new Error(label + ' needs a VRAM write, which this host does not expose.');
       let reported: number;
       try {
-        reported = await api.applyVram(value);
+        reported = await boundedVram(api.applyVram(value), label + ' write');
       } catch (error) {
         throw new Error(label + ' was refused: ' + (error instanceof Error ? error.message : String(error)));
       }
-      const live = await api.readVram?.().catch(() => null) ?? null;
+      const live = api.readVram ? await boundedVram(api.readVram(), label + ' read-back').catch((error) => {
+        if (vramOperationUncertain) throw error;
+        return null;
+      }) : null;
       if (!vramMatches(reported, value, tolerance) || !vramMatches(live, value, tolerance)) {
         throw new Error(label + ' did not read back (wrote ' + value + ' MHz, the driver reports '
           + (live === null ? 'nothing' : live + ' MHz') + ').');
@@ -1664,7 +1684,10 @@ export async function runVfUndervolt(
     /** What the driver currently holds, or null when it cannot be read. */
     const readVramNow = async (): Promise<number | null> => {
       if (typeof api.readVram !== 'function') return null;
-      return await api.readVram().catch(() => null) ?? null;
+      return await boundedVram(api.readVram(), 'VRAM read-back').catch((error) => {
+        if (vramOperationUncertain) throw error;
+        return null;
+      });
     };
     /**
      * Make the driver HOLD a value, verified. Already-there is confirmed by a
@@ -1694,6 +1717,7 @@ export async function runVfUndervolt(
       reason: string,
       state: 'failed' | 'unverified', causes: RowCause[] = [{ kind: 'other' }],
     ): Promise<boolean> => {
+      if (vramOperationUncertain) return false;
       let restored = true;
       try { await stepBackVram(priorGood); } catch { restored = false; status.cleanupPending = true; }
       vramStopReason = 'VRAM ' + step + ' MHz ' + state + ': ' + clause(reason)
@@ -2193,7 +2217,10 @@ export async function runVfUndervolt(
     // and a VF-only host (or an unreadable VRAM surface) is never asked for a
     // fabricated 0 MHz read-back.
     if (vramTracked) {
-      const liveVram = await api.readVram?.().catch(() => null) ?? null;
+      const liveVram = api.readVram ? await boundedVram(api.readVram(), 'validated VRAM read-back').catch((error) => {
+        if (vramOperationUncertain) throw error;
+        return null;
+      }) : null;
       if (!vramMatches(liveVram, validated.vram)) {
         throw new Error('the validated VRAM clock did not read back before save (expected '
           + validated.vram + ' MHz, the driver reports '
@@ -2303,7 +2330,7 @@ export async function runVfUndervolt(
     status.message = cancelled ? 'Cancelled; restoring the pre-sweep settings…' : fatal;
   } finally {
     if (sessionId) { try { await api.cancelSession(sessionId); } catch { /* already final */ } }
-    if (!keptLive) {
+    if (!keptLive && !vramOperationUncertain) {
       status.phase = 'restoring';
       status.message = 'Restoring the pre-sweep settings…';
       emit();

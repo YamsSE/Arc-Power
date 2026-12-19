@@ -5,9 +5,9 @@ import { runVfUndervolt } from './vf-undervolt-runner.ts';
 const stock = Array.from({ length: 12 }, (_, i) => ({ voltageV: 0.7 + i * 0.02, freqMhz: 500 + i * 200 }));
 const copy = (curve) => curve.map((point) => ({ ...point }));
 
-function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false, cancelFails = false } = {}) {
+function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false, cancelFails = false, hangFallback = null } = {}) {
   let time = 0, vram = start, live = copy(stock), next = 0, event = 0, eventAt = null, validations = 0, curveApplied = false;
-  const runs = new Map(), writes = [], saves = [], cancellations = [], cleared = [], curveWrites = [];
+  const runs = new Map(), writes = [], saves = [], cancellations = [], cleared = [], curveWrites = [], restores = [];
   const api = {
     capture: async () => ({ stock: copy(stock), live: copy(live), range: { freqMinMhz: 500, freqMaxMhz: 3500 },
       baseline: { gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0, powerLimitW: 150, vramFreqOffsetGts: start },
@@ -37,13 +37,13 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
     cancelSession: async () => { cancellations.push(time); if (cancelFails && event) throw new Error('cancel failed'); },
     applyCurve: async (curve) => { curveWrites.push(copy(curve)); curveApplied = true; live = copy(curve); return { ok: true, readBackCurve: copy(curve), driverAdjusted: false, silentNoop: false, cleanupPending: false, deviceKey: 'fake' }; },
     readCurve: async () => copy(live),
-    applyVram: async (value) => { writes.push(value); if (value !== stuckAt) vram = value; return value; },
-    readVram: async () => mismatchFallback && event && vram !== failAt ? vram + 3 : vram,
-    restoreCurve: async () => { live = copy(stock); }, restoreBaseline: async () => {}, verifyBaseline: async () => true,
+    applyVram: async (value) => { writes.push(value); if (event && hangFallback === 'apply' && value !== failAt) await new Promise(() => {}); if (value !== stuckAt) vram = value; return value; },
+    readVram: async () => { if (event && hangFallback === 'read') await new Promise(() => {}); return mismatchFallback && event && vram !== failAt ? vram + 3 : vram; },
+    restoreCurve: async () => { restores.push('curve'); live = copy(stock); }, restoreBaseline: async () => { restores.push('baseline'); }, verifyBaseline: async () => true,
     restoreMode: async () => {}, saveProfile: async (value) => { saves.push(value); return { saved: true, activated: true, status: 'success' }; },
     now: () => { time += 1000; return time; },
   };
-  return { api, writes, curveWrites, saves, cancellations, cleared, eventAt: () => eventAt };
+  return { api, writes, curveWrites, saves, cancellations, cleared, restores, eventAt: () => eventAt };
 }
 const options = { isCancelled: () => false, onStatus: () => {}, sleep: async () => {}, pollMs: 100, deferApply: true };
 
@@ -156,6 +156,27 @@ test('VF failed artifact cancellation never writes a fallback and keeps recovery
   assert.equal(result.resultReady, false);
   assert.equal(writes.at(-1), 2425);
   assert.equal(cleared.length, 0);
+});
+
+test('VF fallback readback timeout retains recovery evidence without racing restore', { timeout: 300 }, async () => {
+  const { api, cleared, restores } = rig({ failAt: 2425, hangFallback: 'read' });
+  const result = await runVfUndervolt(api, { ...options, vramTimeoutMs: 10 });
+  assert.notEqual(result.phase, 'completed');
+  assert.equal(result.cleanupPending, true);
+  assert.equal(result.resultReady, false);
+  assert.equal(cleared.length, 0);
+  assert.deepEqual(restores, []);
+});
+
+test('VF fallback write timeout retains recovery evidence without racing restore', { timeout: 300 }, async () => {
+  const { api, writes, cleared, restores } = rig({ failAt: 2425, hangFallback: 'apply' });
+  const result = await runVfUndervolt(api, { ...options, vramTimeoutMs: 10 });
+  assert.equal(writes.at(-1), 2400);
+  assert.notEqual(result.phase, 'completed');
+  assert.equal(result.cleanupPending, true);
+  assert.equal(result.resultReady, false);
+  assert.equal(cleared.length, 0);
+  assert.deepEqual(restores, []);
 });
 
 test('VF requests cancellation within one second of a fresh artifact', async () => {
