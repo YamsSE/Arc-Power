@@ -2955,7 +2955,7 @@ export function showAutoOcModal(
           workloadUniqueBytesPerSec: latest.workloadUniqueBytesPerSec ?? null,
         };
       },
-      cancelSession: async (id) => { await api.stabilityRunCancel(id).catch(() => undefined); },
+      cancelSession: async (id) => { await api.stabilityRunCancel(id); },
       applyCurve: async (curve, previous) => {
         const response = await applyPatch({
           vfCurve: curve, vfCurveBaseline: previous, vfCurveSearchAdmission: true,
