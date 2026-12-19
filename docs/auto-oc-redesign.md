@@ -32,9 +32,10 @@ Implemented now (renderer):
   sweep) and, on an unsuccessful run, restores the captured pre-sweep tuple
   before clearing the journal. A successful run defers the apply
   (`deferApply`): the tuned tuple stays live, the journal is retained and the
-  **Auto Tune Result** fly-in decides - **Apply Auto Tune** / **Apply Safe Auto
-  Tune** commit the tested (or one-step-safer) tuple, **Dismiss** restores the
-  captured pre-sweep tuple. The comparison rows and the safe target come from
+  **Auto Tune Result** fly-in decides - **Apply tested** / **Apply safer
+  step** commit the tested (or one-step-safer) tuple, while **Dismiss** closes
+  only a preview or a proven reset (a live result is never discarded by
+  dismissal). The comparison rows and the safe target come from
   the pure `pure/auto-tuning-apply.ts`.
   Any soak `state !== 'running'` is terminal; `thermal-abort`, `tdr`,
   `aborted`, `timeout`, `unavailable` and `no-workload` abort the whole
@@ -65,10 +66,11 @@ Implemented now (renderer):
   (point index/voltage/target/voltage-trial/step plus equal-length
   stock/restore/verified curves) for the VF stage; a v1 journal carrying `vf`
   is rejected.
-- The saved profile is named exactly **Auto Tuning**, is **bound** (saved with
-  `deviceKey`/`deviceName`) and has a device/offset-scoped id
-  (`auto-tuning-<sanitized key>-<mhz>mhz`), so it can be activated through the
-  normal bound-profile path and two GPUs cannot collide.
+- The saved core profile is named exactly **Auto OC**, is **bound** (saved with
+  `deviceKey`/`deviceName`) and has a device-scoped id
+  (`auto-oc-<sanitized key>`); the VF profile is **Auto UV**
+  (`auto-uv-vfcurve-<sanitized key>`). Both activate through the normal
+  bound-profile path and two GPUs cannot collide.
 - `pure/active-profile.ts` owns the active-profile resolver and the
   deactivation patch. Native activation writes **both** the per-key map and
   the legacy scalar, so deactivation clears `activeProfileIds[deviceKey]` and
@@ -158,8 +160,8 @@ live status and the persisted report, and a dead workload thread or grown
 - The Tuning Controls header gets an **Auto Tuning** button. It opens an **in-app
   floating modal** above Tuning (not a second OS window). The existing
   bottom-of-page card is removed.
-- Sweep scope: **core offset + power limit + scalar voltage offset**. VRAM
-  tuning is explicitly out of scope.
+- Sweep scope: **core offset + power limit + scalar voltage offset + the
+  optional VRAM clock stage** (the VRAM checkbox is on by default).
 - Voltage is **scalar `gpuVoltOffsetV` only**. If the driver does not expose
   it, the voltage stage is skipped and the value is **omitted** from the
   profile; a supported stage that fails a step holds its last good value. The
@@ -356,9 +358,11 @@ Restore/mode rules:
   `vfCurveResetToDefault` (that flag writes the driver's own STOCK curve). The
   driver only accepts a curve write at zero core offsets, so the order is
   zero offsets -> absolute curve write -> re-apply the offsets.
-- A successful core sweep re-applies the same captured curve after the profile
-  is activated (activation rewrites the scalar controls) and fails closed into
-  the restore path if it cannot.
+- A successful core sweep does NOT write the captured curve back over the
+  newly activated profile: activation proved the saved mapping is the intended
+  final state, so a captured curve is reported as one warning line and never
+  keeps the journal. A failed activation still fails closed into the restore
+  path.
 - The OC mode is restored to the mode observed **immediately before this run**
   (read live at run start), not a hard-coded `stock`.
 - **Refusal ordering.** The curve refusal is evaluated from FRESH live state
@@ -633,9 +637,10 @@ documented limitation.
   a collapsed preflight summary that expands to the full check list (gates + optional
   stage status), the dial with the chip/caption/step band, four telemetry tiles,
   the Stage/Value/Result/°C/Health table behind **Details**, one profile line +
-  one save/restore verdict line, a one-line disclaimer and a Refresh / Run preview
-  (or Run Auto Tuning) / Close footer.
-- Esc closes when idle; while running it asks to cancel (which restores stock).
+  one save/restore verdict line, a one-line disclaimer and a Refresh / Run test
+  (or Run preview) / Close footer.
+- Esc closes when idle; while running it asks to cancel (which restores the
+  pre-sweep settings).
 - Focus is trapped inside the modal; the Tuning page stays visible behind.
 - Mock: PREVIEW badge and a simulated staged run (no writes). Live: READY only
   when the gate is enabled.

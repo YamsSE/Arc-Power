@@ -1626,6 +1626,23 @@ export function autoOcUsableRange(range: AutoOcRange | null | undefined): boolea
 }
 
 /**
+ * Tri-state zero check for the core offsets.
+ *
+ * `true` only when a live read proved BOTH offsets are zero, `false` when
+ * either is non-zero, and `null` when either value is missing or unreadable.
+ * Unknown is never a pass: the caller must render it as unknown, not `✓`.
+ */
+export function coreOffsetsZero(
+  freqMhz: number | null | undefined,
+  voltV: number | null | undefined,
+): boolean | null {
+  const freqKnown = typeof freqMhz === 'number' && Number.isFinite(freqMhz);
+  const voltKnown = typeof voltV === 'number' && Number.isFinite(voltV);
+  if (!freqKnown || !voltKnown) return null;
+  return freqMhz === 0 && voltV === 0;
+}
+
+/**
  * Classify the frequency-offset control from ONE read plus the crash context.
  * A failed read is always `unavailable`; an unsupported answer is only
  * accepted as `unsupported` when nothing (a crash, a pending journal) makes an

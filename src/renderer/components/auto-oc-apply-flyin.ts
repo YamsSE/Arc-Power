@@ -34,12 +34,16 @@ export const FLYIN_DISMISS_LABEL = 'Close preview';
 export const FLYIN_SAFE_LABEL = 'Apply safer step';
 export const FLYIN_APPLY_LABEL = 'Apply tested';
 export const FLYIN_RETRY_APPLY_LABEL = 'Retry Apply';
+export const FLYIN_RETRY_JOURNAL_LABEL = 'Retry clearing the journal';
 export const DEVICE_CHANGED_MESSAGE = 'The GPU identity changed or is unavailable. Recovery is unverified; seek support.';
 export const APPLY_FAILED_RESTORED_MESSAGE = 'Could not apply; the settings from before the test were restored.';
 export const FLYIN_RESET_LABEL = 'Reset to Defaults';
+export const FLYIN_RESET_CONFIRM = 'This resets tuning to defaults on this GPU and clears the recovery journal.';
+export const FLYIN_RESET_CANCEL_LABEL = 'Cancel';
 export const FLYIN_RESET_DONE_MESSAGE = 'Reset to defaults.';
 export const FLYIN_RESET_PREVIEW_REASON = 'Reset is unavailable in preview - no GPU writes.';
 export const FLYIN_CLOSE_LABEL = 'Close';
+export const FLYIN_CLOSE_RESULT_LABEL = 'Close result';
 
 /**
  * Everything the fly-in is allowed to read after a run. Captured ONCE at run
@@ -268,6 +272,12 @@ export interface ApplyFlyinUpdate {
   /** The final action's honest Reset to Defaults state. */
   reset: ResetFlyinState;
   errorKind: ApplyFlyinErrorKind;
+  /** A safe Apply retry exists for the last error (it never races an active
+   *  profile). Set explicitly by the owner, never inferred from error copy. */
+  retryAvailable: boolean;
+  /** The committed tuple was kept but the recovery journal is still set:
+   *  the next boot may roll it back until the journal is cleared. */
+  cleanupPending: boolean;
 }
 
 export type FlyinColumn = 'tested' | 'safer';
@@ -292,6 +302,9 @@ export interface ApplyFlyinHandlers {
   dismiss(): void;
   apply(kind: 'exact' | 'safe'): void;
   retryApply(): void;
+  retryJournal(): void;
+  /** Last-resort exit from an error state with no other enabled action. */
+  closeResult(): void;
   reset(): void;
 }
 
@@ -392,23 +405,61 @@ export function createApplyFlyin(handlers: ApplyFlyinHandlers): ApplyFlyinView {
     text: FLYIN_APPLY_LABEL, onClick: () => handlers.apply('exact') }) as HTMLButtonElement;
   const retryApply = el('button', { type: 'button', class: 'btn btn-primary auto-oc-flyin-retry-apply',
     text: FLYIN_RETRY_APPLY_LABEL, onClick: () => handlers.retryApply() }) as HTMLButtonElement;
+  // Only exists while a committed tuple kept its journal: retrying the clear
+  // is bookkeeping, never a second GPU apply.
+  const retryJournal = el('button', { type: 'button', class: 'btn auto-oc-flyin-retry-journal',
+    text: FLYIN_RETRY_JOURNAL_LABEL, onClick: () => handlers.retryJournal() }) as HTMLButtonElement;
   // The final action is ALWAYS present and appended last: it is the one
   // decision left when the run's tuple is no longer trustworthy. It never
   // performs a renderer-side write; the modal runs the host transaction.
+  // Reset is destructive (stock tuple + journal), so it asks inline first.
+  let confirmingReset = false;
   const reset = el('button', { type: 'button', class: 'btn btn-ghost auto-oc-flyin-reset',
-    text: FLYIN_RESET_LABEL, onClick: () => handlers.reset() }) as HTMLButtonElement;
+    text: FLYIN_RESET_LABEL, onClick: () => {
+      confirmingReset = true;
+      reset.hidden = true;
+      resetConfirm.hidden = false;
+      resetConfirmButton.focus();
+    } }) as HTMLButtonElement;
   const resetReason = el('p', { class: 'auto-oc-flyin-reason auto-oc-flyin-reset-reason',
     id: RESET_REASON_ID, role: 'status', hidden: true });
+  const resetConfirmCancel = el('button', { type: 'button', class: 'btn btn-ghost auto-oc-flyin-reset-cancel',
+    text: FLYIN_RESET_CANCEL_LABEL, onClick: () => {
+      confirmingReset = false;
+      resetConfirm.hidden = true;
+      reset.hidden = false;
+      reset.focus();
+    } }) as HTMLButtonElement;
+  const resetConfirmButton = el('button', { type: 'button', class: 'btn btn-danger auto-oc-flyin-reset-confirm',
+    text: FLYIN_RESET_LABEL, onClick: () => {
+      // Restore the single action first: a refused claim must not leave the
+      // row with no visible reset at all.
+      confirmingReset = false;
+      resetConfirm.hidden = true;
+      reset.hidden = false;
+      handlers.reset();
+    } }) as HTMLButtonElement;
+  const resetConfirm = el('div', { class: 'auto-oc-flyin-reset-confirm-row', hidden: true }, [
+    el('p', { class: 'auto-oc-flyin-reason', role: 'status', text: FLYIN_RESET_CONFIRM }),
+    el('div', { class: 'auto-oc-flyin-reset-confirm-actions' }, [resetConfirmCancel, resetConfirmButton]),
+  ]);
+  // The last-resort exit only exists when nothing else can act: an error
+  // state must never be a dead end.
+  const closeResult = el('button', { type: 'button', class: 'btn btn-ghost auto-oc-flyin-close-result',
+    text: FLYIN_CLOSE_RESULT_LABEL, onClick: () => handlers.closeResult() }) as HTMLButtonElement;
   const actions = el('div', { class: 'auto-oc-flyin-actions' }, [
-    applyExact, applySafe, dismiss, retryApply, reset,
+    applyExact, applySafe, dismiss, retryApply, retryJournal, closeResult, reset,
   ]);
   const columnLinks: Record<FlyinColumn, HTMLButtonElement[]> = { tested: [applyExact, retryApply], safer: [applySafe] };
   linkAction(applyExact, 'exact');
   linkAction(applySafe, 'safe');
   linkAction(retryApply, 'retry');
+  linkAction(retryJournal, 'exit');
   linkAction(dismiss, 'exit');
+  linkAction(closeResult, 'exit');
   linkAction(reset, 'exit');
-  panel.append(header, note, errorLine, statusLine, tableScroll, warning, reason, resetReason, actions);
+  panel.append(header, note, errorLine, statusLine, tableScroll, warning, reason, resetReason,
+    resetConfirm, actions);
   layer.append(panel);
 
   function dataRow(row: TuningComparison['rows'][number]): HTMLTableRowElement {
@@ -453,11 +504,15 @@ export function createApplyFlyin(handlers: ApplyFlyinHandlers): ApplyFlyinView {
     dismiss.textContent = done ? FLYIN_CLOSE_LABEL : FLYIN_DISMISS_LABEL;
     applySafe.hidden = !result || done;
     applyExact.hidden = !result || done;
-    retryApply.hidden = done
-      || (state.errorKind !== 'apply-failed' && state.errorKind !== 'save-failed') || state.profileActive;
+    retryApply.hidden = done || !state.retryAvailable;
+    retryJournal.hidden = done || !state.cleanupPending;
+    // A reset confirmation never survives a new transaction state.
+    if (busy || done) confirmingReset = false;
 
     // The final action never hides; it only explains why it cannot run.
-    reset.hidden = false;
+    // While its inline confirmation is open the confirm row owns the action.
+    reset.hidden = confirmingReset;
+    resetConfirm.hidden = !confirmingReset;
     reset.disabled = busy || done || !resetState.available;
     reset.setAttribute('aria-busy', resetState.busy ? 'true' : 'false');
     resetReason.hidden = done || !resetState.reason;
@@ -468,11 +523,19 @@ export function createApplyFlyin(handlers: ApplyFlyinHandlers): ApplyFlyinView {
     applySafe.disabled = busy || done || state.preview || !state.comparison.safeAvailable;
     applyExact.disabled = busy || done || state.preview;
     retryApply.disabled = busy || done || state.profileActive;
+    retryJournal.disabled = busy || done;
+    // The last-resort exit appears only when no other action can run, so an
+    // error state always keeps at least one enabled exit.
+    const anyEnabled = [dismiss, applyExact, applySafe, retryApply, retryJournal, reset]
+      .some((button) => !button.hidden && !button.disabled);
+    closeResult.hidden = state.outcome !== 'error' || busy || anyEnabled;
+    closeResult.disabled = busy || done;
 
     // Do not strand focus on a button that became hidden or disabled.
     if ((active === panel && state.outcome === 'error')
       || (active && panel.contains(active) && active instanceof HTMLButtonElement && (active.hidden || active.disabled))) {
-      const next = [reset, applyExact, applySafe, dismiss, retryApply].find((button) => !button.hidden && !button.disabled);
+      const next = [reset, applyExact, applySafe, dismiss, retryApply, retryJournal, closeResult]
+        .find((button) => !button.hidden && !button.disabled);
       (next ?? panel).focus();
     }
 

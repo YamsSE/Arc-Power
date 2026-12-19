@@ -68,9 +68,9 @@ const idleReset = (overrides = {}) => ({
 function flyinFixture(handlers = {}, mode = 'core') {
   const prior = globalThis.document;
   globalThis.document = { createElement: tag => new FakeElement(tag), activeElement: null };
-  const view = createApplyFlyin({ dismiss() {}, apply() {}, retryApply() {}, reset() {}, ...handlers });
+  const view = createApplyFlyin({ dismiss() {}, apply() {}, retryApply() {}, retryJournal() {}, closeResult() {}, reset() {}, ...handlers });
   const state = { mode, outcome: 'pending', status: '', error: null, preview: false,
-    profileActive: false, reset: idleReset(), errorKind: 'none',
+    profileActive: false, reset: idleReset(), errorKind: 'none', retryAvailable: false, cleanupPending: false,
     comparison: { rows: COLUMN_ROWS, safeNotes: [], safeAvailable: true, safeDisabledReason: null } };
   view.update(state);
   return { view, state, restore: () => { globalThis.document = prior; } };
@@ -102,18 +102,55 @@ test('the final reset action is always present, always last, and never a two-ste
   } finally { restore(); }
 });
 
-test('clicking Reset to Defaults calls the handler once and an unavailable action explains why', () => {
+test('Reset to Defaults asks inline first and an unavailable action explains why', () => {
   let resets = 0;
   const { view, state, restore } = flyinFixture({ reset() { resets++; } });
   try {
     const reset = find(view.panel, 'auto-oc-flyin-reset');
+    const confirmRow = find(view.panel, 'auto-oc-flyin-reset-confirm-row');
+    assert.equal(confirmRow.hidden, true);
     reset.click();
-    assert.equal(resets, 1);
+    assert.equal(resets, 0, 'the first click only asks');
+    assert.equal(reset.hidden, true);
+    assert.equal(confirmRow.hidden, false);
+    find(view.panel, 'auto-oc-flyin-reset-cancel').click();
+    assert.equal(reset.hidden, false);
+    assert.equal(confirmRow.hidden, true);
+    assert.equal(resets, 0);
+    reset.click();
+    find(view.panel, 'auto-oc-flyin-reset-confirm').click();
+    assert.equal(resets, 1, 'only the confirmed action runs');
+    assert.equal(confirmRow.hidden, true);
     view.update({ ...state, reset: idleReset({ available: false, reason: 'Reset is unavailable in preview - no GPU writes.' }) });
     assert.equal(reset.disabled, true);
     assert.match(find(view.panel, 'auto-oc-flyin-reset-reason').textContent, /preview/);
     reset.click();
     assert.equal(resets, 1, 'a disabled action never runs');
+    assert.equal(confirmRow.hidden, true);
+  } finally { restore(); }
+});
+
+test('an error state with no other action keeps one enabled exit', () => {
+  let closes = 0;
+  const { view, state, restore } = flyinFixture({ closeResult() { closes++; } });
+  try {
+    view.update({ ...state, outcome: 'error', errorKind: 'restore-failed', error: 'unavailable',
+      reset: idleReset({ available: false, reason: 'Reset is unavailable.' }), retryAvailable: false, cleanupPending: false });
+    const close = find(view.panel, 'auto-oc-flyin-close-result');
+    assert.equal(close.hidden, false);
+    assert.equal(close.disabled, false);
+    close.click();
+    assert.equal(closes, 1);
+    // Any other enabled action hides it - the reset here.
+    view.update({ ...state, outcome: 'error', errorKind: 'restore-failed', error: 'unavailable' });
+    assert.equal(close.hidden, true);
+    // A retry counts as an available action too.
+    view.update({ ...state, outcome: 'error', errorKind: 'apply-failed', error: 'unavailable',
+      reset: idleReset({ available: false }), retryAvailable: true });
+    assert.equal(close.hidden, true);
+    // It never appears outside an error state.
+    view.update({ ...state, outcome: 'pending' });
+    assert.equal(close.hidden, true);
   } finally { restore(); }
 });
 
@@ -265,6 +302,44 @@ test('disabled safer option explains why and focus moves when an action becomes 
   } finally { globalThis.document = prior; }
 });
 
+
+test('a retained journal offers one dedicated retry that never re-applies', () => {
+  let journals = 0, applies = 0;
+  const { view, state, restore } = flyinFixture({ retryJournal() { journals++; }, retryApply() { applies++; } });
+  try {
+    view.update({ ...state, outcome: 'error', errorKind: 'save-failed', error: 'Cleanup pending.',
+      profileActive: true, retryAvailable: false, cleanupPending: true });
+    const retry = find(view.panel, 'auto-oc-flyin-retry-journal');
+    assert.equal(retry.hidden, false);
+    assert.equal(retry.disabled, false);
+    assert.equal(find(view.panel, 'auto-oc-flyin-retry-apply').hidden, true);
+    retry.click();
+    assert.equal(journals, 1);
+    assert.equal(applies, 0);
+    view.update({ ...state, outcome: 'pending' });
+    assert.equal(retry.hidden, true);
+  } finally { restore(); }
+});
+
+test('Retry Apply follows the owner verdict: write errors without an active profile', () => {
+  let retries = 0;
+  const { view, state, restore } = flyinFixture({ retryApply() { retries++; } });
+  try {
+    view.update({ ...state, outcome: 'error', errorKind: 'restore-failed', error: 'write failed',
+      retryAvailable: true, profileActive: false });
+    const retry = find(view.panel, 'auto-oc-flyin-retry-apply');
+    assert.equal(retry.hidden, false);
+    assert.equal(retry.disabled, false);
+    retry.click();
+    assert.equal(retries, 1);
+    view.update({ ...state, outcome: 'error', errorKind: 'restore-failed', error: 'write failed',
+      retryAvailable: true, profileActive: true });
+    assert.equal(retry.disabled, true);
+    view.update({ ...state, outcome: 'error', errorKind: 'restore-failed', error: 'write failed',
+      retryAvailable: false, profileActive: false });
+    assert.equal(retry.hidden, true);
+  } finally { restore(); }
+});
 
 test('save and journal errors retain the cause without offering an unsafe retry', () => {
   const prior = globalThis.document; globalThis.document = { createElement: tag => new FakeElement(tag), activeElement: null };
