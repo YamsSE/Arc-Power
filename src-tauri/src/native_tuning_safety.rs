@@ -1091,6 +1091,13 @@ impl RecoveryHardware for BrokerHardware<'_> {
     fn wait_idle(&self, deadline: Duration) -> bool { crate::native_apply_wait_idle(deadline) }
 
     fn write_in_flight(&self) -> bool { write_in_flight() }
+
+    fn stock_proven(&self, t: &RecoveryTarget) {
+        // The renderer read is masked by the session frequency-offset guard
+        // after an Auto Tuning apply; a proven stock state is the driver's
+        // own, so drop the mask instead of showing the stale offset.
+        services::forget_frequency_offset_guard(t.device_key());
+    }
 }
 
 /// The production write-gate owner for the Auto Tuning recovery transaction.

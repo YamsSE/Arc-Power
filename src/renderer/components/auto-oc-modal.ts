@@ -29,7 +29,7 @@ import {
   type HostSegmentWarning, type HostVerdictReason,
 } from '../pure/auto-oc.ts';
 import { autoOcPassMark } from '../pure/auto-oc-pass.ts';
-import { isVfCleanupLatched, recordVfCleanupFromEnvelope } from '../pure/vf-apply-outcome.ts';
+import { isVfCleanupLatched, recordVfCleanupFromEnvelope, recordVfRecoveryReply } from '../pure/vf-apply-outcome.ts';
 import {
   autoOcRetestAllowed, autoOcRetestCandidate, sweepJournalInterruptedNotice,
   type InterruptedVerifiedSummary, type RetestCandidate,
@@ -768,6 +768,14 @@ export function showAutoOcModal(
     return { available: reason === null, reason, busy: false, done: false, message: null, rows: null };
   }
 
+  /** Re-derive the latch-gated fly-in actions (the modal's counterpart of
+   *  tuning.ts syncVfLatchActive). This is a READ: it never clears a latch. */
+  function syncVfLatchActive(deviceKey?: string | null): boolean {
+    const latched = isVfCleanupLatched(deviceKey);
+    if (latched) pendingRetryAvailable = false;
+    return latched;
+  }
+
   function updatePendingFlyin(): void {
     if (!pendingResult || !flyin) return;
     flyin.update({
@@ -780,7 +788,10 @@ export function showAutoOcModal(
       profileActive: pendingProfileActive,
       reset: pendingReset ?? pendingResetIdle(),
       errorKind: pendingErrorKind,
-      retryAvailable: pendingRetryAvailable,
+      // A VF cleanup latch blocks the next VF write, so Retry Apply is not
+      // offered while it is active: the host Reset is the only path out.
+      retryAvailable: pendingRetryAvailable
+        && !(pendingResult.snapshot.mode === 'vf' && isVfCleanupLatched(pendingResult.snapshot.deviceKey)),
       cleanupPending: pendingCleanupPending,
     });
   }
@@ -941,9 +952,7 @@ export function showAutoOcModal(
           if (status) status.applied = false;
           pendingCleanupPending = true;
           pending.outcome = 'error';
-          pending.error = curveWarning
-            ? 'The profile was activated, but the captured VF curve was not restored. The tuning state is unverified; the journal remains set. Retry clearing the journal, or use Reset to Defaults to run the host recovery.'
-            : 'The settings are applied, but the recovery journal could not be cleared. Retry clearing the journal, or use Reset to Defaults to run the host recovery; the journal remains set until the host clears it.';
+          pending.error = 'The settings are applied, but the recovery journal could not be cleared. Retry clearing the journal, or use Reset to Defaults to run the host recovery; the journal remains set until the host clears it.';
           pendingErrorKind = 'save-failed';
           pendingProfileActive = true;
           pendingStatusLine = 'Cleanup pending.';
@@ -954,7 +963,7 @@ export function showAutoOcModal(
         teardownPendingFlyin();
         void refresh();
         const title = kind === 'safe' ? 'Safe Auto Tune applied' : 'Auto Tuning applied';
-        if (curveWarning) toast('warn', title, 'The pre-run VF curve was not restored: ' + curveWarning);
+        if (curveWarning) toast('info', title, curveWarning);
         // The one-step-safer tuple was never re-tested: only the exact tuple
         // the run validated may be called verified.
         else if (kind === 'safe') toast('success', title, 'Safer settings applied; profile saved. The safer step was not re-tested.');
@@ -1105,6 +1114,11 @@ export function showAutoOcModal(
       const outcome = recoveryReplyOutcome(reply);
       const ui = recoveryReplyUiState(outcome);
       if (outcome.success) {
+        // The host proved stock and settled the journal: this is the one reply
+        // allowed to clear the shared VF cleanup latch. A refusal, timeout or
+        // unproven read never reaches this branch and never clears it.
+        recordVfRecoveryReply(outcome, pending.snapshot.deviceKey);
+        syncVfLatchActive(pending.snapshot.deviceKey);
         pendingReset = {
           ...base, busy: false, done: true, message: null,
           rows: resetComparisonRows(pending.comparison.rows, reply?.state ?? null, pending.snapshot.units),

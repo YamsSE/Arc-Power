@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { baselineCaptureComplete, applyVerifiedVfResult, verifyResultRestore, baselineRequirements, runDeferredResult, vfResultResponse, applyVfResultStatus, activateResultProfile, vfResultProfileSettings } from './auto-oc-result.ts';
+import { isVfCleanupLatched, recordVfCleanupFromEnvelope, recordVfRecoveryReply } from './vf-apply-outcome.ts';
 
 const requested = [{ voltageV: 0.8, freqMhz: 1000 }, { voltageV: 1, freqMhz: 2000 }];
 test('a missing applicable scalar or curve cannot prove a baseline restore', () => {
@@ -192,14 +193,15 @@ async function resultRig() {
   const identity = { deviceKey: 'gpu', physicalTarget: { pciVendorId: 1, pciDeviceId: 2, bdf: { bus: 1, device: 2, function: 0 } } };
   const unit = { toRaw: n => n, toDisplay: n => n };
   const baseline = { gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0, powerLimitW: 150, vramFreqOffsetGts: 0, vfCurve: baselineCurve };
-  const caps = { controls: {}, ranges: {}, vfCurveRange: { voltageMinV: .5, voltageMaxV: 1.5, freqMinMhz: 0, freqMaxMhz: 3000, maxPoints: 8 } };
+  const caps = { deviceName: 'Intel(R) Arc(TM) B580 Graphics', controls: {}, ranges: {}, vfCurveRange: { voltageMinV: .5, voltageMaxV: 1.5, freqMinMhz: 0, freqMaxMhz: 3000, maxPoints: 8 } };
   const snapshot = { baseline, deviceId: 1, deviceKey: 'gpu', expectedTarget: identity, caps, startMode: 'stock',
     units: { core: unit, voltage: unit, pl: unit, vram: unit }, vfCurveDefault: baselineCurve };
   const selected = { coreOffsetMhz: null, voltOffsetMv: 20, powerLimitW: 150, vramMhz: null, vfCurve: requested };
   const status = { winner: null, baselineMeanMhz: 1500, voltageMeasured: true, profileSaved: false, profileActivated: false };
   const state = { live: structuredClone(baseline), profiles: [], active: null, writes: [], journal: true,
     reject: false, unreadableProfiles: false, failSave: false, failActivation: false, failJournal: false,
-    corruptRestore: false, activationCalls: 0, journalCalls: 0, mode: 'stock', latched: false, selectedId: 1, flipAfterRead: false };
+    corruptRestore: false, activationCalls: 0, journalCalls: 0, mode: 'stock', latched: false, selectedId: 1, flipAfterRead: false,
+    refuseCaptureOnce: false, unstableAfterWrite: false };
   const envelope = () => ({ profiles: structuredClone(state.profiles), settings: { activeProfileId: null, activeProfileIds: state.active ? { gpu: state.active } : {} } });
   const api = {
     getCapabilities: async () => ({ ...caps, deviceKey: 'gpu', controls: { vfCurve: true } }),
@@ -215,6 +217,15 @@ async function resultRig() {
     if (state.activateOnWrite) { state.profiles = [{ id: 'existing', name: 'Existing', deviceKey: 'gpu' }]; state.active = 'existing'; }
     const key = Object.keys(patch).find(k => !['vfCurveBaseline', 'vfCurveSearchAdmission'].includes(k));
     if (state.responseCleanup && patch.vfCurveSearchAdmission) return { result: { ok: true, perControl: { vfCurve: { ok: true, cleanupPending: true, readBackCurve: adjusted } } } };
+    if (state.refuseCaptureOnce && patch.vfCurveSearchAdmission) {
+      // The host's pre-write capture bracket: no setter, no read-back curve.
+      state.refuseCaptureOnce = false;
+      return { result: { ok: false, perControl: { vfCurve: { ok: false, errorCode: 'readback-unstable', message: 'The VF capture or core offsets changed; no curve write was sent.' } } } };
+    }
+    if (state.unstableAfterWrite && patch.vfCurveSearchAdmission) {
+      state.unstableAfterWrite = false;
+      return { result: { ok: false, perControl: { vfCurve: { ok: false, errorCode: 'readback-unstable', readBackCurve: structuredClone(adjusted), message: 'unstable read-back' } } } };
+    }
     if (state.reject && patch.vfCurveSearchAdmission) { state.reject = false; return { result: { ok: true, perControl: { vfCurve: { ok: false, message: 'refused' } } } }; }
     if (state.rejectCore && patch.gpuFreqOffsetMhz === 100) return { result: { ok: true, perControl: { gpuFreqOffsetMhz: { ok: false } } } };
     if (state.rejectVram && patch.vramFreqOffsetGts === 10) return { result: { ok: true, perControl: { vramFreqOffsetGts: { ok: false } } } };
@@ -255,6 +266,24 @@ test('real deferred operations persist adopted readback and accurate status', as
   assert.deepEqual(r.state.writes[0].vfCurveBaseline, r.baselineCurve);
 });
 
+test('a pre-write capture refusal is re-captured and retried once', async () => {
+  const r = await resultRig(); r.state.refuseCaptureOnce = true;
+  const result = await r.run();
+  assert.equal(result.transaction.kind, 'success');
+  assert.equal(result.journalCleared, true);
+  assert.equal(r.state.profiles.length, 1);
+  assert.equal(r.state.writes.filter(p => p.vfCurveSearchAdmission).length, 2);
+});
+
+test('a post-write readback refusal is never silently re-written', async () => {
+  const r = await resultRig(); r.state.unstableAfterWrite = true;
+  const result = await r.run();
+  assert.equal(result.transaction.kind, 'write-error');
+  assert.equal(r.state.writes.filter(p => p.vfCurveSearchAdmission).length, 1);
+  assert.equal(r.state.profiles.length, 0);
+  assert.equal(r.state.journal, true);
+});
+
 test('real deferred control refusal retains the journal without automatic restore', async () => {
   const r = await resultRig(); r.state.reject = true;
   const result = await r.run();
@@ -269,6 +298,46 @@ test('real exact-live target skips the VF write', async () => {
   assert.equal(result.transaction.kind, 'success');
   assert.equal(r.state.writes.length, 0);
   assert.deepEqual(r.state.profiles[0].settings.vfCurve, requested);
+});
+
+test('a winner already LIVE up to the documented origin drift skips the VF write and saves LIVE', async () => {
+  // The Auto Tuning winner is a driver read-back captured at the run's origin;
+  // LIVE has since re-solved the common voltage origin. Writing the stale
+  // absolute curve would displace it, so the normalized-equal target is
+  // already applied and the saved profile carries LIVE.
+  const r = await resultRig();
+  const driftedLive = requested.map((point) => ({ ...point, voltageV: point.voltageV + 0.08 }));
+  r.state.live.vfCurve = structuredClone(driftedLive);
+  const result = await r.run();
+  assert.equal(result.transaction.kind, 'success');
+  assert.equal(r.state.writes.filter((patch) => patch.vfCurveSearchAdmission).length, 0);
+  assert.deepEqual(r.state.profiles[0].settings.vfCurve, driftedLive);
+});
+
+test('a real voltage edit that no common origin explains is still written', async () => {
+  const range = { voltageMinV: 0.5, voltageMaxV: 1.5, freqMinMhz: 0, freqMaxMhz: 3000, maxPoints: 8 };
+  const live = [{ voltageV: 0.8, freqMhz: 1000 }, { voltageV: 1, freqMhz: 2000 }];
+  // One point moves 5 mV: not a common origin shift, so this is a real edit.
+  const target = [{ ...live[0] }, { ...live[1], voltageV: live[1].voltageV + 0.005 }];
+  const seen = [];
+  const applied = await applyVerifiedVfResult({ target, baseline: live, range,
+    readLive: async () => live, cleanupPending: () => false,
+    write: async (curve, previous) => { seen.push({ curve, previous }); return { ok: true, readBackCurve: curve }; } });
+  assert.deepEqual(seen, [{ curve: target, previous: live }]);
+  assert.deepEqual(applied, target);
+});
+
+test('a successful fly-in recovery reply clears the VF cleanup latch; failed or unproven replies keep it', () => {
+  const key = 'auto-oc-result-flyin-recovery';
+  recordVfCleanupFromEnvelope({ cleanupPending: true }, key);
+  assert.equal(isVfCleanupLatched(key), true);
+  for (const unproven of [null, undefined, {}, { success: false }]) {
+    assert.equal(recordVfRecoveryReply(unproven, key).latched, true);
+    assert.equal(isVfCleanupLatched(key), true);
+  }
+  assert.deepEqual(recordVfRecoveryReply({ success: true }, key),
+    { deviceKey: key, latched: false, firstDiagnostic: null });
+  assert.equal(isVfCleanupLatched(key), false);
 });
 
 test('real deferred operations fail closed for save, activation and journal failures', async () => {
@@ -486,17 +555,20 @@ test('core activation keeps the captured curve but clears the journal once the m
   const r = await resultRig();
   const result = await r.runCore();
   assert.equal(result.transaction.kind, 'success'); assert.equal(result.journalCleared, true);
-  assert.match(result.curveWarning, /not restored/);
+  assert.match(result.curveWarning, /activated profile owns the VF curve/);
+  assert.doesNotMatch(result.curveWarning, /exclusive access|not restored/);
   assert.equal(r.state.writes.some(p => p.vfCurve), false);
   assert.equal(r.state.journalCalls, 1); assert.equal(r.state.journal, false);
   assert.equal(r.state.active, r.state.profiles[0].id);
+  assert.equal(r.state.profiles[0].deviceName, 'Intel(R) Arc(TM) B580 Graphics',
+    'the saved profile carries the owner label the profiles page renders');
 });
 
 test('a retained journal after a core apply is reported and retried without re-applying', async () => {
   const r = await resultRig(); r.state.failJournal = true;
   const result = await r.runCore();
   assert.equal(result.transaction.kind, 'success'); assert.equal(result.journalCleared, false);
-  assert.match(result.curveWarning, /not restored/);
+  assert.match(result.curveWarning, /activated profile owns the VF curve/);
   assert.equal(r.state.journalCalls, 2); assert.equal(r.state.journal, true);
   const writes = r.state.writes.length;
   r.state.failJournal = false;

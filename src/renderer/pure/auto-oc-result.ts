@@ -1,7 +1,7 @@
 import type { AutoOcBaseline } from '../auto-oc-runner.ts';
 import { isValidNativeVfCurve, type VfCurvePoint } from './vf-curve.ts';
 import type { ApplyResponse, VfCurveRange } from '../types.ts';
-import { vfCurveWithinAdoption, vfProfileSaveSettings, VF_SCAN_RESTORE_ORIGIN_TOLERANCE_V, type VfApplyResponse } from './vf-scan.ts';
+import { vfCurveWithinAdoption, vfProfileSaveSettings, vfRestoreMatches, VF_SCAN_RESTORE_ORIGIN_TOLERANCE_V, type VfApplyResponse } from './vf-scan.ts';
 import { autoOcStageSupported, type AutoOcCapsLike } from './auto-oc.ts';
 import type { VfDiagnostic } from './vf-apply-outcome.ts';
 import type { VfUndervoltStatus } from '../vf-undervolt-runner.ts';
@@ -105,6 +105,13 @@ export function applyVfResultStatus(status: VfUndervoltStatus, target: TuningTar
 
 type ResultResponse = VfApplyResponse & { cleanupPending?: boolean | null; vfDiagnostic?: { code?: string } | null };
 
+/** A refusal that provably came from the pre-write capture bracket: the host
+ *  sent no setter, so there is no read-back curve and no cleanup to settle. */
+function preWriteCaptureRefusal(result: ResultResponse): boolean {
+  return result.ok !== true && result.code === 'readback-unstable'
+    && result.readBackCurve === null && result.cleanupPending !== true;
+}
+
 /** Use the stricter native normalized-curve shape proof for every point,
  * including frequency re-solves. This is intentionally stricter than LKG. */
 function voltageWithinResultProof(requested: VfCurvePoint[], actual: VfCurvePoint[]): boolean {
@@ -126,13 +133,31 @@ export async function applyVerifiedVfResult(input: {
     throw new Error('The tuned VF curve or its captured baseline is invalid.');
   }
   if (input.cleanupPending()) throw new Error('VF cleanup is pending; verified stock recovery is required.');
-  const live = await input.readLive();
+  let live = await input.readLive();
   if (!isValidNativeVfCurve(live, range) || live.length !== target.length || baseline.length !== target.length) throw new Error('The live VF curve or baseline is unavailable, invalid, or has a different point count.');
   if (input.cleanupPending()) throw new Error('VF cleanup is pending; verified stock recovery is required.');
-  if (live.length === target.length && live.every((p, i) => p.voltageV === target[i].voltageV && p.freqMhz === target[i].freqMhz)) {
+  // The Auto Tuning winner is a driver read-back captured at the run's voltage
+  // origin; LIVE may since have re-solved that common origin. When the target
+  // is the LIVE curve up to the documented origin drift (exact MHz, one common
+  // origin within 150 mV, <= 1 mV residual), it is already applied: writing the
+  // stale absolute coordinates would only displace the whole curve.
+  if (vfRestoreMatches(live, target)) {
     return live.map((point) => ({ ...point }));
   }
-  const result = await input.write(target, live);
+  let result = await input.write(target, live);
+  if (preWriteCaptureRefusal(result)) {
+    // The host refused before its setter: two driver reads disagreed on the
+    // VF capture. The driver re-solves the table's common voltage origin, so
+    // one fresh capture is re-planned instead of dead-ending the result on
+    // the same stale read. A refusal that carries a read-back is a real
+    // post-write failure and is never re-written here.
+    live = await input.readLive();
+    if (!isValidNativeVfCurve(live, range) || live.length !== target.length) {
+      throw new Error('The live VF curve is unavailable or invalid after the driver changed it; nothing was written.');
+    }
+    if (input.cleanupPending()) throw new Error('VF cleanup is pending; verified stock recovery is required.');
+    result = await input.write(target, live);
+  }
   const readBack = result.readBackCurve;
   if (result.ok !== true || result.silentNoop === true || result.code === 'driver-noop'
     || result.cleanupPending === true || result.code === 'cleanup-pending'

@@ -256,7 +256,9 @@ Recovery (implemented):
   boot apply blocked.
 - **Interactive reset.** `reset-to-defaults` drives the SAME `restore_stock`
   flow and fails closed: a refused admission reports busy without writing, and
-  an `Unprovable` read-back is an error, not a silent success.
+  an `Unprovable` read-back is an error, not a silent success. A core
+  frequency offset that is not absolutely 0 MHz is patched once and re-read,
+  and a residual offset fails the reset.
 
 **Manual Tuning-page apply (B2 host).** A supervised manual `apply-settings`
 (`stressTest: true` on the options object) is not a sweep, but its setter has

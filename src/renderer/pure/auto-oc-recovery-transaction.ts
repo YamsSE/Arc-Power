@@ -89,6 +89,15 @@ export interface RecoveryReplyOutcome {
 
 const PROVEN_STATUSES = new Set(['stock-proven', 'stock-proven-profile-cleared', 'already-stock']);
 
+/** The core frequency offset the reply's own read-back still carries, or null
+ *  when it is zero/absent. Recovery's job is to clear it, so a residual means
+ *  the host status cannot be trusted even when it claims a proven stock. */
+function coreOffsetResidual(reply: RecoveryTransactionReply): number | null {
+  const value = reply.state?.gpuFreqOffsetMhz;
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Math.abs(value) <= 1e-6 ? null : value;
+}
+
 /** The UI state a reply asks for. A timeout keeps the busy/notice state and
  *  forbids a retry until the bounded journal re-read settles; every other
  *  reply releases the action (the host refuses a real conflict itself). */
@@ -119,13 +128,24 @@ export function recoveryReplyOutcome(
     };
   }
   const journalSettled = reply.journal === 'cleared' || reply.journal === 'none';
-  if (PROVEN_STATUSES.has(reply.status) && reply.readBackProven === true && journalSettled) {
+  const coreResidual = coreOffsetResidual(reply);
+  if (PROVEN_STATUSES.has(reply.status) && reply.readBackProven === true
+    && journalSettled && coreResidual === null) {
     return {
       success: true, tone: 'success', title: 'Recovery complete',
       message: reply.status === 'stock-proven-profile-cleared'
         ? 'Profile deactivated and settings reset.'
         : 'Settings reset to defaults.',
       keepJournal: false, timedOut: false,
+    };
+  }
+  if (PROVEN_STATUSES.has(reply.status) && coreResidual !== null) {
+    // The host claimed a proven stock, but its own read-back still shows the
+    // core offset recovery had to clear: never toast success for that.
+    return {
+      success: false, tone: 'error', title: 'Recovery failed',
+      message: `The recovery reported success, but the core frequency offset is still ${coreResidual} MHz. Retry the reset.`,
+      keepJournal: reply.journal !== 'cleared', timedOut: false,
     };
   }
   if (reply.status === 'timeout') {
