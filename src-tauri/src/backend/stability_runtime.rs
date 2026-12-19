@@ -2738,6 +2738,10 @@ impl RuntimeInner {
                 // device key became unresolvable and no other evidence lane
                 // (WHEA/Sysman/counters) fired.
                 "tdrCount":state.tdr_count,
+                // Render faults are host evidence: the ack only suppresses
+                // the forced abort, so the taxonomy still sees them and can
+                // never call such a window a pass.
+                "renderFaultCount":state.render_faults.len(),
                 "allocationComplete":state.vram_allocation_complete,
                 "outcomeHint":outcome,
                 "cancelled":outcome=="cancelled",
@@ -4960,6 +4964,35 @@ mod tests {
         // The ack never turned the fault into a pass: the taxonomy files it as
         // a host measurement gap, not a driver failure.
         assert_eq!(report["verdictClass"], json!("inconclusive"), "{report}");
+    }
+
+    #[test]
+    fn an_acknowledged_render_fault_can_complete_but_never_passes() {
+        // The ack suppresses the forced abort, not the evidence: a run that
+        // reaches its duration after the ack completes, yet the render fault
+        // keeps the window inconclusive and abortReason aligned with it.
+        let h = default_harness();
+        let started = h.runtime.start(&start_payload(100, 1)).unwrap();
+        let run_id = started["runId"].as_str().unwrap().to_owned();
+        let challenge = match h.runtime.note_render_fault("gpu-process-exited") {
+            RenderFaultDisposition::Challenged(challenge) => challenge,
+            other => panic!("expected a liveness challenge, got {other:?}"),
+        };
+        let ack = LivenessAck { challenge_id: challenge.challenge_id.clone(),
+            run_id: run_id.clone(), generation: challenge.generation };
+        assert_eq!(h.runtime.acknowledge_liveness(&ack), AckVerdict::Accepted);
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        // The run really completed (the ack was honored)...
+        assert_eq!(report["reason"], Value::Null, "{report}");
+        // ...but a render fault is never a pass, and the abort reason it
+        // carries is filed by the taxonomy instead of being unattributed.
+        assert_ne!(report["outcome"], json!("passed"), "{report}");
+        assert_eq!(report["outcome"], json!("warning"), "{report}");
+        assert_eq!(report["abortReason"], json!("render-fault"), "{report}");
+        assert_eq!(report["verdictClass"], json!("inconclusive"), "{report}");
+        assert!(report["verdictReasons"].as_array().unwrap().iter()
+            .any(|reason| reason["code"] == json!("render-fault")), "{report}");
     }
 
     #[test]

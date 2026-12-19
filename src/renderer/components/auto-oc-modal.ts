@@ -1568,10 +1568,20 @@ export function showAutoOcModal(
     paint();
   }
 
-  function applyPatch(patch: Settings, binding: WriteBinding | null = currentBinding()): Promise<ApplyResponse> {
+  type RunnerLease = { runId: string; generation: number };
+
+  function applyPatch(
+    patch: Settings,
+    binding: WriteBinding | null = currentBinding(),
+    runnerLease?: RunnerLease,
+  ): Promise<ApplyResponse> {
     if (!binding) throw new Error('No GPU is selected.');
+    const opts = {
+      ...(binding.expectedTarget ? { expectedTarget: binding.expectedTarget } : {}),
+      ...(runnerLease ? { runnerLease } : {}),
+    };
     return api.applySettings(binding.deviceId, patch,
-      binding.expectedTarget ? { expectedTarget: binding.expectedTarget } : undefined);
+      Object.keys(opts).length > 0 ? opts : undefined);
   }
 
   type ModalJournalEntry = {
@@ -1699,6 +1709,7 @@ export function showAutoOcModal(
   async function applyWithDeadline(
     patch: Settings,
     binding: WriteBinding | null = currentBinding(),
+    runnerLease?: RunnerLease,
   ) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_resolve, reject) => {
@@ -1710,7 +1721,7 @@ export function showAutoOcModal(
         + ' s; the driver may be wedged.')), GPU_WRITE_DEADLINE_MS);
     });
     try {
-      return await Promise.race([applyPatch(patch, binding), deadline]);
+      return await Promise.race([applyPatch(patch, binding, runnerLease), deadline]);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
@@ -1720,6 +1731,17 @@ export function showAutoOcModal(
     // The status channel returns null once a run is finalised, so the last
     // non-null status (usually the pushed terminal event) is the only proof.
     const lastSoak = new Map<string, AutoOcSoakStatus & { state: 'running' | 'completed' | 'aborted' }>();
+    // The newest host-issued runner lease. Every sweep apply presents it, so a
+    // takeover's revocation refuses a stale write instead of letting it land.
+    let runnerLease: RunnerLease | null = null;
+    const noteRunnerLease = (status: { runnerLease?: { runId?: unknown; generation?: unknown } | null } | null | undefined): void => {
+      const lease = status?.runnerLease;
+      const generation = Number(lease?.generation);
+      if (lease && typeof lease.runId === 'string' && lease.runId.length > 0
+        && Number.isFinite(generation) && generation >= 1) {
+        runnerLease = { runId: lease.runId, generation };
+      }
+    };
     return {
       journal: async (entry: AutoOcJournalEntry) => {
         await writeJournal(runId, startedAt, entry);
@@ -1728,7 +1750,8 @@ export function showAutoOcModal(
       applyControl: async (stage, value) => {
         const key = CONTROL_KEY[stage];
         const raw = units[stage].toRaw(value);
-        const response = await applyWithDeadline({ [key]: raw } as Settings);
+        const response = await applyWithDeadline({ [key]: raw } as Settings,
+          currentBinding(), runnerLease ?? undefined);
         const control = response?.result?.perControl?.[key];
         if (response?.result?.ok !== true || control?.ok !== true || control?.readBackEqual !== true) {
           throw driverFailureError('The driver did not verify ' + STAGE_LABEL[stage].toLowerCase() + ' '
@@ -1757,7 +1780,8 @@ export function showAutoOcModal(
             const coreOffset = Number(fresh?.gpuFreqOffsetMhz ?? 0);
             const voltOffset = Number(fresh?.gpuVoltOffsetV ?? 0);
             if (coreOffset !== 0 || voltOffset !== 0) {
-              const zeroed = await applyWithDeadline({ gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0 });
+              const zeroed = await applyWithDeadline({ gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0 },
+                currentBinding(), runnerLease ?? undefined);
               if (zeroed?.result?.ok !== true) {
                 throw new Error('The core offsets could not be cleared for the VF retest.');
               }
@@ -1766,7 +1790,7 @@ export function showAutoOcModal(
               vfCurve: requested,
               vfCurveBaseline: previous,
               vfCurveSearchAdmission: true,
-            });
+            }, currentBinding(), runnerLease ?? undefined);
             return vfResultResponse(response);
           },
           journal: async (phase, verifiedCurve) => {
@@ -1799,6 +1823,7 @@ export function showAutoOcModal(
           ...(options?.probeInterval === undefined ? {} : { probeInterval: options.probeInterval }),
           ...(options?.loadProfile === undefined ? {} : { loadProfile: options.loadProfile }),
         });
+        noteRunnerLease(run);
         return run.runId;
       },
       pollSoak: async (runId) => {
@@ -1832,6 +1857,7 @@ export function showAutoOcModal(
         // pending: a later settled result must replace it.
         const latest = preferSettledSoak(cached, later);
         if (!latest) return null;
+        noteRunnerLease(latest);
         if (latest === cached) return cached;
         const state: 'running' | 'completed' | 'aborted' = latest.state === 'aborted'
           ? 'aborted'

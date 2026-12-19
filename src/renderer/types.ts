@@ -973,6 +973,9 @@ export interface StabilityRunStatus {
     runId?: string | null;
     renderFaults?: StabilityRenderFault[] | null;
   } | null;
+  /** The host-issued lease of this run. A runner action presents it back;
+   *  a revoked generation is refused by the host. */
+  runnerLease?: { runId: string; generation: number } | null;
   /** WebView2 process failures recorded while this run was active. */
   renderFaults?: StabilityRenderFault[] | null;
   thresholdBreaches?: number;

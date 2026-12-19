@@ -344,6 +344,10 @@ export interface ArcPowerApi {
    *  only requests to the compatibility broker. */
   applySettings(deviceId: number, settings: Settings, opts?: {
     profileApply?: boolean;
+    /** The runner lease this write acts under. The host validates it against
+     *  its live lease book: a revoked or takeover-owned generation never
+     *  reaches the setter. Absent on ordinary Tuning-page applies. */
+    runnerLease?: { runId: string; generation: number };
     /** The Tuning Apply row's opt-in Stability test. `true` asks the native
      *  owner to write the durable manual-apply lease for this write; `false`
      *  (or absent) is apply-only - no lease, no boot restore, no Auto Tuning

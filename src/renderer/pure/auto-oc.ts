@@ -1160,6 +1160,8 @@ export function hostVerdictNote(status: AutoOcSoakStatus | null | undefined): st
 }
 
 export interface AutoOcSoakStatus {
+  /** Host-issued lease of the run this status describes. */
+  runnerLease?: { runId?: string; generation?: number } | null;
   wheaRecords?: number | readonly unknown[];
   wheaWarning?: import('../types.ts').WheaWarning | null;
   /** Terminal marker: any value other than 'running' ends the soak. */

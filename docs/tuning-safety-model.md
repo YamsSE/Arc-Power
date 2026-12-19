@@ -859,10 +859,19 @@ answers "may this runner still act on it". It is implemented by
   prose: `lease-missing`, `run-mismatch`, `generation-mismatch`, `revoked`,
   `takeover-in-progress`.
 - The durable sweep run id is bound to the same lease book when the pre-sweep
-  baseline is captured. A revoked generation refuses `stability-run-cancel`
-  and `auto-oc-journal-write` with no side effect, while
-  `stability-run-status` stays readable (a takeover may be observed, never
-  inherited).
+  baseline is captured. A revoked generation refuses `stability-run-cancel`,
+  `auto-oc-journal-write` and `auto-oc-journal-clear` with no side effect,
+  while `stability-run-status` stays readable (a takeover may be observed,
+  never inherited).
+- `apply-settings` carries an optional `opts.runnerLease` `{runId,
+  generation}`; the apply worker validates it against the live lease book in
+  `MediationTicket::begin` before any write is dispatched. Even without a
+  presented lease, a checkpointed run is fenced by `validate_active` on its
+  durable run id, so a revoked or takeover-owned sweep can never write. A
+  malformed lease is refused, never treated as absent.
+- `auto-oc-journal-clear` is a runner action too: it validates the pending
+  record's run and refuses while a takeover record is unresolved or the
+  journal/checkpoint is unreadable (evidence is kept, never guessed away).
 - A run that was never leased keeps the legacy path: the older renderer sends
   no lease, and the host must not break it while the renderer adoption lands.
 
@@ -876,8 +885,10 @@ run records the render fault as run evidence and sends a challenge bound to
 
 - a valid ack settles the challenge as acknowledged. The run continues, but the
   fault stays in the evidence and the existing classifier still decides the
-  window: an ack proves liveness, not stability, and the fatal taxonomy is
-  unchanged;
+  window: an ack proves liveness, not stability. A render fault is always
+  filed as a fixed `render-fault` **inconclusive** finding, so an
+  acknowledged fault can complete but never pass, and `abortReason:
+  render-fault` is never left unattributed. The fatal taxonomy is unchanged;
 - an invalid ack (wrong run/generation/challenge, or late) is rejected and can
   never revive the challenge;
 - no ack, a destroyed renderer or an invalid answer after the deadline starts
@@ -891,15 +902,17 @@ The takeover sequence is fixed and durable-first:
    lease), so every later action is stale;
 2. finish the unresponsive run (a runner that acknowledged in the race keeps
    its run);
-3. take the single Stability recovery admission (`RecoveryFlight`) and the
+3. persist the takeover intent in the checkpoint document - the durable step,
+   BEFORE any gate;
+4. take the single Stability recovery admission (`RecoveryFlight`) and the
    established gate order: RecoveryFlight -> SAVE_QUEUE -> apply FIFO turn ->
    process apply lock -> write fence -> journal mutex;
-4. close write admission and drain every already-admitted write/window
+5. close write admission and drain every already-admitted write/window
    operation with a **5 s** deadline;
-5. select the last eligible host checkpoint when policy permits, otherwise the
+6. select the last eligible host checkpoint when policy permits, otherwise the
    recorded complete pre-sweep baseline;
-6. restore it and verify EVERY axis by an independent read;
-7. record the result and clear the takeover only when the restore was verified
+7. restore it and verify EVERY axis by an independent read;
+8. record the result and clear the takeover only when the restore was verified
    and the durable transition succeeded.
 
 A drain timeout does **not** cancel an unknown hardware write: the takeover
@@ -916,10 +929,11 @@ visible and blocking on the next start instead of looking like a clean run.
 
 ### Mediation status
 
-Every native apply on the shared apply worker takes a write-admission guard
-and, when a sweep is active, a persisted checkpoint write intent before the
-setter. Gated recovery patches and whole-device driver resets are recorded as
-unaccounted mutations instead. The host does **not** assert
+Every native apply on the shared apply worker takes a write-admission guard,
+validates the runner lease against the live lease book, and - when a sweep is
+active - a persisted checkpoint write intent before the setter. Gated recovery
+patches and whole-device driver resets are recorded as unaccounted mutations
+instead. The host does **not** assert
 `mediationComplete`: accepted-tuple recovery remains disabled and recovery is
 baseline-only until a later slice proves every mutation path participates.
 

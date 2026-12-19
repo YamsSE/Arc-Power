@@ -3258,9 +3258,14 @@ fn native_apply_worker() -> Option<&'static arc_power_tauri::backend::serial_app
             let store = broker.native_store.clone();
             // Complete write mediation: the intent is durable BEFORE the setter
             // and the ledger is advanced even if the setter crashes the host.
-            // A checkpointed run that cannot mediate the write refuses it.
+            // A checkpointed run that cannot mediate the write refuses it, and
+            // the runner lease the payload presents is checked against the
+            // live lease book (a revoked generation never reaches the setter).
+            let leases = broker.stability.as_ref()
+                .map(|stability| stability.leases())
+                .unwrap_or_default();
             let mediation = native_checkpoint::MediationTicket::begin(
-                broker.native_store.tuning_checkpoint(), &job.channel, &job.args,
+                broker.native_store.tuning_checkpoint(), &leases, &job.channel, &job.args,
                 wall_clock_ms() as u64,
             ).map_err(|error| format!("the GPU write could not be mediated: {error}"))?;
             // The lease route contains a panic in the setter the same way. A
@@ -5054,6 +5059,13 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
             arc_power_tauri::backend::wire::encode_json(&written)
         }).await.map_err(|error| error.to_string())?;
     }
+    if !broker.mock_mode && channel == "auto-oc-journal-clear" {
+        // Clearing is a runner action on recovery evidence: a revoked or
+        // takeover-owned generation may not erase it, and an unresolved
+        // takeover owns it until it settles.
+        return native_checkpoint::clear_sweep_journal_for_runner(&broker)
+            .and_then(|value| arc_power_tauri::backend::wire::encode_json(&value));
+    }
     if let Some(result) = arc_power_tauri::backend::services::invoke(&channel, &args,
         arc_power_tauri::backend::services::ServiceContext { build_kind: broker.build_kind, mock_mode: broker.mock_mode, store: &broker.native_store }) {
         if !broker.mock_mode && result.is_ok() {
@@ -6410,23 +6422,26 @@ fn begin_render_fault_takeover(
         ));
         return;
     }
-    // 3. The single recovery admission owns the GPU from here. A refusal means
-    //    another owner is still finishing: nothing is written and the
-    //    revocation keeps later runner work rejected.
-    let session = match admit_webview_fault_recovery(broker) {
-        Ok(session) => session,
-        Err(error) => {
-            append_diagnostic("auto-oc.log", &format!(
-                "{} pid={} event=takeover outcome=admission-refused runId={} error={error}",
-                wall_clock_ms(), std::process::id(), challenge.run_id,
-            ));
-            return;
-        }
-    };
+    // 3. The checkpoint takeover records its intent and drains admitted
+    //    writes BEFORE the single recovery admission is taken; the journal
+    //    path has no checkpoint intent and admits directly.
     let (summary, settled) = match checkpoint_run {
         Some((run_id, identity)) =>
-            run_checkpoint_takeover(broker, &stability, session, &run_id, &identity, challenge),
+            run_checkpoint_takeover(broker, &stability, &run_id, &identity, challenge),
         None => {
+            // The single recovery admission owns the GPU from here. A refusal
+            // means another owner is still finishing: nothing is written and
+            // the revocation keeps later runner work rejected.
+            let session = match admit_webview_fault_recovery(broker) {
+                Ok(session) => session,
+                Err(error) => {
+                    append_diagnostic("auto-oc.log", &format!(
+                        "{} pid={} event=takeover outcome=admission-refused runId={} error={error}",
+                        wall_clock_ms(), std::process::id(), challenge.run_id,
+                    ));
+                    return;
+                }
+            };
             let session = Some(session);
             let authority = journal_authority(&session);
             let recovery = recover_auto_oc_journal_bounded(broker, authority, session);
@@ -6456,12 +6471,13 @@ fn begin_render_fault_takeover(
 /// The checkpoint half of a takeover: restore the last eligible host tuple (or
 /// the complete pre-sweep baseline) under the recovery-gate lock order, prove
 /// every axis by an independent read, and clear the durable record only after
-/// that proof is recorded. Returns (diagnostic summary, settled).
+/// that proof is recorded. The durable intent and the write drain land BEFORE
+/// the recovery admission, so no gate is ever held ahead of the record.
+/// Returns (diagnostic summary, settled).
 #[cfg(windows)]
 fn run_checkpoint_takeover(
     broker: &Arc<Broker>,
     stability: &Arc<arc_power_tauri::backend::stability_runtime::StabilityRuntime>,
-    session: native_tuning_safety::RecoverySession,
     run_id: &str,
     identity: &arc_power_tauri::backend::tuning_checkpoint::CheckpointIdentity,
     challenge: &arc_power_tauri::backend::tuning_takeover::LivenessChallenge,
@@ -6477,10 +6493,7 @@ fn run_checkpoint_takeover(
     let store = broker.native_store.tuning_checkpoint();
     let target = match arc_power_tauri::backend::tuning_recovery::RecoveryTarget::resolve(&identity.device_key) {
         Ok(target) => target,
-        Err(error) => {
-            drop(session);
-            return (format!("checkpoint-target-unavailable={error}"), false);
-        }
+        Err(error) => return (format!("checkpoint-target-unavailable={error}"), false),
     };
     // The pending journal is the checkpoint's durable run association.
     let journal = match inspect_pending(&broker.native_store.auto_oc_journal()) {
@@ -6521,8 +6534,39 @@ fn run_checkpoint_takeover(
             Err(error) => RestoreVerification::unverified(error),
         }
     };
-    let result = native_checkpoint::run_takeover(store, &stability.leases(),
-        &broker.tuning_admissions, &request, restore);
+    // 4. The durable intent lands BEFORE the single recovery admission, so no
+    //    gate is ever held ahead of the record. A record that cannot be
+    //    written returns here with nothing taken.
+    match native_checkpoint::record_takeover_intent(store, &stability.leases(), &request) {
+        Ok(native_checkpoint::TakeoverIntent::Recorded(_)) => {}
+        Ok(native_checkpoint::TakeoverIntent::Blocked { record, reason }) => {
+            return (format!("checkpoint=blocked phase={} reason={reason}", record.phase.as_str()), false);
+        }
+        Err(error) => return (format!("checkpoint=failed error={error}"), false),
+    }
+    // 5. Only now is the recovery gate taken; a refusal leaves the durable
+    //    record blocking instead of pretending the takeover never started.
+    let session = match admit_webview_fault_recovery(broker) {
+        Ok(session) => session,
+        Err(error) => {
+            return (format!("checkpoint=blocked reason=admission-refused:{error}"), false);
+        }
+    };
+    // 6. Under the gate: close write admission, drain (bounded), restore.
+    let record = match native_checkpoint::drain_takeover(store, &broker.tuning_admissions, &request) {
+        Ok(native_checkpoint::TakeoverBegin::Ready(record)) => record,
+        Ok(native_checkpoint::TakeoverBegin::Blocked { record, reason }) => {
+            return (format!("checkpoint=blocked phase={} reason={reason}", record.phase.as_str()), false);
+        }
+        Ok(native_checkpoint::TakeoverBegin::DrainTimeout(record)) => {
+            return (format!("checkpoint=drain-timeout phase={} outstanding={}",
+                record.phase.as_str(),
+                record.drain.as_ref().map(|drain| drain.outstanding_at_deadline).unwrap_or(0)), false);
+        }
+        Err(error) => return (format!("checkpoint=failed error={error}"), false),
+    };
+    let result = native_checkpoint::settle_takeover(store, &stability.leases(),
+        &broker.tuning_admissions, &request, record, restore);
     // The decision is durable (or honestly blocked) before the admission is
     // released.
     drop(session);
@@ -8782,6 +8826,18 @@ mod tests {
             "startedAt": "2026-12-08T00:00:00Z", "updatedAt": "2026-12-08T00:00:01Z"
         })).unwrap();
         assert!(!journal_needs_live_curve(&curve_only));
+    }
+
+    #[test]
+    fn a_checkpoint_takeover_records_its_intent_before_its_recovery_gate() {
+        const MAIN: &str = include_str!("main.rs");
+        let source = production_source(MAIN);
+        let start = source.find("fn run_checkpoint_takeover").expect("checkpoint takeover");
+        let body = &source[start..];
+        let begin = body.find("native_checkpoint::record_takeover_intent").expect("durable intent");
+        let admit = body.find("admit_webview_fault_recovery(broker)").expect("recovery admission");
+        assert!(begin < admit,
+            "the takeover intent must be durable before the recovery gate is taken");
     }
 
     #[test]
