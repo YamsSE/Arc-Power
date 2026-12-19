@@ -28,6 +28,7 @@ use super::{
     platform_context,
     sidecar_file::{Sidecar, SidecarFile},
     stability_contract::{self, StabilityClass},
+    tuning_takeover::{DrainReport, TakeoverRecord, TakeoverRecoveryReport},
     vf_curve::VfCurvePoint,
 };
 use serde::{Deserialize, Serialize};
@@ -815,6 +816,11 @@ pub struct CheckpointDocument {
     #[serde(default)] pub last_passing: Option<TuningCheckpoint>,
     #[serde(default)] pub last_failure: Option<FailedCandidate>,
     #[serde(default)] pub ledger: WriteLedger,
+    /// The durable native-takeover record. Written BEFORE any takeover gate is
+    /// taken, so a crash mid-takeover is visible (and blocking) on the next
+    /// start. It is cleared only after a verified restore and its durable
+    /// transition succeeded.
+    #[serde(default)] pub takeover: Option<TakeoverRecord>,
 }
 
 impl Default for CheckpointDocument {
@@ -824,7 +830,7 @@ impl Default for CheckpointDocument {
             journal_run_id: None, journal_device_key: None,
             mediation_complete: false,
             pre_sweep: None, last_passing: None, last_failure: None,
-            ledger: WriteLedger::default(),
+            ledger: WriteLedger::default(), takeover: None,
         }
     }
 }
@@ -874,6 +880,14 @@ impl CheckpointDocument {
         if let Some(failure) = &self.last_failure {
             validate_text(&failure.reason, "failure reason")?;
             if let Some(tuple) = &failure.tuple { tuple.validate()?; }
+        }
+        if let Some(takeover) = &self.takeover {
+            takeover.validate()?;
+            if let Some(run) = &self.journal_run_id {
+                if run != &takeover.run_id {
+                    return Err("the takeover does not belong to the associated journal run".into());
+                }
+            }
         }
         self.ledger.validate()
     }
@@ -1373,6 +1387,146 @@ impl TuningCheckpointStore {
             let mut document = Self::parse(previous)?;
             document.last_failure = Some(failure.clone());
             Ok((Some(serde_json::to_value(&document).map_err(|error| error.to_string())?), ()))
+        })
+    }
+
+    /// Durably record a takeover intent BEFORE any takeover gate is taken.
+    /// An unresolved takeover is never replaced: a second takeover waits for
+    /// the first to settle instead of writing in parallel.
+    pub fn record_takeover(&self, record: &TakeoverRecord) -> Result<TakeoverRecord, String> {
+        record.validate()?;
+        let _guard = self.guard()?;
+        self.file.transaction_optional(|previous| {
+            let mut document = Self::parse(previous)?;
+            if let Some(existing) = &document.takeover {
+                if existing.takeover_id == record.takeover_id { return Ok((None, existing.clone())); }
+                if existing.blocks_tuning() {
+                    return Err(format!("a takeover ({}) is already unresolved", existing.takeover_id));
+                }
+            }
+            if let Some(run) = &document.journal_run_id {
+                if run != &record.run_id {
+                    return Err("the takeover does not belong to the associated journal run".into());
+                }
+            }
+            document.takeover = Some(record.clone());
+            Ok((Some(serde_json::to_value(&document).map_err(|error| error.to_string())?), record.clone()))
+        })
+    }
+
+    /// Persist the bounded drain result of the current takeover. A timed-out
+    /// drain stays recorded as blocking.
+    pub fn record_takeover_drain(&self, takeover_id: &str, report: DrainReport)
+        -> Result<TakeoverRecord, String> {
+        let _guard = self.guard()?;
+        self.file.transaction_optional(|previous| {
+            let mut document = Self::parse(previous)?;
+            let record = document.takeover.as_mut()
+                .filter(|record| record.takeover_id == takeover_id)
+                .ok_or("the takeover record changed; evidence is kept")?;
+            record.record_drain(report).map_err(|error| error.to_string())?;
+            record.validate()?;
+            let updated = record.clone();
+            Ok((Some(serde_json::to_value(&document).map_err(|error| error.to_string())?), updated))
+        })
+    }
+
+    /// Persist one restore attempt. A verified restore reaches `restored`; an
+    /// unverified one is kept as `failed` (visible, still blocking) and never
+    /// counts as success.
+    pub fn record_takeover_recovery(&self, takeover_id: &str, report: TakeoverRecoveryReport)
+        -> Result<TakeoverRecord, String> {
+        let _guard = self.guard()?;
+        self.file.transaction_optional(|previous| {
+            let mut document = Self::parse(previous)?;
+            let record = document.takeover.as_mut()
+                .filter(|record| record.takeover_id == takeover_id)
+                .ok_or("the takeover record changed; evidence is kept")?;
+            record.record_recovery(report).map_err(|error| error.to_string())?;
+            record.validate()?;
+            let updated = record.clone();
+            Ok((Some(serde_json::to_value(&document).map_err(|error| error.to_string())?), updated))
+        })
+    }
+
+    /// Clear the takeover ONLY after its verified restore is durably recorded.
+    /// A failed, partial or unreadable state is kept and keeps blocking.
+    pub fn clear_takeover(&self, takeover_id: &str) -> Result<(), String> {
+        let _guard = self.guard()?;
+        self.file.transaction_optional(|previous| {
+            let mut document = Self::parse(previous)?;
+            let record = document.takeover.as_ref()
+                .filter(|record| record.takeover_id == takeover_id)
+                .ok_or("the takeover record changed; evidence is kept")?;
+            if !record.may_clear() {
+                return Err("the takeover was not settled by a verified restore".into());
+            }
+            document.takeover = None;
+            Ok((Some(serde_json::to_value(&document).map_err(|error| error.to_string())?), ()))
+        })
+    }
+
+    /// The durable takeover record, if any.
+    pub fn takeover(&self) -> Result<Option<TakeoverRecord>, String> {
+        Ok(self.read()?.and_then(|document| document.takeover))
+    }
+
+    /// Start one sweep: capture the complete pre-sweep tuple before the first
+    /// sweep write. A DIFFERENT run's previous evidence is superseded only
+    /// when the caller proved that run settled; the write ledger is never
+    /// reset, so a generation can never replay.
+    pub fn begin_sweep(&self, identity: &CheckpointIdentity, binding: &CheckpointBinding,
+        tuple: &RawTuple, read_at_ms: u64, previous_run_settled: bool) -> Result<PreSweepRecord, String> {
+        identity.validate()?;
+        binding.validate()?;
+        tuple.validate()?;
+        let _guard = self.guard()?;
+        self.file.transaction_optional(|previous| {
+            let mut document = Self::parse(previous)?;
+            if document.ledger.has_pending() {
+                return Err("cannot capture a pre-sweep tuple while a GPU write is dispatched".into());
+            }
+            if let Some(takeover) = &document.takeover {
+                if takeover.blocks_tuning() {
+                    return Err(format!("a takeover ({}) is unresolved; tuning stays blocked",
+                        takeover.takeover_id));
+                }
+            }
+            if binding.write_generation != document.ledger.generation {
+                return Err("the pre-sweep binding is not the current write generation".into());
+            }
+            if let Some(existing) = &document.pre_sweep {
+                if existing.binding.run_id == binding.run_id {
+                    if existing.tuple_digest == tuple.digest() { return Ok((None, existing.clone())); }
+                    return Err("a pre-sweep tuple is already recorded for this run; evidence is never overwritten".into());
+                }
+                if !previous_run_settled {
+                    return Err("a previous run's pre-sweep evidence is still unsettled".into());
+                }
+                // The previous run settled: its restore evidence retires with
+                // the new baseline. The ledger stays for its monotonic history.
+                document.pre_sweep = None;
+                document.last_passing = None;
+                document.last_failure = None;
+            }
+            match (&document.journal_run_id, &document.journal_device_key) {
+                (None, None) => {
+                    document.journal_run_id = Some(binding.run_id.clone());
+                    document.journal_device_key = Some(identity.device_key.clone());
+                }
+                (Some(run), Some(device)) if run == &binding.run_id && device == &identity.device_key => {}
+                (Some(_), Some(_)) if previous_run_settled => {
+                    document.journal_run_id = Some(binding.run_id.clone());
+                    document.journal_device_key = Some(identity.device_key.clone());
+                }
+                _ => return Err("the pre-sweep tuple does not belong to the associated journal run".into()),
+            }
+            let record = PreSweepRecord {
+                identity: identity.clone(), binding: binding.clone(), tuple: tuple.clone(),
+                tuple_digest: tuple.digest(), read_at_ms,
+            };
+            document.pre_sweep = Some(record.clone());
+            Ok((Some(serde_json::to_value(&document).map_err(|error| error.to_string())?), record))
         })
     }
 
@@ -1899,6 +2053,83 @@ mod tests {
         assert_eq!(run_candidate(&store, &mut reader, &mut windows, &identity(),
             &binding, 1, "checkpoint-intervened", 900).unwrap_err(),
             CheckpointRefusal::InterveningWrite);
+    }
+
+    use super::super::tuning_takeover::{TakeoverPhase, TakeoverReason};
+
+    fn takeover_record(id: &str, run: &str) -> TakeoverRecord {
+        TakeoverRecord::new(id, run, 2, TakeoverReason::LivenessTimeout, 100).unwrap()
+    }
+
+    fn recovery_report(verified: bool) -> TakeoverRecoveryReport {
+        TakeoverRecoveryReport {
+            authority: "pre-sweep-baseline".into(), target_axes: axes(),
+            verified, mismatched_axes: if verified { vec![] } else { vec![Axis::Vram] },
+            error: if verified { None } else { Some("read-back mismatch".into()) },
+            settled_at_ms: 500,
+        }
+    }
+
+    #[test]
+    fn a_takeover_is_durable_blocking_and_settles_only_on_a_verified_restore() {
+        let (_temp, store) = prepared_store();
+        let record = takeover_record("takeover-1", "run-abc");
+        assert_eq!(store.record_takeover(&record).unwrap(), record);
+        // Persisted and blocking.
+        assert!(store.takeover().unwrap().unwrap().blocks_tuning());
+        // A competing takeover never replaces it.
+        assert!(store.record_takeover(&takeover_record("takeover-2", "run-abc")).is_err());
+        // A proven drain is recorded.
+        let record = store.record_takeover_drain("takeover-1",
+            DrainReport { drained: true, waited_ms: 5, outstanding_at_deadline: 0 }).unwrap();
+        assert_eq!(record.phase, TakeoverPhase::Drained);
+        // An unverified restore is kept visible and cannot be cleared.
+        let failed = store.record_takeover_recovery("takeover-1", recovery_report(false)).unwrap();
+        assert_eq!(failed.phase, TakeoverPhase::Failed);
+        assert!(store.clear_takeover("takeover-1").is_err());
+        assert!(store.takeover().unwrap().unwrap().blocks_tuning());
+    }
+
+    #[test]
+    fn a_verified_restore_is_durable_before_the_takeover_is_cleared() {
+        let (_temp, store) = prepared_store();
+        store.record_takeover(&takeover_record("takeover-1", "run-abc")).unwrap();
+        store.record_takeover_drain("takeover-1",
+            DrainReport { drained: true, waited_ms: 1, outstanding_at_deadline: 0 }).unwrap();
+        let restored = store.record_takeover_recovery("takeover-1", recovery_report(true)).unwrap();
+        assert!(restored.may_clear());
+        // The durable document already carries the verification.
+        assert!(store.takeover().unwrap().unwrap().may_clear());
+        store.clear_takeover("takeover-1").unwrap();
+        assert!(store.takeover().unwrap().is_none());
+        // The pre-sweep baseline is kept as evidence.
+        assert!(store.current().unwrap().pre_sweep.is_some());
+    }
+
+    #[test]
+    fn a_new_sweep_supersedes_only_a_settled_run_and_keeps_the_generation() {
+        let (_temp, store) = prepared_store();
+        let intent = store.begin_write(begin_request(0)).unwrap();
+        store.complete_write(&intent, WriteOutcome::Completed, Some(&tuple()), 200).unwrap();
+        let next = CheckpointBinding { run_id: "run-next".into(), ..binding(1) };
+        // The previous run is still live: refused.
+        assert!(store.begin_sweep(&identity(), &next, &tuple(), 300, false).is_err());
+        // Settled: the new baseline may replace it, but the ledger keeps its
+        // monotonic generation.
+        let record = store.begin_sweep(&identity(), &next, &tuple(), 300, true).unwrap();
+        assert_eq!(record.binding.run_id, "run-next");
+        let document = store.current().unwrap();
+        assert_eq!(document.ledger.generation, 1);
+        assert_eq!(document.journal_run_id.as_deref(), Some("run-next"));
+    }
+
+    #[test]
+    fn an_unresolved_takeover_blocks_a_new_sweep() {
+        let (_temp, store) = prepared_store();
+        store.record_takeover(&takeover_record("takeover-1", "run-abc")).unwrap();
+        let next = CheckpointBinding { run_id: "run-next".into(), ..binding(0) };
+        let refusal = store.begin_sweep(&identity(), &next, &tuple(), 300, true).unwrap_err();
+        assert!(refusal.contains("takeover"));
     }
 }
 
