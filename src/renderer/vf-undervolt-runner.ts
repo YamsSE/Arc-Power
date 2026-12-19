@@ -1078,7 +1078,10 @@ export async function runVfUndervolt(
     const plan = buildVfUndervoltPlan(VF_UNDERVOLT_MAX_CANDIDATES, vramSteps);
     status.rows = makeRows(plan);
     status.totalSteps = status.rows.length;
-    const sessionSeconds = vfUndervoltSessionSeconds(VF_UNDERVOLT_MAX_CANDIDATES, vramSteps.length);
+    // The curve walk and the VRAM ladder use separate sessions. Each session
+    // has its own budget: the walk's conservative budget also covers all eight
+    // VRAM windows and the shared two-retest allowance when re-armed below.
+    const sessionSeconds = vfUndervoltSessionSeconds(VF_UNDERVOLT_MAX_CANDIDATES, 0);
     // One probe per submission, the cadence the Auto-OC VRAM stage asks for:
     // the 60 s combined validation must carry checks, and the native readback
     // is already bounded to 1500 ms, so this costs no extra reads on a fast
@@ -1630,6 +1633,10 @@ export async function runVfUndervolt(
     if (cancelled) throw new Error('cancelled');
     if (fatal) throw new Error(fatal);
 
+    // Re-arm the host duration before the VRAM stage; the full eight-rung
+    // ladder cannot share a single 900 s session with the curve walk.
+    if (vramSteps.length > 0) await restartSession();
+
     // VRAM stage: the same 25 MHz steps as the other modes, on this flow's
     // own 24 s evidence window (the shared VF_UNDERVOLT_WINDOW_SEC).
     const vramRowStart = baselineRows + VF_UNDERVOLT_MAX_CANDIDATES;
@@ -1639,10 +1646,10 @@ export async function runVfUndervolt(
       ? capture.vramMhz : null;
     const vramStart = capturedVram ?? vramStock;
     const VRAM_TOLERANCE_MHZ = 0.5;
-    const vramMatches = (observed: number | null, expected: number | null): boolean =>
+    const vramMatches = (observed: number | null, expected: number | null, tolerance = VRAM_TOLERANCE_MHZ): boolean =>
       observed !== null && expected !== null
         && Number.isFinite(observed) && Number.isFinite(expected)
-        && Math.abs(observed - expected) <= VRAM_TOLERANCE_MHZ;
+        && Math.abs(observed - expected) <= tolerance;
     /**
      * VRAM is TRACKED only when this host can WRITE and READ it back AND the
      * run has a finite value for it: Number(null) is 0, which used to make a
@@ -1660,7 +1667,7 @@ export async function runVfUndervolt(
      * read, is a failed write - never a silent success, and never a value this
      * run will later save as its tuple.
      */
-    const setVram = async (value: number, label: string): Promise<void> => {
+    const setVram = async (value: number, label: string, tolerance = VRAM_TOLERANCE_MHZ): Promise<void> => {
       if (!api.applyVram) throw new Error(label + ' needs a VRAM write, which this host does not expose.');
       let reported: number;
       try {
@@ -1669,7 +1676,7 @@ export async function runVfUndervolt(
         throw new Error(label + ' was refused: ' + (error instanceof Error ? error.message : String(error)));
       }
       const live = await api.readVram?.().catch(() => null) ?? null;
-      if (!vramMatches(reported, value) || !vramMatches(live, value)) {
+      if (!vramMatches(reported, value, tolerance) || !vramMatches(live, value, tolerance)) {
         throw new Error(label + ' did not read back (wrote ' + value + ' MHz, the driver reports '
           + (live === null ? 'nothing' : live + ' MHz') + ').');
       }
@@ -1684,10 +1691,10 @@ export async function runVfUndervolt(
      * read (never assumed): a previous tuple may have left the clock somewhere
      * this run's own bookkeeping did not expect.
      */
-    const ensureVram = async (value: number, label: string): Promise<void> => {
+    const ensureVram = async (value: number, label: string, tolerance = VRAM_TOLERANCE_MHZ): Promise<void> => {
       if (!vramTracked) return;
-      if (vramMatches(await readVramNow(), value)) return;
-      await setVram(value, label);
+      if (vramMatches(await readVramNow(), value, tolerance)) return;
+      await setVram(value, label, tolerance);
     };
     /** Step back to the last PROVEN value and require the driver to confirm it. */
     const stepBackVram = (target: number): Promise<void> =>
@@ -1857,7 +1864,9 @@ export async function runVfUndervolt(
           const priorGood = lastGoodVram;
           rowState(index, { state: 'running', vramMhz: step, detail: 'Applying VRAM ' + step + ' MHz…' });
           try {
-            await ensureVram(step, 'VRAM ' + step + ' MHz');
+            const delta = step - priorGood;
+            if (!(delta > 0)) throw new Error('the planned VRAM rung does not increase from the last passing value.');
+            await ensureVram(step, 'VRAM ' + step + ' MHz', Math.min(VRAM_TOLERANCE_MHZ, delta / 4));
           } catch (error) {
             // The setter may have CHANGED the hardware even while it reported
             // a mismatch, so the previous PROVEN value is restored AND

@@ -5,14 +5,14 @@ import { runVfUndervolt } from './vf-undervolt-runner.ts';
 const stock = Array.from({ length: 12 }, (_, i) => ({ voltageV: 0.7 + i * 0.02, freqMhz: 500 + i * 200 }));
 const copy = (curve) => curve.map((point) => ({ ...point }));
 
-function rig({ failAt = null, fatal = null, mismatchFallback = false } = {}) {
-  let time = 0, vram = 2375, live = copy(stock), next = 0, event = 0;
+function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, start = 2375, step = 5, stuckAt = null } = {}) {
+  let time = 0, vram = start, live = copy(stock), next = 0, event = 0;
   const runs = new Map(), writes = [], saves = [], cancellations = [];
   const api = {
     capture: async () => ({ stock: copy(stock), live: copy(live), range: { freqMinMhz: 500, freqMaxMhz: 3500 },
-      baseline: { gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0, powerLimitW: 150, vramFreqOffsetGts: 2375 },
-      deviceKey: 'fake', mode: 'advanced', powerLimitW: 150, vramMhz: 2375,
-      vram: { supported: true, current: 2375, range: { min: 2000, max: 2450, step: 5 } }, vramExcluded: false }),
+      baseline: { gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0, powerLimitW: 150, vramFreqOffsetGts: start },
+      deviceKey: 'fake', mode: 'advanced', powerLimitW: 150, vramMhz: start,
+      vram: { supported: true, current: start, range: { min: 2000, max, step } }, vramExcluded: false }),
     journal: async () => {}, clearJournal: async () => {},
     startSession: async (seconds, options) => { const id = String(++next); runs.set(id, { seconds, validation: !!options?.validation, start: time, polls: 0, seq: 0 }); return id; },
     pollSession: async (id) => {
@@ -32,7 +32,7 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false } = {}) {
     cancelSession: async () => { cancellations.push(time); },
     applyCurve: async (curve) => { live = copy(curve); return { ok: true, readBackCurve: copy(curve), driverAdjusted: false, silentNoop: false, cleanupPending: false, deviceKey: 'fake' }; },
     readCurve: async () => copy(live),
-    applyVram: async (value) => { writes.push(value); vram = value; return value; },
+    applyVram: async (value) => { writes.push(value); if (value !== stuckAt) vram = value; return value; },
     readVram: async () => mismatchFallback && event && vram !== failAt ? vram + 3 : vram,
     restoreCurve: async () => { live = copy(stock); }, restoreBaseline: async () => {}, verifyBaseline: async () => true,
     restoreMode: async () => {}, saveProfile: async (value) => { saves.push(value); return { saved: true, activated: true, status: 'success' }; },
@@ -59,4 +59,20 @@ test('VF fatal WHEA wins over VRAM fallback and never produces a result', async 
   assert.ok(writes.includes(2425), result.fatal ?? result.message);
   assert.notEqual(result.phase, 'completed');
   assert.equal(result.resultReady, false);
+});
+
+test('VF full eight-rung ladder fits within host session limits', async () => {
+  const { api, writes } = rig({ max: 2500 });
+  const result = await runVfUndervolt(api, options);
+  assert.equal(result.phase, 'completed', result.fatal ?? result.message);
+  assert.ok(writes.includes(2500));
+  assert.ok(writes.includes(2460));
+  assert.equal(result.winnerVramMhz, 2500);
+});
+
+test('VF small adjacent rung cannot pass when readback did not move', async () => {
+  const { api, writes } = rig({ start: 2449.8, max: 2450, step: 0.2, stuckAt: 2450 });
+  const result = await runVfUndervolt(api, options);
+  assert.ok(writes.includes(2450), 'the target must not be mistaken for an already-held value');
+  assert.notEqual(result.rows.find((row) => row.kind === 'vram' && row.vramMhz === 2450)?.state, 'passed');
 });
