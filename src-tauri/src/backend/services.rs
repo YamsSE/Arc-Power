@@ -4928,6 +4928,22 @@ pub fn recovery_state_for_target(target: &Value) -> Result<Value, String> {
         .map_err(|error| format!("recovery state: {error}"))
 }
 
+/// Identity-bound capability read for checkpoint recovery. Unlike the public
+/// capability route this never falls back to the reversible fan write probe.
+pub fn recovery_capabilities_for_target(target: &Value, store: &NativeStore) -> Result<Value, String> {
+    let identity = super::gpu_apply_identity::identity_from_row(target)
+        .map_err(|error| format!("recovery capabilities: {error}"))?;
+    let path = super::gpu_devices::locate_dll()
+        .ok_or_else(|| "recovery capabilities: Intel graphics runtime was not found".to_owned())?;
+    let (mode, waiver) = native_mode_waiver_for_key(store, &identity.device_key)
+        .ok_or_else(|| "recovery capabilities: GPU mode settings are unavailable".to_owned())?;
+    let mut caps = super::gpu_capabilities::capabilities_for_identity_without_fan_probe(
+        &path, &identity, &mode, waiver)?;
+    let cache = super::profile_apply_preflight::ProfileTempCeilings::snapshot_for_device(&identity.device_key)?;
+    merge_temperature_refusal_cache(&mut caps, &cache, &identity.device_key);
+    Ok(caps)
+}
+
 /// RAW, identity-bound stock witness plus the state it must judge, for
 /// automatic recovery (Stability Lab revert / boot recovery). ONE probe-free
 /// IGCL read: no fan-table write, no driver reset, no mode merge. The caller

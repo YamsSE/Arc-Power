@@ -153,6 +153,7 @@ impl TupleIo for GatedTupleIo<'_> {
 /// One takeover request. `run_id` is the checkpoint/journal run the durable
 /// evidence belongs to; `lease_run_id` is the Stability run whose lease is
 /// revoked.
+#[derive(Clone)]
 pub struct TakeoverRequest<'a> {
     pub takeover_id: &'a str,
     pub run_id: &'a str,
@@ -341,6 +342,53 @@ pub fn settle_takeover(
     // with an unknown write.
     let _ = admissions.cancel_drain();
     Ok(TakeoverStep::Settled(record))
+}
+
+/// A checkpoint needs fresh identity; failed reads retain baseline-only policy.
+pub fn checkpoint_identity_for_takeover(
+    previous: &CheckpointIdentity,
+    policy_allows: bool,
+    read_current: impl FnOnce() -> Result<CheckpointIdentity, String>,
+) -> (CheckpointIdentity, bool) {
+    if !policy_allows { return (previous.clone(), false); }
+    match read_current() {
+        Ok(current) if current.validate().is_ok() => (current, true),
+        _ => (previous.clone(), false),
+    }
+}
+
+/// Select against the journal observed inside the caller's recovery gates.
+/// A journal read failure refuses without restoring or clearing the intent.
+pub fn settle_takeover_with_journal(
+    store: &TuningCheckpointStore,
+    journal_store: &arc_power_tauri::backend::auto_oc_journal::AutoOcJournalStore,
+    leases: &RunnerLeases,
+    admissions: &WriteAdmissions,
+    request: &TakeoverRequest<'_>,
+    record: TakeoverRecord,
+    read_identity: impl FnOnce() -> Result<CheckpointIdentity, String>,
+    restore: impl FnOnce(&RawTuple) -> arc_power_tauri::backend::tuning_takeover::RestoreVerification,
+) -> Result<TakeoverStep, String> {
+    let journal = arc_power_tauri::backend::tuning_checkpoint::takeover_journal_association(journal_store)?;
+    let document = store.read()?;
+    let eligible_for_recheck = request.policy_allows
+        && document.as_ref().is_some_and(|doc| doc.mediation_complete && doc.last_passing.is_some())
+        && journal.as_ref().is_some_and(|record| !arc_power_tauri::backend::auto_oc::journal_pending(record)
+            && record.run_id == request.run_id && record.device_key == request.identity.device_key);
+    let (identity, policy_allows) = if eligible_for_recheck {
+        checkpoint_identity_for_takeover(&request.identity, true, read_identity)
+    } else {
+        // Preserve the actual policy so the authority can report the real
+        // reason (pending journal, missing proof, or incomplete mediation).
+        (request.identity.clone(), request.policy_allows)
+    };
+    let checked = TakeoverRequest {
+        journal: journal.as_ref().map(JournalRef::from_journal),
+        identity,
+        policy_allows,
+        ..request.clone()
+    };
+    settle_takeover(store, leases, admissions, &checked, record, restore)
 }
 
 /// The runner lease an `apply-settings` payload presents, when it carries one.
@@ -853,6 +901,149 @@ mod tests {
         // The lease is retired, so a new run can issue a fresh one.
         assert!(leases.validate(Some(&arc_power_tauri::backend::tuning_takeover::RunnerLease {
             run_id: "stability-7".into(), generation: 2 })).is_err());
+    }
+
+    #[test]
+    fn unreadable_takeover_journal_never_restores_or_clears_intent() {
+        use arc_power_tauri::backend::auto_oc_journal::AutoOcJournalStore;
+        use std::cell::Cell;
+        let (temp, store) = prepared_store();
+        let journal = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+        std::fs::write(temp.0.join("auto-oc-journal.json"), b"{invalid").unwrap();
+        let admissions = WriteAdmissions::new();
+        let leases = RunnerLeases::new();
+        leases.issue("stability-7").unwrap();
+        let request = request("takeover-unreadable");
+        assert!(matches!(record_takeover_intent(&store, &leases, &request).unwrap(), TakeoverIntent::Recorded(_)));
+        let TakeoverBegin::Ready(record) = drain_takeover(&store, &admissions, &request).unwrap()
+            else { panic!("the empty drain must finish") };
+        let called = Cell::new(false);
+        let result = settle_takeover_with_journal(&store, &journal, &leases, &admissions,
+            &request, record, || panic!("unreadable journal must not read capabilities"), |_| {
+                called.set(true);
+                panic!("unreadable journal must never trigger a restore")
+            });
+        assert!(result.unwrap_err().contains("journal is unreadable"));
+        assert!(!called.get());
+        assert!(store.takeover().unwrap().unwrap().blocks_tuning());
+        assert!(admissions.draining());
+    }
+
+    #[test]
+    fn takeover_checkpoint_authority_requires_fresh_identity() {
+        use std::cell::Cell;
+        let expected = identity();
+        let calls = Cell::new(0);
+        let (current, allowed) = checkpoint_identity_for_takeover(&expected, false, || {
+            calls.set(calls.get() + 1);
+            Ok(expected.clone())
+        });
+        assert_eq!(current, expected);
+        assert!(!allowed);
+        assert_eq!(calls.get(), 0, "baseline-only recovery does not read capabilities");
+        let (current, allowed) = checkpoint_identity_for_takeover(&expected, true, || Err("unavailable".into()));
+        assert_eq!(current, expected);
+        assert!(!allowed, "an unreadable capability identity cannot authorize a checkpoint");
+        let (current, allowed) = checkpoint_identity_for_takeover(&expected, true, || Ok(expected.clone()));
+        assert_eq!(current, expected);
+        assert!(allowed);
+        let mut changed = expected.clone();
+        changed.capability_fingerprint = "c".repeat(64);
+        let (current, allowed) = checkpoint_identity_for_takeover(&expected, true, || Ok(changed.clone()));
+        assert_eq!(current, changed);
+        assert!(allowed, "the authority compares the fresh identity to the checkpoint");
+    }
+
+    #[test]
+    fn baseline_only_takeover_does_not_read_checkpoint_capabilities() {
+        use arc_power_tauri::backend::auto_oc_journal::AutoOcJournalStore;
+        let (temp, store) = prepared_store();
+        let journal = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+        journal.write(&serde_json::json!({
+            "schemaVersion": 1, "runId": "run-7", "deviceKey": "pci:0x8086:0xe20b@3:0.0",
+            "phase": "completed", "attempt": 0, "targetMhz": 50, "lastVerifiedMhz": 0,
+            "stockPowerLimit": 140.0, "stockTempLimit": 85.0, "stockFanMode": "auto",
+            "startedAt": "2026-12-08T00:00:00Z", "updatedAt": "2026-12-08T00:00:01Z"
+        })).unwrap();
+        let admissions = WriteAdmissions::new();
+        let leases = RunnerLeases::new();
+        leases.issue("stability-7").unwrap();
+        let request = request("takeover-baseline");
+        assert!(matches!(record_takeover_intent(&store, &leases, &request).unwrap(), TakeoverIntent::Recorded(_)));
+        let TakeoverBegin::Ready(record) = drain_takeover(&store, &admissions, &request).unwrap()
+            else { panic!("the empty drain must finish") };
+        let mut io = FakeIo::honest();
+        let result = settle_takeover_with_journal(&store, &journal, &leases, &admissions,
+            &request, record, || panic!("baseline-only must not read capabilities"),
+            |tuple| restore_and_verify(&mut io, tuple)).unwrap();
+        let TakeoverStep::Settled(record) = result else { panic!("baseline restore must settle") };
+        assert_eq!(record.recovery.unwrap().authority, "pre-sweep-baseline");
+        assert_eq!(io.written, vec![tuple()]);
+    }
+
+    #[test]
+    fn takeover_uses_only_a_settled_matching_journal_for_checkpoint_restore() {
+        use arc_power_tauri::backend::{auto_oc_journal::AutoOcJournalStore,
+            tuning_checkpoint::{self, HostWindowFacts, StabilityWindow, StabilityWindowRunner, TupleReader}};
+        use std::{cell::Cell, collections::BTreeSet};
+        struct Reader;
+        impl TupleReader for Reader {
+            fn read_complete_tuple(&mut self) -> Result<RawTuple, String> { Ok(tuple()) }
+        }
+        struct Windows;
+        impl StabilityWindowRunner for Windows {
+            fn run_qualifying_window(&mut self, identity: &CheckpointIdentity, binding: &CheckpointBinding,
+                axes: &BTreeSet<Axis>) -> Result<StabilityWindow, String> {
+                tuning_checkpoint::qualify_host_window(HostWindowFacts {
+                    window_id: "fake-window".into(), identity: identity.clone(), binding: binding.clone(),
+                    observed_axes: axes.clone(), required_axes: axes.clone(), artifact_checks: 12,
+                    required_artifact_checks: 1, whea_available: true, other_coverage_complete: true,
+                    duration_ms: 30_000, required_duration_ms: 30_000, started_at_ms: 100, finished_at_ms: 30_100,
+                }, &serde_json::json!({"sampleCount": 10, "workloadEvidence": true,
+                    "artifactChecks": 12, "wheaAvailable": true})).map_err(|error| error.to_string())
+            }
+        }
+        for (phase, changed) in [("applying", false), ("completed", false), ("completed", true)] {
+            let (temp, store) = prepared_store();
+            let candidate = tuning_checkpoint::run_candidate(&store, &mut Reader, &mut Windows,
+                &identity(), &binding(), 1, "checkpoint-1", 31_000).unwrap();
+            store.publish(&candidate).unwrap();
+            // Test-only policy assertion. Production never calls this method.
+            store.enable_accepted_tuple_recovery().unwrap();
+            let journal = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+            journal.write(&serde_json::json!({
+                "schemaVersion": 1, "runId": "run-7", "deviceKey": "pci:0x8086:0xe20b@3:0.0",
+                "phase": phase, "attempt": 0, "targetMhz": 50, "lastVerifiedMhz": 0,
+                "stockPowerLimit": 140.0, "stockTempLimit": 85.0, "stockFanMode": "auto",
+                "startedAt": "2026-12-08T00:00:00Z", "updatedAt": "2026-12-08T00:00:01Z"
+            })).unwrap();
+            let admissions = WriteAdmissions::new();
+            let leases = RunnerLeases::new();
+            leases.issue("stability-7").unwrap();
+            let request = request("takeover-selection");
+            assert!(matches!(record_takeover_intent(&store, &leases, &request).unwrap(), TakeoverIntent::Recorded(_)));
+            let TakeoverBegin::Ready(record) = drain_takeover(&store, &admissions, &request).unwrap()
+                else { panic!("the empty drain must finish") };
+            let identity_reads = Cell::new(0);
+            let mut io = FakeIo::honest();
+            let result = settle_takeover_with_journal(&store, &journal, &leases, &admissions,
+                &request, record, || {
+                    identity_reads.set(identity_reads.get() + 1);
+                    let mut current = identity();
+                    if changed { current.capability_fingerprint = "c".repeat(64); }
+                    Ok(current)
+                }, |tuple| restore_and_verify(&mut io, tuple)).unwrap();
+            if changed {
+                assert!(matches!(result, TakeoverStep::Blocked { .. }));
+                assert!(io.written.is_empty());
+            } else {
+                let TakeoverStep::Settled(record) = result else { panic!("eligible restore must settle") };
+                assert_eq!(record.recovery.unwrap().authority,
+                    if phase == "completed" { "checkpoint" } else { "pre-sweep-baseline" });
+                assert_eq!(io.written, vec![tuple()]);
+            }
+            assert_eq!(identity_reads.get(), usize::from(phase == "completed"));
+        }
     }
 
     #[test]

@@ -922,6 +922,20 @@ The takeover sequence is fixed and durable-first:
 8. record the result and clear the takeover only when the restore was verified
    and the durable transition succeeded.
 
+Checkpoint selection inspects the actual journal only after the admission
+drain and under the recovery write gates. Admitted sweep-journal updates are
+included in that drain; a timed-out manual-lease worker retains its write
+fence. A pending journal permits only the baseline, a completed matching
+journal can associate an otherwise eligible checkpoint, and a missing journal
+does not manufacture an association. An unreadable journal blocks recovery
+and keeps the durable takeover rather than being treated as absent. This does
+not assert `mediationComplete` or enable checkpoint recovery in production.
+If that admission is established later, a settled matching record also requires
+a fresh identity-bound capability and unit fingerprint before checkpoint
+selection. This read never invokes the reversible fan probe; a failed read
+falls back to baseline-only, and a changed identity cannot authorize the
+stored checkpoint. Baseline-only recovery does not perform that read.
+
 A drain timeout does **not** cancel an unknown hardware write: the takeover
 stays in `drain-timeout`, keeps the gate and the evidence, and issues no
 competing restore. A failed or partial restore is kept as `failed`, visible and

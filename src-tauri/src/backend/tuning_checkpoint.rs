@@ -1031,6 +1031,21 @@ impl<'a> JournalRef<'a> {
     }
 }
 
+/// Read the actual journal for takeover selection. A completed record remains
+/// associated; an unreadable record is not equivalent to an absent one.
+/// Call only after admitted journal updates have drained and the recovery
+/// write gates have been taken.
+pub fn takeover_journal_association(
+    store: &super::auto_oc_journal::AutoOcJournalStore,
+) -> Result<Option<auto_oc::Journal>, String> {
+    use super::auto_oc_journal::{inspect_pending, PendingJournal};
+    match inspect_pending(store) {
+        PendingJournal::Exact(journal) => Ok(Some(journal)),
+        PendingJournal::None => Ok(None),
+        PendingJournal::Unreadable(_) => Err("the Auto-OC journal is unreadable; recovery remains blocked".into()),
+    }
+}
+
 /// The restore decision.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RestoreAuthority {
@@ -1922,6 +1937,47 @@ mod tests {
 
         // The stored checkpoint itself is the one proven above.
         assert_eq!(store.current().unwrap().last_passing, Some(checkpoint));
+    }
+
+    #[test]
+    fn takeover_journal_selection_respects_real_settlement_and_identity() {
+        use super::super::auto_oc_journal::{AutoOcJournalStore, fail_next_journal_read};
+        let (temp, store, _) = published_store();
+        let journal = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+        assert!(takeover_journal_association(&journal).unwrap().is_none());
+        assert!(matches!(store.restore_authority(&identity(), true, None), RestoreAuthority::BaselineOnly { .. }));
+        let mut record = json!({
+            "schemaVersion": 1, "runId": "run-abc", "deviceKey": "pci:0x8086:0xe20b@3:0.0",
+            "phase": "applying", "attempt": 1, "targetMhz": 50, "lastVerifiedMhz": 25,
+            "stockPowerLimit": 100.0, "stockTempLimit": 90.0, "stockFanMode": "auto",
+            "startedAt": "2026-11-30T00:00:00Z", "updatedAt": "2026-11-30T00:01:00Z"
+        });
+        journal.write(&record).unwrap();
+        let pending = takeover_journal_association(&journal).unwrap().unwrap();
+        assert!(matches!(store.restore_authority(&identity(), true, Some(JournalRef::from_journal(&pending))),
+            RestoreAuthority::BaselineOnly { .. }));
+        record["phase"] = json!("completed");
+        journal.write(&record).unwrap();
+        let settled = takeover_journal_association(&journal).unwrap().unwrap();
+        assert!(matches!(store.restore_authority(&identity(), true, Some(JournalRef::from_journal(&settled))),
+            RestoreAuthority::Checkpoint { .. }));
+        let mut changed = identity();
+        changed.device_key = "pci:0x8086:0xe20b@4:0.0".into();
+        assert!(matches!(store.restore_authority(&changed, true, Some(JournalRef::from_journal(&settled))),
+            RestoreAuthority::BaselineOnly { .. }));
+        record["runId"] = json!("different-run");
+        journal.write(&record).unwrap();
+        let wrong_run = takeover_journal_association(&journal).unwrap().unwrap();
+        assert!(matches!(store.restore_authority(&identity(), true, Some(JournalRef::from_journal(&wrong_run))),
+            RestoreAuthority::BaselineOnly { .. }));
+        record["runId"] = json!("run-abc");
+        record["deviceKey"] = json!("pci:0x8086:0xe20b@4:0.0");
+        journal.write(&record).unwrap();
+        let wrong_device = takeover_journal_association(&journal).unwrap().unwrap();
+        assert!(matches!(store.restore_authority(&identity(), true, Some(JournalRef::from_journal(&wrong_device))),
+            RestoreAuthority::BaselineOnly { .. }));
+        fail_next_journal_read();
+        assert!(takeover_journal_association(&journal).is_err());
     }
 
     #[test]

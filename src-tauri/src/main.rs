@@ -5040,6 +5040,10 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         let active_invocation = active_invocation.clone();
         return tauri::async_runtime::spawn_blocking(move || {
             let _active_invocation = active_invocation;
+            // A journal update admitted before takeover must finish before
+            // recovery inspects whether the record is settled.
+            let _admission = broker.tuning_admissions.admit()
+                .map_err(|_| "stale-run:takeover-in-progress runId=unknown".to_owned())?;
             let record = match arc_power_tauri::backend::wire::decode(&args)? {
                 arc_power_tauri::backend::wire::WireValue::Array(items) if items.len() == 1 =>
                     items[0].clone().into_json()?,
@@ -6490,32 +6494,15 @@ fn run_checkpoint_takeover(
     challenge: &arc_power_tauri::backend::tuning_takeover::LivenessChallenge,
 ) -> (String, bool) {
     use arc_power_tauri::backend::{
-        auto_oc_journal::{inspect_pending, PendingJournal},
         tdr_policy::TdrState,
-        tuning_checkpoint::JournalRef,
         tuning_takeover::{
-            restore_and_verify, RestoreVerification, TakeoverReason,
+            restore_and_verify, TakeoverReason,
         },
     };
     let store = broker.native_store.tuning_checkpoint();
     let target = match arc_power_tauri::backend::tuning_recovery::RecoveryTarget::resolve(&identity.device_key) {
         Ok(target) => target,
         Err(error) => return (format!("checkpoint-target-unavailable={error}"), false),
-    };
-    // The pending journal is the checkpoint's durable run association.
-    let journal = match inspect_pending(&broker.native_store.auto_oc_journal()) {
-        PendingJournal::Exact(journal)
-            if arc_power_tauri::backend::auto_oc::journal_pending(&journal) => Some(journal),
-        _ => None,
-    };
-    let journal_ref = journal.as_ref().map(JournalRef::from_journal);
-    // A fatal / reboot-pending TDR policy forbids restoring the accepted tuple;
-    // the checkpoint store then falls back to the recorded baseline.
-    let policy_allows = {
-        let policy = arc_power_tauri::backend::tdr_policy::TdrPolicy::system(broker.native_store.root());
-        policy.invalidate();
-        let verdict = policy.cached();
-        verdict.state == TdrState::Safe && !verdict.reboot_pending
     };
     let takeover_id = format!("takeover-{}-{}", challenge.run_id, wall_clock_ms());
     let request = native_checkpoint::TakeoverRequest {
@@ -6526,20 +6513,11 @@ fn run_checkpoint_takeover(
         reason: TakeoverReason::LivenessTimeout,
         at_ms: wall_clock_ms() as u64,
         identity: identity.clone(),
-        policy_allows,
-        journal: journal_ref,
-    };
-    // The restore runs under the established lock order (SAVE_QUEUE -> FIFO ->
-    // apply lock -> write fence) and never through the apply worker, which
-    // refuses writes while the takeover owns the run.
-    let restore = |tuple: &arc_power_tauri::backend::tuning_checkpoint::RawTuple| {
-        match native_checkpoint::with_takeover_gates(broker, |held| {
-            let mut io = native_checkpoint::GatedTupleIo { broker, target: target.clone(), held };
-            Ok(restore_and_verify(&mut io, tuple))
-        }) {
-            Ok(verification) => verification,
-            Err(error) => RestoreVerification::unverified(error),
-        }
+        // Policy is re-assessed under the recovery gates before selection.
+        policy_allows: false,
+        // The association must be inspected after the drain under the write
+        // gates, not captured before already-admitted journal updates finish.
+        journal: None,
     };
     // 4. The durable intent lands BEFORE the single recovery admission, so no
     //    gate is ever held ahead of the record. A record that cannot be
@@ -6572,11 +6550,37 @@ fn run_checkpoint_takeover(
         }
         Err(error) => return (format!("checkpoint=failed error={error}"), false),
     };
-    let result = native_checkpoint::settle_takeover(store, &stability.leases(),
-        &broker.tuning_admissions, &request, record, restore);
+    // Hold the established write gates across the journal inspection,
+    // authority decision and restore. A timed-out manual lease worker retains
+    // its write fence, so it cannot change the journal behind this decision.
+    let result = native_checkpoint::with_takeover_gates(broker, |held| {
+        // Fatal, unknown or reboot-pending policy forbids checkpoint recovery.
+        let policy = arc_power_tauri::backend::tdr_policy::TdrPolicy::system(broker.native_store.root());
+        policy.invalidate();
+        let verdict = policy.cached();
+        let request = native_checkpoint::TakeoverRequest {
+            policy_allows: verdict.state == TdrState::Safe && !verdict.reboot_pending,
+            ..request
+        };
+        Ok(native_checkpoint::settle_takeover_with_journal(store,
+            broker.native_store.auto_oc_journal(), &stability.leases(),
+            &broker.tuning_admissions, &request, record, || {
+                let caps = arc_power_tauri::backend::services::recovery_capabilities_for_target(
+                    &target.physical_target(), &broker.native_store)?;
+                arc_power_tauri::backend::tuning_checkpoint::CheckpointIdentity::from_capabilities(
+                    target.device_key(), &caps)
+            }, |tuple| {
+                let mut io = native_checkpoint::GatedTupleIo { broker, target: target.clone(), held };
+                restore_and_verify(&mut io, tuple)
+            }))
+    });
     // The decision is durable (or honestly blocked) before the admission is
     // released.
     drop(session);
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => return (format!("checkpoint=blocked reason={error}"), false),
+    };
     match result {
         Ok(native_checkpoint::TakeoverStep::Settled(record)) => (
             format!("checkpoint=restored authority={} axes={}",
@@ -8845,6 +8849,29 @@ mod tests {
         let admit = body.find("admit_webview_fault_recovery(broker)").expect("recovery admission");
         assert!(begin < admit,
             "the takeover intent must be durable before the recovery gate is taken");
+        let drain = body.find("native_checkpoint::drain_takeover").expect("takeover drain");
+        let gates = body.find("native_checkpoint::with_takeover_gates").expect("write gates");
+        let settle = body.find("native_checkpoint::settle_takeover_with_journal").expect("takeover settlement");
+        assert!(admit < drain && drain < gates && gates < settle,
+            "journal association is read only after the drain and inside the write gates");
+        let write_start = source.find("if !broker.mock_mode && channel == \"auto-oc-journal-write\"")
+            .expect("journal write dispatch");
+        let write_end = source[write_start..].find("if !broker.mock_mode && channel == \"auto-oc-journal-clear\"")
+            .expect("journal clear dispatch") + write_start;
+        let write = &source[write_start..write_end];
+        assert!(write.find("tuning_admissions.admit()").unwrap() < write.find("write_sweep_journal(&record)").unwrap(),
+            "admitted journal writes must be tracked by the takeover drain");
+    }
+
+    #[test]
+    fn takeover_capability_recheck_never_uses_the_fan_probe() {
+        const SERVICES: &str = include_str!("backend/services.rs");
+        let start = SERVICES.find("pub fn recovery_capabilities_for_target").unwrap();
+        let end = SERVICES[start..].find("pub fn recovery_evidence_for_target").unwrap() + start;
+        let body = &SERVICES[start..end];
+        assert!(body.contains("capabilities_for_identity_without_fan_probe"));
+        assert!(!body.contains("capabilities_for_identity_with_probe("));
+        assert!(!body.contains("native_capabilities_with_probe_or_read_only("));
     }
 
     #[test]
