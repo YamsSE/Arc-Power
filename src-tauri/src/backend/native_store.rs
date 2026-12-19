@@ -22,6 +22,7 @@ pub struct NativeStore {
     domains: super::domain_store::DomainStore,
     rtss_profile: super::rtss_profile::RtssProfileController,
     auto_oc: super::auto_oc_journal::AutoOcJournalStore,
+    checkpoint: super::tuning_checkpoint::TuningCheckpointStore,
 }
 
 // JSON-only storage inputs retain missing settings fields. An explicitly
@@ -126,6 +127,7 @@ impl NativeStore {
             window_state: super::window_state::WindowStateStore::new(root.clone())?,
             credentials: super::credentials::CredentialStore::new(root.clone())?,
             auto_oc: super::auto_oc_journal::AutoOcJournalStore::new(root.clone())?,
+            checkpoint: super::tuning_checkpoint::TuningCheckpointStore::new(root.clone())?,
             domains: super::domain_store::DomainStore::new(root)?,
             rtss_profile: super::rtss_profile::RtssProfileController::new(),
         })
@@ -183,6 +185,10 @@ impl NativeStore {
 
     /// Durable Auto-OC sweep journal (written before every live apply).
     pub fn auto_oc_journal(&self) -> &super::auto_oc_journal::AutoOcJournalStore { &self.auto_oc }
+
+    /// Host-owned tuning checkpoint authority: durable baseline, write ledger
+    /// and takeover record (VRAM recovery P2/P3).
+    pub fn tuning_checkpoint(&self) -> &super::tuning_checkpoint::TuningCheckpointStore { &self.checkpoint }
 
     /// Serialize a sidecar mutation with applying its selected layout, while
     /// holding the shared SettingsStore cache lock across both steps. Renderer

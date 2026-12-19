@@ -47,7 +47,7 @@ const eventChannels = [...new Set([...preload.matchAll(/ipcRenderer\.on\('([^']+
 // intel-rgb-effect-play/stop/status add the streamed effects;
 // rgb-profile-list/save/rename/delete/set-startup add LE profiles;
 // tuning-recovery-transaction adds the host-coordinated Auto Tuning recovery.
-if (invokeChannels.length !== 182 || eventChannels.length !== 23) throw new Error(`Preload contract changed: ${invokeChannels.length} invokes, ${eventChannels.length} events; review migration coverage`);
+if (invokeChannels.length !== 183 || eventChannels.length !== 23) throw new Error(`Preload contract changed: ${invokeChannels.length} invokes, ${eventChannels.length} events; review migration coverage`);
 await fs.mkdir(path.join(root, 'src-tauri/generated'), { recursive: true });
 await fs.writeFile(path.join(root, 'src-tauri/generated/bridge-contract.json'), JSON.stringify({
   invokeChannels, eventChannels: [...new Set([...eventChannels, ...Object.values(TAURI_ROLE_EVENTS).flat()])].sort(),

@@ -950,6 +950,17 @@ pub struct RestoreVerification {
     pub error: Option<String>,
 }
 
+impl RestoreVerification {
+    /// A restore that could not even run (gate acquisition failure). Nothing
+    /// was proven, so the takeover evidence is kept.
+    pub fn unverified(error: impl Into<String>) -> Self {
+        Self {
+            verified: false, checked_axes: Default::default(), mismatched_axes: Vec::new(),
+            read_back: RawTuple::default(), error: Some(error.into()),
+        }
+    }
+}
+
 fn axis_matches(axis: Axis, expected: &RawTuple, observed: &AxisRead) -> bool {
     if observed.axis != axis { return false; }
     match axis {

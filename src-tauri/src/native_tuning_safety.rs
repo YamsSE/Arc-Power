@@ -992,7 +992,15 @@ impl RecoveryHardware for BrokerHardware<'_> {
         let _broker = self.host()?;
         let path = gpu_devices::locate_dll()
             .ok_or_else(|| "reset-to-defaults: Intel graphics runtime was not found".to_owned())?;
-        gpu_capabilities::reset_to_default_for_identity(&path, &t.expected_target()["physicalTarget"])
+        let result = gpu_capabilities::reset_to_default_for_identity(&path, &t.expected_target()["physicalTarget"]);
+        if result.is_ok() {
+            // A whole-device reset is outside the write ledger: no checkpoint
+            // at or below this generation may be trusted afterwards.
+            crate::native_checkpoint::note_unaccounted_mutation(
+                _broker.native_store.tuning_checkpoint(), "whole-device driver reset",
+                crate::wall_clock_ms() as u64);
+        }
+        result
     }
 
     fn patch_reset(&self, t: &RecoveryTarget, settings: &Value) -> Result<Value, String> {
@@ -1036,6 +1044,12 @@ impl RecoveryHardware for BrokerHardware<'_> {
         }));
         match native {
             Ok(Some(Ok(encoded))) => {
+                // This lane bypasses the apply worker, so the checkpoint
+                // ledger never saw the write: record it as unaccounted
+                // instead of letting a later tuple look untouched.
+                crate::native_checkpoint::note_unaccounted_mutation(
+                    broker.native_store.tuning_checkpoint(), "gated recovery patch",
+                    crate::wall_clock_ms() as u64);
                 let reply = arc_power_tauri::backend::wire::decode(&encoded)?.into_json()?;
                 Ok(reply.get("state").cloned().unwrap_or(reply))
             }

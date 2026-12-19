@@ -20,6 +20,7 @@ use super::{
         WORKLOAD_DRAM_PEAK_BYTES_PER_SEC, WORKLOAD_NOT_STRESSING,
     },
     tdr_policy::{TdrSource, TdrVerdict, TdrState, CODE_UNKNOWN, CODE_UNSAFE},
+    tuning_takeover::{AckRejection, AckVerdict, LivenessAck, LivenessChallenge, LivenessGate, RunnerLease, RunnerLeases},
     wire::{self, WireValue},
 };
 use serde_json::{json, Map, Value};
@@ -315,6 +316,11 @@ struct RuntimeInner {
     sleeper: Box<dyn RunSleeper>,
     spawner: Box<dyn RunSpawner>,
     active: Mutex<Option<Arc<Run>>>,
+    /// Runner ownership of every Stability run: one host-issued lease per run,
+    /// atomically revocable when a takeover stops trusting the runner.
+    leases: RunnerLeases,
+    /// The run/generation-bound liveness challenge of a render-process fault.
+    liveness: LivenessGate,
     /// The last finished run's terminal status and report, keyed by run id, so
     /// a poller that asks by id still gets `completed`/`aborted` with the
     /// run's summary after the run leaves the active slot. Dropping it with the
@@ -411,6 +417,14 @@ struct RunState {
     /// (kind, timestamp, run id). A GPU-process exit can corrupt what the user
     /// sees without moving any workload counter, so it is evidence of its own.
     render_faults: Vec<Value>,
+    /// The host-issued lease this run's runner actions must carry.
+    runner_lease: Option<RunnerLease>,
+    /// A render fault the runner acknowledged in time. The fault stays in the
+    /// evidence, but it no longer forces the next tick to finish: the normal
+    /// classifier decides the window (an ack proves liveness, not stability).
+    render_fault_acknowledged: bool,
+    /// The pending liveness challenge pushed to the renderer, if any.
+    liveness_challenge: Option<LivenessChallenge>,
     /// The TDR policy in force when this run started. `None` means the host
     /// wired no source; every surface still publishes the unknown shape.
     tdr_policy: Option<TdrVerdict>,
@@ -503,6 +517,24 @@ impl RunState {
 }
 
 pub struct StabilityRuntime { inner: Arc<RuntimeInner> }
+
+/// What a WebView2 process fault did to the active run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenderFaultDisposition {
+    /// No run was active: the host treats the process failure as a notice.
+    NoRun,
+    /// The run was finished because no lease existed to challenge.
+    Finished,
+    /// The fault was recorded and a run/generation-bound liveness challenge
+    /// was issued. The run continues only when the runner acknowledges it in
+    /// time; the classifier still decides the window on its evidence.
+    Challenged(LivenessChallenge),
+}
+
+impl RenderFaultDisposition {
+    /// Whether the fault was consumed as run evidence (the view must stay).
+    pub fn is_run_evidence(&self) -> bool { !matches!(self, Self::NoRun) }
+}
 
 /// Metrics summarized across the whole run. The node/engine peaks prove the
 /// card was loaded at some point; min/mean/max prove it stayed loaded; count
@@ -1180,6 +1212,8 @@ impl StabilityRuntime {
             clock: deps.clock,
             sleeper: deps.sleeper,
             spawner: deps.spawner,
+            leases: RunnerLeases::new(),
+            liveness: LivenessGate::new(),
             active: Mutex::new(None),
             finished: Mutex::new(None),
             revert_in_flight: Mutex::new(None),
@@ -1187,7 +1221,8 @@ impl StabilityRuntime {
     }
 
     pub fn handles(channel: &str) -> bool {
-        matches!(channel, "stability-run-start" | "stability-run-status" | "stability-run-cancel")
+        matches!(channel, "stability-run-start" | "stability-run-status" | "stability-run-cancel"
+            | "stability-run-liveness-ack")
     }
 
     pub fn should_handle(channel: &str, mock_mode: bool) -> bool {
@@ -1199,6 +1234,10 @@ impl StabilityRuntime {
             "stability-run-start" => self.start(&start_payload(channel, args)?),
             "stability-run-status" => Ok(self.status(run_id_arg(channel, args)?.as_deref()).unwrap_or(Value::Null)),
             "stability-run-cancel" => Ok(self.cancel(run_id_arg(channel, args)?.as_deref())),
+            "stability-run-liveness-ack" => {
+                let ack = liveness_ack_arg(args)?;
+                Ok(self.acknowledge_liveness(&ack).to_json())
+            }
             _ => Err("Unknown Stability test channel".into()),
         }
     }
@@ -1371,6 +1410,9 @@ impl StabilityRuntime {
                     artifact_error_count: 0,
                     artifact_checks: 0,
                     render_faults: Vec::new(),
+                    runner_lease: None,
+                    render_fault_acknowledged: false,
+                    liveness_challenge: None,
                     tdr_policy,
                     on_abort,
                     validation,
@@ -1410,6 +1452,20 @@ impl StabilityRuntime {
             *slot = Some(run.clone());
             (run, immediate_unavailable)
         };
+
+        // The run is the unit of runner ownership: issue its lease while it is
+        // the active run, so a takeover can never race the issue. A fresh run
+        // id cannot be revoked; an error means the lease book is unsettled and
+        // the start fails closed instead of running unleased.
+        match self.inner.leases.issue(&run.id) {
+            Ok(lease) => {
+                if let Ok(mut state) = run.state.lock() { state.runner_lease = Some(lease); }
+            }
+            Err(error) => {
+                let _ = self.inner.finish(&run, "unavailable", Some(format!("runner lease refused: {error}")));
+                return Err(format!("stability-run-start refused: {error}"));
+            }
+        }
 
         if immediate_unavailable {
             return Ok(self.inner.finish(&run, "unavailable", Some(IMMEDIATE_UNAVAILABLE.into())));
@@ -1639,15 +1695,16 @@ impl StabilityRuntime {
     /// UI-process fault (WebView2 GPU/render process), so the taxonomy files it
     /// as an inconclusive host gap, while a real Display driver fault from the
     /// WHEA display lane stays fatal.
-    pub fn note_render_fault(&self, kind: &str) -> bool {
+    pub fn note_render_fault(&self, kind: &str) -> RenderFaultDisposition {
         let Some(run) = self.inner.active.lock().ok().and_then(|slot| slot.clone()) else {
-            return false;
+            return RenderFaultDisposition::NoRun;
         };
-        let Ok(tick) = run.tick.lock() else { return false; };
+        let Ok(tick) = run.tick.lock() else { return RenderFaultDisposition::NoRun; };
         let at = self.inner.clock.now_ms();
-        {
-            let Ok(mut state) = run.state.lock() else { return false; };
-            if state.finished { return false; }
+        let at_ms = if at.is_finite() && at > 0.0 { at as u64 } else { 1 };
+        let challenge = {
+            let Ok(mut state) = run.state.lock() else { return RenderFaultDisposition::NoRun; };
+            if state.finished { return RenderFaultDisposition::NoRun; }
             let evidence = json!({"kind": kind, "at": at, "runId": run.id});
             state.render_faults.push(evidence.clone());
             state.abort_reason = Some("render-fault".into());
@@ -1658,12 +1715,78 @@ impl StabilityRuntime {
                 "runId": run.id,
                 "renderFaults": state.render_faults.clone(),
             });
-        }
+            // One challenge, bound to the run and to the lease generation the
+            // runner must present back. A run without a lease (a host that
+            // could not issue one) keeps the old fail-fast behavior.
+            state.liveness_challenge = state.runner_lease.clone().and_then(|lease|
+                self.inner.liveness.issue(&run.id, lease.generation, at_ms, at_ms));
+            state.liveness_challenge.clone()
+        };
         self.inner.publish(&run);
         drop(tick);
+        match challenge {
+            Some(challenge) => RenderFaultDisposition::Challenged(challenge),
+            None => {
+                let _ = self.inner.finish(&run, "aborted", Some("render-fault".into()));
+                RenderFaultDisposition::Finished
+            }
+        }
+    }
+
+    /// Validate a runner's liveness acknowledgement. The lease decides first:
+    /// a revoked or stale generation can never acknowledge, and a challenge
+    /// that already expired cannot be revived. An accepted ack only marks the
+    /// fault as acknowledged - it never clears the evidence and never turns the
+    /// window into a pass.
+    pub fn acknowledge_liveness(&self, ack: &LivenessAck) -> AckVerdict {
+        if self.inner.leases.validate(Some(&RunnerLease {
+            run_id: ack.run_id.clone(), generation: ack.generation,
+        })).is_err() {
+            return AckVerdict::Rejected(AckRejection::WrongGeneration);
+        }
+        let at = self.inner.clock.now_ms();
+        let at_ms = if at.is_finite() && at > 0.0 { at as u64 } else { 1 };
+        let verdict = self.inner.liveness.acknowledge(ack, at_ms);
+        if verdict.accepted() {
+            if let Some(run) = self.inner.active.lock().ok().and_then(|slot| slot.clone()) {
+                if run.id == ack.run_id {
+                    if let Ok(mut state) = run.state.lock() {
+                        state.render_fault_acknowledged = true;
+                        state.liveness_challenge = None;
+                    }
+                }
+            }
+        }
+        verdict
+    }
+
+    /// Finish the run whose liveness challenge expired (or was revoked).
+    /// False when the challenge was acknowledged first or no matching run is
+    /// active: a late ack can never reauthorize, a valid one is never killed.
+    pub fn finish_unresponsive_run(&self, run_id: &str) -> bool {
+        match self.inner.liveness.settlement() {
+            // A valid ack won the race: the run keeps its ownership.
+            Some(settlement) if settlement.acknowledged() => return false,
+            // Still pending: only the deadline may decide.
+            None if self.inner.liveness.pending().is_some() => return false,
+            _ => {}
+        }
+        let Some(run) = self.inner.active.lock().ok().and_then(|slot| slot.clone()) else {
+            return false;
+        };
+        if run.id != run_id { return false; }
+        let acknowledged = run.state.lock().map(|state| state.render_fault_acknowledged).unwrap_or(true);
+        if acknowledged { return false; }
         let _ = self.inner.finish(&run, "aborted", Some("render-fault".into()));
         true
     }
+
+    /// The runner lease book shared with the host's bridge admission and
+    /// takeover worker.
+    pub fn leases(&self) -> RunnerLeases { self.inner.leases.clone() }
+
+    /// The liveness gate shared with the WebView fault path.
+    pub fn liveness(&self) -> LivenessGate { self.inner.liveness.clone() }
 
     pub fn shutdown(&self) {
         if let Some(run) = self.inner.active.lock().ok().and_then(|slot| slot.clone()) {
@@ -1882,6 +2005,12 @@ impl RuntimeInner {
         // Render-process evidence is part of the live status so the Auto-OC
         // runner can fail the row even when the workload counters stayed clean.
         status["renderFaults"] = Value::Array(state.render_faults.clone());
+        // Runner ownership is observable but never inheritable: the lease book
+        // refuses a revoked generation even if a reloaded renderer replays it.
+        status["runnerLease"] = state.runner_lease.as_ref()
+            .and_then(|lease| serde_json::to_value(lease).ok()).unwrap_or(Value::Null);
+        status["livenessChallenge"] = state.liveness_challenge.as_ref()
+            .and_then(|challenge| serde_json::to_value(challenge).ok()).unwrap_or(Value::Null);
         // Unit-explicit threshold evidence: the power gate says whether it was
         // compared in watts or skipped, and every gate names its units.
         status["thresholdUnits"] = state.threshold_units.clone();
@@ -1997,7 +2126,7 @@ impl RuntimeInner {
             // the next tick must finish with `render-fault` (a UI-process
             // gap, never a display driver failure), never race the duration
             // check into a clean completion.
-            if !state.render_faults.is_empty() {
+            if !state.render_faults.is_empty() && !state.render_fault_acknowledged {
                 return TickOutcome::Finish("aborted", Some("render-fault".into()));
             }
             (state.finished, state.started_ms, state.duration_sec, state.cadence_ms,
@@ -3346,6 +3475,14 @@ fn start_payload(channel: &str, args: &Value) -> Result<Value, String> {
         None | Some(WireValue::Undefined) => Ok(json!({})),
         Some(value) => value.into_json(),
     }
+}
+
+/// The liveness ack payload: one object `{challengeId, runId, generation}`.
+fn liveness_ack_arg(args: &Value) -> Result<LivenessAck, String> {
+    let WireValue::Array(items) = wire::decode(args)? else { return Err("Expected argument array".into()); };
+    if items.len() != 1 { return Err("stability-run-liveness-ack takes one acknowledgement".into()); }
+    let value = items.into_iter().next().unwrap_or(WireValue::Undefined).into_json()?;
+    LivenessAck::parse(&value)
 }
 
 fn run_id_arg(channel: &str, args: &Value) -> Result<Option<String>, String> {
@@ -4770,31 +4907,67 @@ mod tests {
     }
 
     #[test]
-    fn a_webview_process_fault_fails_an_active_run_with_render_fault_evidence() {
+    fn a_webview_process_fault_challenges_the_runner_and_keeps_the_fault_as_evidence() {
         let h = default_harness();
         let started = h.runtime.start(&start_payload(500, 30)).unwrap();
-        let run_id = started["runId"].clone();
+        let run_id = started["runId"].as_str().unwrap().to_owned();
         assert_eq!(started["state"], json!("running"));
+        let lease = started["runnerLease"].clone();
+        assert_eq!(lease["runId"], json!(run_id));
 
-        // The event carries the active run id and a timestamp; it must fail the
-        // run even though the workload counters are clean.
-        assert!(h.runtime.note_render_fault("gpu-process-exited"));
+        // The fault is recorded and a run/generation-bound challenge goes out;
+        // the fault alone does not fail the run.
+        let challenge = match h.runtime.note_render_fault("gpu-process-exited") {
+            RenderFaultDisposition::Challenged(challenge) => challenge,
+            other => panic!("expected a liveness challenge, got {other:?}"),
+        };
+        assert_eq!(challenge.run_id, run_id);
+        assert_eq!(challenge.generation, lease["generation"].as_u64().unwrap());
+        assert!(h.reports.reports.lock().unwrap().is_empty());
+
+        // A forged ack is rejected and authorizes nothing.
+        let forged = LivenessAck { challenge_id: challenge.challenge_id.clone(),
+            run_id: run_id.clone(), generation: challenge.generation + 1 };
+        assert!(!h.runtime.acknowledge_liveness(&forged).accepted());
+
+        // The valid ack proves liveness only: the fault remains evidence and
+        // the normal classifier still decides the window.
+        let ack = LivenessAck { challenge_id: challenge.challenge_id.clone(),
+            run_id: run_id.clone(), generation: challenge.generation };
+        assert_eq!(h.runtime.acknowledge_liveness(&ack), AckVerdict::Accepted);
+        // A second ack cannot revive the settled challenge.
+        assert_eq!(h.runtime.acknowledge_liveness(&ack),
+            AckVerdict::Rejected(AckRejection::AlreadySettled));
+
+        h.runtime.cancel(Some(&run_id));
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["renderFaults"][0]["kind"], json!("gpu-process-exited"));
+        assert_eq!(report["renderFaults"][0]["runId"], json!(run_id));
+        assert!(report["renderFaults"][0]["at"].as_f64().is_some());
+        // The ack never turned the fault into a pass: the taxonomy files it as
+        // a host measurement gap, not a driver failure.
+        assert_eq!(report["verdictClass"], json!("inconclusive"), "{report}");
+    }
+
+    #[test]
+    fn an_unacknowledged_render_fault_blocks_until_the_takeover_finishes_it() {
+        let h = default_harness();
+        let started = h.runtime.start(&start_payload(500, 30)).unwrap();
+        let run_id = started["runId"].as_str().unwrap().to_owned();
+        let challenge = match h.runtime.note_render_fault("gpu-process-exited") {
+            RenderFaultDisposition::Challenged(challenge) => challenge,
+            other => panic!("expected a liveness challenge, got {other:?}"),
+        };
+        // Still pending: the run is not silently finished and not silently resumed.
+        assert!(!h.runtime.finish_unresponsive_run(&run_id));
+        // The 2 s deadline expires; only then does the takeover finisher end it.
+        assert!(h.runtime.liveness().expire(&challenge.challenge_id, u64::MAX));
+        assert!(h.runtime.finish_unresponsive_run(&run_id));
         let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
         assert_eq!(report["outcome"], json!("aborted"));
-        // A UI-process fault names itself, never the display driver.
         assert_eq!(report["reason"], json!("render-fault"));
-        assert_eq!(report["abortReason"], json!("render-fault"));
-        // ... and the taxonomy files it as a host measurement gap, not fatal.
-        assert_eq!(report["verdictClass"], json!("inconclusive"), "{report}");
-        assert_eq!(report["renderFaults"][0]["kind"], json!("gpu-process-exited"));
-        assert_eq!(report["renderFaults"][0]["runId"], run_id);
-        assert!(report["renderFaults"][0]["at"].as_f64().is_some());
-        assert_eq!(report["probeCoverage"]["windowSec"], json!(30.0));
-
         // No run is active now: an idle process failure is a host notice only.
-        assert!(!h.runtime.note_render_fault("gpu-process-exited"));
-        h.spawner.run_all();
-        assert_eq!(h.reports.reports.lock().unwrap().len(), 1);
+        assert_eq!(h.runtime.note_render_fault("gpu-process-exited"), RenderFaultDisposition::NoRun);
     }
 
     #[test]
@@ -4875,6 +5048,7 @@ mod tests {
             "workloadCycleMs", "workloadPlanIntensity", "curveCoverage", "curveSamples",
             "vramTempSource", "vramTempC",
             "sysman", "driverFaultCount", "displayFaults", "renderFaults",
+            "runnerLease", "livenessChallenge",
             "thresholdBreaches", "thresholds", "thresholdLimits", "thresholdSources",
             "thresholdFallback", "thresholdFallbacks", "thresholdUnits", "powerThreshold",
             "telemetryStatus", "telemetryReason",

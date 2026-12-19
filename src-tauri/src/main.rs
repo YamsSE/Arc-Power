@@ -9,6 +9,7 @@ mod transport;
 mod lifecycle;
 mod runtime;
 mod native_tuning_safety;
+mod native_checkpoint;
 mod native_uninstall_policy_cli;
 mod overlay_monitors;
 mod registry_apply_helper;
@@ -323,6 +324,9 @@ struct Broker {
     /// WebView fault, interactive reset and a run revert). It is the same
     /// handle the Stability runtime's `TuningSafetyIo` seam holds.
     recovery: native_tuning_safety::NativeRecovery,
+    /// Operations admitted to a native GPU write or Stability window. A
+    /// takeover closes admission and drains them before restoring anything.
+    tuning_admissions: arc_power_tauri::backend::tuning_takeover::WriteAdmissions,
     recording: Arc<arc_power_tauri::backend::recording_hub::RecordingHub>,
     recording_status_pill: Option<Arc<recording_status_pill::RecordingStatusPill>>,
     fan_resume: Arc<arc_power_tauri::backend::fan_resume::FanResumeHub>,
@@ -1784,6 +1788,7 @@ impl Broker {
             startup_splash_lifecycle: std::sync::atomic::AtomicU8::new(SPLASH_PENDING),
             startup_splash_timeout_elapsed: std::sync::atomic::AtomicBool::new(false),
             startup_main_ready: std::sync::atomic::AtomicBool::new(false),
+            tuning_admissions: arc_power_tauri::backend::tuning_takeover::WriteAdmissions::new(),
             build_kind, mock_mode, native_boot_apply_owner, unclean_previous_session,
         });
         let _ = broker.weak_self.set(Arc::downgrade(&broker));
@@ -3245,7 +3250,19 @@ fn native_apply_worker() -> Option<&'static arc_power_tauri::backend::serial_app
         let started = SerialWorker::spawn("arc-native-apply", |job: NativeApplyJob| {
             let broker = &job.broker;
             let transaction = broker.apply_transactions.acquire_internal(&job.channel, None)?;
+            // Runner admission: after a takeover closed admission no new write
+            // may start, and this guard makes an already-running write visible
+            // to the takeover's bounded drain.
+            let admission = broker.tuning_admissions.admit().map_err(|refusal| format!(
+                "{}: GPU tuning is blocked by a takeover", refusal.as_str()))?;
             let store = broker.native_store.clone();
+            // Complete write mediation: the intent is durable BEFORE the setter
+            // and the ledger is advanced even if the setter crashes the host.
+            // A checkpointed run that cannot mediate the write refuses it.
+            let mediation = native_checkpoint::MediationTicket::begin(
+                broker.native_store.tuning_checkpoint(), &job.channel, &job.args,
+                wall_clock_ms() as u64,
+            ).map_err(|error| format!("the GPU write could not be mediated: {error}"))?;
             // The lease route contains a panic in the setter the same way. A
             // panic may have run a setter, so it is terminal: never delegate
             // after one.
@@ -3256,7 +3273,7 @@ fn native_apply_worker() -> Option<&'static arc_power_tauri::backend::serial_app
                     })
             }));
             drop(transaction);
-            Ok(match native {
+            let outcome = match native {
                 Ok(Some(Ok(reply))) => NativeApplyOutcome::Replied(reply),
                 Ok(Some(Err(error))) => {
                     if is_device_lost_error(&error) {
@@ -3266,7 +3283,19 @@ fn native_apply_worker() -> Option<&'static arc_power_tauri::backend::serial_app
                 }
                 Ok(None) => NativeApplyOutcome::Declined,
                 Err(_) => NativeApplyOutcome::Failed("Native apply panicked before completion".into()),
-            })
+            };
+            if let Some(ticket) = mediation {
+                use arc_power_tauri::backend::tuning_checkpoint::WriteOutcome;
+                let (write_outcome, observed) = match &outcome {
+                    NativeApplyOutcome::Replied(reply) =>
+                        (WriteOutcome::Completed, native_checkpoint::observed_from_reply(reply)),
+                    NativeApplyOutcome::Declined => (WriteOutcome::Abandoned, None),
+                    NativeApplyOutcome::Failed(_) => (WriteOutcome::Failed, None),
+                };
+                ticket.complete(write_outcome, observed.as_ref(), wall_clock_ms() as u64);
+            }
+            admission.complete();
+            Ok(outcome)
         });
         match started {
             Ok(worker) => Some(worker),
@@ -5009,6 +5038,9 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
                     return Err("auto-oc-journal-write expects one journal record".into()),
                 _ => return Err("Expected argument array".into()),
             };
+            // Capture the complete baseline BEFORE the first sweep write; a
+            // read failure refuses the sweep (it would need native recovery).
+            native_checkpoint::capture_pre_sweep_for_sweep(&broker, &record)?;
             let written = broker.recovery.write_sweep_journal(&record)?;
             arc_power_tauri::backend::wire::encode_json(&written)
         }).await.map_err(|error| error.to_string())?;
@@ -6051,6 +6083,29 @@ fn recover_auto_oc_journal(
         PendingJournal::Exact(journal) => journal,
     };
     if !arc_power_tauri::backend::auto_oc::journal_pending(&journal) { return "no-journal".into(); }
+    // A native takeover owns the recovery evidence of its run until it settles.
+    // Consuming the journal here would race its restore and could clear what it
+    // still needs; an unresolved record deliberately blocks the next start too.
+    match broker.native_store.tuning_checkpoint().takeover() {
+        Ok(Some(takeover)) if takeover.blocks_tuning() => {
+            append_diagnostic("auto-oc.log", &format!(
+                "{} pid={} event=journal-recovery reason={reason} outcome=takeover-pending takeoverId={} phase={}",
+                wall_clock_ms(), std::process::id(), takeover.takeover_id, takeover.phase.as_str(),
+            ));
+            return format!("skipped: native takeover {} is unresolved ({})",
+                takeover.takeover_id, takeover.phase.as_str());
+        }
+        Ok(_) => {}
+        Err(error) => {
+            // An unreadable checkpoint grants no authority and is never
+            // repaired by recovery; the journal is kept.
+            append_diagnostic("auto-oc.log", &format!(
+                "{} pid={} event=journal-recovery reason={reason} outcome=checkpoint-unreadable error={error}",
+                wall_clock_ms(), std::process::id(),
+            ));
+            return "skipped: the tuning checkpoint is unreadable".into();
+        }
+    }
     // A manual lease belongs to the Stability revert finalizer. The decision
     // comes from the inspected record, before any write guard or GPU IO, so a
     // non-boot recovery cannot clear or re-restore a live revert.
@@ -6238,6 +6293,241 @@ fn deliver_restart_notice(app: &tauri::AppHandle, target: &str, note: Value, rel
     }
 }
 
+/// The one WebView-fault recovery admission. Both the immediate settle path
+/// and the liveness-takeover path act for the same owner, so the owner is
+/// named exactly once in production source.
+#[cfg(windows)]
+fn admit_webview_fault_recovery(broker: &Arc<Broker>)
+    -> Result<native_tuning_safety::RecoverySession, String> {
+    admit_recovery(broker,
+        arc_power_tauri::backend::stability_runtime::RecoveryOwner::WebViewFaultRecovery)
+}
+
+/// Wait out a liveness challenge and, when it was not acknowledged, start the
+/// native takeover. Runs off the WebView2 callback thread: the challenge is
+/// bounded (2 s) and must never block the process-failure handler.
+#[cfg(windows)]
+fn schedule_liveness_expiry(
+    broker: Arc<Broker>,
+    app: tauri::AppHandle,
+    target: String,
+    kind: String,
+    process: String,
+    challenge: arc_power_tauri::backend::tuning_takeover::LivenessChallenge,
+) {
+    std::thread::spawn(move || {
+        let Some(stability) = broker.stability.clone() else { return; };
+        let liveness = stability.liveness();
+        let settlement = liveness.wait_for_settlement(Duration::from_millis(challenge.deadline_ms));
+        if settlement.is_none() {
+            // The deadline passed with the challenge still pending. An ack
+            // that won the race settled it first and is never overridden.
+            liveness.expire(&challenge.challenge_id, wall_clock_ms() as u64);
+        }
+        if liveness.settlement().is_some_and(|settlement| settlement.acknowledged()) {
+            append_diagnostic("webview2.log", &format!(
+                "{} pid={} event=liveness-acknowledged runId={} generation={}",
+                wall_clock_ms(), std::process::id(), challenge.run_id, challenge.generation,
+            ));
+            return;
+        }
+        begin_render_fault_takeover(&broker, &app, &target, &kind, &process, &challenge);
+    });
+}
+
+/// Revoke the runner generation, finish the unresponsive run and settle the GPU
+/// through the one recovery admission. A takeover records its intent durably
+/// before it takes any gate and never clears evidence it could not verify.
+#[cfg(windows)]
+fn begin_render_fault_takeover(
+    broker: &Arc<Broker>,
+    app: &tauri::AppHandle,
+    target: &str,
+    kind: &str,
+    process: &str,
+    challenge: &arc_power_tauri::backend::tuning_takeover::LivenessChallenge,
+) {
+    let Some(stability) = broker.stability.clone() else { return; };
+    let at_ms = wall_clock_ms() as u64;
+    // 1. Revoke first: every later runner action - apply, window start/cancel,
+    //    run-state update, evidence clear - is stale from this point.
+    let leases = stability.leases();
+    match leases.revoke(&challenge.run_id, "liveness-timeout", at_ms) {
+        Ok(revocation) => append_diagnostic("auto-oc.log", &format!(
+            "{} pid={} event=takeover-revoke runId={} previousGeneration={} revokedGeneration={}",
+            wall_clock_ms(), std::process::id(), revocation.run_id,
+            revocation.previous_generation, revocation.revoked_generation,
+        )),
+        Err(error) => {
+            append_diagnostic("auto-oc.log", &format!(
+                "{} pid={} event=takeover-revoke outcome=refused runId={} error={error}",
+                wall_clock_ms(), std::process::id(), challenge.run_id,
+            ));
+            return;
+        }
+    }
+    // 2. Finish the run: the recovery admission refuses while one is active.
+    //    A runner that acknowledged in the race keeps its run.
+    if !stability.finish_unresponsive_run(&challenge.run_id) {
+        append_diagnostic("auto-oc.log", &format!(
+            "{} pid={} event=takeover outcome=runner-acknowledged runId={}",
+            wall_clock_ms(), std::process::id(), challenge.run_id,
+        ));
+        return;
+    }
+    // 3. The single recovery admission owns the GPU from here. A refusal means
+    //    another owner is still finishing: nothing is written and the
+    //    revocation keeps later runner work rejected.
+    let session = match admit_webview_fault_recovery(broker) {
+        Ok(session) => session,
+        Err(error) => {
+            append_diagnostic("auto-oc.log", &format!(
+                "{} pid={} event=takeover outcome=admission-refused runId={} error={error}",
+                wall_clock_ms(), std::process::id(), challenge.run_id,
+            ));
+            return;
+        }
+    };
+    // 4. The checkpoint authority for this run, when a sweep recorded one.
+    //    An unreadable document grants no authority and is never repaired.
+    let store = broker.native_store.tuning_checkpoint();
+    let checkpoint_run = match store.read() {
+        Ok(Some(document)) => document.pre_sweep.as_ref()
+            .map(|record| (record.binding.run_id.clone(), record.identity.clone())),
+        Ok(None) => None,
+        Err(error) => {
+            append_diagnostic("auto-oc.log", &format!(
+                "{} pid={} event=takeover checkpoint=unreadable error={error}",
+                wall_clock_ms(), std::process::id(),
+            ));
+            None
+        }
+    };
+    let (summary, settled) = match checkpoint_run {
+        Some((run_id, identity)) =>
+            run_checkpoint_takeover(broker, &stability, session, &run_id, &identity, challenge),
+        None => {
+            let session = Some(session);
+            let authority = journal_authority(&session);
+            let recovery = recover_auto_oc_journal_bounded(broker, authority, session);
+            (format!("journal-recovery={recovery}"), true)
+        }
+    };
+    append_diagnostic("auto-oc.log", &format!(
+        "{} pid={} event=takeover outcome={} runId={} {summary}",
+        wall_clock_ms(), std::process::id(),
+        if settled { "settled" } else { "blocked" }, challenge.run_id,
+    ));
+    // The runner is gone either way; rebuild the view. A blocked takeover keeps
+    // its durable record and the recovery gate, so the rebuilt renderer can
+    // observe the status but can never inherit the lease or start tuning.
+    let note = json!({
+        "reason": "The tuning runner stopped answering; the host took over GPU tuning.",
+        "kind": kind, "process": process, "takeover": summary,
+        "settled": settled,
+    });
+    let reloaded = match app.get_webview_window(target) {
+        Some(window) => window.reload().is_ok(),
+        None => false,
+    };
+    deliver_restart_notice(app, target, note, reloaded);
+}
+
+/// The checkpoint half of a takeover: restore the last eligible host tuple (or
+/// the complete pre-sweep baseline) under the recovery-gate lock order, prove
+/// every axis by an independent read, and clear the durable record only after
+/// that proof is recorded. Returns (diagnostic summary, settled).
+#[cfg(windows)]
+fn run_checkpoint_takeover(
+    broker: &Arc<Broker>,
+    stability: &Arc<arc_power_tauri::backend::stability_runtime::StabilityRuntime>,
+    session: native_tuning_safety::RecoverySession,
+    run_id: &str,
+    identity: &arc_power_tauri::backend::tuning_checkpoint::CheckpointIdentity,
+    challenge: &arc_power_tauri::backend::tuning_takeover::LivenessChallenge,
+) -> (String, bool) {
+    use arc_power_tauri::backend::{
+        auto_oc_journal::{inspect_pending, PendingJournal},
+        tdr_policy::TdrState,
+        tuning_checkpoint::JournalRef,
+        tuning_takeover::{
+            restore_and_verify, RestoreVerification, TakeoverReason,
+        },
+    };
+    let store = broker.native_store.tuning_checkpoint();
+    let target = match arc_power_tauri::backend::tuning_recovery::RecoveryTarget::resolve(&identity.device_key) {
+        Ok(target) => target,
+        Err(error) => {
+            drop(session);
+            return (format!("checkpoint-target-unavailable={error}"), false);
+        }
+    };
+    // The pending journal is the checkpoint's durable run association.
+    let journal = match inspect_pending(&broker.native_store.auto_oc_journal()) {
+        PendingJournal::Exact(journal)
+            if arc_power_tauri::backend::auto_oc::journal_pending(&journal) => Some(journal),
+        _ => None,
+    };
+    let journal_ref = journal.as_ref().map(JournalRef::from_journal);
+    // A fatal / reboot-pending TDR policy forbids restoring the accepted tuple;
+    // the checkpoint store then falls back to the recorded baseline.
+    let policy_allows = {
+        let policy = arc_power_tauri::backend::tdr_policy::TdrPolicy::system(broker.native_store.root());
+        policy.invalidate();
+        let verdict = policy.cached();
+        verdict.state == TdrState::Safe && !verdict.reboot_pending
+    };
+    let takeover_id = format!("takeover-{}-{}", challenge.run_id, wall_clock_ms());
+    let request = native_checkpoint::TakeoverRequest {
+        takeover_id: &takeover_id,
+        run_id,
+        lease_run_id: &challenge.run_id,
+        generation: challenge.generation,
+        reason: TakeoverReason::LivenessTimeout,
+        at_ms: wall_clock_ms() as u64,
+        identity: identity.clone(),
+        policy_allows,
+        journal: journal_ref,
+    };
+    // The restore runs under the established lock order (SAVE_QUEUE -> FIFO ->
+    // apply lock -> write fence) and never through the apply worker, which
+    // refuses writes while the takeover owns the run.
+    let restore = |tuple: &arc_power_tauri::backend::tuning_checkpoint::RawTuple| {
+        match native_checkpoint::with_takeover_gates(broker, |held| {
+            let mut io = native_checkpoint::GatedTupleIo { broker, target: target.clone(), held };
+            Ok(restore_and_verify(&mut io, tuple))
+        }) {
+            Ok(verification) => verification,
+            Err(error) => RestoreVerification::unverified(error),
+        }
+    };
+    let result = native_checkpoint::run_takeover(store, &stability.leases(),
+        &broker.tuning_admissions, &request, restore);
+    // The decision is durable (or honestly blocked) before the admission is
+    // released.
+    drop(session);
+    match result {
+        Ok(native_checkpoint::TakeoverStep::Settled(record)) => (
+            format!("checkpoint=restored authority={} axes={}",
+                record.recovery.as_ref().map(|recovery| recovery.authority.as_str()).unwrap_or("none"),
+                record.recovery.as_ref().map(|recovery| recovery.target_axes.len()).unwrap_or(0)),
+            true,
+        ),
+        Ok(native_checkpoint::TakeoverStep::Blocked { record, reason }) => (
+            format!("checkpoint=blocked phase={} reason={reason}",
+                record.phase.as_str()),
+            false,
+        ),
+        Ok(native_checkpoint::TakeoverStep::DrainTimeout(record)) => (
+            format!("checkpoint=drain-timeout phase={} outstanding={}",
+                record.phase.as_str(),
+                record.drain.as_ref().map(|drain| drain.outstanding_at_deadline).unwrap_or(0)),
+            false,
+        ),
+        Err(error) => (format!("checkpoint=failed error={error}"), false),
+    }
+}
+
 /// Settle the GPU, then rebuild the view. The app keeps running: the stability
 /// workload is stopped, the journal drives a verified restore, and the renderer
 /// is told why its tuning panel closed. An ACTIVE sweep is the exception: its
@@ -6262,14 +6552,23 @@ fn restore_after_webview_process_failure(
     // and retest for 60 s. Reloading here would destroy the runner mid-sweep and
     // skip its restore/keep decision. With no run active this stays a host
     // notice plus the normal settle/reload path.
-    let run_evidence = matches!(kind, "gpu-process-exited" | "render-process-unresponsive")
-        && broker.stability.as_ref()
-            .is_some_and(|stability| stability.note_render_fault(kind));
+    let disposition = matches!(kind, "gpu-process-exited" | "render-process-unresponsive")
+        .then(|| broker.stability.as_ref().map(|stability| stability.note_render_fault(kind)))
+        .flatten();
+    let run_evidence = disposition.as_ref().is_some_and(
+        arc_power_tauri::backend::stability_runtime::RenderFaultDisposition::is_run_evidence);
     if run_evidence {
         append_diagnostic("webview2.log", &format!(
             "{} pid={} event=process-failed-run-evidence kind={} process={} target={}",
             wall_clock_ms(), std::process::id(), kind, process, target,
         ));
+        // A challenge was issued: the runner has the deadline to prove it is
+        // still alive. A timeout, a destroyed renderer or an invalid ack takes
+        // the takeover path; a valid ack leaves the run to its classifier.
+        if let Some(arc_power_tauri::backend::stability_runtime::RenderFaultDisposition::Challenged(challenge)) = disposition {
+            schedule_liveness_expiry(broker.clone(), app.clone(), target.to_owned(),
+                kind.to_owned(), process.to_owned(), challenge);
+        }
         return;
     }
     if let Some(stability) = broker.stability.as_ref() {
@@ -6295,8 +6594,7 @@ fn restore_after_webview_process_failure(
             _ => None,
         }
     };
-    let session = admit_recovery(broker,
-        arc_power_tauri::backend::stability_runtime::RecoveryOwner::WebViewFaultRecovery).ok();
+    let session = admit_webview_fault_recovery(broker).ok();
     let authority = journal_authority(&session);
     let recovery = recover_auto_oc_journal_bounded(broker, authority, session);
     append_diagnostic("webview2.log", &format!(
@@ -6330,6 +6628,7 @@ fn restore_after_webview_process_failure(
     };
     deliver_restart_notice(app, target, note, reloaded);
 }
+
 
 #[cfg(windows)]
 fn install_process_failure_handler(window: &tauri::WebviewWindow) -> tauri::Result<()> {
@@ -7469,7 +7768,8 @@ mod tests {
     #[test]
     fn stability_runtime_channels_are_native_but_only_outside_mock_mode() {
         use arc_power_tauri::backend::stability_runtime::StabilityRuntime;
-        for channel in ["stability-run-start", "stability-run-status", "stability-run-cancel"] {
+        for channel in ["stability-run-start", "stability-run-status", "stability-run-cancel",
+            "stability-run-liveness-ack"] {
             assert!(StabilityRuntime::handles(channel));
             assert!(StabilityRuntime::should_handle(channel, false));
             assert!(!StabilityRuntime::should_handle(channel, true), "{channel} must delegate in mock mode");

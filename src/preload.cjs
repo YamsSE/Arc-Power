@@ -89,6 +89,10 @@ contextBridge.exposeInMainWorld('arcPower', {
   stabilityRunStart: (payload) => ipcRenderer.invoke('stability-run-start', payload),
   stabilityRunStatus: (runId) => ipcRenderer.invoke('stability-run-status', runId),
   stabilityRunCancel: (runId) => ipcRenderer.invoke('stability-run-cancel', runId),
+  // Answer a run/generation-bound liveness challenge. An ack proves the
+  // runner is alive, not that the window was stable.
+  stabilityRunLivenessAck: (acknowledgement) =>
+    ipcRenderer.invoke('stability-run-liveness-ack', acknowledgement),
   stabilityReportsList: () => ipcRenderer.invoke('stability-reports-list'),
   stabilityReportLatest: () => ipcRenderer.invoke('stability-report-latest'),
   overlayLayoutsList: () => ipcRenderer.invoke('overlay-layouts-list'),
