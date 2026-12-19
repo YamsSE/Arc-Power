@@ -12,6 +12,11 @@ export const RECORDING_EDITOR_GIF_MAX_MS = 15_000;
 export const RECORDING_EDITOR_GIF_MIN_FPS = 5;
 export const RECORDING_EDITOR_GIF_MAX_FPS = 30;
 export const RECORDING_EDITOR_GIF_MAX_WIDTH = 1_920;
+// FFmpeg's built-in GIF palette is fixed at 8x8x4 levels, which bands badly on
+// the dark UI. Generate an optimal 256-color palette from the clip and dither
+// with Sierra 2-4A instead. Keep this suffix identical to Rust's
+// GIF_PALETTE_FILTER in src-tauri/src/backend/recording_editor.rs.
+export const RECORDING_EDITOR_GIF_PALETTE_FILTER = 'split[s0][s1];[s0]palettegen=stats_mode=diff:max_colors=256[p];[s1][p]paletteuse=dither=sierra2_4a';
 export const RECORDING_EDITOR_OUTPUT_NAME_MAX = 96;
 export const RECORDING_EDITOR_VERSION = 1;
 
@@ -147,7 +152,7 @@ export function recordingEditorGifArguments(inputPath, outputPath, startMs, endM
   return [
     '-hide_banner', '-loglevel', 'error', '-nostdin', '-progress', 'pipe:1', '-nostats',
     '-ss', seconds(start), '-i', inputPath, '-t', seconds(end - start),
-    '-vf', `fps=${frameRate},scale=${maxWidth}:-2:flags=lanczos`,
+    '-vf', `fps=${frameRate},scale=${maxWidth}:-2:flags=lanczos,${RECORDING_EDITOR_GIF_PALETTE_FILTER}`,
     '-loop', '0', '-f', 'gif', '-y', outputPath,
   ];
 }
