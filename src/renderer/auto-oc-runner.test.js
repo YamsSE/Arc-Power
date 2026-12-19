@@ -151,6 +151,7 @@ function hostRig(terminalFor = () => null) {
   const verifies = [];
   const saves = [];
   const journals = [];
+  const cancellations = [];
   const api = {
     journal: async (entry) => { journals.push(entry); },
     clearJournal: async () => {},
@@ -165,9 +166,9 @@ function hostRig(terminalFor = () => null) {
       const run = runs.get(id);
       if (!run) return null;
       run.polls += 1;
-      return terminalFor(run) ?? hostRunning(run);
+      return terminalFor(run, { vram, clock }) ?? hostRunning(run);
     },
-    cancelSoak: async () => {},
+    cancelSoak: async () => { cancellations.push(clock); },
     restoreBaseline: async () => { restores.push(1); },
     verifyBaseline: async () => { verifies.push(1); return true; },
     preserveCurve: async () => {},
@@ -183,8 +184,37 @@ function hostRig(terminalFor = () => null) {
     pollMs: 100,
     deferApply: true,
   };
-  return { api, options, restores, verifies, saves, journals, runs };
+  return { api, options, restores, verifies, saves, journals, runs, cancellations };
 }
+
+test('VRAM 2450 to 2460 is verified as a ten MHz rung, not a 25 MHz no-movement', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2450, 2460] };
+  const rig = hostRig((run) => run.validation && run.polls >= 3 ? hostTerminal() : null);
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  const row = status.steps.find((step) => step.stage === 'vram' && step.value === 2460);
+  assert.notEqual(row?.outcome, 'no-move');
+  assert.equal(row?.state, 'passed');
+});
+
+test('OC cancels within one second of a fresh VRAM artifact', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425] };
+  let eventAt = null, vramPolls = 0;
+  const rig = hostRig((run, state) => {
+    if (run.seconds >= 400 && state.vram === 2425 && ++vramPolls >= 3) {
+      eventAt ??= state.clock;
+      return { ...hostRunning(run), artifactErrorCount: 1 };
+    }
+    if (run.validation && run.polls >= 3) return hostTerminal();
+    return null;
+  });
+  rig.options.pollMs = 100;
+  await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  assert.notEqual(eventAt, null);
+  const cancelled = rig.cancellations.find((time) => time >= eventAt);
+  assert.ok(cancelled !== undefined && cancelled - eventAt <= 1000, `event ${eventAt}, cancellations ${rig.cancellations}`);
+});
 
 /** Terminal only after the baseline poll, so the window has real deltas. */
 const afterBaseline = (run, patch) => (run.validation && run.polls >= 3 ? hostTerminal(patch) : null);
@@ -254,23 +284,23 @@ test('setting-class artifact/threshold still steps the validation ladder down', 
   }
 });
 
-test('an inconclusive VRAM step stops the ladder with an unverified row and restores', async () => {
+test('an inconclusive first VRAM step falls back to baseline and validates the retained tuple', async () => {
   // Two core steps keep the ramp session (120 s) distinct from the combined
   // validation session (90 s), so the fake terminal targets only the VRAM step.
   const vramPlan = hostPlan([25, 50]);
   vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425] };
   const rig = hostRig((run) => run.seconds >= 400 && run.polls >= 10
     ? hostTerminal({ outcome: 'warning', sampleCount: 100, artifactChecks: 200, verdictClass: 'inconclusive', verdictReasons: [{ code: 'fresh-ratio-low', class: 'inconclusive' }] })
-    : null);
+    : run.validation && run.polls >= 3 ? hostTerminal() : null);
   const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
   const row = status.steps.find((step) => step.stage === 'vram');
   assert.equal(row?.state, 'unverified');
-  assert.equal(status.validated, false);
-  assert.equal(status.keptMessage ?? null, null);
-  assert.equal(rig.restores.length, 1);
-  assert.equal(status.phase, 'failed');
-  assert.match(status.message, /not verified/i);
-  assert.doesNotMatch(status.message, /validated|failed/i);
+  assert.equal(status.validated, true);
+  assert.equal(status.vramEffectiveMhz, 2400);
+  assert.equal(rig.restores.length, 0);
+  assert.equal(status.phase, 'completed');
+  assert.match(status.stages.find((stage) => stage.stage === 'vram')?.detail ?? '', /unverified|inconclusive/i);
+  assert.ok(status.steps.some((step) => step.finalValidation && step.state === 'passed'));
 });
 
 test('a benign combined-validation warning is kept with a note', async () => {

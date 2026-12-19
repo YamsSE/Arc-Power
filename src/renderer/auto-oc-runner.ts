@@ -1250,7 +1250,7 @@ export async function runAutoOc(
           tempC: maxTemp, memMhz: maxMem, samples: 0, artifacts: 0, whea: 0, tdr: 0, artifactErrors: 0, thresholds: 0, wheaUnavailable: false, allocationComplete: null,
         };
       }
-      await options.sleep(pollMs);
+      await options.sleep(Math.min(pollMs, 1000));
       const sample = await pollTracked(runId);
       if (sample) latest = sample;
       if (latest && latest.state === 'running') {
@@ -1289,6 +1289,12 @@ export async function runAutoOc(
       const memory = typeof latest?.metrics?.vramClockMhz === 'number'
         && Number.isFinite(latest.metrics.vramClockMhz) ? latest.metrics.vramClockMhz : null;
       if (memory !== null) maxMem = maxMem === null ? memory : Math.max(maxMem, memory);
+      if (label === 'VRAM' && sample && typeof sample.artifactErrorCount === 'number'
+        && Number.isFinite(sample.artifactErrorCount) && typeof base?.artifactErrorCount === 'number'
+        && Number.isFinite(base.artifactErrorCount) && sample.artifactErrorCount > base.artifactErrorCount) {
+        await api.cancelSoak(runId);
+        break;
+      }
     }
     if (terminal && terminalSample) {
       const settledTerminal = await settleRecovery(runId, terminalSample);
@@ -2026,7 +2032,10 @@ export async function runAutoOc(
         emit();
         break;
       }
-      if (previousMem !== null && vramStep > 0 && Math.abs(effective - previousMem) < vramStep / 2) {
+      const adjacentDelta = previousMem === null ? null : value - previousMem;
+      const readbackTolerance = adjacentDelta !== null && adjacentDelta > 0 ? Math.min(0.5, adjacentDelta / 4) : 0.5;
+      if (Math.abs(effective - value) > readbackTolerance
+        || (adjacentDelta !== null && (adjacentDelta <= 0 || effective - previousMem! < adjacentDelta / 2))) {
         const detail = 'VRAM ' + value + ' MHz did not move the memory clock (still '
           + effective + ' MHz), so the step is not verified.';
         status.failure = { stage: 'vram', at: value, outcome: 'no-move', detail };
@@ -2230,12 +2239,11 @@ export async function runAutoOc(
       }
       if (hostInconclusive(window)) {
         const note = hostNoteText(window);
-        setStep(index, { state: 'unverified', causes: hostCauses(window), detail: 'Unverified: ' + note + ' The ladder stops; the pre-sweep settings are restored.' });
+        setStep(index, { state: 'unverified', causes: hostCauses(window), detail: 'Unverified: ' + note + ' The VRAM ladder stops.' });
         status.failure = { stage: 'vram', at: value, outcome: 'unverified', detail: 'Unverified: ' + note };
-        status.message = 'Unverified: ' + note;
-        hostUnverified = true;
-        fatalError = true;
-        return false;
+        vramStopped = 'Unverified: ' + note + (anyPassed ? '; keeping the last passing VRAM rung.' : '; keeping the pre-sweep VRAM baseline (no passing rung).');
+        status.message = vramStopped;
+        break;
       }
       if (hostBenignPass(window) && window.outcome !== 'passed') {
         const note = hostNoteText(window);
@@ -2393,7 +2401,11 @@ export async function runAutoOc(
       fatalError = true;
       return false;
     }
-    if (!await applyVramValue(lastGood)) return false;
+    if (vramStopped !== null) {
+      try { await api.cancelSoak(runId); } catch { /* drain below */ }
+      await settleRecovery(runId, null);
+    }
+    if (!await applyVramValue(lastGood, true)) return false;
     status.vramEffectiveMhz = lastGood;
     winners.vram = lastGood;
     status.vramValidated = typeof stock === 'number' && lastGood > stock + 1e-9;
@@ -2646,7 +2658,7 @@ export async function runAutoOc(
           status.validated = true;
           status.finalValidatedMhz = candidate.c;
           status.keptMessage = 'Kept: core ' + fmtCore(candidate.c) + ', VRAM ' + candidate.v
-            + ' MHz — validated 60 s.';
+            + ' MHz — validated 60 s.' + (vramStopped ? ' ' + vramStopped : '');
           status.message = status.keptMessage;
           setStage('vram', { state: candidate.v > vramFloor ? 'passed' : 'held', winner: candidate.v, detail: status.message });
           emit();
