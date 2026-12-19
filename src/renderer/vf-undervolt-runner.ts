@@ -791,7 +791,7 @@ export async function runVfUndervolt(
     const cutoff = deadline + VF_UNDERVOLT_TERMINAL_GRACE_MS;
     let artifactStopped = false;
     const stopOnFreshArtifact = async (sample: VfUndervoltWindow | null): Promise<boolean> => {
-      if (!vramEvidence || !sample) return false;
+      if (!sample) return false;
       const base = counterBoundary?.artifactErrorCount ?? boundary?.artifactErrorCount;
       const current = sample.artifactErrorCount;
       const fresh = typeof base === 'number' && Number.isFinite(base)
@@ -802,7 +802,7 @@ export async function runVfUndervolt(
         catch (error) { status.cleanupPending = true; throw error; }
       }
       sessionEnded = true;
-      sessionEndDetail = 'A fresh artifact mismatch stopped the VRAM window.';
+      sessionEndDetail = 'A fresh artifact mismatch stopped the ' + label + ' window.';
       artifactStopped = true;
       return true;
     };

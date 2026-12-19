@@ -6,7 +6,7 @@ const stock = Array.from({ length: 12 }, (_, i) => ({ voltageV: 0.7 + i * 0.02, 
 const copy = (curve) => curve.map((point) => ({ ...point }));
 
 function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false, cancelFails = false, hangFallback = null } = {}) {
-  let time = 0, vram = start, live = copy(stock), next = 0, event = 0, eventAt = null, validations = 0, curveApplied = false;
+  let time = 0, vram = start, live = copy(stock), next = 0, event = 0, eventAt = null, validations = 0, curveApplied = false, candidatePolls = 0;
   const runs = new Map(), writes = [], saves = [], cancellations = [], cleared = [], curveWrites = [], restores = [];
   const api = {
     capture: async () => ({ stock: copy(stock), live: copy(live), range: { freqMinMhz: 500, freqMaxMhz: 3500 },
@@ -24,12 +24,14 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
       const fatalNow = (fatalValidation && run.validation && run.polls >= 3) || (lateFatal?.armed && vram === 2400)
         || (fatalCandidate === true && curveApplied);
       const candidateThermal = fatalCandidate === 'thermal' && curveApplied;
+      const candidateArtifact = fatalCandidate === 'artifact' && curveApplied && ++candidatePolls >= 3;
+      if (candidateArtifact) eventAt ??= time;
       const softNow = failFirstValidation && run.validationIndex === 1 && run.polls >= 3;
       const terminal = run.validation && time - run.start >= run.seconds * 1000;
       return { state: fatalNow || softNow ? 'aborted' : terminal ? 'completed' : 'running', outcome: fatalNow ? 'tdr' : softNow ? 'artifact' : terminal ? 'passed' : null,
         abortReason: fatalNow ? 'tdr' : softNow ? 'artifact-error' : null,
         sampleCount: run.polls, artifactChecks: run.polls * 2, tdrCount: fatalNow || (failed && fatal === 'tdr') ? 1 : 0,
-        artifactErrorCount: softNow || (failed && !fatal) ? 1 : 0, wheaErrorCount: failed && fatal === 'whea' ? 1 : 0,
+        artifactErrorCount: candidateArtifact || softNow || (failed && !fatal) ? 1 : 0, wheaErrorCount: failed && fatal === 'whea' ? 1 : 0,
         thresholdBreaches: 0, driverFaultCount: 0, gpuClockMhz: 1800, gpuVoltageV: null,
         tempC: candidateThermal || (failed && fatal === 'thermal') ? 100 : 60, vramTempC: 70, vramClockMhz: vram,
         workloadUniqueBytes: run.polls * 2e12, vramAllocationComplete: true, curveSamples: ring };
@@ -101,6 +103,14 @@ test('VF candidate thermal abort never retests a different curve', async () => {
   assert.notEqual(result.phase, 'completed');
   assert.equal(curveWrites.length, 1);
   assert.deepEqual(writes, []);
+});
+
+test('VF curve-window artifact requests cancellation within one second', async () => {
+  const { api, cancellations, eventAt } = rig({ fatalCandidate: 'artifact' });
+  await runVfUndervolt(api, options);
+  assert.notEqual(eventAt(), null);
+  const cancellation = cancellations.find((at) => at >= eventAt());
+  assert.ok(cancellation !== undefined && cancellation - eventAt() <= 1000, `event ${eventAt()}, cancellations ${cancellations}`);
 });
 
 test('VF late TDR after a passing VRAM rung stops without a fallback write', async () => {
