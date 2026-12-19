@@ -26,10 +26,17 @@ const GIF_MIN_FPS: u64 = 5;
 const GIF_MAX_FPS: u64 = 30;
 const GIF_MAX_WIDTH: u64 = 1_920;
 // FFmpeg's built-in GIF palette is fixed at 8x8x4 levels, which bands badly on
-// the dark UI. Generate an optimal 256-color palette from the clip and dither
-// with Sierra 2-4A instead. Keep this suffix identical to JS's
-// RECORDING_EDITOR_GIF_PALETTE_FILTER in src/main/recording-editor.js.
-const GIF_PALETTE_FILTER: &str = "split[s0][s1];[s0]palettegen=stats_mode=diff:max_colors=256[p];[s1][p]paletteuse=dither=sierra2_4a";
+// the dark UI. Generate an optimal 256-color palette from the whole clip and
+// dither with Sierra 2-4A instead. Recordings are opaque video, so all 256
+// entries stay available for visible colors, and `diff_mode=rectangle` keeps
+// unchanged pixels stable between frames. Keep this suffix identical to JS's
+// RECORDING_EDITOR_GIF_PALETTE_FILTER in src/main/recording-editor.js; the
+// shared fixture fixtures/recording-editor-gif-filters.json pins both sides.
+const GIF_PALETTE_FILTER: &str = "split[s0][s1];[s0]palettegen=stats_mode=full:max_colors=256:reserve_transparent=0[p];[s1][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle";
+// HDR transfers need tone mapping before they can be quantized into an 8-bit
+// SDR GIF palette. The bundled FFmpeg has no zscale/libplacebo, so an HDR clip
+// is refused with this message instead of exporting a washed-out GIF.
+const HDR_GIF_UNSUPPORTED: &str = "HDR recordings can't be exported to GIF yet. Export an MP4 clip instead.";
 const OUTPUT_NAME_MAX: usize = 96;
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_OPERATION_TIMEOUT_MS: u64 = 30 * 60 * 1_000;
@@ -372,6 +379,13 @@ fn run_job_inner(store: &NativeStore, job: &Arc<Job>) -> Result<(), String> {
     std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
     let ffmpeg = runtime_executable(store, "ffmpeg.exe").ok_or("Bundled FFmpeg is unavailable")?;
     let ffprobe = runtime_executable(store, "ffprobe.exe");
+    if job.request.operation == "gif" {
+        if let Some(ffprobe) = ffprobe.as_deref() {
+            if let Some(message) = hdr_gif_refusal(video_color_transfer(ffprobe, &source_path).as_deref()) {
+                return Err(message.into());
+            }
+        }
+    }
     let mut audio_index: Option<Vec<u64>> = None;
     let mut output_verified = false;
     if matches!(job.request.audio.as_str(), "system" | "microphone") {
@@ -568,12 +582,19 @@ fn copy_arguments(input: &Path, output: &Path, start_ms: i64, end_ms: i64) -> Ve
         "-f".into(), "mp4".into(), "-y".into(), output.to_string_lossy().into_owned()]
 }
 
+/// Full `-vf` value for a GIF export. `gif_arguments` and the shared
+/// cross-language fixture (fixtures/recording-editor-gif-filters.json, mirrored
+/// by src/main/recording-editor.js) both exercise this function.
+fn gif_filter(fps: u64, width: u64) -> String {
+    format!("fps={fps},scale={width}:-2:flags=lanczos,{GIF_PALETTE_FILTER}")
+}
+
 fn gif_arguments(input: &Path, output: &Path, start_ms: i64, end_ms: i64, fps: u64, width: u64) -> Option<Vec<String>> {
     if end_ms <= start_ms || end_ms - start_ms < GIF_MIN_MS || end_ms - start_ms > GIF_MAX_MS { return None; }
     Some(vec!["-hide_banner".into(), "-loglevel".into(), "error".into(), "-nostdin".into(),
         "-progress".into(), "pipe:1".into(), "-nostats".into(),
         "-ss".into(), seconds(start_ms), "-i".into(), input.to_string_lossy().into_owned(),
-        "-t".into(), seconds(end_ms - start_ms), "-vf".into(), format!("fps={fps},scale={width}:-2:flags=lanczos,{GIF_PALETTE_FILTER}"),
+        "-t".into(), seconds(end_ms - start_ms), "-vf".into(), gif_filter(fps, width),
         "-loop".into(), "0".into(), "-f".into(), "gif".into(), "-y".into(), output.to_string_lossy().into_owned()])
 }
 
@@ -595,6 +616,26 @@ fn audio_streams(ffprobe: &Path, source: &Path) -> Result<AudioTracks, String> {
         if matches.len() == 1 { matches.first().copied() } else { None }
     };
     Ok(AudioTracks { system: named(&system_regex), microphone: named(&microphone_regex), mixed: !audio.is_empty() })
+}
+
+/// Color transfer of the first video stream, lowercased. `None` when FFprobe is
+/// unavailable or the source does not declare one; an unknown transfer keeps
+/// the SDR export path instead of refusing a clip we cannot classify.
+fn video_color_transfer(ffprobe: &Path, source: &Path) -> Option<String> {
+    let args = vec!["-v".into(), "error".into(), "-select_streams".into(), "v:0".into(),
+        "-show_entries".into(), "stream=color_transfer".into(), "-of".into(), "json".into(),
+        "-i".into(), source.to_string_lossy().into_owned()];
+    let result = run(ffprobe, &args, Duration::from_millis(PROBE_TIMEOUT_MS), None, None);
+    if !result.ok { return None; }
+    let parsed: Value = serde_json::from_str(&result.stdout).ok()?;
+    parsed["streams"][0]["color_transfer"].as_str().map(|value| value.to_ascii_lowercase())
+}
+
+/// PQ (SMPTE 2084) and HLG are HDR transfers: quantizing them into an 8-bit
+/// SDR GIF palette without tone mapping produces a washed-out GIF, so the job
+/// is refused with a clear message instead.
+fn hdr_gif_refusal(transfer: Option<&str>) -> Option<&'static str> {
+    matches!(transfer, Some("smpte2084" | "arib-std-b67")).then_some(HDR_GIF_UNSUPPORTED)
 }
 
 fn ready_artifact(job: &Arc<Job>, store: &NativeStore) -> Result<PathBuf, String> {
@@ -670,16 +711,16 @@ mod tests {
         assert!(trim.windows(2).any(|pair| pair == ["-t", "1.500"]));
         assert!(trim.windows(2).any(|pair| pair == ["-map", "0:2"]));
         let gif = gif_arguments(Path::new("in.mp4"), Path::new("out.gif"), 0, 2000, 15, 640).unwrap();
-        assert!(gif.windows(2).any(|pair| pair == ["-vf", "fps=15,scale=640:-2:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff:max_colors=256[p];[s1][p]paletteuse=dither=sierra2_4a"]));
+        assert!(gif.windows(2).any(|pair| pair == ["-vf", "fps=15,scale=640:-2:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=full:max_colors=256:reserve_transparent=0[p];[s1][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle"]));
         assert!(gif_arguments(Path::new("in.mp4"), Path::new("out.gif"), 0, 900, 15, 640).is_none());
         assert!(gif_arguments(Path::new("in.mp4"), Path::new("out.gif"), 0, 16000, 15, 640).is_none());
     }
 
     #[test]
     fn gif_arguments_generate_a_palette_and_dither() {
-        // Keep these literals identical to the JS table in
-        // test/recording-editor-progress.test.js.
-        const SUFFIX: &str = "split[s0][s1];[s0]palettegen=stats_mode=diff:max_colors=256[p];[s1][p]paletteuse=dither=sierra2_4a";
+        // Preset table; the shared fixture test below pins the exact string
+        // against the JS oracle in src/main/recording-editor-gif.test.mjs.
+        const SUFFIX: &str = "split[s0][s1];[s0]palettegen=stats_mode=full:max_colors=256:reserve_transparent=0[p];[s1][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle";
         let cases = [
             ("compact", 10u64, 480u64),
             ("balanced", 15, 640),
@@ -694,6 +735,30 @@ mod tests {
             assert_eq!(filter, Some(expected.as_str()), "{label}");
             assert_eq!(args.last().map(String::as_str), Some("out.gif"), "{label}");
         }
+    }
+
+    #[test]
+    fn gif_filter_matches_the_shared_cross_language_fixture() {
+        // The same JSON is read by src/main/recording-editor-gif.test.mjs, so
+        // the Rust host and the JS oracle can only agree on one filter string.
+        let fixture: Value = serde_json::from_str(include_str!("fixtures/recording-editor-gif-filters.json")).unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let fps = case["fps"].as_u64().unwrap();
+            let width = case["width"].as_u64().unwrap();
+            assert_eq!(gif_filter(fps, width), case["filter"].as_str().unwrap(), "{}", case["label"]);
+        }
+    }
+
+    #[test]
+    fn hdr_transfers_are_refused_for_gif() {
+        assert_eq!(hdr_gif_refusal(Some("smpte2084")), Some(HDR_GIF_UNSUPPORTED));
+        assert_eq!(hdr_gif_refusal(Some("arib-std-b67")), Some(HDR_GIF_UNSUPPORTED));
+        assert_eq!(hdr_gif_refusal(Some("bt709")), None);
+        assert_eq!(hdr_gif_refusal(None), None);
+        // The job error is truncated to 256 characters before it reaches the UI.
+        assert!(HDR_GIF_UNSUPPORTED.len() <= 256);
     }
 
     #[test]

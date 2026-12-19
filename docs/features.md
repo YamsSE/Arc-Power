@@ -259,6 +259,11 @@ the file is published. A rejected encoder is pushed back to the page as
 Automatic with an explicit error, and a stop that times out reconciles the
 engine instead of reporting success over a recorder that is still running.
 
+GIF export generates a 256-colour palette from the clip and dithers it
+instead of using FFmpeg's fixed 8x8x4 GIF palette, so dark UI colours stay
+accurate. HDR recordings (PQ or HLG) are refused for GIF with an explicit
+message until tone mapping is available; export an MP4 clip instead.
+
 ## Resizable BAR (ReBAR)
 
 The ReBAR pill is decided from the BAR the OS assigned (Windows ConfigMgr's
