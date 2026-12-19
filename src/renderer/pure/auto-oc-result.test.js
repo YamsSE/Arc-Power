@@ -482,13 +482,30 @@ test('restore response updates the real VF cleanup latch for true, false and abs
 });
 
 
-test('core activation does not restore a captured curve over the profile or clear its journal', async () => {
+test('core activation keeps the captured curve but clears the journal once the mapping is proven', async () => {
   const r = await resultRig();
+  const result = await r.runCore();
+  assert.equal(result.transaction.kind, 'success'); assert.equal(result.journalCleared, true);
+  assert.match(result.curveWarning, /not restored/);
+  assert.equal(r.state.writes.some(p => p.vfCurve), false);
+  assert.equal(r.state.journalCalls, 1); assert.equal(r.state.journal, false);
+  assert.equal(r.state.active, r.state.profiles[0].id);
+});
+
+test('a retained journal after a core apply is reported and retried without re-applying', async () => {
+  const r = await resultRig(); r.state.failJournal = true;
   const result = await r.runCore();
   assert.equal(result.transaction.kind, 'success'); assert.equal(result.journalCleared, false);
   assert.match(result.curveWarning, /not restored/);
-  assert.equal(r.state.writes.some(p => p.vfCurve), false);
-  assert.equal(r.state.journalCalls, 0); assert.equal(r.state.journal, true);
+  assert.equal(r.state.journalCalls, 2); assert.equal(r.state.journal, true);
+  const writes = r.state.writes.length;
+  r.state.failJournal = false;
+  assert.equal(await r.ops.retryJournalClear(), true);
+  assert.equal(r.state.journalCalls, 3); assert.equal(r.state.journal, false);
+  assert.equal(r.state.writes.length, writes);
+  r.state.failJournal = true;
+  assert.equal(await r.ops.retryJournalClear(), false);
+  assert.equal(r.state.journalCalls, 5);
 });
 
 test('blocked recovery never writes even if the selected device changes concurrently', async () => {

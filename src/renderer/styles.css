@@ -7711,6 +7711,7 @@ input[type="number"] {
 .auto-oc-vram-option-input { margin: 0; }
 .auto-oc-vram-option-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .auto-oc-vram-option:has(.auto-oc-vram-option-input:disabled) { cursor: default; }
+.auto-oc-vram-option-note { color: var(--text-dim); font-size: 0.72rem; }
 .auto-oc-vf-deltas { display: grid; gap: 0.15rem; font-size: 0.76rem; }
 .auto-oc-vf-delta { font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace; }
 .auto-oc-vf-disabled { color: var(--warn); font-size: 0.78rem; margin: 0; }
@@ -7858,6 +7859,8 @@ input[type="number"] {
 .auto-oc-check-mark { color: var(--error); font-weight: 700; }
 .auto-oc-check[data-ok="true"] .auto-oc-check-mark { color: var(--success); }
 .auto-oc-check[data-ok="optional"] .auto-oc-check-mark { color: var(--text-dim); }
+.auto-oc-check[data-ok="unknown"] { color: var(--text-muted); }
+.auto-oc-check[data-ok="unknown"] .auto-oc-check-mark { color: var(--warn); }
 .auto-oc-refusal { color: var(--warn); font-size: 0.8rem; margin: 0; overflow-wrap: anywhere; min-width: 0; }
 .auto-oc-gate { color: var(--text-dim); font-size: 0.75rem; margin: 0; overflow-wrap: anywhere; min-width: 0; }
 .auto-oc-stage-plan { display: grid; gap: 0.3rem; }

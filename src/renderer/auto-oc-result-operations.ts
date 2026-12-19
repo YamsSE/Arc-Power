@@ -418,15 +418,22 @@ export function createDeferredResultOperations(deps: {
       },
     });
     if (transaction.kind !== 'success') return { transaction, journalCleared: false, curveWarning: null };
-    // Do not write a captured curve over a newly activated profile. Keep the
-    // journal until a host-coordinated recovery can prove the final tuple.
-    if (mode === 'core' && snapshot.baseline.vfCurve && snapshot.baseline.vfCurve.length >= 2) {
-      return { transaction, journalCleared: false, curveWarning: 'The captured VF curve was not restored because exclusive access cannot be verified.' };
-    }
-    const curveWarning: string | null = null;
+    // Activation proved the saved profile is this GPU's mapping, so it is the
+    // intended final state: the journal's pre-run tuple must not be restored
+    // at the next boot. A captured curve is deliberately NOT written over the
+    // new profile, but that note is a warning and never keeps the journal.
+    const curveWarning: string | null = mode === 'core' && snapshot.baseline.vfCurve && snapshot.baseline.vfCurve.length >= 2
+      ? 'The captured VF curve was not restored because exclusive access cannot be verified.'
+      : null;
     const journalCleared = await clearJournalWithRetry(() => api.autoOcJournalClear());
     return { transaction, journalCleared, curveWarning };
   }
 
-  return { applyResult, recoverPendingResult, recoverStock, assertNoActiveProfile, matchesSnapshot, ensureTargetLive, saveTargetProfile, activateSavedProfile, activeProfileIdFor, restoreCapturedCurve, applyBaselineRestore, verifyBaselineMatches, safeProfileKey, profileIdFor };
+  /** User-triggered retry when a committed result kept the journal. Same
+   *  retry policy as the automatic clear; the tuple is never re-applied. */
+  async function retryJournalClear(): Promise<boolean> {
+    return clearJournalWithRetry(() => api.autoOcJournalClear());
+  }
+
+  return { applyResult, retryJournalClear, recoverPendingResult, recoverStock, assertNoActiveProfile, matchesSnapshot, ensureTargetLive, saveTargetProfile, activateSavedProfile, activeProfileIdFor, restoreCapturedCurve, applyBaselineRestore, verifyBaselineMatches, safeProfileKey, profileIdFor };
 }
