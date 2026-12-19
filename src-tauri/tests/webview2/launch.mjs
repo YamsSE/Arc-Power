@@ -86,6 +86,14 @@ export function seedSettings(mockRoot, settings) {
   return target;
 }
 
+const RETEST_FIXTURES = new Set(['available', 'recovery_pending', 'authority_unproven',
+  'reconciliation_required', 'device_unavailable', 'no_proven_candidate', 'not_supported', 'consumed', 'stale']);
+export function setRecoveredRetestFixture(mockRoot, fixture) {
+  if (!RETEST_FIXTURES.has(fixture)) throw new LaunchError('Invalid retest fixture');
+  buildHostEnv(mockRoot, {}); // Recheck the isolated root before writing.
+  writeFileSync(path.join(mockRoot, 'Roaming', 'ArcPower', 'recovered-retest-fixture.txt'), fixture);
+}
+
 async function fetchTargets(port) {
   const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(2000) });
   if (!response.ok) throw new Error(`HTTP ${response.status} from /json/list`);

@@ -197,6 +197,8 @@ contextBridge.exposeInMainWorld('arcPower', {
   profilesImport: (payload) => ipcRenderer.invoke('profiles-import', payload),
   // Developer-only Auto-OC gate and live-sweep journal (native host only).
   autoOcGate: () => ipcRenderer.invoke('auto-oc-gate'),
+  recoveredRetestStatus: () => ipcRenderer.invoke('recovered-retest-status'),
+  startRecoveredRetest: (request) => ipcRenderer.invoke('recovered-retest-start', request),
   autoOcJournalGet: () => ipcRenderer.invoke('auto-oc-journal-get'),
   autoOcJournalWrite: (journal) => ipcRenderer.invoke('auto-oc-journal-write', journal),
   autoOcJournalClear: (options) => options === undefined

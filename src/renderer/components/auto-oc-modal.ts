@@ -31,7 +31,7 @@ import {
 import { autoOcPassMark } from '../pure/auto-oc-pass.ts';
 import { isVfCleanupLatched, recordVfCleanupFromEnvelope, recordVfRecoveryReply } from '../pure/vf-apply-outcome.ts';
 import {
-  autoOcRetestAllowed, autoOcRetestCandidate, sweepJournalInterruptedNotice,
+  sweepJournalInterruptedNotice,
   type InterruptedVerifiedSummary, type RetestCandidate,
 } from '../pure/auto-oc-interrupted.ts';
 import { formatAutoTuningSummary, formatRowFailure } from '../pure/window-verdict.ts';
@@ -506,8 +506,6 @@ export function showAutoOcModal(
   /** The environment the last device read observed (the capability facts). */
   let arcSleepActive = false;
   let stabilityRunning = false;
-  /** Armed by the Re-test button for exactly the next run(). */
-  let retestTuple: RetestCandidate | null = null;
   /** Set by close(): an in-flight caps re-read must not paint afterwards. */
   let closed = false;
   let undervoltStatus: VfUndervoltStatus | null = null;
@@ -1383,51 +1381,10 @@ export function showAutoOcModal(
     panel.focus();
   }
 
-  /** Restore is verified when the notice says restored, or no journal is pending. */
-  function restoreVerified(): boolean {
-    if (interrupted?.outcome === 'failed') return false;
-    return interrupted?.outcome === 'restored' || !pendingJournalForGpu;
-  }
-
-  /** Every condition the Re-test button needs; re-checked on click. The
-   *  caller also requires a validated retest candidate before it renders. */
-  function retestAllowed(): boolean {
-    return autoOcRetestAllowed({
-      offsetStatus,
-      capsUnverified,
-      restoreVerified: restoreVerified(),
-      tdrDecisionPending: tdrDecisionPending(),
-      runActive: running || undervoltRun || recoveryBusy || recoveryUnsettled
-        || operation !== null || pendingResult !== null,
-    });
-  }
-
-  /** The validated retest tuple from the untrusted notice + live caps. */
-  function currentRetestCandidate(): RetestCandidate | null {
-    if (!interrupted) return null;
-    return autoOcRetestCandidate({
-      mode: interrupted.mode,
-      verified: interrupted.verified ?? null,
-      coreRange: autoOcStageRange('core', caps, deviceName),
-      vfRange: caps?.vfCurveRange ?? null,
-    });
-  }
-
-  function retestButton(candidate: RetestCandidate): HTMLElement {
-    return el('button', {
-      type: 'button',
-      class: 'btn btn-primary btn-sm auto-oc-retest',
-      text: 'Re-test last verified settings',
-      title: 'Re-apply the last verified settings and run the 60 s validation',
-      onClick: () => {
-        // One click arms exactly one run: a second click while the first is
-        // in flight must not leave a tuple armed for a later run.
-        if (!retestAllowed() || running || operation !== null) return;
-        retestTuple = candidate;
-        void run();
-      },
-    });
-  }
+  // Phase 1 never derives a retest tuple from the untrusted restart notice.
+  // Keep the existing runner machinery unreachable until native admission is
+  // implemented in a later phase.
+  function phaseOneRetest(): RetestCandidate | null { return null; }
 
   /**
    * The ONE admission decision for the Undervolt CTA and its handler.
@@ -2199,10 +2156,7 @@ export function showAutoOcModal(
   }
 
   async function run(): Promise<void> {
-    // Consume the retest arming SYNCHRONOUSLY: one click owns exactly one run,
-    // and a refused run never leaves a tuple armed for a later one.
-    const retest = retestTuple;
-    retestTuple = null;
+    const retest = phaseOneRetest();
     // One operation at a time, and never while the preflight is still loading.
     if (running || recoveryBusy || recoveryUnsettled || !plan || !facts || !device || tdrGateBusy
       || loading || operation !== null || pendingResult !== null) return;
@@ -3534,15 +3488,13 @@ export function showAutoOcModal(
    *  failed restore is an assertive alert naming the host error, the
    *  Re-check action and the host-backed Reset (disabled only when the host
    *  cannot run it or is busy); a verified restore is
-   *  a quiet stopped status that only offers a retest it can prove. Either
+   *  a quiet stopped status. Either
    *  way the modal opens STOPPED - nothing here starts a runner. */
   function interruptedAlertSection(): HTMLElement | null {
     if (!interrupted) return null;
     const modeLabel = interrupted.mode === 'vf' ? 'Undervolt' : 'Overclock';
     const recheck = recheckButton();
     if (interrupted.outcome === 'restored') {
-      const candidate = currentRetestCandidate();
-      const canRetest = candidate !== null && retestAllowed();
       // A fresh run is a real path only when the preflight actually admits it.
       const freshPath = !interruptedBlocked() && autoOcLiveRunAllowed({
         preview, refusal, gateEnabled: gate?.enabled === true, hasTarget: expectedTarget !== null,
@@ -3550,15 +3502,12 @@ export function showAutoOcModal(
       const rows: HTMLElement[] = [
         el('p', { text: 'Auto Tuning stopped — settings restored. No run in progress.' }),
       ];
-      if (canRetest) rows.push(retestButton(candidate));
-      else if (candidate === null) {
-        rows.push(el('p', {
-          class: 'auto-oc-modal-note auto-oc-retest-absent',
-          text: 'No verified settings from the last run are available.',
-        }));
-      }
+      rows.push(el('p', {
+        class: 'auto-oc-modal-note auto-oc-retest-absent',
+        text: 'Retesting recovered settings is not supported yet.',
+      }));
       // Only promise a way forward that actually exists.
-      if (canRetest || freshPath) {
+      if (freshPath) {
         rows.push(el('p', { class: 'auto-oc-modal-note auto-oc-rerun-note', text: 'Re-run to continue.' }));
       }
       if (recheck) rows.push(recheck);
@@ -3734,7 +3683,7 @@ export function showAutoOcModal(
         type: 'button',
         class: 'btn btn-primary btn-sm auto-oc-run',
         // With nothing verified to retest, the honest next step is a new run.
-        text: interrupted !== null && interrupted.outcome === 'restored' && currentRetestCandidate() === null
+        text: interrupted !== null && interrupted.outcome === 'restored'
           ? 'Start a new run'
           : preview ? 'Run preview' : 'Run test',
         title: interruptedBlocked()

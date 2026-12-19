@@ -115,8 +115,19 @@ export interface RenderProcessRestartedPayload {
   kind?: string | null;
   process?: string | null;
   recovery?: string | null;
+  takeover?: string | null;
+  settled?: boolean;
   interruptedRun?: InterruptedRunPayload | null;
 }
+
+/** Host-generated correlation values, never authorization credentials. */
+export type RecoveredRetestStatus =
+  | { state: 'available'; offerId: string; revision: string }
+  | { state: 'blocked'; reason: 'recovery_pending' | 'authority_unproven' | 'reconciliation_required' | 'device_unavailable' }
+  | { state: 'unavailable'; reason: 'no_proven_candidate' | 'not_supported' }
+  | { state: 'consumed' } | { state: 'stale' };
+export interface StartRecoveredRetestRequest { offerId: string; revision: string }
+export type StartRecoveredRetestResult = { outcome: 'started' } | { outcome: 'rejected'; status: RecoveredRetestStatus };
 
 export interface RenderProcessFailedPayload {
   reason?: string;
@@ -590,6 +601,8 @@ export interface ArcPowerApi {
   profilesImport(payload: Record<string, unknown>): Promise<ProfilesEnvelope & { imported: number }>;
   /** Native Auto-OC gate (live sweep needs elevation on a real host; no build-kind or env switch). */
   autoOcGate(): Promise<AutoOcGate>;
+  recoveredRetestStatus(): Promise<RecoveredRetestStatus>;
+  startRecoveredRetest(request: StartRecoveredRetestRequest): Promise<StartRecoveredRetestResult>;
   /** Durable Auto-OC sweep journal (developer live test; null when absent). */
   autoOcJournalGet(): Promise<AutoOcJournal | null>;
   autoOcJournalWrite(journal: AutoOcJournal): Promise<AutoOcJournal>;

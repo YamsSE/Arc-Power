@@ -245,6 +245,28 @@ run against the corresponding proxy identity. Splash uses its original distinct
 preload. Its two guarded commands are published before the startup update decision;
 the final device-service manifest extends that early readiness later.
 
+### Recovered retest bridge (Phase 1)
+
+The main renderer alone may invoke `recovered-retest-status` (no arguments)
+and `recovered-retest-start` (`{ offerId, revision }`). Their preload methods
+are `recoveredRetestStatus()` and `startRecoveredRetest(request)`. The typed
+status union is `available` with `offerId` and `revision`, `blocked` with
+`recovery_pending`, `authority_unproven`, `reconciliation_required` or
+`device_unavailable`, `unavailable` with `no_proven_candidate` or
+`not_supported`, `consumed`, or `stale`. Start returns `started` or `rejected`
+with a status. Correlation values are opaque, bounded, host-generated, and
+never authorization credentials. Requests cannot supply the device or tuple.
+
+Phase 1 production always reports `unavailable/not_supported`; every start is
+rejected before any setter. Malformed identifiers and mock offers with a stale
+association return `stale`. The renderer reads status on reload and on both
+takeover and interrupted-run notices; a notice is only a refresh trigger. No
+recovered-retest button is rendered and the old notice-derived retest is
+disabled. The isolated mock store's fixed `recovered-retest-fixture.txt`
+values exercise the union only; even its `available` status cannot start a
+run. A later phase must establish host-side candidate ownership, identity,
+admission and single-use semantics before enabling any retest action.
+
 ## Native lifecycle and media
 
 Requests and responses use schema version 1, session authentication, bounded

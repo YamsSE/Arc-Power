@@ -10,6 +10,32 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+// Test fixtures are confined to the isolated mock store and cannot enable an
+// action. Production never reads this file or offers a recovered candidate.
+fn recovered_retest_status(context: &ServiceContext<'_>) -> Value {
+    if context.mock_mode {
+        let fixture = std::fs::read(context.store.root().join("recovered-retest-fixture.txt"))
+            .ok().filter(|bytes| bytes.len() <= 64)
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        match fixture.as_deref().map(str::trim) {
+            Some("available") => return json!({"state":"available","offerId":"mock-offer","revision":"mock-revision"}),
+            Some(reason @ ("recovery_pending" | "authority_unproven" | "reconciliation_required" | "device_unavailable")) => return json!({"state":"blocked","reason":reason}),
+            Some(reason @ ("no_proven_candidate" | "not_supported")) => return json!({"state":"unavailable","reason":reason}),
+            Some(state @ ("consumed" | "stale")) => return json!({"state":state}),
+            _ => {}
+        }
+    }
+    json!({"state":"unavailable","reason":"not_supported"})
+}
+
+fn valid_recovered_retest_request(value: &Value) -> bool {
+    let Some(object) = value.as_object() else { return false; };
+    object.len() == 2 && ["offerId", "revision"].iter().all(|key| {
+        object.get(*key).and_then(Value::as_str).is_some_and(|s|
+            !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    })
+}
+
 /// Electron keeps a session map of accepted extended temperature setpoints
 /// because the legacy V1 getter reports its 90 C sentinel after an extended
 /// write. Mirror that map so a page refresh does not undo the visible setpoint.
@@ -1839,10 +1865,24 @@ fn invoke_inner<'a>(
             no_payload(channel, args)?;
             encode_json(&native_json(context.store, "game-session-latest", json!([]))?)
         })()),
+        "recovered-retest-status" => Some((|| {
+            no_payload(channel, args)?;
+            encode_json(&recovered_retest_status(&context))
+        })()),
+        "recovered-retest-start" => Some((|| {
+            let request = decode(args).ok().and_then(|value| value.into_json().ok());
+            let valid = request.as_ref().and_then(Value::as_array)
+                .is_some_and(|items| items.len() == 1 && valid_recovered_retest_request(&items[0]));
+            let current = recovered_retest_status(&context);
+            let associated = current["state"] != "available" || request.as_ref()
+                .and_then(Value::as_array).and_then(|items| items.first())
+                .is_some_and(|item| item["offerId"] == current["offerId"] && item["revision"] == current["revision"]);
+            let status = if valid && associated { current } else { json!({"state":"stale"}) };
+            // Phase 1 has no candidate association and no setter path.
+            encode_json(&json!({"outcome":"rejected","status":status}))
+        })()),
         // Auto Tuning is native in every host, including the mock harness: the
-        // product has no Electron surface. The entry point is always visible;
-        // the live gate is elevation on a real host (no build-kind or
-        // environment-variable request). Mock mode only reports a preview.
+        // live gate is elevation on a real host. Mock mode only reports a preview.
         "auto-oc-gate" => Some((|| {
             no_payload(channel, args)?;
             let mock = context.mock_mode;
@@ -5912,6 +5952,38 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let failed = gated_waiver_accept(false, || { calls += 1; Err("boom".to_owned()) }).unwrap_err();
         assert_eq!(failed, "boom");
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn recovered_retest_phase_one_rejects_without_hardware() {
+        let (_root, store) = fixture();
+        for mock_mode in [false, true] {
+            let ctx = || ServiceContext { mock_mode, ..context(&store) };
+            let status = decode(&invoke("recovered-retest-status", &encode_json(&json!([])).unwrap(), ctx())
+                .expect("native status channel").unwrap()).unwrap().into_json().unwrap();
+            assert_ne!(status["state"], "available");
+            for request in [json!({"offerId":"offer", "revision":"rev"}), json!({"offerId":"old", "revision":"old"})] {
+                let result = decode(&invoke("recovered-retest-start", &encode_json(&json!([request])).unwrap(), ctx())
+                    .expect("native start channel").unwrap()).unwrap().into_json().unwrap();
+                assert_eq!(result, json!({"outcome":"rejected", "status":status}));
+            }
+        }
+        std::fs::write(store.root().join("recovered-retest-fixture.txt"), "available").unwrap();
+        let ctx = || ServiceContext { mock_mode: true, ..context(&store) };
+        for (request, state) in [
+            (json!({"offerId":"mock-offer", "revision":"mock-revision"}), "available"),
+            (json!({"offerId":"mock-offer", "revision":"old"}), "stale"),
+            (json!({"offerId":"!", "revision":"old"}), "stale"),
+            (json!({"offerId":"x".repeat(129), "revision":"old"}), "stale"),
+        ] {
+            let result = decode(&invoke("recovered-retest-start", &encode_json(&json!([request])).unwrap(), ctx())
+                .unwrap().unwrap()).unwrap().into_json().unwrap();
+            assert_eq!(result["outcome"], "rejected");
+            assert_eq!(result["status"]["state"], state);
+        }
+        let live = decode(&invoke("recovered-retest-status", &encode_json(&json!([])).unwrap(), context(&store))
+            .unwrap().unwrap()).unwrap().into_json().unwrap();
+        assert_eq!(live["state"], "unavailable", "production ignores mock fixtures");
     }
 
     #[test]

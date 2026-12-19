@@ -5074,6 +5074,13 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         return native_checkpoint::clear_sweep_journal_for_runner(&broker, &args)
             .and_then(|value| arc_power_tauri::backend::wire::encode_json(&value));
     }
+    // Both retest commands are owned by the native fail-closed Phase 1 seam;
+    // they never fall through to a compatibility or hardware implementation.
+    if matches!(channel.as_str(), "recovered-retest-status" | "recovered-retest-start") {
+        return arc_power_tauri::backend::services::invoke(&channel, &args,
+            arc_power_tauri::backend::services::ServiceContext { build_kind: broker.build_kind, mock_mode: broker.mock_mode, store: &broker.native_store })
+            .unwrap_or_else(|| Err("Recovered retest service unavailable".into()));
+    }
     if let Some(result) = arc_power_tauri::backend::services::invoke(&channel, &args,
         arc_power_tauri::backend::services::ServiceContext { build_kind: broker.build_kind, mock_mode: broker.mock_mode, store: &broker.native_store }) {
         if !broker.mock_mode && result.is_ok() {
