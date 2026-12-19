@@ -106,6 +106,19 @@ impl RunnerLease {
     }
 }
 
+/// Parse an optional runner-action options object. A present but malformed
+/// lease is a stale-run refusal, never the legacy no-lease path.
+pub fn runner_action_lease(options: Option<&Value>) -> Result<Option<RunnerLease>, String> {
+    let Some(options) = options else { return Ok(None); };
+    let invalid = || StaleRunError::new(StaleRunCode::LeaseMissing, "")
+        .with_reason("invalid runner lease").to_string();
+    let object = options.as_object().ok_or_else(invalid)?;
+    let value = object.get("runnerLease").ok_or_else(invalid)?;
+    let lease: RunnerLease = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+    lease.validate().map_err(|_| invalid())?;
+    Ok(Some(lease))
+}
+
 /// Why a runner action was refused. The shape is the typed stale-run error:
 /// a fixed code plus the correlation values the caller needs to stop retrying.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,10 +259,19 @@ struct LeaseBook {
 #[derive(Clone, Default)]
 pub struct RunnerLeases {
     inner: Arc<Mutex<LeaseBook>>,
+    coordinator: Arc<Mutex<()>>,
 }
 
 impl RunnerLeases {
     pub fn new() -> Self { Self::default() }
+
+    /// Serialize a runner state/evidence mutation with lease revocation.
+    /// Callers validate inside the closure and keep the guard until the
+    /// mutation finishes, so takeover cannot revoke between check and effect.
+    pub fn with_action<T>(&self, action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let _guard = lock(&self.coordinator);
+        action()
+    }
 
     /// Issue (or return) the run's lease. A revoked run is never re-leased:
     /// that is what stops a reloaded renderer from inheriting ownership.
@@ -345,6 +367,25 @@ impl RunnerLeases {
     /// old lease, a forged higher one, or none - is refused. Idempotent: a
     /// second revoke returns the recorded decision instead of bumping again.
     pub fn revoke(&self, run_id: &str, reason: &str, at_ms: u64)
+        -> Result<Revocation, StaleRunError> {
+        let _coordinator = lock(&self.coordinator);
+        self.revoke_locked(run_id, reason, at_ms)
+    }
+
+    /// Revoke the active window and its durable sweep without allowing an
+    /// evidence clear between the two decisions. A missing primary lease
+    /// leaves the second run untouched.
+    pub fn revoke_pair(&self, primary: &str, durable: Option<&str>, reason: &str, at_ms: u64)
+        -> (Result<Revocation, StaleRunError>, Option<Result<Revocation, StaleRunError>>) {
+        let _coordinator = lock(&self.coordinator);
+        let first = self.revoke_locked(primary, reason, at_ms);
+        let second = if first.is_ok() {
+            durable.filter(|id| *id != primary).map(|id| self.revoke_locked(id, reason, at_ms))
+        } else { None };
+        (first, second)
+    }
+
+    fn revoke_locked(&self, run_id: &str, reason: &str, at_ms: u64)
         -> Result<Revocation, StaleRunError> {
         let mut book = lock(&self.inner);
         let Some(state) = book.runs.get_mut(run_id) else {
@@ -1065,6 +1106,22 @@ mod tests {
     use std::collections::VecDeque;
 
     fn lease() -> RunnerLease { RunnerLease { run_id: "run-7".into(), generation: 1 } }
+
+    #[test]
+    fn takeover_revokes_window_and_durable_run_together() {
+        let leases = RunnerLeases::new();
+        let window = leases.issue("window-1").unwrap();
+        leases.issue("sweep-1").unwrap();
+        let (first, second) = leases.revoke_pair("window-1", Some("sweep-1"), "timeout", 5);
+        assert!(first.is_ok() && second.unwrap().is_ok());
+        assert_eq!(leases.validate(Some(&window)).unwrap_err().code, StaleRunCode::Revoked);
+        assert_eq!(leases.validate_active("sweep-1", None).unwrap_err().code, StaleRunCode::Revoked);
+        let fresh = RunnerLeases::new();
+        fresh.issue("sweep-2").unwrap();
+        let (first, second) = fresh.revoke_pair("missing", Some("sweep-2"), "timeout", 5);
+        assert!(first.is_err() && second.is_none());
+        assert!(fresh.validate_active("sweep-2", None).is_ok());
+    }
 
     fn ack(challenge: &LivenessChallenge) -> LivenessAck {
         LivenessAck { challenge_id: challenge.challenge_id.clone(),

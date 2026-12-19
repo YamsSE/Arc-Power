@@ -4845,11 +4845,15 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
     }
     if arc_power_tauri::backend::stability_runtime::StabilityRuntime::should_handle(&channel, broker.mock_mode) {
         let Some(service) = broker.stability.clone() else { return Err("Stability test is unavailable".into()); };
+        let admissions = broker.tuning_admissions.clone();
         let channel = channel.clone();
         let args = args.clone();
         let active_invocation = active_invocation.clone();
         return tauri::async_runtime::spawn_blocking(move || {
             let _active_invocation = active_invocation;
+            let _admission = if channel == "stability-run-cancel" {
+                Some(admissions.admit().map_err(|_| "stale-run:takeover-in-progress runId=unknown".to_owned())?)
+            } else { None };
             service.handle(&channel, &args)
                 .and_then(|value| arc_power_tauri::backend::wire::encode_json(&value))
         }).await.map_err(|error| error.to_string())?;
@@ -5063,7 +5067,7 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         // Clearing is a runner action on recovery evidence: a revoked or
         // takeover-owned generation may not erase it, and an unresolved
         // takeover owns it until it settles.
-        return native_checkpoint::clear_sweep_journal_for_runner(&broker)
+        return native_checkpoint::clear_sweep_journal_for_runner(&broker, &args)
             .and_then(|value| arc_power_tauri::backend::wire::encode_json(&value));
     }
     if let Some(result) = arc_power_tauri::backend::services::invoke(&channel, &args,
@@ -6390,8 +6394,9 @@ fn begin_render_fault_takeover(
     //    Stability window's lease and the durable checkpoint run's lease are
     //    revoked, so no id form can reauthorize the runner.
     let leases = stability.leases();
-    let mut revoke = |run_id: &str| -> bool {
-        match leases.revoke(run_id, "liveness-timeout", at_ms) {
+    let report_revoke = |run_id: &str, result: Result<arc_power_tauri::backend::tuning_takeover::Revocation,
+        arc_power_tauri::backend::tuning_takeover::StaleRunError>| -> bool {
+        match result {
             Ok(revocation) => {
                 append_diagnostic("auto-oc.log", &format!(
                     "{} pid={} event=takeover-revoke runId={} previousGeneration={} revokedGeneration={}",
@@ -6409,9 +6414,11 @@ fn begin_render_fault_takeover(
             }
         }
     };
-    if !revoke(&challenge.run_id) { return; }
-    if let Some((run_id, _)) = &checkpoint_run {
-        if run_id != &challenge.run_id { revoke(run_id); }
+    let durable = checkpoint_run.as_ref().map(|(run_id, _)| run_id.as_str());
+    let (primary, secondary) = leases.revoke_pair(&challenge.run_id, durable, "liveness-timeout", at_ms);
+    if !report_revoke(&challenge.run_id, primary) { return; }
+    if let (Some(run_id), Some(result)) = (durable, secondary) {
+        report_revoke(run_id, result);
     }
     // 2. Finish the run: the recovery admission refuses while one is active.
     //    A runner that acknowledged in the race keeps its run.

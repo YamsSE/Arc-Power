@@ -604,6 +604,31 @@ impl AutoOcJournalStore {
         self.file.remove()
     }
 
+    /// Runner clear must not consume a later update to the same journal.
+    pub fn clear_if_unchanged(&self, expected: &Journal) -> Result<(), String> {
+        let _guard = self.guard()?;
+        let current = self.read_locked()?.ok_or("the journal changed before it could be cleared")?;
+        if current.stage.as_deref() == Some("manual") && journal_pending(&current) {
+            return Err("the manual tuning-revert lease is pending; it can only be completed by its owner".into());
+        }
+        if current != *expected { return Err("the journal changed before it could be cleared".into()); }
+        self.clear_restore_provenance_locked(&current.run_id)?;
+        self.file.remove()
+    }
+
+    /// Preserve a journal created after an earlier empty inspection.
+    pub fn clear_if_absent(&self) -> Result<(), String> {
+        let _guard = self.guard()?;
+        if self.read_locked()?.is_some() {
+            return Err("the journal changed before it could be cleared".into());
+        }
+        if let Some(run_id) = self.read_provenance_file().ok()
+            .and_then(|file| file.records.iter().find(|r| !r.retired).map(|r| r.run_id.clone())) {
+            self.clear_restore_provenance_locked(&run_id)?;
+        }
+        self.file.remove()
+    }
+
     /// Remove a journal that is not a pending manual lease. A pending manual
     /// lease belongs to the revert finalizer and can only be completed by
     /// `complete_manual_lease`.
@@ -2668,6 +2693,19 @@ mod tests {
         let current = store.read().unwrap().unwrap();
         assert_eq!(current.stage.as_deref(), Some("manual"));
         assert_eq!(current.run_id, "run-1");
+    }
+
+    #[test]
+    fn runner_clear_refuses_a_same_phase_journal_changed_after_inspection() {
+        let temp = Temp::new();
+        let store = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+        store.write(&record("applying")).unwrap();
+        let inspected = store.read().unwrap().unwrap();
+        let mut changed = record("applying");
+        changed["targetMhz"] = json!(75);
+        store.write(&changed).unwrap();
+        assert!(store.clear_if_unchanged(&inspected).unwrap_err().contains("changed"));
+        assert_eq!(store.read().unwrap().unwrap().target_mhz, 75);
     }
 
     #[test]

@@ -551,39 +551,61 @@ pub fn note_unaccounted_mutation(store: &TuningCheckpointStore, reason: &str, at
     let _ = store.note_unaccounted(reason, at_ms);
 }
 
-/// Clear the sweep journal for a runner action. The pending record names its
-/// run, so the caller needs no second copy: a revoked or takeover-owned
-/// generation is refused, an unreadable record is kept as evidence, and an
-/// unresolved takeover keeps ownership until it settles.
+/// Clear the sweep journal for a runner action. Validate any presented window
+/// lease and independently fence the pending durable run. An unreadable record
+/// or unresolved takeover keeps the evidence until it can safely settle.
 pub fn clear_sweep_journal_for_runner(
     broker: &std::sync::Arc<crate::Broker>,
+    args: &Value,
 ) -> Result<Value, String> {
-    use arc_power_tauri::backend::{
-        auto_oc,
-        auto_oc_journal::{inspect_pending, PendingJournal},
+    let items = match wire::decode(args)? {
+        wire::WireValue::Array(items) if items.len() <= 1 => items,
+        _ => return Err("stale-run:lease-missing runId=unknown".into()),
     };
-    let store = broker.native_store.auto_oc_journal();
-    match inspect_pending(&store) {
-        PendingJournal::Exact(journal) if auto_oc::journal_pending(&journal) => {
-            if let Some(stability) = broker.stability.as_ref() {
-                stability.leases().validate_active(&journal.run_id, None)
-                    .map_err(|error| format!("auto-oc-journal-clear: {error}"))?;
-            }
+    let options = match items.first() {
+        None | Some(wire::WireValue::Undefined) => None,
+        Some(value) => Some(value.clone().into_json().map_err(|_| "stale-run:lease-missing runId=unknown".to_owned())?),
+    };
+    let presented = arc_power_tauri::backend::tuning_takeover::runner_action_lease(options.as_ref())?;
+    let leases = broker.stability.as_ref().map(|stability| stability.leases()).unwrap_or_default();
+    clear_sweep_journal_checked(broker.native_store.auto_oc_journal(),
+        broker.native_store.tuning_checkpoint(), &leases, &broker.tuning_admissions, presented.as_ref())
+}
+
+fn clear_sweep_journal_checked(
+    store: &arc_power_tauri::backend::auto_oc_journal::AutoOcJournalStore,
+    checkpoint: &TuningCheckpointStore,
+    leases: &RunnerLeases,
+    admissions: &WriteAdmissions,
+    presented: Option<&RunnerLease>,
+) -> Result<Value, String> {
+    use arc_power_tauri::backend::{auto_oc, auto_oc_journal::{inspect_pending, PendingJournal}};
+    let _admission = admissions.admit()
+        .map_err(|_| "stale-run:takeover-in-progress runId=unknown".to_owned())?;
+    leases.with_action(|| {
+        if let Some(lease) = presented {
+            leases.validate(Some(lease)).map_err(|error| error.to_string())?;
         }
-        PendingJournal::Unreadable(error) => return Err(format!(
-            "auto-oc-journal-clear: the journal is unreadable ({error}); evidence is kept")),
-        _ => {}
-    }
-    match broker.native_store.tuning_checkpoint().takeover() {
-        Ok(Some(takeover)) if takeover.blocks_tuning() => return Err(format!(
-            "auto-oc-journal-clear: takeover {} is unresolved ({}); evidence is kept",
-            takeover.takeover_id, takeover.phase.as_str())),
-        Ok(_) => {}
-        Err(error) => return Err(format!(
-            "auto-oc-journal-clear: the tuning checkpoint is unreadable ({error}); evidence is kept")),
-    }
-    store.clear()?;
-    Ok(Value::Null)
+        let journal = match inspect_pending(store) {
+            PendingJournal::Exact(journal) if auto_oc::journal_pending(&journal) => {
+                leases.validate_active(&journal.run_id, None).map_err(|error| error.to_string())?;
+                Some(journal)
+            }
+            PendingJournal::Unreadable(error) => return Err(format!(
+                "auto-oc-journal-clear: the journal is unreadable ({error}); evidence is kept")),
+            PendingJournal::Exact(journal) => Some(journal),
+            PendingJournal::None => None,
+        };
+        match checkpoint.takeover() {
+            Ok(Some(takeover)) if takeover.blocks_tuning() => return Err(format!(
+                "stale-run:takeover-in-progress runId={}", takeover.run_id)),
+            Ok(_) => {}
+            Err(error) => return Err(format!(
+                "auto-oc-journal-clear: the tuning checkpoint is unreadable ({error}); evidence is kept")),
+        }
+        match journal { Some(journal) => store.clear_if_unchanged(&journal)?, None => store.clear_if_absent()? }
+        Ok(Value::Null)
+    })
 }
 
 #[cfg(test)]
@@ -643,6 +665,60 @@ mod tests {
         let store = TuningCheckpointStore::new(temp.0.clone()).unwrap();
         store.begin_sweep(&identity(), &binding(), &tuple(), 10, true).unwrap();
         (temp, store)
+    }
+
+    #[test]
+    fn presented_runner_clear_fences_evidence_and_preserves_legacy_fence() {
+        use arc_power_tauri::backend::auto_oc_journal::AutoOcJournalStore;
+        use arc_power_tauri::backend::tuning_takeover::runner_action_lease;
+        let (temp, checkpoint) = prepared_store();
+        let journal = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+        let record = serde_json::json!({
+            "schemaVersion": 1, "runId": "run-7", "deviceKey": "pci:0x8086:0xe20b@3:0.0",
+            "phase": "applying", "attempt": 0, "targetMhz": 50, "lastVerifiedMhz": 0,
+            "stage": "pl", "stockPowerLimit": 140.0, "stockTempLimit": 85.0,
+            "stockFanMode": "auto", "startedAt": "2026-12-08T00:00:00Z", "updatedAt": "2026-12-08T00:00:01Z"
+        });
+        journal.write(&record).unwrap();
+        let leases = RunnerLeases::new();
+        leases.issue("run-7").unwrap();
+        let lease = leases.issue("stability-7").unwrap();
+        let admissions = WriteAdmissions::new();
+        let stale = RunnerLease { generation: lease.generation + 1, ..lease.clone() };
+        assert!(clear_sweep_journal_checked(&journal, &checkpoint, &leases, &admissions, Some(&stale))
+            .unwrap_err().contains("stale-run:generation-mismatch"));
+        assert!(runner_action_lease(Some(&serde_json::json!({"runnerLease":{"runId":"stability-7"}})))
+            .unwrap_err().starts_with("stale-run:"));
+        assert!(journal.read().unwrap().is_some());
+        assert!(admissions.begin_drain());
+        assert!(clear_sweep_journal_checked(&journal, &checkpoint, &leases, &admissions, Some(&lease))
+            .unwrap_err().contains("stale-run:takeover-in-progress"));
+        assert!(journal.read().unwrap().is_some());
+        admissions.cancel_drain().unwrap();
+        leases.revoke("stability-7", "timeout", 1).unwrap();
+        assert!(clear_sweep_journal_checked(&journal, &checkpoint, &leases, &admissions, Some(&lease))
+            .unwrap_err().contains("stale-run:revoked"));
+        leases.revoke("run-7", "timeout", 1).unwrap();
+        assert!(clear_sweep_journal_checked(&journal, &checkpoint, &leases, &admissions, None)
+            .unwrap_err().contains("stale-run:revoked"));
+        assert!(journal.read().unwrap().is_some());
+        let fresh = RunnerLeases::new();
+        fresh.issue("run-7").unwrap();
+        let fresh_lease = fresh.issue("stability-8").unwrap();
+        checkpoint.record_takeover(&TakeoverRecord::new("takeover-1", "run-7", 1,
+            TakeoverReason::LivenessTimeout, 5).unwrap()).unwrap();
+        assert!(clear_sweep_journal_checked(&journal, &checkpoint, &fresh, &admissions, Some(&fresh_lease))
+            .unwrap_err().contains("stale-run:takeover-in-progress"));
+        assert!(journal.read().unwrap().is_some());
+        checkpoint.clear_takeover("takeover-1").unwrap_err(); // unresolved takeovers stay durable
+        let (temp2, checkpoint2) = prepared_store();
+        let journal2 = AutoOcJournalStore::new(temp2.0.clone()).unwrap();
+        journal2.write(&record).unwrap();
+        assert!(clear_sweep_journal_checked(&journal2, &checkpoint2, &fresh, &admissions, Some(&fresh_lease)).is_ok());
+        assert!(journal2.read().unwrap().is_none());
+        journal2.write(&record).unwrap();
+        assert!(clear_sweep_journal_checked(&journal2, &checkpoint2, &fresh, &admissions, None).is_ok());
+        assert!(journal2.read().unwrap().is_none());
     }
 
     struct FakeIo {

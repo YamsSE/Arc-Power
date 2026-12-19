@@ -872,6 +872,13 @@ answers "may this runner still act on it". It is implemented by
 - `auto-oc-journal-clear` is a runner action too: it validates the pending
   record's run and refuses while a takeover record is unresolved or the
   journal/checkpoint is unreadable (evidence is kept, never guessed away).
+- The Auto Tuning renderer presents its host-issued Stability lease in the
+  optional `runnerLease` options on cancel and journal clear, including result
+  review. The host rejects malformed, revoked or stale presented leases, and
+  independently fences the durable journal run when the lease is absent. A
+  lease is never reconstructed from a journal. Cancel and clear retain an
+  admission guard and serialize their check/effect with lease revocation;
+  journal removal also verifies the inspected record still matches.
 - A run that was never leased keeps the legacy path: the older renderer sends
   no lease, and the host must not break it while the renderer adoption lands.
 

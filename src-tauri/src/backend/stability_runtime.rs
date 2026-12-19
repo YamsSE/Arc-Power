@@ -1233,7 +1233,10 @@ impl StabilityRuntime {
         match channel {
             "stability-run-start" => self.start(&start_payload(channel, args)?),
             "stability-run-status" => Ok(self.status(run_id_arg(channel, args)?.as_deref()).unwrap_or(Value::Null)),
-            "stability-run-cancel" => self.cancel_admitted(run_id_arg(channel, args)?.as_deref()),
+            "stability-run-cancel" => {
+                let (run_id, lease) = cancel_args(args)?;
+                self.cancel_admitted(run_id.as_deref(), lease.as_ref())
+            },
             "stability-run-liveness-ack" => {
                 let ack = liveness_ack_arg(args)?;
                 Ok(self.acknowledge_liveness(&ack).to_json())
@@ -1684,14 +1687,25 @@ impl StabilityRuntime {
     /// Cancel admission: a runner action that moves run state. A revoked or
     /// takeover-owned run is refused with the typed stale-run error and its
     /// state is untouched; status stays readable.
-    fn cancel_admitted(&self, run_id: Option<&str>) -> Result<Value, String> {
-        let active_id = self.inner.active.lock().ok().and_then(|slot| slot.clone())
-            .map(|run| run.id.clone());
-        let id = run_id.map(str::to_owned).or(active_id);
-        if let Some(id) = &id {
-            self.inner.leases.validate_active(id, None).map_err(|error| error.to_string())?;
-        }
-        Ok(self.cancel(run_id))
+    fn cancel_admitted(&self, run_id: Option<&str>, presented: Option<&RunnerLease>) -> Result<Value, String> {
+        self.inner.leases.with_action(|| {
+            let active_id = self.inner.active.lock().ok().and_then(|slot| slot.clone())
+                .map(|run| run.id.clone());
+            let id = run_id.filter(|id| !id.is_empty()).map(str::to_owned).or(active_id);
+            if let Some(lease) = presented {
+                self.inner.leases.validate(Some(lease)).map_err(|error| error.to_string())?;
+                if id.as_deref() != Some(lease.run_id.as_str()) {
+                    return Err(format!("stale-run:run-mismatch runId={}", lease.run_id));
+                }
+            }
+            if let Some(id) = &id {
+                self.inner.leases.validate_active(id, None).map_err(|error| error.to_string())?;
+            }
+            match id {
+                Some(id) => Ok(self.cancel(Some(&id))),
+                None => Ok(self.inner.pending_revert_report(None).unwrap_or(Value::Null)),
+            }
+        })
     }
 
     /// Record a WebView2 process failure against the ACTIVE run and fail that
@@ -3502,6 +3516,22 @@ fn liveness_ack_arg(args: &Value) -> Result<LivenessAck, String> {
     LivenessAck::parse(&value)
 }
 
+fn cancel_args(args: &Value) -> Result<(Option<String>, Option<RunnerLease>), String> {
+    let WireValue::Array(items) = wire::decode(args)? else { return Err("Expected argument array".into()); };
+    if items.len() > 2 { return Err("stability-run-cancel takes at most two arguments".into()); }
+    let run_id = match items.first() {
+        None | Some(WireValue::Undefined) | Some(WireValue::Null) => None,
+        Some(WireValue::String(value)) => Some(value.clone()),
+        _ => return Err("stability-run-cancel: run id must be a string".into()),
+    };
+    let options = match items.get(1) {
+        None | Some(WireValue::Undefined) => None,
+        Some(value) => Some(value.clone().into_json().map_err(|_| "stale-run:lease-missing runId=unknown".to_owned())?),
+    };
+    let lease = super::tuning_takeover::runner_action_lease(options.as_ref())?;
+    Ok((run_id, lease))
+}
+
 fn run_id_arg(channel: &str, args: &Value) -> Result<Option<String>, String> {
     let WireValue::Array(items) = wire::decode(args)? else { return Err("Expected argument array".into()); };
     if items.len() > 1 { return Err(format!("{channel} takes at most one run id")); }
@@ -4996,10 +5026,28 @@ mod tests {
     }
 
     #[test]
+    fn cancel_presented_lease_fences_stale_or_malformed_actions() {
+        let h = default_harness();
+        let started = h.runtime.start(&start_payload(500, 30)).unwrap();
+        let run_id = started["runId"].as_str().unwrap().to_owned();
+        let lease = started["runnerLease"].clone();
+        let payload = |lease: Value| wire::encode_json(&json!([run_id, {"runnerLease": lease}])).unwrap();
+        h.runtime.leases().issue("other-run").unwrap();
+        for invalid in [json!({"runId":run_id,"generation":999}), json!({"runId":run_id}),
+            json!({"runId":run_id,"generation":0}), json!({"runId":"other-run","generation":1})] {
+            let error = h.runtime.handle("stability-run-cancel", &payload(invalid)).unwrap_err();
+            assert!(error.starts_with("stale-run:"), "{error}");
+            assert_eq!(h.runtime.status(Some(&run_id)).unwrap()["state"], json!("running"));
+        }
+        assert_eq!(h.runtime.handle("stability-run-cancel", &payload(lease)).unwrap()["outcome"], json!("cancelled"));
+    }
+
+    #[test]
     fn a_revoked_run_may_observe_status_but_never_cancel() {
         let h = default_harness();
         let started = h.runtime.start(&start_payload(500, 30)).unwrap();
         let run_id = started["runId"].as_str().unwrap().to_owned();
+        let lease = started["runnerLease"].clone();
         h.runtime.leases().revoke(&run_id, "liveness-timeout", 1).unwrap();
         // Status stays observable during the takeover...
         assert_eq!(h.runtime.status(Some(&run_id)).unwrap()["runId"], json!(run_id));
@@ -5007,6 +5055,9 @@ mod tests {
         let error = h.runtime.handle("stability-run-cancel",
             &wire::encode_json(&json!([run_id])).unwrap()).unwrap_err();
         assert!(error.starts_with("stale-run:"), "{error}");
+        let error = h.runtime.handle("stability-run-cancel",
+            &wire::encode_json(&json!([run_id, {"runnerLease": lease}])).unwrap()).unwrap_err();
+        assert!(error.starts_with("stale-run:revoked"), "{error}");
         assert!(h.runtime.status(Some(&run_id)).is_some(), "the run was not cancelled");
     }
 

@@ -290,6 +290,8 @@ export interface StabilityLivenessChallenge {
 
 export type StabilityLivenessAck = Pick<StabilityLivenessChallenge, 'challengeId' | 'runId' | 'generation'>;
 export interface StabilityLivenessAckResult { accepted: boolean; reason?: string }
+export interface RunnerLease { runId: string; generation: number }
+export interface RunnerActionOptions { runnerLease?: RunnerLease }
 
 export interface ArcPowerApi {
   health(): Promise<HealthReport>;
@@ -402,7 +404,7 @@ export interface ArcPowerApi {
   telemetryStop(deviceId: number | null, options?: { expectReplacement?: boolean }): Promise<void>;
   stabilityRunStart(payload: StabilityRunRequest): Promise<StabilityRunStatus>;
   stabilityRunStatus(runId?: string): Promise<StabilityRunStatus | null>;
-  stabilityRunCancel(runId?: string): Promise<StabilityReport | StabilityRunStatus | null>;
+  stabilityRunCancel(runId?: string, options?: RunnerActionOptions): Promise<StabilityReport | StabilityRunStatus | null>;
   stabilityRunLivenessAck(ack: StabilityLivenessAck): Promise<StabilityLivenessAckResult>;
   stabilityReportsList(): Promise<StabilityReport[]>;
   stabilityReportLatest(): Promise<StabilityReport | null>;
@@ -591,7 +593,7 @@ export interface ArcPowerApi {
   /** Durable Auto-OC sweep journal (developer live test; null when absent). */
   autoOcJournalGet(): Promise<AutoOcJournal | null>;
   autoOcJournalWrite(journal: AutoOcJournal): Promise<AutoOcJournal>;
-  autoOcJournalClear(): Promise<null>;
+  autoOcJournalClear(options?: RunnerActionOptions): Promise<null>;
   driverMonitorStatus(): Promise<DriverMonitorStatus>;
   driverMonitorCheck(): Promise<DriverMonitorStatus & { changes: unknown[] }>;
   gamesScan(): Promise<{ apps: GameApplication[]; error?: string; sidecarError?: string }>;

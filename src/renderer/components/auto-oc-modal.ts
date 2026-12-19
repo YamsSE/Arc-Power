@@ -38,6 +38,7 @@ import { formatAutoTuningSummary, formatRowFailure } from '../pure/window-verdic
 import { formatValidationRowFailure } from '../pure/validation-terminal.ts';
 import { toWindowStatus } from '../pure/window-status.ts';
 import { createRunnerLiveness } from '../pure/runner-liveness.ts';
+import { createRunnerActions } from '../pure/runner-actions.ts';
 import { coreVramTempCell } from '../pure/temp-display.ts';
 import {
   AUTO_TUNING_UNSUPPORTED_NOTE, autoOcEntryVisible, autoOcLiveRunAllowed, autoTuningModelOf,
@@ -473,6 +474,7 @@ export function showAutoOcModal(
   let status: AutoOcStatus | null = null;
   let lastProfile: AutoOcProfile | null = null;
   let lastMessage = '';
+  const runnerActions = createRunnerActions(api, (message) => toast('warn', 'Auto Tuning recovery', message));
   let scanMode: 'core' | 'vf' = options?.initialMode ?? 'core';
   // Optional VRAM stage, ON by default for every run this modal opens.
   // Per-open state only: never persisted, so reopening always starts
@@ -721,6 +723,7 @@ export function showAutoOcModal(
 
   const resultOps = createDeferredResultOperations({
     api, currentBinding,
+    clearJournal: () => runnerActions.clear(),
     selection: () => ({ deviceId: device?.id ?? null, expectedTarget }),
     applyPatch, applyWithDeadline,
     cleanupPending: isVfCleanupLatched,
@@ -1747,7 +1750,7 @@ export function showAutoOcModal(
       journal: async (entry: AutoOcJournalEntry) => {
         await writeJournal(runId, startedAt, entry);
       },
-      clearJournal: async () => { await api.autoOcJournalClear(); },
+      clearJournal: async () => { await runnerActions.clear(); },
       applyControl: async (stage, value) => {
         const key = CONTROL_KEY[stage];
         const raw = units[stage].toRaw(value);
@@ -1826,6 +1829,7 @@ export function showAutoOcModal(
           ...(options?.loadProfile === undefined ? {} : { loadProfile: options.loadProfile }),
         });
         noteRunnerLease(run);
+        runnerActions.observe(run);
         liveness.adopt(run);
         return run.runId;
       },
@@ -1833,6 +1837,7 @@ export function showAutoOcModal(
         const cached = lastSoak.get(runId) ?? null;
         const polled = await api.stabilityRunStatus(runId).catch(() => null);
         if (polled) liveness.observe(polled);
+        if (polled) runnerActions.observe(polled);
         // An id the host no longer tracks answers `state: 'unknown'`, never
         // null. Treat it as "no data" (the cached/pushed proof still wins)
         // instead of mapping it to 'running' and stalling the step forever.
@@ -1889,7 +1894,7 @@ export function showAutoOcModal(
         }
         return status;
       },
-      cancelSoak: async (runId) => { await api.stabilityRunCancel(runId); },
+      cancelSoak: async (runId) => { await runnerActions.cancel(runId); },
       readVram: async () => {
         if (!device) return null;
         const live = await api.getCurrentSettings(device.id).catch(() => null);
@@ -2236,6 +2241,7 @@ export function showAutoOcModal(
       return;
     }
     running = true;
+    runnerActions.reset();
     cancelled = false;
     status = null;
     lastProfile = null;
@@ -2880,6 +2886,7 @@ export function showAutoOcModal(
       return;
     }
     undervoltRun = true;
+    runnerActions.reset();
     undervoltCancelled = false;
     undervoltStatus = null;
     lastMessage = 'Starting the VF Undervolt…';
@@ -2932,7 +2939,7 @@ export function showAutoOcModal(
           },
         });
       },
-      clearJournal: async () => { await api.autoOcJournalClear(); },
+      clearJournal: async () => { await runnerActions.clear(); },
       startSession: async (seconds, options) => {
         liveness.beginStart();
         const run = await api.stabilityRunStart({
@@ -2943,6 +2950,7 @@ export function showAutoOcModal(
           ...(options?.probeInterval === undefined ? {} : { probeInterval: options.probeInterval }),
         });
         liveness.adopt(run);
+        runnerActions.observe(run);
         return run.runId;
       },
       pollSession: async (id) => {
@@ -2951,6 +2959,7 @@ export function showAutoOcModal(
           device ? api.telemetryLatest(device.id).catch(() => null) : Promise.resolve(null),
         ]);
         if (latest) liveness.observe(latest);
+        if (latest) runnerActions.observe(latest);
         // `state: 'unknown'` is the host saying "no such run", not a live sample.
         if (!latest || latest.state === 'unknown') return null;
         const total = Number(latest.whea?.errorCount ?? 0);
@@ -3005,7 +3014,7 @@ export function showAutoOcModal(
           workloadUniqueBytesPerSec: latest.workloadUniqueBytesPerSec ?? null,
         };
       },
-      cancelSession: async (id) => { await api.stabilityRunCancel(id).catch(() => undefined); },
+      cancelSession: async (id) => { await runnerActions.cancel(id); },
       applyCurve: async (curve, previous) => {
         const response = await applyPatch({
           vfCurve: curve, vfCurveBaseline: previous, vfCurveSearchAdmission: true,
