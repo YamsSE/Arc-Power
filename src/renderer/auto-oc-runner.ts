@@ -1828,12 +1828,12 @@ export async function runAutoOc(
         : null;
 
     /** Put the chosen VRAM value back; the final validation runs on it. */
-    const applyVramValue = async (value: number, requireReadback = false): Promise<boolean> => {
+    const applyVramValue = async (value: number): Promise<boolean> => {
       try {
         await api.journal({ phase: 'step-back', stage: 'vram', target: value, lastVerifiedMhz: status.lastVerifiedMhz });
         await api.applyControl('vram', value);
         const live = api.readVram ? await api.readVram().catch(() => null) : null;
-        if (requireReadback && (typeof live !== 'number' || !Number.isFinite(live))) {
+        if (typeof live !== 'number' || !Number.isFinite(live)) {
           throw new Error('the VRAM read-back is unavailable');
         }
         if (typeof live === 'number' && Number.isFinite(live) && Math.abs(live - value) > 0.5) {
@@ -2198,7 +2198,7 @@ export async function runAutoOc(
       }
       await settleRecovery(runId, null);
     }
-    if (!await applyVramValue(lastGood, true)) return false;
+    if (!await applyVramValue(lastGood)) return false;
     status.vramEffectiveMhz = lastGood;
     winners.vram = lastGood;
     status.vramValidated = typeof stock === 'number' && lastGood > stock + 1e-9;

@@ -206,6 +206,32 @@ test('combined VRAM validation TDR stops instead of testing a lower tuple', asyn
   assert.equal(status.steps.filter((row) => row.finalValidation).length, 1);
 });
 
+test('OC validation fallback requires independent VRAM readback', async () => {
+  const vramPlan = hostPlan([25, 50]);
+  vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425, 2450] };
+  let firstValidation = null, failed = false, fallbackWrite = false;
+  const rig = hostRig((run) => {
+    if (run.seconds === 90) {
+      firstValidation ??= run.id;
+      if (run.id === firstValidation && run.polls >= 3) {
+        failed = true;
+        return hostTerminal({ outcome: 'artifact', artifactErrorCount: 1, verdictClass: 'setting' });
+      }
+    }
+    return null;
+  });
+  const apply = rig.api.applyControl;
+  const read = rig.api.readVram;
+  rig.api.applyControl = async (stage, value) => { if (failed && stage === 'vram' && value === 2425) fallbackWrite = true; await apply(stage, value); };
+  rig.api.readVram = async () => fallbackWrite ? null : read();
+  const status = await runAutoOc(vramPlan, baseline, rig.api, rig.options);
+  assert.equal(fallbackWrite, true);
+  assert.notEqual(status.phase, 'completed');
+  assert.equal(status.resultReady, false);
+  assert.equal(status.cleanupPending, true);
+  assert.equal(status.steps.filter((row) => row.finalValidation).length, 1);
+});
+
 test('OC cancels within one second of a fresh VRAM artifact', async () => {
   const vramPlan = hostPlan([25, 50]);
   vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425] };
