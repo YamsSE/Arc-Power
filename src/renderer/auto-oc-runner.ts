@@ -1907,7 +1907,6 @@ export async function runAutoOc(
     let winner = stock;
     let anyPassed = false;
     let vramSessionEnded = false;
-    const vramStep = Number(vramStagePlan.stepSize ?? 0);
     let previousMem = typeof stock === 'number' && Number.isFinite(stock) ? stock : null;
     const vramCause = (window: CoreWindowResult): VramStepBackCause => {
       if (window.outcome === 'hung' || window.abortReason === 'workload-hung' || window.abortReason === 'workload-stalled') return 'workload-hung';
@@ -1964,8 +1963,6 @@ export async function runAutoOc(
     setStage('vram', { state: 'running', winner: stock, detail: null });
     let vramStopped: string | null = null;
     let vramBenignStop = false;
-    let vramRecoveryPassed = false;
-    let provenTuple: { core: number; vram: number } | null = null;
     const passing: number[] = [];
     /**
      * Attribute a tail hang to the row that was applied when the feed died.
@@ -2075,6 +2072,25 @@ export async function runAutoOc(
         state: window.outcome === 'passed' ? 'passed' : window.outcome === 'unverified' ? 'unverified' : 'failed',
         hostNote: window.outcome === 'passed' && hostBenign(window),
       });
+      const fatalVram = classifyVramFailure({
+        outcome: window.outcome, abortReason: window.abortReason,
+        tdrDelta: window.tdr, wheaDelta: window.whea,
+        artifactDelta: window.artifactErrors, thresholdDelta: window.thresholds,
+        tempC: window.tempC, abortTemperatureC: plan.abortTemperatureC,
+        causes: window.causes, hostClass: window.hostClass,
+      });
+      if (fatalVram === 'fatal') {
+        const tdr = isTdrEvidence({ outcome: window.outcome, abortReason: window.abortReason, tdrDelta: window.tdr, causes: window.causes });
+        const detail = window.detail || 'A fatal hardware event ended the VRAM window.';
+        status.failure = { stage: 'vram', at: value, outcome: tdr ? 'tdr' : window.outcome, detail };
+        status.abortReason = detail;
+        status.message = detail;
+        status.validated = false;
+        status.finalValidatedMhz = null;
+        setStep(index, { state: 'failed', outcome: tdr ? 'tdr' : 'failed', detail, causes: window.causes });
+        fatalError = true;
+        return false;
+      }
       if (window.outcome === 'driver-fault') {
         const blame = window.faultBeforeWindow && previousRow >= 0 ? previousRow : index;
         const blamedValue = Number(status.steps[blame]?.value ?? value);
@@ -2105,138 +2121,6 @@ export async function runAutoOc(
         break;
       }
       if (window.outcome === 'cancelled') { cancelledByUser = true; return false; }
-      // Bounded escalation ladder for a VRAM-stage TDR (shared consecutive-
-      // failure counter with soft failures): 1st TDR -> VRAM one step back
-      // to the last verified value + 60 s retest; 2nd consecutive failure
-      // at that retest -> VRAM one additional step (or stock floor); 3rd ->
-      // core one step back at the reduced VRAM. A passing retest resets
-      // the counter; exhausting the ladder restores honestly (fatal).
-      if (isTdrEvidence({ outcome: window.outcome, abortReason: window.abortReason, tdrDelta: window.tdr, causes: window.causes })) {
-        consecutiveFailures += 1;
-        const stockKnown = typeof stock === 'number' && Number.isFinite(stock) ? stock : null;
-        if (stockKnown === null) {
-          const detail = 'TDR occurred at VRAM ' + value + ' MHz; the recovery floor is unavailable, so the tuple cannot be verified.';
-          status.abortReason = 'tdr: ' + detail;
-          status.failure = { stage: 'vram', at: value, outcome: 'tdr', detail };
-          setStep(index, { outcome: 'tdr', detail, causes: [{ kind: 'tdr' }] });
-          fatalError = true;
-          return false;
-        }
-        const copy = 'TDR occurred at VRAM ' + value + ' MHz; recovery retests are pending.';
-        setStep(index, { outcome: 'tdr', detail: copy, causes: [{ kind: 'tdr' }] });
-        status.failure = { stage: 'vram', at: value, outcome: 'tdr', detail: copy };
-        status.message = copy;
-        emit();
-        try { await api.cancelSoak(runId); } catch { /* already final */ }
-        const corePlanForLadder = plan.stages.find((stage) => stage.stage === 'core') ?? null;
-        const coreStepForLadder = Math.max(1, Number(corePlanForLadder?.stepSize ?? 25) || 25);
-        const coreFloorForLadder = typeof baseline.gpuFreqOffsetMhz === 'number' && Number.isFinite(baseline.gpuFreqOffsetMhz)
-          ? baseline.gpuFreqOffsetMhz : 0;
-        let coreNow = typeof winners.core === 'number' && Number.isFinite(winners.core) ? winners.core : 0;
-        const rungs = planEscalationLadder({
-          primary: coreNow, primaryFloor: coreFloorForLadder, primaryStep: coreStepForLadder,
-          vram: value, vramFloor: stockKnown, vramStep, vramAvailable: true,
-        }).slice(1);
-        let passedRung = false;
-        let lastDetail = copy;
-        let lastWasTdr = true;
-        for (const [rungIndex, rung] of rungs.entries()) {
-          const tuple = 'core ' + formatStageValue('core', rung.primary) + ', VRAM ' + (rung.vram ?? stockKnown) + ' MHz';
-          const row = status.steps.length;
-          status.steps.push({ stage: 'vram', value: rung.vram ?? stockKnown, state: 'pending', finalValidation: true,
-            label: 'Recovery ' + (rungIndex + 1) + '/' + rungs.length + ' — ' + tuple,
-            tableLabel: 'Recovery retest ' + (rungIndex + 1) + '/' + rungs.length + ' — ' + tuple,
-            chip: 'retest', chipValue: tuple });
-          status.activeIndex = row;
-          status.activeStage = 'vram';
-          status.message = 'Applying recovery tuple ' + tuple + '.';
-          setStep(row, { state: 'applying' });
-          if (cancelled()) { cancelledByUser = true; setStep(row, { state: 'skipped', detail: 'Cancelled before the recovery retest.' }); return false; }
-          if (rung.vram !== null) {
-            if (!await applyVramValue(rung.vram, true)) { setStep(row, { state: 'failed', detail: status.failure?.detail }); return false; }
-            winner = rung.vram;
-          }
-          // A TDR can reset core even when this rung asks for the previous
-          // value. applyControl's contract requires a verified read-back.
-          if (!await applyCoreValue(rung.primary)) { setStep(row, { state: 'failed', detail: status.failure?.detail }); return false; }
-          winners.core = rung.primary;
-          coreNow = rung.primary;
-          const liveVram = api.readVram ? await api.readVram().catch(() => null) : null;
-          if (typeof liveVram !== 'number' || !Number.isFinite(liveVram) || Math.abs(liveVram - (rung.vram ?? stockKnown)) > 0.5) {
-            const detail = 'The combined recovery tuple could not be verified after the core write.';
-            status.failure = { stage: 'vram', at: rung.vram ?? stockKnown, outcome: 'unverified', detail };
-            setStep(row, { state: 'unverified', detail });
-            fatalError = true;
-            return false;
-          }
-          let retest: SoakWindowResult;
-          try {
-            status.message = 'Testing recovery tuple ' + tuple + ' for 60 s.';
-            setStep(row, { state: 'soaking' });
-            retest = await soak(AUTO_OC_FINAL_VALIDATION_SEC, 'The VRAM TDR recovery retest', true, undefined, true);
-          } catch (error) {
-            const detail = error instanceof Error ? error.message : String(error);
-            status.abortReason = detail;
-            status.failure = { stage: 'vram', at: rung.vram ?? stockKnown, outcome: 'error', detail };
-            setStep(row, { state: 'failed', outcome: 'aborted', detail });
-            fatalError = true;
-            return false;
-          }
-          if (retest.outcome === 'cancelled') { cancelledByUser = true; setStep(row, { state: 'skipped', detail: retest.detail }); return false; }
-          const retestBenign = hostBenignPass(retest);
-          setStep(row, {
-            state: retest.outcome === 'passed' || retestBenign ? 'passed' : hostInconclusive(retest) ? 'unverified' : 'failed',
-            hostNote: retestBenign, outcome: retest.outcome,
-            detail: retest.detail, causes: retest.causes, evidence: retest.evidence, tempC: retest.tempC,
-            vramTempC: retest.vramTempC, wheaCount: retest.whea, tdrCount: retest.tdr, artifactCount: retest.artifact,
-          });
-          if (hostInconclusive(retest)) {
-            const note = hostNoteText(retest);
-            setStep(row, { state: 'unverified', causes: hostCauses(retest), detail: 'Unverified: ' + note + ' The ladder stops; the pre-sweep settings are restored.' });
-            status.failure = { stage: 'vram', at: rung.vram ?? stockKnown, outcome: 'unverified', detail: 'Unverified: ' + note };
-            hostUnverified = true;
-            fatalError = true;
-            return false;
-          }
-          if (retest.outcome === 'passed' || retestBenign) {
-            consecutiveFailures = 0;
-            vramRecoveryPassed = true;
-            provenTuple = { core: coreNow, vram: winner ?? stockKnown };
-            passedRung = true;
-            if (rung.rung === 'primary-1') {
-              // This 60 s IS the validation of the reduced tuple: accept it
-              // here instead of duplicating the same 60 s in validation.
-              const acceptedVram = winner ?? stockKnown;
-              winners.vram = acceptedVram;
-              status.vramEffectiveMhz = acceptedVram;
-              status.vramValidated = acceptedVram > stockKnown + 1e-9;
-              status.validated = true;
-              status.finalValidatedMhz = winners.core ?? coreNow;
-              const fmt = (num: number): string => (num > 0 ? '+' : '') + num + ' MHz';
-              status.keptMessage = 'Kept: core ' + fmt(winners.core ?? coreNow) + ', VRAM ' + acceptedVram + ' MHz — validated 60 s.';
-              status.message = status.keptMessage;
-              setStage('vram', { state: acceptedVram > stockKnown + 1e-9 ? 'passed' : 'held', winner: acceptedVram, detail: status.keptMessage });
-              return true;
-            }
-            break;
-          }
-          consecutiveFailures += 1;
-          lastWasTdr = isTdrEvidence({ outcome: retest.outcome, abortReason: retest.abortReason, tdrDelta: retest.tdr, causes: retest.causes });
-          lastDetail = retest.detail;
-          status.failure = { stage: 'vram', at: rung.vram ?? stockKnown, outcome: lastWasTdr ? 'tdr' : retest.outcome, detail: tuple + ': ' + retest.detail };
-        }
-        if (!passedRung) {
-          const detail = lastWasTdr
-            ? 'TDR/device-removed occurred repeatedly and the recovery ladder is exhausted at the floor tuple; restoring the pre-sweep settings.'
-            : lastDetail;
-          status.abortReason = (lastWasTdr ? 'tdr: ' : '') + detail;
-          status.failure = { stage: 'vram', at: status.steps[status.activeIndex]?.value ?? value, outcome: lastWasTdr ? 'tdr' : status.failure?.outcome ?? 'failed', detail: (status.steps[status.activeIndex]?.chipValue ?? '') + ': ' + detail };
-          fatalError = true;
-          return false;
-        }
-        vramStopped = 'TDR occurred at VRAM ' + value + ' MHz; a reduced combined tuple passed its recovery retest.';
-        break;
-      }
       if (hostInconclusive(window)) {
         const note = hostNoteText(window);
         setStep(index, { state: 'unverified', causes: hostCauses(window), detail: 'Unverified: ' + note + ' The VRAM ladder stops.' });
@@ -2393,7 +2277,7 @@ export async function runAutoOc(
     // O1 wiring: a VRAM-stage failure that stopped the stage (and was not
     // already counted by the TDR ladder loop) enters combined validation
     // as the first consecutive failure of the chain.
-    if (!vramRecoveryPassed && vramStopped !== null && !vramBenignStop) consecutiveFailures += 1;
+    if (vramStopped !== null && !vramBenignStop) consecutiveFailures += 1;
     if (cancelledByUser) return false;
     const lastGood = typeof winner === 'number' && Number.isFinite(winner) ? winner : null;
     if (lastGood === null) {
@@ -2441,19 +2325,6 @@ export async function runAutoOc(
     }));
     const candidateLimit = Math.max(1, Math.min(4, validationRowBudget - 1));
     const list = candidates.slice(0, candidateLimit);
-    if (provenTuple !== null && list[0] && list[0].c === provenTuple.core && list[0].v === provenTuple.vram) {
-      // The ladder retest already proved this exact tuple for 60 s: accept
-      // it in place instead of duplicating the identical validation top.
-      winners.core = list[0].c;
-      winners.vram = list[0].v;
-      status.vramEffectiveMhz = list[0].v;
-      status.validated = true;
-      status.finalValidatedMhz = list[0].c;
-      status.keptMessage = 'Kept: core ' + (list[0].c > 0 ? '+' : '') + list[0].c + ' MHz, VRAM ' + list[0].v + ' MHz — validated 60 s.';
-      status.message = status.keptMessage;
-      setStage('vram', { state: list[0].v > vramFloor ? 'passed' : 'held', winner: list[0].v, detail: status.message });
-      return true;
-    }
     let rowsLeft = validationRowBudget;
     let lastDetail = '';
     let currentCore = core;

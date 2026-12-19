@@ -47,71 +47,16 @@ async function scenario(retests = ['passed'], options = {}) {
   return { status, states, injected, retestCount, restored, recoveryCoreApplies, saved };
 }
 
-test('VRAM TDR recovery emits separate applying and soaking rows for its combined retest', async () => {
-  const { status, states, injected, recoveryCoreApplies } = await scenario();
+test('VRAM TDR is fatal and never starts a recovery retest or saves', async () => {
+  const { status, injected, retestCount, restored, recoveryCoreApplies, saved } = await scenario();
   assert.equal(injected, true);
-  assert.ok(recoveryCoreApplies > 0, 'core must be verified again after the TDR');
-  assert.equal(status.steps.find((row) => row.stage === 'vram' && row.value === 2500)?.outcome, 'tdr');
-  for (const state of states.filter((entry) => entry.steps.some((row) => row.chip === 'retest' && row.state === 'applying'))) {
-    assert.doesNotMatch(state.steps.find((row) => row.stage === 'vram' && row.value === 2500)?.detail ?? '', /restored|retested/i);
-  }
-  const observed = states.flatMap((state) => state.steps.filter((row) => row.chip === 'retest').map((row) => row.state));
-  assert.ok(observed.includes('applying'));
-  assert.ok(observed.includes('soaking'));
-  assert.ok(status.steps.some((row) => row.chip === 'retest' && row.state === 'passed'));
-});
-
-test('each recovery rung can pass without losing the original failed row', async () => {
-  for (let count = 1; count <= 3; count++) {
-    const { status } = await scenario([...Array(count - 1).fill('tdr'), 'passed']);
-    const rows = status.steps.filter((row) => row.chip === 'retest');
-    assert.equal(rows.length, count);
-    assert.equal(rows.at(-1).state, 'passed');
-    assert.equal(status.steps.find((row) => row.stage === 'vram' && row.value === 2500)?.outcome, 'tdr');
-  }
-});
-
-test('a passing recovery tuple retains deferred and immediate save semantics', async () => {
-  const deferred = await scenario();
-  const immediate = await scenario(['passed'], { immediate: true });
-  assert.equal(deferred.saved, 0);
-  assert.equal(deferred.status.resultReady, true);
-  assert.equal(immediate.saved, 1);
-  assert.equal(immediate.status.profileActivated, true);
-});
-
-test('a stale final rung is not attributed to the earlier TDR without current evidence', async () => {
-  for (const [result, expected] of [['stale', 'workload-hung'], ['stale-tdr', 'tdr']]) {
-    const { status, restored } = await scenario(['tdr', 'tdr', result]);
-    assert.equal(status.failure?.outcome, expected);
-    assert.equal(restored, true);
-    assert.equal(status.steps.find((row) => row.stage === 'vram' && row.value === 2500)?.outcome, 'tdr');
-  }
-});
-
-test('a later terminal poll cannot erase TDR evidence already seen in the stale window', async () => {
-  const { status } = await scenario(['tdr', 'tdr', 'stale-tdr'], { dropEvidenceOnCancel: true });
-  assert.equal(status.failure?.outcome, 'tdr');
-});
-
-test('a later running poll cannot erase TDR evidence seen earlier in this recovery window', async () => {
-  const { status } = await scenario(['tdr', 'tdr', 'stale-tdr-early']);
-  assert.equal(status.failure?.outcome, 'tdr');
-});
-
-test('start failures and missing readback are not reported as a verified recovery', async () => {
-  const failure = await scenario(['passed'], { startFailure: true, verifiedRestore: false });
-  assert.notEqual(failure.status.failure?.outcome, 'tdr');
-  assert.equal(failure.status.restored, false);
-  const missing = await scenario(['passed'], { missingReadback: true });
-  assert.notEqual(missing.status.steps.find((row) => row.chip === 'retest')?.state, 'passed');
-});
-
-test('cancellation during the recovery soak does not claim a passing rung', async () => {
-  const { status, restored } = await scenario(['passed'], { cancelRecovery: true });
+  assert.equal(status.validated, false);
+  assert.equal(status.resultReady, false);
+  assert.equal(retestCount, 0);
+  assert.equal(recoveryCoreApplies, 0);
+  assert.equal(saved, 0);
   assert.equal(restored, true);
-  assert.equal(status.steps.find((row) => row.chip === 'retest')?.state, 'skipped');
-  assert.equal(status.phase, 'cancelled');
+  assert.equal(status.steps.find((row) => row.stage === 'vram' && row.value === 2500)?.outcome, 'tdr');
 });
 
 // ---------------------------------------------------------------------------
