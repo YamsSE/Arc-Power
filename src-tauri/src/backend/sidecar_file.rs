@@ -6,13 +6,13 @@ use serde_json::Value;
 use std::{fs::{self, OpenOptions}, io::Write, path::{Component, PathBuf}, sync::Mutex};
 
 #[derive(Clone, Copy)]
-pub enum Sidecar { Games, Recording, OverlayLayouts, Stability, FanResume, WindowState, ArcSyncRanges, GameSessions, AutoOc, AutoOcProvenance, SessionOpen, TuningLkg, RgbProfiles }
+pub enum Sidecar { Games, Recording, OverlayLayouts, Stability, FanResume, WindowState, ArcSyncRanges, GameSessions, AutoOc, AutoOcProvenance, SessionOpen, TuningLkg, TuningCheckpoint, RgbProfiles }
 impl Sidecar {
     pub(crate) fn filename(self) -> &'static str { match self {
         Self::Games=>"game-profiles.json", Self::Recording=>"recording.json",
         Self::OverlayLayouts=>"overlay-layouts.json", Self::Stability=>"stability.json", Self::FanResume=>"FanResume.json",
         Self::WindowState=>"window-state.json", Self::ArcSyncRanges=>"arc-sync-ranges.json", Self::GameSessions=>"game-sessions.json",
-        Self::AutoOc=>"auto-oc-journal.json", Self::AutoOcProvenance=>"auto-oc-restore-provenance.json", Self::SessionOpen=>"session-open.json", Self::TuningLkg=>"tuning-lkg.json", Self::RgbProfiles=>"rgb-profiles.json",
+        Self::AutoOc=>"auto-oc-journal.json", Self::AutoOcProvenance=>"auto-oc-restore-provenance.json", Self::SessionOpen=>"session-open.json", Self::TuningLkg=>"tuning-lkg.json", Self::TuningCheckpoint=>"tuning-checkpoint.json", Self::RgbProfiles=>"rgb-profiles.json",
     } }
 }
 

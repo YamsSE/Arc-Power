@@ -117,6 +117,9 @@ pub mod tuning_lkg;
 // Host-coordinated Auto Tuning recovery transaction: one admission, one lock
 // order, one stock proof, one exact journal record.
 pub mod recovery_transaction;
+// Host-owned tuning checkpoint authority: complete native tuple reads, write
+// coordination, durable evidence and restore eligibility (VRAM-recovery P2).
+pub mod tuning_checkpoint;
 pub mod recording_wire;
 pub mod recording_paths;
 pub mod recording_playback;

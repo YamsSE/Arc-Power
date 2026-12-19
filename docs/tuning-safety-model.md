@@ -802,3 +802,43 @@ The Auto-OC journal schema stays **2**; changes are additive:
   read-back. The journal still accepts `stockVfCurve` for the lease.
 - **B4**: surface the block in the Stability UI/report list, including the
   loud failed state, the pending window and `lkgError`.
+
+## Host-owned tuning checkpoint authority (VRAM recovery, Phase 2)
+
+The LKG store restores a tuple the user already proved *in this session*. The
+VRAM-recovery work adds a stricter, separately persisted proof for a
+multi-axis tuple (power, core, voltage, VF, VRAM): `backend::tuning_checkpoint`
+in `%APPDATA%\ArcPower\tuning-checkpoint.json`. It is not an LKG substitute
+and never writes or relaxes `tuning-lkg.json`.
+
+- **Host evidence only.** The complete raw supported tuple is read natively.
+  A `StabilityWindow` carries host provenance, a host window id, the native
+  classifier's outcome AND verdict class, and coverage of every required axis
+  (a VRAM/multi-axis window must observe VRAM) plus artifact/workload/WHEA
+  coverage. A renderer-asserted window is refused; an explicit driver default
+  (`Some(0)`) is kept distinct from an unsupported axis (absent).
+- **Pre-sweep baseline first.** The pre-sweep tuple is captured and flushed
+  before the first sweep write. An incomplete read refuses the sweep; it is
+  never recorded as a partial baseline.
+- **Candidate rule.** A checkpoint is published only when the pre-window read,
+  a qualifying identity-bound window and the post-window read all agree, the
+  read provenance matches the binding, and no write, device change, reset,
+  unknown mutation, timeout or competing operation intervened.
+- **Write coordination.** Every mutation takes a persisted write intent that
+  advances the generation BEFORE dispatch. A crash leaves the intent pending,
+  so a later tuple can never look untouched; an unaccounted mutation is
+  sticky. The checkpoint is a historical restore candidate across later
+  accounted writes, never proof the hardware is currently there. A failed
+  rung is recorded beside, never over, the last passing checkpoint.
+- **Mediation gate.** Accepted-tuple recovery stays DISABLED (baseline-only)
+  until the host admission explicitly asserts that every mutation path
+  participates. This slice does not wire that admission: Phase 3 owns the
+  `main.rs` fencing/recovery-admission work.
+- **Corrupt is never overwritten.** Exact schema version, `deny_unknown_fields`,
+  whole-document validation and the existing atomic replace mean a torn,
+  future, tampered or mismatched document grants no authority and keeps its
+  bytes.
+- **Grid reconciliation.** `gpu_units::clamp_and_snap` remains the
+  JavaScript-parity oracle (zero-anchored drift guard). The native apply path
+  uses `clamp_and_snap_device_grid`, which keeps the min-anchored capability
+  grid so a planned rung is never silently re-rounded.
