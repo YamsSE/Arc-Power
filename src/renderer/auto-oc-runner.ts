@@ -841,7 +841,7 @@ export async function runAutoOc(
       };
     };
     while (api.now() < deadline) {
-      await options.sleep(pollMs);
+      await options.sleep(Math.min(pollMs, 1000));
       if (cancelled()) {
         await api.cancelSoak(runId);
         await settleRecovery(runId, null);
@@ -884,6 +884,20 @@ export async function runAutoOc(
           tempC: temperature,
           vramTempC: latest?.metrics?.vramTempC ?? null,
           ...counts(),
+        };
+      }
+      const observedArtifact = typeof polled?.artifactErrorCount === 'number'
+        && Number.isFinite(polled.artifactErrorCount) && typeof base?.artifactErrorCount === 'number'
+        && Number.isFinite(base.artifactErrorCount) && polled.artifactErrorCount > base.artifactErrorCount;
+      if (observedArtifact) {
+        const observed = counts();
+        await drainVramSession(runId);
+        const fatal = observed.tdr > 0 ? 'tdr' : observed.whea > 0 ? 'whea' : 'artifact';
+        return {
+          outcome: fatal,
+          detail: fatal === 'artifact' ? 'A fresh artifact mismatch ended the window.' : 'A fatal hardware event ended the window.',
+          tempC: temperature, vramTempC: latest?.metrics?.vramTempC ?? null,
+          causes: [{ kind: fatal }], ...observed,
         };
       }
       // Any state other than 'running' is terminal (completed | aborted).
@@ -1346,7 +1360,7 @@ export async function runAutoOc(
       const memory = typeof latest?.metrics?.vramClockMhz === 'number'
         && Number.isFinite(latest.metrics.vramClockMhz) ? latest.metrics.vramClockMhz : null;
       if (memory !== null) maxMem = maxMem === null ? memory : Math.max(maxMem, memory);
-      if (label === 'VRAM' && sample && typeof sample.artifactErrorCount === 'number'
+      if (sample && typeof sample.artifactErrorCount === 'number'
         && Number.isFinite(sample.artifactErrorCount) && typeof base?.artifactErrorCount === 'number'
         && Number.isFinite(base.artifactErrorCount) && sample.artifactErrorCount > base.artifactErrorCount) {
         await drainVramSession(runId);

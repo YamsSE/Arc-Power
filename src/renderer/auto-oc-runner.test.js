@@ -198,6 +198,41 @@ test('OC power-limit TDR never starts a recovery retest', async () => {
   assert.equal(rig.applies.length, eventWrites);
 });
 
+test('OC power-limit artifact requests cancellation within one second', async () => {
+  const plPlan = hostPlan();
+  plPlan.stages.unshift({ stage: 'pl', label: 'Power limit', units: 'W', control: 'powerLimitW', supported: true,
+    skipReason: null, current: 150, steps: [160], stepSize: 10, limit: 160, skipDetail: null, soakSeconds: 5 });
+  let eventAt = null;
+  const rig = hostRig((run, state) => {
+    if (run.seconds === 5 && run.polls >= 3) {
+      eventAt ??= state.clock;
+      return { ...hostRunning(run), artifactErrorCount: 1 };
+    }
+    return null;
+  });
+  rig.options.pollMs = 1000;
+  await runAutoOc(plPlan, baseline, rig.api, rig.options);
+  assert.notEqual(eventAt, null);
+  const cancellation = rig.cancellations.find((time) => time >= eventAt);
+  assert.ok(cancellation !== undefined && cancellation - eventAt <= 1000, `event ${eventAt}, cancellations ${rig.cancellations}`);
+});
+
+test('OC core-window artifact requests cancellation within one second', async () => {
+  let eventAt = null;
+  const rig = hostRig((run, state) => {
+    if (run.seconds === 120 && state.core === 25 && run.polls >= 10) {
+      eventAt ??= state.clock;
+      return { ...hostRunning(run), artifactErrorCount: 1 };
+    }
+    return null;
+  });
+  rig.options.pollMs = 1000;
+  await runAutoOc(hostPlan(), baseline, rig.api, rig.options);
+  assert.notEqual(eventAt, null);
+  const cancellation = rig.cancellations.find((time) => time >= eventAt);
+  assert.ok(cancellation !== undefined && cancellation - eventAt <= 1000, `event ${eventAt}, cancellations ${rig.cancellations}`);
+});
+
 test('combined VRAM validation TDR stops instead of testing a lower tuple', async () => {
   const vramPlan = hostPlan([25, 50]);
   vramPlan.stages[1] = { ...vramPlan.stages[1], skipReason: null, steps: [2425, 2450] };
