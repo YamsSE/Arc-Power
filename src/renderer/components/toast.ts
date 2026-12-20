@@ -11,6 +11,8 @@ export interface ToastDiagnosticsContext {
   kind: ToastKind;
   title: string;
   message: string;
+  /** Optional per-toast diagnostic snapshot, never shown in the toast body. */
+  detail?: string;
 }
 
 const STACK_ID = 'toast-stack';
@@ -45,7 +47,7 @@ function stack(): HTMLElement {
 // dismisses it (click, or Enter/Escape on the focused toast).
 const DISMISS_MS: Record<ToastKind, number> = { success: 3500, error: 0, warn: 6000, info: 4000 };
 
-export function toast(kind: ToastKind, title: string, message = '', action?: ToastAction): void {
+export function toast(kind: ToastKind, title: string, message = '', action?: ToastAction, diagnosticsDetail?: string): void {
   const nodes: Node[] = [el('div', { class: 'toast-title' }, [title])];
   if (message) nodes.push(el('div', { class: 'toast-message', text: message }));
   const actions: HTMLElement[] = [];
@@ -62,7 +64,7 @@ export function toast(kind: ToastKind, title: string, message = '', action?: Toa
   };
   if (action) addAction(action.label, action.run);
   if (kind === 'error' && diagnosticsHandler) {
-    addAction(DIAGNOSTICS_LABEL, () => diagnosticsHandler?.({ kind, title, message }), 'Copied');
+    addAction(DIAGNOSTICS_LABEL, () => diagnosticsHandler?.({ kind, title, message, detail: diagnosticsDetail }), 'Copied');
   }
   if (actions.length > 0) nodes.push(el('div', { class: 'toast-actions' }, actions));
   const item = el('div', {

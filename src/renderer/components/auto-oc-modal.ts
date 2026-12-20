@@ -60,7 +60,7 @@ import {
 import { planVramStage } from '../pure/auto-oc.ts';
 import { AUTO_UV_TARGETS_MV, VF_UNDERVOLT_TARGET_MV, buildVfUndervoltPlan, VF_UNDERVOLT_WINDOW_SEC, vfUndervoltCandidatesFor, type VfCurveCoverage, type VfCurveSample } from '../pure/vf-undervolt.ts';
 import { vfDerivedVoltageDeltaMv, vfUndervoltAnchor } from '../pure/vf-voltage.ts';
-import { runVfUndervolt, type VfArtifactFailure, type VfUndervoltApi, type VfUndervoltCapture, type VfUndervoltStatus } from '../vf-undervolt-runner.ts';
+import { runVfUndervolt, formatVfUndervoltClockDiagnostics, type VfArtifactFailure, type VfUndervoltApi, type VfUndervoltCapture, type VfUndervoltStatus } from '../vf-undervolt-runner.ts';
 import { tuningFinishedCore, tuningFinishedUndervolt, TUNING_FINISHED_CAVEAT, UNDERVOLT_FINISHED_CAVEAT } from '../pure/auto-tuning-copy.ts';
 import {
   autoTuningRecoveryAction, tuningIsStock,
@@ -2608,7 +2608,8 @@ export function showAutoOcModal(
               try {
                 await api.clipboardCopyText('Undervolt stopped — cleanup pending\n'
                   + (undervoltStatus?.fatal ?? '') + '\n'
-                  + JSON.stringify(undervoltStatus?.vfDiagnostic ?? null));
+                  + JSON.stringify(undervoltStatus?.vfDiagnostic ?? null)
+                  + (undervoltStatus ? '\n' + formatVfUndervoltClockDiagnostics(undervoltStatus) : ''));
                 copyBtn.textContent = 'Copied';
                 copyBtn.disabled = true;
               } catch { /* clipboard unavailable in this host */ }
@@ -3156,7 +3157,7 @@ export function showAutoOcModal(
       // actions and the abort message. Other fatals keep the toast.
       if (final.fatal && final.cleanupPending) {
         // Inline only — deliberately no toast (and never the success branch).
-      } else if (final.fatal) toast('error', 'VF Undervolt aborted', final.fatal);
+      } else if (final.fatal) toast('error', 'VF Undervolt aborted', final.fatal, undefined, formatVfUndervoltClockDiagnostics(final));
       else if (final.phase === 'cancelled') toast('info', 'VF Undervolt cancelled', 'The pre-sweep tuple was restored.');
       else if (final.resultReady) toast('info', 'VF Undervolt complete', 'Tested settings are live; review the result to apply or dismiss.');
       // A kept tuple whose journal could not be cleared is not a clean

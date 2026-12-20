@@ -131,6 +131,34 @@ export interface VfProbeEvidence {
   artifactFailure: VfArtifactFailure | null;
 }
 
+/** Window-local, copy-only evidence. It never participates in a verdict. */
+export interface VfClockHoldEvidence {
+  window: 'baseline' | 'candidate' | 'validation';
+  label: string;
+  runId: string | null;
+  meanClockMhz: number | null;
+  baselineMeanMhz: number | null;
+  noiseBandMhz: number | null;
+  clockHolds: boolean | null;
+  state: string | null;
+  outcome: string | null;
+  abortReason: string | null;
+  clockLevels: number;
+  sliceIssue: string | null;
+  probe: { covered: boolean; reason: string | null; checks: number; requiredChecks: number; submits: number | null; requiredSubmits: number; submissionsKnown: boolean };
+}
+
+/** Bounded host codes/IDs only: do not copy arbitrary host error text. */
+function clockEvidenceCode(value: unknown): string | null {
+  return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(value) ? value : null;
+}
+
+/** Snapshot is passed to the existing Copy diagnostics action, never persisted. */
+export function formatVfUndervoltClockDiagnostics(status: Pick<VfUndervoltStatus, 'clockHoldEvidence'>): string {
+  const entries = status.clockHoldEvidence ?? [];
+  return entries.length ? 'Undervolt clock-hold windows:\n' + entries.map((entry) => JSON.stringify(entry)).join('\n') : '';
+}
+
 export function buildVfWindowInput(before: VfUndervoltWindow | null | undefined, after: VfUndervoltWindow | null | undefined, context: WindowInputContext) {
   const counters = (sample: VfUndervoltWindow | null | undefined) => ({
     samples: sample?.sampleCount, checks: sample?.artifactChecks, artifactErrors: sample?.artifactErrorCount,
@@ -292,6 +320,8 @@ export interface VfUndervoltRowResult {
 }
 
 export interface VfUndervoltStatus {
+  /** Bounded snapshots of clock-hold windows, for diagnostics only. */
+  clockHoldEvidence?: VfClockHoldEvidence[];
   wheaWarningText?: string | null;
   wheaWarning?: import('./types.ts').WheaWarning | null;
   phase: 'idle' | 'running' | 'restoring' | 'completed' | 'failed' | 'cancelled';
@@ -479,6 +509,7 @@ export async function runVfUndervolt(
     }
     options.onStatus({
     ...status,
+    clockHoldEvidence: status.clockHoldEvidence?.map((entry) => ({ ...entry, probe: { ...entry.probe } })),
     rows: status.rows.map((row) => ({ ...row, curve: row.curve ? cloneCurve(row.curve) : null })),
     winner: status.winner ? cloneCurve(status.winner) : null,
     });
@@ -678,7 +709,11 @@ export async function runVfUndervolt(
   }): { ok: boolean; blocking: string | null; causes: RowCause[] } => {
     const blocking: string[] = [];
     const causes: RowCause[] = [];
-    if (!windowTerminalGate.ok && windowTerminalGate.blocking) { blocking.push(windowTerminalGate.blocking); causes.push({ kind: 'other', text: 'host validation not finished' }); }
+    if (!windowTerminalGate.ok && windowTerminalGate.blocking) {
+      blocking.push(windowTerminalGate.blocking);
+      causes.push({ kind: 'other', text: lastWindow?.state === 'completed' && typeof lastWindow.outcome === 'string' && lastWindow.outcome.trim()
+        ? 'host validation completed without a passing result' : 'host validation not finished' });
+    }
     if (input.samples > 0 && input.checks <= 0) {
       blocking.push('Coverage unverified: no artifact check.');
       causes.push({ kind: 'other', text: 'no artifact check' });
@@ -1057,18 +1092,21 @@ export async function runVfUndervolt(
           : range < VF_UNDERVOLT_CURVE_SPREAD_MIN_MHZ ? 'clock spread too small in this window' : null);
     const terminalMissing = isFinalValidation && !(lastWindow?.state === 'completed' && lastWindow.outcome === 'passed');
     const notes: string[] = [];
-    if (sliceReason) notes.push('sweep unverified (window slice: ' + sliceReason + ')');
+    if (lastWindow?.loadProfile === 'autonomous') notes.push('sweep not applicable (autonomous workload)');
+    else if (sliceReason) notes.push('sweep unverified (window slice: ' + sliceReason + ')');
     if (!nativeGate.covered) notes.push((isFinalValidation && !sliceReason ? 'native session gate disagreed: ' : 'native session: ') + nativeGate.note);
     if (lastWindow?.abortReason === 'curve-coverage-unverified') notes.push('native session reported incomplete coverage');
     const nativeCoverage = lastWindow?.curveCoverage;
-    notes.push('native ' + (nativeCoverage?.covered === true ? 'covered' : 'unverified')
+    notes.push('native ' + (lastWindow?.loadProfile === 'autonomous' ? 'sweep not applicable' : nativeCoverage?.covered === true ? 'covered' : 'unverified')
       + ' / ' + (nativeCoverage?.clockSpreadMhz ?? 'unknown') + ' MHz / '
       + (nativeCoverage?.clockLevels ?? 'unknown') + ' levels'
       + ' / samples h:' + (nativeCoverage?.samples?.h ?? '?') + ' m:' + (nativeCoverage?.samples?.m ?? '?') + ' l:' + (nativeCoverage?.samples?.l ?? '?')
       + ' / cycle ' + (nativeCoverage?.cycleMs ?? '?') + ' ms / intensity ' + (nativeCoverage?.intensity ?? '?'));
     currentEvidence = { sweep: notes.join('; '), reach: '' };
     windowTerminalGate = { ok: !terminalMissing, blocking: terminalMissing
-      ? 'Validation unverified: host validation not finished.' : null };
+      ? lastWindow?.state === 'completed' && typeof lastWindow.outcome === 'string' && lastWindow.outcome.trim()
+        ? 'Validation unverified: host validation completed without a passing result.'
+        : 'Validation unverified: host validation not finished.' : null };
     // Keep sample proof window-local, but bracket hardware counters from before the write.
     const shared = classifyWindow(buildVfWindowInput(faultBoundary, lastWindow, {
       tempC: maxGateTemp, temperatureLimitC: abortC,
@@ -1105,13 +1143,38 @@ export async function runVfUndervolt(
       || (vramEvidence && tdrFailure(lastWindow, faultBoundary) && Number(lastWindow?.driverFaultCount ?? 0) > Number(faultBoundary?.driverFaultCount ?? 0));
     const hard = otherHard || (tdr && consecutiveFailures >= 3);
     if (verdict && !soft) abort(label + ': ' + verdict);
+    const meanClockMhz = mean(clocks);
+    const baselineWindow = label.startsWith('baseline ');
+    const candidateWindow = /^UV −\d+ mV$/.test(label) || label === 'retest' || label === 'coverage retest';
+    if (baselineWindow || candidateWindow || isFinalValidation) {
+      const baselineMeanMhz = status.baselineMeanMhz;
+      const noiseBandMhz = status.meanNoiseMhz;
+      const entry: VfClockHoldEvidence = {
+        window: isFinalValidation ? 'validation' : baselineWindow ? 'baseline' : 'candidate',
+        label: isFinalValidation ? (label === 'validation' ? 'validation' : 'validation retest') : label,
+        runId: clockEvidenceCode(sessionId), meanClockMhz, baselineMeanMhz, noiseBandMhz,
+        clockHolds: baselineWindow || meanClockMhz === null || baselineMeanMhz === null || noiseBandMhz === null
+          ? null : meanClockMhz >= baselineMeanMhz - noiseBandMhz,
+        state: clockEvidenceCode(lastWindow?.state), outcome: clockEvidenceCode(lastWindow?.outcome),
+        abortReason: clockEvidenceCode(lastWindow?.abortReason), clockLevels: levels,
+        sliceIssue: sliceReason,
+        probe: { covered: probe.covered, reason: probe.coverageReason, checks: probe.checks, requiredChecks: probe.requiredChecks,
+          submits: probe.submits, requiredSubmits: probe.requiredSubmits, submissionsKnown: probe.submissionsKnown },
+      };
+      const entries = status.clockHoldEvidence ?? (status.clockHoldEvidence = []);
+      if (entries.length >= 32) {
+        const oldestTuned = entries.findIndex((item) => item.window !== 'baseline');
+        entries.splice(oldestTuned < 0 ? 0 : oldestTuned, 1);
+      }
+      entries.push(entry);
+    }
     return {
       causes,
       sharedCause: shared.cause, sharedCauses,
       allocationFailed: shared.allocationFailed,
       windowEvidence: currentEvidence, throttled, clockLevels: levels,
       clockRangeMhz: range, loadProfile: lastWindow?.loadProfile ?? null,
-      meanClockMhz: mean(clocks), maxClockMhz: max(clocks),
+      meanClockMhz, maxClockMhz: max(clocks),
       spreadMhz: clocks.length > 1 ? Math.round((Math.max(...clocks) - Math.min(...clocks)) * 10) / 10 : null,
       measuredVoltageV: mean(volts), tempC: mean(temps), vramTempC: mean(vramTemps), observedVramMhz,
       samples, artifactChecks: checks, stress, elapsedMs, probe, renderFault,
@@ -1452,6 +1515,9 @@ export async function runVfUndervolt(
     status.baselineMeanMhz = obs0;
     status.noiseMhz = band;
     status.meanNoiseMhz = band;
+    for (const entry of status.clockHoldEvidence ?? []) {
+      if (entry.window === 'baseline') { entry.baselineMeanMhz = obs0; entry.noiseBandMhz = band; }
+    }
     status.clockRangeMhz = noise.clockRangeMhz;
     const anchor = vfUndervoltAnchor(stock, obs0);
     status.anchorIndex = anchor;
@@ -2584,8 +2650,10 @@ export async function runVfUndervolt(
       }
       consecutiveFailures += 1;
       lastFailure = window.fatal
-        ?? (!coverage.ok ? coverage.blocking ?? 'the validation was not verified'
-          : 'the tuple did not hold the stock clock');
+        ?? (!holds ? (window.meanClockMhz === null ? 'the tuple clock hold could not be verified'
+          : 'the tuple did not hold the stock clock within the baseline noise band')
+          + (coverage.ok ? '' : '. ' + coverage.blocking)
+          : coverage.blocking ?? 'the validation was not verified');
     }
     if (!validated) {
       const salvage = tdrSalvageEvidence();

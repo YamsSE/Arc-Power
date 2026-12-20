@@ -435,6 +435,16 @@ when the sensor exists, otherwise the derived effect is labelled.
   baseline/candidate/VRAM/validation; there is no separate confirmation row and
   no OC ladder or bisection on this page. The claim reports the measured/derived
   mV reduction and the clock held.
+- **Undervolt clock diagnostics:** the error toast's **Copy diagnostics**, or
+  the cleanup-pending alert's equivalent action, includes up to 32 in-memory
+  baseline, candidate and validation window snapshots from that run. Each
+  records the stability run ID, window and baseline mean clocks, noise band,
+  comparison (null when not applicable or unmeasured), host state, outcome and
+  abort reason, window-local sweep level count and slice issue, and probe-cycle
+  coverage. Baseline windows report the final reference and band once computed.
+  Missing values remain null; host codes and IDs outside the bounded safe form
+  are omitted. These are diagnostic observations, not additional gates, and are
+  not persisted by this feature.
 - **Validation evidence (`validation:true`):** only an explicit FIXED-TUPLE
   validation run sets it - the standalone core final validation and the tuned
   manual-apply supervised soak. Intermediate OC stages, the shared
