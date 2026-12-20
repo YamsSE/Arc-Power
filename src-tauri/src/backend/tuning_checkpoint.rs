@@ -1272,16 +1272,52 @@ impl TuningCheckpoint {
 /// Host eligibility for a retest offer. Fail-closed: an unreadable or
 /// unresolved record blocks, and nothing here can return `available` without
 /// a valid transaction whose recovery and gates were proven elsewhere.
-pub fn retest_offer_status(checkpoint: Result<Option<CheckpointDocument>, String>) -> Value {
-    match checkpoint {
-        Err(_) => serde_json::json!({"state":"blocked","reason":"reconciliation_required"}),
-        Ok(Some(document)) => match document.retest.as_ref().and_then(|journal| journal.transaction.as_ref()) {
-            Some(transaction) if transaction.phase == RetestPhase::Restoring =>
-                serde_json::json!({"state":"blocked","reason":"recovery_pending"}),
-            Some(_) => serde_json::json!({"state":"blocked","reason":"reconciliation_required"}),
-            None => serde_json::json!({"state":"unavailable","reason":"no_proven_candidate"}),
-        },
-        Ok(None) => serde_json::json!({"state":"unavailable","reason":"no_proven_candidate"}),
+pub fn retest_offer_status(checkpoint: Result<Option<CheckpointDocument>, String>,
+    gates: RetestOfferGates) -> Value {
+    let document = match checkpoint {
+        Err(_) => return serde_json::json!({"state":"blocked","reason":"reconciliation_required"}),
+        Ok(document) => document,
+    };
+    let Some(document) = document else {
+        return serde_json::json!({"state":"unavailable","reason":"no_proven_candidate"});
+    };
+    match document.retest.as_ref().and_then(|journal| journal.transaction.as_ref()) {
+        Some(transaction) if transaction.phase == RetestPhase::Restoring =>
+            return serde_json::json!({"state":"blocked","reason":"recovery_pending"}),
+        Some(_) => return serde_json::json!({"state":"blocked","reason":"reconciliation_required"}),
+        None => {}
+    }
+    if document.last_passing.is_none() {
+        return serde_json::json!({"state":"unavailable","reason":"no_proven_candidate"});
+    }
+    if let Some(gate) = gates.first_unproven() {
+        return serde_json::json!({"state":"blocked","reason":format!("gate_{gate}_unproven")});
+    }
+    // Even with every gate proven this host issues no retest offer yet: the
+    // live-window proof and the offer record are not implemented, so there is
+    // nothing a renderer could legitimately consume.
+    serde_json::json!({"state":"unavailable","reason":"not_supported"})
+}
+
+/// Safety gates a retest offer must satisfy before it may ever be
+/// `available`. Every field defaults to false; no caller may infer one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RetestOfferGates {
+    pub recovery_settled: bool,
+    pub pre_tuple_complete: bool,
+    pub flight_free: bool,
+    pub admission_proven: bool,
+    pub live_window_proven: bool,
+}
+
+impl RetestOfferGates {
+    fn first_unproven(self) -> Option<&'static str> {
+        if !self.recovery_settled { return Some("recovery_settled"); }
+        if !self.pre_tuple_complete { return Some("pre_tuple_complete"); }
+        if !self.flight_free { return Some("flight_free"); }
+        if !self.admission_proven { return Some("admission_proven"); }
+        if !self.live_window_proven { return Some("live_window_proven"); }
+        None
     }
 }
 
@@ -2363,10 +2399,11 @@ mod tests {
 
     #[test]
     fn no_retest_offer_is_available_without_a_valid_transaction() {
-        assert_eq!(retest_offer_status(Err("unreadable".into()))["state"], json!("blocked"));
-        assert_eq!(retest_offer_status(Ok(None))["state"], json!("unavailable"));
+        let gates = RetestOfferGates::default();
+        assert_eq!(retest_offer_status(Err("unreadable".into()), gates)["state"], json!("blocked"));
+        assert_eq!(retest_offer_status(Ok(None), gates)["state"], json!("unavailable"));
         let mut document = CheckpointDocument::default();
-        assert_eq!(retest_offer_status(Ok(Some(document.clone())))["state"], json!("unavailable"));
+        assert_eq!(retest_offer_status(Ok(Some(document.clone())), gates)["state"], json!("unavailable"));
         document.retest = Some(RetestJournal { consumed_offers: Vec::new(),
             transaction: Some(RetestTransaction {
                 transaction_id: "txn".into(), consumed_offer: ConsumedOffer { offer_id: "offer".into(), revision: "rev".into() },
@@ -2382,7 +2419,27 @@ mod tests {
                 phase: RetestPhase::Running, committed_success: false,
                 restored_tuple: None, restored_read: None,
             }) });
-        assert_eq!(retest_offer_status(Ok(Some(document)))["state"], json!("blocked"));
+        assert_eq!(retest_offer_status(Ok(Some(document)), gates)["state"], json!("blocked"));
+
+        // Every gate must be proven; even then no offer is issued yet.
+        let (_temp, store, _) = published_store();
+        let settled = store.read().unwrap().unwrap();
+        let all_unproven = [
+            ("recovery_settled", RetestOfferGates::default()),
+            ("pre_tuple_complete", RetestOfferGates { recovery_settled: true, ..Default::default() }),
+            ("flight_free", RetestOfferGates { recovery_settled: true, pre_tuple_complete: true, ..Default::default() }),
+            ("admission_proven", RetestOfferGates { recovery_settled: true, pre_tuple_complete: true, flight_free: true, ..Default::default() }),
+            ("live_window_proven", RetestOfferGates { recovery_settled: true, pre_tuple_complete: true, flight_free: true, admission_proven: true, ..Default::default() }),
+        ];
+        for (next_gate, gates) in all_unproven {
+            assert_eq!(retest_offer_status(Ok(Some(settled.clone())), gates),
+                json!({"state":"blocked","reason":format!("gate_{next_gate}_unproven")}));
+        }
+        let proven = RetestOfferGates { recovery_settled: true, pre_tuple_complete: true,
+            flight_free: true, admission_proven: true, live_window_proven: true };
+        assert_eq!(retest_offer_status(Ok(Some(settled)), proven),
+            json!({"state":"unavailable","reason":"not_supported"}),
+            "no host-issued offer exists, so the offer is never available");
     }
 
     #[test]
