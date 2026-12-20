@@ -1667,6 +1667,7 @@ fn invoke_inner<'a>(
                         "message": "The applied VF curve did not match the verified STOCK curve.",
                         "readBackEqual": false, "silentNoop": false,
                         "readBackCurve": vf["perControl"]["vfCurve"]["readBackCurve"],
+                        "applyTrace": vf["perControl"]["vfCurve"]["applyTrace"],
                     }}});
                 }
                 // Authoritative per-device latch state on the existing
@@ -1682,6 +1683,10 @@ fn invoke_inner<'a>(
                             &expected_identity.device_key,
                         ))
                     });
+                }
+                super::vf_apply::append_apply_diagnostic(context.store.root(), &settings, &vf, search_admission);
+                if let Some(entry) = vf["perControl"]["vfCurve"].as_object_mut() {
+                    entry.remove("applyTrace");
                 }
                 merge_per_control(&mut applied, &vf);
             }

@@ -1,6 +1,11 @@
 //! Native VF curve write core (mock-verified first slice).
 //! Validates the canonical curve, requires the driver's current point count,
 //! refuses active core offsets, writes once, and verifies the LIVE read-back.
+//! A failed pre-write bracket gets one complete fresh capture and bracket:
+//! the request and rollback snapshot are rebuilt from that capture. The
+//! original offsets must still match. Equal STOCK/LIVE origin shifts and
+//! the 1 mV shape residual remain required; live evidence is insufficient
+//! to relax either rule.
 use super::diagnostics::{VfDiagnostic, VfDiagnosticPoint, VfRollbackDiagnostic};
 use super::gpu_apply::igcl_error_code;
 use super::vf_curve::{
@@ -472,20 +477,74 @@ fn normalized_points_match(expected: &[VfCurvePoint], actual: &[VfCurvePoint]) -
 /// The same normalized judgement for native (mV, MHz) curve pairs,
 /// returning the common voltage-origin shift it accepted.
 fn normalized_native_shift_mv(expected: &[(u32, u32)], actual: &[(u32, u32)]) -> Option<i64> {
-    if expected.is_empty() || expected.len() != actual.len() {
-        return None;
-    }
-    let shift = i64::from(actual[0].0) - i64::from(expected[0].0);
-    let origin_tolerance_mv = (VF_PROFILE_REFERENCE_ORIGIN_TOLERANCE_V * 1000.0).round() as i64;
-    (shift.abs() <= origin_tolerance_mv
-        && expected.iter().zip(actual).all(|(want, got)| {
-            want.1 == got.1 && ((i64::from(got.0) - i64::from(want.0)) - shift).abs() <= 1
-        }))
-    .then_some(shift)
+    if native_shape_mismatch(expected, actual).is_some() { return None; }
+    Some(i64::from(actual[0].0) - i64::from(expected[0].0))
 }
 
 fn normalized_native_match(expected: &[(u32, u32)], actual: &[(u32, u32)]) -> bool {
     normalized_native_shift_mv(expected, actual).is_some()
+}
+
+fn native_mismatch_reason(expected: &[(u32, u32)], actual: Result<&Vec<(u32, u32)>, &u32>) -> Option<&'static str> {
+    let Ok(actual) = actual else { return Some("read_error"); };
+    native_shape_mismatch(expected, actual)
+}
+
+fn native_shape_mismatch(expected: &[(u32, u32)], actual: &[(u32, u32)]) -> Option<&'static str> {
+    if expected.is_empty() || expected.len() != actual.len() { return Some("point_count"); }
+    let shift = i64::from(actual[0].0) - i64::from(expected[0].0);
+    if shift.abs() > (VF_PROFILE_REFERENCE_ORIGIN_TOLERANCE_V * 1000.0).round() as i64 {
+        return Some("origin_limit");
+    }
+    if expected.iter().zip(actual).any(|(a, b)| a.1 != b.1) { return Some("frequency"); }
+    if expected.iter().zip(actual).any(|(a, b)| ((i64::from(b.0) - i64::from(a.0)) - shift).abs() > 1) {
+        return Some("voltage_residual");
+    }
+    None
+}
+
+fn native_top(curve: &[(u32, u32)]) -> Value {
+    curve.last().map(|(voltage, frequency)| json!({"voltageMv": voltage, "frequencyMhz": frequency})).unwrap_or(Value::Null)
+}
+
+fn curve_top(curve: &Value) -> Value {
+    curve.as_array().and_then(|points| points.last()).map(|point| json!({
+        "voltageV": point.get("voltageV").and_then(Value::as_f64),
+        "frequencyMhz": point.get("freqMhz").and_then(Value::as_f64)
+    })).unwrap_or(Value::Null)
+}
+
+/// One fixed-shape, bounded, secret-free record for the existing Auto OC log.
+pub(crate) fn apply_diagnostic(settings: &Value, result: &Value, search_admission: bool) -> Value {
+    let entry = &result["perControl"]["vfCurve"];
+    let short_code = entry["vfDiagnostic"]["code"].as_str()
+        .or_else(|| entry["errorCode"].as_str())
+        .unwrap_or(if entry["ok"] == true { "ok" } else { "unknown" })
+        .chars().take(64).collect::<String>();
+    let trace = &entry["applyTrace"];
+    let attempts = trace["attempts"].as_array().map(|items| items.iter().take(2).cloned().collect::<Vec<_>>()).unwrap_or_default();
+    json!({
+        "event": "vf_apply", "code": short_code,
+        "searchAdmission": search_admission,
+        "driverAdjusted": entry["driverAdjusted"].as_bool(),
+        "topDeltaMhz": entry["topDeltaMhz"].as_f64(),
+        "maxFrequencyDeltaMhz": entry["maxFrequencyDeltaMhz"].as_f64(),
+        "originDriftMv": entry["originDriftMv"].as_f64(),
+        "requestedTop": curve_top(&settings["vfCurve"]),
+        "preLiveTop": trace["preLiveTop"],
+        "readBackTop": curve_top(if entry["readBackCurve"].is_array() { &entry["readBackCurve"] } else { &entry["rejectedCurve"] }),
+        "captureStockTop": trace["captureStockTop"],
+        "captureOffsets": trace["captureOffsets"],
+        "bracketAttempts": attempts,
+        "recaptureFailure": trace["recaptureFailure"],
+    })
+}
+
+pub(crate) fn append_apply_diagnostic(root: &std::path::Path, settings: &Value, result: &Value, search_admission: bool) {
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(root.join("auto-oc.log")) {
+        let _ = writeln!(file, "{}", apply_diagnostic(settings, result, search_admission));
+    }
 }
 
 /// The core offsets are one control state: a re-read that stays inside the
@@ -1609,7 +1668,11 @@ pub fn apply_vf_curve(
     options: &VfVerifyOptions,
 ) -> Value {
     let device_key = device_key_for(caps);
-    let mut result = apply_vf_curve_inner(settings, caps, backend, options);
+    let mut trace = json!({"attempts": []});
+    let mut result = apply_vf_curve_inner(settings, caps, backend, options, None, &mut trace);
+    if let Some(entry) = result["perControl"]["vfCurve"].as_object_mut() {
+        entry.insert("applyTrace".into(), trace);
+    }
     stamp_vf_envelope(&mut result, &device_key);
     result
 }
@@ -1620,6 +1683,8 @@ fn apply_vf_curve_inner(
     caps: &Value,
     backend: &mut dyn VfBackend,
     options: &VfVerifyOptions,
+    previous_offsets: Option<(f64, f64)>,
+    trace: &mut Value,
 ) -> Value {
     // D-PTL: VF curve writes are held for Panther Lake laptop iGPUs before
     // any driver read/write in this function can run.
@@ -1681,6 +1746,10 @@ fn apply_vf_curve_inner(
         Ok(_) => return fail("dependency-failed", "Reset the GPU core frequency and voltage offsets to zero before applying a custom VF curve. The driver uses both controls on the same tuning surface."),
         Err(_) => return fail("dependency-failed", "The active GPU core offsets could not be read, so the VF curve was not written. Verify both core offsets before applying a curve."),
     };
+    if previous_offsets.is_some_and(|previous| !offsets_unchanged(previous, Ok(offsets))) {
+        trace["recaptureFailure"] = json!("offsets_changed");
+        return fail("readback-unstable", "The VF capture or core offsets changed; no curve write was sent.");
+    }
     let device_key = device_key_for(&caps);
     let scalar_key = scalar_key_for(settings, offsets);
     let stock = match backend.read_stock() {
@@ -1701,6 +1770,9 @@ fn apply_vf_curve_inner(
             )
         }
     };
+    trace["preLiveTop"] = native_top(&live);
+    trace["captureStockTop"] = native_top(&stock);
+    trace["captureOffsets"] = json!({"frequencyMhz": offsets.0, "voltageV": offsets.1});
     if stock.len() != prepared.len() {
         return fail("out-of-range", format!(
             "Battlemage requires the driver's current {}-point simplified VF table; point count cannot be changed",
@@ -1785,28 +1857,38 @@ fn apply_vf_curve_inner(
     let recheck_live = backend.read_live();
     let recheck_stock = backend.read_stock();
     let recheck_offsets = backend.read_offsets();
-    let shifts = recheck_live
-        .as_ref()
-        .ok()
-        .and_then(|fresh| normalized_native_shift_mv(&live, fresh))
-        .zip(
-            recheck_stock
-                .as_ref()
-                .ok()
-                .and_then(|fresh| normalized_native_shift_mv(&stock, fresh)),
-        );
-    let Some((origin_shift, stock_shift)) = shifts else {
-        return fail(
-            "readback-unstable",
-            "The VF capture or core offsets changed; no curve write was sent.",
-        );
-    };
-    if (origin_shift - stock_shift).abs() > 1 || !offsets_unchanged(offsets, recheck_offsets) {
+    let live_shift = recheck_live.as_ref().ok().and_then(|fresh| normalized_native_shift_mv(&live, fresh));
+    let stock_shift = recheck_stock.as_ref().ok().and_then(|fresh| normalized_native_shift_mv(&stock, fresh));
+    let offsets_ok = offsets_unchanged(offsets, recheck_offsets);
+    let failure = if live_shift.is_none() { Some("live_mismatch") }
+        else if stock_shift.is_none() { Some("stock_mismatch") }
+        else if (live_shift.unwrap() - stock_shift.unwrap()).abs() > 1 { Some("unequal_shifts") }
+        else if !offsets_ok { Some("offsets_changed") }
+        else { None };
+    trace["attempts"].as_array_mut().unwrap().push(json!({
+        "captureLiveTop": native_top(&live), "captureStockTop": native_top(&stock),
+        "captureOffsets": {"frequencyMhz": offsets.0, "voltageV": offsets.1},
+        "liveTop": recheck_live.as_ref().ok().map(|curve| native_top(curve)),
+        "stockTop": recheck_stock.as_ref().ok().map(|curve| native_top(curve)),
+        "liveShiftMv": live_shift, "stockShiftMv": stock_shift,
+        "liveFailure": native_mismatch_reason(&live, recheck_live.as_ref()),
+        "stockFailure": native_mismatch_reason(&stock, recheck_stock.as_ref()),
+        "liveObservedShiftMv": recheck_live.as_ref().ok().and_then(|curve| curve.first()).zip(live.first()).map(|(actual, expected)| i64::from(actual.0) - i64::from(expected.0)),
+        "stockObservedShiftMv": recheck_stock.as_ref().ok().and_then(|curve| curve.first()).zip(stock.first()).map(|(actual, expected)| i64::from(actual.0) - i64::from(expected.0)),
+        "offsets": recheck_offsets.ok().map(|(frequency, voltage)| json!({"frequencyMhz": frequency, "voltageV": voltage})),
+        "verdict": if failure.is_none() { "pass" } else { "refuse" },
+        "failure": failure,
+    }));
+    if failure.is_some() {
+        if previous_offsets.is_none() {
+            return apply_vf_curve_inner(settings, caps, backend, options, Some(offsets), trace);
+        }
         return fail(
             "readback-unstable",
             "The VF capture or core offsets changed; no curve write was sent.",
         );
     }
+    let origin_shift = live_shift.unwrap();
     // A baseline or reset target is relative to the captured table: re-anchor
     // it to the fresh origin so the write lands at the validated position.
     // An already-live search result is not written, so it is not re-anchored.
@@ -3996,29 +4078,62 @@ mod tests {
     }
 
     #[test]
-    fn prewrite_bracket_still_refuses_a_real_change() {
-        // Frequencies changed: a different curve, not a re-solved origin.
+    fn prewrite_transient_mismatch_recaptures_before_refusing() {
         let mut s = Script::new(670, 807, 807);
         s.faults = vec![(0, 1, 2)];
         s.frequency_drift = 10;
+        s.stock[1] = b580(670, false);
+        s.live[1] = b580(670, false);
+        let settings = json!({"vfCurve":curve_json(&canonical(&b580(670,false)))});
+        let result = apply_vf_curve(&settings, &caps(), &mut s, &opts(false));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(s.writes.len(), 1);
+        let diagnostic = apply_diagnostic(&settings, &result, false);
+        assert_eq!(diagnostic["bracketAttempts"][0]["failure"], "live_mismatch");
+        assert_eq!(diagnostic["bracketAttempts"][0]["liveFailure"], "frequency");
+        assert_eq!(diagnostic["bracketAttempts"][1]["verdict"], "pass");
+        assert_eq!(diagnostic["requestedTop"]["frequencyMhz"], 3210.0);
+        assert_eq!(diagnostic["readBackTop"]["frequencyMhz"], 3210.0);
+        for field in ["code", "searchAdmission", "driverAdjusted", "topDeltaMhz", "maxFrequencyDeltaMhz", "originDriftMv", "preLiveTop", "captureOffsets", "bracketAttempts"] {
+            assert!(diagnostic.get(field).is_some(), "{field}: {diagnostic}");
+        }
+        let root = std::env::temp_dir().join(format!("vf-apply-log-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir(&root).unwrap();
+        append_apply_diagnostic(&root, &settings, &result, false);
+        let log = std::fs::read_to_string(root.join("auto-oc.log")).unwrap();
+        assert_eq!(log.lines().count(), 1);
+        assert_eq!(serde_json::from_str::<Value>(log.trim()).unwrap(), diagnostic);
+        std::fs::remove_file(root.join("auto-oc.log")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn prewrite_bracket_still_refuses_a_real_change() {
+        // Frequencies changed: a different curve, not a re-solved origin.
+        let mut s = Script::new(670, 807, 807);
+        s.faults = vec![(0, 1, 2), (0, 1, 4)];
+        s.frequency_drift = 10;
         let entry = s.reject();
         assert_eq!(entry["message"], json!("The VF capture or core offsets changed; no curve write was sent."), "{entry}");
+        assert_eq!(entry["applyTrace"]["attempts"][1]["failure"], "live_mismatch");
         assert!(s.writes.is_empty());
 
         // STOCK and LIVE moved by different origins: the relative tuning changed.
         let mut s = Script::new(670, 807, 807);
-        s.faults = vec![(0, 1, 2)];
+        s.faults = vec![(0, 1, 2), (0, 1, 4)];
         s.voltage_drift = 40;
         let entry = s.reject();
         assert_eq!(entry["message"], json!("The VF capture or core offsets changed; no curve write was sent."), "{entry}");
+        assert_eq!(entry["applyTrace"]["attempts"][1]["failure"], "unequal_shifts");
         assert!(s.writes.is_empty());
 
         // A real offsets move is a real capture change.
         let mut s = Script::new(670, 807, 807);
-        s.faults = vec![(0, 2, 2)];
+        s.faults = vec![(0, 2, 2), (0, 2, 4)];
         s.offsets_drift = 5.0;
         let entry = s.reject();
         assert_eq!(entry["message"], json!("The VF capture or core offsets changed; no curve write was sent."), "{entry}");
+        assert_eq!(entry["applyTrace"]["attempts"][1]["failure"], "offsets_changed");
         assert!(s.writes.is_empty());
     }
 
