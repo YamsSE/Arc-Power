@@ -1490,7 +1490,7 @@ impl StabilityRuntime {
 
     /// Restore-only settlement for a reserved retest whose window never
     /// started: the candidate apply or the window start failed. The same
-    /// flight, run and lease transfer rules as \`settle_reserved_retest\` apply:
+    /// flight, run and lease transfer rules as `settle_reserved_retest` apply:
     /// the restore runs while ownership is retained, and the run is released
     /// only when it durably settled. An unverified restore keeps everything
     /// installed and blocking.
