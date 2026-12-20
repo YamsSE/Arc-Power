@@ -237,14 +237,12 @@ fn load_snapshot_from_open(
                 // that triggers a cache-miss caps read already holds the mutex
                 // on another thread, and skipping the probe leaves the fan
                 // read-only for the rest of the session.
-                let probe_lock = super::apply_lock::acquire().ok();
-                if probe_lock.is_some() {
+                with_admitted_fan_probe(super::stability_runtime::process_tuning_admissions(), || {
+                    let _probe_lock = super::apply_lock::acquire().ok()?;
                     let result = igcl.probe_fan_control(raw_index, snapshot.fan.maxPoints);
                     remember_fan_probe(device, result);
                     Some(result)
-                } else {
-                    None
-                }
+                }).flatten()
             }
             ProbePolicy::Cached => cached_fan_probe(&device).filter(|probe| probe.probe_ok)
                 .map(Some)
@@ -256,6 +254,12 @@ fn load_snapshot_from_open(
     };
     let _ = igcl.close();
     Ok((snapshot, device.clone(), fan_probe))
+}
+
+fn with_admitted_fan_probe<T>(admissions: &super::tuning_takeover::WriteAdmissions,
+    probe: impl FnOnce() -> T) -> Option<T> {
+    let _admission = admissions.admit().ok()?;
+    Some(probe())
 }
 
 fn fan_probe_needed(policy: ProbePolicy, can_control: u8, supported_modes: u32) -> bool {
@@ -801,6 +805,18 @@ mod tests {
     fn waiver_read_skips_fan_probe_even_when_cache_would_be_required() {
         assert!(fan_probe_needed(ProbePolicy::Cached, 0, 0));
         assert!(!fan_probe_needed(ProbePolicy::Skip, 0, 0));
+    }
+
+    #[test]
+    fn fan_probe_refuses_closed_writer_admission() {
+        let admissions = super::super::tuning_takeover::WriteAdmissions::new();
+        let mut calls = 0;
+        assert!(admissions.begin_drain());
+        assert!(with_admitted_fan_probe(&admissions, || { calls += 1; 42 }).is_none());
+        assert_eq!(calls, 0);
+        admissions.cancel_drain().unwrap();
+        assert_eq!(with_admitted_fan_probe(&admissions, || { calls += 1; 42 }), Some(42));
+        assert_eq!(calls, 1);
     }
 
     #[test]

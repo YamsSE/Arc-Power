@@ -20,7 +20,7 @@ use super::{
         WORKLOAD_DRAM_PEAK_BYTES_PER_SEC, WORKLOAD_NOT_STRESSING,
     },
     tdr_policy::{TdrSource, TdrVerdict, TdrState, CODE_UNKNOWN, CODE_UNSAFE},
-    tuning_takeover::{AckRejection, AckVerdict, LivenessAck, LivenessChallenge, LivenessGate, RunnerLease, RunnerLeases},
+    tuning_takeover::{AckRejection, AckVerdict, LivenessAck, LivenessChallenge, LivenessGate, RunnerLease, RunnerLeases, WriteAdmissions},
     wire::{self, WireValue},
 };
 use serde_json::{json, Map, Value};
@@ -38,6 +38,13 @@ use std::{
 /// flight. Reported with every stability run so a black screen inside the sweep
 /// is attributable instead of anonymous.
 static DEVICE_LOST_DURING_APPLY: AtomicU64 = AtomicU64::new(0);
+
+/// Shared with the host's apply routes and autonomous library writers. A
+/// drain must cover all of them before recovery may inspect the device.
+pub fn process_tuning_admissions() -> &'static WriteAdmissions {
+    static ADMISSIONS: std::sync::OnceLock<WriteAdmissions> = std::sync::OnceLock::new();
+    ADMISSIONS.get_or_init(WriteAdmissions::new)
+}
 
 pub fn note_device_lost_during_apply() {
     DEVICE_LOST_DURING_APPLY.fetch_add(1, Ordering::SeqCst);

@@ -1788,7 +1788,7 @@ impl Broker {
             startup_splash_lifecycle: std::sync::atomic::AtomicU8::new(SPLASH_PENDING),
             startup_splash_timeout_elapsed: std::sync::atomic::AtomicBool::new(false),
             startup_main_ready: std::sync::atomic::AtomicBool::new(false),
-            tuning_admissions: arc_power_tauri::backend::tuning_takeover::WriteAdmissions::new(),
+            tuning_admissions: arc_power_tauri::backend::stability_runtime::process_tuning_admissions().clone(),
             build_kind, mock_mode, native_boot_apply_owner, unclean_previous_session,
         });
         let _ = broker.weak_self.set(Arc::downgrade(&broker));
