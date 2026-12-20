@@ -754,12 +754,15 @@ export async function runAutoOc(
           const increased = (after: number | null | undefined, previous: number | null | undefined): boolean =>
             typeof after === 'number' && Number.isFinite(after) && typeof previous === 'number'
             && Number.isFinite(previous) && after > previous;
-          if (!knownEvent && (['tdr', 'device-removed', 'whea', 'gpu-temperature'].includes(reason)
+          // A TDR already handled by the salvage is excused by REASON only:
+          // new counter deltas, WHEA, artifacts or temperature still fail.
+          const knownReason = knownEvent && (reason === 'tdr' || reason === 'device-removed');
+          if ((!knownReason && ['tdr', 'device-removed', 'whea', 'gpu-temperature'].includes(reason))
             || (reason === 'artifact-error' && before?.abortReason !== 'artifact-error')
             || increased(sample.tdrCount, before?.tdrCount)
             || increased(sample.whea?.errorCount, before?.whea?.errorCount)
             || increased(sample.artifactErrorCount, before?.artifactErrorCount)
-            || (typeof sample.metrics?.currentTempC === 'number' && sample.metrics.currentTempC > plan.abortTemperatureC))) {
+            || (typeof sample.metrics?.currentTempC === 'number' && sample.metrics.currentTempC > plan.abortTemperatureC)) {
             throw new Error('A new hardware or artifact event was reported while draining the VRAM session.');
           }
           return;
@@ -2331,7 +2334,8 @@ export async function runAutoOc(
     if (!anyPassed) status.message = vramNoStepHeadline(stock ?? 0);
     const vramGridNote = vramStagePlan.note ?? null;
     setStage('vram', {
-      state: lastGood !== null && stock !== null && lastGood > stock + 1e-9 ? 'passed' : 'held',
+      // A TDR cap is a recovered step-back, never a clean stage pass.
+      state: tdrSalvage ? 'held' : lastGood !== null && stock !== null && lastGood > stock + 1e-9 ? 'passed' : 'held',
       winner: lastGood,
       detail: [vramStopped ?? (lastGood === stock ? 'Stock VRAM kept.' : 'VRAM ' + lastGood + ' MHz kept.'), vramGridNote]
         .filter((part): part is string => !!part).join(' '),
