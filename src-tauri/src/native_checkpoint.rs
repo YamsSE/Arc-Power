@@ -148,8 +148,11 @@ pub(crate) fn recovered_retest_host(broker: &std::sync::Arc<crate::Broker>,
             }
         }
         let checkpoint = broker.native_store.tuning_checkpoint().read();
-        let gates = checkpoint.as_ref().ok().and_then(Option::as_ref)
+        let mut gates = checkpoint.as_ref().ok().and_then(Option::as_ref)
             .map(RetestOfferGates::from_checkpoint).unwrap_or_default();
+        // Read from the live runtime: an unknown or absent runtime is not free.
+        gates.flight_free = broker.stability.as_ref()
+            .is_some_and(|stability| stability.retest_ownership_free());
         tuning_checkpoint::retest_offer_status(checkpoint, gates)
     };
     let decoded = wire::decode(args)?.into_json()?;
