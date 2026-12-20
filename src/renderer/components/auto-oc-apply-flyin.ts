@@ -11,7 +11,7 @@
 import { el } from '../dom.ts';
 import {
   compareOcResult, compareUvResult, formatSignedMhz, formatSignedMv, formatVfPoint,
-  formatVramMhz, formatWatts, type TuningComparison, type TuningComparisonRow,
+  formatVramMhz, formatWatts, sameCurve, type TuningComparison, type TuningComparisonRow,
 } from '../pure/auto-tuning-apply.ts';
 import type { AutoOcStageName, AutoOcStagedPlan, AutoOcUnitConversion } from '../pure/auto-oc.ts';
 import type { AutoOcBaseline, AutoOcStatus } from '../auto-oc-runner.ts';
@@ -32,6 +32,8 @@ export const FLYIN_SAFE_FOOTNOTE = 'Safer step not re-tested';
 export const FLYIN_MODE_LABEL: Record<'core' | 'vf', string> = { core: 'Overclock', vf: 'Undervolt' };
 export const FLYIN_DISMISS_LABEL = 'Close preview';
 export const FLYIN_SAFE_LABEL = 'Apply safer step';
+export const FLYIN_SAFE_STOCK_LABEL = 'Apply safer step (stock)';
+export const FLYIN_SAFE_BASELINE_LABEL = 'Apply safer step (before-test curve)';
 export const FLYIN_APPLY_LABEL = 'Apply tested';
 export const FLYIN_RETRY_APPLY_LABEL = 'Retry Apply';
 export const FLYIN_RETRY_JOURNAL_LABEL = 'Retry clearing the journal';
@@ -147,7 +149,7 @@ function buildUvComparison(snapshot: RunSnapshot, status: VfUndervoltStatus): Tu
   const powerDisplay = snapshot.baseline.powerLimitW === null
     ? null
     : snapshot.units.pl.toDisplay(snapshot.baseline.powerLimitW);
-  return compareUvResult({
+  const comparison = compareUvResult({
     units: { vram: snapshot.units.vram },
     stock: {
       vramMhz: snapshot.preRunVramMhz,
@@ -172,6 +174,15 @@ function buildUvComparison(snapshot: RunSnapshot, status: VfUndervoltStatus): Tu
     referenceMhz: status.winnerMeanMhz,
     voltageFloorV: VOLTAGE_FLOOR_V,
   });
+  const curve = comparison.safeTarget?.vfCurve;
+  if (curve?.length) {
+    if (snapshot.vfCurveDefault?.length && sameCurve(curve, snapshot.vfCurveDefault)) {
+      comparison.safeCurveOrigin = 'stock';
+    } else if (snapshot.baseline.vfCurve?.length && sameCurve(curve, snapshot.baseline.vfCurve)) {
+      comparison.safeCurveOrigin = 'before-test';
+    }
+  }
+  return comparison;
 }
 
 export type ApplyFlyinErrorKind = 'none' | 'apply-failed' | 'restore-failed' | 'save-failed';
@@ -490,7 +501,12 @@ export function createApplyFlyin(handlers: ApplyFlyinHandlers): ApplyFlyinView {
     const status = done ? FLYIN_RESET_DONE_MESSAGE : (resetState.message ?? state.status);
     statusLine.hidden = !status || !!state.error;
     statusLine.textContent = status;
+    const origin = state.comparison.safeCurveOrigin;
+    applySafe.textContent = origin === 'stock' ? FLYIN_SAFE_STOCK_LABEL
+      : origin === 'before-test' ? FLYIN_SAFE_BASELINE_LABEL : FLYIN_SAFE_LABEL;
     const details = state.comparison.safeNotes.filter((item) => !/^not re-tested\.?$/i.test(item.trim()));
+    if (origin === 'stock') details.push('Safer step is the stock curve: no intermediate rung was accepted.');
+    else if (origin === 'before-test') details.push('Safer step is the before-test curve: no intermediate rung was accepted.');
     warning.hidden = done || (!state.comparison.safeAvailable && details.length === 0);
     warning.textContent = [state.comparison.safeAvailable ? FLYIN_SAFE_FOOTNOTE : '', ...details].filter(Boolean).join(' · ');
     safeHeader.setAttribute('aria-describedby', state.comparison.safeAvailable ? SAFE_WARNING_ID : '');
