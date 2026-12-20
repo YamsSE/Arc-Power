@@ -87,6 +87,7 @@ import { appliedTuningProfile, type TuningComparison, type TuningTarget } from '
 import { vfResultResponse } from '../pure/auto-oc-result.ts';
 import { applyVerifiedCurveWrite } from '../vf-retest-apply.ts';
 import { autoOcPlannedRows } from '../pure/auto-oc-progress.ts';
+import type { TdrRecoveryProbe } from '../pure/tdr-salvage.ts';
 import {
   TDR_DEV_UNKNOWN_NOTE, TDR_REVERT_ENTRY_ID,
   beginTdrGateAttempt, createTdrGateAttemptState, runTdrGateRevert,
@@ -601,6 +602,29 @@ export function showAutoOcModal(
   // "Proceed anyway" evidence: recorded in the journal entry and named in the
   // completion summary. Renderer-side only (no bridge change).
   let tdrOverride: { verdict: StabilityTdrPolicy | null; at: number; mode: 'core' | 'vf' } | null = null;
+
+  /**
+   * Read-only post-TDR recovery probe for the runners' bounded salvage.
+   *
+   * Device presence and settings readability are re-read LIVE; the TDR policy
+   * is the verdict the start gate already resolved (or a fresh catalog read) -
+   * never a fabricated safe. A pending host revert means the recovery worker
+   * still owns the device, so the runner keeps waiting instead of writing.
+   */
+  async function tdrRecoveryProbe(): Promise<TdrRecoveryProbe | null> {
+    if (!device) return { devicePresent: false, workerBusy: recoveryBusy || recoveryUnsettled, tdrPolicy: tdrState.lastVerdict };
+    const [live, run, catalog] = await Promise.all([
+      api.getCurrentSettings(device.id).catch(() => null),
+      api.stabilityRunStatus().catch(() => null),
+      tdrState.lastVerdict ? Promise.resolve(null) : api.registryCatalog().catch(() => null),
+    ]);
+    return {
+      devicePresent: live !== null,
+      workerBusy: recoveryBusy || recoveryUnsettled || run?.revertState === 'pending',
+      tdrPolicy: tdrState.lastVerdict ?? catalog?.tdrPolicy ?? null,
+      settingsReadable: live !== null,
+    };
+  }
 
   const titleId = 'auto-oc-modal-title';
   const overlay = el('div', { class: 'auto-oc-modal-overlay', id: ROOT_ID });
@@ -1597,6 +1621,7 @@ export function showAutoOcModal(
         if (stage === 'vram') previewVram = units.vram.toRaw(value);
       },
       applyVerifiedCurve: async () => {},
+      tdrRecovery: async () => null,
       startSoak: async (seconds: number) => {
         // Preview: no real wait; the per-stage duration is still shown in the plan.
         soak += 1;
@@ -1721,6 +1746,7 @@ export function showAutoOcModal(
       // Crash-recovery VF retest only: the injected helper owns the journal
       // ordering (never the request as verified), the cleanup-latch record and
       // the read-back proof; this closure owns the real native IO.
+      tdrRecovery: () => tdrRecoveryProbe(),
       applyVerifiedCurve: async (curve) => {
         if (!device) throw new Error('No GPU is selected.');
         const fresh = await api.getCurrentSettings(device.id);
@@ -3063,6 +3089,7 @@ export function showAutoOcModal(
             + (control?.message ? ': ' + control.message : '.'));
         }
       },
+      tdrRecovery: () => tdrRecoveryProbe(),
       restoreBaseline: applyBaselineRestore,
       verifyBaseline: (captured) => verifyBaselineMatches(captured, currentBinding(), true),
       restoreMode: async () => { if (device) await api.ocModeSet(previousMode ?? 'stock', device.id, deviceKey); },

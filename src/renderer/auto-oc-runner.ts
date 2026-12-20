@@ -23,6 +23,7 @@ import {
   type AutoOcStagedPlan, type AutoOcStressEvidence, type HostVerdictClass,
 } from './pure/auto-oc.ts';
 import { revertSuffix, stabilityRevertFields, type StabilityRevert } from './pure/stability-outcome.ts';
+import { awaitTdrRecovery, tdrSalvageCapNote, type TdrRecoveryProbe } from './pure/tdr-salvage.ts';
 import { STABILITY_TEST_NAME } from './pure/stability-copy.ts';
 import type { StabilityLoadProfile, StabilityTdrPolicy } from './types.ts';
 import {
@@ -355,6 +356,10 @@ export interface AutoOcRunApi {
    *  require the host's read-back verdict. The caller journals the restore
    *  target before this write. Optional: an older host offers no VF retest. */
   applyVerifiedCurve?(curve: Array<{ voltageV: number; freqMhz: number }>): Promise<void>;
+  /** Read-only post-TDR recovery probe (device present, recovery worker idle,
+   *  TDR policy known). Optional: a host that cannot verify recovery keeps the
+   *  pre-salvage fatal behavior. */
+  tdrRecovery?(): Promise<TdrRecoveryProbe | null>;
   now(): number;
 }
 
@@ -603,6 +608,10 @@ export async function runAutoOc(
     kind === 'winner' ? AUTO_OC_TDR_RECOVERY_LAST_VERIFIED_DETAIL : AUTO_OC_TDR_RECOVERY_PRESWEEP_DETAIL;
   let endedEarly = false;
   let fatalError = false;
+  /** A fatal TDR during a VRAM rung was followed by a verified recovery: the
+   *  prior tuple is re-validated and the result is capped there. The failed
+   *  rung is never retried. */
+  let tdrSalvage: { failedMhz: number; cappedMhz: number; detail: string } | null = null;
   // The most recent terminal soak status's revert fields, when the host
   // published any. The runner never restores through this: it only reports it.
   let lastTerminalRevert: StabilityRevert | null = null;
@@ -719,7 +728,7 @@ export async function runAutoOc(
     return settled;
   };
 
-  const drainVramSession = async (runId: string): Promise<void> => {
+  const drainVramSession = async (runId: string, knownEvent = false): Promise<void> => {
     const requested = options.drainTimeoutMs ?? 5000;
     const timeoutMs = Number.isFinite(requested) && requested > 0 ? Math.min(requested, 30000) : 5000;
     const deadline = api.now() + timeoutMs;
@@ -745,7 +754,10 @@ export async function runAutoOc(
           const increased = (after: number | null | undefined, previous: number | null | undefined): boolean =>
             typeof after === 'number' && Number.isFinite(after) && typeof previous === 'number'
             && Number.isFinite(previous) && after > previous;
-          if (['tdr', 'device-removed', 'whea', 'gpu-temperature'].includes(reason)
+          // A TDR already handled by the salvage is excused by REASON only:
+          // new counter deltas, WHEA, artifacts or temperature still fail.
+          const knownReason = knownEvent && (reason === 'tdr' || reason === 'device-removed');
+          if ((!knownReason && ['tdr', 'device-removed', 'whea', 'gpu-temperature'].includes(reason))
             || (reason === 'artifact-error' && before?.abortReason !== 'artifact-error')
             || increased(sample.tdrCount, before?.tdrCount)
             || increased(sample.whea?.errorCount, before?.whea?.errorCount)
@@ -1968,6 +1980,26 @@ export async function runAutoOc(
     // The row whose window closed before the current one: a process fault that
     // landed between rows belongs to it, not to the setting just applied.
     let previousRow = -1;
+    /**
+     * A fatal TDR / device-removed event during a rung.
+     *
+     * Settle, then VERIFY recovery (device present, recovery worker idle, TDR
+     * policy known and safe) before any write. Only a proven recovery lets the
+     * caller break the ladder and re-validate the PRIOR tuple; the failed rung
+     * is never retried and never claimed stable.
+     */
+    const attemptTdrSalvage = async (value: number, prior: number, detail: string): Promise<
+      { recovered: true } | { recovered: false; reason: string }> => {
+      const recovery = await awaitTdrRecovery({
+        probe: () => (api.tdrRecovery ? api.tdrRecovery() : Promise.resolve(null)),
+        sleep: (ms) => options.sleep(ms),
+        now: () => api.now(),
+        isCancelled: () => options.isCancelled(),
+      });
+      if (!recovery.recovered) return { recovered: false, reason: recovery.reason ?? 'recovery was not verified' };
+      tdrSalvage = { failedMhz: value, cappedMhz: prior, detail };
+      return { recovered: true };
+    };
     for (const value of vramSteps) {
       if (cancelled()) { cancelledByUser = true; return false; }
       const index = stepIndex('vram', value);
@@ -2052,7 +2084,40 @@ export async function runAutoOc(
       });
       if (fatalVram === 'fatal') {
         const tdr = isTdrEvidence({ outcome: window.outcome, abortReason: window.abortReason, tdrDelta: window.tdr, causes: window.causes });
+        const whea = Number(window.whea ?? 0) > 0 || window.abortReason === 'whea'
+          || (window.causes ?? []).some((cause) => cause.kind === 'whea');
+        const thermal = window.outcome === 'thermal' || window.abortReason === 'gpu-temperature'
+          || (typeof window.tempC === 'number' && window.tempC > plan.abortTemperatureC);
         const detail = window.detail || 'A fatal hardware event ended the VRAM window.';
+        const prior = typeof winner === 'number' && Number.isFinite(winner) ? winner : (stock ?? 0);
+        // A TDR / device-removed event alone is the one fatal class with a
+        // bounded salvage: settle, verify recovery, then re-validate the PRIOR
+        // verified tuple. WHEA or thermal evidence never salvages.
+        if (tdr && !whea && !thermal) {
+          const tdrDetail = 'TDR during VRAM ' + value + ' MHz. ' + detail;
+          const salvage = await attemptTdrSalvage(value, prior, tdrDetail);
+          if (salvage.recovered) {
+            const capNote = tdrSalvageCapNote({ failedMhz: value, cappedMhz: prior });
+            setStep(index, {
+              state: 'failed', outcome: 'tdr', causes: window.causes ?? [{ kind: 'tdr' }],
+              detail: tdrDetail + ' ' + capNote + ' Retesting the last verified tuple for ' + AUTO_OC_FINAL_VALIDATION_SEC + ' s.',
+            });
+            status.message = capNote;
+            vramStopped = capNote;
+            emit();
+            break;
+          }
+          const unrecovered = tdrDetail + ' Recovery was not verified: ' + salvage.reason + '.';
+          status.failure = { stage: 'vram', at: value, outcome: 'tdr', detail: unrecovered };
+          status.abortReason = unrecovered;
+          status.keptMessage = unrecovered;
+          status.message = unrecovered;
+          status.validated = false;
+          status.finalValidatedMhz = null;
+          setStep(index, { state: 'failed', outcome: 'tdr', detail: unrecovered, causes: window.causes ?? [{ kind: 'tdr' }] });
+          fatalError = true;
+          return false;
+        }
         status.failure = { stage: 'vram', at: value, outcome: tdr ? 'tdr' : window.outcome, detail };
         status.abortReason = detail;
         status.message = detail;
@@ -2256,7 +2321,7 @@ export async function runAutoOc(
       fatalError = true;
       return false;
     }
-    try { await drainVramSession(runId); }
+    try { await drainVramSession(runId, tdrSalvage !== null); }
     catch (error) {
       status.failure = { stage: 'vram', at: lastGood, outcome: 'cancellation', detail: error instanceof Error ? error.message : String(error) };
       fatalError = true;
@@ -2269,7 +2334,8 @@ export async function runAutoOc(
     if (!anyPassed) status.message = vramNoStepHeadline(stock ?? 0);
     const vramGridNote = vramStagePlan.note ?? null;
     setStage('vram', {
-      state: lastGood !== null && stock !== null && lastGood > stock + 1e-9 ? 'passed' : 'held',
+      // A TDR cap is a recovered step-back, never a clean stage pass.
+      state: tdrSalvage ? 'held' : lastGood !== null && stock !== null && lastGood > stock + 1e-9 ? 'passed' : 'held',
       winner: lastGood,
       detail: [vramStopped ?? (lastGood === stock ? 'Stock VRAM kept.' : 'VRAM ' + lastGood + ' MHz kept.'), vramGridNote]
         .filter((part): part is string => !!part).join(' '),
@@ -2281,9 +2347,13 @@ export async function runAutoOc(
     const core = typeof winners.core === 'number' ? winners.core : 0;
     const vramFloor = typeof stock === 'number' ? stock : 0;
     // Only earlier rungs proven in this run may be used for soft recovery.
-    const ladder = planEscalationLadder({
-      primary: core, vram: lastGood, verifiedVram: passing,
-    });
+    // After a TDR salvage ONLY the prior verified tuple is retested: a failure
+    // must abort with the fatal reason, never step down the ladder.
+    const ladder = tdrSalvage
+      ? [{ primary: core, vram: lastGood, rung: 'top' as const }]
+      : planEscalationLadder({
+        primary: core, vram: lastGood, verifiedVram: passing,
+      });
     const candidates: Array<{ c: number; v: number; cause: 'top' | 'vram' | 'core' | 'both' }> = ladder.map((rung) => ({
       c: rung.primary,
       v: rung.vram ?? lastGood,
@@ -2293,7 +2363,10 @@ export async function runAutoOc(
     const list = candidates.slice(0, candidateLimit);
     let rowsLeft = validationRowBudget;
     let lastDetail = '';
-    let currentCore = core;
+    // After a TDR the device may have dropped every setting, so the
+    // bookkeeping match is not proof: invalidate it and force the core write
+    // before the recovery retest.
+    let currentCore = tdrSalvage ? Number.NaN : core;
     let currentVram = lastGood;
     let validationRunId: string | null = null;
     let freshValidation = false;
@@ -2385,6 +2458,24 @@ export async function runAutoOc(
         if (!result) return false;
         rowsLeft -= 1;
         if (result.outcome === 'cancelled') { cancelledByUser = true; return false; }
+        if (tdrSalvage && result.outcome !== 'passed' && !hostBenignPass(result)) {
+          // The bounded recovery retest is the LAST word: a failure here
+          // aborts with the original fatal reason instead of laddering down.
+          const detail = tdrSalvage.detail;
+          setStep(status.steps.length - 1, {
+            tempC: result.tempC, vramTempC: result.vramTempC,
+            outcome: result.outcome === 'driver-fault' ? 'driver-fault' : 'failed',
+            detail, causes: result.causes, evidence: result.evidence,
+            wheaCount: result.whea, tdrCount: result.tdr, artifactCount: result.artifactErrors,
+            state: 'failed',
+          });
+          status.abortReason = detail;
+          status.failure = { stage: 'vram', at: tdrSalvage.failedMhz, outcome: 'tdr', detail };
+          status.keptMessage = detail;
+          status.message = detail;
+          fatalError = true;
+          return false;
+        }
         if (result.outcome === 'driver-fault' && result.faultBeforeWindow) {
           const failedRow = status.steps.length - 1;
           const blamed = status.steps[failedRow - 1];
@@ -2439,7 +2530,7 @@ export async function runAutoOc(
             + ' MHz — validated 60 s (host note: ' + note + ').';
           status.message = status.keptMessage;
           setStep(status.steps.length - 1, { state: 'passed', hostNote: true, causes: hostCauses(result), detail: (result.detail ? result.detail + ' ' : '') + 'Host note: ' + note });
-          setStage('vram', { state: candidate.v > vramFloor ? 'passed' : 'held', winner: candidate.v, detail: status.message });
+          setStage('vram', { state: tdrSalvage ? 'held' : candidate.v > vramFloor ? 'passed' : 'held', winner: candidate.v, detail: status.message });
           emit();
           return true;
         }
@@ -2490,7 +2581,7 @@ export async function runAutoOc(
           status.keptMessage = 'Kept: core ' + fmtCore(candidate.c) + ', VRAM ' + candidate.v
             + ' MHz — validated 60 s.' + (vramStopped ? ' ' + vramStopped : '');
           status.message = status.keptMessage;
-          setStage('vram', { state: candidate.v > vramFloor ? 'passed' : 'held', winner: candidate.v, detail: status.message });
+          setStage('vram', { state: tdrSalvage ? 'held' : candidate.v > vramFloor ? 'passed' : 'held', winner: candidate.v, detail: status.message });
           emit();
           return true;
         }
@@ -2505,7 +2596,7 @@ export async function runAutoOc(
         const kept = 'core ' + fmtCore(candidate.c) + ', VRAM ' + candidate.v + ' MHz';
         status.keptMessage = 'Kept: ' + kept + ' — validated 60 s.';
         status.message = status.keptMessage;
-        setStage('vram', { state: candidate.v > vramFloor ? 'passed' : 'held', winner: candidate.v, detail: status.message });
+        setStage('vram', { state: tdrSalvage ? 'held' : candidate.v > vramFloor ? 'passed' : 'held', winner: candidate.v, detail: status.message });
         emit();
         return true;
       }

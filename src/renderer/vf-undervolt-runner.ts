@@ -32,6 +32,7 @@ import { tuningFinishedUndervolt } from './pure/auto-tuning-copy.ts';
 import type { AutoOcBaseline } from './auto-oc-runner.ts';
 import { buildWindowInput, classifyWindow, type WindowCause, type WindowInputContext, type RowCause } from './pure/window-verdict.ts';
 import type { HostTerminalEvidence } from './pure/validation-terminal.ts';
+import { awaitTdrRecovery, tdrSalvageCapNote, type TdrRecoveryProbe } from './pure/tdr-salvage.ts';
 import { recordVfCleanupFromEnvelope, type VfDiagnostic } from './pure/vf-apply-outcome.ts';
 
 export interface VfUndervoltWindow {
@@ -235,6 +236,10 @@ export interface VfUndervoltApi {
     powerLimitW: number | null;
     vramMhz: number | null;
   }): Promise<{ saved: boolean; activated: boolean; status: string; message?: string }>;
+  /** Read-only post-TDR recovery probe (device present, recovery worker idle,
+   *  TDR policy known). Optional: a host that cannot verify recovery keeps the
+   *  pre-salvage fatal behavior. */
+  tdrRecovery?(): Promise<TdrRecoveryProbe | null>;
   now(): number;
 }
 
@@ -1810,6 +1815,12 @@ export async function runVfUndervolt(
     const probeByRow = new Map<number, VfProbeEvidence>();
     let vramStopped = false;
     let vramStopReason: string | null = null;
+    /** A fatal TDR during a rung was followed by a verified recovery and the
+     *  prior tuple is being re-validated. The failed rung is never retried. */
+    let tdrSalvage: { failed: number; capped: number; detail: string } | null = null;
+    // Read through a function: the value is assigned inside a closure, which
+    // the compiler's flow analysis cannot see.
+    const tdrSalvageEvidence = (): { failed: number; capped: number; detail: string } | null => tdrSalvage;
     let closedVram: { index: number; step: number; prior: number; snapshot: VfUndervoltWindow } | null = null;
     /**
      * Write one VRAM value and require the driver to READ IT BACK. A setter
@@ -1957,6 +1968,43 @@ export async function runVfUndervolt(
       if (current.state === 'aborted') await restartSession();
       return true;
     };
+    /**
+     * A fatal TDR / device-removed event during a rung.
+     *
+     * Settle, then VERIFY recovery (device present, recovery worker idle,
+     * TDR policy known and safe) before any write. Only a proven recovery lets
+     * the caller break the ladder and re-validate the PRIOR verified tuple;
+     * the failed rung is never retried and never claimed stable.
+     */
+    /** The failed rung's own causes, with the TDR cause kept (never dropped). */
+    const tdrRowCauses = (window: Awaited<ReturnType<typeof runWindow>>): RowCause[] => {
+      const causes = [...(window.causes ?? [])];
+      if (!causes.some((cause) => cause.kind === 'tdr')) causes.push({ kind: 'tdr' });
+      return causes;
+    };
+    /** A second fatal during the recovery retest still names the first one. */
+    const secondFatal = (fatalDetail: string): string => {
+      const salvage = tdrSalvageEvidence();
+      return salvage
+        ? salvage.detail + ' The recovery retest hit another fatal event: ' + fatalDetail
+        : fatalDetail;
+    };
+    const attemptTdrSalvage = async (step: number, priorGood: number, detail: string): Promise<
+      { recovered: true } | { recovered: false; reason: string }> => {
+      const recovery = await awaitTdrRecovery({
+        probe: () => (api.tdrRecovery ? api.tdrRecovery() : Promise.resolve(null)),
+        sleep: (ms) => options.sleep(ms),
+        now: () => api.now(),
+        isCancelled: () => options.isCancelled(),
+      });
+      if (!recovery.recovered) return { recovered: false, reason: recovery.reason ?? 'recovery was not verified' };
+      tdrSalvage = { failed: step, capped: priorGood, detail };
+      vramStopped = true;
+      vramStopReason = tdrSalvageCapNote({ failedMhz: step, cappedMhz: priorGood });
+      status.limitFound = true;
+      lastGoodVram = priorGood;
+      return { recovered: true };
+    };
     if (vramSteps.length > 0) {
       if (!vramTracked) {
         for (let offset = 0; offset < vramSteps.length; offset += 1) {
@@ -2010,11 +2058,33 @@ export async function runVfUndervolt(
           }
           const faultSample = lastWindowSample();
           const faultReason = String(faultSample?.abortReason ?? '');
-          if (window.tdr || Number(faultSample?.tdrCount ?? 0) > Number(beforeWrite.tdrCount ?? 0)
-            || Number(faultSample?.wheaErrorCount ?? 0) > Number(beforeWrite.wheaErrorCount ?? 0)
-            || ['tdr', 'device-removed', 'whea', 'gpu-temperature'].includes(faultReason)
-            || (window.tempC !== null && window.tempC > abortC)) {
+          const tdrInWindow = window.tdr
+            || Number(faultSample?.tdrCount ?? 0) > Number(beforeWrite.tdrCount ?? 0)
+            || faultReason === 'tdr' || faultReason === 'device-removed';
+          const wheaInWindow = Number(faultSample?.wheaErrorCount ?? 0) > Number(beforeWrite.wheaErrorCount ?? 0)
+            || faultReason === 'whea';
+          const thermalInWindow = faultReason === 'gpu-temperature'
+            || (window.tempC !== null && window.tempC > abortC);
+          if (tdrInWindow || wheaInWindow || thermalInWindow) {
             const detail = 'Fatal hardware event during VRAM ' + step + ' MHz; no fallback validation is permitted.';
+            // A TDR / device-removed event alone is the one fatal class with a
+            // bounded salvage: settle, verify recovery, then re-validate the
+            // PRIOR verified tuple. WHEA or thermal evidence never salvages,
+            // and the failed rung is never retried.
+            if (tdrInWindow && !wheaInWindow && !thermalInWindow) {
+              const salvage = await attemptTdrSalvage(step, priorGood, detail);
+              if (salvage.recovered) {
+                rowState(index, {
+                  ...window, state: 'failed', vramMhz: step, causes: tdrRowCauses(window),
+                  detail: detail + ' ' + tdrSalvageCapNote({ failedMhz: step, cappedMhz: priorGood })
+                    + ' Retesting the last verified tuple for ' + VF_UNDERVOLT_VALIDATION_SEC + ' s.',
+                });
+                break;
+              }
+              const unrecovered = detail + ' Recovery was not verified: ' + clause(salvage.reason) + '.';
+              rowState(index, { ...window, state: 'failed', vramMhz: step, causes: tdrRowCauses(window), detail: unrecovered });
+              throw new Error(unrecovered);
+            }
             rowState(index, { ...window, state: 'failed', vramMhz: step, detail });
             throw new Error(detail);
           }
@@ -2212,6 +2282,14 @@ export async function runVfUndervolt(
     if (cancelled) throw new Error('cancelled');
     if (fatal) throw new Error(fatal);
 
+    if (tdrSalvageEvidence()) {
+      // A TDR, not the walk bound, ended this run: never report the bound.
+      status.boundReached = false;
+      status.limitFound = true;
+      status.winnerNote = [status.winnerNote, tdrSalvageCapNote({
+        failedMhz: tdrSalvageEvidence()!.failed, cappedMhz: tdrSalvageEvidence()!.capped,
+      })].filter((note): note is string => !!note).join(' ');
+    }
     // One 60 s validation per DISTINCT tuple. A failure steps down to a new
     // tuple; the new tuple gets its own single 60 s row. An unchanged tuple is
     // never confirmed twice.
@@ -2236,7 +2314,9 @@ export async function runVfUndervolt(
       if (prior) addTuple(prior.curve, baseVram, prior);
       if (best.deltaMv !== 0) addTuple(stockBest.curve, baseVram, stockBest);
     }
-    const tupleList = tuples.slice(0, 4);
+    // After a TDR salvage ONLY the prior verified tuple is retested: a failure
+    // must abort with the fatal reason, never step down the ladder.
+    const tupleList = tdrSalvageEvidence() ? tuples.slice(0, 1) : tuples.slice(0, 4);
     let validationIndex = vramRowStart + vramSteps.length;
     /** A validation window's hard flag is not automatically fatal: a soft
      *  reason (WHEA/driver-fault/Sysman/artifact) fails THIS tuple and steps
@@ -2261,7 +2341,10 @@ export async function runVfUndervolt(
       rowState(validationIndex, {
         state: 'running', vramMhz: tuple.vram, curve: tuple.curve,
         voltageDeltaMv: tuple.best.deltaMv,
-        detail: 'Validation 60 s on ' + tuple.vram + ' MHz VRAM…',
+        ...(tdrSalvageEvidence() && attempt === 0
+          ? { label: 'Retest 60 s · recovery · VRAM ' + tuple.vram + ' MHz' } : {}),
+        detail: (tdrSalvageEvidence() && attempt === 0 ? 'Recovery retest 60 s on ' : 'Validation 60 s on ')
+          + tuple.vram + ' MHz VRAM…',
       });
       const live = await api.readCurve().catch(() => null);
       // The validation tuple may already be live after the UV walk/VRAM
@@ -2343,7 +2426,7 @@ export async function runVfUndervolt(
       }
       if (window.tdr || window.sharedCause === 'thermal'
         || [...window.causes, ...window.sharedCauses].some((cause) => cause.kind === 'whea')) {
-        const detail = window.fatal ?? 'A fatal hardware event ended combined validation.';
+        const detail = secondFatal(window.fatal ?? 'A fatal hardware event ended combined validation.');
         rowState(validationIndex, { ...window, state: 'failed', detail, hostTerminal: windowTerminal });
         throw new Error(detail);
       }
@@ -2407,7 +2490,7 @@ export async function runVfUndervolt(
         }
         if (retest.tdr || retest.sharedCause === 'thermal'
           || [...retest.causes, ...retest.sharedCauses].some((cause) => cause.kind === 'whea')) {
-          const detail = retest.fatal ?? 'A fatal hardware event ended the validation retest.';
+          const detail = secondFatal(retest.fatal ?? 'A fatal hardware event ended the validation retest.');
           rowState(validationIndex, { ...retest, state: 'failed', detail, hostTerminal: retestTerminal });
           throw new Error(detail);
         }
@@ -2504,7 +2587,13 @@ export async function runVfUndervolt(
         ?? (!coverage.ok ? coverage.blocking ?? 'the validation was not verified'
           : 'the tuple did not hold the stock clock');
     }
-    if (!validated) throw new Error('No tuning tuple held 60 s' + (lastFailure ? ': ' + lastFailure : '.'));
+    if (!validated) {
+      const salvage = tdrSalvageEvidence();
+      throw new Error(salvage
+        ? salvage.detail + ' The recovery retest at the last verified tuple did not pass'
+          + (lastFailure ? ': ' + lastFailure : '.')
+        : 'No tuning tuple held 60 s' + (lastFailure ? ': ' + lastFailure : '.'));
+    }
 
     const live = await api.readCurve().catch(() => null);
     if (!live || !vfRestoreMatches(live, validated.curve)) {
@@ -2545,8 +2634,9 @@ export async function runVfUndervolt(
       // status.voltageDeltaMv above stays faithful to the saved curve.
       status.claim = tuningFinishedUndervolt(
         vramExcluded ? null : validated.vram, claimDeltaMv <= 0 ? null : claimDeltaMv,
-      );
-      if (vramStopReason) {
+      ) + (tdrSalvageEvidence() ? ' · recovered, capped at ' + tdrSalvageEvidence()!.capped + ' MHz' : '');
+      // The TDR cap note is already on winnerNote; do not repeat it.
+      if (vramStopReason && !tdrSalvageEvidence()) {
         status.winnerNote = [status.winnerNote, vramStopReason].filter((note): note is string => !!note).join(' ');
       }
       if (vramPlan.note) {
@@ -2574,7 +2664,8 @@ export async function runVfUndervolt(
       status.activationStatus = null;
       status.activationMessage = null;
       status.message = 'Tuning validated: the tuned curve is live but not saved. '
-        + 'Review the result to apply or discard it.';
+        + 'Review the result to apply or discard it.'
+        + (tdrSalvageEvidence() ? ' ' + tdrSalvageCapNote({ failedMhz: tdrSalvageEvidence()!.failed, cappedMhz: tdrSalvageEvidence()!.capped }) : '');
       status.phase = 'completed';
       status.rows = status.rows.filter((row) => row.state !== 'pending');
       keptLive = true;
